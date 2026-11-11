@@ -1364,6 +1364,18 @@ impl VerifiedReplay {
                     if app_hash != ledger.state_hash() {
                         return Err(ReplayError::Evidence);
                     }
+                    // The original signed prefix uses the original encoded
+                    // ledger. Only its exact retained anchor can arm successor
+                    // operational state; attaching DATA never changes H3826.
+                    if let Some(extension) = genesis.operational_extension() {
+                        let anchor = extension.anchor();
+                        if context.height == anchor.height
+                            && (context.engine_hash != Some(anchor.block_hash)
+                                || app_hash != anchor.header_app_hash)
+                        {
+                            return Err(ReplayError::Evidence);
+                        }
+                    }
                     check_staking_authority(ledger.staking(), context.height, native)?;
                     let prepared = if ledger.staking().is_some() {
                         ledger.prepare_with_native_context(&crypto, context, entries, native)?
@@ -1371,6 +1383,11 @@ impl VerifiedReplay {
                         ledger.prepare_with_context(&crypto, context, entries)?
                     };
                     ledger.activate(&prepared)?;
+                    if let Some(extension) = genesis.operational_extension()
+                        && ledger.height() == extension.anchor().height
+                    {
+                        ledger.arm_operational_extension(extension)?;
+                    }
                     Ok((
                         ledger.state_hash(),
                         prepared.resource_usage(),
@@ -1540,6 +1557,20 @@ impl VerifiedReplay {
         let before = crypto.verification_stats();
         let cancel = Arc::new(AtomicBool::new(false));
         let mut ledger = self.ledger.clone();
+        if let Some(extension) = genesis.operational_extension() {
+            ledger = ledger.with_operational_extension(extension.clone())?;
+            if ledger.height() == extension.anchor().height {
+                let anchor = extension.anchor();
+                if self.prefix.block_hash()? != anchor.block_hash
+                    || ledger.state_hash() != anchor.state_hash
+                {
+                    return Err(ReplayError::Evidence);
+                }
+                ledger.arm_operational_extension(extension)?;
+            }
+        } else if ledger.operational_extension().is_some() {
+            return Err(ReplayError::Evidence);
+        }
         let mut blocks = self.blocks.clone();
         let mut prefix = self.prefix.clone();
         let mut work = ReplayWork {
@@ -1565,6 +1596,18 @@ impl VerifiedReplay {
                     if app_hash != ledger.state_hash() {
                         return Err(ReplayError::Evidence);
                     }
+                    // The original signed prefix uses the original encoded
+                    // ledger. Only its exact retained anchor can arm successor
+                    // operational state; attaching DATA never changes H3826.
+                    if let Some(extension) = genesis.operational_extension() {
+                        let anchor = extension.anchor();
+                        if context.height == anchor.height
+                            && (context.engine_hash != Some(anchor.block_hash)
+                                || app_hash != anchor.header_app_hash)
+                        {
+                            return Err(ReplayError::Evidence);
+                        }
+                    }
                     check_staking_authority(ledger.staking(), context.height, native)?;
                     let prepared = if ledger.staking().is_some() {
                         ledger.prepare_with_native_context(&crypto, context, entries, native)?
@@ -1572,6 +1615,11 @@ impl VerifiedReplay {
                         ledger.prepare_with_context(&crypto, context, entries)?
                     };
                     ledger.activate(&prepared)?;
+                    if let Some(extension) = genesis.operational_extension()
+                        && ledger.height() == extension.anchor().height
+                    {
+                        ledger.arm_operational_extension(extension)?;
+                    }
                     Ok((
                         ledger.state_hash(),
                         prepared.resource_usage(),

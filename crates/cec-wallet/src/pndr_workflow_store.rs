@@ -32,6 +32,7 @@ const SWAP_RETAINED_COMPLETION: &[u8] = b"p/swap-retained-candidate-completion/"
 const SWAP_PROTECTED_COMPLETION: &[u8] = b"p/swap-protected-candidate-completion/";
 const SWAP_UNUSED_HANDOVER_TIME: &[u8] = b"p/swap-unused-handover-time-amendment/";
 const SWAP_PROTECTED_HANDOVER_COMPLETION: &[u8] = b"p/swap-protected-handover-completion/";
+const SWAP_OPERATIONAL_COMPLETION: &[u8] = b"p/swap-operational-claim-completion/";
 const SWAP_PROTECTED_RELEASE_COMPLETION: &[u8] = b"p/swap-protected-release-completion/";
 const SWAP_PROTECTED_READINESS_COMPLETION: &[u8] = b"p/swap-protected-readiness-completion/";
 pub(crate) const ROTATION_RECOVERY_COMMAND: &str = "cfc4740bc9c41ebc24d075b3e9b4b1f7";
@@ -577,6 +578,83 @@ impl ProtectedHandoverCompletion {
         Ok(())
     }
 }
+/// A distinct operational successor of the consumed handover. This DATA never
+/// renews the old marker or supplies the runtime's new one-use capability.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct OperationalClaimCompletion {
+    pub native_command: Id,
+    pub previous_handover_completion_digest: Id,
+    pub operational_extension_identity: Id,
+    pub predecessor_consumed_marker_digest: Id,
+    pub completion: crate::swap_monitor::CompletionGrant,
+}
+impl OperationalClaimCompletion {
+    pub(crate) fn digest(&self) -> Result<Id> {
+        Ok(cec_nam::digest(
+            b"CEC/SWAP/operational-claim-completion/v1",
+            &[&serde_json::to_vec(self).map_err(|_| WalletError::Artifact)?],
+        ))
+    }
+    pub(crate) fn checked_permit(
+        &self,
+    ) -> Result<cec_core::pndr_swaps_s08_extension::VerifiedOperationalExtension> {
+        use cec_core::pndr_swaps_s08_extension::{
+            VerifiedOperationalExtension, approved_permit_bytes,
+        };
+        let permit = VerifiedOperationalExtension::verify(
+            &approved_permit_bytes().map_err(|_| WalletError::History)?,
+        )
+        .map_err(|_| WalletError::History)?;
+        self.check_binding(&permit)?;
+        Ok(permit)
+    }
+    fn check_binding(
+        &self,
+        permit: &cec_core::pndr_swaps_s08_extension::VerifiedOperationalExtension,
+    ) -> Result<()> {
+        let claim = permit.original_claim();
+        if self.native_command != claim.native_command
+            || self.operational_extension_identity != permit.identity()
+            || self.predecessor_consumed_marker_digest != claim.consumed_marker_sha256
+            || self.previous_handover_completion_digest == [0; 32]
+        {
+            return Err(WalletError::History);
+        }
+        Ok(())
+    }
+    pub(crate) fn check_snapshot(
+        &self,
+        previous: &ProtectedHandoverCompletion,
+        permit: &cec_core::pndr_swaps_s08_extension::VerifiedOperationalExtension,
+    ) -> Result<()> {
+        self.check_binding(permit)?;
+        if previous.native_command != self.native_command
+            || self.previous_handover_completion_digest != previous.digest()?
+        {
+            return Err(WalletError::History);
+        }
+        self.completion
+            .check_operational_successor(&previous.completion, permit)
+    }
+    pub(super) fn check_original(
+        &self,
+        retained: &RetainedCandidateCompletion,
+        permit: &cec_core::pndr_swaps_s08_extension::VerifiedOperationalExtension,
+    ) -> Result<()> {
+        let claim = permit.original_claim();
+        if retained.command != claim.command
+            || retained.native_command != claim.native_command
+            || retained.trade != claim.trade
+            || retained.transaction != claim.transaction
+            || retained.candidate_sha256 != claim.candidate_sha256
+            || retained.proof_sha256 != claim.proof_sha256
+        {
+            return Err(WalletError::History);
+        }
+        Ok(())
+    }
+}
 /// One fixture reconciliation observation of immutable selected DATA. It is
 /// deliberately neither serializable nor an effect/authority capability.
 #[cfg(test)]
@@ -588,6 +666,7 @@ pub(crate) struct RetainedSwapReconciliationData {
     pub readiness: Option<ProtectedReadinessCompletion>,
     pub release: Option<ProtectedReleaseCompletion>,
     pub handover: Option<ProtectedHandoverCompletion>,
+    pub operational_completion: Option<OperationalClaimCompletion>,
     pub operation: WorkflowOperation,
     pub request: super::pndr_send_store::SendRequestData,
     pub intent: IntentData,
@@ -1560,6 +1639,8 @@ impl WalletStore {
             self.swap_protected_readiness_completion_rows(&native, protected.as_ref())?;
         let release = self.swap_protected_release_completion_rows(&native, readiness.as_ref())?;
         let handover = self.swap_protected_handover_completion_rows(&native, release.as_ref())?;
+        let operational_completion =
+            self.swap_operational_completion_rows(&native, handover.as_ref(), retained.as_ref())?;
         let operation = self
             .pndr_workflow_operation(&command)?
             .ok_or(WalletError::History)?;
@@ -1586,6 +1667,7 @@ impl WalletStore {
             readiness,
             release,
             handover,
+            operational_completion,
             operation,
             request,
             intent,
@@ -2182,6 +2264,134 @@ impl WalletStore {
         }
         Ok(true)
     }
+    pub(crate) fn pndr_swap_operational_completion(
+        &mut self,
+        native: &Id,
+    ) -> Result<Option<OperationalClaimCompletion>> {
+        self.ensure_committed()?;
+        if !self.synchronizing()
+            && let Some((frozen, context, wallet)) = self.engine.prepare_selected_send_audit()?
+        {
+            let selected = frozen.selection_hash();
+            let generation = frozen.generation();
+            let row = frozen.swap_operational_completion_data(&context, wallet, native)?;
+            self.engine
+                .check_selected_send_audit(selected, generation, &context, wallet)?;
+            return Ok(row);
+        }
+        self.swap_operational_completion_rows(native, None, None)
+    }
+    fn swap_operational_completion_rows(
+        &mut self,
+        native: &Id,
+        previous: Option<&ProtectedHandoverCompletion>,
+        retained: Option<&RetainedCandidateCompletion>,
+    ) -> Result<Option<OperationalClaimCompletion>> {
+        self.ensure_committed()?;
+        let row: Option<OperationalClaimCompletion> =
+            self.optional(&key(SWAP_OPERATIONAL_COMPLETION, native))?;
+        if let Some(row) = row.as_ref() {
+            let permit = row.checked_permit()?;
+            let context = self.workflow_context()?;
+            if row.native_command != *native
+                || !permit.matches_context(
+                    context.network,
+                    context.config,
+                    context.profile,
+                    context.genesis,
+                )
+            {
+                return Err(WalletError::History);
+            }
+            let previous = match previous {
+                Some(row) => row.clone(),
+                None => self
+                    .swap_protected_handover_completion_rows(native, None)?
+                    .ok_or(WalletError::History)?,
+            };
+            let retained = match retained {
+                Some(row) => row.clone(),
+                None => self
+                    .swap_retained_candidate_completion_rows(native)?
+                    .ok_or(WalletError::History)?,
+            };
+            row.check_snapshot(&previous, &permit)?;
+            row.check_original(&retained, &permit)?;
+        }
+        Ok(row)
+    }
+    /// Static lineage remains readable after expiry. Installation and effects
+    /// separately require the activated permit and the actual current candidate.
+    pub(crate) fn check_operational_completion_current(
+        &mut self,
+        row: &OperationalClaimCompletion,
+        view: &mut cec_abci::incremental::VerifiedIncremental,
+        permit: &cec_core::pndr_swaps_s08_extension::VerifiedOperationalExtension,
+    ) -> Result<RetainedCandidateCompletion> {
+        self.check_native_writable()?;
+        self.check_joint_selection(view.selection_hash())?;
+        view.check_operational_extension(permit)
+            .map_err(|_| WalletError::History)?;
+        let context = self.workflow_context()?;
+        if view.height() < permit.anchor().height
+            || !permit.matches_context(
+                context.network,
+                context.config,
+                context.profile,
+                context.genesis,
+            )
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        let previous = self
+            .pndr_swap_protected_handover_completion(&row.native_command)?
+            .ok_or(WalletError::History)?;
+        let retained = self
+            .pndr_swap_retained_candidate_completion(&row.native_command)?
+            .ok_or(WalletError::History)?;
+        row.check_snapshot(&previous, permit)?;
+        row.check_original(&retained, permit)?;
+        // Do not call check_protected_handover_current: its old UNUSED marker
+        // is consumed. The new runtime capability owns the distinct one-use gate.
+        self.check_protected_candidate_stage(&retained, &row.completion, view)?;
+        if self
+            .pndr_swap_operational_completion(&row.native_command)?
+            .is_some_and(|old| old != *row)
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        Ok(retained)
+    }
+    pub(crate) fn retain_swap_operational_completion(
+        &mut self,
+        row: OperationalClaimCompletion,
+        view: &mut cec_abci::incremental::VerifiedIncremental,
+        permit: &cec_core::pndr_swaps_s08_extension::VerifiedOperationalExtension,
+    ) -> Result<bool> {
+        self.check_operational_completion_current(&row, view, permit)?;
+        if let Some(old) = self.pndr_swap_operational_completion(&row.native_command)? {
+            return if old == row {
+                Ok(false)
+            } else {
+                Err(WalletError::RecoveryGuarded)
+            };
+        }
+        let mut batch = self.batch();
+        batch.retained(key(SWAP_OPERATIONAL_COMPLETION, &row.native_command), &row)?;
+        self.check_native_writable()?;
+        if row.completion.local_remaining().is_none() {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        self.commit(batch)?;
+        if self
+            .pndr_swap_operational_completion(&row.native_command)?
+            .as_ref()
+            != Some(&row)
+        {
+            return Err(WalletError::PersistenceUncertain);
+        }
+        Ok(true)
+    }
     /// The caller first checks the genuine retained signed stage and current
     /// saved policies/service admission. This boundary independently checks
     /// current writer/view, Pending candidate, native spends, locks and expiry.
@@ -2300,6 +2510,11 @@ impl WalletStore {
             self.swap_protected_release_completion_rows(&old.native_command, readiness.as_ref())?;
         let handover =
             self.swap_protected_handover_completion_rows(&old.native_command, release.as_ref())?;
+        let operational = self.swap_operational_completion_rows(
+            &old.native_command,
+            handover.as_ref(),
+            retained.as_ref(),
+        )?;
         let Some(retained) = retained else {
             return Ok(old.clone());
         };
@@ -2321,6 +2536,7 @@ impl WalletStore {
             },
             |row| row.completion,
         ));
+        row.operational_completion = operational;
         row.check(&self.swap_trade(&row.trade)?)?;
         Ok(row)
     }
@@ -2439,6 +2655,26 @@ impl WalletStore {
             if k != key(SWAP_UNUSED_HANDOVER_TIME, &row.native_command)
                 || self
                     .pndr_swap_protected_handover_completion(&row.native_command)?
+                    .as_ref()
+                    != Some(&row)
+            {
+                return Err(WalletError::History);
+            }
+        }
+        let operational = self.engine.prefix(
+            SWAP_OPERATIONAL_COMPLETION,
+            None,
+            65,
+            indexed_store::MAX_PAGE_BYTES,
+        )?;
+        if operational.next.is_some() || operational.rows.len() > 64 {
+            return Err(WalletError::History);
+        }
+        for (k, raw) in operational.rows {
+            let row: OperationalClaimCompletion = decode(&raw)?;
+            if k != key(SWAP_OPERATIONAL_COMPLETION, &row.native_command)
+                || self
+                    .pndr_swap_operational_completion(&row.native_command)?
                     .as_ref()
                     != Some(&row)
             {
@@ -4557,6 +4793,24 @@ pub(crate) fn swap_protected_handover_completion_data(
     Ok(row)
 }
 
+pub(crate) fn swap_operational_completion_data(
+    reader: crate::indexed_store::IndexedStore,
+    context: &cec_abci::joint_head::Context,
+    wallet: Id,
+    native: &Id,
+) -> Result<Option<OperationalClaimCompletion>> {
+    let mut data = crate::wallet_store::pndr_recovery::retained_projection_store(reader)?;
+    data.check_workflow_audit_context(context)?;
+    let row = data.swap_operational_completion_rows(native, None, None)?;
+    if row
+        .as_ref()
+        .is_some_and(|row| row.completion.authority.wallet != wallet)
+    {
+        return Err(WalletError::History);
+    }
+    Ok(row)
+}
+
 #[cfg(test)]
 pub(crate) fn retained_swap_reconciliation_data(
     reader: crate::indexed_store::IndexedStore,
@@ -4592,6 +4846,123 @@ fn check_unused_handover_marker(view: &cec_abci::incremental::VerifiedIncrementa
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    fn operational_completion_data() -> (
+        cec_core::pndr_swaps_s08_extension::VerifiedOperationalExtension,
+        ProtectedHandoverCompletion,
+        OperationalClaimCompletion,
+    ) {
+        use cec_core::pndr_swaps_s08_extension::{
+            VerifiedOperationalExtension, approved_permit_bytes,
+        };
+        let permit =
+            VerifiedOperationalExtension::verify(&approved_permit_bytes().unwrap()).unwrap();
+        let old = crate::swap_monitor::CompletionGrant {
+            c1_progress_digest: [1; 32],
+            c1_grant_digest: [2; 32],
+            request_digest: [3; 32],
+            intent_digest: [4; 32],
+            public_preimage_digest: [5; 32],
+            authority: crate::swap_monitor::RecoveredAuthority {
+                wallet: [6; 32],
+                pair: permit.publication_pair_identity(),
+                generation: 2,
+                session: [7; 32],
+            },
+            supplement: [8; 32],
+            boot_id: "expired-data-fixture".into(),
+            started_monotonic_ns: 1,
+            action_deadline_monotonic_ns: 2,
+            bounds: crate::swap_monitor::Bounds {
+                start_unix: 100,
+                deadline_unix: 101,
+                max_height: 4095,
+                max_ticks: 64,
+                poll_seconds: 1,
+                max_backoff_seconds: 8,
+            },
+        };
+        let claim = permit.original_claim();
+        let previous = ProtectedHandoverCompletion {
+            native_command: claim.native_command,
+            previous_release_completion_digest: [9; 32],
+            completion: old.clone(),
+            unused_time_predecessor: None,
+        };
+        let mut completion = old;
+        completion.supplement = [10; 32];
+        completion.started_monotonic_ns = 3;
+        completion.action_deadline_monotonic_ns = 4;
+        completion.bounds.start_unix = 102;
+        completion.bounds.deadline_unix = 103;
+        completion.bounds.max_height = permit.monitor_max_height();
+        let row = OperationalClaimCompletion {
+            native_command: claim.native_command,
+            previous_handover_completion_digest: previous.digest().unwrap(),
+            operational_extension_identity: permit.identity(),
+            predecessor_consumed_marker_digest: claim.consumed_marker_sha256,
+            completion,
+        };
+        (permit, previous, row)
+    }
+    #[test]
+    fn operational_completion_is_distinct_expired_data_and_preserves_exact_lineage() {
+        // Structural DATA only; no original candidate bytes or live capability.
+        let (permit, previous, row) = operational_completion_data();
+        assert!(row.completion.local_remaining().is_none());
+        row.check_snapshot(&previous, &permit).unwrap();
+        assert!(
+            row.completion
+                .check_retained_successor(&previous.completion)
+                .is_err()
+        );
+        let raw = encode(&row).unwrap();
+        let reopened: OperationalClaimCompletion = decode(&raw).unwrap();
+        assert!(reopened == row);
+        assert_eq!(reopened.digest().unwrap(), row.digest().unwrap());
+        assert_ne!(
+            key(SWAP_OPERATIONAL_COMPLETION, &row.native_command),
+            key(SWAP_UNUSED_HANDOVER_TIME, &row.native_command)
+        );
+        let mut changed = vec![row.clone(); 11];
+        changed[0].native_command[0] ^= 1;
+        changed[1].previous_handover_completion_digest[0] ^= 1;
+        changed[2].operational_extension_identity[0] ^= 1;
+        changed[3].predecessor_consumed_marker_digest[0] ^= 1;
+        changed[4].completion.bounds.max_height += 1;
+        changed[5].completion.bounds.max_ticks += 1;
+        changed[6].completion.request_digest[0] ^= 1;
+        changed[7].completion.intent_digest[0] ^= 1;
+        changed[8].completion.public_preimage_digest[0] ^= 1;
+        changed[9].completion.authority.session[0] ^= 1;
+        changed[10].completion.bounds.deadline_unix = row.completion.bounds.start_unix + 6601;
+        for invalid in changed {
+            assert!(invalid.check_snapshot(&previous, &permit).is_err());
+        }
+        let mut crossed = previous.clone();
+        crossed.previous_release_completion_digest[0] ^= 1;
+        assert!(row.check_snapshot(&crossed, &permit).is_err());
+        let claim = permit.original_claim();
+        let retained = RetainedCandidateCompletion {
+            command: claim.command,
+            native_command: claim.native_command,
+            trade: claim.trade,
+            consumed_unit4_grant_digest: [11; 32],
+            transaction: claim.transaction,
+            candidate_sha256: claim.candidate_sha256,
+            proof_sha256: claim.proof_sha256,
+            completion: previous.completion.clone(),
+        };
+        row.check_original(&retained, &permit).unwrap();
+        for field in 0..3 {
+            let mut changed = retained.clone();
+            match field {
+                0 => changed.transaction[0] ^= 1,
+                1 => changed.candidate_sha256[0] ^= 1,
+                _ => changed.proof_sha256[0] ^= 1,
+            }
+            assert!(row.check_original(&changed, &permit).is_err());
+        }
+    }
     fn claim_frozen_case<T>(
         store: &mut WalletStore,
         wallet: Id,
@@ -4779,6 +5150,15 @@ pub(crate) mod tests {
         }
         if fault == 10 {
             rows.retain(|(key, _)| !key.starts_with(b"p/nam-send-outbox/"));
+        }
+        if fault == 25 {
+            // Exact static extension DATA cannot attach to another fixture's
+            // wallet/context or replace its missing original lineage.
+            let (_, _, row) = operational_completion_data();
+            rows.push((
+                key(SWAP_OPERATIONAL_COMPLETION, &row.native_command),
+                encode(&row)?.to_vec(),
+            ));
         }
         if fault == 11 || fault == 12 {
             let index = rows
@@ -4976,6 +5356,7 @@ pub(crate) mod tests {
             handover: store
                 .pndr_swap_protected_handover_completion(&native)
                 .unwrap(),
+            operational_completion: store.pndr_swap_operational_completion(&native).unwrap(),
             operation: store.pndr_workflow_operation(&command).unwrap().unwrap(),
             request: store.pndr_send_request(&native).unwrap().unwrap(),
             trade: store.swap_trade(&trade_id).unwrap(),
@@ -5001,6 +5382,10 @@ pub(crate) mod tests {
         assert!(encode(&actual.readiness).unwrap() == encode(&expected.readiness).unwrap());
         assert!(encode(&actual.release).unwrap() == encode(&expected.release).unwrap());
         assert!(encode(&actual.handover).unwrap() == encode(&expected.handover).unwrap());
+        assert!(
+            encode(&actual.operational_completion).unwrap()
+                == encode(&expected.operational_completion).unwrap()
+        );
         assert!(encode(&actual.operation).unwrap() == encode(&expected.operation).unwrap());
         assert!(encode(&actual.request).unwrap() == encode(&expected.request).unwrap());
         assert!(encode(&actual.intent).unwrap() == encode(&expected.intent).unwrap());
@@ -5022,6 +5407,32 @@ pub(crate) mod tests {
             encode(&actual.binding_digests).unwrap() == encode(&expected.binding_digests).unwrap()
         );
         if refusals {
+            assert!(
+                claim_frozen_case(store, wallet, 0, |frozen, context, wallet| {
+                    frozen.swap_operational_completion_data(context, wallet, &native)
+                })
+                .unwrap()
+                .is_none()
+            );
+            for fault in [1, 2, 3] {
+                assert!(
+                    claim_frozen_case(store, wallet, fault, |frozen, context, wallet| {
+                        frozen.swap_operational_completion_data(context, wallet, &native)
+                    })
+                    .is_err()
+                );
+            }
+            let (_, _, operational) = operational_completion_data();
+            assert!(
+                claim_frozen_case(store, wallet, 25, |frozen, context, wallet| {
+                    frozen.swap_operational_completion_data(
+                        context,
+                        wallet,
+                        &operational.native_command,
+                    )
+                })
+                .is_err()
+            );
             for fault in [1, 2, 3, 6, 9, 10, 18, 19] {
                 assert!(
                     claim_frozen_case(store, wallet, fault, |frozen, context, wallet| frozen
@@ -5762,6 +6173,7 @@ pub(crate) mod tests {
             protected_handover_completion: store
                 .pndr_swap_protected_handover_completion(&native)
                 .unwrap(),
+            operational_completion: store.pndr_swap_operational_completion(&native).unwrap(),
             bitcoin_approval: None,
             bitcoin_reservations: vec![],
             funding: vec![],
@@ -5769,6 +6181,19 @@ pub(crate) mod tests {
         };
         let raw = snapshot.canonical_bytes().unwrap();
         let reopened = NativeRecoveryState::from_canonical(&raw).unwrap();
+        assert!(reopened.operational_completion.is_none());
+        assert!(
+            !serde_json::from_slice::<serde_json::Value>(&raw)
+                .unwrap()
+                .as_object()
+                .unwrap()
+                .contains_key("operational_completion")
+        );
+        let (_, _, operational) = operational_completion_data();
+        let mut orphan = snapshot.clone();
+        orphan.operational_completion = Some(operational);
+        orphan.protected_handover_completion = None;
+        assert!(orphan.validate().is_err());
         assert!(reopened.claim_recovery_unit4_reissue.as_ref() == Some(&unit4));
         assert!(reopened.claim_recovery_unit4_reissue_state.as_ref() == Some(&unit4_state));
         assert!(reopened.protected_candidate_completion == snapshot.protected_candidate_completion);

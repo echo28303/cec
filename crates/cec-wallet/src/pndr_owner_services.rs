@@ -4191,6 +4191,27 @@ impl PndrOwnerServices {
             }
         }
         .map_err(|_| WalletError::RecoveryGuarded)?;
+        let authority =
+            match crate::pndr_owner_backend::claim_continuation::load_selected_operational_runtime(
+            )? {
+                Some(selected) => {
+                    // Expired activation stays readable as historical DATA.
+                    // Authority refuses every new effect without a live clock.
+                    let live_clock = selected
+                        .clock
+                        .filter(|clock| clock.check_live(&selected.permit).is_ok());
+                    let authority = authority
+                        .with_operational_extension(selected.permit)
+                        .map_err(|_| WalletError::RecoveryGuarded)?;
+                    match live_clock {
+                        Some(clock) => authority
+                            .with_operational_effect_clock(clock)
+                            .map_err(|_| WalletError::RecoveryGuarded)?,
+                        None => authority,
+                    }
+                }
+                None => authority,
+            };
         Ok(Arc::new(authority))
     }
 

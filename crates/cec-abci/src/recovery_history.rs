@@ -4,7 +4,7 @@ use crate::{
     joint_head::{Context, Error, Result},
     observer::BlockEvidence,
 };
-use cec_core::Id;
+use cec_core::{Id, pndr_swaps_s08_extension::VerifiedOperationalExtension};
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeSet,
@@ -114,10 +114,30 @@ pub struct Manifest {
 }
 impl Manifest {
     pub fn validate(&self) -> Result<()> {
-        if self.height > MAX_HEIGHT
+        self.validate_with_extension(None)
+    }
+    pub fn validate_with_extension(
+        &self,
+        extension: Option<&VerifiedOperationalExtension>,
+    ) -> Result<()> {
+        let max_height = if let Some(extension) = extension {
+            if !extension.matches_context(
+                self.context.network,
+                self.context.config,
+                self.context.profile,
+                self.context.genesis,
+            ) || extension.engine_genesis_sha256() != self.engine_genesis
+            {
+                return Err(Error::Foreign);
+            }
+            extension.max_native_height()
+        } else {
+            MAX_HEIGHT
+        };
+        if self.height > max_height
             || self.evidence.len() > 4096
             || self.evidence.is_empty()
-            || self.objects.len() > MAX_OBJECTS
+            || self.objects.len() as u64 > 3 * max_height
             || self.engine_genesis == [0; 32]
         {
             return Err(Error::Limit);
@@ -164,13 +184,25 @@ impl Manifest {
         Ok(())
     }
     pub fn source_bytes(&self) -> Result<u64> {
-        self.validate()?;
+        self.source_bytes_with_extension(None)
+    }
+    pub fn source_bytes_with_extension(
+        &self,
+        extension: Option<&VerifiedOperationalExtension>,
+    ) -> Result<u64> {
+        self.validate_with_extension(extension)?;
         self.objects.iter().try_fold(0u64, |sum, item| {
             sum.checked_add(item.length).ok_or(Error::Limit)
         })
     }
     pub fn encode(&self) -> Result<Vec<u8>> {
-        self.validate()?;
+        self.encode_with_extension(None)
+    }
+    pub fn encode_with_extension(
+        &self,
+        extension: Option<&VerifiedOperationalExtension>,
+    ) -> Result<Vec<u8>> {
+        self.validate_with_extension(extension)?;
         let mut raw = TAG.to_vec();
         for id in [
             &self.context.network,
@@ -194,6 +226,12 @@ impl Manifest {
         Ok(raw)
     }
     pub fn decode(raw: &[u8]) -> Result<Self> {
+        Self::decode_with_extension(raw, None)
+    }
+    pub fn decode_with_extension(
+        raw: &[u8],
+        extension: Option<&VerifiedOperationalExtension>,
+    ) -> Result<Self> {
         if raw.len() > MANIFEST_CAP {
             return Err(Error::Limit);
         }
@@ -215,7 +253,9 @@ impl Manifest {
         }
         let evidence = r.take(n)?.to_vec();
         let count = u32::from_be_bytes(r.array()?) as usize;
-        if count > MAX_OBJECTS {
+        if count as u64
+            > 3 * extension.map_or(MAX_HEIGHT, |extension| extension.max_native_height())
+        {
             return Err(Error::Limit);
         }
         // Check the complete fixed-width tail before allocating its vector.
@@ -233,8 +273,8 @@ impl Manifest {
             evidence,
             objects,
         };
-        value.validate()?;
-        if value.encode()? != raw {
+        value.validate_with_extension(extension)?;
+        if value.encode_with_extension(extension)? != raw {
             return Err(Error::Codec);
         }
         Ok(value)
@@ -356,7 +396,28 @@ impl Captured {
         deadline: Instant,
         publication: Option<cec_ledger::page_store::PublicationBudget>,
     ) -> Result<Self> {
-        if last > MAX_HEIGHT
+        Self::freeze_with_extension(
+            parent,
+            source,
+            first,
+            last,
+            cancel,
+            deadline,
+            publication,
+            None,
+        )
+    }
+    pub(crate) fn freeze_with_extension(
+        parent: &Path,
+        source: &Path,
+        first: u64,
+        last: u64,
+        cancel: &Arc<AtomicBool>,
+        deadline: Instant,
+        publication: Option<cec_ledger::page_store::PublicationBudget>,
+        extension: Option<&VerifiedOperationalExtension>,
+    ) -> Result<Self> {
+        if last > extension.map_or(MAX_HEIGHT, |extension| extension.max_native_height())
             || first == 0
             || first > last.saturating_add(1)
             || !parent.is_absolute()
@@ -483,9 +544,28 @@ pub(crate) fn materialize(
     cancel: &Arc<AtomicBool>,
     deadline: Instant,
     publication: Option<cec_ledger::page_store::PublicationBudget>,
+    read: impl FnMut(&Object) -> Result<Vec<u8>>,
+) -> Result<()> {
+    materialize_with_extension(
+        manifest,
+        directory,
+        cancel,
+        deadline,
+        publication,
+        None,
+        read,
+    )
+}
+pub(crate) fn materialize_with_extension(
+    manifest: &Manifest,
+    directory: &Path,
+    cancel: &Arc<AtomicBool>,
+    deadline: Instant,
+    publication: Option<cec_ledger::page_store::PublicationBudget>,
+    extension: Option<&VerifiedOperationalExtension>,
     mut read: impl FnMut(&Object) -> Result<Vec<u8>>,
 ) -> Result<()> {
-    manifest.validate()?;
+    manifest.validate_with_extension(extension)?;
     if !directory.is_absolute() {
         return Err(Error::Permissions);
     }
@@ -649,6 +729,158 @@ mod tests {
             evidence_root(&root.join("later-tree"), &evidence(&block, &later)),
             original
         );
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn operational_history_bound_requires_verified_original_context_and_preserves_legacy_bytes() {
+        use cec_core::pndr_swaps_s08_extension::{
+            VerifiedOperationalExtension, approved_permit_bytes,
+        };
+        let extension =
+            VerifiedOperationalExtension::verify(&approved_permit_bytes().unwrap()).unwrap();
+        let original = extension.original_context();
+        let context = Context {
+            network: original.network,
+            config: original.config,
+            profile: original.profile,
+            genesis: original.genesis,
+        };
+        let root = directory();
+        let pages = PageStore::open(
+            &root.join("extended-evidence"),
+            [29; 32],
+            cec_ledger::page_store::Context {
+                network: context.network,
+                config: context.config,
+                profile: context.profile,
+                genesis: context.genesis,
+            },
+            "block_evidence",
+            Coverage::DenseU64 { first: 1 },
+        )
+        .unwrap();
+        // Manifest admission validates selection DATA, not page contents or
+        // native signatures. Exercise its height envelope without rebuilding
+        // thousands of unrelated COW pages; native replay owns authentication.
+        let legacy = Manifest {
+            context: context.clone(),
+            engine_genesis: extension.engine_genesis_sha256(),
+            height: 0,
+            evidence: pages.empty_root().encode(),
+            objects: vec![],
+        };
+        assert_eq!(
+            legacy.encode().unwrap(),
+            legacy.encode_with_extension(Some(&extension)).unwrap()
+        );
+        let height = extension.max_native_height();
+        let mut root_data: serde_json::Value = serde_json::from_slice(&legacy.evidence).unwrap();
+        root_data["generation"] = 1.into();
+        root_data["index"] = serde_json::json!({
+            "hash":hex::encode([37;32]), "min":hex::encode(1u64.to_be_bytes()),
+            "max":hex::encode(height.to_be_bytes()), "count":height, "depth":2
+        });
+        let evidence = serde_json::to_vec(&root_data).unwrap();
+        assert_eq!(
+            cec_ledger::page_store::Root::decode(&evidence)
+                .unwrap()
+                .count(),
+            height
+        );
+        let objects = (1..=height)
+            .flat_map(|n| {
+                [Kind::Block, Kind::Commit].map(move |kind| {
+                    let raw = [vec![kind as u8], n.to_be_bytes().to_vec()].concat();
+                    Object {
+                        kind,
+                        height: n,
+                        length: raw.len() as u64,
+                        sha256: Sha256::digest(&raw).into(),
+                    }
+                })
+            })
+            .collect::<Vec<_>>();
+        let manifest = Manifest {
+            context,
+            engine_genesis: extension.engine_genesis_sha256(),
+            height,
+            evidence,
+            objects,
+        };
+        assert_eq!(manifest.validate(), Err(Error::Limit));
+        let encoded = manifest.encode_with_extension(Some(&extension)).unwrap();
+        assert_eq!(Manifest::decode(&encoded), Err(Error::Limit));
+        assert_eq!(
+            Manifest::decode_with_extension(&encoded, Some(&extension)).unwrap(),
+            manifest
+        );
+        assert_eq!(
+            manifest
+                .source_bytes_with_extension(Some(&extension))
+                .unwrap(),
+            2 * height * 9
+        );
+        let mut crossed = manifest.clone();
+        crossed.context.config[0] ^= 1;
+        assert_eq!(
+            crossed.validate_with_extension(Some(&extension)),
+            Err(Error::Foreign)
+        );
+        crossed = manifest.clone();
+        crossed.engine_genesis[0] ^= 1;
+        assert_eq!(
+            crossed.validate_with_extension(Some(&extension)),
+            Err(Error::Foreign)
+        );
+        crossed = manifest.clone();
+        crossed.height += 1;
+        assert_eq!(
+            crossed.validate_with_extension(Some(&extension)),
+            Err(Error::Limit)
+        );
+        let sources = root.join("sources");
+        fs::DirBuilder::new().mode(0o700).create(&sources).unwrap();
+        let block = serde_json::to_vec(&serde_json::json!({"result":{"block":{"header":{
+            "validators_hash":"AA", "next_validators_hash":"AA"
+        }}}}))
+        .unwrap();
+        write_new(&sources.join(Kind::Block.file_name(height)), &block).unwrap();
+        write_new(
+            &sources.join(Kind::Commit.file_name(height)),
+            b"structural commit DATA",
+        )
+        .unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        assert!(matches!(
+            Captured::freeze(&root, &sources, height, height, &cancel, deadline, None),
+            Err(Error::Limit)
+        ));
+        let frozen = Captured::freeze_with_extension(
+            &root,
+            &sources,
+            height,
+            height,
+            &cancel,
+            deadline,
+            None,
+            Some(&extension),
+        )
+        .unwrap();
+        assert_eq!(frozen.objects.len(), 2);
+        assert!(matches!(
+            Captured::freeze_with_extension(
+                &root,
+                &sources,
+                height + 1,
+                height + 1,
+                &cancel,
+                deadline,
+                None,
+                Some(&extension)
+            ),
+            Err(Error::Limit)
+        ));
         fs::remove_dir_all(root).unwrap();
     }
     #[test]

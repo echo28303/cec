@@ -307,6 +307,38 @@ pub fn validate_archived_public_history(
     }
     checked_history_manifest(&record, manifest)
 }
+fn check_record_height_envelope(
+    record: &ReplayRecord,
+    authority: &crate::pndr_publication::Authority,
+) -> Result<()> {
+    if record.height > authority.max_native_height() {
+        return Err(Error::Limit);
+    }
+    if record.public_kind != 2 {
+        return if record.height <= authority.capacity().max_native_height() {
+            Ok(())
+        } else {
+            Err(Error::Foreign)
+        };
+    }
+    let descriptor =
+        cec_ledger::paged_state::PagedStateDescriptor::decode(&record.paged_descriptor)
+            .map_err(|_| Error::Codec)?;
+    match descriptor.operational_extension() {
+        Some(activated)
+            if authority
+                .operational_extension()
+                .map(|extension| extension.identity())
+                == Some(activated.identity())
+                && activated.engine_genesis_sha256() == record.engine_genesis_sha =>
+        {
+            Ok(())
+        }
+        Some(_) => Err(Error::Foreign),
+        None if record.height <= authority.capacity().max_native_height() => Ok(()),
+        None => Err(Error::Foreign),
+    }
+}
 fn checked_history_manifest(
     record: &ReplayRecord,
     bytes: &[u8],
@@ -314,7 +346,13 @@ fn checked_history_manifest(
     if hash(bytes) != record.public_history {
         return Err(Error::Corrupt);
     }
-    let manifest = crate::recovery_history::Manifest::decode(bytes)?;
+    let descriptor =
+        cec_ledger::paged_state::PagedStateDescriptor::decode(&record.paged_descriptor)
+            .map_err(|_| Error::Codec)?;
+    let manifest = crate::recovery_history::Manifest::decode_with_extension(
+        bytes,
+        descriptor.operational_extension(),
+    )?;
     if manifest.context != record.context
         || manifest.engine_genesis != record.engine_genesis_sha
         || manifest.height != record.height
@@ -470,6 +508,7 @@ pub struct ArchiveMetadataLayout {
     head: Head,
     record: Option<ReplayRecord>,
     history: Option<crate::recovery_history::Manifest>,
+    operational_extension: Option<cec_core::pndr_swaps_s08_extension::VerifiedOperationalExtension>,
     next: usize,
 }
 impl ArchiveMetadataLayout {
@@ -494,6 +533,7 @@ impl ArchiveMetadataLayout {
             head,
             record: None,
             history: None,
+            operational_extension: None,
             next: 0,
         })
     }
@@ -572,6 +612,10 @@ impl ArchiveMetadataLayout {
                 {
                     return Err(Error::Corrupt);
                 }
+                let descriptor =
+                    cec_ledger::paged_state::PagedStateDescriptor::decode(&record.paged_descriptor)
+                        .map_err(|_| Error::Codec)?;
+                self.operational_extension = descriptor.operational_extension().cloned();
                 self.record = Some(record);
             }
             ArchiveMetadataRole::PublicDescriptor => {
@@ -590,6 +634,12 @@ impl ArchiveMetadataLayout {
         Ok(())
     }
 
+    /// The exact activated descriptor DATA already checked by this layout.
+    pub fn operational_extension(
+        &self,
+    ) -> Option<&cec_core::pndr_swaps_s08_extension::VerifiedOperationalExtension> {
+        self.operational_extension.as_ref()
+    }
     pub fn history(&self) -> Result<&crate::recovery_history::Manifest> {
         if self.next != Self::FRAMES {
             return Err(Error::Codec);
@@ -1062,6 +1112,32 @@ impl OpenedJointHead {
         }
     }
 
+    /// Effective height only; enrolled capacity and all other budgets stay fixed.
+    pub fn publication_max_native_height(&self) -> Result<u64> {
+        match &self.publication {
+            PublicationMode::Enrolled(authority) | PublicationMode::Recovering(authority) => {
+                Ok(authority.max_native_height())
+            }
+            _ => Err(Error::Unsupported),
+        }
+    }
+
+    /// Validate a separately checked operational envelope against this actual
+    /// selected head. It cannot change enrollment or activate a ledger permit.
+    pub fn check_operational_publication_envelope(
+        &self,
+        authority: &crate::pndr_publication::Authority,
+    ) -> Result<()> {
+        self.check_local_current()?;
+        authority
+            .check_native_context(&self.expected_context, self.expected_wallet)
+            .map_err(publication_error)?;
+        if let Selected::Joint(_, record) = &self.selected {
+            check_record_height_envelope(record, authority)?;
+        }
+        Ok(())
+    }
+
     /// The exact authority used by this head and its new read leases. This
     /// observation performs no currentness check and grants no new permission.
     /// In particular, a newly connected release authority cannot substitute for
@@ -1270,16 +1346,29 @@ impl OpenedJointHead {
             .map_err(publication_error)?;
         self.activate_publication(authority)
     }
-    fn check_publication_height(&self, height: u64) -> Result<()> {
+    fn check_new_publication_effect(&self) -> Result<()> {
+        match &self.publication {
+            PublicationMode::Enrolled(authority) | PublicationMode::Recovering(authority) => {
+                authority
+                    .check_operational_effect()
+                    .map_err(publication_error)
+            }
+            _ => Ok(()),
+        }
+    }
+    fn check_publication_height(&self, record: &ReplayRecord) -> Result<()> {
         // Local storage has no provider publication profile. Its authenticated
         // replay/ledger bounds remain separate from enrolled service limits.
         if matches!(self.publication, PublicationMode::Local) {
             return Ok(());
         }
-        if height > self.publication_capacity()?.max_native_height() {
-            return Err(Error::Limit);
-        }
-        Ok(())
+        let authority = match &self.publication {
+            PublicationMode::Enrolled(authority) | PublicationMode::Recovering(authority) => {
+                authority
+            }
+            _ => return Err(Error::Unsupported),
+        };
+        check_record_height_envelope(record, authority)
     }
     pub fn requires_publication_archive(&self) -> bool {
         matches!(self.publication, PublicationMode::Enrolled(_))
@@ -1596,12 +1685,22 @@ impl OpenedJointHead {
         publication: Option<cec_ledger::page_store::PublicationBudget>,
     ) -> Result<()> {
         let manifest = self.public_history_inventory()?;
-        crate::recovery_history::materialize(
+        let extension = match &self.selected {
+            Selected::Joint(_, record) => {
+                cec_ledger::paged_state::PagedStateDescriptor::decode(&record.paged_descriptor)
+                    .map_err(|_| Error::Codec)?
+                    .operational_extension()
+                    .cloned()
+            }
+            _ => None,
+        };
+        crate::recovery_history::materialize_with_extension(
             &manifest,
             destination,
             cancel,
             deadline,
             publication,
+            extension.as_ref(),
             |item| {
                 self.check_current()?;
                 let bytes = self.read_object(
@@ -1890,6 +1989,7 @@ impl OpenedJointHead {
         private: RootedPrivateSelection,
     ) -> Result<PreparedPublication> {
         self.check_writable()?;
+        self.check_new_publication_effect()?;
         // Never replace an interrupted operation with fresh randomized private
         // ciphertext. Ordinary reopen reconciles the retained exact operation.
         self.require_no_pending_private_publication()?;
@@ -1898,7 +1998,7 @@ impl OpenedJointHead {
             _ => return Err(Error::InitializationRequired),
         };
         let generation = old.generation.checked_add(1).ok_or(Error::Limit)?;
-        self.check_publication_height(record.height)?;
+        self.check_publication_height(&record)?;
         if let Err(error) = self.validate_rooted_private(&private, generation) {
             if error == Error::Io {
                 self.set_poisoned(true);
@@ -1949,6 +2049,7 @@ impl OpenedJointHead {
         &self,
         completed: crate::incremental::CompletedReplay,
     ) -> Result<ReplayCandidate> {
+        self.check_new_publication_effect()?;
         // Long public verification may overlap private intent/outbox commits.
         // Rebase ONLY a sealed completion whose exact source public record is
         // still selected; no public root/context or new block is reinterpreted.
@@ -2030,7 +2131,8 @@ impl OpenedJointHead {
             evidence: evidence_bytes.clone(),
             objects: history_objects,
         };
-        let public_history = self.publish(&history.encode()?)?;
+        let public_history =
+            self.publish(&history.encode_with_extension(descriptor.operational_extension())?)?;
         let mut roots = vec![StateRoot {
             namespace: "commitment_tree".into(),
             root: descriptor.root(),
@@ -2115,11 +2217,12 @@ impl OpenedJointHead {
         private: RootedPrivateSelection,
         replay: ReplayCandidate,
     ) -> Result<PreparedPublication> {
+        self.check_new_publication_effect()?;
         if replay.selected_hash != self.selected_hash {
             return Err(Error::Stale);
         }
         replay.record.validate()?;
-        self.check_publication_height(replay.record.height)?;
+        self.check_publication_height(&replay.record)?;
         if replay.record.public_kind != 2
             || replay.record.context != self.expected_context
             || replay.record.wallet != self.expected_wallet
@@ -2512,6 +2615,7 @@ impl OpenedJointHead {
         self.finish_publication(prepared, None)
     }
     fn prepare_install(&mut self, head: Head, record: ReplayRecord) -> Result<PreparedPublication> {
+        self.check_new_publication_effect()?;
         record.validate()?;
         let mut encoded = JOINT.to_vec();
         encoded.extend(canonical(&head, MAX_HEAD - JOINT.len())?);
@@ -2696,6 +2800,7 @@ impl OpenedJointHead {
             if self.requires_publication_archive() && archive.is_none() {
                 return Err(Error::Poisoned);
             }
+            self.check_new_publication_effect()?;
             if let Some(archive) = &archive {
                 // A verifier token authenticates exact archive DATA, not the
                 // active transport's codec allowance. Check that policy before
@@ -2833,6 +2938,7 @@ impl OpenedJointHead {
             };
             stage = FinishStage::LocalSelection;
             let _timing = PublicationTiming::new("LOCAL_SELECTION");
+            self.check_new_publication_effect()?;
             fs::rename(&temporary, self.keyring.join("current-head")).map_err(|_| Error::Io)?;
             if let Some(p) = &permit {
                 p.materialized(

@@ -37,7 +37,7 @@ class S08ControllerTests(unittest.TestCase):
                 current = SimpleNamespace(capture=SimpleNamespace(deadline_ns=end),
                     recovery_deadline_ns=end, run=SimpleNamespace(manifest={'validators':range(4)}),
                     height=lambda:10, history=mock.Mock(side_effect=history), fee_handover=mock.Mock(),
-                    fee_record=mock.Mock())
+                    fee_record=mock.Mock(),native_height_bounds=lambda:(4096,4095))
                 def control(_node, kind, *, allow_status_busy):
                     self.assertEqual(kind, 'status')
                     self.assertTrue(allow_status_busy)
@@ -75,10 +75,25 @@ class S08ControllerTests(unittest.TestCase):
             return dict(consensus_ready=True, financial_ready=ready, sealed=False,
                         pending_transition_id_hex=None, pending_transition_b64=None,
                         effective_authority_hex=authority)
-        for refusal in (None, 'member', 'reference', 'authority'):
+        for refusal,extended,window_height in ((None,False,12),('member',False,12),('reference',False,12),('authority',False,12),
+                ('legacy_height',False,4097),('extended',True,4102),('extension_height',True,4609),
+                ('legacy_manifest_height',False,12),('extension_manifest_height',True,4102),
+                ('missing_extension',True,4102),('mismatched_extension',True,4102)):
             with self.subTest(refusal=refusal), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
+                new = window_height.to_bytes(8,'little').hex()+'22'*32
                 current = object.__new__(journey.Journey)
+                if extended:
+                    selection=root/'operational-selection-test.json'
+                    selection.write_text('{"component_fixture":true}')
+                    # Only the final common-verifier adapter will mint this
+                    # opaque type in production. This fixture tests routing.
+                    token=object.__new__(journey.VerifiedOperationalExtension)
+                    token._seal=journey._OPERATIONAL_EXTENSION_VERIFIED
+                    token._root=root;token._selection_path=selection;token._selection_sha256=journey.sha(selection);token._permit_digest_hex='aa'*32
+                    current.operational_extension=token
+                    if refusal=='missing_extension':selection.unlink()
+                    if refusal=='mismatched_extension':selection.write_text('{"changed":true}')
                 current.native_directory = root/'native'
                 current.native_directory.mkdir()
                 journey.base.save(current.native_directory/'generated-public.json', dict(validators=[
@@ -100,7 +115,7 @@ class S08ControllerTests(unittest.TestCase):
                 # Only subprocess output and validator I/O are doubled. The
                 # inherited handover, both assembler methods and upload run.
                 def assemble(_label, argv, _env, _timeout):
-                    self.assertEqual(argv[1:5], ['__p5_assemble', current.native_directory, root/'history', 11])
+                    self.assertEqual(argv[1:5], ['__p5_assemble', current.native_directory, root/'history', window_height-1])
                     request = journey.base.read(argv[-2])
                     operation = request['operation']
                     assemblies.append(operation)
@@ -109,9 +124,11 @@ class S08ControllerTests(unittest.TestCase):
                         self.assertEqual(request, dict(operation='manifest', reports_hex=[r.hex() for r in reports]))
                         members = [dict(cec_key_hex=key, power=1) for key in keys]
                         value = dict(manifest_hex=raw['manifest'].hex(), old_members=members,
-                                     target_members=copy.deepcopy(members), target_authority=dict(effective_height=12))
+                                     target_members=copy.deepcopy(members), target_authority=dict(effective_height=window_height))
                         if refusal == 'member': value['target_members'][0]['cec_key_hex'] = 'ff'*32
                         if refusal == 'reference': value['target_authority']['effective_height'] = 1
+                        if refusal == 'legacy_manifest_height':value['target_authority']['effective_height']=4097
+                        if refusal == 'extension_manifest_height':value['target_authority']['effective_height']=4610
                     else:
                         self.assertEqual(request, dict(operation='completion', manifest_hex=raw['manifest'].hex(),
                                                        acks_hex=[a.hex() for a in acks]))
@@ -138,22 +155,35 @@ class S08ControllerTests(unittest.TestCase):
                 current.height, current.history, current.until = lambda:10, history, until
                 current.fee_control, current.fee_record = control, mock.Mock()
                 errors = dict(member='S04_HANDOVER_EXACT_ORIGINAL_FOUR', reference='S04_HANDOVER_REFERENCE',
-                              authority='S06_WINDOW_STILL_CURRENT')
-                with mock.patch.object(journey.base, 'ROOT', root):
-                    if refusal:
+                              authority='S06_WINDOW_STILL_CURRENT',legacy_height='S06_WINDOW_REFERENCE',extension_height='S06_WINDOW_REFERENCE',
+                              legacy_manifest_height='S04_HANDOVER_REFERENCE',extension_manifest_height='S04_HANDOVER_REFERENCE',
+                              missing_extension='S08_OPERATIONAL_EXTENSION_CURRENT_SELECTION_BINDING',mismatched_extension='S08_OPERATIONAL_EXTENSION_CURRENT_SELECTION_BINDING')
+                with mock.patch.object(journey.base, 'ROOT', root),mock.patch.object(journey,'ROOT',root):
+                    if refusal not in (None,'extended'):
                         with self.assertRaisesRegex(RuntimeError, errors[refusal]):
                             current.financial_ready(end/10**9)
                     else:
                         current.financial_ready(end/10**9)
-                expected = [('seal', i) for i in range(4)]
-                if refusal not in ('member', 'reference'):
+                before_seal=refusal in ('legacy_height','extension_height','missing_extension','mismatched_extension')
+                after_manifest=refusal in ('member','reference','legacy_manifest_height','extension_manifest_height')
+                expected=[] if before_seal else [('seal', i) for i in range(4)]
+                if not before_seal and not after_manifest:
                     expected += [(kind, i) for i in range(4) for kind in ('upload', 'install')]
                     expected += [(kind, i) for i in range(4) for kind in ('upload', 'release')]
                 self.assertEqual(controls, expected)
-                self.assertEqual(assemblies, ['manifest'] if refusal in ('member', 'reference') else ['manifest', 'completion'])
+                self.assertEqual(assemblies, [] if before_seal else ['manifest'] if after_manifest else ['manifest', 'completion'])
                 self.assertEqual(events, [('history', 10), 'window'])
-                self.assertEqual(current.fee_height, 11)
+                self.assertEqual(current.fee_height, window_height-1)
                 self.assertEqual((current.capture.deadline_ns, current.recovery_deadline_ns), (end, end))
+
+    def test_operational_height_bounds_need_a_verified_selection_instance(self):
+        current=object.__new__(journey.Journey)
+        self.assertEqual(current.native_height_bounds(),(4096,4095))
+        self.assertEqual(journey.native.Journey.native_height_bounds(current),(4096,4095))
+        for forged in (4608,dict(maximum_height=4608,monitor_max_height=4607),object()):
+            current.operational_extension=forged
+            with self.assertRaisesRegex(RuntimeError,'VALIDATED_SELECTION_REQUIRED'):current.native_height_bounds()
+        with self.assertRaisesRegex(RuntimeError,'COMMON_VERIFIER_REQUIRED'):journey.VerifiedOperationalExtension()
 
     def selected(self,plan):
         with tempfile.TemporaryDirectory() as directory:
@@ -701,7 +731,7 @@ class S08C1Tests(unittest.TestCase):
                 self.assertFalse((view/'root/w').exists())
 
     def test_completed_tail_reuses_carol_receipts_and_only_dispatches_restored_bob(self):
-        for continuation in (True,False,'c2','c2r','startup-reissue','unit3','unit4','unit4-completion','postproof','protected'):
+        for continuation in (True,False,'c2','c2r','startup-reissue','unit3','unit4','unit4-completion','postproof','protected','operational'):
             with self.subTest(c1=continuation),tempfile.TemporaryDirectory() as directory:
                 root=Path(directory);(root/'results').mkdir()
                 def save(name,value):
@@ -721,7 +751,7 @@ class S08C1Tests(unittest.TestCase):
                 save('results/external-terminal-external-fund.json',dict(owner=1,action='Fund',transaction_id_hex=fund,
                     canonical_charge=dict(block=dict(height=158),paid=1000)))
                 save('monitor-completion.json',dict(status='PASS',duplicate_tick_same_original=True,
-                    controller_injected_preimage=False,transaction_id_hex='native-claim',same_original_continue=True,initial_monitor_admission_repeated=False,recovered_marked_original=True,startup_reissued_original=True,unknown_reissued_original=True,unit4_reissued_original=True,ordinary_retained_outbox_continue=True,protected_original_continue=True,original_command_id=journey.C1_COMMAND,no_new_proof_recovery=True,time_owner_decision_sha256='0b'*32))
+                    controller_injected_preimage=False,transaction_id_hex='native-claim',same_original_continue=True,initial_monitor_admission_repeated=False,recovered_marked_original=True,startup_reissued_original=True,unknown_reissued_original=True,unit4_reissued_original=True,ordinary_retained_outbox_continue=True,protected_original_continue=True,original_command_id=journey.C1_COMMAND,no_new_proof_recovery=True,operational_original_continue=True,time_owner_decision_sha256='0b'*32))
                 selected=dict(time_owner_decision_sha256='0b'*32,context=dict(retained_files={name:journey.sha(root/name) for name in
                     ('results/external-claim-delivery.json','results/external-claim-query-0.json')}))
                 calls=[]
@@ -751,6 +781,8 @@ class S08C1Tests(unittest.TestCase):
                 value.unit4_completion=continuation in ('unit4-completion','postproof','protected')
                 value.postproof=selected if continuation in ('postproof','protected') else None
                 value.protected_claim=selected if continuation=='protected' else None
+                value.operational_extension=object() if continuation=='operational' else None
+                value.require_operational_headroom=lambda:calls.append('operational-headroom')
                 value.require_postproof_headroom=lambda:calls.append('postproof-headroom')
                 value.core=Core();value.btc=type('BTC',(),dict(sats=staticmethod(int)))();value.plan=journey.default_plan()
                 value.require_c1_tail_headroom=lambda:calls.append('headroom')
@@ -777,11 +809,14 @@ class S08C1Tests(unittest.TestCase):
                 value.abort_check=abort;value.history=lambda height:calls.append(('history',height))
                 setup=dict(fee_satoshis=dict(Fund=1000,Claim=1000),policy=dict(minimum_sat_vbyte=1,refund_fee_reserve='reserve:0'),
                     actors=dict(bob=dict(script='bob-script'),carol=dict(script='carol-script')),setup_transactions=[])
-                with mock.patch.object(journey,'ROOT',root),mock.patch.object(journey,'c1_selection',return_value=selected),mock.patch.object(journey,'load_retained_completion_preflight',return_value=dict(transaction_id_hex='native-claim')),mock.patch.object(journey,'load_protected_claim_query',return_value=dict(transaction_id_hex='native-claim')):
+                with mock.patch.object(journey,'ROOT',root),mock.patch.object(journey,'c1_selection',return_value=selected),mock.patch.object(journey,'load_retained_completion_preflight',return_value=dict(transaction_id_hex='native-claim')),mock.patch.object(journey,'load_protected_claim_query',return_value=dict(transaction_id_hex='native-claim')),mock.patch.object(journey,'load_operational_query',return_value=dict(transaction_id_hex='native-claim')):
                     value.finish_activated_monitor_tail(setup,journey.C1_TRADE,'native-fund',{},backing,{}, {},
                         dict(elapsed_seconds=54),journey.time.monotonic_ns())
                 owners=[call[1] for call in calls if isinstance(call,tuple) and call[0]=='owner-command']
                 self.assertEqual(owners,[1] if continuation else [2,1])
+                if continuation=='operational':
+                    self.assertTrue(any(isinstance(call,tuple) and call[0]=='operational-extension-continue' for call in calls))
+                    self.assertFalse(any(isinstance(call,tuple) and call[0] in ('protected-claim-continue','monitor-tick','completion-continue','unit4-recovery-continue') for call in calls))
                 if continuation=='protected':
                     self.assertTrue(any(isinstance(call,tuple) and call[0]=='protected-claim-continue' for call in calls))
                     self.assertFalse(any(isinstance(call,tuple) and call[0] in ('retained-completion-continue','unit4-recovery-continue','monitor-tick') for call in calls))

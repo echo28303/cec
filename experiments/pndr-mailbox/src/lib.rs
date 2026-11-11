@@ -396,6 +396,12 @@ pub struct Control {
     store: Arc<store::Store>,
 }
 impl Control {
+    /// Original-only coverage may reuse immutable catalog evidence only when
+    /// no migration can retire delivery under an unchanged catalog HEAD.
+    pub fn require_original_catalog_delivery(&self) -> Result<()> {
+        self.store.require_original_catalog_delivery()
+    }
+
     /// Complete one exact expired, unreleased reservation using this provider's
     /// local authority. This is deliberately absent from the network protocol.
     pub fn complete_late_reservation(

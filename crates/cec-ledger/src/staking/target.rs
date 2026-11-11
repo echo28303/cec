@@ -157,7 +157,7 @@ impl State {
         let terminal = self
             .config
             .initial_height
-            .checked_add(MAX_BLOCKS as u64 - 1)
+            .checked_add(self.max_native_height() - 1)
             .ok_or(Reject::Bounds)?;
         let snapshot_after = |h: u64| -> Result<u64> {
             let offset = h.checked_sub(self.config.initial_height).unwrap_or(0);

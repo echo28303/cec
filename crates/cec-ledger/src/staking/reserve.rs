@@ -176,7 +176,7 @@ impl State {
                 if !self.config.reserve_withdrawal()
                     && p.commission.reserve != Units::ZERO
                     && execution_height.checked_add(6).ok_or(Reject::Bounds)?
-                        > self.config.initial_height + MAX_BLOCKS as u64 - 1
+                        > self.config.initial_height + self.max_native_height() - 1
                 {
                     return Err(Reject::Bounds);
                 }
@@ -376,7 +376,7 @@ impl State {
                 || (!self.config.reserve_withdrawal()
                     && r.amount != Units::ZERO
                     && r.applied_height.checked_add(6).ok_or(Reject::Bounds)?
-                        > self.config.initial_height + MAX_BLOCKS as u64 - 1)
+                        > self.config.initial_height + self.max_native_height() - 1)
                 || r.applied_height > self.height
                 || r.block == [0; 32]
                 || r.applied_nanos >= 1_000_000_000

@@ -1,0 +1,230 @@
+//! The single approved operational successor of the retained S08 Claim.
+//! This observes and reuses the original proof; it never prepares another one.
+use super::*;
+use crate::pndr_owner_backend::claim_continuation::{
+    load_selected_operational_runtime, stamp_operational_inner_clock,
+};
+use crate::wallet_store::{CurrentState, IntentState};
+
+impl Run {
+    pub(super) fn operational_extension_continue(&self, target: u64) -> Check {
+        let selected = ck(
+            load_selected_operational_runtime(),
+            "S08_OPERATIONAL_SELECTION",
+        )?
+        .ok_or("S08_OPERATIONAL_SELECTION_REQUIRED")?;
+        let permit = &selected.permit;
+        let clock = selected
+            .clock
+            .as_ref()
+            .ok_or("S08_OPERATIONAL_CLOCK_REQUIRED")?;
+        ck(clock.check_live(permit), "S08_OPERATIONAL_LIVE_CLOCK")?;
+        let claim = permit.original_claim();
+        let config = self.config(1, target, true)?;
+        let services = self.services(&config)?;
+        let mut owner = self.published(1, &config)?;
+        if owner.view.height() < target {
+            ck(
+                services.advance_history(
+                    &mut owner.wallet,
+                    &mut owner.view,
+                    target,
+                    fees::phase_deadline()?,
+                ),
+                "S08_OPERATIONAL_QUERY_HISTORY",
+            )?;
+        }
+        ck(
+            owner.view.check_operational_extension(permit),
+            "S08_OPERATIONAL_ACTIVATED_VIEW",
+        )?;
+        let data = ck(
+            owner.wallet.store.pndr_retained_swap_reconciliation_data(
+                claim.command,
+                claim.native_command,
+                claim.trade,
+                claim.fee_nullifier,
+            ),
+            "S08_OPERATIONAL_RECONCILIATION_DATA",
+        )?;
+        need(
+            data.operational_completion.is_none(),
+            "S08_OPERATIONAL_ROW_NOT_RESELECTED",
+        )?;
+        let previous = data
+            .handover
+            .as_ref()
+            .ok_or("S08_OPERATIONAL_PREDECESSOR")?;
+        let retained = data
+            .retained
+            .as_ref()
+            .ok_or("S08_OPERATIONAL_RETAINED_CANDIDATE")?;
+        let candidate = ck(
+            cec_nam::operation::Candidate::decode(&data.outbox.bytes),
+            "S08_OPERATIONAL_CANDIDATE",
+        )?;
+        let candidate_id = ck(candidate.identity(), "S08_OPERATIONAL_CANDIDATE_ID")?;
+        let candidate_sha: Id = Sha256::digest(&data.outbox.bytes).into();
+        let proof_sha: Id = Sha256::digest(&candidate.proof).into();
+        let original = &data.child.consumed.grant;
+        need(
+            original.base.binding.command == claim.command
+                && original.base.binding.native_command == claim.native_command
+                && original.trade == claim.trade
+                && retained.transaction == claim.transaction
+                && data.operation.command == claim.command
+                && data.operation.native_command == claim.native_command
+                && data.trade.id == claim.trade
+                && data.trade.escrow == claim.escrow
+                && data.trade.consumption == claim.consumption,
+            "S08_OPERATIONAL_EXACT_ORIGINAL_DATA",
+        )?;
+        let before_used = self.owner(1).join("swap-s08-protected-claim-handover.used");
+        let used = ck(
+            crate::secret_store::read_private(&before_used, 128),
+            "S08_OPERATIONAL_CONSUMED_PREDECESSOR",
+        )?;
+        need(
+            <Id>::from(Sha256::digest(&used)) == claim.consumed_marker_sha256
+                && used == hex::encode(claim.consumed_pin_sha256).as_bytes(),
+            "S08_OPERATIONAL_PREDECESSOR_MARKER_BINDING",
+        )?;
+        let old_pin = ck(
+            crate::secret_store::read_private(
+                &self
+                    .owner(1)
+                    .join("swap-s08-protected-claim-handover-time.json"),
+                32768,
+            ),
+            "S08_OPERATIONAL_PREDECESSOR_PIN",
+        )?;
+        need(
+            <Id>::from(Sha256::digest(&old_pin)) == claim.consumed_pin_sha256,
+            "S08_OPERATIONAL_PREDECESSOR_PIN_DIGEST",
+        )?;
+        let old_pin: Value = ck(
+            serde_json::from_slice(&old_pin),
+            "S08_OPERATIONAL_OLD_PIN_JSON",
+        )?;
+        need(
+            old_pin["clock"]["sha256_hex"] == hex::encode(previous.completion.supplement),
+            "S08_OPERATIONAL_ACTUAL_PREDECESSOR_CLOCK",
+        )?;
+
+        let applied = ck(
+            owner.view.applied(&claim.transaction),
+            "S08_OPERATIONAL_APPLIED",
+        )?;
+        let winner = ck(
+            owner.view.spend(&claim.consumption),
+            "S08_OPERATIONAL_CONSUMPTION",
+        )?;
+        let fee_spent = ck(
+            owner.view.spend(&claim.fee_nullifier),
+            "S08_OPERATIONAL_FEE",
+        )?;
+        let now = ck(services.trusted_now(), "S08_OPERATIONAL_TRUSTED_NOW")?;
+        let policies = owner
+            .wallet
+            .pndr_check_saved_creation(&data.request, now)
+            .is_ok();
+        let signed_stage = services
+            .observe_retained_signed_stage(&mut owner.wallet, &mut owner.view, &data.operation)
+            .is_ok_and(|value| value);
+        let observation = json!({"status":"PASS", "source_bound":true,
+            "candidate_identity_verified":candidate_id == claim.transaction
+                && data.outbox.tx == claim.transaction && data.outbox.command == claim.native_command,
+            "selected_candidate_matches":candidate_sha == claim.candidate_sha256 && proof_sha == claim.proof_sha256,
+            "intent_is_proved":matches!(data.intent_state,Some(IntentState::Proved{tx}) if tx == claim.transaction),
+            "pending":data.current_state.as_ref().is_some_and(|row| row.state == CurrentState::Pending),
+            "original_fee_lock_valid":data.fee_lock.as_ref().is_some_and(|row| row.original == claim.transaction),
+            "proof_dispatched":data.proof_dispatched,"initial_protection":data.initial_protection,
+            "signed_stage_verified":signed_stage,"saved_policies_valid":policies,
+            "request_digest_matches":data.binding_digests.0 == original.completion.request_digest,
+            "intent_digest_matches":data.binding_digests.1 == original.completion.intent_digest,
+            "same_original_inputs":data.intent.inputs == vec![claim.fee_nullifier],
+            "same_original_escrow":data.trade.escrow == claim.escrow && data.trade.consumption == claim.consumption,
+            "applied":applied,"escrow_winner_hex":winner.map(hex::encode),
+            "original_fee_spent_by_hex":fee_spent.map(hex::encode),
+            "retained_frames":data.frames.as_ref().map(Vec::len),"retained_outputs":data.outbox.outputs.len(),
+            "no_new_proof_recovery":true,"owner_actor_started":false,"financial_command_issued":false,
+            "proof_jobs_started":0,"network_jobs_started":0,"current_height":owner.view.height(),
+            "service_horizon_unix":services.config.required_until,
+            "saved_policy_lifetimes":{"valid":policies,"sender_until_unix":data.request.sender_until,
+                "recipient_until_unix":data.request.legs.iter().map(|leg|leg.recipient.until).collect::<Vec<_>>(),
+                "verified_at_unix":now}});
+        need(
+            super::c2::retained_candidate_ready(&observation, true),
+            "S08_OPERATIONAL_GENUINE_PROTECTED_ORIGINAL_REQUIRED",
+        )?;
+        let capacity = ck(
+            services.preflight_full_workflow(
+                &mut owner.wallet,
+                claim.native_command,
+                services.send_publication_bound(),
+            ),
+            "S08_OPERATIONAL_FULL_WORKFLOW",
+        )?;
+        need(
+            capacity.service_credit_authorization_verified,
+            "S08_OPERATIONAL_SERVICE_CREDIT",
+        )?;
+        ck(
+            owner.wallet.refresh_view(&mut owner.view),
+            "S08_OPERATIONAL_CURRENT_VIEW",
+        )?;
+        ck(
+            clock.check_live(permit),
+            "S08_OPERATIONAL_CURRENT_INSTALL_CLOCK",
+        )?;
+        let mut completion = previous.completion.clone();
+        let (mono, unix) = super::c2::retained_inner_clock_now()?;
+        ck(
+            stamp_operational_inner_clock(&mut completion, clock, mono, unix),
+            "S08_OPERATIONAL_CONTAINED_INNER_CLOCK",
+        )?;
+        let row = crate::wallet_store::pndr_workflow_store::OperationalClaimCompletion {
+            native_command: claim.native_command,
+            previous_handover_completion_digest: ck(
+                previous.digest(),
+                "S08_OPERATIONAL_PREVIOUS_DIGEST",
+            )?,
+            operational_extension_identity: permit.identity(),
+            predecessor_consumed_marker_digest: claim.consumed_marker_sha256,
+            completion: completion.clone(),
+        };
+        ck(
+            owner
+                .wallet
+                .store
+                .retain_swap_operational_completion(row, &mut owner.view, permit),
+            "S08_OPERATIONAL_INSTALL_DISTINCT_COMPLETION",
+        )?;
+        let mut observation = observation;
+        observation["service_credit_authorization_verified"] = json!(true);
+        observation["current_height"] = json!(owner.view.height());
+        let query = json!({"schema":"cec-swaps-s08-operational-extension-query-v1",
+            "original_command_id":hex::encode(claim.command),"native_command_hex":hex::encode(claim.native_command),
+            "trade_id_hex":hex::encode(claim.trade),"transaction_id_hex":hex::encode(claim.transaction),
+            "candidate_sha256":hex::encode(candidate_sha),"proof_sha256":hex::encode(proof_sha),
+            "supplement_sha256":hex::encode(completion.supplement),
+            "selection_sha256":hex::encode(ck(selected.selection_digest(),"S08_OPERATIONAL_SELECTION_DIGEST")?),
+            "operational_extension_identity":hex::encode(permit.identity()),
+            "predecessor_consumed_marker_sha256":hex::encode(claim.consumed_marker_sha256),
+            "initial_protection":true,"signed_stage_verified":true,"retained_time_installed":true,
+            "financial_command_issued":false,"completion_authority":completion,"observation":observation});
+        let query_path = self.root.join("s08-operational-extension-query.json");
+        save(&query_path, &query)?;
+        drop(owner);
+        save(
+            &self.owner(1).join("swap-s08-operational-extension.json"),
+            &json!({
+            "schema":"cec-swaps-s08-operational-extension-pin-v1",
+            "clock":pin(&self.root.join("s08-operational-extension-started.json"))?,
+            "query":pin(&query_path)?,"permit":pin(&self.root.join("s08-operational-extension-permit.json"))?,
+            "execution_selection":pin(&self.root.join("s08-operational-extension-selection.json"))?,
+            "predecessor_used":pin(&before_used)?}),
+        )?;
+        self.c2_continue_mode(target, None, Some(query))
+    }
+}

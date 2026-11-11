@@ -1389,7 +1389,9 @@ impl State {
             .iter()
             .filter(|pool| pool.selected)
             .count();
-        let accruals = MAX_BLOCKS.checked_mul(selected).ok_or(Reject::Bounds)?;
+        let accruals = (self.max_native_height() as usize)
+            .checked_mul(selected)
+            .ok_or(Reject::Bounds)?;
         let origins = accruals
             .checked_add(MAX_CLAIMS)
             .and_then(|n| n.checked_add(self.genesis.partition().entitlements().len()))

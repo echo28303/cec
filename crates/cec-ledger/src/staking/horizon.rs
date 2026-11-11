@@ -482,7 +482,7 @@ impl State {
         let terminal = self
             .config
             .initial_height
-            .checked_add(MAX_BLOCKS as u64 - 1)
+            .checked_add(self.max_native_height() - 1)
             .ok_or(Reject::Bounds)?;
         let remaining = terminal.checked_sub(self.height).ok_or(Reject::Bounds)?;
         let required = self

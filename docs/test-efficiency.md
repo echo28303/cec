@@ -361,3 +361,62 @@ If that original startup stopped before any engine, provider, Core or Claim phas
 Collect one protection snapshot in a selected immutable DATA read. Validate its outbox once, reuse the checked outputs for the frame checks, and check current selection at both edges. The snapshot still binds the same request, intent, candidate, frames, native selection and generation. The proof scheduler can skip network-only retained/protection phases when no proof is queued. The actual network preparation, handoff, result, ESCAPE and socket-write boundaries retain their current checks.
 
 The retained native writer reconstructs its authenticated journal before opening ABCI. At H2671 all four nodes reached the managed 300-second wait without opening their sockets. If that exact startup stops before engines, providers or the Claim actor, check the stopped process census and signed tip. A fixed controller correction can pre-open the original four tracked nodes under a 450-second cap and the existing action deadline, then let the frozen launcher adopt those same process identities for ordinary engine startup. Budget 700 seconds for startup, retain the 3,400-second tail forecast, and consume the correction once. Keep all original signer, profile and journal checks.
+
+Before another retained S08 continuation, inventory the actual financial-handover
+count and remaining signed height from stopped evidence before an expensive
+restart. The 2026-11-11 stopped cut is H3825/signed H3826, with eight completed
+seal/release transitions on every validator: references
+1→82→2307→2952→2967→2982→3312→3327→3342. The enrolled legacy capacity permits
+eight transitions; its ninth seal returned MALFORMED before any HTTP write guard.
+Existing prepaid/carried paths still require current financial readiness and
+cannot bypass that limit.
+
+Only 269 blocks remain below monitor height 4095, which cannot accommodate the
+maintained 6300-second full/4700-second late forecasts at 12-second blocks. Time
+alone cannot fix either bound. Both bounds belong to the authenticated
+profile/storage contract; do not reset a counter, reinterpret the profile or
+silently raise a controller constant.
+
+The final host handover.used is consumed and binds the selected time pin, clock
+and query; an absent guest-mirror marker is not evidence of unused authority.
+Preserve that marker, all earlier UNKNOWN outcomes, the original candidate/proof
+and input locks. The same frozen full replay proves Fund only at this cut;
+Claim/onward completion and the corrected final write window remain unverified.
+
+Owner approval now permits one separate operational extension for this exact S08
+`r2`: **14 total handovers**, native height **4608**, and monitor height **4607**.
+After offline checks, review and the current stopped census, resume starts one
+prospective **9000-second clock: 8400 action + 600 cleanup**. The original
+descriptor, configuration, genesis, NAM context, terms, candidate/proof, signing
+history and consumed handover predecessor remain unchanged. The extension uses a
+distinct completion capability and consumption marker for the retained original
+Claim and one exact payout-only onward; it permits no replacement Claim proof.
+At the verified H3826/count-eight/no-pending boundary, each node must retain the
+guarded extension and its funded reservation within the existing 64 GiB budget.
+The first successor staking state commits the permit digest.
+
+Select qualified new node, generator, wallet and supplemental-verifier artifacts,
+plus the matching provider/current-discovery binary. Keep archive, contact, seal,
+envelope, escrow and the enrolled primary verifier pinned. Only immutable verified
+coverage DATA may be reused; current HEAD audits, corruption checks and ESCAPE
+authorization remain fresh. The execution selection pins the actual build metadata
+and roles separately from the original native manifest and authorization.
+
+From the selected source checkout, use the reviewed immutable generator path in
+`S08_GENERATOR` and qualified roles JSON in `S08_ROLES`:
+
+```sh
+S08_ROOT=/media/echo/WD4TB1/privacy_coin/cec_subagents/swaps-s01-source/.local/CEC-SWAPS/S08/r2
+"$S08_GENERATOR" __s08_operational_extension_prepare "$S08_ROOT/native" "$S08_ROOT/s08-operational-extension-permit.json"
+"$S08_GENERATOR" __s08_operational_extension_verify "$S08_ROOT/native" "$S08_ROOT/s08-operational-extension-permit.json"
+python3 scripts/swaps-s08.py prepare-operational-extension --root "$S08_ROOT" --roles "$S08_ROLES"
+python3 scripts/swaps-s08.py resume-operational-extension --root "$S08_ROOT"
+```
+
+Run the publisher once: it creates the fixed private permit with O_EXCL and
+fsync. For an existing permit, use the verify command; overwrite is refused.
+Preparation publishes DATA and the frozen selection without starting a clock or
+opening a writer. Resume requires
+the fresh stopped receipt before starting the selected clock; every live effect
+remains bounded by it. Historical replay may verify the same permit after expiry.
+Native completion and any performance improvement remain unverified.

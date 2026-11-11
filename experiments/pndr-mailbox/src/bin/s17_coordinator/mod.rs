@@ -63,6 +63,7 @@ struct Driver {
     publication_serial: u64,
     native_upload: [Upload; 2],
     native_copies: Vec<(u8, Vec<u8>)>,
+    coverage_cache: CoverageCache,
     // Same-owner startup quarantine; never installed by original-only discovery.
     startup_pending: Option<s19::StartupPendingNative>,
     evidence_fault: controls::EvidenceFault,
@@ -530,6 +531,7 @@ fn assemble_driver_with_endpoints(
             receipts: vec![],
         }),
         native_copies: vec![],
+        coverage_cache: CoverageCache::default(),
         startup_pending: None,
         evidence_fault: controls::EvidenceFault::None,
         same_failure_domain: false,
@@ -585,6 +587,246 @@ struct ReadEvidenceScope<'a> {
     upload: Upload,
 }
 
+// Immutable coverage only, owned by one live Driver. No payload, current
+// authorization, writer state, clock, or decision is retained here.
+#[derive(Default)]
+struct CoverageCache {
+    entries: Vec<CoverageEvidence>,
+}
+#[derive(Clone)]
+struct CoverageEvidence {
+    key: p::Id,
+    heads: Vec<[u8; 243]>,
+    digest: p::Id,
+    checked_at: Instant,
+}
+const COVERAGE_CACHE_ENTRIES: usize = 8;
+const COVERAGE_CACHE_LIFETIME: Duration = Duration::from_secs(300);
+
+fn coverage_cache_allowed(
+    work: &Path,
+    replacement: bool,
+    sender_migration: bool,
+    recipient_migration: bool,
+) -> bool {
+    // S08's provider startup separately requires an absent migration config.
+    // There is no wire/Control enrollment, so it cannot appear while that Node
+    // owns its DB. HEAD does NOT prove delivery eligibility on migrated stores:
+    // a retirement can leave their physical bytes and catalog head unchanged.
+    !replacement
+        && !sender_migration
+        && !recipient_migration
+        && l::current_local_root(work).is_some_and(|root| l::is_swaps_s08_root(&root))
+}
+
+fn coverage_head_body(head: &[u8]) -> Result<[u8; 243]> {
+    l::need(head.len() == 307)?;
+    let mut body: [u8; 243] = head[..243].try_into().map_err(|_| Error::Invalid)?;
+    body[169..201].fill(0); // Only the fresh challenge is excluded.
+    Ok(body)
+}
+
+fn coverage_key(
+    pair: &w::Pair,
+    scopes: &[ReadEvidenceScope<'_>],
+    obligation: p::Id,
+    command: p::Id,
+    route: Option<p::Id>,
+    until: u64,
+) -> Result<p::Id> {
+    l::need(evidence_indices_allowed(
+        pair.capacity,
+        &scopes.iter().map(|scope| scope.index).collect::<Vec<_>>(),
+    ))?;
+    let mut key = b"PNDR-S08-IMMUTABLE-COVERAGE\x01".to_vec();
+    l::blob(&mut key, &checked(pair.encode())?)?;
+    key.extend(obligation);
+    key.extend(command);
+    key.extend(until.to_be_bytes());
+    key.push(u8::from(route.is_some()));
+    key.extend(route.unwrap_or([0; 32]));
+    for scope in scopes {
+        let e = scope.catalog;
+        let u = &scope.upload;
+        l::need(
+            e.read().grant().capacity == pair.capacity
+                && evidence_scope_members_allowed(
+                    pair.capacity,
+                    scope.index % 2 == 0,
+                    u.members.len(),
+                )
+                && u.receipts.len() <= pair.capacity.max_sets()
+                && u.sets.len() == u.receipts.len(),
+        )?;
+        key.push(scope.index as u8);
+        path_blob(&mut key, scope.endpoint)?;
+        enrollment(&mut key, e, scope.domain)?;
+        key.extend(e.generation().to_be_bytes());
+        l::blob(&mut key, e.discover().bytes())?;
+        l::blob(&mut key, e.read().bytes())?;
+        key.extend((u.members.len() as u64).to_be_bytes());
+        for member in &u.members {
+            key.extend(encode_association(member));
+        }
+        key.extend((u.sets.len() as u64).to_be_bytes());
+        for (set, (expected, receipt)) in u.sets.iter().zip(&u.receipts) {
+            key.extend(set);
+            l::need(expected.len() <= a::MAX_PROTECTED && receipt.len() <= a::MAX_PROTECTED)?;
+            key.extend(p::hash(expected, scope.metrics));
+            key.extend(p::hash(receipt, scope.metrics));
+        }
+    }
+    Ok(p::hash(&key, scopes[0].metrics))
+}
+
+fn check_coverage_current(scopes: &[ReadEvidenceScope<'_>], until: u64, now: u64) -> Result<()> {
+    l::need(now != 0 && now < until)?;
+    for scope in scopes {
+        let e = scope.catalog;
+        // The exact grants/config are also in the key and freshly signed HEAD.
+        // HEAD's full audit compares the persisted config with its registry.
+        p::Capability::parse(e.read().bytes(), e.pin(), scope.metrics)?;
+        c::Discover::parse(e.discover().bytes(), e.pin(), scope.metrics)?;
+        for (expected, receipt) in &scope.upload.receipts {
+            let protected =
+                a::Protected::verify_saved_body(receipt, e.pin(), expected, scope.metrics)?;
+            protected.current_at(now)?;
+            l::need(protected.fields().until >= until)?;
+        }
+    }
+    Ok(())
+}
+
+fn coverage_heads(
+    scopes: &[ReadEvidenceScope<'_>],
+    diagnostic: &mut EvidenceDiagnostic,
+) -> Result<Vec<[u8; 243]>> {
+    scopes
+        .iter()
+        .map(|scope| {
+            let q = l::random()?;
+            let response = diagnostic.exchange(
+                EvidenceStage::HeadRead,
+                scope.endpoint,
+                &c::request(1, scope.catalog.discover(), q, &[])?,
+                c::MAX_RESPONSE11,
+            )?;
+            let raw = c::response_body(&response, 1, &q)?;
+            c::Head::verify(raw, scope.catalog, &q, scope.metrics)?;
+            coverage_head_body(raw)
+        })
+        .collect()
+}
+
+fn coverage_from_evidence(
+    raw: &[u8],
+    pair: &w::Pair,
+    scopes: &[ReadEvidenceScope<'_>],
+    obligation: p::Id,
+    until: u64,
+) -> Result<(Vec<[u8; 243]>, p::Id)> {
+    let mut r = l::Cursor::new(raw);
+    r.tag(b"PNDRS17CV\x02")?;
+    l::need(r.array::<32>()? == pair.capacity.identity())?;
+    l::need(r.blob(4096)? == checked(pair.encode())?)?;
+    let mut coverage = b"PNDRS17-COVERAGE\x01".to_vec();
+    coverage.extend(obligation);
+    let mut heads = Vec::with_capacity(scopes.len());
+    for scope in scopes {
+        l::need(r.byte()? == (scope.index % 2) as u8)?;
+        let mut enrolled = Vec::new();
+        enrollment(&mut enrolled, scope.catalog, scope.domain)?;
+        l::need(r.take(enrolled.len())? == enrolled)?;
+        r.take(32)?;
+        let head = coverage_head_body(r.blob(307)?)?;
+        coverage.extend(p::hash(&head, scope.metrics));
+        heads.push(head);
+        let count = u16::from_be_bytes(r.array()?) as usize;
+        for _ in 0..count {
+            r.blob(c::MAX_EVENT)?;
+        }
+        let count = u16::from_be_bytes(r.array()?) as usize;
+        for _ in 0..count {
+            r.blob(a::MAX_PROTECTED)?;
+            let receipt = r.blob(a::MAX_PROTECTED)?;
+            // Signatures, exact expected bodies and byte associations were
+            // verified by the full evidence pass, before retaining this digest.
+            l::need(
+                receipt.len() >= 379
+                    && u64::from_be_bytes(
+                        receipt[355..363].try_into().map_err(|_| Error::Invalid)?,
+                    ) >= until
+                    && receipt[43..75] == *scope.catalog.pin().service(),
+            )?;
+            coverage.extend(p::hash(receipt, scope.metrics));
+        }
+        let count = u16::from_be_bytes(r.array()?) as usize;
+        for _ in 0..count {
+            r.take(140)?;
+            r.blob(pair.capacity.max_object())?;
+        }
+    }
+    r.end()?;
+    Ok((heads, p::hash(&coverage, scopes[0].metrics)))
+}
+
+fn read_cached_coverage(
+    cache: &mut CoverageCache,
+    pair: &w::Pair,
+    scopes: &[ReadEvidenceScope<'_>],
+    obligation: p::Id,
+    command: p::Id,
+    route: Option<p::Id>,
+    until: u64,
+    now: impl Fn() -> Result<u64>,
+    diagnostic: &mut EvidenceDiagnostic,
+) -> Result<p::Id> {
+    let key = coverage_key(pair, scopes, obligation, command, route, until)?;
+    cache
+        .entries
+        .retain(|entry| entry.checked_at.elapsed() < COVERAGE_CACHE_LIFETIME);
+    // Take the entry out before any fallible work: a refusal cannot leave it
+    // selected for the next call. It returns only after both fresh boundaries.
+    let saved = cache
+        .entries
+        .iter()
+        .position(|entry| entry.key == key)
+        .map(|index| cache.entries.remove(index));
+    check_coverage_current(scopes, until, now()?)?;
+    let reusable = if let Some(saved) = saved {
+        if coverage_heads(scopes, diagnostic)? == saved.heads {
+            Some(saved)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let evidence = if let Some(saved) = reusable {
+        saved
+    } else {
+        let raw = read_evidence_at(pair, scopes, None, None, &now, diagnostic)?;
+        let (heads, digest) = coverage_from_evidence(&raw, pair, scopes, obligation, until)?;
+        CoverageEvidence {
+            key,
+            heads,
+            digest,
+            checked_at: Instant::now(),
+        }
+    };
+    // HEAD owns a complete fresh locked physical byte/index/receipt/catalog/
+    // publication audit and barrier, including objects not used by this request.
+    // The immutable comparison includes exact count, tail, config and scope.
+    l::need(coverage_heads(scopes, diagnostic)? == evidence.heads)?;
+    check_coverage_current(scopes, until, now()?)?;
+    let digest = evidence.digest;
+    if cache.entries.len() == COVERAGE_CACHE_ENTRIES {
+        cache.entries.remove(0);
+    }
+    cache.entries.push(evidence);
+    Ok(digest)
+}
+
 // Closed op21 diagnostics. Scope4 denotes aggregate framing; scopes0..3 are
 // the fixed domain/scope order. No authority, object or private error is logged.
 #[derive(Clone, Copy)]
@@ -610,6 +852,8 @@ struct EvidenceDiagnostic {
     stage: EvidenceStage,
     started: Instant,
     deadline: Instant,
+    #[cfg(test)]
+    exchange_test: Option<fn(&Path, &[u8], usize) -> Result<Zeroizing<Vec<u8>>>>,
 }
 impl EvidenceDiagnostic {
     fn new(enabled: bool) -> Self {
@@ -622,6 +866,8 @@ impl EvidenceDiagnostic {
             // The active local_request scope always wins; this fallback is
             // merely the same op21 handler allowance, never an extension.
             deadline: l::s23_scoped_deadline(started + Duration::from_secs(1680)),
+            #[cfg(test)]
+            exchange_test: None,
         }
     }
     fn exchange(
@@ -632,6 +878,10 @@ impl EvidenceDiagnostic {
         maximum: usize,
     ) -> Result<zeroize::Zeroizing<Vec<u8>>> {
         self.stage = stage;
+        #[cfg(test)]
+        if let Some(exchange) = self.exchange_test {
+            return exchange(endpoint, request, maximum);
+        }
         // Observe the existing admission boundary, then ALWAYS execute the
         // existing exchange. Its guards, result and dispatch stay intact.
         // A refused observation proves that exchange's first admission cannot
@@ -828,6 +1078,9 @@ mod evidence_page_tests {
         head: c::Head,
         pages: Vec<(p::Id, Vec<u8>)>,
         metrics: Arc<Metrics>,
+        reserve: a::Permission,
+        sponsor: a::Permission,
+        protected_until: u64,
     }
     impl Drop for Fixture {
         fn drop(&mut self) {
@@ -948,6 +1201,12 @@ mod evidence_page_tests {
                 .iter()
                 .find(|permission| permission.fields().right == 1)
                 .ok_or(Error::Invalid)?;
+            let sponsor = funded
+                .permissions
+                .iter()
+                .find(|permission| permission.fields().right == 2)
+                .ok_or(Error::Invalid)?
+                .clone();
             for index in 0..3u8 {
                 let bytes = [index + 21; 8];
                 let query = [index + 41; 32];
@@ -1010,7 +1269,79 @@ mod evidence_page_tests {
                 head,
                 pages,
                 metrics,
+                reserve: reserve.clone(),
+                sponsor,
+                protected_until: policy.max_funded_until,
             })
+        }
+        fn protected_upload(&self) -> Result<Upload> {
+            let store = Store::open_with_clock(
+                &self.root.join("provider"),
+                self.metrics.clone(),
+                Arc::new(Clock),
+            )?;
+            let members = (0..3u8)
+                .map(|index| {
+                    store
+                        .get(self.enrollment.read(), [index + 31; 32])
+                        .map(|(receipt, _)| a::Association::from_receipt(&receipt))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            // Use the actual enrolled policy's horizon; its minimum drain is
+            // longer than the short coverage request exercised below.
+            let body = a::protect_body(self.protected_until, &members)?;
+            let receipt = store.handle10(
+                &a::Header10 {
+                    op: 3,
+                    permission: self.sponsor.clone(),
+                    request: [220; 32],
+                    length: body.len(),
+                },
+                &body,
+            )?;
+            let expected = receipt[..receipt.len() - 64].to_vec();
+            a::Protected::verify_saved_body(
+                &receipt,
+                self.enrollment.pin(),
+                &expected,
+                &self.metrics,
+            )?;
+            let mut reference = [0; 64];
+            reference[..32].copy_from_slice(self.enrollment.pin().service());
+            reference[32..].copy_from_slice(&p::hash(&receipt, &self.metrics));
+            Ok(Upload {
+                members,
+                sets: vec![reference],
+                receipts: vec![(expected, receipt)],
+            })
+        }
+        fn append_object(&self) -> Result<()> {
+            let store = Store::open_with_clock(
+                &self.root.join("provider"),
+                self.metrics.clone(),
+                Arc::new(Clock),
+            )?;
+            let bytes = b"new-catalog-object";
+            let body = a::reserve_body(
+                [230; 32],
+                bytes.len() as u32,
+                p::hash(bytes, &self.metrics),
+                140,
+            );
+            let call = |op, body: &[u8]| {
+                store.handle10(
+                    &a::Header10 {
+                        op,
+                        permission: self.reserve.clone(),
+                        request: [231; 32],
+                        length: body.len(),
+                    },
+                    body,
+                )
+            };
+            let mut ticket = call(1, &body)?;
+            ticket.extend(bytes);
+            call(2, &ticket).map(|_| ())
         }
         fn verifier(&self) -> Result<c::Verifier> {
             c::Verifier::begin(
@@ -1024,6 +1355,349 @@ mod evidence_page_tests {
                 &self.metrics,
             )
             .map_err(|_| Error::Denied)
+        }
+    }
+
+    struct Serving {
+        stop: Arc<AtomicBool>,
+        child: Option<std::thread::JoinHandle<Result<()>>>,
+    }
+    impl Serving {
+        fn new(fixture: &Fixture) -> Result<Self> {
+            let node = Node::open_with_clock(
+                &fixture.root.join("provider"),
+                fixture.metrics.clone(),
+                Arc::new(Clock),
+            )?;
+            node.control().require_original_catalog_delivery()?;
+            let stop = Arc::new(AtomicBool::new(false));
+            let child_stop = stop.clone();
+            Ok(Self {
+                stop,
+                child: Some(std::thread::spawn(move || {
+                    node.serve_current_s28_batches(child_stop)
+                })),
+            })
+        }
+        fn finish(mut self) -> Result<()> {
+            self.stop.store(true, Ordering::SeqCst);
+            self.child
+                .take()
+                .ok_or(Error::Invalid)?
+                .join()
+                .map_err(|_| Error::Invalid)?
+        }
+    }
+    impl Drop for Serving {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::SeqCst);
+            if let Some(child) = self.child.take() {
+                let _ = child.join();
+            }
+        }
+    }
+
+    // Only the path admission differs for these disposable /tmp sockets. The
+    // unchanged Node parses every real request and signs each real response.
+    fn test_exchange(
+        endpoint: &Path,
+        request: &[u8],
+        maximum: usize,
+    ) -> Result<Zeroizing<Vec<u8>>> {
+        let pinned = pndr_mailbox::local_socket::PinnedSocketPath::new(endpoint)
+            .map_err(|_| Error::StorageUnavailable)?;
+        let mut stream =
+            UnixStream::connect(pinned.kernel_path()).map_err(|_| Error::StorageUnavailable)?;
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .map_err(|_| Error::StorageUnavailable)?;
+        stream
+            .set_write_timeout(Some(Duration::from_secs(10)))
+            .map_err(|_| Error::StorageUnavailable)?;
+        stream
+            .write_all(request)
+            .map_err(|_| Error::StorageUnavailable)?;
+        let mut length = [0; 4];
+        stream
+            .read_exact(&mut length)
+            .map_err(|_| Error::StorageUnavailable)?;
+        let length = u32::from_be_bytes(length) as usize;
+        l::need(length.checked_add(4).is_some_and(|size| size <= maximum))?;
+        let mut out = Zeroizing::new(vec![0; length + 4]);
+        out[..4].copy_from_slice(&(length as u32).to_be_bytes());
+        stream
+            .read_exact(&mut out[4..])
+            .map_err(|_| Error::StorageUnavailable)?;
+        Ok(out)
+    }
+
+    #[test]
+    fn coverage_cache_reuses_verified_evidence_with_two_fresh_audits_and_exact_keys() -> Result<()>
+    {
+        let fixtures = [Fixture::new()?, Fixture::new()?];
+        let uploads = [
+            fixtures[0].protected_upload()?,
+            fixtures[1].protected_upload()?,
+        ];
+        let endpoints = fixtures.each_ref().map(|f| f.root.join("provider/m.sock"));
+        let mut servers = fixtures
+            .each_ref()
+            .map(Serving::new)
+            .into_iter()
+            .collect::<Result<Vec<_>>>()?;
+        let pair = w::Pair {
+            capacity: w::Capacity::S28LocalV1,
+            original: [1; 160],
+            domains: fixtures.each_ref().map(|f| w::Domain {
+                service: *f.enrollment.pin().service(),
+                key: *f.enrollment.pin().public_key(),
+                enrollment: *f.enrollment.config_digest(),
+            }),
+        };
+        let scopes = || {
+            [0, 1].map(|i| ReadEvidenceScope {
+                index: i * 2 + 1,
+                endpoint: &endpoints[i],
+                catalog: &fixtures[i].enrollment,
+                metrics: &fixtures[i].metrics,
+                domain: [10 + i as u8; 32],
+                upload: uploads[i].clone(),
+            })
+        };
+        let mut diagnostic = EvidenceDiagnostic::new(false);
+        diagnostic.exchange_test = Some(test_exchange);
+        let mut cache = CoverageCache::default();
+        let scope = scopes();
+        let full = read_evidence_at(&pair, &scope, None, None, || Ok(100), &mut diagnostic)?;
+        let expected = coverage_from_evidence(&full, &pair, &scope, [40; 32], 150)?.1;
+        let first = read_cached_coverage(
+            &mut cache,
+            &pair,
+            &scope,
+            [40; 32],
+            [41; 32],
+            Some([0; 32]),
+            150,
+            || Ok(100),
+            &mut diagnostic,
+        )?;
+        assert_eq!(first, expected);
+        let before = fixtures.each_ref().map(|f| f.metrics.snapshot_s11());
+        assert_eq!(
+            read_cached_coverage(
+                &mut cache,
+                &pair,
+                &scope,
+                [40; 32],
+                [41; 32],
+                Some([0; 32]),
+                150,
+                || Ok(100),
+                &mut diagnostic
+            )?,
+            expected
+        );
+        for (f, before) in fixtures.iter().zip(before) {
+            let after = f.metrics.snapshot_s11();
+            assert_eq!(
+                after[pndr_mailbox::metric::GET],
+                before[pndr_mailbox::metric::GET]
+            );
+            assert_eq!(
+                after[pndr_mailbox::metric::CAT_PAGE],
+                before[pndr_mailbox::metric::CAT_PAGE]
+            );
+            assert_eq!(
+                after[pndr_mailbox::metric::CAT_OPEN] - before[pndr_mailbox::metric::CAT_OPEN],
+                2
+            );
+            assert_eq!(
+                after[pndr_mailbox::metric::CAT_AUDIT] - before[pndr_mailbox::metric::CAT_AUDIT],
+                2
+            );
+            assert_eq!(
+                after[pndr_mailbox::metric::READBACK] - before[pndr_mailbox::metric::READBACK],
+                6
+            );
+            assert_eq!(
+                after[pndr_mailbox::metric::WAL_BARRIER]
+                    - before[pndr_mailbox::metric::WAL_BARRIER],
+                2
+            );
+        }
+        // The process cache's lifetime is not renewed by a hit. Its expiry
+        // forces the original full read, independently of receipt validity.
+        cache.entries[0].checked_at = Instant::now() - COVERAGE_CACHE_LIFETIME;
+        let before = fixtures[0].metrics.snapshot_s11();
+        assert_eq!(
+            read_cached_coverage(
+                &mut cache,
+                &pair,
+                &scope,
+                [40; 32],
+                [41; 32],
+                Some([0; 32]),
+                150,
+                || Ok(100),
+                &mut diagnostic,
+            )?,
+            expected
+        );
+        assert_eq!(
+            fixtures[0].metrics.snapshot_s11()[pndr_mailbox::metric::GET]
+                - before[pndr_mailbox::metric::GET],
+            3
+        );
+        let original_key = coverage_key(&pair, &scope, [40; 32], [41; 32], Some([0; 32]), 150)?;
+        for (obligation, command, route, until) in [
+            ([42; 32], [41; 32], Some([0; 32]), 150),
+            ([40; 32], [42; 32], Some([0; 32]), 150),
+            ([40; 32], [41; 32], Some([42; 32]), 150),
+            ([40; 32], [41; 32], Some([0; 32]), 151),
+        ] {
+            assert_ne!(
+                coverage_key(&pair, &scope, obligation, command, route, until)?,
+                original_key
+            );
+        }
+        let mut wrong_capacity = pair.clone();
+        wrong_capacity.capacity = w::Capacity::DposI5LocalV1;
+        assert!(
+            read_cached_coverage(
+                &mut cache,
+                &wrong_capacity,
+                &scope,
+                [40; 32],
+                [41; 32],
+                Some([0; 32]),
+                150,
+                || Ok(100),
+                &mut diagnostic
+            )
+            .is_err()
+        );
+        let mut changed = scopes();
+        changed[0].upload.receipts[0].1[20] ^= 1;
+        assert!(
+            read_cached_coverage(
+                &mut cache,
+                &pair,
+                &changed,
+                [40; 32],
+                [41; 32],
+                Some([0; 32]),
+                150,
+                || Ok(100),
+                &mut diagnostic
+            )
+            .is_err()
+        );
+        let mut crossed = scopes();
+        crossed[0].catalog = &fixtures[1].enrollment;
+        assert!(
+            read_cached_coverage(
+                &mut cache,
+                &pair,
+                &crossed,
+                [40; 32],
+                [41; 32],
+                Some([0; 32]),
+                150,
+                || Ok(100),
+                &mut diagnostic
+            )
+            .is_err()
+        );
+        // A valid changed HEAD cannot return the previous digest. It takes the
+        // full original PAGE/GET path and verifies the new signed prefix.
+        servers.remove(0).finish()?;
+        fixtures[0].append_object()?;
+        servers.insert(0, Serving::new(&fixtures[0])?);
+        let before = fixtures[0].metrics.snapshot_s11();
+        let changed_digest = read_cached_coverage(
+            &mut cache,
+            &pair,
+            &scope,
+            [40; 32],
+            [41; 32],
+            Some([0; 32]),
+            150,
+            || Ok(100),
+            &mut diagnostic,
+        )?;
+        assert_ne!(changed_digest, expected);
+        assert_eq!(
+            fixtures[0].metrics.snapshot_s11()[pndr_mailbox::metric::GET]
+                - before[pndr_mailbox::metric::GET],
+            3
+        );
+        // Expiry crossing during the two fresh HEAD boundaries refuses, even
+        // when the starting check and cached immutable evidence were valid.
+        let calls = std::cell::Cell::new(0);
+        assert!(
+            read_cached_coverage(
+                &mut cache,
+                &pair,
+                &scope,
+                [40; 32],
+                [41; 32],
+                Some([0; 32]),
+                150,
+                || {
+                    let call = calls.get();
+                    calls.set(call + 1);
+                    Ok(if call == 0 { 100 } else { 150 })
+                },
+                &mut diagnostic
+            )
+            .is_err()
+        );
+        assert!(cache.entries.is_empty());
+        for now in [0, 99, 200] {
+            assert!(
+                read_cached_coverage(
+                    &mut cache,
+                    &pair,
+                    &scope,
+                    [40; 32],
+                    [41; 32],
+                    Some([0; 32]),
+                    150,
+                    || Ok(now),
+                    &mut diagnostic
+                )
+                .is_err()
+            );
+        }
+        for server in servers {
+            server.finish()?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn coverage_cache_excludes_migration_and_replacement_compositions() {
+        let work = Path::new(l::PRIVATE_SWAPS_S08_ROOTS[0]).join("p/send");
+        assert!(coverage_cache_allowed(&work, false, false, false));
+        for (replacement, sender, recipient) in [
+            (true, false, false),
+            (false, true, false),
+            (false, false, true),
+        ] {
+            assert!(!coverage_cache_allowed(
+                &work,
+                replacement,
+                sender,
+                recipient
+            ));
+        }
+        for root in [l::PRIVATE_S30, l::PRIVATE_NAM_S09, l::PRIVATE_SWAPS_S04] {
+            assert!(!coverage_cache_allowed(
+                &Path::new(root).join("p/send"),
+                false,
+                false,
+                false
+            ));
         }
     }
 
@@ -2313,63 +2987,43 @@ impl Driver {
             || self.sender.now(),
         )
     }
-    fn coverage_digest(&self, obligation: p::Id, until: u64) -> Result<p::Id> {
-        let raw = self.evidence(None)?;
-        let mut r = l::Cursor::new(&raw);
-        r.tag({ b"PNDRS17CV\x02" })?;
-        {
-            l::need(r.array::<32>()? == self.sender.pair.capacity.identity())?;
+    fn coverage_digest(&mut self, obligation: p::Id, command: p::Id, until: u64) -> Result<p::Id> {
+        if !coverage_cache_allowed(
+            &self.sender.work,
+            self.replacement.is_some(),
+            self.sender.s13.is_some(),
+            self.recipient.admission.is_some(),
+        ) {
+            let raw = self.evidence(None)?;
+            let scopes = self
+                .evidence_scopes()?
+                .into_iter()
+                .filter(|scope| self.active_route != Some([0; 32]) || scope.index % 2 == 1)
+                .collect::<Vec<_>>();
+            return coverage_from_evidence(&raw, &self.sender.pair, &scopes, obligation, until)
+                .map(|(_, digest)| digest);
         }
-        r.blob(4096)?;
-        let mut coverage = b"PNDRS17-COVERAGE\x01".to_vec();
-        coverage.extend(obligation);
-        let scope_order: &[u8] = if self.active_route == Some([0; 32]) {
-            &[1]
-        } else {
-            &[0, 1]
-        };
-        for domain in 0..2 {
-            for &scope in scope_order {
-                l::need(r.byte()? == scope)?;
-                r.take(32 * 9 + 8)?;
-                r.take(32)?;
-                let head = r.blob(307)?;
-                l::need(head.len() == 307)?;
-                let mut body = head[..243].to_vec();
-                body[169..201].fill(0);
-                coverage.extend(p::hash(&body, &self.sender.m));
-                let count = u16::from_be_bytes(r.array()?) as usize;
-                for _ in 0..count {
-                    r.blob(c::MAX_EVENT)?;
-                }
-                let count = { u16::from_be_bytes(r.array()?) as usize };
-                for _ in 0..count {
-                    r.blob(a::MAX_PROTECTED)?;
-                    let receipt = r.blob(a::MAX_PROTECTED)?;
-                    let e = if scope == 0 {
-                        &self.recipient.services[domain].catalog
-                    } else {
-                        &self.sender.services[domain].catalog
-                    };
-                    // Historical/catalog signature verification completed in evidence.
-                    l::need(
-                        receipt.len() >= 379
-                            && u64::from_be_bytes(
-                                receipt[355..363].try_into().map_err(|_| Error::Invalid)?,
-                            ) >= until,
-                    )?;
-                    l::need(receipt[43..75] == *e.pin().service())?;
-                    coverage.extend(p::hash(receipt, &self.sender.m));
-                }
-                let count = { u16::from_be_bytes(r.array()?) as usize };
-                for _ in 0..count {
-                    r.take(140)?;
-                    r.blob(self.sender.pair.capacity.max_object())?;
-                }
-            }
-        }
-        r.end()?;
-        Ok(p::hash(&coverage, &self.sender.m))
+        let mut cache = std::mem::take(&mut self.coverage_cache);
+        let result = (|| {
+            let scopes = self
+                .evidence_scopes()?
+                .into_iter()
+                .filter(|scope| self.active_route != Some([0; 32]) || scope.index % 2 == 1)
+                .collect::<Vec<_>>();
+            read_cached_coverage(
+                &mut cache,
+                &self.sender.pair,
+                &scopes,
+                obligation,
+                command,
+                self.active_route,
+                until,
+                || self.sender.now(),
+                &mut EvidenceDiagnostic::new(false),
+            )
+        })();
+        self.coverage_cache = cache;
+        result
     }
     fn draft(&mut self, body: &[u8], fence: bool) -> Result<Vec<u8>> {
         if false {

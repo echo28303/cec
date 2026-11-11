@@ -1136,11 +1136,15 @@ fn provider(raw: &[u8]) -> Result<()> {
         let path = r.path()?;
         l::need(path == root.join(name))?;
         s26::stale_socket(&path.join("m.sock"))?;
-        nodes.push(Node::open_with_clock(
+        let node = Node::open_with_clock(
             &path,
             Arc::new(Metrics::default()),
             Arc::new(l::LogicalClock(clock.clone())),
-        )?);
+        )?;
+        if l::is_swaps_s08_root(&root) {
+            node.control().require_original_catalog_delivery()?;
+        }
+        nodes.push(node);
     }
     r.end()?;
     unsafe {

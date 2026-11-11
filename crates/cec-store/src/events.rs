@@ -13,6 +13,12 @@ use cec_core::{
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) enum Event {
     Initialize(Vec<u8>),
+    OperationalExtension {
+        permit: Vec<u8>,
+        additional_credit: u64,
+        selection: Id,
+        clock: Vec<u8>,
+    },
     Reserve(Vec<u8>),
     LearnReservation {
         payment: Vec<u8>,
@@ -75,6 +81,18 @@ impl Event {
     pub fn encode(&self) -> Result<Vec<u8>, StoreError> {
         let mut b = vec![1];
         match self {
+            Self::OperationalExtension {
+                permit,
+                additional_credit,
+                selection,
+                clock,
+            } => {
+                b.push(26);
+                codec::bytes(&mut b, permit)?;
+                b.extend(additional_credit.to_le_bytes());
+                b.extend(selection);
+                codec::bytes(&mut b, clock)?;
+            }
             Self::Initialize(v) => {
                 b.push(0);
                 codec::bytes(&mut b, v)?;
@@ -242,6 +260,16 @@ impl Event {
         }
         let tag = r.u8()?;
         let e = match tag {
+            26 => Self::OperationalExtension {
+                permit: r
+                    .bytes(cec_core::pndr_swaps_s08_extension::MAX_PERMIT_BYTES)?
+                    .to_vec(),
+                additional_credit: r.u64()?,
+                selection: r.fixed()?,
+                clock: r
+                    .bytes(cec_core::pndr_swaps_s08_extension::MAX_PERMIT_BYTES)?
+                    .to_vec(),
+            },
             0 => Self::Initialize(r.bytes(MAX_RECORD_BYTES)?.to_vec()),
             1 => Self::Reserve(r.bytes(MAX_RECORD_BYTES)?.to_vec()),
             25 => Self::LearnReservation {
@@ -538,4 +566,26 @@ fn validate_updates(updates: &[cec_ledger::staking::Power]) -> Result<(), StoreE
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod operational_extension_tests {
+    use super::*;
+    #[test]
+    fn s08_operational_activation_event_exact_roundtrip() {
+        let event = Event::OperationalExtension {
+            permit: cec_core::pndr_swaps_s08_extension::approved_permit_bytes().unwrap(),
+            additional_credit: 12_345,
+            selection: [1; 32],
+            clock: b"clock-data".to_vec(),
+        };
+        let raw = event.encode().unwrap();
+        assert!(Event::decode(&raw).unwrap() == event);
+        let mut truncated = raw.clone();
+        truncated.pop();
+        assert!(Event::decode(&truncated).is_err());
+        let mut trailing = raw;
+        trailing.push(0);
+        assert!(Event::decode(&trailing).is_err());
+    }
 }

@@ -500,6 +500,12 @@ impl CecApplication {
         let snapshot = writer.snapshot()?;
         if snapshot.context() != genesis.ledger().context()
             || snapshot.genesis_hash() != genesis.ledger().genesis_hash()
+            || snapshot
+                .operational_extension()
+                .map(|extension| extension.identity())
+                != genesis
+                    .operational_extension()
+                    .map(|extension| extension.identity())
         {
             return Err(cec_store::StoreError::Configuration);
         }

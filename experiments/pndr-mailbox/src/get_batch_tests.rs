@@ -224,6 +224,69 @@ fn exchange(socket: &Path, request: &[u8]) -> Result<Vec<u8>> {
     Ok(out)
 }
 #[test]
+fn coverage_cache_fresh_head_refuses_unchanged_catalog_with_corrupt_or_missing_ciphertext()
+-> Result<()> {
+    for missing in [false, true] {
+        let (f, store) = Fixture::new(&[64, 65])?;
+        store.require_original_catalog_delivery()?;
+        let catalog = crate::laboratory::catalog_from_config(
+            &f.root.join("namespace"),
+            &store.config.funded.as_ref().ok_or(Error::Invalid)?.policy,
+            f.pin.clone(),
+            f.read.clone(),
+            &f.metrics,
+        )?;
+        drop(store);
+        let node = Node::open_with_clock(
+            &f.root.join("namespace"),
+            f.metrics.clone(),
+            Arc::new(Clock),
+        )?;
+        node.control().require_original_catalog_delivery()?;
+        let store = node.test_store();
+        let stop = Arc::new(AtomicBool::new(false));
+        let child_stop = stop.clone();
+        let child = thread::spawn(move || node.serve_current_s28_batches(child_stop));
+        let result = (|| {
+            let socket = f.root.join("namespace/m.sock");
+            let challenge = [91; 32];
+            let response = exchange(&socket, &c::request(1, catalog.discover(), challenge, &[])?)?;
+            let head = c::Head::verify(
+                c::response_body(&response, 1, &challenge)?,
+                &catalog,
+                &challenge,
+                &f.metrics,
+            )?;
+            assert!(head.count() > 0);
+            let before = f.metrics.snapshot_s11();
+            // Only the ciphertext row changes. Catalog HEAD, every event,
+            // receipt and the remaining object's bytes stay exactly retained.
+            let object_key = key(b'O', &[&f.read.grant().namespace, &f.objects[1]]);
+            if missing {
+                store.db.delete_opt(object_key, &durability())
+            } else {
+                store.db.put_opt(object_key, vec![255; 65], &durability())
+            }
+            .map_err(|_| Error::PersistenceUncertain)?;
+            let challenge = [92; 32];
+            let response = exchange(&socket, &c::request(1, catalog.discover(), challenge, &[])?)?;
+            assert_eq!(
+                c::response_body(&response, 1, &challenge),
+                Err(Error::IntegrityFailure)
+            );
+            let after = f.metrics.snapshot_s11();
+            assert_eq!(after[metric::CAT_HEAD_SIGN], before[metric::CAT_HEAD_SIGN]);
+            assert_eq!(after[metric::GET], before[metric::GET]);
+            Ok(())
+        })();
+        stop.store(true, Ordering::SeqCst);
+        child.join().map_err(|_| Error::Invalid)??;
+        result?;
+    }
+    Ok(())
+}
+
+#[test]
 fn current_s28_signed_reads_reply_after_handler_work_without_widening_default() -> Result<()> {
     let (f, store) = Fixture::new(&[64])?;
     let catalog = crate::laboratory::catalog_from_config(

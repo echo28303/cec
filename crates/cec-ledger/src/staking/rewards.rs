@@ -460,7 +460,7 @@ impl State {
     }
     pub(super) fn commission_claim_budget(&self, credit: &CommissionCredit) -> u32 {
         // Optional earlier prefixes leave both prepaid final adoptions intact.
-        if credit.through_height == self.config.initial_height + MAX_BLOCKS as u64 - 1 {
+        if credit.through_height == self.config.initial_height + self.max_native_height() - 1 {
             8
         } else {
             0

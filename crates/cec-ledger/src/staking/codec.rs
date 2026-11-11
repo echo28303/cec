@@ -8,6 +8,7 @@ const EMERGENCY_REMOVAL_MAGIC: &[u8; 8] = b"CECSTK\x15\x00";
 const ROTATION_MAGIC: &[u8; 8] = b"CECSTK\x14\x00";
 const S08_MAGIC: &[u8; 8] = b"CECSTK\x13\x00";
 const S07_MAGIC: &[u8; 8] = b"CECSTK\x11\x00";
+const EXTENSION_MAGIC: &[u8; 8] = b"CECSTK\x10\x00";
 pub const MAX_STATE_BYTES: usize = 16 * 1024 * 1024;
 /// Conservative complete-lifetime envelope for the supported one-history domain.
 /// Let C be appended claims, D accepted deposits and R all exit/move requests. Each
@@ -28,6 +29,15 @@ pub(super) fn capacity_bytes(
     members: usize,
     epoch_blocks: u64,
 ) -> Result<usize> {
+    capacity_bytes_with_max(pool_count, entitlements, members, epoch_blocks, MAX_BLOCKS)
+}
+fn capacity_bytes_with_max(
+    pool_count: usize,
+    entitlements: usize,
+    members: usize,
+    epoch_blocks: u64,
+    max_blocks: usize,
+) -> Result<usize> {
     if pool_count == 0
         || pool_count > MAX_CLAIMS
         || entitlements > MAX_CLAIMS
@@ -44,12 +54,12 @@ pub(super) fn capacity_bytes(
         MAX_CLAIMS
             .checked_mul(3 * 32 + 720 + 130 + 32 + 10)
             .ok_or(Reject::Bounds)?,
-        MAX_BLOCKS
+        max_blocks
             .checked_mul(136 + 92 * members)
             .ok_or(Reject::Bounds)?,
         4 + 72 * members,                   // Current authority.
         2 * (8 + 8 + 4 + 72 * members + 4), // Pending snapshot framing/authority.
-        history_slots(epoch_blocks) * (8 + 4 + 72 * members),
+        history_slots_with_max(epoch_blocks, max_blocks) * (8 + 4 + 72 * members),
     ];
     let total = terms
         .into_iter()
@@ -60,8 +70,8 @@ pub(super) fn capacity_bytes(
     Ok(total)
 }
 // Initial authority plus all lifetime epoch targets, with one conservative slot.
-fn history_slots(epoch_blocks: u64) -> usize {
-    (MAX_BLOCKS as u64 / epoch_blocks + 2) as usize
+fn history_slots_with_max(epoch_blocks: u64, max_blocks: usize) -> usize {
+    (max_blocks as u64 / epoch_blocks + 2) as usize
 }
 pub(super) fn config_bytes(c: Config) -> Vec<u8> {
     let mut b = Vec::new();
@@ -185,7 +195,7 @@ impl State {
     /// A durable writer can reserve native progress independently of local
     /// financial handover availability without duplicating this codec's sizes.
     pub fn maximum_encoded_bytes(&self) -> Result<usize> {
-        let base = capacity_bytes(
+        let base = capacity_bytes_with_max(
             self.pools.len(),
             self.genesis.partition().entitlements().len(),
             if self.config.reserve_withdrawal() {
@@ -194,6 +204,7 @@ impl State {
                 self.pools.len().min(32)
             },
             self.config.epoch_blocks(),
+            self.max_native_height() as usize,
         )?;
         let extra = if self.config.pr01_h() {
             monetary_capacity::s07_evidence_capacity_bytes(self.pools.len())?
@@ -205,6 +216,10 @@ impl State {
         } else {
             0
         };
+        let operational = self
+            .operational_extension
+            .as_ref()
+            .map_or(0, |e| e.canonical_bytes().len() + 36);
         base.checked_add(if self.config.emergency_removal() {
             // Full receipt, one additional off-epoch authority row, and bounded
             // entry/move order fields, under the unchanged 16 MiB ceiling.
@@ -220,13 +235,49 @@ impl State {
         } else {
             extra
         })
+        .and_then(|n| n.checked_add(operational))
         .filter(|n| *n <= MAX_STATE_BYTES)
         .ok_or(Reject::Bounds)
+    }
+    pub fn decode_operational_data(nam_raw: &[u8], encoded: &[u8]) -> Result<Option<Self>> {
+        if !encoded.starts_with(EXTENSION_MAGIC) {
+            return Ok(None);
+        }
+        let mut reader = Reader { b: encoded, pos: 8 };
+        let expected_identity = reader.id()?;
+        let permit_raw = reader.blob(cec_core::pndr_swaps_s08_extension::MAX_PERMIT_BYTES)?;
+        let permit =
+            cec_core::pndr_swaps_s08_extension::VerifiedOperationalExtension::verify(permit_raw)
+                .map_err(|_| Reject::Authorization)?;
+        if permit.identity() != expected_identity {
+            return Err(Reject::Authorization);
+        }
+        let trust = Trust {
+            artifact: cec_nam::genesis::artifact_identity(nam_raw),
+            proof: permit.original_context().nam.proof,
+            policy: permit.original_context().nam.policy,
+        };
+        let genesis = Genesis::authenticate(nam_raw, &trust).map_err(|_| Reject::Context)?;
+        let config = Config {
+            initial_height: 1,
+            protocol_minimum: 1_000_000,
+            trust_seconds: 86400,
+            evidence_seconds: 103680,
+            unbonding_seconds: 120960,
+            local_profile: cec_core::pndr_s28_capacity::SwapsS08Local::identity(),
+        };
+        Ok(Some(Self::decode(&genesis, &trust, config, encoded)?))
     }
     pub fn encode(&self) -> Result<Vec<u8>> {
         self.validate()?;
         self.validate_durable()?;
-        let mut b = if self.config.emergency_removal() {
+        let active = self
+            .operational_extension
+            .as_ref()
+            .filter(|e| self.height > e.anchor().height);
+        let mut b = if active.is_some() {
+            EXTENSION_MAGIC
+        } else if self.config.emergency_removal() {
             EMERGENCY_REMOVAL_MAGIC
         } else if self.config.rotation() {
             ROTATION_MAGIC
@@ -238,6 +289,10 @@ impl State {
             MAGIC
         }
         .to_vec();
+        if let Some(extension) = active {
+            b.extend(extension.identity());
+            bytes(&mut b, extension.canonical_bytes())?;
+        }
         b.extend(self.genesis.artifact_identity());
         b.extend(self.genesis.partition().state_digest());
         b.extend(config_bytes(self.config));
@@ -571,22 +626,41 @@ impl State {
             return Err(Reject::Bounds);
         }
         let mut r = Reader { b, pos: 0 };
-        if r.take(8)?
-            != if config.emergency_removal() {
-                EMERGENCY_REMOVAL_MAGIC
-            } else if config.rotation() {
-                ROTATION_MAGIC
-            } else if config.retirement() {
-                S08_MAGIC
-            } else if config.pr01_h() {
-                S07_MAGIC
-            } else {
-                MAGIC
+        let magic = r.take(8)?;
+        let extension = if magic == EXTENSION_MAGIC {
+            let expected_identity = r.id()?;
+            let raw = r.blob(cec_core::pndr_swaps_s08_extension::MAX_PERMIT_BYTES)?;
+            let permit =
+                cec_core::pndr_swaps_s08_extension::VerifiedOperationalExtension::verify(raw)
+                    .map_err(|_| Reject::Authorization)?;
+            if permit.identity() != expected_identity {
+                return Err(Reject::Authorization);
             }
+            Some(permit)
+        } else {
+            None
+        };
+        if extension.is_none()
+            && magic
+                != if config.emergency_removal() {
+                    EMERGENCY_REMOVAL_MAGIC
+                } else if config.rotation() {
+                    ROTATION_MAGIC
+                } else if config.retirement() {
+                    S08_MAGIC
+                } else if config.pr01_h() {
+                    S07_MAGIC
+                } else {
+                    MAGIC
+                }
         {
             return Err(Reject::Encoding);
         }
         let mut s = Self::initialize(genesis, trust, config)?;
+        if let Some(extension) = extension {
+            s.check_operational_extension_context(&extension)?;
+            s.operational_extension = Some(extension);
+        }
         if r.id()? != genesis.artifact_identity()
             || r.id()? != genesis.partition().state_digest()
             || r.take(72)? != config_bytes(config)
@@ -864,7 +938,7 @@ impl State {
         s.height = r.u64()?;
         s.seconds = r.u64()?;
         s.nanos = r.u32()?;
-        let n = r.count(MAX_BLOCKS)?;
+        let n = r.count(s.max_native_height() as usize)?;
         for _ in 0..n {
             let h = r.u64()?;
             let seconds = r.u64()?;
@@ -1040,6 +1114,12 @@ impl State {
         if r.pos != b.len() {
             return Err(Reject::Encoding);
         }
+        if s.operational_extension
+            .as_ref()
+            .is_some_and(|e| s.height <= e.anchor().height)
+        {
+            return Err(Reject::Authorization);
+        }
         s.validate()?;
         s.validate_durable()?;
         if s.encode()? != b {
@@ -1138,8 +1218,10 @@ impl State {
         Ok(())
     }
     fn authority_history_slots(&self) -> usize {
-        history_slots(self.config.epoch_blocks())
-            + usize::from(self.config.emergency_removal())
+        history_slots_with_max(
+            self.config.epoch_blocks(),
+            self.max_native_height() as usize,
+        ) + usize::from(self.config.emergency_removal())
             + if self.config.pr01_h() {
                 // Each selected identity can add only its first E01 correction.
                 self.pools.len().min(MAX_EVIDENCE_OFFENDERS)
@@ -2312,6 +2394,11 @@ struct Reader<'a> {
     pos: usize,
 }
 impl<'a> Reader<'a> {
+    fn blob(&mut self, maximum: usize) -> Result<&'a [u8]> {
+        let n = self.count(maximum)?;
+        self.take(n)
+    }
+
     fn category(&mut self) -> Result<Option<EvidenceCategory>> {
         match self.take(1)?[0] {
             0 => Ok(None),

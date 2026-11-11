@@ -2148,8 +2148,102 @@ fn replay_summary(history: &VerifiedReplay) -> Result<Value> {
         "outstanding_fee_holdings_atomic":ledger.fee_holdings().values().map(|h|h.amount).sum::<u128>().to_string()}),
     )
 }
+/// Verify separate extension DATA against the unchanged enrolled genesis.
+/// This path opens no writer, clock, signer or listener and grants no effects.
+/// Publish only immutable approved DATA. O_EXCL preserves every earlier permit;
+/// no clock, journal, native process or signing identity is opened.
+pub fn prepare_s08_operational_extension(run: &Path, permit: &Path) -> Result<Value> {
+    let root = run.parent().ok_or("LAB_EXTENSION_ROOT")?;
+    if !cec_core::pndr_swaps_s08_binding::is_fixture_root(root)
+        || run != root.join("native")
+        || permit != root.join("s08-operational-extension-permit.json")
+        || root.canonicalize()? != root
+    {
+        return Err("LAB_EXTENSION_ROOT".into());
+    }
+    let decision = root.join("protected-claim-operational-extension-owner-decision.json");
+    if sha256(&decision)? != cec_core::pndr_swaps_s08_extension::DECISION_SHA256 {
+        return Err("LAB_EXTENSION_OWNER_DECISION".into());
+    }
+    let raw = cec_core::pndr_swaps_s08_extension::approved_permit_bytes()?;
+    let checked = cec_core::pndr_swaps_s08_extension::VerifiedOperationalExtension::verify(&raw)?;
+    // Full original descriptor/NAM/native-genesis validation precedes creation.
+    load_genesis(run)?.with_operational_extension(checked)?;
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(permit)?;
+    file.set_permissions(fs::Permissions::from_mode(0o600))?;
+    file.write_all(&raw)?;
+    file.sync_all()?;
+    File::open(root)?.sync_all()?;
+    verify_s08_operational_extension(run, permit)
+}
+pub fn verify_s08_operational_extension(run: &Path, permit: &Path) -> Result<Value> {
+    let genesis = selected_s08_genesis(run, permit)?;
+    let extension = genesis
+        .operational_extension()
+        .ok_or("LAB_EXTENSION_REQUIRED")?;
+    Ok(
+        json!({"schema":"cec-swaps-s08-operational-extension-verified-v1",
+        "status":"VERIFIED_OPERATIONAL_EXTENSION_DATA",
+        "permit_digest_hex":hex::encode(extension.identity()),
+        "permit_file_sha256":sha256(permit)?,
+        "native_directory":run,
+        "descriptor_sha256":hex::encode(Sha256::digest(genesis.ledger().descriptor().bytes())),
+        "config_hash_hex":hex::encode(genesis.ledger().context().config),
+        "genesis_hash_hex":hex::encode(genesis.ledger().genesis_hash()),
+        "engine_genesis_sha256":hex::encode(genesis.engine_sha256()),
+        "anchor_height":extension.anchor().height,
+        "anchor_block_hash_hex":hex::encode(extension.anchor().block_hash),
+        "anchor_header_app_hash_hex":hex::encode(extension.anchor().header_app_hash),
+        "anchor_state_hash_hex":hex::encode(extension.anchor().state_hash),
+        "max_handovers":extension.max_handovers(),
+        "max_native_height":extension.max_native_height(),
+        "monitor_max_height":extension.monitor_max_height(),
+        "clock_started":false,"writer_opened":false,"financial_authority":false}),
+    )
+}
+fn selected_s08_genesis(run: &Path, permit: &Path) -> Result<ApplicationGenesis> {
+    use std::os::unix::fs::MetadataExt;
+    let root = run.parent().ok_or("LAB_EXTENSION_ROOT")?;
+    if !cec_core::pndr_swaps_s08_binding::is_fixture_root(root)
+        || run != root.join("native")
+        || permit.parent() != Some(root)
+        || permit.canonicalize()? != permit
+    {
+        return Err("LAB_EXTENSION_ROOT".into());
+    }
+    let metadata = fs::symlink_metadata(permit)?;
+    let status = fs::read_to_string("/proc/self/status")?;
+    let uid = status
+        .lines()
+        .find(|line| line.starts_with("Uid:"))
+        .and_then(|line| line.split_whitespace().nth(2))
+        .and_then(|value| value.parse::<u32>().ok())
+        .ok_or("LAB_EXTENSION_OWNER")?;
+    if !metadata.is_file()
+        || metadata.file_type().is_symlink()
+        || metadata.len() > 131072
+        || metadata.mode() & 0o077 != 0
+        || metadata.uid() != uid
+    {
+        return Err("LAB_EXTENSION_FILE".into());
+    }
+    let extension = cec_core::pndr_swaps_s08_extension::VerifiedOperationalExtension::verify(
+        &fs::read(permit)?,
+    )?;
+    Ok(load_genesis(run)?.with_operational_extension(extension)?)
+}
+fn replay_genesis(run: &Path) -> Result<ApplicationGenesis> {
+    match std::env::var_os("CEC_SWAPS_S08_OPERATIONAL_EXTENSION") {
+        Some(path) => selected_s08_genesis(run, Path::new(&path)),
+        None => load_genesis(run),
+    }
+}
 pub fn replay(run: &Path, blocks: &Path, height: u64) -> Result<Value> {
-    let genesis = load_genesis(run)?;
+    let genesis = replay_genesis(run)?;
     // One finite parent allowance is shared by the bounded streamed batches and
     // the signed follow-on header; no per-batch renewal or native launch.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30 * 60);
@@ -2158,6 +2252,20 @@ pub fn replay(run: &Path, blocks: &Path, height: u64) -> Result<Value> {
     let history =
         VerifiedReplay::replay_until(&genesis, &helper, &engine, blocks, height, deadline)?;
     let mut result = replay_summary(&history)?;
+    if let Some(extension) = genesis.operational_extension() {
+        result["selected_operational_extension_digest_hex"] =
+            json!(hex::encode(extension.identity()));
+        let activated = history.ledger().height() > extension.anchor().height
+            && history
+                .ledger()
+                .staking()
+                .and_then(|staking| staking.operational_extension())
+                .is_some_and(|active| active.identity() == extension.identity());
+        result["operational_extension_activated"] = json!(activated);
+        if activated {
+            result["effective_max_native_height"] = json!(extension.max_native_height());
+        }
+    }
     if genesis.ledger().descriptor().dpos_reward_only()
         || genesis.ledger().descriptor().dpos_native_financial()
     {
@@ -2290,7 +2398,7 @@ fn commit_identity(raw: &[u8], height: u64, block_hash: Id) -> Result<(u64, Stri
         .map_err(|_| "LAB_PREFIX_INPUT")?;
     let commit_height = commit["height"]
         .as_str()
-        .and_then(|s| cj::decimal_amount(s, MAX_PREFIX_HEIGHT).ok())
+        .and_then(|s| cj::decimal_amount(s, height).ok())
         .ok_or("LAB_PREFIX_INPUT")?;
     let round = commit["round"]
         .as_u64()
@@ -2320,10 +2428,13 @@ fn commit_identity(raw: &[u8], height: u64, block_hash: Id) -> Result<(u64, Stri
 /// Additive, finite public-only identity surface. Never changes stored replay
 /// evidence, snapshots, selected heads, or the historical __replay summary.
 pub fn replay_identity(run: &Path, blocks: &Path, height: u64) -> Result<Value> {
-    if height == 0 || height > MAX_PREFIX_HEIGHT {
+    let genesis = replay_genesis(run).map_err(|_| "LAB_PREFIX_CONTEXT")?;
+    let maximum = genesis
+        .operational_extension()
+        .map_or(MAX_PREFIX_HEIGHT, |extension| extension.max_native_height());
+    if height == 0 || height > maximum {
         return Err("LAB_PREFIX_COVERAGE".into());
     }
-    let genesis = load_genesis(run).map_err(|_| "LAB_PREFIX_CONTEXT")?;
     let history = VerifiedReplay::replay(
         &genesis,
         &run.join("bin/cec-engine-observer"),

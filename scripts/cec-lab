@@ -1176,7 +1176,8 @@ class Run:
                  s28_node_selection: Path | None = None, s28_node_selection_sha256: str | None = None,
                  controller_build_id: str | None = None, controller_build: dict | None = None,
                  p7_node_selection: Path | None = None, p7_node_selection_sha256: str | None = None,
-                 s04_application_selection: Path | None = None, s04_application_selection_sha256: str | None = None):
+                 s04_application_selection: Path | None = None, s04_application_selection_sha256: str | None = None,
+                 s08_operational_selection: Path | None = None, s08_operational_selection_sha256: str | None = None):
         require(context is None or type(context) is RunContext, "RUN_CONTEXT_TYPE")
         self._context = context
         self._runtime_binaries = {}
@@ -1186,6 +1187,7 @@ class Run:
         self._s28_node_selection = None
         self._p7_node_selection = None
         self._s04_application_selection = None
+        self._s08_operational_selection = None
         self._nam_supply_controller = None
         self.path = path.resolve(strict=True)
         require(self.path.is_relative_to((ROOT / ".local").resolve()), "RUN_OUTSIDE_IGNORED_LOCAL_TREE")
@@ -1309,8 +1311,99 @@ class Run:
                     "SWAPS_S04_APPLICATION_SELECTION_EXCLUSIVE")
             self._select_s04_application(s04_application_selection, s04_application_selection_sha256)
             self.require_active_profile()
+        if s08_operational_selection is not None or s08_operational_selection_sha256 is not None:
+            require(context is None and runtime_selection is None and s28_node_selection is None
+                    and p7_node_selection is None and s04_application_selection is None
+                    and controller_build_id is None, "S08_EXTENSION_SELECTION_EXCLUSIVE")
+            self.select_s08_operational_extension(s08_operational_selection, s08_operational_selection_sha256)
         if context is not None:
             context.bind(self)
+
+    def select_s08_operational_extension(self, path: Path, expected_sha256: str) -> dict:
+        """One checked append-only execution view; the enrolled manifest stays exact."""
+        root = ROOT / ".local/CEC-SWAPS/S08/r2"
+        require(ROOT == Path("/media/echo/WD4TB1/privacy_coin/cec_subagents/swaps-s01-source")
+                and self.path == root / "native" and self._swaps_s08 is True
+                and self._context is None and self.runtime_selection is None
+                and self._s28_node_selection is None and self._p7_node_selection is None
+                and self._s04_application_selection is None and self._nam_supply_controller is None,
+                "S08_EXTENSION_SELECTION_SCOPE")
+        path = Path(path)
+        require(path == root / "s08-operational-extension-selection.json"
+                and type(expected_sha256) is str and re.fullmatch(r"[0-9a-f]{64}", expected_sha256),
+                "S08_EXTENSION_SELECTION_PATH")
+        value = s28_node_selection_json(path, expected_sha256)
+        fields = {"schema", "root", "owner_decision_sha256", "permit", "roles", "node", "generator",
+                  "source_head", "stopped_reconciliation_sha256"}
+        require(type(value) is dict and set(value) == fields
+                and value["schema"] == "cec-swaps-s08-operational-extension-selection-v1"
+                and value["root"] == str(root)
+                and value["owner_decision_sha256"] == "0f4c532d8615eea6af51e1f548c61afda415a5b58e4d3ed2f5e3538d5fb73bc8"
+                and type(value["source_head"]) is str and re.fullmatch(r"[0-9a-f]{40}", value["source_head"])
+                and type(value["stopped_reconciliation_sha256"]) is str
+                and re.fullmatch(r"[0-9a-f]{64}", value["stopped_reconciliation_sha256"]),
+                "S08_EXTENSION_SELECTION_SCHEMA")
+        require(digest(root / "protected-claim-operational-extension-owner-decision.json")
+                    == value["owner_decision_sha256"], "S08_EXTENSION_OWNER_DECISION")
+        source_head = subprocess.run(["git", "-C", str(ROOT), "rev-parse", "HEAD"],
+                                     capture_output=True, text=True, check=True).stdout.strip()
+        require(source_head == value["source_head"], "S08_EXTENSION_SOURCE_HEAD")
+        def pin(row, maximum):
+            require(type(row) is dict and set(row) == {"path", "sha256_hex"}
+                    and type(row["path"]) is str and type(row["sha256_hex"]) is str
+                    and re.fullmatch(r"[0-9a-f]{64}", row["sha256_hex"]), "S08_EXTENSION_PIN")
+            target = Path(row["path"])
+            require(target.is_absolute() and target.resolve(strict=True) == target
+                    and target.is_file() and not target.is_symlink()
+                    and target.stat().st_uid == os.getuid() and not target.stat().st_mode & 0o022
+                    and 0 < target.stat().st_size <= maximum and digest(target) == row["sha256_hex"],
+                    "S08_EXTENSION_PIN_CHANGED")
+            return target
+        permit = pin(value["permit"], 131072)
+        require(permit == root / "s08-operational-extension-permit.json", "S08_EXTENSION_PERMIT_PATH")
+        roles_path = pin(value["roles"], 1048576)
+        roles = read_json(roles_path, 1048576)
+        require(type(roles) is dict and all(roles.get(name) == value[name] for name in ("node", "generator")),
+                "S08_EXTENSION_ROLE_BINDINGS")
+        previous = self._s08_operational_selection
+        if previous is not None:
+            require(previous["sha256"] == expected_sha256 and previous["value"] == value,
+                    "S08_EXTENSION_SELECTION_CHANGED")
+            return json.loads(encoded(previous["verified"]))
+        images = {}
+        for name in ("node", "generator"):
+            target = pin(value[name], 1024 * 1024 * 1024)
+            info = target.stat()
+            require(info.st_mode & 0o222 == 0, "S08_EXTENSION_IMMUTABLE_EXECUTABLE")
+            images[name] = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns,
+                            info.st_ctime_ns, info.st_mode, info.st_uid)
+        argv = [value["generator"]["path"], "__s08_operational_extension_verify", str(self.path), str(permit)]
+        result = subprocess.run(argv, cwd=ROOT, capture_output=True, timeout=120,
+                                env={**os.environ, "RAYON_NUM_THREADS": "2", "GOMAXPROCS": "1"})
+        require(result.returncode == 0 and not result.stderr and 0 < len(result.stdout) <= 65536,
+                "S08_EXTENSION_CHECKED_HELPER")
+        verified = json.loads(result.stdout, object_pairs_hook=pairs)
+        require(verified.get("status") == "VERIFIED_OPERATIONAL_EXTENSION_DATA"
+                and verified.get("permit_file_sha256") == value["permit"]["sha256_hex"]
+                and verified.get("native_directory") == str(self.path)
+                and verified.get("max_handovers") == 14 and verified.get("max_native_height") == 4608
+                and verified.get("monitor_max_height") == 4607
+                and verified.get("clock_started") is False and verified.get("writer_opened") is False
+                and verified.get("financial_authority") is False,
+                "S08_EXTENSION_CHECKED_BOUNDS")
+        self._s08_operational_selection = dict(path=path, sha256=expected_sha256,
+                                               value=value, images=images, verified=verified)
+        return json.loads(encoded(verified))
+
+    def s08_operational_environment(self) -> dict:
+        selected = getattr(self, "_s08_operational_selection", None)
+        if selected is None:
+            return {}
+        root = self.path.parent
+        require(digest(selected["path"]) == selected["sha256"], "S08_EXTENSION_SELECTION_CHANGED")
+        return {"CEC_SWAPS_S08_OPERATIONAL_EXTENSION": str(root / "s08-operational-extension-permit.json"),
+                "CEC_SWAPS_S08_OPERATIONAL_EXTENSION_SELECTION": str(selected["path"]),
+                "CEC_SWAPS_S08_OPERATIONAL_EXTENSION_CLOCK": str(root / "s08-operational-extension-started.json")}
 
     def _check_nam_supply_controller(self):
         """Bind reviewed current orchestration bytes separately from the original driver."""
@@ -1927,6 +2020,15 @@ class Run:
         return request(address, body, token=token, timeout=timeout)
 
     def binary(self, name: str) -> str:
+        selected = getattr(self, "_s08_operational_selection", None)
+        if selected is not None and name in ("node", "generator"):
+            row = selected["value"][name]
+            target = Path(row["path"])
+            info = target.stat()
+            require((info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns,
+                     info.st_ctime_ns, info.st_mode, info.st_uid) == selected["images"][name],
+                    "S08_EXTENSION_EXECUTABLE_CHANGED")
+            return str(target)
         application = getattr(self, "_s04_application_selection", None)
         if application is not None and name in ("generator", "node", "wallet", "driver"):
             row = application["value"]["roles"][name]
@@ -1960,6 +2062,9 @@ class Run:
         return str(self.path / self.manifest["binaries"][name]["file"])
 
     def binary_sha256(self, name: str) -> str:
+        if getattr(self, "_s08_operational_selection", None) is not None and name in ("node", "generator"):
+            self.binary(name)
+            return self._s08_operational_selection["value"][name]["sha256_hex"]
         application = getattr(self, "_s04_application_selection", None)
         if application is not None and name in ("generator", "node", "wallet", "driver"):
             return application["value"]["roles"][name]["sha256"]
@@ -2401,6 +2506,8 @@ class Run:
         name_log = f"{name}-{kind}-{uuid.uuid4().hex}.log"
         log_path = self.path / "logs" / name_log
         environment = os.environ.copy()
+        if kind == "node":
+            environment.update(self.s08_operational_environment())
         budget = self.manifest["resources"]
         environment.update(GOMAXPROCS=str(budget["engine_workers"]), RAYON_NUM_THREADS=str(budget["node_proof_threads"]))
         bench_path = node_bench_event_path(self.path, name, kind)
@@ -2710,7 +2817,9 @@ class Run:
             status = self.status()
             require(status["ready"], "ALL_VALIDATORS_MUST_BE_READY")
             height = min(node["health"]["height"] for node in status["nodes"])
-            require(1 <= height <= 4096, "FULL_HISTORY_HEIGHT_LIMIT")
+            maximum = (self._s08_operational_selection["verified"]["max_native_height"]
+                       if self._s08_operational_selection is not None else 4096)
+            require(1 <= height <= maximum, "FULL_HISTORY_HEIGHT_LIMIT")
             name = "verify-" + time.strftime("%Y%m%dT%H%M%S", time.gmtime()) + "-" + uuid.uuid4().hex[:8]
             evidence = self.path / "evidence" / name
             new_directory(evidence)

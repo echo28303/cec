@@ -378,6 +378,7 @@ pub(super) fn load_original_bytes(
         publication_serial: 0,
         native_upload: std::array::from_fn(|_| empty_upload()),
         native_copies: vec![],
+        coverage_cache: CoverageCache::default(),
         startup_pending: None,
         evidence_fault: controls::EvidenceFault::None,
         same_failure_domain: false,

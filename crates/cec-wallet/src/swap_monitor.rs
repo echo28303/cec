@@ -255,6 +255,23 @@ impl CompletionGrant {
         }
         Ok(())
     }
+    /// The one reviewed operational extension may raise only the original
+    /// monitor height. Every other retained-successor binding remains exact.
+    pub(crate) fn check_operational_successor(
+        &self,
+        previous: &Self,
+        permit: &cec_core::pndr_swaps_s08_extension::VerifiedOperationalExtension,
+    ) -> Result<()> {
+        if previous.bounds.max_height != 4095
+            || self.bounds.max_height != permit.monitor_max_height()
+            || self.authority.pair != permit.publication_pair_identity()
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        let mut same_height = self.clone();
+        same_height.bounds.max_height = previous.bounds.max_height;
+        same_height.check_retained_successor(previous)
+    }
     pub(crate) fn check_c1(&self, c1: &MonitorData) -> Result<()> {
         let previous = c1.successor.as_ref().ok_or(WalletError::RecoveryGuarded)?;
         if !self.valid()
@@ -323,6 +340,10 @@ pub(crate) struct MonitorData {
     /// Current time only for an independently checked exact retained outbox.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retained_completion: Option<CompletionGrant>,
+    /// Distinct append-only authority lineage; the old handover is retained.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operational_completion:
+        Option<crate::wallet_store::pndr_workflow_store::OperationalClaimCompletion>,
     pub mode: Mode,
     pub ticks: u32,
     pub next_due_unix: u64,
@@ -352,6 +373,7 @@ impl MonitorData {
             completion: None,
             recovery_completion: None,
             retained_completion: None,
+            operational_completion: None,
             mode: Mode::Enabled,
             ticks: 0,
             last_check_unix: None,
@@ -399,6 +421,36 @@ impl MonitorData {
                 self.recovery_completion
                     .as_ref()
                     .ok_or(WalletError::History)?,
+            )?;
+        }
+        if let Some(row) = &self.operational_completion {
+            let permit = row.checked_permit()?;
+            let claim = permit.original_claim();
+            let context = permit.original_context();
+            if self.native_command != claim.native_command
+                || self.policy.command != claim.command
+                || self.trade != claim.trade
+                || trade.escrow != claim.escrow
+                || trade.consumption != claim.consumption
+                || !permit.matches_context(
+                    self.policy.native.network,
+                    self.policy.native.configuration,
+                    self.policy.native.profile,
+                    self.policy.native.nam.genesis,
+                )
+                || self.policy.native.engine_genesis != context.engine_genesis_sha256
+                || self.policy.native.suite != context.suite
+                || self.policy.native.nam.bootstrap != context.nam.bootstrap
+                || self.policy.native.nam.proof != context.nam.proof
+                || self.policy.native.nam.policy != context.nam.policy
+            {
+                return Err(WalletError::History);
+            }
+            row.completion.check_operational_successor(
+                self.retained_completion
+                    .as_ref()
+                    .ok_or(WalletError::History)?,
+                &permit,
             )?;
         }
         let bounds = self.action_bounds();
@@ -449,6 +501,7 @@ impl MonitorData {
             && self.completion == other.completion
             && self.recovery_completion == other.recovery_completion
             && self.retained_completion == other.retained_completion
+            && self.operational_completion == other.operational_completion
     }
     pub(crate) fn check_original_operation(
         &self,
@@ -484,15 +537,19 @@ impl MonitorData {
         ))
     }
     pub(crate) fn action_bounds(&self) -> &Bounds {
-        self.retained_completion
+        self.operational_completion
             .as_ref()
-            .map(|grant| &grant.bounds)
+            .map(|row| &row.completion.bounds)
+            .or_else(|| self.retained_completion.as_ref().map(|grant| &grant.bounds))
             .or_else(|| self.recovery_completion.as_ref().map(|grant| &grant.bounds))
             .or_else(|| self.completion.as_ref().map(|grant| &grant.bounds))
             .or_else(|| self.successor.as_ref().map(|grant| &grant.bounds))
             .unwrap_or(&self.policy.bounds)
     }
     pub(crate) fn local_action_remaining(&self) -> Option<std::time::Duration> {
+        if let Some(row) = &self.operational_completion {
+            return row.completion.local_remaining();
+        }
         if let Some(grant) = &self.retained_completion {
             return grant.local_remaining();
         }

@@ -331,6 +331,9 @@ class Journey(base.Journey):
              'S04_ORIGINAL_PUBLIC_MEMBER_KEYS')
         return keys
 
+    def native_height_bounds(self):
+        return 4096,4095
+
     def fee_assemble(self,request):
         keys = self.financial_member_keys() if request['operation'] == 'manifest' else None
         value = super().fee_assemble(request)
@@ -340,7 +343,7 @@ class Journey(base.Journey):
                 need(len(members) == 4 and {row['cec_key_hex'] for row in members} == keys,
                      'S04_HANDOVER_EXACT_ORIGINAL_FOUR')
             reference = value['target_authority']['effective_height']-1
-            need(type(reference) is int and 0 < reference < 4096, 'S04_HANDOVER_REFERENCE')
+            need(type(reference) is int and 0 < reference < self.native_height_bounds()[0], 'S04_HANDOVER_REFERENCE')
             # Signed handover DATA uses no checkpoint history. Normal steps and
             # finality capture it outside the current financial-authority window.
             self.fee_height = reference
@@ -364,7 +367,7 @@ class Journey(base.Journey):
 
     def step(self,name,height=None,release=False,restore=False,completed_without_ready=False,**extra):
         target = max(1,self.height()-1) if height is None else height
-        need(0 < target < 4095, 'S04_FINITE_NATIVE_CUT')
+        need(0 < target < self.native_height_bounds()[1], 'S04_FINITE_NATIVE_CUT')
         self.until(self.height,lambda h:h>target,'S04_SIGNED_SUCCESSOR',seconds=240)
         self.history(target+1)
         self.start_recovery_history(target+1)
@@ -376,7 +379,7 @@ class Journey(base.Journey):
 
     def snapshot(self,name,owners=(0,1,2),height=None):
         root = base.ROOT
-        need(height is None or type(height) is int and 0 < height < 4095, 'S04_FINITE_NATIVE_CUT')
+        need(height is None or type(height) is int and 0 < height < self.native_height_bounds()[1], 'S04_FINITE_NATIVE_CUT')
         retained = [root/f's04-{name}-reopened-owner-{owner}-snapshot.json' for owner in owners]
         audits = [root/'results'/f'state-{name}-{owner}.json' for owner in owners]
         present = [os.path.lexists(p) for p in (*retained,*audits)]
@@ -395,7 +398,7 @@ class Journey(base.Journey):
             need(isinstance(row,dict) and isinstance(state,dict)
                  and state.get('disk_reopened') is True and state.get('trade_closure_audited') is True,
                  'S04_COMPLETED_SNAPSHOT_AUDIT')
-            need(type(row.get('height')) is int and 0 < row['height'] < 4095
+            need(type(row.get('height')) is int and 0 < row['height'] < self.native_height_bounds()[1]
                  and type(state.get('height')) is int and state['height'] == row['height']
                  and row.get('owner') == DEVICES[owner], 'S04_SNAPSHOT_AUDIT_OWNER_AND_CUT')
             need(height is None or row['height'] == height, 'S04_SNAPSHOT_EXPLICIT_CUT')

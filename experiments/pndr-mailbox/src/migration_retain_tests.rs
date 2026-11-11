@@ -144,7 +144,12 @@ fn fixture(
         initial_writer_generation: 1,
         initial_session: [11; 32],
     };
+    store.require_original_catalog_delivery()?;
     let credentials = store.enroll_migration(&enrollment, local_slot, profile)?;
+    assert_eq!(
+        store.require_original_catalog_delivery(),
+        Err(Error::Denied)
+    );
     let reserve = funded
         .permissions
         .iter()

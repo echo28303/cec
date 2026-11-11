@@ -4,6 +4,7 @@ use cec_core::pndr_arrangement::NativeAnchor;
 use cec_core::pndr_publication::{
     self as wire, Committed, Id, NativeBinding, Pair, Record, Snapshot, Statement,
 };
+use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File, OpenOptions},
     io::{Read, Write},
@@ -216,6 +217,99 @@ pub struct Authority {
     diagnostics: Mutex<Diagnostics>,
     // Authenticated arrangement DATA, not a maintenance-issued writer token.
     successor: Option<NativeAnchor>,
+    operational_extension: Option<cec_core::pndr_swaps_s08_extension::VerifiedOperationalExtension>,
+    operational_effect_clock: Option<cec_core::pndr_swaps_s08_extension::VerifiedOperationalClock>,
+}
+fn check_operational_extension_binding(
+    capacity: wire::Capacity,
+    original: &[u8; 160],
+    pair: Id,
+    extension: &cec_core::pndr_swaps_s08_extension::VerifiedOperationalExtension,
+) -> Result<()> {
+    if capacity != wire::Capacity::DposI5LocalV1
+        || extension.publication_pair_identity() != pair
+        || !extension.matches_context(
+            original[..32].try_into().map_err(|_| Error::Protocol)?,
+            original[32..64].try_into().map_err(|_| Error::Protocol)?,
+            original[64..96].try_into().map_err(|_| Error::Protocol)?,
+            original[96..128].try_into().map_err(|_| Error::Protocol)?,
+        )
+    {
+        return Err(Error::Protocol);
+    }
+    Ok(())
+}
+fn read_operational_effect_file(path: &Path, max: u64) -> Result<Vec<u8>> {
+    if path.canonicalize().map_err(|_| Error::Guarded)? != path {
+        return Err(Error::Permissions);
+    }
+    let mut file = OpenOptions::new()
+        .read(true)
+        .custom_flags(NOFOLLOW)
+        .open(path)
+        .map_err(|_| Error::Guarded)?;
+    let before = file.metadata().map_err(|_| Error::Io)?;
+    if !before.is_file()
+        || before.mode() & 0o077 != 0
+        || before.uid() != directory_owner(path)?
+        || before.len() > max
+    {
+        return Err(Error::Permissions);
+    }
+    let mut raw = Vec::new();
+    Read::by_ref(&mut file)
+        .take(max + 1)
+        .read_to_end(&mut raw)
+        .map_err(|_| Error::Io)?;
+    let after = file.metadata().map_err(|_| Error::Io)?;
+    if raw.len() as u64 != before.len()
+        || (
+            before.dev(),
+            before.ino(),
+            before.len(),
+            before.mtime(),
+            before.mtime_nsec(),
+        ) != (
+            after.dev(),
+            after.ino(),
+            after.len(),
+            after.mtime(),
+            after.mtime_nsec(),
+        )
+    {
+        return Err(Error::Guarded);
+    }
+    Ok(raw)
+}
+fn check_operational_effect_clock(
+    extension: Option<&cec_core::pndr_swaps_s08_extension::VerifiedOperationalExtension>,
+    clock: Option<&cec_core::pndr_swaps_s08_extension::VerifiedOperationalClock>,
+    root: &Path,
+) -> Result<()> {
+    let Some(extension) = extension else {
+        return if clock.is_none() {
+            Ok(())
+        } else {
+            Err(Error::Guarded)
+        };
+    };
+    let clock = clock.ok_or(Error::Guarded)?;
+    clock.check_live(extension).map_err(|_| Error::Guarded)?;
+    let permit =
+        read_operational_effect_file(&root.join("s08-operational-extension-permit.json"), 16384)?;
+    let selection = read_operational_effect_file(
+        &root.join("s08-operational-extension-selection.json"),
+        1 << 20,
+    )?;
+    let selected_clock =
+        read_operational_effect_file(&root.join("s08-operational-extension-started.json"), 16384)?;
+    if permit != extension.canonical_bytes()
+        || <Id>::from(Sha256::digest(&selection)) != clock.selection_digest()
+        || selected_clock != clock.canonical_bytes()
+    {
+        return Err(Error::Guarded);
+    }
+    clock.check_live(extension).map_err(|_| Error::Guarded)
 }
 impl Authority {
     /// The pair comes from original owner-authenticated enrollment; floors are
@@ -244,6 +338,8 @@ impl Authority {
             }),
             diagnostics: Mutex::new(Diagnostics::default()),
             successor: None,
+            operational_extension: None,
+            operational_effect_clock: None,
         })
     }
     /// Opt-in S13 activation uses an authenticated selected arrangement and a
@@ -342,6 +438,69 @@ impl Authority {
     /// Selected by the authenticated original pair; never by a transport hint.
     pub fn capacity(&self) -> wire::Capacity {
         self.pair.capacity
+    }
+    /// Checked operational DATA only. Enrollment, pair identity, marker and
+    /// service/generation budgets remain the original capacity. Native replay
+    /// separately requires the same activated permit in the selected ledger.
+    pub fn with_operational_extension(
+        mut self,
+        extension: cec_core::pndr_swaps_s08_extension::VerifiedOperationalExtension,
+    ) -> Result<Self> {
+        if self
+            .operational_extension
+            .as_ref()
+            .is_some_and(|old| old.identity() != extension.identity())
+        {
+            return Err(Error::Protocol);
+        }
+        check_operational_extension_binding(
+            self.capacity(),
+            &self.pair.original,
+            self.pair_identity()?,
+            &extension,
+        )?;
+        self.operational_extension = Some(extension);
+        Ok(self)
+    }
+    /// The static envelope remains usable for historical DATA without this
+    /// clock. New effects require the exact current files and fresh live time.
+    pub fn with_operational_effect_clock(
+        mut self,
+        clock: cec_core::pndr_swaps_s08_extension::VerifiedOperationalClock,
+    ) -> Result<Self> {
+        if self.operational_extension.is_none()
+            || self
+                .operational_effect_clock
+                .as_ref()
+                .is_some_and(|old| old != &clock)
+        {
+            return Err(Error::Guarded);
+        }
+        check_operational_effect_clock(
+            self.operational_extension.as_ref(),
+            Some(&clock),
+            Path::new(cec_core::pndr_swaps_s08_extension::RUN_ROOT),
+        )?;
+        self.operational_effect_clock = Some(clock);
+        Ok(self)
+    }
+    pub fn check_operational_effect(&self) -> Result<()> {
+        check_operational_effect_clock(
+            self.operational_extension.as_ref(),
+            self.operational_effect_clock.as_ref(),
+            Path::new(cec_core::pndr_swaps_s08_extension::RUN_ROOT),
+        )
+    }
+    pub fn operational_extension(
+        &self,
+    ) -> Option<&cec_core::pndr_swaps_s08_extension::VerifiedOperationalExtension> {
+        self.operational_extension.as_ref()
+    }
+    pub fn max_native_height(&self) -> u64 {
+        self.operational_extension.as_ref().map_or_else(
+            || self.capacity().max_native_height(),
+            |extension| extension.max_native_height(),
+        )
     }
     pub fn pair_identity(&self) -> Result<Id> {
         self.pair.identity().map_err(|_| Error::Protocol)
@@ -668,6 +827,7 @@ impl Authority {
         &self,
         intent: &cec_core::pndr_send_protection::EscapeIntent,
     ) -> Result<cec_core::pndr_send_protection::EscapeDecision> {
+        self.check_operational_effect()?;
         if intent.pair != self.pair_identity()?
             || intent.generation != self.generation
             || intent.session != self.session
@@ -685,6 +845,7 @@ impl Authority {
         if context.0 != intent.publication {
             return Err(Error::Stale);
         }
+        self.check_operational_effect()?;
         let raw = self.transport.escape(intent).inspect_err(|error| {
             let _ = writeln!(
                 std::io::stderr().lock(),
@@ -709,12 +870,14 @@ impl Authority {
         archive: &crate::pndr_archive::ProtectedArchive,
     ) -> Result<Committed> {
         let result = (|| {
+            self.check_operational_effect()?;
             archive.validate(
                 candidate,
                 &self.pair.original,
                 self.verifier.binary_identity(),
             )?;
             self.check_archive_admission(archive)?;
+            self.check_operational_effect()?;
             let committed = self.verified(self.transport.publish(
                 candidate,
                 archive.descriptor(),
@@ -783,9 +946,10 @@ impl Authority {
     }
     pub(crate) fn before_materialize(&self, candidate: &NativeBinding) -> Result<()> {
         let result = self
-            .transport
-            .before_materialize(candidate)
-            .and_then(|()| self.check_current(candidate.head));
+            .check_operational_effect()
+            .and_then(|()| self.transport.before_materialize(candidate))
+            .and_then(|()| self.check_current(candidate.head))
+            .and_then(|()| self.check_operational_effect());
         self.diagnostic_error(
             FailureStage::BeforeMaterialize,
             candidate.head,
@@ -804,6 +968,7 @@ impl Authority {
     ) -> Result<()> {
         let s = committed.statement();
         let result = (|| {
+            self.check_operational_effect()?;
             if s.pair != self.pair_identity()? || s.kind != wire::PUBLISH || s.native != *candidate
             {
                 return Err(Error::Protocol);
@@ -841,6 +1006,9 @@ impl Authority {
         result
     }
     fn attach_inner(&self, keyring: &Path, head: Id, allow_enroll: bool) -> Result<()> {
+        if allow_enroll {
+            self.check_operational_effect()?;
+        }
         let path = keyring.join(MARKER);
         let old = read_marker(&path)?;
         let epoch = self.marker_epoch()?;
@@ -882,6 +1050,7 @@ impl Authority {
             if read_marker(&path)?.as_deref() != old.as_deref() {
                 return Err(Error::Stale);
             }
+            self.check_operational_effect()?;
             replace_marker(&path, &self.marker_bytes(state.floors)?)?;
             state.marker = Some((path.clone(), epoch));
         }
@@ -909,6 +1078,9 @@ impl Authority {
         self.verify_existing(head)?;
         let mut state = self.state.lock().map_err(|_| Error::Guarded)?;
         let bytes = self.marker_bytes(state.floors)?;
+        if allow_enroll {
+            self.check_operational_effect()?;
+        }
         if old.is_some() {
             replace_marker(&path, &bytes)?;
         } else {
@@ -1154,6 +1326,183 @@ fn replace_marker(path: &Path, bytes: &[u8]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn operational_effect_clock_requires_live_current_files_but_not_for_historical_data() {
+        use cec_core::pndr_swaps_s08_extension::{
+            CLOCK_SCHEMA, DECISION_SHA256, RUN_ROOT, VerifiedOperationalExtension,
+            approved_permit_bytes,
+        };
+        use std::os::unix::fs::DirBuilderExt;
+        #[repr(C)]
+        struct Timespec {
+            seconds: std::os::raw::c_long,
+            nanos: std::os::raw::c_long,
+        }
+        unsafe extern "C" {
+            fn clock_gettime(
+                clock: std::os::raw::c_int,
+                time: *mut Timespec,
+            ) -> std::os::raw::c_int;
+        }
+        let mut time = Timespec {
+            seconds: 0,
+            nanos: 0,
+        };
+        assert_eq!(unsafe { clock_gettime(1, &mut time) }, 0);
+        let mono = time.seconds as u64 * 1_000_000_000 + time.nanos as u64;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap();
+        let unix = now.as_secs();
+        let permit =
+            VerifiedOperationalExtension::verify(&approved_permit_bytes().unwrap()).unwrap();
+        let root = std::env::temp_dir().join(format!(
+            "cec-operational-clock-{}-{}",
+            std::process::id(),
+            now.as_nanos()
+        ));
+        fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+        let root = root.canonicalize().unwrap();
+        let write = |name: &str, raw: &[u8]| {
+            let mut file = OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(root.join(name))
+                .unwrap();
+            file.write_all(raw).unwrap();
+            file.sync_all().unwrap();
+        };
+        let selection = b"immutable selected operational execution DATA";
+        let selection_id: Id = Sha256::digest(selection).into();
+        let boot = fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap();
+        let mut value = serde_json::json!({"schema":CLOCK_SCHEMA,"root":RUN_ROOT,"owner_decision_sha256":DECISION_SHA256,
+            "selection_sha256":hex::encode(selection_id),"permit_sha256":hex::encode(permit.permit_sha256()),"boot_id":boot.trim(),
+            "started_monotonic_ns":mono,"action_deadline_monotonic_ns":mono+8_400_000_000_000u64,"deadline_monotonic_ns":mono+9_000_000_000_000u64,
+            "start_unix":unix,"action_deadline_unix":unix+8400,"deadline_unix":unix+9000,"budget_seconds":9000,"cleanup_reserve_seconds":600});
+        let raw = cec_core::cj::encode(&value).unwrap();
+        let clock = permit.verify_live_clock(&raw, selection_id).unwrap();
+        write(
+            "s08-operational-extension-permit.json",
+            permit.canonical_bytes(),
+        );
+        write("s08-operational-extension-selection.json", selection);
+        write("s08-operational-extension-started.json", &raw);
+        assert_eq!(check_operational_effect_clock(None, None, &root), Ok(()));
+        assert_eq!(
+            check_operational_effect_clock(Some(&permit), None, &root),
+            Err(Error::Guarded)
+        );
+        check_operational_effect_clock(Some(&permit), Some(&clock), &root).unwrap();
+        write(
+            "s08-operational-extension-selection.json",
+            b"crossed selected execution",
+        );
+        assert_eq!(
+            check_operational_effect_clock(Some(&permit), Some(&clock), &root),
+            Err(Error::Guarded)
+        );
+        write("s08-operational-extension-selection.json", selection);
+        write("s08-operational-extension-started.json", b"crossed clock");
+        assert_eq!(
+            check_operational_effect_clock(Some(&permit), Some(&clock), &root),
+            Err(Error::Guarded)
+        );
+        write("s08-operational-extension-started.json", &raw);
+        write("s08-operational-extension-permit.json", b"crossed permit");
+        assert_eq!(
+            check_operational_effect_clock(Some(&permit), Some(&clock), &root),
+            Err(Error::Guarded)
+        );
+        write(
+            "s08-operational-extension-permit.json",
+            permit.canonical_bytes(),
+        );
+        value["started_monotonic_ns"] = mono.saturating_sub(9_001_000_000_000).into();
+        let start = value["started_monotonic_ns"].as_u64().unwrap();
+        value["action_deadline_monotonic_ns"] = (start + 8_400_000_000_000u64).into();
+        value["deadline_monotonic_ns"] = (start + 9_000_000_000_000u64).into();
+        value["start_unix"] = (unix - 9001).into();
+        value["action_deadline_unix"] = (unix - 601).into();
+        value["deadline_unix"] = (unix - 1).into();
+        let expired = cec_core::cj::encode(&value).unwrap();
+        let historical_clock = permit.verify_clock_binding(&expired, selection_id).unwrap();
+        write("s08-operational-extension-started.json", &expired);
+        assert_eq!(
+            check_operational_effect_clock(Some(&permit), Some(&historical_clock), &root),
+            Err(Error::Guarded)
+        );
+        // Static envelope DATA does not acquire a clock dependency on reopen.
+        assert_eq!(
+            VerifiedOperationalExtension::verify(permit.canonical_bytes()).unwrap(),
+            permit
+        );
+        assert_eq!(permit.max_native_height(), 4608);
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn operational_height_envelope_requires_exact_original_publication_context() {
+        use cec_core::pndr_swaps_s08_extension::{
+            VerifiedOperationalExtension, approved_permit_bytes,
+        };
+        let extension =
+            VerifiedOperationalExtension::verify(&approved_permit_bytes().unwrap()).unwrap();
+        let context = extension.original_context();
+        let mut original = [0u8; 160];
+        for (slot, value) in original[..128].chunks_exact_mut(32).zip([
+            context.network,
+            context.config,
+            context.profile,
+            context.genesis,
+        ]) {
+            slot.copy_from_slice(&value);
+        }
+        let pair = extension.publication_pair_identity();
+        check_operational_extension_binding(
+            wire::Capacity::DposI5LocalV1,
+            &original,
+            pair,
+            &extension,
+        )
+        .unwrap();
+        assert_eq!(extension.max_native_height(), 4608);
+        assert_eq!(wire::Capacity::DposI5LocalV1.max_native_height(), 4096);
+        assert_eq!(
+            check_operational_extension_binding(
+                wire::Capacity::S28LocalV1,
+                &original,
+                pair,
+                &extension
+            ),
+            Err(Error::Protocol)
+        );
+        let mut crossed_pair = pair;
+        crossed_pair[0] ^= 1;
+        assert_eq!(
+            check_operational_extension_binding(
+                wire::Capacity::DposI5LocalV1,
+                &original,
+                crossed_pair,
+                &extension
+            ),
+            Err(Error::Protocol)
+        );
+        for at in [0, 32, 64, 96] {
+            let mut crossed = original;
+            crossed[at] ^= 1;
+            assert_eq!(
+                check_operational_extension_binding(
+                    wire::Capacity::DposI5LocalV1,
+                    &crossed,
+                    pair,
+                    &extension
+                ),
+                Err(Error::Protocol)
+            );
+        }
+    }
     #[test]
     fn unavailable_never_masks_a_peer_observation_refusal() {
         let mut unavailable = None;

@@ -385,6 +385,8 @@ async fn networks(
             metrics_authorization: "Bearer local-component-unused".into(),
             run_id: template.run_id.clone(),
             provenance: health::provenance()?,
+            #[cfg(feature = "pndr-local-network-candidate")]
+            operational_launch: None,
             database: configs[i].database.clone(),
             minimum_free_disk_bytes: 1,
             anchor_sync: crate::anchor_sync::Shared::new()?,
