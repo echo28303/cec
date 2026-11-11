@@ -768,6 +768,9 @@ pub(crate) struct NativeRecoveryState {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub operational_completion:
         Option<crate::wallet_store::pndr_workflow_store::OperationalClaimCompletion>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operational_effect_lease:
+        Option<crate::wallet_store::pndr_workflow_store::OperationalEffectLease>,
     pub bitcoin_approval: Option<BitcoinApprovalData>,
     pub bitcoin_reservations: Vec<BitcoinReservationData>,
     pub funding: Vec<FundingData>,
@@ -1107,6 +1110,13 @@ impl NativeRecoveryState {
                 return Err(WalletError::History);
             }
         }
+        if let Some(lease) = &self.operational_effect_lease {
+            lease.check_base(
+                self.operational_completion
+                    .as_ref()
+                    .ok_or(WalletError::History)?,
+            )?;
+        }
         if [
             &self.monitor_enrollment,
             &self.monitor,
@@ -1122,6 +1132,10 @@ impl NativeRecoveryState {
                 .operational_completion
                 .as_ref()
                 .is_some_and(|row| self.operational_completion.as_ref() != Some(row))
+                || monitor
+                    .operational_effect_lease
+                    .as_ref()
+                    .is_some_and(|row| self.operational_effect_lease.as_ref() != Some(row))
         }) {
             return Err(WalletError::History);
         }
@@ -2088,6 +2102,18 @@ impl WalletStore {
         if operational != snapshot.operational_completion {
             return Err(WalletError::History);
         }
+        let lease = match snapshot
+            .monitor_successor
+            .as_ref()
+            .or(snapshot.monitor.as_ref())
+        {
+            Some(row) => self.pndr_swap_operational_effect_lease(&row.native_command)?,
+            None => None,
+        };
+        if lease != snapshot.operational_effect_lease {
+            return Err(WalletError::History);
+        }
+
         let completion = self.swap_monitor_completion(&snapshot.trade.id)?;
         let completion_enrollment: Option<crate::swap_monitor::MonitorData> =
             self.optional(&key(MONITOR_COMPLETION, &snapshot.trade.id))?;
@@ -2389,6 +2415,10 @@ impl WalletStore {
             Some(row) => self.pndr_swap_operational_completion(&row.native_command)?,
             None => None,
         };
+        let operational_effect_lease = match monitor_successor.as_ref().or(monitor.as_ref()) {
+            Some(row) => self.pndr_swap_operational_effect_lease(&row.native_command)?,
+            None => None,
+        };
         let monitor_completion_enrollment = self.optional(&key(MONITOR_COMPLETION, &trade.id))?;
         let public_preimage = match monitor_successor.as_ref().or(monitor.as_ref()) {
             Some(monitor) => self.swap_public_preimage(&monitor.native_command)?,
@@ -2490,6 +2520,7 @@ impl WalletStore {
             protected_release_completion,
             protected_handover_completion,
             operational_completion,
+            operational_effect_lease,
             bitcoin_approval,
             bitcoin_reservations,
             funding,
@@ -3694,9 +3725,14 @@ pub(crate) fn swap_monitor_data(
     if row
         .as_ref()
         .and_then(|row| {
-            row.operational_completion
+            row.operational_effect_lease
                 .as_ref()
                 .map(|row| &row.completion)
+                .or_else(|| {
+                    row.operational_completion
+                        .as_ref()
+                        .map(|row| &row.completion)
+                })
                 .or(row.retained_completion.as_ref())
                 .or(row.recovery_completion.as_ref())
         })

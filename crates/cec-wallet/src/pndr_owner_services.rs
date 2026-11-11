@@ -2482,10 +2482,7 @@ impl PndrOwnerServices {
         adoption
             .check_current()
             .map_err(|_| WalletError::Artifact)?;
-        let selection_raw = read(
-            &root.join("s08-operational-extension-selection-r4.json"),
-            262144,
-        )?;
+        let selection_raw = read(selected.selection_path(), 262144)?;
         if <Id>::from(Sha256::digest(selection_raw.as_slice())) != selected.selection_digest()? {
             return Err(WalletError::Artifact);
         }
@@ -2494,7 +2491,7 @@ impl PndrOwnerServices {
         let roles_pin: crate::pndr_owner_runtime::PinnedFile =
             serde_json::from_value(selection["roles"].clone())
                 .map_err(|_| WalletError::Artifact)?;
-        if roles_pin.path != root.join("s08-operational-extension-roles-r4.json") {
+        if roles_pin.path != selected.roles_path() {
             return Err(WalletError::Artifact);
         }
         let roles_raw = roles_pin

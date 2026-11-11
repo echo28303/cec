@@ -8,6 +8,15 @@ pub const RUN_ROOT: &str =
     "/media/echo/WD4TB1/privacy_coin/cec_subagents/swaps-s01-source/.local/CEC-SWAPS/S08/r2";
 pub const SCHEMA: &str = "cec-swaps-s08-operational-extension-permit-v1";
 pub const CLOCK_SCHEMA: &str = "cec-swaps-s08-operational-extension-clock-v2";
+pub const CLOCK_LEASE_SCHEMA: &str = "cec-swaps-s08-operational-extension-clock-v3";
+pub const EFFECT_CLOCK_SCHEMA: &str = CLOCK_LEASE_SCHEMA;
+pub const EFFECT_MASTER_SHA256: &str =
+    "6238f3002190fa2006536d3a7564e21f0b50c131b7ea62a70ab1eff5fc9d2da9";
+pub const EFFECT_CHECKPOINT_HEIGHT: u64 = 3951;
+pub const EFFECT_CHECKPOINT_BLOCK_HEX: &str =
+    "1f0b77d4e2d53104b03e500c1918b3feff4052517f9bda0c4d946c574028a345";
+pub const EFFECT_CHECKPOINT_STATE_HEX: &str =
+    "877312c1308d723211ec55361762914441e2a2f75ad38f3dc49b2e234e863ca4";
 pub const ACTIVATION_HEIGHT: u64 = 3826;
 pub const PRIOR_HANDOVERS: u8 = 8;
 pub const MAX_HANDOVERS: u8 = 14;
@@ -30,6 +39,20 @@ pub struct Anchor {
     pub block_hash: Id,
     pub header_app_hash: Id,
     pub state_hash: Id,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OperationalCheckpoint {
+    pub height: u64,
+    pub block_hash: Id,
+    pub state_hash: Id,
+}
+/// Checked-clock metadata. These fields alone grant no effect authority.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OperationalEffectLeaseBinding {
+    pub master_authorization_sha256: Id,
+    pub run_ordinal: u8,
+    pub predecessor_clock_sha256: Id,
+    pub checkpoint: OperationalCheckpoint,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct OriginalNamContext {
@@ -371,70 +394,96 @@ impl VerifiedOperationalExtension {
         raw: &[u8],
         selection: Id,
     ) -> Result<VerifiedOperationalClock> {
-        self.check_clock_binding(raw, selection)?;
+        let effect_lease = self.check_clock_binding(raw, selection)?;
         Ok(VerifiedOperationalClock {
             raw: raw.to_vec(),
             selection,
             permit: self.identity,
+            effect_lease,
         })
     }
-    fn check_clock_binding(&self, raw: &[u8], selection: Id) -> Result<()> {
+    fn check_clock_binding(
+        &self,
+        raw: &[u8],
+        selection: Id,
+    ) -> Result<Option<OperationalEffectLeaseBinding>> {
         let v = cj::parse_unique(raw, MAX_PERMIT_BYTES)?;
-        cj::exact_fields(
-            &v,
-            &[
-                "schema",
-                "root",
-                "owner_decision_sha256",
-                "time_owner_decision_sha256",
-                "selection_sha256",
-                "permit_sha256",
-                "boot_id",
-                "started_monotonic_ns",
-                "action_deadline_monotonic_ns",
-                "deadline_monotonic_ns",
-                "start_unix",
-                "action_deadline_unix",
-                "deadline_unix",
-                "budget_seconds",
-                "cleanup_reserve_seconds",
-            ],
-        )?;
+        let effect = v["schema"] == EFFECT_CLOCK_SCHEMA;
+        let mut fields = vec![
+            "schema",
+            "root",
+            "owner_decision_sha256",
+            "time_owner_decision_sha256",
+            "selection_sha256",
+            "permit_sha256",
+            "boot_id",
+            "started_monotonic_ns",
+            "action_deadline_monotonic_ns",
+            "deadline_monotonic_ns",
+            "start_unix",
+            "action_deadline_unix",
+            "deadline_unix",
+            "budget_seconds",
+            "cleanup_reserve_seconds",
+        ];
+        if effect {
+            fields.extend([
+                "master_authorization_sha256",
+                "run_ordinal",
+                "predecessor_clock_sha256",
+                "checkpoint_height",
+                "checkpoint_block_hash_hex",
+                "checkpoint_state_hash_hex",
+            ]);
+        }
+        cj::exact_fields(&v, &fields)?;
         let n = |k: &str| v[k].as_u64().ok_or(Error::InvalidAuthorization);
-        // The host admits this distinct time grant before creating the clock.
-        // Its digest remains bound through every native clock lease.
-        id(v["time_owner_decision_sha256"]
-            .as_str()
-            .ok_or(Error::InvalidAuthorization)?)?;
+        let i = |k: &str| id(v[k].as_str().ok_or(Error::InvalidAuthorization)?);
+        i("time_owner_decision_sha256")?;
+        let (budget, action) = if effect { (10800, 10200) } else { (9000, 8400) };
         if selection == [0; 32]
-            || v["schema"] != CLOCK_SCHEMA
+            || (!effect && v["schema"] != CLOCK_SCHEMA)
             || v["root"] != RUN_ROOT
             || v["permit_sha256"] != hex::encode(self.permit_sha256())
             || v["selection_sha256"] != hex::encode(selection)
             || v["owner_decision_sha256"] != DECISION_SHA256
-            || n("budget_seconds")? != 9000
+            || n("budget_seconds")? != budget
             || n("cleanup_reserve_seconds")? != 600
+            || n("started_monotonic_ns")?.checked_add(action * 1_000_000_000)
+                != Some(n("action_deadline_monotonic_ns")?)
+            || n("started_monotonic_ns")?.checked_add(budget * 1_000_000_000)
+                != Some(n("deadline_monotonic_ns")?)
+            || n("start_unix")?.checked_add(action) != Some(n("action_deadline_unix")?)
+            || n("start_unix")?.checked_add(budget) != Some(n("deadline_unix")?)
+            || v["boot_id"].as_str().is_none_or(|s| s.is_empty())
         {
             return Err(Error::InvalidAuthorization);
         }
-        let start = n("started_monotonic_ns")?;
-        let action = n("action_deadline_monotonic_ns")?;
-        let total = n("deadline_monotonic_ns")?;
-        let unix = n("start_unix")?;
-        if start.checked_add(8_400_000_000_000) != Some(action)
-            || start.checked_add(9_000_000_000_000) != Some(total)
-            || unix.checked_add(8400) != Some(n("action_deadline_unix")?)
-            || unix.checked_add(9000) != Some(n("deadline_unix")?)
+        if !effect {
+            return Ok(None);
+        }
+        if v["master_authorization_sha256"] != EFFECT_MASTER_SHA256
+            || n("checkpoint_height")? != EFFECT_CHECKPOINT_HEIGHT
+            || v["checkpoint_block_hash_hex"] != EFFECT_CHECKPOINT_BLOCK_HEX
+            || v["checkpoint_state_hash_hex"] != EFFECT_CHECKPOINT_STATE_HEX
+            || n("run_ordinal")? != 2
+            || !(ACTIVATION_HEIGHT..=MAX_NATIVE_HEIGHT).contains(&n("checkpoint_height")?)
         {
             return Err(Error::InvalidAuthorization);
         }
-        if v["boot_id"].as_str().is_none_or(|s| s.is_empty()) {
-            return Err(Error::InvalidAuthorization);
-        }
-        Ok(())
+        Ok(Some(OperationalEffectLeaseBinding {
+            master_authorization_sha256: i("master_authorization_sha256")?,
+            run_ordinal: 2,
+            predecessor_clock_sha256: i("predecessor_clock_sha256")?,
+            checkpoint: OperationalCheckpoint {
+                height: n("checkpoint_height")?,
+                block_hash: i("checkpoint_block_hash_hex")?,
+                state_hash: i("checkpoint_state_hash_hex")?,
+            },
+        }))
     }
     pub fn check_live_clock(&self, raw: &[u8], selection: Id) -> Result<()> {
-        self.check_clock_binding(raw, selection)?;
+        let effect = self.check_clock_binding(raw, selection)?.is_some();
         let v = cj::parse_unique(raw, MAX_PERMIT_BYTES)?;
         let n = |k: &str| v[k].as_u64().ok_or(Error::InvalidAuthorization);
         let (now, mono, boot) = live_now()?;
@@ -443,6 +492,10 @@ impl VerifiedOperationalExtension {
             || now >= n("action_deadline_unix")?
             || mono < n("started_monotonic_ns")?
             || mono >= n("action_deadline_monotonic_ns")?
+            || (effect
+                && (mono.saturating_sub(n("started_monotonic_ns")?) / 1_000_000_000)
+                    .abs_diff(now.saturating_sub(n("start_unix")?))
+                    > 2)
         {
             return Err(Error::InvalidAuthorization);
         }
@@ -456,6 +509,7 @@ pub struct VerifiedOperationalClock {
     raw: Vec<u8>,
     selection: Id,
     permit: Id,
+    effect_lease: Option<OperationalEffectLeaseBinding>,
 }
 impl VerifiedOperationalClock {
     pub fn check_live(&self, permit: &VerifiedOperationalExtension) -> Result<()> {
@@ -466,6 +520,33 @@ impl VerifiedOperationalClock {
     }
     pub fn canonical_bytes(&self) -> &[u8] {
         &self.raw
+    }
+    pub fn clock_sha256(&self) -> Id {
+        Sha256::digest(&self.raw).into()
+    }
+    pub fn effect_lease(&self) -> Option<OperationalEffectLeaseBinding> {
+        self.effect_lease
+    }
+    /// No temporal check of the retained predecessor is made here.
+    pub fn check_successor_of(&self, prior: &Self) -> Result<()> {
+        let binding = self.effect_lease.ok_or(Error::InvalidAuthorization)?;
+        if prior.effect_lease.is_some()
+            || self.permit != prior.permit
+            || binding.predecessor_clock_sha256 != prior.clock_sha256()
+            || self.selection == prior.selection
+        {
+            return Err(Error::InvalidAuthorization);
+        }
+        let old = cj::parse_unique(&prior.raw, MAX_PERMIT_BYTES)?;
+        let new = cj::parse_unique(&self.raw, MAX_PERMIT_BYTES)?;
+        let n = |v: &serde_json::Value, k: &str| v[k].as_u64().ok_or(Error::InvalidAuthorization);
+        if n(&new, "start_unix")? <= n(&old, "start_unix")?
+            || (old["boot_id"] == new["boot_id"]
+                && n(&new, "started_monotonic_ns")? <= n(&old, "started_monotonic_ns")?)
+        {
+            return Err(Error::InvalidAuthorization);
+        }
+        Ok(())
     }
     pub fn selection_digest(&self) -> Id {
         self.selection
@@ -580,7 +661,7 @@ impl VerifiedOperationalTailParticipant {
 }
 
 pub const READER_ADOPTION_SCHEMA: &str = "cec-swaps-s08-operational-reader-adoption-v1";
-pub const READER_ADOPTION_FILE: &str = "s08-operational-extension-reader-adoption-r4.json";
+pub const READER_ADOPTION_FILE: &str = "s08-operational-extension-reader-adoption-r5.json";
 pub const READER_ADOPTION_SCOPE: &str = "READER_IMPLEMENTATION_ONLY_FOR_APPROVED_EXTENSION";
 pub const READER_ADOPTION_BASIS: &str =
     "EXISTING_STANDING_COMPLETION_GRANT_AND_APPROVED_OPERATIONAL_EXTENSION";
@@ -695,7 +776,7 @@ impl VerifiedReaderAdoption {
     pub fn check_current(&self) -> Result<()> {
         use std::path::Path;
         let root = Path::new(RUN_ROOT);
-        let selection_path = root.join("s08-operational-extension-selection-r4.json");
+        let selection_path = root.join("s08-operational-extension-selection-r5.json");
         let permit_path = root.join("s08-operational-extension-permit.json");
         if std::env::var_os("CEC_SWAPS_S08_OPERATIONAL_EXTENSION_SELECTION").as_deref()
             != Some(selection_path.as_os_str())
@@ -733,7 +814,7 @@ impl VerifiedReaderAdoption {
         let roles = cj::parse_unique(
             &reader_pin(
                 &selection["roles"],
-                &root.join("s08-operational-extension-roles-r4.json"),
+                &root.join("s08-operational-extension-roles-r5.json"),
                 1 << 20,
             )?,
             1 << 20,
@@ -960,6 +1041,79 @@ mod tests {
         assert!(VerifiedReaderAdoption::verify(duplicate.as_bytes(), &extension).is_err());
         assert_eq!(approved_permit_bytes().unwrap(), approved);
     }
+    #[test]
+    fn s08_operational_effect_lease_clock_keeps_expired_predecessor_and_fixed_run_two() {
+        let permit =
+            VerifiedOperationalExtension::verify(&approved_permit_bytes().unwrap()).unwrap();
+        let (unix, mono, boot) = live_now().unwrap();
+        let old_selection = [42; 32];
+        let selection = [45; 32];
+        let old = serde_json::json!({"schema":CLOCK_SCHEMA,"root":RUN_ROOT,"owner_decision_sha256":DECISION_SHA256,
+            "time_owner_decision_sha256":hex::encode([43;32]),"selection_sha256":hex::encode(old_selection),"permit_sha256":hex::encode(permit.permit_sha256()),"boot_id":boot,
+            "started_monotonic_ns":1,"action_deadline_monotonic_ns":8_400_000_000_001u64,"deadline_monotonic_ns":9_000_000_000_001u64,
+            "start_unix":unix-21601,"action_deadline_unix":unix-13201,"deadline_unix":unix-12601,"budget_seconds":9000,"cleanup_reserve_seconds":600});
+        let old = permit
+            .verify_clock_binding(&cj::encode(&old).unwrap(), old_selection)
+            .unwrap();
+        assert!(old.check_live(&permit).is_err());
+        let mut next = serde_json::json!({"schema":CLOCK_LEASE_SCHEMA,"root":RUN_ROOT,"owner_decision_sha256":DECISION_SHA256,
+            "time_owner_decision_sha256":hex::encode([44;32]),"selection_sha256":hex::encode(selection),"permit_sha256":hex::encode(permit.permit_sha256()),"boot_id":boot,
+            "started_monotonic_ns":mono,"action_deadline_monotonic_ns":mono+10_200_000_000_000u64,"deadline_monotonic_ns":mono+10_800_000_000_000u64,
+            "start_unix":unix,"action_deadline_unix":unix+10200,"deadline_unix":unix+10800,"budget_seconds":10800,"cleanup_reserve_seconds":600,
+            "master_authorization_sha256":EFFECT_MASTER_SHA256,"run_ordinal":2,"predecessor_clock_sha256":hex::encode(old.clock_sha256()),
+            "checkpoint_height":EFFECT_CHECKPOINT_HEIGHT,"checkpoint_block_hash_hex":EFFECT_CHECKPOINT_BLOCK_HEX,"checkpoint_state_hash_hex":EFFECT_CHECKPOINT_STATE_HEX});
+        let checked = permit
+            .verify_live_clock(&cj::encode(&next).unwrap(), selection)
+            .unwrap();
+        checked.check_successor_of(&old).unwrap();
+        assert!(checked.check_successor_of(&checked).is_err());
+        for (key, value) in [
+            ("run_ordinal", serde_json::json!(3)),
+            (
+                "master_authorization_sha256",
+                serde_json::json!(hex::encode([9; 32])),
+            ),
+            (
+                "checkpoint_state_hash_hex",
+                serde_json::json!(hex::encode([9; 32])),
+            ),
+            ("budget_seconds", serde_json::json!(9000)),
+        ] {
+            let mut crossed = next.clone();
+            crossed[key] = value;
+            assert!(
+                permit
+                    .verify_clock_binding(&cj::encode(&crossed).unwrap(), selection)
+                    .is_err()
+            );
+        }
+        let mut crossed = next.clone();
+        crossed["predecessor_clock_sha256"] = hex::encode([9; 32]).into();
+        assert!(
+            permit
+                .verify_clock_binding(&cj::encode(&crossed).unwrap(), selection)
+                .unwrap()
+                .check_successor_of(&old)
+                .is_err()
+        );
+        assert!(
+            permit
+                .verify_clock_binding(&cj::encode(&next).unwrap(), [9; 32])
+                .is_err()
+        );
+        next["started_monotonic_ns"] = 2.into();
+        next["action_deadline_monotonic_ns"] = 10_200_000_000_002u64.into();
+        next["deadline_monotonic_ns"] = 10_800_000_000_002u64.into();
+        next["start_unix"] = (unix - 10801).into();
+        next["action_deadline_unix"] = (unix - 601).into();
+        next["deadline_unix"] = (unix - 1).into();
+        let expired = permit
+            .verify_clock_binding(&cj::encode(&next).unwrap(), selection)
+            .unwrap();
+        expired.check_successor_of(&old).unwrap();
+        assert!(expired.check_live(&permit).is_err());
+    }
+
     #[test]
     fn s08_operational_extension_strict_permit_and_live_clock() {
         let raw = approved_permit_bytes().unwrap();

@@ -284,11 +284,16 @@ async fn control_for_profile(
         Action::Status {} => node.read(move |node| {
             let status = node.writer.financial_handover_status().map_err(error::store)?;
             let extension = node.writer.operational_extension().map_err(error::store)?;
+            let effect_lease = node.writer.operational_effect_clock().map_err(error::store)?.and_then(|clock| clock.effect_lease().map(|lease| json!({
+                "clock_sha256_hex":hex::encode(clock.clock_sha256()),"selection_sha256_hex":hex::encode(clock.selection_digest()),
+                "run_ordinal":lease.run_ordinal,"master_authorization_sha256":hex::encode(lease.master_authorization_sha256),
+                "predecessor_clock_sha256":hex::encode(lease.predecessor_clock_sha256),"checkpoint_height":lease.checkpoint.height,
+                "checkpoint_block_hash_hex":hex::encode(lease.checkpoint.block_hash),"checkpoint_state_hash_hex":hex::encode(lease.checkpoint.state_hash)})));
             let operational_extension = extension.as_ref().map(|extension| json!({
                 "permit_digest_hex":hex::encode(extension.identity()),
                 "max_handovers":extension.max_handovers(),
                 "max_native_height":extension.max_native_height(),
-                "monitor_max_height":extension.monitor_max_height()}));
+                "monitor_max_height":extension.monitor_max_height(),"effect_lease":effect_lease}));
             let pending = node.writer.pending_financial_transition().map_err(error::store)?;
             let pending_transition_b64 = pending.as_ref().map(|t| t.encode().map(|raw| cec_api::encode(&raw))).transpose().map_err(error::core)?;
             let pending_transition_id_hex = pending.as_ref().map(|t| t.id().map(hex::encode)).transpose().map_err(error::core)?;

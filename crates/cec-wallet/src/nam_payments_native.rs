@@ -3638,13 +3638,13 @@ fn swaps_s08_operational_selection(
             && Path::new(&permit_path) == root.join("s08-operational-extension-permit.json")
             && std::env::var_os("CEC_SWAPS_S08_OPERATIONAL_EXTENSION_SELECTION").as_deref()
                 == Some(
-                    root.join("s08-operational-extension-selection-r4.json")
+                    root.join("s08-operational-extension-selection-r5.json")
                         .as_os_str(),
                 ),
         "S08_EXTENSION_EXACT_SELECTION",
     )?;
     let raw = read(
-        &root.join("s08-operational-extension-selection-r4.json"),
+        &root.join("s08-operational-extension-selection-r5.json"),
         1 << 20,
     )?;
     let selected = ck(
@@ -4797,14 +4797,14 @@ impl Run {
                         && std::env::var_os("CEC_SWAPS_S08_OPERATIONAL_EXTENSION_CLOCK").as_deref()
                             == Some(
                                 self.root
-                                    .join("s08-operational-extension-started-r4.json")
+                                    .join("s08-operational-extension-started-r5.json")
                                     .as_os_str(),
                             ),
                     "S08_EXTENSION_CONTINUE_SELECTED",
                 )?;
                 let path = self
                     .root
-                    .join("restored/bob/swap-s08-operational-extension.json");
+                    .join("restored/bob/swap-s08-operational-effect-lease-r5.json");
                 // The metadata-only initial query precedes publication. The
                 // ordinary Continue caller recomputes config after that write.
                 if path.exists() {
@@ -10134,12 +10134,230 @@ fn swaps_s08_c1_native_ready_keeps_original_parent_and_bounds() {
     }
 }
 
+// Operational scheduling cannot fall back to any older clock family, even
+// when only a selection/clock variable survived the launcher environment.
+fn native_ready_swaps_s08_operational_env(
+    names: impl IntoIterator<Item = std::ffi::OsString>,
+) -> Check<bool> {
+    let expected = [
+        "CEC_SWAPS_S08_OPERATIONAL_EXTENSION",
+        "CEC_SWAPS_S08_OPERATIONAL_EXTENSION_SELECTION",
+        "CEC_SWAPS_S08_OPERATIONAL_EXTENSION_CLOCK",
+    ];
+    let mut present = [false; 3];
+    let mut operational = false;
+    let mut mixed = false;
+    for name in names {
+        let name = name.to_string_lossy();
+        if name.starts_with("CEC_SWAPS_S08_OPERATIONAL_EXTENSION") {
+            operational = true;
+            if let Some(index) = expected.iter().position(|expected| *expected == name) {
+                present[index] = true;
+            } else {
+                mixed = true;
+            }
+        }
+        mixed |= [
+            "CEC_SWAPS_S08_C1_",
+            "CEC_SWAPS_S08_C2_",
+            "CEC_SWAPS_S08_C2R_",
+            "CEC_SWAPS_S08_UNIT2_",
+            "CEC_SWAPS_S08_UNIT3_",
+            "CEC_SWAPS_S08_UNIT4_",
+            "CEC_SWAPS_S08_STARTUP_REISSUE_",
+            "CEC_SWAPS_S08_RETAINED_COMPLETION_",
+            "CEC_SWAPS_S08_PROTECTED_",
+            "CEC_W03_S07_CONTINUATION",
+        ]
+        .iter()
+        .any(|prefix| name.starts_with(prefix));
+    }
+    need(
+        !operational || (present.into_iter().all(|present| present) && !mixed),
+        "S08_OPERATIONAL_NATIVE_READY_ENVIRONMENT",
+    )?;
+    Ok(operational)
+}
+
+fn native_ready_swaps_s08_operational_parent(
+    marker: &Value,
+    permit: &cec_core::pndr_swaps_s08_extension::VerifiedOperationalExtension,
+    clock: &cec_core::pndr_swaps_s08_extension::VerifiedOperationalClock,
+    now: u128,
+    end: u128,
+    phase: u128,
+) -> Check<bool> {
+    ck(
+        clock.check_live(permit),
+        "S08_OPERATIONAL_NATIVE_READY_LIVE_CLOCK",
+    )?;
+    // Read bounds only from the already verified typed clock, never a legacy
+    // expected object or an unchecked environment-provided numeric allowance.
+    let bounds: Value = ck(
+        serde_json::from_slice(clock.canonical_bytes()),
+        "S08_OPERATIONAL_NATIVE_READY_CLOCK",
+    )?;
+    let start = bounds["started_monotonic_ns"]
+        .as_u64()
+        .ok_or("S08_OPERATIONAL_NATIVE_READY_CLOCK")? as u128;
+    let action = bounds["action_deadline_monotonic_ns"]
+        .as_u64()
+        .ok_or("S08_OPERATIONAL_NATIVE_READY_CLOCK")? as u128;
+    Ok(marker["schema"] == "cec-swaps-s08-device-loss-v1"
+        && marker["original_owner_processes_stopped"] == true
+        && marker["original_private_sources_excluded"] == true
+        && marker["original_deadline"]["schema"] == "cec-swaps-s08-parent-v1"
+        && start <= now
+        && now < end
+        && end <= phase
+        && phase <= action)
+}
+
+#[test]
+fn swaps_s08_operational_native_ready_requires_complete_unmixed_environment() {
+    let family = [
+        "CEC_SWAPS_S08_OPERATIONAL_EXTENSION",
+        "CEC_SWAPS_S08_OPERATIONAL_EXTENSION_SELECTION",
+        "CEC_SWAPS_S08_OPERATIONAL_EXTENSION_CLOCK",
+    ];
+    let check = |names: Vec<&str>| {
+        native_ready_swaps_s08_operational_env(names.into_iter().map(std::ffi::OsString::from))
+    };
+    assert!(!check(vec![]).unwrap());
+    assert!(!check(vec![PROTECTED_CLAIM_ENV]).unwrap());
+    assert!(check(family.to_vec()).unwrap());
+    for omitted in 0..family.len() {
+        assert!(
+            check(
+                family
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, name)| { (i != omitted).then_some(*name) })
+                    .collect()
+            )
+            .is_err()
+        );
+    }
+    for legacy in [
+        PROTECTED_CLAIM_ENV,
+        PROTECTED_CLOCK_ENV,
+        "CEC_SWAPS_S08_RETAINED_COMPLETION_SUPPLEMENT",
+        "CEC_SWAPS_S08_UNIT4_COMPLETION_SELECTION",
+        "CEC_SWAPS_S08_UNIT3_SELECTION",
+        "CEC_SWAPS_S08_STARTUP_REISSUE_SELECTION",
+        "CEC_SWAPS_S08_C2R_SUPPLEMENT",
+        "CEC_SWAPS_S08_C2_SELECTION",
+        "CEC_SWAPS_S08_C1_SUPPLEMENT",
+        "CEC_W03_S07_CONTINUATION",
+        "CEC_SWAPS_S08_OPERATIONAL_EXTENSION_OTHER",
+    ] {
+        let mut names = family.to_vec();
+        names.push(legacy);
+        assert!(check(names).is_err(), "{legacy}");
+    }
+}
+
+#[test]
+fn swaps_s08_operational_native_ready_uses_live_typed_clock_and_action_bound() {
+    use cec_core::pndr_swaps_s08_extension::{
+        CLOCK_LEASE_SCHEMA, DECISION_SHA256, EFFECT_CHECKPOINT_BLOCK_HEX, EFFECT_CHECKPOINT_HEIGHT,
+        EFFECT_CHECKPOINT_STATE_HEX, EFFECT_MASTER_SHA256, RUN_ROOT, VerifiedOperationalExtension,
+        approved_permit_bytes,
+    };
+    let permit = VerifiedOperationalExtension::verify(&approved_permit_bytes().unwrap()).unwrap();
+    let mut time: libc::timespec = unsafe { std::mem::zeroed() };
+    assert_eq!(
+        unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut time) },
+        0
+    );
+    let mono = time.tv_sec as u64 * 1_000_000_000 + time.tv_nsec as u64;
+    let unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let boot = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap();
+    let selection = [42; 32];
+    let action = mono + 10_200_000_000_000;
+    let wire = json!({"schema":CLOCK_LEASE_SCHEMA,"root":RUN_ROOT,
+        "owner_decision_sha256":DECISION_SHA256,"time_owner_decision_sha256":hex::encode([43;32]),
+        "selection_sha256":hex::encode(selection),"permit_sha256":hex::encode(permit.permit_sha256()),
+        "boot_id":boot.trim(),"started_monotonic_ns":mono,"action_deadline_monotonic_ns":action,
+        "deadline_monotonic_ns":mono+10_800_000_000_000u64,"start_unix":unix,
+        "action_deadline_unix":unix+10200,"deadline_unix":unix+10800,
+        "budget_seconds":10800,"cleanup_reserve_seconds":600,
+        "master_authorization_sha256":EFFECT_MASTER_SHA256,"run_ordinal":2,
+        "predecessor_clock_sha256":hex::encode([44;32]),"checkpoint_height":EFFECT_CHECKPOINT_HEIGHT,
+        "checkpoint_block_hash_hex":EFFECT_CHECKPOINT_BLOCK_HEX,"checkpoint_state_hash_hex":EFFECT_CHECKPOINT_STATE_HEX});
+    let clock = permit
+        .verify_clock_binding(&cec_core::cj::encode(&wire).unwrap(), selection)
+        .unwrap();
+    // The original deadline is deliberately expired. It is retained history,
+    // while the separately selected operational clock bounds this child.
+    let marker = json!({"schema":"cec-swaps-s08-device-loss-v1",
+        "original_owner_processes_stopped":true,"original_private_sources_excluded":true,
+        "original_deadline":{"schema":"cec-swaps-s08-parent-v1","deadline_monotonic_ns":1}});
+    let now = u128::from(mono);
+    let action = u128::from(action);
+    let check = |marker: &Value, now, end, phase| {
+        native_ready_swaps_s08_operational_parent(marker, &permit, &clock, now, end, phase).unwrap()
+    };
+    assert!(check(&marker, now, now + 1, action));
+    for (at, end, phase) in [
+        (now - 1, now + 1, action),
+        (now, now, action),
+        (now, now + 2, now + 1),
+        (now, now + 1, action + 1),
+    ] {
+        assert!(!check(&marker, at, end, phase));
+    }
+    for field in [
+        "schema",
+        "original_owner_processes_stopped",
+        "original_private_sources_excluded",
+        "original_deadline",
+    ] {
+        let mut bad = marker.clone();
+        bad[field] = Value::Null;
+        assert!(!check(&bad, now, now + 1, action));
+    }
+    for expired in [false, true] {
+        let mut bad = wire.clone();
+        if expired {
+            bad["start_unix"] = json!(unix - 10800);
+            bad["action_deadline_unix"] = json!(unix - 600);
+            bad["deadline_unix"] = json!(unix);
+        } else {
+            bad["boot_id"] = json!("different-boot");
+        }
+        let stale = permit
+            .verify_clock_binding(&cec_core::cj::encode(&bad).unwrap(), selection)
+            .unwrap();
+        assert!(
+            native_ready_swaps_s08_operational_parent(
+                &marker,
+                &permit,
+                &stale,
+                now,
+                now + 1,
+                action
+            )
+            .is_err()
+        );
+    }
+    assert_eq!(
+        native_ready_maximum_parent_ns(Some(Path::new(RUN_ROOT).as_os_str())),
+        7_200_000_000_000
+    );
+}
+
 fn native_ready_owned_supervisor(
     peer_pid: libc::pid_t,
     peer_uid: libc::uid_t,
     stream: &mut UnixStream,
     deadline: Instant,
 ) -> Check<bool> {
+    let operational =
+        native_ready_swaps_s08_operational_env(std::env::vars_os().map(|(name, _)| name))?;
     let declared = std::env::var("CEC_NAM_NATIVE_READY_CONTROLLER_PID")
         .ok()
         .map(|value| {
@@ -10159,6 +10377,9 @@ fn native_ready_owned_supervisor(
             && peer_pid == 0
             && peer_uid == unsafe { libc::geteuid() }
             && declared.is_some_and(|pid| pid > 1);
+        if operational && !swaps_s08 {
+            return Ok(false);
+        }
         if !swaps_s08
             && !native_ready_w03_private_pid_scope(
                 &root,
@@ -10196,6 +10417,36 @@ fn native_ready_owned_supervisor(
         let end = number("CEC_NAM_NATIVE_READY_DEADLINE_NS")?;
         let phase = number("CEC_NAM_PHASE_DEADLINE_NS")?;
         if swaps_s08 {
+            if operational {
+                let selected = ck(
+                    crate::pndr_owner_backend::claim_continuation::load_selected_operational_runtime(),
+                    "S08_OPERATIONAL_NATIVE_READY_SELECTION",
+                )?
+                .ok_or("S08_OPERATIONAL_NATIVE_READY_SELECTION_REQUIRED")?;
+                let clock = selected
+                    .clock
+                    .as_ref()
+                    .ok_or("S08_OPERATIONAL_NATIVE_READY_CLOCK_REQUIRED")?;
+                need(
+                    marker["original_deadline"]
+                        == ck(
+                            serde_json::from_slice::<Value>(&read(
+                                &root.join("controller-parent.json"),
+                                4096,
+                            )?),
+                            "S08_OPERATIONAL_NATIVE_READY_ORIGINAL_PARENT",
+                        )?,
+                    "S08_OPERATIONAL_NATIVE_READY_PRESERVED_PARENT",
+                )?;
+                return native_ready_swaps_s08_operational_parent(
+                    &marker,
+                    &selected.permit,
+                    clock,
+                    now,
+                    end,
+                    phase,
+                );
+            }
             if std::env::var_os(PROTECTED_CLAIM_ENV).is_some() {
                 let (selected, _, current, _) = swaps_s08_protected_claim_context(&root)?;
                 return Ok(native_ready_swaps_s08_selected_completion_parent(
@@ -10392,6 +10643,9 @@ fn native_ready_owned_supervisor(
             return Ok(false);
         }
         return Ok(native_ready_w03_loss_parent(&marker, now, end, phase));
+    }
+    if operational {
+        return Ok(false);
     }
     if declared.is_some_and(|pid| pid <= 1 || pid != peer_pid) {
         return Ok(false);
@@ -10936,6 +11190,15 @@ fn inherited_w03_private_pid_handoff_probe() {
         assert!(ready().is_ok(), "same original parent, nonce and sequence");
     }
     assert!(ready().is_err(), "fourth scheduling attempt forbidden");
+}
+
+#[test]
+#[ignore = "disposable private-PID bwrap with synthetic exact-root operational metadata and inherited socketpair; no wallet or services"]
+fn inherited_swaps_s08_operational_private_pid_handoff_probe() {
+    // Reuse the real SO_PEERCRED/supervisor/nonce/CLOEXEC probe. The launcher
+    // masks RUN_ROOT with disposable fixture metadata; it must not use retained
+    // wallet data or create a clock in the actual run directory.
+    inherited_w03_private_pid_handoff_probe();
 }
 
 #[test]

@@ -609,13 +609,27 @@ where
     #[cfg(feature = "pndr-local-network-candidate")]
     if let Some(selected) = &operational_launch {
         selected.check_live()?;
-        writer
-            .activate_operational_extension(
-                &selected.extension,
-                &selected.clock,
-                selected.selection_digest,
-            )
-            .map_err(error::store)?;
+        let clock = selected
+            .extension
+            .verify_clock_binding(&selected.clock, selected.selection_digest)
+            .map_err(error::core)?;
+        if clock.effect_lease().is_some() {
+            writer
+                .renew_operational_effect_lease(
+                    &selected.extension,
+                    &selected.clock,
+                    selected.selection_digest,
+                )
+                .map_err(error::store)?;
+        } else {
+            writer
+                .activate_operational_extension(
+                    &selected.extension,
+                    &selected.clock,
+                    selected.selection_digest,
+                )
+                .map_err(error::store)?;
+        }
     }
     let key = identity::Keypair::from_protobuf_encoding(&private(&config.transport_key, 4096)?)
         .map_err(|_| Code::Malformed)?;

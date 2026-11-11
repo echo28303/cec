@@ -36,21 +36,31 @@ need, read, save, exact, sha, private_dir = base.need, base.read, base.save, bas
 ROOT = C/'.local/CEC-SWAPS/S08/r2'
 previous.ROOT = ROOT
 OPERATIONAL_PERMIT = 's08-operational-extension-permit.json'
-OPERATIONAL_SELECTION = 's08-operational-extension-selection-r4.json'
-OPERATIONAL_CLOCK = 's08-operational-extension-started-r4.json'
-OPERATIONAL_ROLES = 's08-operational-extension-roles-r4.json'
-OPERATIONAL_STOPPED = 's08-operational-extension-stopped-state-r4.json'
+OPERATIONAL_SELECTION = 's08-operational-extension-selection-r5.json'
+OPERATIONAL_CLOCK = 's08-operational-extension-started-r5.json'
+OPERATIONAL_ROLES = 's08-operational-extension-roles-r5.json'
+OPERATIONAL_STOPPED = 's08-operational-extension-stopped-state-r5.json'
 OPERATIONAL_DECISION = 'protected-claim-operational-extension-owner-decision.json'
-OPERATIONAL_QUERY = 's08-operational-extension-query.json'
+OPERATIONAL_QUERY = 's08-operational-extension-query-r5.json'
+OPERATIONAL_BASE_QUERY = 's08-operational-extension-query.json'
+OPERATIONAL_BASE_PIN = 'restored/bob/swap-s08-operational-extension.json'
+OPERATIONAL_LEASE_PIN = 'restored/bob/swap-s08-operational-effect-lease-r5.json'
+OPERATIONAL_BASE_QUERY_SHA = '2cb5d0a893deafa36b04f964db150164cf7aa262e4571f343a4b9fcd3a451008'
+OPERATIONAL_BASE_PIN_SHA = '7d123702d61844748d146f21e85f3a5fccc4f7d18449e355a960a94365e93f59'
+OPERATIONAL_MASTER = 's08-five-additional-runs-owner-decision.json'
+OPERATIONAL_MASTER_SHA = '6238f3002190fa2006536d3a7564e21f0b50c131b7ea62a70ab1eff5fc9d2da9'
+OPERATIONAL_MASTER_REPLY = 'Yes, I authorize 5 more runs if needed. You can make limit adjustments for each run if needed.'
+OPERATIONAL_PRIOR_RUN = 's08-five-additional-runs-started-r4.json'
+OPERATIONAL_CHECKPOINT_FIELDS = ('checkpoint_height','checkpoint_block_hash_hex','checkpoint_state_hash_hex')
 OPERATIONAL_HOST_CORRECTION = 's08-operational-extension-host-startup-correction.json'
 OPERATIONAL_HOST_USED = 's08-operational-extension-host-startup-correction.used'
 OPERATIONAL_HOST_FAILURE = 's08-operational-extension-host-startup-failure.json'
-OPERATIONAL_READER_ADOPTION = 's08-operational-extension-reader-adoption-r4.json'
-OPERATIONAL_TIME_OWNER = 'protected-claim-operational-extension-time-owner-decision-r4.json'
-OPERATIONAL_PRIOR_SELECTION = 's08-operational-extension-selection-r3.json'
-OPERATIONAL_PRIOR_CLOCK = 's08-operational-extension-started.json'
-OPERATIONAL_PRIOR_SELECTION_SHA = '919d9e545c0609f8864bdfb7e9a0f345c87f44dc86a9962886b5f0ff183147d6'
-OPERATIONAL_PRIOR_CLOCK_SHA = 'f70d728a7384343ff532d6d25811ff986b1c5b339594dedf0a372846c69758ab'
+OPERATIONAL_READER_ADOPTION = 's08-operational-extension-reader-adoption-r5.json'
+OPERATIONAL_TIME_OWNER = 'protected-claim-operational-extension-time-owner-decision-r5.json'
+OPERATIONAL_PRIOR_SELECTION = 's08-operational-extension-selection-r4.json'
+OPERATIONAL_PRIOR_CLOCK = 's08-operational-extension-started-r4.json'
+OPERATIONAL_PRIOR_SELECTION_SHA = '766241025c2fbcb488f69473e5619ba0cdafb35a46f870c139abcc789a14896d'
+OPERATIONAL_PRIOR_CLOCK_SHA = '1e78344b5bb8808fced8441a98d2fda22a6e16a79aa418fd66fcdaf51f72d485'
 OPERATIONAL_FAILURE_SHA = '1cede8b8a420388662079cef8e92c308714fe0d24424dcc15a79edc4224a99f9'
 OPERATIONAL_OWNER_SHA = '0f4c532d8615eea6af51e1f548c61afda415a5b58e4d3ed2f5e3538d5fb73bc8'
 OPERATIONAL_PERMIT_SHA = '2a8a92617a63b14e6e2a06c49b244b5a650ade21f7a624d751b2ec46058e3138'
@@ -112,6 +122,33 @@ def operational_extension_height_bounds(selected):
          and selected._permit_digest_hex != '00'*32,
          'S08_OPERATIONAL_EXTENSION_CURRENT_SELECTION_BINDING')
     return 4608,4607
+
+
+def observer_file_image(path):
+    info=Path(path).stat()
+    return (info.st_dev,info.st_ino,info.st_size,info.st_mtime_ns,info.st_ctime_ns,info.st_mode,info.st_uid)
+
+
+def revalidate_observer_images(pins,images):
+    """Metadata recopy is diagnostic; the selected expected bytes stay fixed."""
+    events=[]
+    for name,expected in pins.items():
+        path=Path(name)
+        need(path.is_file() and not path.is_symlink() and path.resolve()==path,'S08_OBSERVER_PIN_PATH_CHANGED')
+        before=observer_file_image(path)
+        if before==images[name]:continue
+        previous=images[name]
+        for attempt in range(3):
+            need(path.is_file() and not path.is_symlink() and path.resolve()==path,'S08_OBSERVER_PIN_PATH_CHANGED')
+            before=observer_file_image(path);actual=sha(path);after=observer_file_image(path)
+            need(actual==expected,'S08_OBSERVER_EXPECTED_BYTES_CHANGED:'+name)
+            if before==after:
+                images[name]=after
+                events.append(dict(path=name,expected_sha256=expected,previous_image=previous,current_image=after,
+                    reason='EXPECTED_GUEST_MIRROR_RECOPY' if path.is_relative_to(ROOT/'core/service-view/root') else 'EXPECTED_BYTES_REVALIDATED'))
+                break
+        else:raise RuntimeError('S08_OBSERVER_PIN_METADATA_UNSTABLE:'+name)
+    return events
 
 
 def operational_selected():
@@ -225,19 +262,38 @@ def operational_time_owner():
             need(key not in result,'S08_OPERATIONAL_DUPLICATE_TIME_APPROVAL_FIELD');result[key]=value
         return result
     decision=json.loads(path.read_bytes(),object_pairs_hook=pairs)
+    master_path=ROOT/OPERATIONAL_MASTER
+    need(master_path.is_file() and not master_path.is_symlink() and sha(master_path)==OPERATIONAL_MASTER_SHA,'S08_OPERATIONAL_EXACT_FIVE_RUN_MASTER')
+    master=json.loads(master_path.read_bytes(),object_pairs_hook=pairs)
+    need(master['schema']=='cec-swaps-s08-owner-five-additional-runs-v1' and master['status']=='APPROVED'
+         and master['root']==str(ROOT) and master['authorized_additional_runs']==5 and master['limit_adjustments_authorized'] is True
+         and master['authorization_reply']==OPERATIONAL_MASTER_REPLY and master['new_claim_proof_allowed'] is False
+         and master['financial_scope']=='EXACT_ORIGINAL_CLAIM_AND_EXACT_PAYOUT_ONWARD'
+         and (master['original_command_id'],master['native_command_hex'],master['trade_id_hex'])==(C1_COMMAND,C1_NATIVE_COMMAND,C1_TRADE),
+         'S08_OPERATIONAL_MASTER_EXACT_ORIGINAL_SCOPE')
+    prior=read(ROOT/OPERATIONAL_PRIOR_RUN)
+    need(prior['schema']=='cec-swaps-s08-authorized-run-started-v1' and prior['authorization_sha256']==OPERATIONAL_MASTER_SHA
+         and prior['authorized_run_ordinal']==1 and prior['maximum_runs']==5 and prior['remaining_additional_runs']==4
+         and prior['clock_sha256']==OPERATIONAL_PRIOR_CLOCK_SHA and prior['selection_sha256']==OPERATIONAL_PRIOR_SELECTION_SHA,
+         'S08_OPERATIONAL_RUN2_FOLLOWS_ACTUAL_RUN1')
     need(decision['schema']=='cec-swaps-s08-operational-extension-time-owner-decision-v1'
          and decision['root']==str(ROOT) and decision['status']=='APPROVED'
          and decision['scope']=='EXACT_ORIGINAL_OPERATIONAL_EXTENSION_TIME_ONLY'
-         and decision['explicit_allowance_approval'] is True and decision['new_independent_user_reply'] is True
+         and decision['explicit_allowance_approval'] is True and decision['new_independent_user_reply'] is False
+         and decision['authorization_record_sha256']==OPERATIONAL_MASTER_SHA
+         and decision['authorized_run_count']==5 and decision['authorized_run_ordinal']==2
+         and decision['authorization_request']==master['authorization_request'] and decision['authorization_reply']==master['authorization_reply']
          and all(isinstance(decision[key],str) and decision[key].strip() for key in ('authorization_request','authorization_reply'))
          and decision['prior_selection_sha256']==sha(ROOT/OPERATIONAL_PRIOR_SELECTION)==OPERATIONAL_PRIOR_SELECTION_SHA
          and decision['prior_clock_sha256']==sha(ROOT/OPERATIONAL_PRIOR_CLOCK)==OPERATIONAL_PRIOR_CLOCK_SHA
-         and decision['failure_receipt_sha256']==sha(ROOT/OPERATIONAL_HOST_FAILURE)==OPERATIONAL_FAILURE_SHA
-         and (decision['budget_seconds'],decision['action_seconds'],decision['cleanup_reserve_seconds'])==(9000,8400,600)
+         and decision['failure_receipt_sha256']==read(ROOT/OPERATIONAL_STOPPED)['failure_receipt_sha256']
+         and decision['base_query_sha256']==sha(ROOT/OPERATIONAL_BASE_QUERY)==OPERATIONAL_BASE_QUERY_SHA
+         and decision['base_pin_sha256']==sha(ROOT/OPERATIONAL_BASE_PIN)==OPERATIONAL_BASE_PIN_SHA
+         and (decision['budget_seconds'],decision['action_seconds'],decision['cleanup_reserve_seconds'])==(10800,10200,600)
          and (decision['original_command_id'],decision['native_command_hex'],decision['trade_id_hex'])==(C1_COMMAND,C1_NATIVE_COMMAND,C1_TRADE)
          and decision['new_claim_proof_allowed'] is False and decision['new_financial_command_allowed'] is False
          and decision['preserve_prior_clocks_and_consumed_records'] is True,
-         'S08_OPERATIONAL_EXACT_NEW_INDEPENDENT_TIME_APPROVAL')
+         'S08_OPERATIONAL_EXACT_MASTER_RUN2_ALLOCATION')
     return sha(path)
 
 
@@ -296,10 +352,22 @@ def operational_stopped():
     need(sha(ROOT/PREVIOUS_HANDOVER_USED) == decision['consumed_handover_marker_sha256']
          and sha(ROOT/PROTECTED_HANDOVER_TIME_PIN) == decision['consumed_handover_pin_sha256']
          and sha(ROOT/PROTECTED_HANDOVER_TIME_QUERY) == decision['original_query_sha256'], 'S08_OPERATIONAL_CONSUMED_PREDECESSOR')
-    for name in (OPERATIONAL_QUERY,'core/service-view/root/'+OPERATIONAL_QUERY,
-                 'restored/bob/swap-s08-operational-extension.json','restored/bob/swap-s08-operational-extension.used'):
-        need(not os.path.lexists(ROOT/name),'S08_OPERATIONAL_NEW_CAPABILITY_ONCE')
+    need(sha(ROOT/OPERATIONAL_BASE_QUERY)==OPERATIONAL_BASE_QUERY_SHA and sha(ROOT/OPERATIONAL_BASE_PIN)==OPERATIONAL_BASE_PIN_SHA,
+         'S08_OPERATIONAL_ORIGINAL_INSTALLED_ROW_PACKET_UNCHANGED')
+    for name in (OPERATIONAL_QUERY,'core/service-view/root/'+OPERATIONAL_QUERY,OPERATIONAL_LEASE_PIN,
+                 'restored/bob/swap-s08-operational-extension.used'):
+        need(not os.path.lexists(ROOT/name),'S08_OPERATIONAL_RUN2_UNUSED_ORIGINAL_CAPABILITY')
+    operational_checkpoint()
     return dict(current,absent_pids=sorted(pids),receipt_sha256=sha(ROOT/OPERATIONAL_STOPPED))
+
+
+def operational_checkpoint():
+    receipt=read(ROOT/OPERATIONAL_STOPPED)
+    checkpoint={name:receipt[name] for name in OPERATIONAL_CHECKPOINT_FIELDS}
+    need(type(checkpoint['checkpoint_height']) is int and 3826<=checkpoint['checkpoint_height']<4607
+         and all(isinstance(checkpoint[name],str) and re.fullmatch('[0-9a-f]{64}',checkpoint[name])
+                 and checkpoint[name]!='00'*32 for name in OPERATIONAL_CHECKPOINT_FIELDS[1:]),'S08_OPERATIONAL_COMMITTED_RUN2_CHECKPOINT')
+    return checkpoint
 
 
 def validate_operational_clock(value,now=None,unix=None,boot=None):
@@ -307,16 +375,19 @@ def validate_operational_clock(value,now=None,unix=None,boot=None):
     now=time.monotonic_ns() if now is None else now;unix=int(time.time()) if unix is None else unix
     boot=Path('/proc/sys/kernel/random/boot_id').read_text().strip() if boot is None else boot
     fields={'schema','root','owner_decision_sha256','selection_sha256','permit_sha256','boot_id','started_monotonic_ns',
-            'action_deadline_monotonic_ns','deadline_monotonic_ns','start_unix','action_deadline_unix','deadline_unix','budget_seconds','cleanup_reserve_seconds','time_owner_decision_sha256'}
-    need(set(value)==fields and value['schema']=='cec-swaps-s08-operational-extension-clock-v2' and value['root']==str(ROOT)
+            'action_deadline_monotonic_ns','deadline_monotonic_ns','start_unix','action_deadline_unix','deadline_unix','budget_seconds','cleanup_reserve_seconds','time_owner_decision_sha256','master_authorization_sha256','run_ordinal','predecessor_clock_sha256',*OPERATIONAL_CHECKPOINT_FIELDS}
+    need(set(value)==fields and value['schema']=='cec-swaps-s08-operational-extension-clock-v3' and value['root']==str(ROOT)
          and value['owner_decision_sha256']==selected['owner_decision_sha256']
          and value['time_owner_decision_sha256']==operational_time_owner()
          and value['selection_sha256']==sha(ROOT/OPERATIONAL_SELECTION) and value['permit_sha256']==selected['permit']['sha256_hex']
-         and value['boot_id']==boot and value['budget_seconds']==9000 and value['cleanup_reserve_seconds']==600
+         and value['boot_id']==boot and value['budget_seconds']==10800 and value['cleanup_reserve_seconds']==600
+         and value['master_authorization_sha256']==OPERATIONAL_MASTER_SHA and value['run_ordinal']==2
+         and value['predecessor_clock_sha256']==OPERATIONAL_PRIOR_CLOCK_SHA
+         and all(value[name]==data for name,data in operational_checkpoint().items())
          and all(type(value[key]) is int for key in ('started_monotonic_ns','action_deadline_monotonic_ns','deadline_monotonic_ns','start_unix','action_deadline_unix','deadline_unix'))
-         and value['action_deadline_monotonic_ns']==value['started_monotonic_ns']+8400*10**9
-         and value['deadline_monotonic_ns']==value['started_monotonic_ns']+9000*10**9
-         and value['action_deadline_unix']==value['start_unix']+8400 and value['deadline_unix']==value['start_unix']+9000
+         and value['action_deadline_monotonic_ns']==value['started_monotonic_ns']+10200*10**9
+         and value['deadline_monotonic_ns']==value['started_monotonic_ns']+10800*10**9
+         and value['action_deadline_unix']==value['start_unix']+10200 and value['deadline_unix']==value['start_unix']+10800
          and value['started_monotonic_ns']<=now<value['action_deadline_monotonic_ns'] and value['start_unix']<=unix<value['action_deadline_unix']
          and abs((now-value['started_monotonic_ns'])//10**9-(unix-value['start_unix']))<=2,
          'S08_OPERATIONAL_CURRENT_FINITE_CLOCK')
@@ -328,10 +399,11 @@ def start_operational_clock(selected):
          and operational_stopped()['receipt_sha256']==selected['stopped_reconciliation_sha256'], 'S08_OPERATIONAL_ONE_CLOCK_AFTER_OFFLINE_STOP')
     approval=operational_time_owner()
     now=time.monotonic_ns();unix=int(time.time())
-    value=dict(schema='cec-swaps-s08-operational-extension-clock-v2',root=str(ROOT),owner_decision_sha256=selected['owner_decision_sha256'],
+    value=dict(schema='cec-swaps-s08-operational-extension-clock-v3',root=str(ROOT),owner_decision_sha256=selected['owner_decision_sha256'],
         selection_sha256=sha(ROOT/OPERATIONAL_SELECTION),permit_sha256=selected['permit']['sha256_hex'],time_owner_decision_sha256=approval,
-        boot_id=Path('/proc/sys/kernel/random/boot_id').read_text().strip(),started_monotonic_ns=now,action_deadline_monotonic_ns=now+8400*10**9,
-        deadline_monotonic_ns=now+9000*10**9,start_unix=unix,action_deadline_unix=unix+8400,deadline_unix=unix+9000,budget_seconds=9000,cleanup_reserve_seconds=600)
+        master_authorization_sha256=OPERATIONAL_MASTER_SHA,run_ordinal=2,predecessor_clock_sha256=OPERATIONAL_PRIOR_CLOCK_SHA,**operational_checkpoint(),
+        boot_id=Path('/proc/sys/kernel/random/boot_id').read_text().strip(),started_monotonic_ns=now,action_deadline_monotonic_ns=now+10200*10**9,
+        deadline_monotonic_ns=now+10800*10**9,start_unix=unix,action_deadline_unix=unix+10200,deadline_unix=unix+10800,budget_seconds=10800,cleanup_reserve_seconds=600)
     validate_operational_clock(value);persist_c1_record(ROOT/OPERATIONAL_CLOCK,value);return value
 
 
@@ -372,7 +444,7 @@ def load_operational_query(started_unix_ns,extension):
     query=read(path);observation=query['observation'];selected=operational_selection();clock=read(ROOT/OPERATIONAL_CLOCK)
     fields={'schema','original_command_id','native_command_hex','trade_id_hex','transaction_id_hex','candidate_sha256','proof_sha256',
             'supplement_sha256','selection_sha256','operational_extension_identity','predecessor_consumed_marker_sha256',
-            'initial_protection','signed_stage_verified','retained_time_installed','financial_command_issued','completion_authority','observation'}
+            'initial_protection','signed_stage_verified','retained_time_installed','financial_command_issued','completion_authority','observation','base_operational_completion_digest','base_pin_sha256','base_query_sha256','effect_lease_digest','master_authorization_sha256','run_ordinal'}
     candidate=read(ROOT/PROTECTED_HANDOVER_TIME_STARTUP_SELECTION)['context']['candidate_identity']
     decision=read(ROOT/OPERATIONAL_DECISION)
     need(set(query)==fields and query['schema']=='cec-swaps-s08-operational-extension-query-v1'
@@ -381,23 +453,34 @@ def load_operational_query(started_unix_ns,extension):
          and query['selection_sha256']==sha(ROOT/OPERATIONAL_SELECTION) and query['supplement_sha256']==sha(ROOT/OPERATIONAL_CLOCK)
          and query['operational_extension_identity']==extension._permit_digest_hex
          and query['predecessor_consumed_marker_sha256']==decision['consumed_handover_marker_sha256']
+         and query['base_pin_sha256']==sha(ROOT/OPERATIONAL_BASE_PIN)==OPERATIONAL_BASE_PIN_SHA
+         and query['base_query_sha256']==sha(ROOT/OPERATIONAL_BASE_QUERY)==OPERATIONAL_BASE_QUERY_SHA
+         and query['master_authorization_sha256']==clock['master_authorization_sha256']==OPERATIONAL_MASTER_SHA and query['run_ordinal']==2
+         and all(isinstance(query[key],str) and re.fullmatch('[0-9a-f]{64}',query[key]) and query[key]!='00'*32
+                 for key in ('base_operational_completion_digest','effect_lease_digest'))
          and query['initial_protection'] is True and query['signed_stage_verified'] is True
          and query['retained_time_installed'] is True and query['financial_command_issued'] is False
          and observation['status']=='PASS' and observation['source_bound'] is True
          and observation['saved_policies_valid'] is True and observation['service_credit_authorization_verified'] is True
-         and type(observation['current_height']) is int and 3826<observation['current_height']<=4607
+         and type(observation['current_height']) is int and clock['checkpoint_height']<=observation['current_height']<=4607
          and observation['owner_actor_started'] is False and observation['proof_jobs_started']==observation['network_jobs_started']==0,
          'S08_OPERATIONAL_CHECKED_ORIGINAL_QUERY')
     grant=query['completion_authority'];require_protected_inner_clock(grant,clock,sha(ROOT/OPERATIONAL_CLOCK))
     need(grant['bounds']['max_height']==4607 and grant['bounds']['max_ticks']==64,'S08_OPERATIONAL_INNER_MONITOR_BOUNDS')
-    pin=dict(schema='cec-swaps-s08-operational-extension-pin-v1',
+    old_grant=read(ROOT/OPERATIONAL_BASE_QUERY)['completion_authority']
+    changed={'boot_id','started_monotonic_ns','action_deadline_monotonic_ns','bounds','supplement'}
+    need(set(grant)==set(old_grant) and all(grant[key]==old_grant[key] for key in old_grant if key not in changed)
+         and set(grant['bounds'])==set(old_grant['bounds'])
+         and all(grant['bounds'][key]==old_grant['bounds'][key] for key in old_grant['bounds'] if key not in ('start_unix','deadline_unix')),
+         'S08_OPERATIONAL_EXACT_ROW_TIME_ONLY_LEASE')
+    pin=dict(schema='cec-swaps-s08-operational-effect-lease-pin-v1',
+        base_pin=dict(path=str(ROOT/OPERATIONAL_BASE_PIN),sha256_hex=OPERATIONAL_BASE_PIN_SHA),
+        base_query=dict(path=str(ROOT/OPERATIONAL_BASE_QUERY),sha256_hex=OPERATIONAL_BASE_QUERY_SHA),
         clock=dict(path=str(ROOT/OPERATIONAL_CLOCK),sha256_hex=sha(ROOT/OPERATIONAL_CLOCK)),
         query=dict(path=str(path),sha256_hex=sha(path)),permit=selected['permit'],
-        execution_selection=dict(path=str(ROOT/OPERATIONAL_SELECTION),sha256_hex=sha(ROOT/OPERATIONAL_SELECTION)),
-        predecessor_used=dict(path=str(ROOT/PREVIOUS_HANDOVER_USED),sha256_hex=decision['consumed_handover_marker_sha256']))
-    pin_path=ROOT/'restored/bob/swap-s08-operational-extension.json'
-    need(read(pin_path)==pin and (pin_path.with_suffix('.used')).read_bytes()==sha(pin_path).encode(),
-         'S08_OPERATIONAL_ACTUAL_DISTINCT_CONSUMED_CAPABILITY')
+        execution_selection=dict(path=str(ROOT/OPERATIONAL_SELECTION),sha256_hex=sha(ROOT/OPERATIONAL_SELECTION)))
+    need(read(ROOT/OPERATIONAL_LEASE_PIN)==pin and (ROOT/OPERATIONAL_BASE_PIN).with_suffix('.used').read_bytes()==OPERATIONAL_BASE_PIN_SHA.encode(),
+         'S08_OPERATIONAL_ACTUAL_ORIGINAL_MARKER_CONSUMED_ONCE_WITH_LEASE')
     return query
 
 
@@ -538,7 +621,7 @@ def service_mounts(roles,query_only=False):
     tree = view/'root'
     # These records select independently reviewed software and public native
     # context. Original request/results/history trees never enter this view.
-    for name in ('runtime.json','owners.json','limits.json','controller-parent.json','original-owner-offline.json',C1_SELECTION,C1_SUPPLEMENT,C1_EXECUTION,C1_EXECUTION_CONSUMED,C1_AUTHORITY,C1_AUTHORITY_CONSUMED,C1_PREPROOF,C1_PREPROOF_CONSUMED,'c1-monitor-activation.json',C2_SELECTION,C2_SUPPLEMENT,C2_EXECUTION,C2R_SELECTION,C2R_SUPPLEMENT,C2R_OWNER_DECISION,C2R_FINAL_QUERY,'c2r-failed-actor.json',C2R_EXECUTION,C2R_QUERY_SELECTION,'c2r-status-failed-actor.json',STARTUP_REISSUE_SELECTION,STARTUP_REISSUE_SUPPLEMENT,STARTUP_REISSUE_DECISION,STARTUP_REISSUE_EXECUTION,STARTUP_REISSUE_EXECUTION_2,UNIT2_QUERY_SELECTION,UNIT2_SUPPLEMENT,UNIT2_DECISION,UNIT3_SELECTION,UNIT3_SUPPLEMENT,UNIT3_DECISION,UNIT3_EXECUTION,UNIT3_QUERY,UNIT3_STOPPED,UNIT3_UNKNOWN_EVIDENCE,UNIT4_SELECTION,UNIT4_SUPPLEMENT,UNIT4_DECISION,UNIT4_UNKNOWN,UNIT4_STOPPED,UNIT4_EXECUTION,UNIT4_COMPLETION_SELECTION,UNIT4_COMPLETION_SUPPLEMENT,UNIT4_COMPLETION_DECISION,UNIT4_COMPLETION_STOPPED,UNIT4_COMPLETION_REPLAY,UNIT4_POSTPROOF_SELECTION,UNIT4_POSTPROOF_STOPPED,RETAINED_COMPLETION_SELECTION,RETAINED_COMPLETION_SUPPLEMENT,RETAINED_COMPLETION_DECISION,'retained-completion-headroom-refusal.json',RETAINED_EXECUTION,RETAINED_EXECUTION_STARTED,RETAINED_EXECUTION_STOPPED,'retained-candidate-reconciliation.json','retained-completion-preflight.json',PROTECTED_SELECTION,PROTECTED_CLOCK,PROTECTED_DECISION,PROTECTED_STOPPED,PROTECTED_RECONCILIATION,PROTECTED_QUERY,PROTECTED_READINESS_SELECTION,PROTECTED_READINESS_CLOCK,PROTECTED_READINESS_DECISION,PROTECTED_READINESS_STOPPED,PROTECTED_READINESS_RECONCILIATION,PROTECTED_READINESS_QUERY,PROTECTED_RELEASE_SELECTION,PROTECTED_RELEASE_CLOCK,PROTECTED_RELEASE_DECISION,PROTECTED_RELEASE_STOPPED,PROTECTED_RELEASE_RECONCILIATION,PROTECTED_RELEASE_EXECUTION_SELECTION,PROTECTED_RELEASE_EXECUTION_CLOCK,PROTECTED_RELEASE_EXECUTION_DECISION,PROTECTED_RELEASE_EXECUTION_STOPPED,PROTECTED_RELEASE_EXECUTION_COMPARISON,PROTECTED_HANDOVER_SELECTION,PROTECTED_HANDOVER_CLOCK,PROTECTED_HANDOVER_DECISION,PROTECTED_HANDOVER_STOPPED,PROTECTED_HANDOVER_RECONCILIATION,PROTECTED_RELEASE_QUERY,PROTECTED_HANDOVER_TIME_SELECTION,PROTECTED_HANDOVER_TIME_CLOCK,PROTECTED_HANDOVER_TIME_DECISION,PROTECTED_HANDOVER_TIME_STOPPED,PROTECTED_HANDOVER_QUERY,PROTECTED_HANDOVER_TIME_STARTUP_SELECTION,PROTECTED_HANDOVER_TIME_STARTUP_CLOCK,PROTECTED_HANDOVER_TIME_STARTUP_DECISION,PROTECTED_HANDOVER_TIME_STARTUP_STOPPED,PROTECTED_HANDOVER_TIME_QUERY,OPERATIONAL_PERMIT,OPERATIONAL_SELECTION,OPERATIONAL_CLOCK,OPERATIONAL_ROLES,OPERATIONAL_STOPPED,OPERATIONAL_DECISION,OPERATIONAL_READER_ADOPTION,OPERATIONAL_HOST_CORRECTION,OPERATIONAL_HOST_USED,OPERATIONAL_HOST_FAILURE,OPERATIONAL_TIME_OWNER,OPERATIONAL_PRIOR_SELECTION,OPERATIONAL_PRIOR_CLOCK):
+    for name in ('runtime.json','owners.json','limits.json','controller-parent.json','original-owner-offline.json',C1_SELECTION,C1_SUPPLEMENT,C1_EXECUTION,C1_EXECUTION_CONSUMED,C1_AUTHORITY,C1_AUTHORITY_CONSUMED,C1_PREPROOF,C1_PREPROOF_CONSUMED,'c1-monitor-activation.json',C2_SELECTION,C2_SUPPLEMENT,C2_EXECUTION,C2R_SELECTION,C2R_SUPPLEMENT,C2R_OWNER_DECISION,C2R_FINAL_QUERY,'c2r-failed-actor.json',C2R_EXECUTION,C2R_QUERY_SELECTION,'c2r-status-failed-actor.json',STARTUP_REISSUE_SELECTION,STARTUP_REISSUE_SUPPLEMENT,STARTUP_REISSUE_DECISION,STARTUP_REISSUE_EXECUTION,STARTUP_REISSUE_EXECUTION_2,UNIT2_QUERY_SELECTION,UNIT2_SUPPLEMENT,UNIT2_DECISION,UNIT3_SELECTION,UNIT3_SUPPLEMENT,UNIT3_DECISION,UNIT3_EXECUTION,UNIT3_QUERY,UNIT3_STOPPED,UNIT3_UNKNOWN_EVIDENCE,UNIT4_SELECTION,UNIT4_SUPPLEMENT,UNIT4_DECISION,UNIT4_UNKNOWN,UNIT4_STOPPED,UNIT4_EXECUTION,UNIT4_COMPLETION_SELECTION,UNIT4_COMPLETION_SUPPLEMENT,UNIT4_COMPLETION_DECISION,UNIT4_COMPLETION_STOPPED,UNIT4_COMPLETION_REPLAY,UNIT4_POSTPROOF_SELECTION,UNIT4_POSTPROOF_STOPPED,RETAINED_COMPLETION_SELECTION,RETAINED_COMPLETION_SUPPLEMENT,RETAINED_COMPLETION_DECISION,'retained-completion-headroom-refusal.json',RETAINED_EXECUTION,RETAINED_EXECUTION_STARTED,RETAINED_EXECUTION_STOPPED,'retained-candidate-reconciliation.json','retained-completion-preflight.json',PROTECTED_SELECTION,PROTECTED_CLOCK,PROTECTED_DECISION,PROTECTED_STOPPED,PROTECTED_RECONCILIATION,PROTECTED_QUERY,PROTECTED_READINESS_SELECTION,PROTECTED_READINESS_CLOCK,PROTECTED_READINESS_DECISION,PROTECTED_READINESS_STOPPED,PROTECTED_READINESS_RECONCILIATION,PROTECTED_READINESS_QUERY,PROTECTED_RELEASE_SELECTION,PROTECTED_RELEASE_CLOCK,PROTECTED_RELEASE_DECISION,PROTECTED_RELEASE_STOPPED,PROTECTED_RELEASE_RECONCILIATION,PROTECTED_RELEASE_EXECUTION_SELECTION,PROTECTED_RELEASE_EXECUTION_CLOCK,PROTECTED_RELEASE_EXECUTION_DECISION,PROTECTED_RELEASE_EXECUTION_STOPPED,PROTECTED_RELEASE_EXECUTION_COMPARISON,PROTECTED_HANDOVER_SELECTION,PROTECTED_HANDOVER_CLOCK,PROTECTED_HANDOVER_DECISION,PROTECTED_HANDOVER_STOPPED,PROTECTED_HANDOVER_RECONCILIATION,PROTECTED_RELEASE_QUERY,PROTECTED_HANDOVER_TIME_SELECTION,PROTECTED_HANDOVER_TIME_CLOCK,PROTECTED_HANDOVER_TIME_DECISION,PROTECTED_HANDOVER_TIME_STOPPED,PROTECTED_HANDOVER_QUERY,PROTECTED_HANDOVER_TIME_STARTUP_SELECTION,PROTECTED_HANDOVER_TIME_STARTUP_CLOCK,PROTECTED_HANDOVER_TIME_STARTUP_DECISION,PROTECTED_HANDOVER_TIME_STARTUP_STOPPED,PROTECTED_HANDOVER_TIME_QUERY,OPERATIONAL_PERMIT,OPERATIONAL_SELECTION,OPERATIONAL_CLOCK,OPERATIONAL_ROLES,OPERATIONAL_STOPPED,OPERATIONAL_DECISION,OPERATIONAL_READER_ADOPTION,OPERATIONAL_HOST_CORRECTION,OPERATIONAL_HOST_USED,OPERATIONAL_HOST_FAILURE,OPERATIONAL_TIME_OWNER,OPERATIONAL_PRIOR_SELECTION,OPERATIONAL_PRIOR_CLOCK,OPERATIONAL_MASTER,OPERATIONAL_PRIOR_RUN,OPERATIONAL_BASE_QUERY):
         source = ROOT/name
         if source.exists():
             need(source.is_file() and not source.is_symlink(),'S08_SAFE_SERVICE_RECORD')
@@ -6758,7 +6841,13 @@ class Journey(native.Journey):
         # Run startup validated the selected clock before appending activation;
         # health above comes from each retained writer, not environment flags.
         need(self.run.s08_operational_environment()==operational_environment(),'S08_OPERATIONAL_NODE_EXECUTION_CONTEXT')
-        validate_operational_clock(read(ROOT/OPERATIONAL_CLOCK))
+        clock=read(ROOT/OPERATIONAL_CLOCK);validate_operational_clock(clock)
+        lease=dict(clock_sha256_hex=sha(ROOT/OPERATIONAL_CLOCK),selection_sha256_hex=sha(ROOT/OPERATIONAL_SELECTION),
+            run_ordinal=2,master_authorization_sha256=OPERATIONAL_MASTER_SHA,predecessor_clock_sha256=OPERATIONAL_PRIOR_CLOCK_SHA,
+            **operational_checkpoint())
+        need(all(row['height']>=clock['checkpoint_height']
+             and row['financial']['operational_extension']['effect_lease']==lease for row in rows),
+             'S08_OPERATIONAL_ALL_FOUR_CURRENT_JOURNAL_CLOCK_LEASES')
 
     def execute_operational(self):
         need(getattr(self,'operational_extension',None) is not None and not os.path.lexists(ROOT/OPERATIONAL_CLOCK),
@@ -6768,7 +6857,7 @@ class Journey(native.Journey):
         # or writer activation. Current clock/activation checks still own effects.
         seconds=1300+6300
         horizon=read(ROOT/'clock-origin.json')['unix_seconds']+read(ROOT/'limits.json')['funded_seconds']
-        need(self.operational_extension._verified_data['anchor_height']+(seconds+11)//12<self.native_height_bounds()[1]
+        need(operational_checkpoint()['checkpoint_height']+(6300+11)//12<self.native_height_bounds()[1]
              and time.time()+seconds<horizon,'S08_OPERATIONAL_PROSPECTIVE_SERVICE_AND_HEIGHT_HEADROOM')
         phase(self.capture,self.roles,'validate-profile')
         offline=read(ROOT/'offline-validation.json')

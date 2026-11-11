@@ -19,6 +19,11 @@ pub(crate) enum Event {
         selection: Id,
         clock: Vec<u8>,
     },
+    OperationalEffectLease {
+        permit_identity: Id,
+        selection: Id,
+        clock: Vec<u8>,
+    },
     Reserve(Vec<u8>),
     LearnReservation {
         payment: Vec<u8>,
@@ -90,6 +95,16 @@ impl Event {
                 b.push(26);
                 codec::bytes(&mut b, permit)?;
                 b.extend(additional_credit.to_le_bytes());
+                b.extend(selection);
+                codec::bytes(&mut b, clock)?;
+            }
+            Self::OperationalEffectLease {
+                permit_identity,
+                selection,
+                clock,
+            } => {
+                b.push(27);
+                b.extend(permit_identity);
                 b.extend(selection);
                 codec::bytes(&mut b, clock)?;
             }
@@ -260,6 +275,13 @@ impl Event {
         }
         let tag = r.u8()?;
         let e = match tag {
+            27 => Self::OperationalEffectLease {
+                permit_identity: r.fixed()?,
+                selection: r.fixed()?,
+                clock: r
+                    .bytes(cec_core::pndr_swaps_s08_extension::MAX_PERMIT_BYTES)?
+                    .to_vec(),
+            },
             26 => Self::OperationalExtension {
                 permit: r
                     .bytes(cec_core::pndr_swaps_s08_extension::MAX_PERMIT_BYTES)?
@@ -579,13 +601,20 @@ mod operational_extension_tests {
             selection: [1; 32],
             clock: b"clock-data".to_vec(),
         };
-        let raw = event.encode().unwrap();
-        assert!(Event::decode(&raw).unwrap() == event);
-        let mut truncated = raw.clone();
-        truncated.pop();
-        assert!(Event::decode(&truncated).is_err());
-        let mut trailing = raw;
-        trailing.push(0);
-        assert!(Event::decode(&trailing).is_err());
+        let lease = Event::OperationalEffectLease {
+            permit_identity: [2; 32],
+            selection: [3; 32],
+            clock: b"lease-data".to_vec(),
+        };
+        for event in [event, lease] {
+            let raw = event.encode().unwrap();
+            assert!(Event::decode(&raw).unwrap() == event);
+            let mut truncated = raw.clone();
+            truncated.pop();
+            assert!(Event::decode(&truncated).is_err());
+            let mut trailing = raw;
+            trailing.push(0);
+            assert!(Event::decode(&trailing).is_err());
+        }
     }
 }

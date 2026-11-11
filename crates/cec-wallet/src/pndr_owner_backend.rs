@@ -4011,20 +4011,26 @@ impl PndrOwnerBackend {
             }
             let selected = claim_continuation::load_selected_operational_runtime()?
                 .ok_or(WalletError::RecoveryGuarded)?;
-            let current = self
+            let (current, lease) = self
                 .wallet
                 .store
-                .pndr_swap_operational_completion(&row.native_command)?
-                .ok_or(WalletError::RecoveryGuarded)?;
+                .pndr_swap_operational_effect_data(&row.native_command)?;
+            let current = current.ok_or(WalletError::RecoveryGuarded)?;
             if &current != operational {
                 return Err(WalletError::RecoveryGuarded);
             }
-            self.wallet.store.check_operational_completion_current(
+            if lease != row.operational_effect_lease {
+                return Err(WalletError::RecoveryGuarded);
+            }
+            let grant = lease
+                .as_ref()
+                .map_or(&current.completion, |lease| &lease.completion);
+            self.wallet.store.check_operational_completion_with_grant(
                 &current,
+                grant,
                 &mut self.view,
                 &selected.permit,
             )?;
-            let grant = &current.completion;
             let claim = selected.permit.original_claim();
             let trade = self.wallet.store.swap_trade(&row.trade)?;
             let previous = row.successor.as_ref().ok_or(WalletError::RecoveryGuarded)?;
@@ -4047,7 +4053,7 @@ impl PndrOwnerBackend {
                 .swap_original_continuation
                 .as_ref()
                 .ok_or(WalletError::RecoveryGuarded)?
-                .operational_s08_clock(&current)?;
+                .operational_s08_clock(&current, lease.as_ref())?;
             return Ok(());
         }
         let grant = row

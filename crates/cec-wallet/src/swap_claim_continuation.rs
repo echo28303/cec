@@ -343,11 +343,10 @@ pub(crate) enum OriginalContinuation {
 impl OriginalContinuation {
     pub(crate) fn load(config: &OwnerRuntimeConfig) -> Result<Option<Self>> {
         let owner = Path::new(cec_core::pndr_swaps_s08_binding::RESTORED_OWNER_ROOT);
-        if let Some(pin) = config
-            .swap_claim_continuation
-            .as_ref()
-            .filter(|pin| pin.path == owner.join(operational::PIN))
-        {
+        if let Some(pin) = config.swap_claim_continuation.as_ref().filter(|pin| {
+            pin.path == owner.join(operational::PIN)
+                || pin.path == owner.join(operational::LEASE_PIN)
+        }) {
             return operational::OperationalS08::load(config, owner, pin)
                 .map(|selected| Some(Self::OperationalS08(selected)));
         }
@@ -406,9 +405,10 @@ impl OriginalContinuation {
     pub(crate) fn operational_s08_clock(
         &self,
         row: &crate::wallet_store::pndr_workflow_store::OperationalClaimCompletion,
+        lease: Option<&crate::wallet_store::pndr_workflow_store::OperationalEffectLease>,
     ) -> Result<cec_core::pndr_swaps_s08_extension::VerifiedOperationalClock> {
         match self {
-            Self::OperationalS08(selected) => selected.effect_clock(row),
+            Self::OperationalS08(selected) => selected.effect_clock(row, lease),
             _ => Err(WalletError::RecoveryGuarded),
         }
     }

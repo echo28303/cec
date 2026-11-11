@@ -344,6 +344,9 @@ pub(crate) struct MonitorData {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub operational_completion:
         Option<crate::wallet_store::pndr_workflow_store::OperationalClaimCompletion>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operational_effect_lease:
+        Option<crate::wallet_store::pndr_workflow_store::OperationalEffectLease>,
     pub mode: Mode,
     pub ticks: u32,
     pub next_due_unix: u64,
@@ -374,6 +377,7 @@ impl MonitorData {
             recovery_completion: None,
             retained_completion: None,
             operational_completion: None,
+            operational_effect_lease: None,
             mode: Mode::Enabled,
             ticks: 0,
             last_check_unix: None,
@@ -453,9 +457,21 @@ impl MonitorData {
                 &permit,
             )?;
         }
+        if let Some(lease) = &self.operational_effect_lease {
+            lease.check_base(
+                self.operational_completion
+                    .as_ref()
+                    .ok_or(WalletError::History)?,
+            )?;
+        }
         let bounds = self.action_bounds();
         // A time-only overlay preserves the actual prior recovery progress;
         // those authenticated timestamps do not become new action authority.
+        let prior_operational = self
+            .operational_effect_lease
+            .as_ref()
+            .and(self.operational_completion.as_ref())
+            .map(|row| &row.completion);
         let prior_recovery = self
             .retained_completion
             .as_ref()
@@ -475,6 +491,10 @@ impl MonitorData {
                 && prior_recovery.is_none_or(|grant| {
                     self.next_due_unix < grant.bounds.start_unix
                         || self.next_due_unix > grant.bounds.deadline_unix
+                })
+                && prior_operational.is_none_or(|grant| {
+                    self.next_due_unix < grant.bounds.start_unix
+                        || self.next_due_unix > grant.bounds.deadline_unix
                 }))
             || self.last_check_unix.is_some_and(|t| {
                 (t < self.policy.bounds.start_unix || t >= self.policy.bounds.deadline_unix)
@@ -483,6 +503,9 @@ impl MonitorData {
                         t < grant.bounds.start_unix || t >= grant.bounds.deadline_unix
                     })
                     && prior_recovery.is_none_or(|grant| {
+                        t < grant.bounds.start_unix || t >= grant.bounds.deadline_unix
+                    })
+                    && prior_operational.is_none_or(|grant| {
                         t < grant.bounds.start_unix || t >= grant.bounds.deadline_unix
                     })
             })
@@ -502,6 +525,7 @@ impl MonitorData {
             && self.recovery_completion == other.recovery_completion
             && self.retained_completion == other.retained_completion
             && self.operational_completion == other.operational_completion
+            && self.operational_effect_lease == other.operational_effect_lease
     }
     pub(crate) fn check_original_operation(
         &self,
@@ -537,9 +561,14 @@ impl MonitorData {
         ))
     }
     pub(crate) fn action_bounds(&self) -> &Bounds {
-        self.operational_completion
+        self.operational_effect_lease
             .as_ref()
             .map(|row| &row.completion.bounds)
+            .or_else(|| {
+                self.operational_completion
+                    .as_ref()
+                    .map(|row| &row.completion.bounds)
+            })
             .or_else(|| self.retained_completion.as_ref().map(|grant| &grant.bounds))
             .or_else(|| self.recovery_completion.as_ref().map(|grant| &grant.bounds))
             .or_else(|| self.completion.as_ref().map(|grant| &grant.bounds))
@@ -547,6 +576,9 @@ impl MonitorData {
             .unwrap_or(&self.policy.bounds)
     }
     pub(crate) fn local_action_remaining(&self) -> Option<std::time::Duration> {
+        if let Some(row) = &self.operational_effect_lease {
+            return row.completion.local_remaining();
+        }
         if let Some(row) = &self.operational_completion {
             return row.completion.local_remaining();
         }

@@ -1618,14 +1618,14 @@ mod genuine_reader_adoption_tests {
         adoption.check_original(&original).unwrap();
         let selected = cec_core::cj::parse_unique(
             &read_private(
-                &root.join("s08-operational-extension-selection-r4.json"),
+                &root.join("s08-operational-extension-selection-r5.json"),
                 1 << 20,
             ),
             1 << 20,
         )
         .unwrap();
         let roles_raw = read_private(
-            &root.join("s08-operational-extension-roles-r4.json"),
+            &root.join("s08-operational-extension-roles-r5.json"),
             1 << 20,
         );
         assert!(selected["roles"]["sha256_hex"] == hex::encode(digest(&roles_raw)));

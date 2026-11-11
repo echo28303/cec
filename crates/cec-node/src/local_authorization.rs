@@ -398,8 +398,8 @@ pub(crate) fn operational_launch(
         return Ok(None);
     };
     let root = extension_root(config)?;
-    let selection_path = root.join("s08-operational-extension-selection-r4.json");
-    let clock_path = root.join("s08-operational-extension-started-r4.json");
+    let selection_path = root.join("s08-operational-extension-selection-r5.json");
+    let clock_path = root.join("s08-operational-extension-started-r5.json");
     selected_path(S08_EXTENSION_SELECTION_ENV, &selection_path)?;
     selected_path(S08_EXTENSION_CLOCK_ENV, &clock_path)?;
     let selection_raw = super::runtime::private(&selection_path, 1048576)?;
@@ -449,7 +449,7 @@ pub(crate) fn operational_launch(
         return Err(Code::WrongNetwork);
     }
     let original = extension.original_claim();
-    let evidence = vec![
+    let mut evidence = vec![
         ExtensionPin {
             path: root.join("protected-claim-operational-extension-owner-decision.json"),
             sha256_hex: S08_EXTENSION_DECISION.to_owned(),
@@ -464,6 +464,33 @@ pub(crate) fn operational_launch(
         },
     ];
     let clock = super::runtime::private(&clock_path, 65536)?;
+    let checked = extension
+        .verify_clock_binding(&clock, selection_digest)
+        .map_err(|_| Code::WrongNetwork)?;
+    let lease = checked.effect_lease().ok_or(Code::WrongNetwork)?;
+    let old_clock_sha = "1e78344b5bb8808fced8441a98d2fda22a6e16a79aa418fd66fcdaf51f72d485";
+    if lease.run_ordinal != 2 || lease.predecessor_clock_sha256 != cec_api::id(old_clock_sha)? {
+        return Err(Code::WrongNetwork);
+    }
+    let clock_value: Value = serde_json::from_slice(&clock).map_err(|_| Code::WrongNetwork)?;
+    let time_decision = clock_value["time_owner_decision_sha256"]
+        .as_str()
+        .ok_or(Code::WrongNetwork)?;
+    cec_api::id(time_decision)?;
+    evidence.extend([
+        ExtensionPin {
+            path: root.join("s08-five-additional-runs-owner-decision.json"),
+            sha256_hex: cec_core::pndr_swaps_s08_extension::EFFECT_MASTER_SHA256.to_owned(),
+        },
+        ExtensionPin {
+            path: root.join("s08-operational-extension-started-r4.json"),
+            sha256_hex: old_clock_sha.to_owned(),
+        },
+        ExtensionPin {
+            path: root.join("protected-claim-operational-extension-time-owner-decision-r5.json"),
+            sha256_hex: time_decision.to_owned(),
+        },
+    ]);
     let clock_digest = hex::encode(Sha256::digest(&clock));
     let launch = OperationalLaunch {
         extension: extension.clone(),

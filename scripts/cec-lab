@@ -1352,7 +1352,7 @@ class Run:
                 and self._s04_application_selection is None and self._nam_supply_controller is None,
                 "S08_EXTENSION_SELECTION_SCOPE")
         path = Path(path)
-        require(path == root / "s08-operational-extension-selection-r4.json"
+        require(path == root / "s08-operational-extension-selection-r5.json"
                 and type(expected_sha256) is str and re.fullmatch(r"[0-9a-f]{64}", expected_sha256),
                 "S08_EXTENSION_SELECTION_PATH")
         value = s28_node_selection_json(path, expected_sha256)
@@ -1387,7 +1387,7 @@ class Run:
         roles_path = pin(value["roles"], 1048576)
         roles = read_json(roles_path, 1048576)
         require(type(roles) is dict and all(roles.get(name) == value[name] for name in ("node", "generator"))
-                and roles_path == root / "s08-operational-extension-roles-r4.json",
+                and roles_path == root / "s08-operational-extension-roles-r5.json",
                 "S08_EXTENSION_ROLE_BINDINGS")
         host = s08_operational_host_execution(roles, value, digest(ROOT / "scripts/cec-lab"))
         effective = {"node": value["node"], "generator": value["generator"], "driver": host["driver"]}
@@ -1429,7 +1429,7 @@ class Run:
         require(digest(selected["path"]) == selected["sha256"], "S08_EXTENSION_SELECTION_CHANGED")
         return {"CEC_SWAPS_S08_OPERATIONAL_EXTENSION": str(root / "s08-operational-extension-permit.json"),
                 "CEC_SWAPS_S08_OPERATIONAL_EXTENSION_SELECTION": str(selected["path"]),
-                "CEC_SWAPS_S08_OPERATIONAL_EXTENSION_CLOCK": str(root / "s08-operational-extension-started-r4.json")}
+                "CEC_SWAPS_S08_OPERATIONAL_EXTENSION_CLOCK": str(root / "s08-operational-extension-started-r5.json")}
 
     def _check_nam_supply_controller(self):
         """Bind reviewed current orchestration bytes separately from the original driver."""
