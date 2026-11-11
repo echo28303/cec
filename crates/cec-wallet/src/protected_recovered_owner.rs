@@ -15,7 +15,7 @@ use crate::{
     wallet_store::WalletStore,
 };
 use age::x25519;
-use cec_core::{Id, pndr_wallet_s09_binding as profile};
+use cec_core::Id;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -26,6 +26,19 @@ use std::{
     time::Instant,
 };
 use zeroize::Zeroizing;
+fn recovery_profile(directory: &Path) -> Result<crate::pndr_owner_restore::RecoveryProfile> {
+    use crate::pndr_owner_restore::RecoveryProfile;
+    let profile = RecoveryProfile::from_destination(directory)?;
+    if matches!(
+        profile,
+        RecoveryProfile::WalletW04W05S09 | RecoveryProfile::WalletW04W05S10
+    ) {
+        Ok(profile)
+    } else {
+        Err(WalletError::RecoveryGuarded)
+    }
+}
+
 const READY: &str = "recovered-owner-selection";
 const PENDING: &str = "recovered-owner-pending";
 const MAX_READY: usize = 4096;
@@ -60,7 +73,7 @@ fn require_marker(path: &Path, vault: Id) -> Result<()> {
 /// umask. Keep the recovered owner's promised private boundary at its exact
 /// authenticated cache root, including continuation of a completed replay.
 fn seal_recovered_public_cache(directory: &Path, cache: &Path) -> Result<()> {
-    if directory != Path::new(profile::RESTORED_OWNER_ROOT)
+    if recovery_profile(directory).is_err()
         || cache != directory.join("public-pages")
         || cache.canonicalize().map_err(|_| WalletError::Permissions)? != cache
     {
@@ -152,9 +165,7 @@ impl PendingRecoveredOwner {
         records: SelectedRecordKey,
         wrapping: x25519::Identity,
     ) -> Result<Self> {
-        if [operation, binding].contains(&[0; 32])
-            || records.root() != Path::new(profile::RESTORED_OWNER_ROOT)
-        {
+        if [operation, binding].contains(&[0; 32]) || recovery_profile(records.root()).is_err() {
             return Err(WalletError::RecoveryGuarded);
         }
         require_marker(records.root(), records.vault_id())?;
@@ -595,7 +606,7 @@ impl RecoveredOwner {
         c.keyring_directory = r.keyring.clone();
         c.public_pages = r.public_pages.clone();
         c.history_blocks = r.history_cache.clone();
-        c.socket = Path::new(profile::RUN_ROOT).join("r");
+        c.socket = recovery_profile(self.directory())?.run_root().join("r");
         c.open_mode = crate::pndr_owner_runtime::OpenMode::Published;
         c.services.original = pin(r.original_inputs.join("original"), 160)?;
         c.services.receive_enrollment = pin(r.original_inputs.join("enrollment"), 16384)?;
@@ -626,7 +637,7 @@ impl RecoveredOwner {
         ] {
             setup::private_directory(path)?;
         }
-        if directory != Path::new(profile::RESTORED_OWNER_ROOT)
+        if recovery_profile(directory).is_err()
             || report.original_inputs != directory.join("owner")
             || report.indexed_wallet != directory.join("reconstruction/restored/data")
             || report.keyring != directory.join("reconstruction/restored/keyring")
@@ -676,7 +687,7 @@ impl RecoveredOwner {
 
     fn check_services(&self, settings: &ServiceSettings) -> Result<()> {
         let report = &self.report;
-        if settings.endpoint_root != Path::new(profile::RUN_ROOT).join("p")
+        if settings.endpoint_root != recovery_profile(self.directory())?.run_root().join("p")
             || settings.enrollment.path != settings.endpoint_root.join("enrollment")
             || settings.original.path != report.original_inputs.join("original")
             || settings.receive_enrollment.path != report.original_inputs.join("enrollment")
@@ -708,7 +719,7 @@ impl ProtectedRuntimeCustody for RecoveredOwner {
         let report = &self.report;
         let original = self.summary.trust.original;
         if config.schema != crate::pndr_owner_runtime::SCHEMA
-            || config.socket != Path::new(profile::RUN_ROOT).join("r")
+            || config.socket != recovery_profile(self.directory())?.run_root().join("r")
             || config.owner_root != self.directory()
             || config.wallet_directory
                 != report

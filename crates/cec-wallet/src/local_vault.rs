@@ -1205,6 +1205,12 @@ impl Vault {
         // Verify the persisted envelope with the actual enrolled opening method.
         let saved = read(dir, "CANDIDATE")?;
         let persisted = Envelope::decode(&saved, &id)?;
+        // The functional readback must recover the saved DEK, rather than retain
+        // the original create key alongside the new assertion. Keep only its
+        // one-way comparison value through this boundary.
+        let expected_key = Sha256::digest(&*dek);
+        drop(dek);
+        drop(envelope);
         let (saved_key, saved_payload) = match &protection {
             Protection::Factor {
                 enrollment,
@@ -1231,7 +1237,7 @@ impl Vault {
             }
             _ => persisted.unlock(&unlock)?,
         };
-        if *saved_key != *dek || saved_payload.as_slice() != payload {
+        if Sha256::digest(&*saved_key) != expected_key || saved_payload.as_slice() != payload {
             return Err(Error::Authentication);
         }
         if let Protection::Factor {
@@ -1336,6 +1342,93 @@ impl Vault {
             select_candidate(dir)?;
         } else {
             sync_dir(dir)?;
+        }
+        Ok(Self {
+            dir: dir.into(),
+            lock,
+            selected_hash: Sha256::digest(&*raw).into(),
+            envelope: saved,
+            dek,
+            payload,
+        })
+    }
+    /// Authenticate and select only an original saved hardware create. No
+    /// payload, request, salts or DEK are generated on this continuation path.
+    /// A failure leaves the exact saved bytes and reservation in place.
+    pub(crate) fn resume_created_hardware(
+        dir: &Path,
+        id: [u8; 32],
+        slot: [u8; 16],
+        operation: [u8; 32],
+        readback: &dyn HardwareReadback,
+        validate: impl FnOnce(&[u8]) -> Result<()>,
+    ) -> Result<Self> {
+        if operation == [0; 32] {
+            return Err(Error::Invalid);
+        }
+        let lock = lock(dir, false)?;
+        let candidate = exists(dir, "CANDIDATE")?;
+        if candidate && exists(dir, "CURRENT")? {
+            return Err(Error::Pending);
+        }
+        let name = if candidate { "CANDIDATE" } else { "CURRENT" };
+        let raw = read(dir, name)?;
+        let saved = Envelope::decode(&raw, &id)?;
+        if saved.base != 0
+            || saved.generation != 1
+            || saved.mutation != [0; 32]
+            || saved.clear.is_some()
+            || saved.slots.len() != 1
+            || saved.slots[0].id != slot
+        {
+            return Err(Error::Stale);
+        }
+        let descriptor = saved.slots[0]
+            .factor
+            .as_ref()
+            .ok_or(Error::Authentication)?;
+        let FactorDescriptor::Hardware(hardware) = descriptor else {
+            return Err(Error::Authentication);
+        };
+        if candidate || exists(dir, INTENT)? {
+            require_hardware_intent(dir, id, [0; 32], 0, slot, operation)?;
+            require_descriptor_kind(dir, descriptor)?;
+            if read(dir, DESCRIPTOR)?.as_slice() != descriptor.encode() {
+                return Err(Error::Pending);
+            }
+        }
+        readback.check_current()?;
+        let fresh = readback.authenticate(hardware)?;
+        let unlocked = saved.unlock_bound(&Unlock::Factor {
+            material: FactorMaterial::Hardware(&fresh),
+            operation_id: operation,
+        });
+        fresh.retire();
+        let (dek, payload) = unlocked?;
+        validate(&payload)?;
+        readback.check_current()?;
+        let held = io(lock.metadata())?;
+        let named = io(fs::symlink_metadata(dir.join("LOCK")))?;
+        if (held.dev(), held.ino()) != (named.dev(), named.ino())
+            || !named.is_file()
+            || named.file_type().is_symlink()
+            || named.nlink() != 1
+            || read(dir, name)?.as_slice() != raw.as_slice()
+            || (candidate && exists(dir, "CURRENT")?)
+            || (!candidate && exists(dir, "CANDIDATE")?)
+        {
+            return Err(Error::Stale);
+        }
+        if candidate {
+            require_hardware_intent(dir, id, [0; 32], 0, slot, operation)?;
+            require_descriptor_kind(dir, descriptor)?;
+            if read(dir, DESCRIPTOR)?.as_slice() != descriptor.encode() {
+                return Err(Error::Pending);
+            }
+            select_candidate(dir)?;
+        }
+        if exists(dir, INTENT)? {
+            finish_hardware_intent(dir)?;
         }
         Ok(Self {
             dir: dir.into(),
@@ -1615,6 +1708,61 @@ impl Vault {
             INTENT,
             &factor_intent(passkey, id, [0; 32], 0, slot, operation),
         )
+    }
+    /// Reserve the exact approved local reuse and persist its fresh descriptor
+    /// before any assertion. This performs no registration. The portable
+    /// descriptor must come from authenticated package contents; parsing it is
+    /// not evidence of its authority. Reentry returns only the original receipt.
+    pub(crate) fn prepare_hardware_reuse_create(
+        dir: &Path,
+        id: [u8; 32],
+        package: &crate::native_hardware::PackageHardwareDescriptor,
+        slot: [u8; 16],
+        operation: [u8; 32],
+    ) -> Result<HardwareDescriptor> {
+        if id == [0; 32] || slot == [0; 16] || operation == [0; 32] {
+            return Err(Error::Invalid);
+        }
+        // Validate the source and destination metadata before creating files.
+        let fresh = package.reuse_for_local(id, slot)?;
+        if dir.try_exists().map_err(|_| Error::Io)? {
+            crate::secret_store::private_dir(dir).map_err(|_| Error::Invalid)?;
+        } else {
+            crate::secret_store::create_private_dir(dir).map_err(|_| Error::Io)?;
+        }
+        let _lease = lock(dir, !exists(dir, "LOCK")?)?;
+        for entry in io(fs::read_dir(dir))? {
+            let name = io(entry)?.file_name();
+            if name != "LOCK" && name != INTENT && name != DESCRIPTOR {
+                return Err(Error::Pending);
+            }
+        }
+        if exists(dir, INTENT)? {
+            require_hardware_intent(dir, id, [0; 32], 0, slot, operation)?;
+            require_descriptor_kind(dir, &FactorDescriptor::Hardware(fresh.clone()))?;
+        } else {
+            if exists(dir, DESCRIPTOR)? {
+                return Err(Error::Pending);
+            }
+            write_once(
+                dir,
+                INTENT,
+                &hardware_intent(id, [0; 32], 0, slot, operation),
+            )?;
+        }
+        if exists(dir, DESCRIPTOR)? {
+            let FactorDescriptor::Hardware(saved) =
+                Self::locked_enrollment_descriptor(dir, id, [0; 32], 0, slot, operation)?
+            else {
+                return Err(Error::Authentication);
+            };
+            if !package.matches_local_credential(&saved)? {
+                return Err(Error::Authentication);
+            }
+            return Ok(saved);
+        }
+        write_once(dir, DESCRIPTOR, &fresh.encode())?;
+        Ok(fresh)
     }
     /// Registered credential continuation is eligible only before any custody
     /// payload has been written. The returned descriptor confers no authority.
@@ -2307,6 +2455,105 @@ mod tests {
     const A: [u8; 16] = [1; 16];
     const B: [u8; 16] = [2; 16];
     const PAYLOAD: &[u8] = b"synthetic-vault-custody-sentinel-unchanged-identity";
+    #[test]
+    fn local_reuse_reserves_exact_descriptor_and_resumes_only_original_saved_ciphertext() {
+        use crate::native_hardware::PackageHardwareDescriptor;
+        let scratch = Scratch::new();
+        let dir = scratch.vault();
+        let signing = p256::ecdsa::SigningKey::from_bytes((&[1; 32]).into()).unwrap();
+        let mut bytes = HardwareDescriptor::test_fixture([3; 32], B, 3).encode();
+        let n = bytes.len();
+        bytes[n - 64..]
+            .copy_from_slice(&signing.verifying_key().to_encoded_point(false).as_bytes()[1..]);
+        let source = HardwareDescriptor::decode(&bytes).unwrap();
+        let package = PackageHardwareDescriptor::reuse(&source, [4; 32], B).unwrap();
+        let operation = [71; 32];
+        let descriptor =
+            Vault::prepare_hardware_reuse_create(&dir, ID, &package, A, operation).unwrap();
+        let receipt = read(&dir, DESCRIPTOR).unwrap();
+        let intent = read(&dir, INTENT).unwrap();
+        assert!(
+            Vault::prepare_hardware_reuse_create(&dir, ID, &package, A, operation).unwrap()
+                == descriptor
+        );
+        assert!(Vault::prepare_hardware_reuse_create(&dir, ID, &package, A, [72; 32]).is_err());
+        let other_source = HardwareDescriptor::test_fixture([3; 32], B, 4);
+        let mut other_bytes = other_source.encode();
+        let n = other_bytes.len();
+        other_bytes[n - 64..]
+            .copy_from_slice(&signing.verifying_key().to_encoded_point(false).as_bytes()[1..]);
+        let other = PackageHardwareDescriptor::reuse(
+            &HardwareDescriptor::decode(&other_bytes).unwrap(),
+            [4; 32],
+            B,
+        )
+        .unwrap();
+        assert!(Vault::prepare_hardware_reuse_create(&dir, ID, &other, A, operation).is_err());
+        assert_eq!(*read(&dir, DESCRIPTOR).unwrap(), *receipt);
+        assert_eq!(*read(&dir, INTENT).unwrap(), *intent);
+        let initial = HardwareMaterial::test_fixture(descriptor.clone(), [9; 32], operation);
+        let mut callback = readback(&descriptor, Some(&initial), operation);
+        callback.cancelled.set(true);
+        assert!(matches!(
+            Vault::create_recovered(
+                &dir,
+                ID,
+                PAYLOAD,
+                Protection::Factor {
+                    enrollment: FactorMaterial::Hardware(&initial),
+                    operation_id: operation,
+                    readback: FactorReadback::Hardware(&callback),
+                }
+            ),
+            Err(Error::Hardware(crate::native_hardware::Error::Cancelled))
+        ));
+        let candidate = read(&dir, "CANDIDATE").unwrap();
+        assert!(initial.key_for(&descriptor, operation).is_err());
+        callback.cancelled.set(false);
+        assert!(
+            Vault::resume_created_hardware(&dir, ID, A, [72; 32], &callback, |_| Ok(())).is_err()
+        );
+        assert_eq!(callback.calls.get(), 0);
+        callback.key = [8; 32];
+        assert!(
+            Vault::resume_created_hardware(&dir, ID, A, operation, &callback, |_| Ok(())).is_err()
+        );
+        callback.key = [9; 32];
+        assert!(
+            Vault::resume_created_hardware(&dir, ID, A, operation, &callback, |_| Err(
+                Error::Authentication
+            ))
+            .is_err()
+        );
+        assert_eq!(*read(&dir, "CANDIDATE").unwrap(), *candidate);
+        assert_eq!(*read(&dir, DESCRIPTOR).unwrap(), *receipt);
+        assert_eq!(*read(&dir, INTENT).unwrap(), *intent);
+        let saved = Vault::resume_created_hardware(&dir, ID, A, operation, &callback, |payload| {
+            if payload == PAYLOAD {
+                Ok(())
+            } else {
+                Err(Error::Authentication)
+            }
+        })
+        .unwrap();
+        assert_eq!(saved.payload(), PAYLOAD);
+        assert_eq!(*read(&dir, "CURRENT").unwrap(), *candidate);
+        assert!(!exists(&dir, "CANDIDATE").unwrap());
+        assert!(!exists(&dir, INTENT).unwrap());
+        assert!(!exists(&dir, DESCRIPTOR).unwrap());
+        drop(saved);
+        let cold = HardwareMaterial::test_fixture(descriptor, [9; 32], [73; 32]);
+        let reopened = Vault::open(
+            &dir,
+            ID,
+            Unlock::Factor {
+                material: FactorMaterial::Hardware(&cold),
+                operation_id: [73; 32],
+            },
+        )
+        .unwrap();
+        assert_eq!(reopened.payload(), PAYLOAD);
+    }
     fn pw(slot: [u8; 16], password: &[u8]) -> Unlock<'_> {
         Unlock::Password { slot, password }
     }

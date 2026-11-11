@@ -1,4 +1,4 @@
-# Local custody — W04/W05 S01A through S07 implementation
+# Local custody — W04/W05 implementation
 
 S01A supplies the versioned local vault and selected financial initialization.
 S01B continues the same account through original software recovery enrollment,
@@ -15,6 +15,16 @@ preserves the original root and independent Catalog key without fabricating
 `ProtectedSetup` initialization or weakening `SelectedOwner` issuance.
 
 ## Trusted APIs and ownership
+
+S10 Linux recovery reuses an explicitly selected eligible portable hardware
+credential through `PackageHardwareDescriptor::reuse_for_local`. It preserves
+the public credential/RP identity while creating fresh `CECHW001` vault/slot and
+HMAC/HKDF salts. The destination reserves the exact operation and descriptor
+before asserting; it creates a new DEK and retires initial keys before saved
+readback. An interrupted initial candidate resumes its exact ciphertext,
+original root/writer/request and record keys. It never creates a replacement
+credential or falls back to a password. See the
+[complete recovery-set contract](CATALOG-CONTINUITY.md#s10-complete-linux-hardware-recovery-set).
 
 [`protected_setup`](../../crates/cec-wallet/src/protected_setup.rs) exposes only
 Rust backend composition; no CLI/RPC, serializer or root/key getter is added:

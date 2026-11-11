@@ -91,6 +91,9 @@ fn credential_again<'a>(current: &'a Credential<'a>) -> Credential<'a> {
     }
 }
 impl NativeOwnerRestore {
+    pub(crate) fn lifecycle_authority(&self) -> Arc<InteractiveAuthority> {
+        self.authority.clone()
+    }
     /// Session authentication and action preview have no provider/FENCE effects.
     pub(crate) fn preview(
         master: &ProtectedMasterRecovery,
@@ -106,10 +109,21 @@ impl NativeOwnerRestore {
         if operation == [0; 32]
             || request.kit.trust != summary.trust
             || !matches!(request.kit.factor, RecoveryFactor::SoftwareRecoveryKitV1)
-            || request.destination
-                != Path::new(cec_core::pndr_wallet_s09_binding::RESTORED_OWNER_ROOT)
-            || request.coordinator
-                != Path::new(cec_core::pndr_wallet_s09_binding::RUN_ROOT).join("p/c.sock")
+            || ![
+                (
+                    cec_core::pndr_wallet_s09_binding::RESTORED_OWNER_ROOT,
+                    cec_core::pndr_wallet_s09_binding::RUN_ROOT,
+                ),
+                (
+                    cec_core::pndr_wallet_s10_binding::RESTORED_OWNER_ROOT,
+                    cec_core::pndr_wallet_s10_binding::RUN_ROOT,
+                ),
+            ]
+            .into_iter()
+            .any(|(destination, root)| {
+                request.destination == Path::new(destination)
+                    && request.coordinator == Path::new(root).join("p/c.sock")
+            })
             || !matches!(
                 request.archive_codec,
                 crate::pndr_owner_runtime::ArchiveCodecSettings::DposI5LocalV1
@@ -226,7 +240,7 @@ impl NativeOwnerRestore {
         self.authority
             .consume_local(&approved, LocalAction::Restore, &action.binding)
             .map_err(refused)?;
-        self.finish(master, current, action, catalog_current)
+        self.finish(master, current, session, action, catalog_current)
     }
     /// An intentionally unprotected master needs explicit confirmed consent;
     /// failed protected authentication cannot choose this route.
@@ -249,12 +263,19 @@ impl NativeOwnerRestore {
         self.authority
             .consume_local(&approved, LocalAction::Restore, &action.binding)
             .map_err(refused)?;
-        self.finish(master, Credential::Unprotected, action, catalog_current)
+        self.finish(
+            master,
+            Credential::Unprotected,
+            session,
+            action,
+            catalog_current,
+        )
     }
     fn finish(
         &self,
         master: &mut ProtectedMasterRecovery,
         current: Credential<'_>,
+        session: &Session,
         action: &mut OwnerRestoreAction,
         catalog_current: &catalog_authority::Current,
     ) -> Result<RecoveredOwner> {
@@ -271,7 +292,14 @@ impl NativeOwnerRestore {
             .inspect_err(|error| {
                 eprintln!("PNDR_RECOVERED_OWNER stage=PREPARE_CUSTODY class={error}")
             })?;
-        pending.restore(request)
+        self.authority.check_session(session).map_err(refused)?;
+        let owner = pending.restore(request)?;
+        // An admitted durable recovery can finish after an OS event, but its
+        // late result cannot become interactive custody for a revoked session.
+        // Dropping the returned owner preserves the original on-disk outcome.
+        self.authority
+            .publish_session(session, || owner)
+            .map_err(refused)
     }
 }
 impl Drop for NativeOwnerRestore {
@@ -281,6 +309,11 @@ impl Drop for NativeOwnerRestore {
 }
 
 impl NativeRecoveredWallet {
+    /// Trusted native host attaches its inherited lifecycle before any preview
+    /// or dispatch; this handle never crosses the renderer boundary.
+    pub(crate) fn lifecycle_authority(&self) -> Arc<InteractiveAuthority> {
+        self.authority.clone()
+    }
     /// The independent master was adopted from a checked current package. The
     /// caller must reauthenticate that destination's current Vault here.
     pub(crate) fn open(

@@ -35,6 +35,8 @@ mod nam_payments_native;
 #[cfg(feature = "wallet-accounts-candidate")]
 pub mod native_catalog;
 #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
+pub mod native_desktop_lifecycle;
+#[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
 pub mod native_hardware;
 #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
 pub mod native_passkey;
@@ -175,6 +177,13 @@ mod wallet_w04_w05_s08_native;
     target_os = "linux"
 ))]
 mod wallet_w04_w05_s09_native;
+#[cfg(all(
+    test,
+    feature = "wallet-accounts-candidate",
+    feature = "pndr-local-network-candidate",
+    target_os = "linux"
+))]
+mod wallet_w04_w05_s10_native;
 
 pub mod current_wallet;
 pub use current_wallet::CurrentWallet;
@@ -183,6 +192,8 @@ pub use current_wallet::CurrentWallet;
 pub mod wallet_accounts;
 #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
 pub mod wallet_recovery_package;
+#[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
+pub mod wallet_recovery_set;
 #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
 pub mod wallet_replacement;
 

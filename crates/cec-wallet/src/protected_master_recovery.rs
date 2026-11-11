@@ -289,7 +289,40 @@ pub(crate) struct ProtectedMasterRecovery {
     id: Id,
     vault: vault::Vault,
 }
+enum SavedProtection<'a> {
+    Credential(Credential<'a>),
+    Hardware {
+        slot: [u8; 16],
+        operation: Id,
+        readback: &'a dyn crate::native_hardware::HardwareReadback,
+    },
+}
 impl ProtectedMasterRecovery {
+    /// After exact native destination-reuse approval, retain fresh local factor
+    /// metadata before starting an assertion. Source descriptor authenticity is
+    /// the caller's responsibility; this helper grants no adoption authority.
+    pub(crate) fn prepare_hardware_reuse(
+        directory: &Path,
+        id: Id,
+        package: &crate::native_hardware::PackageHardwareDescriptor,
+        slot: [u8; 16],
+        operation: Id,
+    ) -> Result<crate::native_hardware::HardwareDescriptor> {
+        require(id != [0; 32] && operation != [0; 32])?;
+        setup::private_directory(directory.parent().ok_or(WalletError::Permissions)?)?;
+        // Check bounded metadata before publishing even the destination marker.
+        crate::native_hardware::PackageHardwareDescriptor::decode(&package.encode())
+            .map_err(WalletError::Hardware)?;
+        prepare_prefix(directory, id)?;
+        vault::Vault::prepare_hardware_reuse_create(
+            &directory.join(VAULT_DIRECTORY),
+            id,
+            package,
+            slot,
+            operation,
+        )
+        .map_err(vault_error)
+    }
     fn load(&self) -> Result<Payload> {
         require(local_custody::read_marker(&self.directory).map_err(refused)? == Some(self.id))?;
         self.vault.is_protected().map_err(vault_error)?;
@@ -434,6 +467,7 @@ impl ProtectedMasterRecovery {
         data.adoption_draft = change.encode().map_err(refused)?;
         prepare_prefix(directory, id)?;
         let encoded = Zeroizing::new(serde_json::to_vec(&data).map_err(refused)?);
+        drop(data);
         let vault = vault::Vault::create_recovered(
             &directory.join(VAULT_DIRECTORY),
             id,
@@ -550,6 +584,48 @@ impl ProtectedMasterRecovery {
         current: &authority::Current,
         credential: Credential<'_>,
     ) -> Result<Self> {
+        Self::resume_stage_saved_with(
+            directory,
+            id,
+            material,
+            trusted,
+            current,
+            SavedProtection::Credential(credential),
+        )
+    }
+    /// Continue the original hardware-only saved adoption using a fresh native
+    /// assertion. Original payload/request/writer/record key are never rebuilt.
+    pub(crate) fn resume_stage_saved_hardware(
+        directory: &Path,
+        id: Id,
+        material: &ValidatedMasterMaterial,
+        trusted: &CatalogContinuity,
+        current: &authority::Current,
+        slot: [u8; 16],
+        operation: Id,
+        readback: &dyn crate::native_hardware::HardwareReadback,
+    ) -> Result<Self> {
+        Self::resume_stage_saved_with(
+            directory,
+            id,
+            material,
+            trusted,
+            current,
+            SavedProtection::Hardware {
+                slot,
+                operation,
+                readback,
+            },
+        )
+    }
+    fn resume_stage_saved_with(
+        directory: &Path,
+        id: Id,
+        material: &ValidatedMasterMaterial,
+        trusted: &CatalogContinuity,
+        current: &authority::Current,
+        protection: SavedProtection<'_>,
+    ) -> Result<Self> {
         setup::private_directory(directory)?;
         require(local_custody::read_marker(directory).map_err(refused)? == Some(id))?;
         let validate = |bytes: &[u8]| -> std::result::Result<(), vault::Error> {
@@ -579,12 +655,27 @@ impl ProtectedMasterRecovery {
             };
             valid().map_err(|_| vault::Error::Authentication)
         };
-        let vault = vault::Vault::resume_created_original(
-            &directory.join(VAULT_DIRECTORY),
-            id,
-            unlock(&credential),
-            validate,
-        )
+        let vault_directory = directory.join(VAULT_DIRECTORY);
+        let vault = match protection {
+            SavedProtection::Credential(credential) => vault::Vault::resume_created_original(
+                &vault_directory,
+                id,
+                unlock(&credential),
+                validate,
+            ),
+            SavedProtection::Hardware {
+                slot,
+                operation,
+                readback,
+            } => vault::Vault::resume_created_hardware(
+                &vault_directory,
+                id,
+                slot,
+                operation,
+                readback,
+                validate,
+            ),
+        }
         .map_err(vault_error)?;
         let custody = Self {
             directory: directory.into(),

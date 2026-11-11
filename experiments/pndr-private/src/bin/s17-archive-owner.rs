@@ -39,8 +39,10 @@ const DPOS_P11_ROOT: &str =
 const WALLET_W03_S06_ROOT: &str =
     "/media/echo/WD4TB1/privacy_coin/cec_subagents/wallet-w03/cec/.local/w03-s06";
 const PROTECTED_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec_subagents/wallet-w04-w05/cec/.local/w04-w05-s01b-native/protected-worker";
+const S10_PROTECTED_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec_subagents/wallet-w04-w05/cec/.local/w10r1/protected-worker";
 const S09_PROTECTED_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec_subagents/wallet-w04-w05/cec/.local/w09r3/protected-worker";
-const ROOTS: [&str; 30] = [
+const ROOTS: [&str; 31] = [
+    S10_PROTECTED_ROOT,
     S09_PROTECTED_ROOT,
     PROTECTED_ROOT,
     WALLET_W03_S06_ROOT,
@@ -185,7 +187,7 @@ fn inside(path: &Path) -> Result<()> {
 fn parent(path: &Path) -> Result<()> {
     inside(path)?;
     let directory = path.parent().ok_or(Error::Storage)?;
-    if let Some(root) = [PROTECTED_ROOT, S09_PROTECTED_ROOT]
+    if let Some(root) = [PROTECTED_ROOT, S09_PROTECTED_ROOT, S10_PROTECTED_ROOT]
         .into_iter()
         .find(|root| path.starts_with(root))
     {
@@ -411,6 +413,7 @@ fn run(raw: &[u8]) -> Result<u8> {
         need(
             i5 == (original_path.starts_with(PROTECTED_ROOT)
                 || original_path.starts_with(S09_PROTECTED_ROOT)
+                || original_path.starts_with(S10_PROTECTED_ROOT)
                 || original_path.starts_with(NAM_S10_PREFLIGHT_ROOT)
                 || original_path.starts_with(NAM_S10_ROOT)
                 || original_path.starts_with(NAM_S12_PREFLIGHT_ROOT)

@@ -48,6 +48,9 @@ fn candidate_boundary() -> Result<()> {
 #[path = "native_catalog_opening.rs"]
 mod opening;
 pub use opening::{CatalogLifecycle, CatalogOpening};
+#[path = "native_catalog_recovery_set.rs"]
+mod recovery_set;
+pub use recovery_set::{HardwareRecoveryDestination, HardwareRecoverySetAction};
 // JSON encodes a ciphertext byte in at most four bytes (three digits and a
 // delimiter). Bound one original enrollment payload plus one pending payload.
 const MAX_JOURNAL_BYTES: usize = 2 * a::MAX_PAYLOAD * 4 + 65_536;

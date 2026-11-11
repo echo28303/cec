@@ -5,6 +5,15 @@ compose these saved formats with independently current metadata and enrolled
 recovery authority. Ordinary package imports remain inactive; a pre-S09 package
 does not gain writable authority automatically.
 
+S10's [complete hardware set](CATALOG-CONTINUITY.md#s10-complete-linux-hardware-recovery-set)
+keeps the FullWallet and companion formats unchanged and protects the companion's
+independent age identity in a separately salted, typed envelope. Password-free
+recovery requires all three saved files, independently trusted expectations,
+the selected live security key and retained provider/history dependencies.
+The authenticator's existing PIN/touch remains required. Local custody uses its
+own fresh context and actual saved readback; opening a portable package grants
+neither destination enrollment nor financial recovery authority.
+
 The Linux `wallet-accounts-candidate` backend adds
 [`wallet_recovery_package::portable`](../../crates/cec-wallet/src/wallet_recovery_package/portable.rs).
 Its format is separate from the W03 age format below. `InactiveImport` exposes

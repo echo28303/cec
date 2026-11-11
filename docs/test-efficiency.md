@@ -105,6 +105,30 @@ Updating this repository does not update ChatGPT project settings.
 
 ## Protected owner fixture (W04/W05 S01B)
 
+S10 Linux has a fresh `scripts/wallet-w04-w05-s10.py` admission. Its minimum
+two-block signed history still authenticates 12000 ms and five-block epochs;
+the genuine owner path restores, Starts, quotes and cold reopens without a new
+payment or validator campaign. Preserve historical S09 R1/R2 and S08 R5 guards.
+Windows/macOS are deferred by owner direction, not inferred from Linux results.
+
+Before the physical run, compile the changed wallet and source-including worker
+roles with 16 jobs, publish immutable artifacts with their consumed source,
+lock/features and native library provenance, then run the launcher's `--check-only`
+against the exact manifest/public credential descriptor/HID node. Run `--ready`
+only in the operator's concrete trusted terminal after displaying numbered
+PIN/touch purposes. This reuses an existing credential; it does not register,
+delete or reset a key. The source-denied child receives only named encrypted
+recovery files, independent expectations, destination state, exact services
+(including both receiver configs), selected HID/terminal and a bounded inherited
+lifecycle pipe. No raw companion identity or CEC password file is admitted.
+
+The launcher accepts an absent S10 root and a finite original deadline, retaining
+private evidence on failure. An uncertain attempt is not permission to rerun or
+extend that deadline. Diagnose the actual failed component and preserve its
+candidate/FENCE before selecting any exact continuation. Native screen-lock or
+sleep evidence is separate from injected event-policy tests and must not disrupt
+an unrelated workstation session without a ready operator procedure.
+
 S09 has its own bounded `scripts/wallet-w04-w05-s09.py` selection and fresh
 authorization. Its minimum financial recovery fixture reuses the genuine
 two-block signed-history construction with authenticated 12000 ms blocks and

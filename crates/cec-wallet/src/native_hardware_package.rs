@@ -15,6 +15,36 @@ pub struct PackageHardwareDescriptor {
     public_key: [u8; 64],
 }
 impl PackageHardwareDescriptor {
+    /// Prepare metadata for an explicitly approved destination-local reuse of
+    /// this already authenticated portable credential. This does not register a
+    /// credential, assert it, or authenticate the source descriptor. The caller
+    /// must obtain that descriptor from its authenticated recovery package.
+    pub fn reuse_for_local(&self, vault: [u8; 32], slot: [u8; 16]) -> Result<HardwareDescriptor> {
+        Self::decode(&self.encode())?;
+        if vault == [0; 32] || slot == [0; 16] || vault == self.package || slot == self.slot {
+            return Err(Error::Descriptor);
+        }
+        let descriptor = HardwareDescriptor {
+            vault,
+            slot,
+            hmac_salt: random(),
+            kdf_salt: random(),
+            user: self.user,
+            credential: self.credential.clone(),
+            public_key: self.public_key,
+        };
+        if descriptor.hmac_salt == [0; 32] || descriptor.kdf_salt == [0; 32] {
+            return Err(Error::Descriptor);
+        }
+        HardwareDescriptor::decode(&descriptor.encode())
+    }
+    pub(crate) fn matches_local_credential(&self, local: &HardwareDescriptor) -> Result<bool> {
+        Self::decode(&self.encode())?;
+        HardwareDescriptor::decode(&local.encode())?;
+        Ok(self.user == local.user
+            && self.credential == local.credential
+            && self.public_key == local.public_key)
+    }
     /// Call only for an explicitly selected, authenticated eligible credential.
     /// This creates metadata, never authority or a provider-side credential.
     pub fn reuse(local: &HardwareDescriptor, package: [u8; 32], slot: [u8; 16]) -> Result<Self> {
@@ -217,6 +247,28 @@ mod tests {
             .public_key
             .copy_from_slice(&key.verifying_key().to_encoded_point(false).as_bytes()[1..]);
         local
+    }
+    #[test]
+    fn local_reuse_preserves_credential_without_reusing_package_scope_or_inputs() {
+        let package = PackageHardwareDescriptor::reuse(&local(), [4; 32], [5; 16]).unwrap();
+        let original = package.encode();
+        let local = package.reuse_for_local([6; 32], [7; 16]).unwrap();
+        let another = package.reuse_for_local([6; 32], [7; 16]).unwrap();
+        assert!(package.matches_local_credential(&local).unwrap());
+        assert_eq!(local.vault_id(), [6; 32]);
+        assert_eq!(local.slot_id(), [7; 16]);
+        assert!(local.hmac_salt != another.hmac_salt && local.kdf_salt != another.kdf_salt);
+        let package_salt: [u8; 32] = Sha256::digest(package.input()).into();
+        assert_ne!(local.hmac_salt, package_salt);
+        assert_ne!(local.kdf_salt, package.kdf_salt);
+        assert_eq!(package.encode(), original);
+        assert!(package.reuse_for_local([0; 32], [7; 16]).is_err());
+        assert!(package.reuse_for_local([6; 32], [0; 16]).is_err());
+        assert!(package.reuse_for_local(package.package, [7; 16]).is_err());
+        assert!(package.reuse_for_local([6; 32], package.slot).is_err());
+        let mut invalid = package;
+        invalid.public_key = [0; 64];
+        assert!(invalid.reuse_for_local([6; 32], [7; 16]).is_err());
     }
     #[test]
     fn package_descriptor_has_separate_scope_and_fresh_inputs() {

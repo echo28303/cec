@@ -1,0 +1,938 @@
+//! One password-free Linux recovery set and two source-denied financial openings.
+//! No payment, device registration, second-device campaign or historical retry.
+use super::*;
+use crate::{
+    native_catalog::{CatalogOpening, CatalogProviders, NativeCatalog},
+    native_desktop_lifecycle::InheritedDesktopLifecycle,
+    native_hardware::{
+        self as hardware, DeviceHint, HardwareDescriptor, HardwareMaterial, HardwareReadback,
+        HardwareWorker, NativeHardware, PackageHardwareDescriptor, PackageHardwareWorker,
+        RecoverySetHardwareWorker,
+    },
+    native_session::NativeWallet,
+    native_session_recovered_master::{NativeOwnerRestore, NativeRecoveredWallet},
+    pndr_owner_restore::OwnerRestoreRequest,
+    pndr_owner_runtime::ArchiveCodecSettings,
+    pndr_owner_setup::CreateWallet,
+    pndr_recovery_kit::{KitCheckRequest, RecoveryFactor, TransportMode},
+    protected_master_recovery::ProtectedMasterRecovery,
+    protected_setup::{Credential, ProtectedSetup, Protection},
+    runtime_ipc::{ResponseStatus, TypedRuntimeCommand},
+    wallet_accounts::{AccountBinding, AccountContext},
+    wallet_recovery_package::{
+        IntendedCapture, OfflineChecker, RecoveryPreview,
+        portable::{self, MethodDescriptor, MethodMaterial, PortablePlan},
+        records::{ApprovalRecord, IntendedRecord},
+    },
+    wallet_recovery_set::{RecoverySetEnvelope, RecoverySetExpectation},
+};
+use age::x25519;
+use cec_core::pndr_catalog_authority as a;
+use cec_wallet_catalog::Action;
+use serde::{Deserialize, Serialize};
+use std::io::Write;
+
+const PACKAGE: &str = "fullwallet.cec";
+const COMPANION: &str = "continuity.cec";
+const OPENING: &str = "opening.cec";
+const SOURCE_SLOT: [u8; 16] = [0xa1; 16];
+const PACKAGE_SLOT: [u8; 16] = [0xa2; 16];
+const DESTINATION_SLOT: [u8; 16] = [0xa3; 16];
+const OPENING_SLOT: [u8; 16] = [0xa4; 16];
+const OWNER_OPERATION: Id = [0xa5; 32];
+
+fn endpoints() -> [PathBuf; 2] {
+    [root().join("p/sa/m.sock"), root().join("p/sb/m.sock")]
+}
+fn save<T: Serialize>(path: &Path, value: &T) {
+    base::save(path, &serde_json::to_value(value).unwrap());
+}
+fn read<T: for<'a> Deserialize<'a>>(path: &Path) -> T {
+    serde_json::from_slice(&crate::secret_store::read_private(path, 8 * 1024 * 1024).unwrap())
+        .unwrap()
+}
+fn checker(fixture: &NativeFixture) -> OfflineChecker {
+    OfflineChecker {
+        worker: fixture.roles["archive"].archive(),
+        workspace: root().join("check"),
+    }
+}
+fn providers() -> CatalogProviders {
+    // The genuine services emit their independent original identities and caps.
+    // These bytes never come from the package or its companion-opening envelope.
+    let raw = crate::secret_store::read_private(&root().join("catalog-provider-enrollment"), 4096)
+        .unwrap();
+    let mut cursor = raw.as_slice();
+    assert!(cursor.starts_with(b"PNDRW09CATS\x01"));
+    cursor = &cursor[b"PNDRW09CATS\x01".len()..];
+    let mut identities = Vec::new();
+    let mut networks = Vec::new();
+    let mut caps = Vec::new();
+    for _ in 0..2 {
+        assert!(cursor.len() >= 98);
+        identities.push(a::Provider {
+            service: cursor[..32].try_into().unwrap(),
+            key: cursor[32..64].try_into().unwrap(),
+        });
+        networks.push(<Id>::try_from(&cursor[64..96]).unwrap());
+        let n = u16::from_be_bytes(cursor[96..98].try_into().unwrap()) as usize;
+        cursor = &cursor[98..];
+        assert!(n <= 492 && cursor.len() >= n);
+        caps.push(cursor[..n].to_vec());
+        cursor = &cursor[n..];
+    }
+    assert!(cursor.is_empty());
+    assert_eq!(networks[0], networks[1]);
+    CatalogProviders {
+        endpoints: endpoints(),
+        identities: identities.try_into().unwrap(),
+        network: networks[0],
+        capabilities: caps.try_into().unwrap(),
+    }
+}
+
+/// Only public purpose/count reaches the terminal. The provider owns hidden PIN
+/// input; no PIN, cached factor or package key is accepted by this fixture.
+fn ceremony(life: &InheritedDesktopLifecycle, purpose: &str, number: usize, total: usize) {
+    assert!(!life.revoked(), "native desktop lifecycle revoked");
+    assert_eq!(std::env::var("CEC_W04_W05_S10_READY").as_deref(), Ok("1"));
+    assert!(Instant::now() < deadline());
+    assert!(number > 0 && number <= total);
+    let mut terminal = fs::OpenOptions::new().write(true).open("/dev/tty").unwrap();
+    writeln!(
+        terminal,
+        "\nS10 {purpose}: assertion {number} of {total}. Use the selected second key; enter its existing PIN only at the hidden local prompt, then touch it."
+    )
+    .unwrap();
+    terminal.flush().unwrap();
+}
+fn hint() -> DeviceHint {
+    // The launcher exposes this exact selected character device, without host
+    // sysfs/device discovery or any second authenticator route.
+    let path = std::env::var_os("CEC_W04_W05_S10_DEVICE").unwrap();
+    let hint = NativeHardware::selected_device(Path::new(&path)).unwrap();
+    let capabilities = NativeHardware::inspect(&hint).unwrap();
+    assert!(capabilities.ctap2 && capabilities.hmac_secret && capabilities.client_pin_set);
+    assert!(capabilities.es256);
+    hint
+}
+fn factor_deadline() -> Instant {
+    deadline().min(Instant::now() + hardware::MAX_OPERATION)
+}
+fn catalog_opening(life: &InheritedDesktopLifecycle) -> CatalogOpening {
+    let opening = NativeCatalog::begin_opening();
+    life.bind_catalog(opening.lifecycle_handle()).unwrap();
+    opening
+}
+fn wait_factor<T: Send + 'static>(
+    life: &InheritedDesktopLifecycle,
+    worker: hardware::OwnedWorker<T>,
+) -> hardware::Result<T> {
+    loop {
+        if life.revoked() {
+            worker.cancel();
+            let _ = worker.join();
+            return Err(hardware::Error::Cancelled);
+        }
+        if worker.is_finished() {
+            let result = worker.join()?;
+            if life.revoked() {
+                return Err(hardware::Error::Cancelled);
+            }
+            return Ok(result);
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+struct Authentication {
+    material: HardwareMaterial,
+    operation: Id,
+}
+impl Authentication {
+    fn credential(&self) -> Credential<'_> {
+        Credential::Hardware {
+            material: &self.material,
+            operation_id: self.operation,
+        }
+    }
+}
+fn authenticate(
+    life: &InheritedDesktopLifecycle,
+    descriptor: &HardwareDescriptor,
+    purpose: &str,
+) -> Authentication {
+    ceremony(life, purpose, 1, 1);
+    let operation = base::random();
+    let material = wait_factor(
+        life,
+        HardwareWorker::authenticate(descriptor.clone(), operation, factor_deadline(), hint())
+            .unwrap(),
+    )
+    .unwrap();
+    Authentication {
+        material,
+        operation,
+    }
+}
+struct Readback<'a> {
+    life: &'a InheritedDesktopLifecycle,
+    operation: Id,
+    end: Instant,
+    purpose: &'static str,
+}
+impl HardwareReadback for Readback<'_> {
+    fn check_current(&self) -> hardware::Result<()> {
+        if self.life.revoked() {
+            Err(hardware::Error::Cancelled)
+        } else if Instant::now() >= self.end {
+            Err(hardware::Error::Deadline)
+        } else {
+            Ok(())
+        }
+    }
+    fn authenticate(&self, descriptor: &HardwareDescriptor) -> hardware::Result<HardwareMaterial> {
+        self.check_current()?;
+        ceremony(self.life, self.purpose, 2, 2);
+        wait_factor(
+            self.life,
+            HardwareWorker::authenticate(descriptor.clone(), self.operation, self.end, hint())?,
+        )
+    }
+}
+fn package_descriptor(plan: &PortablePlan) -> PackageHardwareDescriptor {
+    let mut methods = plan.methods();
+    let Some(MethodDescriptor::Hardware(descriptor)) = methods.next() else {
+        panic!("hardware-only saved FullWallet required")
+    };
+    assert!(
+        methods.next().is_none(),
+        "no hidden fallback method permitted"
+    );
+    descriptor.clone()
+}
+fn package_method(
+    life: &InheritedDesktopLifecycle,
+    plan: &PortablePlan,
+    end: Instant,
+    purpose: &str,
+) -> MethodMaterial {
+    let descriptor = package_descriptor(plan);
+    ceremony(life, purpose, 1, 1);
+    let operation = base::random();
+    let material = wait_factor(
+        life,
+        PackageHardwareWorker::authenticate(
+            descriptor.clone(),
+            operation,
+            end.min(factor_deadline()),
+            hint(),
+            plan.context_commitment(),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    MethodMaterial::Hardware {
+        descriptor,
+        material,
+        operation,
+    }
+}
+fn imported(
+    life: &InheritedDesktopLifecycle,
+    check: &OfflineChecker,
+    intended: &IntendedCapture,
+    approval: &RecoveryPreview,
+) -> portable::InactiveImport {
+    let path = root().join("recovery").join(PACKAGE);
+    let plan = portable::saved_plan(&path).unwrap();
+    let opening = NativeWallet::begin_portable_open(plan.package_id()).unwrap();
+    life.bind_opening(opening.lifecycle_handle()).unwrap();
+    opening
+        .finish(|opening| {
+            opening.check_pending()?;
+            let method =
+                package_method(life, &plan, opening.deadline(), "open the saved FullWallet");
+            opening.check_pending()?;
+            portable::import_file(&path, &plan, method, intended, approval, check)
+        })
+        .unwrap()
+}
+
+#[test]
+#[ignore = "fresh bounded S10 native fixture, selected USB key and ready terminal required"]
+fn password_free_master_recovery() {
+    let life = lifecycle();
+    assert_eq!(std::env::var("CEC_W04_W05_S10").as_deref(), Ok("1"));
+    assert!(unsafe { libc::getpid() } <= 2);
+    crate::protected_worker::require_tmpfs(Path::new("/")).unwrap();
+    crate::protected_worker::require_tmpfs(root()).unwrap();
+    assert!(!Path::new("/home").exists() && !Path::new("/run").exists());
+    for forbidden in ["a", "b", "c", "package", "companion"] {
+        assert!(!Path::new("/inputs").join(forbidden).exists());
+    }
+    let original = HardwareDescriptor::decode(
+        &crate::secret_store::read_private(
+            Path::new("/inputs/s10-hardware-descriptor"),
+            hardware::MAX_DESCRIPTOR_BYTES,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let id = base::random();
+    let directory = root().join("a/vault");
+    // Explicit credential reuse, fresh local vault/slot/HMAC/KDF context. No
+    // device registration or source payload/signing-history import takes place.
+    let local = PackageHardwareDescriptor::reuse(&original, base::random(), PACKAGE_SLOT)
+        .unwrap()
+        .reuse_for_local(id, SOURCE_SLOT)
+        .unwrap();
+    let operation = base::random();
+    ProtectedSetup::begin_hardware_create(&directory, id, SOURCE_SLOT, operation).unwrap();
+    ProtectedSetup::record_hardware_create_descriptor(&directory, id, &local, operation).unwrap();
+    ceremony(
+        &life,
+        "create source-local hardware custody and saved readback",
+        1,
+        2,
+    );
+    let end = factor_deadline();
+    let material = wait_factor(
+        &life,
+        HardwareWorker::authenticate(local.clone(), operation, end, hint()).unwrap(),
+    )
+    .unwrap();
+    let readback = Readback {
+        life: &life,
+        operation,
+        end,
+        purpose: "source-local saved custody readback",
+    };
+    let mut vault = ProtectedSetup::create(
+        &directory,
+        id,
+        Protection::Hardware {
+            enrollment: &material,
+            operation_id: operation,
+            readback: &readback,
+        },
+        base::random(),
+        base::random(),
+        "S10 original master",
+    )
+    .unwrap();
+    drop(material);
+    let fixture = fresh_fixture(vault.public_owner().unwrap());
+    let env = fixture.environment();
+    let context = fixture.genesis.ledger().context();
+    let account = AccountBinding {
+        context: AccountContext::from_setup(&env),
+        backend: cec_wallet_catalog::BackendReference {
+            opaque_id: base::random(),
+            version: 1,
+            genesis: fixture.genesis.ledger().genesis_hash(),
+            configuration: context.config,
+            profile: context.profile,
+        },
+    };
+    let request = CreateWallet {
+        command_id: [0xa0; 16],
+        directory: PathBuf::from(binding::OWNER_ROOT),
+        transport: TransportMode::Off,
+    };
+    let auth = authenticate(&life, &local, "initialize the original financial owner");
+    vault
+        .initialize(auth.credential(), &account, &request, &env)
+        .unwrap();
+    drop(auth);
+    let auth = authenticate(&life, &local, "enroll the original financial owner");
+    let selected = vault
+        .enroll(auth.credential(), &account, &request, &env)
+        .unwrap();
+    drop(auth);
+    let services = (
+        fixture.services(&selected),
+        fixture.history_service(&selected),
+    );
+    let protection = selected
+        .protect(
+            &request,
+            &env,
+            fixture.settings(&selected),
+            fixture.history_trust.clone(),
+        )
+        .unwrap();
+    let saved = selected.directory().join("saved");
+    base::directory(&saved);
+    selected
+        .save_recovery(
+            &protection,
+            &saved.join("original-kit.cec"),
+            &saved.join("original-card.cec"),
+        )
+        .unwrap();
+    for name in ["receive-bundle", "change-bundle"] {
+        base::write(
+            &root().join("recovery").join(name),
+            &selected
+                .read(
+                    &selected.directory().join(name),
+                    cec_crypto::pndr_contacts::BUNDLE_BODY_LEN + 64,
+                )
+                .unwrap(),
+        );
+    }
+    drop(vault);
+    let opening = catalog_opening(&life);
+    let auth = authenticate(&life, &local, "open original Catalog enrollment");
+    let (mut native, session) = opening
+        .open_source(&directory, id, auth.credential(), endpoints())
+        .unwrap();
+    drop(auth);
+    // Enrollment requires a second public peer. It is never activated or handed
+    // off: this journey covers recovery, reusing S09's unchanged peer evidence.
+    let unused_peer = ed25519_dalek::SigningKey::from_bytes(&base::random())
+        .verifying_key()
+        .to_bytes();
+    let action = native
+        .preview_enrollment(&session, providers(), unused_peer)
+        .unwrap();
+    let auth = authenticate(&life, &local, "approve exact current Catalog enrollment");
+    let (_, enrollment) = native
+        .enroll(&session, action, auth.credential(), false)
+        .unwrap();
+    base::write(&root().join("recovery/enrollment"), &enrollment);
+    drop(auth);
+    drop(native);
+
+    let check = checker(&fixture);
+    base::directory(&check.workspace);
+    let opening = NativeWallet::begin_open(&directory, id).unwrap();
+    life.bind_opening(opening.lifecycle_handle()).unwrap();
+    ceremony(&life, "open the original FullWallet capture", 1, 1);
+    let (wallet, session) = opening
+        .open_hardware(SOURCE_SLOT, hint(), &account, &request, &env)
+        .unwrap();
+    life.bind_session(wallet.lifecycle_handle()).unwrap();
+    let auth = authenticate(&life, &local, "prepare exact FullWallet recovery capture");
+    let descriptor =
+        PackageHardwareDescriptor::reuse(&local, base::random(), PACKAGE_SLOT).unwrap();
+    let plan = PortablePlan::new(
+        descriptor.package_id(),
+        vec![MethodDescriptor::Hardware(descriptor)],
+    )
+    .unwrap();
+    let action = wallet
+        .prepare_portable_recovery(
+            &session,
+            auth.credential(),
+            &request,
+            plan,
+            &root().join("recovery").join(PACKAGE),
+            &check,
+        )
+        .unwrap();
+    drop(auth);
+    let intended = action.intended_capture().clone();
+    let approval = action.recovery_preview().clone();
+    save(
+        &root().join("recovery/intended"),
+        &IntendedRecord::new(&intended),
+    );
+    save(
+        &root().join("recovery/approval"),
+        &ApprovalRecord::new(&approval),
+    );
+    let auth = authenticate(&life, &local, "approve exact saved FullWallet export");
+    wallet
+        .export_portable_recovery(
+            &session,
+            action,
+            auth.credential(),
+            &request,
+            &check,
+            |plan, end, check_current| {
+                check_current()?;
+                let result =
+                    package_method(&life, plan, end, "seal FullWallet hardware protection");
+                check_current()?;
+                Ok(vec![result])
+            },
+        )
+        .unwrap();
+    drop(auth);
+    wallet.close().unwrap();
+
+    // Fresh functional readback consumes only saved bytes after the capture
+    // material and native source session have both been dropped.
+    let inactive = imported(&life, &check, &intended, &approval);
+    let identity = x25519::Identity::generate();
+    let opening = catalog_opening(&life);
+    let auth = authenticate(&life, &local, "open original continuity companion export");
+    let (mut native, session) = opening
+        .open_source(&directory, id, auth.credential(), endpoints())
+        .unwrap();
+    drop(auth);
+    let action = native
+        .preview_companion(
+            &session,
+            &root().join("recovery").join(COMPANION),
+            identity.to_public(),
+        )
+        .unwrap();
+    let auth = authenticate(&life, &local, "approve exact continuity companion export");
+    native
+        .save_companion(&session, action, &identity, auth.credential(), false)
+        .unwrap();
+    let action = native
+        .prepare_hardware_recovery_set(
+            &session,
+            auth.credential(),
+            base::random(),
+            OPENING_SLOT,
+            &local,
+            &root().join("recovery").join(PACKAGE),
+            &root().join("recovery").join(COMPANION),
+            &root().join("recovery").join(OPENING),
+            identity,
+            inactive,
+        )
+        .unwrap();
+    save(
+        &root().join("recovery/set-expectation"),
+        action.expectation(),
+    );
+    drop(auth);
+    let auth = authenticate(
+        &life,
+        &local,
+        "approve exact complete hardware recovery set export",
+    );
+    ceremony(
+        &life,
+        "protect companion opening then fresh saved-set readback (two prompts)",
+        1,
+        2,
+    );
+    let verified = native
+        .export_hardware_recovery_set(&session, action, auth.credential(), hint())
+        .unwrap();
+    let expected: RecoverySetExpectation = read(&root().join("recovery/set-expectation"));
+    assert!(verified.expectation() == &expected);
+    drop(auth);
+    let current = native.current_snapshot(&session).unwrap();
+    save(
+        &root().join("recovery/expected-latest"),
+        &json!({
+            "generation":current.decision().state().generation,"digest":current.decision().state().digest,
+            "next_index":1,"owner":intended.accounts[0].expected.owner,
+            "namespace":intended.accounts[0].allocation.path.network_namespace,
+        }),
+    );
+    drop(native);
+    let first = source_denied_peer(&fixture, false, &life);
+    let second = source_denied_peer(&fixture, true, &life);
+    assert_ne!(first, second);
+    let result: serde_json::Value = read(&root().join("c/s10-result"));
+    assert_eq!(result["new_payments"], 0);
+    assert_eq!(result["cold_process_openings"], 2);
+    assert_eq!(result["owner"], json!(intended.accounts[0].expected.owner));
+    drop(services);
+    drop(selected);
+    eprintln!(
+        "S10_PHASE_COMPLETE password_free_set=true source_denied=true financial_reopen_quote=true new_payments=0"
+    );
+}
+
+#[test]
+#[ignore = "fixed S10 source-denied hardware recovery peer"]
+fn source_denied_recovered_owner() {
+    let life = lifecycle();
+    require_source_denied();
+    let fixture = recovered_fixture();
+    let check = checker(&fixture);
+    base::directory(&check.workspace);
+    let intended: IntendedRecord = read(&root().join("recovery/intended"));
+    let intended = intended.intended().unwrap();
+    let approval: ApprovalRecord = read(&root().join("recovery/approval"));
+    let approval = approval.approval().unwrap();
+    let expected: RecoverySetExpectation = read(&root().join("recovery/set-expectation"));
+    let public_enrollment = a::Enrollment::authenticate(
+        &crate::secret_store::read_private(&root().join("recovery/enrollment"), a::MAX_FRAME)
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(expected.enrollment, public_enrollment.identity().unwrap());
+    assert_eq!(expected.root_binding, public_enrollment.root);
+    assert!(expected.scope == intended.catalog.scope);
+    let latest: serde_json::Value = read(&root().join("recovery/expected-latest"));
+    let reopen = std::env::var("CEC_W04_W05_S10_REOPEN_OWNER").as_deref() == Ok("1");
+    let opening = usize::from(reopen);
+    let directory = root().join("c/vault");
+    let package = root().join("recovery").join(PACKAGE);
+    let companion = root().join("recovery").join(COMPANION);
+    let opener = root().join("recovery").join(OPENING);
+    let namespace = intended.accounts[0].allocation.path.network_namespace;
+    let allocation = || Action::Allocate {
+        version: cec_wallet_keys::DerivationVersion::DevV1,
+        namespace,
+        label: "S10 recovered next account".into(),
+    };
+    let mut reopened_master = None;
+    let mut reopened_auth = None;
+    let (id, current, next) = if !reopen {
+        assert!(!directory.exists());
+        let opening = catalog_opening(&life);
+        let package_bytes = crate::secret_store::read_private(
+            &package,
+            crate::wallet_recovery_package::MAX_CIPHERTEXT,
+        )
+        .unwrap();
+        let companion_bytes = crate::secret_store::read_private(&companion, 128 * 1024).unwrap();
+        // Wrong independent set context refuses before a prompt or destination
+        // mutation, while preserving every original saved component.
+        let mut wrong = expected.clone();
+        wrong.set_id[0] ^= 1;
+        assert!(
+            RecoverySetEnvelope::inspect(&opener, &wrong, &package_bytes, &companion_bytes)
+                .is_err()
+        );
+        assert!(!directory.exists());
+        let envelope =
+            RecoverySetEnvelope::inspect(&opener, &expected, &package_bytes, &companion_bytes)
+                .unwrap();
+        ceremony(&life, "open the protected saved companion identity", 1, 1);
+        let operation = base::random();
+        let material = wait_factor(
+            &life,
+            RecoverySetHardwareWorker::authenticate(
+                envelope.descriptor().clone(),
+                operation,
+                factor_deadline(),
+                hint(),
+                envelope.context(),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let identity = envelope
+            .open(
+                &opener,
+                &package_bytes,
+                &companion_bytes,
+                &material,
+                operation,
+            )
+            .unwrap();
+        drop(material);
+        let inactive = imported(&life, &check, &intended, &approval);
+        assert_eq!(inactive.later_account_count(), None);
+        let descriptor = package_descriptor(&portable::saved_plan(&package).unwrap());
+        let id = base::random();
+        let action = opening
+            .prepare_hardware_recovery(
+                inactive,
+                &package,
+                &companion,
+                &identity,
+                &expected,
+                &descriptor,
+                &directory,
+                id,
+                DESTINATION_SLOT,
+                base::random(),
+                endpoints(),
+            )
+            .unwrap();
+        // Exact native consent precedes creation of the new local context and
+        // its two assertions; no saved package/local factor can replace another.
+        ceremony(
+            &life,
+            "approve destination-local credential reuse and saved readback (two prompts)",
+            1,
+            2,
+        );
+        let (mut native, session) = action.confirm(true, hint()).unwrap();
+        drop(identity);
+        let local =
+            ProtectedSetup::locked_hardware_descriptor(&directory, id, DESTINATION_SLOT, false)
+                .unwrap();
+        assert_eq!(local.vault_id(), id);
+        assert_ne!(local.vault_id(), descriptor.package_id());
+        assert_ne!(local.slot_id(), descriptor.slot_id());
+        let action = native.preview_recovery(&session).unwrap();
+        let auth = authenticate(&life, &local, "approve exact current Catalog recovery");
+        native
+            .recover(&session, action, auth.credential(), false)
+            .unwrap();
+        drop(auth);
+        let observed = native.refresh(&session).unwrap();
+        assert_eq!(json!(observed.digest), latest["digest"]);
+        let next = native.apply(&session, [0xa6; 32], allocation()).unwrap();
+        assert_eq!(next.path.account_index, 1);
+        let current = native.current_snapshot(&session).unwrap();
+        drop(native);
+        (id, current, next)
+    } else {
+        let id = cec_abci::local_custody::read_marker(&directory)
+            .unwrap()
+            .unwrap();
+        let local =
+            ProtectedSetup::locked_hardware_descriptor(&directory, id, DESTINATION_SLOT, false)
+                .unwrap();
+        let opening = catalog_opening(&life);
+        let auth = authenticate(
+            &life,
+            &local,
+            "cold reopen destination-local Catalog custody",
+        );
+        let (native, session) = opening
+            .open_recovered(&directory, id, auth.credential(), endpoints())
+            .unwrap();
+        let current = native.current_snapshot(&session).unwrap();
+        drop(native);
+        let master = ProtectedMasterRecovery::open(&directory, id, auth.credential()).unwrap();
+        let catalog = master.catalog(&current).unwrap();
+        let next = catalog.lookup_request([0xa6; 32]).unwrap().unwrap().clone();
+        assert!(next.command.action == allocation());
+        assert_eq!(next.path.account_index, 1);
+        assert_eq!(catalog.accounts().unwrap().len(), 2);
+        drop(catalog);
+        reopened_master = Some(master);
+        reopened_auth = Some(auth);
+        (id, current, next)
+    };
+    assert_eq!(current.decision().enrollment(), &public_enrollment);
+    assert_eq!(
+        current.decision().state().generation,
+        latest["generation"].as_u64().unwrap() + 1
+    );
+    let local = ProtectedSetup::locked_hardware_descriptor(&directory, id, DESTINATION_SLOT, false)
+        .unwrap();
+    let auth = reopened_auth.unwrap_or_else(|| {
+        authenticate(
+            &life,
+            &local,
+            "open destination original-master custody and Restore preview",
+        )
+    });
+    let mut master = reopened_master.unwrap_or_else(|| {
+        ProtectedMasterRecovery::open(&directory, id, auth.credential()).unwrap()
+    });
+    let catalog = master.catalog(&current).unwrap();
+    assert_eq!(catalog.accounts().unwrap().len(), 2);
+    assert!(catalog.lookup_request([0xa6; 32]).unwrap().unwrap() == &next);
+    drop(catalog);
+    let selected = master
+        .select_covered_account(
+            intended.accounts[0].allocation.path,
+            &intended,
+            &check,
+            None,
+            &current,
+        )
+        .unwrap();
+    assert_eq!(
+        selected.summary().owner,
+        intended.accounts[0].expected.owner
+    );
+    let request = OwnerRestoreRequest {
+        kit: KitCheckRequest {
+            trust: intended.accounts[0].trust.clone(),
+            factor: RecoveryFactor::SoftwareRecoveryKitV1,
+            kit: package,
+            worker: fixture.roles["archive"].archive(),
+            workspace: check.workspace.clone(),
+        },
+        destination: PathBuf::from(binding::RESTORED_OWNER_ROOT),
+        coordinator: root().join("p/c.sock"),
+        archive_verifier: fixture.roles["verifier"].archive(),
+        envelope_worker: fixture.roles["envelope"].archive(),
+        provider_worker: fixture.roles["provider"].archive(),
+        history_helper: fixture.roles["helper"].archive(),
+        engine_genesis: fixture.engine.clone(),
+        clock: root().join("clock"),
+        archive_codec: ArchiveCodecSettings::DposI5LocalV1,
+        timeout_seconds: 900,
+    };
+    let (admission, restore_session, mut restore_action) = NativeOwnerRestore::preview(
+        &master,
+        auth.credential(),
+        selected,
+        OWNER_OPERATION,
+        request,
+        &current,
+    )
+    .unwrap();
+    life.bind_authority(admission.lifecycle_authority())
+        .unwrap();
+    drop(auth);
+    let fence_path = Path::new(binding::RESTORED_OWNER_ROOT).join("same-pair-fence");
+    let prior_fence = fs::read(&fence_path).ok();
+    if !reopen {
+        assert!(prior_fence.is_none());
+    }
+    let auth = authenticate(
+        &life,
+        &local,
+        "approve original financial Restore (no new payment)",
+    );
+    let owner = admission
+        .restore(
+            &mut master,
+            auth.credential(),
+            &restore_session,
+            &mut restore_action,
+            &current,
+        )
+        .unwrap();
+    drop(auth);
+    drop(admission);
+    assert!(owner.report().disk_reopened);
+    assert_eq!(owner.report().verified_height, 2);
+    assert!(owner.report().writer_generation > 0);
+    let fence = fs::read(&fence_path).unwrap();
+    if reopen {
+        assert_eq!(prior_fence.as_ref().unwrap(), &fence);
+        let first: serde_json::Value = read(&root().join("c/s10-opening-0"));
+        assert_eq!(first["fence_sha256"], hex::encode(Sha256::digest(&fence)));
+        assert_eq!(first["writer_generation"], owner.report().writer_generation);
+    }
+    let writer_generation = owner.report().writer_generation;
+    let socket = root().join(format!("c/owner-{opening}.sock"));
+    let config = owner
+        .configure_restored(restored_config(
+            &fixture,
+            &owner,
+            &intended.accounts[0].trust,
+            &socket,
+        ))
+        .unwrap();
+    let mut observed = owner
+        .open_current(&config, fixture.genesis.clone(), deadline())
+        .unwrap();
+    let notes = observed.wallet.store.nam_notes(None, 32).unwrap();
+    let native_total: u64 = notes
+        .iter()
+        .map(|note| note.opening().unwrap())
+        .filter(|opening| opening.asset == cec_nam::note::NATIVE)
+        .map(|opening| opening.amount)
+        .sum();
+    assert_eq!(native_total, 1000);
+    assert!(observed.wallet.store.inspection_locks().unwrap().is_empty());
+    assert!(
+        observed
+            .wallet
+            .store
+            .pndr_workflow_operations(None, 32)
+            .unwrap()
+            .is_empty()
+    );
+    drop(observed);
+    let auth = authenticate(&life, &local, "open recovered owner interactive session");
+    let (mut wallet, session) =
+        NativeRecoveredWallet::open(&master, auth.credential(), owner).unwrap();
+    life.bind_authority(wallet.lifecycle_authority()).unwrap();
+    drop(auth);
+    let action = wallet
+        .recovered_start_preview(
+            &session,
+            &config,
+            fixture.genesis.clone(),
+            false,
+            deadline(),
+        )
+        .unwrap();
+    assert!(action.local_pause_was_not_restored());
+    assert!(!action.pause_first());
+    let auth = authenticate(
+        &life,
+        &local,
+        "approve recovered Start with pause_first=false",
+    );
+    let grant = wallet
+        .approve_recovered_start(&master, auth.credential(), &session, &action)
+        .unwrap();
+    drop(auth);
+    wallet
+        .start_recovered(
+            &session,
+            action,
+            &grant,
+            config,
+            fixture.genesis.clone(),
+            deadline(),
+        )
+        .unwrap();
+    let client_path = Path::new(binding::RESTORED_OWNER_ROOT).join(format!("client-{opening}"));
+    base::directory(&client_path);
+    let client = wallet.client(&session, &socket, &client_path).unwrap();
+    for (root_id, name) in [
+        (intended.accounts[0].trust.receive_root, "receive-bundle"),
+        (intended.accounts[0].trust.change_root, "change-bundle"),
+    ] {
+        let root_hex = hex::encode(root_id);
+        if !matches!(
+            client.contact_payment(Command::Contact {
+                root_hex: root_hex.clone()
+            }),
+            Ok(Response::Contact { .. })
+        ) {
+            let raw = fs::read(root().join("recovery").join(name)).unwrap();
+            let retained = client
+                .retain(TypedRuntimeCommand::ContactPayment {
+                    operation: Command::VerifyContact {
+                        root_hex: root_hex.clone(),
+                        label: "Original recovered account".into(),
+                        history_b64: vec![cec_api::encode(&raw)],
+                    },
+                })
+                .unwrap();
+            let preview = wallet
+                .preview_command(&session, retained.command())
+                .unwrap();
+            let grant = wallet.approve(&session, &preview).unwrap();
+            let response = client.deliver_once_authorized(&retained, &grant).unwrap();
+            assert!(matches!(
+                response.status,
+                ResponseStatus::Observed | ResponseStatus::Unknown
+            ));
+            loop {
+                if matches!(client.contact_payment(Command::Contact { root_hex: root_hex.clone() }), Ok(Response::Contact { contact }) if contact.root_hex == root_hex)
+                {
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline(),
+                    "original contact lookup expired"
+                );
+                std::thread::sleep(Duration::from_millis(250));
+            }
+        }
+    }
+    let quote = usable_quote(&client, intended.accounts[0].trust.receive_root);
+    assert_eq!(quote.fee, 1);
+    assert_eq!(quote.legs[0].payment.amount, 5);
+    assert!(quote.valid_until > 112 && 5 + quote.fee <= native_total);
+    assert_eq!(
+        quote.genesis_hex,
+        hex::encode(intended.accounts[0].expected.genesis)
+    );
+    drop(client);
+    base::healthy(&wallet.close().unwrap().unwrap());
+    let result = json!({
+        "owner":intended.accounts[0].expected.owner,"next_index":next.path.account_index,
+        "fence_sha256":hex::encode(Sha256::digest(&fence)),"writer_generation":writer_generation,
+        "history_height":2,"quote_amount":5,"quote_fee":1,"native_available":native_total,
+        "healthy_closed":true,"new_payments":0,"cold_process_openings":opening + 1,
+        "password_free_set":true,"source_denied":true,
+    });
+    save(&root().join(format!("c/s10-opening-{opening}")), &result);
+    if reopen {
+        save(&root().join("c/s10-result"), &result);
+        eprintln!(
+            "S10_PHASE_COLD_REOPEN_COMPLETE same_fence=true financial_quote=true new_payments=0"
+        );
+    } else {
+        eprintln!("S10_PHASE_FIRST_RECOVERY_COMPLETE financial_quote=true new_payments=0");
+    }
+}

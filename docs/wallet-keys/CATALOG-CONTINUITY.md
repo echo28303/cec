@@ -103,7 +103,7 @@ financial recovery; Catalog recovery approval does not authorize that FENCE.
 `recovered_start_preview` and `start_recovered` require the actual local policy
 generation and explicit `pause_first` choice on first use and reopening. A
 package does not restore Pause or start background authority.
-The recovered runtime verifies the exact S09 authorization purpose and retained
+The recovered runtime verifies the exact admitted S09 or S10 authorization purpose and retained
 FENCE successor epoch. Recovery keeps its authenticated public history cache in
 the same private destination boundary before ordinary startup.
 
@@ -112,6 +112,36 @@ admission, history, observed spendability, a usable quote and Catalog writabilit
 are separate results. A quote is not evidence of a new settlement. Native
 verification results belong in the S09 support report; S10 platform portability
 and public activation remain outside this slice.
+
+## S10 complete Linux hardware recovery set
+
+The selected Linux route adds `wallet_recovery_set` and a separate exact native
+`HardwareRecoverySetAction`. The saved set contains the existing FullWallet,
+existing encrypted continuity companion, and the new hardware-protected companion
+opener. Independently retained expectations bind the set ID, original root,
+enrollment identity, Catalog scope, exact component hashes/lengths and companion
+recipient. The candidate cannot supply its own expected trust. Current provider
+agreement, original covered financial factors and authenticated history remain
+required; later missing operational factors remain uncovered.
+
+The native source freezes its encrypted plan before a ceremony, consumes a new
+full-set sensitive grant, retains a seal-attempt marker and exact ciphertext, then
+publishes without replacement. Completion requires a fresh saved-file assertion
+after the initial key and opening identity have been dropped. A failed or changed
+continuation preserves the original files. The source-side encrypted plan is
+continuation state, not a required recovery input.
+
+Destination protection has its own explicit native preview. Reusing the eligible
+credential creates fresh local salts, vault/slot context and DEK without registering
+another credential. Saved-candidate readback and cold opening use actual assertions.
+Catalog recovery, financial Restore/FENCE, and recovered Start remain distinct
+admissions. The fresh S10 fixture uses its own exact roots, purpose and worker pins;
+no S09 R1/R2 or S08 R5 guard or deadline is renewed.
+
+Windows and macOS are deferred by the owner because native targets are unavailable.
+This implementation does not qualify cross-desktop W05.05. Actual Linux results and
+remaining physical-event coverage belong in `reports/CEC-W04-W05/S10/SUMMARY.md`
+in the matching support worktree.
 
 ## Simplification
 

@@ -5,7 +5,10 @@ pub(super) const TAG: &[u8] = b"PNDRW03STAGE\x01";
 pub(super) const S08_TAG: &[u8] = b"PNDRW08STAGE\x01";
 const ROUTE: &[u8] = b"PNDRW03ROUTE\x01";
 pub(super) fn is_root(root: &Path) -> bool {
-    if l::is_wallet_s01b_root(root) || l::is_wallet_s08_root(root) || l::is_wallet_s09_root(root) {
+    if l::is_wallet_s01b_root(root)
+        || l::is_wallet_s08_root(root)
+        || (l::is_wallet_s09_root(root) || l::is_wallet_s10_root(root))
+    {
         return true;
     }
     pndr_mailbox::pndr_s28_grant::WALLET_W03_S07_ROOTS
@@ -45,7 +48,9 @@ impl Selection {
                 && hash != [0; 32]
                 && (1..=2).contains(&count),
         )?;
-        let protected = l::is_wallet_s01b_root(&root) || l::is_wallet_s09_root(&root) || s08;
+        let protected = l::is_wallet_s01b_root(&root)
+            || (l::is_wallet_s09_root(&root) || l::is_wallet_s10_root(&root))
+            || s08;
         if protected {
             super::super::wallet_s01b::admission(&root)?;
             // One independently enrolled original; no later peer, renewal or
@@ -478,7 +483,7 @@ pub(super) fn run(raw: &[u8]) -> Result<()> {
             scopes.push((service.endpoint.clone(), service.catalog.clone()));
         }
     }
-    if l::is_wallet_s09_root(&s.root) && s.mode == 1 {
+    if (l::is_wallet_s09_root(&s.root) || l::is_wallet_s10_root(&s.root)) && s.mode == 1 {
         // Exact original object-service capability bytes select initial Catalog
         // enrollment. The native fixture reads this private tmpfs record; it is
         // never mounted into source-denied recovery and grants no account writer.

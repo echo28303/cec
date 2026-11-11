@@ -1,5 +1,19 @@
 # W03 GUI backend handoff
 
+S10 adds the Linux complete-set and destination-hardware previews described in
+[Catalog continuity](CATALOG-CONTINUITY.md#s10-complete-linux-hardware-recovery-set).
+The native host must register lifecycle before prompts. The selected Linux
+adapter authenticates logind and XFCE screensaver signals and revokes openings,
+Catalog and recovered-owner authority before cleanup. A source-denied child
+receives only a bounded, inherited anonymous revocation pipe from the pinned
+native host; lost relay/EOF revokes too. Resume/unlock never reauthenticates,
+minimize/app switch do not lock, and default timers remain off. App/last-window
+close still uses the trusted native lifecycle callback.
+
+Actual OS-event delivery and physical factor outcomes are reported separately
+from policy tests. Windows/macOS implementation and qualification are deferred
+by owner direction; no new graphical wallet or cross-desktop support is claimed.
+
 The [S09 Catalog and original-master boundary](CATALOG-CONTINUITY.md) extends
 the Linux native backend with authenticated Catalog coordination and protected
 adoption. Historical low-level checkpoint/import and W03 selection APIs below

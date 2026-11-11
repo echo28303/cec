@@ -285,8 +285,14 @@ impl PinnedArchiveWorker {
         resume_existing: bool,
         archive_codec: cec_abci::pndr_transport::ArchiveCodec,
     ) -> Result<GuardedJointRecovery> {
-        let destination = Path::new(cec_core::pndr_wallet_s09_binding::RESTORED_OWNER_ROOT);
-        if quarantine != destination.join("reconstruction/restored")
+        let destination = self.archive_authority_root(private_root);
+        if ![
+            cec_core::pndr_wallet_s09_binding::RESTORED_OWNER_ROOT,
+            cec_core::pndr_wallet_s10_binding::RESTORED_OWNER_ROOT,
+        ]
+        .into_iter()
+        .any(|root| destination == Path::new(root))
+            || quarantine != destination.join("reconstruction/restored")
             || self.archive_authority_root(private_root) != destination
             || !self.protected
             || self.credential.is_none()
@@ -533,7 +539,8 @@ impl PinnedArchiveWorker {
                     // The fresh protected profile is admitted only by the
                     // selected-custody branch above, never the file route.
                     crate::pndr_owner_restore::RecoveryProfile::WalletW04W05S01b
-                    | crate::pndr_owner_restore::RecoveryProfile::WalletW04W05S09 => false,
+                    | crate::pndr_owner_restore::RecoveryProfile::WalletW04W05S09
+                    | crate::pndr_owner_restore::RecoveryProfile::WalletW04W05S10 => false,
                     crate::pndr_owner_restore::RecoveryProfile::ReserveP10 => {
                         crate::pndr_owner_restore::p10_imported_guarded_resume(recovery)?
                     }

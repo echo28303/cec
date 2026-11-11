@@ -5,6 +5,36 @@ obsolete implementations and migrate current callers together. Backward
 compatibility requires an explicit later user request; it is not supplied by a
 fallback, feature flag, alternate executable or silent state conversion.
 
+## S10 companion opening record
+
+The Linux complete recovery set adds a distinct `CECS10CO` envelope, version 1.
+Existing FullWallet, `CECPHW01`, `CECS09LC` and local `CECHW001` bytes retain
+their meanings. The new file is at most 4096 bytes and contains only a canonical
+74-byte age identity encrypted with XChaCha20-Poly1305; its body is exactly
+90 bytes including the tag. No general archive paths or executable selections
+are accepted.
+
+The authenticated header is the eight-byte magic, big-endian u16 version,
+eight 32-byte commitments (set, root, enrollment, scope wallet/root, package,
+companion, companion recipient), package and companion lengths as big-endian
+u64, big-endian u16 descriptor length and descriptor, 24-byte nonce and
+big-endian u16 body length. Complete outer EOF is required. Independent expected
+commitments must match before the factor is used; a header is not trusted input.
+
+`CECSHW01` has profile `[3,1,1,1,1,1,1,1]`, followed by set ID, slot ID,
+independent seed/HKDF salt, original credential user/RP/ID/ES256 public key in
+the bounded hardware descriptor grammar. Its raw HMAC salt is SHA256 of
+`CEC/S10/hardware/companion-opening/input/v1`, set ID, slot ID and seed.
+HKDF-SHA256 uses its independent salt and
+`CEC/S10/hardware/companion-opening/KEK/v1`, full descriptor and envelope context.
+The context is SHA256 of `CEC/S10/companion-opening/context/v1` plus a zero byte
+and the complete header. Package/local descriptors and keys cannot substitute.
+
+Publication preserves the exact original ciphertext. A separately authenticated
+saved readback with a distinct native operation follows initial-key retirement.
+This is an opening format; Catalog and financial recovery authority remain
+separate. See [the recovery contract](wallet-keys/CATALOG-CONTINUITY.md#s10-complete-linux-hardware-recovery-set).
+
 ## NAM funded operations and fee groups
 
 The current body grammar is `NAM2`; obsolete `NAM1` bodies are refused without

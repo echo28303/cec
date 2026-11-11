@@ -9,9 +9,9 @@ use std::{
     sync::Arc,
 };
 mod controls;
-mod device_fence;
 pub(super) mod current_local;
 pub(super) mod delivery;
+mod device_fence;
 pub(crate) mod in_process;
 mod multi_routes;
 pub(super) mod preflight;
@@ -1479,7 +1479,7 @@ impl Driver {
         if l::current_local_root(&self.sender.work).is_some_and(|root| {
             l::is_wallet_s01b_root(&root)
                 || l::is_wallet_s08_root(&root)
-                || l::is_wallet_s09_root(&root)
+                || (l::is_wallet_s09_root(&root) || l::is_wallet_s10_root(&root))
         }) {
             let mut call = wallet_s01b::worker(self, role, paths)?;
             call.command
@@ -2629,7 +2629,10 @@ impl Driver {
     }
     fn handle_inner(&mut self, op: u8, body: &[u8]) -> Result<Vec<u8>> {
         if let Some(root) = device_fence::root(self) {
-            if matches!(op, w::device_fence::OPERATION | w::device_fence::RECONCILE_OPERATION) {
+            if matches!(
+                op,
+                w::device_fence::OPERATION | w::device_fence::RECONCILE_OPERATION
+            ) {
                 let _deadline = l::s23_request_scope(Instant::now() + Duration::from_secs(600));
                 return device_fence::handle(
                     self,

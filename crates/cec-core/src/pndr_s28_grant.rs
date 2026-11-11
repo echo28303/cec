@@ -35,6 +35,8 @@ pub const S06_ROOTS: [&str; 2] = [
 /// original enrollment, native authority and service grants remain mandatory.
 pub const WALLET_W04_W05_S01B_ROOT: &str =
     "/media/echo/WD4TB1/privacy_coin/cec_subagents/wallet-w04-w05/cec/.local/w04-w05-s01b-native";
+pub const WALLET_W04_W05_S10_ROOT: &str =
+    "/media/echo/WD4TB1/privacy_coin/cec_subagents/wallet-w04-w05/cec/.local/w10r1";
 pub const WALLET_W04_W05_S09_ROOT: &str =
     "/media/echo/WD4TB1/privacy_coin/cec_subagents/wallet-w04-w05/cec/.local/w09r3";
 pub const WALLET_W04_W05_S08_ROOT: &str =
@@ -854,6 +856,9 @@ pub fn verify_local_endpoint_files(
     let wallet_s01b = root
         .parent()
         .is_some_and(|parent| parent == std::path::Path::new(WALLET_W04_W05_S01B_ROOT));
+    let wallet_s10 = root
+        .parent()
+        .is_some_and(|parent| parent == std::path::Path::new(WALLET_W04_W05_S10_ROOT));
     let wallet_s09 = root
         .parent()
         .is_some_and(|parent| parent == std::path::Path::new(WALLET_W04_W05_S09_ROOT));
@@ -883,7 +888,8 @@ pub fn verify_local_endpoint_files(
             || swaps
             || wallet_s01b
             || wallet_s08
-            || wallet_s09)
+            || wallet_s09
+            || wallet_s10)
             == (expected_capacity == DposI5Local::identity()),
     )?;
     let enrollment = read_endpoint_authority(&root.join("enrollment"))?;
@@ -896,6 +902,10 @@ pub fn verify_local_endpoint_files(
     verify_local_archive_authority(&original, &enrollment, &kit, [&a, &b], expected_capacity)
 }
 fn s28_endpoint_root(endpoint: &std::path::Path) -> Result<std::path::PathBuf> {
+    let s10 = std::path::Path::new(WALLET_W04_W05_S10_ROOT).join("p");
+    if endpoint == s10.join("c.sock") {
+        return Ok(s10);
+    }
     let s09 = std::path::Path::new(WALLET_W04_W05_S09_ROOT).join("p");
     if endpoint.as_os_str() == s09.join("c.sock").as_os_str() {
         return Ok(s09);

@@ -30,6 +30,7 @@ pub mod pndr_wallet_s01b_binding;
 pub mod pndr_wallet_s02_binding;
 pub mod pndr_wallet_s08_binding;
 pub mod pndr_wallet_s09_binding;
+pub mod pndr_wallet_s10_binding;
 pub use pndr_publication::s28_capacity as pndr_s28_capacity;
 pub mod pndr_in_process;
 pub mod pndr_s28_grant;

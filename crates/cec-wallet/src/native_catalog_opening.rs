@@ -18,6 +18,13 @@ struct Shared {
 #[derive(Clone)]
 pub struct CatalogLifecycle(Arc<Shared>);
 impl CatalogLifecycle {
+    pub(crate) fn check_pending(&self) -> Result<()> {
+        if self.0.state.lock().map_err(refused)?.revoked {
+            Err(WalletError::RecoveryGuarded)
+        } else {
+            Ok(())
+        }
+    }
     pub fn notify(&self, event: LifecycleEvent) -> Result<bool> {
         let revoke = match event {
             LifecycleEvent::ManualLock
@@ -82,7 +89,7 @@ impl CatalogOpening {
             Ok(())
         }
     }
-    fn finish(
+    pub(super) fn finish(
         mut self,
         work: impl FnOnce() -> Result<(NativeCatalog, Session)>,
     ) -> Result<(NativeCatalog, Session)> {

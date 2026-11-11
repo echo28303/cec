@@ -352,6 +352,26 @@ impl DeviceHint {
 
 pub struct NativeHardware;
 impl NativeHardware {
+    /// Select the exact USB-HID node admitted by the native host. This is route
+    /// data only: getInfo and every assertion still verify capabilities, the
+    /// enrolled credential, signature, presence and PIN verification. A confined
+    /// host can use this without exposing sysfs for device discovery.
+    pub fn selected_device(path: &std::path::Path) -> Result<DeviceHint> {
+        let name = path.to_str().ok_or(Error::Unsupported)?;
+        let number = name.strip_prefix("/dev/hidraw").ok_or(Error::Unsupported)?;
+        if number.is_empty() || number.len() > 8 || !number.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(Error::Unsupported);
+        }
+        use std::os::unix::fs::FileTypeExt;
+        let metadata = std::fs::symlink_metadata(path).map_err(|_| Error::Absent)?;
+        if !metadata.file_type().is_char_device() || metadata.file_type().is_symlink() {
+            return Err(Error::Unsupported);
+        }
+        Ok(DeviceHint {
+            path: std::ffi::CString::new(name).map_err(|_| Error::Unsupported)?,
+            product: "Explicitly selected USB HID security key".into(),
+        })
+    }
     /// Read-only discovery; no PIN, credential listing, or authenticator mutation.
     pub fn discover() -> Result<Vec<DeviceHint>> {
         ffi::discover()
@@ -598,6 +618,15 @@ fn challenge(control: &Control, descriptor_context: &[u8]) -> [u8; 32] {
 
 /// Trusted controlling-terminal prompt. Echo restoration is RAII even on cancellation.
 /// No subprocess, argv, environment, renderer DTO, PIN retry, or unbounded input.
+pub(crate) fn ceremony_notice(message: &str) -> Result<()> {
+    // Callers provide fixed native purpose labels only, never secret values.
+    let mut tty = OpenOptions::new()
+        .write(true)
+        .open("/dev/tty")
+        .map_err(|_| Error::PromptUnavailable)?;
+    writeln!(tty, "\n{message}").map_err(|_| Error::Io)?;
+    tty.flush().map_err(|_| Error::Io)
+}
 fn prompt_pin(control: &Control) -> Result<Zeroizing<Vec<u8>>> {
     prompt_pin_for(control, false)
 }
@@ -872,3 +901,8 @@ mod tests {
 mod package;
 pub(crate) use package::PackageHardwareWorker;
 pub use package::{PackageHardwareDescriptor, PackageHardwareMaterial};
+
+#[path = "native_hardware_recovery_set.rs"]
+mod recovery_set;
+pub(crate) use recovery_set::RecoverySetHardwareWorker;
+pub use recovery_set::{RecoverySetHardwareDescriptor, RecoverySetHardwareMaterial};
