@@ -1,8 +1,33 @@
 # DPoS S10 entry: public staking authorities at the checked observation cut
 
-**Exactly one selected work order: S10-P1. Execution was NOT_RUN in S09-P2;
-the subsequently authorized implementation is described below.** Start in a **NEW S10 Codex session**, only after a subsequent owner
-instruction. This is DPoS S10, not W04/W05's separate portability S10.
+**S09-P2 constructed S10-P1; its subsequent implementation is recorded below.
+A later owner instruction selected the bounded S10-P2 private late-status
+correction in this same S10 session.** The original new-session entry applied to
+S10-P1; P2 continues that session. This is DPoS S10, not W04/W05's separate
+portability S10.
+
+## S10-P2 private late-status correction (2026-11-11)
+
+The explicitly selected private boundary now accepts the producer's existing
+exact format at `claims[].units` and `claims[].exposures[].basis`, reusing
+`private_quantity::deserialize`. JSON u64 numbers stay numeric; canonical wide
+strings must exceed u64 and remain within `MAX_CLAIM_SHARES`. The status v1
+schema, all other numeric fields, closed shapes, size bounds, exact payload,
+freshness downgrade, one-shot retention/consumption/invalidation and live
+authority checks remain unchanged. No production actor logic or public P1
+`ClientTrust` code changed. See [the maintained owner-payment note](dpos-owner-payment.md).
+
+The focused evidence is production `lifetime_value` → serialized
+`RuntimeResponse` → real `LateObservation::capture`, and the existing real
+actor/IPC case with wide DATA, two disconnected receivers, once-only delivery,
+fresh execution and command/worker invalidation. It does not establish a complete
+authenticated wallet, monetary, native or recovery journey. Exact commands,
+results and limits are in `cec-support/reports/CEC-DPoS/S10-P2/SUMMARY.md`.
+P1's separate signed offline evidence and S09-P2's original deferral remain dated
+history; P2 does not rerun or relabel them. Simplification: reuse the one existing
+quantity decoder and actor case, without a second parser, schema or cache.
+Stop before S10-P3 or S11; the existing open gates and whole-slice
+nonqualification remain.
 
 ## S10-P1 implementation (2026-11-11)
 
@@ -114,16 +139,12 @@ refs/overlap once before implementation. Separately owned inputs at P2 inspectio
 | W04/W05 published S08 | Source `046d2b38d9f60472689c05f6016c8c8876ca2030`, support `5e2237c5658e680a0f96debfae016c7181254c0f`; both topic refs matched at P2 inspection. Its [GUI handoff](https://github.com/echo28303/cec/blob/046d2b38d9f60472689c05f6016c8c8876ca2030/docs/wallet-keys/GUI-HANDOFF.md) includes `native_session::NativeWallet`, session/factor/custody and automatic shared-account readiness beyond the DPoS copy. The [S08 report](https://github.com/echo28303/cec-support/blob/5e2237c5658e680a0f96debfae016c7181254c0f/reports/CEC-W04-W05/S08/SUMMARY.md) proves bounded Linux A→B→A handoff/exact lost reply, not DPoS staking recovery or all-device qualification. R5 remains guarded after expiry; the two legacy S07 assertion failures remain FAIL. |
 | W04/W05 current worktree | `cec_subagents/wallet-w04-w05/cec` is dirty with separately owned S09 Catalog/original-master recovery work. Current `docs/wallet-keys/CATALOG-CONTINUITY.md` and GUI additions describe challenged Catalog lineage, protected original-master adoption and explicit recovered Start. These are inspected working-copy construction inputs, **not published/integrated DPoS behavior or P2-verified execution**. Do not merge, cherry-pick, edit or restart them. Any later private staking GUI work must arrange that owner's compatible integration separately; this public work order has no such dependency. |
 
-The private late-status consumer has a narrower outstanding limit:
-`dpos_owner::current_status_observation` still tests claim `units` and exposure
-`basis` with `as_u64`, while `dpos_status` can emit those wide values as strings.
-`runtime_actor::LateObservation::capture` therefore refuses that wide late-read
-payload rather than retaining it. This is an observed private consumer gap,
-not missing wide arithmetic or a missing wallet facade. Defer its focused parser/
-late-observation correction to wallet owner integration when that boundary is
-selected; do not truncate values, weaken the closed shape or fold a second work
-order into this independent public-authority part. No end-to-end wide-consumer
-qualification is claimed here.
+At S09-P2 and S10-P1, `current_status_observation` still used `as_u64` for
+claim units and exposure basis, refusing otherwise admissible wide late-read
+DATA. S10-P2 now selects and corrects that consumer wiring as described above.
+The earlier reports retain their original deferred/NOT_RUN scope. This does not
+change private arithmetic, authenticated claim validity or financial authority,
+and no end-to-end wide-wallet qualification is claimed here.
 
 ## Resolved construction
 

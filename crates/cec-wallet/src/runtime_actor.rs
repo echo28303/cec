@@ -2036,9 +2036,12 @@ mod late_read_tests {
         let mut response = RuntimeResponse::new(ResponseStatus::Observed);
         response.staking = Some(serde_json::json!({
             "schema":"cec-dpos-owner-status-v1", "freshness":"current", "height":7 + generation,
-            "claims":[{"claim":"11".repeat(32), "class":5, "units":10, "pool":"22".repeat(32),
+            "claims":[{"claim":"11".repeat(32), "class":cec_nam::dpos::Class::Active as u8,
+                "units":crate::dpos_owner::lifetime_value(cec_nam::dpos::MAX_CLAIM_SHARES), "pool":"22".repeat(32),
                 "effective_height":7, "locked":false,
-                "exposures":[{"history":"33".repeat(32), "basis":10, "accounted":0, "paid":0, "debt":0}]}],
+                "exposures":[{"history":"33".repeat(32),
+                    "basis":crate::dpos_owner::lifetime_value(u128::from(u64::MAX) + 1),
+                    "accounted":0, "paid":0, "debt":0}]}],
             "plans":[{"plan":"44".repeat(32), "tx":"55".repeat(32), "confirmed":null,
                 "proof_started":true, "action":9, "source":"66".repeat(32),
                 "inputs":["11".repeat(32)], "nullifiers":["77".repeat(32)], "outputs":["88".repeat(32)],
@@ -2895,7 +2898,119 @@ mod late_read_tests {
         let value = oversized.staking.as_mut().unwrap();
         value["plans"] = serde_json::Value::Array(vec![value["plans"][0].clone(); 512]);
         assert!(serde_json::to_vec(&oversized).unwrap().len() > runtime_ipc::MAX_RESPONSE);
+        // The wide response is otherwise shape-admissible: this refusal owns
+        // the complete serialized-response bound, not an earlier shape error.
+        assert!(crate::dpos_owner::current_status_observation(
+            oversized.staking.as_ref().unwrap()
+        ));
         assert!(LateObservation::capture(LateReadKey::StakingStatus, oversized).is_none());
+    }
+
+    #[cfg(feature = "pndr-local-network-candidate")]
+    #[test]
+    fn late_staking_status_preserves_production_wide_quantities_and_refuses_invalid_data() {
+        use crate::dpos_owner::lifetime_value;
+        use serde_json::{Value, json};
+        let maximum = cec_nam::dpos::MAX_CLAIM_SHARES;
+        let edge = u128::from(u64::MAX);
+        // Production encoder -> serialized RuntimeResponse -> real consumer.
+        // Active is a wide-capable share class; these remain unauthenticated DATA.
+        let round_trip = |response: RuntimeResponse| {
+            serde_json::from_slice::<RuntimeResponse>(&serde_json::to_vec(&response).unwrap())
+                .unwrap()
+        };
+        for (units, basis) in [
+            (0, 0),
+            (10, 10),
+            (edge, edge),
+            (edge + 1, edge + 1),
+            (maximum, maximum),
+            (10, maximum),
+            (maximum, 10),
+        ] {
+            let mut original = staking_status(0);
+            let claim = &mut original.staking.as_mut().unwrap()["claims"][0];
+            claim["units"] = lifetime_value(units);
+            claim["exposures"][0]["basis"] = lifetime_value(basis);
+            let original = round_trip(original);
+            let mut expected = original.clone();
+            expected.staking.as_mut().unwrap()["freshness"] = json!("cached");
+            let captured = LateObservation::capture(LateReadKey::StakingStatus, original)
+                .expect("canonical encoded quantities must survive capture");
+            assert_eq!(
+                serde_json::to_vec(&captured.response).unwrap(),
+                serde_json::to_vec(&expected).unwrap()
+            );
+        }
+        let invalid = [
+            json!("0"),
+            json!("1"),
+            json!(u64::MAX.to_string()),
+            json!(""),
+            json!(format!("0{}", edge + 1)),
+            json!(format!("+{}", edge + 1)),
+            json!(format!("-{}", edge + 1)),
+            json!(format!(" {}", edge + 1)),
+            json!(format!("{} ", edge + 1)),
+            json!(format!("{}.0", edge + 1)),
+            json!("1e20"),
+            json!("nondigit"),
+            json!((maximum + 1).to_string()),
+            json!(u128::MAX.to_string()),
+            json!(format!("{}0", u128::MAX)),
+            json!(-1),
+            json!(1.5),
+            json!(true),
+            Value::Null,
+            json!([]),
+            json!({}),
+        ];
+        for pointer in ["/claims/0/units", "/claims/0/exposures/0/basis"] {
+            for invalid in &invalid {
+                let mut response = staking_status(0);
+                *response
+                    .staking
+                    .as_mut()
+                    .unwrap()
+                    .pointer_mut(pointer)
+                    .unwrap() = invalid.clone();
+                assert!(
+                    LateObservation::capture(LateReadKey::StakingStatus, round_trip(response))
+                        .is_none(),
+                    "{pointer}: {invalid}"
+                );
+            }
+        }
+        // Neighboring numeric fields retain their existing representation.
+        for pointer in [
+            "/height",
+            "/claims/0/effective_height",
+            "/claims/0/exposures/0/accounted",
+            "/claims/0/exposures/0/paid",
+            "/claims/0/exposures/0/debt",
+        ] {
+            let mut response = staking_status(0);
+            let field = response
+                .staking
+                .as_mut()
+                .unwrap()
+                .pointer_mut(pointer)
+                .unwrap();
+            *field = json!(field.as_u64().unwrap().to_string());
+            assert!(
+                LateObservation::capture(LateReadKey::StakingStatus, round_trip(response))
+                    .is_none(),
+                "{pointer}"
+            );
+        }
+        let mut response = staking_status(0);
+        // Preserve amount == units so the refusal specifically retains numeric
+        // validation rather than merely detecting mismatched representations.
+        response.staking.as_mut().unwrap()["reserve_results"][0]["amount"] = json!("10");
+        response.staking.as_mut().unwrap()["reserve_results"][0]["units"] = json!("10");
+        assert!(
+            LateObservation::capture(LateReadKey::StakingStatus, round_trip(response)).is_none()
+        );
     }
 
     #[cfg(feature = "pndr-local-network-candidate")]
