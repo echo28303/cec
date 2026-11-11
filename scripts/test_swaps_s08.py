@@ -2803,4 +2803,44 @@ class ProtectedClaimControllerTests(unittest.TestCase):
                 self.assertEqual((root/name).read_bytes(),raw)
 
 
+    def test_readiness_startup_preopens_only_original_nodes_and_requires_exact_adoption(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            native = root/'native'
+            native.mkdir()
+            (native/'processes.json').write_text('{}')
+            stopped = dict(native_records=0,process_records_sha256=journey.sha(native/'processes.json'))
+            events = []
+            class Run:
+                path = native
+                manifest = dict(validators=[dict(operator_id=f'v{n:03}',abci_address=f'127.0.0.1:{32000+n}') for n in range(4)])
+                def __init__(self): self.records = []
+                def lock(self): return journey.contextlib.nullcontext()
+                def require_reference_signing(self): events.append('reference-signing')
+                def enforce_workload_envelope(self): events.append('envelope')
+                def processes(self): return self.records
+                def check_process(self,record): return not record.get('terminal')
+                def native_preflight(self,operator): events.append(('preflight',operator['operator_id']))
+                def spawn(self,operator,kind,records):
+                    events.append(('spawn',kind,operator['operator_id']))
+                    record = dict(operator=operator['operator_id'],kind=kind,pid=100+len(records),start_ticks='1')
+                    records.append(record)
+                    return record
+            run = Run()
+            with mock.patch.object(journey,'ROOT',root), mock.patch.object(journey.socket,'create_connection',return_value=journey.contextlib.nullcontext()) as connect:
+                with self.assertRaisesRegex(RuntimeError,'PREOPEN_DEADLINE'):
+                    journey.preopen_protected_readiness_nodes(run,stopped,journey.time.monotonic_ns())
+                self.assertEqual(events,[])
+                nodes = journey.preopen_protected_readiness_nodes(run,stopped,journey.time.monotonic_ns()+60*10**9)
+                operators = [operator['operator_id'] for operator in run.manifest['validators']]
+                self.assertEqual(events,['reference-signing','envelope']+[('preflight',name) for name in operators]+[('spawn','node',name) for name in operators])
+                self.assertEqual([call.args[0] for call in connect.call_args_list],[('127.0.0.1',32000+n) for n in range(4)])
+                self.assertTrue(all(0 < call.kwargs['timeout'] <= .2 for call in connect.call_args_list))
+                run.records += [dict(operator=name,kind='engine',pid=200+n,start_ticks='1') for n,name in enumerate(operators)]
+                journey.require_protected_readiness_adoption(run,stopped,nodes)
+                run.records[0] = dict(run.records[0],pid=999)
+                with self.assertRaisesRegex(RuntimeError,'EXACT_NODE_ADOPTION'):
+                    journey.require_protected_readiness_adoption(run,stopped,nodes)
+
+
 if __name__=='__main__':unittest.main()

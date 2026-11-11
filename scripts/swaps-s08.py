@@ -2782,6 +2782,116 @@ PROTECTED_READINESS_LINEAGE = dict(
 PROTECTED_READINESS_JOINS = (*PROTECTED_READINESS_LINEAGE, 'expected_consumed_grant_digest_hex', 'time_owner_decision_sha256')
 
 
+READINESS_STARTUP_STOPPED = 'protected-readiness-startup-stopped-state.json'
+READINESS_STARTUP_CORRECTION = 's08-protected-readiness-startup-correction.json'
+READINESS_PREOPEN_SECONDS = 450
+READINESS_STARTUP_RESERVE_SECONDS = 700
+
+
+def protected_readiness_startup_stopped(selected):
+    receipt = read(ROOT/READINESS_STARTUP_STOPPED)
+    clock = read(ROOT/PROTECTED_READINESS_CLOCK)
+    need(receipt['schema'] == 'cec-swaps-s08-protected-readiness-startup-stopped-state-v1'
+         and receipt['status'] == 'PASS' and receipt['scope'] == 'STOPPED_BEFORE_CLAIM_PHASE'
+         and receipt['selection_sha256'] == sha(ROOT/PROTECTED_READINESS_SELECTION)
+         and receipt['clock_sha256'] == sha(ROOT/PROTECTED_READINESS_CLOCK)
+         and receipt['original_signed_tip_height'] == 2671
+         and receipt['unchanged_stopped_signed_export_sha256'] == read(ROOT/PROTECTED_READINESS_RECONCILIATION)['signed_stopped_export_sha256']
+         and receipt['retained_files_unchanged'] is True and receipt['owner_endpoints_absent'] is True
+         and receipt['retained_files_checked'] == len(selected['context']['retained_files'])
+         and receipt['engines_started'] == receipt['providers_started'] == 0
+         and all(receipt[key] is False for key in ('claim_phase_started','core_private_started','financial_command_issued',
+             'owner_actor_started','readiness_marker_present','readiness_pin_present','readiness_query_present')),
+         'S08_READINESS_STARTUP_EXACT_STOPPED_SCOPE')
+    for name in (PROTECTED_READINESS_QUERY, 'core/service-view/root/'+PROTECTED_READINESS_QUERY,
+                 'restored/bob/swap-s08-protected-claim-readiness.json', 'restored/bob/swap-s08-protected-claim-readiness.used'):
+        need(not os.path.lexists(ROOT/name), 'S08_READINESS_STARTUP_NO_CLAIM_SIDE_EFFECTS')
+    need(receipt['failure_file'] == 'captures/s08-retained-completion-native-start-04/lifecycle.json'
+         and receipt['stop_file'] == 'captures/s08-native-stop-37/lifecycle.json'
+         and all(sha(ROOT/receipt[key+'_file']) == receipt[key+'_sha256'] for key in ('failure','stop','cleanup')),
+         'S08_READINESS_STARTUP_FAILURE_AND_CLEANUP_PINS')
+    failure = read(ROOT/receipt['failure_file'])
+    stop = read(ROOT/receipt['stop_file'])
+    cleanup = read(ROOT/receipt['cleanup_file'])
+    need(failure['operation'] == 'start' and failure['error_class'] == 'LabError'
+         and failure['error_code'] == 'ABCI_STARTUP_TIMEOUT' and failure['success'] is False
+         and failure['same_validated_run'] is True and 300 <= failure['duration_seconds'] < 350
+         and stop['operation'] == 'stop' and stop['success'] is True and stop['same_validated_run'] is True
+         and stop['result']['status'] == 'STOPPED' and stop['result']['history_preserved'] is True
+         and stop['result']['process_records'] == receipt['native_records']
+         and cleanup['scope'] == 'S08-PROTECTED-CLAIM' and cleanup['success'] is False
+         and cleanup['native_stop_complete'] is True and cleanup['cleanup_overrun_seconds'] == 0
+         and cleanup['original_parent_deadline_ns'] == clock['deadline_monotonic_ns'],
+         'S08_READINESS_STARTUP_ONLY_ABCI_TIMEOUT')
+    live_check = unit3_stopped(retry=True)
+    processes = read(ROOT/'native/processes.json')['processes']
+    failed_nodes = processes[-4:]
+    pids = set(receipt['absent_owned_pids'])
+    need(receipt['native_records'] == live_check['native_records'] == len(processes) == 284
+         and receipt['process_records_sha256'] == sha(ROOT/'native/processes.json')
+         and receipt['closed_ports'] == live_check['closed_ports']
+         and set(live_check['absent_pids']) <= pids
+         and all(type(pid) is int and pid > 1 and not Path('/proc',str(pid)).exists() for pid in pids)
+         and sorted(row['pid'] for row in failed_nodes) == sorted(receipt['startup_node_pids'])
+         and all(row['kind'] == 'node' and row['terminal'] == 'STOPPED_PIDFD_EXIT_OBSERVED' for row in failed_nodes)
+         and sorted(row['operator'] for row in failed_nodes) == ['v000','v001','v002','v003'],
+         'S08_READINESS_STARTUP_CURRENT_ALL_OWNED_PROCESSES_STOPPED')
+    return receipt
+
+
+def preopen_protected_readiness_nodes(run, stopped, action_deadline_ns):
+    """Let the original four nodes reopen before the unchanged engine start."""
+    deadline = min(action_deadline_ns, time.monotonic_ns()+READINESS_PREOPEN_SECONDS*10**9)
+    with run.lock():
+        need(time.monotonic_ns() < deadline, 'S08_READINESS_STARTUP_PREOPEN_DEADLINE')
+        run.require_reference_signing()
+        run.enforce_workload_envelope()
+        operators = run.manifest['validators']
+        addresses = [operator['abci_address'].rsplit(':',1) for operator in operators]
+        need(run.path == ROOT/'native' and getattr(run,'_context',None) is None
+             and [operator['operator_id'] for operator in operators] == ['v000','v001','v002','v003']
+             and len({tuple(address) for address in addresses}) == 4
+             and all(host == '127.0.0.1' and 0 < int(port) <= 65535 for host,port in addresses),
+             'S08_READINESS_STARTUP_ORIGINAL_FOUR_ABCI_ENDPOINTS')
+        records = run.processes()
+        need(len(records) == stopped['native_records'] and not any(run.check_process(row) for row in records)
+             and sha(run.path/'processes.json') == stopped['process_records_sha256'],
+             'S08_READINESS_STARTUP_SAME_STOPPED_PROCESS_CENSUS')
+        for operator in operators:
+            run.native_preflight(operator)
+        nodes = []
+        for operator in operators:
+            need(time.monotonic_ns() < deadline, 'S08_READINESS_STARTUP_PREOPEN_DEADLINE')
+            nodes.append(run.spawn(operator,'node',records))
+        pending = list(zip(nodes, addresses))
+        while pending:
+            for node, address in pending[:]:
+                remaining = (deadline-time.monotonic_ns())/10**9
+                need(remaining > 0, 'S08_READINESS_STARTUP_PREOPEN_DEADLINE')
+                need(run.check_process(node), 'S08_READINESS_STARTUP_PREOPENED_NODE_EXITED')
+                host, port = address
+                try:
+                    with socket.create_connection((host,int(port)),timeout=min(.2,remaining)):
+                        pending.remove((node,address))
+                except OSError:
+                    pass
+            if pending:
+                time.sleep(min(.1,max(0,(deadline-time.monotonic_ns())/10**9)))
+        need(time.monotonic_ns() < deadline and all(run.check_process(node) for node in nodes),
+             'S08_READINESS_STARTUP_EXACT_PREOPENED_NODES_READY')
+    return nodes
+
+
+def require_protected_readiness_adoption(run, stopped, nodes):
+    current = run.processes()[stopped['native_records']:]
+    current_nodes = [record for record in current if record['kind'] == 'node']
+    engines = [record for record in current if record['kind'] == 'engine']
+    identity = lambda rows: [(row['operator'],row['pid'],row['start_ticks']) for row in rows]
+    need(len(current) == 8 and identity(current_nodes) == identity(nodes)
+         and [engine['operator'] for engine in engines] == [node['operator'] for node in nodes]
+         and all(run.check_process(record) for record in current), 'S08_READINESS_STARTUP_EXACT_NODE_ADOPTION')
+
+
 def protected_readiness_selected():
     return (ROOT/PROTECTED_READINESS_SELECTION).exists()
 
@@ -4836,11 +4946,19 @@ def require_service_selection(selection):
 
 
 class Journey(native.Journey):
-    def __init__(self,query_only=False,unit2_query=False,unit3=False,unit4=False,unit4_completion=False,postproof=False,protected=False,readiness=False):
+    def __init__(self,query_only=False,unit2_query=False,unit3=False,unit4=False,unit4_completion=False,postproof=False,protected=False,readiness=False,startup_controller_sha256=None):
         need(readiness is protected_readiness_selected() and (not readiness or protected), 'S08_PROTECTED_READINESS_EXPLICIT_ACTION')
         need(not (ROOT/active_protected_selection_file()).exists() or protected,'S08_PROTECTED_EXPLICIT_ACTION')
         need(not protected or (postproof and unit4_completion),'S08_PROTECTED_EXACT_ORIGINAL_ENTRY')
         self.protected_claim=protected_claim_selection(readiness=readiness) if protected else None
+        self.readiness_startup_correction = None
+        if startup_controller_sha256 is not None:
+            need(readiness and re.fullmatch('[0-9a-f]{64}',startup_controller_sha256)
+                 and startup_controller_sha256 == sha(C/'scripts/swaps-s08.py')
+                 and not os.path.lexists(ROOT/READINESS_STARTUP_CORRECTION), 'S08_READINESS_STARTUP_EXACT_REVIEWED_CONTROLLER_ONCE')
+            validate_protected_claim_clock(read(ROOT/PROTECTED_READINESS_CLOCK))
+            self.readiness_startup_correction = dict(controller_sha256=startup_controller_sha256,
+                stopped=protected_readiness_startup_stopped(self.protected_claim))
         need(not (ROOT/RETAINED_COMPLETION_SELECTION).exists() or postproof,'S08_RETAINED_TIME_EXPLICIT_ACTION')
         need(not (ROOT/UNIT4_POSTPROOF_SELECTION).exists() or postproof,'S08_POSTPROOF_EXPLICIT_ACTION')
         need(not postproof or unit4_completion,'S08_POSTPROOF_CURRENT_COMPLETION_CLOCK_ONLY')
@@ -4930,8 +5048,14 @@ class Journey(native.Journey):
             else:require_only_wallet_test_changed(original['runtime'],original['workers'],build,workers)
         need(set(build['roles']) == RUNTIME and set(workers['roles']) == WORKERS
              and build['provenance'] == workers['provenance'],'S08_MATCHING_ROLE_PROVENANCE')
-        for name,row in build['provenance']['source_files'].items():
-            need(sha(C/name) == row['sha256'],'S08_FROZEN_SOURCE')
+        source_files = build['provenance']['source_files']
+        if self.readiness_startup_correction is not None:
+            self.readiness_startup_correction['previous_controller_sha256'] = source_files['scripts/swaps-s08.py']['sha256']
+            need(self.readiness_startup_correction['previous_controller_sha256'] != startup_controller_sha256,
+                 'S08_READINESS_STARTUP_NEW_REVIEWED_CONTROLLER')
+        for name,row in source_files.items():
+            expected_sha = startup_controller_sha256 if name == 'scripts/swaps-s08.py' and self.readiness_startup_correction is not None else row['sha256']
+            need(sha(C/name) == expected_sha,'S08_FROZEN_SOURCE')
         for name,digest in build['provenance']['cargo_locks'].items():
             need(sha(C/name) == digest,'S08_FROZEN_CARGO_LOCK')
         expected = {n:dict(path=str(store.object(v['sha256'])),sha256_hex=v['sha256']) for n,v in workers['roles'].items()}
@@ -5465,7 +5589,8 @@ class Journey(native.Journey):
         correction=getattr(self,'postproof_correction',None)
         before_effect=0 if protected else correction['context']['pre_effect_forecast']['pre_effect_query_and_actor_seconds'] if correction else 450
         # The retry retains actual 705.134s query/actor evidence plus margin.
-        need(seconds==(3400 if protected else 2500) and before_effect in (0,450,900) and (action-time.monotonic_ns())/10**9>seconds+before_effect+(350 if startup else 0)
+        startup_reserve = READINESS_STARTUP_RESERVE_SECONDS if getattr(self,'readiness_startup_correction',None) else 350
+        need(seconds==(3400 if protected else 2500) and before_effect in (0,450,900) and (action-time.monotonic_ns())/10**9>seconds+before_effect+(startup_reserve if startup else 0)
              and self.total_deadline_ns-action==600*10**9,'S08_POSTPROOF_COMPLETE_TAIL_AND_CLEANUP_HEADROOM')
         if not startup:
             now=time.time();height=self.height()
@@ -5476,7 +5601,12 @@ class Journey(native.Journey):
         need(self.postproof is not None and self.unit4_completion,'S08_POSTPROOF_EXPLICIT_RETAINED_ACTION')
         prospective=(ROOT/RETAINED_COMPLETION_SELECTION).exists()
         protected=getattr(self,'protected_claim',None) is not None
-        if protected:
+        startup_correction = getattr(self,'readiness_startup_correction',None)
+        if startup_correction is not None:
+            need(protected and not retry and protected_readiness_selected(), 'S08_READINESS_STARTUP_CURRENT_PROTECTED_SCOPE')
+            parent = read(ROOT/PROTECTED_READINESS_CLOCK)
+            self.total_deadline_ns,self.capture.deadline_ns = validate_protected_claim_clock(parent)
+        elif protected:
             need(not retry and not os.path.lexists(ROOT/active_protected_clock_file())
                  and not os.path.lexists(ROOT/active_protected_query_file()),'S08_PROTECTED_ONE_EXPLICIT_START')
             if protected_readiness_selected():
@@ -5497,16 +5627,20 @@ class Journey(native.Journey):
         offline=read(ROOT/'offline-validation.json')
         need(offline['status']=='PASS' and offline['clocks_started'] is False
              and offline['native_services_started'] is False and offline['actual_epoch_blocks']==5,'S08_POSTPROOF_OFFLINE_PROFILE_BEFORE_RESTART')
-        if protected:
+        if protected and startup_correction is None:
             parent=start_protected_claim(self.protected_claim)
             self.total_deadline_ns,self.capture.deadline_ns=validate_protected_claim_clock(parent)
-        elif prospective and not retry:
+        elif not protected and prospective and not retry:
             parent=start_retained_completion(self.postproof)
             self.total_deadline_ns,self.capture.deadline_ns=validate_retained_completion_supplement(parent)
         self.recovery_deadline_ns=self.capture.deadline_ns
         self.require_postproof_headroom(startup=True)
-        stopped=protected_claim_stopped(readiness=protected_readiness_selected()) if protected else retained_execution_stopped() if retry else unit4_postproof_stopped()
-        need(stopped==(self.postproof_correction if retry else self.postproof)['context']['stopped'],'S08_POSTPROOF_SELECTED_CURRENT_STOPPED_STATE')
+        if startup_correction is not None:
+            stopped = protected_readiness_startup_stopped(self.protected_claim)
+            need(stopped == startup_correction['stopped'], 'S08_READINESS_STARTUP_STOPPED_EVIDENCE_UNCHANGED')
+        else:
+            stopped=protected_claim_stopped(readiness=protected_readiness_selected()) if protected else retained_execution_stopped() if retry else unit4_postproof_stopped()
+            need(stopped==(self.postproof_correction if retry else self.postproof)['context']['stopped'],'S08_POSTPROOF_SELECTED_CURRENT_STOPPED_STATE')
         if retry:
             persist_c1_record(ROOT/RETAINED_EXECUTION_STARTED,dict(schema='cec-swaps-s08-retained-completion-execution-started-v1',
                 correction_sha256=sha(ROOT/RETAINED_EXECUTION),original_selection_sha256=sha(ROOT/RETAINED_COMPLETION_SELECTION),supplement_sha256=sha(ROOT/RETAINED_COMPLETION_SUPPLEMENT),
@@ -5521,11 +5655,34 @@ class Journey(native.Journey):
         self.btc=core_module();success=False
         try:
             with contextlib.ExitStack() as services:
-                with self.btc.LocalCore(ROOT) as original_core:setup=original_core.validate()
-                self.clock(resume=True)
+                if startup_correction is None:
+                    with self.btc.LocalCore(ROOT) as original_core:setup=original_core.validate()
+                    self.clock(resume=True)
                 profile=fresh_s08_profile_handoff(self.run,self.lab)
                 exact(ROOT/('s08-retained-completion-profile-'+str(time.time_ns())+'.json'),base.encoded(profile))
-                self.lifecycle('s08-retained-completion-native-start','start',deadline_ns=self.capture.deadline_ns)
+                if startup_correction is None:
+                    self.lifecycle('s08-retained-completion-native-start','start',deadline_ns=self.capture.deadline_ns)
+                else:
+                    self.require_postproof_headroom(startup=True)
+                    need(sha(C/'scripts/swaps-s08.py') == startup_correction['controller_sha256']
+                         and protected_readiness_startup_stopped(self.protected_claim) == stopped,
+                         'S08_READINESS_STARTUP_REVIEWED_SOURCE_AND_STOPPED_EVIDENCE')
+                    persist_c1_record(ROOT/READINESS_STARTUP_CORRECTION, dict(
+                        schema='cec-swaps-s08-protected-readiness-startup-correction-v1',
+                        selection_sha256=sha(ROOT/PROTECTED_READINESS_SELECTION), clock_sha256=sha(ROOT/PROTECTED_READINESS_CLOCK),
+                        time_owner_decision_sha256=parent['time_owner_decision_sha256'],
+                        stopped_state_sha256=sha(ROOT/READINESS_STARTUP_STOPPED), failure_sha256=stopped['failure_sha256'],
+                        controller_sha256=startup_correction['controller_sha256'], previous_controller_sha256=startup_correction['previous_controller_sha256'],
+                        driver_sha256=self.run.binary_sha256('driver'),
+                        **{key:parent[key] for key in ('started_monotonic_ns','action_deadline_monotonic_ns','deadline_monotonic_ns')},
+                        preopen_seconds=READINESS_PREOPEN_SECONDS, startup_reserve_seconds=READINESS_STARTUP_RESERVE_SECONDS,
+                        financial_tail_seconds=3400, cleanup_reserve_seconds=600, checked_monotonic_ns=time.monotonic_ns()))
+                    adoption_deadline = min(self.capture.deadline_ns,time.monotonic_ns()+600*10**9)
+                    nodes = preopen_protected_readiness_nodes(self.run,stopped,adoption_deadline)
+                    self.clock(resume=True)
+                    self.lifecycle('s08-protected-readiness-startup-adopt','start',deadline_ns=adoption_deadline)
+                    require_protected_readiness_adoption(self.run,stopped,nodes)
+                    with self.btc.LocalCore(ROOT) as original_core:setup=original_core.validate()
                 started_height=self.height()
                 self.until(self.height,lambda height:height>started_height+1,'S08_POSTPROOF_FRESH_COMMITTED_NATIVE_HISTORY',seconds=180)
                 cut=max(2,self.height()-1);self.history(cut+1);self.start_recovery_history(cut+1)
@@ -5964,12 +6121,14 @@ class Journey(native.Journey):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('action',choices=('prepare-protected-claim-readiness','resume-protected-claim-readiness','prepare-protected-claim','resume-protected-claim','prepare-retained-completion-execution-correction','retry-retained-completion','prepare-retained-completion','resume-retained-completion','prepare-unit4-postproof','resume-unit4-postproof','prepare-unit4-completion-allowance','resume-unit4-completion-allowance','prepare-unit4-execution-correction','retry-unit4-continuation','prepare-unit4-continuation','resume-unit4-continuation','prepare-unit3-amendment','correct-unit3-amendment','resume-unit3-amendment','retry-unit3-amendment','prepare-unit2-query','reconcile-unit2-query','prepare-startup-reissue-execution-correction','prepare-startup-reissue','resume-startup-reissue','retry-startup-reissue','prepare-c2r-query','reconcile-c2r','prepare-c2r-execution-correction','prepare-c2r','resume-c2r','retry-c2r','prepare-c2-execution-correction','prepare-c2','resume-c2','retry-c2','prepare-c1-preproof-correction','prepare-c1-authority-correction','prepare-c1-execution-correction','prepare-c1','resume-c1','retry-c1','plan','core-preflight','prepare','correct-preterms','resume-preterms','correct-bob-route','resume-bob-route','correct-core-launch','resume-core-launch','correct-core-executor','resume-core-executor','correct-funded-monitor','resume-funded-monitor','correct-funded-profile','resume-funded-profile','correct-postimport','resume-postimport','correct-postactivation','resume-postactivation','correct-postactivation-startup','resume-postactivation-startup','run'))
+    parser.add_argument('action',choices=('retry-protected-readiness-startup','prepare-protected-claim-readiness','resume-protected-claim-readiness','prepare-protected-claim','resume-protected-claim','prepare-retained-completion-execution-correction','retry-retained-completion','prepare-retained-completion','resume-retained-completion','prepare-unit4-postproof','resume-unit4-postproof','prepare-unit4-completion-allowance','resume-unit4-completion-allowance','prepare-unit4-execution-correction','retry-unit4-continuation','prepare-unit4-continuation','resume-unit4-continuation','prepare-unit3-amendment','correct-unit3-amendment','resume-unit3-amendment','retry-unit3-amendment','prepare-unit2-query','reconcile-unit2-query','prepare-startup-reissue-execution-correction','prepare-startup-reissue','resume-startup-reissue','retry-startup-reissue','prepare-c2r-query','reconcile-c2r','prepare-c2r-execution-correction','prepare-c2r','resume-c2r','retry-c2r','prepare-c2-execution-correction','prepare-c2','resume-c2','retry-c2','prepare-c1-preproof-correction','prepare-c1-authority-correction','prepare-c1-execution-correction','prepare-c1','resume-c1','retry-c1','plan','core-preflight','prepare','correct-preterms','resume-preterms','correct-bob-route','resume-bob-route','correct-core-launch','resume-core-launch','correct-core-executor','resume-core-executor','correct-funded-monitor','resume-funded-monitor','correct-funded-profile','resume-funded-profile','correct-postimport','resume-postimport','correct-postactivation','resume-postactivation','correct-postactivation-startup','resume-postactivation-startup','run'))
     parser.add_argument('--root',type=Path,required=True)
     parser.add_argument('--roles',type=Path)
     parser.add_argument('--plan',type=Path)
     parser.add_argument('--engine-guard-candidate',type=Path)
+    parser.add_argument('--controller-sha256')
     args = parser.parse_args()
+    need((args.controller_sha256 is not None) == (args.action == 'retry-protected-readiness-startup'), 'S08_READINESS_STARTUP_EXPLICIT_CONTROLLER_SHA')
     need(args.root == ROOT and not ROOT.is_symlink(),'S08_EXACT_ROOT')
     base.ROOT = ROOT
     if args.action == 'plan':
@@ -5984,6 +6143,9 @@ def main():
         need(all(path is not None and path.is_file() and not path.is_symlink()
                  for path in (args.roles,args.plan,args.engine_guard_candidate)),'S08_REQUIRED_PREPARE_INPUTS')
         prepare(args)
+    elif args.action == 'retry-protected-readiness-startup':
+        need(args.roles is None and args.plan is None and args.engine_guard_candidate is None,'S08_READINESS_STARTUP_FROZEN_ACTION')
+        Journey(unit4_completion=True,postproof=True,protected=True,readiness=True,startup_controller_sha256=args.controller_sha256).execute_postproof()
     elif args.action == 'prepare-protected-claim-readiness':
         need(args.roles is not None and args.roles.is_file() and args.plan is None and args.engine_guard_candidate is None,'S08_PROTECTED_READINESS_OFFLINE_ROLES')
         publish_protected_claim(args.roles, readiness=True)
