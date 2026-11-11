@@ -567,7 +567,7 @@ def load_operational_query(started_unix_ns,extension):
     query=read(path);observation=query['observation'];selected=operational_selection();clock=read(ROOT/OPERATIONAL_CLOCK)
     fields={'schema','original_command_id','native_command_hex','trade_id_hex','transaction_id_hex','candidate_sha256','proof_sha256',
             'supplement_sha256','selection_sha256','operational_extension_identity','predecessor_consumed_marker_sha256',
-            'initial_protection','signed_stage_verified','retained_time_installed','financial_command_issued','completion_authority','observation','base_operational_completion_digest','base_pin_sha256','base_query_sha256','effect_lease_digest','master_authorization_sha256','run_ordinal'}
+            'initial_protection','signed_stage_verified','retained_time_installed','financial_command_issued','completion_authority','observation','base_operational_completion_digest','base_pin_sha256','base_query_sha256','effect_lease_digest','master_authorization_sha256','run_ordinal','predecessor_effect_lease_digest'}
     candidate=read(ROOT/PROTECTED_HANDOVER_TIME_STARTUP_SELECTION)['context']['candidate_identity']
     decision=read(ROOT/OPERATIONAL_DECISION)
     need(set(query)==fields and query['schema']=='cec-swaps-s08-operational-extension-query-v1'
@@ -581,6 +581,10 @@ def load_operational_query(started_unix_ns,extension):
          and query['master_authorization_sha256']==clock['master_authorization_sha256']==OPERATIONAL_MASTER_SHA and query['run_ordinal']==3
          and all(isinstance(query[key],str) and re.fullmatch('[0-9a-f]{64}',query[key]) and query[key]!='00'*32
                  for key in ('base_operational_completion_digest','effect_lease_digest'))
+         and (query['predecessor_effect_lease_digest'] is None
+              or (isinstance(query['predecessor_effect_lease_digest'],str)
+                  and re.fullmatch('[0-9a-f]{64}',query['predecessor_effect_lease_digest']) is not None
+                  and query['predecessor_effect_lease_digest']!='00'*32))
          and query['initial_protection'] is True and query['signed_stage_verified'] is True
          and query['retained_time_installed'] is True and query['financial_command_issued'] is False
          and observation['status']=='PASS' and observation['source_bound'] is True
@@ -6860,9 +6864,7 @@ class Journey(native.Journey):
 
     def reconcile_unit2_query(self):
         need(self.unit2_query is not None and self.query_only,'S08_UNIT2_EXPLICIT_QUERY_ONLY_ACTION')
-        profile_started=time.monotonic()
         phase(self.capture,self.roles,'validate-profile')
-        profile_seconds=time.monotonic()-profile_started
         offline=read(ROOT/'offline-validation.json')
         need(offline['status']=='PASS' and offline['clocks_started'] is False and offline['native_services_started'] is False
              and offline['actual_epoch_blocks']==5,'S08_UNIT2_OFFLINE_PROFILE_BEFORE_CLOCK')
@@ -6984,7 +6986,9 @@ class Journey(native.Journey):
         horizon=read(ROOT/'clock-origin.json')['unix_seconds']+read(ROOT/'limits.json')['funded_seconds']
         need(operational_checkpoint()['checkpoint_height']+(6300+11)//12<self.native_height_bounds()[1]
              and time.time()+seconds<horizon,'S08_OPERATIONAL_PROSPECTIVE_SERVICE_AND_HEIGHT_HEADROOM')
+        profile_started=time.monotonic()
         phase(self.capture,self.roles,'validate-profile')
+        profile_seconds=time.monotonic()-profile_started
         offline=read(ROOT/'offline-validation.json')
         need(offline['status']=='PASS' and offline['clocks_started'] is False and offline['native_services_started'] is False
              and offline['actual_epoch_blocks']==5,'S08_OPERATIONAL_OFFLINE_PROFILE_BEFORE_CLOCK')

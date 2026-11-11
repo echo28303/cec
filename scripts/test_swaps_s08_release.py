@@ -839,7 +839,7 @@ class OperationalExtensionTests(unittest.TestCase):
                 selection_sha256=journey.sha(root/journey.OPERATIONAL_SELECTION),supplement_sha256=journey.sha(root/journey.OPERATIONAL_CLOCK),
                 operational_extension_identity='55'*32,predecessor_consumed_marker_sha256='44'*32,initial_protection=True,signed_stage_verified=True,
                 retained_time_installed=True,financial_command_issued=False,completion_authority=grant,
-                base_operational_completion_digest='66'*32,effect_lease_digest='77'*32,base_query_sha256=journey.sha(root/journey.OPERATIONAL_BASE_QUERY),
+                base_operational_completion_digest='66'*32,effect_lease_digest='77'*32,predecessor_effect_lease_digest=None,base_query_sha256=journey.sha(root/journey.OPERATIONAL_BASE_QUERY),
                 base_pin_sha256=journey.sha(root/journey.OPERATIONAL_BASE_PIN),master_authorization_sha256=journey.sha(root/journey.OPERATIONAL_MASTER),run_ordinal=3,
                 observation=dict(status='PASS',source_bound=True,saved_policies_valid=True,service_credit_authorization_verified=True,
                     current_height=4065,owner_actor_started=False,proof_jobs_started=0,network_jobs_started=0))
@@ -852,6 +852,20 @@ class OperationalExtensionTests(unittest.TestCase):
             with self.patches(root,selected,primary):
                 run=mock.Mock();run.select_s08_operational_extension.return_value=helper;token=journey.VerifiedOperationalExtension.from_run(run)
                 self.assertEqual(journey.load_operational_query(0,token),query)
+                # Both actual SDK projections are valid: the Run 2 row can be
+                # absent or already durable after an uncertain archive reply.
+                for predecessor in (None,'88'*32):
+                    emitted=dict(query,predecessor_effect_lease_digest=predecessor)
+                    save(journey.OPERATIONAL_QUERY,emitted)
+                    pin['query']['sha256_hex']=journey.sha(path);save(journey.OPERATIONAL_LEASE_PIN,pin)
+                    self.assertEqual(journey.load_operational_query(0,token),emitted)
+                for predecessor in ('00'*32,'88'*31,'G'*64,7,False,[]):
+                    bad=dict(query,predecessor_effect_lease_digest=predecessor)
+                    save(journey.OPERATIONAL_QUERY,bad)
+                    with self.subTest(predecessor=predecessor),self.assertRaisesRegex(RuntimeError,'CHECKED_ORIGINAL_QUERY'):
+                        journey.load_operational_query(0,token)
+                missing=dict(query);missing.pop('predecessor_effect_lease_digest');save(journey.OPERATIONAL_QUERY,missing)
+                with self.assertRaisesRegex(RuntimeError,'CHECKED_ORIGINAL_QUERY'):journey.load_operational_query(0,token)
                 for change in ('unknown-root','candidate','inner-too-long','outside-outer','old-height','unsafe-observation','master','base-query','row-change'):
                     with self.subTest(change=change):
                         bad=copy.deepcopy(query)
@@ -866,6 +880,56 @@ class OperationalExtensionTests(unittest.TestCase):
                         else:bad['observation']['source_bound']=False
                         save(journey.OPERATIONAL_QUERY,bad)
                         with self.assertRaises(RuntimeError):journey.load_operational_query(0,token)
+
+    def test_actual_operational_execution_times_its_own_profile_and_preserves_startup_error(self):
+        for fails in (False,True):
+            with self.subTest(preopen_failure=fails),tempfile.TemporaryDirectory() as directory:
+                root=Path(directory);save,selected,roles,clock,helper,primary=self.scaffold(root)
+                save('clock-origin.json',dict(unix_seconds=int(journey.time.time())))
+                save('limits.json',dict(funded_seconds=100000))
+                save('offline-validation.json',dict(status='PASS',clocks_started=False,native_services_started=False,actual_epoch_blocks=5))
+                value=object.__new__(journey.Journey);value.operational_extension=object();value.operational_selection=selected
+                value.operational_artifact_setup_seconds=1.5;value.capture=mock.Mock();value.roles=roles;value.run=mock.Mock();value.lab=mock.Mock()
+                value.native_height_bounds=lambda:(4608,4607)
+                for name in ('clock','lifecycle','require_operational_headroom','require_operational_node_activation','until',
+                             'history','start_recovery_history','start_providers','resume_activated_monitor','shutdown','verify_final'):
+                    setattr(value,name,mock.Mock())
+                value.height=mock.Mock(side_effect=[4064,4066])
+                core=mock.Mock();core.LocalCore.return_value=journey.contextlib.nullcontext(mock.Mock(validate=lambda:{}))
+                probe=mock.Mock();probe.start.return_value=probe
+                events=[]
+                def preopen(*args,**kwargs):
+                    if fails:raise RuntimeError('ORIGINAL_PREOPEN_DIAGNOSIS')
+                    kwargs['engine_records'].extend([dict(kind='engine') for _ in range(4)])
+                    return [dict(kind='node') for _ in range(4)]
+                def profile(*args,**kwargs):events.append('offline-profile')
+                def start(*args,**kwargs):events.append('start-clock');return clock
+                with self.patches(root,selected,primary),journey.contextlib.ExitStack() as stack:
+                    for name,replacement in dict(operational_stopped=lambda:{},phase=profile,start_operational_clock=start,
+                            validate_operational_clock=lambda _: (clock['deadline_monotonic_ns'],clock['action_deadline_monotonic_ns']),
+                            core_module=lambda:core,operational_environment_scope=journey.contextlib.nullcontext,
+                            fresh_s08_profile_handoff=lambda *args:{'status':'PASS'},
+                            protected_handover_preopen_deadlines=lambda deadline:(deadline,deadline),
+                            preopen_protected_readiness_nodes=preopen,require_protected_readiness_adoption=lambda *args,**kwargs:None,
+                            CoreService=lambda _:journey.contextlib.nullcontext(mock.Mock())).items():
+                        stack.enter_context(mock.patch.object(journey,name,replacement))
+                    factory=stack.enter_context(mock.patch.object(journey,'OperationalPerformanceProbe',return_value=probe))
+                    if fails:
+                        with self.assertRaisesRegex(RuntimeError,'^ORIGINAL_PREOPEN_DIAGNOSIS$'):value.execute_operational()
+                        report=journey.read(root/'s08-operational-extension-performance-r6.json')
+                        self.assertGreaterEqual(report['offline_sdk_profile_seconds'],0)
+                        self.assertEqual(report['error'],'ORIGINAL_PREOPEN_DIAGNOSIS')
+                        value.shutdown.assert_called_once_with(False,'S08-OPERATIONAL-EXTENSION')
+                        value.resume_activated_monitor.assert_not_called()
+                    else:
+                        value.execute_operational()
+                        timings=factory.call_args.args[2]
+                        self.assertGreaterEqual(timings['offline_sdk_profile_seconds'],0)
+                        self.assertEqual(timings['artifact_setup_seconds'],1.5)
+                        value.resume_activated_monitor.assert_called_once()
+                        value.shutdown.assert_called_once_with(True,'S08-OPERATIONAL-EXTENSION')
+                        probe.finish.assert_called_once();probe.close.assert_called_once()
+                    self.assertEqual(events,['offline-profile','start-clock'])
 
     def test_observer_recopied_expected_bytes_refresh_image_but_changed_bytes_refuse(self):
         with tempfile.TemporaryDirectory() as directory:
