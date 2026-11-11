@@ -293,7 +293,7 @@ fn emergency_removal_capacity_current_format_and_conflicting_request_are_bounded
 // Injected evidence observations/verdicts are DATA; the joined signed fixture
 // separately establishes ingress. This helper always attributes the old key at
 // its authentic historical height, even after its pool leaves current authority.
-fn event(state: &mut State, pool: Id, identity: u8, reference: u64) {
+pub(super) fn event(state: &mut State, pool: Id, identity: u8, reference: u64) {
     let h = state.height + 1;
     let mut observed = super::s07_evidence_tests::observation(identity, h, h, 0);
     observed.offense_height = reference;

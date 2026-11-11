@@ -18,23 +18,31 @@ import (
 )
 
 type guard struct {
-	mu               sync.Mutex
-	id               identity
-	bound            *binding
-	journal          *journal
-	pv               *privval.FilePV // never exposed to the native node or callers
-	keyLock          *os.File
-	directoryLock    *os.File
-	expectedState    []byte
-	pending          *intent
-	pendingSequence  uint64
-	genesisPopIntent *genesisPopRequest
-	genesisPopResult *genesisPopResult
-	terminalFence    *terminalFence
-	terminalProfile  bool
-	disk             diskOps
-	halted           bool
-	closed           bool
+	mu                sync.Mutex
+	id                identity
+	bound             *binding
+	journal           *journal
+	pv                *privval.FilePV // never exposed to the native node or callers
+	keyLock           *os.File
+	directoryLock     *os.File
+	slotLease         *os.File
+	rotationIntent    *rotationCustodyIntent
+	rotationResult    *rotationCustodyResult
+	successor         *rotationSuccessorBinding
+	operational       *operationalAuthority
+	authority         *operationalAuthorityRecord
+	authoritySequence uint64
+	operationalRetry  *operationalRetry
+	expectedState     []byte
+	pending           *intent
+	pendingSequence   uint64
+	genesisPopIntent  *genesisPopRequest
+	genesisPopResult  *genesisPopResult
+	terminalFence     *terminalFence
+	terminalProfile   bool
+	disk              diskOps
+	halted            bool
+	closed            bool
 }
 
 var _ types.PrivValidator = (*guard)(nil)
@@ -83,11 +91,14 @@ func openGuard(home, directory string, permitUnbound bool) (*guard, error) {
 	if err = g.journal.read(g.acceptRecord); err != nil {
 		return nil, err
 	}
-	if g.id.Home != home || g.id.GuardDirectory != directory || g.id.Schema != journalSchema || !lowerHex(g.id.Nonce, 32) || !lowerHex(g.id.PublicKey, 32) || !lowerHex(g.id.NodeID, 20) || !lowerHex(g.id.KeySHA256, 32) || !lowerHex(g.id.NodeKeySHA256, 32) {
+	if g.id.Home != home || g.id.GuardDirectory != directory || !validGuardIdentity(g.id) {
 		return nil, errors.New("guard identity binding mismatch")
 	}
 	if g.pending != nil {
 		return nil, errors.New("incomplete private intent: signing disabled")
+	}
+	if g.rotationIntent != nil && g.rotationResult == nil {
+		return nil, errors.New("incomplete rotation possession intent: signing disabled")
 	}
 	if g.genesisPopIntent != nil && g.genesisPopResult == nil {
 		return nil, errors.New("incomplete genesis possession intent: signing disabled")
@@ -104,16 +115,21 @@ func openGuard(home, directory string, permitUnbound bool) (*guard, error) {
 	if err != nil || sha(keyRaw) != g.id.KeySHA256 || hex.EncodeToString(pub) != g.id.PublicKey {
 		return nil, errors.New("native key/guard mismatch")
 	}
-	nodeRaw, err := readFile(nodePath, true, maxPrivateFile)
-	if err != nil {
-		return nil, err
+	if g.id.CustodyRole == "" {
+		nodeRaw, err := readFile(nodePath, true, maxPrivateFile)
+		if err != nil {
+			return nil, err
+		}
+		defer clear(nodeRaw)
+		nodePub, err := keyPublic(nodeRaw, true)
+		nodeHash := sha256.Sum256(nodePub)
+		if err != nil || sha(nodeRaw) != g.id.NodeKeySHA256 || hex.EncodeToString(nodeHash[:20]) != g.id.NodeID {
+			return nil, errors.New("native node identity mismatch")
+		}
+	} else if _, err := os.Lstat(nodePath); !os.IsNotExist(err) {
+		return nil, errors.New("successor custody cannot carry transport authority")
 	}
-	defer clear(nodeRaw)
-	nodePub, err := keyPublic(nodeRaw, true)
-	nodeHash := sha256.Sum256(nodePub)
-	if err != nil || sha(nodeRaw) != g.id.NodeKeySHA256 || hex.EncodeToString(nodeHash[:20]) != g.id.NodeID {
-		return nil, errors.New("native node identity mismatch")
-	}
+
 	actual, err := readFile(statePath, true, maxPrivateFile)
 	if err != nil || !bytes.Equal(actual, g.expectedState) {
 		return nil, errors.New("native state and retained guard disagree")
@@ -140,6 +156,20 @@ func stringsWithin(parent, child string) bool {
 	return err == nil && r != "." && r != ".." && len(r) > 0 && r[:1] != "/" && !(len(r) > 3 && r[:3] == "../")
 }
 
+func validGuardIdentity(id identity) bool {
+	if id.Schema != journalSchema || !lowerHex(id.Nonce, 32) || !lowerHex(id.PublicKey, 32) || !lowerHex(id.KeySHA256, 32) {
+		return false
+	}
+	switch id.CustodyRole {
+	case "":
+		return lowerHex(id.NodeID, 20) && lowerHex(id.NodeKeySHA256, 32)
+	case rotationCustodyRole:
+		return id.NodeID == "" && id.NodeKeySHA256 == ""
+	default:
+		return false
+	}
+}
+
 func (g *guard) acceptRecord(r record) error {
 	switch r.Kind {
 	case "CREATE":
@@ -149,7 +179,7 @@ func (g *guard) acceptRecord(r record) error {
 		if err := strictJSON(r.Data, &g.id); err != nil {
 			return err
 		}
-		if g.id.Schema != journalSchema || !lowerHex(g.id.Nonce, 32) || !lowerHex(g.id.PublicKey, 32) || !lowerHex(g.id.NodeID, 20) || !lowerHex(g.id.KeySHA256, 32) || !lowerHex(g.id.NodeKeySHA256, 32) {
+		if !validGuardIdentity(g.id) {
 			return errors.New("invalid retained identity")
 		}
 		initial, err := hex.DecodeString(g.id.InitialState)
@@ -163,7 +193,7 @@ func (g *guard) acceptRecord(r record) error {
 		g.expectedState = initial
 	case "BIND":
 		if !((r.Sequence == 2 && g.genesisPopIntent == nil && g.genesisPopResult == nil) ||
-			(r.Sequence == 4 && g.genesisPopIntent != nil && g.genesisPopResult != nil)) || g.bound != nil || g.id.Schema == "" {
+			(r.Sequence == 4 && g.genesisPopIntent != nil && g.genesisPopResult != nil)) || g.bound != nil || g.id.Schema == "" || g.id.CustodyRole != "" {
 			return errors.New("duplicate/misplaced binding")
 		}
 		var b binding
@@ -173,7 +203,16 @@ func (g *guard) acceptRecord(r record) error {
 		if !lowerHex(b.RunID, 16) || !lowerHex(b.CECConfigHash, 32) || !lowerHex(b.GenesisSHA256, 32) || !lowerHex(b.NativeConfigSHA256, 32) || b.ChainID == "" || len(b.ChainID) > 50 || b.ValidatorIndex < 0 || b.ValidatorIndex >= 1024 {
 			return errors.New("invalid bound context")
 		}
+		if (b.Operational && (b.LeaseInode == 0 || g.genesisPopIntent == nil || g.genesisPopIntent.Schema != operationalGenesisPopSchema)) ||
+			(!b.Operational && (b.LeaseDevice != 0 || b.LeaseInode != 0 ||
+				(g.genesisPopIntent != nil && g.genesisPopIntent.Schema == operationalGenesisPopSchema))) {
+			return errors.New("invalid operational original binding")
+		}
 		g.bound = &b
+	case "ROTATION_POP_INTENT", "ROTATION_POP_RESULT", "SUCCESSOR_BIND":
+		return g.acceptRotationCustodyRecord(r)
+	case "OPERATIONAL_AUTHORITY":
+		return g.acceptOperationalAuthority(r)
 	case "GENESIS_POP_INTENT", "GENESIS_POP_RESULT":
 		return g.acceptGenesisPop(r)
 	case "TERMINAL_FENCE":
@@ -199,8 +238,17 @@ func (g *guard) acceptRecord(r record) error {
 		if in.PreviousStateSHA256 != sha(g.expectedState) {
 			return errors.New("intent previous state mismatch")
 		}
-		if _, err := g.decodeRequest(in.Kind, in.Request); err != nil {
+		request, err := g.decodeRequest(in.Kind, in.Request)
+		if err != nil {
 			return err
+		}
+		if g.bound.Operational {
+			if g.authority == nil || in.AuthoritySequence != g.authoritySequence ||
+				!operationalRequestRole(request, g.authority.Floor.Height, g.authority.ValidatorIndex) {
+				return errors.New("private intent lacks its retained operational authority")
+			}
+		} else if in.AuthoritySequence != 0 {
+			return errors.New("operational private intent outside matching profile")
 		}
 		g.pending = &in
 		g.pendingSequence = r.Sequence
@@ -221,6 +269,9 @@ func (g *guard) acceptRecord(r record) error {
 		}
 		if err = g.verifyResult(*g.pending, out.Response, state); err != nil {
 			return err
+		}
+		if g.bound.Operational {
+			g.rememberOperationalCommit(*g.pending, out.Response)
 		}
 		g.expectedState = state
 		g.pending = nil
@@ -245,6 +296,11 @@ func (g *guard) acceptRecord(r record) error {
 }
 
 func (g *guard) currentState() error {
+	if g.bound != nil && g.bound.Operational {
+		if err := sameNamedFile(g.directoryLock); err != nil {
+			return err
+		}
+	}
 	if err := sameNamedFile(g.keyLock); err != nil {
 		return err
 	}
@@ -283,6 +339,11 @@ func (g *guard) GetPubKey() (crypto.PubKey, error) {
 // check authenticates the signing identity; the H/R/S journal still fences
 // conflicting signed bytes. Other profiles retain the original exact index.
 func (g *guard) validVoteIndex(index int32) bool {
+	if g.bound != nil && g.bound.Operational {
+		// Decoding only bounds shape. Fresh signing and replay of PREPARE
+		// each check the exact index from their own height's authority.
+		return index >= 0 && index < 4
+	}
 	if g.genesisPopIntent != nil && g.genesisPopResult != nil && (g.genesisPopIntent.Schema == "cec-dpos-s05-p3-genesis-pop-v1" || g.genesisPopIntent.Schema == "cec-dpos-s05-p5-genesis-pop-v1" || g.genesisPopIntent.Schema == "cec-nam-s10-genesis-pop-v1" || g.genesisPopIntent.Schema == "cec-nam-s12-genesis-pop-v1" || g.genesisPopIntent.Schema == "cec-dpos-s06-genesis-pop-v1" || g.genesisPopIntent.Schema == "cec-swaps-s04-genesis-pop-v1" || g.genesisPopIntent.Schema == "cec-s07-h01-genesis-pop-v1" || g.genesisPopIntent.Schema == "cec-swaps-s05-genesis-pop-v1" || g.genesisPopIntent.Schema == "cec-swaps-s06-genesis-pop-v1" || g.genesisPopIntent.Schema == "cec-swaps-s08-genesis-pop-v1" || g.genesisPopIntent.Schema == "cec-swaps-s07-genesis-pop-v1") {
 		return index >= 0 && index < 4
 	}
@@ -440,6 +501,13 @@ func (g *guard) sign(chain, kind string, raw []byte) (out []byte, err error) {
 		}
 	}()
 	in := intent{Kind: kind, Request: encoded, PreviousStateSHA256: sha(g.expectedState)}
+	if g.bound.Operational {
+		retry, gateErr := g.operationalRequest(kind, encoded, request)
+		if gateErr != nil || retry != nil {
+			return retry, gateErr
+		}
+		in.AuthoritySequence = g.authoritySequence
+	}
 	sequence, err := g.journal.append("PREPARE", in, "intent")
 	if err != nil {
 		g.halted = true
@@ -498,9 +566,29 @@ func (g *guard) sign(chain, kind string, raw []byte) (out []byte, err error) {
 		g.halted = true
 		return nil, err
 	}
-	if _, err = g.journal.append("COMMIT", result{IntentSequence: sequence, Response: hex.EncodeToString(out), NativeState: hex.EncodeToString(state)}, "commit"); err != nil {
+	response := hex.EncodeToString(out)
+	commitSequence, err := g.journal.append("COMMIT", result{IntentSequence: sequence, Response: response, NativeState: hex.EncodeToString(state)}, "commit")
+	if err != nil {
 		g.halted = true
 		return nil, err
+	}
+	if g.bound.Operational {
+		firstSuccessor := g.successor != nil && g.operationalRetry == nil
+		g.rememberOperationalCommit(in, response)
+		if firstSuccessor {
+			f := g.authority.Floor
+			g.operational.logger.Info("CEC_OPERATIONAL_ENTRY_FIRST_SIGN", "kind", kind, "sign_height", f.Height+1,
+				"parent_height", f.Height, "parent_block_hash", f.BlockHashHex, "parent_app_hash", g.authority.PreviousAppHashHex,
+				"post_app_hash", f.AppHashHex, "next_validators_hash", f.NextValidatorsHashHex,
+				"rotation_id", g.authority.RequestIdentity)
+		}
+		if v, ok := request.(*cmtproto.Vote); ok && g.operational.restarted && v.Type == cmtproto.PrecommitType &&
+			!types.ProtoBlockIDIsNil(&v.BlockID) && !bytes.Equal(state, g.expectedState) {
+			g.operational.logger.Info("CEC_OPERATIONAL_RESTART_PRECOMMIT", "height", v.Height, "round", v.Round,
+				"block_hash", hex.EncodeToString(v.BlockID.Hash), "part_set_total", v.BlockID.PartSetHeader.Total,
+				"part_set_hash", hex.EncodeToString(v.BlockID.PartSetHeader.Hash), "rotation_id", g.authority.RequestIdentity,
+				"signature_sha256", sha(v.Signature), "journal_sequence", commitSequence)
+		}
 	}
 	g.expectedState = state
 	g.pending = nil
@@ -564,7 +652,7 @@ func (g *guard) Close() error {
 			return g.journal.file
 		}
 		return nil
-	}(), g.keyLock, g.directoryLock} {
+	}(), g.keyLock, g.directoryLock, g.slotLease} {
 		if f != nil {
 			if err := f.Close(); err != nil && first == nil {
 				first = errors.New("guard close failed")

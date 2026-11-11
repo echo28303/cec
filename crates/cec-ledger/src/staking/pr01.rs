@@ -62,7 +62,6 @@ fn exit_preview(
     ids: &[Id],
     height: u64,
 ) -> Result<monetary::MonetaryBook> {
-    let context = state.blocks.get(&height).ok_or(Reject::Context)?;
     let effective = height.checked_add(2).ok_or(Reject::Bounds)?;
     let mut preview = book.clone();
     for id in ids {
@@ -70,6 +69,7 @@ fn exit_preview(
         if matches!(request.mode, RequestMode::Move(_)) {
             continue;
         }
+        let context = state.blocks.get(&height).ok_or(Reject::Context)?;
         let quote = Pool::new(
             preview.pool_assets(request.pending.pool, None)?,
             preview.pool_economic_shares(request.pending.pool)?,
@@ -102,7 +102,19 @@ pub(super) fn candidate(
     {
         return Err(Reject::State);
     }
-    let context = state.blocks.get(&height).ok_or(Reject::Context)?;
+    // The closed P6 proposal clone has no block row. With no owner work to
+    // materialize, the same authority projection needs neither a timestamp
+    // nor a block identity. All finalized candidates and other profiles still
+    // require their retained block context.
+    if !state.blocks.contains_key(&height)
+        && !(state.config.operational_entry()
+            && state.in_progress.is_some()
+            && state.height == height
+            && entry_ids.is_empty()
+            && ids.is_empty())
+    {
+        return Err(Reject::Context);
+    }
     let reward_height = height.checked_add(1).ok_or(Reject::Bounds)?;
     // Use chronological schedules supplied by the caller, including replay.
     let promised = state
@@ -123,6 +135,7 @@ pub(super) fn candidate(
         let RequestMode::Move(movement) = &request.mode else {
             continue;
         };
+        let context = state.blocks.get(&height).ok_or(Reject::Context)?;
         if request.pending.class != Class::MoveReserved
             || request.pending.role != Role::Delegation
             || request.pending.reservation != *id

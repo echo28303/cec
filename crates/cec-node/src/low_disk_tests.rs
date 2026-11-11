@@ -26,7 +26,7 @@ use libp2p::{Multiaddr, identity, multiaddr::Protocol};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     fs::{self, File, OpenOptions},
     io::{Read, Write},
     net::{SocketAddr, TcpListener},
@@ -315,16 +315,22 @@ async fn retained_reads(
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 #[ignore = "requires separate fresh NAM n4 lab run and genuine CEC_NODE_LOW_DISK_PAYMENT; retains application-only histories"]
 async fn genuine_low_free_space_preserves_publication_reads_and_checkpoint() -> TestResult {
-    case(false).await
+    case(false, false).await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 #[ignore = "requires separate fresh NAM n4 lab run and current candidate; no native engines; retains histories"]
 async fn genuine_collector_readiness_handoff() -> TestResult {
-    case(true).await
+    case(true, false).await
 }
 
-async fn case(readiness_handoff: bool) -> TestResult {
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+#[ignore = "requires fresh NAM n4 lab run and two proved fee-bearing candidates; no native engines"]
+async fn genuine_fee_ordered_collector_handoff() -> TestResult {
+    case(true, true).await
+}
+
+async fn case(readiness_handoff: bool, fee_ordering: bool) -> TestResult {
     assert_eq!(
         rayon::current_num_threads(),
         1,
@@ -546,7 +552,6 @@ async fn case(readiness_handoff: bool) -> TestResult {
         _ => return Err("NON_LOOPBACK_TEST_LISTENER".into()),
     };
     drop(TcpListener::bind(address)?);
-    let (queue, mut submitted) = mpsc::channel(4);
     let node = Arc::new(Node {
         writer: writers[0].clone(),
         genesis: genesis.clone(),
@@ -566,8 +571,7 @@ async fn case(readiness_handoff: bool) -> TestResult {
         workers: Arc::new(Semaphore::new(1)),
         fee_collectors: Arc::new(Semaphore::new(1)),
         readers: Arc::new(Semaphore::new(1)),
-        queue,
-        collecting: Mutex::new(BTreeSet::new()),
+        admission: crate::admission::Registry::new(genesis.ledger().descriptor(), 4, 1)?,
         failures: Mutex::new(BTreeMap::new()),
         metrics: Metrics::default(),
         metrics_authorization: "Bearer local-component-unused".to_owned(),
@@ -581,6 +585,20 @@ async fn case(readiness_handoff: bool) -> TestResult {
         p5_stage: std::sync::Mutex::new(None),
     });
     if readiness_handoff {
+        let contender = if fee_ordering {
+            let path = PathBuf::from(
+                std::env::var_os("CEC_NODE_ADMISSION_CONTENDER")
+                    .ok_or("GENUINE_CONTENDER_REQUIRED")?,
+            );
+            let mut bytes = Vec::new();
+            private_file(&path, cec_nam::operation::MAX_CANDIDATE as u64)?
+                .take(cec_nam::operation::MAX_CANDIDATE as u64 + 1)
+                .read_to_end(&mut bytes)?;
+            assert!(bytes.len() <= cec_nam::operation::MAX_CANDIDATE);
+            Some(bytes)
+        } else {
+            None
+        };
         readiness_handoff_tests::run_case(
             &node,
             &writers,
@@ -589,6 +607,7 @@ async fn case(readiness_handoff: bool) -> TestResult {
             tx,
             &nfs,
             &config.identity,
+            contender.as_deref(),
         )
         .await?;
         assert_eq!(
@@ -614,10 +633,7 @@ async fn case(readiness_handoff: bool) -> TestResult {
     assert!(durable_view(&node.writer, &config.identity, tx, &nfs)? == untouched);
     dry_run(&node, &payment, tx).await?;
     assert!(durable_view(&node.writer, &config.identity, tx, &nfs)? == untouched);
-    assert!(matches!(
-        submitted.try_recv(),
-        Err(mpsc::error::TryRecvError::Empty)
-    ));
+    assert!(node.admission.is_empty());
     let health = crate::assert_json_response(node.clone().api(Request::GetHealth, None).await)
         .into_result()?;
     assert_eq!(health["disk"]["status"], "AVAILABLE");
@@ -772,10 +788,7 @@ async fn case(readiness_handoff: bool) -> TestResult {
         Some(Code::AlreadyCheckpointed)
     );
     assert!(durable_view(&node.writer, &config.identity, tx, &nfs)? == checkpointed);
-    assert!(matches!(
-        submitted.try_recv(),
-        Err(mpsc::error::TryRecvError::Empty)
-    ));
+    assert!(node.admission.is_empty());
     let counters = node.network.counters();
     assert_eq!(
         (
@@ -939,66 +952,76 @@ fn prepare_genuine_collector_fixture() -> TestResult {
     assert_eq!(genesis.ledger().descriptor().roster().len(), 4);
     assert_eq!(genesis.ledger().descriptor().roster().quorum(), 3);
     let plan = private_json(&root.join("plan.json"), 65536)?;
-    let mut seed = [0; 32];
-    private_file(&root.join("alice.seed"), 32)?.read_exact(&mut seed)?;
-    let result = (|| -> TestResult<Vec<u8>> {
-        let secret = cec_wallet::nam_spending_secret(&seed)?;
-        let alice = cec_wallet::nam_owner_from_seed(&seed)?;
-        assert_eq!(plan["nam_owners"]["alice"], hex::encode(alice));
-        let bob = cec_nam::note::FieldBytes::new(cec_api::id(
-            plan["nam_owners"]["bob"].as_str().unwrap(),
-        )?)?;
-        let ledger = genesis.ledger();
-        let current = ledger.descriptor().nam_genesis();
-        let positions = (0..current.commitments().len())
-            .filter(|i| {
-                current.opening(*i).is_ok_and(|note| {
-                    note.asset == NATIVE && note.owner.bytes() == alice && note.amount == 1000
+    // Two independently funded genuine transfers have the same proof/resource
+    // shape. The second fee is higher, so dispatch order cannot be explained by
+    // acceptance order or different candidate-local work.
+    for (name, amount, fee, filename) in [
+        ("alice", 1000, 1, "payment.bin"),
+        ("reserve", 100, 9, "contender.bin"),
+    ] {
+        assert!(!root.join(filename).try_exists()?, "NO_CANDIDATE_REPROOF");
+        let mut seed = [0; 32];
+        private_file(&root.join(format!("{name}.seed")), 32)?.read_exact(&mut seed)?;
+        let result = (|| -> TestResult<Vec<u8>> {
+            let secret = cec_wallet::nam_spending_secret(&seed)?;
+            let owner = cec_wallet::nam_owner_from_seed(&seed)?;
+            assert_eq!(plan["nam_owners"][name], hex::encode(owner));
+            let bob = cec_nam::note::FieldBytes::new(cec_api::id(
+                plan["nam_owners"]["bob"].as_str().unwrap(),
+            )?)?;
+            let ledger = genesis.ledger();
+            let current = ledger.descriptor().nam_genesis();
+            let positions = (0..current.commitments().len())
+                .filter(|i| {
+                    current.opening(*i).is_ok_and(|note| {
+                        note.asset == NATIVE && note.owner.bytes() == owner && note.amount == amount
+                    })
                 })
-            })
-            .collect::<Vec<_>>();
-        assert_eq!(positions.len(), 1, "ONE_ORIGINAL_ALICE_CEC_ALLOCATION");
-        let position = positions[0];
-        let input = current.opening(position)?;
-        let witness = SpendWitness::new(
-            input.clone(),
-            secret.field(),
-            ledger.tree().nam_witness(position as u64)?,
-        )?;
-        let outputs = [
-            Opening::new(NATIVE, 10, bob)?,
-            Opening::new(NATIVE, input.amount - 11, input.owner)?,
-        ];
-        let candidate = Prover::new(profile.artifacts())?.build(
-            current.context(),
-            TransferKind::Payment,
-            vec![witness],
-            &outputs,
-            1,
-        )?;
-        let checked = ledger.verify_payment(&genesis.crypto(), &candidate)?;
-        assert_eq!(checked.nullifiers().len(), 1);
-        assert_eq!(checked.commitments().len(), 2);
-        assert_eq!(checked.fee(), 1);
-        println!(
-            "COMPONENT_GENUINE_CANDIDATE tx={} sha256={} fee=1 inputs=1 outputs=2 scope=synthetic_application_only_no_native_engines",
-            hex::encode(checked.tx_id()),
-            hex::encode(Sha256::digest(&candidate))
-        );
-        Ok(candidate)
-    })();
-    seed.fill(0);
-    let candidate = result?;
-    component_private_new(&root.join("payment.bin"), &candidate)?;
+                .collect::<Vec<_>>();
+            assert_eq!(positions.len(), 1, "ONE_ORIGINAL_CEC_ALLOCATION");
+            let position = positions[0];
+            let input = current.opening(position)?;
+            let witness = SpendWitness::new(
+                input.clone(),
+                secret.field(),
+                ledger.tree().nam_witness(position as u64)?,
+            )?;
+            let outputs = [
+                Opening::new(NATIVE, 10, bob)?,
+                Opening::new(NATIVE, input.amount - 10 - fee, input.owner)?,
+            ];
+            let candidate = Prover::new(profile.artifacts())?.build(
+                current.context(),
+                TransferKind::Payment,
+                vec![witness],
+                &outputs,
+                fee,
+            )?;
+            let checked = ledger.verify_payment(&genesis.crypto(), &candidate)?;
+            assert_eq!(checked.nullifiers().len(), 1);
+            assert_eq!(checked.commitments().len(), 2);
+            assert_eq!(checked.fee(), fee);
+            println!(
+                "COMPONENT_GENUINE_CANDIDATE tx={} sha256={} fee={} inputs=1 outputs=2 scope=offline_application_only_no_native_engines",
+                hex::encode(checked.tx_id()),
+                hex::encode(Sha256::digest(&candidate)),
+                fee,
+            );
+            Ok(candidate)
+        })();
+        seed.fill(0);
+        component_private_new(&root.join(filename), &result?)?;
+    }
     // Preparation never opens/signs with validator writers; the consuming case
     // independently requires pristine height0, no reservations and no outbox.
     for index in 0..4 {
         native_zero(&run, index)?;
     }
     println!(
-        "COMPONENT_FIXTURE_READY CEC_NODE_LOW_DISK_RUN={} CEC_NODE_LOW_DISK_PAYMENT={}",
+        "COMPONENT_FIXTURE_READY CEC_NODE_LOW_DISK_RUN={} CEC_NODE_LOW_DISK_PAYMENT={} CEC_NODE_ADMISSION_CONTENDER={}",
         run.display(),
-        root.join("payment.bin").display()
+        root.join("payment.bin").display(),
+        root.join("contender.bin").display()
     );
     Ok(())
 }

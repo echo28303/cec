@@ -125,7 +125,9 @@ where
     // A cancelled caller cannot stop spawn_blocking. Capacity must remain
     // owned by that closure until the actual work, including fsync, ends. The
     // aggregate active charge follows exactly the same lifetime.
+    let lease = crate::admission::current_lease();
     tokio::task::spawn_blocking(move || {
+        let _lease = lease;
         let _permit = permit;
         let _active = active;
         f()

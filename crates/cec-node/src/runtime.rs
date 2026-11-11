@@ -12,7 +12,7 @@ use cec_abci::{
 use cec_api::{Code, Result};
 use cec_network::fixed::{self, NetworkConfig};
 use cec_store::{DurableWriter, ProvisionedIdentity, WriterConfig, WriterResourceLimits};
-use libp2p::{Multiaddr, PeerId, identity};
+use libp2p::{Multiaddr, PeerId, identity, multiaddr::Protocol};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -26,7 +26,7 @@ use std::{
     },
     time::{Duration, Instant},
 };
-use tokio::sync::{Semaphore, mpsc};
+use tokio::sync::Semaphore;
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -40,6 +40,9 @@ pub struct Config {
     /// Explicit local S18 opt-in. Absent for every ordinary production config.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pndr_local_authorization: Option<PathBuf>,
+    /// The exact closed S08 native-entry fixture. This enables no client API.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub dpos_operational_entry: bool,
     pub schema: String,
     pub engine_genesis: PathBuf,
     pub engine_genesis_sha256_hex: String,
@@ -255,7 +258,9 @@ where
     F: FnOnce() -> Result<T> + Send + 'static,
 {
     let permit = readers.try_acquire_owned().map_err(|_| Code::Busy)?;
+    let lease = crate::admission::current_lease();
     tokio::task::spawn_blocking(move || {
+        let _lease = lease;
         let _permit = permit;
         f()
     })
@@ -308,6 +313,21 @@ where
     run_inner(config, create, wrap).await
 }
 
+fn operational_entry_local_route(route: &Route) -> bool {
+    let Ok(address) = route.address.parse::<Multiaddr>() else {
+        return false;
+    };
+    let mut protocols = address.iter();
+    let loopback = match protocols.next() {
+        Some(Protocol::Ip4(ip)) => ip.is_loopback(),
+        Some(Protocol::Ip6(ip)) => ip.is_loopback(),
+        _ => false,
+    };
+    loopback
+        && matches!(protocols.next(), Some(Protocol::Tcp(port)) if port != 0)
+        && protocols.next().is_none()
+}
+
 /// Production startup's complete native-genesis and descriptor admission seam.
 /// No durable state, command queue, transport or listener is opened here.
 fn load_admitted_genesis(
@@ -324,6 +344,27 @@ fn load_admitted_genesis(
         .any(|name| std::env::var_os(name).is_some())
     {
         return Err(Code::WrongNetwork);
+    }
+    if config.dpos_operational_entry {
+        if config.pndr_local_authorization.is_some()
+            || [config.abci_address, config.api_address, config.engine_rpc]
+                .iter()
+                .any(|address| !address.ip().is_loopback() || address.port() == 0)
+            || !config.routes.iter().all(operational_entry_local_route)
+        {
+            return Err(Code::WrongProfile);
+        }
+        return ApplicationGenesis::load_operational_entry(
+            &config.native_observer,
+            &config.engine_genesis,
+            &format!("http://{}", config.engine_rpc),
+            cec_api::id(&config.engine_genesis_sha256_hex)?,
+            cec_api::id(&config.config_hash_hex)?,
+            profile.artifacts(),
+            profile.trust(),
+        )
+        .map(Arc::new)
+        .map_err(|_| Code::SafetyHalt);
     }
     if let Some(path) = &config.pndr_local_authorization {
         #[cfg(feature = "pndr-local-network-candidate")]
@@ -373,7 +414,14 @@ fn assemble_application(
     writer: Arc<DurableWriter>,
     genesis: Arc<ApplicationGenesis>,
 ) -> Result<CecApplication> {
-    if genesis.ledger().descriptor().nam_fee_local() {
+    if genesis.ledger().descriptor().dpos_operational_entry() {
+        CecApplication::new_dpos_operational_entry(
+            writer,
+            genesis,
+            &config.engine_genesis,
+            &format!("http://{}", config.engine_rpc),
+        )
+    } else if genesis.ledger().descriptor().nam_fee_local() {
         CecApplication::new_nam_fee_local(
             writer,
             genesis,
@@ -497,7 +545,9 @@ where
         // The distinctly bound P5 domain retains eight complete all-four
         // handovers. Its prospective completion credit exceeds the ordinary
         // writer's 16GiB budget; no other profile's limit changes.
-        max_journal_bytes: if genesis.ledger().descriptor().dpos_native_financial() {
+        max_journal_bytes: if genesis.ledger().descriptor().dpos_native_financial()
+            || genesis.ledger().descriptor().dpos_operational_entry()
+        {
             64 * 1024 * 1024 * 1024
         } else {
             WriterResourceLimits::default().max_journal_bytes
@@ -673,7 +723,8 @@ where
     )
     .await
     .map_err(error::network)?;
-    let (queue, mut submitted) = mpsc::channel(config.max_pending);
+    let admission =
+        crate::admission::Registry::new(&descriptor, config.max_pending, config.collector_workers)?;
     let coordinator = anchor_sync::Coordinator::new(
         shared_sync.clone(),
         sync_control.clone(),
@@ -694,8 +745,7 @@ where
         workers: Arc::new(Semaphore::new(config.verification_workers)),
         readers,
         fee_collectors: Arc::new(Semaphore::new(1)),
-        queue,
-        collecting: Mutex::new(BTreeSet::new()),
+        admission,
         failures: Mutex::new(BTreeMap::new()),
         metrics: Metrics::default(),
         metrics_authorization: format!("Bearer {token}"),
@@ -820,7 +870,7 @@ where
                 // work that overlaps a newer request in this Rust process.
                 monitor_node.anchor_sync.admission.resume(token);
             }
-            monitor_node.ready.store(ready, Ordering::Release);
+            let _ = monitor_node.set_ready(ready);
             tokio::time::sleep(Duration::from_millis(250)).await;
         }
     });
@@ -832,7 +882,9 @@ where
         // Only independently committed IDs leave this retry cache.
         let mut attempts = BTreeMap::<cec_core::Id, (u8, Instant)>::new();
         loop {
-            if relay_node.ready.load(Ordering::Acquire) && !relay_node.descriptor.dpos_reward_only()
+            if relay_node.ready.load(Ordering::Acquire)
+                && !relay_node.descriptor.dpos_reward_only()
+                && relay_node.descriptor.network_admission_allowed()
             {
                 let ids = attempts.keys().copied().collect::<Vec<_>>();
                 let writer = relay_node.writer.clone();
@@ -900,11 +952,12 @@ where
             // checkpoint must not drain that queue into readiness failures.
             // Collectors still recheck readiness and current state before any
             // durable reservation or signing operation.
-            Some(payment)=next_queued_payment(&mut submitted, &node.ready,
-                || node.anchor_sync.admission.paused()),if collectors.len()<config.collector_workers=>{
+            admission=node.next_admitted(),if collectors.len()<config.collector_workers=>{
+                let Ok(lease)=admission else {tokio::time::sleep(Duration::from_millis(250)).await;continue;};
                 let node=node.clone();collectors.spawn(async move {
-                    let Ok(tx)=node.payment_id(&payment) else {return;};let result=collector::collect(node.clone(),payment).await;
-                    if let Ok(mut pending)=node.collecting.lock(){pending.remove(&tx);}
+                    let tx=lease.checked().id;
+                    let payment=lease.checked().bytes.to_vec();
+                    let result=crate::admission::ACTIVE_LEASE.scope(lease.clone(),collector::collect(node.clone(),payment)).await;
                     if let Ok(mut failed)=node.failures.lock(){if let Err(code)=result{if failed.len()>=128{failed.pop_first();}failed.insert(tx,code);}else{failed.remove(&tx);}}
                 });
             },
@@ -930,7 +983,7 @@ where
             }
         }
     }
-    node.ready.store(false, Ordering::Release);
+    node.set_ready(false)?;
     node.anchor_sync.close();
     anchor_coordinator.abort();
     let _ = anchor_coordinator.await;
@@ -950,24 +1003,9 @@ where
     tasks.abort_all();
     while collectors.join_next().await.is_some() {}
     while tasks.join_next().await.is_some() {}
+    node.admission.idle().await;
     network.shutdown().await;
     Ok(())
-}
-
-async fn next_queued_payment(
-    submitted: &mut mpsc::Receiver<Vec<u8>>,
-    ready: &std::sync::atomic::AtomicBool,
-    paused: impl Fn() -> bool,
-) -> Option<Vec<u8>> {
-    loop {
-        tokio::select! {
-            payment = submitted.recv(), if ready.load(Ordering::Acquire) && !paused() => return payment,
-            // Atomic readiness updates do not wake a disabled select branch.
-            // Match the existing readiness monitor cadence; this is local
-            // scheduling only and never changes either consensus timer.
-            _ = tokio::time::sleep(Duration::from_millis(250)) => {},
-        }
-    }
 }
 
 #[cfg(test)]
@@ -1056,66 +1094,6 @@ mod tests {
         assert_eq!(readers.available_permits(), 1);
     }
 }
-#[tokio::test]
-async fn queued_admissions_survive_pause_and_resume_without_other_traffic() {
-    use std::sync::atomic::AtomicBool;
-    let (sender, mut receiver) = mpsc::channel(3);
-    for item in 1..=3 {
-        sender.send(vec![item]).await.unwrap();
-    }
-    let ready = Arc::new(AtomicBool::new(false));
-    let paused = Arc::new(AtomicBool::new(false));
-    assert!(
-        tokio::time::timeout(
-            Duration::from_millis(30),
-            next_queued_payment(&mut receiver, &ready, || paused.load(Ordering::Acquire)),
-        )
-        .await
-        .is_err()
-    );
-    assert_eq!(receiver.len(), 3);
-    ready.store(true, Ordering::Release);
-    paused.store(true, Ordering::Release);
-    assert!(
-        tokio::time::timeout(
-            Duration::from_millis(30),
-            next_queued_payment(&mut receiver, &ready, || paused.load(Ordering::Acquire)),
-        )
-        .await
-        .is_err()
-    );
-    assert_eq!(receiver.len(), 3);
-    ready.store(false, Ordering::Release);
-    let resumed_ready = ready.clone();
-    let resumed_admission = paused.clone();
-    let resume = tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(30)).await;
-        resumed_admission.store(false, Ordering::Release);
-        resumed_ready.store(true, Ordering::Release);
-    });
-    assert_eq!(
-        tokio::time::timeout(
-            Duration::from_secs(1),
-            next_queued_payment(&mut receiver, &ready, || paused.load(Ordering::Acquire)),
-        )
-        .await
-        .unwrap(),
-        Some(vec![1])
-    );
-    resume.await.unwrap();
-    assert_eq!(receiver.len(), 2);
-    paused.store(true, Ordering::Release);
-    assert!(
-        tokio::time::timeout(
-            Duration::from_millis(30),
-            next_queued_payment(&mut receiver, &ready, || paused.load(Ordering::Acquire)),
-        )
-        .await
-        .is_err()
-    );
-    assert_eq!(receiver.len(), 2);
-}
-
 /// The same selected current native genesis validates with its explicit local
 /// permit and refuses without it before any writer or listener is opened.
 #[cfg(all(test, feature = "pndr-local-network-candidate"))]

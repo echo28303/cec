@@ -51,6 +51,38 @@ pub(super) struct FinancialState {
     pub(super) outbox: BTreeMap<u64, AuthorityTag>,
 }
 impl FinancialState {
+    /// Exact indexed admission knowledge; never scans lifetime handover history.
+    pub(super) fn admission_duty(&self, tx: Id, payment: &[u8]) -> Result<bool, StoreError> {
+        let mut duty = false;
+        if let Some(dependency) = self.dependencies.get(&tx) {
+            if dependency.payment != payment {
+                return Err(StoreError::Integrity);
+            }
+            duty = true;
+        }
+        let low = AuthorityTag {
+            effective_height: 0,
+            identity: [0; 32],
+        };
+        let high = AuthorityTag {
+            effective_height: u64::MAX,
+            identity: [255; 32],
+        };
+        for phase in [Phase::Reserve, Phase::Publish] {
+            let range = (phase, tx, low)..=(phase, tx, high);
+            duty |= self.continuations.range(range.clone()).next().is_some();
+            if let Some(((_, _, authority), vote)) = self.votes.range(range).next() {
+                duty = true;
+                // Read the exact financial outbox owner without scanning it.
+                if let Some(owner) = self.outbox.get(&vote.id)
+                    && owner != authority
+                {
+                    return Err(StoreError::Integrity);
+                }
+            }
+        }
+        Ok(duty)
+    }
     pub(super) fn pending_transition(&self) -> Result<Option<&Transition>, StoreError> {
         let mut pending: Option<&Transition> = None;
         for (id, seal) in &self.seals {
@@ -2969,6 +3001,150 @@ mod p8_capacity_tests {
             Some(&second.transition)
         );
     }
+    /// Genuine protocol signatures; candidate facts are COMPONENT DATA, with no
+    /// proof, history, wallet or monetary execution. The joined P4 history owns
+    /// those boundaries. This exercises the unchanged predecessor completion gate.
+    #[test]
+    fn s08_p4_unfinished_four_to_four_cut_survives_later_three_member_target() {
+        use cec_core::certificate::Roster;
+        let capacity = Capacity::Legacy;
+        let context = cec_core::wire::Context {
+            network: [1; 32],
+            config: [2; 32],
+            profile: [3; 32],
+        };
+        let keys = (1..=4)
+            .map(|n| SigningKey::from_bytes(&[n; 32]))
+            .collect::<Vec<_>>();
+        let members = keys
+            .iter()
+            .map(|k| (k.verifying_key().to_bytes(), 1))
+            .collect::<Vec<_>>();
+        let old = Roster::from_weighted_keys(&members, 1, [4; 32]).unwrap();
+        let rotated = Roster::from_weighted_keys(&members, 7, [5; 32]).unwrap();
+        let mut removed_members = members.clone();
+        removed_members[3].1 = 0;
+        let removed = Roster::from_weighted_keys(&removed_members, 10, [6; 32]).unwrap();
+        let first = Transition::new(context, &old, &rotated, [7; 32]).unwrap();
+        let second = Transition::new(context, &rotated, &removed, [8; 32]).unwrap();
+        let overtaking = Transition::new(context, &old, &removed, [9; 32]).unwrap();
+        let candidate = PaymentFacts {
+            tx: [20; 32],
+            nullifiers: vec![[21; 32]],
+            output_count: 1,
+            authority: None,
+        };
+        let mut states = Vec::new();
+        let mut reports = Vec::new();
+        for (signer, key) in keys.iter().enumerate() {
+            let mut state = LocalState::new(context, 0, &old).unwrap();
+            state.enable_handover_with_capacity(capacity).unwrap();
+            state.reserve(&candidate).unwrap();
+            state.transition_authority(&rotated).unwrap();
+            let projection = state
+                .seal_handover_with_capacity(&first, signer as u32, 1, capacity)
+                .unwrap();
+            let mut report = FinancialReport {
+                transition: first.clone(),
+                signer: signer as u32,
+                cut: 1,
+                projection,
+                dependencies: vec![],
+                signature: [0; 64],
+            };
+            report.signature = key
+                .sign(&report.statement_with_capacity(capacity).unwrap())
+                .to_bytes();
+            report
+                .verify_with_capacity(&old, &rotated, capacity)
+                .unwrap();
+            reports.push(report);
+            states.push(state);
+        }
+        let manifest =
+            Manifest::new_with_capacity(reports.clone(), &old, &rotated, capacity).unwrap();
+        let root = manifest.root_with_capacity(capacity).unwrap();
+        let mut knowledge = FinancialState::default();
+        knowledge
+            .seals
+            .insert(first.id().unwrap(), reports[0].clone());
+        knowledge
+            .installs
+            .insert(first.id().unwrap(), manifest.clone());
+        states[0]
+            .install_handover_with_capacity(&manifest, 0, capacity)
+            .unwrap();
+        for (signer, state) in states.iter_mut().enumerate() {
+            state.transition_authority(&removed).unwrap();
+            assert_eq!(state.pending_handover_transition(), Some(&first));
+            assert!(!state.financial_ready());
+            assert_eq!(
+                state
+                    .seal_handover_with_capacity(&first, signer as u32, 1, capacity)
+                    .unwrap(),
+                reports[signer].projection
+            );
+            assert!(
+                state
+                    .seal_handover_with_capacity(&overtaking, signer as u32, 2, capacity)
+                    .is_err()
+            );
+            assert!(
+                state
+                    .seal_handover_with_capacity(&second, signer as u32, 2, capacity)
+                    .is_err()
+            );
+            assert!(state.reserve(&candidate).is_err());
+        }
+        assert_eq!(knowledge.pending_transition().unwrap(), Some(&first));
+        assert_eq!(knowledge.installed_root(capacity).unwrap(), Some(root));
+        assert_eq!(
+            knowledge.seals[&first.id().unwrap()].projection,
+            reports[0].projection
+        );
+        let acks = keys
+            .iter()
+            .enumerate()
+            .map(|(signer, key)| {
+                let mut ack = InstallAck {
+                    transition: first.clone(),
+                    signer: signer as u32,
+                    manifest_root: root,
+                    signature: [0; 64],
+                };
+                ack.signature = key.sign(&ack.statement().unwrap()).to_bytes();
+                ack
+            })
+            .collect::<Vec<_>>();
+        // Three of the promised four ACKs cannot release the first cut even
+        // though only three members remain in the newest native target.
+        let incomplete = Completion {
+            manifest: manifest.clone(),
+            acks: acks[..3].to_vec(),
+        };
+        assert!(
+            states[0]
+                .release_handover_with_capacity(&incomplete, capacity)
+                .is_err()
+        );
+        assert_eq!(states[0].pending_handover_transition(), Some(&first));
+        let complete = Completion { manifest, acks };
+        for (signer, state) in states.iter_mut().enumerate() {
+            state
+                .install_handover_with_capacity(&complete.manifest, signer as u32, capacity)
+                .unwrap();
+            state
+                .release_handover_with_capacity(&complete, capacity)
+                .unwrap();
+            assert_eq!(state.pending_handover_transition(), None);
+            assert_eq!(state.financial_authority_tag(), rotated.authority_tag());
+            assert!(!state.financial_ready());
+            let projection = state
+                .seal_handover_with_capacity(&second, signer as u32, 2, capacity)
+                .unwrap();
+            assert_eq!(projection.facts, vec![candidate.clone()]);
+        }
+    }
     #[test]
     fn s06_dependency_budget_keeps_terminal_lanes_and_exact_limits() {
         let capacity = Capacity::DposS06Local;
@@ -3316,7 +3492,7 @@ mod p8_capacity_tests {
                 {
                     let mut active = exits[0].1.inputs[0].clone();
                     active.role = Role::SelfBond;
-                    active.units = Units::new(7000).unwrap();
+                    active.units = Units::new(7000).unwrap().into();
                     active
                 },
                 5,
@@ -3332,7 +3508,7 @@ mod p8_capacity_tests {
             let mut pending = active.clone();
             pending.role = role;
             pending.class = Class::PendingEntry;
-            pending.units = Units::from_atoms(principal).unwrap();
+            pending.units = Units::from_atoms(principal).unwrap().into();
             pending.reservation = deposit.entitlement;
             pending.exposures = vec![Exposure::new(deposit.entitlement, pending.units)];
             deposit.outputs = vec![(field(id), pending.clone())];
@@ -3358,7 +3534,7 @@ mod p8_capacity_tests {
         independent.inputs = vec![remainder.clone()];
         independent.nullifiers = vec![field(146)];
         let mut active = remainder.clone();
-        active.units = Units::new(1250).unwrap();
+        active.units = Units::new(1250).unwrap().into();
         let mut reserved = active.clone();
         reserved.class = Class::Reserved;
         reserved.reservation = field(146).bytes();
@@ -3369,7 +3545,7 @@ mod p8_capacity_tests {
         let mut late = rows[2].1.clone();
         late.entitlement = [43; 32];
         late.outputs[0].1.pool = [2; 32];
-        late.outputs[0].1.units = Units::from_atoms(1).unwrap();
+        late.outputs[0].1.units = Units::from_atoms(1).unwrap().into();
         late.outputs[0].1.reservation = late.entitlement;
         late.outputs[0].1.exposures =
             vec![Exposure::new(late.entitlement, late.outputs[0].1.units)];
@@ -3444,7 +3620,7 @@ mod p8_capacity_tests {
             pool: [1; 32],
             role: Role::Delegation,
             class: Class::Active,
-            units: Units::new(5000).unwrap(),
+            units: Units::new(5000).unwrap().into(),
             effective_height: 1,
             maturity_seconds: 0,
             reservation: [0; 32],
@@ -3472,7 +3648,7 @@ mod p8_capacity_tests {
             request.nullifiers = vec![field(20 + branch)];
             let mut reserved = active.clone();
             reserved.class = Class::Reserved;
-            reserved.units = Units::new(2500).unwrap();
+            reserved.units = Units::new(2500).unwrap().into();
             reserved.reservation = field(20 + branch).bytes();
             reserved.effective_height = u64::from(branch) + 1;
             request.outputs = vec![(field(30 + branch), reserved.clone())];
@@ -3508,7 +3684,7 @@ mod p8_capacity_tests {
         ];
         merge.nullifiers = vec![field(70), field(71)];
         let mut output = merge.inputs[0].clone();
-        output.units = Units::new(904).unwrap();
+        output.units = Units::new(904).unwrap().into();
         output.effective_height = 2;
         merge.outputs = vec![(field(72), output)];
         merge.payout_atoms = 1;
@@ -3528,7 +3704,7 @@ mod p8_capacity_tests {
         deposit.nullifiers.clear();
         let mut pending = template[0].1.inputs[0].clone();
         pending.class = Class::PendingEntry;
-        pending.units = Units::from_atoms(2).unwrap();
+        pending.units = Units::from_atoms(2).unwrap().into();
         pending.reservation = source;
         pending.exposures = vec![Exposure::new(source, pending.units)];
         deposit.outputs = vec![(template[0].1.outputs[0].0, pending.clone())];
@@ -3538,7 +3714,7 @@ mod p8_capacity_tests {
         active.exposures = vec![Exposure::new([91; 32], active.units)];
         let mut residual = active.clone();
         residual.class = Class::EntryResidual;
-        residual.units = Units::new(3000).unwrap();
+        residual.units = Units::new(3000).unwrap().into();
         residual.exposures = vec![Exposure::new([91; 32], residual.units)];
         let mut realization = template[2].1.clone();
         realization.action = Action::RealizeEntry;
@@ -3589,7 +3765,7 @@ mod p8_capacity_tests {
             output.class = class;
             output.reservation = [0; 32];
             if class == Class::Mature {
-                output.units = Units::new(1000).unwrap();
+                output.units = Units::new(1000).unwrap().into();
                 output.exposures.clear();
             }
             next.outputs = vec![(next.outputs[0].0, output.clone())];
@@ -3599,7 +3775,7 @@ mod p8_capacity_tests {
         let mut merge = template.last().unwrap().1.clone();
         merge.genesis_owner = cec_nam::note::FieldBytes::new([0; 32]).unwrap();
         merge.inputs = vec![carry, predecessor.clone()];
-        predecessor.units = Units::new(4000).unwrap();
+        predecessor.units = Units::new(4000).unwrap().into();
         merge.outputs = vec![(merge.outputs[0].0, predecessor)];
         rows.push(([8; 32], merge));
         for count in 1..=rows.len() {
@@ -3682,13 +3858,13 @@ mod p8_capacity_tests {
         request.move_destination = Some([2; 32]);
         request.outputs[0].1.class = Class::MoveReserved;
         request.outputs[0].1.units = if partial {
-            Units::new(2500).unwrap()
+            Units::new(2500).unwrap().into()
         } else {
             request.inputs[0].units
         };
         if partial {
             let mut remainder = request.inputs[0].clone();
-            remainder.units = Units::new(2500).unwrap();
+            remainder.units = Units::new(2500).unwrap().into();
             remainder.target_lineage = request.nullifiers[0].bytes();
             request
                 .outputs
@@ -3705,7 +3881,7 @@ mod p8_capacity_tests {
         let mut residual = destination.clone();
         residual.pool = request.inputs[0].pool;
         residual.class = Class::Exit;
-        residual.units = Units::new(1).unwrap();
+        residual.units = Units::new(1).unwrap().into();
         residual.maturity_seconds = 604801;
         realization.outputs = vec![
             (rows[2].1.outputs[0].0, destination),
@@ -3901,7 +4077,7 @@ mod p8_capacity_tests {
         merge.inputs = source_mature;
         merge.nullifiers = vec![field(next), field(next + 1)];
         let mut output = merge.inputs[0].clone();
-        output.units = Units::new(2501).unwrap();
+        output.units = Units::new(2501).unwrap().into();
         merge.outputs = vec![(field(next + 2), output)];
         rows.push(([next; 32], merge));
         assert_eq!(exit_completion_room(&rows, &|_| true).unwrap(), 0);
@@ -4303,7 +4479,7 @@ mod p8_capacity_tests {
             5
         );
         let mut bad = pending.to_vec();
-        bad[1].1.outputs[0].1.units = cec_nam::dpos::Units::new(1).unwrap();
+        bad[1].1.outputs[0].1.units = cec_nam::dpos::Units::new(1).unwrap().into();
         assert_eq!(
             exit_completion_room_with_reserves(&bad, &|tx| *tx == rows[0].0, &|_| None, &|_, _| {
                 Some((rows[1].1.entitlement, Some(rows[1].1.outputs[0].1.clone())))
@@ -4357,7 +4533,7 @@ mod p8_capacity_tests {
         realized.1.action = Action::RealizeTarget;
         realized.1.inputs = vec![request.1.outputs[0].1.clone()];
         let mut active = request.1.inputs[0].clone();
-        active.units = Units::new(2500).unwrap();
+        active.units = Units::new(2500).unwrap().into();
         active.target_lineage = request.1.nullifiers[0].bytes();
         realized
             .1
@@ -4410,7 +4586,7 @@ mod p8_capacity_tests {
                 forged.1.outputs.truncate(1);
                 forged.1.outputs[0].1.units = request.1.inputs[0].units;
             } else {
-                forged.1.outputs[0].1.units = Units::new(2501).unwrap();
+                forged.1.outputs[0].1.units = Units::new(2501).unwrap().into();
             }
             let filtered = target_completion_statements(
                 &[request.clone(), forged],
@@ -4519,7 +4695,7 @@ mod p8_capacity_tests {
                     .iter_mut()
                     .for_each(|(_, m)| m.class = Class::Exit),
                 1 => forged.1.outputs[0].1.target_lineage = [0; 32],
-                _ => forged.1.outputs[0].1.units = Units::new(1).unwrap(),
+                _ => forged.1.outputs[0].1.units = Units::new(1).unwrap().into(),
             }
             let mut forged_rows = rows.clone();
             forged_rows.push(forged);
@@ -4656,7 +4832,7 @@ mod p8_capacity_tests {
             if mutation == 0 {
                 bad[8].1.inputs[1] = bad[8].1.inputs[0].clone();
             } else {
-                bad[8].1.inputs[1].units = cec_nam::dpos::Units::new(1).unwrap();
+                bad[8].1.inputs[1].units = cec_nam::dpos::Units::new(1).unwrap().into();
             }
             assert_eq!(
                 exit_completion_room(&bad, &|tx| applied.contains(tx)).unwrap(),

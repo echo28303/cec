@@ -294,6 +294,7 @@ enum AdminMode {
     Retire,
     Rotate,
     EmergencyRemove,
+    RotationRemoval,
 }
 pub(super) struct Core {
     pub ledger: Ledger,
@@ -741,6 +742,28 @@ impl Core {
             AdminMode::Rotate,
         )
     }
+    pub fn new_s08_rotation_removal(
+        root: &Path,
+        old: FieldBytes,
+        later: FieldBytes,
+        operator: FieldBytes,
+    ) -> Self {
+        Self::new_mode_with_admin(
+            root,
+            old,
+            operator,
+            true,
+            true,
+            false,
+            true,
+            false,
+            false,
+            Some(later),
+            1,
+            100_000_000,
+            AdminMode::RotationRemoval,
+        )
+    }
     pub fn new_s08_emergency_removal(
         root: &Path,
         old: FieldBytes,
@@ -779,7 +802,8 @@ impl Core {
         admin: AdminMode,
     ) -> Self {
         let retirement = matches!(admin, AdminMode::Retire);
-        let rotation = matches!(admin, AdminMode::Rotate);
+        let combined = matches!(admin, AdminMode::RotationRemoval);
+        let rotation = matches!(admin, AdminMode::Rotate | AdminMode::RotationRemoval);
         let emergency_removal = matches!(admin, AdminMode::EmergencyRemove);
         let rotation_successor = if rotation {
             let mut seed = [0; 32];
@@ -1125,10 +1149,10 @@ impl Core {
         let g = Genesis::authenticate(&bytes, &trust).unwrap();
         let roster = g.partition().pools().iter().filter(|p| p.selected).zip(&public).enumerate().map(|(i, (p, key))| serde_json::json!({ "cec_public_key_hex":hex::encode(key), "comet_public_key_hex":hex::encode(p.registration.consensus), "transport_peer_id":Keypair::ed25519_from_bytes([131 + i as u8; 32]).unwrap().public().to_peer_id().to_string() })).collect::<Vec<_>>();
         let descriptor = cj::encode(&serde_json::json!({
-            "schema_version":if emergency_removal {"cec-network-dpos-s08-emergency-removal-core-v1"} else if rotation {"cec-network-dpos-s08-rotation-core-v1"} else if retirement {"cec-network-dpos-s08-retirement-core-v1"} else if s07.is_some() {"cec-network-dpos-s07-core-v1"} else if entry {"cec-network-dpos-s06-entry-core-v1"} else {"cec-network-dpos-s05-p8-core-v1"}, "genesis_artifact":hex::encode(trust.artifact), "profile_id":hex::encode(artifacts.identity()), "roster":roster,
+            "schema_version":if combined {"cec-network-dpos-s08-rotation-removal-core-v1"} else if emergency_removal {"cec-network-dpos-s08-emergency-removal-core-v1"} else if rotation {"cec-network-dpos-s08-rotation-core-v1"} else if retirement {"cec-network-dpos-s08-retirement-core-v1"} else if s07.is_some() {"cec-network-dpos-s07-core-v1"} else if entry {"cec-network-dpos-s06-entry-core-v1"} else {"cec-network-dpos-s05-p8-core-v1"}, "genesis_artifact":hex::encode(trust.artifact), "profile_id":hex::encode(artifacts.identity()), "roster":roster,
             "consensus_limits":{"max_transaction_bytes":cec_nam::operation::MAX_CANDIDATE,"max_frame_bytes":131072,"max_checkpoint_bytes":1048576,"max_checkpoint_transactions":64},
             "resource_policy":{"weights":[1,1,1,1,1,1,1],"max_public_bytes":policy.max_public_bytes,"max_work":policy.max_work.to_string()},
-            "staking":{"initial_height":1,"protocol_minimum":1,"trust_seconds":if delegation {432000}else{5},"evidence_seconds":if delegation {518400}else{6},"unbonding_seconds":if delegation {604800}else{7},"local_profile_hex":hex::encode(if emergency_removal {cec_ledger::staking::emergency_removal_profile()} else if rotation {cec_ledger::staking::rotation_profile()} else if retirement {cec_ledger::staking::s08_profile()} else if s07.is_some() {cec_ledger::staking::s07_profile()} else if entry {cec_ledger::staking::funded_entry_core_profile()} else {cec_ledger::staking::reserve_core_profile()})}
+            "staking":{"initial_height":1,"protocol_minimum":1,"trust_seconds":if delegation {432000}else{5},"evidence_seconds":if delegation {518400}else{6},"unbonding_seconds":if delegation {604800}else{7},"local_profile_hex":hex::encode(if combined {cec_ledger::staking::rotation_removal_profile()} else if emergency_removal {cec_ledger::staking::emergency_removal_profile()} else if rotation {cec_ledger::staking::rotation_profile()} else if retirement {cec_ledger::staking::s08_profile()} else if s07.is_some() {cec_ledger::staking::s07_profile()} else if entry {cec_ledger::staking::funded_entry_core_profile()} else {cec_ledger::staking::reserve_core_profile()})}
         })).unwrap();
         let trust = InitializationTrust {
             genesis: trust,
@@ -1210,7 +1234,9 @@ impl Core {
                 .unwrap()
                 .try_into()
                 .unwrap();
-            let load = if emergency_removal {
+            let load = if combined {
+                ApplicationGenesis::load_rotation_removal_component
+            } else if emergency_removal {
                 ApplicationGenesis::load_emergency_removal_component
             } else if rotation {
                 ApplicationGenesis::load_rotation_component
@@ -1358,7 +1384,7 @@ impl Core {
         use sha2::{Digest, Sha256};
         assert!(matches!(
             (height, files_height),
-            (33, 33) | (11, 12) | (15, 15) | (5, 5) | (7, 7) | (7, 8)
+            (33, 33) | (11, 12) | (15, 15) | (5, 5) | (7, 7) | (7, 8) | (12, 13)
         ));
         for name in ["descriptor.json", "genesis.bin", "pins.json"] {
             std::fs::write(
@@ -1393,6 +1419,12 @@ impl Core {
         .unwrap();
         assert!(unbound.descriptor().dpos_s07_core());
         let load = if unbound
+            .descriptor()
+            .staking_config()
+            .is_some_and(|c| c.rotation_removal())
+        {
+            ApplicationGenesis::load_rotation_removal_component
+        } else if unbound
             .descriptor()
             .staking_config()
             .is_some_and(|c| c.emergency_removal())
@@ -1671,7 +1703,7 @@ impl Core {
     }
     pub fn rotation_request(&self, pool: [u8; 32]) -> cec_nam::dpos::admin::Rotate {
         let state = self.ledger.staking().unwrap();
-        assert!(state.config().rotation());
+        assert!(state.config().rotation_history());
         let old = self
             .initial
             .staking()
@@ -1750,6 +1782,30 @@ impl Core {
             consensus: registration.consensus,
             request_id,
             sequence: 1,
+            signature: [0; 64],
+        };
+        request.signature = self.operator_admins[&pool]
+            .sign(&request.message().unwrap())
+            .to_bytes();
+        request
+    }
+    pub fn remove_after_rotation_request(
+        &self,
+        pool: [u8; 32],
+    ) -> cec_nam::dpos::admin::RemoveAfterRotation {
+        let state = self.ledger.staking().unwrap();
+        assert!(state.config().rotation_removal());
+        let mut request_id = [0; 32];
+        rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut request_id);
+        let mut request = cec_nam::dpos::admin::RemoveAfterRotation {
+            context: self.ledger.descriptor().rotation_removal_context(state),
+            pool,
+            consensus: state
+                .consensus_at(pool, self.ledger.height() + 1)
+                .unwrap()
+                .unwrap(),
+            request_id,
+            sequence: 2,
             signature: [0; 64],
         };
         request.signature = self.operator_admins[&pool]
@@ -1975,7 +2031,7 @@ impl Core {
                 })
                 .collect::<Vec<_>>()
         };
-        let rotation = self.ledger.staking().unwrap().config().rotation();
+        let rotation = self.ledger.staking().unwrap().config().rotation_history();
         let current = if rotation { vec![] } else { powers(height) };
         let next = if rotation { vec![] } else { powers(height + 1) };
         let keyed = |at| {
@@ -2588,6 +2644,11 @@ impl Core {
         };
         let load = if initial
             .staking_config()
+            .is_some_and(|c| c.rotation_removal())
+        {
+            ApplicationGenesis::load_rotation_removal_component
+        } else if initial
+            .staking_config()
             .is_some_and(|c| c.emergency_removal())
         {
             ApplicationGenesis::load_emergency_removal_component
@@ -3089,3 +3150,6 @@ mod s08_rotation_tests;
 ))]
 #[path = "dpos_s08_emergency_removal_tests.rs"]
 mod s08_emergency_removal_tests;
+
+#[path = "dpos_s08_rotation_removal_tests.rs"]
+mod s08_rotation_removal_tests;

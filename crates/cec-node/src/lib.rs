@@ -1,4 +1,5 @@
 //! Reference node composition. The wallet retains all spending/viewing secrets.
+mod admission;
 mod anchor_sync;
 mod bench_events;
 mod collector;
@@ -38,7 +39,7 @@ use std::{
     },
     time::{Duration, Instant},
 };
-use tokio::sync::{Semaphore, mpsc};
+use tokio::sync::Semaphore;
 
 pub struct Node {
     pub writer: Arc<DurableWriter>,
@@ -52,8 +53,7 @@ pub struct Node {
     workers: Arc<Semaphore>,
     readers: Arc<Semaphore>,
     fee_collectors: Arc<Semaphore>,
-    queue: mpsc::Sender<Vec<u8>>,
-    collecting: Mutex<BTreeSet<Id>>,
+    admission: Arc<admission::Registry>,
     failures: Mutex<BTreeMap<Id, Code>>,
     metrics: metrics::Metrics,
     metrics_authorization: String,
@@ -271,12 +271,13 @@ impl Node {
     async fn validate(self: &Arc<Self>, payment: Vec<u8>) -> Result<Id> {
         self.validate_observed_for(payment)
             .await
+            .map(|checked| checked.id)
             .map_err(|(code, _)| code)
     }
     async fn validate_observed_for(
         self: &Arc<Self>,
         payment: Vec<u8>,
-    ) -> std::result::Result<Id, (Code, Origin)> {
+    ) -> std::result::Result<Arc<admission::Checked>, (Code, Origin)> {
         peer::cheap_payment(self, &payment).map_err(|code| (code, Origin::Validation))?;
         let node = self.clone();
         let started = Instant::now();
@@ -321,7 +322,8 @@ impl Node {
                     {
                         return Err(Code::AlreadyCheckpointed);
                     }
-                    Ok(*verified.tx_id())
+                    admission::Checked::verified(&verified, &node.descriptor, node.context)
+                        .map(Arc::new)
                 })();
                 if let Some(event) = observation {
                     node.metrics.bench_event(event.result(&result));
@@ -413,33 +415,36 @@ impl Node {
             // retained complete receipts retain their historical relay route.
             self.require_submission_ready(&payment, id)
                 .map_err(|code| (code, Origin::OtherFixed))?;
-            self.validate_observed_for(payment.clone()).await?;
+            let policy = self
+                .descriptor
+                .resource_policy()
+                .id()
+                .map_err(|_| (Code::Malformed, Origin::Validation))?;
+            let cached = self
+                .admission
+                .duplicate(id, &payment, &self.context, policy)
+                .map_err(|code| (code, Origin::PendingLock))?;
+            let reused = cached.is_some();
+            let checked = match cached {
+                Some(checked) => checked,
+                None => self.validate_observed_for(payment.clone()).await?,
+            };
             #[cfg(test)]
             crate::low_disk_tests::readiness_handoff_tests::after_submit_validation(self, id).await;
-            let mut pending = self
-                .collecting
-                .lock()
-                .map_err(|_| (Code::SafetyHalt, Origin::PendingLock))?;
-            // Proof verification can cross an epoch boundary. Recheck at the
-            // actual queue boundary without creating DATA or a collector job.
-            self.require_submission_ready(&payment, id)
-                .map_err(|code| (code, Origin::OtherFixed))?;
-            if pending.insert(id) {
-                let mut queued = Diagnostic::new(
-                    Some(id),
-                    Stage::PaymentQueue,
-                    Origin::PaymentQueue,
-                    Outcome::Started,
-                );
-                queued.tx_bytes = tx_bytes;
-                self.metrics.bench_event(queued);
-                if self.queue.try_send(payment).is_err() {
-                    self.metrics
-                        .bench_event(queued.result(&Err::<(), _>(Code::Busy)));
-                    pending.remove(&id);
-                    return Err((Code::Busy, Origin::PaymentQueue));
-                }
-                self.metrics.bench_event(queued.result(&Ok::<(), Code>(())));
+            let attempt = self
+                .read(move |node| node.accept_checked(checked, reused))
+                .await;
+            let inserted = if reused && attempt == Err(Code::NotFound) {
+                // The last original lease finished during this duplicate's
+                // observation. A new acceptance must perform fresh admission.
+                let checked = self.validate_observed_for(payment.clone()).await?;
+                self.read(move |node| node.accept_checked(checked, false))
+                    .await
+            } else {
+                attempt
+            }
+            .map_err(|code| (code, Origin::PaymentQueue))?;
+            if inserted {
                 self.metrics.submitted.fetch_add(1, Ordering::Relaxed);
             }
             Ok(json!({"tx_id_hex":hex::encode(id),"status":"PENDING_UNKNOWN"}))
@@ -472,6 +477,115 @@ impl Node {
         );
         result
     }
+    pub(crate) fn set_ready(&self, ready: bool) -> Result<()> {
+        let mut state = self.admission.state.lock().map_err(|_| Code::SafetyHalt)?;
+        state.ready = ready;
+        self.ready.store(ready, Ordering::Release);
+        drop(state);
+        self.admission.changed.notify_one();
+        Ok(())
+    }
+    /// Snapshot identity is checked at the final transition. Concurrent admissions
+    /// cause a lock-safe retry, never selection from a partial classification set.
+    fn admission_transition(
+        &self,
+        incoming: Option<Arc<admission::Checked>>,
+        reused: bool,
+    ) -> Result<(bool, Option<admission::Lease>)> {
+        loop {
+            let (generation, mut checked) = self.admission.snapshot()?;
+            if let Some(candidate) = &incoming {
+                if !checked.iter().any(|c| c.id == candidate.id) {
+                    checked.push(candidate.clone());
+                }
+            }
+            let candidates: Vec<_> = checked
+                .iter()
+                .map(|c| cec_store::WriterAdmissionCandidate {
+                    tx: c.id,
+                    payment: &*c.bytes,
+                })
+                .collect();
+            let transition = self
+                .writer
+                .with_admission_view(
+                    &candidates,
+                    |view| -> Result<Option<(bool, Option<admission::Lease>)>> {
+                        let fence = self.anchor_sync.admission.read_guard()?;
+                        let mut state =
+                            self.admission.state.lock().map_err(|_| Code::SafetyHalt)?;
+                        if state.generation != generation {
+                            return Ok(None);
+                        }
+                        if !state.ready || fence.paused() || view.signing_halted {
+                            return if incoming.is_some() {
+                                Err(Code::NotReady)
+                            } else {
+                                Ok(Some((false, None)))
+                            };
+                        }
+                        let mut tiers = BTreeMap::new();
+                        for c in &checked {
+                            let entry = view.entries.get(&c.id).ok_or(Code::SafetyHalt)?;
+                            let complete =
+                                entry.class == cec_store::WriterAdmissionClass::CompleteReceipt;
+                            let financial = view.financial_ready;
+                            #[cfg(test)]
+                            let financial = financial
+                                && !crate::low_disk_tests::readiness_handoff_tests::financial_pause(
+                                    self, c.id,
+                                );
+                            let eligible = financial || complete;
+                            let tier = if complete {
+                                0
+                            } else if entry.class == cec_store::WriterAdmissionClass::Duty {
+                                1
+                            } else {
+                                2
+                            };
+                            tiers.insert(c.id, eligible.then_some(tier));
+                        }
+                        if let Some(candidate) = &incoming {
+                            if tiers.get(&candidate.id).copied().flatten().is_none() {
+                                return Err(Code::NotReady);
+                            }
+                            if reused && !state.contains(&candidate.id) {
+                                return Err(Code::NotFound);
+                            }
+                            let inserted = state.insert(candidate.clone())?;
+                            Ok(Some((inserted, None)))
+                        } else {
+                            let lease =
+                                admission::State::take(&self.admission, &mut state, &tiers)?;
+                            Ok(Some((false, lease)))
+                        }
+                    },
+                )
+                .map_err(error::store)??;
+            if let Some(result) = transition {
+                if result.0 {
+                    self.admission.changed.notify_one();
+                }
+                return Ok(result);
+            }
+        }
+    }
+    fn accept_checked(&self, checked: Arc<admission::Checked>, reused: bool) -> Result<bool> {
+        self.admission_transition(Some(checked), reused)
+            .map(|r| r.0)
+    }
+    pub(crate) fn try_dispatch(&self) -> Result<Option<admission::Lease>> {
+        self.admission_transition(None, false).map(|r| r.1)
+    }
+    pub(crate) async fn next_admitted(self: &Arc<Self>) -> Result<admission::Lease> {
+        loop {
+            let notified = self.admission.changed.notified();
+            if let Some(lease) = self.try_dispatch()? {
+                return Ok(lease);
+            }
+            tokio::select! {_=notified=>{},_=tokio::time::sleep(Duration::from_millis(250))=>{}}
+        }
+    }
     fn local_status(&self, tx: Id) -> Result<Value> {
         let (status, receipt) = peer::status(self, tx)?;
         let checkpoint = self
@@ -486,11 +600,7 @@ impl Node {
                 Ok(h)
             })
             .transpose()?;
-        let queued = self
-            .collecting
-            .lock()
-            .map_err(|_| Code::SafetyHalt)?
-            .contains(&tx);
+        let queued = self.admission.contains(&tx)?;
         let name = match status {
             peer::CHECKPOINTED => "CHECKPOINTED",
             peer::FINAL => "FINAL_NOT_YET_SPENDABLE",
@@ -728,7 +838,11 @@ impl Node {
         request: Request,
         authorization: Option<String>,
     ) -> Result<Value> {
-        self.require_network_admission()?;
+        // The exact closed operational fixture exposes only read-only health.
+        // All transaction, financial-control and peer admission stays closed.
+        if !(self.descriptor.dpos_operational_entry() && matches!(&request, Request::GetHealth)) {
+            self.require_network_admission()?;
+        }
         // Reward-only admission is enforced before decoding client candidates,
         // scheduling proofs or creating any durable financial reservation.
         if self.descriptor.dpos_reward_only() && !reward_only_read_request(&request) {
@@ -802,7 +916,8 @@ impl Node {
                 let head = snapshot.head;
                 let writer = snapshot.status;
                 let payment_backlog = health::payment_backlog(snapshot.payment_backlog);
-                let financial = if node.descriptor.dpos_native_financial() {
+                let financial = if node.descriptor.dpos_native_financial()
+                    || node.descriptor.dpos_operational_entry() {
                     let status = node.writer.financial_handover_status().map_err(error::store)?;
                     let extension = node.writer.operational_extension().map_err(error::store)?;
                     let extension = extension.map(|extension| json!({
@@ -816,7 +931,7 @@ impl Node {
                     financial
                 } else { Value::Null };
                 Ok(
-                    json!({"ready":node.ready.load(Ordering::Acquire)&&!node.anchor_sync.admission.paused(),"consensus_ready":node.ready.load(Ordering::Acquire),"financial":financial,"height":head.height,"state_hash_hex":hex::encode(head.state_hash),"config_hash_hex":hex::encode(node.context.config),"profile_id_hex":hex::encode(node.context.profile),"signing_halted":writer.signing_halted,"reserve_count":writer.reserve_count,"reserve_budget":writer.reserve_budget,"durable_sequence":writer.durable_sequence,"backlog":node.collecting.lock().map_err(|_|Code::SafetyHalt)?.len(),"payment_backlog":payment_backlog,"verification_active":writer.active_verifications,"verification_queued":writer.queued_verifications,"version":env!("CARGO_PKG_VERSION"),"version_hashes":node.provenance,"disk":health::disk(&node.database),"minimum_free_disk_bytes":node.minimum_free_disk_bytes}),
+                    json!({"ready":node.ready.load(Ordering::Acquire)&&!node.anchor_sync.admission.paused(),"consensus_ready":node.ready.load(Ordering::Acquire),"financial":financial,"height":head.height,"state_hash_hex":hex::encode(head.state_hash),"config_hash_hex":hex::encode(node.context.config),"profile_id_hex":hex::encode(node.context.profile),"signing_halted":writer.signing_halted,"reserve_count":writer.reserve_count,"reserve_budget":writer.reserve_budget,"durable_sequence":writer.durable_sequence,"backlog":node.admission.len()?,"payment_backlog":payment_backlog,"verification_active":writer.active_verifications,"verification_queued":writer.queued_verifications,"version":env!("CARGO_PKG_VERSION"),"version_hashes":node.provenance,"disk":health::disk(&node.database),"minimum_free_disk_bytes":node.minimum_free_disk_bytes}),
                 )
             }).await,
             Request::GetMetrics => {

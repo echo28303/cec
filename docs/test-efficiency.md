@@ -576,8 +576,9 @@ candidate/proof, locks, UNKNOWN records and consumed predecessors remain intact.
 
 Current main uses a newer staking body format than this retained fixture. Keep
 using the pinned historical execution artifacts for `r2`; current-format component
-checks do not qualify replay of those historical bytes. Main uses extension tag
-`CECSTK\x16\x00` and explicitly refuses the historical `CECSTK\x10\x00`
+checks do not qualify replay of those historical bytes. Main reserves
+`CECSTK\x16\x00` for rotation/removal and uses extension tag
+`CECSTK\x17\x00` and explicitly refuses the historical `CECSTK\x10\x00`
 wrapper without converting or resetting retained state.
 
 ### S08 live shared-account fixture

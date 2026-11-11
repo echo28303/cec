@@ -874,35 +874,59 @@ pub(crate) fn inspect_finalized_native(
             context.height.checked_sub(1).ok_or(ReplayError::Evidence)?,
         )?
     };
-    let keys = genesis
-        .ledger()
-        .descriptor()
-        .members()
-        .iter()
-        .map(|member| member.comet_public_key)
-        .collect::<BTreeSet<_>>();
-    let mode = genesis.native_power_mode();
-    let current_full = full_width_powers(&keys, &current, mode)?;
-    let next_full = full_width_powers(&keys, &next, mode)?;
-    check_power_transition(
-        &current_full,
-        &next_full,
-        keys.len(),
-        mode,
-        context.height == 1,
-    )?;
-    let last_full = if last.is_empty() {
-        Vec::new()
+    let input = if staking.config().operational_entry() {
+        if !helper.operational_entry()
+            || genesis.native_power_mode() != NativePowerMode::S08Rotation
+        {
+            return Err(ReplayError::Evidence);
+        }
+        let wire = |rows: &[NativePower]| {
+            rows.iter()
+                .map(|row| {
+                    serde_json::json!({
+                        "consensus_key_hex": hex::encode(row.consensus),
+                        "power": row.power,
+                    })
+                })
+                .collect::<Vec<_>>()
+        };
+        serde_json::json!({
+            "current_validators": wire(&current),
+            "next_validators": wire(&next),
+            "last_commit_validators": wire(&last),
+            "app_hash_hex": hex::encode(previous_app_hash),
+        })
     } else {
-        full_width_powers(&keys, &last, mode)?
+        let keys = genesis
+            .ledger()
+            .descriptor()
+            .members()
+            .iter()
+            .map(|member| member.comet_public_key)
+            .collect::<BTreeSet<_>>();
+        let mode = genesis.native_power_mode();
+        let current_full = full_width_powers(&keys, &current, mode)?;
+        let next_full = full_width_powers(&keys, &next, mode)?;
+        check_power_transition(
+            &current_full,
+            &next_full,
+            keys.len(),
+            mode,
+            context.height == 1,
+        )?;
+        let last_full = if last.is_empty() {
+            Vec::new()
+        } else {
+            full_width_powers(&keys, &last, mode)?
+        };
+        serde_json::json!({
+            "current_powers": current_full,
+            "next_powers": next_full,
+            "last_commit_powers": last_full,
+            "app_hash_hex": hex::encode(previous_app_hash)
+        })
     };
-    let input = serde_json::to_vec(&serde_json::json!({
-        "current_powers": current_full,
-        "next_powers": next_full,
-        "last_commit_powers": last_full,
-        "app_hash_hex": hex::encode(previous_app_hash)
-    }))
-    .map_err(|_| ReplayError::Evidence)?;
+    let input = serde_json::to_vec(&input).map_err(|_| ReplayError::Evidence)?;
     let sha = hex::encode(genesis.engine_sha256());
     let block_hash = hex::encode(context.engine_hash.ok_or(ReplayError::Evidence)?);
     let height = context.height.to_string();

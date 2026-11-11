@@ -95,9 +95,17 @@ nor recovery changes signed age. A create/late-use refusal may leave a selected
 record or pending stage: keep it and use open/exact recovery as appropriate.
 Partial/corrupt states are preserved and refused; there is no reset command.
 
-Successful JSON retains P8's checked-time status and adds `continuity` with schema
+Successful JSON uses P8's current `cec-s07-current-client-observation-v2`
+report, including its public staking snapshots, and adds `continuity` with schema
 `cec-s07-client-continuity-v1`, revision and `durable_time_floor`. The report is DATA;
 the live guarded boundary, independent pin and genuine verification remain required.
+S10-P1 changes neither version1 record bytes/schema nor the pin format. It derives
+staking snapshots from each freshly verified sealed replay before the existing
+observe clock sample; `finish` retains its post-durability recheck. Exact selected
+and staged recovery reproduce the same staking cut/snapshots while valid report
+time and continuity revisions may change. No guard stores or promotes the report.
+The current focused signed checks are in
+`cec-support/reports/CEC-DPoS/S10-P1/SUMMARY.md`.
 
 ## Finite clock and durability frontier
 
@@ -151,7 +159,7 @@ stable-lock, exact-stage and synchronization patterns inspected in wallet
 `private_authority_store.rs` and store `guard.rs`; their private APIs were not
 imported or generalized. No wallet dependency, database or new dependency was added.
 
-Six focused cases pass: four filesystem DATA checks from the initial run and two
+Historical P9 results before S10-P1: six focused cases passed: four filesystem DATA checks from the initial run and two
 corrected continuity cases, including the real guarded-handler journey. Initial
 six-case execution took44.03s; after review repairs, only the two affected cases
 were rerun and passed in45.46s. One bounded independent review found two refusal-

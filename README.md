@@ -50,7 +50,7 @@ The following components are present in the development code. Local tests and ex
 
 Recent efficiency improvements are also merged. They reuse verified tree data, avoid redundant work when retrying an already saved publication, and reuse transaction checks within the same proposed block. These changes reduce repeated work while preserving verification and recovery rules; they are not a published network-throughput guarantee.
 
-The DPoS, viewing-key, native-swap and W03 wallet development branches are integrated into `main`.
+Earlier DPoS, viewing-key, native-swap and W03 wallet development histories were integrated into `main`; later topic results retain their own revision scope.
 DPoS also reuses resident wallet work, paired snapshots and bounded provider reads
 under fresh authority checks. The [S06 development closeout](https://github.com/echo28303/cec-support/blob/codex/dpos/reports/CEC-DPoS/S06-P13/SUMMARY.md)
 records its completed isolated financial, recovery and stopped-replay scope.
@@ -63,6 +63,12 @@ The [H01 completion report](https://github.com/echo28303/cec-support/blob/codex/
 preserves the failed attempts and exact execution scope. Accountable downtime,
 censorship and general emitted-move/zero-backing completion remain unresolved;
 whole-S07 qualification and public activation stay closed.
+
+On `codex/dpos`, the [S11 audit/service map](docs/dpos-s11-entry.md) records both
+implemented audits and the bounded [ordinary-service startup/reopen result](docs/dpos-s11-local-service-entry.md#current-interface-and-source-map)
+across P4/F1/F2. The [S12-P1 stopped-history exporter contract](docs/dpos-s12-entry.md)
+is prospective only: implementation and executable checks are NOT_RUN and require
+a new session and subsequent instruction. Whole S07–S11/testnet remain unqualified.
 
 The selected NAM development plan is complete through its documentation handoff.
 Start with the [NAM contract and source map](docs/nam-contract.md),

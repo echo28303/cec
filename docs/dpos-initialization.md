@@ -1,5 +1,13 @@
 # DPoS genesis installation (S04-I1)
 
+**Historical S04-I1 scope.** The implementation/admission and unfinished-feature
+statements below describe that slice, not the current DPoS inventory. Later
+implemented behavior and bounded evidence are reconciled in the
+[current S10 handoff](dpos-s10-entry.md); the
+[S11-P1 contract](dpos-s11-entry.md) describes the implemented offline audit around the
+existing authenticator, not a new genesis verifier or public-network admission.
+Original numerical fixtures and dated evidence below remain unchanged.
+
 This is core initialization/storage integration. Full DPoS/native activation is
 NOT_READY. A nonempty DPoS partition always refuses network admission, including
 under a NAM local permit. Staking operations, fractional/exposure claims,

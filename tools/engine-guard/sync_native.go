@@ -326,6 +326,9 @@ func validSyncNativeArguments(expected launchOptions, args []string) bool {
 	flags.StringVar(&parsed.RunID, "run-id", "", "")
 	flags.StringVar(&parsed.CECConfigHash, "cec-config-hash", "", "")
 	flags.StringVar(&parsed.GenesisSHA256, "genesis-sha256", "", "")
+	flags.StringVar(&parsed.SuccessorHome, "successor-home", "", "")
+	flags.StringVar(&parsed.SuccessorGuardDirectory, "successor-guard-dir", "", "")
+	flags.StringVar(&parsed.Floor, "floor", "", "")
 	return flags.Parse(args[2:]) == nil && flags.NArg() == 0 && parsed == expected
 }
 

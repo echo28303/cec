@@ -46,6 +46,7 @@ fn fixture_with_commission(
         Fixture::new(public[0]),
         None,
         None,
+        None,
     )
     .0
 }
@@ -57,6 +58,7 @@ pub(crate) fn fixture_with_shared(public: &[Id; 4], artifacts: Arc<Artifacts>) -
         false,
         None,
         Fixture::new_with_artifacts(public[0], artifacts),
+        None,
         None,
         None,
     )
@@ -84,6 +86,34 @@ pub(crate) fn fixture_with_native_keys_and_plan(
         Fixture::new_with_artifacts(public[0], artifacts),
         Some(native),
         None,
+        None,
+    )
+}
+/// Fresh identities and one genuine genesis owner proof for the maintained
+/// native successor fixture. No owner signs a transaction after genesis.
+pub(crate) struct OperationalEntryFixtureKeys<'a> {
+    pub(crate) operators: &'a [SigningKey; 4],
+    pub(crate) finalizer: &'a SigningKey,
+    pub(crate) bond_secret: FieldBytes,
+    pub(crate) network: Id,
+}
+
+pub(crate) fn fixture_with_operational_entry_keys(
+    public: &[Id; 4],
+    artifacts: Arc<Artifacts>,
+    native: &[SigningKey; 4],
+    keys: &OperationalEntryFixtureKeys<'_>,
+) -> (Fixture, gp::Plan) {
+    fixture_from_base(
+        public,
+        false,
+        1,
+        false,
+        None,
+        Fixture::new_with_artifacts(public[0], artifacts),
+        Some(native),
+        None,
+        Some(keys),
     )
 }
 /// Assign the existing 1000-atomic liquid allocation prospectively, before
@@ -103,6 +133,7 @@ pub(crate) fn fixture_with_native_keys_and_liquid_owner(
         Fixture::new_with_artifacts(public[0], artifacts),
         Some(native),
         Some(FieldBytes::new(liquid_owner).unwrap()),
+        None,
     )
     .0
 }
@@ -115,11 +146,16 @@ fn fixture_from_base(
     base: Fixture,
     native_keys: Option<&[SigningKey; 4]>,
     liquid_owner: Option<FieldBytes>,
+    operational: Option<&OperationalEntryFixtureKeys<'_>>,
 ) -> (Fixture, gp::Plan) {
     // Reuse proof material, but construct the required 150T public / 50T
     // PeerLync allocation classes before applying the staking partition.
     let original = base.genesis.allocations();
     let mut allocations = original.allocations().to_vec();
+    let financial_owner = operational.map_or_else(
+        || owner(88),
+        |keys| FieldBytes::from_field(note::owner(keys.bond_secret.field()).unwrap()),
+    );
     for a in &mut allocations {
         if a.asset == NATIVE && a.ordinal == 0 {
             if let Some(owner) = liquid_owner {
@@ -131,6 +167,9 @@ fn fixture_from_base(
         }
         if a.asset == NATIVE && a.ordinal == 2 {
             a.amount = 120 * gp::TRILLION;
+            if operational.is_some() {
+                a.owner = financial_owner;
+            }
         }
     }
     allocations.push(Allocation {
@@ -153,7 +192,12 @@ fn fixture_from_base(
         });
     }
     allocations.sort_by_key(|a| (a.asset, a.ordinal));
-    let bootstrap = original.bootstrap().encode().unwrap();
+    let mut bootstrap = original.bootstrap().clone();
+    if let Some(keys) = operational {
+        bootstrap.network = keys.network;
+        bootstrap.admission_key = keys.finalizer.verifying_key().to_bytes();
+    }
+    let bootstrap = bootstrap.encode().unwrap();
     let registry = supply::encode_registry(original.native(), original.tokens()).unwrap();
     let allocation_bytes = supply::encode_allocations(&allocations).unwrap();
     let policy = selected_policy.unwrap_or(ResourcePolicy {
@@ -181,7 +225,8 @@ fn fixture_from_base(
     .unwrap();
     let base = Fixture::complete(public[0], base.artifacts, base.prover, ordinary, policy);
     let state = base.genesis.allocations();
-    let finalizer = SigningKey::from_bytes(&[41; 32]);
+    let historical_finalizer = SigningKey::from_bytes(&[41; 32]);
+    let finalizer = operational.map_or(&historical_finalizer, |keys| keys.finalizer);
     let mut plan = gp::Plan {
         config: gp::Config {
             network: state.bootstrap().network,
@@ -216,7 +261,8 @@ fn fixture_from_base(
         .registration_context(state, base.artifacts.identity(), policy.id().unwrap())
         .unwrap();
     for i in 0..4u8 {
-        let operator = SigningKey::from_bytes(&[111 + i; 32]);
+        let historical_operator = SigningKey::from_bytes(&[111 + i; 32]);
+        let operator = operational.map_or(&historical_operator, |keys| &keys.operators[i as usize]);
         let consensus = native_keys
             .map(|keys| keys[i as usize].clone())
             .unwrap_or_else(|| SigningKey::from_bytes(&[121 + i; 32]));
@@ -227,7 +273,7 @@ fn fixture_from_base(
             ),
             operator: operator.verifying_key().to_bytes(),
             consensus: consensus.verifying_key().to_bytes(),
-            financial_owner: owner(88),
+            financial_owner,
             initial_commission: if commissioned {
                 [0, 250_000, 500_000, 1_000_000][i as usize]
             } else {
@@ -264,12 +310,17 @@ fn fixture_from_base(
     let context = plan
         .instruction_context(state, base.artifacts.identity(), policy.id().unwrap())
         .unwrap();
-    // Two independent allocation owners: immutable operator bonds remain at all
-    // four pools when the delegation owner later requests its complete exit.
-    for (ordinal, secret, role, amounts) in [
-        (1, 77, Role::Delegation, [69u64, 0, 9, 9]),
-        (2, 88, Role::SelfBond, [1, 10, 1, 1]),
-    ] {
+    // The financial fixtures need separate delegation/self-bond owners. The
+    // successor fixture needs just one owner instruction with four equal bonds.
+    let bond_instructions = if let Some(keys) = operational {
+        vec![(2, keys.bond_secret, Role::SelfBond, [10u64; 4])]
+    } else {
+        vec![
+            (1, field(77), Role::Delegation, [69u64, 0, 9, 9]),
+            (2, field(88), Role::SelfBond, [1, 10, 1, 1]),
+        ]
+    };
+    for (ordinal, secret, role, amounts) in bond_instructions {
         let instruction = gp::Instruction {
             allocation: AllocationKey {
                 asset: NATIVE,
@@ -290,7 +341,7 @@ fn fixture_from_base(
         };
         plan.instructions.push(gp::SignedInstruction {
             evidence: owners
-                .prove(field(secret).field(), instruction.message(context).unwrap())
+                .prove(secret.field(), instruction.message(context).unwrap())
                 .unwrap(),
             instruction,
         });
@@ -319,13 +370,26 @@ fn fixture_from_base(
     let mut f = Fixture::complete(public[0], base.artifacts, base.prover, bytes, policy);
     let mut descriptor: serde_json::Value = serde_json::from_slice(&f.descriptor).unwrap();
     descriptor["schema_version"] = json!("cec-network-dpos-s05-p4-core-v1");
-    descriptor["roster"] = json!(f.genesis.partition().pools().iter().zip(public).enumerate().map(|(i,(p,key))| {
-        json!({
-            "cec_public_key_hex":hex::encode(key),
-            "comet_public_key_hex":hex::encode(p.registration.consensus),
-            "transport_peer_id":Keypair::ed25519_from_bytes([131+i as u8;32]).unwrap().public().to_peer_id().to_string()
-        })
-    }).collect::<Vec<_>>());
+    descriptor["roster"] = json!(
+        f.genesis
+            .partition()
+            .pools()
+            .iter()
+            .zip(public)
+            .enumerate()
+            .map(|(i, (p, key))| {
+                json!({
+                    "cec_public_key_hex":hex::encode(key),
+                    "comet_public_key_hex":hex::encode(p.registration.consensus),
+                    "transport_peer_id":if operational.is_some() {
+                        Keypair::generate_ed25519()
+                    } else {
+                        Keypair::ed25519_from_bytes([131+i as u8;32]).unwrap()
+                    }.public().to_peer_id().to_string()
+                })
+            })
+            .collect::<Vec<_>>()
+    );
     descriptor["staking"] = json!({
         "initial_height":1,"protocol_minimum":1,
         "trust_seconds":5,"evidence_seconds":6,"unbonding_seconds":7,

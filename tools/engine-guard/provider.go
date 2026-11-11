@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
 	cfg "github.com/cometbft/cometbft/config"
 	"github.com/cometbft/cometbft/crypto/ed25519"
@@ -26,7 +27,11 @@ import (
 
 // Explicit fresh provisioning is separate from startup and never imports a key.
 // Failure leaves a refused, incomplete directory for diagnosis; it is not reused.
-func provision(home, directory string) (out identity, err error) {
+func provision(home, directory string) (identity, error) {
+	return provisionIdentity(home, directory, false)
+}
+
+func provisionIdentity(home, directory string, successor bool) (out identity, err error) {
 	defer func() {
 		if recover() != nil {
 			err = errors.New("fresh native provisioning failed")
@@ -54,25 +59,34 @@ func provision(home, directory string) (out identity, err error) {
 	keyPath, statePath, nodePath := nativePaths(home)
 	pv := privval.GenFilePV(keyPath, statePath)
 	pv.Save()
-	nodeKey := &p2p.NodeKey{PrivKey: ed25519.GenPrivKey()}
-	if err = nodeKey.SaveAs(nodePath); err != nil {
-		return out, errors.New("fresh node key save failed")
+	var nodeID, nodeSHA, role string
+	if successor {
+		role = rotationCustodyRole
+	} else {
+		nodeKey := &p2p.NodeKey{PrivKey: ed25519.GenPrivKey()}
+		if err = nodeKey.SaveAs(nodePath); err != nil {
+			return out, errors.New("fresh node key save failed")
+		}
+		nodeRaw, err := readFile(nodePath, true, maxPrivateFile)
+		if err != nil {
+			return out, err
+		}
+		defer clear(nodeRaw)
+		if err = syncNative(nodePath, nodeRaw, osDisk{}); err != nil {
+			return out, err
+		}
+		nodeID, nodeSHA = string(nodeKey.ID()), sha(nodeRaw)
 	}
 	key, err := readFile(keyPath, true, maxPrivateFile)
 	if err != nil {
 		return out, err
 	}
 	defer clear(key)
-	nodeRaw, err := readFile(nodePath, true, maxPrivateFile)
-	if err != nil {
-		return out, err
-	}
-	defer clear(nodeRaw)
 	state, err := readFile(statePath, true, maxPrivateFile)
 	if err != nil {
 		return out, err
 	}
-	for path, raw := range map[string][]byte{keyPath: key, nodePath: nodeRaw, statePath: state} {
+	for path, raw := range map[string][]byte{keyPath: key, statePath: state} {
 		if err = syncNative(path, raw, osDisk{}); err != nil {
 			return out, err
 		}
@@ -85,7 +99,7 @@ func provision(home, directory string) (out identity, err error) {
 	if err != nil {
 		return out, errors.New("fresh native public key failed")
 	}
-	out = identity{Schema: journalSchema, Nonce: hex.EncodeToString(nonce[:]), Home: home, GuardDirectory: directory, PublicKey: hex.EncodeToString(pub.Bytes()), NodeID: string(nodeKey.ID()), KeySHA256: sha(key), NodeKeySHA256: sha(nodeRaw), InitialState: hex.EncodeToString(state)}
+	out = identity{Schema: journalSchema, Nonce: hex.EncodeToString(nonce[:]), Home: home, GuardDirectory: directory, PublicKey: hex.EncodeToString(pub.Bytes()), NodeID: nodeID, KeySHA256: sha(key), NodeKeySHA256: nodeSHA, CustodyRole: role, InitialState: hex.EncodeToString(state)}
 	lock, err := createPrivate(filepath.Join(directory, "owner.lock"))
 	if err != nil {
 		return out, err
@@ -119,11 +133,14 @@ func provision(home, directory string) (out identity, err error) {
 }
 
 type launchOptions struct {
-	Home           string
-	GuardDirectory string
-	RunID          string
-	CECConfigHash  string
-	GenesisSHA256  string
+	Home                    string
+	GuardDirectory          string
+	RunID                   string
+	CECConfigHash           string
+	GenesisSHA256           string
+	SuccessorHome           string
+	SuccessorGuardDirectory string
+	Floor                   string
 }
 
 func validatedGenesis(home string, id identity, opts launchOptions) (*types.GenesisDoc, binding, error) {
@@ -144,10 +161,12 @@ func validatedGenesis(home string, id identity, opts launchOptions) (*types.Gene
 	}
 	vals := make([]*types.Validator, 0, len(gen.Validators))
 	seen := map[string]bool{}
-	p3, p3err := dposP3Descriptor(&gen, opts.CECConfigHash)
+	descriptor, p3err := readDposP3Descriptor(&gen, opts.CECConfigHash)
 	if p3err != nil {
 		return nil, b, p3err
 	}
+	p3 := descriptor != nil
+	operational := p3 && descriptor.Schema == operationalDescriptorSchema
 	power := gen.Validators[0].Power
 	total := int64(0)
 	if !p3 && (power < 1 || power > types.MaxTotalVotingPower/int64(len(gen.Validators))) {
@@ -173,7 +192,7 @@ func validatedGenesis(home string, id identity, opts launchOptions) (*types.Gene
 	if err != nil {
 		return nil, b, err
 	}
-	b = binding{RunID: opts.RunID, CECConfigHash: opts.CECConfigHash, GenesisSHA256: opts.GenesisSHA256, ChainID: gen.ChainID, ValidatorIndex: index, NativeConfigSHA256: sha(configRaw)}
+	b = binding{RunID: opts.RunID, CECConfigHash: opts.CECConfigHash, GenesisSHA256: opts.GenesisSHA256, ChainID: gen.ChainID, ValidatorIndex: index, NativeConfigSHA256: sha(configRaw), Operational: operational}
 	return &gen, b, nil
 }
 
@@ -183,7 +202,7 @@ func bindFresh(opts launchOptions) error {
 		return err
 	}
 	defer g.Close()
-	if g.bound != nil || !((g.journal.sequence == 1 && g.genesisPopIntent == nil && g.genesisPopResult == nil) ||
+	if g.id.CustodyRole != "" || g.bound != nil || !((g.journal.sequence == 1 && g.genesisPopIntent == nil && g.genesisPopResult == nil) ||
 		(g.journal.sequence == 3 && g.genesisPopIntent != nil && g.genesisPopResult != nil)) {
 		return errors.New("identity already bound")
 	}
@@ -200,6 +219,15 @@ func bindFresh(opts launchOptions) error {
 	}
 	if err = checkConfiguration(configuration, opts.Home); err != nil {
 		return err
+	}
+	if b.Operational {
+		if err = checkOperationalConfig(configuration); err != nil {
+			return err
+		}
+		b.LeaseDevice, b.LeaseInode, err = lockIdentity(g.directoryLock)
+		if err != nil {
+			return err
+		}
 	}
 	_, err = g.journal.append("BIND", b, "binding")
 	return err
@@ -281,6 +309,15 @@ func checkConfiguration(c *cfg.Config, home string) error {
 	return nil
 }
 
+func checkOperationalConfig(c *cfg.Config) error {
+	if c.Consensus.TimeoutCommit != 12*time.Second || c.Consensus.SkipTimeoutCommit ||
+		!c.Consensus.CreateEmptyBlocks || c.Consensus.CreateEmptyBlocksInterval != 12*time.Second ||
+		c.Storage.DiscardABCIResponses {
+		return errors.New("operational entry requires pinned cadence and retained ABCI results")
+	}
+	return nil
+}
+
 // The owner retains the guard until the entire native node has stopped. The
 // delegate is never returned, and a remote signer cannot replace this object.
 type guardedProvider struct {
@@ -296,51 +333,119 @@ func (p *guardedProvider) provide(c *cfg.Config, logger log.Logger) (*node.Node,
 	if err := checkConfiguration(c, p.options.Home); err != nil {
 		return nil, err
 	}
-	g, err := openGuard(p.options.Home, p.options.GuardDirectory, false)
+	signerHome, guardDirectory := p.options.Home, p.options.GuardDirectory
+	if p.options.SuccessorHome != "" {
+		signerHome, guardDirectory = p.options.SuccessorHome, p.options.SuccessorGuardDirectory
+	}
+	g, err := openGuard(signerHome, guardDirectory, false)
 	if err != nil {
 		return nil, err
 	}
-	gen, expected, err := validatedGenesis(p.options.Home, g.id, p.options)
+	ready := false
+	defer func() {
+		if !ready {
+			g.Close()
+		}
+	}()
+
+	// Only the original genesis key is looked up in the immutable validator
+	// set. The separate successor binding supplies its own proof and no index.
+	original := g.id
+	nodeID := g.id.NodeID
+	if p.options.SuccessorHome != "" {
+		if g.successor == nil || !g.bound.Operational {
+			return nil, errors.New("successor startup requires its retained binding")
+		}
+		if err = g.checkRotationSuccessorOriginal(p.options); err != nil {
+			return nil, err
+		}
+		g.slotLease, err = g.successorLease()
+		if err != nil {
+			return nil, err
+		}
+		// Recheck after exclusive lease acquisition.
+		if err = g.checkRotationSuccessorOriginal(p.options); err != nil {
+			return nil, err
+		}
+		original.PublicKey, nodeID = g.successor.OriginalNativeKey, g.successor.OriginalNodeID
+	} else if g.successor != nil || g.id.CustodyRole != "" {
+		return nil, errors.New("successor requires its exact slot invocation")
+	}
+	gen, expected, err := validatedGenesis(p.options.Home, original, p.options)
 	if err != nil {
-		g.Close()
 		return nil, err
+	}
+	if g.successor != nil {
+		expected.ValidatorIndex = -1
+	}
+	if expected.Operational {
+		if err = checkOperationalConfig(c); err != nil {
+			return nil, err
+		}
+		if g.successor == nil {
+			expected.LeaseDevice, expected.LeaseInode, err = lockIdentity(g.directoryLock)
+			if err != nil {
+				return nil, err
+			}
+		} else {
+			expected.LeaseDevice, expected.LeaseInode, err = lockIdentity(g.slotLease)
+			if err != nil {
+				return nil, err
+			}
+		}
 	}
 	if *g.bound != expected {
-		g.Close()
 		return nil, errors.New("bound native startup context changed")
 	}
-	if _, err = dposP3SyncKeys(gen, expected, g.id, g.genesisPopIntent, g.genesisPopResult); err != nil {
-		g.Close()
-		return nil, err
+	if g.successor == nil {
+		if _, err = dposP3SyncKeys(gen, expected, g.id, g.genesisPopIntent, g.genesisPopResult); err != nil {
+			return nil, err
+		}
 	}
 	descriptor, err := readDposP3Descriptor(gen, expected.CECConfigHash)
 	if err != nil {
-		g.Close()
 		return nil, err
 	}
-	g.terminalProfile = descriptor != nil && descriptor.Schema == "cec-network-dpos-s07-core-v1"
+	g.terminalProfile = descriptor != nil && (descriptor.Schema == "cec-network-dpos-s07-core-v1" || expected.Operational)
 	if g.terminalFence != nil && !g.terminalProfile {
-		g.Close()
-		return nil, errors.New("retained terminal fence outside S07 refused")
+		return nil, errors.New("retained terminal fence outside supported profile refused")
 	}
 	_, _, nodePath := nativePaths(p.options.Home)
 	key, err := p2p.LoadNodeKey(nodePath)
 	if err != nil {
-		g.Close()
 		return nil, errors.New("existing native node key unavailable")
 	}
-	if string(key.ID()) != g.id.NodeID {
-		g.Close()
+	if string(key.ID()) != nodeID {
 		return nil, errors.New("loaded native node identity changed")
 	}
+	if expected.Operational {
+		// Initial startup also goes through the pinned projection join. During
+		// NewNode the ABCI wrapper refuses all pre-RPC FinalizeBlock replay.
+		g.operational = &operationalAuthority{home: p.options.Home, genesis: gen, descriptor: descriptor, logger: logger}
+	}
+
 	p.signer = g
-	p.storage = newNativeStorageRegistry(syncContext{RunID: expected.RunID, CECConfigHash: expected.CECConfigHash, GenesisSHA256: expected.GenesisSHA256, NodeID: g.id.NodeID}, c)
+	p.storage = newNativeStorageRegistry(syncContext{RunID: expected.RunID, CECConfigHash: expected.CECConfigHash, GenesisSHA256: expected.GenesisSHA256, NodeID: nodeID}, c)
 	clients := terminalClientCreator{ClientCreator: proxy.DefaultClientCreator(c.ProxyApp, c.ABCI, c.DBDir()), guard: g}
 	n, err := node.NewNode(c, g, key, clients, func() (*types.GenesisDoc, error) { return gen, nil }, p.storage.provide, node.DefaultMetricsProvider(c.Instrumentation), logger)
 	if err != nil {
-		g.Close()
 		return nil, err
 	}
+	if g.operational != nil {
+		if err = g.installOperationalAuthority(n, p.options.Floor); err != nil {
+			// No signing loop or transport is running. Preserve the original
+			// histories and stop the already started ABCI proxy.
+			if proxyApp := n.ProxyApp(); proxyApp != nil && proxyApp.IsRunning() {
+				if proxyApp.Stop() == nil {
+					// Match the existing native lifecycle adapter. AppConns
+					// exposes Service.Quit rather than BaseService.Wait.
+					<-proxyApp.Quit()
+				}
+			}
+			return nil, err
+		}
+	}
+	ready = true
 	return n, nil
 }
 

@@ -16,6 +16,8 @@ pub fn pr01_h_profile(profile: Id) -> bool {
         || profile == s08_profile()
         || profile == rotation_profile()
         || profile == emergency_removal_profile()
+        || profile == rotation_removal_profile()
+        || profile == operational_entry_profile()
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

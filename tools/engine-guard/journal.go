@@ -24,6 +24,7 @@ type identity struct {
 	KeySHA256      string `json:"key_sha256"`
 	NodeKeySHA256  string `json:"node_key_sha256"`
 	InitialState   string `json:"initial_state_hex"`
+	CustodyRole    string `json:"custody_role,omitempty"`
 }
 type binding struct {
 	RunID              string `json:"run_id"`
@@ -32,11 +33,15 @@ type binding struct {
 	ChainID            string `json:"chain_id"`
 	ValidatorIndex     int32  `json:"validator_index"`
 	NativeConfigSHA256 string `json:"native_config_sha256"`
+	Operational        bool   `json:"operational,omitempty"`
+	LeaseDevice        uint64 `json:"lease_device,omitempty"`
+	LeaseInode         uint64 `json:"lease_inode,omitempty"`
 }
 type intent struct {
 	Kind                string `json:"kind"`
 	Request             string `json:"request_hex"`
 	PreviousStateSHA256 string `json:"previous_state_sha256"`
+	AuthoritySequence   uint64 `json:"authority_sequence,omitempty"`
 }
 type result struct {
 	IntentSequence uint64 `json:"intent_sequence"`

@@ -25,7 +25,9 @@ use cec_core::{
     wire::{Phase, Reader},
 };
 use cec_crypto::{CheckedPayment, NativeCrypto};
-use cec_ledger::{CheckpointDelta, Ledger, PreparedCheckpoint};
+use cec_ledger::{
+    CheckpointDelta, Ledger, PreparedCheckpoint, evidence_verifier::ReplayHistoryVerifier,
+};
 use ed25519_dalek::{Signer, SigningKey};
 use im::{OrdMap, OrdSet};
 use std::{
@@ -108,6 +110,35 @@ pub struct CheckpointRecord {
     pub terminal_halt: Option<cec_ledger::staking::TerminalHalt>,
     pub entries: Vec<Vec<u8>>,
     pub committed: bool,
+}
+/// Immutable public context of an original descriptor slot. The native key
+/// remains the bootstrap key even after the pool rotates to its successor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NativeAuthorityMember {
+    pub pool: Id,
+    pub operator: Id,
+    pub consensus: Id,
+    pub financial: Id,
+}
+
+/// Committed ledger and native checkpoint facts sampled under one writer lock.
+/// The provider independently joins these facts with its native stores and
+/// verifies the parent commit before they can authorize a new signature.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NativeAuthorityProjection {
+    pub height: u64,
+    pub time: Option<ConsensusTime>,
+    pub block_hash: Option<Id>,
+    pub previous_app_hash: Option<Id>,
+    pub app_hash: Id,
+    pub previous: Vec<cec_ledger::staking::Power>,
+    pub current: Vec<cec_ledger::staking::Power>,
+    pub next: Vec<cec_ledger::staking::Power>,
+    pub next_plus_one: Vec<cec_ledger::staking::Power>,
+    pub rotation: Option<cec_ledger::staking::RotationReceipt>,
+    pub terminal: bool,
+    pub context: cec_nam::dpos::admin::Context,
+    pub members: Vec<NativeAuthorityMember>,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WriterStatus {
@@ -239,6 +270,36 @@ pub struct WriterHealthSnapshot {
     pub status: WriterStatus,
     pub payment_backlog: PaymentBacklogSnapshot,
 }
+/// At most one bounded ordinary queue plus an incoming candidate.
+pub const WRITER_ADMISSION_LIMIT: usize = 1025;
+
+#[derive(Clone, Copy, Debug)]
+pub struct WriterAdmissionCandidate<'a> {
+    pub tx: Id,
+    pub payment: &'a [u8],
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WriterAdmissionClass {
+    Ordinary,
+    Duty,
+    CompleteReceipt,
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WriterAdmissionEntry {
+    pub class: WriterAdmissionClass,
+    pub terminal: bool,
+    /// Exact first local variant, only when it is a matching full receipt.
+    pub receipt: Option<Vec<u8>>,
+    /// Includes retired bindings; these are knowledge, never emission authority.
+    pub conditional: Vec<cec_core::conditional::ConditionalBinding>,
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WriterAdmissionView {
+    pub financial_ready: bool,
+    pub signing_halted: bool,
+    pub entries: BTreeMap<Id, WriterAdmissionEntry>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ArtifactKind {
     Payment,
@@ -961,6 +1022,17 @@ impl State {
         validated: Option<&Validated>,
         metrics: Option<&PerformanceMetrics>,
     ) -> Result<(codec::CheckedRecords, Option<Outcome>), StoreError> {
+        self.apply_replay(crypto, event, seq, validated, metrics, None)
+    }
+    fn apply_replay(
+        &mut self,
+        crypto: &NativeCrypto,
+        event: &Event,
+        seq: u64,
+        validated: Option<&Validated>,
+        metrics: Option<&PerformanceMetrics>,
+        replay: Option<&ReplayHistoryVerifier>,
+    ) -> Result<(codec::CheckedRecords, Option<Outcome>), StoreError> {
         let replay_validation;
         let checked = if let Some(v) = validated {
             Some(v)
@@ -975,7 +1047,7 @@ impl State {
                 | Event::ConditionalPublish { .. }
                 | Event::FeeGroup(_)
         ) {
-            replay_validation = Validated::new(&self.ledger, crypto, event)?;
+            replay_validation = Validated::replay(&self.ledger, crypto, event, replay)?;
             Some(&replay_validation)
         } else {
             None
@@ -1437,11 +1509,32 @@ impl State {
                         continue;
                     }
 
+                    if cec_nam::dpos::admin::RemoveAfterRotation::is_request(receipt) {
+                        let request = cec_nam::dpos::admin::RemoveAfterRotation::decode(receipt)
+                            .map_err(|_| StoreError::Integrity)?;
+                        let state = self.ledger.staking().ok_or(StoreError::Integrity)?;
+                        if !state.config().rotation_removal()
+                            || state
+                                .removal_after_rotation_receipt()
+                                .is_none_or(|r| r.request != request)
+                            || request.context
+                                != self.ledger.descriptor().rotation_removal_context(state)
+                        {
+                            return Err(StoreError::Integrity);
+                        }
+                        self.ledger
+                            .descriptor()
+                            .check_rotation_removal_state(state)?;
+                        // Skip financial indexing only after canonical control,
+                        // selected context and authenticated receipt match.
+                        continue;
+                    }
+
                     if cec_nam::dpos::admin::Rotate::is_request(receipt) {
                         let request = cec_nam::dpos::admin::Rotate::decode(receipt)
                             .map_err(|_| StoreError::Integrity)?;
                         let state = self.ledger.staking().ok_or(StoreError::Integrity)?;
-                        if !state.config().rotation()
+                        if !state.config().rotation_history()
                             || state
                                 .rotation_receipt()
                                 .is_none_or(|r| r.request != request)
@@ -2208,6 +2301,25 @@ impl DurableWriter {
         genesis: Ledger,
         resources: WriterResourceLimits,
     ) -> Result<Self, StoreError> {
+        Self::open_nam_selected(config, genesis, resources, None)
+    }
+    /// Replay existing Stages against explicit signed history while retaining
+    /// the supplied ledger's original live source for every new callback.
+    pub fn open_nam_with_limits_and_replay_history(
+        config: WriterConfig,
+        genesis: Ledger,
+        resources: WriterResourceLimits,
+        replay: &ReplayHistoryVerifier,
+    ) -> Result<Self, StoreError> {
+        genesis.check_replay_history_verifier(replay)?;
+        Self::open_nam_selected(config, genesis, resources, Some(replay))
+    }
+    fn open_nam_selected(
+        config: WriterConfig,
+        genesis: Ledger,
+        resources: WriterResourceLimits,
+        replay: Option<&ReplayHistoryVerifier>,
+    ) -> Result<Self, StoreError> {
         resources.check()?;
         let metrics = Arc::new(PerformanceMetrics::from_env());
         let (database, directory) = normalized_paths(&config)?;
@@ -2245,7 +2357,8 @@ impl DurableWriter {
         let mut publications = PublicationIndex::default();
         for (index, batch) in guard.batches.iter().enumerate() {
             let event = batch_event(batch)?;
-            let (records, _) = state.apply(&crypto, &event, batch.seq, None, None)?;
+            let (records, _) =
+                state.apply_replay(&crypto, &event, batch.seq, None, None, replay)?;
             if records.records() != batch.records.records() {
                 return Err(StoreError::Integrity);
             }
@@ -2391,6 +2504,115 @@ impl DurableWriter {
             history: l.history(),
         })
     }
+    /// Read only the activated state and its exact retained checkpoint. A
+    /// staged future block may coexist with this view, but cannot advance it.
+    pub fn native_authority_projection(&self) -> Result<NativeAuthorityProjection, StoreError> {
+        let guard = self.lock()?;
+        if guard.failed || guard.state.integrity_halt {
+            return Err(StoreError::Integrity);
+        }
+        let ledger = &guard.state.ledger;
+        let descriptor = ledger.descriptor();
+        let staking = ledger
+            .staking()
+            .filter(|staking| {
+                descriptor.dpos_operational_entry() && staking.config().operational_entry()
+            })
+            .ok_or(StoreError::Configuration)?;
+        let height = ledger.height();
+        let app_hash = ledger.state_hash();
+        let terminal = staking.terminal_halt();
+        let authority = |at| {
+            staking
+                .authority_at(at)
+                .map_err(cec_ledger::LedgerError::Staking)
+        };
+        let next_height = height.checked_add(1).ok_or(StoreError::Limit)?;
+        let next = authority(next_height)?;
+        let next_plus_one = if terminal.is_some() {
+            Vec::new()
+        } else {
+            authority(next_height.checked_add(1).ok_or(StoreError::Limit)?)?
+        };
+        let mut projection = NativeAuthorityProjection {
+            height,
+            time: None,
+            block_hash: None,
+            previous_app_hash: None,
+            app_hash,
+            previous: Vec::new(),
+            current: Vec::new(),
+            next,
+            next_plus_one,
+            rotation: staking.rotation_receipt().cloned(),
+            terminal: terminal.is_some(),
+            context: descriptor.retirement_context(staking),
+            members: descriptor
+                .financial_pool_slots()?
+                .into_iter()
+                .zip(descriptor.members())
+                .map(|(pool, member)| {
+                    let registration = descriptor
+                        .nam_genesis()
+                        .partition()
+                        .pools()
+                        .iter()
+                        .find(|entry| entry.registration.pool == pool)
+                        .ok_or(StoreError::Integrity)?;
+                    Ok(NativeAuthorityMember {
+                        pool,
+                        operator: registration.registration.operator,
+                        consensus: member.comet_public_key,
+                        financial: member.cec_public_key,
+                    })
+                })
+                .collect::<Result<_, StoreError>>()?,
+        };
+        if height == 0 {
+            return Ok(projection);
+        }
+        let record = guard
+            .state
+            .checkpoints
+            .get(&height)
+            .ok_or(StoreError::Integrity)?;
+        let context = staking
+            .committed_native_context(height)
+            .map_err(cec_ledger::LedgerError::Staking)?;
+        if !record.committed
+            || record.state_hash != app_hash
+            || context != ledger.block_context()
+            || context.engine_hash != Some(record.engine_block_hash)
+            || context.time != record.time
+            || terminal != record.terminal_halt
+        {
+            return Err(StoreError::Integrity);
+        }
+        projection.time = context.time;
+        projection.block_hash = context.engine_hash;
+        projection.previous_app_hash = Some(record.previous_hash);
+        projection.current = authority(height)?;
+        if height > staking.config().initial_height {
+            projection.previous = authority(height - 1)?;
+        }
+        let native = record.native_input.as_ref().ok_or(StoreError::Integrity)?;
+        let powers = |values: &[cec_ledger::staking::Power]| {
+            let mut rows = values
+                .iter()
+                .map(|value| cec_ledger::NativePower {
+                    consensus: value.consensus,
+                    power: value.power,
+                })
+                .collect::<Vec<_>>();
+            rows.sort_by_key(|row| row.consensus);
+            rows
+        };
+        if native.current != powers(&projection.current) || native.next != powers(&projection.next)
+        {
+            return Err(StoreError::Integrity);
+        }
+        Ok(projection)
+    }
     pub fn status(&self) -> Result<WriterStatus, StoreError> {
         let g = self.lock()?;
         self.status_locked(&g)
@@ -2433,6 +2655,158 @@ impl DurableWriter {
             status,
             payment_backlog,
         })
+    }
+    /// Prepare bounded exact-candidate facts before calling `update` while the
+    /// writer mutex remains held. The callback may take the anchor admission
+    /// fence, then the node admission mutex, in that order. It must not await,
+    /// call back into this writer, verify proofs, persist, or perform network I/O.
+    /// No signing capability or mutable financial state escapes this view.
+    pub fn with_admission_view<T>(
+        &self,
+        candidates: &[WriterAdmissionCandidate<'_>],
+        update: impl FnOnce(&WriterAdmissionView) -> T,
+    ) -> Result<T, StoreError> {
+        if candidates.len() > WRITER_ADMISSION_LIMIT {
+            return Err(StoreError::Limit);
+        }
+        let g = self.lock()?;
+        let mut entries = BTreeMap::new();
+        let mut bindings = BTreeMap::new();
+        for candidate in candidates {
+            if candidate.payment.len() > g.state.ledger.descriptor().limits().max_transaction_bytes
+            {
+                return Err(StoreError::Limit);
+            }
+            if g.state.ledger.descriptor().payment_id(candidate.payment)? != candidate.tx {
+                return Err(StoreError::Integrity);
+            }
+            // Repeated supplied IDs are permitted only for exactly bound bytes.
+            // This bounded input check never traverses retained lifetime history.
+            if bindings
+                .insert(candidate.tx, candidate.payment)
+                .is_some_and(|old| old != candidate.payment)
+            {
+                return Err(StoreError::Integrity);
+            }
+            if entries.contains_key(&candidate.tx) {
+                continue;
+            }
+            if g.store
+                .get("tx", &candidate.tx)?
+                .is_some_and(|raw| raw != candidate.payment)
+            {
+                return Err(StoreError::Integrity);
+            }
+            let terminal = g.state.ledger.applied().contains_key(&candidate.tx)
+                || g.state.local.target_terminal(&candidate.tx);
+            let conditional = g
+                .state
+                .local
+                .conditional_bindings_for(&candidate.tx)
+                .into_iter()
+                .flatten()
+                .copied()
+                .collect::<Vec<_>>();
+            let mut duty = g.state.local.has_reservation(&candidate.tx)
+                || g.state.local.admission_payment_known(&candidate.tx)
+                || !conditional.is_empty()
+                || g.state
+                    .financial
+                    .admission_duty(candidate.tx, candidate.payment)?;
+            for phase in [Phase::Reserve, Phase::Publish] {
+                duty |= g.state.intents.contains(&(phase, candidate.tx));
+                if let Some(vote) = g.state.votes.get(&(phase, candidate.tx)) {
+                    duty = true;
+                    // Pending and already delivered outbox records both remain
+                    // signing history. The vote index selects their exact row.
+                    if let Some(outbox) = g.state.outbox.get(&vote.id)
+                        && outbox.vote != vote.vote
+                    {
+                        return Err(StoreError::Integrity);
+                    }
+                }
+            }
+            duty |= !g.store.variants("rc", &candidate.tx, 1)?.is_empty();
+            for prefix in [
+                b"nam/fee-group/".as_slice(),
+                b"nam/fee-contribution/".as_slice(),
+            ] {
+                let mut key = prefix.to_vec();
+                key.extend(candidate.tx);
+                if let Some(raw) = g.store.get("meta", &key)? {
+                    let group = cec_core::conditional::FeeGroup::decode(&raw)?;
+                    let matching = if prefix == b"nam/fee-group/" {
+                        group.target == candidate.payment
+                    } else {
+                        group.additions.iter().any(|addition| {
+                            addition.binding.contribution == candidate.tx
+                                && addition.payment == candidate.payment
+                        })
+                    };
+                    if !matching {
+                        return Err(StoreError::Integrity);
+                    }
+                    duty = true;
+                }
+            }
+            let first = g.store.variants("receipts", &candidate.tx, 1)?.pop();
+            let receipt = match first {
+                // FeeGroups retain their separate route. Reserve-only groups
+                // especially must never become unconditional Publish authority.
+                Some(raw) if cec_core::conditional::FeeGroup::is_group(&raw) => {
+                    let group = cec_core::conditional::FeeGroup::decode(&raw)?;
+                    if group.target != candidate.payment
+                        && !group.additions.iter().any(|addition| {
+                            addition.binding.contribution == candidate.tx
+                                && addition.payment == candidate.payment
+                        })
+                    {
+                        return Err(StoreError::Integrity);
+                    }
+                    duty = true;
+                    None
+                }
+                Some(raw) => {
+                    let receipt = decode_receipt(&g.state.ledger, &raw)?;
+                    if receipt.payment != candidate.payment
+                        || receipt.reserve.tx_id() != candidate.tx
+                        || receipt.publish.tx_id() != candidate.tx
+                    {
+                        return Err(StoreError::Integrity);
+                    }
+                    Some(raw)
+                }
+                None => None,
+            };
+            let class = if receipt.is_some() && !terminal {
+                WriterAdmissionClass::CompleteReceipt
+            } else if duty || receipt.is_some() {
+                WriterAdmissionClass::Duty
+            } else {
+                WriterAdmissionClass::Ordinary
+            };
+            entries.insert(
+                candidate.tx,
+                WriterAdmissionEntry {
+                    class,
+                    terminal,
+                    receipt,
+                    conditional,
+                },
+            );
+        }
+        let signing_halted = g.failed
+            || g.state.integrity_halt
+            || g.state.local.halted()
+            || g.state.terminal_fenced();
+        let view = WriterAdmissionView {
+            financial_ready: !signing_halted && g.state.local.financial_ready(),
+            signing_halted,
+            entries,
+        };
+        let result = update(&view);
+        drop(g);
+        Ok(result)
     }
     /// Read-only, bounded storage accounting under the ordinary writer lock.
     /// Background RocksDB work continues, so the bracket is not an atomic

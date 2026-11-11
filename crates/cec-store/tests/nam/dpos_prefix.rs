@@ -180,8 +180,8 @@ fn same_economics(a: &State, b: &State) {
         let mut a = a.diagnostics_for(pool).unwrap();
         let mut b = b.diagnostics_for(pool).unwrap();
         // Only ownership representation and its prepaid completion slots differ.
-        a.commission_materialized_units = Units::ZERO;
-        b.commission_materialized_units = Units::ZERO;
+        a.commission_materialized_units = Units::ZERO.into();
+        b.commission_materialized_units = Units::ZERO.into();
         a.claim_count = 0;
         b.claim_count = 0;
         a.reserved_slots = 0;
@@ -367,7 +367,7 @@ fn genuine_finalized_prefix_exclusion_and_durable_replay() {
             1 => bad.profile[0] ^= 1,
             2 => bad.commission_selection.as_mut().unwrap().predecessor = 1,
             3 => bad.commission_selection.as_mut().unwrap().through_height = 3,
-            _ => bad.outputs[0].1.units = Units::ZERO,
+            _ => bad.outputs[0].1.units = Units::ZERO.into(),
         }
         assert!(state.check(&bad).is_err());
     }
@@ -806,7 +806,7 @@ fn genuine_finalized_prefix_exclusion_and_durable_replay() {
         let outstanding = state
             .commission_credit_through(p, memory.height())
             .map(|c| c.metadata.units)
-            .unwrap_or(Units::ZERO);
+            .unwrap_or(Units::ZERO.into());
         assert_eq!(
             d.commission_materialized_units
                 .checked_add(outstanding)

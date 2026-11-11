@@ -3,6 +3,9 @@
 use super::*;
 use cec_nam::dpos::admin::{Context, Rotate};
 fn initial() -> (State, Trust) {
+    initial_profile(rotation_profile())
+}
+fn initial_profile(profile: Id) -> (State, Trust) {
     static FIXTURE: OnceLock<Fixture> = OnceLock::new();
     let f = FIXTURE.get_or_init(|| build_fixture_count(0, false, 4));
     (
@@ -15,7 +18,7 @@ fn initial() -> (State, Trust) {
                 trust_seconds: TRUST_SECONDS,
                 evidence_seconds: EVIDENCE_SECONDS,
                 unbonding_seconds: UNBONDING_SECONDS,
-                local_profile: rotation_profile(),
+                local_profile: profile,
             },
         )
         .unwrap(),
@@ -39,7 +42,7 @@ fn sign(state: &State, r: &mut Rotate, new: &SigningKey) {
     r.admin_signature = key.sign(&r.admin_message().unwrap()).to_bytes();
     r.possession = new.sign(&r.possession_message().unwrap()).to_bytes();
 }
-fn request(state: &State, pool: Id, new: &SigningKey) -> Rotate {
+pub(super) fn request(state: &State, pool: Id, new: &SigningKey) -> Rotate {
     let mut r = Rotate {
         context: Context {
             network: state.genesis.allocations().bootstrap().network,
@@ -160,6 +163,171 @@ fn rotation_routine_history_exact_retry_and_current_format() {
         .is_err()
     );
 }
+fn descriptor_data(s: &State, schema: &str) -> Vec<u8> {
+    let members=s.genesis.partition().pools().iter().enumerate().map(|(i,p)|serde_json::json!({
+        "cec_public_key_hex":hex::encode(SigningKey::from_bytes(&[90+i as u8;32]).verifying_key().to_bytes()),
+        "comet_public_key_hex":hex::encode(p.registration.consensus),
+        "transport_peer_id":libp2p_identity::Keypair::generate_ed25519().public().to_peer_id().to_string()})).collect::<Vec<_>>();
+    cec_core::cj::encode(&serde_json::json!({"schema_version":schema,
+        "genesis_artifact":hex::encode(s.genesis.artifact_identity()),"profile_id":hex::encode(s.genesis.context().proof),"roster":members,
+        "consensus_limits":{"max_transaction_bytes":cec_nam::operation::MAX_CANDIDATE,"max_frame_bytes":131072,"max_checkpoint_bytes":1048576,"max_checkpoint_transactions":64},
+        "resource_policy":{"weights":[1,1,1,1,1,1,1],"max_public_bytes":16777216,"max_work":"33554432"},
+        "staking":{"initial_height":1,"protocol_minimum":2,"trust_seconds":TRUST_SECONDS,"evidence_seconds":EVIDENCE_SECONDS,
+            "unbonding_seconds":UNBONDING_SECONDS,"local_profile_hex":hex::encode(s.config.local_profile)}})).unwrap()
+}
+#[test]
+fn operational_entry_uses_the_bounded_rotation_and_is_an_exact_profile() {
+    let (mut state, trust) = initial_profile(operational_entry_profile());
+    let config = state.config();
+    assert_eq!(
+        hex::encode(config.local_profile),
+        "c2e56a2695836bb25757fbcefd557ee0b62bbad1f32b9e3348054736772a911c"
+    );
+    assert_eq!(OPERATIONAL_ENTRY_BLOCK_INTERVAL_MS, 12_000);
+    assert_eq!(config.epoch_blocks(), 5);
+    assert!(config.operational_entry() && config.rotation_history() && config.pr01_h());
+    assert!(config.funded_entry() && config.financial_handover());
+    assert!(!config.rotation() && !config.rotation_removal() && !config.retirement());
+    let schema = "cec-network-dpos-s08-operational-entry-local-v1";
+    let parse = |bytes: &[u8]| {
+        crate::NetworkDescriptor::parse_nam(
+            bytes,
+            &state.genesis,
+            nam_artifacts(),
+            crate::descriptor_digest(bytes),
+        )
+    };
+    let raw = descriptor_data(&state, schema);
+    let descriptor = parse(&raw).unwrap();
+    assert!(descriptor.dpos_operational_entry());
+    assert!(!descriptor.network_admission_allowed());
+    let financial_slots = descriptor.financial_pool_slots().unwrap();
+    assert_eq!(financial_slots.len(), 4);
+    assert!(
+        parse(&descriptor_data(
+            &state,
+            "cec-network-dpos-s08-rotation-core-v1"
+        ))
+        .is_err()
+    );
+    let mut crossed: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+    crossed["staking"]["local_profile_hex"] = serde_json::json!(hex::encode(rotation_profile()));
+    assert!(parse(&cec_core::cj::encode(&crossed).unwrap()).is_err());
+
+    let pool = state.current[0].pool;
+    let mut rotation = request(&state, pool, &SigningKey::from_bytes(&[61; 32]));
+    rotation.context = descriptor.retirement_context(&state);
+    sign(&state, &mut rotation, &SigningKey::from_bytes(&[61; 32]));
+    let financial = crate::cec_roster(&descriptor, Some(&state), 1).unwrap();
+    let keys = financial.keys().collect::<Vec<_>>();
+    advance(&mut state, &trust, 2);
+    begin(&mut state);
+    accept(&mut state, &rotation);
+    finish(&mut state, &trust);
+    assert_eq!(state.rotation_receipt().unwrap().emitted_height, None);
+    advance(&mut state, &trust, 6);
+    assert_eq!(state.rotation_receipt().unwrap().emitted_height, Some(5));
+    assert_eq!(state.rotation_receipt().unwrap().effective_height, None);
+    assert_eq!(state.consensus_at(pool, 6).unwrap(), Some(rotation.old_key));
+    assert_eq!(state.consensus_at(pool, 7).unwrap(), Some(rotation.new_key));
+    advance(&mut state, &trust, 7);
+    assert_eq!(state.rotation_receipt().unwrap().effective_height, Some(7));
+    assert_eq!(state.used_consensus_keys().len(), 5);
+    let next_financial = crate::cec_roster(&descriptor, Some(&state), 7).unwrap();
+    assert_eq!(next_financial.keys().collect::<Vec<_>>(), keys);
+    assert_ne!(next_financial.authority_tag(), financial.authority_tag());
+    let bytes = state.encode().unwrap();
+    assert_eq!(&bytes[..8], b"CECSTK\x14\x00");
+    assert!(
+        State::decode(
+            &state.genesis,
+            &trust,
+            Config {
+                local_profile: rotation_profile(),
+                ..config
+            },
+            &bytes,
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn operational_entry_proposal_previews_genuine_rotate_without_native_record() {
+    let (state, trust) = initial_profile(operational_entry_profile());
+    let raw = descriptor_data(&state, "cec-network-dpos-s08-operational-entry-local-v1");
+    let crypto = crate::NativeCrypto::new();
+    let ledger = crate::Ledger::initialize_nam(
+        &crypto,
+        nam_artifacts(),
+        &raw,
+        state.genesis.bytes(),
+        &crate::InitializationTrust {
+            genesis: trust,
+            descriptor: crate::descriptor_digest(&raw),
+        },
+    )
+    .unwrap();
+    let staking = ledger.staking().unwrap();
+    let key = SigningKey::from_bytes(&[61; 32]);
+    let mut rotation = request(staking, staking.current[0].pool, &key);
+    rotation.context = ledger.descriptor().retirement_context(staking);
+    sign(staking, &mut rotation, &key);
+    let mut entry = Vec::new();
+    cec_core::wire::put_bytes(&mut entry, &rotation.encode().unwrap()).unwrap();
+
+    let proposal = crate::BlockContext {
+        height: 1,
+        engine_hash: None,
+        time: Some(crate::ConsensusTime {
+            seconds: 1,
+            nanos: 0,
+        }),
+    };
+    assert!(staking.committed_native_context(1).is_err());
+    let original_hash = ledger.state_hash();
+    ledger
+        .validate_operational_entry_rotation(&crypto, proposal, &entry)
+        .unwrap();
+    assert!(ledger.staking().unwrap().rotation_receipt().is_none());
+    assert_eq!(ledger.state_hash(), original_hash);
+    assert!(
+        ledger
+            .prepare_with_context(&crypto, proposal, &[entry.clone()])
+            .is_err()
+    );
+
+    // Reducer DATA only. Real signed Comet evidence runs through the separately
+    // pinned verifier before this same finalized evaluator.
+    let finalized = crate::BlockContext {
+        engine_hash: Some([7; 32]),
+        ..proposal
+    };
+    let native = crate::NativeBlockInput {
+        current: native_powers(staking.authority_at(1).unwrap()),
+        next: native_powers(staking.authority_at(2).unwrap()),
+        evidence_hash: [99; 32],
+        evidence: vec![],
+    };
+    let mut view = crate::state_view::MemoryView { ledger: &ledger };
+    let evaluated =
+        crate::state_view::Evaluator::new(&mut view, ledger.descriptor(), ledger.context())
+            .with_block_context(finalized)
+            .with_native_context(&native)
+            .evaluate(&crypto, 1, &[entry])
+            .unwrap();
+    let receipt = evaluated
+        .effects
+        .staking
+        .as_ref()
+        .unwrap()
+        .rotation_receipt()
+        .unwrap();
+    assert_eq!(receipt.request, rotation);
+    assert_eq!(receipt.accepted_height, 1);
+    assert_eq!(receipt.emitted_height, None);
+}
+
 #[test]
 fn rotation_forbidden_keys_and_stable_original_financial_mapping() {
     let (mut s, t) = initial();
@@ -181,16 +349,7 @@ fn rotation_forbidden_keys_and_stable_original_financial_mapping() {
             .is_err()
         );
     }
-    let members=s.genesis.partition().pools().iter().enumerate().map(|(i,p)|serde_json::json!({
-        "cec_public_key_hex":hex::encode(SigningKey::from_bytes(&[90+i as u8;32]).verifying_key().to_bytes()),
-        "comet_public_key_hex":hex::encode(p.registration.consensus),
-        "transport_peer_id":libp2p_identity::Keypair::generate_ed25519().public().to_peer_id().to_string()})).collect::<Vec<_>>();
-    let raw=cec_core::cj::encode(&serde_json::json!({"schema_version":"cec-network-dpos-s08-rotation-core-v1",
-        "genesis_artifact":hex::encode(s.genesis.artifact_identity()),"profile_id":hex::encode(s.genesis.context().proof),"roster":members,
-        "consensus_limits":{"max_transaction_bytes":cec_nam::operation::MAX_CANDIDATE,"max_frame_bytes":131072,"max_checkpoint_bytes":1048576,"max_checkpoint_transactions":64},
-        "resource_policy":{"weights":[1,1,1,1,1,1,1],"max_public_bytes":16777216,"max_work":"33554432"},
-        "staking":{"initial_height":1,"protocol_minimum":2,"trust_seconds":TRUST_SECONDS,"evidence_seconds":EVIDENCE_SECONDS,
-            "unbonding_seconds":UNBONDING_SECONDS,"local_profile_hex":hex::encode(rotation_profile())}})).unwrap();
+    let raw = descriptor_data(&s, "cec-network-dpos-s08-rotation-core-v1");
     let d = crate::NetworkDescriptor::parse_nam(
         &raw,
         &s.genesis,

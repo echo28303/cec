@@ -3,7 +3,7 @@
 //! Gates only schedule readiness; they cannot inject votes, receipts or keys.
 //! No native engine or coherent native readiness observation is claimed.
 use super::*;
-use crate::collector;
+use crate::{admission, collector};
 use futures::FutureExt;
 use std::sync::{OnceLock, atomic::Ordering};
 use tokio::{sync::Notify, task::JoinHandle};
@@ -106,7 +106,7 @@ pub(crate) fn before_round(node: &Node, tx: Id, attempt: u8) {
                 let token = node.anchor_sync.admission.recovery_token().unwrap();
                 assert!(node.anchor_sync.admission.resume(token));
             }
-            node.ready.store(true, Ordering::Release);
+            node.set_ready(true).expect("READY_PUBLICATION");
         }
     }
 }
@@ -212,18 +212,15 @@ pub(crate) fn before_retention(node: &Node, tx: Id, receipt: &[u8]) {
                     );
                     assert!(node.anchor_sync.admission.paused());
                 } else {
-                    node.ready.store(false, Ordering::Release);
+                    node.set_ready(false).expect("READY_PUBLICATION");
                 }
             }
         }
     }
 }
 fn ordinary_cleanup(node: &Node, tx: Id, result: cec_api::Result<()>) {
-    // Match runtime's normal return cleanup exactly. This component does not
-    // exercise the native runtime supervisor, cancellation or panic cleanup.
-    if let Ok(mut pending) = node.collecting.lock() {
-        pending.remove(&tx);
-    }
+    // The collector task's scoped lease owns scheduling cleanup. This helper
+    // mirrors only runtime's result observation; it never releases a live ID.
     if let Ok(mut failed) = node.failures.lock() {
         if let Err(code) = result {
             if failed.len() >= 128 {
@@ -235,11 +232,7 @@ fn ordinary_cleanup(node: &Node, tx: Id, result: cec_api::Result<()>) {
         }
     }
 }
-async fn submitted_packet(
-    node: &Arc<Node>,
-    receiver: &mut mpsc::Receiver<Vec<u8>>,
-    payment: &[u8],
-) -> TestResult<Vec<u8>> {
+async fn submit_pending(node: &Arc<Node>, payment: &[u8]) -> TestResult {
     let admitted = crate::assert_json_response(
         node.clone()
             .api(
@@ -252,12 +245,18 @@ async fn submitted_packet(
     )
     .into_result()?;
     assert_eq!(admitted["status"], "PENDING_UNKNOWN");
-    let packet = tokio::time::timeout(Duration::from_secs(5), receiver.recv())
-        .await?
-        .ok_or("COLLECTOR_QUEUE_CLOSED")?;
-    assert!(packet == payment, "ORIGINAL_PAYMENT_BYTES");
-    Ok(packet)
+    Ok(())
 }
+async fn submitted_packet(node: &Arc<Node>, payment: &[u8]) -> TestResult<admission::Lease> {
+    submit_pending(node, payment).await?;
+    let lease = tokio::time::timeout(Duration::from_secs(5), node.next_admitted()).await??;
+    assert!(
+        lease.checked().bytes.as_ref() == payment,
+        "ORIGINAL_PAYMENT_BYTES"
+    );
+    Ok(lease)
+}
+
 struct CollectorTask(JoinHandle<cec_api::Result<()>>);
 impl Drop for CollectorTask {
     fn drop(&mut self) {
@@ -278,12 +277,15 @@ impl CollectorTask {
 }
 async fn collect_at_gate(
     node: &Arc<Node>,
-    packet: Vec<u8>,
+    lease: admission::Lease,
     gate: &Gate,
 ) -> TestResult<CollectorTask> {
     let collector_node = node.clone();
     let mut job = CollectorTask(tokio::spawn(async move {
-        collector::collect(collector_node, packet).await
+        let packet = lease.checked().bytes.to_vec();
+        admission::ACTIVE_LEASE
+            .scope(lease, collector::collect(collector_node, packet))
+            .await
     }));
     if let Err(timeout) =
         tokio::time::timeout(Duration::from_secs(5), gate.reached.notified()).await
@@ -314,7 +316,6 @@ async fn networks(
     Vec<fixed::RunningNetwork>,
     Vec<Arc<Node>>,
     Vec<JoinHandle<()>>,
-    mpsc::Receiver<Vec<u8>>,
 )> {
     let loopback: Multiaddr = "/ip4/127.0.0.1/tcp/0".parse()?;
     let mut networks = Vec::new();
@@ -355,12 +356,7 @@ async fn networks(
         }
     }
     let mut nodes = Vec::new();
-    let mut submitted = None;
     for (i, network) in networks.iter().enumerate() {
-        let (queue, receiver) = mpsc::channel(4);
-        if i == 0 {
-            submitted = Some(receiver);
-        }
         nodes.push(Arc::new(Node {
             writer: writers[i].clone(),
             genesis: template.genesis.clone(),
@@ -375,11 +371,12 @@ async fn networks(
                 expected_node_id: configs[i].engine_node_id.clone(),
             },
             ready: AtomicBool::new(true),
-            workers: Arc::new(Semaphore::new(1)),
+            // Two bounded verification slots let actual exact handlers overlap;
+            // collector capacity stays one throughout this fixture.
+            workers: Arc::new(Semaphore::new(if i == 0 { 2 } else { 1 })),
             fee_collectors: Arc::new(Semaphore::new(1)),
-            readers: Arc::new(Semaphore::new(1)),
-            queue,
-            collecting: Mutex::new(BTreeSet::new()),
+            readers: Arc::new(Semaphore::new(if i == 0 { 2 } else { 1 })),
+            admission: admission::Registry::new(&template.descriptor, 4, 1)?,
             failures: Mutex::new(BTreeMap::new()),
             metrics: Metrics::default(),
             metrics_authorization: "Bearer local-component-unused".into(),
@@ -409,7 +406,367 @@ async fn networks(
             }
         }));
     }
-    Ok((networks, nodes, jobs, submitted.unwrap()))
+    Ok((networks, nodes, jobs))
+}
+
+fn assert_class(
+    node: &Node,
+    payment: &[u8],
+    tx: Id,
+    expected: cec_store::WriterAdmissionClass,
+) -> TestResult {
+    node.writer.with_admission_view(
+        &[cec_store::WriterAdmissionCandidate { tx, payment }],
+        |view| {
+            assert_eq!(
+                view.entries.get(&tx).expect("GENUINE_CLASSIFIED_ID").class,
+                expected
+            );
+        },
+    )?;
+    Ok(())
+}
+
+// Always release the test-owned blocking closure on assertion/error unwind.
+// This latch schedules a genuine durable write; it cannot fabricate its result.
+struct DurableRelease(Arc<(Mutex<bool>, std::sync::Condvar)>);
+impl Drop for DurableRelease {
+    fn drop(&mut self) {
+        let (released, changed) = &*self.0;
+        *released.lock().unwrap() = true;
+        changed.notify_all();
+    }
+}
+async fn cancel_durable_reservation(
+    node: &Arc<Node>,
+    lease: admission::Lease,
+    identity: &Path,
+    nfs: &[Id],
+) -> TestResult {
+    let tx = lease.checked().id;
+    let payment = lease.checked().bytes.to_vec();
+    let duplicate = payment.clone();
+    let started = Arc::new(Notify::new());
+    let reached = started.clone();
+    let release = DurableRelease(Arc::new((Mutex::new(false), std::sync::Condvar::new())));
+    let latch = release.0.clone();
+    let worker = node.clone();
+    let writer = node.writer.clone();
+    let task = tokio::spawn(async move {
+        admission::ACTIVE_LEASE
+            .scope(lease, async move {
+                worker
+                    .collector_blocking(move || {
+                        // Real money verification, guarded intent and WAL publication.
+                        // Hold the same started closure after durable reserve returns.
+                        writer.reserve(&payment).map_err(crate::error::store)?;
+                        reached.notify_one();
+                        let (released, changed) = &*latch;
+                        let mut released = released.lock().map_err(|_| Code::SafetyHalt)?;
+                        while !*released {
+                            released = changed.wait(released).map_err(|_| Code::SafetyHalt)?;
+                        }
+                        Ok(())
+                    })
+                    .await
+            })
+            .await
+    });
+    if let Err(timeout) = tokio::time::timeout(Duration::from_secs(15), started.notified()).await {
+        task.abort();
+        let _ = task.await;
+        return Err(timeout.into());
+    }
+    let durable = durable_view(&node.writer, identity, tx, nfs)?;
+    assert!(
+        durable
+            .history
+            .iter()
+            .all(|owner| owner.as_deref() == Some(tx.as_slice()))
+    );
+    assert_eq!(
+        node.writer
+            .artifacts(ArtifactKind::ReserveVote, tx, 1)?
+            .len(),
+        1
+    );
+    assert_class(node, &duplicate, tx, cec_store::WriterAdmissionClass::Duty)?;
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
+    crate::assert_json_response(
+        node.clone()
+            .api(
+                Request::SubmitPayment {
+                    payment_b64: cec_api::encode(&duplicate),
+                },
+                None,
+            )
+            .await,
+    )
+    .into_result()?;
+    assert!(
+        node.admission.contains(&tx)?,
+        "BLOCKING_DURABLE_WORK_RETAINS_ID"
+    );
+    assert!(
+        node.try_dispatch()?.is_none(),
+        "BLOCKING_DURABLE_WORK_RETAINS_COLLECTOR_SLOT"
+    );
+    assert!(
+        node.admission
+            .snapshot()?
+            .1
+            .iter()
+            .all(|entry| entry.id != tx),
+        "ACTIVE_DUPLICATE_NEVER_REQUEUED"
+    );
+    assert!(durable_view(&node.writer, identity, tx, nfs)? == durable);
+    drop(release);
+    tokio::time::timeout(Duration::from_secs(15), node.admission.idle()).await?;
+    assert!(
+        !node.admission.contains(&tx)?,
+        "ACTUAL_BLOCKING_COMPLETION_RELEASES_ID"
+    );
+    assert!(
+        durable_view(&node.writer, identity, tx, nfs)? == durable,
+        "CANCELLATION_RETAINS_SIGNING_AND_RESERVATION"
+    );
+    Ok(())
+}
+
+async fn run_ordering_case(
+    node: &Arc<Node>,
+    payment: &[u8],
+    contender: &[u8],
+    identity: &Path,
+) -> TestResult {
+    let ledger = node.writer.snapshot()?;
+    let crypto = node.writer.crypto();
+    let low = ledger.verify_payment(&crypto, payment)?;
+    let high = ledger.verify_payment(&crypto, contender)?;
+    let low_id = *low.tx_id();
+    let high_id = *high.tx_id();
+    let low_nfs = low.nullifiers().to_vec();
+    let high_nfs = high.nullifiers().to_vec();
+    assert!(low_id != high_id && low.fee() > 0 && high.fee() > low.fee());
+    assert!(
+        low_nfs.iter().all(|nf| !high_nfs.contains(nf)),
+        "DISJOINT_GENUINE_FUNDING"
+    );
+    let low_checked = admission::Checked::verified(&low, &node.descriptor, node.context)?;
+    let high_checked = admission::Checked::verified(&high, &node.descriptor, node.context)?;
+    assert_eq!(
+        low_checked.work, high_checked.work,
+        "MATCHED_RESOURCE_SHAPE"
+    );
+    let pristine_low = durable_view(&node.writer, identity, low_id, &low_nfs)?;
+    let pristine_high = durable_view(&node.writer, identity, high_id, &high_nfs)?;
+
+    // The body remains canonical and advertises the higher genuine fee; only
+    // its cryptographic proof is damaged. It must not acquire scheduling age.
+    let mut invalid = cec_nam::operation::Candidate::decode(contender)?;
+    *invalid.proof.last_mut().ok_or("GENUINE_PROOF_REQUIRED")? ^= 1;
+    let invalid = invalid.encode()?;
+    let response = crate::assert_json_response(
+        node.clone()
+            .api(
+                Request::SubmitPayment {
+                    payment_b64: cec_api::encode(&invalid),
+                },
+                None,
+            )
+            .await,
+    );
+    assert_eq!(response.code, Some(Code::InvalidProof));
+    assert!(node.admission.is_empty());
+    assert!(durable_view(&node.writer, identity, high_id, &high_nfs)? == pristine_high);
+    counters(node, 0, 0, 0);
+
+    assert_class(
+        node,
+        payment,
+        low_id,
+        cec_store::WriterAdmissionClass::Ordinary,
+    )?;
+    assert_class(
+        node,
+        contender,
+        high_id,
+        cec_store::WriterAdmissionClass::Ordinary,
+    )?;
+    // Concurrent exact handlers collapse to one canonical entry and one age.
+    tokio::try_join!(submit_pending(node, payment), submit_pending(node, payment))?;
+    assert_eq!(node.admission.len()?, 1);
+    let accepted = node.admission.snapshot()?;
+    let ordinal = node.admission.acceptance_ordinal(&low_id)?;
+    assert_eq!(ordinal, Some(0), "ONE_ORIGINAL_ACCEPTANCE_ORDINAL");
+    submit_pending(node, payment).await?;
+    let duplicate = node.admission.snapshot()?;
+    assert_eq!(
+        accepted.0, duplicate.0,
+        "DUPLICATE_RETAINS_ACCEPTANCE_GENERATION"
+    );
+    assert_eq!(
+        node.admission.acceptance_ordinal(&low_id)?,
+        ordinal,
+        "DUPLICATE_RETAINS_ORIGINAL_ORDINAL"
+    );
+    assert!(
+        Arc::ptr_eq(&accepted.1[0], &duplicate.1[0]),
+        "DUPLICATE_RETAINS_IMMUTABLE_FACTS"
+    );
+    counters(node, 1, 0, 0);
+
+    // Freeze an actual dispatch after its low-only snapshot. A concurrent real
+    // high-fee handler changes the queued set. Final transition must retry and
+    // select from the complete current set, rather than use stale classification.
+    let latch = Arc::new(std::sync::Barrier::new(2));
+    node.admission.latch_snapshot(latch.clone());
+    let selecting = node.clone();
+    let mut dispatch = tokio::task::spawn_blocking(move || selecting.try_dispatch());
+    let reached = latch.clone();
+    tokio::task::spawn_blocking(move || reached.wait()).await?;
+    let higher_admitted = submit_pending(node, contender).await;
+    tokio::task::spawn_blocking(move || latch.wait()).await?;
+    higher_admitted?;
+    let first = tokio::time::timeout(Duration::from_secs(5), &mut dispatch)
+        .await???
+        .ok_or("GENUINE_HIGHER_RATE_DISPATCH_REQUIRED")?;
+    assert_eq!(
+        first.checked().id,
+        high_id,
+        "ACTUAL_HIGHER_RATE_COHERENT_DISPATCH"
+    );
+    assert!(first.checked().bytes.as_ref() == contender);
+    assert!(node.try_dispatch()?.is_none(), "ONE_ACTIVE_COLLECTOR_SLOT");
+    counters(node, 2, 0, 0);
+    // Explicitly model cancellation before the collector starts: dropping this
+    // unstarted lease has no durable effect; this is not financial cancellation.
+    drop(first);
+    submit_pending(node, contender).await?;
+
+    // Both candidates remain accepted while consensus is paused. Resume drives
+    // the production waiter without another incoming payment or changing age.
+    let before_pause = node.admission.snapshot()?;
+    node.set_ready(false)?;
+    assert!(node.try_dispatch()?.is_none());
+    let resumed = node.clone();
+    let mut waiting = tokio::spawn(async move { resumed.next_admitted().await });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!waiting.is_finished(), "CONSENSUS_PAUSE_RETAINS_CANDIDATES");
+    assert_eq!(before_pause.0, node.admission.snapshot()?.0);
+    assert!(durable_view(&node.writer, identity, low_id, &low_nfs)? == pristine_low);
+    // Mutate authoritative durable state after acceptance, before dequeue.
+    // The lower fee's real local reservation must supersede ordinary fee order.
+    durable_vote(&node.writer, payment, None)?;
+    assert_class(node, payment, low_id, cec_store::WriterAdmissionClass::Duty)?;
+    node.set_ready(true)?;
+    let second = match tokio::time::timeout(Duration::from_secs(5), &mut waiting).await {
+        Ok(joined) => joined??,
+        Err(timeout) => {
+            waiting.abort();
+            let _ = waiting.await;
+            return Err(timeout.into());
+        }
+    };
+    assert_eq!(
+        second.checked().id,
+        low_id,
+        "REAL_QUEUED_DUTY_RECLASSIFICATION_OVERRIDES_HIGHER_FEE"
+    );
+    cancel_durable_reservation(node, second, identity, &low_nfs).await?;
+    counters(node, 3, 0, 0);
+    // Fresh exact acceptance after actual blocking completion continues the
+    // same private reservation and original signed vote.
+    let second = submitted_packet(node, payment).await?;
+    let (installed, gate) = install(node, low_id, low_nfs.clone(), false, false, false, false);
+    let active = collect_at_gate(node, second, &gate).await?;
+    gate.release.notify_one();
+    let outcome = active.finish(Duration::from_secs(30)).await?;
+    assert_eq!(outcome, Ok(()));
+    ordinary_cleanup(node, low_id, outcome);
+    node.admission.idle().await;
+    let low_receipt = node
+        .writer
+        .artifacts(ArtifactKind::Receipt, low_id, 1)?
+        .pop()
+        .ok_or("GENUINE_LOW_RECEIPT_REQUIRED")?;
+    assert!(node.complete_receipt_matches(&low_receipt, payment, low_id));
+    assert_class(
+        node,
+        payment,
+        low_id,
+        cec_store::WriterAdmissionClass::CompleteReceipt,
+    )?;
+    let original_signing = signing(node, low_id, &low_nfs)?;
+    drop(installed);
+    counters(node, 4, 1, 0);
+
+    // A lower-fee exact historical continuation is selected before the still
+    // ordinary higher-fee candidate. Financial-only pause preserves that route.
+    let (installed, gate) = install(node, low_id, low_nfs.clone(), false, false, false, false);
+    gate.financial_pause.store(true, Ordering::Release);
+    let retry = submitted_packet(node, payment).await?;
+    assert_eq!(
+        retry.checked().id,
+        low_id,
+        "COMPLETE_RECEIPT_OVERRIDES_HIGHER_FEE"
+    );
+    let active = collect_at_gate(node, retry, &gate).await?;
+    gate.release.notify_one();
+    let outcome = active.finish(Duration::from_secs(15)).await?;
+    assert_eq!(outcome, Ok(()));
+    ordinary_cleanup(node, low_id, outcome);
+    node.admission.idle().await;
+    assert!(
+        signing(node, low_id, &low_nfs)? == original_signing,
+        "EXACT_RETAINED_RETRY_NO_NEW_SIGNING"
+    );
+    assert!(
+        node.writer
+            .artifacts(ArtifactKind::Receipt, low_id, 8)?
+            .iter()
+            .all(|r| r == &low_receipt)
+    );
+    drop(installed);
+    counters(node, 5, 2, 0);
+
+    let high_lease = node
+        .try_dispatch()?
+        .ok_or("GENUINE_HIGH_COLLECTOR_DISPATCH_REQUIRED")?;
+    assert_eq!(high_lease.checked().id, high_id);
+    let (installed, gate) = install(node, high_id, high_nfs.clone(), false, false, false, false);
+    let active = collect_at_gate(node, high_lease, &gate).await?;
+    gate.release.notify_one();
+    let outcome = active.finish(Duration::from_secs(30)).await?;
+    assert_eq!(outcome, Ok(()));
+    ordinary_cleanup(node, high_id, outcome);
+    node.admission.idle().await;
+    let high_receipt = node
+        .writer
+        .artifacts(ArtifactKind::Receipt, high_id, 1)?
+        .pop()
+        .ok_or("GENUINE_HIGH_RECEIPT_REQUIRED")?;
+    assert!(node.complete_receipt_matches(&high_receipt, contender, high_id));
+    assert_class(
+        node,
+        contender,
+        high_id,
+        cec_store::WriterAdmissionClass::CompleteReceipt,
+    )?;
+    drop(installed);
+    assert!(node.admission.is_empty() && node.failures.lock().unwrap().is_empty());
+    counters(node, 5, 3, 0);
+
+    assert_eq!(node.writer.committed_head()?.height, 0);
+    println!(
+        "S09_GENUINE_DISPATCH_ORDER ordinary_selection={} protected_selection={} fees={},{} invalid_proof=REFUSED retained_retry=EXACT native_finality=NOT_RUN",
+        hex::encode(high_id),
+        hex::encode(low_id),
+        high.fee(),
+        low.fee()
+    );
+    Ok(())
 }
 
 pub(super) async fn run_case(
@@ -420,26 +777,26 @@ pub(super) async fn run_case(
     tx: Id,
     nfs: &[Id],
     identity: &Path,
+    contender: Option<&[u8]>,
 ) -> TestResult {
-    let (networks, nodes, jobs, mut receiver) = networks(template, writers, configs).await?;
+    let (networks, nodes, jobs) = networks(template, writers, configs).await?;
     let node = &nodes[0];
     let result = std::panic::AssertUnwindSafe(async {
+        if let Some(contender) = contender {
+            return run_ordering_case(node, payment, contender, identity).await;
+        }
         let pristine = durable_view(&node.writer, identity, tx, nfs)?;
         // Readiness loss before admission refuses without proof work, DATA,
         // reservations or a collector job. The valid original remains reusable.
-        node.ready.store(false, Ordering::Release);
+        node.set_ready(false).expect("READY_PUBLICATION");
         assert_eq!(
             node.submit_payment(cec_api::encode(payment)).await,
             Err(Code::NotReady)
         );
-        assert!(matches!(
-            receiver.try_recv(),
-            Err(mpsc::error::TryRecvError::Empty)
-        ));
-        assert!(node.collecting.lock().unwrap().is_empty());
+        assert!(node.admission.is_empty());
         assert!(durable_view(&node.writer, identity, tx, nfs)? == pristine);
         counters(node, 0, 0, 0);
-        node.ready.store(true, Ordering::Release);
+        node.set_ready(true).expect("READY_PUBLICATION");
 
         // Schedule only the financial readiness condition; keep consensus up
         // and use the genuine payment and unmodified guarded writer. With no
@@ -450,11 +807,7 @@ pub(super) async fn run_case(
             node.submit_payment(cec_api::encode(payment)).await,
             Err(Code::NotReady)
         );
-        assert!(matches!(
-            receiver.try_recv(),
-            Err(mpsc::error::TryRecvError::Empty)
-        ));
-        assert!(node.collecting.lock().unwrap().is_empty());
+        assert!(node.admission.is_empty());
         assert!(durable_view(&node.writer, identity, tx, nfs)? == pristine);
         counters(node, 0, 0, 0);
         drop(installed);
@@ -472,25 +825,21 @@ pub(super) async fn run_case(
             let _ = submission.await;
             return Err(timeout.into());
         }
-        node.ready.store(false, Ordering::Release);
+        node.set_ready(false).expect("READY_PUBLICATION");
         gate.release.notify_one();
         let submitted = tokio::time::timeout(Duration::from_secs(5), &mut submission).await;
         if submitted.is_err() {
             submission.abort();
         }
         assert_eq!(submitted??, Err(Code::NotReady));
-        assert!(matches!(
-            receiver.try_recv(),
-            Err(mpsc::error::TryRecvError::Empty)
-        ));
-        assert!(node.collecting.lock().unwrap().is_empty());
+        assert!(node.admission.is_empty());
         assert!(durable_view(&node.writer, identity, tx, nfs)? == pristine);
         counters(node, 0, 0, 0);
         drop(installed);
-        node.ready.store(true, Ordering::Release);
+        node.set_ready(true).expect("READY_PUBLICATION");
 
         let (installed, gate) = install(node, tx, nfs.to_vec(), false, false, false, false);
-        let packet = submitted_packet(node, &mut receiver, payment).await?;
+        let packet = submitted_packet(node, payment).await?;
         let active = collect_at_gate(node, packet, &gate).await?;
         // Duplicate admission while this packet remains pending never creates
         // a second queue item or increments the submitted counter.
@@ -505,13 +854,10 @@ pub(super) async fn run_case(
                 .await,
         )
         .into_result()?;
-        assert!(matches!(
-            receiver.try_recv(),
-            Err(mpsc::error::TryRecvError::Empty)
-        ));
+        assert!(node.admission.snapshot()?.1.is_empty());
         counters(node, 1, 0, 0);
-        assert_eq!(node.collecting.lock().unwrap().len(), 1);
-        node.ready.store(false, Ordering::Release);
+        assert_eq!(node.admission.len()?, 1);
+        node.set_ready(false).expect("READY_PUBLICATION");
         gate.release.notify_one();
         let outcome = active.finish(Duration::from_secs(5)).await?;
         assert_eq!(outcome, Err(Code::NotReady));
@@ -533,7 +879,7 @@ pub(super) async fn run_case(
             "PAUSED_HISTORY_UNCHANGED"
         );
         ordinary_cleanup(node, tx, outcome);
-        assert!(node.collecting.lock().unwrap().is_empty());
+        assert!(node.admission.is_empty());
         assert_eq!(
             node.failures.lock().unwrap().get(&tx),
             Some(&Code::NotReady)
@@ -543,11 +889,11 @@ pub(super) async fn run_case(
 
         // An explicit same-packet submission after terminal cleanup owns one
         // new job. This patch adds no automatic requeue or client attempts.
-        node.ready.store(true, Ordering::Release);
+        node.set_ready(true).expect("READY_PUBLICATION");
         let (installed, gate) = install(node, tx, nfs.to_vec(), true, true, false, false);
-        let packet = submitted_packet(node, &mut receiver, payment).await?;
+        let packet = submitted_packet(node, payment).await?;
         let active = collect_at_gate(node, packet, &gate).await?;
-        node.ready.store(false, Ordering::Release);
+        node.set_ready(false).expect("READY_PUBLICATION");
         gate.financial_pause.store(true, Ordering::Release);
         gate.release.notify_one();
         let outcome = active.finish(Duration::from_secs(15)).await?;
@@ -582,9 +928,7 @@ pub(super) async fn run_case(
                 .any(|r| r == &receipt)
         );
         counters(node, 2, 1, 1);
-        assert!(
-            node.collecting.lock().unwrap().is_empty() && node.failures.lock().unwrap().is_empty()
-        );
+        assert!(node.admission.is_empty() && node.failures.lock().unwrap().is_empty());
 
         // Explicit genuine API submission of the retained complete receipt
         // while financial readiness is paused. Then anchor pause and generation-
@@ -605,7 +949,7 @@ pub(super) async fn run_case(
         assert!(!node.complete_receipt_matches(&invalid_signature, payment, tx));
         assert!(!node.complete_receipt_matches(&receipt, payment, [0; 32]));
         assert!(!node.complete_receipt_matches(&receipt, b"different payment", tx));
-        let packet = submitted_packet(node, &mut receiver, payment).await?;
+        let packet = submitted_packet(node, payment).await?;
         let active = collect_at_gate(node, packet, &gate).await?;
         gate.release.notify_one();
         let outcome = active.finish(Duration::from_secs(15)).await?;

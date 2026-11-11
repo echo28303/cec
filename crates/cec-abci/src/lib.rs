@@ -46,3 +46,5 @@ mod s07_terminal_tests;
     feature = "pndr-local-network-candidate"
 ))]
 pub mod pndr_call_metrics;
+#[cfg(test)]
+mod s08_operational_entry_tests;

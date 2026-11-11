@@ -19,6 +19,9 @@ use std::{
 use tendermint_abci::Application;
 use tendermint_proto::v0_38::abci::*;
 
+#[path = "application_operational_entry.rs"]
+mod operational_entry;
+
 #[derive(Clone)]
 pub struct CecApplication {
     #[cfg(not(test))]
@@ -31,6 +34,7 @@ pub struct CecApplication {
     crypto: Arc<cec_crypto::NativeCrypto>,
     handshake_observed: Arc<AtomicBool>,
     native_source: Option<Arc<FinalizedNativeSource>>,
+    operational_projection: Option<Arc<operational_entry::ProjectionFile>>,
     optional_selection: Option<(u64, u128)>,
 }
 
@@ -77,6 +81,11 @@ impl TestApplicationWriter {
     }
     fn committed_head(&self) -> Result<cec_store::CommittedHead, cec_store::StoreError> {
         self.durable().committed_head()
+    }
+    fn native_authority_projection(
+        &self,
+    ) -> Result<cec_store::NativeAuthorityProjection, cec_store::StoreError> {
+        self.durable().native_authority_projection()
     }
     fn checkpoint_record(
         &self,
@@ -383,6 +392,19 @@ impl CecApplication {
         }
         Self::new_dpos_native(writer, genesis, engine_genesis, engine_rpc)
     }
+    /// Only the exact closed native-entry genesis and pinned local evidence
+    /// source may construct this application.
+    pub fn new_dpos_operational_entry(
+        writer: Arc<DurableWriter>,
+        genesis: Arc<ApplicationGenesis>,
+        engine_genesis: &Path,
+        engine_rpc: &str,
+    ) -> Result<Self, cec_store::StoreError> {
+        if !genesis.ledger().descriptor().dpos_operational_entry() {
+            return Err(cec_store::StoreError::Configuration);
+        }
+        Self::new_dpos_native(writer, genesis, engine_genesis, engine_rpc)
+    }
     fn new_dpos_native(
         writer: Arc<DurableWriter>,
         genesis: Arc<ApplicationGenesis>,
@@ -466,6 +488,21 @@ impl CecApplication {
     ) -> Result<Self, cec_store::StoreError> {
         let s07_evidence_only =
             cfg!(test) && s07_evidence_only && genesis.ledger().descriptor().dpos_s07_core();
+        let operational_projection = if genesis.ledger().descriptor().dpos_operational_entry() {
+            let source = native_source
+                .as_ref()
+                .filter(|source| {
+                    source.helper.operational_entry()
+                        && genesis.ledger().evidence_rpc_matches(&source.rpc)
+                        && !genesis.ledger().descriptor().network_admission_allowed()
+                })
+                .ok_or(cec_store::StoreError::Configuration)?;
+            Some(Arc::new(operational_entry::ProjectionFile::open(
+                &source.engine_genesis,
+            )?))
+        } else {
+            None
+        };
         if let Some(staking) = genesis.ledger().staking() {
             // Each supported local profile retains its own authorization.
             let profile = staking.config().local_profile;
@@ -486,15 +523,18 @@ impl CecApplication {
                 && profile != cec_core::pndr_s28_capacity::DposP10Local::identity()
                 && profile != cec_core::pndr_s28_capacity::DposP11Local::identity())
                 && !s07_evidence_only
+                && operational_projection.is_none()
                 || native_source.is_none()
             {
                 return Err(cec_store::StoreError::Configuration);
             }
         }
-        // The explicit evaluation genesis factory authorizes offline replay,
-        // never a live ABCI application. Refuse before consulting its writer or
-        // creating proposal caches and any reachable actionable callbacks.
-        if !genesis.ledger().descriptor().network_admission_allowed() && !s07_evidence_only {
+        // An offline genesis cannot select a live application. Operational
+        // entry requires its separate exact loader and bound local RPC.
+        if !genesis.ledger().descriptor().network_admission_allowed()
+            && !s07_evidence_only
+            && operational_projection.is_none()
+        {
             return Err(cec_store::StoreError::Configuration);
         }
         let snapshot = writer.snapshot()?;
@@ -510,7 +550,7 @@ impl CecApplication {
             return Err(cec_store::StoreError::Configuration);
         }
         let crypto = writer.crypto();
-        Ok(Self {
+        let application = Self {
             #[cfg(not(test))]
             writer,
             #[cfg(test)]
@@ -521,8 +561,11 @@ impl CecApplication {
             crypto,
             handshake_observed: Arc::new(AtomicBool::new(false)),
             native_source,
+            operational_projection,
             optional_selection: None,
-        })
+        };
+        application.publish_operational_projection()?;
+        Ok(application)
     }
 
     /// Only the test binary exposes this public-history callback fixture.
@@ -550,6 +593,7 @@ impl CecApplication {
             crypto,
             handshake_observed: Arc::new(AtomicBool::new(false)),
             native_source: None,
+            operational_projection: None,
             optional_selection: None,
         })
     }
@@ -559,6 +603,35 @@ impl CecApplication {
     /// owned engine identity, chain, committed height and application hash.
     pub fn handshake_observed(&self) -> bool {
         self.handshake_observed.load(Ordering::Acquire)
+    }
+
+    fn publish_operational_projection(&self) -> Result<(), cec_store::StoreError> {
+        if let Some(file) = &self.operational_projection {
+            file.publish(&self.genesis, &self.writer.native_authority_projection()?)?;
+        }
+        Ok(())
+    }
+
+    /// Keep the historical component profiles closed and admit only the
+    /// canonical framed rotation type on the separately selected P6 profile.
+    fn allows_native_entries(&self, ledger: &Ledger, txs: &[prost::bytes::Bytes]) -> bool {
+        if self.operational_projection.is_some() {
+            return txs.len() <= 1 && txs.iter().all(|tx| operational_entry::framed_rotation(tx));
+        }
+        txs.is_empty()
+            || (!ledger.descriptor().dpos_reward_only() && !ledger.descriptor().dpos_s07_core())
+    }
+
+    fn rotation_conflicts_with_proposed_evidence(
+        &self,
+        ledger: &Ledger,
+        misbehavior: &[Misbehavior],
+    ) -> bool {
+        self.operational_projection.is_some()
+            && !misbehavior.is_empty()
+            && ledger
+                .staking()
+                .is_none_or(|state| state.rotation_receipt().is_none())
     }
 
     fn snapshot(&self) -> Ledger {
@@ -599,7 +672,12 @@ impl Application for CecApplication {
                 0
             });
         let snapshot = self.snapshot();
-        if snapshot.descriptor().dpos_reward_only() || snapshot.descriptor().dpos_s07_core() {
+        if !self.allows_native_entries(&snapshot, std::slice::from_ref(&request.tx))
+            || (self.operational_projection.is_some()
+                && snapshot
+                    .staking()
+                    .is_some_and(|state| state.terminal_halt().is_some()))
+        {
             return ResponseCheckTx {
                 code: 1,
                 ..Default::default()
@@ -614,6 +692,17 @@ impl Application for CecApplication {
             &request.tx,
         );
         let code = match result {
+            Ok(entry)
+                if self.operational_projection.is_some()
+                    && snapshot
+                        .staking()
+                        .and_then(|state| state.rotation_receipt())
+                        .is_some_and(|receipt| {
+                            receipt.request.identity().ok() != Some(entry.entry_id())
+                        }) =>
+            {
+                1
+            }
             Ok(_) => 0,
             Err(error) => {
                 reject_or_stop(&error);
@@ -648,6 +737,35 @@ impl Application for CecApplication {
         ));
         crate::callback_metrics::native_prepare_limit(request.max_tx_bytes);
         let limits = snapshot.descriptor().limits();
+        if self.operational_projection.is_some() {
+            // A fresh request can wait for the actual evidence to be finalized
+            // and reflected in committed eligibility. Do not predict verdicts
+            // from provisional native misbehavior metadata.
+            if self.rotation_conflicts_with_proposed_evidence(&snapshot, &request.misbehavior) {
+                return ResponsePrepareProposal::default();
+            }
+            // One bounded admin action. If a valid signature no longer has
+            // state eligibility, propose empty instead of aborting consensus.
+            for tx in request
+                .txs
+                .into_iter()
+                .take(limits.max_checkpoint_transactions.saturating_mul(4))
+            {
+                if limits.max_checkpoint_transactions == 0
+                    || tx.len() > limits.max_checkpoint_bytes
+                    || !operational_entry::framed_rotation(&tx)
+                    || native_transaction_size(tx.len())
+                        .is_none_or(|size| size as u128 > request.max_tx_bytes as u128)
+                {
+                    continue;
+                }
+                match snapshot.validate_operational_entry_rotation(&self.crypto, context, &tx) {
+                    Ok(()) => return ResponsePrepareProposal { txs: vec![tx] },
+                    Err(error) => reject_or_stop(&error),
+                }
+            }
+            return ResponsePrepareProposal::default();
+        }
         let crypto = self.crypto.clone();
         let mut offered =
             if snapshot.descriptor().dpos_reward_only() || snapshot.descriptor().dpos_s07_core() {
@@ -858,8 +976,9 @@ impl Application for CecApplication {
                 status: response_process_proposal::ProposalStatus::Reject as i32,
             };
         }
-        if (snapshot.descriptor().dpos_reward_only() || snapshot.descriptor().dpos_s07_core())
-            && !request.txs.is_empty()
+        if !self.allows_native_entries(&snapshot, &request.txs)
+            || (!request.txs.is_empty()
+                && self.rotation_conflicts_with_proposed_evidence(&snapshot, &request.misbehavior))
         {
             return ResponseProcessProposal {
                 status: response_process_proposal::ProposalStatus::Reject as i32,
@@ -879,6 +998,23 @@ impl Application for CecApplication {
                         status: response_process_proposal::ProposalStatus::Reject as i32,
                     };
                 };
+                if self.operational_projection.is_some() && !request.txs.is_empty() {
+                    let result = snapshot.validate_operational_entry_rotation(
+                        &self.crypto,
+                        context,
+                        &request.txs[0],
+                    );
+                    if let Err(error) = &result {
+                        reject_or_stop(error);
+                    }
+                    return ResponseProcessProposal {
+                        status: if result.is_ok() {
+                            response_process_proposal::ProposalStatus::Accept
+                        } else {
+                            response_process_proposal::ProposalStatus::Reject
+                        } as i32,
+                    };
+                }
                 let cached = snapshot.staking().is_none()
                     && require(
                         self.candidates
@@ -934,9 +1070,7 @@ impl Application for CecApplication {
         {
             require::<()>(Err("HALTED_NO_ELIGIBLE_VALIDATORS"));
         }
-        if (snapshot.descriptor().dpos_reward_only() || snapshot.descriptor().dpos_s07_core())
-            && !request.txs.is_empty()
-        {
+        if !self.allows_native_entries(&snapshot, &request.txs) {
             require::<()>(Err("DPOS_P3_CLIENT_ADMISSION_CLOSED"));
         }
         let block_hash: Id = require(
@@ -1091,14 +1225,18 @@ impl Application for CecApplication {
 
     fn commit(&self) -> ResponseCommit {
         let _span = crate::callback_metrics::Span::new(5);
-        let selected = *require(
+        let selected = require(
             self.selected_commit
                 .lock()
                 .map_err(|_| "ABCI lifecycle lock poisoned"),
         );
         let (height, input_hash, optional) =
-            require(selected.ok_or("Commit without selected FinalizeBlock"));
+            require((*selected).ok_or("Commit without selected FinalizeBlock"));
         require(self.writer.commit_checkpoint(height, input_hash));
+        // Publish only after writer activation. The lifecycle lock keeps two
+        // Commit callbacks from writing projections in the reverse order.
+        require(self.publish_operational_projection());
+        drop(selected);
         if optional {
             require(self.writer.close_nam_s10_fee_window(height));
         }

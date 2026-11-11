@@ -897,7 +897,8 @@ pub(crate) fn current_status_observation(value: &Value) -> bool {
                     "locked",
                 ],
             ) && hashes(claim, &["claim", "pool"])
-                && numbers(claim, &["units", "effective_height"])
+                && private_quantity::deserialize(&claim["units"]).is_ok()
+                && numbers(claim, &["effective_height"])
                 && claim["class"]
                     .as_u64()
                     .is_some_and(|class| (1..=13).contains(&class))
@@ -905,7 +906,8 @@ pub(crate) fn current_status_observation(value: &Value) -> bool {
                 && rows(&claim["exposures"], |exposure| {
                     fields(exposure, &["history", "basis", "accounted", "paid", "debt"])
                         && hash(&exposure["history"])
-                        && numbers(exposure, &["basis", "accounted", "paid", "debt"])
+                        && private_quantity::deserialize(&exposure["basis"]).is_ok()
+                        && numbers(exposure, &["accounted", "paid", "debt"])
                 })
         })
         && rows(&value["plans"], |plan| {

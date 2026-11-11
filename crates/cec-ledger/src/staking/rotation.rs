@@ -7,6 +7,14 @@ pub fn rotation_profile() -> Id {
     digest(b"CEC/DPoS/S08-rotation/development/v1", &[&s07_profile(),
         b"one-original-admin-and-new-key-pop;sequence1;bounded-five-used-native-keys;stable-original-four-financial-slots;routine-H+2;actual-successor-E;historical-offense-key;LastCommit-height-lag;M01-PR01-H;five-block-epochs;scripted-offline-S07-one-second-fixture"])
 }
+/// Cadence authenticated by the isolated operational-entry semantic profile.
+pub const OPERATIONAL_ENTRY_BLOCK_INTERVAL_MS: u64 = 12_000;
+
+pub fn operational_entry_profile() -> Id {
+    digest(b"CEC/DPoS/S08-operational-entry/local/v1", &[&s07_profile(),
+        b"one-original-operator-routine-rotation;sequence1;five-native-keys;original-four-financial-slots;M01-PR01-H;guarded-same-slot-entry;12000ms;five-block-epochs;skip-timeout-commit-false"])
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RotationReceipt {
     pub request: Rotate,
@@ -47,7 +55,7 @@ impl State {
         expected: Context,
         financial_keys: &[Id],
     ) -> Result<CheckedRotate> {
-        if !self.config.rotation() || expected.state_binding != self.binding {
+        if !self.config.rotation_history() || expected.state_binding != self.binding {
             return Err(Reject::Authorization);
         }
         let registration = &self
@@ -75,7 +83,7 @@ impl State {
         operation: u32,
     ) -> Result<()> {
         let request = checked.request();
-        if !self.config.rotation()
+        if !self.config.rotation_history()
             || self.in_progress.is_none()
             || request.context.state_binding != self.binding
         {
@@ -196,7 +204,7 @@ impl State {
         let Some(r) = &self.rotation else {
             return Ok(());
         };
-        if !self.config.rotation() || self.retirement.is_some() {
+        if !self.config.rotation_history() || self.retirement.is_some() {
             return Err(Reject::State);
         }
         self.check_rotation(&r.request, r.request.context, &[])?;
