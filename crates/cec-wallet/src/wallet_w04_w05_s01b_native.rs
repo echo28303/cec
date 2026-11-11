@@ -707,6 +707,12 @@ impl ServiceProcess {
                 "/",
                 "--proc",
                 "/proc",
+                "--dev-bind",
+                "/dev/null",
+                "/dev/null",
+                "--dev-bind",
+                "/dev/urandom",
+                "/dev/urandom",
                 "--tmpfs",
             ]);
             sandbox
