@@ -222,7 +222,7 @@ impl Run {
             "schema":"cec-swaps-s08-operational-extension-pin-v1",
             "clock":pin(&self.root.join("s08-operational-extension-started.json"))?,
             "query":pin(&query_path)?,"permit":pin(&self.root.join("s08-operational-extension-permit.json"))?,
-            "execution_selection":pin(&self.root.join("s08-operational-extension-selection-r2.json"))?,
+            "execution_selection":pin(&self.root.join("s08-operational-extension-selection-r3.json"))?,
             "predecessor_used":pin(&before_used)?}),
         )?;
         self.c2_continue_mode(target, None, Some(query))

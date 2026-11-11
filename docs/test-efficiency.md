@@ -296,7 +296,7 @@ python3 scripts/swaps-s08.py resume-operational-extension --root "$S08_ROOT"
 Run the publisher once: it creates the fixed private permit with O_EXCL and
 fsync. For an existing permit, use the verify command; overwrite is refused.
 The frozen enrolled primary verifier has its own 4096-history bound. The exact
-extension therefore requires a typed `s08-operational-extension-reader-adoption-r2.json`
+extension therefore requires a typed `s08-operational-extension-reader-adoption-r3.json`
 record pinned by the roles metadata. Existing standing completion authorization
 and the approved operational envelope authorize this reader implementation update;
 no new owner reply or allowance is implied. The original enrolled verifier identity,
@@ -326,3 +326,8 @@ Only the typed adoption path runs the two isolated audits concurrently under the
 same absolute deadline and accepts their equal successful results. The single
 prospective clock filename and financial capability remain unchanged and unused
 until the required checks finish.
+
+The subsequent offline SDK profile check caught a missing supplemental-verifier
+addition in its retained-role allowlist. Revision `-r3` fixes that check against
+the actual eleven-role retained layout and keeps all prior metadata and failed
+captures. It uses the same still-unused clock and one-use financial capability.
