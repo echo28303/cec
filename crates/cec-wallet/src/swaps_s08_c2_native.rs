@@ -1073,7 +1073,7 @@ impl Run {
                     "S08_OPERATIONAL_CONTINUE_LIVE",
                 )?;
                 let raw = read(
-                    &self.root.join("s08-operational-extension-started.json"),
+                    &self.root.join("s08-operational-extension-started-r4.json"),
                     16384,
                 )?;
                 (

@@ -14,7 +14,12 @@
 //! a native header. Both native file shapes remain current upstream contracts;
 //! neither is a CEC response representation. Old manifests refuse explicitly.
 //!
-//! Rows are exactly the dense interval 1..=archived_height (at most 4096).
+//! Rows are exactly the dense interval 1..=archived_height (at most 4096 by
+//! default). An optional `operational_extension_hex` in the same SHA-pinned
+//! manifest must decode to the exact approved S08 permit before accepting its
+//! 4608 bound. Every extended row retains the original chain ID, and H3826 must
+//! match the permit's block, previous app hash and post-state anchor. This is
+//! historical DATA selection, never a clock or native effect authorization.
 //! Exact public JSON bytes reside beside the manifest as `block-1.json` and
 //! `commit-1.json`, etc., using canonical decimal heights. No path comes from
 //! manifest data. Files, including the manifest, are owned regular mode0400,
@@ -60,6 +65,8 @@ enum Manifest {
         checkpoints: Vec<Entry>,
         #[serde(default)]
         native_validators: Vec<NativeValidatorsEntry>,
+        #[serde(default)]
+        operational_extension_hex: Option<String>,
     },
 }
 #[derive(Clone, Copy, Deserialize)]
@@ -345,6 +352,56 @@ fn validator_data(raw: &[u8], height: u64) -> Result<Value> {
 fn digest(raw: &[u8]) -> [u8; 32] {
     Sha256::digest(raw).into()
 }
+fn operational_extension(
+    raw: Option<String>,
+) -> Result<Option<cec_core::pndr_swaps_s08_extension::VerifiedOperationalExtension>> {
+    raw.map(|encoded| {
+        if encoded.len() > 2 * cec_core::pndr_swaps_s08_extension::MAX_PERMIT_BYTES {
+            return Err(Code::Malformed);
+        }
+        let bytes = hex::decode(encoded).map_err(|_| Code::Malformed)?;
+        cec_core::pndr_swaps_s08_extension::VerifiedOperationalExtension::verify(&bytes)
+            .map_err(|_| Code::InvalidProof)
+    })
+    .transpose()
+}
+fn archive_hash(value: &Value) -> Result<[u8; 32]> {
+    let encoded = value.as_str().ok_or(Code::Malformed)?;
+    if encoded.len() != 64 {
+        return Err(Code::Malformed);
+    }
+    hex::decode(encoded)
+        .map_err(|_| Code::Malformed)?
+        .try_into()
+        .map_err(|_| Code::Malformed)
+}
+fn check_operational_checkpoint(
+    extension: &cec_core::pndr_swaps_s08_extension::VerifiedOperationalExtension,
+    block: &[u8],
+    height: u64,
+    replay: &Replay,
+) -> Result<()> {
+    let value: Value = serde_json::from_slice(block).map_err(|_| Code::Malformed)?;
+    let result = value.get("result").unwrap_or(&value);
+    let header = &result["block"]["header"];
+    let chain = format!(
+        "cec0-{}",
+        &hex::encode(extension.original_context().config)[..40]
+    );
+    if header["chain_id"].as_str() != Some(chain.as_str()) {
+        return Err(Code::InvalidProof);
+    }
+    let anchor = extension.anchor();
+    if height == anchor.height
+        && (archive_hash(&result["block_id"]["hash"])? != anchor.block_hash
+            || archive_hash(&header["app_hash"])? != anchor.header_app_hash
+            || replay.engine_block_hash != anchor.block_hash
+            || replay.state_hash != anchor.state_hash)
+    {
+        return Err(Code::InvalidProof);
+    }
+    Ok(())
+}
 /// Load only the exact caller-pinned public archive; never opens wallet/provider data.
 pub fn corpus(manifest_path: &Path, manifest_sha256: &[u8; 32]) -> Result<Corpus> {
     let owner = uid()?;
@@ -358,8 +415,18 @@ pub fn corpus(manifest_path: &Path, manifest_sha256: &[u8; 32]) -> Result<Corpus
         archived_height,
         checkpoints: entries,
         native_validators: validator_entries,
+        operational_extension_hex,
     } = manifest;
-    if !(1..=MAX_HEIGHT).contains(&archived_height) || entries.len() != archived_height as usize {
+    let extension = operational_extension(operational_extension_hex)?;
+    let maximum = extension
+        .as_ref()
+        .map_or(MAX_HEIGHT, |e| e.max_native_height());
+    if !(1..=maximum).contains(&archived_height)
+        || extension
+            .as_ref()
+            .is_some_and(|e| archived_height < e.anchor().height)
+        || entries.len() != archived_height as usize
+    {
         return Err(Code::Malformed);
     }
     let root = manifest_path.parent().ok_or(Code::Malformed)?;
@@ -404,11 +471,15 @@ pub fn corpus(manifest_path: &Path, manifest_sha256: &[u8; 32]) -> Result<Corpus
         if let Some(height) = required_validator_height(&block, row.height)? {
             required_validators.insert(height);
         }
+        let replay = row.replay.checked()?;
+        if let Some(extension) = &extension {
+            check_operational_checkpoint(extension, &block, row.height, &replay)?;
+        }
         checkpoints.push(Checkpoint {
             height: row.height,
             block: block.into(),
             commit: commit.into(),
-            replay: row.replay.checked()?,
+            replay,
         });
     }
     let mut native_validators = BTreeMap::new();
@@ -666,6 +737,132 @@ mod tests {
             ServerResponse::Checkpoints { result, .. } => result,
             _ => panic!("checkpoint operation must return binary"),
         }
+    }
+
+    #[test]
+    fn s08_operational_archive_bound_requires_exact_permit_and_original_anchor() {
+        use cec_core::pndr_swaps_s08_extension::{
+            VerifiedOperationalExtension, approved_permit_bytes,
+        };
+        let permit_raw = approved_permit_bytes().unwrap();
+        let permit = VerifiedOperationalExtension::verify(&permit_raw).unwrap();
+        let mut f = Fixture::new();
+        let chain = format!(
+            "cec0-{}",
+            &hex::encode(permit.original_context().config)[..40]
+        );
+        let anchor = permit.anchor();
+        let mut entries = Vec::new();
+        // Public-envelope component DATA with the genuine strict permit. These
+        // SHA-pinned synthetic headers do not establish native signatures,
+        // inclusion, activated staking state or financial authority.
+        for height in 1..=permit.max_native_height() {
+            let hash = if height == anchor.height {
+                anchor.block_hash
+            } else {
+                digest(&height.to_le_bytes())
+            };
+            let app = if height == anchor.height {
+                anchor.header_app_hash
+            } else {
+                [4; 32]
+            };
+            let state = if height == anchor.height {
+                anchor.state_hash
+            } else {
+                [1; 32]
+            };
+            let block = serde_json::to_vec(&json!({"jsonrpc":"2.0","id":1,"result":{"block_id":{"hash":hex::encode_upper(hash)},"block":{"header":{"height":height.to_string(),"chain_id":chain,"app_hash":hex::encode_upper(app)}}}})).unwrap();
+            let commit = serde_json::to_vec(&json!({"jsonrpc":"2.0","id":1,"result":{"signed_header":{"header":{"height":height.to_string()},"commit":{"height":height.to_string()}},"canonical":true}})).unwrap();
+            for (kind, bytes) in [("block", &block), ("commit", &commit)] {
+                let path = f.root.join(format!("{kind}-{height}.json"));
+                if path.exists() {
+                    fs::remove_file(&path).unwrap();
+                }
+                Fixture::put(&path, bytes);
+            }
+            entries.push(json!({"height":height,"block_sha256":hex::encode(digest(&block)),"block_bytes":block.len(),"commit_sha256":hex::encode(digest(&commit)),"commit_bytes":commit.len(),"replay":{"state_hash_hex":hex::encode(state),"root_hex":"02".repeat(32),"tree_size":height,"engine_block_hash_hex":hex::encode(hash)}}));
+        }
+        f.manifest["checkpoints"] = entries.into();
+        f.manifest["archived_height"] = permit.max_native_height().into();
+        f.manifest["operational_extension_hex"] = hex::encode(&permit_raw).into();
+        let loaded = f.load().unwrap();
+        assert_eq!(loaded.archived_height(), 4608);
+        for height in [4097, 4608] {
+            assert_eq!(
+                page(loaded.handle(Request::GetCheckpoint { height }))
+                    .unwrap()
+                    .checkpoints[0]
+                    .height,
+                height
+            );
+        }
+        assert_eq!(
+            page(loaded.handle(Request::GetCheckpoint { height: 4609 })),
+            Err(Code::NotFound)
+        );
+        // Both admitted native file carriers use the identical context join.
+        let row = &loaded.checkpoints[(anchor.height - 1) as usize];
+        let rpc: Value = serde_json::from_slice(&row.block).unwrap();
+        check_operational_checkpoint(
+            &permit,
+            &serde_json::to_vec(&rpc["result"]).unwrap(),
+            anchor.height,
+            &row.replay,
+        )
+        .unwrap();
+        f.manifest["archived_height"] = 4609.into();
+        assert!(matches!(f.load(), Err(Code::Malformed)));
+        f.manifest["archived_height"] = 4608.into();
+        let encoded = f
+            .manifest
+            .as_object_mut()
+            .unwrap()
+            .remove("operational_extension_hex")
+            .unwrap();
+        assert!(matches!(f.load(), Err(Code::Malformed)));
+        f.manifest["operational_extension_hex"] = encoded.clone();
+        let mut crossed: Value = serde_json::from_slice(&permit_raw).unwrap();
+        crossed["bounds"]["max_total_handovers"] = 15.into();
+        f.manifest["operational_extension_hex"] =
+            hex::encode(cec_core::cj::encode(&crossed).unwrap()).into();
+        assert!(matches!(f.load(), Err(Code::InvalidProof)));
+        f.manifest["operational_extension_hex"] = encoded;
+        let index = (anchor.height - 1) as usize;
+        let state = f.manifest["checkpoints"][index]["replay"]["state_hash_hex"].clone();
+        f.manifest["checkpoints"][index]["replay"]["state_hash_hex"] = "01".repeat(32).into();
+        assert!(matches!(f.load(), Err(Code::InvalidProof)));
+        f.manifest["checkpoints"][index]["replay"]["state_hash_hex"] = state;
+        let path = f.root.join("block-1.json");
+        let original = fs::read(&path).unwrap();
+        let mut block: Value = serde_json::from_slice(&original).unwrap();
+        block["result"]["block"]["header"]["chain_id"] = "cec0-crossed".into();
+        let crossed = serde_json::to_vec(&block).unwrap();
+        fs::remove_file(&path).unwrap();
+        Fixture::put(&path, &crossed);
+        f.manifest["checkpoints"][0]["block_sha256"] = hex::encode(digest(&crossed)).into();
+        f.manifest["checkpoints"][0]["block_bytes"] = crossed.len().into();
+        assert!(matches!(f.load(), Err(Code::InvalidProof)));
+        fs::remove_file(&path).unwrap();
+        Fixture::put(&path, &original);
+        f.manifest["checkpoints"][0]["block_sha256"] = hex::encode(digest(&original)).into();
+        f.manifest["checkpoints"][0]["block_bytes"] = original.len().into();
+        f.manifest
+            .as_object_mut()
+            .unwrap()
+            .remove("operational_extension_hex");
+        f.manifest["archived_height"] = (MAX_HEIGHT + 1).into();
+        f.manifest["checkpoints"]
+            .as_array_mut()
+            .unwrap()
+            .truncate((MAX_HEIGHT + 1) as usize);
+        assert!(matches!(f.load(), Err(Code::Malformed)));
+        f.manifest["archived_height"] = MAX_HEIGHT.into();
+        f.manifest["checkpoints"]
+            .as_array_mut()
+            .unwrap()
+            .truncate(MAX_HEIGHT as usize);
+        assert_eq!(f.load().unwrap().archived_height(), MAX_HEIGHT);
     }
 
     #[test]

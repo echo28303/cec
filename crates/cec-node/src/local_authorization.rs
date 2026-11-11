@@ -398,8 +398,8 @@ pub(crate) fn operational_launch(
         return Ok(None);
     };
     let root = extension_root(config)?;
-    let selection_path = root.join("s08-operational-extension-selection-r3.json");
-    let clock_path = root.join("s08-operational-extension-started.json");
+    let selection_path = root.join("s08-operational-extension-selection-r4.json");
+    let clock_path = root.join("s08-operational-extension-started-r4.json");
     selected_path(S08_EXTENSION_SELECTION_ENV, &selection_path)?;
     selected_path(S08_EXTENSION_CLOCK_ENV, &clock_path)?;
     let selection_raw = super::runtime::private(&selection_path, 1048576)?;

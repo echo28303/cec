@@ -36,18 +36,27 @@ need, read, save, exact, sha, private_dir = base.need, base.read, base.save, bas
 ROOT = C/'.local/CEC-SWAPS/S08/r2'
 previous.ROOT = ROOT
 OPERATIONAL_PERMIT = 's08-operational-extension-permit.json'
-OPERATIONAL_SELECTION = 's08-operational-extension-selection-r3.json'
-OPERATIONAL_CLOCK = 's08-operational-extension-started.json'
-OPERATIONAL_ROLES = 's08-operational-extension-roles-r3.json'
-OPERATIONAL_STOPPED = 's08-operational-extension-stopped-state-r3.json'
+OPERATIONAL_SELECTION = 's08-operational-extension-selection-r4.json'
+OPERATIONAL_CLOCK = 's08-operational-extension-started-r4.json'
+OPERATIONAL_ROLES = 's08-operational-extension-roles-r4.json'
+OPERATIONAL_STOPPED = 's08-operational-extension-stopped-state-r4.json'
 OPERATIONAL_DECISION = 'protected-claim-operational-extension-owner-decision.json'
 OPERATIONAL_QUERY = 's08-operational-extension-query.json'
-OPERATIONAL_READER_ADOPTION = 's08-operational-extension-reader-adoption-r3.json'
+OPERATIONAL_HOST_CORRECTION = 's08-operational-extension-host-startup-correction.json'
+OPERATIONAL_HOST_USED = 's08-operational-extension-host-startup-correction.used'
+OPERATIONAL_HOST_FAILURE = 's08-operational-extension-host-startup-failure.json'
+OPERATIONAL_READER_ADOPTION = 's08-operational-extension-reader-adoption-r4.json'
+OPERATIONAL_TIME_OWNER = 'protected-claim-operational-extension-time-owner-decision-r4.json'
+OPERATIONAL_PRIOR_SELECTION = 's08-operational-extension-selection-r3.json'
+OPERATIONAL_PRIOR_CLOCK = 's08-operational-extension-started.json'
+OPERATIONAL_PRIOR_SELECTION_SHA = '919d9e545c0609f8864bdfb7e9a0f345c87f44dc86a9962886b5f0ff183147d6'
+OPERATIONAL_PRIOR_CLOCK_SHA = 'f70d728a7384343ff532d6d25811ff986b1c5b339594dedf0a372846c69758ab'
+OPERATIONAL_FAILURE_SHA = '1cede8b8a420388662079cef8e92c308714fe0d24424dcc15a79edc4224a99f9'
 OPERATIONAL_OWNER_SHA = '0f4c532d8615eea6af51e1f548c61afda415a5b58e4d3ed2f5e3538d5fb73bc8'
 OPERATIONAL_PERMIT_SHA = '2a8a92617a63b14e6e2a06c49b244b5a650ade21f7a624d751b2ec46058e3138'
 OPERATIONAL_PERMIT_DIGEST = '4357a8f705d7330ea7a85ceaa8966cd91d0db139ed829b1d4800347248e5735a'
 OPERATIONAL_ENVS = ('CEC_SWAPS_S08_OPERATIONAL_EXTENSION','CEC_SWAPS_S08_OPERATIONAL_EXTENSION_SELECTION','CEC_SWAPS_S08_OPERATIONAL_EXTENSION_CLOCK')
-OPERATIONAL_MUTABLE_ROLES = {'node','generator','wallet_test','wallet','supplemental_verifier','provider','current_discovery'}
+OPERATIONAL_MUTABLE_ROLES = {'node','generator','wallet_test','wallet','supplemental_verifier','provider','current_discovery','history'}
 
 
 _OPERATIONAL_EXTENSION_VERIFIED = object()
@@ -152,7 +161,7 @@ def operational_roles(value,check_builds=False):
     need(set(roles) == set(previous)|{'node','generator'}
          and roles['verifier']['sha256_hex'] == C1_PRIMARY_SHA
          and roles['provider'] == roles['current_discovery']
-         and all(roles[name] != previous[name] for name in ('provider','current_discovery'))
+         and all(roles[name] != previous[name] for name in ('provider','current_discovery','history'))
          and all(roles[name] == previous[name] for name in previous if name not in OPERATIONAL_MUTABLE_ROLES),
          'S08_OPERATIONAL_UNAFFECTED_ROLE_PINS')
     for row in roles.values():
@@ -160,6 +169,7 @@ def operational_roles(value,check_builds=False):
         need(path.stat().st_mode & 0o111 and not path.stat().st_mode & 0o222,'S08_OPERATIONAL_IMMUTABLE_EXECUTABLE')
     metadata=value.get('_build_metadata')
     need(isinstance(metadata,dict) and metadata,'S08_OPERATIONAL_BUILD_METADATA')
+    host=operational_host_execution(metadata,roles)
     operational_reader_adoption(metadata,roles)
     if check_builds:
         artifacts=module('s08_operational_artifacts',C/'scripts/cec_artifacts.py');store=artifacts.Store(create=False)
@@ -170,7 +180,8 @@ def operational_roles(value,check_builds=False):
         actual={name:row['sha256'] for build in (runtime,workers,supplemental) for name,row in build['roles'].items()}
         need(all(roles[name] == dict(path=str(store.object(actual[name])),sha256_hex=actual[name]) for name in roles)
              and all(actual[name] == digest for name,digest in metadata['selected_role_sha256'].items())
-             and OPERATIONAL_MUTABLE_ROLES <= set(metadata['selected_role_sha256'])
+             and OPERATIONAL_MUTABLE_ROLES|{'driver'} <= set(metadata['selected_role_sha256'])
+             and host['driver']==dict(path=str(store.object(actual['driver'])),sha256_hex=actual['driver'])
              and metadata['compiled_contents_equal_committed_head'] == _operational_source_head(),
              'S08_OPERATIONAL_ACTUAL_COMPILED_ROLE_PINS')
         for label,required in (('sdk_compiled_source',{'crates/cec-wallet/src/nam_payments_native.rs','crates/cec-core/src/pndr_swaps_s08_extension.rs'}),
@@ -187,8 +198,47 @@ def operational_roles(value,check_builds=False):
                          and not (C/name).is_symlink() and sha(C/name) == digest for name,digest in files.items()),
                  'S08_OPERATIONAL_COMPILED_SOURCE_CONTENTS')
         for name,row in runtime['provenance']['source_files'].items():
-            need(sha(C/name) == row['sha256'],'S08_OPERATIONAL_CURRENT_SOURCE_PROVENANCE')
+            need(sha(C/name)==row['sha256'],'S08_OPERATIONAL_CURRENT_SOURCE_PROVENANCE')
     return roles
+
+
+def operational_host_execution(metadata,roles):
+    host=metadata.get('host_execution')
+    need(type(host) is dict and set(host)=={'driver','generator','source_head','driver_source_sha256'}
+         and host['generator']==roles['generator'] and host['source_head']==metadata['compiled_contents_equal_committed_head']==_operational_source_head()
+         and host['driver_source_sha256']==host['driver']['sha256_hex']==sha(C/'scripts/cec-lab'),
+         'S08_OPERATIONAL_QUALIFIED_HOST_EXECUTION')
+    for name in ('driver','generator'):
+        path=_operational_pin(host[name])
+        need(path.stat().st_mode&0o111 and not path.stat().st_mode&0o222,'S08_OPERATIONAL_IMMUTABLE_HOST_EXECUTABLE')
+    return host
+
+
+def operational_time_owner():
+    path=ROOT/OPERATIONAL_TIME_OWNER
+    need(path.is_file() and not path.is_symlink() and path.resolve()==path,'S08_OPERATIONAL_NEW_TIME_APPROVAL_REQUIRED')
+    info=path.stat()
+    need(info.st_uid==os.getuid() and not info.st_mode&0o077 and 0<info.st_size<=131072,'S08_OPERATIONAL_PRIVATE_TIME_APPROVAL')
+    def pairs(items):
+        result={}
+        for key,value in items:
+            need(key not in result,'S08_OPERATIONAL_DUPLICATE_TIME_APPROVAL_FIELD');result[key]=value
+        return result
+    decision=json.loads(path.read_bytes(),object_pairs_hook=pairs)
+    need(decision['schema']=='cec-swaps-s08-operational-extension-time-owner-decision-v1'
+         and decision['root']==str(ROOT) and decision['status']=='APPROVED'
+         and decision['scope']=='EXACT_ORIGINAL_OPERATIONAL_EXTENSION_TIME_ONLY'
+         and decision['explicit_allowance_approval'] is True and decision['new_independent_user_reply'] is True
+         and all(isinstance(decision[key],str) and decision[key].strip() for key in ('authorization_request','authorization_reply'))
+         and decision['prior_selection_sha256']==sha(ROOT/OPERATIONAL_PRIOR_SELECTION)==OPERATIONAL_PRIOR_SELECTION_SHA
+         and decision['prior_clock_sha256']==sha(ROOT/OPERATIONAL_PRIOR_CLOCK)==OPERATIONAL_PRIOR_CLOCK_SHA
+         and decision['failure_receipt_sha256']==sha(ROOT/OPERATIONAL_HOST_FAILURE)==OPERATIONAL_FAILURE_SHA
+         and (decision['budget_seconds'],decision['action_seconds'],decision['cleanup_reserve_seconds'])==(9000,8400,600)
+         and (decision['original_command_id'],decision['native_command_hex'],decision['trade_id_hex'])==(C1_COMMAND,C1_NATIVE_COMMAND,C1_TRADE)
+         and decision['new_claim_proof_allowed'] is False and decision['new_financial_command_allowed'] is False
+         and decision['preserve_prior_clocks_and_consumed_records'] is True,
+         'S08_OPERATIONAL_EXACT_NEW_INDEPENDENT_TIME_APPROVAL')
+    return sha(path)
 
 
 def operational_reader_adoption(metadata,roles):
@@ -257,9 +307,10 @@ def validate_operational_clock(value,now=None,unix=None,boot=None):
     now=time.monotonic_ns() if now is None else now;unix=int(time.time()) if unix is None else unix
     boot=Path('/proc/sys/kernel/random/boot_id').read_text().strip() if boot is None else boot
     fields={'schema','root','owner_decision_sha256','selection_sha256','permit_sha256','boot_id','started_monotonic_ns',
-            'action_deadline_monotonic_ns','deadline_monotonic_ns','start_unix','action_deadline_unix','deadline_unix','budget_seconds','cleanup_reserve_seconds'}
-    need(set(value)==fields and value['schema']=='cec-swaps-s08-operational-extension-clock-v1' and value['root']==str(ROOT)
+            'action_deadline_monotonic_ns','deadline_monotonic_ns','start_unix','action_deadline_unix','deadline_unix','budget_seconds','cleanup_reserve_seconds','time_owner_decision_sha256'}
+    need(set(value)==fields and value['schema']=='cec-swaps-s08-operational-extension-clock-v2' and value['root']==str(ROOT)
          and value['owner_decision_sha256']==selected['owner_decision_sha256']
+         and value['time_owner_decision_sha256']==operational_time_owner()
          and value['selection_sha256']==sha(ROOT/OPERATIONAL_SELECTION) and value['permit_sha256']==selected['permit']['sha256_hex']
          and value['boot_id']==boot and value['budget_seconds']==9000 and value['cleanup_reserve_seconds']==600
          and all(type(value[key]) is int for key in ('started_monotonic_ns','action_deadline_monotonic_ns','deadline_monotonic_ns','start_unix','action_deadline_unix','deadline_unix'))
@@ -275,9 +326,10 @@ def validate_operational_clock(value,now=None,unix=None,boot=None):
 def start_operational_clock(selected):
     need(not os.path.lexists(ROOT/OPERATIONAL_CLOCK) and selected==operational_selection()
          and operational_stopped()['receipt_sha256']==selected['stopped_reconciliation_sha256'], 'S08_OPERATIONAL_ONE_CLOCK_AFTER_OFFLINE_STOP')
+    approval=operational_time_owner()
     now=time.monotonic_ns();unix=int(time.time())
-    value=dict(schema='cec-swaps-s08-operational-extension-clock-v1',root=str(ROOT),owner_decision_sha256=selected['owner_decision_sha256'],
-        selection_sha256=sha(ROOT/OPERATIONAL_SELECTION),permit_sha256=selected['permit']['sha256_hex'],
+    value=dict(schema='cec-swaps-s08-operational-extension-clock-v2',root=str(ROOT),owner_decision_sha256=selected['owner_decision_sha256'],
+        selection_sha256=sha(ROOT/OPERATIONAL_SELECTION),permit_sha256=selected['permit']['sha256_hex'],time_owner_decision_sha256=approval,
         boot_id=Path('/proc/sys/kernel/random/boot_id').read_text().strip(),started_monotonic_ns=now,action_deadline_monotonic_ns=now+8400*10**9,
         deadline_monotonic_ns=now+9000*10**9,start_unix=unix,action_deadline_unix=unix+8400,deadline_unix=unix+9000,budget_seconds=9000,cleanup_reserve_seconds=600)
     validate_operational_clock(value);persist_c1_record(ROOT/OPERATIONAL_CLOCK,value);return value
@@ -451,7 +503,9 @@ def fresh_s08_profile_handoff(run,lab):
     value=json.loads(result.stdout,object_pairs_hook=lab.pairs)
     lab.validate_profile_identity(value,expected)
     need(expected == {'Cargo.lock':lab.digest(lab.ROOT/'Cargo.lock')},'S08_PROFILE_CARGO_LOCK_CHANGED')
-    run._compiled_profile_identity=((str(canonical),expected_sha,None,None),image(before),value)
+    selected=getattr(run,'_s08_operational_selection',None)
+    binding=(str(canonical),expected_sha,run.binary_sha256('driver'),selected['sha256']) if selected else (str(canonical),expected_sha,None,None)
+    run._compiled_profile_identity=(binding,image(before),value)
     # This remains the full unchanged material/source/driver/genesis/permit gate.
     run.require_active_profile()
     return dict(schema='cec-swaps-s08-fresh-profile-query-v1',status='PASS',duration_seconds=duration,timeout_seconds=30,
@@ -484,7 +538,7 @@ def service_mounts(roles,query_only=False):
     tree = view/'root'
     # These records select independently reviewed software and public native
     # context. Original request/results/history trees never enter this view.
-    for name in ('runtime.json','owners.json','limits.json','controller-parent.json','original-owner-offline.json',C1_SELECTION,C1_SUPPLEMENT,C1_EXECUTION,C1_EXECUTION_CONSUMED,C1_AUTHORITY,C1_AUTHORITY_CONSUMED,C1_PREPROOF,C1_PREPROOF_CONSUMED,'c1-monitor-activation.json',C2_SELECTION,C2_SUPPLEMENT,C2_EXECUTION,C2R_SELECTION,C2R_SUPPLEMENT,C2R_OWNER_DECISION,C2R_FINAL_QUERY,'c2r-failed-actor.json',C2R_EXECUTION,C2R_QUERY_SELECTION,'c2r-status-failed-actor.json',STARTUP_REISSUE_SELECTION,STARTUP_REISSUE_SUPPLEMENT,STARTUP_REISSUE_DECISION,STARTUP_REISSUE_EXECUTION,STARTUP_REISSUE_EXECUTION_2,UNIT2_QUERY_SELECTION,UNIT2_SUPPLEMENT,UNIT2_DECISION,UNIT3_SELECTION,UNIT3_SUPPLEMENT,UNIT3_DECISION,UNIT3_EXECUTION,UNIT3_QUERY,UNIT3_STOPPED,UNIT3_UNKNOWN_EVIDENCE,UNIT4_SELECTION,UNIT4_SUPPLEMENT,UNIT4_DECISION,UNIT4_UNKNOWN,UNIT4_STOPPED,UNIT4_EXECUTION,UNIT4_COMPLETION_SELECTION,UNIT4_COMPLETION_SUPPLEMENT,UNIT4_COMPLETION_DECISION,UNIT4_COMPLETION_STOPPED,UNIT4_COMPLETION_REPLAY,UNIT4_POSTPROOF_SELECTION,UNIT4_POSTPROOF_STOPPED,RETAINED_COMPLETION_SELECTION,RETAINED_COMPLETION_SUPPLEMENT,RETAINED_COMPLETION_DECISION,'retained-completion-headroom-refusal.json',RETAINED_EXECUTION,RETAINED_EXECUTION_STARTED,RETAINED_EXECUTION_STOPPED,'retained-candidate-reconciliation.json','retained-completion-preflight.json',PROTECTED_SELECTION,PROTECTED_CLOCK,PROTECTED_DECISION,PROTECTED_STOPPED,PROTECTED_RECONCILIATION,PROTECTED_QUERY,PROTECTED_READINESS_SELECTION,PROTECTED_READINESS_CLOCK,PROTECTED_READINESS_DECISION,PROTECTED_READINESS_STOPPED,PROTECTED_READINESS_RECONCILIATION,PROTECTED_READINESS_QUERY,PROTECTED_RELEASE_SELECTION,PROTECTED_RELEASE_CLOCK,PROTECTED_RELEASE_DECISION,PROTECTED_RELEASE_STOPPED,PROTECTED_RELEASE_RECONCILIATION,PROTECTED_RELEASE_EXECUTION_SELECTION,PROTECTED_RELEASE_EXECUTION_CLOCK,PROTECTED_RELEASE_EXECUTION_DECISION,PROTECTED_RELEASE_EXECUTION_STOPPED,PROTECTED_RELEASE_EXECUTION_COMPARISON,PROTECTED_HANDOVER_SELECTION,PROTECTED_HANDOVER_CLOCK,PROTECTED_HANDOVER_DECISION,PROTECTED_HANDOVER_STOPPED,PROTECTED_HANDOVER_RECONCILIATION,PROTECTED_RELEASE_QUERY,PROTECTED_HANDOVER_TIME_SELECTION,PROTECTED_HANDOVER_TIME_CLOCK,PROTECTED_HANDOVER_TIME_DECISION,PROTECTED_HANDOVER_TIME_STOPPED,PROTECTED_HANDOVER_QUERY,PROTECTED_HANDOVER_TIME_STARTUP_SELECTION,PROTECTED_HANDOVER_TIME_STARTUP_CLOCK,PROTECTED_HANDOVER_TIME_STARTUP_DECISION,PROTECTED_HANDOVER_TIME_STARTUP_STOPPED,PROTECTED_HANDOVER_TIME_QUERY,OPERATIONAL_PERMIT,OPERATIONAL_SELECTION,OPERATIONAL_CLOCK,OPERATIONAL_ROLES,OPERATIONAL_STOPPED,OPERATIONAL_DECISION,OPERATIONAL_READER_ADOPTION):
+    for name in ('runtime.json','owners.json','limits.json','controller-parent.json','original-owner-offline.json',C1_SELECTION,C1_SUPPLEMENT,C1_EXECUTION,C1_EXECUTION_CONSUMED,C1_AUTHORITY,C1_AUTHORITY_CONSUMED,C1_PREPROOF,C1_PREPROOF_CONSUMED,'c1-monitor-activation.json',C2_SELECTION,C2_SUPPLEMENT,C2_EXECUTION,C2R_SELECTION,C2R_SUPPLEMENT,C2R_OWNER_DECISION,C2R_FINAL_QUERY,'c2r-failed-actor.json',C2R_EXECUTION,C2R_QUERY_SELECTION,'c2r-status-failed-actor.json',STARTUP_REISSUE_SELECTION,STARTUP_REISSUE_SUPPLEMENT,STARTUP_REISSUE_DECISION,STARTUP_REISSUE_EXECUTION,STARTUP_REISSUE_EXECUTION_2,UNIT2_QUERY_SELECTION,UNIT2_SUPPLEMENT,UNIT2_DECISION,UNIT3_SELECTION,UNIT3_SUPPLEMENT,UNIT3_DECISION,UNIT3_EXECUTION,UNIT3_QUERY,UNIT3_STOPPED,UNIT3_UNKNOWN_EVIDENCE,UNIT4_SELECTION,UNIT4_SUPPLEMENT,UNIT4_DECISION,UNIT4_UNKNOWN,UNIT4_STOPPED,UNIT4_EXECUTION,UNIT4_COMPLETION_SELECTION,UNIT4_COMPLETION_SUPPLEMENT,UNIT4_COMPLETION_DECISION,UNIT4_COMPLETION_STOPPED,UNIT4_COMPLETION_REPLAY,UNIT4_POSTPROOF_SELECTION,UNIT4_POSTPROOF_STOPPED,RETAINED_COMPLETION_SELECTION,RETAINED_COMPLETION_SUPPLEMENT,RETAINED_COMPLETION_DECISION,'retained-completion-headroom-refusal.json',RETAINED_EXECUTION,RETAINED_EXECUTION_STARTED,RETAINED_EXECUTION_STOPPED,'retained-candidate-reconciliation.json','retained-completion-preflight.json',PROTECTED_SELECTION,PROTECTED_CLOCK,PROTECTED_DECISION,PROTECTED_STOPPED,PROTECTED_RECONCILIATION,PROTECTED_QUERY,PROTECTED_READINESS_SELECTION,PROTECTED_READINESS_CLOCK,PROTECTED_READINESS_DECISION,PROTECTED_READINESS_STOPPED,PROTECTED_READINESS_RECONCILIATION,PROTECTED_READINESS_QUERY,PROTECTED_RELEASE_SELECTION,PROTECTED_RELEASE_CLOCK,PROTECTED_RELEASE_DECISION,PROTECTED_RELEASE_STOPPED,PROTECTED_RELEASE_RECONCILIATION,PROTECTED_RELEASE_EXECUTION_SELECTION,PROTECTED_RELEASE_EXECUTION_CLOCK,PROTECTED_RELEASE_EXECUTION_DECISION,PROTECTED_RELEASE_EXECUTION_STOPPED,PROTECTED_RELEASE_EXECUTION_COMPARISON,PROTECTED_HANDOVER_SELECTION,PROTECTED_HANDOVER_CLOCK,PROTECTED_HANDOVER_DECISION,PROTECTED_HANDOVER_STOPPED,PROTECTED_HANDOVER_RECONCILIATION,PROTECTED_RELEASE_QUERY,PROTECTED_HANDOVER_TIME_SELECTION,PROTECTED_HANDOVER_TIME_CLOCK,PROTECTED_HANDOVER_TIME_DECISION,PROTECTED_HANDOVER_TIME_STOPPED,PROTECTED_HANDOVER_QUERY,PROTECTED_HANDOVER_TIME_STARTUP_SELECTION,PROTECTED_HANDOVER_TIME_STARTUP_CLOCK,PROTECTED_HANDOVER_TIME_STARTUP_DECISION,PROTECTED_HANDOVER_TIME_STARTUP_STOPPED,PROTECTED_HANDOVER_TIME_QUERY,OPERATIONAL_PERMIT,OPERATIONAL_SELECTION,OPERATIONAL_CLOCK,OPERATIONAL_ROLES,OPERATIONAL_STOPPED,OPERATIONAL_DECISION,OPERATIONAL_READER_ADOPTION,OPERATIONAL_HOST_CORRECTION,OPERATIONAL_HOST_USED,OPERATIONAL_HOST_FAILURE,OPERATIONAL_TIME_OWNER,OPERATIONAL_PRIOR_SELECTION,OPERATIONAL_PRIOR_CLOCK):
         source = ROOT/name
         if source.exists():
             need(source.is_file() and not source.is_symlink(),'S08_SAFE_SERVICE_RECORD')
@@ -525,6 +579,9 @@ def service_mounts(roles,query_only=False):
     mount(view/'control',ROOT/'core/control',True)
     mount(ROOT/'core/data',writable=True)
     for path in (value['path'] for value in roles.values()): mount(Path(path))
+    if operational_selected():
+        host=operational_host_execution(read(ROOT/OPERATIONAL_ROLES)['_build_metadata'],roles)
+        mount(Path(host['driver']['path']))
     btc = core_module()
     for name in ('bitcoin-cli','bitcoind'): mount(btc.TOOLS/name)
     for name in ('manifest.json','engine-genesis.json','pndr-local-authorization.json','profile'):
@@ -6672,6 +6729,13 @@ class Journey(native.Journey):
             horizon=read(ROOT/'clock-origin.json')['unix_seconds']+read(ROOT/'limits.json')['funded_seconds']
             need(now+seconds<horizon and height+(seconds+11)//12<self.native_height_bounds()[1],'S08_POSTPROOF_UNCHANGED_SERVICE_AND_HEIGHT_HEADROOM')
 
+    def history_manifest_extension(self):
+        selected=getattr(self,'operational_extension',None)
+        if selected is None:return {}
+        operational_extension_height_bounds(selected)
+        need(sha(ROOT/OPERATIONAL_PERMIT)==OPERATIONAL_PERMIT_SHA,'S08_OPERATIONAL_HISTORY_CHECKED_PERMIT')
+        return dict(operational_extension_hex=(ROOT/OPERATIONAL_PERMIT).read_bytes().hex())
+
     def require_operational_headroom(self,startup=False):
         need(isinstance(self.operational_extension,VerifiedOperationalExtension),'S08_OPERATIONAL_STATIC_PERMIT_REQUIRED')
         _,action=validate_operational_clock(read(ROOT/OPERATIONAL_CLOCK))
@@ -6714,7 +6778,8 @@ class Journey(native.Journey):
         self.total_deadline_ns,self.capture.deadline_ns=validate_operational_clock(clock)
         self.recovery_deadline_ns=self.capture.deadline_ns
         self.require_operational_headroom(startup=True)
-        stopped=operational_stopped();self.btc=core_module();success=False
+        stopped=operational_stopped()
+        self.btc=core_module();success=False
         with operational_environment_scope():
             try:
                 with contextlib.ExitStack() as services:

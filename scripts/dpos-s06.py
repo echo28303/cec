@@ -786,7 +786,14 @@ class Journey(base.Journey):
         if self.history_server is not None and self.history_server.poll() is None and getattr(self,'history_through',0) >= through:return
         root = base.ROOT
         private_dir(root/'history-service')
-        corpus = root/'history-service'/f'prefix-{through}'
+        extension=getattr(self,'history_manifest_extension',lambda:{})()
+        need(type(extension) is dict and set(extension)<={'operational_extension_hex'},'S06_HISTORY_EXTENSION_FIELDS')
+        suffix=''
+        if extension:
+            raw=bytes.fromhex(extension['operational_extension_hex'])
+            need(raw and len(raw)<=16384,'S06_HISTORY_EXTENSION_BOUND')
+            suffix='-operational-'+base.hashlib.sha256(raw).hexdigest()
+        corpus = root/'history-service'/f'prefix-{through}{suffix}'
         private_dir(corpus)
         entries, vectors, formats = [], [], set()
         for height in range(1,through+1):
@@ -805,8 +812,10 @@ class Journey(base.Journey):
             entries.append(entry)
         need(len(formats) == 1,'S06_ONE_NATIVE_HISTORY_FORMAT')
         manifest = corpus/'manifest.json'
-        exact(manifest,base.encoded(dict(schema='cec-retained-checkpoint-history-v3',checkpoint_format=next(iter(formats)),
-            archived_height=through,checkpoints=entries,native_validators=vectors)))
+        value=dict(schema='cec-retained-checkpoint-history-v3',checkpoint_format=next(iter(formats)),
+            archived_height=through,checkpoints=entries,native_validators=vectors)
+        value.update(extension)
+        exact(manifest,base.encoded(value))
         manifest.chmod(0o400)
         # This immutable DATA server has a six-hour operational cap. Each
         # refreshed prefix also stays within the original controller parent.

@@ -7,7 +7,7 @@ use sha2::{Digest, Sha256};
 pub const RUN_ROOT: &str =
     "/media/echo/WD4TB1/privacy_coin/cec_subagents/swaps-s01-source/.local/CEC-SWAPS/S08/r2";
 pub const SCHEMA: &str = "cec-swaps-s08-operational-extension-permit-v1";
-pub const CLOCK_SCHEMA: &str = "cec-swaps-s08-operational-extension-clock-v1";
+pub const CLOCK_SCHEMA: &str = "cec-swaps-s08-operational-extension-clock-v2";
 pub const ACTIVATION_HEIGHT: u64 = 3826;
 pub const PRIOR_HANDOVERS: u8 = 8;
 pub const MAX_HANDOVERS: u8 = 14;
@@ -386,6 +386,7 @@ impl VerifiedOperationalExtension {
                 "schema",
                 "root",
                 "owner_decision_sha256",
+                "time_owner_decision_sha256",
                 "selection_sha256",
                 "permit_sha256",
                 "boot_id",
@@ -400,6 +401,11 @@ impl VerifiedOperationalExtension {
             ],
         )?;
         let n = |k: &str| v[k].as_u64().ok_or(Error::InvalidAuthorization);
+        // The host admits this distinct time grant before creating the clock.
+        // Its digest remains bound through every native clock lease.
+        id(v["time_owner_decision_sha256"]
+            .as_str()
+            .ok_or(Error::InvalidAuthorization)?)?;
         if selection == [0; 32]
             || v["schema"] != CLOCK_SCHEMA
             || v["root"] != RUN_ROOT
@@ -574,7 +580,7 @@ impl VerifiedOperationalTailParticipant {
 }
 
 pub const READER_ADOPTION_SCHEMA: &str = "cec-swaps-s08-operational-reader-adoption-v1";
-pub const READER_ADOPTION_FILE: &str = "s08-operational-extension-reader-adoption-r3.json";
+pub const READER_ADOPTION_FILE: &str = "s08-operational-extension-reader-adoption-r4.json";
 pub const READER_ADOPTION_SCOPE: &str = "READER_IMPLEMENTATION_ONLY_FOR_APPROVED_EXTENSION";
 pub const READER_ADOPTION_BASIS: &str =
     "EXISTING_STANDING_COMPLETION_GRANT_AND_APPROVED_OPERATIONAL_EXTENSION";
@@ -689,7 +695,7 @@ impl VerifiedReaderAdoption {
     pub fn check_current(&self) -> Result<()> {
         use std::path::Path;
         let root = Path::new(RUN_ROOT);
-        let selection_path = root.join("s08-operational-extension-selection-r3.json");
+        let selection_path = root.join("s08-operational-extension-selection-r4.json");
         let permit_path = root.join("s08-operational-extension-permit.json");
         if std::env::var_os("CEC_SWAPS_S08_OPERATIONAL_EXTENSION_SELECTION").as_deref()
             != Some(selection_path.as_os_str())
@@ -727,7 +733,7 @@ impl VerifiedReaderAdoption {
         let roles = cj::parse_unique(
             &reader_pin(
                 &selection["roles"],
-                &root.join("s08-operational-extension-roles-r3.json"),
+                &root.join("s08-operational-extension-roles-r4.json"),
                 1 << 20,
             )?,
             1 << 20,
@@ -979,7 +985,7 @@ mod tests {
         let (unix, mono, boot) = live_now().unwrap();
         let selection = [42; 32];
         let mut clock = serde_json::json!({"schema":CLOCK_SCHEMA,"root":RUN_ROOT,
-            "owner_decision_sha256":DECISION_SHA256,"selection_sha256":hex::encode(selection),
+            "owner_decision_sha256":DECISION_SHA256,"time_owner_decision_sha256":hex::encode([43;32]),"selection_sha256":hex::encode(selection),
             "permit_sha256":hex::encode(permit.permit_sha256()),"boot_id":boot,
             "started_monotonic_ns":mono,"action_deadline_monotonic_ns":mono+8_400_000_000_000u64,
             "deadline_monotonic_ns":mono+9_000_000_000_000u64,"start_unix":unix,
@@ -991,6 +997,22 @@ mod tests {
             .unwrap()
             .check_live(&permit)
             .unwrap();
+        let mut missing_time_grant = clock.clone();
+        missing_time_grant
+            .as_object_mut()
+            .unwrap()
+            .remove("time_owner_decision_sha256");
+        assert!(
+            permit
+                .verify_clock_binding(&cj::encode(&missing_time_grant).unwrap(), selection)
+                .is_err()
+        );
+        missing_time_grant["time_owner_decision_sha256"] = hex::encode([0; 32]).into();
+        assert!(
+            permit
+                .verify_clock_binding(&cj::encode(&missing_time_grant).unwrap(), selection)
+                .is_err()
+        );
         assert!(permit.check_live_clock(&raw, [41; 32]).is_err());
         clock["boot_id"] = "crossed".into();
         assert!(

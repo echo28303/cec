@@ -3316,7 +3316,7 @@ mod authority_signing_tests {
                         .as_secs()
                         - 9001;
                     let selection = [53; 32];
-                    let raw = cj::encode(&json!({"schema":CLOCK_SCHEMA,"root":RUN_ROOT,"owner_decision_sha256":DECISION_SHA256,
+                    let raw = cj::encode(&json!({"schema":CLOCK_SCHEMA,"root":RUN_ROOT,"owner_decision_sha256":DECISION_SHA256,"time_owner_decision_sha256":hex::encode([43;32]),
                         "selection_sha256":hex::encode(selection),"permit_sha256":hex::encode(extension.permit_sha256()),
                         "boot_id":fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap().trim(),
                         "started_monotonic_ns":1,"action_deadline_monotonic_ns":8_400_000_000_001u64,"deadline_monotonic_ns":9_000_000_000_001u64,
@@ -3579,7 +3579,7 @@ mod operational_copy_tests {
             .expect("fixture needs existing boot longer than 8280 seconds");
         let unix = unix_now() - 8280;
         serde_json::json!({"schema":extension::CLOCK_SCHEMA,"root":extension::RUN_ROOT,
-            "owner_decision_sha256":extension::DECISION_SHA256,"selection_sha256":hex::encode(selection),
+            "owner_decision_sha256":extension::DECISION_SHA256,"time_owner_decision_sha256":hex::encode([43;32]),"selection_sha256":hex::encode(selection),
             "permit_sha256":hex::encode(permit.permit_sha256()),"boot_id":fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap().trim(),
             "started_monotonic_ns":start,"action_deadline_monotonic_ns":start+8_400_000_000_000u64,
             "deadline_monotonic_ns":start+9_000_000_000_000u64,"start_unix":unix,
@@ -3866,7 +3866,7 @@ mod operational_copy_tests {
             root,
             PathBuf::from(extension::RUN_ROOT).canonicalize().unwrap()
         );
-        let original_clock = root.join("s08-operational-extension-started.json");
+        let original_clock = root.join("s08-operational-extension-started-r4.json");
         assert!(
             !original_clock.exists(),
             "original operational clock must remain absent"

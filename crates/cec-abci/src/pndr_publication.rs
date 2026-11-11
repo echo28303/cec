@@ -313,11 +313,13 @@ fn check_operational_effect_clock(
     let permit =
         read_operational_effect_file(&root.join("s08-operational-extension-permit.json"), 16384)?;
     let selection = read_operational_effect_file(
-        &root.join("s08-operational-extension-selection-r3.json"),
+        &root.join("s08-operational-extension-selection-r4.json"),
         1 << 20,
     )?;
-    let selected_clock =
-        read_operational_effect_file(&root.join("s08-operational-extension-started.json"), 16384)?;
+    let selected_clock = read_operational_effect_file(
+        &root.join("s08-operational-extension-started-r4.json"),
+        16384,
+    )?;
     if permit != extension.canonical_bytes()
         || <Id>::from(Sha256::digest(&selection)) != clock.selection_digest()
         || selected_clock != clock.canonical_bytes()
@@ -1454,7 +1456,7 @@ mod tests {
         let selection = b"immutable selected operational execution DATA";
         let selection_id: Id = Sha256::digest(selection).into();
         let boot = fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap();
-        let mut value = serde_json::json!({"schema":CLOCK_SCHEMA,"root":RUN_ROOT,"owner_decision_sha256":DECISION_SHA256,
+        let mut value = serde_json::json!({"schema":CLOCK_SCHEMA,"root":RUN_ROOT,"owner_decision_sha256":DECISION_SHA256,"time_owner_decision_sha256":hex::encode([43;32]),
             "selection_sha256":hex::encode(selection_id),"permit_sha256":hex::encode(permit.permit_sha256()),"boot_id":boot.trim(),
             "started_monotonic_ns":mono,"action_deadline_monotonic_ns":mono+8_400_000_000_000u64,"deadline_monotonic_ns":mono+9_000_000_000_000u64,
             "start_unix":unix,"action_deadline_unix":unix+8400,"deadline_unix":unix+9000,"budget_seconds":9000,"cleanup_reserve_seconds":600});
@@ -1464,8 +1466,8 @@ mod tests {
             "s08-operational-extension-permit.json",
             permit.canonical_bytes(),
         );
-        write("s08-operational-extension-selection-r3.json", selection);
-        write("s08-operational-extension-started.json", &raw);
+        write("s08-operational-extension-selection-r4.json", selection);
+        write("s08-operational-extension-started-r4.json", &raw);
         assert_eq!(check_operational_effect_clock(None, None, &root), Ok(()));
         assert_eq!(
             check_operational_effect_clock(Some(&permit), None, &root),
@@ -1473,20 +1475,23 @@ mod tests {
         );
         check_operational_effect_clock(Some(&permit), Some(&clock), &root).unwrap();
         write(
-            "s08-operational-extension-selection-r3.json",
+            "s08-operational-extension-selection-r4.json",
             b"crossed selected execution",
         );
         assert_eq!(
             check_operational_effect_clock(Some(&permit), Some(&clock), &root),
             Err(Error::Guarded)
         );
-        write("s08-operational-extension-selection-r3.json", selection);
-        write("s08-operational-extension-started.json", b"crossed clock");
+        write("s08-operational-extension-selection-r4.json", selection);
+        write(
+            "s08-operational-extension-started-r4.json",
+            b"crossed clock",
+        );
         assert_eq!(
             check_operational_effect_clock(Some(&permit), Some(&clock), &root),
             Err(Error::Guarded)
         );
-        write("s08-operational-extension-started.json", &raw);
+        write("s08-operational-extension-started-r4.json", &raw);
         write("s08-operational-extension-permit.json", b"crossed permit");
         assert_eq!(
             check_operational_effect_clock(Some(&permit), Some(&clock), &root),
@@ -1505,7 +1510,7 @@ mod tests {
         value["deadline_unix"] = (unix - 1).into();
         let expired = cec_core::cj::encode(&value).unwrap();
         let historical_clock = permit.verify_clock_binding(&expired, selection_id).unwrap();
-        write("s08-operational-extension-started.json", &expired);
+        write("s08-operational-extension-started-r4.json", &expired);
         assert_eq!(
             check_operational_effect_clock(Some(&permit), Some(&historical_clock), &root),
             Err(Error::Guarded)

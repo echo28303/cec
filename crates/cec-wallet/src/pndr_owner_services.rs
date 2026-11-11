@@ -124,6 +124,32 @@ pub(crate) struct WorkerPin {
     pub(crate) sha256: Id,
 }
 
+fn selected_service_worker_pin(
+    role: &str,
+    actual: &WorkerPin,
+    enrolled: &cec_core::pndr_p6_binding::Worker,
+    operational_roles: Option<&serde_json::Value>,
+) -> Result<()> {
+    if matches!(role, "provider" | "current_discovery") {
+        if let Some(roles) = operational_roles {
+            let selected: crate::pndr_owner_runtime::PinnedFile =
+                serde_json::from_value(roles[role].clone()).map_err(|_| WalletError::Artifact)?;
+            return if selected.path == actual.path
+                && selected.sha256_hex == hex::encode(actual.sha256)
+            {
+                Ok(())
+            } else {
+                Err(WalletError::Artifact)
+            };
+        }
+    }
+    if actual.path == enrolled.path && actual.sha256 == enrolled.sha256 {
+        Ok(())
+    } else {
+        Err(WalletError::Artifact)
+    }
+}
+
 /// Local configuration is established before the owner starts. The original
 /// catalog kit contains scoped read/discovery capabilities, not latest locators.
 pub(crate) struct RecipientServiceConfig {
@@ -2083,6 +2109,141 @@ impl PndrOwnerServices {
         Ok(hash.finalize().into())
     }
 
+    /// Preserve enrolled worker identities. Only the two explicitly selected
+    /// operational implementations may differ; this DATA check grants no live
+    /// effect authority and keeps historical opens possible after clock expiry.
+    fn check_selected_service_worker_pins(
+        &self,
+        binding: &cec_core::pndr_p6_binding::Binding,
+    ) -> Result<()> {
+        let workers = [
+            ("archive", &self.config.archive_worker),
+            ("verifier", &self.config.archive_verifier),
+            ("envelope", &self.config.envelope_worker),
+            ("provider", &self.config.provider_worker),
+        ];
+        let expected = |role: &str| binding.workers.get(role).ok_or(WalletError::Artifact);
+        for (role, worker) in &workers[..3] {
+            selected_service_worker_pin(role, worker, expected(role)?, None)?;
+        }
+        let provider_matches = selected_service_worker_pin(
+            "provider",
+            &self.config.provider_worker,
+            expected("provider")?,
+            None,
+        )
+        .is_ok();
+        let discovery_matches = match &self.config.current_discovery_worker {
+            Some(worker) => selected_service_worker_pin(
+                "current_discovery",
+                worker,
+                expected("current_discovery")?,
+                None,
+            )
+            .is_ok(),
+            None => true,
+        };
+        if provider_matches && discovery_matches && self.genesis.operational_extension().is_none() {
+            return Ok(());
+        }
+        if !self.genesis.ledger().descriptor().swaps_s08_local() {
+            return Err(WalletError::Artifact);
+        }
+        let extension = self
+            .genesis
+            .operational_extension()
+            .ok_or(WalletError::Artifact)?;
+        let selected =
+            crate::pndr_owner_backend::claim_continuation::load_selected_operational_runtime()?
+                .ok_or(WalletError::RecoveryGuarded)?;
+        if &selected.permit != extension
+            || self.genesis.engine_sha256() != extension.engine_genesis_sha256()
+        {
+            return Err(WalletError::Network);
+        }
+        let original = self.original()?;
+        let enrollment = self.original_enrollment()?;
+        let (pair, _, _) = guarded(protection::enrollment_context(&enrollment))?;
+        if pair.capacity != Capacity::DposI5LocalV1 || pair.original != original.0 {
+            return Err(WalletError::Network);
+        }
+        let pair_id = pair.identity().map_err(|_| WalletError::Network)?;
+        if pair_id != extension.publication_pair_identity() {
+            cec_core::pndr_swaps_s08_extension::VerifiedOperationalTailParticipant::verify(
+                extension,
+                &original.0,
+                pair_id,
+            )
+            .map_err(|_| WalletError::Network)?;
+        }
+        let root = Path::new(cec_core::pndr_swaps_s08_extension::RUN_ROOT);
+        // Derive provenance before with_supplemental_archive_verifier is called:
+        // OwnerServices::new itself performs the own-receive service check.
+        let adoption = cec_core::pndr_swaps_s08_extension::VerifiedReaderAdoption::verify(
+            &read(
+                &root.join(cec_core::pndr_swaps_s08_extension::READER_ADOPTION_FILE),
+                16384,
+            )?,
+            extension,
+        )
+        .map_err(|_| WalletError::Artifact)?;
+        adoption
+            .check_original(&original.0)
+            .map_err(|_| WalletError::Network)?;
+        adoption
+            .check_current()
+            .map_err(|_| WalletError::Artifact)?;
+        let selection_raw = read(
+            &root.join("s08-operational-extension-selection-r4.json"),
+            262144,
+        )?;
+        if <Id>::from(Sha256::digest(selection_raw.as_slice())) != selected.selection_digest()? {
+            return Err(WalletError::Artifact);
+        }
+        let selection = cec_core::cj::parse_unique(&selection_raw, 262144)
+            .map_err(|_| WalletError::Artifact)?;
+        let roles_pin: crate::pndr_owner_runtime::PinnedFile =
+            serde_json::from_value(selection["roles"].clone())
+                .map_err(|_| WalletError::Artifact)?;
+        if roles_pin.path != root.join("s08-operational-extension-roles-r4.json") {
+            return Err(WalletError::Artifact);
+        }
+        let roles_raw = roles_pin
+            .private_bytes(262144)
+            .map_err(|_| WalletError::Artifact)?;
+        let roles =
+            cec_core::cj::parse_unique(&roles_raw, 262144).map_err(|_| WalletError::Artifact)?;
+        // Executable bytes are pinned at service construction and execution;
+        // do not repeat full artifact hashing for each current DATA observation.
+        for (role, worker) in workers {
+            selected_service_worker_pin(role, worker, expected(role)?, Some(&roles))?;
+        }
+        if let Some(worker) = &self.config.current_discovery_worker {
+            selected_service_worker_pin(
+                "current_discovery",
+                worker,
+                expected("current_discovery")?,
+                Some(&roles),
+            )?;
+        }
+        roles_pin
+            .private_bytes(262144)
+            .map_err(|_| WalletError::Artifact)?;
+        adoption
+            .check_current()
+            .map_err(|_| WalletError::Artifact)?;
+        let current =
+            crate::pndr_owner_backend::claim_continuation::load_selected_operational_runtime()?
+                .ok_or(WalletError::RecoveryGuarded)?;
+        if current.selection_digest()? != selected.selection_digest()?
+            || current.permit != selected.permit
+            || current.clock != selected.clock
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        Ok(())
+    }
+
     /// Recheck original service authority independently from the native permit.
     /// The permit pins prospective owner keys and roles; these signed original
     /// enrollments supply the actual namespace/grant and context bindings.
@@ -2255,23 +2416,7 @@ impl PndrOwnerServices {
             {
                 return Err(WalletError::Network);
             }
-            for (role, worker) in [
-                ("archive", &self.config.archive_worker),
-                ("verifier", &self.config.archive_verifier),
-                ("envelope", &self.config.envelope_worker),
-                ("provider", &self.config.provider_worker),
-            ] {
-                let expected = &binding.workers[role];
-                if worker.path != expected.path || worker.sha256 != expected.sha256 {
-                    return Err(WalletError::Artifact);
-                }
-            }
-            if let Some(worker) = &self.config.current_discovery_worker {
-                let expected = &binding.workers["current_discovery"];
-                if worker.path != expected.path || worker.sha256 != expected.sha256 {
-                    return Err(WalletError::Artifact);
-                }
-            }
+            self.check_selected_service_worker_pins(&binding)?;
             // The separate restored capacity check authenticates imported kit,
             // original grants and actual FENCE/current writer. No old owner path
             // is reopened, and this service selection grants no financial proof.
@@ -2368,23 +2513,7 @@ impl PndrOwnerServices {
                 &expected_context,
             )
             .map_err(|_| WalletError::Network)?;
-        for (role, selected) in [
-            ("archive", &self.config.archive_worker),
-            ("verifier", &self.config.archive_verifier),
-            ("envelope", &self.config.envelope_worker),
-            ("provider", &self.config.provider_worker),
-        ] {
-            let expected = &binding.workers[role];
-            if selected.path != expected.path || selected.sha256 != expected.sha256 {
-                return Err(WalletError::Artifact);
-            }
-        }
-        if let Some(selected) = &self.config.current_discovery_worker {
-            let expected = &binding.workers["current_discovery"];
-            if selected.path != expected.path || selected.sha256 != expected.sha256 {
-                return Err(WalletError::Artifact);
-            }
-        }
+        self.check_selected_service_worker_pins(&binding)?;
         let enrollment = self.original_enrollment()?;
         let (pair, _, _) = guarded(protection::enrollment_context(&enrollment))?;
         if pair.capacity.identity() != binding.capacity || pair.original != original.0 {
@@ -6069,6 +6198,74 @@ fn invoke_provider(
 #[cfg(test)]
 mod current_local_capacity_tests {
     use super::*;
+    #[test]
+    fn operational_provider_implementation_preserves_enrollment_and_refuses_crossed_or_unselected_pins()
+     {
+        let enrolled = cec_core::pndr_p6_binding::Worker {
+            path: "/objects/enrolled-worker".into(),
+            sha256: [1; 32],
+        };
+        let old = WorkerPin {
+            path: enrolled.path.clone(),
+            sha256: enrolled.sha256,
+        };
+        let provider = WorkerPin {
+            path: "/objects/selected-provider".into(),
+            sha256: [2; 32],
+        };
+        let discovery = WorkerPin {
+            path: "/objects/selected-discovery".into(),
+            sha256: [3; 32],
+        };
+        let roles = serde_json::json!({
+            "provider":{"path":provider.path,"sha256_hex":hex::encode(provider.sha256)},
+            "current_discovery":{"path":discovery.path,"sha256_hex":hex::encode(discovery.sha256)},
+            "archive":{"path":provider.path,"sha256_hex":hex::encode(provider.sha256)},
+            "verifier":{"path":provider.path,"sha256_hex":hex::encode(provider.sha256)},
+            "envelope":{"path":provider.path,"sha256_hex":hex::encode(provider.sha256)}
+        });
+        // Legacy exact pins stay valid without an implementation adoption.
+        for role in [
+            "provider",
+            "current_discovery",
+            "archive",
+            "verifier",
+            "envelope",
+        ] {
+            selected_service_worker_pin(role, &old, &enrolled, None).unwrap();
+        }
+        for (role, pin) in [("provider", &provider), ("current_discovery", &discovery)] {
+            assert!(selected_service_worker_pin(role, pin, &enrolled, None).is_err());
+            selected_service_worker_pin(role, pin, &enrolled, Some(&roles)).unwrap();
+            assert!(selected_service_worker_pin(role, &old, &enrolled, Some(&roles)).is_err());
+            assert!(
+                selected_service_worker_pin(role, pin, &enrolled, Some(&serde_json::json!({})))
+                    .is_err()
+            );
+            let crossed_path = WorkerPin {
+                path: "/objects/crossed-worker".into(),
+                sha256: pin.sha256,
+            };
+            assert!(
+                selected_service_worker_pin(role, &crossed_path, &enrolled, Some(&roles)).is_err()
+            );
+            let crossed_hash = WorkerPin {
+                path: pin.path.clone(),
+                sha256: [4; 32],
+            };
+            assert!(
+                selected_service_worker_pin(role, &crossed_hash, &enrolled, Some(&roles)).is_err()
+            );
+        }
+        assert!(
+            selected_service_worker_pin("provider", &discovery, &enrolled, Some(&roles)).is_err()
+        );
+        for role in ["archive", "verifier", "envelope"] {
+            assert!(selected_service_worker_pin(role, &provider, &enrolled, Some(&roles)).is_err());
+            selected_service_worker_pin(role, &old, &enrolled, Some(&roles)).unwrap();
+        }
+        assert!(enrolled.path == old.path && enrolled.sha256 == old.sha256);
+    }
     #[test]
     fn provider_discovery_keeps_original_parent_and_narrows_explicit_scope() {
         let start = Instant::now();

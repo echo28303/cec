@@ -276,7 +276,8 @@ guarded extension and its funded reservation within the existing 64 GiB budget.
 The first successor staking state commits the permit digest.
 
 Select qualified new node, generator, wallet and supplemental-verifier artifacts,
-plus the matching provider/current-discovery binary. Keep archive, contact, seal,
+plus the matching provider/current-discovery binary and qualified history reader.
+Keep archive, contact, seal,
 envelope, escrow and the enrolled primary verifier pinned. Only immutable verified
 coverage DATA may be reused; current HEAD audits, corruption checks and ESCAPE
 authorization remain fresh. The execution selection pins the actual build metadata
@@ -331,3 +332,31 @@ The subsequent offline SDK profile check caught a missing supplemental-verifier
 addition in its retained-role allowlist. Revision `-r3` fixes that check against
 the actual eleven-role retained layout and keeps all prior metadata and failed
 captures. It uses the same still-unused clock and one-use financial capability.
+
+
+The r3 allowance subsequently started at **2026-11-11 19:31:04 UTC** and is
+retained unchanged. Startup refused the mismatched driver/generator identity
+before opening services. A matching frozen pair later passed the complete
+profile gate in a DATA-only check (12.225 seconds). The same-clock retry refused
+its unchanged 7600-second startup-plus-tail requirement before any service or
+financial capability; the original action/cleanup cutoffs remain 21:51:04 and
+22:01:04 UTC. These are failed startup attempts, not native completion.
+
+The next prestart selection uses `-r4` files and an absent
+`s08-operational-extension-started-r4.json`. It directly pins the matching host
+driver and generator in `roles._build_metadata.host_execution`; there is no
+intermediate host-repair overlay. Selected-node process records bind the exact
+selection and executable while retaining boot, PID, start-time and argv checks.
+A qualified history worker accepts the approved 4608-height DATA envelope only
+with the strict permit and original H3826 anchor in its hash-pinned manifest;
+ordinary history remains limited to 4096. Provider/current-discovery implementation
+selection is checked separately from original enrollment, with the original
+archive/verifier/envelope pins and all live authorization/audit guards preserved.
+
+Preparation and offline profile validation grant no time. Starting r4 requires
+one new explicit time-only owner decision in
+`protected-claim-operational-extension-time-owner-decision-r4.json`, linking the
+old selection, clock and stopped failure. The v2 clock binds that decision's
+SHA256. An absent approval refuses startup. Do not create that record from the
+old allowance or restart/reset an old clock. Existing financial commands,
+candidate/proof, locks, UNKNOWN records and consumed predecessors remain intact.

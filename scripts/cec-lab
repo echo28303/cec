@@ -1170,6 +1170,27 @@ def s28_node_selection_json(path: Path, expected: str):
                       parse_constant=lambda _: (_ for _ in ()).throw(LabError("JSON_NUMBER")))
 
 
+def s08_operational_host_execution(roles: dict, selection: dict, driver_sha256: str) -> dict:
+    host = roles.get("_build_metadata", {}).get("host_execution")
+    require(type(host) is dict
+            and set(host) == {"driver", "generator", "source_head", "driver_source_sha256"}
+            and host["generator"] == selection["generator"]
+            and host["source_head"] == selection["source_head"]
+            and host["driver_source_sha256"] == driver_sha256
+            and type(host["driver"]) is dict and set(host["driver"]) == {"path", "sha256_hex"}
+            and host["driver"]["sha256_hex"] == driver_sha256,
+            "S08_EXTENSION_HOST_EXECUTION")
+    return host
+
+
+def s08_operational_node_process_matches(record: dict, selected: dict) -> bool:
+    return (record.get("kind") == "node"
+            and record.get("s08_operational_selection_path") == str(selected["path"])
+            and record.get("s08_operational_selection_sha256") == selected["sha256"]
+            and record.get("node_binary_sha256") == selected["value"]["node"]["sha256_hex"]
+            and record.get("executable") == selected["value"]["node"]["path"])
+
+
 class Run:
     def __init__(self, path: Path, *, context: RunContext | None = None,
                  runtime_selection: Path | None = None, runtime_selection_sha256: str | None = None,
@@ -1329,7 +1350,7 @@ class Run:
                 and self._s04_application_selection is None and self._nam_supply_controller is None,
                 "S08_EXTENSION_SELECTION_SCOPE")
         path = Path(path)
-        require(path == root / "s08-operational-extension-selection-r3.json"
+        require(path == root / "s08-operational-extension-selection-r4.json"
                 and type(expected_sha256) is str and re.fullmatch(r"[0-9a-f]{64}", expected_sha256),
                 "S08_EXTENSION_SELECTION_PATH")
         value = s28_node_selection_json(path, expected_sha256)
@@ -1363,16 +1384,19 @@ class Run:
         require(permit == root / "s08-operational-extension-permit.json", "S08_EXTENSION_PERMIT_PATH")
         roles_path = pin(value["roles"], 1048576)
         roles = read_json(roles_path, 1048576)
-        require(type(roles) is dict and all(roles.get(name) == value[name] for name in ("node", "generator")),
+        require(type(roles) is dict and all(roles.get(name) == value[name] for name in ("node", "generator"))
+                and roles_path == root / "s08-operational-extension-roles-r4.json",
                 "S08_EXTENSION_ROLE_BINDINGS")
+        host = s08_operational_host_execution(roles, value, digest(ROOT / "scripts/cec-lab"))
+        effective = {"node": value["node"], "generator": value["generator"], "driver": host["driver"]}
         previous = self._s08_operational_selection
         if previous is not None:
             require(previous["sha256"] == expected_sha256 and previous["value"] == value,
                     "S08_EXTENSION_SELECTION_CHANGED")
             return json.loads(encoded(previous["verified"]))
         images = {}
-        for name in ("node", "generator"):
-            target = pin(value[name], 1024 * 1024 * 1024)
+        for name in ("node", "generator", "driver"):
+            target = pin(effective[name], 1024 * 1024 * 1024)
             info = target.stat()
             require(info.st_mode & 0o222 == 0, "S08_EXTENSION_IMMUTABLE_EXECUTABLE")
             images[name] = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns,
@@ -1392,7 +1416,7 @@ class Run:
                 and verified.get("financial_authority") is False,
                 "S08_EXTENSION_CHECKED_BOUNDS")
         self._s08_operational_selection = dict(path=path, sha256=expected_sha256,
-                                               value=value, images=images, verified=verified)
+                                               value=value, effective=effective, images=images, verified=verified)
         return json.loads(encoded(verified))
 
     def s08_operational_environment(self) -> dict:
@@ -1403,7 +1427,7 @@ class Run:
         require(digest(selected["path"]) == selected["sha256"], "S08_EXTENSION_SELECTION_CHANGED")
         return {"CEC_SWAPS_S08_OPERATIONAL_EXTENSION": str(root / "s08-operational-extension-permit.json"),
                 "CEC_SWAPS_S08_OPERATIONAL_EXTENSION_SELECTION": str(selected["path"]),
-                "CEC_SWAPS_S08_OPERATIONAL_EXTENSION_CLOCK": str(root / "s08-operational-extension-started.json")}
+                "CEC_SWAPS_S08_OPERATIONAL_EXTENSION_CLOCK": str(root / "s08-operational-extension-started-r4.json")}
 
     def _check_nam_supply_controller(self):
         """Bind reviewed current orchestration bytes separately from the original driver."""
@@ -2021,8 +2045,9 @@ class Run:
 
     def binary(self, name: str) -> str:
         selected = getattr(self, "_s08_operational_selection", None)
-        if selected is not None and name in ("node", "generator"):
-            row = selected["value"][name]
+        if selected is not None and name in ("node", "generator", "driver"):
+            require(digest(selected["path"]) == selected["sha256"], "S08_EXTENSION_SELECTION_CHANGED")
+            row = selected["effective"][name]
             target = Path(row["path"])
             info = target.stat()
             require((info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns,
@@ -2062,9 +2087,9 @@ class Run:
         return str(self.path / self.manifest["binaries"][name]["file"])
 
     def binary_sha256(self, name: str) -> str:
-        if getattr(self, "_s08_operational_selection", None) is not None and name in ("node", "generator"):
+        if getattr(self, "_s08_operational_selection", None) is not None and name in ("node", "generator", "driver"):
             self.binary(name)
-            return self._s08_operational_selection["value"][name]["sha256_hex"]
+            return self._s08_operational_selection["effective"][name]["sha256_hex"]
         application = getattr(self, "_s04_application_selection", None)
         if application is not None and name in ("generator", "node", "wallet", "driver"):
             return application["value"]["roles"][name]["sha256"]
@@ -2104,7 +2129,11 @@ class Run:
         context = getattr(self, "_context", None)
         expected_driver = None
         controller_binding = None
-        if getattr(self, "_s04_application_selection", None) is not None:
+        if getattr(self, "_s08_operational_selection", None) is not None:
+            selected = self._s08_operational_selection
+            expected_driver = self.binary_sha256("driver")
+            controller_binding = selected["sha256"]
+        elif getattr(self, "_s04_application_selection", None) is not None:
             selected = self._s04_application_selection
             self._select_s04_application(selected["path"], selected["sha256"])
             expected_driver = selected["value"]["roles"]["driver"]["sha256"]
@@ -2175,6 +2204,7 @@ class Run:
                 and generated.get("config_hash_hex") == self.manifest["config_hash_hex"]
                 and (getattr(self, "runtime_selection", None) is not None
                      or getattr(self, "_s04_application_selection", None) is not None
+                     or getattr(self, "_s08_operational_selection", None) is not None
                      or self.manifest.get("driver_sha256") == identity["driver_sha256"])
                 and self.binary_sha256("driver") == identity["driver_sha256"]
                 and digest(Path(self.binary("driver"))) == identity["driver_sha256"],
@@ -2478,7 +2508,12 @@ class Run:
                 and record.get("s04_application_selection_sha256") == application["sha256"]
                 and record.get("node_binary_sha256") == application["value"]["roles"]["node"]["sha256"]
                 and record["executable"] == application["value"]["roles"]["node"]["path"])
-            require((Path(record["executable"]).parent == self.path / "bin" or selected_node)
+            operational = getattr(self, "_s08_operational_selection", None)
+            selected_operational_node = (operational is not None
+                and s08_operational_node_process_matches(record, operational))
+            if selected_operational_node:
+                require(self.binary("node") == record["executable"], "S08_EXTENSION_PROCESS_NODE_CHANGED")
+            require((Path(record["executable"]).parent == self.path / "bin" or selected_node or selected_operational_node)
                     and record["argv"] and record["argv"][0] == record["executable"],
                     "RECORDED_PROCESS_OUTSIDE_RUN")
             executable = (proc / "exe").resolve(strict=True)
@@ -2551,6 +2586,12 @@ class Run:
                       "boot_id": Path("/proc/sys/kernel/random/boot_id").read_text().strip(),
                       "executable": executable, "argv": argv, "log": "logs/" + name_log,
                       "started_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "terminal": None}
+            if kind == "node" and getattr(self, "_s08_operational_selection", None) is not None:
+                selected = self._s08_operational_selection
+                require(executable == self.binary("node"), "S08_EXTENSION_PROCESS_NODE_CHANGED")
+                record["s08_operational_selection_path"] = str(selected["path"])
+                record["s08_operational_selection_sha256"] = selected["sha256"]
+                record["node_binary_sha256"] = selected["value"]["node"]["sha256_hex"]
             if kind == "node" and getattr(self, "_s04_application_selection", None) is not None:
                 selected = self._s04_application_selection
                 record["s04_application_selection_sha256"] = selected["sha256"]

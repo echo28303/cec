@@ -3638,13 +3638,13 @@ fn swaps_s08_operational_selection(
             && Path::new(&permit_path) == root.join("s08-operational-extension-permit.json")
             && std::env::var_os("CEC_SWAPS_S08_OPERATIONAL_EXTENSION_SELECTION").as_deref()
                 == Some(
-                    root.join("s08-operational-extension-selection-r3.json")
+                    root.join("s08-operational-extension-selection-r4.json")
                         .as_os_str(),
                 ),
         "S08_EXTENSION_EXACT_SELECTION",
     )?;
     let raw = read(
-        &root.join("s08-operational-extension-selection-r3.json"),
+        &root.join("s08-operational-extension-selection-r4.json"),
         1 << 20,
     )?;
     let selected = ck(
@@ -3726,6 +3726,7 @@ fn check_swaps_s08_operational_retained_roles(
                             | "supplemental_verifier"
                             | "provider"
                             | "current_discovery"
+                            | "history"
                     ) || current == previous
                 })
             })
@@ -3754,6 +3755,7 @@ fn swaps_s08_operational_retained_roles_accepts_actual_runtime_shape() {
         ("wallet", "new-wallet"),
         ("provider", "new-provider"),
         ("current_discovery", "new-provider"),
+        ("history", "qualified-history"),
         ("supplemental_verifier", "new-auditor"),
         ("node", "new-node"),
         ("generator", "new-generator"),
@@ -3770,7 +3772,7 @@ fn swaps_s08_operational_retained_roles_accepts_actual_runtime_shape() {
         );
     }
     for name in [
-        "archive", "contact", "envelope", "escrow", "helper", "history", "seal", "verifier",
+        "archive", "contact", "envelope", "escrow", "helper", "seal", "verifier",
     ] {
         let mut changed = chosen.clone();
         changed[name] = json!("changed-retained-role");
@@ -3834,6 +3836,7 @@ fn select_swaps_s08_operational_workers(root: &Path, roles: &mut Value) -> Check
                 "supplemental_verifier",
                 "provider",
                 "current_discovery",
+                "history",
                 "node",
                 "generator",
             ]
@@ -3849,6 +3852,7 @@ fn select_swaps_s08_operational_workers(root: &Path, roles: &mut Value) -> Check
         "wallet",
         "supplemental_verifier",
         "provider",
+        "history",
         "node",
         "generator",
     ] {
@@ -4793,7 +4797,7 @@ impl Run {
                         && std::env::var_os("CEC_SWAPS_S08_OPERATIONAL_EXTENSION_CLOCK").as_deref()
                             == Some(
                                 self.root
-                                    .join("s08-operational-extension-started.json")
+                                    .join("s08-operational-extension-started-r4.json")
                                     .as_os_str(),
                             ),
                     "S08_EXTENSION_CONTINUE_SELECTED",

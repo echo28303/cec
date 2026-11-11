@@ -8,8 +8,8 @@ use cec_core::pndr_swaps_s08_extension::{
 
 pub(super) const PIN: &str = "swap-s08-operational-extension.json";
 const PERMIT: &str = "s08-operational-extension-permit.json";
-const SELECTION: &str = "s08-operational-extension-selection-r3.json";
-const CLOCK: &str = "s08-operational-extension-started.json";
+const SELECTION: &str = "s08-operational-extension-selection-r4.json";
+const CLOCK: &str = "s08-operational-extension-started-r4.json";
 const QUERY: &str = "s08-operational-extension-query.json";
 
 #[derive(Deserialize)]
@@ -469,7 +469,7 @@ mod tests {
         let selection = [42; 32];
         let mut wire = serde_json::json!({
             "schema":cec_core::pndr_swaps_s08_extension::CLOCK_SCHEMA,
-            "root":RUN_ROOT,"owner_decision_sha256":DECISION_SHA256,
+            "root":RUN_ROOT,"owner_decision_sha256":DECISION_SHA256,"time_owner_decision_sha256":hex::encode([43;32]),
             "selection_sha256":hex::encode(selection),"permit_sha256":hex::encode(permit.permit_sha256()),
             "boot_id":boot,"started_monotonic_ns":mono,"action_deadline_monotonic_ns":mono+8_400_000_000_000u64,
             "deadline_monotonic_ns":mono+9_000_000_000_000u64,"start_unix":unix,
