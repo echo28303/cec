@@ -1,0 +1,189 @@
+# W06–W10 backend integration and record scopes
+
+S00 establishes this contract before new records are implemented. The inspected
+2026-11-11 foundation is source `9570354146a6b469a4d8e74d90f436e475cb73b6`,
+support `0ebcd581679c09e22ed3b19905a90a196c17790c`. It includes delivered W04/W05
+source `2da7b34a00fa56cd8248771de09c88ba264c2d25` and its [S11 handoff][w04-s11].
+The maintained [native caller contract](GUI-HANDOFF.md) owns current methods,
+feature gates, lifecycle and exact effects; owning specifications retain formats.
+This document defines later consumers and their missing joins, without adding a
+codec, persistence format, migration, runtime implementation or new admission.
+
+## Reuse map and implementation ownership
+
+The trusted native host owns selection, credentials, lifecycle and exact consent.
+`NativeWallet`, `NativeCatalog` and their opaque adapters retain authority; the
+existing owner actor remains the sole financial engine. Later slice owners extend
+the named boundary only when its missing behavior is selected.
+
+| Consumer | Existing owner / source | Reused evidence and exact remaining work |
+| --- | --- | --- |
+| S01 recovery coverage | [NativeCatalog::inventory](../../crates/cec-wallet/src/native_catalog.rs), [complete recovery-set adapters](../../crates/cec-wallet/src/native_catalog_recovery_set.rs), [wallet_recovery_package](../../crates/cec-wallet/src/wallet_recovery_package.rs), [wallet_replacement::InventoryEntry/InventoryProvenance](../../crates/cec-wallet/src/wallet_replacement.rs) | [W04/W05 S06][w04-s06] captures derived/imported origins and uncovered material; [S09][w04-s09] joins current Catalog recovery separately. S01 owns the bounded coverage projection across actual captures, later metadata and independent dependencies. Replacement caller declarations are not authenticated recovery coverage. |
+| S02 personal records; S08 synchronization | [Catalog Scope/Account/ImportReceipt](../../crates/cec-wallet-catalog/src/model.rs), [local custody](LOCAL-CUSTODY.md) | Catalog labels/import metadata already exist; protected personal-record storage, same-wallet metadata authorization and conflict/deletion synchronization remain later work. No existing general personal-record or synchronization engine is asserted. S02 owns records; S08 owns their authenticated exchange/conflicts. |
+| S03 saved copies; S04 revisions | [NativeWallet::{prepare_composed_recovery,resume_composed_recovery,export_composed_recovery}](../../crates/cec-wallet/src/native_session_portable.rs), [recovery package](RECOVERY-PACKAGE.md) | [S05][w04-s05]/[S06][w04-s06] demonstrate protected saved-file opening and inactive imports within their method/input scope. S03 owns copy/readback/opened/restore facts; S04 owns a new narrow standing revision policy and lineage. One-use export approval is not standing policy. |
+| S05 original-master/per-account restore | [CatalogOpening::preview_owner_restore, MasterOwnerSelection and recovered stages](../../crates/cec-wallet/src/native_catalog_owner.rs), [restore](RESTORE.md), [Catalog continuity](CATALOG-CONTINUITY.md) | [S09][w04-s09] executed original-master recovery, allocation 7, covered Derived-owner Restore/FENCE, explicit Start, quote and cold reopen. S05 owns resumable job/per-account progress, uncovered dependencies and deliberate pause; imported-account financial activation is not established by that result. |
+| S06 original pending operations | [RuntimeClient / RetainedCommand](../../crates/cec-wallet/src/runtime_client.rs), [original-operation semantics](GUI-HANDOFF.md#actionable-failures-and-original-operation-ownership) | Existing retain/load/query_original and specific continue_original_contact_payment/continue_original_swap/staking continuations own request identity and effects. S06 owns a scoped review/eligible-action projection, using original journals rather than a new financial journal. Historical S08 lost-reply evidence retains its original scope. |
+| S07 fixed-role exchange / Known Access | [native_session_exchange](../../crates/cec-wallet/src/native_session_exchange.rs), [paired_exchange](../../crates/cec-wallet/src/paired_exchange.rs), [protected exchange records](../../crates/cec-wallet/src/native_exchange_records.rs) | [S07][w04-s07] executed all three inactive exchange kinds and interrupted reconciliation. Adopt the protocol; S07 owns the missing bounded authenticated Known Access projection described below. |
+| S09 writer/recovery composition | [SharedWriterCoordinator and opaque host adapters](../../crates/cec-wallet/src/native_shared_host.rs), [native_shared_writer](../../crates/cec-wallet/src/native_shared_writer.rs), [protected_shared_owner](../../crates/cec-wallet/src/protected_shared_owner.rs) | [S08][w04-s08] executed A→B→A and two genuine self-payments; S11 exposes normal-library construction. Adopt existing writer exclusion and exact FENCE; S09 owns only the missing recovered-account/host-prompt composition and its focused evidence. |
+| S10 Create/Restore/Add; S11 network routing | [AccountBinding/AccountContext and AllocatedAccount](../../crates/cec-wallet/src/wallet_accounts.rs), [accounts](ACCOUNTS.md), [NativeWallet opening](../../crates/cec-wallet/src/native_session_open.rs) | Existing setup/restore and the S11 caller pattern are foundations, not complete W06–W10 orchestration. S10 owns stable setup progress and postponed portable-copy verification; S11 owns immediate visible switching among independently configured networks while retained operations keep their original routes. |
+| Conditional S12–S14 receiving/enrollment/launch; final S15 handoff | [DevV1 derivation](DERIVATION.md), [P8 trust](../dpos-s07-p8-client-trust.md), [P9 continuity](../dpos-s07-p9-client-continuity.md), [normal-library example](../../crates/cec-wallet/examples/native_backend_handoff.rs) | Development derivation and verification primitives may be reused within their actual scope. S12–S14 need reviewed permanent namespace, destination-control, trust and delivery/recovery contracts. S15 consumes the ordinary-host pattern after the selected joins exist; constructing the example is not executing those joins. |
+
+## Identity and validation boundaries
+
+Reuse the actual types, never a new universal envelope:
+
+- `cec_wallet_catalog::Scope { wallet_id, root_ref }` is a private opaque Catalog
+  association, not proof of root custody or a public wallet fingerprint.
+  `Account`, original Allocate `Receipt` and `DerivationPath` identify genuine
+  derived ancestry. `ImportedIdentity { owner, network, configuration, profile,
+  genesis }`, `ImportedOrigin::{Spending,Viewing}` and `ImportReceipt` preserve
+  foreign origins without allocating an index or inventing root ancestry.
+- `wallet_accounts::AccountBinding` contains a `BackendReference` plus
+  `AccountContext { network, configuration, profile, genesis }`.
+  `AllocatedAccount::check_binding` checks the independently selected setup
+  context and Catalog backend. An opaque backend ID never resolves a path or
+  grants fetch permission. The backend reference alone lacks the full tuple.
+- `cec_wallet_keys::DerivationPath` separately binds `version`,
+  `network_namespace`, `account_index` and `purpose`. Runtime configuration,
+  profile and genesis are not seed-derivation inputs. DevV1 assigns no permanent
+  namespace. Independent credentials and validator signing history remain outside
+  derivable financial leaves.
+- Catalog `Expectation` binds scope/generation/semantic digest; use authenticated
+  `NativeCatalog::current_snapshot` when current authority is required. Package
+  `IntendedCapture`, original receipts and `RetainedCommand` references retain
+  their own exact checks. A reference can supply context only when its owning
+  validator authenticates the referenced values at use, not merely its label/hash.
+
+Each later family must bind its applicable purpose/version, authorized origin and
+scope, and exact original capture/revision/operation references from creation.
+Authenticated parents can supply these values without duplicate serialization.
+The table specifies required meaning, not new field names or storage formats.
+
+| Family / consumer | Applicable binding and owning validation boundary |
+| --- | --- |
+| Recovery inventory/snapshot · S01 | Catalog Scope/Expectation; every derived allocation or imported identity/origin and full account context; actual derivation association; capture/revision/evidence cut and explicit included/missing/unknown dependencies. Validate through Catalog inventory and the owning recovery capture, not a row count/root/saved flag. A derived projection need not become another persistent store. |
+| Protected personal records · S02 | Authorized private wallet/origin, record purpose/type/ID/revision; account-specific contacts/templates/notes retain exact account/context and address provenance. Wallet-wide records bind their contained scopes. Metadata access never supplies spending consent or an approved recipient. |
+| Backup/copy facts · S03 | Exact package purpose/version, captured origins/accounts/contexts, frozen source/capture, destination/copy reference, actual opening method, independent expectations and verification cut/rehearsal scope. Existing export/readback owns validation. Saved, read back, opened, restored and current remain separate facts. |
+| Revision policy/revisions · S04 | Exact authorized policy/scope, destinations/methods/coverage, revision lineage and frozen capture with each account context. The new policy must be validated at admission; expanding a one-use export's scope requires fresh exact consent. |
+| Restore job/stages · S05 | Stable restore identity/purpose, original package/capture, source origin, expected account/context, destination protection and continuity/floor references. Existing recovered stages validate each transition. Opening, Catalog recovery, account FENCE and explicit actual-policy Start remain distinct; resume the original job. |
+| Original-operation review/continuation · S06 | Retained command/request, immutable terms/candidate digest, exact account/context, current observation cut, reservations/restrictions and eligible action. RuntimeClient and the existing owner journal remain authoritative. Query is distinct from continuation; UNKNOWN preserves locks and originals. |
+| Exchange/Known Access · S07 | Intended peer/relationship, fixed role, selected origins/accounts/contexts, original request/export/import/receipt references, private local label and observation provenance. Existing exchange checks own acceptance; a projection cannot promote requested or imported-inactive state to current writer authority. |
+| Personal-record sync/conflicts · S08 | Independently authenticated same-wallet relationship, allowed record scope, revision/deletion/conflict lineage and per-record context/peers. Metadata authorization is separate from an account-sharing relationship. Synchronization grants neither financial consent nor writer authority. |
+| Writer/recovery composition · S09 | Existing relationship, account/context, exact original request, FENCE/successor and pending obligations; separate Catalog continuity references when allocation is involved. Existing coordinator/journals validate authority; no second handoff record or manual active-device selector is required. |
+| Create/Restore/Add · S10 | Stable setup identity/purpose, original wallet/account/origin, applicable derivation, independently expected runtime tuple and retained stages. Record portable-copy verification explicitly, including postponed state. Resume the original setup without regenerating a root on uncertainty. Financial protection/readiness remains required. |
+| Network view/drafts · S11 | Independently recognized configured network and explicit route; each draft/approval/operation retains its original account/full context. Switching the visible view cannot mutate, dispatch or retarget unfinished work. No payload-directed network installation or destination conversion; mixed batches retain their original scopes until explicitly corrected. |
+| Pre-genesis receiving · conditional S12 | Reviewed purpose/version and stable intended-network/derivation/enrollment domain, destination commitment and original recovery/delivery dependencies. Represent the pre-launch stage explicitly, without a fabricated/zero final genesis, circular derivation, DevV1 promotion or public root fingerprint. |
+| Enrollment request/receipt · conditional S13 | Program/version, intended domain, exact destination commitment/original request, narrow consent and independently authenticated enrollment authority/acceptance. A receipt establishes neither allocation nor eligibility/launch authority. Public enrollment remains disabled. |
+| Launch/allocation observation · conditional S14 | Authenticate an explicit link from the intended domain to the actual network/configuration/profile/genesis; retain original enrollment/destination references and allocation/retrieval cut. Reports/self-signed descriptions cannot appoint a trust root. Missing evidence is not authenticated zero/absence; observation grants no spending consent. |
+
+Wallet-wide containers authenticate their own scope and each contained context;
+they need not share one genesis. Same-wallet association stays private and
+independently authenticated, without becoming a public cross-network identifier.
+Independent wallets sharing an account do not gain each other's personal records.
+
+Local decryption, Catalog authority, account writer authority and financial
+continuation are independent decisions. Restore remains inactive until the
+relevant current authority is established. Preserve Catalog → setup → financial
+writer acquisition order, existing reservations, durable intent and anti-rewind
+checks. Lock/revocation wins over late results; opaque live capabilities stay
+native and lifecycle-bound. Renderer projections exclude keys, witnesses,
+plaintext backups, bearer grants and operational paths. Keep accepted, observed,
+deferred, unknown, refused and stopped meanings, and distinguish inclusion,
+finality, delivery, protection, eligibility, spendability and freshness.
+
+## S07 and S09 adoption decisions
+
+**S07 — ADOPT_WITH_GAP.** Adopt `ExchangeKind::{FullWallet,SelectedSpending,
+SelectedViewing}`, intended-peer QR1/QR2 checks and protected exact
+`ExchangeRecords`. Native scans must come from the intended peer displays;
+the session/file alone does not authenticate a peer. Reuse exact resend,
+reconciliation and read-only completed-result reopening. Destination receipts prove
+exact local inactive acceptance; source publication records leave delivery unknown.
+Neither establishes current writability. No Known Access projection exists in
+the inspected wallet/Catalog contract; S07
+should add only the consumed bounded authenticated view/reference, separating
+requested, imported inactive and separately established relationship/current
+authority. It cannot enumerate every copy, infer online status or retire/revoke
+another device. Historical independent-process PNG QR evidence does not qualify
+physical camera/mobile behavior.
+
+**S09 — ADOPT the writer protocol; NEEDS_LATER_JOIN for recovered-account and
+normal-host composition.** The `snapshot_handoff_lane` closure in
+`runtime_actor.rs`, backend `shared_writer_lane_idle/shared_writer_source` and
+native quiescence retain the
+stopped source and pending obligations. Existing `Coordinator::ready` and retained
+`Operation` reconcile the exact original request; `DeviceFenceRequest` and
+`PendingSharedOwner::restore` bind predecessor, destination and successor.
+Timeout/offline status/local locks never release the remote writer.
+
+`native_shared_writer::NativeWallet::start_shared` explicitly excludes
+`recovered` and `recovery_only` wallets. This is a concrete recovered-account
+automatic-readiness join for later selection, not a reason to build another
+writer protocol. `CatalogLifecycle` already follows the opaque recovered-master
+stages; S11 executed its rebinding check. Remaining joins are actual ordinary-host
+provider/FENCE/financial composition, shared-factory hardware/passkey prompts,
+the recovered-master passkey bridge and source-package method acquisition.
+S11's external password/custody check executed; its new shared/recovered
+hardware/provider/financial branches remain construction-only.
+Catalog currentness/writability never grants per-account financial writer
+authority. Historical S08 A→B→A and S09 Catalog/recovery evidence stay separate.
+
+## Dependencies, inherited limits and next boundary
+
+- **Wide staking status — ALREADY_ADOPTED.** Candidate
+  `454b0e6a6a522e977a865e564827de39788a1f25` is included, and the actual
+  [consumer](../../crates/cec-wallet/src/dpos_owner.rs) uses
+  `private_quantity::deserialize` for only `claims[].units` and
+  `claims[].exposures[].basis`. The corresponding
+  [runtime_actor](../../crates/cec-wallet/src/runtime_actor.rs)
+  `late_staking_status_preserves_production_wide_quantities_and_refuses_invalid_data`
+  regression and [S10-P2 DATA/component evidence][dpos-wide] are present.
+  S06 may consume the existing behavior; no unapplied port remains. Preserve
+  u64/canonical larger-string rules and neighboring schemas. This is not monetary
+  or complete-recovery qualification; S00 reruns no Rust check.
+- **DPoS current-status correction.** [P4/F1/F2 completion][dpos-p4] records
+  bounded PASS: three actual nodes reopened at F=2, fresh C3/signed H4, strict
+  S2/S3 replay and final private-checkpoint comparisons. Earlier failures remain
+  historical. Whole S07–S11/testnet qualification is not established by that
+  result, and its consumed allowances supply no wallet authority.
+- **External-swap recovery remains a separate closure.** Use complete encrypted
+  external append history, original signer/selection, native kit, applicable
+  monitor terms and independent current checkpoint expectations, preserving exact
+  native/BTC/EVM contexts and original finance. Current
+  [swap_recovery](../../crates/cec-wallet/src/swap_recovery.rs) and
+  [swap_monitor](../../crates/cec-wallet/src/swap_monitor.rs) do not make baseline
+  FullWallet a complete external recovery set. Historical extension/current-format
+  distinctions remain binding. The [inspected S08 publication][swaps-s08] reports
+  a separately owned r4 start, with Claim/Onward unclaimed at that cut; publication
+  to main did not assert completion. S00 borrows no process/state/permit authority.
+- **Qualification stays scoped.** W04/W05 S11 handoff PASS coexists with overall
+  PARTIAL. Distinct S10 remains `unknown / QUERY_COMMAND / no_payload`; quote,
+  healthy close and financial cold reopen are incomplete, its allowance expired.
+  Linux physical lifecycle, Windows/macOS and cross-desktop evidence remain
+  owner-deferred. Preserve S09 R1/R2, S08 R5 and enrollment uncertainty.
+- **Conditional work stays conditional.** W07.06 inheritance is deferred;
+  W08.04 retirement is removed; W09.03 permits postponed portable-copy
+  verification. Permanent S12–S14 namespace/version, unfunded destination control,
+  launch trust and allocation/delivery/recovery require reviewed contracts;
+  Todd retains later eligibility/metrics/amount decisions. Public enrollment is
+  disabled. W11+ balance/fiat/formatting/transaction UX is outside this plan.
+
+The next implementable boundary is **S01: a bounded recovery-coverage projection**
+over authenticated Catalog originals/imports and actual captures, independently
+tracked factors/continuity and explicit missing/unknown obligations. Prefer a
+derived view to a second persistent inventory. It must not claim root-only
+completeness, later-account discovery or current financial authority. S00 stops
+before that implementation. Simplification: reuse existing engines, records,
+coordinator and source/evidence contracts; omit duplicate wallet/sync infrastructure,
+financial journals and repeated native qualification. No runtime component is
+removed by this documentation change.
+
+[w04-s05]: https://github.com/echo28303/cec-support/blob/ff0aee567e430e77e83f2cb2b66b3b51d3e0700c/reports/CEC-W04-W05/S05/SUMMARY.md
+[w04-s06]: https://github.com/echo28303/cec-support/blob/ff0aee567e430e77e83f2cb2b66b3b51d3e0700c/reports/CEC-W04-W05/S06/SUMMARY.md
+[w04-s07]: https://github.com/echo28303/cec-support/blob/ff0aee567e430e77e83f2cb2b66b3b51d3e0700c/reports/CEC-W04-W05/S07/SUMMARY.md
+[w04-s08]: https://github.com/echo28303/cec-support/blob/ff0aee567e430e77e83f2cb2b66b3b51d3e0700c/reports/CEC-W04-W05/S08/SUMMARY.md
+[w04-s09]: https://github.com/echo28303/cec-support/blob/ff0aee567e430e77e83f2cb2b66b3b51d3e0700c/reports/CEC-W04-W05/S09/SUMMARY.md
+[w04-s11]: https://github.com/echo28303/cec-support/blob/ff0aee567e430e77e83f2cb2b66b3b51d3e0700c/reports/CEC-W04-W05/S11/SUMMARY.md
+[dpos-wide]: https://github.com/echo28303/cec-support/blob/b38e933f8e20c5c3fd6ba72faf3ab288806e38ad/reports/CEC-DPoS/S10-P2/SUMMARY.md
+[dpos-p4]: https://github.com/echo28303/cec-support/blob/b38e933f8e20c5c3fd6ba72faf3ab288806e38ad/reports/CEC-DPoS/S11-P4/FOLLOWUP-02.md
+[swaps-s08]: https://github.com/echo28303/cec-support/blob/249c12c472073b8939a6e436953eab38f5cf6f59/reports/CEC-SWAPS/S08/SUMMARY.md
