@@ -1,4 +1,8 @@
 //! One fresh P4 history; never opens prior P1/P2/P3 private stores.
+// Both ignored cases use the genuine signed-history observer in their shared
+// public-tail helper; that observer is available only in fault-test builds.
+#![cfg(feature = "local-fault-tests")]
+
 use super::*;
 use cec_core::handover::{Completion, Manifest};
 use cec_nam::{
