@@ -1,5 +1,11 @@
 # S11 closed operational-entry service contract
 
+**P4 implementation update:** the explicit route is implemented, but retained
+ordinary-node reopening is **BLOCKED** by the unchanged live-RPC verifier during
+writer replay. See [the P4 result](#p4-implementation-and-retained-reopen-blocker).
+The P3 construction and prospective-work-order statements below remain dated
+historical evidence, not a claim that P4 acceptance passed.
+
 **S11-P3 construction, 2026-11-11. The interface below is prospective, NOT_RUN.**
 Baseline source `5114c87b9405c67e3dc50f20aca9665dfe9c797c`, support
 `d430a22af10d108a7bf8f4c8d0451ea4cd5c2b8f`. P3 changes documentation only.
@@ -386,3 +392,70 @@ OPEN-10/20/21 remain open, L01 observation-only, Z1/Z2 UNRESOLVED; jail/unjail a
 Treasury payout stay disabled. OPEN-22 is only partially evidenced; OPEN-23 real
 distribution policy remains separate. Whole S07–S11/testnet remain unqualified.
 P3 stops before S11-P4 execution and S12.
+
+## P4 implementation and retained-reopen blocker
+
+P4's subsequent instruction selected the work order above. The candidate-feature
+CLI now implements the exact nine-value `--dpos-operational-entry` route and sole
+optional `--create` switch, reusing the existing live loader, writer, application,
+projection and transport. Creation and reopening share the exact
+2/64/4096/68,719,476,736 resource policy. Generic Original/staking refusal, both
+audits, S07 readers, ordinary 16 GiB defaults and all dependency rules remain.
+There is no permission/resource framework, second service or recovery fallback.
+
+Focused candidate and feature-disabled checks passed. One fresh original-key
+fixture supplied the public-pin/custody refusals and slot-3 offline preflight;
+live slots 0–2 remained pristine for actual node creation. The controller's first
+attempt omitted the private umask expected by the initializer and refused writer
+creation. After correcting only owned directory modes and the controller, slot-3
+creation succeeded, then a collector's genesis authority-horizon assertion failed.
+Both failures remain retained. The corrected collector verified the same sole
+committed Initialize (sequence 1, height 0), byte-identical guard and authenticated
+genesis state before reconstructing the creation boundary and checking clean
+reopen. It did not reset custody, create a new writer or regenerate the proof.
+
+At that unchanged creation boundary and clean reopen, actual journal G=23,471,
+reserved credit=48,221,859,840 and margin=67,109,054 sum to 48,288,992,365 bytes,
+below 68,719,476,736. Creation-boundary arithmetic is explicitly **reconstructed
+after the collector failure**, not a passing initial collector invocation.
+Computed slot-3 readiness was true; no financial handover occurred.
+
+Three actual node `--create` services then ran the authenticated 12-second,
+five-block profile with original 30/40 live power. All live native status and
+durable authority projections reached F=2. Ordered native stop exited zero for
+all three in 0.026 seconds; projections remained at 2 and each private signing
+maximum was L_i=2. Idle ABCI processes were subsequently reaped by SIGTERM; this
+does not claim Rust signal draining. The planned coordinates were C=3, H=4.
+
+The stopped collector and an actual node invocation **without `--create`** both
+failed with `Ledger(NativeEvidence(Incomplete))`. The exact dependency cycle is:
+
+1. `load_operational_entry` attaches `EvidenceVerifier::from_pinned_rpc`.
+2. `open_nam_with_limits` authenticates and replays retained events before serving.
+3. Replaying a committed Stage calls native-context validation, whose evidence
+   verifier invokes the pinned helper with `--verify-finalized-evidence --rpc-url`.
+4. The selected native engines are stopped; their RPC bytes are unavailable.
+   The application cannot finish opening and begin listening in the required order.
+
+The actual refusal exited 1, was reaped and preserved its continuity journal.
+No component/history loader, blocks option, alternate RPC service or dependency
+change bypassed this boundary. Recovery can precede later errors under the store's
+existing semantics; journal equality here is not a universal no-mutation claim.
+Native pathname rereads and allocation-before-binding-size-check remain unchanged;
+there is no same-FD or atomic-input-snapshot claim.
+
+Retained service acceptance is **BLOCKED**. Reopened pre-progress state, fresh C3,
+signed H4, strict S(2)/S(C) replay equality and post-reopen financial facts are
+**NOT_RUN**. The stopped native state-store join also was not independently
+completed; the F2 cut records live native status and post-stop writer projections.
+The 900-second preparation allowance was not renewed (542.725 seconds to first
+native launch). The one 300-second native allowance was retained through the
+diagnostic refusal; no second network or deadline was started. All owned children
+were reaped and the original instance/failures retained.
+
+See support `reports/CEC-DPoS/S11-P4/SUMMARY.md` for exact artifact identities,
+commands, failure history, review and publication. This is partial implementation
+and startup evidence, not completed P4 startup/reopen acceptance. OPEN-10/20/21,
+L01 observation-only, Z1/Z2, disabled jail/unjail/Treasury payout and the separate
+OPEN-22/23 limitations remain as above. Whole S07–S11/testnet remain unqualified.
+P4 stops at this read-only dependency blocker, before S11-P5/S12.

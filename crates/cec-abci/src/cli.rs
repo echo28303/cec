@@ -10,7 +10,7 @@ use crate::{
     transport::TransportLimits,
 };
 use cec_core::Id;
-use cec_store::{DurableWriter, ProvisionedIdentity, WriterConfig};
+use cec_store::{DurableWriter, ProvisionedIdentity, WriterConfig, WriterResourceLimits};
 use std::{collections::BTreeMap, fs, net::SocketAddr, path::Path, sync::Arc};
 
 /// Maintained absolute native startup/replay allowance for public readers.
@@ -22,6 +22,24 @@ pub type CliResult<T> = Result<T, Box<dyn std::error::Error>>;
 mod genesis_audit;
 #[path = "native_genesis_audit.rs"]
 mod native_genesis_audit;
+#[cfg(test)]
+#[path = "operational_entry_cli_tests.rs"]
+mod operational_entry_cli_tests;
+#[cfg(test)]
+#[path = "s11_local_service_tests.rs"]
+mod s11_local_service_tests;
+
+/// Local operational-entry admission policy, shared by pristine creation and
+/// retained opening. Consensus capacities and ordinary writer defaults stay owned
+/// by their existing implementations.
+pub(super) fn operational_entry_writer_limits() -> WriterResourceLimits {
+    WriterResourceLimits {
+        proof_workers: 2,
+        queued_verifications: 64,
+        max_pending_votes: 4096,
+        max_journal_bytes: 68_719_476_736,
+    }
+}
 
 /// Current NAM material and independently selected initialization pins. This
 /// file belongs to the reviewed launch configuration, never to app-state.
@@ -205,6 +223,7 @@ pub struct NodeOptions {
     values: BTreeMap<String, String>,
     audit_dpos_genesis: bool,
     audit_dpos_native_genesis: bool,
+    dpos_operational_entry: bool,
     pub create: bool,
     pub inspect: bool,
     pub replay: bool,
@@ -220,6 +239,7 @@ impl NodeOptions {
             values: BTreeMap::new(),
             audit_dpos_genesis: false,
             audit_dpos_native_genesis: false,
+            dpos_operational_entry: false,
             create: false,
             inspect: false,
             replay: false,
@@ -232,6 +252,7 @@ impl NodeOptions {
             let switch = match key.as_str() {
                 "--audit-dpos-genesis" => Some(&mut result.audit_dpos_genesis),
                 "--audit-dpos-native-genesis" => Some(&mut result.audit_dpos_native_genesis),
+                "--dpos-operational-entry" => Some(&mut result.dpos_operational_entry),
                 "--create" => Some(&mut result.create),
                 "--inspect" => Some(&mut result.inspect),
                 "--replay" => Some(&mut result.replay),
@@ -278,6 +299,9 @@ impl NodeOptions {
         Ok(result)
     }
     fn validate_modes(&self) -> CliResult<()> {
+        if self.dpos_operational_entry {
+            return self.validate_operational_entry();
+        }
         if self.audit_dpos_native_genesis {
             if self.audit_dpos_genesis
                 || self.create
@@ -392,6 +416,95 @@ impl NodeOptions {
         }
         Ok(())
     }
+    /// Repeated by every callable startup boundary, before public material or
+    /// private writer access. No recovery/projection checks are duplicated here.
+    fn validate_operational_entry(&self) -> CliResult<()> {
+        if !cfg!(feature = "pndr-local-network-candidate") {
+            return Err("operational entry is unavailable in this build".into());
+        }
+        if !self.dpos_operational_entry
+            || self.audit_dpos_genesis
+            || self.audit_dpos_native_genesis
+            || self.inspect
+            || self.replay
+            || self.s07_client_observe
+            || self.s07_development
+            || self.create_client_guard
+            || self.recover_client_guard
+            || self.values.len() != 9
+            || self.values.keys().any(|key| {
+                ![
+                    "--genesis",
+                    "--genesis-sha256",
+                    "--config-hash",
+                    "--native-helper",
+                    "--profile",
+                    "--store",
+                    "--identity",
+                    "--listen",
+                    "--engine-rpc",
+                ]
+                .contains(&key.as_str())
+            })
+        {
+            return Err(
+                "operational entry accepts only its nine required options and --create".into(),
+            );
+        }
+        for key in [
+            "--genesis",
+            "--native-helper",
+            "--profile",
+            "--store",
+            "--identity",
+        ] {
+            if !self.path(key)?.is_absolute() {
+                return Err("operational entry requires nonempty absolute paths".into());
+            }
+        }
+        self.id("--genesis-sha256")?;
+        self.id("--config-hash")?;
+        let listen: SocketAddr = self.value("--listen")?.parse()?;
+        if !listen.ip().is_loopback() || listen.port() == 0 {
+            return Err("operational entry ABCI requires nonzero numeric loopback".into());
+        }
+        let rpc = self
+            .value("--engine-rpc")?
+            .strip_prefix("http://")
+            .ok_or("operational entry RPC requires loopback HTTP")?;
+        let endpoint: SocketAddr = rpc.strip_suffix('/').unwrap_or(rpc).parse()?;
+        if !endpoint.ip().is_loopback() || endpoint.port() == 0 {
+            return Err("operational entry RPC requires nonzero numeric loopback".into());
+        }
+        // Keep the canonical pathname used by both the live verifier and the
+        // projection owner. Ownership/mode/inode checks remain with that owner.
+        let genesis = self.path("--genesis")?;
+        let parent = genesis
+            .parent()
+            .ok_or("operational entry genesis has no config directory")?;
+        if genesis.file_name().and_then(|v| v.to_str()) != Some("genesis.json")
+            || parent.file_name().and_then(|v| v.to_str()) != Some("config")
+            || parent.parent().is_none()
+            || genesis.canonicalize()?.as_os_str() != genesis.as_os_str()
+        {
+            return Err("operational entry requires canonical <home>/config/genesis.json".into());
+        }
+        Ok(())
+    }
+    fn require_operational_entry_genesis(&self, genesis: &ApplicationGenesis) -> CliResult<()> {
+        let descriptor = genesis.ledger().descriptor();
+        if !descriptor.dpos_operational_entry()
+            || descriptor.network_admission_allowed()
+            || descriptor.staking_config().is_none_or(|config| {
+                config.local_profile != cec_ledger::staking::operational_entry_profile()
+            })
+            || genesis.engine_sha256() != self.id("--genesis-sha256")?
+            || genesis.ledger().context().config != self.id("--config-hash")?
+        {
+            return Err("operational entry requires its pinned closed operational genesis".into());
+        }
+        Ok(())
+    }
     fn observation_height(&self) -> CliResult<u64> {
         let height: u64 = self.value("--height")?.parse()?;
         if height == 0 || height.checked_add(1).is_none() {
@@ -415,6 +528,19 @@ impl NodeOptions {
     }
     pub fn load_genesis(&self, profile: &NamProfileFiles) -> CliResult<Arc<ApplicationGenesis>> {
         self.validate_modes()?;
+        if self.dpos_operational_entry {
+            let genesis = ApplicationGenesis::load_operational_entry(
+                &self.path("--native-helper")?.canonicalize()?,
+                self.path("--genesis")?,
+                self.value("--engine-rpc")?,
+                self.id("--genesis-sha256")?,
+                self.id("--config-hash")?,
+                profile.artifacts(),
+                profile.trust(),
+            )?;
+            self.require_operational_entry_genesis(&genesis)?;
+            return Ok(Arc::new(genesis));
+        }
         if self.s07_client_observe || self.s07_development {
             // Explicit reader-only selection. This loader independently checks
             // the S07 descriptor, closed admission and pinned native verifier.
@@ -450,9 +576,15 @@ impl NodeOptions {
     }
 
     pub fn load_writer(&self, genesis: &ApplicationGenesis) -> CliResult<Arc<DurableWriter>> {
+        self.validate_modes()?;
+        if self.dpos_operational_entry {
+            self.require_operational_entry_genesis(genesis)?;
+        } else if genesis.ledger().descriptor().dpos_operational_entry() {
+            return Err("operational entry writer requires --dpos-operational-entry".into());
+        }
         if self.s07_client_observe
             || self.s07_development
-            || genesis.ledger().descriptor().dpos_s07_core()
+            || (!self.dpos_operational_entry && genesis.ledger().descriptor().dpos_s07_core())
         {
             return Err("S07 DEVELOPMENT readers cannot open a writer".into());
         }
@@ -462,7 +594,22 @@ impl NodeOptions {
         };
         Ok(Arc::new(if self.create {
             let identity = ProvisionedIdentity::open_unbound(&config.identity)?;
-            DurableWriter::create_nam(config, identity, genesis.ledger().clone())?
+            if self.dpos_operational_entry {
+                DurableWriter::create_nam_with_limits(
+                    config,
+                    identity,
+                    genesis.ledger().clone(),
+                    operational_entry_writer_limits(),
+                )?
+            } else {
+                DurableWriter::create_nam(config, identity, genesis.ledger().clone())?
+            }
+        } else if self.dpos_operational_entry {
+            DurableWriter::open_nam_with_limits(
+                config,
+                genesis.ledger().clone(),
+                operational_entry_writer_limits(),
+            )?
         } else {
             DurableWriter::open_nam(config, genesis.ledger().clone())?
         }))
@@ -479,7 +626,12 @@ impl NodeOptions {
         if self.s07_client_observe || self.s07_development {
             return Err("S07 DEVELOPMENT readers cannot start a service".into());
         }
-        let profile = NamProfileFiles::load(self.path("--profile")?)?;
+        let profile_path = if self.dpos_operational_entry {
+            self.path("--profile")?.canonicalize()?
+        } else {
+            self.path("--profile")?.to_path_buf()
+        };
+        let profile = NamProfileFiles::load(&profile_path)?;
         let genesis = self.load_genesis(&profile)?;
         let writer = self.load_writer(&genesis)?;
         let listen = self.value("--listen")?.parse::<SocketAddr>()?;
@@ -490,7 +642,14 @@ impl NodeOptions {
             max_frame_bytes: genesis.transport_frame_bytes(),
             ..TransportLimits::default()
         };
-        let application = if genesis.ledger().staking().is_some() {
+        let application = if self.dpos_operational_entry {
+            CecApplication::new_dpos_operational_entry(
+                Arc::clone(&writer),
+                genesis,
+                self.path("--genesis")?,
+                self.value("--engine-rpc")?,
+            )?
+        } else if genesis.ledger().staking().is_some() {
             CecApplication::new_dpos_i5(
                 Arc::clone(&writer),
                 genesis,

@@ -395,3 +395,14 @@ OPEN-10/20/21 remain open, L01 observation-only, Z1/Z2 UNRESOLVED, jail/unjail a
 Treasury payout disabled. Whole S07–S11/testnet remain unqualified. No native
 network, signed replay, provider/wallet campaign, main merge or public activation
 is selected. P2's dated stop boundary was before S11-P3/S12.
+
+P4 subsequently implemented the explicit ordinary-node route described in the
+[service contract](dpos-s11-local-service-entry.md#p4-implementation-and-retained-reopen-blocker).
+Focused checks, held-slot resource preflight and actual three-node creation
+through F=2 are evidenced. Retained reopening is **BLOCKED**: unchanged writer
+replay requires live native evidence RPC before the stopped engine can restart.
+Actual no-create invocation refused `Ledger(NativeEvidence(Incomplete))`.
+Reopened state, fresh C3/signed H4 and strict replay remain **NOT_RUN**; the two
+earlier setup/collector failures and the one original fixture remain retained.
+Neither accepted audit is changed or promoted to operational readiness. P4 stops
+before S11-P5/S12 and whole-slice nonqualification remains.
