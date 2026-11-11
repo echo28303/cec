@@ -1,8 +1,47 @@
 # DPoS S09 entry: bounded fee-aware ordinary admission
 
-**One selected work order: S09-P1. Execution NOT_RUN in S08-P8.** Start only in a
-NEW Codex session after a subsequent owner instruction. P8 supplies a source-bound
-construction contract, not runtime, signing, financial or public activation authority.
+## Current P1 implementation (2026-11-11)
+
+S09-P1 implements the bounded ordinary admission path in
+[`admission.rs`](../crates/cec-node/src/admission.rs),
+[`Node`](../crates/cec-node/src/lib.rs) and
+[`runtime`](../crates/cec-node/src/runtime.rs). The displaced FIFO and collecting-ID
+set are removed. Only genuine checked current NAM2 facts enter the registry;
+canonical bytes and authenticated context/policy stay bound to the accepted ID.
+Exact duplicates keep one charge and their original local ordinal, including at
+saturation. A duplicate whose original lease finishes before insertion performs
+fresh admission before acquiring a new ordinal.
+
+The queue uses the descriptor-derived count, canonical-byte and candidate-work
+caps below. A bounded scan reuses exact `compare_rates`, with known complete
+receipts before known duties, followed by ordinary verified rates, ordinal and
+full ID. Zero fees remain valid. The narrow writer view prepares bounded retained
+facts while serialized, then takes the anchor fence and queue mutex. A checked
+queue generation forces retry if concurrent acceptance changed the final set.
+Ready publication uses that same queue mutex. Consensus and financial pauses keep
+queue age/accounting; historical complete receipt exceptions and the 250ms resume
+fallback remain.
+
+One shared active lease holds the ID, accounting and collector slot through its
+async task and all started blocking closures. Both durable workers and storage
+read workers capture that lease; cancellation cannot release it early. Shutdown
+joins tasks and waits for active leases before dropping ephemeral scheduling
+state. Durable reservations, signing history and UNKNOWN remote exposure remain
+owned by the existing writer/collector/recovery paths. Peer, conditional-fee,
+publication and checkpoint routes keep their separate limits.
+
+Focused offline evidence and publication identities are recorded in
+[the P1 report](https://github.com/echo28303/cec-support/blob/codex/dpos/reports/CEC-DPoS/S09-P1/SUMMARY.md).
+This implementation adds no eviction, replacement, queue journal, fee engine,
+wallet change, new admission profile or activation. Whole S09 remains unqualified;
+stop before P2. OPEN-10/20/21, L01, Z1/Z2 and whole-S07/S08 limits remain unchanged.
+
+## Historical S08-P8 construction contract
+
+**One selected work order: S09-P1. Execution NOT_RUN in S08-P8.** P8 supplied
+this source-bound construction contract; execution required a new Codex session
+and a subsequent owner instruction. Its dated inventories and future-check
+statements below remain historical, not current P1 execution claims.
 
 Inspected inputs: source `49747c06bc8bb1f3696a59338604bc41daf853d8`, support
 `d6c088068ab639cc914507fafe050976ec7fa5be`, both `codex/dpos`. Use their published

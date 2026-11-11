@@ -22,8 +22,9 @@ pub use writer::{
     FinancialHandoverStatus, NativeAuthorityMember, NativeAuthorityProjection,
     PAYMENT_BACKLOG_LIMIT, PAYMENT_BACKLOG_SCHEMA, PAYMENT_BACKLOG_SCOPE, PaymentBacklogSnapshot,
     PaymentBacklogState, PaymentBacklogUnavailable, PendingCheckpointPage, PendingPublicationPage,
-    PendingVote, PublicationArtifact, VoteOutcome, WriterConfig, WriterHealthSnapshot,
-    WriterResourceLimits, WriterStatus,
+    PendingVote, PublicationArtifact, VoteOutcome, WRITER_ADMISSION_LIMIT,
+    WriterAdmissionCandidate, WriterAdmissionClass, WriterAdmissionEntry, WriterAdmissionView,
+    WriterConfig, WriterHealthSnapshot, WriterResourceLimits, WriterStatus,
 };
 
 type DatabaseImage = std::collections::BTreeMap<(u8, Vec<u8>), Vec<u8>>;

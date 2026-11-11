@@ -26,7 +26,7 @@ use std::{
     },
     time::{Duration, Instant},
 };
-use tokio::sync::{Semaphore, mpsc};
+use tokio::sync::Semaphore;
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -258,7 +258,9 @@ where
     F: FnOnce() -> Result<T> + Send + 'static,
 {
     let permit = readers.try_acquire_owned().map_err(|_| Code::Busy)?;
+    let lease = crate::admission::current_lease();
     tokio::task::spawn_blocking(move || {
+        let _lease = lease;
         let _permit = permit;
         f()
     })
@@ -683,7 +685,8 @@ where
     )
     .await
     .map_err(error::network)?;
-    let (queue, mut submitted) = mpsc::channel(config.max_pending);
+    let admission =
+        crate::admission::Registry::new(&descriptor, config.max_pending, config.collector_workers)?;
     let coordinator = anchor_sync::Coordinator::new(
         shared_sync.clone(),
         sync_control.clone(),
@@ -704,8 +707,7 @@ where
         workers: Arc::new(Semaphore::new(config.verification_workers)),
         readers,
         fee_collectors: Arc::new(Semaphore::new(1)),
-        queue,
-        collecting: Mutex::new(BTreeSet::new()),
+        admission,
         failures: Mutex::new(BTreeMap::new()),
         metrics: Metrics::default(),
         metrics_authorization: format!("Bearer {token}"),
@@ -816,7 +818,7 @@ where
                 // work that overlaps a newer request in this Rust process.
                 monitor_node.anchor_sync.admission.resume(token);
             }
-            monitor_node.ready.store(ready, Ordering::Release);
+            let _ = monitor_node.set_ready(ready);
             tokio::time::sleep(Duration::from_millis(250)).await;
         }
     });
@@ -898,11 +900,12 @@ where
             // checkpoint must not drain that queue into readiness failures.
             // Collectors still recheck readiness and current state before any
             // durable reservation or signing operation.
-            Some(payment)=next_queued_payment(&mut submitted, &node.ready,
-                || node.anchor_sync.admission.paused()),if collectors.len()<config.collector_workers=>{
+            admission=node.next_admitted(),if collectors.len()<config.collector_workers=>{
+                let Ok(lease)=admission else {tokio::time::sleep(Duration::from_millis(250)).await;continue;};
                 let node=node.clone();collectors.spawn(async move {
-                    let Ok(tx)=node.payment_id(&payment) else {return;};let result=collector::collect(node.clone(),payment).await;
-                    if let Ok(mut pending)=node.collecting.lock(){pending.remove(&tx);}
+                    let tx=lease.checked().id;
+                    let payment=lease.checked().bytes.to_vec();
+                    let result=crate::admission::ACTIVE_LEASE.scope(lease.clone(),collector::collect(node.clone(),payment)).await;
                     if let Ok(mut failed)=node.failures.lock(){if let Err(code)=result{if failed.len()>=128{failed.pop_first();}failed.insert(tx,code);}else{failed.remove(&tx);}}
                 });
             },
@@ -928,7 +931,7 @@ where
             }
         }
     }
-    node.ready.store(false, Ordering::Release);
+    node.set_ready(false)?;
     node.anchor_sync.close();
     anchor_coordinator.abort();
     let _ = anchor_coordinator.await;
@@ -948,24 +951,9 @@ where
     tasks.abort_all();
     while collectors.join_next().await.is_some() {}
     while tasks.join_next().await.is_some() {}
+    node.admission.idle().await;
     network.shutdown().await;
     Ok(())
-}
-
-async fn next_queued_payment(
-    submitted: &mut mpsc::Receiver<Vec<u8>>,
-    ready: &std::sync::atomic::AtomicBool,
-    paused: impl Fn() -> bool,
-) -> Option<Vec<u8>> {
-    loop {
-        tokio::select! {
-            payment = submitted.recv(), if ready.load(Ordering::Acquire) && !paused() => return payment,
-            // Atomic readiness updates do not wake a disabled select branch.
-            // Match the existing readiness monitor cadence; this is local
-            // scheduling only and never changes either consensus timer.
-            _ = tokio::time::sleep(Duration::from_millis(250)) => {},
-        }
-    }
 }
 
 #[cfg(test)]
@@ -1054,66 +1042,6 @@ mod tests {
         assert_eq!(readers.available_permits(), 1);
     }
 }
-#[tokio::test]
-async fn queued_admissions_survive_pause_and_resume_without_other_traffic() {
-    use std::sync::atomic::AtomicBool;
-    let (sender, mut receiver) = mpsc::channel(3);
-    for item in 1..=3 {
-        sender.send(vec![item]).await.unwrap();
-    }
-    let ready = Arc::new(AtomicBool::new(false));
-    let paused = Arc::new(AtomicBool::new(false));
-    assert!(
-        tokio::time::timeout(
-            Duration::from_millis(30),
-            next_queued_payment(&mut receiver, &ready, || paused.load(Ordering::Acquire)),
-        )
-        .await
-        .is_err()
-    );
-    assert_eq!(receiver.len(), 3);
-    ready.store(true, Ordering::Release);
-    paused.store(true, Ordering::Release);
-    assert!(
-        tokio::time::timeout(
-            Duration::from_millis(30),
-            next_queued_payment(&mut receiver, &ready, || paused.load(Ordering::Acquire)),
-        )
-        .await
-        .is_err()
-    );
-    assert_eq!(receiver.len(), 3);
-    ready.store(false, Ordering::Release);
-    let resumed_ready = ready.clone();
-    let resumed_admission = paused.clone();
-    let resume = tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(30)).await;
-        resumed_admission.store(false, Ordering::Release);
-        resumed_ready.store(true, Ordering::Release);
-    });
-    assert_eq!(
-        tokio::time::timeout(
-            Duration::from_secs(1),
-            next_queued_payment(&mut receiver, &ready, || paused.load(Ordering::Acquire)),
-        )
-        .await
-        .unwrap(),
-        Some(vec![1])
-    );
-    resume.await.unwrap();
-    assert_eq!(receiver.len(), 2);
-    paused.store(true, Ordering::Release);
-    assert!(
-        tokio::time::timeout(
-            Duration::from_millis(30),
-            next_queued_payment(&mut receiver, &ready, || paused.load(Ordering::Acquire)),
-        )
-        .await
-        .is_err()
-    );
-    assert_eq!(receiver.len(), 2);
-}
-
 /// The same selected current native genesis validates with its explicit local
 /// permit and refuses without it before any writer or listener is opened.
 #[cfg(all(test, feature = "pndr-local-network-candidate"))]

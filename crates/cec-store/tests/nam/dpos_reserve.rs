@@ -734,7 +734,8 @@ fn genuine_capture_realization_exclusion_and_durable_replay() {
         })
     );
     let mut inflated = realization(&memory, result.identity, 88);
-    inflated.statement.outputs[0].1.units = actual.checked_add(Units::new(1).unwrap()).unwrap();
+    inflated.statement.outputs[0].1.units =
+        actual.checked_add(Units::new(1).unwrap()).unwrap().into();
     // Generate an internally consistent new witness for a proof-valid forged amount.
     let bad_metadata = inflated.statement.outputs[0].1.clone();
     let wrong_amount = prove(

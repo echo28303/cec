@@ -278,6 +278,24 @@ fn genuine_conditional_group_handover_stage_reopen_and_retired_funding_reuse() {
             .unwrap(),
     );
     assert!(!writers[0].financial_handover_status().unwrap().ready);
+    // The admission reader sees the exact carried H01 target and its bounded
+    // conditional slots after install/reopen, without acquiring signing rights.
+    writers[0]
+        .with_admission_view(
+            &[cec_store::WriterAdmissionCandidate {
+                tx: target_id,
+                payment: &target,
+            }],
+            |view| {
+                assert!(!view.financial_ready);
+                let entry = &view.entries[&target_id];
+                assert_eq!(entry.class, cec_store::WriterAdmissionClass::Duty);
+                assert!(!entry.terminal);
+                assert!(entry.conditional.contains(&binding));
+                assert!(entry.conditional.contains(&late_binding));
+            },
+        )
+        .unwrap();
     let completion = Completion { manifest, acks };
     for w in &writers {
         w.release_financial(&completion).unwrap();

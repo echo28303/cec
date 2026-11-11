@@ -350,7 +350,7 @@ pub(crate) async fn genuine_handler(
     node.ready
         .store(false, std::sync::atomic::Ordering::Release);
     assert_eq!(call(5, &request(&r)).await, Err(Code::NotReady));
-    node.ready.store(true, std::sync::atomic::Ordering::Release);
+    node.set_ready(true).unwrap();
     // Drop the successful response, modeling loss after durable acceptance.
     let lost = call(5, &request(&r)).await.map_err(|_| "RELAY_LEARN")?;
     assert_eq!(lost, (ACK_KIND, ack(&r)));

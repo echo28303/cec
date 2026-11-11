@@ -10,6 +10,27 @@ impl LocalState {
     pub fn conditional_bindings(&self) -> impl Iterator<Item = &ConditionalBinding> {
         self.conditional.values()
     }
+    /// Bounded admission lookup: one contribution index and exactly eight
+    /// immutable target slots. Retired bindings remain visible safety history.
+    pub fn conditional_bindings_for(&self, tx: &Id) -> [Option<&ConditionalBinding>; 9] {
+        let mut bindings = [None; 9];
+        bindings[0] = self
+            .conditional_by_contribution
+            .get(tx)
+            .and_then(|statement| self.conditional.get(statement));
+        for slot in 0..8u8 {
+            bindings[usize::from(slot) + 1] = self
+                .conditional_slots
+                .get(&(*tx, slot))
+                .and_then(|statement| self.conditional.get(statement));
+        }
+        bindings
+    }
+    /// Conservative local duty knowledge, including facts imported by H01.
+    /// This does not establish a current signing or publication permission.
+    pub fn admission_payment_known(&self, tx: &Id) -> bool {
+        self.facts.contains_key(tx)
+    }
     pub fn target_terminal(&self, target: &Id) -> bool {
         self.checkpoint_tx.contains(target)
             || self.facts.get(target).is_some_and(|p| self.invalidated(p))
@@ -457,6 +478,23 @@ mod tests {
             Err(Error::ReservationConflict)
         );
         assert!(states[0].conditional_bindings().count() == 8);
+        let target_bindings = states[0].conditional_bindings_for(&target.tx);
+        assert!(target_bindings[0].is_none());
+        for (slot, known) in target_bindings[1..].iter().enumerate() {
+            assert_eq!(known.unwrap().slot, slot as u8);
+        }
+        let contribution_bindings = states[0].conditional_bindings_for(&eighth.tx);
+        assert_eq!(contribution_bindings[0], Some(&b8));
+        assert!(contribution_bindings[1..].iter().all(Option::is_none));
+        assert!(states[0].admission_payment_known(&target.tx));
+        assert!(states[0].admission_payment_known(&eighth.tx));
+        assert!(!states[0].admission_payment_known(&[250; 32]));
+        assert!(
+            states[0]
+                .conditional_bindings_for(&[250; 32])
+                .iter()
+                .all(Option::is_none)
+        );
     }
     #[test]
     fn terminal_target_retires_only_conditional_funding_and_cannot_revive() {
@@ -484,6 +522,10 @@ mod tests {
         assert_eq!(state, before);
         state.checkpoint(&[target.clone()]).unwrap();
         assert!(state.conditional_retired(&c.tx));
+        assert!(state.target_terminal(&target.tx));
+        assert_eq!(state.conditional_bindings_for(&c.tx)[0], Some(&b));
+        assert_eq!(state.conditional_bindings_for(&target.tx)[1], Some(&b));
+        assert!(state.admission_payment_known(&c.tx));
         assert!(!state.signing_permitted(Phase::ConditionalPublish, b.statement_id().unwrap()));
         assert_eq!(state.reserve(&reuse), Ok(Outcome::NewIntent));
         assert_eq!(state.reserve_history().get(&c.nullifiers[0]), Some(&c.tx));

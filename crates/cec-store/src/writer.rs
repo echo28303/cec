@@ -268,6 +268,36 @@ pub struct WriterHealthSnapshot {
     pub status: WriterStatus,
     pub payment_backlog: PaymentBacklogSnapshot,
 }
+/// At most one bounded ordinary queue plus an incoming candidate.
+pub const WRITER_ADMISSION_LIMIT: usize = 1025;
+
+#[derive(Clone, Copy, Debug)]
+pub struct WriterAdmissionCandidate<'a> {
+    pub tx: Id,
+    pub payment: &'a [u8],
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WriterAdmissionClass {
+    Ordinary,
+    Duty,
+    CompleteReceipt,
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WriterAdmissionEntry {
+    pub class: WriterAdmissionClass,
+    pub terminal: bool,
+    /// Exact first local variant, only when it is a matching full receipt.
+    pub receipt: Option<Vec<u8>>,
+    /// Includes retired bindings; these are knowledge, never emission authority.
+    pub conditional: Vec<cec_core::conditional::ConditionalBinding>,
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WriterAdmissionView {
+    pub financial_ready: bool,
+    pub signing_halted: bool,
+    pub entries: BTreeMap<Id, WriterAdmissionEntry>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ArtifactKind {
     Payment,
@@ -2422,6 +2452,158 @@ impl DurableWriter {
             status,
             payment_backlog,
         })
+    }
+    /// Prepare bounded exact-candidate facts before calling `update` while the
+    /// writer mutex remains held. The callback may take the anchor admission
+    /// fence, then the node admission mutex, in that order. It must not await,
+    /// call back into this writer, verify proofs, persist, or perform network I/O.
+    /// No signing capability or mutable financial state escapes this view.
+    pub fn with_admission_view<T>(
+        &self,
+        candidates: &[WriterAdmissionCandidate<'_>],
+        update: impl FnOnce(&WriterAdmissionView) -> T,
+    ) -> Result<T, StoreError> {
+        if candidates.len() > WRITER_ADMISSION_LIMIT {
+            return Err(StoreError::Limit);
+        }
+        let g = self.lock()?;
+        let mut entries = BTreeMap::new();
+        let mut bindings = BTreeMap::new();
+        for candidate in candidates {
+            if candidate.payment.len() > g.state.ledger.descriptor().limits().max_transaction_bytes
+            {
+                return Err(StoreError::Limit);
+            }
+            if g.state.ledger.descriptor().payment_id(candidate.payment)? != candidate.tx {
+                return Err(StoreError::Integrity);
+            }
+            // Repeated supplied IDs are permitted only for exactly bound bytes.
+            // This bounded input check never traverses retained lifetime history.
+            if bindings
+                .insert(candidate.tx, candidate.payment)
+                .is_some_and(|old| old != candidate.payment)
+            {
+                return Err(StoreError::Integrity);
+            }
+            if entries.contains_key(&candidate.tx) {
+                continue;
+            }
+            if g.store
+                .get("tx", &candidate.tx)?
+                .is_some_and(|raw| raw != candidate.payment)
+            {
+                return Err(StoreError::Integrity);
+            }
+            let terminal = g.state.ledger.applied().contains_key(&candidate.tx)
+                || g.state.local.target_terminal(&candidate.tx);
+            let conditional = g
+                .state
+                .local
+                .conditional_bindings_for(&candidate.tx)
+                .into_iter()
+                .flatten()
+                .copied()
+                .collect::<Vec<_>>();
+            let mut duty = g.state.local.has_reservation(&candidate.tx)
+                || g.state.local.admission_payment_known(&candidate.tx)
+                || !conditional.is_empty()
+                || g.state
+                    .financial
+                    .admission_duty(candidate.tx, candidate.payment)?;
+            for phase in [Phase::Reserve, Phase::Publish] {
+                duty |= g.state.intents.contains(&(phase, candidate.tx));
+                if let Some(vote) = g.state.votes.get(&(phase, candidate.tx)) {
+                    duty = true;
+                    // Pending and already delivered outbox records both remain
+                    // signing history. The vote index selects their exact row.
+                    if let Some(outbox) = g.state.outbox.get(&vote.id)
+                        && outbox.vote != vote.vote
+                    {
+                        return Err(StoreError::Integrity);
+                    }
+                }
+            }
+            duty |= !g.store.variants("rc", &candidate.tx, 1)?.is_empty();
+            for prefix in [
+                b"nam/fee-group/".as_slice(),
+                b"nam/fee-contribution/".as_slice(),
+            ] {
+                let mut key = prefix.to_vec();
+                key.extend(candidate.tx);
+                if let Some(raw) = g.store.get("meta", &key)? {
+                    let group = cec_core::conditional::FeeGroup::decode(&raw)?;
+                    let matching = if prefix == b"nam/fee-group/" {
+                        group.target == candidate.payment
+                    } else {
+                        group.additions.iter().any(|addition| {
+                            addition.binding.contribution == candidate.tx
+                                && addition.payment == candidate.payment
+                        })
+                    };
+                    if !matching {
+                        return Err(StoreError::Integrity);
+                    }
+                    duty = true;
+                }
+            }
+            let first = g.store.variants("receipts", &candidate.tx, 1)?.pop();
+            let receipt = match first {
+                // FeeGroups retain their separate route. Reserve-only groups
+                // especially must never become unconditional Publish authority.
+                Some(raw) if cec_core::conditional::FeeGroup::is_group(&raw) => {
+                    let group = cec_core::conditional::FeeGroup::decode(&raw)?;
+                    if group.target != candidate.payment
+                        && !group.additions.iter().any(|addition| {
+                            addition.binding.contribution == candidate.tx
+                                && addition.payment == candidate.payment
+                        })
+                    {
+                        return Err(StoreError::Integrity);
+                    }
+                    duty = true;
+                    None
+                }
+                Some(raw) => {
+                    let receipt = decode_receipt(&g.state.ledger, &raw)?;
+                    if receipt.payment != candidate.payment
+                        || receipt.reserve.tx_id() != candidate.tx
+                        || receipt.publish.tx_id() != candidate.tx
+                    {
+                        return Err(StoreError::Integrity);
+                    }
+                    Some(raw)
+                }
+                None => None,
+            };
+            let class = if receipt.is_some() && !terminal {
+                WriterAdmissionClass::CompleteReceipt
+            } else if duty || receipt.is_some() {
+                WriterAdmissionClass::Duty
+            } else {
+                WriterAdmissionClass::Ordinary
+            };
+            entries.insert(
+                candidate.tx,
+                WriterAdmissionEntry {
+                    class,
+                    terminal,
+                    receipt,
+                    conditional,
+                },
+            );
+        }
+        let signing_halted = g.failed
+            || g.state.integrity_halt
+            || g.state.local.halted()
+            || g.state.terminal_fenced();
+        let view = WriterAdmissionView {
+            financial_ready: !signing_halted && g.state.local.financial_ready(),
+            signing_halted,
+            entries,
+        };
+        let result = update(&view);
+        drop(g);
+        Ok(result)
     }
     /// Read-only, bounded storage accounting under the ordinary writer lock.
     /// Background RocksDB work continues, so the bracket is not an atomic

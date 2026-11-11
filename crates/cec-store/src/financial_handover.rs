@@ -51,6 +51,38 @@ pub(super) struct FinancialState {
     pub(super) outbox: BTreeMap<u64, AuthorityTag>,
 }
 impl FinancialState {
+    /// Exact indexed admission knowledge; never scans lifetime handover history.
+    pub(super) fn admission_duty(&self, tx: Id, payment: &[u8]) -> Result<bool, StoreError> {
+        let mut duty = false;
+        if let Some(dependency) = self.dependencies.get(&tx) {
+            if dependency.payment != payment {
+                return Err(StoreError::Integrity);
+            }
+            duty = true;
+        }
+        let low = AuthorityTag {
+            effective_height: 0,
+            identity: [0; 32],
+        };
+        let high = AuthorityTag {
+            effective_height: u64::MAX,
+            identity: [255; 32],
+        };
+        for phase in [Phase::Reserve, Phase::Publish] {
+            let range = (phase, tx, low)..=(phase, tx, high);
+            duty |= self.continuations.range(range.clone()).next().is_some();
+            if let Some(((_, _, authority), vote)) = self.votes.range(range).next() {
+                duty = true;
+                // Read the exact financial outbox owner without scanning it.
+                if let Some(owner) = self.outbox.get(&vote.id)
+                    && owner != authority
+                {
+                    return Err(StoreError::Integrity);
+                }
+            }
+        }
+        Ok(duty)
+    }
     pub(super) fn pending_transition(&self) -> Result<Option<&Transition>, StoreError> {
         let mut pending: Option<&Transition> = None;
         for (id, seal) in &self.seals {

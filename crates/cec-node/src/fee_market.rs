@@ -418,7 +418,7 @@ mod reserve_tests {
                 pool: [9; 32],
                 role: Role::Delegation,
                 class: Class::Active,
-                units: Units::new(4096).unwrap(),
+                units: Units::new(4096).unwrap().into(),
                 effective_height: 1,
                 maturity_seconds: 0,
                 reservation: [0; 32],
