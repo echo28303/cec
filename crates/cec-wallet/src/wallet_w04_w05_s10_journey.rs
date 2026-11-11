@@ -462,14 +462,37 @@ fn password_free_master_recovery() {
     drop(auth);
     wallet.close().unwrap();
 
+    finish_saved_fullwallet(
+        &life, &fixture, &local, &directory, id, &check, &intended, &approval,
+    );
+    drop(services);
+    drop(selected);
+    eprintln!(
+        "S10_PHASE_COMPLETE password_free_set=true source_denied=true financial_reopen_quote=true new_payments=0"
+    );
+}
+
+/// The shared tail never captures or replaces the saved FullWallet. The stopped
+/// continuation enters here only after checking its original exact checkpoint.
+#[allow(clippy::too_many_arguments)]
+fn finish_saved_fullwallet(
+    life: &InheritedDesktopLifecycle,
+    fixture: &NativeFixture,
+    local: &HardwareDescriptor,
+    directory: &Path,
+    id: Id,
+    check: &OfflineChecker,
+    intended: &IntendedCapture,
+    approval: &RecoveryPreview,
+) {
     // Fresh functional readback consumes only saved bytes after the capture
     // material and native source session have both been dropped.
-    let inactive = imported(&life, &check, &intended, &approval);
+    let inactive = imported(life, check, intended, approval);
     let identity = x25519::Identity::generate();
-    let opening = catalog_opening(&life);
-    let auth = authenticate(&life, &local, "open original continuity companion export");
+    let opening = catalog_opening(life);
+    let auth = authenticate(life, local, "open original continuity companion export");
     let (mut native, session) = opening
-        .open_source(&directory, id, auth.credential(), endpoints())
+        .open_source(directory, id, auth.credential(), endpoints())
         .unwrap();
     drop(auth);
     let action = native
@@ -479,7 +502,7 @@ fn password_free_master_recovery() {
             identity.to_public(),
         )
         .unwrap();
-    let auth = authenticate(&life, &local, "approve exact continuity companion export");
+    let auth = authenticate(life, local, "approve exact continuity companion export");
     native
         .save_companion(&session, action, &identity, auth.credential(), false)
         .unwrap();
@@ -489,7 +512,7 @@ fn password_free_master_recovery() {
             auth.credential(),
             base::random(),
             OPENING_SLOT,
-            &local,
+            local,
             &root().join("recovery").join(PACKAGE),
             &root().join("recovery").join(COMPANION),
             &root().join("recovery").join(OPENING),
@@ -503,12 +526,12 @@ fn password_free_master_recovery() {
     );
     drop(auth);
     let auth = authenticate(
-        &life,
-        &local,
+        life,
+        local,
         "approve exact complete hardware recovery set export",
     );
     ceremony(
-        &life,
+        life,
         "protect companion opening then fresh saved-set readback (two prompts)",
         1,
         2,
@@ -529,17 +552,186 @@ fn password_free_master_recovery() {
         }),
     );
     drop(native);
-    let first = source_denied_peer(&fixture, false, &life);
-    let second = source_denied_peer(&fixture, true, &life);
+    let first = source_denied_peer(fixture, false, life);
+    let second = source_denied_peer(fixture, true, life);
     assert_ne!(first, second);
     let result: serde_json::Value = read(&root().join("c/s10-result"));
     assert_eq!(result["new_payments"], 0);
     assert_eq!(result["cold_process_openings"], 2);
     assert_eq!(result["owner"], json!(intended.accounts[0].expected.owner));
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SavedCheckpointFile {
+    sha256_hex: String,
+    length: u64,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SavedCheckpoint {
+    schema: String,
+    files: BTreeMap<String, SavedCheckpointFile>,
+}
+impl SavedCheckpoint {
+    /// The launcher supplies this independent stopped-attempt identity. Reading
+    /// the current directory alone cannot establish that these are original bytes.
+    fn load() -> Self {
+        let checkpoint: Self = read(Path::new("/inputs/s10-saved-checkpoint.json"));
+        assert_eq!(checkpoint.schema, "cec-w10-saved-fullwallet-checkpoint-v1");
+        let plan = portable::saved_plan(&root().join("recovery").join(PACKAGE)).unwrap();
+        let stem = format!(
+            "recovery/portable-recovery-{}",
+            hex::encode(plan.package_id())
+        );
+        let required: std::collections::BTreeSet<_> = [
+            format!("recovery/{PACKAGE}"),
+            "recovery/intended".into(),
+            "recovery/approval".into(),
+            "recovery/enrollment".into(),
+            "recovery/receive-bundle".into(),
+            "recovery/change-bundle".into(),
+            format!("{stem}.plan"),
+            format!("{stem}.candidate"),
+            format!("{stem}.seal-attempt"),
+            "catalog-provider-enrollment".into(),
+            "services.plan".into(),
+        ]
+        .into_iter()
+        .collect();
+        assert!(
+            checkpoint
+                .files
+                .keys()
+                .cloned()
+                .collect::<std::collections::BTreeSet<_>>()
+                == required
+        );
+        checkpoint.check();
+        checkpoint
+    }
+    fn check(&self) {
+        let recovery_names: std::collections::BTreeSet<_> = self
+            .files
+            .keys()
+            .filter_map(|name| name.strip_prefix("recovery/").map(str::to_owned))
+            .collect();
+        let actual: std::collections::BTreeSet<_> = fs::read_dir(root().join("recovery"))
+            .unwrap()
+            .map(|entry| {
+                let entry = entry.unwrap();
+                assert!(entry.file_type().unwrap().is_file());
+                entry.file_name().into_string().unwrap()
+            })
+            .collect();
+        assert!(
+            actual == recovery_names,
+            "unexpected saved recovery continuation state"
+        );
+        for (name, expected) in &self.files {
+            assert!(expected.length > 0 && expected.length <= 16 * 1024 * 1024);
+            let path = root().join(name);
+            let bytes = crate::secret_store::read_private(&path, expected.length as usize).unwrap();
+            assert_eq!(
+                bytes.len() as u64,
+                expected.length,
+                "original checkpoint length changed: {name}"
+            );
+            assert_eq!(
+                hex::encode(Sha256::digest(&bytes)),
+                expected.sha256_hex,
+                "original checkpoint identity changed: {name}"
+            );
+        }
+    }
+}
+fn require_saved_readback_boundary() {
+    require_ready();
+    assert_eq!(
+        std::env::var("CEC_W04_W05_S10_RESUME_SAVED").as_deref(),
+        Ok("1")
+    );
+    // This is one exact pre-companion boundary, never a generic recovery retry.
+    for name in [COMPANION, OPENING, "set-expectation", "expected-latest"] {
+        assert!(
+            matches!(fs::symlink_metadata(root().join("recovery").join(name)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound)
+        );
+    }
+    assert!(fs::read_dir(root().join("c")).unwrap().next().is_none());
+    assert!(!Path::new(binding::RESTORED_OWNER_ROOT).exists());
+    assert!(Instant::now() < deadline());
+}
+fn remove_stopped_coordinator_socket() {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    let socket = root().join("p/c.sock");
+    if let Ok(before) = fs::symlink_metadata(&socket) {
+        assert!(before.file_type().is_socket());
+        assert_eq!(before.uid(), unsafe { libc::geteuid() });
+        assert_eq!(before.mode() & 0o7777, 0o600);
+        let error = std::os::unix::net::UnixStream::connect(&socket)
+            .expect_err("a live original coordinator cannot be replaced");
+        assert_eq!(error.kind(), std::io::ErrorKind::ConnectionRefused);
+        let after = fs::symlink_metadata(&socket).unwrap();
+        assert_eq!((before.dev(), before.ino()), (after.dev(), after.ino()));
+        fs::remove_file(&socket).unwrap();
+    }
+}
+
+#[test]
+#[ignore = "exact original S10 saved-FullWallet stopped checkpoint and unexpired deadline required"]
+fn continue_saved_fullwallet_readback() {
+    let life = lifecycle();
+    require_saved_readback_boundary();
+    let checkpoint = SavedCheckpoint::load();
+    let fixture = recovered_fixture();
+    let directory = root().join("a/vault");
+    let id = cec_abci::local_custody::read_marker(&directory)
+        .unwrap()
+        .unwrap();
+    let local =
+        ProtectedSetup::locked_hardware_descriptor(&directory, id, SOURCE_SLOT, false).unwrap();
+    let auth = authenticate(
+        &life,
+        &local,
+        "reopen the exact stopped source recovery custody",
+    );
+    let vault = ProtectedSetup::open(&directory, id, auth.credential()).unwrap();
+    let env = fixture.environment();
+    let account = vault.verifier_diagnostic_account_binding(&env).unwrap();
+    let request = CreateWallet {
+        command_id: [0xa0; 16],
+        directory: PathBuf::from(binding::OWNER_ROOT),
+        transport: TransportMode::Off,
+    };
+    let selected = vault
+        .recovery_custody(auth.credential(), &account, &request, &env)
+        .unwrap();
+    drop(auth);
+    drop(vault);
+    let intended: IntendedRecord = read(&root().join("recovery/intended"));
+    let intended = intended.intended().unwrap();
+    let approval: ApprovalRecord = read(&root().join("recovery/approval"));
+    let approval = approval.approval().unwrap();
+    assert!(selected.retained_recovery_trust().unwrap() == intended.accounts[0].trust);
+    let check = checker(&fixture);
+    crate::pndr_owner_setup::private_directory(&check.workspace).unwrap();
+    remove_stopped_coordinator_socket();
+    let services = (
+        fixture.services(&selected),
+        fixture.history_service(&selected),
+    );
+    // Fresh actors use the exact retained plans, provider identities and factor
+    // custody. No source initialization, protection or capture is reissued.
+    checkpoint.check();
+    require_saved_readback_boundary();
+    finish_saved_fullwallet(
+        &life, &fixture, &local, &directory, id, &check, &intended, &approval,
+    );
     drop(services);
     drop(selected);
     eprintln!(
-        "S10_PHASE_COMPLETE password_free_set=true source_denied=true financial_reopen_quote=true new_payments=0"
+        "S10_PHASE_ORIGINAL_SAVED_FULLWALLET_CONTINUED original_checkpoint=true source_denied=true financial_reopen_quote=true new_payments=0"
     );
 }
 

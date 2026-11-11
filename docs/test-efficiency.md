@@ -122,10 +122,16 @@ recovery files, independent expectations, destination state, exact services
 (including both receiver configs), selected HID/terminal and a bounded inherited
 lifecycle pipe. No raw companion identity or CEC password file is admitted.
 
-The launcher accepts an absent S10 root and a finite original deadline, retaining
-private evidence on failure. An uncertain attempt is not permission to rerun or
-extend that deadline. Diagnose the actual failed component and preserve its
-candidate/FENCE before selecting any exact continuation. Native screen-lock or
+The fresh launcher accepts an absent S10 root and a finite original deadline,
+retaining private evidence on failure. Its exact `--resume-saved-fullwallet`
+continuation is limited to the stopped pre-companion checkpoint: the original nine
+saved recovery files, source custody, service identities, 16 noncaller roles and
+original deadline remain fixed. It reopens existing custody and saved FullWallet;
+it does not recreate, reenroll or recapture. Appended continuation records preserve
+the original FAIL. Existing companion, destination or FENCE state refuses this
+selector. An uncertain attempt is not permission to repeat it or extend its deadline.
+Diagnose the actual failed component and preserve its candidate/FENCE before any
+further specifically justified continuation. Native screen-lock or
 sleep evidence is separate from injected event-policy tests and must not disrupt
 an unrelated workstation session without a ready operator procedure.
 

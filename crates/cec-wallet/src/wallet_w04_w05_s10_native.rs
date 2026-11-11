@@ -63,11 +63,104 @@ fn lifecycle_identity() -> LifecyclePipeIdentity {
 fn inherited_stdin() -> OwnedFd {
     let descriptor = unsafe { libc::fcntl(0, libc::F_DUPFD_CLOEXEC, 3) };
     assert!(descriptor >= 0);
-    // Transfer the sole relay writer: retaining its original FD0 would hide EOF
-    // when the authenticated event sink revokes and closes the owned duplicate.
-    assert_eq!(unsafe { libc::close(0) }, 0);
+    // Transfer the pipe while keeping all standard descriptors occupied. Leaving
+    // FD0 vacant lets a later pinned executable take it; Command::stdin(null)
+    // would then replace that executable before bubblewrap mounts its descriptor.
+    // Atomic replacement also closes the original relay writer, preserving EOF.
+    let null = unsafe { libc::open(c"/dev/null".as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
+    assert!(null >= 0);
+    assert_eq!(unsafe { libc::dup2(null, 0) }, 0);
+    assert_eq!(unsafe { libc::close(null) }, 0);
     unsafe { OwnedFd::from_raw_fd(descriptor) }
 }
+#[test]
+fn inherited_lifecycle_pipe_keeps_standard_input_occupied() {
+    use std::io::{Read, Write};
+    use std::os::fd::AsRawFd;
+    const MODE: &str = "CEC_S10_FD_TRANSFER_TEST";
+    if let Ok(mode) = std::env::var(MODE) {
+        let pipe = inherited_stdin();
+        let expected = if mode == "reader" {
+            libc::O_RDONLY
+        } else {
+            libc::O_WRONLY
+        };
+        assert_eq!(
+            unsafe { libc::fcntl(pipe.as_raw_fd(), libc::F_GETFL) } & libc::O_ACCMODE,
+            expected
+        );
+        assert_eq!(
+            unsafe { libc::fcntl(0, libc::F_GETFL) } & libc::O_ACCMODE,
+            libc::O_RDONLY
+        );
+        let mut actual: libc::stat = unsafe { std::mem::zeroed() };
+        let mut expected_null: libc::stat = unsafe { std::mem::zeroed() };
+        assert_eq!(unsafe { libc::fstat(0, &mut actual) }, 0);
+        assert_eq!(
+            unsafe { libc::stat(c"/dev/null".as_ptr(), &mut expected_null) },
+            0
+        );
+        assert_eq!(
+            (actual.st_dev, actual.st_ino, actual.st_rdev),
+            (
+                expected_null.st_dev,
+                expected_null.st_ino,
+                expected_null.st_rdev
+            )
+        );
+        let public = fs::File::open(std::env::current_exe().unwrap()).unwrap();
+        assert!(public.as_raw_fd() >= 3);
+        if mode == "writer" {
+            fs::File::from(pipe).write_all(&[0xa1]).unwrap();
+            // The parent must see EOF while this process remains alive.
+            std::thread::sleep(Duration::from_secs(2));
+        }
+        return;
+    }
+    for mode in ["reader", "writer"] {
+        let mut descriptors = [0; 2];
+        assert_eq!(
+            unsafe { libc::pipe2(descriptors.as_mut_ptr(), libc::O_CLOEXEC) },
+            0
+        );
+        let read = unsafe { OwnedFd::from_raw_fd(descriptors[0]) };
+        let write = unsafe { OwnedFd::from_raw_fd(descriptors[1]) };
+        let mut command = ProcessCommand::new(std::env::current_exe().unwrap());
+        command
+            .args([
+                "--exact",
+                "wallet_w04_w05_s10_native::inherited_lifecycle_pipe_keeps_standard_input_occupied",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(MODE, mode)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        if mode == "reader" {
+            drop(write);
+            assert!(command.stdin(Stdio::from(read)).status().unwrap().success());
+        } else {
+            let mut child = command.stdin(Stdio::from(write)).spawn().unwrap();
+            drop(command);
+            let mut reader = fs::File::from(read);
+            let mut byte = [0];
+            let first = reader.read_exact(&mut byte);
+            let mut ready = libc::pollfd {
+                fd: reader.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let ended = unsafe { libc::poll(&mut ready, 1, 1000) } == 1
+                && ready.revents & libc::POLLHUP != 0;
+            let eof = first.is_ok() && ended && reader.read(&mut [0]).unwrap() == 0;
+            let alive = child.try_wait().unwrap().is_none();
+            let _ = child.kill();
+            let _ = child.wait();
+            assert!(first.is_ok() && byte == [0xa1] && eof && alive);
+        }
+    }
+}
+
 pub(crate) fn lifecycle() -> InheritedDesktopLifecycle {
     InheritedDesktopLifecycle::from_inherited_fd(inherited_stdin(), lifecycle_identity()).unwrap()
 }

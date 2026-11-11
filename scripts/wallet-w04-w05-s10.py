@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""One fresh Linux S10 hardware recovery, with no password or historical resume.
+"""Bounded Linux S10 hardware recovery and its exact stopped saved-file continuation.
 
 Run in the ready trusted terminal. PINs are entered only through /dev/tty.
 --check-only authenticates public selections and starts no process or factor.
@@ -26,6 +26,8 @@ SCHEMA = 'cec-wallet-w04-w05-s10-artifacts-v1'
 LOCK = 'f46b824e2e5a5af811546df4c8e2d74bd1fde3d89ee9f9fff36ca22c5df98527'
 SELECTOR = 'wallet_w04_w05_s10_native::journey::password_free_master_recovery'
 RELAY = 'wallet_w04_w05_s10_native::desktop_lifecycle_relay'
+RESUME_SELECTOR = 'wallet_w04_w05_s10_native::journey::continue_saved_fullwallet_readback'
+RESUME_SUFFIX = '-saved-fullwallet-continuation'
 ROLES = {'wallet_test', 'signed_fixture', 'helper', 'archive', 'provider', 'coordinator',
          'envelope', 'seal', 'contact', 'verifier', 'current_discovery', 'history',
          'engine', 'engine_guard', 'view_crypto', 'view_scopes', 'view_reader'}
@@ -199,29 +201,134 @@ def stop(process):
             process.wait(timeout=10)
 
 
+def bounded_json(path):
+    regular(path, 262144, private=True)
+    return json.loads(path.read_bytes())
+
+
+def saved_fullwallet_inputs(args, selected):
+    """Authenticate one stopped original; this never creates a fresh allowance."""
+    private_dir(ROOT)
+    launch = bounded_json(ROOT / 'launch.json')
+    stopped = bounded_json(ROOT / 'stop.json')
+    original = bounded_json(ROOT / 'roles.json')
+    need(launch.get('schema') == 'cec-wallet-w04-w05-s10-launch-v1'
+         and launch.get('selector') == SELECTOR and launch.get('new_payments') == 0
+         and launch.get('block_interval_ms') == 12000 and launch.get('epoch_blocks') == 5
+         and launch.get('cleanup_seconds') == 90 and sha(ROOT / 'roles.json') == launch['roles_sha256']
+         and stopped.get('status') == 'STOPPED' and stopped.get('result') == 'FAIL'
+         and stopped.get('test_process_returncode') == 101,
+         'exact stopped failed original S10 launch required')
+    need(original.get('schema') == SCHEMA and set(original.get('roles', {})) == ROLES,
+         'original S10 artifact manifest changed')
+    for name in ROLES - {'wallet_test'}:
+        need(original['roles'][name] == selected['roles'][name],
+             'continuation preserves every original worker/service pin')
+    need(original['native_libraries'] == selected['native_libraries'],
+         'original native factor implementation must remain unchanged')
+    changed_caller = {'scripts/wallet-w04-w05-s10.py',
+                      'crates/cec-wallet/src/wallet_w04_w05_s10_native.rs',
+                      'crates/cec-wallet/src/wallet_w04_w05_s10_journey.rs',
+                      'crates/cec-wallet/src/wallet_w04_w05_s01b_native.rs'}
+    need(set(original['source_files_sha256']) == set(selected['source_files_sha256']),
+         'original source snapshot inventory changed')
+    for relative, digest in original['source_files_sha256'].items():
+        if relative not in changed_caller:
+            need(selected['source_files_sha256'][relative] == digest and sha(C / relative) == digest,
+                 'an unchanged original source/worker dependency changed')
+    scratch = Path(launch['scratch'])
+    need(scratch.parent == Path('/dev/shm') and re.fullmatch('cec-w10-[A-Za-z0-9_-]+', scratch.name)
+         and stopped.get('private_runtime_retained') == str(scratch),
+         'exact original private runtime required')
+    for directory in (scratch, scratch / 'run', scratch / 'inputs', ROOT / 'c', ROOT / 'recovery'):
+        private_dir(directory)
+    need(not any((ROOT / 'c').iterdir()), 'destination custody or financial FENCE already exists')
+    need(launch['device'] == str(args.device)
+         and launch['descriptor_sha256'] == sha(args.hardware_descriptor)
+         and launch['descriptor_sha256'] == sha(scratch / 'inputs/s10-hardware-descriptor')
+         and sha(scratch / 'inputs/s10-roles.json') == sha(ROOT / 'roles.json'),
+         'original descriptor/device/input selections changed')
+    deadline = launch['deadline_monotonic_ns']
+    need(type(deadline) is int and deadline - time.monotonic_ns() >= 900 * 10**9,
+         'original S10 deadline lacks continuation headroom; no renewal permitted')
+    fixed = {'fullwallet.cec', 'intended', 'approval', 'enrollment', 'receive-bundle', 'change-bundle'}
+    names = {item.name for item in (ROOT / 'recovery').iterdir()}
+    sidecars = names - fixed
+    need(fixed <= names and len(sidecars) == 3
+         and all(re.fullmatch(r'portable-recovery-[0-9a-f]{64}\.(plan|candidate|seal-attempt)', name)
+                 for name in sidecars)
+         and len({name.rsplit('.', 1)[0] for name in sidecars}) == 1,
+         'exact saved FullWallet prefix required; companion/opening or unknown continuation state refused')
+    files = {}
+    paths = {f'recovery/{name}': ROOT / 'recovery' / name for name in names}
+    paths.update({name: scratch / 'run' / name for name in ('catalog-provider-enrollment', 'services.plan')})
+    for name, path in paths.items():
+        metadata = regular(path, 16 * 1024**2, private=True)
+        files[name] = {'sha256_hex': sha(path), 'length': metadata.st_size}
+    checkpoint = {'schema': 'cec-w10-saved-fullwallet-checkpoint-v1', 'files': files}
+    source = {}
+    for name in ('a/vault/custody-v1', 'a/vault/vault-v1/CURRENT'):
+        regular(ROOT / name, 16 * 1024**2, private=True)
+        source[name] = sha(ROOT / name)
+    need(not any(os.path.lexists(ROOT / (prefix + RESUME_SUFFIX + '.json'))
+                 for prefix in ('launch', 'roles', 'stop'))
+         and not os.path.lexists(ROOT / 'saved-fullwallet-checkpoint.json'),
+         'one exact saved-file continuation only; existing result cannot be replayed')
+    return scratch, deadline, checkpoint, source
+
+
+def input_mounts(args, scratch, checkpoint):
+    if not args.resume_saved_fullwallet:
+        return ['--ro-bind', str(scratch / 'inputs'), '/inputs']
+    # Create each destination before sealing this independent directory. Binding
+    # the original inputs directory readonly first prevents adding the checkpoint.
+    return ['--perms', '0700', '--tmpfs', '/inputs',
+            '--ro-bind', str(scratch / 'inputs/s10-hardware-descriptor'),
+            '/inputs/s10-hardware-descriptor',
+            '--ro-bind', str(args.roles), '/inputs/s10-roles.json',
+            '--ro-bind', str(checkpoint), '/inputs/s10-saved-checkpoint.json',
+            '--remount-ro', '/inputs']
+
+
 def run(args, selected, tty):
     # Resolve dynamic dependencies before creating the one-use root or any custody.
     files = runtime_files(selected)
-    need(ROOT.parent.resolve(strict=True) == ROOT.parent and not os.path.lexists(ROOT),
-         'fresh absent S10 root required; no historical continuation or reset')
-    private_dir(ROOT, create=True)
-    scratch = Path(tempfile.mkdtemp(prefix='cec-w10-', dir='/dev/shm'))
-    private_dir(scratch)
-    for name in ('inputs', 'run'):
-        private_dir(scratch / name, create=True)
-    for name in ('a', 'b', 'c', 'recovery', 'public-retained'):
-        private_dir(ROOT / name, create=True)
-    # Public descriptor copy only; no CEC password or raw opening secret exists.
-    write(scratch / 'inputs/s10-hardware-descriptor', args.hardware_descriptor.read_bytes())
-    write(scratch / 'inputs/s10-roles.json', args.roles.read_bytes())
-    deadline = time.monotonic_ns() + (args.seconds - 90) * 10**9
-    write(ROOT / 'roles.json', args.roles.read_bytes())
-    write(ROOT / 'launch.json', json.dumps(dict(
-        schema='cec-wallet-w04-w05-s10-launch-v1', roles_sha256=sha(args.roles),
-        descriptor_sha256=sha(args.hardware_descriptor), device=str(args.device),
-        deadline_monotonic_ns=deadline, cleanup_seconds=90, physical_headroom_seconds=600,
-        block_interval_ms=12000, epoch_blocks=5, selector=SELECTOR,
-        scratch=str(scratch), new_payments=0), sort_keys=True).encode())
+    if args.resume_saved_fullwallet:
+        scratch, deadline, checkpoint, source = saved_fullwallet_inputs(args, selected)
+        suffix, selector = RESUME_SUFFIX, RESUME_SELECTOR
+        write(ROOT / 'saved-fullwallet-checkpoint.json', json.dumps(checkpoint, sort_keys=True).encode())
+        write(ROOT / ('roles' + suffix + '.json'), args.roles.read_bytes())
+        write(ROOT / ('launch' + suffix + '.json'), json.dumps(dict(
+            schema='cec-wallet-w04-w05-s10-saved-fullwallet-continuation-v1',
+            original_launch_sha256=sha(ROOT / 'launch.json'),
+            original_stop_sha256=sha(ROOT / 'stop.json'),
+            original_roles_sha256=sha(ROOT / 'roles.json'), corrected_roles_sha256=sha(args.roles),
+            checkpoint_sha256=sha(ROOT / 'saved-fullwallet-checkpoint.json'),
+            original_source_custody_sha256=source,
+            original_deadline_monotonic_ns=deadline, scratch=str(scratch), new_payments=0),
+            sort_keys=True).encode())
+    else:
+        need(ROOT.parent.resolve(strict=True) == ROOT.parent and not os.path.lexists(ROOT),
+             'fresh absent S10 root required; no historical continuation or reset')
+        private_dir(ROOT, create=True)
+        scratch = Path(tempfile.mkdtemp(prefix='cec-w10-', dir='/dev/shm'))
+        private_dir(scratch)
+        for name in ('inputs', 'run'):
+            private_dir(scratch / name, create=True)
+        for name in ('a', 'b', 'c', 'recovery', 'public-retained'):
+            private_dir(ROOT / name, create=True)
+        # Public descriptor copy only; no CEC password or raw opening secret exists.
+        write(scratch / 'inputs/s10-hardware-descriptor', args.hardware_descriptor.read_bytes())
+        write(scratch / 'inputs/s10-roles.json', args.roles.read_bytes())
+        deadline = time.monotonic_ns() + (args.seconds - 90) * 10**9
+        write(ROOT / 'roles.json', args.roles.read_bytes())
+        write(ROOT / 'launch.json', json.dumps(dict(
+            schema='cec-wallet-w04-w05-s10-launch-v1', roles_sha256=sha(args.roles),
+            descriptor_sha256=sha(args.hardware_descriptor), device=str(args.device),
+            deadline_monotonic_ns=deadline, cleanup_seconds=90, physical_headroom_seconds=600,
+            block_interval_ms=12000, epoch_blocks=5, selector=SELECTOR,
+            scratch=str(scratch), new_payments=0), sort_keys=True).encode())
+        suffix, selector = '', SELECTOR
     read_fd, write_fd = os.pipe2(os.O_CLOEXEC)
     identity = os.fstat(read_fd)
     pipe_env = {'CEC_S10_LIFECYCLE_DEV': str(identity.st_dev),
@@ -241,9 +348,11 @@ def run(args, selected, tty):
         command += ['--perms', '0700', '--dir', parent]
     for target, source in files.items():
         command += ['--ro-bind', str(source), target]
-    command += ['--bind', str(scratch / 'run'), str(ROOT),
-                '--ro-bind', str(scratch / 'inputs'), '/inputs',
-                '--dev-bind', str(args.device), str(args.device),
+    if args.resume_saved_fullwallet:
+        environment['CEC_W04_W05_S10_RESUME_SAVED'] = '1'
+    command += ['--bind', str(scratch / 'run'), str(ROOT)]
+    command += input_mounts(args, scratch, ROOT / 'saved-fullwallet-checkpoint.json')
+    command += ['--dev-bind', str(args.device), str(args.device),
                 '--dev-bind', str(tty), '/dev/tty', '--dir', '/dev/shm', '--tmpfs', '/dev/shm']
     for name in ('a', 'b', 'c', 'recovery', 'public-retained'):
         command += ['--bind', str(ROOT / name), str(ROOT / name)]
@@ -251,16 +360,16 @@ def run(args, selected, tty):
         command += ['--setenv', name, value]
     binary = selected['roles']['wallet_test']['path']
     command += ['--remount-ro', '/', '--chdir', str(ROOT), '--', binary,
-                '--exact', SELECTOR, '--ignored', '--nocapture', '--test-threads=1']
+                '--exact', selector, '--ignored', '--nocapture', '--test-threads=1']
     relay_environment = {'LANG': 'C', 'LC_ALL': 'C', 'RUST_TEST_THREADS': '1',
                          'CEC_W04_W05_S10_DEADLINE_NS': str(deadline),
                          'CEC_W04_W05_S10_RELAY': '1', **pipe_env}
     result = 'FAIL'
     process = relay = None
     try:
-        with (scratch / 'relay.stdout').open('xb') as relay_output, \
-                (scratch / 'relay.stderr').open('xb') as relay_error, \
-                (scratch / 'stdout').open('xb') as output, (scratch / 'stderr').open('xb') as error:
+        with (scratch / ('relay.stdout' + suffix)).open('xb') as relay_output, \
+                (scratch / ('relay.stderr' + suffix)).open('xb') as relay_error, \
+                (scratch / ('stdout' + suffix)).open('xb') as output, (scratch / ('stderr' + suffix)).open('xb') as error:
             relay = subprocess.Popen([binary, '--exact', RELAY, '--ignored', '--nocapture', '--test-threads=1'],
                                      stdin=write_fd, stdout=relay_output, stderr=relay_error,
                                      env=relay_environment, close_fds=True, start_new_session=True)
@@ -271,7 +380,7 @@ def run(args, selected, tty):
             os.close(read_fd)
             read_fd = None
             process.wait(timeout=max(0, (deadline - time.monotonic_ns()) / 10**9))
-            need(process.returncode == 0 and b'1 passed; 0 failed; 0 ignored' in (scratch / 'stdout').read_bytes(),
+            need(process.returncode == 0 and b'1 passed; 0 failed; 0 ignored' in (scratch / ('stdout' + suffix)).read_bytes(),
                  'exact S10 native selector failed')
             result = 'PASS'
     finally:
@@ -283,7 +392,7 @@ def run(args, selected, tty):
         for descriptor in (read_fd, write_fd):
             if descriptor is not None:
                 os.close(descriptor)
-        write(ROOT / 'stop.json', json.dumps(dict(status='STOPPED', result=result,
+        write(ROOT / ('stop' + suffix + '.json'), json.dumps(dict(status='STOPPED', result=result,
               test_process_returncode=None if process is None else process.returncode,
               private_runtime_retained=str(scratch)), sort_keys=True).encode())
     print('S10 Linux: PASS; owned host/relay stopped; private evidence retained')
@@ -296,6 +405,7 @@ def main():
     parser.add_argument('--device', required=True, type=Path)
     parser.add_argument('--seconds', type=int, default=3600)
     parser.add_argument('--ready', action='store_true')
+    parser.add_argument('--resume-saved-fullwallet', action='store_true')
     parser.add_argument('--check-only', action='store_true')
     args = parser.parse_args()
     def terminate(_signum, _frame):
@@ -303,7 +413,11 @@ def main():
     signal.signal(signal.SIGTERM, terminate)
     os.umask(0o077)
     need(1800 <= args.seconds <= 3600, 'fresh finite S10 budget including prompt headroom and cleanup required')
+    need(not args.resume_saved_fullwallet or args.seconds == 3600,
+         'continuation uses only the original deadline; --seconds cannot amend it')
     selected = selection(args.roles)
+    if args.resume_saved_fullwallet and args.check_only:
+        saved_fullwallet_inputs(args, selected)
     tty = native_inputs(args)
     if args.check_only:
         print('S10 public role/source/lock/USB route selections verified; runtime and factors NOT_RUN')
