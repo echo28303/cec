@@ -165,6 +165,7 @@ pub(crate) struct PndrOwnerServices {
     archive: PinnedArchiveWorker,
     envelope: PinnedWorker,
     supplemental_archive_verifier: Option<WorkerPin>,
+    reader_adoption: Option<cec_core::pndr_swaps_s08_extension::VerifiedReaderAdoption>,
 }
 
 /// Constructed from real provider inventory and the selected sender archive.
@@ -1691,6 +1692,23 @@ fn original_operator_self_route(
         })
 }
 
+fn reader_adoption_pins(
+    adoption: &cec_core::pndr_swaps_s08_extension::VerifiedReaderAdoption,
+    extension: &cec_core::pndr_swaps_s08_extension::VerifiedOperationalExtension,
+    enrolled: Id,
+    supplemental: Id,
+) -> Result<()> {
+    if adoption.permit_identity() != extension.identity()
+        || adoption.enrolled_identity() != enrolled
+        || adoption.reader_identity() != supplemental
+        || adoption.supplemental_identity() != supplemental
+        || enrolled == supplemental
+    {
+        return Err(WalletError::Artifact);
+    }
+    Ok(())
+}
+
 impl PndrOwnerServices {
     pub(crate) fn fee_estimate(
         &self,
@@ -2385,8 +2403,9 @@ impl PndrOwnerServices {
         .map_err(|_| WalletError::Artifact)?;
         Ok(true)
     }
-    /// Add a required current audit while retaining and actually executing the
-    /// original verifier bound into enrollment. No configuration fallback.
+    /// Require the additional audit. Ordinary archives execute the enrolled
+    /// primary; only checked operational reader adoption can change execution
+    /// attribution while preserving its enrollment and marker identity.
     pub(crate) fn with_supplemental_archive_verifier(
         mut self,
         verifier: WorkerPin,
@@ -2397,6 +2416,29 @@ impl PndrOwnerServices {
             return Err(WalletError::Request);
         }
         verifier.open()?;
+        if let Some(extension) = self.genesis.operational_extension() {
+            let raw = read(
+                &Path::new(cec_core::pndr_swaps_s08_extension::RUN_ROOT)
+                    .join(cec_core::pndr_swaps_s08_extension::READER_ADOPTION_FILE),
+                16384,
+            )?;
+            let adoption =
+                cec_core::pndr_swaps_s08_extension::VerifiedReaderAdoption::verify(&raw, extension)
+                    .map_err(|_| WalletError::Artifact)?;
+            reader_adoption_pins(
+                &adoption,
+                extension,
+                self.config.archive_verifier.sha256,
+                verifier.sha256,
+            )?;
+            adoption
+                .check_original(&self.original()?.0)
+                .map_err(|_| WalletError::Network)?;
+            adoption
+                .check_current()
+                .map_err(|_| WalletError::Artifact)?;
+            self.reader_adoption = Some(adoption);
+        }
         self.supplemental_archive_verifier = Some(verifier);
         Ok(self)
     }
@@ -2492,6 +2534,7 @@ impl PndrOwnerServices {
             archive,
             envelope,
             supplemental_archive_verifier: None,
+            reader_adoption: None,
         };
         let original = services.original()?;
         let own_receiving = read(&services.config.receive_enrollment, 16384)?;
@@ -3938,6 +3981,14 @@ impl PndrOwnerServices {
     }
 
     pub(crate) fn connect(&self) -> Result<Arc<Authority>> {
+        if self.genesis.operational_extension().is_some() && self.reader_adoption.is_none() {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        if let Some(adoption) = &self.reader_adoption {
+            adoption
+                .check_current()
+                .map_err(|_| WalletError::RecoveryGuarded)?;
+        }
         // Select once: the authenticated anchor and service enrollment must be
         // from the same proof, even if remote state advances between requests.
         let selected = self.selection()?;
@@ -3946,7 +3997,8 @@ impl PndrOwnerServices {
             None => self.original_enrollment()?,
         };
         let (pair, _, _) = guarded(protection::enrollment_context(&enrollment))?;
-        if pair.original != self.original()?.0
+        let original = self.original()?.0;
+        if pair.original != original
             || selected
                 .as_ref()
                 .is_some_and(|selected| &pair != selected.anchor.pair())
@@ -3968,9 +4020,16 @@ impl PndrOwnerServices {
             return Err(WalletError::Artifact);
         }
         let verifier_root = workspace(&self.config.owner_root, "publication-verifier")?;
+        let actual_primary = if self.reader_adoption.is_some() {
+            self.supplemental_archive_verifier
+                .as_ref()
+                .ok_or(WalletError::RecoveryGuarded)?
+        } else {
+            &self.config.archive_verifier
+        };
         let mut verifier = cec_abci::pndr_archive::Verifier::pin(
-            &self.config.archive_verifier.path,
-            self.config.archive_verifier.sha256,
+            &actual_primary.path,
+            actual_primary.sha256,
             &verifier_root,
             60,
         )
@@ -3979,9 +4038,11 @@ impl PndrOwnerServices {
             let root = workspace(&self.config.owner_root, "publication-supplemental-verifier")?;
             let extra = cec_abci::pndr_archive::Verifier::pin(&extra.path, extra.sha256, &root, 60)
                 .map_err(|_| WalletError::RecoveryGuarded)?;
-            verifier = verifier
-                .with_supplemental(extra)
-                .map_err(|_| WalletError::RecoveryGuarded)?;
+            verifier = match &self.reader_adoption {
+                Some(adoption) => verifier.with_reader_adoption(extra, adoption.clone()),
+                None => verifier.with_supplemental(extra),
+            }
+            .map_err(|_| WalletError::RecoveryGuarded)?;
         }
         let verifier = Arc::new(verifier);
         let transport = Arc::new(
@@ -4025,9 +4086,17 @@ impl PndrOwnerServices {
                     let live_clock = selected
                         .clock
                         .filter(|clock| clock.check_live(&selected.permit).is_ok());
-                    let authority = authority
-                        .with_operational_extension(selected.permit)
+                    let pair = authority
+                        .pair_identity()
                         .map_err(|_| WalletError::RecoveryGuarded)?;
+                    let authority = if pair == selected.permit.publication_pair_identity() {
+                        authority.with_operational_extension(selected.permit)
+                    } else {
+                        let participant = cec_core::pndr_swaps_s08_extension::VerifiedOperationalTailParticipant::verify(
+                            &selected.permit, &original, pair,
+                        ).map_err(|_| WalletError::RecoveryGuarded)?;
+                        authority.with_operational_tail_participant(selected.permit, participant)
+                    }.map_err(|_| WalletError::RecoveryGuarded)?;
                     match live_clock {
                         Some(clock) => authority
                             .with_operational_effect_clock(clock)
@@ -7356,4 +7425,29 @@ mod i5_same_pair_restore_tests {
         assert!(i5_fenced_writer_epoch(6, [8; 32], &writer[..39]).is_err());
         assert!(i5_fenced_writer_epoch(u64::MAX, [8; 32], &writer).is_err());
     }
+}
+
+#[cfg(test)]
+#[test]
+fn operational_reader_config_requires_enrolled_primary_and_mandatory_current_auditor() {
+    use cec_core::pndr_swaps_s08_extension::{
+        self as extension, VerifiedOperationalExtension, VerifiedReaderAdoption,
+    };
+    // Configuration DATA only; the actual native audit remains an integration boundary.
+    let permit =
+        VerifiedOperationalExtension::verify(&extension::approved_permit_bytes().unwrap()).unwrap();
+    let wire = serde_json::json!({"schema":extension::READER_ADOPTION_SCHEMA,"root":extension::RUN_ROOT,
+        "owner_decision_sha256":extension::DECISION_SHA256,"permit_sha256":hex::encode(permit.permit_sha256()),
+        "permit_digest_hex":hex::encode(permit.identity()),"enrolled_primary_sha256":extension::ENROLLED_PRIMARY_SHA256,
+        "adopted_reader_sha256":"33".repeat(32),"supplemental_sha256":"33".repeat(32),
+        "scope":extension::READER_ADOPTION_SCOPE,"source_head":"11".repeat(20),
+        "production_compiled_source_json_sha256":"22".repeat(32),"authority_basis":extension::READER_ADOPTION_BASIS});
+    let adoption =
+        VerifiedReaderAdoption::verify(&cec_core::cj::encode(&wire).unwrap(), &permit).unwrap();
+    let enrolled = adoption.enrolled_identity();
+    let reader = adoption.reader_identity();
+    assert!(reader_adoption_pins(&adoption, &permit, enrolled, reader).is_ok());
+    assert!(reader_adoption_pins(&adoption, &permit, reader, reader).is_err());
+    assert!(reader_adoption_pins(&adoption, &permit, enrolled, [4; 32]).is_err());
+    assert!(reader_adoption_pins(&adoption, &permit, [4; 32], reader).is_err());
 }

@@ -295,6 +295,23 @@ python3 scripts/swaps-s08.py resume-operational-extension --root "$S08_ROOT"
 
 Run the publisher once: it creates the fixed private permit with O_EXCL and
 fsync. For an existing permit, use the verify command; overwrite is refused.
+The frozen enrolled primary verifier has its own 4096-history bound. The exact
+extension therefore requires a typed `s08-operational-extension-reader-adoption.json`
+record pinned by the roles metadata. Existing standing completion authorization
+and the approved operational envelope authorize this reader implementation update;
+no new owner reply or allowance is implied. The original enrolled verifier identity,
+artifact, configuration and publication marker remain retained. The archive token
+records the actual qualified reader and adoption digest. Primary and mandatory
+supplemental audits run in separate processes using one qualified implementation,
+compare identical descriptors, and share the existing deadline. Ordinary selection
+still refuses an identical primary/supplemental binary. Keep the adoption record
+with the other retained authority DATA; keys or the original package alone do not
+supply this continuation authority. Alice's intake/snapshot and Carol's final
+snapshot use separate checked tail-participant tokens bound to their exact retained
+full Original160 digests and publication pairs. These tokens extend the required
+history/private-publication envelope under the same permit and live clock; the
+default Bob pair check and exact financial-command authority remain unchanged.
+
 Preparation publishes DATA and the frozen selection without starting a clock or
 opening a writer. Resume requires
 the fresh stopped receipt before starting the selected clock; every live effect

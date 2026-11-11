@@ -504,9 +504,456 @@ fn live_now() -> Result<(u64, u64, String)> {
     Err(Error::InvalidAuthorization)
 }
 
+pub const TAIL_ALICE_PAIR_ID_HEX: &str =
+    "ab405e260aec804d356dbac4ebf1f03949f0d36d3611871825f869f22d24998c";
+pub const TAIL_CAROL_PAIR_ID_HEX: &str =
+    "d9e1584e635bfb3444313531cf54b801c1285a185836c82ef9ab8cc1aa87fdaf";
+const TAIL_ALICE_ORIGINAL_SHA256: &str =
+    "2ee41676cbb2d32baf7595a281a714a1b0b82d17c89f1a1287e8fa799fe28279";
+const TAIL_CAROL_ORIGINAL_SHA256: &str =
+    "135bd057a1ba214faabc10ba1612f45e7713775aab9d695a48793b581ce4d475";
+/// Exact existing participants needed for the approved intake/final snapshots.
+/// This token changes no financial authorization and mints no capability.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VerifiedOperationalTailParticipant {
+    extension: VerifiedOperationalExtension,
+    original_sha256: Id,
+    pair: Id,
+}
+impl VerifiedOperationalTailParticipant {
+    pub fn verify(
+        extension: &VerifiedOperationalExtension,
+        original: &[u8; 160],
+        pair: Id,
+    ) -> Result<Self> {
+        let context = extension.original_context();
+        if original[..128]
+            != [
+                context.network,
+                context.config,
+                context.profile,
+                context.genesis,
+            ]
+            .concat()
+        {
+            return Err(Error::InvalidAuthorization);
+        }
+        Self::from_digest(extension, Sha256::digest(original).into(), pair)
+    }
+    fn from_digest(
+        extension: &VerifiedOperationalExtension,
+        original_sha256: Id,
+        pair: Id,
+    ) -> Result<Self> {
+        if ![
+            (id(TAIL_ALICE_ORIGINAL_SHA256)?, id(TAIL_ALICE_PAIR_ID_HEX)?),
+            (id(TAIL_CAROL_ORIGINAL_SHA256)?, id(TAIL_CAROL_PAIR_ID_HEX)?),
+        ]
+        .contains(&(original_sha256, pair))
+        {
+            return Err(Error::InvalidAuthorization);
+        }
+        Ok(Self {
+            extension: extension.clone(),
+            original_sha256,
+            pair,
+        })
+    }
+    pub fn pair_identity(&self) -> Id {
+        self.pair
+    }
+    pub fn permit_identity(&self) -> Id {
+        self.extension.identity()
+    }
+    pub fn check_original(&self, original: &[u8; 160]) -> Result<()> {
+        if Self::verify(&self.extension, original, self.pair)? != *self {
+            return Err(Error::InvalidAuthorization);
+        }
+        Ok(())
+    }
+}
+
+pub const READER_ADOPTION_SCHEMA: &str = "cec-swaps-s08-operational-reader-adoption-v1";
+pub const READER_ADOPTION_FILE: &str = "s08-operational-extension-reader-adoption.json";
+pub const READER_ADOPTION_SCOPE: &str = "READER_IMPLEMENTATION_ONLY_FOR_APPROVED_EXTENSION";
+pub const READER_ADOPTION_BASIS: &str =
+    "EXISTING_STANDING_COMPLETION_GRANT_AND_APPROVED_OPERATIONAL_EXTENSION";
+pub const ENROLLED_PRIMARY_SHA256: &str =
+    "6b2a74acd9f84ba782a5982d902701e5907b1ac1fcc52dfb75c0303f9d5f1287";
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReaderAdoptionWire {
+    schema: String,
+    root: String,
+    owner_decision_sha256: String,
+    permit_sha256: String,
+    permit_digest_hex: String,
+    enrolled_primary_sha256: String,
+    adopted_reader_sha256: String,
+    supplemental_sha256: String,
+    scope: String,
+    source_head: String,
+    production_compiled_source_json_sha256: String,
+    authority_basis: String,
+}
+/// Qualified reader DATA, never a financial capability or a clock. Enrollment
+/// remains the old executable identity; actual audit attribution stays separate.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VerifiedReaderAdoption {
+    raw: Vec<u8>,
+    identity: Id,
+    extension: VerifiedOperationalExtension,
+    enrolled: Id,
+    reader: Id,
+    supplemental: Id,
+    source_head: String,
+    compiled_source: Id,
+}
+impl VerifiedReaderAdoption {
+    pub fn verify(raw: &[u8], extension: &VerifiedOperationalExtension) -> Result<Self> {
+        let wire: ReaderAdoptionWire =
+            serde_json::from_value(cj::parse_unique(raw, MAX_PERMIT_BYTES)?)
+                .map_err(|_| Error::Malformed)?;
+        let enrolled = id(&wire.enrolled_primary_sha256)?;
+        let reader = id(&wire.adopted_reader_sha256)?;
+        let supplemental = id(&wire.supplemental_sha256)?;
+        let compiled_source = id(&wire.production_compiled_source_json_sha256)?;
+        if wire.schema != READER_ADOPTION_SCHEMA
+            || wire.root != RUN_ROOT
+            || wire.owner_decision_sha256 != DECISION_SHA256
+            || id(&wire.permit_sha256)? != extension.permit_sha256()
+            || id(&wire.permit_digest_hex)? != extension.identity()
+            || wire.enrolled_primary_sha256 != ENROLLED_PRIMARY_SHA256
+            || reader == enrolled
+            || reader != supplemental
+            || wire.scope != READER_ADOPTION_SCOPE
+            || wire.authority_basis != READER_ADOPTION_BASIS
+            || wire.source_head.len() != 40
+            || !wire
+                .source_head
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        {
+            return Err(Error::InvalidAuthorization);
+        }
+        Ok(Self {
+            raw: raw.to_vec(),
+            identity: cec_nam::digest(b"CEC/SWAPS/S08/reader-adoption/v1", &[raw]),
+            extension: extension.clone(),
+            enrolled,
+            reader,
+            supplemental,
+            source_head: wire.source_head,
+            compiled_source,
+        })
+    }
+    pub fn identity(&self) -> Id {
+        self.identity
+    }
+    pub fn enrolled_identity(&self) -> Id {
+        self.enrolled
+    }
+    pub fn reader_identity(&self) -> Id {
+        self.reader
+    }
+    pub fn supplemental_identity(&self) -> Id {
+        self.supplemental
+    }
+    pub fn permit_identity(&self) -> Id {
+        self.extension.identity()
+    }
+    pub fn operational_extension(&self) -> &VerifiedOperationalExtension {
+        &self.extension
+    }
+    pub fn record_sha256(&self) -> Id {
+        Sha256::digest(&self.raw).into()
+    }
+    pub fn check_original(&self, original: &[u8; 160]) -> Result<()> {
+        let context = self.extension.original_context();
+        if original[..128]
+            != [
+                context.network,
+                context.config,
+                context.profile,
+                context.genesis,
+            ]
+            .concat()
+        {
+            return Err(Error::InvalidAuthorization);
+        }
+        Ok(())
+    }
+    /// Recheck the selected immutable record/roles/permit chain. A reader must
+    /// remain available for historical audit after clock expiry, so no clock is
+    /// interpreted here. Authority owns the independent live-effect clock.
+    pub fn check_current(&self) -> Result<()> {
+        use std::path::Path;
+        let root = Path::new(RUN_ROOT);
+        let selection_path = root.join("s08-operational-extension-selection.json");
+        let permit_path = root.join("s08-operational-extension-permit.json");
+        if std::env::var_os("CEC_SWAPS_S08_OPERATIONAL_EXTENSION_SELECTION").as_deref()
+            != Some(selection_path.as_os_str())
+            || std::env::var_os("CEC_SWAPS_S08_OPERATIONAL_EXTENSION").as_deref()
+                != Some(permit_path.as_os_str())
+        {
+            return Err(Error::InvalidAuthorization);
+        }
+        let selection = cj::parse_unique(&reader_private(&selection_path, 1 << 20)?, 1 << 20)?;
+        cj::exact_fields(
+            &selection,
+            &[
+                "schema",
+                "root",
+                "owner_decision_sha256",
+                "permit",
+                "roles",
+                "node",
+                "generator",
+                "source_head",
+                "stopped_reconciliation_sha256",
+            ],
+        )?;
+        if selection["schema"] != "cec-swaps-s08-operational-extension-selection-v1"
+            || selection["root"] != RUN_ROOT
+            || selection["owner_decision_sha256"] != DECISION_SHA256
+            || selection["source_head"] != self.source_head
+        {
+            return Err(Error::InvalidAuthorization);
+        }
+        let permit = reader_pin(&selection["permit"], &permit_path, MAX_PERMIT_BYTES)?;
+        if permit.as_slice() != self.extension.canonical_bytes() {
+            return Err(Error::InvalidAuthorization);
+        }
+        let roles = cj::parse_unique(
+            &reader_pin(
+                &selection["roles"],
+                &root.join("s08-operational-extension-roles.json"),
+                1 << 20,
+            )?,
+            1 << 20,
+        )?;
+        let selected_record = reader_pin(
+            &roles["_build_metadata"]["reader_adoption"],
+            &root.join(READER_ADOPTION_FILE),
+            MAX_PERMIT_BYTES,
+        )?;
+        if selected_record != self.raw
+            || roles["verifier"]["sha256_hex"] != hex::encode(self.enrolled)
+            || roles["supplemental_verifier"]["sha256_hex"] != hex::encode(self.reader)
+            || roles["_build_metadata"]["compiled_contents_equal_committed_head"]
+                != self.source_head
+        {
+            return Err(Error::InvalidAuthorization);
+        }
+        let source = &roles["_build_metadata"]["production_compiled_source"];
+        if !source.is_object() {
+            return Err(Error::InvalidAuthorization);
+        }
+        // Match the maintained compact canonical host provenance encoding.
+        let compiled = cj::encode(source)?;
+        if <Id>::from(Sha256::digest(&compiled)) != self.compiled_source {
+            return Err(Error::InvalidAuthorization);
+        }
+        let decision = reader_private(
+            &root.join("protected-claim-operational-extension-owner-decision.json"),
+            131072,
+        )?;
+        if hex::encode(Sha256::digest(decision)) != DECISION_SHA256 {
+            return Err(Error::InvalidAuthorization);
+        }
+        Ok(())
+    }
+}
+#[cfg(target_os = "linux")]
+fn reader_private(path: &std::path::Path, maximum: usize) -> Result<Vec<u8>> {
+    use std::os::unix::fs::MetadataExt;
+    let metadata = std::fs::symlink_metadata(path).map_err(|_| Error::InvalidAuthorization)?;
+    let status =
+        std::fs::read_to_string("/proc/self/status").map_err(|_| Error::InvalidAuthorization)?;
+    let uid = status
+        .lines()
+        .find(|line| line.starts_with("Uid:"))
+        .and_then(|line| line.split_whitespace().nth(2))
+        .and_then(|raw| raw.parse::<u32>().ok())
+        .ok_or(Error::InvalidAuthorization)?;
+    if !metadata.is_file()
+        || metadata.file_type().is_symlink()
+        || metadata.len() > maximum as u64
+        || metadata.mode() & 0o077 != 0
+        || metadata.uid() != uid
+        || path
+            .canonicalize()
+            .map_err(|_| Error::InvalidAuthorization)?
+            != path
+    {
+        return Err(Error::InvalidAuthorization);
+    }
+    let bytes = std::fs::read(path).map_err(|_| Error::InvalidAuthorization)?;
+    if bytes.len() > maximum {
+        return Err(Error::InvalidAuthorization);
+    }
+    Ok(bytes)
+}
+#[cfg(not(target_os = "linux"))]
+fn reader_private(_path: &std::path::Path, _maximum: usize) -> Result<Vec<u8>> {
+    Err(Error::InvalidAuthorization)
+}
+fn reader_pin(
+    value: &serde_json::Value,
+    expected: &std::path::Path,
+    maximum: usize,
+) -> Result<Vec<u8>> {
+    cj::exact_fields(value, &["path", "sha256_hex"])?;
+    if value["path"].as_str() != expected.to_str() {
+        return Err(Error::InvalidAuthorization);
+    }
+    let expected_digest = id(value["sha256_hex"].as_str().ok_or(Error::Malformed)?)?;
+    let bytes = reader_private(expected, maximum)?;
+    if <Id>::from(Sha256::digest(&bytes)) != expected_digest {
+        return Err(Error::InvalidAuthorization);
+    }
+    Ok(bytes)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn operational_tail_participants_bind_exact_original_digests_and_pairs() {
+        let permit =
+            VerifiedOperationalExtension::verify(&approved_permit_bytes().unwrap()).unwrap();
+        let alice_original = id(TAIL_ALICE_ORIGINAL_SHA256).unwrap();
+        let alice_pair = id(TAIL_ALICE_PAIR_ID_HEX).unwrap();
+        let carol_original = id(TAIL_CAROL_ORIGINAL_SHA256).unwrap();
+        let carol_pair = id(TAIL_CAROL_PAIR_ID_HEX).unwrap();
+        // Internal digest fixtures avoid retaining any Original160 wallet bytes.
+        let alice =
+            VerifiedOperationalTailParticipant::from_digest(&permit, alice_original, alice_pair)
+                .unwrap();
+        let carol =
+            VerifiedOperationalTailParticipant::from_digest(&permit, carol_original, carol_pair)
+                .unwrap();
+        assert_eq!(alice.permit_identity(), permit.identity());
+        assert_eq!(alice.pair_identity(), alice_pair);
+        assert_eq!(carol.pair_identity(), carol_pair);
+        assert!(
+            VerifiedOperationalTailParticipant::from_digest(&permit, alice_original, carol_pair)
+                .is_err()
+        );
+        assert!(
+            VerifiedOperationalTailParticipant::from_digest(&permit, carol_original, alice_pair)
+                .is_err()
+        );
+        assert!(
+            VerifiedOperationalTailParticipant::from_digest(&permit, [0; 32], alice_pair).is_err()
+        );
+        assert!(
+            VerifiedOperationalTailParticipant::from_digest(
+                &permit,
+                alice_original,
+                permit.publication_pair_identity()
+            )
+            .is_err()
+        );
+        let bob_original =
+            id("1914def4ab64074aea2dabd39c94da013d52d0c0c66c3677805432d4eed7f8c7").unwrap();
+        assert!(
+            VerifiedOperationalTailParticipant::from_digest(
+                &permit,
+                bob_original,
+                permit.publication_pair_identity()
+            )
+            .is_err()
+        );
+        assert!(
+            VerifiedOperationalTailParticipant::verify(&permit, &[0; 160], alice_pair).is_err()
+        );
+        assert!(alice.check_original(&[0; 160]).is_err());
+        assert_eq!(
+            hex::encode(Sha256::digest(approved_permit_bytes().unwrap())),
+            "2a8a92617a63b14e6e2a06c49b244b5a650ade21f7a624d751b2ec46058e3138"
+        );
+    }
+    #[test]
+    fn reader_adoption_preserves_published_permit_and_checks_config_lineage() {
+        let approved = approved_permit_bytes().unwrap();
+        assert_eq!(
+            hex::encode(Sha256::digest(&approved)),
+            "2a8a92617a63b14e6e2a06c49b244b5a650ade21f7a624d751b2ec46058e3138"
+        );
+        let extension = VerifiedOperationalExtension::verify(&approved).unwrap();
+        let reader = hex::encode([3; 32]);
+        let wire = serde_json::json!({"schema":READER_ADOPTION_SCHEMA,"root":RUN_ROOT,
+            "owner_decision_sha256":DECISION_SHA256,"permit_sha256":hex::encode(extension.permit_sha256()),
+            "permit_digest_hex":hex::encode(extension.identity()),"enrolled_primary_sha256":ENROLLED_PRIMARY_SHA256,
+            "adopted_reader_sha256":reader,"supplemental_sha256":reader,"scope":READER_ADOPTION_SCOPE,
+            "source_head":"11".repeat(20),"production_compiled_source_json_sha256":"22".repeat(32),
+            "authority_basis":READER_ADOPTION_BASIS});
+        let raw = cj::encode(&wire).unwrap();
+        let checked = VerifiedReaderAdoption::verify(&raw, &extension).unwrap();
+        assert_eq!(
+            checked.enrolled_identity(),
+            id(ENROLLED_PRIMARY_SHA256).unwrap()
+        );
+        assert_eq!(checked.reader_identity(), [3; 32]);
+        assert_eq!(checked.reader_identity(), checked.supplemental_identity());
+        assert_eq!(checked.permit_identity(), extension.identity());
+        let context = extension.original_context();
+        let mut original: [u8; 160] = [
+            context.network,
+            context.config,
+            context.profile,
+            context.genesis,
+            [7; 32],
+        ]
+        .concat()
+        .try_into()
+        .unwrap();
+        assert_eq!(checked.check_original(&original), Ok(()));
+        original[0] ^= 1;
+        assert!(checked.check_original(&original).is_err());
+        for (field, value) in [
+            ("schema", serde_json::json!("other")),
+            ("root", serde_json::json!("/tmp/other")),
+            ("owner_decision_sha256", serde_json::json!("44".repeat(32))),
+            ("permit_sha256", serde_json::json!("44".repeat(32))),
+            ("permit_digest_hex", serde_json::json!("44".repeat(32))),
+            (
+                "enrolled_primary_sha256",
+                serde_json::json!("44".repeat(32)),
+            ),
+            (
+                "adopted_reader_sha256",
+                serde_json::json!(ENROLLED_PRIMARY_SHA256),
+            ),
+            ("supplemental_sha256", serde_json::json!("44".repeat(32))),
+            ("scope", serde_json::json!("generic")),
+            ("source_head", serde_json::json!("short")),
+            (
+                "production_compiled_source_json_sha256",
+                serde_json::json!("00".repeat(32)),
+            ),
+            ("authority_basis", serde_json::json!("new user reply")),
+        ] {
+            let mut crossed = wire.clone();
+            crossed[field] = value;
+            assert!(
+                VerifiedReaderAdoption::verify(&cj::encode(&crossed).unwrap(), &extension).is_err(),
+                "{field}"
+            );
+        }
+        let mut unknown = wire.clone();
+        unknown["new_clock"] = serde_json::json!(true);
+        assert!(
+            VerifiedReaderAdoption::verify(&cj::encode(&unknown).unwrap(), &extension).is_err()
+        );
+        let duplicate = format!(
+            "{{\"schema\":\"other\",{}",
+            std::str::from_utf8(&raw).unwrap().trim_start_matches('{')
+        );
+        assert!(VerifiedReaderAdoption::verify(duplicate.as_bytes(), &extension).is_err());
+        assert_eq!(approved_permit_bytes().unwrap(), approved);
+    }
     #[test]
     fn s08_operational_extension_strict_permit_and_live_clock() {
         let raw = approved_permit_bytes().unwrap();

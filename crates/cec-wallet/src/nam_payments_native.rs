@@ -3702,7 +3702,7 @@ fn swaps_s08_operational_selection(
     Ok(Some((token, selected)))
 }
 fn select_swaps_s08_operational_workers(root: &Path, roles: &mut Value) -> Check<bool> {
-    let Some((_, selected)) = swaps_s08_operational_selection(root)? else {
+    let Some((extension, selected)) = swaps_s08_operational_selection(root)? else {
         return Ok(false);
     };
     let file: PinnedFile = ck(
@@ -3789,6 +3789,37 @@ fn select_swaps_s08_operational_workers(root: &Path, roles: &mut Value) -> Check
         )?;
         ck(pin.worker(), "S08_EXTENSION_ACTUAL_ROLE")?;
     }
+    let reader: PinnedFile = ck(
+        serde_json::from_value(chosen["_build_metadata"]["reader_adoption"].clone()),
+        "S08_READER_ADOPTION_PIN",
+    )?;
+    need(
+        reader.path == root.join(cec_core::pndr_swaps_s08_extension::READER_ADOPTION_FILE),
+        "S08_READER_ADOPTION_PATH",
+    )?;
+    let adoption = ck(
+        cec_core::pndr_swaps_s08_extension::VerifiedReaderAdoption::verify(
+            &ck(reader.private_bytes(16384), "S08_READER_ADOPTION_BYTES")?,
+            &extension,
+        ),
+        "S08_READER_ADOPTION",
+    )?;
+    need(
+        adoption.enrolled_identity()
+            == hash(
+                chosen["verifier"]["sha256_hex"]
+                    .as_str()
+                    .ok_or("S08_READER_ENROLLED")?,
+            )?
+            && adoption.reader_identity()
+                == hash(
+                    chosen["supplemental_verifier"]["sha256_hex"]
+                        .as_str()
+                        .ok_or("S08_READER_ACTUAL")?,
+                )?,
+        "S08_READER_ACTUAL_ROLE",
+    )?;
+    ck(adoption.check_current(), "S08_READER_CURRENT_SELECTION")?;
     use std::os::unix::fs::MetadataExt;
     let actual = ck(
         std::fs::metadata(ck(std::env::current_exe(), "S08_EXTENSION_SELF")?),

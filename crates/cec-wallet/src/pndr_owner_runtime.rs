@@ -1444,6 +1444,9 @@ impl OwnerRuntimeHandle {
                 None => genesis,
             };
         let genesis = Arc::new(genesis);
+        if genesis.operational_extension().is_some() && supplemental_auditor.is_none() {
+            return Err(Error::Configuration);
+        }
         let context = genesis.ledger().context();
         if context.network != expected_context.network
             || context.config != expected_context.config

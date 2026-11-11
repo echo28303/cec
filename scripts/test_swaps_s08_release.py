@@ -2,6 +2,7 @@
 """Fixed protected RELEASE clock, candidate and headroom regressions."""
 import copy
 import importlib.util
+import json
 from pathlib import Path
 import tempfile
 import unittest
@@ -533,10 +534,20 @@ class OperationalExtensionTests(unittest.TestCase):
         roles=copy.deepcopy(old)
         for name in journey.OPERATIONAL_MUTABLE_ROLES:roles[name]=pin('current-'+name,('current-'+name).encode())
         roles['current_discovery']=copy.deepcopy(roles['provider'])
-        roles['_build_metadata']=dict(actual_build_ids='bound by separately validated artifact manifests')
-        save(journey.OPERATIONAL_ROLES,roles);save(journey.OPERATIONAL_PERMIT,dict(approved_data=True))
+        roles['_build_metadata']=dict(actual_build_ids='bound by separately validated artifact manifests',
+            compiled_contents_equal_committed_head='a'*40,production_compiled_source=dict(source_head='a'*40,source_files={}))
+        save(journey.OPERATIONAL_PERMIT,dict(approved_data=True))
         decision_path=save(journey.OPERATIONAL_DECISION,dict(consumed_handover_marker_sha256='44'*32))
         save(journey.OPERATIONAL_STOPPED,dict(retained_inventory=True))
+        adopted=dict(schema='cec-swaps-s08-operational-reader-adoption-v1',root=str(root),owner_decision_sha256=journey.sha(decision_path),
+            permit_sha256=journey.sha(root/journey.OPERATIONAL_PERMIT),permit_digest_hex='55'*32,
+            enrolled_primary_sha256=old['verifier']['sha256_hex'],adopted_reader_sha256=roles['supplemental_verifier']['sha256_hex'],
+            supplemental_sha256=roles['supplemental_verifier']['sha256_hex'],scope='READER_IMPLEMENTATION_ONLY_FOR_APPROVED_EXTENSION',
+            source_head='a'*40,production_compiled_source_json_sha256=journey.base.hashlib.sha256(journey.base.encoded(roles['_build_metadata']['production_compiled_source'])).hexdigest(),
+            authority_basis='EXISTING_STANDING_COMPLETION_GRANT_AND_APPROVED_OPERATIONAL_EXTENSION')
+        adoption_path=save(journey.OPERATIONAL_READER_ADOPTION,adopted)
+        roles['_build_metadata']['reader_adoption']=dict(path=str(adoption_path),sha256_hex=journey.sha(adoption_path))
+        save(journey.OPERATIONAL_ROLES,roles)
         selected=dict(schema='cec-swaps-s08-operational-extension-selection-v1',root=str(root),
             owner_decision_sha256=journey.sha(decision_path),source_head='a'*40,stopped_reconciliation_sha256=journey.sha(root/journey.OPERATIONAL_STOPPED),
             permit=dict(path=str(root/journey.OPERATIONAL_PERMIT),sha256_hex=journey.sha(root/journey.OPERATIONAL_PERMIT)),
@@ -558,6 +569,8 @@ class OperationalExtensionTests(unittest.TestCase):
         stack.enter_context(mock.patch.object(journey,'ROOT',root))
         stack.enter_context(mock.patch.object(journey,'OPERATIONAL_OWNER_SHA',selected['owner_decision_sha256']))
         stack.enter_context(mock.patch.object(journey,'C1_PRIMARY_SHA',primary))
+        stack.enter_context(mock.patch.object(journey,'OPERATIONAL_PERMIT_SHA',selected['permit']['sha256_hex']))
+        stack.enter_context(mock.patch.object(journey,'OPERATIONAL_PERMIT_DIGEST','55'*32))
         stack.enter_context(mock.patch.object(journey,'_operational_source_head',return_value='a'*40))
         return stack
 
@@ -576,6 +589,36 @@ class OperationalExtensionTests(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError,'ACTUAL_HELPER_DATA'):journey.VerifiedOperationalExtension.from_run(run)
                 save(journey.OPERATIONAL_SELECTION,dict(selected,source_head='b'*40))
                 with self.assertRaisesRegex(RuntimeError,'CURRENT_SELECTION_BINDING'):journey.operational_extension_height_bounds(token)
+
+    def test_reader_adoption_binds_actual_supplement_and_preserves_enrolled_primary(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory);save,selected,roles,clock,helper,primary=self.scaffold(root)
+            path=root/journey.OPERATIONAL_READER_ADOPTION;original=journey.read(path)
+            with self.patches(root,selected,primary):
+                self.assertEqual(journey.operational_roles(roles)['verifier']['sha256_hex'],primary)
+                for change in ('missing','extra','primary','reader','permit','identity','source','compiled','authority','duplicate'):
+                    with self.subTest(change=change):
+                        bad=copy.deepcopy(roles);adopted=copy.deepcopy(original)
+                        if change=='missing':bad['_build_metadata'].pop('reader_adoption')
+                        elif change=='extra':adopted['reader_build_id']='must-not-create-a-cycle'
+                        elif change=='primary':adopted['enrolled_primary_sha256']=roles['supplemental_verifier']['sha256_hex']
+                        elif change=='reader':adopted['adopted_reader_sha256']=primary
+                        elif change=='permit':adopted['permit_sha256']='00'*32
+                        elif change=='identity':adopted['permit_digest_hex']='00'*32
+                        elif change=='source':adopted['source_head']='b'*40
+                        elif change=='compiled':bad['_build_metadata']['production_compiled_source']['source_files']['crossed.rs']='ff'*32
+                        elif change=='authority':adopted['authority_basis']='NEW_INDEPENDENT_REPLY'
+                        # Pretty unique JSON is accepted, duplicate keys refuse even
+                        # when the enclosing raw-file hash was freshly pinned.
+                        path.write_text(json.dumps(adopted,indent=2))
+                        if change=='duplicate':path.write_text('{"schema":"first",'+path.read_text()[1:])
+                        if change!='missing':bad['_build_metadata']['reader_adoption']['sha256_hex']=journey.sha(path)
+                        with self.assertRaisesRegex(RuntimeError,'READER_ADOPTION'):
+                            journey.operational_roles(bad)
+                save(journey.OPERATIONAL_READER_ADOPTION,original)
+                roles['_build_metadata']['reader_adoption']['sha256_hex']=journey.sha(path)
+                self.assertEqual(journey.operational_reader_adoption(roles['_build_metadata'],roles),original)
+                self.assertFalse((root/journey.OPERATIONAL_CLOCK).exists())
 
     def test_inherited_history_uses_selected_bound_and_historical_default(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -651,7 +694,7 @@ class OperationalExtensionTests(unittest.TestCase):
                 manifest=journey.read(view/'control/selection.json');journey.require_service_selection(manifest)
                 self.assertEqual(manifest['parent_sha256'],journey.sha(root/journey.OPERATIONAL_CLOCK))
                 self.assertEqual(manifest['deadline_monotonic_ns'],clock['action_deadline_monotonic_ns'])
-                for name in (journey.OPERATIONAL_SELECTION,journey.OPERATIONAL_CLOCK,journey.OPERATIONAL_PERMIT,journey.OPERATIONAL_ROLES,journey.PROTECTED_HANDOVER_TIME_QUERY):
+                for name in (journey.OPERATIONAL_SELECTION,journey.OPERATIONAL_CLOCK,journey.OPERATIONAL_PERMIT,journey.OPERATIONAL_ROLES,journey.PROTECTED_HANDOVER_TIME_QUERY,journey.OPERATIONAL_READER_ADOPTION):
                     self.assertEqual((view/'root'/name).read_bytes(),(root/name).read_bytes())
                 for forbidden in ('w/bob','w/carol','original-note-selection.json','/proc/1/root'):
                     self.assertFalse(any(forbidden in arg for arg in args),forbidden)
