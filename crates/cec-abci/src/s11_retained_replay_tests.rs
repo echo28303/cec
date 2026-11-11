@@ -1,4 +1,4 @@
-//! Retained-only F1 observations: no initialization, provisioning or creation.
+//! Retained-only F1/F2 observations: no initialization, provisioning or creation.
 use super::s11_local_service_tests::{
     checkpoint_facts, ledger_facts, reopened_client_at, writer_facts,
 };
@@ -18,13 +18,24 @@ use std::{
     time::{Duration, Instant},
 };
 
+fn initial_history(out: &Path) -> PathBuf {
+    let history = std::env::var_os("CEC_S11_F2_HISTORY")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| out.join("f2-history"));
+    assert!(history.is_absolute());
+    assert_eq!(history.canonicalize().unwrap(), history);
+    history
+}
 fn options(root: &Path, out: &Path, helper: &Path, index: usize, later: bool) -> NodeOptions {
     let public = read(root.join("public.json"));
     let network = read(root.join("network.json"));
     let mut args = vec!["--dpos-operational-entry".to_owned()];
-    let history = out
-        .join(if later { "final-history" } else { "f2-history" })
-        .join(format!("slot-{index}"));
+    let history = if later {
+        out.join("final-history")
+    } else {
+        initial_history(out)
+    }
+    .join(format!("slot-{index}"));
     for (key, value) in [
         (
             "--genesis",
@@ -93,7 +104,9 @@ fn stopped(root: &Path, out: &Path, helper: &Path, construct: bool) {
                 .unwrap()
                 .to_owned();
             assert!(snapshot.evidence_rpc_matches(&rpc));
-            assert!(!snapshot.evidence_history_matches(&out.join(format!("f2-history/slot-{i}"))));
+            assert!(
+                !snapshot.evidence_history_matches(&initial_history(out).join(format!("slot-{i}")))
+            );
             let native = writer
                 .checkpoint_record(2)
                 .unwrap()
@@ -120,6 +133,9 @@ fn stopped(root: &Path, out: &Path, helper: &Path, construct: bool) {
             );
             facts
         };
+        if construct {
+            save(out.join(format!("constructed-slot-{i}.json")), &facts);
+        }
         assert_eq!(facts["ledger"]["height"], 2);
         rows.push(facts);
     }
@@ -127,6 +143,10 @@ fn stopped(root: &Path, out: &Path, helper: &Path, construct: bool) {
     assert_eq!(rows[0]["ledger"], rows[2]["ledger"]);
     if construct {
         let before = read(out.join("stopped.json"));
+        save(
+            out.join("construction-comparison.json"),
+            &json!({"stopped_facts_match":json!(rows)==before["writers"],"writers":rows}),
+        );
         assert_eq!(json!(rows), before["writers"]);
     }
     save(
@@ -138,23 +158,27 @@ fn stopped(root: &Path, out: &Path, helper: &Path, construct: bool) {
         &json!({"writers":rows,"height":2}),
     );
 }
-fn refusals(root: &Path, out: &Path, helper: &Path) {
+fn refusals(root: &Path, out: &Path, helper: &Path, unfinished_only: bool) {
     let profile = NamProfileFiles::load(&root.join("profile")).unwrap();
     let opts = options(root, out, helper, 0, false);
     let genesis = genesis(&profile, &opts);
     let baseline = hash(&config(root, 0).identity.join("cec-continuity.bin"));
     let mut results = Vec::new();
-    for case in [
+    let cases = [
         "missing-tip-commit",
         "corrupt-tip-commit",
         "wrong-chain",
         "wrong-parent",
         "wrong-authority",
         "altered-evidence",
-    ] {
+    ];
+    for case in cases {
+        if unfinished_only && !matches!(case, "wrong-authority" | "altered-evidence") {
+            continue;
+        }
         let dir = out.join("refusals").join(case);
         fs::create_dir_all(&dir).unwrap();
-        for p in fs::read_dir(out.join("f2-history/slot-0")).unwrap() {
+        for p in fs::read_dir(initial_history(out).join("slot-0")).unwrap() {
             let p = p.unwrap().path();
             if p.is_file() {
                 fs::copy(&p, dir.join(p.file_name().unwrap())).unwrap();
@@ -190,16 +214,26 @@ fn refusals(root: &Path, out: &Path, helper: &Path) {
         let mut bad = options(root, out, helper, 0, false);
         bad.values
             .insert("--reopen-native-history".into(), dir.display().to_string());
-        let error = bad.load_writer(&genesis).err().unwrap().to_string();
-        assert_eq!(
-            hash(&config(root, 0).identity.join("cec-continuity.bin")),
-            baseline
-        );
-        results.push(json!({"case":case,"refused":true,"error":error}));
+        let opened = bad.load_writer(&genesis);
+        let error = opened.as_ref().err().map(ToString::to_string);
+        drop(opened);
+        let guard_unchanged =
+            hash(&config(root, 0).identity.join("cec-continuity.bin")) == baseline;
+        results.push(json!({"case":case,"refused":error.is_some(),"error":error,
+            "guard_unchanged":guard_unchanged}));
         save(
             out.join(format!("refusal-{case}.json")),
             results.last().unwrap(),
         );
+        assert!(error.is_some(), "{case} unexpectedly opened a writer");
+        assert!(guard_unchanged, "{case} changed retained signing history");
+    }
+    if unfinished_only {
+        save(
+            out.join("refusals-f2.json"),
+            &json!({"signed_closure_refusals":results,"reused_earlier_F1_refusals":true}),
+        );
+        return;
     }
     let mut no_history = options(root, out, helper, 0, false);
     no_history.values.remove("--reopen-native-history");
@@ -208,6 +242,40 @@ fn refusals(root: &Path, out: &Path, helper: &Path) {
         out.join("refusals.json"),
         &json!({"signed_closure_refusals":results,"old_no_history_still_refuses":true}),
     );
+}
+fn empty_tail(history: &Path, out: &Path, index: usize) -> u64 {
+    let mut heights = fs::read_dir(history)
+        .unwrap()
+        .filter_map(|entry| {
+            let entry = entry.unwrap();
+            let name = entry.file_name();
+            let name = name.to_str().unwrap();
+            name.strip_prefix("block-")
+                .and_then(|name| name.strip_suffix(".json"))
+                .map(|height| height.parse::<u64>().unwrap())
+        })
+        .collect::<Vec<_>>();
+    heights.sort_unstable();
+    let tip = *heights.last().unwrap();
+    assert!((4..=6).contains(&tip), "slot {index} final floor {tip}");
+    assert_eq!(heights, (1..=tip).collect::<Vec<_>>());
+    let mut checked = Vec::new();
+    for height in heights {
+        let block = read(history.join(format!("block-{height}.json")));
+        let block = block.get("result").unwrap_or(&block);
+        let txs = &block["block"]["data"]["txs"];
+        let empty = txs.is_null() || txs.as_array().is_some_and(Vec::is_empty);
+        checked.push(json!({"height":height,"empty_transactions":empty}));
+        assert!(
+            empty,
+            "slot {index} captured transaction at height {height}"
+        );
+    }
+    save(
+        out.join(format!("empty-transactions-slot-{index}.json")),
+        &json!({"index":index,"captured_tip":tip,"checked":checked}),
+    );
+    tip
 }
 fn final_replay(root: &Path, out: &Path, helper: &Path) {
     let profile = NamProfileFiles::load(&root.join("profile")).unwrap();
@@ -257,9 +325,14 @@ fn final_replay(root: &Path, out: &Path, helper: &Path) {
     }
     let mut rows = Vec::new();
     for i in 0..3 {
+        let slot_history = out.join(format!("final-history/slot-{i}"));
+        let captured_tip = empty_tail(&slot_history, out, i);
         let opts = options(root, out, helper, i, true);
         let live = opts.load_genesis(&profile).unwrap();
         let writer = opts.load_writer(&live).unwrap();
+        let facts = writer_facts(root, i, &writer);
+        save(out.join(format!("final-writer-slot-{i}.json")), &facts);
+        assert_eq!(facts["ledger"]["height"], captured_tip);
         let before = &stopped["writers"][i];
         assert_eq!(before["ledger"], expected2);
         assert_eq!(
@@ -272,7 +345,17 @@ fn final_replay(root: &Path, out: &Path, helper: &Path) {
         assert_eq!(c.history, s3.ledger().history());
         assert_eq!(c.tree_size, s3.ledger().tree_size());
         assert_eq!(c.engine_block_hash, s3.blocks().last().unwrap().block_hash);
-        let facts = writer_facts(root, i, &writer);
+        let input = c.native_input.as_ref().unwrap();
+        let staking = s3.ledger().staking().unwrap();
+        for (actual, height) in [(&input.current, 3), (&input.next, 4)] {
+            let mut expected = staking.authority_at(height).unwrap();
+            expected.sort_by_key(|power| power.consensus);
+            assert_eq!(actual.len(), expected.len());
+            for (actual, expected) in actual.iter().zip(&expected) {
+                assert_eq!(actual.consensus, expected.consensus);
+                assert_eq!(actual.power, expected.power);
+            }
+        }
         for field in [
             "writer_public_key_hex",
             "signer_index",
@@ -282,17 +365,15 @@ fn final_replay(root: &Path, out: &Path, helper: &Path) {
             assert_eq!(facts[field], before[field]);
         }
         let bytes = fs::read(config(root, i).identity.join("cec-continuity.bin")).unwrap();
-        let n = before["guard_bytes"].as_u64().unwrap() as usize;
+        let n = usize::try_from(before["guard_bytes"].as_u64().unwrap()).unwrap();
+        assert!(bytes.len() >= n);
         assert_eq!(
             hex::encode(Sha256::digest(&bytes[..n])),
             before["guard_sha256"].as_str().unwrap()
         );
-        rows.push(json!({"index":i,"checkpoint_C3":checkpoint_facts(&c),"S3_joined_by_state_hash":expected3,"final_writer":facts,"prefix_preserved":true}));
-    }
-    for h in 1..=4 {
-        let block = read(history.join(format!("block-{h}.json")));
-        let txs = &block["result"]["block"]["data"]["txs"];
-        assert!(txs.is_null() || txs.as_array().unwrap().is_empty());
+        rows.push(json!({"index":i,"captured_tip":captured_tip,"empty_transaction_heights":(1..=captured_tip).collect::<Vec<_>>(),
+            "checkpoint_C3":checkpoint_facts(&c),"S3_joined_by_state_hash":expected3,
+            "C3_native_authority_matches":true,"final_writer":facts,"prefix_preserved":true}));
     }
     save(
         out.join("replay.json"),
@@ -300,7 +381,7 @@ fn final_replay(root: &Path, out: &Path, helper: &Path) {
     );
 }
 #[test]
-#[ignore = "one authorized retained S11 F1 allowance only"]
+#[ignore = "authorized retained S11 F1/F2 phases only"]
 fn retained_phase() {
     let root = PathBuf::from(std::env::var("CEC_S11_F1_ROOT").unwrap());
     let out = PathBuf::from(std::env::var("CEC_S11_F1_OUTPUT").unwrap());
@@ -311,7 +392,8 @@ fn retained_phase() {
         "stopped" => stopped(&root, &out, &helper, false),
         "constructed" => stopped(&root, &out, &helper, true),
         "query" => reopened_client_at(&root, &out.join("stopped.json"), &out.join("reopened.json")),
-        "refusals" => refusals(&root, &out, &helper),
+        "refusals" => refusals(&root, &out, &helper, false),
+        "refusals-f2" => refusals(&root, &out, &helper, true),
         "final" => final_replay(&root, &out, &helper),
         _ => panic!("retained phase only"),
     }

@@ -1,5 +1,13 @@
 # S11 closed operational-entry service contract
 
+**P4-F2 result:** bounded closed-service P4 acceptance is **PASS across the original
+P4 startup prefix, F1 replay repair/stopped evidence and F2 completion**. Three
+ordinary services reopened, matched F2 before engines, resumed to fresh C3/signed
+H4, stopped cleanly, and passed strict S2/S3 plus final private comparisons. See
+[the F2 phase amendment/result](#p4-f2-readiness-live-and-stopped-verification).
+Earlier FAIL/BLOCKED/NOT_RUN statements below remain historical. Whole-slice
+qualification and public activation are unchanged.
+
 **P4-F1 amendment/result:** explicit `--reopen-native-history ABS_DIR` is now
 allowed only for retained operational opening. Retained Stage replay with the
 captured F2 signed history succeeded while live ledgers kept RPC. Full P4
@@ -529,3 +537,67 @@ follow-up. See support `reports/CEC-DPoS/S11-P4/FOLLOWUP-01.md` for hashes, comm
 actual scope/failures and publication. Existing recovery effects, pathname-read,
 rollback and physical-fault limitations remain. All open gates and whole-slice
 nonqualification remain; stop before S11-P5/S12.
+
+## P4-F2 readiness, live and stopped verification
+
+The subsequent F2 instruction separates offline readiness, one live-service window
+and finite stopped verification. It does not renew P4/F1 clocks or change the
+retained-history/RPC-source contract. The explicit controller entry is
+`--continue-p4-f2`, with the original root, new output, selected artifact build and
+successful readiness. F1's used-marker refusal remains intact; F2 never invokes
+its internal correction/fresh-setup paths.
+
+Before services, F2 revalidated original custody, exclusive ownership and native
+source fingerprints against F1's immutable capture, then reused that capture and
+stopped facts. Both unfinished signed-header authority/raw-evidence refusals
+passed (12.929s), followed by all three complete `NodeOptions::application()`
+construction/fact comparisons with no listeners (50.829s). Each offline collector
+had a separate 300-second outer bound including cleanup. No parser/inspector/
+recovery matrix, new proof/identity or slot-3 preflight was repeated.
+
+The root-bound exclusive service marker starts one 300-second allowance
+immediately before actual node spawn; a separate native marker prevents another
+engine attempt. It binds the original cut, P4/F1 evidence, immutable closure,
+readiness, roles and output. Live work stops by start+210s, preserving 90 seconds
+for shutdown. Native start requires at least 150 seconds remaining; ordered
+native stop shares a 45-second bound and idle apps at most 30 more seconds.
+Owned process groups are tracked and adopted orphan helpers reaped before freezing
+Phase B. Forced/fallback cleanup or overrun cannot pass. Post-stop engineering
+and verification do not rewrite the frozen service elapsed result.
+
+All three actual `cec-abci-node --dpos-operational-entry` processes reopened with
+`--reopen-native-history`, no create, original paths/resources/custody, and the
+same authenticated 12-second/five-block profile. Before engines, Query matched
+F2 state/hash/root/counts/amounts, whole continuity bytes and projection. It joined
+the complete construction facts; Query is not an independent public financial or
+resource status API. Native start had 286.449 seconds remaining. Original slots
+0–2 supplied 30/40 power; held slot 3 remained offline.
+
+Fresh C3 precommits from all three original keys matched the certificate carried
+by signed H4. Native exits were 0/0/0; idle app exits were expected SIGTERM, not a
+Rust graceful-drain claim. All seven owned groups were empty/reaped, without
+fallback/force. Frozen live elapsed was 38.691187s; final committed floors and
+private signing maxima were [4,4,4], below E7. Both new allowance markers are
+consumed; no second service/native attempt occurred.
+
+With services reaped, separate 300-second outer bounds covered final stopped
+capture (0.085s) and strict public/nonvoting private collectors (15.556s). Each
+home's complete height-4 closure, including real tip certificates, authenticated
+with unchanged source fingerprints. Common floors agreed, so no per-slot native
+inspector adaptation was needed. Every captured block 1–4 for every slot was empty.
+Strict replay authenticated S(2) through signed H3 and S(3) through signed H4.
+Every specifically named C3 checkpoint matched S3's state/root/history/tree/block/
+authority; original F2 checkpoints, keys/nonces/slots/financial associations and
+history prefixes remained intact. Later private S4 facts were recorded separately
+and were not substituted for C3 or claimed publicly authenticated by H4.
+
+Observed S3 issuance/rewards were 200000012000000 / 49152000000, with fees/spends
+zero and tree size 9. Final private S4 issuance/rewards were 200000016000000 /
+65536000000. Readiness remained computed true, sealed false, installed none;
+credit was 48,221,828,624 under the unchanged 68,719,476,736 limit. No financial
+handover, rotation, transaction or owner action ran. See support
+`reports/CEC-DPoS/S11-P4/FOLLOWUP-02.md` for exact source/artifacts, signatures,
+accounting, timing, review and publication. P4/F1 failures, including reconstructed
+slot-3 arithmetic and F1's timeout, remain unchanged in their original reports.
+All open gates, whole S07–S11/testnet nonqualification and pathname/rollback/
+physical-fault limitations remain. P4-F2 stops before S11-P5/S12.

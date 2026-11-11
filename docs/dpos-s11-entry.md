@@ -417,3 +417,15 @@ before actual services/native continuation. Full P4 acceptance remains BLOCKED;
 C3/H4 and strict S2/S3 remain NOT_RUN. See the
 [F1 amendment/result](dpos-s11-local-service-entry.md#p4-f1-explicit-retained-history-amendment).
 Original P4 failures and reconstructed slot-3 wording remain historical evidence.
+
+
+P4-F2 completed the bounded closed ordinary-service case across the original P4
+startup prefix and F1 replay repair/stopped evidence. Offline corrected refusals
+and full construction passed before one 38.691-second service window. Three
+actual services reopened at F2; fresh C3/signed H4, zero native exits, complete
+reaping, strict S2/S3 and named-C3/final private comparisons passed. Final floors
+and signing maxima were all 4; all captured 1–4 tails were transaction-free.
+See the [F2 phase amendment/result](dpos-s11-local-service-entry.md#p4-f2-readiness-live-and-stopped-verification)
+and support `reports/CEC-DPoS/S11-P4/FOLLOWUP-02.md`. Historical P4/F1 failures
+remain intact; this closes P4's selected acceptance, not broader gates or whole
+S07–S11/testnet qualification. Stop before S11-P5/S12.
