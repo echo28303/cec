@@ -1,0 +1,627 @@
+# DPoS completion audit A01
+
+2026-11-11 UTC. Accepted post-S13-P1 cut: source `9f3a6971c6890e8e495aa4d5346de53eb16af6cb`;
+support `5925776d8eb3225c8bb32be779dbf155f3daa57d`, both `codex/dpos`.
+
+DPoS has substantial working accounting, real ownership proofs, native financial
+and recovery journeys, signed offline current-policy integrations, guarded native
+signing/restart, bounded admission and stopped-history tools. **Backend development
+is incomplete and public-testnet readiness is BLOCKED.** S13-P1 completes bounded
+rotated native closure; it does not finish DPoS.
+
+| Endpoint / planning quantity | Count and present conclusion |
+| --- | --- |
+| DPoS backend development completion | **10 required outcome packages**, B01–B10; B09 is design-blocked by accountable liveness. No generic public admission/completion claim. |
+| Additional owner-selected public-testnet readiness work | **4 additional packages**, T01–T04. **14 total DPoS outcomes**, not a session/effort estimate or promise of qualification. |
+| Material open owner decisions | **7**, D01–D07; explicit choices precede the affected rights/recovery/release scope. |
+| External dependencies | **5**, X01–X05, separately owned; X05 applies to real distribution. Internal effort unestimated here. |
+| Approved deferral groups | **7**, F01–F07; their safeguards and exact triggers survive. These are groups, not seven historical OPEN rows. |
+| A01 audit coverage | **250/250 exact original keys**: 108 decisions, 30 invariants, 46 acceptance scenarios, 31 OPEN items, 35 parameters; **17 later amendment/authority records**. Counts are traceability, never percent complete. |
+
+**Backend endpoint:** approved DPoS monetary, lifecycle, authorization, persistence,
+recovery and resource behavior works through its actual maintained interfaces,
+with focused valid/refusal/accounting evidence for each changed boundary; no known
+material defect remains. Current experimental gates cannot substitute for missing
+approved behavior. This endpoint includes backend integration, not merely modules
+that can be called by fixtures. It excludes completing the wallet/explorer product
+or claiming release-wide physical/network qualification.
+
+**Public-testnet endpoint:** a named stable release/configuration/capability set has
+adequate current evidence for its security, monetary, timing and availability
+claims, applicable external dependencies are accepted, and the owner makes T04's
+readiness decision. This is not the whole CEC product launch. Readiness does not
+grant activation, deployment, real-fund actions or mainnet authorization.
+
+The count is finite under the original baseline plus sourced amendments, but it is
+not a guarantee that the unresolved accountability construction exists. B09 stays
+BLOCKED until D01 is resolved. If the owner explicitly waives jail/unjail for a
+narrower release, its selected subset becomes **9 backend + 4 additional = 13**
+outcomes; original-baseline backend completion remains incomplete. Omitting public
+acceleration removes a B10/X01 subdeliverable, not a whole counted package. An
+explicit synthetic-only release can make X05 inapplicable: **4 applicable external
+dependencies**; real distribution remains unresolved. New financial quorum,
+operator-root recovery or accountability-service designs have unestimated effort and require explicit scope;
+none is silently assumed. Other additions must identify a new defect, requirement
+or owner decision and state count/critical-path changes.
+
+## Cut, ownership and method
+
+This new A01 task reuses the verified clean source worktree
+`cec_subagents/nam-dpos-main-integration-source` and support worktree
+`cec_subagents/dpos-support`. The older `dpos-source` is detached retained
+provenance/cache, not the writer. Matching AGENTS and test-efficiency guidance,
+packet GOAL/AUDIT-METHOD/VERIFICATION and the original Markdown/JSON archive were
+read. Only this audit, structured coverage, concise support summary and narrow
+README navigation are writable. No runtime source/configuration/dependency or
+historical report changes are selected.
+
+The packet checker passed: 10 manifest-covered packet files, original ZIP CRC,
+35 embedded member hashes, and all exact original keys. Baseline archive SHA256:
+`7b1170a28e65206bd7cfb8ee416c008b8b1892bd24df58d955382f8d011bbb71`.
+The source archive contains 36 members. Original statements/statuses remain in
+`coverage.json` as `original_record`, alongside distinct current assessments.
+The original S00 instructions and all original `NOT_RUN`/`OPEN` labels remain
+historical; this audit does not reactivate 46 campaigns.
+
+Read-only inspection followed maintained contracts into owning call paths and
+guards, relevant test definitions and public reports. Reported execution is
+credited only at its reported source/role/profile. A01 reproduced no CEC result,
+opened no private state and inspected no frozen binary or live process census.
+Bounded absence searches are recorded in the coverage cut. Unknown applicability
+is a visible integration/evidence gate, never a code defect inferred from silence.
+No merge, sync, cherry-pick or source movement was selected.
+
+| Read-only comparison | Frozen source SHA | Frozen support SHA | Interpretation |
+| --- | --- | --- | --- |
+| `main` | `8c822d3ecb0c5fe06d58c90030657177b245d31e` | `333ced8c132e34da5d725e38f8578c18bd630a11` | Diverged from topic at source 9570354 / support 0ebcd58; later SWAPS/provider work, not missing DPoS registry/vesting consumers. |
+| `codex/wallet-w03` | `d81100017853ee91b5cfdf52b5759038693988e2` | `1ec1e84b7cfde7db0aa61ff407aa4f894adce6e5` | Ancestor of topic; reuse implemented derivation/custody, not a second wallet engine. |
+| `codex/wallet-w04-w05` | `2da7b34a00fa56cd8248771de09c88ba264c2d25` | `ff0aee567e430e77e83f2cb2b66b3b51d3e0700c` | Ancestor of topic; native host, encrypted recovery/Catalog and explicit Start already here. |
+| `codex/w06-w10` | `ff2fcbf42663451084a50e7faedca3b40d33b1d5` | `732dd19cce51254c4b52b157f227c07fe38a317f` | Separate S01 recovery inventory: opaque local observations, usability NotEstablished; not integrated by A01. |
+| `codex/viewing-keys` | `154e4d76406c04e69995e724cb78662ec5eef7d1` | `95ae125c330e9fd69de3aaaf562e5e7f48bc5c2f` | Ancestor of topic; existing viewing boundary does not supply private staking ownership or spending. |
+
+Relevant remote refs were refreshed once at audit start using the verified SSH
+origins `git@github.com:echo28303/cec.git` and
+`git@github.com:echo28303/cec-support.git`. Local topic tips equaled accepted,
+fetched and remote tips. Main's staking/NAM-DPoS and core native guard/journal bytes
+match the topic at this cut; main's wallet delta is chiefly SWAPS/provider workflow.
+W06 `native_session`, recovery-package/portable diffs and
+`native_recovery_inventory` were read directly, along with its S01 report. Concurrent
+S02 wallet and main/SWAPS work were excluded from this frozen comparison. Later
+owner changes remain separate; A01 never restores a main ref to this snapshot.
+
+Simplification: reuse existing proof, accountant, conditional fee, wallet/custody,
+signing journal, history verifier and service paths. The plan adds their missing
+joins and removes obsolete experimental restrictions when the new matched contract
+is selected. It does not create another fee engine, recovery ledger, audit framework,
+recurring inventory handoff, per-check slice or future execution ZIP catalogue.
+
+## What is implemented and what the evidence establishes
+
+The full source/blob/report references, representative test definitions,
+compatibility assessments and residuals are in
+[coverage.json](https://github.com/echo28303/cec-support/blob/codex/dpos/reports/CEC-DPoS/COMPLETION-AUDIT-A01/coverage.json).
+The groups below are assertion families, not an assurance ladder. A current source
+inspection is distinct from old execution; test definitions inspected here did
+not run. Historical incompatible bytes remain evidence, not current-format PASS.
+
+| Group / actual owner | Implemented and adequately demonstrated at stated scope | Remaining boundary |
+| --- | --- | --- |
+| E01 — NAM supply/partition; ABCI genesis audit | Precision0, 200T partition/800T allowance, atomic 4M counters, genuine instruction/registration authorization and closed actual-node audit success/refusals. | OPEN-22 partial; public campaign receipt/cutoff/release trust and upgrade/exhaustion interfaces. Locked counters are not delivered tranches. B08/B10. |
+| E02/E03 — staking registry/rewards/scheduler | Q4096 assets, u128 immutable quantities; exact backing/self-bond/ties/direct power, joint S+F allocation, commission carries and owned reserves, H+2 schedule. Component tests plus real closed native reward/entry paths. | Immutable genesis candidate population and specialized membership/entry domains; fixed commission, no general live edit. B02/B03, D02. |
+| E04 — claim proof, accountant, wallet inventory/PNDR | Real owner/nullifier proof, entries/exits/target/SHARE/Reserve/carry/Merge, native payout/spend and original-kit recovery at separate closed scopes. S06-P13 completes original native financial/reopen at F3753/F+1 3754. | S06 is historical E-move semantics with heterogeneous compiled roles; CORE clocks/block inputs are DATA. Current generic PR01-H native mixed claim recovery/recipient spend is B04, not a claim that recovery is absent. |
+| E05 — evidence/monetary/PR01/terminal | One frozen serious event, historical origin/descendant collection, later-entrant exclusion, locked Treasury, fresh PR01-H H settlement/H+1 bridge/E clocks; genuine signed offline P10–P12 integration. | Current native integration/clock/terminal qualification B05/T02. Historic H01 native H4 is CECSTK v14; P12 residual0 and both survivors not financially ready. |
+| E06 — participation reducer/observer | Consecutive full-window DATA and genuine signed omission discriminator; canonical Commit/Nil/Absent extraction. | No accountable detector or authoritative jail/unjail. L01-C not adopted. D01/B09. |
+| E07 — ClientTrust/continuity/guarded CLI | Signed offline five-day gate, recent independently pinned root, real file reopen/stage recovery/refusal floors and exact public snapshots. | Pin origin, scripted clock/faults are assumptions; selected-only rollback undetectable. Operational wallet/root/clock join B06, qualification T03. |
+| E08 — native guard and separate CEC writer | Durable-before-release journals, safe exact retry, local exclusive custody, partial vote retention, stale/missing refusal, same-image restart and latest trusted cold-copy evidence. | Not remote fencing/coordinated whole-image rollback/electrical power proof. Existing all-old/all-target financial barrier can stop progress. B03/B07/T03. |
+| E09/E10 — admin reducers, operational ABCI/guard/services | Genuine offline retire/rotate/remove/composition; one actual native rotation/successor restart. Separate ordinary service P4 combined original/F1/F2 acceptance. | Live frame only `CECROT01`, four original financial slots, one successor. Generic registration/retire/remove/return and repeated lifecycle remain. B01–B03. |
+| E11/E12 — shared fees, node admission, guarded writer | Actual NAM T+C/terminal recovery plus current NAM2 S12 native fee12/holding0 at F12; S09 actual SubmitPayment/collector/writer verification/ordering/dedup/lease across cancellation. | S09 is offline handler integration, not complete runtime process; financial-pause injection separate from real H01 case with DATA engine coordinates. Public overload/caps/profile T01/B10; no new fee engine. |
+| E13 — shared wallet host/custody | W03/W04/W05 derived/independent account, encrypted package, Catalog, original-master Restore/FENCE/explicit Start and shared writer foundations already in topic. S10-P2 exact wide quantity/late result handoff is DATA. | Full authenticated current wide DPoS wallet/product X01/B04; explorer X02. W06 S01 is only an unmerged local inventory view. Distribution offline spend is X05, not fresh-receiver enrollment. |
+| E14 — stopped exporter/unchanged observer | S12 original F4 native closure; S13 original P7 F10/A2-M5-E7 export, 32 files/72,213 bytes, required V7 consumption and missing/altered refusal. | F10 header authenticates S9, not private S10, signer history or financial completion. Native closure already exists; no new custody audit programme needed. |
+| E15/E16 — descriptors/codecs/bootstrap/release | Default-off/exact local permits, old-format rejection, finite state/capacity reservations; 150T/50T/45T custody partition. | Current 4096-height/claim and 8 or 18 handover domains are not a public lifetime contract; no live vesting API. B08/B10, external custody/deployment. |
+
+Useful primary reports include [S06 closeout](https://github.com/echo28303/cec-support/blob/5925776d8eb3225c8bb32be779dbf155f3daa57d/reports/CEC-DPoS/S06-P13/SUMMARY.md),
+[current-policy signed offline P12](https://github.com/echo28303/cec-support/blob/5925776d8eb3225c8bb32be779dbf155f3daa57d/reports/CEC-DPoS/S07-P12/SUMMARY.md),
+[S09 genuine admission scope](https://github.com/echo28303/cec-support/blob/5925776d8eb3225c8bb32be779dbf155f3daa57d/reports/CEC-DPoS/S09-P1/SUMMARY.md),
+[ordinary-service F2 completion](https://github.com/echo28303/cec-support/blob/5925776d8eb3225c8bb32be779dbf155f3daa57d/reports/CEC-DPoS/S11-P4/FOLLOWUP-02.md) and
+[S13 native closure](https://github.com/echo28303/cec-support/blob/5925776d8eb3225c8bb32be779dbf155f3daa57d/reports/CEC-DPoS/S13-P1/SUMMARY.md).
+Their own role/artifact tables govern actual execution; a common A01 source SHA
+does not relabel those roles. Source deltas against the P12/P7/S09/S13 source
+objects are recorded in coverage: unchanged assertions can be reused, changed
+integration and profile assumptions require only their smallest missing check.
+
+## Material findings and authority reconciliation
+
+**The public reachable backend is narrower than the algorithm.**
+[`select_all_inner`](https://github.com/echo28303/cec/blob/9f3a6971c6890e8e495aa4d5346de53eb16af6cb/crates/cec-ledger/src/staking/registry.rs) iterates the
+authenticated genesis pool list and truncates to32 with exact ties. `State::initialize`
+and local profiles restrict pool/member shapes. `network_admission_allowed` denies
+closed S07 and non-native financial profiles and otherwise needs exact local
+authorization. Bootstrap `Registration` has sequence0; current administrative
+requests are one-shot bounded controls. NAM asset `Register/Rotate` are not DPoS
+registration/operator rotation. Native operational framing/projection admits
+only one `CECROT01` and four original financial slots. Thus registration/edit/pause,
+general membership, repeated lifecycle and current full owner admission need real
+integration. Keeping public admission disabled is correct until that work is ready.
+
+**Signed reservation-admission deadlines are a distinct missing contract.**
+Current NAM2 `Body/Kind` and core vote/candidate bindings have no signed
+first-reservation-admission deadline/no-expiration field. Bounded searches across
+tracked crates/tools/docs found local quote, controller and service clocks; those
+are not original D17C.1's transaction-authenticated admission boundary. Existing
+earlier reservations/uncertainty remain protected. B10 owns the missing signed
+contract, fresh-reserve enforcement and hidden-reservation refusal/continuation;
+X01 owns Tauri's default and explicit no-expiration choice. This source finding
+adds no package or critical-path step: it is included in the existing public
+admission outcome B10 and qualified at T02.
+
+**Vesting has stored backing without a live consumer.**
+[`genesis_partition`](https://github.com/echo28303/cec/blob/9f3a6971c6890e8e495aa4d5346de53eb16af6cb/crates/cec-nam/src/genesis_partition.rs) authenticates
+owner, origin, 45 tranches and zero release/redemption counters. Search of current
+operation variants, ledger/staking and DPoS wallet/genesis consumers found no
+release/redemption API; the maintained initialization note explicitly confirms it.
+The old S03 experiment's release DATA is not a delivered native note. B08 owns
+the missing once-only, owner-controlled delivery and persistence, without selecting
+the mainnet height schedule or treating inventory non-staking as consensus validity.
+
+**L01 does not replace the original liveness requirement.**
+The [P7 contract](https://github.com/echo28303/cec/blob/9f3a6971c6890e8e495aa4d5346de53eb16af6cb/docs/dpos-s07-p7-liveness.md) recommends continued observation
+under accountable downtime. Its signed witness establishes that a correctly
+signing validator may be Absent from the canonical certificate. The document's
+L01-C jail/unjail construction is explicitly PROPOSED. No later approval adopting
+it or permanently waiving D28A/B and AT24/25 was found in the inspected maintained
+contracts/report family. Automatic jail/unjail stays disabled; B09 is blocked on
+D01, not declared deferred or implemented. A new authenticated receipt mechanism
+is not presumed available. Ordinary downtime never confiscates money.
+
+**Current economics must be read with their approved scope.**
+S04-I2's owner-directed bounded-unit continuation replaces its failed rational
+candidate; S04-P01 ranks exact backing and floors aggregate pool power once,
+eliminating a whole-role integrality veto. S04-R01 preserves already-emitted backing.
+S05-R01 chooses joint actual S+F allocation and stable remainder ties; S05-H01 and
+S06-D2 select all-old/all-target fixed-slot financial continuity. S06-T01/R01 define
+target/Reserve withdrawals; original S06-D01 E-settled moves retain original evidence.
+S07-M01/S01/H01 add first-event historical collection, security composition,
+lag rights and terminal safety. RS01 remained an unimplemented bound-blocked
+proposal; approved QN01 supersedes it with quantized future participation, not
+lossless normalization. Approved PR01-H's **all ten deltas** (specification source
+`e0861cda212fc36db06fe9486770feb25a6442e0`) apply only to the fresh matched S07
+format: actual H settlement, H+1 destination rewards/source bridge and original E
+power/clocks. Ordinary entries/exits retain their own timing. Source and old proof
+readers cannot extend these amendments to retained historical stores or mainnet.
+
+**Historical Z1/Z2 remain UNRESOLVED under original E bindings.**
+PR01-H removes the future move conversion that motivated those exact old
+post-emission exceptional questions. It does not prove the old lemmas, reinterpret
+failed history or imply all zero-valued current rights are safe. The remaining
+current obligations are preserved private quantities, debt/lag beneficiaries,
+finite issuance, actual Treasury collateral, H01 atomicity and missing-E locks.
+Use existing QN01/P6/P11/P12 evidence and targeted changed-path verification in
+B04/B05/T02. No obsolete E campaign is automatically required.
+
+**Do not rebuild shared functionality or overclaim recovery.**
+OPEN14–18 already have shared fee/protection/history/queue implementations; the
+gaps concern rollout policy, full process composition, current lifecycle integration
+and measured capacity. OPEN10 is not absence of a verifier, OPEN20 is not absence
+of journals, and OPEN21 is not absence of rotation. Conversely F10 native closure
+does not authenticate private S10 or complete P7's original financial cut.
+Public replay cannot reconstruct missing private signer decisions. No remote/HSM,
+standby, provider-replacement or whole-image antirollback guarantee is advertised
+merely because a local restore/restart passed. Unsupported optional capabilities
+remain unavailable. The seven decision rows below bound material authority gaps.
+
+Operator-root recovery is an explicit B03 subdeliverable after D03: either implement
+the approved replacement authority/transition/refusals, or enforce/document the
+explicitly approved unsupported-recovery limitation. Neither a wallet restore nor
+a qualification package implements or appoints an admin root. Its design effort
+remains unestimated until D03 is selected; the outcome count is unchanged.
+
+Historical FAIL/BLOCKED/NOT_RUN records remain intact: rational representation and
+S04-A02 blockers, original emitted-move failures, H01 collector/fixture failures,
+P10 two failed invocations, P12 singleton export failure, S08 Activate/assertion/
+inclusion/shutdown failures, S09 build/zero-test mistakes, S10 pin/build failures,
+S11 original/F1 blockers and cleanup overrun, and S13 JSON/canonical-flag checker
+failures. Later composite or corrected results retain their own stated scopes.
+
+## Original OPEN register: current disposition and closure
+
+Historical status is **OPEN for all 31 rows** and remains so in `original_record`.
+This table is the current assessment; it neither edits that register nor makes
+each row a new package. Full decisions/invariants/AT/parameters are separately
+mapped exactly once in coverage.
+
+| Original key | Current disposition / useful limit | Closure route |
+| --- | --- | --- |
+| OPEN-01 — Mainnet self-bond floor | Mainnet amount still unset. Positive explicitly synthetic/local floors exist; an approved separate testnet value is needed for public eligibility, not a new universal economic minimum. Original mainnet-specific gate does not block ordinary backend implementation; explicit testnet choices and measurement remain separate D05/T01 obligations. | D05, F06 |
+| OPEN-02 — Block cadence and linked schedules | No production cadence selected. Actual local 12s/5 and specialized signed 1s fixtures do not resolve mainnet cadence/vesting/epoch choices. Original mainnet-specific gate does not block ordinary backend implementation; explicit testnet choices and measurement remain separate D05/T01 obligations. | D05, T01, F06 |
+| OPEN-03 — Share precision and remainder ownership | Maintained Q4096/owned residual/u128 claim construction and genuine component checks exist. Do not revive the S01 rational construction or call current native completeness proven. | B04, T02 |
+| OPEN-04 — Historical exposure and penalty basis | M01/QN01/PR01-H and P11/P12 establish selected origin-scoped liability, not a current live blanket haircut or universal zero theorem. | B05, T02 |
+| OPEN-05 — H snapshot to H+2 entitlement reconciliation | H+1 reconciliation implemented; PR01-H explicitly changes direct-move economics to H/H+1 while E remains power/clock. Ordinary entry/exit timing remains E. | B04, T02 |
+| OPEN-06 — Pending self-bond eligibility ordering | Proposed/current predicates and component/funded-entry traces exist; immutable-genesis roster and one-entry-per-pool bounded scheduling remain integration limits. | B02, T02 |
+| OPEN-07 — Emergency and routine update composition | Offline retirement/rotation/removal composition and one live rotation exist. Native retirement/removal and repeated generic membership are still gaps. | B01, B03, T02 |
+| OPEN-08 — Evidence age and redemption ordering | Explicit terminal late disposition and same-R redemption exist in signed offline P10; native age predicate is AND of age dimensions, distinct CEC six-day cutoff. Public release timing unqualified. | B05, T02 |
+| OPEN-09 — Consensus clocks and halted chain | Consensus-time clocks/H01/strict E locks exist. No wall-time catch-up, indefinite discretionary hold or generic post-halt recovery. Real halt/clock operating assumptions remain. | B05, D04, T03 |
+| OPEN-10 — Light-client rebootstrap and offline UX | P8/P9/S10 sealed verifier and file continuity implemented and demonstrated offline. Operational independent-root provenance, secure clock/rollback and admitted wallet caller remain missing. | B06, T03, X01 |
+| OPEN-11 — Single serious-penalty reference offense | First finalized canonical event and identity cap implemented; later evidence preserved. Historical scopes and economic selective-reporting limitation remain; no need to invent an offense-election protocol. | B05, T02 |
+| OPEN-12 — Liveness evidence and thresholds | L01 proves canonical participation only; correctly signed omitted vote can be Absent. No owner adoption of L01-C or permanent waiver found; automatic jail/unjail absent. | D01, B09 |
+| OPEN-13 — Private staking authorization and owner continuity | Maintained real ownership proofs/nullifiers/metadata and genuine journeys exist; experimental S02 is not the current profile. Current native full claim/restore boundary remains. | B04, T02 |
+| OPEN-14 — Fee contribution native operation | NAM Transfer-target contribution already exists with real funding/protection/atomic settlement/recovery evidence. No second fee engine. Public activation/new target classes are separate gates. | B10, D07, T02 |
+| OPEN-15 — Reserved financial recovery completeness | Existing private journals, exact original lookup, H01 and terminal-only recovery are real. Expanded lifecycle/private-data availability must retain these; timeout/absence never cancellation. Separate original signed first-reservation deadline is absent from current candidate grammar; B10/X01 own that contract, not the existing local quote/controller clocks. | B03, B04, X03, T02, B10, X01 |
+| OPEN-16 — Proof resource weights and block limits | Actual DEVELOPMENT policy fd5d41eadb2214e341ccb2cbfcc66427490d53b2aabb7f13453e546b83cdef49 and caps exist; representative home hardware/worst shapes are additional release evidence. | T01, B10 |
+| OPEN-17 — Local queue and verification budgets | S09-P1 implements verified queue/active count/bytes/work and real collector lifetime. No eviction selected. Full process public pressure and permanent-state lifetime remain. | B10, T01, T03 |
+| OPEN-18 — Fee estimator and spending parameters | Bounded authenticated advice/exact approval/eight slots implemented. Public confidence/windows/repeat and cumulative concurrent ceilings remain explicit wallet policy/integration. | D07, B10, X01 |
+| OPEN-19 — Commission decreases and restoration | No commission restoration clarification found in inspected maintained commission/admin contracts and S05/S08 report family; fixed current rate does not settle the pricing right. | D02, B02 |
+| OPEN-20 — Signer durability and fencing | Native and financial journals already enforce durable-before-disclosure and local continuity. Remote clone/whole-image rollback/physical fault assurance is not established; optional remote capabilities not silently promised. | B03, B07, T03 |
+| OPEN-21 — Rotation and compromised authority recovery | Bounded operator/PoP routines, emergency removal and used-successor restart exist. Generic repeated lifecycle/native removal and compromised-admin recovery remain distinct gaps. | B01, B03, D03, T03 |
+| OPEN-22 — Public genesis/delegation manifest | PARTIAL: NAMI2 exact allocation/registration/owner proofs, adopted revisions/finalizer, counters, native genesis audit exist. Global receipt/cutoff trust, public manifest/campaign/initial-height release contract and upgrade validation remain. | B08, D05, T02 |
+| OPEN-23 — Public distribution mandate | Owner policy remains unresolved for real distribution, distinct from DPoS arithmetic or synthetic local genesis. No 500B cap promoted. | D06, X05 |
+| OPEN-24 — Offline signing and full custody recovery | Encrypted complete wallet recovery foundations exist; exact offline distribution batch approval/reconciliation/physical backup rehearsal not established. External custody outcome, not absence of all wallet recovery. | D06, X05 |
+| OPEN-25 — Tiny positions, depleted pools and final exit | Tiny/final/empty-pool component closure and owned carries implemented; QN01/PR01-H fresh rights differ from historic E questions. No automatic Z1/Z2 rerun or declaration solved. | B04, T02 |
+| OPEN-26 — Reward source rounding and commission shares | S05-R01 explicitly resolves joint S+F allocation/tie policy and fixed commission carries; actual native reward paths and prefix/recovery cases exist. Edits/public current-format integration remain separate. | B04, T02 |
+| OPEN-27 — Owner recovery retention and privacy | Complete inventories/original-kit native restore exist at S05/S06/PNDR scopes. Arbitrary current mixed claims/provider-loss/public trust and clean restored spend remain integration/dependency gates. | B04, B06, X03, T02 |
+| OPEN-28 — Mainnet acceptance and independent review | Explicit future mainnet gate only; neither testnet nor audit completion authorizes production. | F06 |
+| OPEN-29 — Treasury service payments | Approved future service-payment deferral. Accumulation and locked Treasury guarantees remain mandatory. | F01 |
+| OPEN-30 — Additional automation and features | Explicit initial feature exclusions; do not create tasks to empty this historical OPEN row. Local safeguards/monitoring and manual exact controls remain mandatory. | F02, F03, F04, F05 |
+| OPEN-31 — Consensus disaster and invalid-state correction | H01 terminal safety implemented, not disaster repair or lost-quorum revocation. Explicit exceptional trust/repair policy remains unresolved before a complete recovery claim. | D04, T03 |
+
+## Dependency-ordered remaining outcomes
+
+These are outcomes including implementation, focused checks, documentation and
+scoped publication. Interface owners are code/workstream boundaries; **accountable
+engineers are unassigned**. A01 does not appoint an engineer, spend a campaign
+allowance or authorize execution. Each named package needs separate owner
+selection and matching ownership before work. Each stops at its stated acceptance
+boundary; no automatic successor number follows.
+
+Ordering below is topological over package dependencies. Decisions/external rows
+are explicit prerequisites at their named interfaces. D05 permits preliminary
+explicit test values for B08/B10; T01 subsequently measures that candidate and
+feeds the final D05 release freeze, not a requirement to measure an unbuilt public
+profile first. B06 needs X01's trusted caller interface agreement; final product
+acceptance remains X01/T04. B04 needs X03's existing supported services/retained
+data contract; broader availability acceptance remains X03/T04.
+
+| Order | Package | Milestone | Prerequisites | Reused groups |
+| --- | --- | --- | --- | --- |
+| 1 | [B01 — Native retirement and emergency-removal outcome](#b01) | backend | None | E09, E10, E08 |
+| 2 | [B02 — Live candidate registry and authorized administration](#b02) | backend | B01, D02 | E01, E02, E03, E09 |
+| 3 | [B03 — General authority and financial-obligation continuity](#b03) | backend | B02, D03 | E03, E08, E09, E10 |
+| 4 | [B05 — Current native serious-evidence, clock and terminal integration](#b05) | backend | B03 | E05, E09, E15 |
+| 5 | [B06 — Operational trust and wallet admission](#b06) | backend | X01 | E07, E13 |
+| 6 | [B04 — Complete current-format native owner money and recovery path](#b04) | backend | B03, B05, B06, X03 | E02, E04, E05, E07, E13 |
+| 7 | [B07 — Safe operator service and monitoring composition](#b07) | backend | B01 | E08, E10, E12, E14 |
+| 8 | [B08 — Genesis, vesting delivery and upgrade continuity](#b08) | backend | B02, D05, D06 | E01, E15, E16 |
+| 9 | [B09 — Accountable liveness and authorized jail/unjail](#b09) | backend | D01, B03 | E06, E09 |
+| 10 | [B10 — Stable public-testnet backend profile and bounded lifetime](#b10) | backend | B04, B07, B08, B09, D05, D07, X03 | E03, E11, E12, E15 |
+| 11 | [T01 — Representative resources, cadence and overload qualification](#t01) | testnet | B10, X04 | E11, E12, E15 |
+| 12 | [T02 — Release-bound monetary and consensus acceptance](#t02) | testnet | T01, B05, B08, B09, X01, X03 | E01, E02, E03, E04, E05, E09, E11 |
+| 13 | [T03 — Release-bound trust, signer and operational recovery assurance](#t03) | testnet | B03, B06, B07, T01, D03, D04, X04 | E07, E08, E10, E12, E14 |
+| 14 | [T04 — Final public-testnet readiness decision](#t04) | testnet | T02, T03, X01, X02, X03, X04, X05, D05, D06, D07 | E01, E05, E07, E08, E13, E14, E15 |
+
+### B01
+
+**Native retirement and emergency-removal outcome** — backend.
+
+Connect the already checked retirement/removal/composed-removal requests to matched operational ABCI projection, guard routing and ordinary service admission for the existing bounded original-four arrangement. Carry independent owner rights and original unfinished financial cuts; no repeated fresh payment just to observe native removal.
+
+- **Owner/interfaces:** `crates/cec-abci/src/application_operational_entry.rs`, `crates/cec-abci/src/application.rs`, `crates/cec-ledger/src/descriptor.rs`, `tools/engine-guard/operational_entry.go`. Engineer unassigned.
+- **Requirements:** decision:29C.2, decision:30B.2, open_item:OPEN-07, open_item:OPEN-21, acceptance:AT-09, acceptance:AT-29. All related baseline rows also link through coverage groups.
+- **Prerequisites/reuse:** none; E09, E10, E08.
+- **Smallest missing verification:** Reuse signed offline P1/P3/P4. Add focused genuine signed-request refusal/routing checks and one smallest actual native removal with signed successor observation, retained same-instance restart/refusal and separate financial_ready accounting. Use a fresh authorized fixture, not P7 custody.
+- **Acceptance/stop:** Requested identity excluded only at authenticated H+2; old promises/key history and owner claims retained, unsupported combinations refuse, financial readiness never inferred from height. Stop before new registry/keys/quorum scope or public activation.
+
+### B02
+
+**Live candidate registry and authorized administration** — backend.
+
+Replace immutable-genesis-only registry consumption with bounded authenticated live candidate registration plus authorized metadata, pause/return, nondecreasing minimum and prospective commission edits; preserve self-bond attribution, top-32 selection, fresh identities/keys and tombstones. Use the common zero-minimum fee market and genuine separately owned CEC for any positive administrative offer; raw zero-fee controls do not establish that complete market. Resolve commission restoration before implementing it.
+
+- **Owner/interfaces:** `crates/cec-nam/src/genesis_partition.rs`, `crates/cec-nam/src/dpos/admin.rs`, `crates/cec-ledger/src/staking/registry.rs`, `crates/cec-ledger/src/staking/scheduler.rs`, `crates/cec-ledger/src/staking/codec.rs`. Engineer unassigned.
+- **Requirements:** decision:12B, decision:21, decision:25B.1, decision:25B.2, decision:30A, decision:30B.1, decision:30B.2, decision:31B, decision:31D, open_item:OPEN-06, open_item:OPEN-19. All related baseline rows also link through coverage groups.
+- **Prerequisites/reuse:** B01, D02; E01, E02, E03, E09.
+- **Smallest missing verification:** Genuine registration/PoP/admin authorization and funded self-bond activation, later candidate replacing the 32nd by exact ties, pause/return and commission prospective/refusal case through common writer; reuse current proof/arithmetic tests. A compact native dynamic candidate case belongs with B03, not a duplicate campaign here.
+- **Acceptance/stop:** Every candidate derives from authenticated live state; no pending self-bond inflation, old-key reuse, inherited privileges, owner relabeling or hidden minima. All approved administration has bounded replay/idempotence and documented authority; stop at integration handoff to B03.
+
+### B03
+
+**General authority and financial-obligation continuity** — backend.
+
+Compose arbitrary supported candidate/key membership and repeated rotations with native authority, descriptor slots and retained financial obligations. Include D03-selected operator-authority recovery: implement a replacement-root transition only after its explicit trust/security design is approved, or enforce and document the explicitly approved unsupported-recovery limitation. Remove one-successor/original-four/one-removal experimental restrictions only in a new matched current contract; retain all-old reporting/all-target installation unless a separately approved financial quorum amendment is selected. Expose truthful blocked financial progress.
+
+- **Owner/interfaces:** `crates/cec-nam/src/dpos/admin.rs`, `crates/cec-ledger/src/staking/rotation.rs`, `crates/cec-ledger/src/staking/registry.rs`, `crates/cec-store/src/financial_handover.rs`, `crates/cec-core/src/handover.rs`, `crates/cec-core/src/protocol_handover.rs`, `tools/engine-guard/rotation_custody.go`. Engineer unassigned.
+- **Requirements:** decision:12B, decision:29B, decision:29C.1, decision:29C.2, invariant:INV-06, invariant:INV-23, open_item:OPEN-07, open_item:OPEN-20, open_item:OPEN-21. All related baseline rows also link through coverage groups.
+- **Prerequisites/reuse:** B02, D03; E03, E08, E09, E10.
+- **Smallest missing verification:** One genuine changed-member/key transition carrying an existing obligation with withheld report/ACK refusal, same-state interruption/reopen and exact once-only completion; representative native handover proves actual emitted/effective sets. Reuse fixed-four P5/S06 and offline S08 primitives. For an approved D03 replacement root, add genuine old/new authority transition and unauthorized/stale-root refusal; otherwise prove unsupported recovery refuses without resetting authority.
+- **Acceptance/stop:** No overlapping native key/power or lost/duplicated financial duty; native progress and financial-ready remain distinct. Missing old history/report stays locked. D03 recovery outcome or explicit unsupported limitation is complete and recorded. No claim of Byzantine financial availability, two-member owner continuation or remote fencing. New quorum/recovery policy stops for explicit amendment before implementation.
+
+### B05
+
+**Current native serious-evidence, clock and terminal integration** — backend.
+
+Integrate existing current PR01-H evidence/exposure reducers and terminal guards with the expanded native lifecycle. Specify exact dual-age/CEC-finalization cutoff, observed consensus clocks, bounded holds and same-block redemption ordering. Preserve historical zero questions and close only current concrete gaps; no arbitrary halt repair.
+
+- **Owner/interfaces:** `crates/cec-ledger/src/staking/evidence.rs`, `crates/cec-ledger/src/staking/monetary_state.rs`, `crates/cec-ledger/src/staking/pr01.rs`, `crates/cec-ledger/src/staking/scheduler.rs`, `crates/cec-abci/src/observer.rs`, `tools/engine-guard/terminal.go`. Engineer unassigned.
+- **Requirements:** decision:28C.1, decision:28C.2, decision:28C.3, decision:31W, decision:30E.1, open_item:OPEN-04, open_item:OPEN-08, open_item:OPEN-09, open_item:OPEN-11, acceptance:AT-21, acceptance:AT-23. All related baseline rows also link through coverage groups.
+- **Prerequisites/reuse:** B03; E05, E09, E15.
+- **Smallest missing verification:** One actual current-format native timely evidence/owner boundary and its late/refusal variant with authenticated replay/accounting; focused terminal fence/reopen plus unchanged proof cases. Reuse P10/P11/P12 signed offline economics and historical H01, rerunning only changed integration needed for current format.
+- **Acceptance/stop:** One frozen event/identity, no later-entrant charge or second Treasury event, no post-terminal effects or fabricated E timestamp; release only lawful observed maturity after liability. Changed rights/clock policy stops for owner amendment. Historical Z1/Z2 remain unchanged.
+
+### B06
+
+**Operational trust and wallet admission** — backend.
+
+Connect sealed ClientTrust/continuity to actual wallet chain-dependent display, prepare, submit and restore. Provision independently authenticated recent roots and an explicit trustworthy clock/rollback threat boundary; reuse W04/W05 custody/native host instead of another trust service.
+
+- **Owner/interfaces:** `crates/cec-abci/src/client_trust.rs`, `crates/cec-abci/src/client_continuity.rs`, `crates/cec-abci/src/client_guard_store.rs`, `crates/cec-wallet/src/native_session.rs`, `crates/cec-wallet/src/runtime_history.rs`. Engineer unassigned.
+- **Requirements:** decision:30E.2, decision:31V, invariant:INV-26, open_item:OPEN-10, acceptance:AT-41. All related baseline rows also link through coverage groups.
+- **Prerequisites/reuse:** X01; E07, E13.
+- **Smallest missing verification:** Genuine authenticated current history with actual wallet caller, expired-anchor spend refusal, independently authenticated recent-pin recovery, conflicting/rolled-back root and clock rejection. Test the selected operational root source and persisted boundary rather than another scripted-only P8 case.
+- **Acceptance/stop:** RPC agreement/report import cannot appoint trust; expired/uncertain state remains visibly guarded and cannot sign/spend. Independent root and OS/rollback assumptions documented and met for supported configuration. If a new trusted authority is proposed, stop for explicit approval.
+
+### B04
+
+**Complete current-format native owner money and recovery path** — backend.
+
+Join existing funded entries, target/partial/full exits, SHARE/Reserve/carry, PR01-H direct moves and independent inactive/tombstoned owner settlement to an admitted current native wallet/recovery path. Reuse complete private archive audits and original-operation journals; add only missing mixed-state/late-status joins and durable consumer boundaries.
+
+- **Owner/interfaces:** `crates/cec-wallet/src/dpos_owner.rs`, `crates/cec-wallet/src/dpos_inventory.rs`, `crates/cec-wallet/src/pndr_recovery.rs`, `crates/cec-wallet/src/runtime_actor.rs`, `crates/cec-ledger/src/staking/accountant.rs`, `crates/cec-ledger/src/descriptor.rs`. Engineer unassigned.
+- **Requirements:** decision:26B, decision:27, decision:31A, decision:31M, decision:31N, decision:31O, decision:31V, open_item:OPEN-03, open_item:OPEN-13, open_item:OPEN-25, open_item:OPEN-27, acceptance:AT-40. All related baseline rows also link through coverage groups.
+- **Prerequisites/reuse:** B03, B05, B06, X03; E02, E04, E05, E07, E13.
+- **Smallest missing verification:** Smallest genuine current-format native claim -> independently recovered owner -> mature exact payout -> recipient spend, including one retained uncertain original and relevant refusal/accounting. Use existing S06 history only for its E-format assertions; select changed PR01-H/owner boundaries rather than repeating all families. Existing component tiny/final/zero cases reused where unchanged.
+- **Acceptance/stop:** All selected claim classes and required private dependencies discoverable/reconciled, fees/payout/spent/held totals exact, original E clocks/liability retained, no seed-only or timeout unlock. No known material defect on selected complete owner path; stop before broad qualification or validator-key recovery.
+
+### B07
+
+**Safe operator service and monitoring composition** — backend.
+
+Compose existing ordinary node services, health/diagnostics, retained signer and CEC writer with operator-visible safety/readiness and bounded reconnect/restart/backoff. Publish an exact supported local-signer durability contract and clean shutdown/drain behavior; unsupported remote/HSM/standby remains refused/unadvertised.
+
+- **Owner/interfaces:** `crates/cec-node/src/runtime.rs`, `crates/cec-node/src/health.rs`, `crates/cec-node/src/metrics.rs`, `crates/cec-abci/src/cli.rs`, `tools/engine-guard/guard.go`, `tools/engine-guard/sync_lifecycle.go`, `crates/cec-store/src/writer.rs`. Engineer unassigned.
+- **Requirements:** decision:29A, decision:29B, decision:29D.1, decision:29D.2, open_item:OPEN-20, acceptance:AT-27, acceptance:AT-28. All related baseline rows also link through coverage groups.
+- **Prerequisites/reuse:** B01; E08, E10, E12, E14.
+- **Smallest missing verification:** One actual ordinary-process composition using existing closed service fixture: readiness change, bounded restart/reconnect, unsafe journal/disk refusal, active collector shutdown/drain and no late signature. Reuse F2 and P7; do not repeat unrelated owner/proof/native campaigns.
+- **Acceptance/stop:** Operator sees native, financial, sync and signer states separately; uncertainty halts unsafe signing, all owned children reaped, no automatic key reset/unjail. Scope is supported local configuration, not whole-device rollback, physical faults or malicious remote clone fencing.
+
+### B08
+
+**Genesis, vesting delivery and upgrade continuity** — backend.
+
+Complete the public genesis instruction/cutoff publication contract and implement once-only owner-authorized delivery of each existing locked tranche, preserving issued totals and stake exclusion before release. Define/version a coordinated current-format upgrade/snapshot/state-sync boundary preserving counters, claims, tombstones, liability and signing obligations.
+
+- **Owner/interfaces:** `crates/cec-nam/src/genesis_partition.rs`, `crates/cec-nam/src/supply.rs`, `crates/cec-nam/src/operation.rs`, `crates/cec-ledger/src/lib.rs`, `crates/cec-ledger/src/state_view.rs`, `crates/cec-store/src/writer.rs`. Engineer unassigned.
+- **Requirements:** decision:12A, decision:12A.1, decision:12A.2, decision:12B, decision:31Q, invariant:INV-02, invariant:INV-29, open_item:OPEN-22, acceptance:AT-02, acceptance:AT-43, acceptance:AT-44. All related baseline rows also link through coverage groups.
+- **Prerequisites/reuse:** B02, D05, D06; E01, E15, E16.
+- **Smallest missing verification:** Independent genesis reconstruction with updated/replayed instruction refusal; real native first/last tranche and early/duplicate delivery refusal; one compact obligation-bearing upgrade/snapshot restoration and near-subsidy-exhaustion/nondefault-height boundary fixture. Combine checks on shared persisted boundary, not 45 sequential real tranches.
+- **Acceptance/stop:** Exactly 200T issued once, 45T unavailable before lawful heights, delivery is owned/recoverable and not issuance, counters/consumed rights never reset. No hidden admin key, conversion of unsupported old state or real distribution action. Mainnet schedule stays unselected.
+
+### B09
+
+**Accountable liveness and authorized jail/unjail** — backend.
+
+Deliver an authenticated accountable-duty detector and deterministic nonmonetary jail/unjail lifecycle meeting the original requirement, or implement an explicitly owner-amended named rule. Current canonical omission cannot supply the former. This outcome is design-blocked at D01; no receipt mechanism or weakened rule is assumed to exist.
+
+- **Owner/interfaces:** `crates/cec-ledger/src/staking/participation.rs`, `crates/cec-ledger/src/staking/registry.rs`, `crates/cec-ledger/src/staking/scheduler.rs`, `crates/cec-nam/src/dpos/admin.rs`, `tools/engine-observer/main.go`. Engineer unassigned.
+- **Requirements:** decision:28A, decision:28B.1, decision:28B.2, invariant:INV-25, open_item:OPEN-12, acceptance:AT-24, acceptance:AT-25. All related baseline rows also link through coverage groups.
+- **Prerequisites/reuse:** D01, B03; E06, E09.
+- **Smallest missing verification:** After D01 only: genuine authenticated duty attribution with the omitted-correct-vote discriminator; native trigger -> H+2 -> one-hour observed cooldown -> operator unjail -> candidate return. Refuse incomplete history, wrong admin, early time and tombstone; no financial slash.
+- **Acceptance/stop:** Exact owner-selected attribution guarantee demonstrated; no invented missed blocks during halt or silent certificate-omission substitution. If no construction meets original accountability, keep BLOCKED; an observation-only release needs an explicit narrower-release waiver and does not complete original backend.
+
+### B10
+
+**Stable public-testnet backend profile and bounded lifetime** — backend.
+
+Create a coherent versioned public-testnet-capable backend configuration after prior features, with explicit horizon, bounded permanent state/history/claim/signing retention and safe continuation/upgrade at capacity. Remove conflicting experimental one-off admission restrictions in a new reviewed profile while keeping actual public activation gated. Add the original optional signed first-reservation-admission deadline/no-expiration transaction contract: authenticate/enforce the boundary before new reserve while preserving all earlier partial/complete duties. Local quote/service deadlines are not this signed protocol field. Complete conditional-fee approval budgets for selected public caller capabilities; do not rebuild the shared fee engine.
+
+- **Owner/interfaces:** `crates/cec-nam/src/operation.rs`, `crates/cec-core/src/protocol.rs`, `crates/cec-store/src/writer.rs`, `crates/cec-ledger/src/descriptor.rs`, `crates/cec-ledger/src/staking/mod.rs`, `crates/cec-ledger/src/staking/codec.rs`, `crates/cec-node/src/admission.rs`, `crates/cec-wallet/src/pndr_send_store.rs`, `crates/cec-wallet/src/fee_estimator.rs`, `artifacts/`. Engineer unassigned.
+- **Requirements:** decision:15B.1, decision:17C.1, decision:31E, decision:31F, decision:31U, open_item:OPEN-15, open_item:OPEN-16, open_item:OPEN-17, acceptance:AT-34, acceptance:AT-39, acceptance:AT-45, acceptance:AT-46. All related baseline rows also link through coverage groups.
+- **Prerequisites/reuse:** B04, B07, B08, B09, D05, D07, X03; E03, E11, E12, E15.
+- **Smallest missing verification:** Focused near-capacity admission/continuation and state-growth checks, context isolation, unsupported format/refuse-before-effect and coherent artifact/profile inspection. Genuine signed admission-deadline expired fresh-reserve refusal, no-expiration valid case and hidden earlier reservation/delayed-certificate continuation must preserve exact locks. Representative integration only for changed interfaces. Measured numerical release limits are supplied by T01 before final profile freeze.
+- **Acceptance/stop:** No accepted obligation stranded by old 4096/8/18 limits, no unbounded state growth, no public permission from local permit or test key, no positive fee floor. Profile remains inactive pending T04 and separate activation authority; numerical limits cannot hide a bottleneck.
+
+### T01
+
+**Representative resources, cadence and overload qualification** — testnet.
+
+Measure worst supported proof/operation shapes and representative home hardware, idle/loaded/fault/transition cadence and bounded useful consensus/protected-obligation progress. Freeze tested byte/work/queue/state budgets and reconcile epoch/vesting/evidence/trust schedules. Engineering measurements feed D05, not a new monetary policy.
+
+- **Owner/interfaces:** `crates/cec-nam/src/fees.rs`, `crates/cec-ledger/src/fee_market.rs`, `crates/cec-node/src/runtime.rs`, `crates/cec-lab/`, `docs/test-efficiency.md`. Engineer unassigned.
+- **Requirements:** decision:15B.1, decision:31T, open_item:OPEN-02, open_item:OPEN-16, open_item:OPEN-17, acceptance:AT-34, acceptance:AT-35, acceptance:AT-46. All related baseline rows also link through coverage groups.
+- **Prerequisites/reuse:** B10, X04; E11, E12, E15.
+- **Smallest missing verification:** Smallest named workloads answering remaining hardware/overload risks; measure phases separately and expand one dimension only after first bottleneck diagnosis. Reuse historical cryptography and unchanged arithmetic. Native timing is real; accelerated component timing is separately labeled.
+- **Acceptance/stop:** Measured limits support the selected release/hardware and no fee-rank block invalidity, unsafe cache reuse or protected-obligation starvation is known. Failure blocks configuration freeze; no endless benchmark target or blanket historical matrix.
+
+### T02
+
+**Release-bound monetary and consensus acceptance** — testnet.
+
+Close only missing current release claims across money, exact powers/lifecycle, historical evidence, owner recovery, tiny/final/zero rights and persisted upgrade boundaries. Use the coverage map to select a compact representative native/replay qualification and any necessary cryptographic review, with explicit denominators and exclusions.
+
+- **Owner/interfaces:** `crates/cec-ledger/src/staking/`, `crates/cec-abci/`, `crates/cec-wallet/`, `crates/cec-store/`, `tools/engine-observer/`. Engineer unassigned.
+- **Requirements:** acceptance:AT-01, acceptance:AT-08, acceptance:AT-09, acceptance:AT-17, acceptance:AT-22, acceptance:AT-30, acceptance:AT-32, acceptance:AT-40, acceptance:AT-44. All related baseline rows also link through coverage groups.
+- **Prerequisites/reuse:** T01, B05, B08, B09, X01, X03; E01, E02, E03, E04, E05, E09, E11.
+- **Smallest missing verification:** Genuine current-profile valid financial case plus relevant refusal/accounting/durable-state boundaries not already established by unchanged compatible evidence. Original 46 AT statements remain, but no automatic rerun of all 46 campaigns. Resolve current zero-valued rights explicitly without rerunning obsolete E-settlement Z1/Z2.
+- **Acceptance/stop:** Selected release assertions have adequate current-profile evidence; incompatible/historical results stay labeled, no outstanding material monetary/authorization/privacy/persistence defect. Uncovered release claim remains FAIL/BLOCKED/NOT_RUN and blocks T04 unless owner explicitly changes release scope.
+
+### T03
+
+**Release-bound trust, signer and operational recovery assurance** — testnet.
+
+Qualify the actually selected local signer/storage/clock/root and operator service environment against remaining crash, power-loss, corrupt/stale history and restart risks. Demonstrate current private signing-state continuity separately from stopped native closure and wallet financial recovery. Remote/HSM/manual standby only if expressly selected with trustworthy fencing.
+
+- **Owner/interfaces:** `tools/engine-guard/`, `crates/cec-store/`, `crates/cec-abci/src/client_trust.rs`, `crates/cec-node/`, `operator`, `release`, `configuration`. Engineer unassigned.
+- **Requirements:** open_item:OPEN-10, open_item:OPEN-20, open_item:OPEN-21, acceptance:AT-27, acceptance:AT-28, acceptance:AT-29, acceptance:AT-41. All related baseline rows also link through coverage groups.
+- **Prerequisites/reuse:** B03, B06, B07, T01, D03, D04, X04; E07, E08, E10, E12, E14.
+- **Smallest missing verification:** Focused physical/storage interruption only where selected signer durability claim requires it, one relevant clone/stale-history refusal and actual process/recovery boundary. Reuse native peer/cold-copy/P7/F2/F10 evidence at original scope; no public replay reconstruction of private signing.
+- **Acceptance/stop:** Supported durability/fencing/trust assumptions are explicit and demonstrated; unsafe continuity refuses. Omitted optional hardware/standby is not advertised. W04 physical deferral does not waive backend signer guarantees or create cross-platform PASS. Quorum-loss/authority-loss response obeys D03/D04.
+
+### T04
+
+**Final public-testnet readiness decision** — testnet.
+
+Freeze exact release source/support/artifacts/config/genesis and required capability set; reconcile T01–T03 evidence, all remaining gates/waivers and X01–X05 applicability. Present a single readiness decision with explicit owner signoff and separate subsequent activation instruction.
+
+- **Owner/interfaces:** `release`, `owner`, `(unassigned)`, `docs/dpos-completion-audit.md`, `artifacts/`, `public-testnet`, `release`, `configuration`. Engineer unassigned.
+- **Requirements:** decision:31P, decision:31U, invariant:INV-30, acceptance:AT-45. All related baseline rows also link through coverage groups.
+- **Prerequisites/reuse:** T02, T03, X01, X02, X03, X04, X05, D05, D06, D07; E01, E05, E07, E08, E13, E14, E15.
+- **Smallest missing verification:** Static release identities and exact source/role applicability, closed dependency receipts and evidence review for remaining security-critical assumptions. No fresh campaign solely for a date or commit if relevant bytes/context unchanged.
+- **Acceptance/stop:** Ready only if selected backend outcomes, named qualification and applicable external dependencies are accepted and every material waiver explicitly approved. Otherwise BLOCKED with exact missing input. Readiness is not activation, real-fund authority or mainnet acceptance. This is the last package; no automatic successor.
+
+### Recommended first actionable package
+
+**Select B01: native retirement and emergency removal. Do not execute it in A01.**
+It closes a source-confirmed reachable gap using already-approved administrative
+rights and genuine S08 offline evidence, without waiting for commission,
+accountable liveness or a new recovery-root decision. One implementation owner
+would cover operational ABCI framing/projection, descriptor routing and native
+guard admission. Start with one existing bounded removal class and its genuine
+signed-request refusals, then the smallest actual native effective-removal/restart
+case needed for the changed seam. Complete the other existing removal classes
+using shared wiring and focused checks. Preserve original financial cuts; any
+retained financial continuation needs its own exact authorization and must not be
+manufactured as a fresh payment. B01 ends when its stated native outcome and
+financial-readiness separation pass, documented and published. It does not enable
+public admission, repeated key recovery or start B02 automatically.
+
+For later checks, use one coordinated build owner and 16 Cargo jobs (`-j 16`
+before `--`, plus `CARGO_BUILD_JOBS=16`), compatible caches/roles and honest per-role
+provenance. New compatible isolated chains authenticate both 12000ms and five-block
+epochs; retain specialized S07 scripted one-second/offline and historical bindings.
+If a selected path needs providers, verify actual `9c89aef` or equivalent successor
+in executing roles, complete fresh locked audits/current authority, corruption and
+response/accounting limits, WAL and two-copy protection. Existing S06/S08/S11
+allowances are not inherited. None of these commands or checks runs in A01.
+
+## Bounded owner decisions
+
+These seven rows record decisions still needed, not a new questionnaire or silent
+selection. Recommendations are proposals. The original mainnet-only decisions
+remain F06, not hidden prerequisites to ordinary backend development.
+
+| ID / decision | Actual authority boundary | Recommendation / consequence | Dependent route |
+| --- | --- | --- | --- |
+| D01 — Accountable downtime versus omission or narrowed release (OPEN-12; D28A/28B.1/28B.2; AT-24/25) | Original accountable downtime remains binding. P7 recommends observation-only; L01-C is a proposed weaker attribution rule, not adopted. | Retain observation-only now. Before B09 choose a credible accountable construction, explicitly adopt the reviewed weaker L01-C guarantee, or explicitly exclude jail for a narrower release. Correctly signing omitted validators may be jailed under L01-C. | B09 |
+| D02 — Commission decrease/restoration right (OPEN-19; D25B.1/25B.2) | Bootstrap checks ceilings and current code has fixed commission; no later owner clarification found in current contract/report family. | Approve decrease-only for the simplest initial edit rule, or explicitly permit restoration up to both initial and lowered declared ceilings; specify prospective effective boundary. No silent new pricing right. | B02 |
+| D03 — Lost or compromised operator authority recovery (OPEN-21; D29C.2) | Consensus key suspension/rotation has bounded implementations; operator admin root is immutable. No replacement root appointed. | Keep unverifiable admin recovery unsupported; explicitly choose that limitation or define independently authenticated replacement authority and delay/security gates before B03. B03 includes the approved transition/refusals if chosen, otherwise enforces the approved unsupported limitation; T03 qualifies it. Design effort is unestimated until the root is selected. Wallet restore cannot appoint it. | B03, T03 |
+| D04 — Quorum loss, terminal halt and exceptional repair (OPEN-31; D31Q/29C.2) | H01 is a terminal safety outcome, not consensus disaster repair. No recovery committee, tombstone reversal or ledger reset selected. | Publish fail-closed stop/escalation for quorum/authority loss and preserve evidence; any repair/rebootstrap needs an explicit trust/obligation-preserving amendment and separate rehearsal. Do not promise ordinary H+2 after quorum loss. | B05, T03 |
+| D05 — Named public-testnet configuration and supported capabilities (OPEN-01/02/16/17/22; D31C/31T/31U) | No stable public DPoS release profile accepted; 12-second/five-block local default and DEVELOPMENT resource policy are not public/mainnet selections. | After T01 measurements select positive testnet self-bond floor, cadence/epoch/vesting origins, real versus synthetic lock schedules, horizon/capacities, supported signer/wallet/fee classes. Keep mainnet numbers unset. Preliminary choices permit B08/B10; final freeze follows T01. | B08, B10, T01, T04 |
+| D06 — Real distribution mandate and release applicability (OPEN-23/24; D31J/K/L) | No sourced eligibility/cap/fee budget/offline release mandate; historical 500B suggestion is not policy. Synthetic allocations are allowed for development, not an automatic public-release waiver. | Use explicitly named synthetic test allocations for initial testnet if approved; otherwise obtain real distribution eligibility, fees/change/release/audit mandate and X05 custody rehearsal. No real-fund action in A01 or implied by readiness. | B08, X05, T04 |
+| D07 — Public acceleration approvals and caps (OPEN-18; D31H/I) | Advice, explicit offers and eight slots exist; full public cumulative/concurrent policy and suggestion thresholds are not established by P1. | Select manual ask-first contributions, durable cumulative total/rate ceilings across still-collectible subsets/instances and bounded suggestion windows. Keep unattended fee increases disabled. If acceleration is omitted, explicitly narrow the selected public wallet scope. | B10, X01, T04 |
+
+## Separately owned dependencies
+
+These five rows are not five new DPoS protocol implementations or estimates of
+the other workstreams. Shared implementations are credited before missing joins.
+Only their exact selected DPoS/release boundary is required, not all future wallet,
+explorer or deployment roadmap work. X05 is conditional on D06's real-inventory
+choice. New services/provider assumptions would need explicit scope and a count
+change, not be concealed inside a dependency marked complete.
+
+### X01
+
+**Wallet product and trusted native caller integration**. Owner: Wallet/desktop workstream; accountable engineer unassigned.
+
+W03/W04/W05 code and reports already in topic. W06 S01 inventory only on inspected comparison branch; financial usability NotEstablished. Existing custody/restore/consent engine must be reused.
+
+Deliverable: DPoS private status/actions, manual target exit, exact fee approval, trust guards and recovered claim UX with original-operation identity. Tauri defaults to the B10 signed reservation-admission deadline, with explicit no-expiration choice; a quote timeout is not the signed contract. Only required DPoS caller subset, not whole W06-W10 roadmap.
+
+Acceptance/stop: Actual trusted caller crosses selected owner/trust boundaries; stale/late/unauthorized results refuse. GUI completion cannot claim protocol or physical-platform acceptance.
+
+### X02
+
+**Public explorer and operator display**. Owner: Explorer/desktop product workstream; accountable engineer unassigned.
+
+Authenticated public snapshots/pool IDs and bounded node diagnostics exist. No complete user-facing candidate/concentration/treasury explorer found in topic/main tracked-path search.
+
+Deliverable: All candidates/status and key history, effective versus scheduled backing/power, exact commission/self-bond, supply/subsidy/fees/Treasury and threshold/concentration warnings with authenticated query provenance; keep private claims/home diagnostics private.
+
+Acceptance/stop: Compare displayed facts to authenticated selected state, including inactive/rotated member and uncertainty. No beneficial-ownership speculation or report-as-pin.
+
+### X03
+
+**PNDR retention, delivery and recovery availability**. Owner: PNDR/wallet recovery workstream; accountable engineer unassigned.
+
+Actual native original-pair restore and private protection in S06/NAM/W04; fresh-audit provider optimization and two-copy checks already exist.
+
+Deliverable: Commit supported provider-loss/retention/horizon and discovery assumptions for public DPoS claims; bind compatible optimized roles and required private materials. Any provider replacement beyond supported scope requires separate outcome/authority.
+
+Acceptance/stop: Current dependencies available and genuine restored-owner path in B04/T02 works without original validator. Loss assumptions not demonstrated remain visible; missing private data cannot be reconstructed from public replay.
+
+### X04
+
+**Public networking, deployment and operator environment**. Owner: Node/network/release operations; accountable engineer unassigned.
+
+Closed loopback/native services and bounded local resources; public transport hardening remains a pre-testnet follow-up in S06-P13. Main has later SWAPS/provider reuse changes, not generic public DPoS admission.
+
+Deliverable: Named deployment/network/authentication/abuse model, artifact distribution and supported hardware/storage/clock provisioning. Address concrete public transport risks before exposing selected release.
+
+Acceptance/stop: Accepted operational dependency receipts and T01/T03 environment match exact release. No deployment/public service is executed by this audit.
+
+### X05
+
+**Offline distribution custody and genuine inventory rehearsal**. Owner: Distribution/custody operations with wallet signing maintainer; unassigned.
+
+Shared encrypted wallet/package/FENCE foundations exist. financial_custody is offline fresh-receiver enrollment, not exact distribution batch-spend protocol; S03 vesting experiment is DATA.
+
+Deliverable: If real inventory selected: exact recipients/amounts/fees/change offline/online handoff, lost-reply reconciliation, two encrypted copies in separate locations and isolated genuine complete restored signing/payout rehearsal under D06 mandate.
+
+Acceptance/stop: Coordinator cannot substitute outputs or spend; restored/stale signer cannot duplicate a payout; private-note/PNDR dependencies recovered. If synthetic-only public scope explicitly approved, this is not applicable to that release, not globally completed.
+
+## Approved deferrals and exclusions
+
+Seven explicit deferral groups follow. L01 is **not** on this list. Unsupported
+optional remote/HSM/manual standby capabilities are not mandatory new features;
+their actual safety contracts apply if selected, and they remain unavailable
+until then. These exclusions never waive mandatory local signing, owner recovery,
+monetary or privacy guarantees.
+
+| Group | Authority and exact scope | Revisit trigger |
+| --- | --- | --- |
+| F01 — Treasury service payments | Original D11B.1/11B.2/11B.3B/11B.3C; OPEN-29. Service eligibility, proof, allocation, payouts and timing deferred; locked Treasury accumulation/transparency still required. | Future explicit audited spending policy/coordinated upgrade. |
+| F02 — On-chain governance | Original D5; OPEN-30. No voting/proposal system; versioned coordinated upgrades still required. | Explicit future feature scope and authority. |
+| F03 — Automatic signer failover | Original D29B; OPEN-30. Automatic multi-signer failover deferred; supported local signer durability/fail-closed behavior mandatory. Manual standby needs verified fencing if selected. | Explicit failover capability and trustworthy monotonic/fencing design. |
+| F04 — Unattended fee increases | Original D31I; OPEN-30. Ask-first exact new contributions; no automatic financial escalation. Public cumulative budget enforcement is not waived. | Explicit new spending authority and security contract. |
+| F05 — Initial feature exclusions | Original D31M, D29D.1; OPEN-30. Owner-to-owner staking claim transfer and integrated external notifications excluded; independent owner recovery/exits and local monitoring remain required. | Explicit later feature approval; no hidden owner transfer or centralized telemetry. |
+| F06 — Mainnet acceptance and production parameter freeze | Original D31P; OPEN-28; OPEN-01/02 mainnet-specific scope. Mainnet qualification/mandatory review standard and final economic/timing numbers undecided. Testnet configuration must be explicit and creates no production precedent. | Separate owner-approved mainnet policy; neither A01 nor testnet PASS supplies it. |
+| F07 — W04/W05 physical/platform qualification | reports/CEC-W04-W05/S11/SUMMARY.md at support 5925776d8eb3225c8bb32be779dbf155f3daa57d; explicit 2026-11-11 owner direction recorded there. Physical Linux lifecycle, Windows/macOS and remaining W04/W05 S10 native qualification only. No waiver for DPoS/backend signer/clock/financial guarantees. | Owner-selected physical/platform wallet qualification; unsupported adapters remain unadvertised. |
+
+## Final readiness-decision boundary
+
+**T04 is the final boundary, not another inventory slice.** The release owner
+freezes exact source/support/artifacts/configuration/genesis and supported
+capabilities, confirms B01–B10 (or explicit narrower-release exceptions), T01–T03,
+the seven material decisions and all applicable external dependencies. Missing
+authority, unsupported capability or material evidence leaves the named release
+BLOCKED. A new package thereafter needs a newly observed defect/requirement or
+explicit scope change and a counted dependency delta.
+
+A01's documented coverage can PASS while backend and testnet remain incomplete.
+No original AT is promoted wholesale to PASS by this audit. No qualification,
+activation, main merge, real-fund action, S13-P2, S14, implementation package or
+renewed allowance follows automatically. Maintained guidance and historical
+failures remain available at their original scope.
+
+## A01 verification and publication scope
+
+Permitted checks are standalone standard-library packet/hash/JSON/ID/count,
+reference/link/anchor, dependency and Git diff checks plus one bounded independent
+read-only challenge. No project import/helper (except the explicitly permitted
+packet checker), build, CEC test, proof/signature, service, writer/wallet open,
+private custody/history read or process census is needed or selected.
+
+The [A01 support summary](https://github.com/echo28303/cec-support/blob/codex/dpos/reports/CEC-DPoS/COMPLETION-AUDIT-A01/SUMMARY.md)
+records actual static checks, independent review, corrections and separate normal
+`codex/dpos` publication. Final readback verifies full local/fetched/remote SHAs and
+exact changed-file bytes/Git modes. No self-referential support SHA edit is needed.
+Both main worktrees/refs and concurrent owners are preserved; ownership returns
+with no owned services and the reusable worktrees retained. Stop after A01.
+
+**A01 audit acceptance: PASS at documentation/data scope.** Root's standalone
+checks preserve all 250 exact identities and original JSON/invariant payloads,
+validate the 17 amendment records, 10+4 packages and 7/5/7 decision/dependency/
+deferral counts, all closure IDs, acyclic dependency order, 165 source/report/test
+references, 26 authored links/anchors, packet ZIP/extraction bytes and scoped
+diff/modes. One independent native Sol/High read-only reviewer sampled material
+source/evidence claims and checked the full key set/220 JSON records. It found the
+D03 closure ambiguity; the named B03 prerequisite/deliverable and count caveat are
+corrected. Root separately reconstructed all 30 invariant statements and added
+the signed-admission-deadline finding to existing B10/X01. No second review or CEC
+test was run. These are audit checks, not backend or testnet qualification.
