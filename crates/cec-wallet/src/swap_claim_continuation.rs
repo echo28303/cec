@@ -284,6 +284,9 @@ pub(crate) struct LegacyContinuation {
 pub(crate) const S08_PROTECTED_PIN: &str = "swap-s08-protected-claim-continuation.json";
 pub(crate) const S08_PROTECTED_CLOCK: &str = "s08-protected-claim-started.json";
 pub(crate) const S08_PROTECTED_QUERY: &str = "s08-protected-claim-query.json";
+pub(crate) const S08_RELEASE_PIN: &str = "swap-s08-protected-claim-release.json";
+pub(crate) const S08_RELEASE_CLOCK: &str = "s08-protected-claim-release-started.json";
+pub(crate) const S08_RELEASE_QUERY: &str = "s08-protected-claim-release-query.json";
 pub(crate) const S08_READINESS_PIN: &str = "swap-s08-protected-claim-readiness.json";
 pub(crate) const S08_READINESS_CLOCK: &str = "s08-protected-claim-readiness-started.json";
 pub(crate) const S08_READINESS_QUERY: &str = "s08-protected-claim-readiness-query.json";
@@ -307,6 +310,7 @@ pub(crate) struct ProtectedS08 {
     deadline: Instant,
     used: bool,
     readiness: bool,
+    release: bool,
 }
 
 pub(crate) enum OriginalContinuation {
@@ -318,7 +322,9 @@ impl OriginalContinuation {
     pub(crate) fn load(config: &OwnerRuntimeConfig) -> Result<Option<Self>> {
         let owner = Path::new(cec_core::pndr_swaps_s08_binding::RESTORED_OWNER_ROOT);
         if let Some(pin) = config.swap_claim_continuation.as_ref().filter(|pin| {
-            pin.path == owner.join(S08_PROTECTED_PIN) || pin.path == owner.join(S08_READINESS_PIN)
+            pin.path == owner.join(S08_PROTECTED_PIN)
+                || pin.path == owner.join(S08_READINESS_PIN)
+                || pin.path == owner.join(S08_RELEASE_PIN)
         }) {
             return ProtectedS08::load(config, owner, pin)
                 .map(|selected| Some(Self::ProtectedS08(selected)));
@@ -380,6 +386,7 @@ impl ProtectedS08 {
         let root = Path::new(cec_core::pndr_swaps_s08_binding::RUN_ROOT);
         let data = owner.join("restored/data");
         let readiness = pin.path == owner.join(S08_READINESS_PIN);
+        let release = pin.path == owner.join(S08_RELEASE_PIN);
         require(
             config.owner_root == owner
                 && config.wallet_directory == data
@@ -400,13 +407,17 @@ impl ProtectedS08 {
         require(
             selected.schema == S08_PROTECTED_PIN_SCHEMA
                 && selected.clock.path
-                    == root.join(if readiness {
+                    == root.join(if release {
+                        S08_RELEASE_CLOCK
+                    } else if readiness {
                         S08_READINESS_CLOCK
                     } else {
                         S08_PROTECTED_CLOCK
                     })
                 && selected.query.path
-                    == root.join(if readiness {
+                    == root.join(if release {
+                        S08_RELEASE_QUERY
+                    } else if readiness {
                         S08_READINESS_QUERY
                     } else {
                         S08_PROTECTED_QUERY
@@ -426,6 +437,7 @@ impl ProtectedS08 {
             deadline,
             used: false,
             readiness,
+            release,
         })
     }
 
@@ -442,6 +454,7 @@ impl ProtectedS08 {
         require(
             clock["schema"] == S08_PROTECTED_CLOCK_SCHEMA
                 && (clock["readiness_correction"] == true) == self.readiness
+                && (clock["release_successor"] == true) == self.release
                 && clock["expected"]["command_id_hex"] == S08_COMMAND
                 && clock["expected"]["native_command_hex"] == S08_NATIVE
                 && clock["expected"]["trade_id_hex"] == S08_TRADE
@@ -471,7 +484,18 @@ impl ProtectedS08 {
             approval.branch == 2 && approval.fee == 1 && hex::encode(approval.trade) == S08_TRADE,
         )?;
         let native = operation.native_command;
-        let (retained, completion) = if self.readiness {
+        let (retained, completion) = if self.release {
+            let selected = wallet
+                .store
+                .pndr_swap_protected_release_completion(&native)?
+                .ok_or(WalletError::RecoveryGuarded)?;
+            (
+                wallet
+                    .store
+                    .check_protected_release_current(&selected, view)?,
+                selected.completion,
+            )
+        } else if self.readiness {
             let selected = wallet
                 .store
                 .pndr_swap_protected_readiness_completion(&native)?
@@ -502,6 +526,7 @@ impl ProtectedS08 {
         require(
             query["schema"] == "cec-swaps-s08-protected-claim-query-v1"
                 && (query["readiness_correction"] == true) == self.readiness
+                && (query["release_successor"] == true) == self.release
                 && query["original_command_id"] == S08_COMMAND
                 && query["native_command_hex"] == S08_NATIVE
                 && query["trade_id_hex"] == S08_TRADE
@@ -1618,6 +1643,16 @@ mod tests {
         consume_marker(&marker, b"first").unwrap();
         assert!(consume_marker(&marker, b"second").is_err());
         assert_eq!(std::fs::read(&marker).unwrap(), b"first");
+        // A fixed release successor consumes a distinct pin without resetting
+        // the original/readiness consumption markers.
+        let readiness = path.join("swap-s08-protected-claim-readiness.used");
+        let release = path.join("swap-s08-protected-claim-release.used");
+        consume_marker(&readiness, b"readiness").unwrap();
+        consume_marker(&release, b"release").unwrap();
+        assert!(consume_marker(&release, b"replacement").is_err());
+        assert_eq!(std::fs::read(&readiness).unwrap(), b"readiness");
+        assert_eq!(std::fs::read(&release).unwrap(), b"release");
+
         let empty = path.join("empty-stderr");
         consume_marker(&empty, b"").unwrap();
         let pin = PinnedFile {

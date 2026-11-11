@@ -250,7 +250,8 @@ class Journey(native.Journey):
             need(len(authority) == 40,'S06_WINDOW_AUTHORITY_TAG')
             self.fee_height = int.from_bytes(authority[:8],'little')-1
             need(0 < self.fee_height < 4096,'S06_WINDOW_REFERENCE')
-            capture_history(self.fee_height+1)
+            # Handover assembly uses validated genesis and signed reports/ACKs.
+            # Keep history catch-up before the window to leave time for final ESCAPE.
             def wait_current(label,financial):
                 # The node's 250-ms synchronization monitor can briefly clear
                 # readiness across commit. Require a fresh positive observation;

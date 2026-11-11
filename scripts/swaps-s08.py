@@ -150,7 +150,7 @@ def service_mounts(roles,query_only=False):
     tree = view/'root'
     # These records select independently reviewed software and public native
     # context. Original request/results/history trees never enter this view.
-    for name in ('runtime.json','owners.json','limits.json','controller-parent.json','original-owner-offline.json',C1_SELECTION,C1_SUPPLEMENT,C1_EXECUTION,C1_EXECUTION_CONSUMED,C1_AUTHORITY,C1_AUTHORITY_CONSUMED,C1_PREPROOF,C1_PREPROOF_CONSUMED,'c1-monitor-activation.json',C2_SELECTION,C2_SUPPLEMENT,C2_EXECUTION,C2R_SELECTION,C2R_SUPPLEMENT,C2R_OWNER_DECISION,C2R_FINAL_QUERY,'c2r-failed-actor.json',C2R_EXECUTION,C2R_QUERY_SELECTION,'c2r-status-failed-actor.json',STARTUP_REISSUE_SELECTION,STARTUP_REISSUE_SUPPLEMENT,STARTUP_REISSUE_DECISION,STARTUP_REISSUE_EXECUTION,STARTUP_REISSUE_EXECUTION_2,UNIT2_QUERY_SELECTION,UNIT2_SUPPLEMENT,UNIT2_DECISION,UNIT3_SELECTION,UNIT3_SUPPLEMENT,UNIT3_DECISION,UNIT3_EXECUTION,UNIT3_QUERY,UNIT3_STOPPED,UNIT3_UNKNOWN_EVIDENCE,UNIT4_SELECTION,UNIT4_SUPPLEMENT,UNIT4_DECISION,UNIT4_UNKNOWN,UNIT4_STOPPED,UNIT4_EXECUTION,UNIT4_COMPLETION_SELECTION,UNIT4_COMPLETION_SUPPLEMENT,UNIT4_COMPLETION_DECISION,UNIT4_COMPLETION_STOPPED,UNIT4_COMPLETION_REPLAY,UNIT4_POSTPROOF_SELECTION,UNIT4_POSTPROOF_STOPPED,RETAINED_COMPLETION_SELECTION,RETAINED_COMPLETION_SUPPLEMENT,RETAINED_COMPLETION_DECISION,'retained-completion-headroom-refusal.json',RETAINED_EXECUTION,RETAINED_EXECUTION_STARTED,RETAINED_EXECUTION_STOPPED,'retained-candidate-reconciliation.json','retained-completion-preflight.json',PROTECTED_SELECTION,PROTECTED_CLOCK,PROTECTED_DECISION,PROTECTED_STOPPED,PROTECTED_RECONCILIATION,PROTECTED_QUERY,PROTECTED_READINESS_SELECTION,PROTECTED_READINESS_CLOCK,PROTECTED_READINESS_DECISION,PROTECTED_READINESS_STOPPED,PROTECTED_READINESS_RECONCILIATION):
+    for name in ('runtime.json','owners.json','limits.json','controller-parent.json','original-owner-offline.json',C1_SELECTION,C1_SUPPLEMENT,C1_EXECUTION,C1_EXECUTION_CONSUMED,C1_AUTHORITY,C1_AUTHORITY_CONSUMED,C1_PREPROOF,C1_PREPROOF_CONSUMED,'c1-monitor-activation.json',C2_SELECTION,C2_SUPPLEMENT,C2_EXECUTION,C2R_SELECTION,C2R_SUPPLEMENT,C2R_OWNER_DECISION,C2R_FINAL_QUERY,'c2r-failed-actor.json',C2R_EXECUTION,C2R_QUERY_SELECTION,'c2r-status-failed-actor.json',STARTUP_REISSUE_SELECTION,STARTUP_REISSUE_SUPPLEMENT,STARTUP_REISSUE_DECISION,STARTUP_REISSUE_EXECUTION,STARTUP_REISSUE_EXECUTION_2,UNIT2_QUERY_SELECTION,UNIT2_SUPPLEMENT,UNIT2_DECISION,UNIT3_SELECTION,UNIT3_SUPPLEMENT,UNIT3_DECISION,UNIT3_EXECUTION,UNIT3_QUERY,UNIT3_STOPPED,UNIT3_UNKNOWN_EVIDENCE,UNIT4_SELECTION,UNIT4_SUPPLEMENT,UNIT4_DECISION,UNIT4_UNKNOWN,UNIT4_STOPPED,UNIT4_EXECUTION,UNIT4_COMPLETION_SELECTION,UNIT4_COMPLETION_SUPPLEMENT,UNIT4_COMPLETION_DECISION,UNIT4_COMPLETION_STOPPED,UNIT4_COMPLETION_REPLAY,UNIT4_POSTPROOF_SELECTION,UNIT4_POSTPROOF_STOPPED,RETAINED_COMPLETION_SELECTION,RETAINED_COMPLETION_SUPPLEMENT,RETAINED_COMPLETION_DECISION,'retained-completion-headroom-refusal.json',RETAINED_EXECUTION,RETAINED_EXECUTION_STARTED,RETAINED_EXECUTION_STOPPED,'retained-candidate-reconciliation.json','retained-completion-preflight.json',PROTECTED_SELECTION,PROTECTED_CLOCK,PROTECTED_DECISION,PROTECTED_STOPPED,PROTECTED_RECONCILIATION,PROTECTED_QUERY,PROTECTED_READINESS_SELECTION,PROTECTED_READINESS_CLOCK,PROTECTED_READINESS_DECISION,PROTECTED_READINESS_STOPPED,PROTECTED_READINESS_RECONCILIATION,PROTECTED_READINESS_QUERY,PROTECTED_RELEASE_SELECTION,PROTECTED_RELEASE_CLOCK,PROTECTED_RELEASE_DECISION,PROTECTED_RELEASE_STOPPED,PROTECTED_RELEASE_RECONCILIATION):
         source = ROOT/name
         if source.exists():
             need(source.is_file() and not source.is_symlink(),'S08_SAFE_SERVICE_RECORD')
@@ -231,7 +231,7 @@ def service_mounts(roles,query_only=False):
         validate_c2r_execution(read(ROOT/C2R_EXECUTION))
         manifest['c2r_execution_correction_sha256']=sha(ROOT/C2R_EXECUTION)
     if (ROOT/active_protected_selection_file()).exists():
-        protected_claim_selection(check_retained=False, readiness=protected_readiness_selected())
+        protected_claim_selection(check_retained=False, readiness=protected_readiness_selected(),release=protected_release_selected())
         manifest['protected_claim_selection_sha256']=sha(ROOT/active_protected_selection_file())
     elif (ROOT/RETAINED_COMPLETION_SELECTION).exists():
         retained_completion_selection(check_retained=False);manifest['retained_completion_selection_sha256']=sha(ROOT/RETAINED_COMPLETION_SELECTION)
@@ -305,7 +305,7 @@ class CoreService:
         replace_view(self.view/'root'/name,source.read_bytes())
     def collect(self):
         tree = self.view/'root'
-        for source in list((tree/'results').glob('*'))+list(tree.glob('s08-*-snapshot.json'))+list(tree.glob('core-loss-preflight.json'))+list(tree.glob('monitor-completion.json'))+list(tree.glob('package-activation.json'))+list(tree.glob('s08-c1-*.json'))+list(tree.glob('c1-*.json'))+list(tree.glob('c2-*.json'))+list(tree.glob('c2r-*.json'))+list(tree.glob('startup-reissue-*.json'))+list(tree.glob('unit2-consumption-reconciliation*.json'))+list(tree.glob('unit3-recovery-preflight*.json'))+list(tree.glob('unit4-recovery-preflight*.json'))+list(tree.glob('unit4-consumption-reconciliation*.json'))+list(tree.glob('retained-completion-preflight*.json'))+list(tree.glob('retained-candidate-reconciliation*.json'))+list(tree.glob(PROTECTED_QUERY))+list(tree.glob(PROTECTED_READINESS_QUERY)):
+        for source in list((tree/'results').glob('*'))+list(tree.glob('s08-*-snapshot.json'))+list(tree.glob('core-loss-preflight.json'))+list(tree.glob('monitor-completion.json'))+list(tree.glob('package-activation.json'))+list(tree.glob('s08-c1-*.json'))+list(tree.glob('c1-*.json'))+list(tree.glob('c2-*.json'))+list(tree.glob('c2r-*.json'))+list(tree.glob('startup-reissue-*.json'))+list(tree.glob('unit2-consumption-reconciliation*.json'))+list(tree.glob('unit3-recovery-preflight*.json'))+list(tree.glob('unit4-recovery-preflight*.json'))+list(tree.glob('unit4-consumption-reconciliation*.json'))+list(tree.glob('retained-completion-preflight*.json'))+list(tree.glob('retained-candidate-reconciliation*.json'))+list(tree.glob(PROTECTED_QUERY))+list(tree.glob(PROTECTED_READINESS_QUERY))+list(tree.glob(PROTECTED_RELEASE_QUERY)):
             need(source.is_file() and not source.is_symlink(),'S08_SERVICE_RESULT_FILE')
             destination = ROOT/source.relative_to(tree)
             if destination.exists(): need(destination.read_bytes() == source.read_bytes(),'S08_ORIGINAL_RESULT_UNCHANGED')
@@ -2892,20 +2892,108 @@ def require_protected_readiness_adoption(run, stopped, nodes):
          and all(run.check_process(record) for record in current), 'S08_READINESS_STARTUP_EXACT_NODE_ADOPTION')
 
 
+PROTECTED_RELEASE_SELECTION = 's08-protected-claim-release-selection.json'
+PROTECTED_RELEASE_CLOCK = 's08-protected-claim-release-started.json'
+PROTECTED_RELEASE_DECISION = 'protected-claim-release-owner-decision.json'
+PROTECTED_RELEASE_STOPPED = 'protected-claim-release-stopped-state.json'
+PROTECTED_RELEASE_RECONCILIATION = 'protected-claim-release-stopped-reconciliation.json'
+PROTECTED_RELEASE_QUERY = 's08-protected-claim-release-query.json'
+PREVIOUS_READINESS_PIN = 'restored/bob/swap-s08-protected-claim-readiness.json'
+PREVIOUS_READINESS_USED = 'restored/bob/swap-s08-protected-claim-readiness.used'
+PROTECTED_RELEASE_LINEAGE = dict(
+    PROTECTED_READINESS_LINEAGE,
+    stopped_state_sha256=PROTECTED_RELEASE_STOPPED,
+    stopped_reconciliation_sha256=PROTECTED_RELEASE_RECONCILIATION,
+    previous_protected_selection_sha256=PROTECTED_READINESS_SELECTION,
+    previous_protected_clock_sha256=PROTECTED_READINESS_CLOCK,
+    previous_protected_owner_decision_sha256=PROTECTED_READINESS_DECISION,
+    previous_protected_query_sha256=PROTECTED_READINESS_QUERY,
+    previous_protected_pin_sha256=PREVIOUS_READINESS_PIN,
+    previous_protected_used_sha256=PREVIOUS_READINESS_USED,
+)
+PROTECTED_RELEASE_JOINS = (*PROTECTED_RELEASE_LINEAGE, 'expected_consumed_grant_digest_hex', 'time_owner_decision_sha256')
+
+
+def protected_release_selected():
+    return (ROOT/PROTECTED_RELEASE_SELECTION).exists()
+
+
+def protected_claim_release_context():
+    previous = protected_claim_selection(readiness=True)
+    stopped = protected_claim_stopped(release=True)
+    replay = read(ROOT/PROTECTED_RELEASE_RECONCILIATION)
+    candidate = previous['context']['candidate_identity']
+    query = load_protected_claim_query(0,previous)
+    pin = read(ROOT/PREVIOUS_READINESS_PIN)
+    need(pin == dict(schema='cec-swaps-s08-protected-claim-pin-v1',
+                     clock=dict(path=str(ROOT/PROTECTED_READINESS_CLOCK),sha256_hex=sha(ROOT/PROTECTED_READINESS_CLOCK)),
+                     query=dict(path=str(ROOT/PROTECTED_READINESS_QUERY),sha256_hex=sha(ROOT/PROTECTED_READINESS_QUERY)))
+         and (ROOT/PREVIOUS_READINESS_USED).read_bytes() == sha(ROOT/PREVIOUS_READINESS_PIN).encode('ascii')
+         and query['selected_candidate_matches'] is True, 'S08_PROTECTED_RELEASE_PREVIOUS_USED_READINESS_PIN')
+    fund = previous['context']['native_funding']['transaction_id_hex']
+    need(replay['schema'] == 'cec-swaps-s08-protected-claim-release-stopped-reconciliation-v1'
+         and replay['status'] == 'PASS' and replay['scope'] == 'STOPPED_SIGNED_HISTORY_ONLY'
+         and type(replay['checked_height']) is int and replay['checked_height'] > 2670
+         and replay['signed_successor'] == replay['checked_height']+1
+         and replay['terminal_native_heights'] == [replay['signed_successor']]*4
+         and replay['native_transactions'] == [fund] and replay['original_fund_transaction_id_hex'] == fund
+         and replay['original_claim_transaction_id_hex'] == candidate['transaction_id_hex']
+         and replay['tip_transactions'] == 0 and replay['prior_transport_outcome'] == 'UNKNOWN'
+         and replay['final_write_guard_count'] == 3 and replay['not_ready_response_count'] == 3
+         and all(replay[key] is False for key in ('original_claim_included','original_fee_spent','original_escrow_consumed','new_services'))
+         and replay['stopped_state_sha256'] == sha(ROOT/PROTECTED_RELEASE_STOPPED), 'S08_PROTECTED_RELEASE_STOPPED_SIGNED_ORIGINAL_UNSPENT')
+    prefix = 'core/service-view/root/s08-protected-original-continue-attempt-1'
+    capture = 'captures/s08-protected-claim-continue-02'
+    trace = 'core/service-view/root/executor-stderr/protected-claim-continue-03d489ff684b08444ab4aecf6c41f638.stderr'
+    actor = read(ROOT/(prefix+'-actor.json'))
+    uncertainty = read(ROOT/(prefix+'-continue-uncertainty.json'))
+    refusal = read(ROOT/(prefix+'-refusal.json'))
+    need(actor['outcome'] == 'failed' and actor['terminal_stage'] == 'capacity_funding_or_protection'
+         and (actor['proof_jobs_started'],actor['network_jobs_started'],actor['worker_failures']) == (0,2,0)
+         and uncertainty['outcome'] == 'UNKNOWN' and uncertainty['original_command_id'] == C1_COMMAND
+         and uncertainty['transaction_id_hex'] == candidate['transaction_id_hex']
+         and refusal['status'] == 'refused' and refusal['error_code'] == 'ACTOR_UNAVAILABLE'
+         and read(ROOT/(capture+'/wait.json')) == dict(actual_exit=101,completed_without_native_ready=False,timed_out=False)
+         and re.findall(rb'PNDR_SUBMIT stage=NATIVE_RESPONSE attempt=([123]) api_code=([0-9]+)',(ROOT/trace).read_bytes())
+             == [(b'1',b'20'),(b'2',b'20'),(b'3',b'20')], 'S08_PROTECTED_RELEASE_PRIOR_NOT_READY_AND_UNKNOWN_RETAINED')
+    phase_start = (ROOT/(capture+'/process.json')).stat().st_mtime_ns
+    phase_seconds = ((ROOT/(prefix+'-actor.json')).stat().st_mtime_ns-phase_start)/10**9
+    query_seconds = ((ROOT/'core/service-view/root'/PROTECTED_READINESS_QUERY).stat().st_mtime_ns-phase_start)/10**9
+    actor_open_seconds = ((ROOT/(prefix+'-operation-reconciled.json')).stat().st_mtime_ns-(ROOT/(prefix+'-config.json')).stat().st_mtime_ns)/10**9
+    residual_seconds = phase_seconds-query_seconds-actor_open_seconds
+    need(0 < phase_seconds+1160.78 < 5300 and query_seconds > 0 and actor_open_seconds > 0
+         and 0 < residual_seconds+1160.78 < 4200, 'S08_PROTECTED_RELEASE_MEASURED_PHASE_AND_UNOPENED_TAIL')
+    files = dict(previous['context']['retained_files'])
+    for name in (*PROTECTED_RELEASE_LINEAGE.values(),PROTECTED_RELEASE_DECISION,READINESS_STARTUP_CORRECTION,
+                 stopped['cleanup_file'],stopped['stop_file'],trace,'core/service-view/root/'+PROTECTED_READINESS_QUERY,
+                 *(prefix+'-'+suffix+'.json' for suffix in ('actor','refusal','continue-uncertainty','operation-reconciled','after-unknown-query','config')),
+                 *(capture+'/'+name for name in ('process.json','wait.json','stderr','stdout','native-ready-parent.json'))):
+        files[name] = sha(ROOT/name)
+    forecast = dict(action_seconds=5300,cleanup_seconds=600,service_startup_seconds=700,
+                    measured_previous_phase_seconds=phase_seconds,measured_unopened_post_claim_seconds=1160.78,
+                    measured_query_seconds=query_seconds,measured_actor_open_seconds=actor_open_seconds,
+                    measured_after_query_phase_seconds=residual_seconds,before_continue_action_seconds=4200,
+                    after_query_margin_seconds=4200-residual_seconds-1160.78,
+                    audit_history_replay_margin_seconds=5300-phase_seconds-1160.78,
+                    optimization_savings_credited_seconds=0)
+    return dict(previous['context'],readiness_correction=False,release_successor=True,stopped=stopped,
+                stopped_state_file=PROTECTED_RELEASE_STOPPED,remaining_forecast=forecast,retained_files=files)
+
+
 def protected_readiness_selected():
-    return (ROOT/PROTECTED_READINESS_SELECTION).exists()
+    return not protected_release_selected() and (ROOT/PROTECTED_READINESS_SELECTION).exists()
 
 
 def active_protected_selection_file():
-    return PROTECTED_READINESS_SELECTION if protected_readiness_selected() else PROTECTED_SELECTION
+    return PROTECTED_RELEASE_SELECTION if protected_release_selected() else PROTECTED_READINESS_SELECTION if protected_readiness_selected() else PROTECTED_SELECTION
 
 
 def active_protected_clock_file():
-    return PROTECTED_READINESS_CLOCK if protected_readiness_selected() else PROTECTED_CLOCK
+    return PROTECTED_RELEASE_CLOCK if protected_release_selected() else PROTECTED_READINESS_CLOCK if protected_readiness_selected() else PROTECTED_CLOCK
 
 
 def active_protected_query_file():
-    return PROTECTED_READINESS_QUERY if protected_readiness_selected() else PROTECTED_QUERY
+    return PROTECTED_RELEASE_QUERY if protected_release_selected() else PROTECTED_READINESS_QUERY if protected_readiness_selected() else PROTECTED_QUERY
 
 
 def protected_claim_readiness_context():
@@ -2963,13 +3051,13 @@ def protected_claim_readiness_context():
     return dict(previous['context'], readiness_correction=True, stopped=stopped, stopped_state_file=PROTECTED_READINESS_STOPPED, retained_files=files)
 
 
-def protected_claim_decision(readiness=False):
-    decision = read(ROOT/(PROTECTED_READINESS_DECISION if readiness else PROTECTED_DECISION))
-    prior = read(ROOT/(PROTECTED_DECISION if readiness else RETAINED_COMPLETION_DECISION))
-    lineage = PROTECTED_READINESS_LINEAGE if readiness else PROTECTED_LINEAGE
-    schema = 'cec-swaps-s08-protected-claim-readiness-owner-decision-v1' if readiness else 'cec-swaps-s08-protected-claim-owner-decision-v1'
+def protected_claim_decision(readiness=False,release=False):
+    decision = read(ROOT/(PROTECTED_RELEASE_DECISION if release else PROTECTED_READINESS_DECISION if readiness else PROTECTED_DECISION))
+    prior = read(ROOT/(PROTECTED_READINESS_DECISION if release else PROTECTED_DECISION if readiness else RETAINED_COMPLETION_DECISION))
+    lineage = PROTECTED_RELEASE_LINEAGE if release else PROTECTED_READINESS_LINEAGE if readiness else PROTECTED_LINEAGE
+    schema = 'cec-swaps-s08-protected-claim-release-owner-decision-v1' if release else 'cec-swaps-s08-protected-claim-readiness-owner-decision-v1' if readiness else 'cec-swaps-s08-protected-claim-owner-decision-v1'
     original = read(ROOT/RETAINED_COMPLETION_SELECTION)
-    need(decision['schema'] == schema and decision.get('readiness_correction', False) is readiness
+    need(decision['schema'] == schema and decision.get('readiness_correction', False) is readiness and decision.get('release_successor', False) is release
          and decision['scope'] == PROTECTED_SCOPE and decision['mode'] == PROTECTED_MODE
          and decision['explicit_owner_approval'] is True
          and decision['authorization_basis'] == 'CONTINUING_COMPLETION_AUTHORITY'
@@ -2984,17 +3072,20 @@ def protected_claim_decision(readiness=False):
     return decision
 
 
-def protected_claim_stopped(readiness=False):
+def protected_claim_stopped(readiness=False,release=False):
     result = unit3_stopped(retry=True)
-    stopped = read(ROOT/(PROTECTED_READINESS_STOPPED if readiness else PROTECTED_STOPPED))
+    stopped = read(ROOT/(PROTECTED_RELEASE_STOPPED if release else PROTECTED_READINESS_STOPPED if readiness else PROTECTED_STOPPED))
     cleanup = read(ROOT/stopped['cleanup_file'])
-    clock_file = PROTECTED_CLOCK if readiness else RETAINED_COMPLETION_SUPPLEMENT
+    clock_file = PROTECTED_READINESS_CLOCK if release else PROTECTED_CLOCK if readiness else RETAINED_COMPLETION_SUPPLEMENT
     parent = read(ROOT/clock_file)
-    schema = 'cec-swaps-s08-protected-claim-readiness-stopped-state-v1' if readiness else 'cec-swaps-s08-retained-completion-terminal-stopped-v1'
-    if readiness:
-        need(stopped['selection_sha256'] == sha(ROOT/PROTECTED_SELECTION)
-             and stopped['pin_sha256'] == sha(ROOT/PREVIOUS_PROTECTED_PIN) and stopped['used_sha256'] == sha(ROOT/PREVIOUS_PROTECTED_USED)
-             and stopped['retained_files_checked'] == len(read(ROOT/PROTECTED_SELECTION)['context']['retained_files']),
+    schema = 'cec-swaps-s08-protected-claim-release-stopped-state-v1' if release else 'cec-swaps-s08-protected-claim-readiness-stopped-state-v1' if readiness else 'cec-swaps-s08-retained-completion-terminal-stopped-v1'
+    if readiness or release:
+        previous_selection = PROTECTED_READINESS_SELECTION if release else PROTECTED_SELECTION
+        previous_pin = PREVIOUS_READINESS_PIN if release else PREVIOUS_PROTECTED_PIN
+        previous_used = PREVIOUS_READINESS_USED if release else PREVIOUS_PROTECTED_USED
+        need(stopped['selection_sha256'] == sha(ROOT/previous_selection)
+             and stopped['pin_sha256'] == sha(ROOT/previous_pin) and stopped['used_sha256'] == sha(ROOT/previous_used)
+             and stopped['retained_files_checked'] == len(read(ROOT/previous_selection)['context']['retained_files']),
              'S08_PROTECTED_READINESS_EXACT_PREVIOUS_STOPPED_LINEAGE')
     else:
         need(stopped['execution_correction_sha256'] == sha(ROOT/RETAINED_EXECUTION), 'S08_PROTECTED_EXACT_EXECUTION_STOP')
@@ -3009,7 +3100,15 @@ def protected_claim_stopped(readiness=False):
          and cleanup['native_stop_complete'] is True and cleanup['success'] is False and cleanup['cleanup_overrun_seconds'] == 0
          and cleanup['original_parent_deadline_ns'] == parent['deadline_monotonic_ns']
          and stopped['cleanup_sha256'] == sha(ROOT/stopped['cleanup_file']), 'S08_PROTECTED_CURRENT_STOPPED_INVENTORY')
-    return dict(result, absent_pids=sorted(pids), cleanup_file=stopped['cleanup_file'], cleanup_sha256=stopped['cleanup_sha256'])
+    result = dict(result, absent_pids=sorted(pids), cleanup_file=stopped['cleanup_file'], cleanup_sha256=stopped['cleanup_sha256'])
+    if release:
+        stop = read(ROOT/stopped['stop_file'])
+        need(sha(ROOT/stopped['stop_file']) == stopped['stop_sha256'] and stop['operation'] == 'stop'
+             and stop['success'] is True and stop['result']['history_preserved'] is True,
+             'S08_PROTECTED_RELEASE_NORMAL_STOP')
+        result.update(stop_file=stopped['stop_file'],stop_sha256=stopped['stop_sha256'],
+                      process_records_sha256=stopped['process_records_sha256'])
+    return result
 
 
 def protected_claim_context():
@@ -3056,14 +3155,16 @@ def protected_claim_context():
                 stopped_state_file=PROTECTED_STOPPED, candidate_identity=candidate, remaining_forecast=forecast, retained_files=files)
 
 
-def protected_claim_selection(value=None, check_retained=True, readiness=False):
-    selection_file = PROTECTED_READINESS_SELECTION if readiness else PROTECTED_SELECTION
-    decision_file = PROTECTED_READINESS_DECISION if readiness else PROTECTED_DECISION
-    stopped_file = PROTECTED_READINESS_STOPPED if readiness else PROTECTED_STOPPED
-    joins = PROTECTED_READINESS_JOINS if readiness else PROTECTED_JOINS
+def protected_claim_selection(value=None, check_retained=True, readiness=False,release=False):
+    selection_file = PROTECTED_RELEASE_SELECTION if release else PROTECTED_READINESS_SELECTION if readiness else PROTECTED_SELECTION
+    decision_file = PROTECTED_RELEASE_DECISION if release else PROTECTED_READINESS_DECISION if readiness else PROTECTED_DECISION
+    stopped_file = PROTECTED_RELEASE_STOPPED if release else PROTECTED_READINESS_STOPPED if readiness else PROTECTED_STOPPED
+    joins = PROTECTED_RELEASE_JOINS if release else PROTECTED_READINESS_JOINS if readiness else PROTECTED_JOINS
     selected = read(ROOT/selection_file) if value is None else value
-    decision = protected_claim_decision(readiness=readiness)
-    if readiness:
+    decision = protected_claim_decision(readiness=readiness,release=release)
+    if release:
+        prior = original = protected_claim_selection(check_retained=check_retained,readiness=True)
+    elif readiness:
         prior = original = protected_claim_selection(check_retained=check_retained)
     else:
         prior = read(ROOT/RETAINED_EXECUTION)
@@ -3071,7 +3172,11 @@ def protected_claim_selection(value=None, check_retained=True, readiness=False):
     context, roles = selected['context'], selected['roles']
     mutable_roles = {'wallet_test','wallet','supplemental_verifier'}
     changed_context = {'scope','protected_claim','stopped','stopped_state_file','remaining_forecast','retained_files'}
-    changed_context.add('readiness_correction' if readiness else 'candidate_identity')
+    changed_context.add('readiness_correction' if readiness or release else 'candidate_identity')
+    if release:
+        changed_context.add('release_successor')
+        need(all(context['retained_files'].get(name) == sha(ROOT/name) for name in
+                 (*PROTECTED_RELEASE_LINEAGE.values(),PROTECTED_RELEASE_DECISION)), 'S08_PROTECTED_RELEASE_PINNED_PREVIOUS_RECORDS')
     if readiness:
         changed_context.remove('remaining_forecast')
         need(all(context['retained_files'].get(name) == sha(ROOT/name) for name in
@@ -3081,13 +3186,14 @@ def protected_claim_selection(value=None, check_retained=True, readiness=False):
          and selected['scope'] == context['scope'] == PROTECTED_SCOPE and selected['mode'] == PROTECTED_MODE
          and context['protected_claim'] is True and selected['offline_complete'] is True
          and selected.get('readiness_correction', False) is readiness and context.get('readiness_correction', False) is readiness
+         and selected.get('release_successor', False) is release and context.get('release_successor', False) is release
          and all(selected[key] == decision[key] for key in joins if key != 'time_owner_decision_sha256')
          and selected['time_owner_decision_sha256'] == sha(ROOT/decision_file)
          and {key: item for key, item in context.items() if key not in changed_context}
              == {key: item for key, item in original['context'].items() if key not in changed_context}
          and context['stopped_state_file'] == stopped_file
          and all(context['retained_files'].get(name) == digest for name, digest in prior['context']['retained_files'].items())
-         and context['remaining_forecast']['action_seconds'] == 3400 and context['remaining_forecast']['cleanup_seconds'] == 600
+         and context['remaining_forecast']['action_seconds'] == (5300 if release else 3400) and context['remaining_forecast']['cleanup_seconds'] == 600
          and all(re.fullmatch('[0-9a-f]{64}', context['candidate_identity'][key]) for key in PROTECTED_CANDIDATE)
          and set(roles) == set(prior['roles']) and roles['wallet_test'] != prior['roles']['wallet_test']
          and all(roles[name] == prior['roles'][name] for name in roles if name not in mutable_roles)
@@ -3098,15 +3204,15 @@ def protected_claim_selection(value=None, check_retained=True, readiness=False):
     return selected
 
 
-def publish_protected_claim(roles_path, readiness=False):
-    selection_file = PROTECTED_READINESS_SELECTION if readiness else PROTECTED_SELECTION
-    clock_file = PROTECTED_READINESS_CLOCK if readiness else PROTECTED_CLOCK
-    decision_file = PROTECTED_READINESS_DECISION if readiness else PROTECTED_DECISION
-    joins = PROTECTED_READINESS_JOINS if readiness else PROTECTED_JOINS
+def publish_protected_claim(roles_path, readiness=False,release=False):
+    selection_file = PROTECTED_RELEASE_SELECTION if release else PROTECTED_READINESS_SELECTION if readiness else PROTECTED_SELECTION
+    clock_file = PROTECTED_RELEASE_CLOCK if release else PROTECTED_READINESS_CLOCK if readiness else PROTECTED_CLOCK
+    decision_file = PROTECTED_RELEASE_DECISION if release else PROTECTED_READINESS_DECISION if readiness else PROTECTED_DECISION
+    joins = PROTECTED_RELEASE_JOINS if release else PROTECTED_READINESS_JOINS if readiness else PROTECTED_JOINS
     need(not os.path.lexists(ROOT/selection_file) and not os.path.lexists(ROOT/clock_file), 'S08_PROTECTED_SELECTION_ONCE')
-    decision = protected_claim_decision(readiness=readiness)
-    context = protected_claim_readiness_context() if readiness else protected_claim_context()
-    prior = read(ROOT/(PROTECTED_SELECTION if readiness else RETAINED_EXECUTION))
+    decision = protected_claim_decision(readiness=readiness,release=release)
+    context = protected_claim_release_context() if release else protected_claim_readiness_context() if readiness else protected_claim_context()
+    prior = read(ROOT/(PROTECTED_READINESS_SELECTION if release else PROTECTED_SELECTION if readiness else RETAINED_EXECUTION))
     pin = read(roles_path)['supplemental_verifier']
     image = Path(pin['path'])
     need(image.is_absolute() and image.resolve() == image and sha(image) == pin['sha256_hex'], 'S08_PROTECTED_CURRENT_AUDITOR')
@@ -3120,33 +3226,39 @@ def publish_protected_claim(roles_path, readiness=False):
     wallet_digest = runtime['roles']['wallet']['sha256']
     supplemental = dict(path=str(store.object(supplemental_digest)), sha256_hex=supplemental_digest)
     roles.update(wallet=dict(path=str(store.object(wallet_digest)), sha256_hex=wallet_digest), supplemental_verifier=supplemental)
-    need(protected_claim_stopped(readiness=readiness) == context['stopped'], 'S08_PROTECTED_STOPPED_INVENTORY_UNCHANGED')
+    need(protected_claim_stopped(readiness=readiness,release=release) == context['stopped'], 'S08_PROTECTED_STOPPED_INVENTORY_UNCHANGED')
     selected = dict(schema='cec-swaps-s08-protected-claim-selection-v1', root=str(ROOT), scope=PROTECTED_SCOPE, mode=PROTECTED_MODE, offline_complete=True,
                     **{key: decision[key] for key in joins if key != 'time_owner_decision_sha256'}, time_owner_decision_sha256=sha(ROOT/decision_file),
                     context=context, runtime_build=runtime_id, worker_build=worker_id, supplemental_build=supplemental_build, roles=roles, supplemental_verifier=supplemental)
-    if readiness:
+    if release:
+        selected.update(release_successor=True,readiness_correction=False)
+    elif readiness:
         selected['readiness_correction'] = True
-    protected_claim_selection(selected, readiness=readiness)
+    protected_claim_selection(selected, readiness=readiness,release=release)
     persist_c1_record(ROOT/selection_file, selected)
 
 
 def validate_protected_claim_clock(value, now=None, unix=None, boot=None):
+    release = protected_release_selected()
     readiness = protected_readiness_selected()
-    selected = protected_claim_selection(check_retained=False, readiness=readiness)
-    joins = PROTECTED_READINESS_JOINS if readiness else PROTECTED_JOINS
-    need(value.get('readiness_correction', False) is readiness, 'S08_PROTECTED_EXACT_CLOCK_SCOPE')
+    selected = protected_claim_selection(check_retained=False, readiness=readiness,release=release)
+    joins = PROTECTED_RELEASE_JOINS if release else PROTECTED_READINESS_JOINS if readiness else PROTECTED_JOINS
+    need(value.get('readiness_correction', False) is readiness and value.get('release_successor', False) is release, 'S08_PROTECTED_EXACT_CLOCK_SCOPE')
     return validate_bounded_retained_clock(value, selected, active_protected_selection_file(), 'cec-swaps-s08-protected-claim-clock-v1', joins, now, unix, boot)
 
 
 def start_protected_claim(selected):
+    release = selected.get('release_successor', False)
     readiness = selected.get('readiness_correction', False)
     clock_file = active_protected_clock_file()
-    need(readiness is protected_readiness_selected() and not os.path.lexists(ROOT/clock_file)
-         and selected == protected_claim_selection(readiness=readiness)
-         and protected_claim_stopped(readiness=readiness) == selected['context']['stopped'], 'S08_PROTECTED_CLOCK_ONCE_AFTER_OFFLINE_AND_STOPPED')
-    joins = PROTECTED_READINESS_JOINS if readiness else PROTECTED_JOINS
+    need(release is protected_release_selected() and readiness is protected_readiness_selected() and not os.path.lexists(ROOT/clock_file)
+         and selected == protected_claim_selection(readiness=readiness,release=release)
+         and protected_claim_stopped(readiness=readiness,release=release) == selected['context']['stopped'], 'S08_PROTECTED_CLOCK_ONCE_AFTER_OFFLINE_AND_STOPPED')
+    joins = PROTECTED_RELEASE_JOINS if release else PROTECTED_READINESS_JOINS if readiness else PROTECTED_JOINS
     value = new_bounded_retained_clock(selected, active_protected_selection_file(), 'cec-swaps-s08-protected-claim-clock-v1', joins)
-    if readiness:
+    if release:
+        value.update(release_successor=True,readiness_correction=False)
+    elif readiness:
         value['readiness_correction'] = True
     validate_protected_claim_clock(value)
     persist_c1_record(ROOT/clock_file, value)
@@ -3171,7 +3283,7 @@ def require_protected_claim_env(env, profile=False):
         path = ROOT/'requests'/expected_file
         need(env.get('CEC_SWAPS_S08_REQUEST') == str(path), 'S08_PROTECTED_EXACT_TAIL_REQUEST_PATH')
         require_protected_tail_request(name, read(path))
-    protected_claim_selection(check_retained=False, readiness=protected_readiness_selected())
+    protected_claim_selection(check_retained=False, readiness=protected_readiness_selected(),release=protected_release_selected())
     if (ROOT/active_protected_clock_file()).exists():
         need(env.get('CEC_SWAPS_S08_PROTECTED_CLAIM_CLOCK') == str(ROOT/active_protected_clock_file()), 'S08_PROTECTED_EXPLICIT_CURRENT_CLOCK')
         _, action = validate_protected_claim_clock(read(ROOT/active_protected_clock_file()))
@@ -3181,14 +3293,15 @@ def require_protected_claim_env(env, profile=False):
 
 
 def load_protected_claim_query(started_unix_ns, selected):
+    release = selected.get('release_successor', False)
     readiness = selected.get('readiness_correction', False)
-    path = ROOT/(PROTECTED_READINESS_QUERY if readiness else PROTECTED_QUERY)
-    selection_file = PROTECTED_READINESS_SELECTION if readiness else PROTECTED_SELECTION
-    clock_file = PROTECTED_READINESS_CLOCK if readiness else PROTECTED_CLOCK
+    path = ROOT/(PROTECTED_RELEASE_QUERY if release else PROTECTED_READINESS_QUERY if readiness else PROTECTED_QUERY)
+    selection_file = PROTECTED_RELEASE_SELECTION if release else PROTECTED_READINESS_SELECTION if readiness else PROTECTED_SELECTION
+    clock_file = PROTECTED_RELEASE_CLOCK if release else PROTECTED_READINESS_CLOCK if readiness else PROTECTED_CLOCK
     need(path.is_file() and not path.is_symlink() and path.stat().st_mtime_ns >= started_unix_ns, 'S08_PROTECTED_FRESH_EXACT_QUERY')
     query = read(path)
     need(query['schema'] == 'cec-swaps-s08-protected-claim-query-v1' and query['status'] == 'PASS'
-         and query.get('readiness_correction', False) is readiness
+         and query.get('readiness_correction', False) is readiness and query.get('release_successor', False) is release
          and query['source_bound'] is True and query['signed_stage_verified'] is True
          and query['initial_protection'] is True and query['protected_time_installed'] is True and query['retained_time_installed'] is True
          and query['financial_command_issued'] is False and query['owner_actor_started'] is False
@@ -4946,14 +5059,15 @@ def require_service_selection(selection):
 
 
 class Journey(native.Journey):
-    def __init__(self,query_only=False,unit2_query=False,unit3=False,unit4=False,unit4_completion=False,postproof=False,protected=False,readiness=False,startup_controller_sha256=None):
+    def __init__(self,query_only=False,unit2_query=False,unit3=False,unit4=False,unit4_completion=False,postproof=False,protected=False,readiness=False,startup_controller_sha256=None,release=False):
+        need(release is protected_release_selected() and (not release or protected), 'S08_PROTECTED_RELEASE_EXPLICIT_ACTION')
         need(readiness is protected_readiness_selected() and (not readiness or protected), 'S08_PROTECTED_READINESS_EXPLICIT_ACTION')
         need(not (ROOT/active_protected_selection_file()).exists() or protected,'S08_PROTECTED_EXPLICIT_ACTION')
         need(not protected or (postproof and unit4_completion),'S08_PROTECTED_EXACT_ORIGINAL_ENTRY')
-        self.protected_claim=protected_claim_selection(readiness=readiness) if protected else None
+        self.protected_claim=protected_claim_selection(readiness=readiness,release=release) if protected else None
         self.readiness_startup_correction = None
         if startup_controller_sha256 is not None:
-            need(readiness and re.fullmatch('[0-9a-f]{64}',startup_controller_sha256)
+            need(readiness and not release and re.fullmatch('[0-9a-f]{64}',startup_controller_sha256)
                  and startup_controller_sha256 == sha(C/'scripts/swaps-s08.py')
                  and not os.path.lexists(ROOT/READINESS_STARTUP_CORRECTION), 'S08_READINESS_STARTUP_EXACT_REVIEWED_CONTROLLER_ONCE')
             validate_protected_claim_clock(read(ROOT/PROTECTED_READINESS_CLOCK))
@@ -5019,7 +5133,7 @@ class Journey(native.Journey):
         if correction is not None:
             original=read(ROOT/'artifact-bindings.json')
             if self.c2 is not None:
-                previous=read(ROOT/(PROTECTED_SELECTION if readiness else RETAINED_EXECUTION)) if self.protected_claim else self.postproof if self.postproof_correction else self.unit3 if self.postproof else read(ROOT/UNIT4_EXECUTION) if self.unit4_completion else (self.unit3 if self.unit3_correction is not None else read(ROOT/UNIT3_EXECUTION) if (ROOT/UNIT3_EXECUTION).exists() else read(ROOT/UNIT3_SELECTION)) if self.unit4 else (self.unit3 if self.unit3_correction is not None else read(ROOT/UNIT2_QUERY_SELECTION)) if self.unit3 is not None else read(ROOT/STARTUP_REISSUE_EXECUTION_2) if self.unit2_query is not None else self.startup_reissue if self.startup_execution is not None else read(ROOT/C2R_EXECUTION) if self.startup_reissue is not None else self.c2r if self.query_selection is not None or self.c2r_execution is not None else read(ROOT/C2_EXECUTION) if self.c2r is not None else self.c2 if self.c2_execution is not None else read(ROOT/C1_PREPROOF)
+                previous=read(ROOT/(PROTECTED_READINESS_SELECTION if release else PROTECTED_SELECTION if readiness else RETAINED_EXECUTION)) if self.protected_claim else self.postproof if self.postproof_correction else self.unit3 if self.postproof else read(ROOT/UNIT4_EXECUTION) if self.unit4_completion else (self.unit3 if self.unit3_correction is not None else read(ROOT/UNIT3_EXECUTION) if (ROOT/UNIT3_EXECUTION).exists() else read(ROOT/UNIT3_SELECTION)) if self.unit4 else (self.unit3 if self.unit3_correction is not None else read(ROOT/UNIT2_QUERY_SELECTION)) if self.unit3 is not None else read(ROOT/STARTUP_REISSUE_EXECUTION_2) if self.unit2_query is not None else self.startup_reissue if self.startup_execution is not None else read(ROOT/C2R_EXECUTION) if self.startup_reissue is not None else self.c2r if self.query_selection is not None or self.c2r_execution is not None else read(ROOT/C2_EXECUTION) if self.c2r is not None else self.c2 if self.c2_execution is not None else read(ROOT/C1_PREPROOF)
                 current=self.postproof_correction or self.postproof or self.unit3_correction or self.unit3 or self.unit2_query or self.startup_execution or self.startup_reissue or self.query_selection or self.c2r_execution or self.c2r or self.c2_execution or self.c2
                 _,old_runtime=base.validated_build_selection(store,previous['runtime_build'])
                 _,old_workers=base.validated_build_selection(store,previous['worker_build'])
@@ -5589,8 +5703,9 @@ class Journey(native.Journey):
         correction=getattr(self,'postproof_correction',None)
         before_effect=0 if protected else correction['context']['pre_effect_forecast']['pre_effect_query_and_actor_seconds'] if correction else 450
         # The retry retains actual 705.134s query/actor evidence plus margin.
-        startup_reserve = READINESS_STARTUP_RESERVE_SECONDS if getattr(self,'readiness_startup_correction',None) else 350
-        need(seconds==(3400 if protected else 2500) and before_effect in (0,450,900) and (action-time.monotonic_ns())/10**9>seconds+before_effect+(startup_reserve if startup else 0)
+        release = bool(protected and self.protected_claim.get('release_successor',False))
+        startup_reserve = READINESS_STARTUP_RESERVE_SECONDS if release or getattr(self,'readiness_startup_correction',None) else 350
+        need(seconds==(5300 if release else 3400 if protected else 2500) and before_effect in (0,450,900) and (action-time.monotonic_ns())/10**9>seconds+before_effect+(startup_reserve if startup else 0)
              and self.total_deadline_ns-action==600*10**9,'S08_POSTPROOF_COMPLETE_TAIL_AND_CLEANUP_HEADROOM')
         if not startup:
             now=time.time();height=self.height()
@@ -5602,6 +5717,8 @@ class Journey(native.Journey):
         prospective=(ROOT/RETAINED_COMPLETION_SELECTION).exists()
         protected=getattr(self,'protected_claim',None) is not None
         startup_correction = getattr(self,'readiness_startup_correction',None)
+        release = bool(protected and self.protected_claim.get('release_successor',False))
+        preopen = release or startup_correction is not None
         if startup_correction is not None:
             need(protected and not retry and protected_readiness_selected(), 'S08_READINESS_STARTUP_CURRENT_PROTECTED_SCOPE')
             parent = read(ROOT/PROTECTED_READINESS_CLOCK)
@@ -5609,9 +5726,9 @@ class Journey(native.Journey):
         elif protected:
             need(not retry and not os.path.lexists(ROOT/active_protected_clock_file())
                  and not os.path.lexists(ROOT/active_protected_query_file()),'S08_PROTECTED_ONE_EXPLICIT_START')
-            if protected_readiness_selected():
-                need(not any(os.path.lexists(ROOT/'restored/bob'/name) for name in
-                    ('swap-s08-protected-claim-readiness.json','swap-s08-protected-claim-readiness.used')),
+            if release or protected_readiness_selected():
+                names = ('swap-s08-protected-claim-release.json','swap-s08-protected-claim-release.used') if release else ('swap-s08-protected-claim-readiness.json','swap-s08-protected-claim-readiness.used')
+                need(not any(os.path.lexists(ROOT/'restored/bob'/name) for name in names),
                     'S08_PROTECTED_READINESS_NEW_PIN_UNTOUCHED')
         elif retry:
             need(prospective and self.postproof_correction is not None and not os.path.lexists(ROOT/RETAINED_EXECUTION_STARTED),'S08_RETAINED_EXECUTION_ONE_EXPLICIT_CORRECTED_RETRY')
@@ -5639,7 +5756,7 @@ class Journey(native.Journey):
             stopped = protected_readiness_startup_stopped(self.protected_claim)
             need(stopped == startup_correction['stopped'], 'S08_READINESS_STARTUP_STOPPED_EVIDENCE_UNCHANGED')
         else:
-            stopped=protected_claim_stopped(readiness=protected_readiness_selected()) if protected else retained_execution_stopped() if retry else unit4_postproof_stopped()
+            stopped=protected_claim_stopped(readiness=protected_readiness_selected(),release=release) if protected else retained_execution_stopped() if retry else unit4_postproof_stopped()
             need(stopped==(self.postproof_correction if retry else self.postproof)['context']['stopped'],'S08_POSTPROOF_SELECTED_CURRENT_STOPPED_STATE')
         if retry:
             persist_c1_record(ROOT/RETAINED_EXECUTION_STARTED,dict(schema='cec-swaps-s08-retained-completion-execution-started-v1',
@@ -5655,28 +5772,29 @@ class Journey(native.Journey):
         self.btc=core_module();success=False
         try:
             with contextlib.ExitStack() as services:
-                if startup_correction is None:
+                if not preopen:
                     with self.btc.LocalCore(ROOT) as original_core:setup=original_core.validate()
                     self.clock(resume=True)
                 profile=fresh_s08_profile_handoff(self.run,self.lab)
                 exact(ROOT/('s08-retained-completion-profile-'+str(time.time_ns())+'.json'),base.encoded(profile))
-                if startup_correction is None:
+                if not preopen:
                     self.lifecycle('s08-retained-completion-native-start','start',deadline_ns=self.capture.deadline_ns)
                 else:
                     self.require_postproof_headroom(startup=True)
-                    need(sha(C/'scripts/swaps-s08.py') == startup_correction['controller_sha256']
-                         and protected_readiness_startup_stopped(self.protected_claim) == stopped,
-                         'S08_READINESS_STARTUP_REVIEWED_SOURCE_AND_STOPPED_EVIDENCE')
-                    persist_c1_record(ROOT/READINESS_STARTUP_CORRECTION, dict(
-                        schema='cec-swaps-s08-protected-readiness-startup-correction-v1',
-                        selection_sha256=sha(ROOT/PROTECTED_READINESS_SELECTION), clock_sha256=sha(ROOT/PROTECTED_READINESS_CLOCK),
-                        time_owner_decision_sha256=parent['time_owner_decision_sha256'],
-                        stopped_state_sha256=sha(ROOT/READINESS_STARTUP_STOPPED), failure_sha256=stopped['failure_sha256'],
-                        controller_sha256=startup_correction['controller_sha256'], previous_controller_sha256=startup_correction['previous_controller_sha256'],
-                        driver_sha256=self.run.binary_sha256('driver'),
-                        **{key:parent[key] for key in ('started_monotonic_ns','action_deadline_monotonic_ns','deadline_monotonic_ns')},
-                        preopen_seconds=READINESS_PREOPEN_SECONDS, startup_reserve_seconds=READINESS_STARTUP_RESERVE_SECONDS,
-                        financial_tail_seconds=3400, cleanup_reserve_seconds=600, checked_monotonic_ns=time.monotonic_ns()))
+                    if startup_correction is not None:
+                        need(sha(C/'scripts/swaps-s08.py') == startup_correction['controller_sha256']
+                             and protected_readiness_startup_stopped(self.protected_claim) == stopped,
+                             'S08_READINESS_STARTUP_REVIEWED_SOURCE_AND_STOPPED_EVIDENCE')
+                        persist_c1_record(ROOT/READINESS_STARTUP_CORRECTION, dict(
+                            schema='cec-swaps-s08-protected-readiness-startup-correction-v1',
+                            selection_sha256=sha(ROOT/PROTECTED_READINESS_SELECTION), clock_sha256=sha(ROOT/PROTECTED_READINESS_CLOCK),
+                            time_owner_decision_sha256=parent['time_owner_decision_sha256'],
+                            stopped_state_sha256=sha(ROOT/READINESS_STARTUP_STOPPED), failure_sha256=stopped['failure_sha256'],
+                            controller_sha256=startup_correction['controller_sha256'], previous_controller_sha256=startup_correction['previous_controller_sha256'],
+                            driver_sha256=self.run.binary_sha256('driver'),
+                            **{key:parent[key] for key in ('started_monotonic_ns','action_deadline_monotonic_ns','deadline_monotonic_ns')},
+                            preopen_seconds=READINESS_PREOPEN_SECONDS, startup_reserve_seconds=READINESS_STARTUP_RESERVE_SECONDS,
+                            financial_tail_seconds=3400, cleanup_reserve_seconds=600, checked_monotonic_ns=time.monotonic_ns()))
                     adoption_deadline = min(self.capture.deadline_ns,time.monotonic_ns()+600*10**9)
                     nodes = preopen_protected_readiness_nodes(self.run,stopped,adoption_deadline)
                     self.clock(resume=True)
@@ -6121,7 +6239,7 @@ class Journey(native.Journey):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('action',choices=('retry-protected-readiness-startup','prepare-protected-claim-readiness','resume-protected-claim-readiness','prepare-protected-claim','resume-protected-claim','prepare-retained-completion-execution-correction','retry-retained-completion','prepare-retained-completion','resume-retained-completion','prepare-unit4-postproof','resume-unit4-postproof','prepare-unit4-completion-allowance','resume-unit4-completion-allowance','prepare-unit4-execution-correction','retry-unit4-continuation','prepare-unit4-continuation','resume-unit4-continuation','prepare-unit3-amendment','correct-unit3-amendment','resume-unit3-amendment','retry-unit3-amendment','prepare-unit2-query','reconcile-unit2-query','prepare-startup-reissue-execution-correction','prepare-startup-reissue','resume-startup-reissue','retry-startup-reissue','prepare-c2r-query','reconcile-c2r','prepare-c2r-execution-correction','prepare-c2r','resume-c2r','retry-c2r','prepare-c2-execution-correction','prepare-c2','resume-c2','retry-c2','prepare-c1-preproof-correction','prepare-c1-authority-correction','prepare-c1-execution-correction','prepare-c1','resume-c1','retry-c1','plan','core-preflight','prepare','correct-preterms','resume-preterms','correct-bob-route','resume-bob-route','correct-core-launch','resume-core-launch','correct-core-executor','resume-core-executor','correct-funded-monitor','resume-funded-monitor','correct-funded-profile','resume-funded-profile','correct-postimport','resume-postimport','correct-postactivation','resume-postactivation','correct-postactivation-startup','resume-postactivation-startup','run'))
+    parser.add_argument('action',choices=('prepare-protected-claim-release','resume-protected-claim-release','retry-protected-readiness-startup','prepare-protected-claim-readiness','resume-protected-claim-readiness','prepare-protected-claim','resume-protected-claim','prepare-retained-completion-execution-correction','retry-retained-completion','prepare-retained-completion','resume-retained-completion','prepare-unit4-postproof','resume-unit4-postproof','prepare-unit4-completion-allowance','resume-unit4-completion-allowance','prepare-unit4-execution-correction','retry-unit4-continuation','prepare-unit4-continuation','resume-unit4-continuation','prepare-unit3-amendment','correct-unit3-amendment','resume-unit3-amendment','retry-unit3-amendment','prepare-unit2-query','reconcile-unit2-query','prepare-startup-reissue-execution-correction','prepare-startup-reissue','resume-startup-reissue','retry-startup-reissue','prepare-c2r-query','reconcile-c2r','prepare-c2r-execution-correction','prepare-c2r','resume-c2r','retry-c2r','prepare-c2-execution-correction','prepare-c2','resume-c2','retry-c2','prepare-c1-preproof-correction','prepare-c1-authority-correction','prepare-c1-execution-correction','prepare-c1','resume-c1','retry-c1','plan','core-preflight','prepare','correct-preterms','resume-preterms','correct-bob-route','resume-bob-route','correct-core-launch','resume-core-launch','correct-core-executor','resume-core-executor','correct-funded-monitor','resume-funded-monitor','correct-funded-profile','resume-funded-profile','correct-postimport','resume-postimport','correct-postactivation','resume-postactivation','correct-postactivation-startup','resume-postactivation-startup','run'))
     parser.add_argument('--root',type=Path,required=True)
     parser.add_argument('--roles',type=Path)
     parser.add_argument('--plan',type=Path)
@@ -6143,6 +6261,12 @@ def main():
         need(all(path is not None and path.is_file() and not path.is_symlink()
                  for path in (args.roles,args.plan,args.engine_guard_candidate)),'S08_REQUIRED_PREPARE_INPUTS')
         prepare(args)
+    elif args.action == 'prepare-protected-claim-release':
+        need(args.roles is not None and args.roles.is_file() and args.plan is None and args.engine_guard_candidate is None,'S08_PROTECTED_RELEASE_OFFLINE_ROLES')
+        publish_protected_claim(args.roles,release=True)
+    elif args.action == 'resume-protected-claim-release':
+        need(args.roles is None and args.plan is None and args.engine_guard_candidate is None,'S08_PROTECTED_RELEASE_FROZEN_ACTION')
+        Journey(unit4_completion=True,postproof=True,protected=True,release=True).execute_postproof()
     elif args.action == 'retry-protected-readiness-startup':
         need(args.roles is None and args.plan is None and args.engine_guard_candidate is None,'S08_READINESS_STARTUP_FROZEN_ACTION')
         Journey(unit4_completion=True,postproof=True,protected=True,readiness=True,startup_controller_sha256=args.controller_sha256).execute_postproof()

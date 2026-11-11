@@ -30,9 +30,13 @@ class S08ControllerTests(unittest.TestCase):
                                 None, row(old if crossed else new), *[row(new)]*6,
                                 *[row(new, True)]*4])
                 end = time.monotonic_ns() + 300*10**9
+                events = []
+                def history(through):
+                    self.assertNotIn('window', events)
+                    events.append(('history', through))
                 current = SimpleNamespace(capture=SimpleNamespace(deadline_ns=end),
                     recovery_deadline_ns=end, run=SimpleNamespace(manifest={'validators':range(4)}),
-                    height=lambda:10, history=mock.Mock(), fee_handover=mock.Mock(),
+                    height=lambda:10, history=mock.Mock(side_effect=history), fee_handover=mock.Mock(),
                     fee_record=mock.Mock())
                 def control(_node, kind, *, allow_status_busy):
                     self.assertEqual(kind, 'status')
@@ -42,6 +46,8 @@ class S08ControllerTests(unittest.TestCase):
                     for _ in range(4):
                         result = action()
                         if predicate(result):
+                            if code == 'S06_NEW_COMMON_AUTHORITY_WINDOW':
+                                events.append('window')
                             return result
                     self.fail(code)
                 current.fee_control, current.until = control, until
@@ -52,6 +58,9 @@ class S08ControllerTests(unittest.TestCase):
                 else:
                     journey.previous.Journey.financial_ready(current, end/10**9)
                     current.fee_handover.assert_called_once_with(range(4))
+                current.history.assert_called_once_with(10)
+                self.assertEqual(events, [('history', 10), 'window'])
+                self.assertEqual(current.fee_height, 11)
                 self.assertEqual((current.capture.deadline_ns, current.recovery_deadline_ns), (end, end))
 
     def selected(self,plan):
