@@ -1,86 +1,67 @@
-# DPoS S10 entry: public staking authorities at the checked observation cut
+# DPoS S10 handoff: public observations and private late-status quantities
 
-**S09-P2 constructed S10-P1; its subsequent implementation is recorded below.
-A later owner instruction selected the bounded S10-P2 private late-status
-correction in this same S10 session.** The original new-session entry applied to
-S10-P1; P2 continues that session. This is DPoS S10, not W04/W05's separate
-portability S10.
+## Current status at S10-P3 (2026-11-11)
 
-## S10-P2 private late-status correction (2026-11-11)
+P1 passed at closed-profile implementation/focused signed offline scope; P2
+passed at focused DATA/component scope. P3 reconciles those results and constructs
+exactly one [S11-P1 offline NAM DPoS genesis-audit contract](dpos-s11-entry.md).
+**P3 is documentation/source-inventory and construction only. S11 execution is
+NOT_RUN and requires a new Codex session and subsequent owner instruction.**
+Stop before S10-P4 or S11; no successor executes from this handoff alone.
 
-The explicitly selected private boundary now accepts the producer's existing
-exact format at `claims[].units` and `claims[].exposures[].basis`, reusing
-`private_quantity::deserialize`. JSON u64 numbers stay numeric; canonical wide
-strings must exceed u64 and remain within `MAX_CLAIM_SHARES`. The status v1
-schema, all other numeric fields, closed shapes, size bounds, exact payload,
-freshness downgrade, one-shot retention/consumption/invalidation and live
-authority checks remain unchanged. No production actor logic or public P1
-`ClientTrust` code changed. See [the maintained owner-payment note](dpos-owner-payment.md).
+| Part | Accepted source / support | Demonstrated evidence and limits |
+| --- | --- | --- |
+| P1 | source `7ac4a1c6a470996598a8da6d245e93a75e2de4a5`; [support report](https://github.com/echo28303/cec-support/blob/41653b11cbfed42fca8a078864978fe6ffa03c9c/reports/CEC-DPoS/S10-P1/SUMMARY.md) | Six DATA checks and one genuine six-block signed offline case through actual one-shot/guarded handlers at F=5 with H6. Public `ClientTrust` v2 exports complete pool IDs and snapshots at5/6/7, including the reward-driven emitted change. Scripted clock, fixture pin origin and injected stage order remain DATA assumptions. |
+| P2 | source `454b0e6a6a522e977a865e564827de39788a1f25`; [support report](https://github.com/echo28303/cec-support/blob/7dd165090179b4a1e584ab020ec48085ad5b58fb/reports/CEC-DPoS/S10-P2/SUMMARY.md) | Five passing production-encoder/serialized-response/real-capture and real actor/IPC checks with DATA content. Existing `private_quantity` is reused only at claim units/exposure basis. Actor production logic and v1 schema remain unchanged. No complete authenticated wide-wallet execution, monetary provenance or recovery qualification. |
 
-The focused evidence is production `lifetime_value` → serialized
-`RuntimeResponse` → real `LateObservation::capture`, and the existing real
-actor/IPC case with wide DATA, two disconnected receivers, once-only delivery,
-fresh execution and command/worker invalidation. It does not establish a complete
-authenticated wallet, monetary, native or recovery journey. Exact commands,
-results and limits are in `cec-support/reports/CEC-DPoS/S10-P2/SUMMARY.md`.
-P1's separate signed offline evidence and S09-P2's original deferral remain dated
-history; P2 does not rerun or relabel them. Simplification: reuse the one existing
-quantity decoder and actor case, without a second parser, schema or cache.
-Stop before S10-P3 or S11; the existing open gates and whole-slice
-nonqualification remain.
+P1's exact F/F+1/F+2 semantics, decimal strings, actual effective heights and
+snapshot identities remain described in [P8](dpos-s07-p8-client-trust.md) and
+[P9](dpos-s07-p9-client-continuity.md). P2's exact quantities and once-only
+informational handoff are in [the owner-payment note](dpos-owner-payment.md).
+Neither public report DATA nor a private cached response grants current signing,
+proof, submission, spending, cancellation or recovery authority. Operational pin
+acquisition, trustworthy clocks/rollback handling and broader wallet/explorer
+integration remain separate work; no P1/P2 rerun is selected in P3.
 
-## S10-P1 implementation (2026-11-11)
+Retained failures are part of those results. P1 first had two bindgen path build
+failures, then descriptor key-reuse refusal before fixture startup, then
+`Native(BinaryPin)` refusal before block1. Its newly built Go candidate
+(observer `2f94330386657511e1bf07ecbbce17726f3cbf947db7161cc6b42dc4e179d878`)
+was distinct from the admitted S07/P12 pair used for the passing history
+(observer `5d134357ec9e130bc0d3d619d3bd453b35174e9c8a1862996723752a029f5588`,
+fixture `3a65aea9e20d46d1d7d8627cc320c94dc28e9c9c483040210f9183d7a8c8ea1e`,
+source `3d3cef0beda6c6c63e4371ffeacd07f62d7b9849`). The original zero-test Go
+selector is not counted as evidence. No pin was changed to make a candidate fit.
+P2's initial missing-`local-fault-tests` build failed at three preexisting S08
+fixture calls; the corrected feature build produced the executable that passed
+all five tests. The failed build is not a sixth passing check. Historical reports,
+private diagnostics, failed fixtures/guards and original pins remain retained.
 
-The subsequent owner instruction activated this single work order. The existing
-one-shot and guarded handlers now produce `cec-s07-current-client-observation-v2`
-with `staking_authorities` from the sealed replay. The pin and continuity-record
-formats are unchanged. The detailed schema and trust requirements below remain
-the contract; the construction/NOT_RUN statements describe S09-P2's dated scope,
-not the later implementation result. Current checks, exact build provenance,
-review and limitations are recorded in
-`cec-support/reports/CEC-DPoS/S10-P1/SUMMARY.md`.
+## One selected successor construction
 
-The focused current fixture is
-`client_trust::continuity::tests::genuine_s10_six_block_one_shot_and_guarded_staking_snapshots`.
-One six-block fixture feeds actual one-shot and guarded handlers; common replay
-independently supplies full expected snapshots at5/6/7 and the first reward-driven
-power change at7. No historical P8/P9 artifact is repinned. Use the current matched
-`CEC_S07_OBSERVER` and `CEC_S07_FIXTURE_BIN`, selected from the isolated build:
+[S11-P1](dpos-s11-entry.md) selects a thin read-only `cec-abci-node` report around
+existing `Genesis::authenticate`: raw independently pinned NAMI2, authenticated
+context/root/partition totals and public initial pool facts. It opens no writer
+or service, adds no verifier/economics/admission exception, and omits individual
+owners/entitlements and unretained campaign/cutoff/revision report metadata.
+The [S04-I1 initialization note](dpos-initialization.md) explains the historical
+acyclic construction; its opening unfinished-feature list is not a current
+inventory. Existing custody, fees, proofs, private owner/inventory and recovery
+machinery retain their implemented scopes and separate integration owners.
 
-```sh
-python3 scripts/abci-observer-build.py --isolated --s07-evidence \
-  --candidate-lock .local/NEW/observer-lock.json \
-  --shared-build-root /media/echo/WD4TB1/privacy_coin/cec \
-  --test-filter '^TestS2ConsensusTimeSignedNanosFullSuffix$'
-```
+OPEN-10/20/21 remain open, L01 observation-only, Z1/Z2 UNRESOLVED; jail/unjail and
+Treasury payout remain disabled. Whole S07/S08/S09/S10 remain unqualified.
+S11 adds no operational trust or distribution-policy decision in P3.
 
-Create the fresh `.local/NEW` parent first; keep the emitted observer/fixture
-paths and source hashes together. A candidate build is not automatically the
-admitted verifier: its observer SHA256 must equal the S07 lock compiled into
-`cec-ledger` (`artifacts/abci-observer-s07-evidence-lock.json`). Later S08 Go
-source may produce a different candidate; do not update the S07 pin merely to
-run this test. S10-P1 reuses the exact admitted S07 pair from the P12 build,
-verifying every source hash against source
-`3d3cef0beda6c6c63e4371ffeacd07f62d7b9849` and both executable hashes against its
-retained lock/provenance. Fresh current Rust genesis/proof/lock replay establishes
-compatibility; no old signed history or P8/P9 pin is repinned.
+The remainder preserves the S09-P2 P1 construction as **dated history**, with
+stale launch/stop references clarified. Its imperative wording describes that
+original work order, not current authorization or a declaration of missing code.
+P1/P2 results above supersede its prospective NOT_RUN scope only for their actual
+executed checks; all S11 executable evidence remains NOT_RUN.
 
-Rust checks use release/locked/offline,
-`pndr-local-network-candidate,local-fault-tests`, `CARGO_BUILD_JOBS=16` and
-`cargo test -j 16` before `--`. Worktree builds needing bindgen use the actual
-installed compiler and library separately: on this workstation
-`CLANG_PATH=/media/echo/WD4TB1/privacy_coin/cec/.local/toolchains/clang18/usr/bin/clang-18`
-and `LIBCLANG_PATH=/usr/lib/llvm-18/lib`. Reuse a compatible Cargo target; build
-only changed roles. No provider or wallet campaign is required.
+## Historical S09-P2 construction: outcome and demonstrated gap
 
-Simplification: one current report producer and the existing scheduler validation;
-no v1 fallback, converter, copied economic calculation, service, durable index or
-private-wallet path. Only obsolete live v1 assertions were updated. No protocol
-or recovery path is removed. S10-P2 and S11 remain unselected.
-
-## Outcome and demonstrated gap
-
-Extend the existing public `cec-abci-node --s07-client-observe` result so a local
+The S09-P2 plan was to extend the public `cec-abci-node --s07-client-observe` result so a local
 wallet/explorer reader can compare every registered pool ID with the exact
 finalized, anchor and already-emitted authority sets. At state F, show the sets
 queried at F, F+1 and F+2 separately. An emitted set is not a claim that block F+2
@@ -88,10 +69,10 @@ has happened or that a signer is safe to run.
 
 The original DPoS wallet/explorer requirements call for effective versus scheduled
 power, all registered pools rather than only active validators, and authenticated
-query coordinates. At the accepted source:
+query coordinates. At the S09-P2 source (before P1):
 
 - [`CurrentObservation` / `ClientTrust::observe`](../crates/cec-abci/src/client_trust.rs)
-  returns chain/state/anchor/time/expiry coordinates and optional continuity, but
+  returned chain/state/anchor/time/expiry coordinates and optional continuity, but
   **no pool IDs or staking authority rows**. `NodeOptions::observe_s07_with_clock`
   and `execute` already expose this result through the public CLI.
 - [`State::pool_ids`, `authority_snapshot`](../crates/cec-ledger/src/staking/mod.rs)
@@ -115,7 +96,7 @@ website, eligibility engine or whole-S10 implementation. Absence from an authori
 set means only non-membership in that exact set; it does not prove the reason,
 future eligibility, jail, retirement or beneficial ownership.
 
-## Source base and ownership
+## Historical S09-P2 source base and ownership
 
 Use the published S09-P2 documentation descendant of source
 `ab53475a442180b587053d6df71c86ba053dd64d` and support
@@ -128,7 +109,8 @@ private instance, original candidate and failed attempt. No main merge is needed
 
 The selected path is entirely `cec-abci` public observation and its tests/docs.
 It requires **no W04/W05 merge or wallet file ownership transfer**. Inspect current
-refs/overlap once before implementation. Separately owned inputs at P2 inspection:
+refs/overlap once before implementation. Separately owned inputs at **S09-P2 inspection on 2026-11-11**
+(the table is a dated snapshot, not current integration/ownership evidence):
 
 | Consumer already present | Actual boundary / dependency |
 | --- | --- |
@@ -137,7 +119,7 @@ refs/overlap once before implementation. Separately owned inputs at P2 inspectio
 | Fees and protection | [`fee_estimator`](../crates/cec-wallet/src/fee_estimator.rs), Quote/Confirm, protected PNDR send/recovery and original-kit/FENCE already own authenticated advice, exact approved fee, private delivery, locks and uncertainty. No estimator, proof verifier, custody or recovery replacement is selected. |
 | DPoS baseline GUI/custody | [GUI-HANDOFF](wallet-keys/GUI-HANDOFF.md) documents Catalog/allocated-account composition, owner runtime, views/disclosures, protected replacement and feature/profile gates. It is a backend handoff, not public activation or a missing-facade declaration. |
 | W04/W05 published S08 | Source `046d2b38d9f60472689c05f6016c8c8876ca2030`, support `5e2237c5658e680a0f96debfae016c7181254c0f`; both topic refs matched at P2 inspection. Its [GUI handoff](https://github.com/echo28303/cec/blob/046d2b38d9f60472689c05f6016c8c8876ca2030/docs/wallet-keys/GUI-HANDOFF.md) includes `native_session::NativeWallet`, session/factor/custody and automatic shared-account readiness beyond the DPoS copy. The [S08 report](https://github.com/echo28303/cec-support/blob/5e2237c5658e680a0f96debfae016c7181254c0f/reports/CEC-W04-W05/S08/SUMMARY.md) proves bounded Linux A→B→A handoff/exact lost reply, not DPoS staking recovery or all-device qualification. R5 remains guarded after expiry; the two legacy S07 assertion failures remain FAIL. |
-| W04/W05 current worktree | `cec_subagents/wallet-w04-w05/cec` is dirty with separately owned S09 Catalog/original-master recovery work. Current `docs/wallet-keys/CATALOG-CONTINUITY.md` and GUI additions describe challenged Catalog lineage, protected original-master adoption and explicit recovered Start. These are inspected working-copy construction inputs, **not published/integrated DPoS behavior or P2-verified execution**. Do not merge, cherry-pick, edit or restart them. Any later private staking GUI work must arrange that owner's compatible integration separately; this public work order has no such dependency. |
+| W04/W05 working copy at S09-P2 (2026-11-11) | `cec_subagents/wallet-w04-w05/cec` was dirty with separately owned S09 Catalog/original-master recovery work. Then-current `docs/wallet-keys/CATALOG-CONTINUITY.md` and GUI additions describe challenged Catalog lineage, protected original-master adoption and explicit recovered Start. These are inspected working-copy construction inputs, **not published/integrated DPoS behavior or S09-P2-verified execution**. Do not merge, cherry-pick, edit or restart them. Any later private staking GUI work must arrange that owner's compatible integration separately; this public work order has no such dependency. |
 
 At S09-P2 and S10-P1, `current_status_observation` still used `as_u64` for
 claim units and exposure basis, refusing otherwise admissible wide late-read
@@ -146,7 +128,7 @@ The earlier reports retain their original deferred/NOT_RUN scope. This does not
 change private arithmetic, authenticated claim validity or financial authority,
 and no end-to-end wide-wallet qualification is claimed here.
 
-## Resolved construction
+## Historical S09-P2 resolved P1 construction
 
 Own only `crates/cec-abci/src/client_trust.rs`, its existing
 `client_trust_tests.rs` and `client_continuity_tests.rs`, and necessary observation
@@ -205,7 +187,7 @@ No store/ledger/protocol reducer, wallet runtime or explorer source edit is need
    refusal behavior. Do not change record bytes, create another journal or repeat
    the projection outside the live trust boundary to bypass a refusal.
 
-## Public/private authority, confidentiality and uncertainty
+## Preserved P1 authority, confidentiality and uncertainty
 
 This report allowlists registered pool IDs and already public consensus keys and
 powers from authenticated public history. Never feed it `dpos_status`, claim
@@ -236,7 +218,7 @@ and reverify the original selected/staged facts through P9; never delete the gua
 fall back to one-shot, reset private history, recreate a payment or release a lock.
 No automatic new pin, clock service, recovery guarantee or fee parameter is selected.
 
-## Minimal future checks — all NOT_RUN in P2
+## Historical P1 check plan — all NOT_RUN in S09-P2
 
 Use edit → focused check → changed-interface evidence → finish. One owner builds
 with `CARGO_BUILD_JOBS=16`, Cargo `-j 16` before `--`, release/locked/offline and a
@@ -264,7 +246,7 @@ selected future compatible chain, authenticate 12000ms/five-block epochs; releva
 providers require verified `9c89aef` behavior or successor with fresh audits and
 bounds. These standing constraints grant no additional execution scope.
 
-## Completion, publication and stop
+## Historical P1 completion contract and current stop
 
 Done means the existing one-shot **and guarded** public observation paths deliver
 the bounded v2 staking-authority projection, the genuine/refusal/continuation
@@ -274,14 +256,17 @@ protocol/state/recovery path; avoid a parallel observer, wallet facade, estimato
 public HTTP API or copied explorer DTO. No useful runtime deletion is selected
 beyond avoiding duplicate projection/verification and obsolete schema assertions.
 
-Future S10-P1 publishes one concise report at
+The S09-P2 construction selected a future S10-P1 report at
 `reports/CEC-DPoS/S10-P1/SUMMARY.md`, with actual commands/provenance, genuine versus
 DATA, retained failures, independent review disposition and cleanup. Commit source
 and support separately, normally push only `codex/dpos`, verify full remote SHAs
 and exact changed-file bytes/modes, stop/reap owned work and return ownership.
 Broader portfolio/eligibility/concentration UI, private staking GUI, custody/
-recovery integration, public activation and S10-P2 need separate instructions.
+recovery integration and public activation still require separate instructions.
+S10-P2 subsequently received its own instruction and passed at the scope above.
 
-P2 executes none of this. Stop before S09-P3 or S10 implementation. OPEN-10/20/21
+S09-P2 executed none of that plan; its stop before S10 implementation applied
+to that dated construction only. S10-P1/P2 subsequently executed their separately
+authorized parts. Current S10-P3 stops before S10-P4 or S11. OPEN-10/20/21
 stay open, L01 observation-only, Z1/Z2 UNRESOLVED, jail/unjail and Treasury payout
 disabled; whole S07/S08/S09 and whole S10 remain unqualified.
