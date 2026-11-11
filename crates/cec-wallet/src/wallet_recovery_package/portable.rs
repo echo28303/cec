@@ -475,11 +475,34 @@ fn open_body(
 }
 /// Deliberately omits W03's select_account/restore and any writable Catalog API.
 pub struct InactiveImport {
+    plan: PortablePlan,
+    saved_file_verified: bool,
+    verified_at: std::time::Instant,
     package: ValidatedRecoveryPackage,
     ciphertext_digest: [u8; 32],
     package_id: [u8; 32],
 }
 impl InactiveImport {
+    pub(crate) fn inventory_verified_at(&self) -> std::time::Instant {
+        self.verified_at
+    }
+    pub(crate) fn inventory_saved_file_verified(&self) -> bool {
+        self.saved_file_verified
+    }
+    pub(crate) fn inventory_package(&self) -> &ValidatedRecoveryPackage {
+        &self.package
+    }
+    pub(crate) fn inventory_methods(&self) -> Vec<crate::native_session::OpeningMethod> {
+        use crate::native_session::OpeningMethod;
+        self.plan
+            .methods()
+            .map(|m| match m {
+                MethodDescriptor::Password { .. } => OpeningMethod::Password,
+                MethodDescriptor::Hardware(..) => OpeningMethod::Hardware,
+                MethodDescriptor::Passkey(..) => OpeningMethod::Passkey,
+            })
+            .collect()
+    }
     /// Consumed only by the native protected-master adoption boundary. No public
     /// imported value can turn captured metadata into a writable Catalog.
     pub(crate) fn into_validated_master(self) -> Result<super::ValidatedMasterMaterial> {
@@ -519,8 +542,10 @@ pub fn import_file(
     checker: &OfflineChecker,
 ) -> Result<InactiveImport> {
     let raw = files::read(path, MAX_CIPHERTEXT)?;
-    let inactive = import_bytes(&raw, plan, material, intended, approval, checker, None)?;
+    let mut inactive = import_bytes(&raw, plan, material, intended, approval, checker, None)?;
     files::resync(path, &raw)?;
+    inactive.saved_file_verified = true;
+    inactive.verified_at = std::time::Instant::now();
     Ok(inactive)
 }
 /// Explicit current-body import; original S05 import remains a v1-only route.
@@ -535,7 +560,7 @@ pub fn import_file_with_imports(
     helpers: &cec_disclosure::account_view::PinnedHelpers,
 ) -> Result<InactiveImport> {
     let raw = files::read(path, MAX_CIPHERTEXT)?;
-    let inactive = import_bytes(
+    let mut inactive = import_bytes(
         &raw,
         plan,
         material,
@@ -545,6 +570,8 @@ pub fn import_file_with_imports(
         Some(helpers),
     )?;
     files::resync(path, &raw)?;
+    inactive.saved_file_verified = true;
+    inactive.verified_at = std::time::Instant::now();
     Ok(inactive)
 }
 
@@ -570,6 +597,9 @@ pub(crate) fn import_bytes(
     };
     require(package.summary() == approval)?;
     Ok(InactiveImport {
+        plan: plan.clone(),
+        saved_file_verified: false,
+        verified_at: std::time::Instant::now(),
         package,
         ciphertext_digest: digest(raw),
         package_id: plan.package_id,

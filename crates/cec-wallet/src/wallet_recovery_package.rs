@@ -339,6 +339,22 @@ pub struct RecoveryCapture {
     pub(crate) preview: RecoveryPreview,
 }
 impl RecoveryCapture {
+    pub(crate) fn inventory_snapshot(&self) -> Result<ImportedSnapshot> {
+        let payload = if wire::is_current(&self.raw) {
+            wire::decode_current(&self.raw)?.derived
+        } else if self.raw.starts_with(b"CECW05RB") {
+            wire::decode_portable(&self.raw)?
+        } else {
+            wire::decode(&self.raw)?
+        };
+        ImportedSnapshot::from_bytes(
+            &payload.checkpoint,
+            &StorageKey::from_bytes(*payload.key),
+            self.preview.catalog.scope,
+            Some(&self.preview.catalog),
+        )
+        .map_err(catalog_error)
+    }
     pub fn preview(&self) -> &RecoveryPreview {
         &self.preview
     }
@@ -432,10 +448,14 @@ pub struct CurrentCoverage {
 /// Constructed only after actual file authentication and current guarded recheck.
 /// This describes the saved capture at validation time, never future freshness.
 pub struct CheckedSavedRecovery {
+    verified_at: std::time::Instant,
     package: ValidatedRecoveryPackage,
     ciphertext_digest: [u8; 32],
 }
 impl CheckedSavedRecovery {
+    pub(crate) fn inventory_verified_at(&self) -> std::time::Instant {
+        self.verified_at
+    }
     pub fn package(&self) -> &ValidatedRecoveryPackage {
         &self.package
     }
@@ -529,6 +549,7 @@ pub fn check_saved(
     )?;
     files::resync(path, &raw)?;
     Ok(CheckedSavedRecovery {
+        verified_at: std::time::Instant::now(),
         package,
         ciphertext_digest: digest(&raw),
     })

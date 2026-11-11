@@ -21,6 +21,35 @@ struct SourceRequest {
 // This parser is ONLY for the original request already authenticated by the
 // location-bound vault. It establishes historical capture identity, never an
 // active ApplicationGenesis, current proof artifact or ledger freshness claim.
+pub(super) fn retained_inventory_context(
+    data: &Payload,
+    directory: &Path,
+) -> Result<Option<([[u8; 32]; 4], Id)>> {
+    let Some(material) = &data.material else {
+        return Ok(None);
+    };
+    if material.phase != FinancialPhase::Initialized {
+        return Ok(None);
+    }
+    const TAG: &[u8] = b"CEC-PNDR-PROTECTED-INITIALIZATION\x01";
+    let id: [u8; 16] = material
+        .request
+        .get(TAG.len()..TAG.len() + 16)
+        .ok_or(WalletError::RecoveryGuarded)?
+        .try_into()
+        .map_err(|_| WalletError::RecoveryGuarded)?;
+    let request = setup::CreateWallet {
+        command_id: id,
+        directory: directory.join("account"),
+        transport: TransportMode::Off,
+    };
+    let source = source_request(data, &request)?;
+    let c = source.binding.context;
+    Ok(Some((
+        [c.network, c.configuration, c.profile, c.genesis],
+        material.association,
+    )))
+}
 fn source_request(data: &Payload, request: &setup::CreateWallet) -> Result<SourceRequest> {
     let material = data.material.as_ref().ok_or(WalletError::RecoveryGuarded)?;
     source_material_request(material, request)

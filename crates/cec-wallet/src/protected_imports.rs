@@ -37,6 +37,9 @@ impl Drop for ImportCustody {
     }
 }
 impl ImportCustody {
+    pub(super) fn pending_recovery_request(&self) -> Option<Id> {
+        self.pending.as_ref().map(|p| p.command.request_id)
+    }
     fn identity(&self) -> Result<x25519::Identity> {
         if self.recipient.is_empty() || self.recipient.len() > MAX_RECIPIENT {
             return Err(refused());
@@ -1514,62 +1517,9 @@ impl ProtectedSetup {
         &mut self,
         current: Credential<'_>,
     ) -> Result<(Id, Receipt)> {
-        self.vault
-            .authenticate_current(current.unlock())
-            .map_err(vault_error)?;
-        let mut data = self.load()?;
-        let path = self.directory.join("catalog");
-        let mut catalog = match data.catalog_phase {
-            CatalogPhase::NeverCreated => {
-                match fs::symlink_metadata(&path) {
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => (),
-                    _ => return Err(refused()),
-                }
-                data.catalog_phase = CatalogPhase::Creating;
-                self.save(&data, &current, b"catalog-creating")?;
-                Catalog::create_new(
-                    &path,
-                    StorageKey::from_bytes(data.catalog_key),
-                    data.allocation.scope,
-                )
-                .map_err(catalog_error)?
-            }
-            CatalogPhase::Creating => match fs::symlink_metadata(&path) {
-                Err(error) if error.kind() == io::ErrorKind::NotFound => Catalog::create_new(
-                    &path,
-                    StorageKey::from_bytes(data.catalog_key),
-                    data.allocation.scope,
-                )
-                .map_err(catalog_error)?,
-                _ => Catalog::open(
-                    &path,
-                    StorageKey::from_bytes(data.catalog_key),
-                    data.allocation.scope,
-                    data.catalog_expected.as_ref(),
-                )
-                .map_err(catalog_error)?,
-            },
-            CatalogPhase::Selected => Catalog::open(
-                &path,
-                StorageKey::from_bytes(data.catalog_key),
-                data.allocation.scope,
-                data.catalog_expected.as_ref(),
-            )
-            .map_err(catalog_error)?,
-        };
-        if data.catalog_phase == CatalogPhase::Creating {
-            data.catalog_phase = CatalogPhase::Selected;
-            data.catalog_expected = Some(catalog.identity().map_err(catalog_error)?);
-            self.save(&data, &current, b"catalog-selected")?;
-        }
-        let receipt = catalog.execute(&data.allocation).map_err(catalog_error)?;
-        if data
-            .allocation_receipt
-            .as_ref()
-            .is_some_and(|old| old != &receipt)
-        {
-            return Err(refused());
-        }
+        let receipt = self.allocate_initial_catalog(current)?;
+        let data = self.load()?;
+        let catalog = self.continuity_catalog()?;
         let root = RootSecret::from_bytes(data.root);
         let account = AllocatedAccount::authenticate(
             &catalog,
@@ -1578,11 +1528,6 @@ impl ProtectedSetup {
             &receipt,
             receipt.path,
         )?;
-        if data.allocation_receipt.is_none() {
-            data.allocation_receipt = Some(receipt.clone());
-            data.catalog_expected = Some(catalog.identity().map_err(catalog_error)?);
-            self.save(&data, &current, b"allocated")?;
-        }
         Ok((account.owner()?, receipt))
     }
     #[cfg(test)]

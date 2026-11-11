@@ -1,13 +1,12 @@
 # W06–W10 backend integration and record scopes
 
-S00 establishes this contract before new records are implemented. The inspected
+S00 established the integration contract. S01 adds the bounded native recovery inventory described below. The inspected
 2026-11-11 foundation is source `9570354146a6b469a4d8e74d90f436e475cb73b6`,
 support `0ebcd581679c09e22ed3b19905a90a196c17790c`. It includes delivered W04/W05
 source `2da7b34a00fa56cd8248771de09c88ba264c2d25` and its [S11 handoff][w04-s11].
 The maintained [native caller contract](GUI-HANDOFF.md) owns current methods,
 feature gates, lifecycle and exact effects; owning specifications retain formats.
-This document defines later consumers and their missing joins, without adding a
-codec, persistence format, migration, runtime implementation or new admission.
+This document defines current and later consumers and their missing joins. S01 adds no codec, persistence format, migration or financial admission.
 
 ## Reuse map and implementation ownership
 
@@ -18,7 +17,7 @@ the named boundary only when its missing behavior is selected.
 
 | Consumer | Existing owner / source | Reused evidence and exact remaining work |
 | --- | --- | --- |
-| S01 recovery coverage | [NativeCatalog::inventory](../../crates/cec-wallet/src/native_catalog.rs), [complete recovery-set adapters](../../crates/cec-wallet/src/native_catalog_recovery_set.rs), [wallet_recovery_package](../../crates/cec-wallet/src/wallet_recovery_package.rs), [wallet_replacement::InventoryEntry/InventoryProvenance](../../crates/cec-wallet/src/wallet_replacement.rs) | [W04/W05 S06][w04-s06] captures derived/imported origins and uncovered material; [S09][w04-s09] joins current Catalog recovery separately. S01 owns the bounded coverage projection across actual captures, later metadata and independent dependencies. Replacement caller declarations are not authenticated recovery coverage. |
+| S01 recovery coverage | [NativeCatalog::inventory](../../crates/cec-wallet/src/native_catalog.rs), [complete recovery-set adapters](../../crates/cec-wallet/src/native_catalog_recovery_set.rs), [wallet_recovery_package](../../crates/cec-wallet/src/wallet_recovery_package.rs), [wallet_replacement::InventoryEntry/InventoryProvenance](../../crates/cec-wallet/src/wallet_replacement.rs) | S01 implements [NativeWallet recovery inventory](../../crates/cec-wallet/src/native_recovery_inventory.rs) over authenticated local custody/Catalog and opaque capture/package results. [W04/W05 S06][w04-s06] and [S09][w04-s09] retain their original financial/Catalog scopes. Replacement caller declarations are not authenticated coverage; service/financial readiness remains unestablished without its owner. |
 | S02 personal records; S08 synchronization | [Catalog Scope/Account/ImportReceipt](../../crates/cec-wallet-catalog/src/model.rs), [local custody](LOCAL-CUSTODY.md) | Catalog labels/import metadata already exist; protected personal-record storage, same-wallet metadata authorization and conflict/deletion synchronization remain later work. No existing general personal-record or synchronization engine is asserted. S02 owns records; S08 owns their authenticated exchange/conflicts. |
 | S03 saved copies; S04 revisions | [NativeWallet::{prepare_composed_recovery,resume_composed_recovery,export_composed_recovery}](../../crates/cec-wallet/src/native_session_portable.rs), [recovery package](RECOVERY-PACKAGE.md) | [S05][w04-s05]/[S06][w04-s06] demonstrate protected saved-file opening and inactive imports within their method/input scope. S03 owns copy/readback/opened/restore facts; S04 owns a new narrow standing revision policy and lineage. One-use export approval is not standing policy. |
 | S05 original-master/per-account restore | [CatalogOpening::preview_owner_restore, MasterOwnerSelection and recovered stages](../../crates/cec-wallet/src/native_catalog_owner.rs), [restore](RESTORE.md), [Catalog continuity](CATALOG-CONTINUITY.md) | [S09][w04-s09] executed original-master recovery, allocation 7, covered Derived-owner Restore/FENCE, explicit Start, quote and cold reopen. S05 owns resumable job/per-account progress, uncovered dependencies and deliberate pause; imported-account financial activation is not established by that result. |
@@ -168,15 +167,63 @@ authority. Historical S08 A→B→A and S09 Catalog/recovery evidence stay separ
   Todd retains later eligibility/metrics/amount decisions. Public enrollment is
   disabled. W11+ balance/fiat/formatting/transaction UX is outside this plan.
 
-The next implementable boundary is **S01: a bounded recovery-coverage projection**
-over authenticated Catalog originals/imports and actual captures, independently
-tracked factors/continuity and explicit missing/unknown obligations. Prefer a
-derived view to a second persistent inventory. It must not claim root-only
-completeness, later-account discovery or current financial authority. S00 stops
-before that implementation. Simplification: reuse existing engines, records,
-coordinator and source/evidence contracts; omit duplicate wallet/sync infrastructure,
-financial journals and repeated native qualification. No runtime component is
-removed by this documentation change.
+## S01 recovery inventory
+
+`NativeWallet::{observe_recovery,refresh_recovery,recovery_inventory}` in
+[native_recovery_inventory](../../crates/cec-wallet/src/native_recovery_inventory.rs)
+provides the ordinary-library caller path. Acquisition explicitly reauthenticates
+custody and opens the existing guarded encrypted Catalog. It preserves original
+allocation/import receipts and Catalog scope/generation/digest internally.
+`NativeCatalog::inventory` remains a separate provider/adoption/persistence
+operation; displaying this view never calls it.
+
+`RecoveryEvidence` accepts only opaque `RecoveryCapture`, `CheckedSavedRecovery`
+or portable `InactiveImport`. Public previews, replacement declarations and
+serialized flags cannot construct a trusted observation. Every capture joins the
+private original Catalog scope. Derived rows compare original allocation, full
+path/namespace, root-derived owner, backend and required dependencies. Available
+protected source context also compares network/configuration/profile/genesis and
+association. When that source context is absent, recorded captured factors can
+remain included while `context_established=false` and `current_factors=Unknown`.
+Imported rows join the complete original receipt; viewing remains viewing.
+Metadata-only rename/archive does not remove unchanged financial coverage.
+
+The opaque in-memory `RecoveryObservation` retains distinct Catalog/capture cuts.
+`recovery_inventory` performs pure projection under the original live session and
+final publication gate. A Catalog refresh failure returns its error and preserves
+last legitimate rows, cut, selected-copy facts and obligations with unavailable or
+guarded status. Authentication/session failures remain refusals. The host must
+conceal/discard copied projections on revocation; the library cannot retract a
+DTO already copied by its trusted caller.
+
+The explicit display allowlist contains observation-local account references,
+labels, bounded states/reasons/actions and exact saved-package identity where
+established. It excludes context/receipt objects, root fingerprints, trust-card
+internals, bearer scopes, native paths, plaintext packages, keys and witnesses.
+All material gaps remain available in Simple mode. Personal records, complete
+external-swap closure and private validator signing history are unsupported;
+validator applicability, services and current financial usability remain
+unestablished. Catalog/setup pending originals are preserved, while complete native Catalog-journal and financial operation/reservation enumeration are explicitly unestablished. Exposure starts
+unassessed; an explicit user declaration is labeled and retained through refresh.
+Next actions are advisory and grant no continuation or signing authority.
+
+`ProtectedSetup::allocate_initial_catalog` extracts the existing retained initial
+allocation stage for normal callers without running financial initialization.
+Initialization reuses that stage; the duplicate test-only allocation
+implementation was removed. `Catalog::recovery_allocation` only borrows the
+existing authenticated original receipt. S01 adds no inventory database,
+financial journal, backup service, renderer bridge, package format or timer.
+
+The focused ordinary-library test exercises real encrypted custody/Catalog
+allocation, wrong authentication/scope, pure display, unavailable refresh and
+revocation. Synthetic component joins cover mixed derived/imported-viewing scope,
+exact substitutions and unchanged metadata versus changed dependencies; they do
+not establish a genuine financial package or restore. See the S01 support report
+for executed commands and the genuine view-only saved-package validation boundary.
+
+Stop before S02. S07/S09 joins, W04/W05 overall PARTIAL, S10 UNKNOWN/expired
+allowance, physical-platform deferrals and public activation limits remain as
+recorded above.
 
 [w04-s05]: https://github.com/echo28303/cec-support/blob/ff0aee567e430e77e83f2cb2b66b3b51d3e0700c/reports/CEC-W04-W05/S05/SUMMARY.md
 [w04-s06]: https://github.com/echo28303/cec-support/blob/ff0aee567e430e77e83f2cb2b66b3b51d3e0700c/reports/CEC-W04-W05/S06/SUMMARY.md

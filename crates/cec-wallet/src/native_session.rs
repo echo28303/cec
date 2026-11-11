@@ -76,6 +76,14 @@ pub use shared_host::{
     SharedWriterRestore, SharedWriterRuntime,
 };
 
+#[path = "native_recovery_inventory.rs"]
+mod recovery_inventory;
+pub(crate) use recovery_inventory::LocalRecoveryFacts;
+pub use recovery_inventory::{
+    CaptureFacts, Exposure, MaterialState, ObservationState, OpeningMethod, RecoveryAccountRef,
+    RecoveryEvidence, RecoveryInventory, RecoveryNextAction, RecoveryObligations,
+    RecoveryObservation, RecoveryOrigin, RecoveryRow, Usability,
+};
 use views::NativeViews;
 #[cfg(all(test, feature = "pndr-local-network-candidate"))]
 pub(crate) use views::verify_native_selected_views;

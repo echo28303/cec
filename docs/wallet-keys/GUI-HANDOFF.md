@@ -266,6 +266,63 @@ states remain distinct; signed requests authenticate the issuer, not the eventua
 payment sender (`SenderIdentity::Unverified`). Preserve unknown and unavailable
 values instead of displaying empty/zero/failed.
 
+## S01 native recovery inventory caller
+
+On Linux with `wallet-accounts-candidate,pndr-local-network-candidate`, use the
+existing `NativeOpening` lifecycle and live `Session`:
+
+```rust,ignore
+let mut observation = wallet.observe_recovery(&session, current, evidence)?;
+let private_view = wallet.recovery_inventory(&session, &observation)?;
+// Only an explicitly requested acquisition supplies a new credential:
+let refresh_result = wallet.refresh_recovery(&session, next_current, &mut observation);
+// Surface an acquisition error; the prior evidence remains accessible if live.
+let updated_view = wallet.recovery_inventory(&session, &observation)?;
+```
+
+`evidence` is optional `native_session::RecoveryEvidence::{Capture,CheckedSaved,
+Portable}` over existing opaque owning results, never `RecoveryPreview`, editable
+Catalog inventory, replacement declarations or ready/verified flags. Its exact
+scope must match authenticated custody. `observe_recovery` opens the guarded local
+Catalog and may resync its existing durable bytes; it does not contact providers,
+adopt selected metadata, reconcile or open a financial owner. Use
+`ProtectedSetup::allocate_initial_catalog` only as an explicit original metadata
+allocation step, never from display or as refresh recovery.
+
+`recovery_inventory` is the deterministic effect-free display operation. It
+checks the originating authority/session and final publication gate. The host
+must conceal/discard copied private fields immediately on revocation; visible
+account/network switching cannot rebind the observation. `RecoveryAccountRef`
+is private to this observation and must not be used for cross-observation joins
+or financial dispatch. Native `Instant` cuts are available on the Rust DTO;
+serialization deliberately does not export those process-local clock values and
+is not a wire/caching/authentication format.
+
+The view separates selected recorded financial/viewing factors, unknown current
+factors/context, audit gaps, service dependencies, saved-copy verification,
+metadata freshness, pending originals, exposure and unestablished usability.
+Always expose every gap/action in Simple mode. `whole_wallet_complete` is false;
+`later_inventory_unknown` stays true. Unsupported personal records, external
+swap closure and validator history are explicit, with validator applicability
+unknown. Imported viewing never implies spending. A portable import opened from
+exchange bytes does not prove a saved file was verified; only the owning saved
+file validator's successful readback sets that fact. No restore is inferred.
+
+Refresh returns collector failures without replacing legitimate facts by an empty
+inventory. Show `Unavailable`/`Guarded` alongside the original cut. Retained local
+Catalog data is not a current provider/financial observation. Known allocation or
+import pending requests stay original; missing financial enumeration leaves
+reservations unknown. `declare_recovery_exposure` records only a labeled user
+declaration and cannot clear exposure or authorize any action. Suggested routes
+must go through their existing independent review/check flows; later-feature
+routes are unavailable here. This projection has no command/continuation method.
+
+The output is an explicit private allowlist, not native runtime JSON or whole
+Catalog/package/trust objects. Do not turn it into a public diagnostic export.
+Focused genuine evidence is `--test recovery_inventory`; component comparison
+fixtures are explicitly labeled and do not claim genuine package import,
+financial restoration, real OS lock/sleep or cross-platform qualification.
+
 ## Other W03 composition and safe projections
 
 The pure `cec-wallet-keys::RootSecret`/`DerivationPath`/`NamAccountSeed` primitives
