@@ -1,11 +1,19 @@
 # DPoS S12 entry: one stopped-native-history exporter
 
-**S11-P5 construction, 2026-11-11. Exactly one prospective S12-P1 work order;
-implementation and every executable check below are NOT_RUN.** Start S12 only
-in a new Codex session after a subsequent instruction. P5 grants no runtime or
-campaign allowance. Accepted source is
-`a696a51115f64403315fdf5100f8806bd3deae9a`, support
-`b38e933f8e20c5c3fd6ba72faf3ab288806e38ad`.
+**S12-P1 implemented, 2026-11-11**, under the subsequently selected bounded
+implementation instruction. The interface and limits below remain the S11-P5
+contract. Accepted synced implementation baselines are source
+`9570354146a6b469a4d8e74d90f436e475cb73b6`, support
+`0ebcd581679c09e22ed3b19905a90a196c17790c`. Current results and the separate
+historical scopes are recorded in
+[the S12-P1 report](https://github.com/echo28303/cec-support/blob/codex/dpos/reports/CEC-DPoS/S12-P1/SUMMARY.md).
+
+The exporter has a separate explicit-file build and CLI; signing-guard production
+dispatch, build lists, libraries and artifact locks receive no S12 changes.
+During the accepted main sync, `guard.go`, `genesis_pop.go` and `dpos_p3.go` gained
+SWAPS support. "Unchanged libraries" below means no further S12 edits to those
+accepted current inputs. The exporter freezes their actual current hashes.
+The historical guard remains an older build and is never relabeled as current.
 
 The [S11 current map](dpos-s11-entry.md) and [implemented service contract](dpos-s11-local-service-entry.md#current-interface-and-source-map)
 record the separate audits and bounded P4 PASS across original startup, F1 repair
@@ -13,11 +21,47 @@ and F2 completion. Signed H3 authenticates S(2), H4 authenticates named S(3), an
 final private S4 came from retained Stage replay. Neither that result nor this
 contract qualifies whole S07–S11/testnet.
 
+## Implemented build and usage
+
+From the selected source checkout, build only this exporter and affected DATA
+tests with the pinned Go toolchain and compatible caches:
+
+```sh
+python3 -B scripts/stopped-native-history-build.py --name FRESH_BUILD_NAME \
+  --support /absolute/cec-support --shared-build-root /reviewed/cec
+```
+
+The private receipt is `.local/stopped-native-history-builds/FRESH_BUILD_NAME/evidence/exporter-receipt.json`.
+It identifies the new immutable exporter object/build and explicit frozen inputs.
+Use that object as the executable with all eleven options below and independent
+original pins; retain a fresh private output for every invocation. Apply the
+130-second outer export stop/reap bound. The internal 120-second clock reserves
+its final 15 seconds for closing and unchanged-source checks. The unchanged
+observer has its separate 120-second bound including ten seconds for cleanup.
+
+`reader.go` and `encoding.go` now own the substantive bounded fingerprint,
+read-only open, native pair, RPC and checked-output code shared with stopped
+NSR/S11 test wrappers. Historical wrappers retain their campaign limits and
+protected-state behavior, and their test staging excludes the exporter main.
+The exporter has no three-home/selection-file/six-height campaign dependency,
+key/FilePV open, or whole-journal/tail read. It requires genuine seen-tip and
+original-cohort history independently of `verifyView`'s canonical fallback.
+
+The selected genuine stopped F4 export and unchanged observer consumption passed.
+This establishes bounded single-home native closure only; whole S07–S12/testnet
+remain unqualified, and S12-P2/S13 are not selected.
+
+The report is closed twenty-field DATA. Its sorted file manifest digest covers
+every emitted closure file. The observer's framed `cec-s07-evidence-v1` result
+has a different ordered-content/protobuf digest. Its authenticated consumed
+history can omit redundant next-validator files when the next hash is unchanged;
+whole exported inventory/manifest checks remain separate.
+
 ## Selected gap and existing owners
 
 An ordinary writer already accepts an explicit public closure through
-`--reopen-native-history ABS_DIR`. Its producer is still a test-only campaign
-driver. Select one separate finite executable,
+`--reopen-native-history ABS_DIR`. S12-P1 replaces the test-only producer dependency
+for this selected path with one separate finite executable,
 **`cec-dpos-export-native-history`**, for one existing stopped original home.
 It writes the existing public encoding; it introduces no verifier or signing
 guard command, backup service, new chain or recovery framework.
@@ -27,13 +71,13 @@ guard command, backup service, new chain or recovery framework.
 | [cli.rs](../crates/cec-abci/src/cli.rs): `NodeOptions::load_writer`; [writer.rs](../crates/cec-store/src/writer.rs): `open_nam_with_limits_and_replay_history` | Existing consumer; explicit history is retained-Stage-only. Live ledgers and prepared checkpoints retain RPC. No fallback or writer change. |
 | [evidence_verifier.rs](../crates/cec-ledger/src/evidence_verifier.rs): `EvidenceVerifier::verify`; [lib.rs](../crates/cec-ledger/src/lib.rs): `replay_history_verifier` | The same pinned observer authenticates supplied history under independently checked genesis/profile/configuration. Export reports do not appoint pins. |
 | [main.go](../tools/engine-observer/main.go): `runFromSelectedHistory`, `evidenceHistory`, `writeCheckedEvidenceBatch`, `maxReplayBatch` | Existing keyed `--verify-evidence` consumes complete RPC-shaped history from genesis, with a 2,048-height span and 64 MiB aggregate closure including genesis. Public replay batching is a separate interface. |
-| [s11_stopped_history_capture_test.go](../tools/engine-guard/s11_stopped_history_capture_test.go): `s11CaptureOpen`, `s11CapturePair`, `s11CaptureReadDB` | Read-only state/block stores, bounded decoding, same-tip operational join, retained response/ancestry/real-quorum checks. Remove three-slot, selection-file, F2/L2/C3/H4 and six-height campaign requirements from the new entry. |
-| [nsr_stopped_history_capture_test.go](../tools/engine-guard/nsr_stopped_history_capture_test.go): `nsrCaptureFingerprint`, `nsrCapturePair`, `nsrCaptureRPC`, `nsrCaptureWrite` | Existing source fingerprints, native block/meta/parts checks, genuine tip seen commit and exclusive RPC-shaped output. Its nine-member/NSR campaign is not selected. |
+| [reader.go](../tools/stopped-native-history/reader.go): `s12CaptureOpen`, `captureVerifiedPair`, `s12CaptureReadDB`; [S11 wrapper](../tools/engine-guard/s11_stopped_history_capture_test.go) | Read-only state/block stores, bounded decoding, same-tip operational join, retained response/ancestry/real-quorum checks. Remove three-slot, selection-file, F2/L2/C3/H4 and six-height campaign requirements from the new entry. |
+| [reader.go](../tools/stopped-native-history/reader.go), [encoding.go](../tools/stopped-native-history/encoding.go): shared `nsrCaptureFingerprint`, `nsrCapturePair`, `nsrCaptureRPC`, `nsrCaptureWrite`; [NSR wrapper](../tools/engine-guard/nsr_stopped_history_capture_test.go) | Existing source fingerprints, native block/meta/parts checks, genuine tip seen commit and exclusive RPC-shaped output. Its nine-member/NSR campaign is not selected. |
 | [rotation_custody.go](../tools/engine-guard/rotation_custody.go): `readRotationOriginalBinding`; [provider.go](../tools/engine-guard/provider.go): `validatedGenesis` | Read immutable original CREATE/PoP/BIND prefix, join original home/guard/lease identity, independently pinned native genesis/configuration and original public identity. Do not open the guard for writing. |
 | [operational_entry.go](../tools/engine-guard/operational_entry.go): `readOperationalProjection`, `matchContext`, `verifyView`, `operationalVerifyCommit`, `operationalKeys.set` | Preserve exact operational context, persisted projection/native same-tip and real authority checks. Genesis has four original keys; later original-cohort sets may have one to four members with their real powers. |
 | [engine-guard-build.py](../scripts/engine-guard-build.py): `SOURCE_FILES`; [main.go](../tools/engine-guard/main.go): `run` | Production list excludes stopped test readers; dispatch has no exporter. Keep both unchanged. The observer reads supplied history/RPC and does not open stopped databases. |
 
-## Exact prospective CLI and supported inputs
+## Exact CLI and supported inputs
 
 The sole operational entry is the executable itself, with these **eleven required
 valued options**, each exactly once, in any order using separate option/value
@@ -222,7 +266,7 @@ header authenticates its prior application hash; retained Stage/private state
 requires its existing separate verification. No CEC writer open, projection
 publication, wallet/witness export, key creation or service start belongs here.
 
-## Source and build ownership for the one S12-P1 work order
+## Source and build ownership for S12-P1
 
 Own new non-test files `tools/stopped-native-history/{main,reader,encoding}.go`,
 focused tests in that directory, and `scripts/stopped-native-history-build.py`.
@@ -252,7 +296,7 @@ calls only the read-only export core, which invokes existing original-prefix,
 genesis/configuration, projection, same-tip and quorum checks. Linking library
 definitions does not authorize their signing/writer/service functions. There is
 no route to them from the exporter CLI; compilation and executable reachability
-checks are prospective, NOT_RUN. Do not replace those verifiers with copied
+checks are implemented through the separate build and focused tests. Do not replace those verifiers with copied
 weaker checks or extend guard dispatch to avoid the separate build.
 
 Use [abci-engine-lock.json](../artifacts/abci-engine-lock.json)'s Go 1.27.1 and
@@ -276,10 +320,9 @@ protocol/economic rule, observer or application change is selected. Follow
 cryptographic coverage. No Rust build is expected; any later required authorized
 Rust build defaults to `CARGO_BUILD_JOBS=16` and Cargo `-j 16`.
 
-## Smallest later verification and stop
+## Selected verification and stop
 
-Every executable item in this section is **NOT_RUN**, pending the new S12 session
-and subsequent instruction. Select focused new-command dispatch/input/report and
+S12-P1 selects focused new-command dispatch/input/report and
 fresh-output checks, plus relevant active/missing/replaced lease/LOCK, source
 mutation, wrong independent context, unsupported rotation/terminal/pruning/tip,
 missing seen commit, bounds/deadline/partial-output refusals. Reuse adequate
@@ -311,7 +354,7 @@ missing or inconsistent, report BLOCKED; do not generate a proof/fixture/key,
 provision/bind, reopen a writer or restart services to manufacture evidence.
 No old P4/F1/F2 or S06 allowance is renewed or carried forward.
 
-S12-P1 would publish its focused implementation/result with separate source/
+S12-P1 publishes its focused implementation/result with separate source/
 support commits and honest PASS/FAIL/BLOCKED/NOT_RUN scopes. It selects no further
 S12 work. P5 itself stops here, before S11-P6/S12 execution. OPEN-10/20/21 remain
 open, L01 observation-only, Z1/Z2 UNRESOLVED; jail/unjail and Treasury payout stay

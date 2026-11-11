@@ -5,7 +5,6 @@ package main
 // The NSR reference supplies only bounded fingerprint/RPC/file primitives; its
 // operator manifest, height domain, policy and command are deliberately unused.
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -24,11 +23,9 @@ import (
 
 	dbm "github.com/cometbft/cometbft-db"
 	"github.com/cometbft/cometbft/crypto/ed25519"
-	cmtstate "github.com/cometbft/cometbft/proto/tendermint/state"
 	cmtproto "github.com/cometbft/cometbft/proto/tendermint/types"
 	coretypes "github.com/cometbft/cometbft/rpc/core/types"
 	sm "github.com/cometbft/cometbft/state"
-	"github.com/cometbft/cometbft/store"
 	"github.com/cometbft/cometbft/types"
 	"github.com/syndtr/goleveldb/leveldb/opt"
 )
@@ -80,67 +77,8 @@ type s11CaptureResult struct {
 	Slots               []s11CapturedSlot `json:"slots"`
 }
 
-// Native state loaders can call os.Exit on malformed protobufs. Validate their
-// finite read set first in Get, returning errors to the existing readers so the
-// enclosing close/fingerprint bracket also executes on malformed source bytes.
-// The embedded DB remains read-only, error-if-missing; this is no store adapter
-// for production and never writes, migrates or repairs a record.
-type s11CaptureReadDB struct {
-	dbm.DB
-	state bool
-	reads int
-	bytes int
-}
-
-func (d *s11CaptureReadDB) Get(key []byte) ([]byte, error) {
-	d.reads++
-	if d.reads > 512 {
-		return nil, errors.New("S11_CAPTURE_READ_COUNT")
-	}
-	raw, err := d.DB.Get(key)
-	if err != nil {
-		return nil, errors.New("S11_CAPTURE_DB_READ")
-	}
-	d.bytes += len(raw)
-	if len(raw) > s11CaptureNativeBlock || d.bytes > s11CaptureReadBudget {
-		return nil, errors.New("S11_CAPTURE_READ_BOUND")
-	}
-	if d.state && len(raw) != 0 {
-		switch {
-		case string(key) == "stateKey":
-			var p cmtstate.State
-			err = p.Unmarshal(raw)
-		case strings.HasPrefix(string(key), "validatorsKey:"):
-			var p cmtstate.ValidatorsInfo
-			err = p.Unmarshal(raw)
-			if err == nil && (p.LastHeightChanged < 1 || p.LastHeightChanged > s11CaptureMaxHeight+2) {
-				err = errors.New("height")
-			}
-		case strings.HasPrefix(string(key), "consensusParamsKey:"):
-			var p cmtstate.ConsensusParamsInfo
-			err = p.Unmarshal(raw)
-			if err == nil && (p.LastHeightChanged < 1 || p.LastHeightChanged > s11CaptureMaxHeight+2) {
-				err = errors.New("height")
-			}
-		}
-		if err != nil {
-			return nil, errors.New("S11_CAPTURE_STATE_DECODE")
-		}
-	}
-	return raw, nil
-}
-
-type s11CaptureStore struct {
-	home        string
-	guard       string
-	owner       *os.File
-	dbs         []dbm.DB
-	directories []string
-	before      []map[string]nsrCaptureFile
-	protected   map[string]nsrCaptureFile
-	state       sm.Store
-	blocks      *store.BlockStore
-}
+// Historical campaign limits and protected-file checks stay in this wrapper.
+type s11CaptureStore = s12CaptureStore
 
 func s11CaptureProtected(home, guard string) (map[string]nsrCaptureFile, error) {
 	paths := []string{filepath.Join(home, "config", "genesis.json"), filepath.Join(home, "config", "config.toml"),
@@ -176,145 +114,22 @@ func s11CaptureProtected(home, guard string) (map[string]nsrCaptureFile, error) 
 }
 
 func s11CaptureClose(c *s11CaptureStore) error {
-	var err error
-	for _, db := range c.dbs {
-		if db.Close() != nil {
-			err = errors.New("S11_CAPTURE_DB_CLOSE")
-		}
-	}
-	var total int64
-	for i, directory := range c.directories {
-		after, e := nsrCaptureFingerprint(directory, &total)
-		if e != nil || !reflect.DeepEqual(c.before[i], after) {
-			err = errors.New("S11_CAPTURE_SOURCE_CHANGED")
-		}
-	}
-	if c.protected != nil {
-		after, e := s11CaptureProtected(c.home, c.guard)
-		if e != nil || !reflect.DeepEqual(c.protected, after) {
-			err = errors.New("S11_CAPTURE_PROTECTED_CHANGED")
-		}
-	}
-	if c.owner != nil && c.owner.Close() != nil {
-		err = errors.New("S11_CAPTURE_OWNER_CLOSE")
-	}
-	return err
-}
-
-func s11CaptureOpen(home, guard string, total *int64) (opened *s11CaptureStore, err error) {
-	for _, path := range []string{home, filepath.Join(home, "data"), guard} {
-		if privateDir(path) != nil {
-			return nil, errors.New("S11_CAPTURE_HOME_DIRECTORY")
-		}
-	}
-	owner, e := openRegular(filepath.Join(guard, "owner.lock"), syscall.O_RDONLY, true, 1)
-	if e != nil {
-		return nil, errors.New("S11_CAPTURE_EXISTING_OWNER_LOCK")
-	}
-	if syscall.Flock(int(owner.Fd()), syscall.LOCK_EX|syscall.LOCK_NB) != nil {
-		owner.Close()
-		return nil, errors.New("S11_CAPTURE_OWNER_ACTIVE")
-	}
-	c := &s11CaptureStore{home: home, guard: guard, owner: owner}
-	defer func() {
-		if recover() != nil {
-			opened = nil
-			err = errors.New("S11_CAPTURE_DECODE")
-		}
-		if opened == nil {
-			if e := s11CaptureClose(c); e != nil {
-				err = e
+	return c.Close(func() error {
+		if c.protected != nil {
+			after, e := s11CaptureProtected(c.home, c.guard)
+			if e != nil || !reflect.DeepEqual(c.protected, after) {
+				return errors.New("S11_CAPTURE_PROTECTED_CHANGED")
 			}
 		}
-	}()
-	// Both complete inventories and existing zero-byte LOCK files precede ANY DB open.
-	for _, name := range []string{"state", "blockstore"} {
-		directory := filepath.Join(home, "data", name+".db")
-		before, e := nsrCaptureFingerprint(directory, total)
-		if e != nil {
-			return nil, errors.New("S11_CAPTURE_EXISTING_DB_LAYOUT")
-		}
-		c.directories = append(c.directories, directory)
-		c.before = append(c.before, before)
-	}
-	for i, name := range []string{"state", "blockstore"} {
-		db, e := dbm.NewGoLevelDBWithOpts(name, filepath.Join(home, "data"), &opt.Options{ReadOnly: true, ErrorIfMissing: true, OpenFilesCacheCapacity: 8, BlockCacheCapacity: 1024 * 1024})
-		if e != nil || db == nil {
-			return nil, errors.New("S11_CAPTURE_STOPPED_READONLY_DB_REQUIRED")
-		}
-		c.dbs = append(c.dbs, db)
-		bounded := &s11CaptureReadDB{DB: db, state: i == 0}
-		if i == 0 {
-			c.state = sm.NewStore(bounded, sm.StoreOptions{DiscardABCIResponses: false})
-		} else {
-			c.blocks = store.NewBlockStore(bounded)
-		}
-	}
-	return c, nil
+		return nil
+	})
+}
+func s11CaptureOpen(home, guard string, total *int64) (*s11CaptureStore, error) {
+	return captureOpen(home, guard, s11CaptureMaxHeight, time.Time{}, time.Time{}, 512, s11CaptureReadBudget, nil, total, true)
 }
 
 func s11CapturePair(c *s11CaptureStore, gen *types.GenesisDoc, height int64) ([]byte, []byte, error) {
-	if height < 1 || height > c.blocks.Height() || height > s11CaptureMaxHeight {
-		return nil, nil, errors.New("S11_CAPTURE_HEIGHT")
-	}
-	blockJSON, commitJSON, err := nsrCapturePair(c.blocks, height, gen.ChainID, types.MaxDataBytes(gen.ConsensusParams.Block.MaxBytes, gen.ConsensusParams.Evidence.MaxBytes, len(gen.Validators)))
-	if err != nil {
-		return nil, nil, errors.New("S11_CAPTURE_BLOCK_COMMIT")
-	}
-	block, meta := c.blocks.LoadBlock(height), c.blocks.LoadBlockMeta(height)
-	vals, e := c.state.LoadValidators(height)
-	if e != nil || vals == nil {
-		return nil, nil, errors.New("S11_CAPTURE_VALIDATORS")
-	}
-	parts, e := block.MakePartSet(types.BlockPartSizeBytes)
-	if e != nil || parts == nil || !parts.Header().Equals(meta.BlockID.PartSetHeader) || !bytes.Equal(block.ValidatorsHash, vals.Hash()) || block.Size() > s11CaptureNativeBlock {
-		return nil, nil, errors.New("S11_CAPTURE_PARTS_AUTHORITY")
-	}
-	var commit *types.Commit
-	if height == c.blocks.Height() {
-		commit = c.blocks.LoadSeenCommit(height)
-	} else {
-		commit = c.blocks.LoadBlockCommit(height)
-	}
-	if operationalVerifyCommit(block, vals, meta.BlockID, commit) != nil {
-		return nil, nil, errors.New("S11_CAPTURE_REAL_QUORUM")
-	}
-	next, e := c.state.LoadValidators(height + 1)
-	params, pe := c.state.LoadConsensusParams(height)
-	if e != nil || pe != nil || !reflect.DeepEqual(params, *gen.ConsensusParams) || !bytes.Equal(block.ConsensusHash, params.Hash()) || !bytes.Equal(block.NextValidatorsHash, next.Hash()) {
-		return nil, nil, errors.New("S11_CAPTURE_PARAMS_NEXT")
-	}
-	response, e := c.state.LoadFinalizeBlockResponse(height)
-	if e != nil || response == nil {
-		return nil, nil, errors.New("S11_CAPTURE_RETAINED_RESPONSE")
-	}
-	if height == 1 {
-		initial := make([]*types.Validator, 0, len(gen.Validators))
-		for _, v := range gen.Validators {
-			initial = append(initial, types.NewValidator(v.PubKey, v.Power))
-		}
-		if !operationalEqualSet(vals, types.NewValidatorSet(initial)) || !block.LastBlockID.IsZero() || !bytes.Equal(block.AppHash, gen.AppHash) || !block.Time.Equal(gen.GenesisTime) || block.LastCommit == nil || len(block.LastCommit.Signatures) != 0 {
-			return nil, nil, errors.New("S11_CAPTURE_GENESIS_LINK")
-		}
-	} else {
-		previous := c.blocks.LoadBlockMeta(height - 1)
-		previousResult, re := c.state.LoadFinalizeBlockResponse(height - 1)
-		if previous == nil || re != nil || previousResult == nil || !previous.BlockID.Equals(block.LastBlockID) || !block.Time.After(previous.Header.Time) ||
-			!bytes.Equal(block.AppHash, previousResult.AppHash) || !bytes.Equal(block.LastResultsHash, sm.TxResultsHash(previousResult.TxResults)) {
-			return nil, nil, errors.New("S11_CAPTURE_PARENT_RESULTS")
-		}
-		previousVals, e := c.state.LoadValidators(height - 1)
-		if e != nil || previousVals.VerifyCommit(gen.ChainID, block.LastBlockID, height-1, block.LastCommit) != nil {
-			return nil, nil, errors.New("S11_CAPTURE_PARENT_QUORUM")
-		}
-	}
-	// All evidence histories lie within the complete, unpruned 1..tip closure.
-	for _, evidence := range block.Evidence.Evidence {
-		if evidence.Height() < 1 || evidence.Height() > height {
-			return nil, nil, errors.New("S11_CAPTURE_EVIDENCE_CLOSURE")
-		}
-	}
-	return blockJSON, commitJSON, nil
+	return captureVerifiedPair(c, gen, height, s11CaptureMaxHeight)
 }
 
 // This historically group-writable public receipt is inside the locked private
