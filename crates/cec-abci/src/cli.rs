@@ -18,6 +18,9 @@ pub const PUBLIC_NATIVE_WAIT: std::time::Duration = crate::native::DEFAULT_NATIV
 
 pub type CliResult<T> = Result<T, Box<dyn std::error::Error>>;
 
+#[path = "genesis_audit.rs"]
+mod genesis_audit;
+
 /// Current NAM material and independently selected initialization pins. This
 /// file belongs to the reviewed launch configuration, never to app-state.
 pub struct NamProfileFiles {
@@ -198,6 +201,7 @@ impl NamProfileFiles {
 
 pub struct NodeOptions {
     values: BTreeMap<String, String>,
+    audit_dpos_genesis: bool,
     pub create: bool,
     pub inspect: bool,
     pub replay: bool,
@@ -211,6 +215,7 @@ impl NodeOptions {
         let mut arguments = arguments;
         let mut result = Self {
             values: BTreeMap::new(),
+            audit_dpos_genesis: false,
             create: false,
             inspect: false,
             replay: false,
@@ -221,6 +226,7 @@ impl NodeOptions {
         };
         while let Some(key) = arguments.next() {
             let switch = match key.as_str() {
+                "--audit-dpos-genesis" => Some(&mut result.audit_dpos_genesis),
                 "--create" => Some(&mut result.create),
                 "--inspect" => Some(&mut result.inspect),
                 "--replay" => Some(&mut result.replay),
@@ -238,6 +244,7 @@ impl NodeOptions {
                 continue;
             }
             if ![
+                "--nam-genesis",
                 "--genesis",
                 "--genesis-sha256",
                 "--config-hash",
@@ -266,6 +273,33 @@ impl NodeOptions {
         Ok(result)
     }
     fn validate_modes(&self) -> CliResult<()> {
+        if self.audit_dpos_genesis {
+            if self.create
+                || self.inspect
+                || self.replay
+                || self.s07_client_observe
+                || self.s07_development
+                || self.create_client_guard
+                || self.recover_client_guard
+                || self.values.len() != 2
+                || self
+                    .values
+                    .keys()
+                    .any(|key| !["--nam-genesis", "--profile"].contains(&key.as_str()))
+            {
+                return Err("genesis audit accepts only --nam-genesis and --profile".into());
+            }
+            for name in ["--nam-genesis", "--profile"] {
+                let value = self.value(name)?;
+                if value.is_empty() || value.starts_with("--") {
+                    return Err("genesis audit requires nonempty option paths".into());
+                }
+            }
+            return Ok(());
+        }
+        if self.values.contains_key("--nam-genesis") {
+            return Err("--nam-genesis requires --audit-dpos-genesis".into());
+        }
         if (self.replay && (self.create || self.inspect))
             || (self.s07_client_observe && (self.replay || self.create || self.inspect))
         {
@@ -492,6 +526,11 @@ impl NodeOptions {
     }
     pub fn execute(self) -> CliResult<()> {
         self.validate_modes()?;
+        if self.audit_dpos_genesis {
+            let profile = NamProfileFiles::load(self.path("--profile")?)?;
+            let report = self.audit_dpos_genesis(&profile)?;
+            return report.write_to(&mut std::io::stdout().lock());
+        }
         if self.s07_client_observe {
             let profile = NamProfileFiles::load(self.path("--profile")?)?;
             let genesis = self.load_genesis(&profile)?;

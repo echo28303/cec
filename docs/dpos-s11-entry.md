@@ -1,10 +1,10 @@
 # DPoS S11 entry: one offline authenticated NAM genesis audit
 
-**Exactly one future work order: S11-P1. Construction only in S10-P3;
-implementation and every executable check are NOT_RUN.** Begin S11 in a **new
-Codex session after a subsequent owner instruction**. This document grants no
-current execution or public-network activation. [S10 handoff](dpos-s10-entry.md)
-records the accepted P1/P2 evidence and P3 stop.
+**S11-P1 implements this offline audit contract.** The owner selected its
+implementation in a new S11 session after S10-P3 construction. The
+[S10 handoff](dpos-s10-entry.md) and dated P3 report retain their original
+construction-only NOT_RUN scope. This command grants no public-network or signer
+activation. S11-P2 and S12 are not selected.
 
 ## Outcome, source and ownership
 
@@ -17,15 +17,16 @@ history, and wallet [`dpos-genesis`](../crates/cec-wallet/src/dpos_genesis.rs)
 constructs purpose-bound fixtures through identity/prepare/finish stages. None is
 this independently pinned, no-writer audit command.
 
-Construction uses source `454b0e6a6a522e977a865e564827de39788a1f25` and support
-`7dd165090179b4a1e584ab020ec48085ad5b58fb`. S11 starts from the published S10-P3
-containing commits or compatible descendants on `codex/dpos`; resolve full heads
+The original S10-P3 construction used source `454b0e6a6a522e977a865e564827de39788a1f25` and support
+`7dd165090179b4a1e584ab020ec48085ad5b58fb`. S11-P1 starts from published S10-P3 source
+`5a4d90ce2718c8d6a5b8c74e0bc2f2c32ee995c6` and support
+`baa091365967f838135acc04f43dcd34754b1af1`, or compatible descendants on `codex/dpos`; resolve full heads
 from the P3 report/Git rather than resetting. Resolve matching instructions,
 ancestry, dirty state and active ownership once. Expected roots are
 `cec_subagents/nam-dpos-main-integration-source` and `cec_subagents/dpos-support`.
 Preserve mains, unrelated changes, historical failures and private instances.
 
-Future source ownership is [`cli.rs`](../crates/cec-abci/src/cli.rs), a small
+Implementation ownership is [`cli.rs`](../crates/cec-abci/src/cli.rs), a small
 private child `crates/cec-abci/src/genesis_audit.rs` with its focused tests, and
 necessary maintained notes. Reuse the existing test-only
 [`nam_fixtures.rs`](../crates/cec-abci/src/nam_fixtures.rs) seam. No wallet/store/
@@ -33,7 +34,7 @@ ledger reducer, authenticator, economics, dependency, pin or admission change is
 selected. W04/W05 and explorer worktrees remain separate owners; no integration,
 merge, cherry-pick or private-state reuse is required.
 
-## One exact future CLI and input contract
+## Exact CLI and input contract
 
 The sole new switch and its two required valued options are:
 
@@ -58,7 +59,10 @@ self-pin option, output file option or legacy converter.
 JSON or its app-state wrapper. Open without following symlinks, check that the
 opened descriptor is a regular file, and use that one descriptor for a bounded
 read through `genesis::MAX_ARTIFACT_BYTES + 1`;
-refuse excess length, special files and read errors before authentication. Use
+refuse excess length, special files and read errors before authentication.
+`O_NOFOLLOW` protects the final path component only; ancestor symlinks are not
+excluded. `O_NONBLOCK` prevents a FIFO open from waiting for a writer before the
+regular-file check. This is not an atomic snapshot against concurrent writes. Use
 only the retained byte vector throughout the audit. No input is rewritten or
 chmodded, and success attests those read bytes, not a latest filesystem version.
 The existing authenticator alone parses NAMI2 and rejects old/unsupported formats.
@@ -69,7 +73,9 @@ fields), full32-byte lowercase hex pins, compiled proof identity, retained
 `nam-parameters.bin`/`nam-verifier.bin` material equality and exact compiled
 `Cargo.lock` equality; each retained public material file retains its4MiB bound.
 The pin file remains `cec-nam-initialization-trust-v1` with exactly `schema`,
-`genesis_artifact`, `proof`, `policy`, `descriptor`. No new trust-file schema.
+`genesis_artifact`, `proof`, `policy`, `descriptor`. No new trust-file schema. The profile loader retains its existing separate
+pathname checks/reads; it does not acquire the candidate's same-descriptor
+read guarantee.
 
 The reviewed profile is an **independent operator input**, not downloaded trust
 from the candidate/finalizer/report. Authentication uses precisely
@@ -89,10 +95,10 @@ eligibility. Those remain separate initialization/admission boundaries.
 
 ## Parse, dispatch and one authentication
 
-The future path is existing `cec-abci-node` main → `NodeOptions::parse` →
+The path is existing `cec-abci-node` main → `NodeOptions::parse` →
 `validate_modes` → `execute`'s **first audit branch**, before `load_genesis`,
 `application`, `load_writer` or transport startup. That branch loads the public
-profile and calls one new `NodeOptions::audit_dpos_genesis(&NamProfileFiles)`
+profile and calls `NodeOptions::audit_dpos_genesis(&NamProfileFiles)`
 handler returning the typed report. The handler must itself require this exact
 mode/options, so direct tests use the same callable boundary.
 
@@ -191,7 +197,30 @@ and existing local authorization remain untouched, including the closed S07
 refusal. Successful offline audit is not descriptor verification, native launch,
 wallet spendability or authority to run a signer.
 
-## Minimal future evidence — entirely NOT_RUN in S10-P3
+## Selected S11-P1 evidence
+
+**PASS at focused library scope:** three new DATA/parser/file-boundary tests,
+two existing S07 CLI regression tests, and one fresh genuine offline fixture test
+(6 tests passed, zero failures). The genuine case uses the actual parser, existing
+profile loader, audit handler and production serializer; every report value and
+pool row matches the already authenticated fixture. Separate DATA checks prove
+exact ordered bytes, full-width decimal strings, 4096-row/order limits, the 2MiB
+ceiling and write/flush failures. Refusals cover mandatory pins/material/lock,
+current input/context and authenticated ordinary non-DPoS genesis. Input hashes,
+names, types, permissions and ownership remain unchanged across audited calls.
+
+The single selected release/locked/offline `cec-abci --lib` build used both named
+features below and 16 Cargo jobs. No second compile or broad suite was needed.
+`execute`/unchanged node `main` wiring was inspected; **node-process stdout/exit
+execution is NOT_RUN**, as are native/signed-block/provider/wallet campaigns.
+Independent fixture pins are test assumptions. Existing genesis/partition crypto
+coverage is reused, not relabeled as fresh execution. Exact test selectors,
+source/lock/features/executable provenance and review/publication are recorded in
+support `reports/CEC-DPoS/S11-P1/SUMMARY.md`.
+
+Simplification: one private typed projection reuses the existing authenticator,
+profile loader and fixture seam. No second decoder/verifier, public construction
+API, new dependency, trust schema or runtime service was added.
 
 Use exactly one genuine offline fixture:
 `financial_handover::fixture_with_operational_entry_keys` from
@@ -211,7 +240,7 @@ setup evidence. Fixture pin origin remains an explicit test assumption, not
 operational authentication infrastructure. Check input hashes/permissions and
 absence of newly created persistent state on success and refusals.
 
-| Future question | Smallest selected check |
+| Question | Smallest selected check |
 | --- | --- |
 | Valid consumer and cryptography | The single genuine fixture above through actual CLI parse/handler, exact context/root/digest/totals/complete pool equality; real existing owner proofs and signatures |
 | Exact presentation | Focused DATA field-allowlist/order/boundary and u128 precision vectors above2^53/u64, selected/unselected rows; no monetary provenance claim from DATA |
@@ -223,12 +252,12 @@ Reuse existing [`genesis.rs`](../crates/cec-nam/src/genesis.rs) and partition
 cryptographic refusal coverage rather than rerun a full proof matrix. Do not
 construct a second economic fixture, signed-block campaign, provider or wallet
 payment/recovery journey. Inspect actual target/features/compiler artifact before
-future execution: `cec-abci --lib` is the selected integration target; current
+execution: `cec-abci --lib` is the selected integration target; current
 shared test compilation uses `pndr-local-network-candidate,local-fault-tests`.
 P2's wallet binary is not this target. Use one build owner, compatible caches,
 release/locked/offline and `CARGO_BUILD_JOBS=16` / Cargo `-j 16` before `--`.
 Those test features add no admission authority; audit dispatch remains isolated
-from all runtime launch paths. No build, proof or test is selected in P3.
+from all runtime launch paths. No build, proof or test was executed in S10-P3.
 
 If a separately authorized later task uses providers, retain the verified read-
 reuse baseline/fresh audits and limits in [test-efficiency](test-efficiency.md).
@@ -236,17 +265,18 @@ Any separately selected compatible isolated chain authenticates12000ms/five-bloc
 epochs; preserve historical/specialized profiles and global timing. This NAM-only
 case needs no chain or timing override.
 
-## Future completion and publication
+## Completion and publication
 
-Future S11-P1 completion requires the one callable audit path, selected genuine/
+S11-P1 completion requires the one callable audit path, selected genuine/
 DATA/refusal/read-only evidence, maintained notes, one bounded independent review
 and `reports/CEC-DPoS/S11-P1/SUMMARY.md` with exact source/lock/features/executable
 provenance and honest limitations. Commit source/support separately, normally
 push only `codex/dpos`, verify full remote SHAs and every changed file's bytes/Git
 modes, stop/reap owned work and return ownership. No duplicate handoff or artifact
-catalog is required. This is future work, all executable checks NOT_RUN in P3.
+catalog is required. Dated S10-P3 executable checks remain NOT_RUN; S11-P1 records its own results.
 
 OPEN-10/20/21 remain open, L01 observation-only, Z1/Z2 UNRESOLVED; jail/unjail and
 Treasury payout remain disabled. Whole S07/S08/S09/S10 remain unqualified; no
-whole-S11 or testnet qualification follows automatically. S10-P3 stops before
-S10-P4 or S11. S11 begins only in a new session after subsequent instruction.
+whole-S11 or testnet qualification follows automatically. S10-P3 stopped before
+S10-P4 or S11. The subsequent owner instruction selected only S11-P1; stop before
+S11-P2 or S12.

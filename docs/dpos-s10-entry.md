@@ -1,6 +1,10 @@
 # DPoS S10 handoff: public observations and private late-status quantities
 
-## Current status at S10-P3 (2026-11-11)
+## Accepted S10-P3 status (2026-11-11)
+
+The later [S11-P1 implementation and evidence](dpos-s11-entry.md) supersede the
+prospective S11 NOT_RUN statements below only at their selected offline scope.
+The following is the preserved S10-P3 construction handoff.
 
 P1 passed at closed-profile implementation/focused signed offline scope; P2
 passed at focused DATA/component scope. P3 reconciles those results and constructs

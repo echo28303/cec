@@ -4,7 +4,7 @@
 statements below describe that slice, not the current DPoS inventory. Later
 implemented behavior and bounded evidence are reconciled in the
 [current S10 handoff](dpos-s10-entry.md); the
-[S11-P1 contract](dpos-s11-entry.md) selects a future offline audit around the
+[S11-P1 contract](dpos-s11-entry.md) describes the implemented offline audit around the
 existing authenticator, not a new genesis verifier or public-network admission.
 Original numerical fixtures and dated evidence below remain unchanged.
 
