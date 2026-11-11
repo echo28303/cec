@@ -131,9 +131,44 @@ it does not recreate, reenroll or recapture. Appended continuation records prese
 the original FAIL. Existing companion, destination or FENCE state refuses this
 selector. An uncertain attempt is not permission to repeat it or extend its deadline.
 Diagnose the actual failed component and preserve its candidate/FENCE before any
-further specifically justified continuation. Native screen-lock or
-sleep evidence is separate from injected event-policy tests and must not disrupt
-an unrelated workstation session without a ready operator procedure.
+further specifically justified continuation. A single `--retry-empty-pin` restart
+accepts only the recorded local empty-input refusal before factor submission, with
+all checkpoint/custody bytes unchanged. `--resume-complete-set` instead requires
+all 18 saved-set/service checkpoint files, the exact recorded pre-custody failure,
+and an empty destination. It skips source exports and proceeds through the original
+source-denied destination and cold reopen. Both append separate records and retain
+the original deadline and worker pins. A host-only NativeCatalog correction retains
+the verifier's original source snapshot separately: that executable's finite entry
+modes do not reach the changed GUI custody API; it is not relabeled as rebuilt.
+`--resume-pre-fence` is limited to the exact marker-only destination left by the
+first custody-preparation refusal. It authenticates all 34 retained files, preserves
+the original OwnerCustody operation and allocation, and neither reexports nor
+replays Catalog recovery. Its original deadline is not renewable. The corrected
+native owner handoff adopts only the authenticated CURRENT produced by its own
+payload update while the original session remains live; concurrent revocation wins.
+
+The S10 retained attempt subsequently completed Restore/FENCE and explicit Start,
+but its original VerifyContact did not yield the required contact before it was
+stopped. Quote, healthy close and financial cold reopen are unqualified. The
+original allowance is expired. Preserve that request/receipt and the completed
+owner instead of relaunching the financial journey. VerifyContact is synchronous:
+its native host now requires an observed matching contact and immediately retains
+an unresolved outcome instead of silently polling until the deadline.
+
+The ignored `wallet_w04_w05_s10_native::journey::inspect_original_verify_contact_receipt`
+selector supports a separate read-only stopped-state audit. Its preflight hashes
+all destination files and validates saved shapes before any PIN; read-only public
+page objects keep their legitimate permissions. The audit uses one fresh hidden
+PIN/touch with its own local 120-second factor bound and a native lifecycle pipe,
+authenticates only the original encrypted request/receipt, emits closed status
+fields, and requires unchanged destination bytes. It starts no owner/provider,
+dispatches no request, and grants no extension of the expired financial allowance.
+Each private terminal attempt must use distinct captures so restarting a stopped
+window cannot overwrite evidence or fail on an existing log filename.
+
+Native screen-lock or sleep evidence is separate from injected event-policy tests
+and must not disrupt an unrelated workstation session without a ready operator
+procedure.
 
 S09 has its own bounded `scripts/wallet-w04-w05-s09.py` selection and fresh
 authorization. Its minimum financial recovery fixture reuses the genuine

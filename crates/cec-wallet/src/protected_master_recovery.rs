@@ -1024,6 +1024,34 @@ impl ProtectedMasterRecovery {
         .map_err(refused)?;
         require(expected.same_account_scope(records))
     }
+    /// Read-only test diagnosis of an already retained owner operation. This
+    /// cannot create owner custody, restore, start, or issue provider authority.
+    #[cfg(test)]
+    pub(crate) fn diagnostic_owner_records(
+        &self,
+        operation: Id,
+        directory: &Path,
+    ) -> Result<SelectedRecordKey> {
+        require(operation != [0; 32])?;
+        let data = self.load()?;
+        let mut owners = data
+            .owners
+            .iter()
+            .filter(|owner| owner.operation == operation && owner.directory == directory);
+        let owner = owners.next().ok_or(WalletError::RecoveryGuarded)?;
+        require(owners.next().is_none())?;
+        require(local_custody::read_marker(directory).map_err(refused)? == Some(self.id))?;
+        let records = SelectedRecordKey::from_persisted(
+            owner.record_key,
+            self.id,
+            owner.association,
+            owner.context,
+            directory,
+        )
+        .map_err(refused)?;
+        self.check_owner_custody(&records, owner.binding)?;
+        Ok(records)
+    }
     /// Authenticate the exact captured Derived account against this original
     /// master and independently current Catalog before a native Restore preview.
     /// No destination custody or financial operation is created here.

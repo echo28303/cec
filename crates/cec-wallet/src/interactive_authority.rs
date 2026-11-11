@@ -111,6 +111,14 @@ pub(crate) struct AuthenticationStamp {
     instance: [u8; 32],
     generation: u64,
 }
+/// One native-owned payload transition. Consumed once, never serialized or used
+/// to create a session. The old checker identifies the exact admitted custody.
+pub(crate) struct ConfigurationTransition {
+    session: Session,
+    configuration: [u8; 32],
+    protected: bool,
+    check: Arc<dyn Fn() -> bool + Send + Sync>,
+}
 struct Pending {
     generation: u64,
     configuration: [u8; 32],
@@ -164,6 +172,72 @@ impl InteractiveAuthority {
         self.configuration_check
             .lock()
             .is_ok_and(|check| check.is_some())
+    }
+    /// Mint immediately before an authenticated native payload mutation. No gate
+    /// lock is retained during that mutation, factor verification or Vault I/O.
+    pub(crate) fn begin_configuration_transition(
+        &self,
+        session: &Session,
+    ) -> Result<ConfigurationTransition> {
+        let s = self.checked_state()?;
+        if !self.session_valid(&s, session) {
+            return Err(AuthorityError::Refused);
+        }
+        let check = self
+            .configuration_check
+            .lock()
+            .map_err(|_| AuthorityError::Unavailable)?
+            .clone()
+            .ok_or(AuthorityError::Refused)?;
+        Ok(ConfigurationTransition {
+            session: session.clone(),
+            configuration: s.configuration,
+            protected: s.protected,
+            check,
+        })
+    }
+    /// Select only the caller's freshly authenticated committed CURRENT after
+    /// its exact payload mutation. A lock/event, session change, failed checker
+    /// or another transition wins permanently; this never opens a new session.
+    pub(crate) fn commit_configuration_transition(
+        &self,
+        transition: ConfigurationTransition,
+        configuration: [u8; 32],
+        protected: bool,
+        check: Arc<dyn Fn() -> bool + Send + Sync>,
+    ) -> Result<()> {
+        // checked_state deliberately cannot be used: the owned mutation has
+        // replaced CURRENT, so its old hash is expected to no longer match.
+        let mut s = self.state.lock().map_err(|_| AuthorityError::Unavailable)?;
+        let mut selected = self
+            .configuration_check
+            .lock()
+            .map_err(|_| AuthorityError::Unavailable)?;
+        if !s.configuration_valid
+            || !self.session_valid(&s, &transition.session)
+            || s.configuration != transition.configuration
+            || s.protected != transition.protected
+            || protected != transition.protected
+            || !selected
+                .as_ref()
+                .is_some_and(|old| Arc::ptr_eq(old, &transition.check))
+            || Arc::ptr_eq(&check, &transition.check)
+        {
+            return Err(AuthorityError::Refused);
+        }
+        if !check() {
+            s.configuration_valid = false;
+            drop(selected);
+            self.invalidate_locked(&mut s);
+            return Err(AuthorityError::Refused);
+        }
+        *selected = Some(check);
+        s.configuration = configuration;
+        // Grants/projections belong to the previous custody selection, even
+        // though the already authenticated native session remains the same.
+        s.pending.clear();
+        s.private_tokens.clear();
+        Ok(())
     }
     fn invalidate_locked(&self, s: &mut State) {
         s.session = None;
@@ -1123,6 +1197,169 @@ mod tests {
                 .is_err()
         );
         assert!(gate.admit_runtime(None, &TypedRuntimeCommand::Stop).is_ok());
+    }
+    #[test]
+    fn authenticated_vault_payload_transition_publishes_under_original_session() {
+        use crate::local_vault::{Change, Protection, Unlock, Vault};
+        struct Directory(std::path::PathBuf);
+        impl Drop for Directory {
+            fn drop(&mut self) {
+                std::fs::remove_dir_all(&self.0).unwrap();
+            }
+        }
+        let directory = Directory(std::env::temp_dir().join(format!(
+            "cec-authority-vault-transition-{}-{}",
+            std::process::id(),
+            hex::encode(random().unwrap())
+        )));
+        let id = [0x71; 32];
+        let slot = [0x72; 16];
+        let password = b"synthetic authority transition fixture";
+        let unlock = || Unlock::Password { slot, password };
+        let created = Vault::create(
+            &directory.0,
+            id,
+            b"original recovered master payload",
+            Protection::Password { slot, password },
+        )
+        .unwrap();
+        drop(created);
+        let mut vault = Vault::open(&directory.0, id, unlock()).unwrap();
+        let gate = InteractiveAuthority::new(
+            id,
+            vault.is_protected().unwrap(),
+            Sha256::digest(vault.generation().to_le_bytes()).into(),
+        )
+        .unwrap();
+        let old_check = vault.configuration_check().unwrap();
+        gate.bind_configuration_check(old_check.clone()).unwrap();
+        let stamp = gate.authentication_stamp().unwrap();
+        let session = gate.open_session_if(&stamp).unwrap();
+        let preview = gate
+            .preview_local(&session, LocalAction::Restore, b"exact first owner custody")
+            .unwrap();
+        let grant = gate
+            .approve_sensitive_authenticated(&session, &preview)
+            .unwrap();
+        gate.consume_local(&grant, LocalAction::Restore, b"exact first owner custody")
+            .unwrap();
+        let transition = gate.begin_configuration_transition(&session).unwrap();
+        vault
+            .apply(
+                [0x73; 32],
+                vault.generation(),
+                unlock(),
+                Change::Payload(b"master with original owner custody retained"),
+            )
+            .unwrap();
+        assert!(!old_check(), "the real selected CURRENT hash changed");
+        // Reauthenticate the actual committed envelope, not only a requested
+        // generation or a caller-supplied success boolean.
+        vault.authenticate_current(unlock()).unwrap();
+        let new_check = vault.configuration_check().unwrap();
+        assert!(new_check());
+        gate.commit_configuration_transition(
+            transition,
+            Sha256::digest(vault.generation().to_le_bytes()).into(),
+            vault.is_protected().unwrap(),
+            new_check,
+        )
+        .unwrap();
+        assert!(gate.check_session(&session).is_ok());
+        let published = gate
+            .publish_session(&session, || vault.payload().to_vec())
+            .unwrap();
+        assert_eq!(published, b"master with original owner custody retained");
+        drop(gate);
+        drop(vault);
+    }
+    #[test]
+    fn admitted_payload_transition_preserves_session_and_retires_old_grants() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let (gate, session) = opened(true);
+        let old = Arc::new(AtomicBool::new(true));
+        let observed = old.clone();
+        gate.bind_configuration_check(Arc::new(move || observed.load(Ordering::Acquire)))
+            .unwrap();
+        let preview = gate
+            .preview_local(&session, LocalAction::Restore, b"original")
+            .unwrap();
+        let grant = gate
+            .approve_sensitive_authenticated(&session, &preview)
+            .unwrap();
+        let transition = gate.begin_configuration_transition(&session).unwrap();
+        old.store(false, Ordering::Release); // authenticated owned CURRENT replacement
+        gate.commit_configuration_transition(transition, [9; 32], true, Arc::new(|| true))
+            .unwrap();
+        assert!(gate.check_session(&session).is_ok());
+        assert_eq!(gate.publish_session(&session, || 42).unwrap(), 42);
+        assert!(
+            gate.consume_local(&grant, LocalAction::Restore, b"original")
+                .is_err()
+        );
+    }
+    #[test]
+    fn configuration_transition_cannot_revive_revoke_during_unlocked_work() {
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            mpsc,
+        };
+        let (gate, session) = opened(true);
+        let old = Arc::new(AtomicBool::new(true));
+        let observed = old.clone();
+        gate.bind_configuration_check(Arc::new(move || observed.load(Ordering::Acquire)))
+            .unwrap();
+        let transition = gate.begin_configuration_transition(&session).unwrap();
+        let (entered, ready) = mpsc::sync_channel(1);
+        let (done, completed) = mpsc::sync_channel(1);
+        let revoker = gate.clone();
+        let worker = std::thread::spawn(move || {
+            ready.recv_timeout(Duration::from_secs(5)).unwrap();
+            revoker.revoke();
+            done.send(()).unwrap();
+        });
+        // Simulate the bounded authenticated write without an authority mutex.
+        entered.send(()).unwrap();
+        completed.recv_timeout(Duration::from_secs(5)).unwrap();
+        old.store(false, Ordering::Release);
+        assert!(
+            gate.commit_configuration_transition(transition, [9; 32], true, Arc::new(|| true))
+                .is_err()
+        );
+        assert!(
+            gate.publish_session(&session, || panic!("revoked late result"))
+                .is_err()
+        );
+        worker.join().unwrap();
+    }
+    #[test]
+    fn configuration_transition_refuses_foreign_stale_and_unverified_successors() {
+        let (gate, session) = opened(true);
+        gate.bind_configuration_check(Arc::new(|| true)).unwrap();
+        let (other, other_session) = opened(true);
+        other.bind_configuration_check(Arc::new(|| true)).unwrap();
+        let foreign = gate.begin_configuration_transition(&session).unwrap();
+        assert!(
+            other
+                .commit_configuration_transition(foreign, [9; 32], true, Arc::new(|| true))
+                .is_err()
+        );
+        assert!(other.check_session(&other_session).is_ok());
+        let first = gate.begin_configuration_transition(&session).unwrap();
+        let stale = gate.begin_configuration_transition(&session).unwrap();
+        gate.commit_configuration_transition(first, [9; 32], true, Arc::new(|| true))
+            .unwrap();
+        assert!(
+            gate.commit_configuration_transition(stale, [10; 32], true, Arc::new(|| true))
+                .is_err()
+        );
+        assert!(gate.check_session(&session).is_ok());
+        let invalid = gate.begin_configuration_transition(&session).unwrap();
+        assert!(
+            gate.commit_configuration_transition(invalid, [10; 32], true, Arc::new(|| false))
+                .is_err()
+        );
+        assert!(gate.authentication_stamp().is_err());
     }
     #[test]
     fn external_current_change_revokes_without_repeating_authentication() {

@@ -15,6 +15,7 @@ from pathlib import Path
 import re
 import signal
 import stat
+import sys
 import subprocess
 import tempfile
 import time
@@ -28,6 +29,14 @@ SELECTOR = 'wallet_w04_w05_s10_native::journey::password_free_master_recovery'
 RELAY = 'wallet_w04_w05_s10_native::desktop_lifecycle_relay'
 RESUME_SELECTOR = 'wallet_w04_w05_s10_native::journey::continue_saved_fullwallet_readback'
 RESUME_SUFFIX = '-saved-fullwallet-continuation'
+EMPTY_PIN_SUFFIX = RESUME_SUFFIX + '-empty-pin-retry'
+COMPLETE_SUFFIX = '-complete-saved-set-continuation'
+COMPLETE_SELECTOR = 'wallet_w04_w05_s10_native::journey::continue_complete_saved_set'
+HOST_ONLY_FIX = 'crates/cec-wallet/src/native_catalog_recovery_set.rs'
+PRE_FENCE_SUFFIX = '-pre-fence-owner-continuation'
+PRE_FENCE_SELECTOR = 'wallet_w04_w05_s10_native::journey::continue_pre_fence_owner'
+CONFIGURATION_HOST_FIXES = {'crates/cec-wallet/src/interactive_authority.rs',
+                            'crates/cec-wallet/src/native_session_recovered_master.rs'}
 ROLES = {'wallet_test', 'signed_fixture', 'helper', 'archive', 'provider', 'coordinator',
          'envelope', 'seal', 'contact', 'verifier', 'current_discovery', 'history',
          'engine', 'engine_guard', 'view_crypto', 'view_scopes', 'view_reader'}
@@ -42,6 +51,7 @@ REQUIRED_SOURCES = {
     'crates/cec-wallet-catalog/src/lineage.rs',
     'crates/cec-wallet/src/lib.rs', 'crates/cec-wallet/src/native_hardware.rs',
     'crates/cec-wallet/src/native_hardware/ffi.rs',
+    'crates/cec-wallet/src/interactive_authority.rs',
     'crates/cec-wallet/src/native_hardware_package.rs',
     'crates/cec-wallet/src/native_hardware_recovery_set.rs',
     'crates/cec-wallet/src/wallet_recovery_set.rs',
@@ -230,6 +240,10 @@ def saved_fullwallet_inputs(args, selected):
                       'crates/cec-wallet/src/wallet_w04_w05_s10_native.rs',
                       'crates/cec-wallet/src/wallet_w04_w05_s10_journey.rs',
                       'crates/cec-wallet/src/wallet_w04_w05_s01b_native.rs'}
+    if args.resume_complete_set or args.resume_pre_fence:
+        changed_caller.add(HOST_ONLY_FIX)
+    if args.resume_pre_fence:
+        changed_caller |= CONFIGURATION_HOST_FIXES
     need(set(original['source_files_sha256']) == set(selected['source_files_sha256']),
          'original source snapshot inventory changed')
     for relative, digest in original['source_files_sha256'].items():
@@ -242,7 +256,8 @@ def saved_fullwallet_inputs(args, selected):
          'exact original private runtime required')
     for directory in (scratch, scratch / 'run', scratch / 'inputs', ROOT / 'c', ROOT / 'recovery'):
         private_dir(directory)
-    need(not any((ROOT / 'c').iterdir()), 'destination custody or financial FENCE already exists')
+    if not args.resume_pre_fence:
+        need(not any((ROOT / 'c').iterdir()), 'destination custody or financial FENCE already exists')
     need(launch['device'] == str(args.device)
          and launch['descriptor_sha256'] == sha(args.hardware_descriptor)
          and launch['descriptor_sha256'] == sha(scratch / 'inputs/s10-hardware-descriptor')
@@ -252,33 +267,280 @@ def saved_fullwallet_inputs(args, selected):
     need(type(deadline) is int and deadline - time.monotonic_ns() >= 900 * 10**9,
          'original S10 deadline lacks continuation headroom; no renewal permitted')
     fixed = {'fullwallet.cec', 'intended', 'approval', 'enrollment', 'receive-bundle', 'change-bundle'}
+    if args.resume_complete_set or args.resume_pre_fence:
+        fixed |= {'continuity.cec', 'opening.cec', 'set-expectation', 'expected-latest'}
     names = {item.name for item in (ROOT / 'recovery').iterdir()}
     sidecars = names - fixed
-    need(fixed <= names and len(sidecars) == 3
-         and all(re.fullmatch(r'portable-recovery-[0-9a-f]{64}\.(plan|candidate|seal-attempt)', name)
-                 for name in sidecars)
-         and len({name.rsplit('.', 1)[0] for name in sidecars}) == 1,
-         'exact saved FullWallet prefix required; companion/opening or unknown continuation state refused')
+    if args.resume_complete_set or args.resume_pre_fence:
+        portable = {name for name in sidecars if name.startswith('portable-recovery-')}
+        complete = sidecars - portable
+        need(fixed <= names and len(portable) == len(complete) == 3
+             and all(re.fullmatch(r'portable-recovery-[0-9a-f]{64}\.(plan|candidate|seal-attempt)', name)
+                     for name in portable)
+             and all(re.fullmatch(r'complete-recovery-[0-9a-f]{64}\.(plan|candidate|seal-attempt)', name)
+                     for name in complete)
+             and len({name.rsplit('.', 1)[0] for name in portable}) == 1
+             and len({name.rsplit('.', 1)[0] for name in complete}) == 1,
+             'exact complete saved-set framing and six original sidecars required')
+    else:
+        need(fixed <= names and len(sidecars) == 3
+             and all(re.fullmatch(r'portable-recovery-[0-9a-f]{64}\.(plan|candidate|seal-attempt)', name)
+                     for name in sidecars)
+             and len({name.rsplit('.', 1)[0] for name in sidecars}) == 1,
+             'exact saved FullWallet prefix required; companion/opening or unknown continuation state refused')
     files = {}
     paths = {f'recovery/{name}': ROOT / 'recovery' / name for name in names}
     paths.update({name: scratch / 'run' / name for name in ('catalog-provider-enrollment', 'services.plan')})
     for name, path in paths.items():
         metadata = regular(path, 16 * 1024**2, private=True)
         files[name] = {'sha256_hex': sha(path), 'length': metadata.st_size}
-    checkpoint = {'schema': 'cec-w10-saved-fullwallet-checkpoint-v1', 'files': files}
+    checkpoint = {'schema': ('cec-w10-complete-saved-set-checkpoint-v1' if args.resume_complete_set
+                              else 'cec-w10-saved-fullwallet-checkpoint-v1'), 'files': files}
     source = {}
     for name in ('a/vault/custody-v1', 'a/vault/vault-v1/CURRENT'):
         regular(ROOT / name, 16 * 1024**2, private=True)
         source[name] = sha(ROOT / name)
-    need(not any(os.path.lexists(ROOT / (prefix + RESUME_SUFFIX + '.json'))
-                 for prefix in ('launch', 'roles', 'stop'))
-         and not os.path.lexists(ROOT / 'saved-fullwallet-checkpoint.json'),
-         'one exact saved-file continuation only; existing result cannot be replayed')
+    if args.resume_pre_fence:
+        checkpoint = pre_fence_inputs(selected, scratch, deadline, checkpoint, source)
+    elif args.resume_complete_set:
+        complete_set_inputs(selected, scratch, deadline, checkpoint, source)
+    elif args.retry_empty_pin:
+        empty_pin_retry_inputs(selected, scratch, deadline, checkpoint, source)
+    else:
+        need(not any(os.path.lexists(ROOT / (prefix + RESUME_SUFFIX + '.json'))
+                     for prefix in ('launch', 'roles', 'stop'))
+             and not os.path.lexists(ROOT / 'saved-fullwallet-checkpoint.json'),
+             'one exact saved-file continuation only; existing result cannot be replayed')
     return scratch, deadline, checkpoint, source
 
 
+def empty_pin_retry_inputs(selected, scratch, deadline, checkpoint, source):
+    """Only the observed local empty-PIN refusal before material or source open."""
+    prior_launch = bounded_json(ROOT / ('launch' + RESUME_SUFFIX + '.json'))
+    prior_stop = bounded_json(ROOT / ('stop' + RESUME_SUFFIX + '.json'))
+    prior_roles = bounded_json(ROOT / ('roles' + RESUME_SUFFIX + '.json'))
+    need(prior_launch.get('schema') == 'cec-wallet-w04-w05-s10-saved-fullwallet-continuation-v1'
+         and prior_launch.get('original_launch_sha256') == sha(ROOT / 'launch.json')
+         and prior_launch.get('original_stop_sha256') == sha(ROOT / 'stop.json')
+         and prior_launch.get('original_roles_sha256') == sha(ROOT / 'roles.json')
+         and prior_launch.get('corrected_roles_sha256') == sha(ROOT / ('roles' + RESUME_SUFFIX + '.json'))
+         and prior_launch.get('original_deadline_monotonic_ns') == deadline
+         and prior_launch.get('scratch') == str(scratch) and prior_launch.get('new_payments') == 0
+         and prior_stop.get('status') == 'STOPPED' and prior_stop.get('result') == 'FAIL'
+         and prior_stop.get('test_process_returncode') == 101
+         and prior_stop.get('private_runtime_retained') == str(scratch),
+         'exact stopped first saved-file continuation required')
+    need(prior_roles.get('schema') == SCHEMA
+         and prior_roles.get('roles') == selected['roles']
+         and prior_roles.get('native_libraries') == selected['native_libraries'],
+         'empty-PIN restart preserves the corrected caller and every immutable role')
+    need(set(prior_roles['source_files_sha256']) == set(selected['source_files_sha256']),
+         'corrected caller source snapshot inventory changed')
+    for relative, digest in prior_roles['source_files_sha256'].items():
+        if relative != 'scripts/wallet-w04-w05-s10.py':
+            need(selected['source_files_sha256'][relative] == digest,
+                 'only the launcher may change for the local empty-PIN restart')
+    saved_checkpoint = ROOT / 'saved-fullwallet-checkpoint.json'
+    need(prior_launch.get('checkpoint_sha256') == sha(saved_checkpoint)
+         and bounded_json(saved_checkpoint) == checkpoint
+         and prior_launch.get('original_source_custody_sha256') == source,
+         'original eleven-file checkpoint or source custody changed after empty PIN')
+    error = scratch / ('stderr' + RESUME_SUFFIX)
+    output = scratch / ('stdout' + RESUME_SUFFIX)
+    regular(error, 4096, private=True)
+    regular(output, 4096, private=True)
+    stderr_pattern = (
+        r"\nthread '" + re.escape(RESUME_SELECTOR)
+        + r"' \([0-9]+\) panicked at crates/cec-wallet/src/wallet_w04_w05_s10_journey\.rs:171:6:\n"
+        + r"called `Result::unwrap\(\)` on an `Err` value: PinInput \{ problem: Empty \}\n"
+        + r"note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n")
+    stdout_pattern = (
+        r"\nrunning 1 test\ntest " + re.escape(RESUME_SELECTOR)
+        + r" \.\.\. FAILED\n\nfailures:\n\nfailures:\n    " + re.escape(RESUME_SELECTOR)
+        + r"\n\ntest result: FAILED\. 0 passed; 1 failed; 0 ignored; 0 measured; [0-9]+ filtered out; "
+        + r"finished in [0-9]+\.[0-9]+s\n\n")
+    need(re.fullmatch(stderr_pattern, error.read_text()) is not None
+         and re.fullmatch(stdout_pattern, output.read_text()) is not None,
+         'only the exact local Empty PIN failure with no later stage messages may restart')
+    need(not any(os.path.lexists(ROOT / (prefix + EMPTY_PIN_SUFFIX + '.json'))
+                 for prefix in ('launch', 'roles', 'stop')),
+         'single local empty-PIN restart already consumed')
+
+
+def failed_test_output(path, selector):
+    regular(path, 4096, private=True)
+    pattern = (r"\nrunning 1 test\ntest " + re.escape(selector)
+               + r" \.\.\. FAILED\n\nfailures:\n\nfailures:\n    " + re.escape(selector)
+               + r"\n\ntest result: FAILED\. 0 passed; 1 failed; 0 ignored; 0 measured; [0-9]+ filtered out; "
+               + r"finished in [0-9]+\.[0-9]+s\n\n")
+    need(re.fullmatch(pattern, path.read_text()) is not None, 'exact single failed native selector required')
+
+
+def complete_set_inputs(selected, scratch, deadline, checkpoint, source):
+    prior = bounded_json(ROOT / ('launch' + EMPTY_PIN_SUFFIX + '.json'))
+    stopped = bounded_json(ROOT / ('stop' + EMPTY_PIN_SUFFIX + '.json'))
+    roles = bounded_json(ROOT / ('roles' + EMPTY_PIN_SUFFIX + '.json'))
+    need(prior.get('schema') == 'cec-wallet-w04-w05-s10-saved-fullwallet-continuation-v1'
+         and prior.get('retry_kind') == 'LOCAL_EMPTY_PIN_BEFORE_MATERIAL'
+         and prior.get('original_launch_sha256') == sha(ROOT / 'launch.json')
+         and prior.get('original_stop_sha256') == sha(ROOT / 'stop.json')
+         and prior.get('original_roles_sha256') == sha(ROOT / 'roles.json')
+         and prior.get('corrected_roles_sha256') == sha(ROOT / ('roles' + EMPTY_PIN_SUFFIX + '.json'))
+         and prior.get('previous_launch_sha256') == sha(ROOT / ('launch' + RESUME_SUFFIX + '.json'))
+         and prior.get('previous_stop_sha256') == sha(ROOT / ('stop' + RESUME_SUFFIX + '.json'))
+         and prior.get('previous_roles_sha256') == sha(ROOT / ('roles' + RESUME_SUFFIX + '.json'))
+         and prior.get('original_deadline_monotonic_ns') == deadline
+         and prior.get('scratch') == str(scratch) and prior.get('new_payments') == 0
+         and stopped.get('status') == 'STOPPED' and stopped.get('result') == 'FAIL'
+         and stopped.get('test_process_returncode') == 101
+         and stopped.get('private_runtime_retained') == str(scratch),
+         'exact stopped complete-set predecessor chain required')
+    need(roles.get('schema') == SCHEMA and roles.get('native_libraries') == selected['native_libraries']
+         and all(roles['roles'][name] == selected['roles'][name] for name in ROLES - {'wallet_test'}),
+         'complete-set continuation preserves all original signed workers and factor runtime')
+    allowed = {HOST_ONLY_FIX, 'scripts/wallet-w04-w05-s10.py',
+               'crates/cec-wallet/src/wallet_w04_w05_s10_native.rs',
+               'crates/cec-wallet/src/wallet_w04_w05_s10_journey.rs',
+               'crates/cec-wallet/src/wallet_w04_w05_s01b_native.rs'}
+    need(set(roles['source_files_sha256']) == set(selected['source_files_sha256']),
+         'complete-set source inventory changed')
+    for relative, digest in roles['source_files_sha256'].items():
+        if relative not in allowed:
+            need(selected['source_files_sha256'][relative] == digest,
+                 'unrelated original worker dependency changed')
+    old_checkpoint = ROOT / 'saved-fullwallet-checkpoint.json'
+    old = bounded_json(old_checkpoint)
+    need(prior.get('checkpoint_sha256') == sha(old_checkpoint)
+         and len(old.get('files', {})) == 11
+         and all(checkpoint['files'].get(name) == value for name, value in old['files'].items())
+         and prior.get('original_source_custody_sha256') == source,
+         'original eleven saved inputs or source custody changed')
+    parent_error = scratch / ('stderr' + EMPTY_PIN_SUFFIX)
+    child_error = scratch / 'run/recovery-peer.stderr'
+    for path in (parent_error, child_error):
+        regular(path, 4096, private=True)
+    parent_pattern = (r"\nthread '" + re.escape(RESUME_SELECTOR)
+        + r"' \([0-9]+\) panicked at crates/cec-wallet/src/wallet_w04_w05_s10_native\.rs:578:5:\n"
+        + r"S10 source-denied recovery peer failed\n"
+        + r"note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n")
+    peer = 'wallet_w04_w05_s10_native::journey::source_denied_recovered_owner'
+    child_pattern = (r"\nthread '" + re.escape(peer)
+        + r"' \([0-9]+\) panicked at crates/cec-wallet/src/wallet_w04_w05_s10_journey\.rs:846:66:\n"
+        + r"called `Result::unwrap\(\)` on an `Err` value: Permissions\n"
+        + r"note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n")
+    need(re.fullmatch(parent_pattern, parent_error.read_text()) is not None
+         and re.fullmatch(child_pattern, child_error.read_text()) is not None,
+         'only the diagnosed pre-custody Permissions failure may continue this complete set')
+    failed_test_output(scratch / ('stdout' + EMPTY_PIN_SUFFIX), RESUME_SELECTOR)
+    failed_test_output(scratch / 'run/recovery-peer.stdout', peer)
+    process = bounded_json(scratch / 'run/recovery-peer.process')
+    need(set(process) == {'fresh_empty_filesystem', 'opening', 'parent_namespace_pid'}
+         and process['fresh_empty_filesystem'] is True and process['opening'] == 0
+         and type(process['parent_namespace_pid']) is int and process['parent_namespace_pid'] > 0,
+         'exact first source-denied peer identity required')
+    need(not any(os.path.lexists(ROOT / (prefix + COMPLETE_SUFFIX + '.json'))
+                 for prefix in ('launch', 'roles', 'stop'))
+         and not os.path.lexists(ROOT / 'complete-set-checkpoint.json'),
+         'single complete-set continuation already consumed')
+
+
+def pre_fence_inputs(selected, scratch, deadline, checkpoint, source):
+    prior = bounded_json(ROOT / ('launch' + COMPLETE_SUFFIX + '.json'))
+    stopped = bounded_json(ROOT / ('stop' + COMPLETE_SUFFIX + '.json'))
+    roles = bounded_json(ROOT / ('roles' + COMPLETE_SUFFIX + '.json'))
+    need(prior.get('schema') == 'cec-wallet-w04-w05-s10-complete-saved-set-continuation-v1'
+         and prior.get('original_launch_sha256') == sha(ROOT / 'launch.json')
+         and prior.get('original_stop_sha256') == sha(ROOT / 'stop.json')
+         and prior.get('original_roles_sha256') == sha(ROOT / 'roles.json')
+         and prior.get('corrected_roles_sha256') == sha(ROOT / ('roles' + COMPLETE_SUFFIX + '.json'))
+         and prior.get('previous_launch_sha256') == sha(ROOT / ('launch' + EMPTY_PIN_SUFFIX + '.json'))
+         and prior.get('previous_stop_sha256') == sha(ROOT / ('stop' + EMPTY_PIN_SUFFIX + '.json'))
+         and prior.get('previous_roles_sha256') == sha(ROOT / ('roles' + EMPTY_PIN_SUFFIX + '.json'))
+         and prior.get('original_deadline_monotonic_ns') == deadline
+         and prior.get('scratch') == str(scratch) and prior.get('new_payments') == 0
+         and stopped.get('status') == 'STOPPED' and stopped.get('result') == 'FAIL'
+         and stopped.get('test_process_returncode') == 101
+         and stopped.get('private_runtime_retained') == str(scratch),
+         'exact stopped complete-set financial predecessor required')
+    need(roles.get('schema') == SCHEMA and roles.get('native_libraries') == selected['native_libraries']
+         and all(roles['roles'][name] == selected['roles'][name] for name in ROLES - {'wallet_test'}),
+         'pre-FENCE continuation preserves original signed worker and factor pins')
+    allowed = CONFIGURATION_HOST_FIXES | {'scripts/wallet-w04-w05-s10.py',
+               'crates/cec-wallet/src/wallet_w04_w05_s10_native.rs',
+               'crates/cec-wallet/src/wallet_w04_w05_s10_journey.rs',
+               'crates/cec-wallet/src/wallet_w04_w05_s01b_native.rs'}
+    need(set(roles['source_files_sha256']) == set(selected['source_files_sha256']),
+         'pre-FENCE source inventory changed')
+    for relative, digest in roles['source_files_sha256'].items():
+        if relative not in allowed:
+            need(selected['source_files_sha256'][relative] == digest,
+                 'unrelated signed worker dependency changed before pre-FENCE continuation')
+    old_checkpoint = ROOT / 'complete-set-checkpoint.json'
+    old = bounded_json(old_checkpoint)
+    need(prior.get('checkpoint_sha256') == sha(old_checkpoint)
+         and len(old.get('files', {})) == 18 and old['files'] == checkpoint['files']
+         and prior.get('original_source_custody_sha256') == source,
+         'complete saved set, provider inputs or source custody changed')
+    peer = 'wallet_w04_w05_s10_native::journey::source_denied_recovered_owner'
+    parent_error = scratch / ('stderr' + COMPLETE_SUFFIX)
+    child_error = scratch / 'run/recovery-peer-complete-set.stderr'
+    for path in (parent_error, child_error):
+        regular(path, 4096, private=True)
+    parent_pattern = (r"\nthread '" + re.escape(COMPLETE_SELECTOR)
+        + r"' \([0-9]+\) panicked at crates/cec-wallet/src/wallet_w04_w05_s10_native\.rs:584:5:\n"
+        + r"S10 source-denied recovery peer failed\n"
+        + r"note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n")
+    child_pattern = (r"\nthread '" + re.escape(peer)
+        + r"' \([0-9]+\) panicked at crates/cec-wallet/src/wallet_w04_w05_s10_journey\.rs:1091:10:\n"
+        + r"called `Result::unwrap\(\)` on an `Err` value: RecoveryGuarded\n"
+        + r"note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n")
+    need(re.fullmatch(parent_pattern, parent_error.read_text()) is not None
+         and re.fullmatch(child_pattern, child_error.read_text()) is not None,
+         'only the diagnosed configuration self-invalidation boundary may continue')
+    failed_test_output(scratch / ('stdout' + COMPLETE_SUFFIX), COMPLETE_SELECTOR)
+    failed_test_output(scratch / 'run/recovery-peer-complete-set.stdout', peer)
+    process = bounded_json(scratch / 'run/recovery-peer-complete-set.process')
+    need(set(process) == {'fresh_empty_filesystem', 'opening', 'parent_namespace_pid'}
+         and process['fresh_empty_filesystem'] is True and process['opening'] == 0
+         and type(process['parent_namespace_pid']) is int and process['parent_namespace_pid'] > 0,
+         'exact failed first C financial process required')
+    expected_directories = {'c/vault', 'c/vault/catalog', 'c/vault/vault-v1', 'c/recovered'}
+    expected_files = {'c/recovered/custody-v1', 'c/vault/captured-master', 'c/vault/custody-v1',
+                      'c/vault/catalog/catalog.enc', 'c/vault/catalog/lineage.enc',
+                      'c/vault/catalog/writer.lock', 'c/vault/vault-v1/CURRENT', 'c/vault/vault-v1/LOCK'}
+    expected_files |= {f'c/vault/native-catalog-{index:016x}.enc' for index in range(8)}
+    directories, files = set(), {}
+    for path in (ROOT / 'c').rglob('*'):
+        relative = str(path.relative_to(ROOT))
+        info = path.lstat()
+        if stat.S_ISDIR(info.st_mode):
+            private_dir(path)
+            directories.add(relative)
+        else:
+            need(relative in expected_files and path.resolve(strict=True) == path
+                 and stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid()
+                 and stat.S_IMODE(info.st_mode) == 0o600 and info.st_size <= 16 * 1024**2,
+                 'only the retained private destination custody ciphertexts are allowed')
+            if relative in {'c/vault/catalog/writer.lock', 'c/vault/vault-v1/LOCK'}:
+                need(info.st_size == 0, 'retained lock-file shape changed')
+            else:
+                need(info.st_size > 0, 'retained destination custody file became empty')
+            if relative.endswith('/custody-v1'):
+                need(info.st_size == 51, 'retained custody marker framing changed')
+            files[relative] = {'sha256_hex': sha(path), 'length': info.st_size}
+    need(directories == expected_directories and set(files) == expected_files,
+         'destination advanced beyond exact marker-only pre-FENCE state or lost custody')
+    need(files['c/recovered/custody-v1']['sha256_hex'] == files['c/vault/custody-v1']['sha256_hex'],
+         'destination marker no longer belongs to the captured master')
+    need(not any(os.path.lexists(ROOT / (prefix + PRE_FENCE_SUFFIX + '.json'))
+                 for prefix in ('launch', 'roles', 'stop'))
+         and not os.path.lexists(ROOT / 'pre-fence-checkpoint.json'),
+         'single pre-FENCE owner continuation already consumed')
+    return {'schema': 'cec-w10-pre-fence-owner-checkpoint-v1', 'files': {**checkpoint['files'], **files}}
+
+
 def input_mounts(args, scratch, checkpoint):
-    if not args.resume_saved_fullwallet:
+    if not (args.resume_saved_fullwallet or args.resume_complete_set or args.resume_pre_fence):
         return ['--ro-bind', str(scratch / 'inputs'), '/inputs']
     # Create each destination before sealing this independent directory. Binding
     # the original inputs directory readonly first prevents adding the checkpoint.
@@ -286,27 +548,85 @@ def input_mounts(args, scratch, checkpoint):
             '--ro-bind', str(scratch / 'inputs/s10-hardware-descriptor'),
             '/inputs/s10-hardware-descriptor',
             '--ro-bind', str(args.roles), '/inputs/s10-roles.json',
-            '--ro-bind', str(checkpoint), '/inputs/s10-saved-checkpoint.json',
+            '--ro-bind', str(checkpoint), ('/inputs/s10-pre-fence-checkpoint.json' if args.resume_pre_fence
+                                         else '/inputs/s10-complete-set-checkpoint.json' if args.resume_complete_set
+                                         else '/inputs/s10-saved-checkpoint.json'),
             '--remount-ro', '/inputs']
 
 
 def run(args, selected, tty):
     # Resolve dynamic dependencies before creating the one-use root or any custody.
     files = runtime_files(selected)
-    if args.resume_saved_fullwallet:
+    if args.resume_saved_fullwallet or args.resume_complete_set or args.resume_pre_fence:
         scratch, deadline, checkpoint, source = saved_fullwallet_inputs(args, selected)
-        suffix, selector = RESUME_SUFFIX, RESUME_SELECTOR
-        write(ROOT / 'saved-fullwallet-checkpoint.json', json.dumps(checkpoint, sort_keys=True).encode())
+        suffix = PRE_FENCE_SUFFIX if args.resume_pre_fence else COMPLETE_SUFFIX if args.resume_complete_set else EMPTY_PIN_SUFFIX if args.retry_empty_pin else RESUME_SUFFIX
+        selector = PRE_FENCE_SELECTOR if args.resume_pre_fence else COMPLETE_SELECTOR if args.resume_complete_set else RESUME_SELECTOR
+        checkpoint_path = ROOT / ('pre-fence-checkpoint.json' if args.resume_pre_fence else 'complete-set-checkpoint.json' if args.resume_complete_set else 'saved-fullwallet-checkpoint.json')
+        if not args.retry_empty_pin:
+            write(checkpoint_path, json.dumps(checkpoint, sort_keys=True).encode())
         write(ROOT / ('roles' + suffix + '.json'), args.roles.read_bytes())
-        write(ROOT / ('launch' + suffix + '.json'), json.dumps(dict(
+        continuation = dict(
             schema='cec-wallet-w04-w05-s10-saved-fullwallet-continuation-v1',
             original_launch_sha256=sha(ROOT / 'launch.json'),
             original_stop_sha256=sha(ROOT / 'stop.json'),
             original_roles_sha256=sha(ROOT / 'roles.json'), corrected_roles_sha256=sha(args.roles),
-            checkpoint_sha256=sha(ROOT / 'saved-fullwallet-checkpoint.json'),
+            checkpoint_sha256=sha(checkpoint_path),
             original_source_custody_sha256=source,
-            original_deadline_monotonic_ns=deadline, scratch=str(scratch), new_payments=0),
-            sort_keys=True).encode())
+            original_deadline_monotonic_ns=deadline, scratch=str(scratch), new_payments=0)
+        if args.resume_pre_fence:
+            original = bounded_json(ROOT / 'roles.json')
+            continuation.update(
+                schema='cec-wallet-w04-w05-s10-pre-fence-owner-continuation-v1',
+                previous_launch_sha256=sha(ROOT / ('launch' + COMPLETE_SUFFIX + '.json')),
+                previous_stop_sha256=sha(ROOT / ('stop' + COMPLETE_SUFFIX + '.json')),
+                previous_roles_sha256=sha(ROOT / ('roles' + COMPLETE_SUFFIX + '.json')),
+                previous_peer_stderr_sha256=sha(scratch / 'run/recovery-peer-complete-set.stderr'),
+                previous_peer_stdout_sha256=sha(scratch / 'run/recovery-peer-complete-set.stdout'),
+                previous_peer_process_sha256=sha(scratch / 'run/recovery-peer-complete-set.process'),
+                local_financial_boundary='recovered-directory-marker-only-no-pending-or-fence-file',
+                original_owner_operation_and_custody_preserved=True,
+                retained_worker_provenance={
+                    'source_snapshot_roles_sha256': sha(ROOT / 'roles.json'),
+                    'roles': {name: original['roles'][name] for name in sorted(ROLES - {'wallet_test'})}},
+                retained_verifier_host_only_changes=[{
+                    'path': path,
+                    'compiled_source_sha256': original['source_files_sha256'][path],
+                    'current_host_source_sha256': selected['source_files_sha256'][path],
+                    'verifier_sha256': original['roles']['verifier']['sha256_hex'],
+                    'entrypoint': 'pndr_archive_verifier::run_stdio',
+                    'host_api_reachable_from_verifier': False,
+                    'verifier_rebuilt_or_repinned': False}
+                    for path in sorted(CONFIGURATION_HOST_FIXES | {HOST_ONLY_FIX})])
+        elif args.resume_complete_set:
+            original = bounded_json(ROOT / 'roles.json')
+            continuation.update(
+                schema='cec-wallet-w04-w05-s10-complete-saved-set-continuation-v1',
+                previous_launch_sha256=sha(ROOT / ('launch' + EMPTY_PIN_SUFFIX + '.json')),
+                previous_stop_sha256=sha(ROOT / ('stop' + EMPTY_PIN_SUFFIX + '.json')),
+                previous_roles_sha256=sha(ROOT / ('roles' + EMPTY_PIN_SUFFIX + '.json')),
+                previous_peer_stderr_sha256=sha(scratch / 'run/recovery-peer.stderr'),
+                previous_peer_stdout_sha256=sha(scratch / 'run/recovery-peer.stdout'),
+                previous_peer_process_sha256=sha(scratch / 'run/recovery-peer.process'),
+                retained_worker_provenance={
+                    'source_snapshot_roles_sha256': sha(ROOT / 'roles.json'),
+                    'roles': {name: original['roles'][name] for name in sorted(ROLES - {'wallet_test'})}},
+                retained_verifier_host_only_change={
+                    'path': HOST_ONLY_FIX,
+                    'compiled_source_sha256': original['source_files_sha256'][HOST_ONLY_FIX],
+                    'current_host_source_sha256': selected['source_files_sha256'][HOST_ONLY_FIX],
+                    'verifier_sha256': original['roles']['verifier']['sha256_hex'],
+                    'entrypoint': 'pndr_archive_verifier::run_stdio',
+                    'host_api_reachable_from_verifier': False,
+                    'verifier_rebuilt_or_repinned': False})
+        elif args.retry_empty_pin:
+            continuation.update(
+                retry_kind='LOCAL_EMPTY_PIN_BEFORE_MATERIAL',
+                previous_launch_sha256=sha(ROOT / ('launch' + RESUME_SUFFIX + '.json')),
+                previous_stop_sha256=sha(ROOT / ('stop' + RESUME_SUFFIX + '.json')),
+                previous_roles_sha256=sha(ROOT / ('roles' + RESUME_SUFFIX + '.json')),
+                previous_stderr_sha256=sha(scratch / ('stderr' + RESUME_SUFFIX)),
+                previous_stdout_sha256=sha(scratch / ('stdout' + RESUME_SUFFIX)))
+        write(ROOT / ('launch' + suffix + '.json'), json.dumps(continuation, sort_keys=True).encode())
     else:
         need(ROOT.parent.resolve(strict=True) == ROOT.parent and not os.path.lexists(ROOT),
              'fresh absent S10 root required; no historical continuation or reset')
@@ -329,6 +649,7 @@ def run(args, selected, tty):
             block_interval_ms=12000, epoch_blocks=5, selector=SELECTOR,
             scratch=str(scratch), new_payments=0), sort_keys=True).encode())
         suffix, selector = '', SELECTOR
+        checkpoint_path = ROOT / 'saved-fullwallet-checkpoint.json'
     read_fd, write_fd = os.pipe2(os.O_CLOEXEC)
     identity = os.fstat(read_fd)
     pipe_env = {'CEC_S10_LIFECYCLE_DEV': str(identity.st_dev),
@@ -348,10 +669,14 @@ def run(args, selected, tty):
         command += ['--perms', '0700', '--dir', parent]
     for target, source in files.items():
         command += ['--ro-bind', str(source), target]
-    if args.resume_saved_fullwallet:
+    if args.resume_pre_fence:
+        environment['CEC_W04_W05_S10_RESUME_PRE_FENCE'] = '1'
+    elif args.resume_complete_set:
+        environment['CEC_W04_W05_S10_RESUME_COMPLETE_SET'] = '1'
+    elif args.resume_saved_fullwallet:
         environment['CEC_W04_W05_S10_RESUME_SAVED'] = '1'
     command += ['--bind', str(scratch / 'run'), str(ROOT)]
-    command += input_mounts(args, scratch, ROOT / 'saved-fullwallet-checkpoint.json')
+    command += input_mounts(args, scratch, checkpoint_path)
     command += ['--dev-bind', str(args.device), str(args.device),
                 '--dev-bind', str(tty), '/dev/tty', '--dir', '/dev/shm', '--tmpfs', '/dev/shm']
     for name in ('a', 'b', 'c', 'recovery', 'public-retained'):
@@ -381,7 +706,7 @@ def run(args, selected, tty):
             read_fd = None
             process.wait(timeout=max(0, (deadline - time.monotonic_ns()) / 10**9))
             need(process.returncode == 0 and b'1 passed; 0 failed; 0 ignored' in (scratch / ('stdout' + suffix)).read_bytes(),
-                 'exact S10 native selector failed')
+                 f'exact S10 native selector failed (status {process.returncode}); private diagnostics: {scratch / ('stderr' + suffix)}')
             result = 'PASS'
     finally:
         # All captures and uncertain custody remain retained; no retry dispatch.
@@ -406,6 +731,9 @@ def main():
     parser.add_argument('--seconds', type=int, default=3600)
     parser.add_argument('--ready', action='store_true')
     parser.add_argument('--resume-saved-fullwallet', action='store_true')
+    parser.add_argument('--retry-empty-pin', action='store_true')
+    parser.add_argument('--resume-complete-set', action='store_true')
+    parser.add_argument('--resume-pre-fence', action='store_true')
     parser.add_argument('--check-only', action='store_true')
     args = parser.parse_args()
     def terminate(_signum, _frame):
@@ -413,10 +741,16 @@ def main():
     signal.signal(signal.SIGTERM, terminate)
     os.umask(0o077)
     need(1800 <= args.seconds <= 3600, 'fresh finite S10 budget including prompt headroom and cleanup required')
-    need(not args.resume_saved_fullwallet or args.seconds == 3600,
+    need(not args.resume_pre_fence or not (args.resume_saved_fullwallet or args.retry_empty_pin or args.resume_complete_set),
+         'pre-FENCE owner continuation is a separate exact stage')
+    need(not args.resume_complete_set or not (args.resume_saved_fullwallet or args.retry_empty_pin),
+         'complete-set continuation is a separate exact stage')
+    need(not args.retry_empty_pin or args.resume_saved_fullwallet,
+         '--retry-empty-pin requires the exact saved-FullWallet continuation')
+    need(not (args.resume_saved_fullwallet or args.resume_complete_set or args.resume_pre_fence) or args.seconds == 3600,
          'continuation uses only the original deadline; --seconds cannot amend it')
     selected = selection(args.roles)
-    if args.resume_saved_fullwallet and args.check_only:
+    if (args.resume_saved_fullwallet or args.resume_complete_set or args.resume_pre_fence) and args.check_only:
         saved_fullwallet_inputs(args, selected)
     tty = native_inputs(args)
     if args.check_only:
@@ -426,4 +760,9 @@ def main():
 
 
 if __name__ == '__main__':
-    main()
+    try:
+        main()
+    except (ValueError, subprocess.TimeoutExpired, KeyboardInterrupt) as error:
+        print(f'S10 stopped: {error}', file=sys.stderr)
+        print('Any started attempt retains its state and diagnostics; inspect the original result before restarting.', file=sys.stderr)
+        raise SystemExit(1)

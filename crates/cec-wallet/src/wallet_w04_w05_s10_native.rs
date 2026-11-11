@@ -387,6 +387,10 @@ pub(crate) fn source_denied_peer(
     ] {
         files.insert(root().join(path), root().join(path));
     }
+    if !reopen && std::env::var("CEC_W04_W05_S10_RESUME_PRE_FENCE").as_deref() == Ok("1") {
+        let checkpoint = PathBuf::from("/inputs/s10-pre-fence-checkpoint.json");
+        files.insert(checkpoint.clone(), checkpoint);
+    }
     // These node configuration hashes are part of the independent fresh permit.
     let permit = cj::parse(
         &fs::read(root().join("native/pndr-local-authorization.json")).unwrap(),
@@ -514,6 +518,8 @@ pub(crate) fn source_denied_peer(
     }
     if reopen {
         command.args(["--setenv", "CEC_W04_W05_S10_REOPEN_OWNER", "1"]);
+    } else if std::env::var("CEC_W04_W05_S10_RESUME_PRE_FENCE").as_deref() == Ok("1") {
+        command.args(["--setenv", "CEC_W04_W05_S10_PRE_FENCE_OWNER", "1"]);
     }
     for (key, value) in [
         ("CEC_S10_LIFECYCLE_DEV", identity.dev.to_string()),
@@ -544,7 +550,17 @@ pub(crate) fn source_denied_peer(
             Ok(())
         });
     }
-    let tail = if reopen { "-owner-cold-reopen" } else { "" };
+    let complete_set = std::env::var("CEC_W04_W05_S10_RESUME_COMPLETE_SET").as_deref() == Ok("1");
+    let pre_fence = std::env::var("CEC_W04_W05_S10_RESUME_PRE_FENCE").as_deref() == Ok("1");
+    let tail = match (pre_fence, complete_set, reopen) {
+        (true, false, false) => "-pre-fence-owner",
+        (true, false, true) => "-pre-fence-owner-cold-reopen",
+        (false, true, false) => "-complete-set",
+        (false, true, true) => "-complete-set-owner-cold-reopen",
+        (false, false, true) => "-owner-cold-reopen",
+        (false, false, false) => "",
+        (true, true, _) => panic!("mixed continuation stages"),
+    };
     let output_path = root().join(format!("recovery-peer{tail}.stdout"));
     let error_path = root().join(format!("recovery-peer{tail}.stderr"));
     let capture = |path: &Path| {

@@ -16,7 +16,7 @@ use crate::{
     pndr_owner_setup::CreateWallet,
     pndr_recovery_kit::{KitCheckRequest, RecoveryFactor, TransportMode},
     protected_master_recovery::ProtectedMasterRecovery,
-    protected_setup::{Credential, ProtectedSetup, Protection},
+    protected_setup::{Credential, ProtectedSetup, Protection, SelectedOwner},
     runtime_ipc::{ResponseStatus, TypedRuntimeCommand},
     wallet_accounts::{AccountBinding, AccountContext},
     wallet_recovery_package::{
@@ -579,12 +579,24 @@ impl SavedCheckpoint {
     fn load() -> Self {
         let checkpoint: Self = read(Path::new("/inputs/s10-saved-checkpoint.json"));
         assert_eq!(checkpoint.schema, "cec-w10-saved-fullwallet-checkpoint-v1");
+        assert!(
+            checkpoint
+                .files
+                .keys()
+                .cloned()
+                .collect::<std::collections::BTreeSet<_>>()
+                == Self::original_files()
+        );
+        checkpoint.check();
+        checkpoint
+    }
+    fn original_files() -> std::collections::BTreeSet<String> {
         let plan = portable::saved_plan(&root().join("recovery").join(PACKAGE)).unwrap();
         let stem = format!(
             "recovery/portable-recovery-{}",
             hex::encode(plan.package_id())
         );
-        let required: std::collections::BTreeSet<_> = [
+        [
             format!("recovery/{PACKAGE}"),
             "recovery/intended".into(),
             "recovery/approval".into(),
@@ -598,7 +610,65 @@ impl SavedCheckpoint {
             "services.plan".into(),
         ]
         .into_iter()
+        .collect()
+    }
+    fn load_complete() -> Self {
+        let checkpoint: Self = read(Path::new("/inputs/s10-complete-set-checkpoint.json"));
+        assert_eq!(
+            checkpoint.schema,
+            "cec-w10-complete-saved-set-checkpoint-v1"
+        );
+        assert!(
+            checkpoint
+                .files
+                .keys()
+                .cloned()
+                .collect::<std::collections::BTreeSet<_>>()
+                == Self::complete_files()
+        );
+        checkpoint.check();
+        checkpoint
+    }
+    fn complete_files() -> std::collections::BTreeSet<String> {
+        let expected: RecoverySetExpectation = read(&root().join("recovery/set-expectation"));
+        let stem = format!(
+            "recovery/complete-recovery-{}",
+            hex::encode(expected.set_id)
+        );
+        let mut required = Self::original_files();
+        required.extend([
+            format!("recovery/{COMPANION}"),
+            format!("recovery/{OPENING}"),
+            "recovery/set-expectation".into(),
+            "recovery/expected-latest".into(),
+            format!("{stem}.plan"),
+            format!("{stem}.candidate"),
+            format!("{stem}.seal-attempt"),
+        ]);
+        required
+    }
+    fn destination_files() -> std::collections::BTreeSet<String> {
+        let mut required: std::collections::BTreeSet<String> = [
+            "c/recovered/custody-v1",
+            "c/vault/captured-master",
+            "c/vault/custody-v1",
+            "c/vault/catalog/lineage.enc",
+            "c/vault/catalog/catalog.enc",
+            "c/vault/catalog/writer.lock",
+            "c/vault/vault-v1/CURRENT",
+            "c/vault/vault-v1/LOCK",
+        ]
+        .into_iter()
+        .map(str::to_owned)
         .collect();
+        required.extend((0..8).map(|i| format!("c/vault/native-catalog-{i:016x}.enc")));
+        required
+    }
+    fn read_pre_fence() -> Self {
+        let checkpoint: Self = read(Path::new("/inputs/s10-pre-fence-checkpoint.json"));
+        assert_eq!(checkpoint.schema, "cec-w10-pre-fence-owner-checkpoint-v1");
+        let mut required = Self::complete_files();
+        required.extend(Self::destination_files());
         assert!(
             checkpoint
                 .files
@@ -607,8 +677,34 @@ impl SavedCheckpoint {
                 .collect::<std::collections::BTreeSet<_>>()
                 == required
         );
-        checkpoint.check();
         checkpoint
+    }
+    fn check_file(name: &str, expected: &SavedCheckpointFile) {
+        let empty_lock = matches!(
+            name,
+            "c/vault/catalog/writer.lock" | "c/vault/vault-v1/LOCK"
+        );
+        assert!((expected.length > 0 || empty_lock) && expected.length <= 16 * 1024 * 1024);
+        let path = root().join(name);
+        let bytes = crate::secret_store::read_private(&path, expected.length as usize).unwrap();
+        assert_eq!(
+            bytes.len() as u64,
+            expected.length,
+            "original checkpoint length changed: {name}"
+        );
+        assert_eq!(
+            hex::encode(Sha256::digest(&bytes)),
+            expected.sha256_hex,
+            "original checkpoint identity changed: {name}"
+        );
+    }
+    fn check_destination(&self) {
+        for (name, expected) in &self.files {
+            if name.starts_with("c/") {
+                Self::check_file(name, expected);
+            }
+        }
+        require_marker_only_destination();
     }
     fn check(&self) {
         let recovery_names: std::collections::BTreeSet<_> = self
@@ -629,21 +725,81 @@ impl SavedCheckpoint {
             "unexpected saved recovery continuation state"
         );
         for (name, expected) in &self.files {
-            assert!(expected.length > 0 && expected.length <= 16 * 1024 * 1024);
-            let path = root().join(name);
-            let bytes = crate::secret_store::read_private(&path, expected.length as usize).unwrap();
-            assert_eq!(
-                bytes.len() as u64,
-                expected.length,
-                "original checkpoint length changed: {name}"
-            );
-            assert_eq!(
-                hex::encode(Sha256::digest(&bytes)),
-                expected.sha256_hex,
-                "original checkpoint identity changed: {name}"
-            );
+            Self::check_file(name, expected);
+        }
+        if self.files.keys().any(|name| name.starts_with("c/")) {
+            require_marker_only_destination();
         }
     }
+}
+
+fn require_marker_only_destination() {
+    fn inventory(
+        directory: &Path,
+        files: &mut std::collections::BTreeSet<String>,
+        dirs: &mut std::collections::BTreeSet<String>,
+    ) {
+        let name = directory
+            .strip_prefix(root())
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_owned();
+        assert!(
+            fs::symlink_metadata(directory)
+                .unwrap()
+                .file_type()
+                .is_dir()
+        );
+        dirs.insert(name);
+        for entry in fs::read_dir(directory).unwrap() {
+            let entry = entry.unwrap();
+            let kind = entry.file_type().unwrap();
+            if kind.is_dir() {
+                inventory(&entry.path(), files, dirs);
+            } else {
+                assert!(
+                    kind.is_file(),
+                    "unexpected destination link or special file"
+                );
+                files.insert(
+                    entry
+                        .path()
+                        .strip_prefix(root())
+                        .unwrap()
+                        .to_str()
+                        .unwrap()
+                        .to_owned(),
+                );
+            }
+        }
+    }
+    let mut files = std::collections::BTreeSet::new();
+    let mut dirs = std::collections::BTreeSet::new();
+    inventory(&root().join("c"), &mut files, &mut dirs);
+    assert!(
+        files == SavedCheckpoint::destination_files(),
+        "unexpected pre-FENCE destination state"
+    );
+    let expected_dirs = [
+        "c",
+        "c/vault",
+        "c/vault/catalog",
+        "c/vault/vault-v1",
+        "c/recovered",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect::<std::collections::BTreeSet<_>>();
+    assert!(dirs == expected_dirs);
+    let id = cec_abci::local_custody::read_marker(&root().join("c/vault"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        cec_abci::local_custody::read_marker(Path::new(binding::RESTORED_OWNER_ROOT)).unwrap(),
+        Some(id)
+    );
+    assert!(Instant::now() < deadline());
 }
 fn require_saved_readback_boundary() {
     require_ready();
@@ -678,13 +834,12 @@ fn remove_stopped_coordinator_socket() {
     }
 }
 
-#[test]
-#[ignore = "exact original S10 saved-FullWallet stopped checkpoint and unexpired deadline required"]
-fn continue_saved_fullwallet_readback() {
-    let life = lifecycle();
-    require_saved_readback_boundary();
-    let checkpoint = SavedCheckpoint::load();
-    let fixture = recovered_fixture();
+/// Reopen only the retained original owner and saved kit. This helper cannot
+/// initialize, enroll, protect, capture or replace any financial identity.
+fn reopen_source_recovery(
+    life: &InheritedDesktopLifecycle,
+    fixture: &NativeFixture,
+) -> (SelectedOwner, Id, HardwareDescriptor) {
     let directory = root().join("a/vault");
     let id = cec_abci::local_custody::read_marker(&directory)
         .unwrap()
@@ -692,7 +847,7 @@ fn continue_saved_fullwallet_readback() {
     let local =
         ProtectedSetup::locked_hardware_descriptor(&directory, id, SOURCE_SLOT, false).unwrap();
     let auth = authenticate(
-        &life,
+        life,
         &local,
         "reopen the exact stopped source recovery custody",
     );
@@ -707,8 +862,18 @@ fn continue_saved_fullwallet_readback() {
     let selected = vault
         .recovery_custody(auth.credential(), &account, &request, &env)
         .unwrap();
-    drop(auth);
-    drop(vault);
+    (selected, id, local)
+}
+
+#[test]
+#[ignore = "exact original S10 saved-FullWallet stopped checkpoint and unexpired deadline required"]
+fn continue_saved_fullwallet_readback() {
+    let life = lifecycle();
+    require_saved_readback_boundary();
+    let checkpoint = SavedCheckpoint::load();
+    let fixture = recovered_fixture();
+    let directory = root().join("a/vault");
+    let (selected, id, local) = reopen_source_recovery(&life, &fixture);
     let intended: IntendedRecord = read(&root().join("recovery/intended"));
     let intended = intended.intended().unwrap();
     let approval: ApprovalRecord = read(&root().join("recovery/approval"));
@@ -735,6 +900,367 @@ fn continue_saved_fullwallet_readback() {
     );
 }
 
+fn require_complete_saved_set_boundary() {
+    require_ready();
+    assert_eq!(
+        std::env::var("CEC_W04_W05_S10_RESUME_COMPLETE_SET").as_deref(),
+        Ok("1")
+    );
+    assert!(fs::read_dir(root().join("c")).unwrap().next().is_none());
+    assert!(!Path::new(binding::RESTORED_OWNER_ROOT).exists());
+    assert!(Instant::now() < deadline());
+}
+
+#[test]
+#[ignore = "exact complete original S10 saved set, empty destination and original unexpired deadline required"]
+fn continue_complete_saved_set() {
+    let life = lifecycle();
+    require_complete_saved_set_boundary();
+    let checkpoint = SavedCheckpoint::load_complete();
+    let fixture = recovered_fixture();
+    let intended: IntendedRecord = read(&root().join("recovery/intended"));
+    let intended = intended.intended().unwrap();
+    let expected: RecoverySetExpectation = read(&root().join("recovery/set-expectation"));
+    let enrollment = a::Enrollment::authenticate(
+        &crate::secret_store::read_private(&root().join("recovery/enrollment"), a::MAX_FRAME)
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(expected.enrollment, enrollment.identity().unwrap());
+    assert_eq!(expected.root_binding, enrollment.root);
+    assert!(expected.scope == intended.catalog.scope);
+    let package = crate::secret_store::read_private(
+        &root().join("recovery").join(PACKAGE),
+        crate::wallet_recovery_package::MAX_CIPHERTEXT,
+    )
+    .unwrap();
+    let companion =
+        crate::secret_store::read_private(&root().join("recovery").join(COMPANION), 128 * 1024)
+            .unwrap();
+    RecoverySetEnvelope::inspect(
+        &root().join("recovery").join(OPENING),
+        &expected,
+        &package,
+        &companion,
+    )
+    .unwrap();
+    let (selected, _, _) = reopen_source_recovery(&life, &fixture);
+    assert!(selected.retained_recovery_trust().unwrap() == intended.accounts[0].trust);
+    remove_stopped_coordinator_socket();
+    let services = (
+        fixture.services(&selected),
+        fixture.history_service(&selected),
+    );
+    checkpoint.check();
+    require_complete_saved_set_boundary();
+    // The complete saved set already passed functional source readback. Only
+    // the original source-denied destination path resumes; nothing is exported.
+    let first = source_denied_peer(&fixture, false, &life);
+    let second = source_denied_peer(&fixture, true, &life);
+    assert_ne!(first, second);
+    let result: serde_json::Value = read(&root().join("c/s10-result"));
+    assert_eq!(result["new_payments"], 0);
+    assert_eq!(result["cold_process_openings"], 2);
+    assert_eq!(result["owner"], json!(intended.accounts[0].expected.owner));
+    drop(services);
+    drop(selected);
+    eprintln!(
+        "S10_PHASE_ORIGINAL_COMPLETE_SAVED_SET_CONTINUED original_checkpoint=true source_denied=true financial_reopen_quote=true new_payments=0"
+    );
+}
+
+#[test]
+#[ignore = "exact marker-only original OwnerCustody, saved set and original unexpired deadline required"]
+fn continue_pre_fence_owner() {
+    let life = lifecycle();
+    require_ready();
+    assert_eq!(
+        std::env::var("CEC_W04_W05_S10_RESUME_PRE_FENCE").as_deref(),
+        Ok("1")
+    );
+    let checkpoint = SavedCheckpoint::read_pre_fence();
+    checkpoint.check();
+    let fixture = recovered_fixture();
+    let intended: IntendedRecord = read(&root().join("recovery/intended"));
+    let intended = intended.intended().unwrap();
+    let (selected, _, _) = reopen_source_recovery(&life, &fixture);
+    assert!(selected.retained_recovery_trust().unwrap() == intended.accounts[0].trust);
+    remove_stopped_coordinator_socket();
+    let services = (
+        fixture.services(&selected),
+        fixture.history_service(&selected),
+    );
+    checkpoint.check();
+    let first = source_denied_peer(&fixture, false, &life);
+    let second = source_denied_peer(&fixture, true, &life);
+    assert_ne!(first, second);
+    let result: serde_json::Value = read(&root().join("c/s10-result"));
+    assert_eq!(result["new_payments"], 0);
+    assert_eq!(result["cold_process_openings"], 2);
+    assert_eq!(result["owner"], json!(intended.accounts[0].expected.owner));
+    drop(services);
+    drop(selected);
+    eprintln!(
+        "S10_PHASE_ORIGINAL_PRE_FENCE_OWNER_CONTINUED original_checkpoint=true original_operation=true source_denied=true financial_reopen_quote=true new_payments=0"
+    );
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum DiagnosticReceiptPhase {
+    DeliveryAttemptedUnknown,
+    ReplyObserved,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DiagnosticReceipt {
+    schema: String,
+    local_request_id: String,
+    request_sha256_hex: String,
+    phase: DiagnosticReceiptPhase,
+    response: crate::runtime_ipc::RuntimeResponse,
+}
+/// Hash bytes only; never open a wallet store, acquire financial authority or
+/// print private filenames/content. The owned runtime must already be stopped.
+fn diagnostic_destination_snapshot() -> BTreeMap<PathBuf, Id> {
+    fn visit(path: &Path, snapshot: &mut BTreeMap<PathBuf, Id>) {
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+        let meta = fs::symlink_metadata(path).unwrap();
+        if meta.is_dir() {
+            crate::pndr_owner_setup::private_directory(path).unwrap();
+            for entry in fs::read_dir(path).unwrap() {
+                visit(&entry.unwrap().path(), snapshot);
+            }
+        } else if meta.is_file() {
+            use std::io::Read;
+            let public_page = path.starts_with(root().join("c/recovered/public-pages"))
+                && matches!(meta.mode() & 0o7777, 0o400 | 0o444);
+            let mut file = if public_page {
+                assert_eq!(meta.uid(), unsafe { libc::geteuid() });
+                fs::OpenOptions::new()
+                    .read(true)
+                    .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                    .open(path)
+                    .unwrap()
+            } else {
+                crate::secret_store::open_private(path).unwrap()
+            };
+            let held = file.metadata().unwrap();
+            assert!(
+                held.is_file()
+                    && held.uid() == meta.uid()
+                    && held.dev() == meta.dev()
+                    && held.ino() == meta.ino()
+                    && held.mode() == meta.mode()
+            );
+            let mut hash = Sha256::new();
+            let mut bytes = zeroize::Zeroizing::new([0u8; 65536]);
+            loop {
+                let n = file.read(bytes.as_mut()).unwrap();
+                if n == 0 {
+                    break;
+                }
+                hash.update(&bytes[..n]);
+            }
+            snapshot.insert(path.to_owned(), hash.finalize().into());
+        } else {
+            use std::os::unix::fs::FileTypeExt;
+            // A stopped runtime may retain its endpoint inode. It is never
+            // connected or opened; retain only its kernel identity as evidence.
+            assert!(meta.file_type().is_socket() && path == root().join("c/owner-0.sock"));
+            assert_eq!(meta.uid(), unsafe { libc::geteuid() });
+            assert_eq!(meta.mode() & 0o7777, 0o600);
+            let mut hash = Sha256::new();
+            hash.update(b"CEC-S10-DIAGNOSTIC-STOPPED-SOCKET\0");
+            for value in [
+                meta.dev(),
+                meta.ino(),
+                meta.mode() as u64,
+                meta.uid() as u64,
+            ] {
+                hash.update(value.to_be_bytes());
+            }
+            snapshot.insert(path.to_owned(), hash.finalize().into());
+        }
+    }
+    let mut snapshot = BTreeMap::new();
+    visit(&root().join("c"), &mut snapshot);
+    snapshot
+}
+
+#[test]
+#[ignore = "one fresh local hardware assertion for read-only original receipt diagnosis; no financial run"]
+fn inspect_original_verify_contact_receipt() {
+    assert_eq!(
+        std::env::var("CEC_W04_W05_S10_LOCAL_AUDIT").as_deref(),
+        Ok("1")
+    );
+    assert_eq!(std::env::var("CEC_W04_W05_S10_READY").as_deref(), Ok("1"));
+    let before = diagnostic_destination_snapshot();
+    let directory = root().join("c/vault");
+    let id = cec_abci::local_custody::read_marker(&directory)
+        .unwrap()
+        .unwrap();
+    let descriptor =
+        ProtectedSetup::locked_hardware_descriptor(&directory, id, DESTINATION_SLOT, false)
+            .unwrap();
+    let state = Path::new(binding::RESTORED_OWNER_ROOT).join("client-0");
+    assert!(
+        fs::symlink_metadata(state.join("context.json"))
+            .unwrap()
+            .is_file()
+    );
+    let requests: Vec<_> = fs::read_dir(&state)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| {
+            path.file_name()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .ends_with(".request.json")
+        })
+        .collect();
+    assert_eq!(
+        requests.len(),
+        1,
+        "exactly one original retained request required"
+    );
+    let stem = requests[0]
+        .file_name()
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .strip_suffix(".request.json")
+        .unwrap();
+    assert!(
+        stem.len() == 32
+            && stem
+                .bytes()
+                .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+    );
+    for suffix in ["receipt.json", "delivery.lock"] {
+        assert!(
+            fs::symlink_metadata(state.join(format!("{stem}.{suffix}")))
+                .unwrap()
+                .is_file()
+        );
+    }
+    if std::env::var("CEC_W04_W05_S10_LOCAL_AUDIT_PREFLIGHT").as_deref() == Ok("1") {
+        assert!(
+            diagnostic_destination_snapshot() == before,
+            "read-only audit preflight changed destination bytes"
+        );
+        eprintln!("S10_LOCAL_RECEIPT_AUDIT_PREFLIGHT_PASS");
+        return;
+    }
+    let life = lifecycle();
+    let operation = base::random();
+    // This independent 120-second local factor bound authorizes diagnosis only.
+    // It neither replaces nor extends the expired financial fixture deadline.
+    let end = Instant::now() + hardware::MAX_OPERATION;
+    assert!(!life.revoked());
+    let mut terminal = fs::OpenOptions::new().write(true).open("/dev/tty").unwrap();
+    writeln!(terminal, "\nS10 read-only original receipt audit: assertion 1 of 1. Enter the selected key's existing PIN only at its hidden local prompt, then touch it.").unwrap();
+    terminal.flush().unwrap();
+    let material = wait_factor(
+        &life,
+        HardwareWorker::authenticate(descriptor, operation, end, hint()).unwrap(),
+    )
+    .unwrap();
+    let master = ProtectedMasterRecovery::open(
+        &directory,
+        id,
+        Credential::Hardware {
+            material: &material,
+            operation_id: operation,
+        },
+    )
+    .unwrap();
+    drop(material);
+    let records = master
+        .diagnostic_owner_records(OWNER_OPERATION, Path::new(binding::RESTORED_OWNER_ROOT))
+        .unwrap();
+    let socket = root().join("c/owner-0.sock");
+    // The existing encrypted context is required above. This constructor opens
+    // client DATA only and neither connects to nor starts the old socket.
+    let client =
+        crate::runtime_client::RuntimeClient::open_protected(&socket, &state, records.clone())
+            .unwrap();
+    let retained = client.load_retained_file(&requests[0]).unwrap();
+    let TypedRuntimeCommand::ContactPayment {
+        operation: original @ Command::VerifyContact { .. },
+    } = retained.command()
+    else {
+        panic!("original request is not VerifyContact")
+    };
+    let receipt_path = client.receipt_file(&retained).unwrap();
+    let ciphertext = crate::secret_store::read_private(
+        &receipt_path,
+        crate::runtime_client::RECORD_BYTES + crate::protected_records::OVERHEAD,
+    )
+    .unwrap();
+    let plaintext = records
+        .open(
+            &receipt_path,
+            crate::protected_records::RecordPurpose::RuntimeRecord,
+            &ciphertext,
+            crate::runtime_client::RECORD_BYTES,
+        )
+        .unwrap();
+    let receipt: DiagnosticReceipt = serde_json::from_slice(&plaintext)
+        .unwrap_or_else(|_| panic!("original receipt codec refused"));
+    assert!(receipt.schema == "cec-wallet-runtime-client-receipt-v1");
+    assert!(receipt.local_request_id == retained.local_request_id());
+    assert!(receipt.request_sha256_hex == retained.request_sha256_hex());
+    assert!(receipt.response.schema == crate::runtime_ipc::SCHEMA);
+    match receipt.phase {
+        DiagnosticReceiptPhase::DeliveryAttemptedUnknown => {
+            assert!(receipt.response.status == ResponseStatus::Unknown)
+        }
+        DiagnosticReceiptPhase::ReplyObserved => {
+            assert!(receipt.response.status != ResponseStatus::Unknown)
+        }
+    }
+    let kind = match receipt.response.contact_payment.as_ref() {
+        Some(Response::Contact { .. }) => {
+            assert!(
+                receipt
+                    .response
+                    .contact_payment
+                    .as_ref()
+                    .unwrap()
+                    .valid_for(original)
+            );
+            "contact"
+        }
+        Some(_) => "other_contact_response",
+        None if receipt.response.payload.is_none()
+            && receipt.response.received_spendability.is_none()
+            && receipt.response.staking.is_none()
+            && receipt.response.disclosure_preview.is_none()
+            && receipt.response.disclosure_export.is_none()
+            && receipt.response.control_preview.is_none()
+            && receipt.response.control_job.is_none()
+            && receipt.response.snapshot_preview.is_none()
+            && receipt.response.snapshot_job.is_none()
+            && receipt.response.swap.is_none() =>
+        {
+            "no_payload"
+        }
+        None => "other_runtime_response",
+    };
+    assert!(!life.revoked() && Instant::now() < end);
+    assert!(
+        diagnostic_destination_snapshot() == before,
+        "read-only audit changed destination bytes"
+    );
+    // Closed enums and a fixed response-kind vocabulary are the only projection.
+    eprintln!("S10_ORIGINAL_VERIFY_CONTACT {}", serde_json::to_string(&json!({
+        "status":receipt.response.status,"error_code":receipt.response.error_code,"response_kind":kind,
+    })).unwrap());
+}
+
 #[test]
 #[ignore = "fixed S10 source-denied hardware recovery peer"]
 fn source_denied_recovered_owner() {
@@ -758,6 +1284,12 @@ fn source_denied_recovered_owner() {
     assert!(expected.scope == intended.catalog.scope);
     let latest: serde_json::Value = read(&root().join("recovery/expected-latest"));
     let reopen = std::env::var("CEC_W04_W05_S10_REOPEN_OWNER").as_deref() == Ok("1");
+    let pre_fence = std::env::var("CEC_W04_W05_S10_PRE_FENCE_OWNER").as_deref() == Ok("1");
+    assert!(!(pre_fence && reopen));
+    if pre_fence {
+        let checkpoint = SavedCheckpoint::read_pre_fence();
+        checkpoint.check_destination();
+    }
     let opening = usize::from(reopen);
     let directory = root().join("c/vault");
     let package = root().join("recovery").join(PACKAGE);
@@ -771,7 +1303,7 @@ fn source_denied_recovered_owner() {
     };
     let mut reopened_master = None;
     let mut reopened_auth = None;
-    let (id, current, next) = if !reopen {
+    let (id, current, next) = if !reopen && !pre_fence {
         assert!(!directory.exists());
         let opening = catalog_opening(&life);
         let package_bytes = crate::secret_store::read_private(
@@ -875,7 +1407,11 @@ fn source_denied_recovered_owner() {
         let auth = authenticate(
             &life,
             &local,
-            "cold reopen destination-local Catalog custody",
+            if pre_fence {
+                "reopen retained pre-FENCE destination custody"
+            } else {
+                "cold reopen destination-local Catalog custody"
+            },
         );
         let (native, session) = opening
             .open_recovered(&directory, id, auth.credential(), endpoints())
@@ -888,6 +1424,13 @@ fn source_denied_recovered_owner() {
         assert!(next.command.action == allocation());
         assert_eq!(next.path.account_index, 1);
         assert_eq!(catalog.accounts().unwrap().len(), 2);
+        if pre_fence {
+            let change = current.decision().change().unwrap();
+            assert_eq!(change.kind, a::MUTATE);
+            assert_eq!(change.request, [0xa6; 32]);
+            assert_eq!(change.after.generation, next.generation);
+            assert_eq!(current.decision().records().len(), 3);
+        }
         drop(catalog);
         reopened_master = Some(master);
         reopened_auth = Some(auth);
@@ -1084,20 +1627,22 @@ fn source_denied_recovered_owner() {
                 .unwrap();
             let grant = wallet.approve(&session, &preview).unwrap();
             let response = client.deliver_once_authorized(&retained, &grant).unwrap();
-            assert!(matches!(
-                response.status,
-                ResponseStatus::Observed | ResponseStatus::Unknown
-            ));
-            loop {
-                if matches!(client.contact_payment(Command::Contact { root_hex: root_hex.clone() }), Ok(Response::Contact { contact }) if contact.root_hex == root_hex)
-                {
-                    break;
-                }
-                assert!(
-                    Instant::now() < deadline(),
-                    "original contact lookup expired"
+            // VerifyContact completes synchronously. An unresolved original
+            // attempt must preserve its request, receipt and delivery lock.
+            let completed = response.status == ResponseStatus::Observed
+                && matches!(&response.contact_payment, Some(Response::Contact { contact }) if contact.root_hex == root_hex);
+            if !completed {
+                let kind = match &response.contact_payment {
+                    Some(Response::Contact { .. }) => "contact",
+                    Some(_) => "other_contact_response",
+                    None => "no_contact_response",
+                };
+                eprintln!("S10_ORIGINAL_VERIFY_CONTACT_TERMINAL {}", serde_json::to_string(&json!({
+                    "status":response.status,"error_code":response.error_code,"response_kind":kind,
+                })).unwrap());
+                panic!(
+                    "original VerifyContact did not complete; original request and receipt retained"
                 );
-                std::thread::sleep(Duration::from_millis(250));
             }
         }
     }

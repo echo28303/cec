@@ -554,6 +554,26 @@ impl crate::native_hardware::HardwareReadback for DestinationReadback<'_> {
         )
     }
 }
+/// A fresh destination has no private Vault parent yet. The strict saved-file
+/// helper requires that parent to exist, so inspect directories first while
+/// preserving all existing private-path and leaf checks for continuation.
+fn saved_destination_exists(directory: &Path) -> Result<bool> {
+    crate::pndr_owner_setup::private_directory(
+        directory.parent().ok_or(WalletError::Permissions)?,
+    )?;
+    for path in [
+        directory.to_owned(),
+        directory.join(cec_abci::local_custody::VAULT_DIRECTORY),
+    ] {
+        match std::fs::symlink_metadata(&path) {
+            Ok(_) => crate::pndr_owner_setup::private_directory(&path)?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(_) => return Err(WalletError::Permissions),
+        }
+    }
+    let vault = directory.join(cec_abci::local_custody::VAULT_DIRECTORY);
+    Ok(files::exists(&vault.join("CANDIDATE"))? || files::exists(&vault.join("CURRENT"))?)
+}
 impl HardwareRecoveryDestination {
     pub fn authorization_preview(&self) -> &ActionPreview {
         &self.approval
@@ -600,10 +620,7 @@ impl HardwareRecoveryDestination {
                 deadline,
                 check: &check,
             };
-            let vault = self
-                .directory
-                .join(cec_abci::local_custody::VAULT_DIRECTORY);
-            if files::exists(&vault.join("CANDIDATE"))? || files::exists(&vault.join("CURRENT"))? {
+            if saved_destination_exists(&self.directory)? {
                 let enrollment =
                     Enrollment::authenticate(&self.continuity.enrollment).map_err(refused)?;
                 let recovery = SigningKey::from_bytes(
@@ -681,5 +698,50 @@ impl HardwareRecoveryDestination {
 impl Drop for HardwareRecoveryDestination {
     fn drop(&mut self) {
         self.gate.revoke();
+    }
+}
+
+#[cfg(test)]
+mod destination_path_tests {
+    use super::*;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    #[test]
+    fn fresh_destination_and_saved_custody_keep_strict_private_path_checks() {
+        struct Scratch(PathBuf);
+        impl Drop for Scratch {
+            fn drop(&mut self) {
+                std::fs::remove_dir_all(&self.0).unwrap();
+            }
+        }
+        let scratch = Scratch(std::env::temp_dir().join(format!(
+            "cec-s10-destination-{}-{}",
+            std::process::id(),
+            hex::encode(random().unwrap()),
+        )));
+        crate::secret_store::create_private_dir(&scratch.0).unwrap();
+        let directory = scratch.0.join("destination");
+        assert!(!saved_destination_exists(&directory).unwrap());
+        crate::pndr_owner_setup::new_directory(&directory).unwrap();
+        assert!(!saved_destination_exists(&directory).unwrap());
+        let vault = directory.join(cec_abci::local_custody::VAULT_DIRECTORY);
+        crate::pndr_owner_setup::new_directory(&vault).unwrap();
+        assert!(!saved_destination_exists(&directory).unwrap());
+        let current = vault.join("CURRENT");
+        files::publish_new(&current, b"saved-custody-presence-test").unwrap();
+        assert!(saved_destination_exists(&directory).unwrap());
+        std::fs::set_permissions(&current, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(saved_destination_exists(&directory).is_err());
+        std::fs::set_permissions(&current, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::remove_file(&current).unwrap();
+        symlink("absent", &current).unwrap();
+        assert!(saved_destination_exists(&directory).is_err());
+        std::fs::remove_file(&current).unwrap();
+        std::fs::remove_dir(&vault).unwrap();
+        symlink(&scratch.0, &vault).unwrap();
+        assert!(saved_destination_exists(&directory).is_err());
+        std::fs::remove_file(&vault).unwrap();
+        std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(saved_destination_exists(&directory).is_err());
     }
 }

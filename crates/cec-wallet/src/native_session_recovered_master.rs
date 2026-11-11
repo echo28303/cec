@@ -281,6 +281,10 @@ impl NativeOwnerRestore {
     ) -> Result<RecoveredOwner> {
         let selected = action.selected.take().ok_or(WalletError::RecoveryGuarded)?;
         let request = action.request.take().ok_or(WalletError::RecoveryGuarded)?;
+        let transition = self
+            .authority
+            .begin_configuration_transition(session)
+            .map_err(refused)?;
         let pending = master
             .prepare_owner(
                 selected,
@@ -292,6 +296,17 @@ impl NativeOwnerRestore {
             .inspect_err(|error| {
                 eprintln!("PNDR_RECOVERED_OWNER stage=PREPARE_CUSTODY class={error}")
             })?;
+        // First-use preparation durably adds the exact original owner custody
+        // to the master payload. Adopt its authenticated CURRENT only while the
+        // original interactive generation is still live; OS revocation wins.
+        self.authority
+            .commit_configuration_transition(
+                transition,
+                Sha256::digest(master.configuration_generation().to_le_bytes()).into(),
+                master.is_protected()?,
+                master.configuration_check()?,
+            )
+            .map_err(refused)?;
         self.authority.check_session(session).map_err(refused)?;
         let owner = pending.restore(request)?;
         // An admitted durable recovery can finish after an OS event, but its
