@@ -1143,6 +1143,41 @@ impl ApplicationGenesis {
             ObserverProfile::S08EmergencyRemoval,
         )
     }
+    /// Genesis-only inspection for the fixed closed operational-entry audit.
+    /// No RPC/history evidence verifier or runtime admission is attached.
+    pub(crate) fn audit_operational_entry(
+        helper: &Path,
+        engine_genesis: &Path,
+        expected_engine_sha256: Id,
+        expected_config_hash: Id,
+        artifacts: Arc<Artifacts>,
+        trusted: &InitializationTrust,
+        cancel: Arc<AtomicBool>,
+        deadline: Instant,
+    ) -> Result<Self, BootstrapError> {
+        let genesis = Self::load_nam_with_observer(
+            helper,
+            engine_genesis,
+            expected_engine_sha256,
+            expected_config_hash,
+            artifacts,
+            trusted,
+            cancel,
+            deadline,
+            ObserverProfile::S08OperationalEntry,
+        )?;
+        let descriptor = genesis.ledger.descriptor();
+        if !descriptor.dpos_operational_entry()
+            || descriptor.network_admission_allowed()
+            || descriptor.staking_config().is_none_or(|config| {
+                config.local_profile != cec_ledger::staking::operational_entry_profile()
+            })
+        {
+            return Err(BootstrapError::Contract);
+        }
+        Ok(genesis)
+    }
+
     /// Exact closed native application profile. The live evidence source is
     /// selected independently from the genesis bytes and bound to this loader.
     pub fn load_operational_entry(

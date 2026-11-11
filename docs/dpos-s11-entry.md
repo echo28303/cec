@@ -1,10 +1,12 @@
-# DPoS S11 entry: one offline authenticated NAM genesis audit
+# DPoS S11: offline authenticated genesis audits
 
 **S11-P1 implements this offline audit contract.** The owner selected its
 implementation in a new S11 session after S10-P3 construction. The
 [S10 handoff](dpos-s10-entry.md) and dated P3 report retain their original
 construction-only NOT_RUN scope. This command grants no public-network or signer
-activation. S11-P2 and S12 are not selected.
+activation. The subsequent owner instruction selects the separate
+[S11-P2 native-genesis consumer](#s11-p2-closed-native-genesis-audit) below.
+Stop before S11-P3 or S12.
 
 ## Outcome, source and ownership
 
@@ -278,5 +280,108 @@ catalog is required. Dated S10-P3 executable checks remain NOT_RUN; S11-P1 recor
 OPEN-10/20/21 remain open, L01 observation-only, Z1/Z2 UNRESOLVED; jail/unjail and
 Treasury payout remain disabled. Whole S07/S08/S09/S10 remain unqualified; no
 whole-S11 or testnet qualification follows automatically. S10-P3 stopped before
-S10-P4 or S11. The subsequent owner instruction selected only S11-P1; stop before
-S11-P2 or S12.
+S10-P4 or S11. The P1 instruction selected only S11-P1 and stopped before S11-P2. The separate
+P2 instruction below preserves that dated evidence.
+
+
+## S11-P2: closed native-genesis audit
+
+P2 adds one distinct read-only command for the existing closed S08
+operational-entry profile:
+
+```sh
+cec-abci-node --audit-dpos-native-genesis \
+  --genesis /absolute/public/engine-genesis.json \
+  --genesis-sha256 FULL_LOWERCASE_SHA256 \
+  --config-hash FULL_LOWERCASE_CONFIG_HASH \
+  --native-helper /absolute/verified/engine-observer \
+  --profile /absolute/independently-reviewed/public-profile
+```
+
+The switch and five values are required exactly once, in any order. Paths are
+nonempty and relative paths resolve against the invocation directory. Hashes are
+exact lowercase 32-byte hex. Unknown/positional/missing/duplicate options, P1's
+raw-NAM mode/options, create/inspect/replay/S07/guard modes, stores, identities,
+listen addresses, RPC, blocks/history and local authorization all refuse. There
+is no optional profile selection, trusted/self-pin/force or output-file option.
+Both parser and handler validate the mode; `execute` returns this audit before
+writer/application-service startup, including on failure. P1 remains separate.
+
+The private [consumer](../crates/cec-abci/src/native_genesis_audit.rs) calls the
+narrow [ApplicationGenesis factory](../crates/cec-abci/src/genesis.rs) with fixed
+`ObserverProfile::S08OperationalEntry`, cancellation and one normal absolute
+native deadline. The existing verifier owns pinned `--inspect-genesis`, native
+contract decoding, authenticated NAM/descriptor initialization, chain/config/
+height/time, exact roster/key/power and native raw binding checks. The factory
+requires the existing operational-entry descriptor/profile and closed admission;
+it attaches no RPC/history evidence verifier. Generic
+`NamProfileFiles::load_application(..., None)` is unchanged and refuses staking.
+No new NAM authentication, native JSON decoder, power calculation, policy or
+admission decision is added by the consumer.
+
+The unchanged profile loader supplies independent pins/material/lock checks.
+The fixed helper lock is
+[`abci-observer-s08-operational-entry-lock.json`](../artifacts/abci-observer-s08-operational-entry-lock.json),
+capability `cec-dpos-s08-operational-entry-v1`, executable SHA256
+`2f94330386657511e1bf07ecbbce17726f3cbf947db7161cc6b42dc4e179d878`.
+A source lock alone does not establish local executable availability.
+
+The typed compact report contains exactly these fields in declaration order:
+
+| Field | Authenticated source or meaning |
+| --- | --- |
+| `schema` | `cec-dpos-native-genesis-audit-v1` |
+| `status` | `AUTHENTICATED_CLOSED_DPOS_NATIVE_GENESIS` |
+| `engine_genesis_sha256_hex` | `ApplicationGenesis::engine_sha256()` after verification |
+| `context` | `chain_id`, `config_hash_hex`, `descriptor_id_hex`, `artifact_id_hex`, `bootstrap_hex`, `genesis_hex`, `proof_hex`, `policy_hex`, `local_profile_hex`, in that order |
+| `initial_height` | String `"1"`, required by the native loader |
+| `authority` | Exactly four rows from `ledger.staking().authority_at(1)` |
+
+Context uses ledger chain/config, the digest of authenticated descriptor bytes,
+its NAM artifact/context and its verified operational-entry staking profile.
+Each authority row contains exactly `pool_id_hex`, `consensus_key_hex`,
+`initial_power`, in that order. Preserve strictly increasing raw pool-ID order
+and exact power; unexpected count, order or duplicate refuses without sorting,
+truncation or reselection. Every identifier/key/digest is full lowercase 32-byte
+hex and each quantity is an unsigned decimal string. The serialized document is
+at most 65,536 bytes before one final LF. Complete serialization and bound checks
+precede stdout; write/flush errors are failures even after a partial write.
+No private keys/owners/entitlements/allocations/openings/proofs, paths or duplicate
+P1 totals/pool facts are exported. Initial authority is not current readiness,
+a committed height or finality.
+
+P2 inherits the native reader's existing semantics: the pinned helper reads
+bounded bytes and verifies SHA256; Rust rereads the pathname and verifies the
+binding, allocating before its binding size check. This is neither P1's
+same-descriptor/no-follow path nor an atomic snapshot or new race/rollback
+protection. The preserved native boundary requires successful exit/EOF and reaps
+its inspection child. The in-memory ApplicationGenesis/Ledger and one-shot
+inspection are necessary; no writer/custody or serving application is created.
+
+P2's 2026-11-11 result is **PASS at closed-profile native-genesis audit and focused
+offline scope**: four quick checks, one fresh genuine fixture preparation and
+the actual-node consumer check. The final consumer invocation passed in 41.64s:
+one success and eleven targeted refusals, with unchanged public inputs and reaped
+children. Success emitted exactly 1,729 compact JSON bytes plus LF, matching every
+authenticated fixture fact and all four associations. The initial consumer
+attempt failed a test's expected error label; exact-helper diagnosis established
+that key/profile refusals occur before a native contract is emitted. Corrected
+assertions passed using the same fixture; no verifier or trust rule changed.
+
+P1's six library tests and node-process NOT_RUN remain dated P1 evidence.
+P2 records its actual node invocation, fresh genuine owner-proof fixture,
+focused independently pinned refusals, DATA presentation checks, provenance,
+preserved failure and bounded review in support
+`reports/CEC-DPoS/S11-P2/SUMMARY.md`. Fixture pins are
+explicit test inputs, not operational distribution infrastructure. Existing
+profile-loader/native-lifecycle coverage is reused without repeating its matrix.
+No chain or timing override is required.
+
+Simplification: reuse the fixed verifier through one factory and one private
+projection, keeping the two report contracts distinct. Dependencies, lockfiles,
+profiles, trust/admission and economic rules remain unchanged. OPEN-22 gains only
+this initial native-binding evidence; OPEN-23 policy remains separate.
+OPEN-10/20/21 remain open, L01 observation-only, Z1/Z2 UNRESOLVED, jail/unjail and
+Treasury payout disabled. Whole S07–S11/testnet remain unqualified. No native
+network, signed replay, provider/wallet campaign, main merge or public activation
+is selected. Stop before S11-P3/S12.

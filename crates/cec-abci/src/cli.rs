@@ -20,6 +20,8 @@ pub type CliResult<T> = Result<T, Box<dyn std::error::Error>>;
 
 #[path = "genesis_audit.rs"]
 mod genesis_audit;
+#[path = "native_genesis_audit.rs"]
+mod native_genesis_audit;
 
 /// Current NAM material and independently selected initialization pins. This
 /// file belongs to the reviewed launch configuration, never to app-state.
@@ -202,6 +204,7 @@ impl NamProfileFiles {
 pub struct NodeOptions {
     values: BTreeMap<String, String>,
     audit_dpos_genesis: bool,
+    audit_dpos_native_genesis: bool,
     pub create: bool,
     pub inspect: bool,
     pub replay: bool,
@@ -216,6 +219,7 @@ impl NodeOptions {
         let mut result = Self {
             values: BTreeMap::new(),
             audit_dpos_genesis: false,
+            audit_dpos_native_genesis: false,
             create: false,
             inspect: false,
             replay: false,
@@ -227,6 +231,7 @@ impl NodeOptions {
         while let Some(key) = arguments.next() {
             let switch = match key.as_str() {
                 "--audit-dpos-genesis" => Some(&mut result.audit_dpos_genesis),
+                "--audit-dpos-native-genesis" => Some(&mut result.audit_dpos_native_genesis),
                 "--create" => Some(&mut result.create),
                 "--inspect" => Some(&mut result.inspect),
                 "--replay" => Some(&mut result.replay),
@@ -273,6 +278,39 @@ impl NodeOptions {
         Ok(result)
     }
     fn validate_modes(&self) -> CliResult<()> {
+        if self.audit_dpos_native_genesis {
+            if self.audit_dpos_genesis
+                || self.create
+                || self.inspect
+                || self.replay
+                || self.s07_client_observe
+                || self.s07_development
+                || self.create_client_guard
+                || self.recover_client_guard
+                || self.values.len() != 5
+                || self.values.keys().any(|key| {
+                    ![
+                        "--genesis",
+                        "--genesis-sha256",
+                        "--config-hash",
+                        "--native-helper",
+                        "--profile",
+                    ]
+                    .contains(&key.as_str())
+                })
+            {
+                return Err("native genesis audit accepts only its five required options".into());
+            }
+            for name in ["--genesis", "--native-helper", "--profile"] {
+                let value = self.value(name)?;
+                if value.is_empty() || value.starts_with("--") {
+                    return Err("native genesis audit requires nonempty option paths".into());
+                }
+            }
+            self.id("--genesis-sha256")?;
+            self.id("--config-hash")?;
+            return Ok(());
+        }
         if self.audit_dpos_genesis {
             if self.create
                 || self.inspect
@@ -526,6 +564,11 @@ impl NodeOptions {
     }
     pub fn execute(self) -> CliResult<()> {
         self.validate_modes()?;
+        if self.audit_dpos_native_genesis {
+            let profile = NamProfileFiles::load(self.path("--profile")?)?;
+            let report = self.audit_dpos_native_genesis(&profile)?;
+            return report.write_to(&mut std::io::stdout().lock());
+        }
         if self.audit_dpos_genesis {
             let profile = NamProfileFiles::load(self.path("--profile")?)?;
             let report = self.audit_dpos_genesis(&profile)?;
