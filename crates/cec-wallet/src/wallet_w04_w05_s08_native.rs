@@ -1,18 +1,18 @@
 //! Fresh live chain and protected native fixture inputs for W04/W05 S08.
 use crate::{
+    native_session::{NativeWallet, Session},
+    pndr_api::{ActivityItem, Command, FinancialState, PaymentLeg, Quote, Response},
     pndr_owner_runtime::{OwnerRuntimeConfig, PinnedFile, ServiceSettings},
     pndr_owner_setup::{CreateWallet, SetupEnvironment},
     pndr_recovery_kit::{KitTrust, TransportMode},
     protected_setup::{Credential, ProtectedSetup, Protection, SelectedOwner, SharedOwner},
-    native_session::{NativeWallet, Session},
-    pndr_api::{ActivityItem, Command, FinancialState, PaymentLeg, Quote, Response},
     runtime_client::{RetainedCommand, RuntimeClient},
     runtime_ipc::{ResponseStatus, TypedRuntimeCommand},
     wallet_accounts::{AccountBinding, AccountContext},
     wallet_w04_w05_s01b_native::{self as base, Role, ServiceProcess},
 };
 use cec_abci::genesis::ApplicationGenesis;
-use cec_core::{Id, cj, pndr_wallet_s08_binding as binding};
+use cec_core::{cj, pndr_wallet_s08_binding as binding, Id};
 use ed25519_dalek::SigningKey;
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -50,7 +50,9 @@ pub(crate) fn password(device: &str) -> Zeroizing<Vec<u8>> {
 pub(crate) fn vault(device: &str, password: &[u8]) -> ProtectedSetup {
     assert!(matches!(device, "a" | "b"));
     let path = root().join(device);
-    let id = cec_abci::local_custody::read_marker(&path).unwrap().unwrap();
+    let id = cec_abci::local_custody::read_marker(&path)
+        .unwrap()
+        .unwrap();
     ProtectedSetup::open(&path, id, credential(password)).unwrap()
 }
 
@@ -89,7 +91,9 @@ impl LiveFixture {
         assert_eq!(permit["schema_version"], binding::AUTHORIZATION_SCHEMA);
         let bound = binding::verify(&permit["pndr_binding"]).unwrap();
         assert_eq!(
-            fs::read(native.join("s08-dispatch-key")).unwrap().as_slice(),
+            fs::read(native.join("s08-dispatch-key"))
+                .unwrap()
+                .as_slice(),
             binding::dispatch_key(&permit["pndr_binding"]).unwrap(),
         );
         let roles = base::selected_roles(ROLES_SCHEMA);
@@ -104,7 +108,8 @@ impl LiveFixture {
         ] {
             assert_eq!(permit["native_artifacts"][field], roles[role].sha256_hex);
         }
-        assert_eq!(roles["provider"].path, roles["coordinator"].path);
+        // Signed request-file workers and the native coordinator/daemon host
+        // have independent immutable pins; the worker checks above own binding.
         let id = |name| -> Id {
             hex::decode(permit[name].as_str().unwrap())
                 .unwrap()
@@ -122,14 +127,20 @@ impl LiveFixture {
             &authorization,
         )
         .unwrap();
-        assert_eq!(genesis.ledger().staking().unwrap().config().epoch_blocks(), 5);
+        assert_eq!(
+            genesis.ledger().staking().unwrap().config().epoch_blocks(),
+            5
+        );
         let config = &permit["nodes"][0]["engine_config_path"];
         let config_path = Path::new(config.as_str().unwrap());
         assert_eq!(
             pin(config_path.to_path_buf()).sha256_hex,
             permit["nodes"][0]["engine_config_sha256_hex"],
         );
-        let release_address = permit["nodes"][0]["api_address"].as_str().unwrap().to_owned();
+        let release_address = permit["nodes"][0]["api_address"]
+            .as_str()
+            .unwrap()
+            .to_owned();
         let history_address = permit["nodes"][1]["api_address"].as_str().unwrap();
         let trust = profile.trust();
         let history_trust = root().join("history-trust");
@@ -144,7 +155,11 @@ impl LiveFixture {
             "history_helper_path":roles["helper"].path,"history_helper_sha256_hex":roles["helper"].sha256_hex,
             "binding":permit["pndr_binding"],
         });
-        crate::pndr_owner_restore::retain_exact(&history_trust, &serde_json::to_vec(&source).unwrap()).unwrap();
+        crate::pndr_owner_restore::retain_exact(
+            &history_trust,
+            &serde_json::to_vec(&source).unwrap(),
+        )
+        .unwrap();
         Self {
             genesis: Arc::new(genesis),
             roles,
@@ -166,7 +181,11 @@ impl LiveFixture {
         }
     }
 
-    pub(crate) fn initialize(&self, vault: &mut ProtectedSetup, password: &[u8]) -> (AccountBinding, CreateWallet, SelectedOwner) {
+    pub(crate) fn initialize(
+        &self,
+        vault: &mut ProtectedSetup,
+        password: &[u8],
+    ) -> (AccountBinding, CreateWallet, SelectedOwner) {
         let env = self.environment();
         let context = self.genesis.ledger().context();
         let request = CreateWallet {
@@ -184,25 +203,31 @@ impl LiveFixture {
                 profile: context.profile,
             },
         };
-        vault.initialize(credential(password), &account, &request, &env).unwrap();
-        let owner = vault.enroll(credential(password), &account, &request, &env).unwrap();
+        vault
+            .initialize(credential(password), &account, &request, &env)
+            .unwrap();
+        let owner = vault
+            .enroll(credential(password), &account, &request, &env)
+            .unwrap();
         (account, request, owner)
     }
 
     pub(crate) fn start_services(&self, selected: &SelectedOwner) -> ServiceProcess {
         let staging = root().join("w/p");
         crate::protected_worker::require_tmpfs(&staging).unwrap();
-        selected.with_service_bootstrap(|original, backend, receive, change, _owner| {
-            for (name, bytes) in [
-                ("original", original.as_slice()),
-                ("recovery-backend", backend.as_slice()),
-                ("receive-key.cipher", receive),
-                ("change-key.cipher", change),
-            ] {
-                crate::pndr_owner_restore::retain_exact(&staging.join(name), bytes)?;
-            }
-            Ok(())
-        }).unwrap();
+        selected
+            .with_service_bootstrap(|original, backend, receive, change, _owner| {
+                for (name, bytes) in [
+                    ("original", original.as_slice()),
+                    ("recovery-backend", backend.as_slice()),
+                    ("receive-key.cipher", receive),
+                    ("change-key.cipher", change),
+                ] {
+                    crate::pndr_owner_restore::retain_exact(&staging.join(name), bytes)?;
+                }
+                Ok(())
+            })
+            .unwrap();
         let mut plan = b"PNDRW08STAGE\x01".to_vec();
         plan.push(1);
         for path in [root(), &root().join("clock"), &self.roles["archive"].path] {
@@ -212,6 +237,44 @@ impl LiveFixture {
         plan.extend([1, 0]);
         let path = root().join("services.plan");
         crate::pndr_owner_restore::retain_exact(&path, &plan).unwrap();
+        // A stopped coordinator can leave its transport inode. Its durable
+        // publication journal remains untouched; only an exactly checked stale
+        // listener may be removed before the owned successor is spawned.
+        let socket = root().join("p/c.sock");
+        match fs::symlink_metadata(&socket) {
+            Ok(before) => {
+                use std::os::unix::fs::{FileTypeExt, MetadataExt};
+                assert!(before.file_type().is_socket());
+                assert_eq!(before.uid(), unsafe { libc::geteuid() });
+                assert_eq!(before.mode() & 0o7777, 0o600);
+                let error = std::os::unix::net::UnixStream::connect(&socket)
+                    .expect_err("existing live coordinator must not be replaced");
+                assert_eq!(error.kind(), std::io::ErrorKind::ConnectionRefused);
+                let after = fs::symlink_metadata(&socket).unwrap();
+                assert_eq!((before.dev(), before.ino()), (after.dev(), after.ino()));
+                let captures = root().join("runtime-captures");
+                if !captures.exists() {
+                    base::directory(&captures);
+                }
+                let disposition = captures.join(format!(
+                    "stale-coordinator-{}.json",
+                    hex::encode(&base::random()[..16])
+                ));
+                crate::pndr_owner_restore::retain_exact(
+                    &disposition,
+                    &serde_json::to_vec(&json!({"device":before.dev(),"inode":before.ino(),
+                        "uid":before.uid(),"mode":before.mode() & 0o7777,
+                        "observed":"ECONNREFUSED","disposition":"exact stale transport only"}))
+                        .unwrap(),
+                )
+                .unwrap();
+                let retained = fs::symlink_metadata(&socket).unwrap();
+                assert_eq!((before.dev(), before.ino()), (retained.dev(), retained.ino()));
+                fs::remove_file(&socket).unwrap();
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+            Err(error) => panic!("coordinator transport inspection: {error}"),
+        }
         let mut process = ServiceProcess::start_at(
             root(),
             &self.roles["coordinator"],
@@ -220,7 +283,10 @@ impl LiveFixture {
             selected,
             true,
         );
-        process.wait_path(&root().join("p/c.sock"), Instant::now() + Duration::from_secs(180));
+        process.wait_path(
+            &root().join("p/c.sock"),
+            Instant::now() + Duration::from_secs(180),
+        );
         process
     }
 
@@ -229,7 +295,9 @@ impl LiveFixture {
         crate::protected_worker::require_tmpfs(path.parent().unwrap()).unwrap();
         let writer = crate::secret_store::read_private(&path, 40).unwrap();
         assert_eq!(writer.len(), 40);
-        selected.retain(&selected.directory().join("writer-context"), &writer, 40).unwrap();
+        selected
+            .retain(&selected.directory().join("writer-context"), &writer, 40)
+            .unwrap();
     }
 
     pub(crate) fn settings(&self, selected: &SelectedOwner) -> ServiceSettings {
@@ -240,7 +308,12 @@ impl LiveFixture {
             receive.sha256_hex.clone(),
             json!({"enrollment":enrollment,"key_cipher":receive}),
         )]);
-        let funding = u64::from_be_bytes(fs::read(root().join("funding-origin")).unwrap().try_into().unwrap());
+        let funding = u64::from_be_bytes(
+            fs::read(root().join("funding-origin"))
+                .unwrap()
+                .try_into()
+                .unwrap(),
+        );
         serde_json::from_value(json!({"archive_codec":"dpos_i5_local_v1",
             "current_local_plan":pin(root().join("provider-setup-plan-p")),
             "endpoint_root":endpoint,"enrollment":pin(endpoint.join("enrollment")),
@@ -254,16 +327,28 @@ impl LiveFixture {
             "required_until":funding+cec_core::pndr_publication::S28Local::FUNDED_SECONDS-1})).unwrap()
     }
 
-    pub(crate) fn config(&self, selected: &SelectedOwner, card: &KitTrust, socket: &Path) -> OwnerRuntimeConfig {
+    pub(crate) fn config(
+        &self,
+        selected: &SelectedOwner,
+        card: &KitTrust,
+        socket: &Path,
+    ) -> OwnerRuntimeConfig {
         let owner = selected.directory();
         self.owner_config(owner, card, socket, self.settings(selected), None)
     }
 
-    pub(crate) fn restored_config(&self, selected: &SharedOwner, card: &KitTrust, socket: &Path) -> OwnerRuntimeConfig {
+    pub(crate) fn restored_config(
+        &self,
+        selected: &SharedOwner,
+        card: &KitTrust,
+        socket: &Path,
+    ) -> OwnerRuntimeConfig {
         let report = selected.report();
         let endpoint = root().join("p");
         let inputs = &report.original_inputs;
-        let receive = selected.pin(&inputs.join("receive-key-cipher"), 65536).unwrap();
+        let receive = selected
+            .pin(&inputs.join("receive-key-cipher"), 65536)
+            .unwrap();
         let recipients = BTreeMap::from([(
             receive.sha256_hex.clone(),
             json!({"enrollment":pin(endpoint.join("own-receive-enrollment")),"key_cipher":receive}),
@@ -294,9 +379,18 @@ impl LiveFixture {
     ) -> OwnerRuntimeConfig {
         let context = self.genesis.ledger().context();
         let (wallet, keyring, history, public_pages) = match restored {
-            Some(report) => (report.indexed_wallet.parent().unwrap().to_path_buf(), report.keyring.clone(),
-                report.history_cache.clone(), report.public_pages.clone()),
-            None => (owner.join("wallet"), owner.join("keyring"), self.history.clone(), owner.join("public-pages")),
+            Some(report) => (
+                report.indexed_wallet.parent().unwrap().to_path_buf(),
+                report.keyring.clone(),
+                report.history_cache.clone(),
+                report.public_pages.clone(),
+            ),
+            None => (
+                owner.join("wallet"),
+                owner.join("keyring"),
+                self.history.clone(),
+                owner.join("public-pages"),
+            ),
         };
         serde_json::from_value(json!({"schema":crate::pndr_owner_runtime::SCHEMA,"owner_root":owner,"wallet_directory":wallet,
             "keyring_directory":keyring,"socket":socket,"open_mode":"published",
@@ -324,42 +418,71 @@ pub(crate) fn verify_recipient(
     deadline: Instant,
 ) {
     let root_hex = hex::encode(root);
-    let retained = client.retain(TypedRuntimeCommand::ContactPayment {
-        operation: Command::VerifyContact {
-            root_hex: root_hex.clone(),
-            label: "Original shared account".into(),
-            history_b64: vec![cec_api::encode(raw)],
-        },
-    }).unwrap();
+    if let Ok(Response::Contact { contact }) = client.contact_payment(Command::Contact {
+        root_hex: root_hex.clone(),
+    }) {
+        assert_eq!(contact.root_hex, root_hex);
+        return;
+    }
+    let retained = client
+        .retain(TypedRuntimeCommand::ContactPayment {
+            operation: Command::VerifyContact {
+                root_hex: root_hex.clone(),
+                label: "Original shared account".into(),
+                history_b64: vec![cec_api::encode(raw)],
+            },
+        })
+        .unwrap();
     let preview = native.preview_command(session, retained.command()).unwrap();
     let approval = native.approve(session, &preview).unwrap();
-    let response = client.deliver_once_authorized(&retained, &approval).unwrap();
+    let response = client
+        .deliver_once_authorized(&retained, &approval)
+        .unwrap();
     if response.status == ResponseStatus::Observed {
-        assert!(matches!(response.contact_payment, Some(Response::Contact { contact }) if contact.root_hex == root_hex));
+        assert!(
+            matches!(response.contact_payment, Some(Response::Contact { contact }) if contact.root_hex == root_hex)
+        );
         return;
     }
     assert!(response.status == ResponseStatus::Unknown);
+    let mut last_observation = None;
     loop {
-        assert!(Instant::now() < deadline, "original contact remained uncertain");
-        if let Ok(Response::Contact { contact }) = client.contact_payment(Command::Contact { root_hex: root_hex.clone() }) {
-            assert_eq!(contact.root_hex, root_hex);
-            return;
+        assert!(
+            Instant::now() < deadline,
+            "original contact remained uncertain"
+        );
+        let observation = match client.contact_payment(Command::Contact {
+            root_hex: root_hex.clone(),
+        }) {
+            Ok(Response::Contact { contact }) => {
+                assert_eq!(contact.root_hex, root_hex);
+                return;
+            }
+            Ok(_) => "unexpected_response".to_owned(),
+            Err(error) => error.to_string(),
+        };
+        if last_observation.as_ref() != Some(&observation) {
+            eprintln!("S08_CONTACT_LOOKUP result={observation}");
+            last_observation = Some(observation);
         }
         std::thread::sleep(Duration::from_millis(250));
     }
 }
 
 pub(crate) fn quote(client: &RuntimeClient, recipient: Id, amount: u64) -> Quote {
-    let Response::Quote { quote } = client.contact_payment(Command::Quote {
-        legs: vec![PaymentLeg {
-            root_hex: hex::encode(recipient),
-            asset_hex: hex::encode(cec_nam::note::NATIVE),
-            amount,
-        }],
-        fee: 1,
-        memo: "S08 shared-account payment".into(),
-        request_id: None,
-    }).unwrap() else {
+    let Response::Quote { quote } = client
+        .contact_payment(Command::Quote {
+            legs: vec![PaymentLeg {
+                root_hex: hex::encode(recipient),
+                asset_hex: hex::encode(cec_nam::note::NATIVE),
+                amount,
+            }],
+            fee: 1,
+            memo: "S08 shared-account payment".into(),
+            request_id: None,
+        })
+        .unwrap()
+    else {
         panic!("ordinary quote required");
     };
     assert!(quote.valid());
@@ -379,15 +502,64 @@ pub(crate) fn payment(
     deadline: Instant,
 ) -> Payment {
     let command_id = client.new_contact_command_id().unwrap();
-    let retained = client.retain_contact_confirmation(command_id.clone(), terms.clone()).unwrap();
+    let retained = client
+        .retain_contact_confirmation(command_id.clone(), terms.clone())
+        .unwrap();
     let preview = native.preview_command(session, retained.command()).unwrap();
     let approval = native.approve(session, &preview).unwrap();
-    let attempted = client.deliver_once_authorized(&retained, &approval).unwrap();
-    assert!(matches!(attempted.status, ResponseStatus::Accepted | ResponseStatus::Deferred | ResponseStatus::Unknown));
+    let attempted = client
+        .deliver_once_authorized(&retained, &approval)
+        .unwrap();
+    assert!(matches!(
+        attempted.status,
+        ResponseStatus::Accepted | ResponseStatus::Deferred | ResponseStatus::Unknown
+    ));
+    wait_payment(native, session, client, retained, deadline)
+}
+
+pub(crate) fn wait_payment(
+    native: &NativeWallet,
+    session: &Session,
+    client: &RuntimeClient,
+    retained: RetainedCommand,
+    deadline: Instant,
+) -> Payment {
+    let TypedRuntimeCommand::ContactPayment {
+        operation: Command::Confirm {
+            command_id,
+            quote: terms,
+        },
+    } = retained.command()
+    else {
+        panic!("S08 original Confirm required");
+    };
+    let command_id = command_id.clone();
+    let terms = terms.clone();
     let mut next_sync = Instant::now();
+    let mut last_observation = None;
     loop {
-        assert!(Instant::now() < deadline, "original payment did not settle in its deadline");
-        if let Ok(response) = client.query_original(&retained) {
+        assert!(
+            Instant::now() < deadline,
+            "original payment did not settle in its deadline"
+        );
+        let observed = client.query_original(&retained);
+        let observation = match &observed {
+            Ok(response) => match &response.contact_payment {
+                Some(Response::Operation { operation }) => {
+                    serde_json::to_string(&operation.financial).unwrap()
+                }
+                _ => format!(
+                    "response_{}",
+                    serde_json::to_string(&response.status).unwrap()
+                ),
+            },
+            Err(error) => error.to_string(),
+        };
+        if last_observation.as_ref() != Some(&observation) {
+            eprintln!("S08_PAYMENT original_observation={observation}");
+            last_observation = Some(observation);
+        }
+        if let Ok(response) = observed {
             if let Some(Response::Operation { operation }) = response.contact_payment {
                 assert_eq!(operation.command_id.as_deref(), Some(command_id.as_str()));
                 assert!(operation.legs == terms.payments());
@@ -395,8 +567,14 @@ pub(crate) fn payment(
                 assert!(operation.financial != FinancialState::RetiredUncollected);
                 if operation.financial == FinancialState::VerifiedFinal {
                     let tx = operation.transaction_id_hex.as_ref().unwrap();
-                    if client.received_spendability(tx).is_ok_and(|observed| observed.spendable()) {
-                        return Payment { retained, settled: operation };
+                    if client
+                        .received_spendability(tx)
+                        .is_ok_and(|observed| observed.spendable())
+                    {
+                        return Payment {
+                            retained,
+                            settled: operation,
+                        };
                     }
                 }
             }
@@ -406,7 +584,10 @@ pub(crate) fn payment(
             let preview = native.preview_command(session, sync.command()).unwrap();
             let approval = native.approve(session, &preview).unwrap();
             let response = client.deliver_once_authorized(&sync, &approval).unwrap();
-            assert!(matches!(response.status, ResponseStatus::Accepted | ResponseStatus::Deferred | ResponseStatus::Unknown));
+            assert!(matches!(
+                response.status,
+                ResponseStatus::Accepted | ResponseStatus::Deferred | ResponseStatus::Unknown
+            ));
             next_sync = Instant::now() + Duration::from_secs(12);
         }
         std::thread::sleep(Duration::from_millis(500));
@@ -421,22 +602,39 @@ fn provision_identities() {
     for (device, label) in [("a", "alice"), ("b", "bob")] {
         let password = password(device);
         let account = ProtectedSetup::create(
-            &root().join(device), base::random(), Protection::Password { slot: SLOT, password: &password },
-            base::random(), base::random(), label,
-        ).unwrap();
-        owners.insert(label.into(), json!(hex::encode(account.public_owner().unwrap())));
+            &root().join(device),
+            base::random(),
+            Protection::Password {
+                slot: SLOT,
+                password: &password,
+            },
+            base::random(),
+            base::random(),
+            label,
+        )
+        .unwrap();
+        owners.insert(
+            label.into(),
+            json!(hex::encode(account.public_owner().unwrap())),
+        );
     }
     for label in ["carol", "dave", "reserve"] {
         let seed = Zeroizing::new(base::random());
-        owners.insert(label.into(), json!(hex::encode(crate::nam_owner_from_seed(&seed).unwrap())));
+        owners.insert(
+            label.into(),
+            json!(hex::encode(crate::nam_owner_from_seed(&seed).unwrap())),
+        );
     }
     let dispatch = Zeroizing::new(base::random());
     base::write(Path::new("/inputs/dispatch"), &*dispatch);
-    base::save(&root().join("identities.json"), &json!({
-        "owners":owners,
-        "admission":hex::encode(crate::dpos_genesis::s08_admission_key(Path::new("/inputs/genesis")).unwrap()),
-        "dispatch":hex::encode(SigningKey::from_bytes(&dispatch).verifying_key().to_bytes()),
-    }));
+    base::save(
+        &root().join("identities.json"),
+        &json!({
+            "owners":owners,
+            "admission":hex::encode(crate::dpos_genesis::s08_admission_key(Path::new("/inputs/genesis")).unwrap()),
+            "dispatch":hex::encode(SigningKey::from_bytes(&dispatch).verifying_key().to_bytes()),
+        }),
+    );
 }
 
 #[path = "wallet_w04_w05_s08_journey.rs"]

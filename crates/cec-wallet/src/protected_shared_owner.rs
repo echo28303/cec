@@ -102,8 +102,9 @@ impl ProtectedSetup {
         expected: &SelectedSpendingExpected,
         checker: &OfflineChecker,
         operation: Id,
+        predecessor_generation: u64,
     ) -> Result<PendingSharedOwner> {
-        if operation == [0; 32] {
+        if operation == [0; 32] || predecessor_generation == 0 {
             return Err(WalletError::RecoveryGuarded);
         }
         let imported = self.reopen_imported_spending(current, expected, checker)?;
@@ -146,6 +147,7 @@ impl ProtectedSetup {
             &binding.epoch_key,
             inputs,
             profile::IMPORT_ROOT,
+            predecessor_generation,
         )
     }
 }
@@ -156,9 +158,14 @@ impl SelectedOwner {
         request: &OwnerRestoreRequest,
         card: &Path,
         operation: Id,
+        predecessor_generation: u64,
     ) -> Result<PendingSharedOwner> {
+        let destination =
+            profile::operation_destination(profile::RETURN_ROOT, operation, predecessor_generation)
+                .map_err(|_| WalletError::RecoveryGuarded)?;
         if self.directory != Path::new(profile::OWNER_ROOT)
-            || request.destination != Path::new(profile::RETURN_ROOT)
+            || (request.destination != Path::new(profile::RETURN_ROOT)
+                && request.destination != destination)
             || self.restored.is_some()
         {
             return Err(WalletError::RecoveryGuarded);
@@ -185,6 +192,7 @@ impl SelectedOwner {
             &self.cache_key,
             inputs,
             profile::RETURN_ROOT,
+            predecessor_generation,
         )
     }
 }
@@ -200,7 +208,8 @@ pub(crate) struct PendingSharedOwner {
     wrapping: x25519::Identity,
     record_key: Zeroizing<Id>,
     inputs: ProtectedKitInputs,
-    directory: &'static Path,
+    directory: PathBuf,
+    predecessor_generation: u64,
 }
 
 impl PendingSharedOwner {
@@ -215,6 +224,7 @@ impl PendingSharedOwner {
         local_key: &Id,
         inputs: ProtectedKitInputs,
         directory: &'static str,
+        predecessor_generation: u64,
     ) -> Result<Self> {
         if [operation, binding, vault, association].contains(&[0; 32]) {
             return Err(WalletError::RecoveryGuarded);
@@ -236,12 +246,22 @@ impl PendingSharedOwner {
             wrapping,
             record_key,
             inputs,
-            directory: Path::new(directory),
+            directory: profile::operation_destination(directory, operation, predecessor_generation)
+                .map_err(|_| WalletError::RecoveryGuarded)?,
+            predecessor_generation,
         })
     }
 
     pub(crate) fn binding(&self) -> Id {
         self.binding
+    }
+
+    pub(crate) fn directory(&self) -> &Path {
+        &self.directory
+    }
+
+    pub(crate) fn predecessor_generation(&self) -> u64 {
+        self.predecessor_generation
     }
 
     pub(crate) fn operation(&self) -> Id {
@@ -257,6 +277,7 @@ impl PendingSharedOwner {
         if request.destination != self.directory
             || request.kit.trust != self.trust
             || decision.request.operation != self.operation
+            || decision.request.generation != self.predecessor_generation
             || decision.request.destination != exact_destination_commitment
         {
             return Err(WalletError::RecoveryGuarded);
@@ -277,12 +298,12 @@ impl PendingSharedOwner {
         let mut epoch = [0; 40];
         epoch[..8].copy_from_slice(&(decision.request.generation + 1).to_be_bytes());
         epoch[8..].copy_from_slice(&decision.request.next_session);
-        match fs::symlink_metadata(self.directory) {
-            Ok(_) => require_marker(self.directory, self.vault)?,
+        match fs::symlink_metadata(&self.directory) {
+            Ok(_) => require_marker(&self.directory, self.vault)?,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 fs::DirBuilder::new()
                     .mode(0o700)
-                    .create(self.directory)
+                    .create(&self.directory)
                     .map_err(|_| WalletError::Io)?;
                 write_metadata(
                     &self.directory.join(MARKER),
@@ -300,7 +321,7 @@ impl PendingSharedOwner {
             self.vault,
             self.association,
             context,
-            self.directory,
+            &self.directory,
         )
         .map_err(|_| WalletError::RecoveryGuarded)?;
         let backend_bytes = Zeroizing::new(crate::secret_store::read_private(
@@ -312,7 +333,7 @@ impl PendingSharedOwner {
         let certificate: Id = Sha256::digest(decision.certificate).into();
         let clock = request.clock.clone();
         let path = self.directory.join(READY);
-        let completed = if crate::pndr_owner_restore::shared_restore_finished(self.directory)? {
+        let completed = if crate::pndr_owner_restore::shared_restore_finished(&self.directory)? {
             read_record(&records, &path, MAX_READY)?
         } else {
             None
@@ -328,7 +349,7 @@ impl PendingSharedOwner {
             {
                 return Err(WalletError::RecoveryGuarded);
             }
-            retained.report(self.directory, &epoch)?
+            retained.report(&self.directory, &epoch)?
         } else {
             crate::pndr_owner_restore::restore_shared_destination(
                 request,
@@ -339,7 +360,7 @@ impl PendingSharedOwner {
                 decision,
                 &mut |store| check_store(store, &self.leaf, &self.trust),
                 &mut |report| {
-                    retain_runtime_lock(self.directory, &records)?;
+                    retain_runtime_lock(&self.directory, &records)?;
                     let bytes = serde_json::to_vec(&SharedSelection {
                         operation: self.operation,
                         binding: self.binding,

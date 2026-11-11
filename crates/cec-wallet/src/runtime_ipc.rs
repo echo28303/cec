@@ -45,7 +45,9 @@ fn command_reply_waits(command: &TypedRuntimeCommand) -> (Duration, Duration) {
     }
     let extended = matches!(
         command,
-        TypedRuntimeCommand::Status | TypedRuntimeCommand::CommandStatus { .. }
+        TypedRuntimeCommand::Status
+            | TypedRuntimeCommand::CommandStatus { .. }
+            | TypedRuntimeCommand::ReceivedSpendability { .. }
     );
     #[cfg(feature = "pndr-send-candidate")]
     let extended = extended
@@ -65,7 +67,8 @@ fn command_reply_waits(command: &TypedRuntimeCommand) -> (Duration, Duration) {
         || matches!(
             command,
             TypedRuntimeCommand::ContactPayment {
-                operation: crate::pndr_api::Command::Discover { .. }
+                operation: crate::pndr_api::Command::Contact { .. }
+                    | crate::pndr_api::Command::Discover { .. }
                     | crate::pndr_api::Command::Quote { .. }
                     | crate::pndr_api::Command::Estimate { .. }
                     | crate::pndr_api::Command::EstimateSupply { .. }
@@ -1720,6 +1723,12 @@ mod tests {
             command_reply_waits(&send()),
             (Duration::from_secs(30), Duration::from_secs(62))
         );
+        assert_eq!(
+            command_reply_waits(&TypedRuntimeCommand::ReceivedSpendability {
+                tx_id_hex: "aa".repeat(32),
+            }),
+            (Duration::from_secs(30), Duration::from_secs(62))
+        );
         for command in [
             TypedRuntimeCommand::Stop,
             TypedRuntimeCommand::Sync,
@@ -1742,6 +1751,9 @@ mod tests {
                 amount: 1,
             };
             for operation in [
+                Command::Contact {
+                    root_hex: "11".repeat(32),
+                },
                 Command::Discover { limit: 1 },
                 Command::Query {
                     command_id: "01".repeat(16),
@@ -1784,9 +1796,6 @@ mod tests {
                 service_allowance: ServiceAllowance::Covered,
             };
             for operation in [
-                Command::Contact {
-                    root_hex: "11".repeat(32),
-                },
                 Command::Confirm {
                     command_id: "01".repeat(16),
                     quote: quote.clone(),

@@ -36,7 +36,7 @@ pub const S06_ROOTS: [&str; 2] = [
 pub const WALLET_W04_W05_S01B_ROOT: &str =
     "/media/echo/WD4TB1/privacy_coin/cec_subagents/wallet-w04-w05/cec/.local/w04-w05-s01b-native";
 pub const WALLET_W04_W05_S08_ROOT: &str =
-    "/media/echo/WD4TB1/privacy_coin/cec_subagents/wallet-w04-w05/cec/.local/w08r2";
+    "/media/echo/WD4TB1/privacy_coin/cec_subagents/wallet-w04-w05/cec/.local/w08r6";
 /// Finite W03 S03 native account integration scopes; no wildcard enrollment.
 pub const WALLET_W03_S03_ROOTS: [&str; 2] = [
     "/media/echo/WD4TB1/privacy_coin/cec_subagents/wallet-w03/cec/.local/w03-s03/r1",

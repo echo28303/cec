@@ -2527,24 +2527,6 @@ impl PndrOwnerBackend {
                 Ok(response)
             }
             TypedRuntimeCommand::Sync => {
-                if self.inflight.is_none()
-                    && !self.staking_busy()
-                    && self.discovery_allowed()
-                    && self.services.genesis().ledger().descriptor().local_pndr_authorization()
-                        .is_some_and(|permit| {
-                            permit.manifest()["schema_version"]
-                                == cec_core::pndr_wallet_s08_binding::AUTHORIZATION_SCHEMA
-                        })
-                {
-                    self.services.refresh_shared_account_history(
-                        &mut self.wallet,
-                        &mut self.view,
-                        history_observation_deadline(
-                            self.config.observation_deadline,
-                            Instant::now(),
-                        )?,
-                    )?;
-                }
                 self.queue_discovery();
                 Ok(RuntimeResponse::new(ResponseStatus::Accepted))
             }
@@ -5318,7 +5300,29 @@ impl Backend for PndrOwnerBackend {
                     {
                         return Err(WalletError::Limit);
                     }
-                    if let Some(height) = self.config.history_target {
+                    // Sync owns queued discovery even when another lane was
+                    // busy at admission. Refresh here, after that worker completes,
+                    // so the same turn imports against authenticated live history.
+                    let shared_history = self
+                        .services
+                        .genesis()
+                        .ledger()
+                        .descriptor()
+                        .local_pndr_authorization()
+                        .is_some_and(|permit| {
+                            permit.manifest()["schema_version"]
+                                == cec_core::pndr_wallet_s08_binding::AUTHORIZATION_SCHEMA
+                        });
+                    if shared_history {
+                        self.services.refresh_shared_account_history(
+                            &mut self.wallet,
+                            &mut self.view,
+                            history_observation_deadline(
+                                self.config.observation_deadline,
+                                Instant::now(),
+                            )?,
+                        )?;
+                    } else if let Some(height) = self.config.history_target {
                         self.services.advance_history(
                             &mut self.wallet,
                             &mut self.view,

@@ -383,6 +383,22 @@ impl NativeWallet {
             return Err(WalletError::RecoveryGuarded);
         }
         let records = self.runtime_records(session)?;
+        #[cfg(feature = "pndr-local-network-candidate")]
+        let shared_state;
+        #[cfg(feature = "pndr-local-network-candidate")]
+        let state = if self.shared_writer.is_some() {
+            shared_state = records.root().join("runtime-client");
+            match std::fs::symlink_metadata(&shared_state) {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    crate::secret_store::create_private_dir(&shared_state)?;
+                }
+                Err(_) => return Err(WalletError::Io),
+                Ok(_) => crate::secret_store::private_dir(&shared_state)?,
+            }
+            shared_state.as_path()
+        } else {
+            state
+        };
         RuntimeClient::open_protected_managed(
             socket,
             state,
@@ -415,15 +431,8 @@ impl NativeWallet {
             return Err(WalletError::RecoveryGuarded);
         }
         #[cfg(feature = "pndr-local-network-candidate")]
-        if let Some(shared) = &mut self.shared_writer {
-            self.authority.check_session(session).map_err(refused)?;
-            let handle = shared.start(config, deadline, &self.authority, session)?;
-            if self.authority.check_session(session).is_err() {
-                let _ = handle.stop();
-                return Err(WalletError::RecoveryGuarded);
-            }
-            self.runtime = Some(handle);
-            return Ok(());
+        if self.shared_writer.is_some() {
+            return self.start_shared(session, deadline);
         }
         self.start_selected(session, config, deadline)
     }

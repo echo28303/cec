@@ -33,6 +33,15 @@ fn require(ok: bool) -> Result<()> {
     }
 }
 
+fn start_stage<T>(name: &'static str, outcome: Result<T>) -> Result<T> {
+    outcome.inspect_err(|error| {
+        #[cfg(test)]
+        eprintln!("S08_SHARED_START stage={name} class={error}");
+        #[cfg(not(test))]
+        let _ = (name, error);
+    })
+}
+
 fn digest(domain: &[u8], fields: &[&[u8]]) -> Id {
     let mut h = Sha256::new();
     h.update(domain);
@@ -202,7 +211,7 @@ fn decode_incoming(raw: &[u8]) -> Result<(u64, Id)> {
     Ok((generation, operation))
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Relationship {
     identity: ImportedIdentity,
@@ -242,6 +251,13 @@ impl Relationship {
             imported: imported.custody,
             coordinator,
         })
+    }
+
+    pub(crate) fn reopen(endpoint: &Endpoint) -> Result<Self> {
+        let bytes = endpoint.read(&endpoint.directory()?.join("relationship"), RELATION_BYTES)?;
+        let relationship: Self = serde_json::from_slice(&bytes).map_err(refused)?;
+        relationship.enrolled(endpoint)?;
+        Ok(relationship)
     }
 
     fn bytes(&self) -> Result<Vec<u8>> {
@@ -359,6 +375,32 @@ impl NativeWallet {
         Ok(())
     }
 
+    pub(crate) fn start_shared(&mut self, session: &Session, deadline: Instant) -> Result<()> {
+        start_stage(
+            "SESSION_INITIAL",
+            self.authority.check_session(session).map_err(refused),
+        )?;
+        start_stage(
+            "START_CONDITIONS",
+            require(!self.recovered && !self.recovery_only && self.runtime.is_none()),
+        )?;
+        let shared = self
+            .shared_writer
+            .as_mut()
+            .ok_or(WalletError::RecoveryGuarded)?;
+        let handle = shared.start(deadline, &self.authority, session)?;
+        if let Err(error) = self.authority.check_session(session) {
+            #[cfg(test)]
+            eprintln!("S08_SHARED_START stage=SESSION_AFTER_START class={error:?}");
+            #[cfg(not(test))]
+            let _ = error;
+            let _ = handle.stop();
+            return Err(WalletError::RecoveryGuarded);
+        }
+        self.runtime = Some(handle);
+        Ok(())
+    }
+
     pub(crate) fn quiesce_shared_writer<T: Send + 'static>(
         &mut self,
         session: &Session,
@@ -416,9 +458,9 @@ impl LocalHolder {
     }
 }
 
-type PrepareRestore = dyn FnMut(Id) -> Result<(PendingSharedOwner, OwnerRestoreRequest)> + Send;
-type ConfigureRuntime =
-    dyn FnMut(&SharedOwner, OwnerRuntimeConfig) -> Result<OwnerRuntimeConfig> + Send;
+type PrepareRestore =
+    dyn FnMut(Id, u64) -> Result<(PendingSharedOwner, OwnerRestoreRequest)> + Send;
+type ConfigureRuntime = dyn FnMut(&SharedOwner) -> Result<OwnerRuntimeConfig> + Send;
 
 pub(crate) struct Coordinator {
     pair: Pair,
@@ -435,10 +477,10 @@ impl Coordinator {
         pair: Pair,
         socket: PathBuf,
         holder: Option<LocalHolder>,
-        prepare: impl FnMut(Id) -> Result<(PendingSharedOwner, OwnerRestoreRequest)> + Send + 'static,
-        configure: impl FnMut(&SharedOwner, OwnerRuntimeConfig) -> Result<OwnerRuntimeConfig>
+        prepare: impl FnMut(Id, u64) -> Result<(PendingSharedOwner, OwnerRestoreRequest)>
         + Send
         + 'static,
+        configure: impl FnMut(&SharedOwner) -> Result<OwnerRuntimeConfig> + Send + 'static,
     ) -> Self {
         Self {
             pair,
@@ -483,12 +525,11 @@ impl Coordinator {
         destination: &Endpoint,
         relationship: &Relationship,
         admission: UseAdmission,
-        config: OwnerRuntimeConfig,
         deadline: Instant,
     ) -> Result<Ready> {
         // This signed observation selects a route. Only the held actor and the
         // restored runtime's fresh dual-provider checks confer writability.
-        let current = self.current_epoch(deadline);
+        let current = start_stage("CURRENT_EPOCH", self.current_epoch(deadline));
         let selected = match current {
             Ok((generation, _)) => generation
                 .checked_sub(1)
@@ -500,17 +541,29 @@ impl Coordinator {
                 .map(|(_, operation)| operation),
         };
         if let Some(original) = selected {
-            let operation = Operation::reopen(destination, relationship, &self.pair, original)?;
-            let request = operation.verify(relationship, destination, &self.pair)?;
+            let operation = start_stage(
+                "RETAINED_OPERATION",
+                Operation::reopen(destination, relationship, &self.pair, original),
+            )?;
+            let request = start_stage(
+                "RETAINED_REQUEST",
+                operation.verify(relationship, destination, &self.pair),
+            )?;
             if let Ok((generation, session)) = current {
-                require(
-                    request.generation.checked_add(1) == Some(generation)
-                        && request.next_session == session,
+                start_stage(
+                    "CURRENT_MATCH",
+                    require(
+                        request.generation.checked_add(1) == Some(generation)
+                            && request.next_session == session,
+                    ),
                 )?;
             }
             // When discovery is unavailable this branch may only reconcile the
             // retained original. It has no source dispatch path.
-            let (pending, restore) = (self.prepare)(original)?;
+            let (pending, restore) = start_stage(
+                "RETAINED_PREPARE",
+                (self.prepare)(original, request.generation),
+            )?;
             return operation.restore(
                 destination,
                 relationship,
@@ -518,7 +571,7 @@ impl Coordinator {
                 &self.socket,
                 pending,
                 restore,
-                |owner| (self.configure)(owner, config),
+                |owner| (self.configure)(owner),
                 deadline,
             );
         }
@@ -527,8 +580,13 @@ impl Coordinator {
         let original = destination
             .retained_incoming(generation)?
             .map_or_else(random, Ok)?;
-        let (pending, restore) = (self.prepare)(original)?;
-        require(pending.binding() == destination.custody && pending.operation() == original)?;
+        let (pending, restore) = (self.prepare)(original, generation)?;
+        require(
+            pending.binding() == destination.custody
+                && pending.operation() == original
+                && pending.predecessor_generation() == generation
+                && pending.directory() == restore.destination.as_path(),
+        )?;
         admission.check(destination)?;
         let source = holder.endpoint.clone();
         let source_for_actor = source.clone();
@@ -571,7 +629,7 @@ impl Coordinator {
             &self.socket,
             pending,
             restore,
-            |owner| (self.configure)(owner, config),
+            |owner| (self.configure)(owner),
             deadline,
         )
     }
@@ -616,34 +674,41 @@ impl NativeWallet {
 impl SelectedUse {
     pub(super) fn start(
         &mut self,
-        config: OwnerRuntimeConfig,
         deadline: Instant,
         authority: &Arc<InteractiveAuthority>,
         session: &Session,
     ) -> Result<OwnerRuntimeHandle> {
-        self.relationship.enrolled(&self.endpoint)?;
-        require(Instant::now() < deadline)?;
+        start_stage("RELATIONSHIP", self.relationship.enrolled(&self.endpoint))?;
+        start_stage("DEADLINE", require(Instant::now() < deadline))?;
         let admission = UseAdmission {
             authority: authority.clone(),
             session: session.clone(),
             destination: self.endpoint.custody,
         };
-        let ready = self.coordinator.ready(
-            &self.endpoint,
-            &self.relationship,
-            admission,
-            config,
-            deadline,
+        let ready = start_stage(
+            "COORDINATOR_READY",
+            self.coordinator
+                .ready(&self.endpoint, &self.relationship, admission, deadline),
         )?;
-        require(ready.binding == self.endpoint.custody)?;
-        authority.check_session(session).map_err(refused)?;
+        start_stage(
+            "READY_BINDING",
+            require(ready.binding == self.endpoint.custody),
+        )?;
+        start_stage(
+            "SESSION_AFTER_READY",
+            authority.check_session(session).map_err(refused),
+        )?;
         let handle = OwnerRuntimeHandle::start_protected(
             ready.config,
             &ready.owner,
             deadline,
             authority.clone(),
         )
-        .map_err(refused)?;
+        .map_err(|error| {
+            #[cfg(test)]
+            eprintln!("S08_SHARED_START stage=RUNTIME_START class={error}");
+            refused(error)
+        })?;
         self.owner = Some(ready.owner);
         Ok(handle)
     }
@@ -1088,13 +1153,16 @@ impl Operation {
             .timeout_seconds
             .min(deadline.saturating_duration_since(Instant::now()).as_secs());
         require(restore.timeout_seconds > 0)?;
-        let owner = pending.restore(
-            restore,
-            DeviceRestoreDecision {
-                request: &request,
-                certificate: &raw,
-            },
-            request.destination,
+        let owner = start_stage(
+            "PENDING_RESTORE",
+            pending.restore(
+                restore,
+                DeviceRestoreDecision {
+                    request: &request,
+                    certificate: &raw,
+                },
+                request.destination,
+            ),
         )?;
         let config = config(&owner)?;
         require(owner.shared_writer_epoch().is_some())?;

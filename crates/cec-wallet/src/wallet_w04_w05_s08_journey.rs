@@ -16,6 +16,9 @@ use cec_disclosure::account_view::PinnedHelpers;
 use cec_wallet_catalog::ImportedOrigin;
 use std::sync::Mutex;
 
+#[path = "wallet_w04_w05_s08_peer.rs"]
+mod peer;
+
 fn device_id(device: &str) -> Id {
     cec_abci::local_custody::read_marker(&root().join(device))
         .unwrap()
@@ -119,6 +122,93 @@ fn audit_payments(fixture: &LiveFixture, a: &Payment, b: &Payment, height: u64, 
     );
 }
 
+fn original_confirmation(
+    client: &RuntimeClient,
+    directory: &Path,
+) -> crate::runtime_client::RetainedCommand {
+    let mut original = None;
+    for entry in fs::read_dir(directory).unwrap() {
+        let path = entry.unwrap().path();
+        if !path
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .ends_with(".request.json")
+        {
+            continue;
+        }
+        let retained = client.load_retained_file(&path).unwrap();
+        if matches!(
+            retained.command(),
+            crate::runtime_ipc::TypedRuntimeCommand::ContactPayment {
+                operation: crate::pndr_api::Command::Confirm { .. }
+            }
+        ) {
+            assert!(
+                original.replace(retained).is_none(),
+                "one exact original Confirm"
+            );
+        }
+    }
+    original.expect("original retained Confirm")
+}
+
+fn continue_original_payment(
+    native: &NativeWallet,
+    session: &crate::interactive_authority::Session,
+    client: &RuntimeClient,
+    directory: &Path,
+    deadline: Instant,
+) -> Payment {
+    let retained = original_confirmation(client, directory);
+    client.validate_original_contact_attempt(&retained).unwrap();
+    let request = client.request_file(&retained).unwrap();
+    let prior = fs::read(&request).unwrap();
+    let operation = loop {
+        assert!(
+            Instant::now() < deadline,
+            "S08 original query remained guarded"
+        );
+        if let Ok(observed) = client.query_original(&retained) {
+            if let Some(crate::pndr_api::Response::Operation { operation }) =
+                observed.contact_payment
+            {
+                break operation;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    };
+    let observe_signed_b =
+        std::env::var("CEC_W04_W05_S08_RESUME_PREFLIGHT").as_deref() == Ok("b-payment")
+            && operation.transaction_id_hex.is_some();
+    if operation.financial != crate::pndr_api::FinancialState::VerifiedFinal && !observe_signed_b {
+        let continuation = client
+            .retain(crate::runtime_ipc::TypedRuntimeCommand::ContactPayment {
+                operation: crate::pndr_api::Command::Continue {
+                    command_id: retained.command_id().unwrap().to_owned(),
+                },
+            })
+            .unwrap();
+        let preview = native
+            .preview_command(session, continuation.command())
+            .unwrap();
+        let approval = native.approve(session, &preview).unwrap();
+        let response = client
+            .deliver_once_authorized(&continuation, &approval)
+            .unwrap();
+        assert!(matches!(
+            response.status,
+            crate::runtime_ipc::ResponseStatus::Accepted
+                | crate::runtime_ipc::ResponseStatus::Deferred
+                | crate::runtime_ipc::ResponseStatus::Unknown
+                | crate::runtime_ipc::ResponseStatus::Observed
+        ));
+    }
+    let paid = wait_payment(native, session, client, retained, deadline);
+    assert_eq!(fs::read(request).unwrap(), prior);
+    paid
+}
+
 #[test]
 #[ignore = "child of the exact S08 live journey"]
 fn restarted_original_writer_refuses() {
@@ -214,6 +304,13 @@ fn parent_deadline() -> Instant {
 fn shared_writer_journey() {
     assert_eq!(std::env::var("CEC_W04_W05_S08").as_deref(), Ok("journey"));
     let deadline = parent_deadline();
+    let resume_payment =
+        std::env::var("CEC_W04_W05_S08_RESUME_PREFLIGHT").as_deref() == Ok("a-payment");
+    let resume_b = matches!(
+        std::env::var("CEC_W04_W05_S08_RESUME_PREFLIGHT").as_deref(),
+        Ok("b-current" | "b-payment")
+    );
+    let resume_existing = resume_payment || resume_b;
     let fixture = Arc::new(LiveFixture::load());
     let env = fixture.environment();
     let a_password = password("a");
@@ -222,27 +319,58 @@ fn shared_writer_journey() {
     let mut b_vault = vault("b", &b_password);
     let (account, request, selected) = match std::env::var("CEC_W04_W05_S08_RESUME_PREFLIGHT") {
         Err(std::env::VarError::NotPresent) => fixture.initialize(&mut a_vault, &a_password),
-        Ok(value) if value == "1" => {
+        Ok(value)
+            if value == "1"
+                || value == "providers"
+                || value == "a-payment"
+                || value == "b-current"
+                || value == "b-payment" =>
+        {
             // Reopen only the retained enrollment before the first provider
             // grant or wallet runtime. An admitted payment or FENCE must use
             // its existing exact continuation.
             for path in [
-                PathBuf::from(binding::OWNER_ROOT).join("writer-context"),
-                PathBuf::from(binding::OWNER_ROOT).join("saved"),
-                PathBuf::from(binding::OWNER_ROOT).join("runtime-client"),
-                PathBuf::from(binding::IMPORT_ROOT),
                 PathBuf::from(binding::RETURN_ROOT),
-                root().join("initial-share.cec"),
-                root().join("p/enrollment"),
-                root().join("p/sa"),
-                root().join("p/sb"),
-                root().join("p/ra"),
-                root().join("p/rb"),
+                root().join("p/send/active-device-fence"),
             ] {
                 assert!(
                     !path.try_exists().unwrap(),
                     "S08 pre-provider continuation boundary"
                 );
+            }
+            assert_eq!(
+                Path::new(binding::IMPORT_ROOT).try_exists().unwrap(),
+                resume_b
+            );
+            for path in [
+                PathBuf::from(binding::OWNER_ROOT).join("writer-context"),
+                PathBuf::from(binding::OWNER_ROOT).join("saved"),
+                PathBuf::from(binding::OWNER_ROOT).join("runtime-client"),
+                root().join("initial-share.cec"),
+            ] {
+                assert_eq!(
+                    path.try_exists().unwrap(),
+                    resume_existing,
+                    "S08 exact original payment continuation boundary"
+                );
+            }
+            for name in ["p/enrollment", "p/sa", "p/sb", "p/ra", "p/rb"] {
+                assert_eq!(
+                    root().join(name).try_exists().unwrap(),
+                    value != "1",
+                    "S08 exact provider continuation boundary",
+                );
+            }
+            if value == "providers" || resume_existing {
+                for name in ["p/sa", "p/sb", "p/ra", "p/rb"] {
+                    assert!(root().join(name).join("config").is_file());
+                    assert!(root().join(name).join("db").is_dir());
+                }
+                // Signed-domain reopening, original pair comparison and fresh
+                // locked audits occur in the unchanged pinned coordinator.
+                if !resume_existing {
+                    assert_eq!(std::fs::read_dir(root().join("p/send")).unwrap().count(), 0);
+                }
             }
             let request = CreateWallet {
                 command_id: [0x51; 16],
@@ -259,21 +387,27 @@ fn shared_writer_journey() {
     };
     let selected = Arc::new(selected);
     let services = fixture.start_services(&selected);
-    fixture.bind_initial_writer(&selected);
+    if !resume_b {
+        fixture.bind_initial_writer(&selected);
+    }
     let settings = fixture.settings(&selected);
     let floor = settings.required_until;
-    let protection = selected
-        .protect(&request, &env, settings, fixture.history_trust.clone())
-        .unwrap();
-    let card = protection.recovery_card();
     let saved = selected.directory().join("saved");
-    base::directory(&saved);
     let kit = saved.join("original-kit.cec");
     let recovery_card = saved.join("original-card.cec");
-    selected
-        .save_recovery(&protection, &kit, &recovery_card)
-        .unwrap();
-    drop(protection);
+    let card = if resume_existing {
+        selected.retained_recovery_trust().unwrap()
+    } else {
+        let protection = selected
+            .protect(&request, &env, settings, fixture.history_trust.clone())
+            .unwrap();
+        let card = protection.recovery_card();
+        base::directory(&saved);
+        selected
+            .save_recovery(&protection, &kit, &recovery_card)
+            .unwrap();
+        card
+    };
 
     let recipient_bundle = selected
         .read(
@@ -281,33 +415,45 @@ fn shared_writer_journey() {
             BUNDLE_BODY_LEN + 64,
         )
         .unwrap();
+    let change_bundle = selected
+        .read(
+            &selected.directory().join("change-bundle"),
+            BUNDLE_BODY_LEN + 64,
+        )
+        .unwrap();
     let initial_socket = root().join("a.sock");
     let initial_client = selected.directory().join("runtime-client");
-    base::directory(&initial_client);
+    if !initial_client.exists() {
+        base::directory(&initial_client);
+    }
     let initial_config = || fixture.config(&selected, &card, &initial_socket);
     let checker = OfflineChecker {
         worker: fixture.roles["archive"].archive(),
         workspace: root().join("check"),
     };
-    base::directory(&checker.workspace);
-    let (sibling_id, sibling_scope) = (base::random(), base::random());
-    let sibling = a_vault
-        .allocate_private_sibling(
-            credential(&a_password),
-            sibling_id,
-            sibling_scope,
-            "S08 private sibling Q",
-        )
-        .unwrap();
-    let private_b = b_vault
-        .allocate_private_initial(credential(&b_password))
-        .unwrap();
+    if !checker.workspace.exists() {
+        base::directory(&checker.workspace);
+    }
+    if !resume_existing {
+        a_vault
+            .allocate_private_sibling(
+                credential(&a_password),
+                base::random(),
+                base::random(),
+                "S08 private sibling Q",
+            )
+            .unwrap();
+        b_vault
+            .allocate_private_initial(credential(&b_password))
+            .unwrap();
+    }
     let carrier_recipient = b_vault.import_recipient(credential(&b_password)).unwrap();
     let custody = b_vault.import_destination().unwrap();
     let capture = a_vault
         .capture_selected_spending(&request, &checker)
         .unwrap();
     let a_endpoint = Endpoint::derived(&selected, capture.authority()).unwrap();
+    let expected = capture.authority().expectation(floor);
     capture.recheck().unwrap();
     drop(capture);
     drop(a_vault);
@@ -330,67 +476,79 @@ fn shared_writer_journey() {
     };
     let (mut a, a_session) = a_open();
     let transfer = root().join("initial-share.cec");
-    let action = a
-        .selected_spending_preview(
-            &a_session,
-            credential(&a_password),
-            &request,
-            base::random(),
-            custody,
-            &carrier_recipient,
-            &transfer,
-            floor,
-            &checker,
+    let receipt = if resume_existing {
+        let b_vault = vault("b", &b_password);
+        b_vault
+            .reopen_imported_spending(credential(&b_password), &expected, &checker)
+            .unwrap()
+            .receipt()
+            .clone()
+    } else {
+        let action = a
+            .selected_spending_preview(
+                &a_session,
+                credential(&a_password),
+                &request,
+                base::random(),
+                custody,
+                &carrier_recipient,
+                &transfer,
+                floor,
+                &checker,
+            )
+            .unwrap();
+        let approval = action.transfer_approval().clone();
+        assert!(approval.expected == expected);
+        assert_eq!(
+            a.export_selected_spending(
+                &a_session,
+                action,
+                credential(&a_password),
+                &request,
+                &checker
+            )
+            .unwrap(),
+            expected.authority_digest,
+        );
+        let mut b_vault = vault("b", &b_password);
+        let view_crypto = fixture.roles["view_crypto"].archive();
+        let view_scopes = fixture.roles["view_scopes"].archive();
+        let helpers = PinnedHelpers::pin(
+            &view_crypto.path,
+            view_crypto.sha256,
+            &view_scopes.path,
+            view_scopes.sha256,
         )
         .unwrap();
-    let approval = action.transfer_approval().clone();
-    let expected = approval.expected.clone();
-    assert_eq!(
-        a.export_selected_spending(
-            &a_session,
-            action,
-            credential(&a_password),
-            &request,
-            &checker
-        )
-        .unwrap(),
-        expected.authority_digest,
-    );
-    let mut b_vault = vault("b", &b_password);
-    let view_crypto = fixture.roles["view_crypto"].archive();
-    let view_scopes = fixture.roles["view_scopes"].archive();
-    let helpers = PinnedHelpers::pin(
-        &view_crypto.path,
-        view_crypto.sha256,
-        &view_scopes.path,
-        view_scopes.sha256,
-    )
-    .unwrap();
-    let imported = b_vault
-        .import_spending_saved(
-            credential(&b_password),
-            &transfer,
-            &approval,
-            &ImportedAccountApproval {
-                request_id: approval.binding.request_id,
-                destination: custody,
-                recipient: approval.binding.recipient,
-                identity: expected.identity,
-                origin: ImportedOrigin::Spending,
-                authority_digest: expected.authority_digest,
-            },
-            &checker,
-            &helpers,
-        )
-        .unwrap();
-    assert_eq!(imported.status(), "INACTIVE_IMPORT");
-    let receipt = imported.receipt().clone();
+        let imported = b_vault
+            .import_spending_saved(
+                credential(&b_password),
+                &transfer,
+                &approval,
+                &ImportedAccountApproval {
+                    request_id: approval.binding.request_id,
+                    destination: custody,
+                    recipient: approval.binding.recipient,
+                    identity: expected.identity,
+                    origin: ImportedOrigin::Spending,
+                    authority_digest: expected.authority_digest,
+                },
+                &checker,
+                &helpers,
+            )
+            .unwrap();
+        assert_eq!(imported.status(), "INACTIVE_IMPORT");
+        let receipt = imported.receipt().clone();
+        drop(imported);
+        drop(b_vault);
+        receipt
+    };
+    let b_vault = vault("b", &b_password);
     let b_endpoint = Endpoint::imported(
         b_vault
             .shared_import_binding(credential(&b_password), &expected, &checker)
             .unwrap(),
     );
-    drop(imported);
     drop(b_vault);
     let dispatch_bytes = Zeroizing::new(
         crate::secret_store::read_private(Path::new("/inputs/dispatch"), 32).unwrap(),
@@ -403,40 +561,81 @@ fn shared_writer_journey() {
     )
     .unwrap();
     let (mut b, b_session) = b_open();
-    enroll(&a, &a_session, &a_endpoint, &relationship, &a_password);
-    enroll(&b, &b_session, &b_endpoint, &relationship, &b_password);
+    if resume_existing {
+        assert!(Relationship::reopen(&a_endpoint).unwrap() == relationship);
+        assert!(Relationship::reopen(&b_endpoint).unwrap() == relationship);
+    } else {
+        enroll(&a, &a_session, &a_endpoint, &relationship, &a_password);
+        enroll(&b, &b_session, &b_endpoint, &relationship, &b_password);
+    }
+    let catalog_hashes = ["a", "b"].map(|device| {
+        <Id>::from(Sha256::digest(
+            fs::read(root().join(device).join("catalog/catalog.enc")).unwrap(),
+        ))
+    });
+    let vault_selections = ["a", "b"].map(|device| {
+        <Id>::from(Sha256::digest(
+            fs::read(
+                root()
+                    .join(device)
+                    .join(cec_abci::local_custody::VAULT_DIRECTORY)
+                    .join("CURRENT"),
+            )
+            .unwrap(),
+        ))
+    });
     assert!(
         b.preview_shared_writer_enrollment(&b_session, &a_endpoint, &relationship)
             .is_err()
     );
 
-    eprintln!("S08 stage=A_PAYMENT");
-    a.start(&a_session, initial_config(), deadline).unwrap();
-    let a_client = a
-        .runtime_client(&a_session, &initial_socket, &initial_client)
-        .unwrap();
-    verify_recipient(
-        &a,
-        &a_session,
-        &a_client,
-        card.receive_root,
-        &recipient_bundle,
-        deadline,
-    );
-    let paid_a = payment(
-        &a,
-        &a_session,
-        &a_client,
-        quote(&a_client, card.receive_root, 5),
-        deadline,
-    );
-    drop(a_client);
+    let paid_a = if resume_b {
+        None
+    } else {
+        eprintln!("S08 stage=A_PAYMENT");
+        a.start(&a_session, initial_config(), deadline).unwrap();
+        let a_client = a
+            .runtime_client(&a_session, &initial_socket, &initial_client)
+            .unwrap();
+        // The retained Confirm already binds the originally authenticated routes.
+        // Resume observes that original command before admitting any continuation.
+        if !resume_payment {
+            verify_recipient(
+                &a,
+                &a_session,
+                &a_client,
+                card.receive_root,
+                &recipient_bundle,
+                deadline,
+            );
+            verify_recipient(
+                &a,
+                &a_session,
+                &a_client,
+                card.change_root,
+                &change_bundle,
+                deadline,
+            );
+        }
+        let payment = if resume_payment {
+            continue_original_payment(&a, &a_session, &a_client, &initial_client, deadline)
+        } else {
+            payment(
+                &a,
+                &a_session,
+                &a_client,
+                quote(&a_client, card.receive_root, 5),
+                deadline,
+            )
+        };
+        drop(a_client);
+        Some(payment)
+    };
 
     let enrollment =
         crate::secret_store::read_private(&root().join("p/enrollment"), 16384).unwrap();
     let (pair, _, _) = crate::pndr_send_protection::enrollment_context(&enrollment).unwrap();
     let endpoint = root().join("p/c.sock");
-    eprintln!("S08 stage=FIRST_HANDOFF_LOST_REPLY");
     let b_socket = root().join("b.sock");
     let b_client_state = Path::new(binding::IMPORT_ROOT).join("runtime-client");
     let b_coordinator = |holder: Option<LocalHolder>| {
@@ -455,61 +654,79 @@ fn shared_writer_journey() {
             pair.clone(),
             endpoint.clone(),
             holder,
-            move |id| {
+            move |id, generation| {
                 let pending = vault("b", &b_password).prepare_shared_import(
                     credential(&b_password),
                     &b_expected,
                     &checker,
                     id,
+                    generation,
                 )?;
-                let restore = restore_request(
+                let mut restore = restore_request(
                     &prepare_fixture,
                     &prepare_card,
                     root().join("unused-original-kit"),
                     binding::IMPORT_ROOT,
                 );
+                restore.destination = pending.directory().to_owned();
                 Ok((pending, restore))
             },
-            move |owner, _| Ok(configure_fixture.restored_config(owner, &b_card, &b_socket)),
+            move |owner| Ok(configure_fixture.restored_config(owner, &b_card, &b_socket)),
         )
     };
-    {
-        let a = Arc::new(Mutex::new((a, a_session)));
-        let mut coordinator = b_coordinator(Some(LocalHolder::new(
-            a.clone(),
-            a_endpoint.clone(),
-            dispatch.clone(),
-        )));
-        coordinator.lose_next_reply();
-        b.use_shared_writer(
-            &b_session,
-            b_endpoint.clone(),
-            relationship.clone(),
-            coordinator,
-        )
-        .unwrap();
-        assert!(matches!(
-            b.start(&b_session, initial_config(), deadline),
-            Err(WalletError::PersistenceUncertain)
-        ));
-        b.close().unwrap();
+    if resume_b {
         drop(a);
-    }
+        b.close().unwrap();
+        assert!(
+            !selected
+                .financial_keyring()
+                .join(crate::native_session::shared_writer::INCOMPLETE)
+                .exists()
+        );
+    } else {
+        eprintln!("S08 stage=FIRST_HANDOFF_LOST_REPLY");
+        {
+            let a = Arc::new(Mutex::new((a, a_session)));
+            let mut coordinator = b_coordinator(Some(LocalHolder::new(
+                a.clone(),
+                a_endpoint.clone(),
+                dispatch.clone(),
+            )));
+            coordinator.lose_next_reply();
+            b.use_shared_writer(
+                &b_session,
+                b_endpoint.clone(),
+                relationship.clone(),
+                coordinator,
+            )
+            .unwrap();
+            assert!(matches!(
+                b.start(&b_session, initial_config(), deadline),
+                Err(WalletError::PersistenceUncertain)
+            ));
+            b.close().unwrap();
+            drop(a);
+        }
 
-    eprintln!("S08 stage=RECONCILE");
+        eprintln!("S08 stage=RECONCILE");
+        let first_id = b_endpoint.retained_incoming(1).unwrap().unwrap();
+        let first = Operation::reopen(&b_endpoint, &relationship, &pair, first_id).unwrap();
+        first
+            .reconcile_source(
+                &a_endpoint,
+                &b_endpoint,
+                &relationship,
+                &pair,
+                &endpoint,
+                &selected.financial_keyring(),
+                deadline,
+            )
+            .unwrap();
+    }
     let first_id = b_endpoint.retained_incoming(1).unwrap().unwrap();
     let first = Operation::reopen(&b_endpoint, &relationship, &pair, first_id).unwrap();
-    first
-        .reconcile_source(
-            &a_endpoint,
-            &b_endpoint,
-            &relationship,
-            &pair,
-            &endpoint,
-            &selected.financial_keyring(),
-            deadline,
-        )
-        .unwrap();
+    eprintln!("S08 stage=SOURCE_DENIED_B_PAYMENT");
+    peer::run(&expected, &recipient_bundle, &change_bundle);
     let (mut b, b_session) = b_open();
     b.use_shared_writer(
         &b_session,
@@ -518,27 +735,51 @@ fn shared_writer_journey() {
         b_coordinator(None),
     )
     .unwrap();
-    b.start(&b_session, initial_config(), deadline).unwrap();
-    base::directory(&b_client_state);
+    b.start_shared(&b_session, deadline).unwrap();
     let b_client = b
         .runtime_client(&b_session, &b_socket, &b_client_state)
         .unwrap();
-    eprintln!("S08 stage=B_PAYMENT");
-    verify_recipient(
-        &b,
-        &b_session,
-        &b_client,
-        card.receive_root,
-        &recipient_bundle,
-        deadline,
-    );
-    let paid_b = payment(
-        &b,
-        &b_session,
-        &b_client,
-        quote(&b_client, card.receive_root, 7),
-        deadline,
-    );
+    let paid_b = peer::payment_result(&b_client);
+    let paid_a = paid_a.unwrap_or_else(|| {
+        let original_data = RuntimeClient::open_protected(
+            &initial_socket,
+            &initial_client,
+            selected.records().clone(),
+        )
+        .unwrap();
+        let retained = original_confirmation(&original_data, &initial_client);
+        original_data
+            .validate_original_contact_attempt(&retained)
+            .unwrap();
+        let crate::runtime_ipc::TypedRuntimeCommand::ContactPayment {
+            operation: crate::pndr_api::Command::Confirm { command_id, quote },
+        } = retained.command()
+        else {
+            unreachable!()
+        };
+        let operation = loop {
+            assert!(
+                Instant::now() < deadline,
+                "S08 original A observation remained guarded"
+            );
+            if let Ok(crate::pndr_api::Response::Operation { operation }) = b_client
+                .contact_payment(crate::pndr_api::Command::Query {
+                    command_id: command_id.clone(),
+                })
+            {
+                break operation;
+            }
+            std::thread::sleep(Duration::from_millis(500));
+        };
+        assert!(operation.financial == crate::pndr_api::FinancialState::VerifiedFinal);
+        assert_eq!(operation.command_id.as_deref(), Some(command_id.as_str()));
+        assert!(operation.legs == quote.payments());
+        assert_eq!(operation.fee, Some(quote.fee));
+        Payment {
+            retained,
+            settled: operation,
+        }
+    });
     assert_ne!(
         paid_a.settled.transaction_id_hex,
         paid_b.settled.transaction_id_hex
@@ -568,17 +809,21 @@ fn shared_writer_journey() {
             pair.clone(),
             endpoint.clone(),
             holder,
-            move |id| {
-                let restore = restore_request(
+            move |id, generation| {
+                let mut restore = restore_request(
                     &prepare_fixture,
                     &prepare_card,
                     kit.clone(),
                     binding::RETURN_ROOT,
                 );
-                let pending = selected.prepare_shared_return(&restore, &recovery_card, id)?;
+                restore.destination =
+                    binding::operation_destination(binding::RETURN_ROOT, id, generation)
+                        .map_err(|_| WalletError::RecoveryGuarded)?;
+                let pending =
+                    selected.prepare_shared_return(&restore, &recovery_card, id, generation)?;
                 Ok((pending, restore))
             },
-            move |owner, _| Ok(configure_fixture.restored_config(owner, &runtime_card, &socket)),
+            move |owner| Ok(configure_fixture.restored_config(owner, &runtime_card, &socket)),
         )
     };
     let holder = Arc::new(Mutex::new((b, b_session)));
@@ -626,7 +871,7 @@ fn shared_writer_journey() {
 
     let (mut stale_b, stale_b_session) = b_open();
     let pending_b = vault("b", &b_password)
-        .prepare_shared_import(credential(&b_password), &expected, &checker, first_id)
+        .prepare_shared_import(credential(&b_password), &expected, &checker, first_id, 1)
         .unwrap();
     let restore_b = restore_request(
         &fixture,
@@ -677,31 +922,53 @@ fn shared_writer_journey() {
     reopened.close().unwrap();
     audit_payments(&fixture, &paid_a, &paid_b, final_height, deadline);
 
-    let mut a_vault = vault("a", &a_password);
-    assert!(
-        a_vault
-            .allocate_private_sibling(
-                credential(&a_password),
-                sibling_id,
-                sibling_scope,
-                "S08 private sibling Q",
-            )
-            .unwrap()
-            == sibling
-    );
-    let mut b_vault = vault("b", &b_password);
-    assert!(
-        b_vault
-            .allocate_private_initial(credential(&b_password))
-            .unwrap()
-            == private_b
-    );
+    for (index, device) in ["a", "b"].into_iter().enumerate() {
+        assert_eq!(
+            <Id>::from(Sha256::digest(
+                fs::read(root().join(device).join("catalog/catalog.enc")).unwrap()
+            )),
+            catalog_hashes[index],
+        );
+        assert_eq!(
+            <Id>::from(Sha256::digest(
+                fs::read(
+                    root()
+                        .join(device)
+                        .join(cec_abci::local_custody::VAULT_DIRECTORY)
+                        .join("CURRENT")
+                )
+                .unwrap()
+            )),
+            vault_selections[index],
+        );
+    }
+    let b_vault = vault("b", &b_password);
     assert!(
         b_vault
             .reopen_imported_spending(credential(&b_password), &expected, &checker)
             .unwrap()
             .receipt()
             == &receipt
+    );
+    base::save(
+        &root().join("S08-result.json"),
+        &serde_json::json!({
+            "schema":"cec-wallet-w04-w05-s08-native-result-v1",
+            "payments":[
+                {"transaction":paid_a.settled.transaction_id_hex,"fee":paid_a.settled.fee,"amount":5},
+                {"transaction":paid_b.settled.transaction_id_hex,"fee":paid_b.settled.fee,"amount":7}
+            ],
+            "first_operation":hex::encode(first_id),
+            "lost_reply_reconciled":true,
+            "source_denied_destination_process":true,
+            "fresh_stale_original_process_refused":true,
+            "stale_destination_owner_refused":true,
+            "returned_quote":returned_quote.quote_id,
+            "current_owner_reopened":true,
+            "private_allocations_unchanged":true,
+            "authenticated_final_height":final_height,
+            "verified_payment_fees":2
+        }),
     );
     drop(services);
 }

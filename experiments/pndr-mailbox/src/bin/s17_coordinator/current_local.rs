@@ -1218,7 +1218,13 @@ fn checked_stages(
                         )
                 })
             });
-        let mut recovered = if successor {
+        let s08 = l::current_local_root(&driver.sender.work).is_some_and(|root| l::is_wallet_s08_root(&root));
+        let s08_recovered = if successor && s08 {
+            Some(s19::checked_s08_recovered_entries(driver, prefix, domain)?)
+        } else {
+            None
+        };
+        let mut recovered = if successor && !s08 {
             Some(s19::checked_i5_recovered_entries(driver, prefix, domain)?)
         } else {
             None
@@ -1231,6 +1237,11 @@ fn checked_stages(
                 .file_name()
                 .into_string()
                 .map_err(|_| Error::Invalid)?;
+            if work == &driver.sender.work
+                && s08_recovered.as_ref().is_some_and(|names| names.contains(&name))
+            {
+                continue;
+            }
             if work == &driver.sender.work
                 && (name == "fence"
                     || name.starts_with("recovered-writer-")

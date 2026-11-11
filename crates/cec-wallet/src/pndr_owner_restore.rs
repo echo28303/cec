@@ -2978,6 +2978,14 @@ pub(crate) fn restore_shared_destination(
     {
         return Err(WalletError::RecoveryGuarded);
     }
+    let enrollment = read_physical(&inputs.path().join("enrollment"), 16384)?;
+    let (pair, _, _) = crate::pndr_send_protection::enrollment_context(&enrollment)
+        .map_err(|_| WalletError::RecoveryGuarded)?;
+    if pair.original != request.kit.trust.original {
+        return Err(WalletError::RecoveryGuarded);
+    }
+    let certificate = committed(decision.certificate, &pair)?;
+    guarded(decision.request.check_statement(certificate.statement()))?;
     let workspace = crate::protected_worker::MemoryWorkspace::new()?;
     request.kit.workspace = workspace.path().to_owned();
     let selected = ProtectedRestoreContext {
@@ -2992,6 +3000,7 @@ pub(crate) fn restore_shared_destination(
     // A retained reconstruction may only be reopened by the exact guarded
     // destination mode. Never clear a partial directory to start a new import.
     let (resume, _) = shared_restore_phase(&request.destination)?;
+    let resume = resume || shared_prearchive_resume(&request.destination, &request.engine_genesis)?;
     restore_mode_with_shared_completion(
         request,
         resume,
@@ -3205,6 +3214,49 @@ fn shared_restore_phase(destination: &Path) -> Result<(bool, bool)> {
     }
     guarded(OpenedJointHead::validate_recovery_guard(&keyring))?;
     Ok((true, false))
+}
+
+/// Exact interrupted preparation before an archive or native keyring exists.
+/// This classifies local DATA only. The checked original engine and exact
+/// signed device decision are independently required by the restore route.
+fn shared_prearchive_resume(destination: &Path, engine_genesis: &Path) -> Result<bool> {
+    crate::pndr_owner_setup::private_directory(destination)?;
+    let names = fs::read_dir(destination)
+        .map_err(|_| WalletError::Io)?
+        .map(|entry| entry.map(|entry| entry.file_name()))
+        .collect::<std::io::Result<BTreeSet<_>>>()
+        .map_err(|_| WalletError::Io)?;
+    let expected = [
+        cec_abci::local_custody::MARKER,
+        "engine-genesis.json",
+        "history-cache",
+    ]
+    .into_iter()
+    .map(std::ffi::OsString::from)
+    .collect::<BTreeSet<_>>();
+    if names != expected {
+        return Ok(false);
+    }
+    if guarded(cec_abci::local_custody::read_marker(destination))?.is_none() {
+        return Err(WalletError::RecoveryGuarded);
+    }
+    let history = destination.join("history-cache");
+    crate::pndr_owner_setup::private_directory(&history)?;
+    if fs::read_dir(&history)
+        .map_err(|_| WalletError::Io)?
+        .next()
+        .transpose()
+        .map_err(|_| WalletError::Io)?
+        .is_some()
+    {
+        return Err(WalletError::RecoveryGuarded);
+    }
+    let retained = read_physical(&destination.join("engine-genesis.json"), 32 * 1024 * 1024)?;
+    let selected = read(engine_genesis, 32 * 1024 * 1024)?;
+    if retained.as_slice() != selected.as_slice() {
+        return Err(WalletError::Network);
+    }
+    Ok(true)
 }
 
 fn retained_restore_guard(destination: &Path) -> Result<bool> {
@@ -3566,6 +3618,9 @@ fn restore_mode_with_shared_completion(
     // cache, quarantine, writer context or FENCE could be created by this path.
     // The separately recognized imported phase is still untrusted DATA. Other
     // partial states keep the existing exact-writer resume contract.
+    let shared_prearchive = shared
+        && resume_existing
+        && shared_prearchive_resume(&request.destination, &request.engine_genesis)?;
     let resume_pre_history =
         resume_existing && protected.is_none() && pre_history_resume(&request.destination)?;
     let resume_empty_archive = resume_existing
@@ -3578,8 +3633,10 @@ fn restore_mode_with_shared_completion(
         && !resume_empty_archive
         && recovery_destination.is_some_and(|profile| profile.is_wallet_w03_s07())
         && w03_pre_archive_observer_resume(&request.destination)?;
-    let resume_before_import =
-        resume_pre_history || resume_empty_archive || resume_pre_archive_observer;
+    let resume_before_import = shared_prearchive
+        || resume_pre_history
+        || resume_empty_archive
+        || resume_pre_archive_observer;
     let s06_guarded_resume = if protected.is_some() && resume_existing {
         // This is only phase routing. Fresh signed discovery below authenticates
         // either the original publication or its exact existing FENCE, including
@@ -3993,6 +4050,7 @@ fn restore_mode_with_shared_completion(
         || resume_imported_guarded
         || resume_empty_archive
         || resume_pre_archive_observer
+        || shared_prearchive
     {
         restore_stage(
             "HISTORY_CACHE_REOPEN",
@@ -5186,6 +5244,45 @@ fn restore_mode_with_shared_completion(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shared_prearchive_resume_preserves_exact_engine_and_empty_history() {
+        fn prepare(parent: &Path, suffix: &str) -> PathBuf {
+            let root = parent.join(suffix);
+            directory_physical(&root).unwrap();
+            write_physical(
+                &root.join(cec_abci::local_custody::MARKER),
+                &cec_abci::local_custody::marker_bytes([9; 32]),
+            )
+            .unwrap();
+            write_physical(&root.join("engine-genesis.json"), b"original engine").unwrap();
+            directory_physical(&root.join("history-cache")).unwrap();
+            root
+        }
+        let scratch = crate::protected_worker::MemoryWorkspace::new().unwrap();
+        let engine = scratch.path().join("engine");
+        write_physical(&engine, b"original engine").unwrap();
+        let exact = prepare(scratch.path(), "exact");
+        let before = fs::read(exact.join("engine-genesis.json")).unwrap();
+        assert!(shared_prearchive_resume(&exact, &engine).unwrap());
+        assert_eq!(fs::read(exact.join("engine-genesis.json")).unwrap(), before);
+        assert_eq!(
+            fs::read_dir(exact.join("history-cache")).unwrap().count(),
+            0
+        );
+        let changed = prepare(scratch.path(), "changed");
+        fs::write(changed.join("engine-genesis.json"), b"substitute engine").unwrap();
+        assert!(shared_prearchive_resume(&changed, &engine).is_err());
+        let populated = prepare(scratch.path(), "populated");
+        write_physical(&populated.join("history-cache/block-1.json"), b"history").unwrap();
+        assert!(shared_prearchive_resume(&populated, &engine).is_err());
+        let reconstruction = prepare(scratch.path(), "reconstruction");
+        directory_physical(&reconstruction.join("reconstruction")).unwrap();
+        assert!(!shared_prearchive_resume(&reconstruction, &engine).unwrap());
+        let extra = prepare(scratch.path(), "extra");
+        write_physical(&extra.join("writer-context"), &[1; 40]).unwrap();
+        assert!(!shared_prearchive_resume(&extra, &engine).unwrap());
+    }
 
     #[test]
     fn shared_archive_opening_requires_the_destination_and_operation() {
@@ -6611,7 +6708,7 @@ pub const WALLET_S01B_HISTORY_SOURCE_SCHEMA: &str =
     "cec-pndr-original-wallet-w04-w05-s01b-history-source-v1";
 /// Closed dispatch for the two authenticated protected-wallet purposes sharing
 /// one isolated layout. Each keeps its own history/profile/permit binding.
-fn decode_protected_wallet_history(
+pub(crate) fn decode_protected_wallet_history(
     raw: &[u8],
     original: &[u8; 160],
 ) -> Result<NamS12HistorySourceV1> {

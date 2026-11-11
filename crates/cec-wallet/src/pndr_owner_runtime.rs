@@ -944,8 +944,7 @@ fn check_protected_wallet_restored_runtime(
     let raw = selected
         .read_pin(&pin, crate::pndr_owner_restore::MAX_HISTORY_SOURCE_BYTES)
         .map_err(|_| Error::Configuration)?;
-    let history = crate::pndr_owner_restore::RecoveryProfile::from_destination(dest)
-        .and_then(|layout| layout.history(&raw, &original))
+    let history = crate::pndr_owner_restore::decode_protected_wallet_history(&raw, &original)
         .map_err(|_| Error::Configuration)?;
     let original_authorization = history
         .history
@@ -1951,7 +1950,13 @@ impl OwnerRuntimeHandle {
             }
             None => PndrOwnerServices::new(service_config, genesis.clone()),
         }
-        .map_err(|_| Error::Configuration)?;
+        .map_err(|error| {
+            #[cfg(test)]
+            eprintln!("PNDR_OWNER_STARTUP stage=SERVICES_NEW class={error}");
+            #[cfg(not(test))]
+            let _ = error;
+            Error::Configuration
+        })?;
         let services = match writer_epoch {
             Some(epoch) => services.with_pinned_writer(epoch).map_err(|_| Error::PrivateState)?,
             None => services,

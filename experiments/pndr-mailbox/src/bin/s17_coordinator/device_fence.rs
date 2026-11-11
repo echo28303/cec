@@ -11,11 +11,15 @@ pub(super) fn root(driver: &Driver) -> Option<PathBuf> {
 }
 
 pub(super) fn check_admission(driver: &Driver, operation: u8) -> Result<()> {
+    check_operation(operation, present(&driver.sender.work.join(ACTIVE))?)
+}
+
+fn check_operation(operation: u8, pending: bool) -> Result<()> {
     l::need(matches!(
         operation,
-        1 | 2 | 3 | 4 | 17 | 18 | 21 | 23 | 24 | 32 | 34 | 35 | 37 | 45 | 46
+        1 | 2 | 3 | 4 | 17 | 18 | 21 | 23 | 24 | 32 | 34 | 35 | 37 | 44 | 45 | 46
     ))?;
-    if present(&driver.sender.work.join(ACTIVE))? && !matches!(operation, 1 | 2) {
+    if pending && !matches!(operation, 1 | 2) {
         return Err(Error::Busy);
     }
     Ok(())
@@ -425,4 +429,22 @@ pub(super) fn restart(driver: &mut Driver) -> Result<bool> {
     check_current_from(c, &current, &fence)?;
     driver.sender.install_writer_at(&fence, &directory, false)?;
     Ok(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ordinary_use_admits_own_receive_evidence_and_preserves_handoff_guard() {
+        assert_eq!(check_operation(44, false), Ok(()));
+        assert_eq!(check_operation(44, true), Err(Error::Busy));
+        for operation in [1, 2] {
+            assert_eq!(check_operation(operation, true), Ok(()));
+        }
+        for operation in [33, 36, 40, 41, 42, 43] {
+            assert!(check_operation(operation, false).is_err());
+            assert!(check_operation(operation, true).is_err());
+        }
+    }
 }

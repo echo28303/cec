@@ -2903,7 +2903,7 @@ def dpos_s06_run_path(path):
 
 
 def wallet_s08_run_path(path):
-    return Path(path) == Path("/media/echo/WD4TB1/privacy_coin/cec_subagents/wallet-w04-w05/cec/.local/w08r2/native")
+    return Path(path) == Path("/media/echo/WD4TB1/privacy_coin/cec_subagents/wallet-w04-w05/cec/.local/w08r6/native")
 
 
 def wallet_s08_plan(plan):

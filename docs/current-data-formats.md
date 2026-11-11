@@ -406,9 +406,22 @@ statement, effective writer epoch and head, successor session and both grants.
 The existing provider FENCE request field commits this request. The provider
 statement and five-record certificate retain their existing format.
 
+Provider retained-stage audits authenticate each `device-fence-<operation>`
+directory against its signed request, predecessor, complete certificate, saved
+successor grants and physical catalog records. The current installed epoch
+selects one exact successor. Every operation remains part of the existing
+funding, quota, receipt and protection checks during later payments.
+
 Each wallet protects its relationship, operation intent and decision under
 local custody. The destination's guarded restore retains its exact admitted
 epoch and archive opening under its own protection. The original financial
 archive ciphertext, account identity, Catalog origins and original provider
 history remain bound to the selected account. S07 exchange outputs remain
 inactive.
+
+Operational destinations are selected from the authenticated predecessor
+generation and exact operation ID. The retained first import and first return
+keep their base bindings. Later generations use a canonical operation-specific
+sibling directory. Each directory retains its own protected state, writer epoch
+and completion receipt. The native runtime client selects that admitted record
+root automatically.

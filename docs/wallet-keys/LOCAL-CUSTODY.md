@@ -893,3 +893,10 @@ binding, disk selection and admitted epoch. The ordinary runtime still
 requires current dual-provider authority. A lock, restart or uncertain reply
 preserves reservations, Catalog origin and the retained epoch. A historical
 epoch refuses writable use. See the [shared spending contract](SELECTED-ACCOUNT-SHARING.md#s08-shared-spending-writer).
+
+An interrupted S08 restore before archive import can reopen the exact custody
+marker, unchanged selected engine genesis and empty history cache. The original
+signed operation and current providers are checked again. Financial keyring or
+other unexpected partial state follows its guarded continuation rules.
+Later handoffs retain separate operation-bound destination directories and
+record keys, preserving previous operational state and Catalog allocations.

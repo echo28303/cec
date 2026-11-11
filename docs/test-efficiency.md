@@ -234,6 +234,41 @@ Select the current immutable wallet caller, source-including coordinator and
 provider, and matching archive, contact, history, engine and proof artifacts
 through the S08 launcher. Its preflight checks the current source closure,
 S08 purpose, roles and pinned Cargo.lock. Reserve cleanup time before setup.
+The host coordinator and its daemon children have an independently recorded
+executable identity. Retained continuations preserve every original signed request-worker
+pin when only that host implementation needs correction. Verify
+the actual daemon source closure and the original request-worker closure
+separately. The finite original clock, grants and execution deadline still
+bound the continuation.
+
+S08 Sync retains its existing queued discovery. The completed discovery turn
+fetches and verifies live signed history before importing notes. This keeps
+a request admitted during busy work on the same reconciliation path. A
+retained candidate with observed native inclusion first takes this history
+path under its original command and proof.
+
 The focused journey uses one payment before transfer and one after restore.
 Return readiness uses a fresh quote. Preserve original proof, candidate,
 request and provider-decision records through any interrupted continuation.
+
+Consensus startup readiness does not establish native financial readiness.
+The S08 runner uses the existing signed validator handover controller at
+each epoch. It retains the exact transition before sealing, assembles the
+original operators' reports, installs the manifest on every target, and
+releases only the verified completion. Keep that controller active through
+payment submission. A retained payment continuation queries its original
+command first and uses its existing outbox through ordinary Continue. It
+preserves the original proof, reservation, clock and runtime deadline.
+
+S08 fresh-history checks measured roughly 330 ms both before and after an
+actor read. Contact-policy and received-witness observations therefore use
+the existing finite observational reply allowance. Their old 800 ms actor
+allowance returned UNKNOWN while valid reads continued. Payment mutation,
+framing, queue capacities and the original native/service deadlines retain
+their existing bounds.
+
+The source-denied destination uses a separate PID namespace. Linux can report
+its selected coordinator's peer PID as zero. Owner-local PNDR admission uses
+the kernel-mapped owner UID, private parent/socket permissions and pinned
+inodes across connect. Signed provider evidence and current writer checks
+remain the protocol-authority boundary.

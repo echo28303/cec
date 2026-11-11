@@ -2,12 +2,15 @@
 use crate::{Error, Result, pndr_p6_binding};
 pub use pndr_p6_binding::{Binding, ROLES, abi};
 use serde_json::Value;
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 
 pub const RUN_ROOT: &str = crate::pndr_s28_grant::WALLET_W04_W05_S08_ROOT;
-pub const OWNER_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec_subagents/wallet-w04-w05/cec/.local/w08r2/a/account";
-pub const IMPORT_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec_subagents/wallet-w04-w05/cec/.local/w08r2/b/shared";
-pub const RETURN_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec_subagents/wallet-w04-w05/cec/.local/w08r2/a/shared";
+pub const OWNER_ROOT: &str =
+    "/media/echo/WD4TB1/privacy_coin/cec_subagents/wallet-w04-w05/cec/.local/w08r6/a/account";
+pub const IMPORT_ROOT: &str =
+    "/media/echo/WD4TB1/privacy_coin/cec_subagents/wallet-w04-w05/cec/.local/w08r6/b/shared";
+pub const RETURN_ROOT: &str =
+    "/media/echo/WD4TB1/privacy_coin/cec_subagents/wallet-w04-w05/cec/.local/w08r6/a/shared";
 pub const SCHEMA: &str = "cec-wallet-w04-w05-s08-binding-v1";
 pub const AUTHORIZATION_SCHEMA: &str = "cec-wallet-w04-w05-s08-local-network-authorization-v1";
 pub const PROFILE: &str = "wallet-w04-w05-s08-local-v1";
@@ -16,8 +19,49 @@ pub fn is_fixture_root(root: &Path) -> bool {
     root == Path::new(RUN_ROOT)
 }
 
+/// The first retained journey keeps its signed base locations. Subsequent
+/// admitted operations get distinct physical state under the same peer.
+pub fn operation_destination(base: &str, operation: [u8; 32], generation: u64) -> Result<PathBuf> {
+    if ![IMPORT_ROOT, RETURN_ROOT].contains(&base) || operation == [0; 32] || generation == 0 {
+        return Err(Error::InvalidAuthorization);
+    }
+    let base = Path::new(base);
+    if (base == Path::new(IMPORT_ROOT) && generation == 1)
+        || (base == Path::new(RETURN_ROOT) && generation == 2)
+    {
+        return Ok(base.to_owned());
+    }
+    Ok(base.with_file_name(format!("shared-{}", hex::encode(operation))))
+}
+
 pub fn is_destination(path: &Path) -> bool {
-    path == Path::new(IMPORT_ROOT) || path == Path::new(RETURN_ROOT)
+    if !path.is_absolute()
+        || path.components().collect::<PathBuf>().as_os_str() != path.as_os_str()
+        || path
+            .components()
+            .any(|part| matches!(part, Component::CurDir | Component::ParentDir))
+    {
+        return false;
+    }
+    [IMPORT_ROOT, RETURN_ROOT].into_iter().any(|base| {
+        let base = Path::new(base);
+        if path == base {
+            return true;
+        }
+        path.parent() == base.parent()
+            && path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| {
+                    name.strip_prefix("shared-").is_some_and(|operation| {
+                        operation.len() == 64
+                            && operation
+                                .bytes()
+                                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+                            && operation.bytes().any(|byte| byte != b'0')
+                    })
+                })
+    })
 }
 
 pub fn verify(value: &Value) -> Result<Binding> {
@@ -73,6 +117,43 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn operation_destinations_preserve_first_cycle_and_separate_later_epochs() {
+        let first = [1; 32];
+        let later = [2; 32];
+        assert_eq!(
+            operation_destination(IMPORT_ROOT, first, 1).unwrap(),
+            Path::new(IMPORT_ROOT)
+        );
+        assert_eq!(
+            operation_destination(RETURN_ROOT, first, 2).unwrap(),
+            Path::new(RETURN_ROOT)
+        );
+        let imported = operation_destination(IMPORT_ROOT, later, 3).unwrap();
+        let returned = operation_destination(RETURN_ROOT, later, 4).unwrap();
+        assert!(is_destination(&imported));
+        assert!(is_destination(&returned));
+        assert_ne!(
+            imported,
+            operation_destination(IMPORT_ROOT, first, 3).unwrap()
+        );
+        assert_ne!(imported, Path::new(IMPORT_ROOT));
+        assert_ne!(returned, Path::new(RETURN_ROOT));
+        for rejected in [
+            format!("{IMPORT_ROOT}-{}", "0".repeat(64)),
+            format!("{IMPORT_ROOT}-{}", "A".repeat(64)),
+            format!("{IMPORT_ROOT}-{}", "1".repeat(63)),
+            format!("{IMPORT_ROOT}-{}", "1".repeat(65)),
+            format!("{IMPORT_ROOT}/{}", "1".repeat(64)),
+            format!("{IMPORT_ROOT}-../shared"),
+            format!("{IMPORT_ROOT}-{}", "z".repeat(64)),
+        ] {
+            assert!(!is_destination(Path::new(&rejected)), "{rejected}");
+        }
+        assert!(operation_destination(IMPORT_ROOT, [0; 32], 3).is_err());
+        assert!(operation_destination(RETURN_ROOT, first, 0).is_err());
+    }
+
+    #[test]
     fn exact_live_binding_refuses_crossed_custody_or_predecessor_purpose() {
         let workers = ROLES
             .into_iter()
@@ -97,10 +178,13 @@ mod tests {
         assert_eq!(dispatch_key(&value).unwrap(), [7; 32]);
         assert!(crate::pndr_dpos_s06_binding::verify(&value).is_ok());
         for (pointer, replacement) in [
-            ("/schema_version", json!(crate::pndr_wallet_s02_binding::SCHEMA)),
+            (
+                "/schema_version",
+                json!(crate::pndr_wallet_s02_binding::SCHEMA),
+            ),
             ("/import_owner_root", json!(RETURN_ROOT)),
             ("/return_owner_root", json!(OWNER_ROOT)),
-            ("/dispatch_key_hex", json!(hex::encode([0;32]))),
+            ("/dispatch_key_hex", json!(hex::encode([0; 32]))),
             ("/owners/0/owner_root", json!(IMPORT_ROOT)),
             ("/owners/0/endpoint_root", json!(format!("{RUN_ROOT}/q"))),
         ] {

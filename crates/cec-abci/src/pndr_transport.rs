@@ -410,7 +410,9 @@ fn check_owner_peer(stream: &UnixStream, owner: u32) -> Result<()> {
         )
     } != 0
         || length as usize != std::mem::size_of::<Credentials>()
-        || credentials.pid <= 0
+        // Linux reports PID zero when the peer is outside the caller's PID
+        // namespace. The selected socket inode and mapped owner UID bind this
+        // local transport; provider signatures establish protocol authority.
         || credentials.uid != owner
     {
         return Err(Error::Permissions);
