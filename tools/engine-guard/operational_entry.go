@@ -272,6 +272,7 @@ type operationalAuthority struct {
 	blocks        *store.BlockStore
 	closedThrough int64
 	view          *operationalView
+	restarted     bool
 }
 
 type operationalView struct {
@@ -309,20 +310,56 @@ func (g *guard) installOperationalAuthority(n *node.Node, rawFloor string) error
 		return err
 	}
 	if g.successor != nil {
-		floor, err := decodeOperationalFloor(rawFloor)
-		r := view.projection.Rotation
-		if err != nil || floor != view.floor || r == nil || r.EmittedHeight == nil ||
-			floor.Height != *r.EmittedHeight+1 || r.EffectiveHeight != nil || r.IDHex != g.successor.RequestIdentity {
-			return errors.New("operational pre-start retained E-1 mismatch")
-		}
-		if _, val := view.state.Validators.GetByAddress(g.publicAddress()); val == nil ||
-			hex.EncodeToString(val.PubKey.Bytes()) != g.id.PublicKey {
-			return errors.New("operational successor missing from promised set")
-		}
+		return g.installSuccessorFloor(view, rawFloor)
+	}
+	return nil
+}
+
+// Called under g.mu after the managed-store and application view is verified.
+// The caller's floor only asserts equality with that independently joined tip.
+func (g *guard) installSuccessorFloor(view *operationalView, rawFloor string) error {
+	floor, err := decodeOperationalFloor(rawFloor)
+	r := view.projection.Rotation
+	if err != nil || floor != view.floor || r == nil || r.EmittedHeight == nil ||
+		r.IDHex != g.successor.RequestIdentity || r.AcceptedHeight != int64(g.successor.AcceptedHeight) ||
+		r.AcceptedOperation != g.successor.AcceptedOperation || g.rotationResult == nil ||
+		r.RequestHex != g.rotationResult.RequestHex {
+		return errors.New("operational pre-start retained successor floor mismatch")
+	}
+	if _, val := view.state.Validators.GetByAddress(g.publicAddress()); val == nil ||
+		hex.EncodeToString(val.PubKey.Bytes()) != g.id.PublicKey {
+		return errors.New("operational successor missing from next signing set")
+	}
+	effective := *r.EmittedHeight + 2
+	a := g.operational
+	if floor.Height == effective-1 && r.EffectiveHeight == nil {
+		// Retain E-1 reopen, including after a completed decision at E.
 		a.logger.Info("CEC_OPERATIONAL_ENTRY_FLOOR", "height", floor.Height, "block_hash", floor.BlockHashHex,
 			"part_set_total", floor.PartSetTotal, "part_set_hash", floor.PartSetHashHex,
 			"app_hash", floor.AppHashHex, "next_validators_hash", floor.NextValidatorsHashHex)
+		return nil
 	}
+	if floor.Height < effective || r.EffectiveHeight == nil || *r.EffectiveHeight != effective {
+		return errors.New("operational restart requires observed receipt effectiveness")
+	}
+	// Replay of a verified COMMIT is the proof of prior signing. An authority
+	// record and a public commit alone cannot qualify a successor.
+	retry := g.operationalRetry
+	if retry == nil || retry.firstHeight != effective ||
+		!a.extends(retry.floor, floor) {
+		return errors.New("operational restart lacks completed native history on this chain")
+	}
+	state, height, _, _, err := stateFields(g.expectedState)
+	if err != nil || height != retry.floor.Height+1 || height > floor.Height+1 || g.currentState() != nil {
+		return errors.New("operational restart private signing state disagrees")
+	}
+	a.restarted = true
+	a.logger.Info("CEC_OPERATIONAL_RESTART_FLOOR", "height", floor.Height, "block_hash", floor.BlockHashHex,
+		"part_set_total", floor.PartSetTotal, "part_set_hash", floor.PartSetHashHex,
+		"app_hash", floor.AppHashHex, "next_validators_hash", floor.NextValidatorsHashHex,
+		"rotation_id", r.IDHex, "sign_height", height, "sign_round", state.Round, "sign_step", state.Step,
+		"filepv_state_sha256", sha(g.expectedState), "journal_sequence", g.journal.sequence,
+		"journal_bytes", g.journal.size, "journal_tip_sha256", g.journal.tip)
 	return nil
 }
 
@@ -577,6 +614,18 @@ func operationalRequestRole(request interface{}, parent int64, index int32) bool
 type operationalRetry struct {
 	kind, request, response string
 	floor                   operationalFloor
+	firstHeight             int64
+}
+
+// Only a verified native COMMIT (replayed or just synced) can populate this.
+// The first height is derived from existing records, never stored separately.
+func (g *guard) rememberOperationalCommit(in intent, response string) {
+	firstHeight := g.authority.Floor.Height + 1
+	if g.operationalRetry != nil {
+		firstHeight = g.operationalRetry.firstHeight
+	}
+	g.operationalRetry = &operationalRetry{kind: in.Kind, request: in.Request, response: response,
+		floor: g.authority.Floor, firstHeight: firstHeight}
 }
 
 func (g *guard) operationalRequest(kind, encoded string, request interface{}) ([]byte, error) {

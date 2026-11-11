@@ -30,7 +30,7 @@
   "source_sha256": {
     "files.go": "bc30b56944e69e5aa868137f6cd6fd1064624eb2e5b33345c48acf9fa663a9a9",
     "journal.go": "d2e974e084e5c69e5f4b99a011e3bdd09fd6a6a5e1e55285aa416d7334641242",
-    "guard.go": "e5ccf4639fd97e2b7e42957208db6c409adabea567fa8ef7a0bbf9ebd67e04ff",
+    "guard.go": "98e22af66eb0e9e511aaac4c9275b984a4e2eb99c20f6000040b6830c3d7bd3d",
     "provider.go": "c983c0e11aee79cb001b852e349ab633d0acf7879ddb749334ec419b7dd8d205",
     "main.go": "6b3f21a8ae20a40372975c7f04f00d2d14fd98a14d3d697cfbdccc2d8592e528",
     "genesis_pop.go": "6f9ed0eb1aad0c84f1998d313e3082b68175077c63fd06044f9aef32c4aedbe1",
@@ -43,7 +43,7 @@
     "native_storage_protocol.go": "25984e6695041d97e502511e2d84f04fc8b14569bb79b127b16182751f51e29a",
     "dpos_p3.go": "a4cc92d96d8abe980bc43165e22c22ec4b7811a1cb0ea691b8a97fc22fc8f6c7",
     "terminal.go": "dfea7f2377b06f446338babe8bc0d007b067e62e343e7816d58faeea90af0c7c",
-    "operational_entry.go": "2d03b59b6e025e1016dab2307bbd14cd5b9925a6ce714a88c26f544dcaa1e2fb",
+    "operational_entry.go": "e2847a458dd0578ea7d30bc1e5317f61966e6bedbe159873f71cc0573709ed5a",
     "rotation_custody.go": "2e9d5385e10c517154529be61ffed746fe09e0b203d99423784e261134f5d171",
     "guard_test.go": "99d00e4190121923c6017df825d6dc601e0188c832cf1a269843102db6a10446",
     "genesis_pop_test.go": "8da97ecebb8651aface882b5ec45c909a012ee1f20eb44606adf94c068d88192",
@@ -56,10 +56,10 @@
     "sync_native_logging_test.go": "171b8c0ae9ef968aa8a88f308a42dfb27d5213307020890ef8f325b7c4e2b9dd",
     "dpos_p3_test.go": "1f1f0b8ab144cc959272529acbc045c1569d088b2f59a198c8fc92aba02d80de",
     "terminal_test.go": "dc75069e3d717a986ae6b1845f1e4da7663265b1267fb93479259dad141ad075",
-    "operational_entry_test.go": "1291b944aa8519c7910a6c976a470a7b419cf7dfe174c3eb8934ffcdf26b7225",
+    "operational_entry_test.go": "b8d8011616c31f28ae823afc33b4ef7ea51d4a966c1741e36a4a3899b956d0e0",
     "rotation_custody_test.go": "c59652c7acfb121a6b33443f5af0ea87c6493ad790792c56695e8059ce7a1361"
   },
-  "binary_sha256": "bac844027693de1162c6bb612c955e4e5f5ae07ba3bec0b1488db949b337b853",
-  "test_binary_sha256": "07ba7bf48357ecf5cbd96e2e2b16877cfb40edb593e99795fe0655bffed4013c",
+  "binary_sha256": "95fc939ab2cf54b33e006f47b0e995bc372c6ceaa21db200a3c64cf857894351",
+  "test_binary_sha256": "1426eaef1367f6f1ed63f49c801c17aeea1f6a50ff6dc56d38e7a8aaeeb68e48",
   "capability": "cec-dpos-s08-operational-entry-v1"
 }

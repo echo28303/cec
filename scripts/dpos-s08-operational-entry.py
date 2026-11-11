@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""One isolated same-slot successor entry through the maintained native guard."""
+"""One isolated same-slot successor entry and retained native restart."""
 from __future__ import annotations
 
 import argparse
@@ -54,7 +54,7 @@ def preflight(artifact_build):
     provenance = build["provenance"]
     need(provenance["source_revision"] == git("rev-parse", "HEAD")
          and not git("status", "--porcelain")
-         and provenance["profile"] == PROFILE and provenance["boundary"] == "S08-P6",
+         and provenance["profile"] == PROFILE and provenance["boundary"] == "S08-P7",
          "P6_COMMITTED_PROFILE_SOURCE")
     engine = read(CHECKOUT / "artifacts/abci-engine-lock.json")["engine"]
     guard, observer = read(code["guard_lock"]), read(code["observer_lock"])
@@ -174,14 +174,8 @@ def heights(nodes):
     return [int(rpc(nodes[i], "/status")[1]["sync_info"]["latest_block_height"]) for i in LIVE]
 
 
-def stop_native(process):
-    need(process.poll() is None, "P6_ORIGINAL_NATIVE_OWNER")
-    os.killpg(process.pid, signal.SIGTERM)
-    need(process.wait(timeout=45) == 0, "P6_ORIGINAL_CLEAN_STOP")
-
-
-def stop_native_tail(native, apps):
-    # Keep the apps and peers live while the successor closes its guard.
+def stop_native_tail(native, keep_alive):
+    # Keep the required apps and peers live through the ordered wait.
     started = time.monotonic()
     deadline = started + 45
     steps = []
@@ -190,7 +184,7 @@ def stop_native_tail(native, apps):
         row = {"label": label, "term_seconds": None, "exit_code": None}
         steps.append(row)
         # This also checks the peers and apps immediately after the prior wait.
-        unavailable = [name for name, child in native[index:] + apps if child.poll() is not None]
+        unavailable = [name for name, child in native[index:] + keep_alive if child.poll() is not None]
         if unavailable:
             row["unavailable"] = unavailable
             outcome = "EARLY_EXIT"
@@ -216,22 +210,76 @@ def stop_native_tail(native, apps):
         if row["exit_code"] != 0:
             outcome = "NATIVE_EXIT"
             break
-    unavailable_apps = [label for label, process in apps if process.poll() is not None]
-    if outcome == "ORDERED" and unavailable_apps:
+    unavailable_dependencies = [label for label, process in keep_alive if process.poll() is not None]
+    if outcome == "ORDERED" and unavailable_dependencies:
         outcome = "EARLY_EXIT"
-    return {"outcome": outcome, "steps": steps, "unavailable_apps": unavailable_apps,
+    return {"outcome": outcome, "steps": steps, "unavailable_dependencies": unavailable_dependencies,
             "elapsed_seconds": time.monotonic() - started}
 
 
-def collect(node, root):
+def collect(node, root, last, first=1):
     history = root / "history"
-    history.mkdir(mode=0o700)
-    for h in range(1, 9):
+    history.mkdir(mode=0o700, exist_ok=first > 1)
+    for h in range(first, last + 1):
         for kind in ("block", "commit", "validators"):
+            path = history / f"{kind}-{h}.json"
+            if h == first and kind == "validators" and first > 1:
+                # The prefix already retained the validator reference for this height.
+                need(path.is_file(), "P7_PREFIX_VALIDATOR_REFERENCE")
+                continue
             raw, _ = rpc(node, f"/{kind}?height={h}")
-            put(history / f"{kind}-{h}.json", raw)
-    raw, _ = validator_powers(node, 9)
-    put(history / "validators-9.json", raw)
+            put(path, raw)
+    raw, _ = validator_powers(node, last + 1)
+    put(history / f"validators-{last + 1}.json", raw)
+
+
+def trace_records(root, label, event):
+    log = (root / f"{label}.stdout").read_text()
+    return [row for line in log.splitlines() if event in line
+            if (row := json.loads(line)).get("_msg") == event]
+
+
+def floor_trace(row, floor):
+    return (int(row["height"]) == floor["height"] and row["block_hash"] == floor["block_hash_hex"]
+            and int(row["part_set_total"]) == floor["part_set_total"]
+            and row["part_set_hash"] == floor["part_set_hash_hex"]
+            and row["app_hash"] == floor["app_hash_hex"]
+            and row["next_validators_hash"] == floor["next_validators_hash_hex"])
+
+
+def stopped_floor(node, projection):
+    view = read(projection)
+    height = view["height"]
+    raw, signed = rpc(node, f"/commit?height={height}")
+    header, commit = (signed["signed_header"][k] for k in ("header", "commit"))
+    block_id = commit["block_id"]
+    need(8 <= height <= 9 and int(header["height"]) == int(commit["height"]) == height
+         and block_id["hash"].lower() == view["block_hash_hex"]
+         and header["app_hash"].lower() == view["previous_app_hash_hex"],
+         "P7_STOPPED_FLOOR_CANDIDATE")
+    floor = {"height": height, "block_hash_hex": view["block_hash_hex"],
+             "part_set_total": int(block_id["parts"]["total"]),
+             "part_set_hash_hex": block_id["parts"]["hash"].lower(),
+             "app_hash_hex": view["app_hash_hex"],
+             "next_validators_hash_hex": header["next_validators_hash"].lower()}
+    return floor, view, raw
+
+
+def precommit_match(root, label, commit, c, successor_address, rotation_id, after_sequence):
+    block_id = commit["block_id"]
+    signatures = [row for row in commit["signatures"] if int(row["block_id_flag"]) == 2]
+    successor = [row for row in signatures if row["validator_address"].lower() == successor_address]
+    need(int(commit["height"]) == c and len(successor) == 1, "P7_COMMIT_HAS_SUCCESSOR")
+    signature_hash = hashlib.sha256(base64.b64decode(successor[0]["signature"], validate=True)).hexdigest()
+    matches = [row for row in trace_records(root, label, "CEC_OPERATIONAL_RESTART_PRECOMMIT")
+               if int(row["height"]) == c and int(row["round"]) == int(commit["round"])
+               and row["block_hash"] == block_id["hash"].lower()
+               and int(row["part_set_total"]) == int(block_id["parts"]["total"])
+               and row["part_set_hash"] == block_id["parts"]["hash"].lower()
+               and row["rotation_id"] == rotation_id and row["signature_sha256"] == signature_hash
+               and int(row["journal_sequence"]) > after_sequence]
+    need(len(matches) == 1, "P7_NEW_DURABLE_PRECOMMIT_MATCH")
+    return matches[0], [row["validator_address"].lower() for row in signatures]
 
 
 def execute(root, store, build_id, build):
@@ -405,7 +453,11 @@ def execute(root, store, build_id, build):
         save(root / "h6-cut.json", {"floor": floor, "quorum": cut_quorum,
                                   "h6_header_app_hash_hex": header["app_hash"].lower(),
                                   "status_epoch": joined["control_epoch"]})
-        stop_native(engines[0])
+        app_children = [(f"app-{i}", process) for i, process in zip(LIVE, actors)]
+        peers = [("engine-1", engines[1]), ("engine-2", engines[2])]
+        original_stop = stop_native_tail([("engine-0", engines[0])], peers + app_children)
+        save(root / "original-stop.json", original_stop)
+        need(original_stop["outcome"] == "ORDERED", "P6_ORIGINAL_CLEAN_STOP")
         old_signing_height = int(read(home / "data/priv_validator_state.json")["height"])
         need(old_signing_height == 6, "P6_ORIGINAL_LAST_SIGN_AT_H6")
         old_files = [home / "config/priv_validator_key.json", home / "data/priv_validator_state.json",
@@ -417,17 +469,17 @@ def execute(root, store, build_id, build):
             return [(p.stat().st_dev, p.stat().st_ino) for p in shared]
         retained_slots = inodes()
         start = [*original("start", 0), "--successor-home", successor_home, "--successor-guard-dir",
-                 successor_guard, "--floor", json.dumps(floor, separators=(",", ":"))]
-        successor = owned.spawn("engine-successor", start)
+                 successor_guard]
+        def launch_successor(label, retained_floor):
+            return owned.spawn(label, [*start, "--floor", json.dumps(retained_floor, separators=(",", ":"))])
+        successor = launch_successor("engine-successor", floor)
         def h8_applied():
             return min(heights(nodes)) >= 8 and all(read(root / f"v{i}/engine/config/cec-native-authority.json")["height"] >= 8
                                                    for i in LIVE)
         wait_until(deadline, actors + engines[1:] + [successor], h8_applied, "P6_AUTHENTICATED_H8_AVAILABLE")
         need(max(heights(nodes)) <= 9, "P6_NATIVE_HEIGHT_BOUND")
-        log = (root / "engine-successor.stderr").read_text() + (root / "engine-successor.stdout").read_text()
-        first_sign = [json.loads(line) for line in log.splitlines()
-                      if "CEC_OPERATIONAL_ENTRY_FIRST_SIGN" in line]
-        startup = [json.loads(line) for line in log.splitlines() if "CEC_OPERATIONAL_ENTRY_FLOOR" in line]
+        first_sign = trace_records(root, "engine-successor", "CEC_OPERATIONAL_ENTRY_FIRST_SIGN")
+        startup = trace_records(root, "engine-successor", "CEC_OPERATIONAL_ENTRY_FLOOR")
         need(len(startup) == len(first_sign) == 1, "P6_ACTUAL_FIRST_SIGN_TRACE")
         trace = first_sign[0]
         need(trace["_msg"] == "CEC_OPERATIONAL_ENTRY_FIRST_SIGN"
@@ -440,14 +492,7 @@ def execute(root, store, build_id, build):
              and trace["rotation_id"] == pop["id_hex"] and trace["kind"] in {"vote", "proposal"},
              "P6_EXACT_FIRST_SIGN_AUTHORITY")
         start_record = startup[0]
-        need(start_record["_msg"] == "CEC_OPERATIONAL_ENTRY_FLOOR"
-             and int(start_record["height"]) == floor["height"]
-             and start_record["block_hash"] == floor["block_hash_hex"]
-             and int(start_record["part_set_total"]) == floor["part_set_total"]
-             and start_record["part_set_hash"] == floor["part_set_hash_hex"]
-             and start_record["app_hash"] == floor["app_hash_hex"]
-             and start_record["next_validators_hash"] == floor["next_validators_hash_hex"],
-             "P6_EXACT_PRESTART_FLOOR")
+        need(floor_trace(start_record, floor), "P6_EXACT_PRESTART_FLOOR")
         save(root / "first-sign.json", {"trace": trace, "prestart": start_record})
         _, e7 = rpc(nodes[0], "/commit?height=7")
         addresses = {hashlib.sha256(bytes.fromhex(key)).digest()[:20].hex(): power
@@ -465,19 +510,113 @@ def execute(root, store, build_id, build):
         need(financial["financial_ready"] is False and financial["sealed"] is False
              and financial["installed"] is None and financial["pending_votes"] == 0,
              "P6_INCOMPLETE_FIRST_FINANCIAL_CUT")
-        collect(nodes[0], root)
-        native_seconds = time.monotonic() - native_started
-        ordered_stop = stop_native_tail(
-            [("engine-successor", successor), ("engine-1", engines[1]), ("engine-2", engines[2])],
-            [(f"app-{i}", process) for i, process in zip(LIVE, actors)],
+        collect(nodes[0], root, 8)
+        cut_stop = stop_native_tail([("engine-successor", successor)], peers + app_children)
+        save(root / "restart-stop.json", cut_stop)
+        need(cut_stop["outcome"] == "ORDERED", "P7_RETAINED_CUT_CLEAN_STOP")
+
+        stopped, stopped_view, signed_f = wait_until(
+            deadline, actors + engines[1:], lambda: stopped_floor(nodes[1], projection),
+            "P7_STOPPED_FLOOR_AVAILABLE",
         )
-        save(root / "ordered-stop.json", ordered_stop)
-        stopped = owned.stop()
-        save(root / "stopped.json", stopped)
-        native_exits = {row["label"]: row["exit_code"] for row in stopped
-                        if row["label"] in {"engine-0", "engine-1", "engine-2", "engine-successor"}}
-        clean_native_stop = (ordered_stop["outcome"] == "ORDERED" and len(native_exits) == 4
-                             and all(code == 0 for code in native_exits.values()))
+        f = stopped["height"]
+        need(stopped_view["rotation"]["effective_height"] == 7
+             and stopped_view["rotation"]["id_hex"] == pop["id_hex"], "P7_STOPPED_EFFECTIVE_RECEIPT")
+        _, powers_after_f = validator_powers(nodes[1], f + 1)
+        need(powers_after_f == {r["key_hex"]: r["power"] for r in stopped_view["next"]},
+             "P7_STOPPED_NEXT_SET_JOIN")
+        stopped_total = sum(powers_after_f.values())
+        stopped_survivors = sum(powers_after_f[key] for key in survivors)
+        need(3 * stopped_survivors <= 2 * stopped_total
+             < 3 * (stopped_survivors + powers_after_f[new]), "P7_STOPPED_WEIGHTED_QUORUM")
+        put(root / "restart-floor-commit.json", signed_f)
+
+        pv_state = successor_home / "data/priv_validator_state.json"
+        journal = successor_guard / "journal.bin"
+        stopped_state = read(pv_state)
+        hrs = {name: int(stopped_state[name]) for name in ("height", "round", "step")}
+        l = hrs["height"]
+        need(7 <= l <= f + 1, "P7_STOPPED_SIGNING_HEIGHT")
+        journal_size = journal.stat().st_size
+        need(32 < journal_size <= 8 * 1024 * 1024, "P7_BOUNDED_STOPPED_JOURNAL")
+        journal_hash = digest(journal)
+        with journal.open("rb") as stream:
+            stream.seek(-32, os.SEEK_END)
+            journal_tip = stream.read(32).hex()
+        state_hash = digest(pv_state)
+        successor_key = successor_home / "config/priv_validator_key.json"
+        key_hash = digest(successor_key)
+        journal_identity = (journal.stat().st_dev, journal.stat().st_ino)
+        c = max(f, l) + 1
+        need(9 <= c <= 11, "P7_BOUNDED_RESTART_TARGET")
+        save(root / "restart-cut.json", {"floor": stopped, "hrs": hrs,
+             "stopped_total": stopped_total, "stopped_survivors": stopped_survivors,
+             "filepv_state_sha256": state_hash, "journal_prefix_sha256": journal_hash,
+             "journal_tip_sha256": journal_tip, "journal_bytes": journal_size, "commit_height": c})
+        target_temp = root / ".restart-target.tmp"
+        save(target_temp, {"commit_height": c})
+        target_temp.replace(root / "restart-target.json")
+        restarted = launch_successor("engine-successor-restarted", stopped)
+
+        def follow_applied():
+            return min(heights(nodes)) >= c + 1 and all(
+                read(root / f"v{i}/engine/config/cec-native-authority.json")["height"] >= c + 1 for i in LIVE
+            )
+        wait_until(deadline, actors + engines[1:] + [restarted], follow_applied, "P7_SIGNED_FOLLOW_AVAILABLE")
+        need(max(heights(nodes)) <= c + 2, "P7_NATIVE_HEIGHT_BOUND")
+        resumed = trace_records(root, "engine-successor-restarted", "CEC_OPERATIONAL_RESTART_FLOOR")
+        need(len(resumed) == 1 and floor_trace(resumed[0], stopped)
+             and resumed[0]["rotation_id"] == pop["id_hex"]
+             and all(int(resumed[0][f"sign_{field}"]) == value for field, value in hrs.items())
+             and resumed[0]["filepv_state_sha256"] == state_hash
+             and int(resumed[0]["journal_bytes"]) == journal_size
+             and resumed[0]["journal_tip_sha256"] == journal_tip
+             and not trace_records(root, "engine-successor-restarted", "CEC_OPERATIONAL_ENTRY_FIRST_SIGN"),
+             "P7_EXACT_PRESTART_PRIVATE_AND_PUBLIC_FLOOR")
+        _, follow = rpc(nodes[0], f"/block?height={c+1}")
+        commit_c = follow["block"]["last_commit"]
+        fresh_precommit, c_addresses = precommit_match(
+            root, "engine-successor-restarted", commit_c, c, successor_address, pop["id_hex"],
+            int(resumed[0]["journal_sequence"]),
+        )
+        _, powers_c = validator_powers(nodes[0], c)
+        c_power_by_address = {hashlib.sha256(bytes.fromhex(key)).digest()[:20].hex(): power
+                              for key, power in powers_c.items()}
+        c_total = sum(powers_c.values())
+        c_survivor_power = sum(powers_c[key] for key in survivors)
+        c_signed_power = sum(c_power_by_address[address] for address in c_addresses)
+        need(len(powers_c) == 4 and len(c_addresses) == len(set(c_addresses))
+             and 3 * c_survivor_power <= 2 * c_total < 3 * c_signed_power,
+             "P7_RESTART_WEIGHTED_COMMIT")
+        save(root / "restart-commit.json", commit_c)
+        save(root / "restart-sign.json", {"prestart": resumed[0], "precommit": fresh_precommit,
+             "commit_addresses": c_addresses, "survivor_power": c_survivor_power,
+             "signed_power": c_signed_power, "total_power": c_total})
+        native_seconds = time.monotonic() - native_started
+        try:
+            collect(nodes[0], root, c + 1, first=9)
+            save(root / "history-endpoint.json", {"commit_height": c})
+        finally:
+            ordered_stop = stop_native_tail([("engine-successor-restarted", restarted)] + peers, app_children)
+            save(root / "ordered-stop.json", ordered_stop)
+            stopped_processes = owned.stop()
+            save(root / "stopped.json", stopped_processes)
+        natives = [row for row in stopped_processes
+                   if row["label"].startswith("engine-") and not row["label"].startswith("engine-init-")]
+        native_exits = {row["label"]: row["exit_code"] for row in natives}
+        expected_natives = {"engine-0", "engine-1", "engine-2", "engine-successor", "engine-successor-restarted"}
+        clean_native_stop = (ordered_stop["outcome"] == "ORDERED" and len(natives) == len(expected_natives)
+                             and set(native_exits) == expected_natives and all(code == 0 for code in native_exits.values()))
+        app_exits = {row["label"]: row["exit_code"] for row in stopped_processes if row["label"].startswith("app-")}
+        clean_app_stop = (set(app_exits) == {label for label, _ in app_children}
+                          and all(code in {0, -signal.SIGTERM} for code in app_exits.values()))
+        with journal.open("rb") as stream:
+            retained_prefix = hashlib.sha256(stream.read(journal_size)).hexdigest()
+        need(journal.stat().st_size > journal_size and retained_prefix == journal_hash
+             and journal_identity == (journal.stat().st_dev, journal.stat().st_ino)
+             and digest(successor_key) == key_hash
+             and old_bytes == [digest(p) for p in old_files] and retained_slots == inodes(),
+             "P7_SAME_SLOT_CUSTODY_AND_JOURNAL_PREFIX")
         owned.finite("public-replay", app, 180, {"CEC_S08_OPERATIONAL_PHASE": "replay"})
         replay = read(root / "replay.json")
         need(replay["request_identity_hex"] == pop["id_hex"]
@@ -487,14 +626,40 @@ def execute(root, store, build_id, build):
              and replay["original_financial_slots_hex"] == financial["original_financial_slots_hex"]
              and replay["original_financial_keys_hex"] == financial["original_financial_keys_hex"],
              "P6_PUBLIC_AND_DURABLE_FINANCIAL_JOIN")
-        result = {"status": "PASS" if clean_native_stop else "FAIL_NATIVE_CLEANUP",
+        fresh_financial = read(root / "financial-restart-v0.json")
+        retained_follow = read(root / "history" / f"block-{c+1}.json")
+        need(replay["status"] == "PASS_PUBLIC_RESTART_AUTHENTICATION"
+             and retained_follow["result"]["block"]["last_commit"] == commit_c
+             and replay["restart_floor_height"] == f
+             and replay["restart_floor_block_hash_hex"] == stopped["block_hash_hex"]
+             and replay["restart_floor_app_hash_hex"] == stopped["app_hash_hex"]
+             and replay["commit_height"] == fresh_financial["height"] == c
+             and replay["commit_block_hash_hex"] == fresh_financial["block_hash_hex"] == fresh_precommit["block_hash"]
+             and replay["commit_app_hash_hex"] == replay["follow_app_hash_hex"] == fresh_financial["app_hash_hex"]
+             and replay["follow_height"] == c + 1 and fresh_financial["financial_ready"] is False
+             and fresh_financial["sealed"] is False and fresh_financial["installed"] is None,
+             "P7_PUBLIC_AND_FRESH_DURABLE_FINANCIAL_JOIN")
+        for field in ("writer_public_key_hex", "original_financial_slots_hex", "original_financial_keys_hex",
+                      "reserve_count", "pending_votes", "pending_transition", "financial"):
+            need(fresh_financial[field] == financial[field], "P7_FINANCIAL_CONTINUITY_" + field)
+        status = "PASS"
+        if not clean_native_stop:
+            status = "FAIL_NATIVE_CLEANUP"
+        elif not clean_app_stop:
+            status = "FAIL_APPLICATION_CLEANUP"
+        result = {"status": status,
                   "native_entry": "PASS", "native_exits": native_exits, "ordered_stop": ordered_stop,
+                  "app_exits": app_exits,
                   "build_id": build_id, "profile": PROFILE, "held": HELD,
                   "actual_quorum": cut_quorum, "accepted_height": accepted["accepted_height"],
                   "request_identity": pop["id_hex"], "floor": floor, "replay": replay,
                   "first_sign": first_sign[0], "e7_commit_addresses": signatures,
-                  "financial": financial, "retained_original_slot": True,
+                  "financial": financial, "fresh_financial": fresh_financial, "retained_original_slot": True,
                   "original_last_signed_height": old_signing_height,
+                  "restart_floor": stopped, "stopped_signing_hrs": hrs, "restart_commit_height": c,
+                  "restart_stop": cut_stop, "original_stop": original_stop,
+                  "restart_precommit": fresh_precommit, "restart_commit_total": c_total,
+                  "restart_commit_signed_power": c_signed_power, "restart_commit_survivor_power": c_survivor_power,
                   "exact_binding_pop_retries": True,
                   "native_seconds": native_seconds, "elapsed_seconds": time.monotonic() - started}
         save(root / "result.json", result)

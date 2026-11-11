@@ -271,7 +271,7 @@ func (g *guard) acceptRecord(r record) error {
 			return err
 		}
 		if g.bound.Operational {
-			g.operationalRetry = &operationalRetry{kind: g.pending.Kind, request: g.pending.Request, response: out.Response, floor: g.authority.Floor}
+			g.rememberOperationalCommit(*g.pending, out.Response)
 		}
 		g.expectedState = state
 		g.pending = nil
@@ -566,19 +566,28 @@ func (g *guard) sign(chain, kind string, raw []byte) (out []byte, err error) {
 		g.halted = true
 		return nil, err
 	}
-	if _, err = g.journal.append("COMMIT", result{IntentSequence: sequence, Response: hex.EncodeToString(out), NativeState: hex.EncodeToString(state)}, "commit"); err != nil {
+	response := hex.EncodeToString(out)
+	commitSequence, err := g.journal.append("COMMIT", result{IntentSequence: sequence, Response: response, NativeState: hex.EncodeToString(state)}, "commit")
+	if err != nil {
 		g.halted = true
 		return nil, err
 	}
 	if g.bound.Operational {
 		firstSuccessor := g.successor != nil && g.operationalRetry == nil
-		g.operationalRetry = &operationalRetry{kind: kind, request: encoded, response: hex.EncodeToString(out), floor: g.authority.Floor}
+		g.rememberOperationalCommit(in, response)
 		if firstSuccessor {
 			f := g.authority.Floor
 			g.operational.logger.Info("CEC_OPERATIONAL_ENTRY_FIRST_SIGN", "kind", kind, "sign_height", f.Height+1,
 				"parent_height", f.Height, "parent_block_hash", f.BlockHashHex, "parent_app_hash", g.authority.PreviousAppHashHex,
 				"post_app_hash", f.AppHashHex, "next_validators_hash", f.NextValidatorsHashHex,
 				"rotation_id", g.authority.RequestIdentity)
+		}
+		if v, ok := request.(*cmtproto.Vote); ok && g.operational.restarted && v.Type == cmtproto.PrecommitType &&
+			!types.ProtoBlockIDIsNil(&v.BlockID) && !bytes.Equal(state, g.expectedState) {
+			g.operational.logger.Info("CEC_OPERATIONAL_RESTART_PRECOMMIT", "height", v.Height, "round", v.Round,
+				"block_hash", hex.EncodeToString(v.BlockID.Hash), "part_set_total", v.BlockID.PartSetHeader.Total,
+				"part_set_hash", hex.EncodeToString(v.BlockID.PartSetHeader.Hash), "rotation_id", g.authority.RequestIdentity,
+				"signature_sha256", sha(v.Signature), "journal_sequence", commitSequence)
 		}
 	}
 	g.expectedState = state

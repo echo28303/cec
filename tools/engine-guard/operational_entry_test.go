@@ -4,11 +4,14 @@ import (
 	"bytes"
 	"encoding/hex"
 	"encoding/json"
+	"os"
 	"strings"
 	"testing"
 	"time"
 
 	cfg "github.com/cometbft/cometbft/config"
+	"github.com/cometbft/cometbft/crypto/ed25519"
+	"github.com/cometbft/cometbft/libs/log"
 	cmtproto "github.com/cometbft/cometbft/proto/tendermint/types"
 	"github.com/cometbft/cometbft/types"
 )
@@ -105,6 +108,140 @@ func TestOperationalEntryExactFloorAndClosedStartup(t *testing.T) {
 	g := &guard{operational: &operationalAuthority{}}
 	if err := g.terminalRequest(6, bytes.Repeat([]byte{1}, 32)); err == nil {
 		t.Fatal("pre-RPC FinalizeBlock replay accepted")
+	}
+}
+
+func TestOperationalEntryUsedSuccessorRestart(t *testing.T) {
+	id, original, auth := rotationCustodyFixture(t)
+	open := func(unbound bool) *guard {
+		t.Helper()
+		g, err := openGuard(id.Home, id.GuardDirectory, unbound)
+		if err != nil {
+			t.Fatal("open successor custody", err)
+		}
+		g.operational = &operationalAuthority{logger: log.NewNopLogger()}
+		t.Cleanup(func() { g.Close() })
+		return g
+	}
+	g := open(true)
+	pop, err := retainRotationPossession(g, original, operationalProjection{}, auth)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The joined view coordinates are DATA. The native signatures, FilePV
+	// state and journal reopening below are genuine. The native P7 case
+	// separately exercises the managed-store/ABCI join before startup.
+	h, e := int64(5), int64(7)
+	receipt := operationalRotation{RequestHex: pop.RequestHex, IDHex: pop.IDHex,
+		AcceptedHeight: 2, EmittedHeight: &h}
+	projection := operationalProjection{Height: 6, Rotation: &receipt}
+	if _, err := retainRotationBinding(g, original, projection); err != nil {
+		t.Fatal(err)
+	}
+	floor := operationalFloor{Height: 6, PartSetTotal: 1, BlockHashHex: strings.Repeat("10", 32),
+		PartSetHashHex: strings.Repeat("20", 32), AppHashHex: strings.Repeat("30", 32),
+		NextValidatorsHashHex: strings.Repeat("40", 32)}
+	pub, _ := hex.DecodeString(id.PublicKey)
+	before := operationalView{projection: projection, floor: floor}
+	before.state.Validators = types.NewValidatorSet([]*types.Validator{types.NewValidator(ed25519.PubKey(pub), 1)})
+	after := before
+	after.floor.Height = e
+	after.floor.BlockHashHex = strings.Repeat("50", 32)
+	after.projection.Height = e
+	effective := receipt
+	effective.EffectiveHeight = &e
+	after.projection.Rotation = &effective
+	install := func(g *guard, view *operationalView, supplied operationalFloor) error {
+		t.Helper()
+		raw, err := json.Marshal(supplied)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return g.installSuccessorFloor(view, string(raw))
+	}
+	if err := install(g, &before, before.floor); err != nil {
+		t.Fatal("pristine E-1 refused", err)
+	}
+	if err := install(g, &after, after.floor); err == nil {
+		t.Fatal("binding and effective receipt promoted an unsigned key")
+	}
+	_, statePath, _ := nativePaths(id.Home)
+	write := func(kind string, value interface{}) uint64 {
+		t.Helper()
+		seq, err := g.journal.append(kind, value, "component")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return seq
+	}
+	reopen := func() {
+		t.Helper()
+		if err := g.Close(); err != nil {
+			t.Fatal(err)
+		}
+		g = open(false)
+	}
+	authority := operationalAuthorityRecord{Floor: before.floor, RequestIdentity: receipt.IDHex,
+		KeyHex: id.PublicKey, PreviousAppHashHex: strings.Repeat("60", 32),
+		ParentSetHashHex: strings.Repeat("70", 32), FutureSetHashHex: strings.Repeat("80", 32)}
+	for i, f := range []operationalFloor{before.floor, after.floor} {
+		authority.Floor = f
+		sequence := write("OPERATIONAL_AUTHORITY", authority)
+		reopen()
+		if i == 0 && install(g, &after, after.floor) == nil {
+			t.Fatal("authority without a completed decision promoted an unsigned key")
+		}
+		vote := voteFor(g, f.Height+1, cmtproto.PrecommitType, true)
+		vote.ValidatorIndex = authority.ValidatorIndex
+		request, err := vote.Marshal()
+		if err != nil {
+			t.Fatal(err)
+		}
+		in := intent{Kind: "vote", Request: hex.EncodeToString(request),
+			PreviousStateSHA256: sha(g.expectedState), AuthoritySequence: sequence}
+		intentSequence := write("PREPARE", in)
+		if err := g.pv.SignVote(g.bound.ChainID, vote); err != nil {
+			t.Fatal(err)
+		}
+		response, err := vote.Marshal()
+		if err != nil {
+			t.Fatal(err)
+		}
+		state, err := readFile(statePath, true, maxPrivateFile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := syncNative(statePath, state, g.disk); err != nil {
+			t.Fatal(err)
+		}
+		write("COMMIT", result{IntentSequence: intentSequence,
+			Response: hex.EncodeToString(response), NativeState: hex.EncodeToString(state)})
+		reopen()
+		if i == 0 && install(g, &before, before.floor) != nil {
+			t.Fatal("used E-1 reopen refused")
+		}
+	}
+	if err := install(g, &after, after.floor); err != nil || !g.operational.restarted {
+		t.Fatal("post-entry startup refused replayed native decisions including L=F+1", err)
+	}
+	if err := install(g, &after, before.floor); err == nil {
+		t.Fatal("stale first-entry floor allowed")
+	}
+	wrongPart := after.floor
+	wrongPart.PartSetHashHex = before.floor.BlockHashHex
+	if err := install(g, &after, wrongPart); err == nil {
+		t.Fatal("wrong part-set allowed")
+	}
+	effective.AcceptedOperation++
+	if err := install(g, &after, after.floor); err == nil {
+		t.Fatal("changed receipt coordinates allowed")
+	}
+	effective.AcceptedOperation--
+	if err := os.WriteFile(statePath, append(bytes.Clone(g.expectedState), '\n'), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := install(g, &after, after.floor); err == nil {
+		t.Fatal("FilePV bytes changed after journal replay")
 	}
 }
 
