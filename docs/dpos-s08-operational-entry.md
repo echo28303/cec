@@ -1,4 +1,10 @@
-# S08-P5 guarded successor-signer operational entry
+# S08 guarded successor-signer operational entry
+
+Current capability and remaining gates are in the [S08 overview](dpos-s08-entry.md#current-s08-capability-and-evidence-p8-2026-11-10).
+P6, F1 and P7 results below supersede construction-era status only at their
+stated scopes. [S09 entry](dpos-s09-entry.md) is future work, NOT_RUN here.
+
+## Historical P5 construction inventory
 
 This construction covers one routine original-to-fresh-successor consensus key
 rotation for one stable pool. D29A separates native consensus, original-operator
@@ -419,8 +425,9 @@ The successful entry's successor process returned a shutdown error after
 H8. All owned processes exited and strict public replay completed. The
 fixture now stops and waits for the successor before stopping survivors
 and applications, and reports a nonzero native shutdown separately from
-successful entry. The correction passed focused offline checks. A new
-native shutdown check is NOT_RUN and the original failure is retained.
+successful entry. The correction passed focused offline checks. At P6
+publication a new native shutdown check was NOT_RUN; the later F1 result below establishes one
+fresh ordered shutdown. The original failure is retained.
 
 The result covers this isolated routine entry. P5's construction-phase
 executable status remains NOT_RUN. P4's original FAIL and public-only
