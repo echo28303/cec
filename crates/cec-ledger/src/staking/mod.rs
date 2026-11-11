@@ -217,6 +217,9 @@ pub struct State {
     transient_reserve_captures: BTreeMap<Id, (Id, u64, Units)>,
     transient_move_flows: BTreeMap<Id, (Id, Id, Units)>,
     transient_entry_units: BTreeMap<Id, (Id, Role, Units)>,
+    // In-memory evidence for the unchanged, checked S08 reward/fee prefix.
+    // Never encoded and never part of semantic State equality.
+    checked_reward_history: codec::CheckedRewardHistory,
 }
 
 /// Pool-local assets and rights. Sources, claim conflicts and activation are global.
@@ -437,11 +440,13 @@ impl State {
             transient_move_flows: BTreeMap::new(),
             transient_entry_units: BTreeMap::new(),
             operational_extension: None,
+            checked_reward_history: codec::CheckedRewardHistory::default(),
         };
         if config.local_profile == s07_profile() {
             state.monetary = Some(state.initial_monetary_book()?);
         }
         state.validate()?;
+        state.check_initial_reward_history()?;
         Ok(state)
     }
     pub fn operational_extension(

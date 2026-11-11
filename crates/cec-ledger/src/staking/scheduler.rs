@@ -606,6 +606,7 @@ impl State {
         // Completion debt is enforced after owner operations, not before the
         // exact-fit continuation has a chance to discharge its reserved step.
         next.validate()?;
+        next.inherit_checked_reward_history(self)?;
         *self = next;
         Ok(effects)
     }
@@ -930,6 +931,7 @@ impl State {
             reward_atoms,
             fee_atoms,
         };
+        next.inherit_checked_reward_history(self)?;
         *self = next;
         Ok(effects)
     }

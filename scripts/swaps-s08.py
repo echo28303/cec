@@ -454,8 +454,40 @@ def operational_reader_adoption(metadata,roles):
     return adopted
 
 
+OPERATIONAL_JOURNALS = tuple(f'native/validators/v{i:03d}/identity/cec-continuity.bin' for i in range(4))
+JOURNAL_IMAGE_FIELDS = {'dev','inode','size','mtime_ns','ctime_ns','mode','uid','gid','nlink'}
+
+
+def operational_journal_image(path):
+    """Observe a private journal's exact file identity without reading its data."""
+    path=Path(path)
+    need(path.is_absolute() and path.resolve(strict=True)==path,'S08_OPERATIONAL_CANONICAL_JOURNAL')
+    info=path.lstat()
+    need(stat.S_ISREG(info.st_mode) and info.st_uid==os.getuid() and info.st_mode&0o077==0
+         and info.st_nlink==1,'S08_OPERATIONAL_PRIVATE_SINGLE_LINK_JOURNAL')
+    return dict(dev=info.st_dev,inode=info.st_ino,size=info.st_size,mtime_ns=info.st_mtime_ns,
+                ctime_ns=info.st_ctime_ns,mode=info.st_mode,uid=info.st_uid,gid=info.st_gid,nlink=info.st_nlink)
+
+
+def validate_operational_journal_images(receipt):
+    images=receipt.get('journal_file_images')
+    need(type(images) is dict and set(images)==set(OPERATIONAL_JOURNALS),'S08_OPERATIONAL_EXACT_FOUR_JOURNAL_IMAGES')
+    paths={ROOT/name for name in OPERATIONAL_JOURNALS}
+    # Even a claimed hash or aliased path must never send a journal through the
+    # ordinary metadata hash loops below. Historical receipts remain untouched.
+    for map_name in ('immutable_files_sha256','store_metadata_sha256'):
+        hashes=receipt[map_name]
+        need(type(hashes) is dict and all(isinstance(name,str) and (ROOT/name).resolve() not in paths for name in hashes),
+             'S08_OPERATIONAL_JOURNAL_MUST_NOT_BE_HASHED')
+    for name,image in images.items():
+        need(type(image) is dict and set(image)==JOURNAL_IMAGE_FIELDS and all(type(value) is int for value in image.values())
+             and image==operational_journal_image(ROOT/name),'S08_OPERATIONAL_JOURNAL_FILE_IMAGE_CHANGED')
+
+
 def operational_stopped():
-    receipt=read(ROOT/OPERATIONAL_STOPPED);current=unit3_stopped(retry=True)
+    receipt=read(ROOT/OPERATIONAL_STOPPED)
+    validate_operational_journal_images(receipt)
+    current=unit3_stopped(retry=True)
     decision=read(ROOT/OPERATIONAL_DECISION);cleanup=read(ROOT/receipt['cleanup_file'])
     pids=set(current['absent_pids'])|set(receipt['absent_owned_pids'])|{row['pid'] for row in cleanup['owned_children']}
     need(receipt['schema'] == 'cec-swaps-s08-operational-extension-stopped-state-v1'

@@ -418,3 +418,20 @@ cold reopening against the 60-second target and bound the ten-block observation
 at 180 seconds. Keep the 6300/4700/1300-second forecasts and recheck actual height
 after the probe. A private replay timing does not replace signed-public replay
 or wallet-tail evidence.
+
+Stopped Run3 inventory pins the four continuity journals by exact canonical file
+identity and metadata, without reading their contents. Keep those journals out of
+both inventory hash maps. Only normal locked native reopening owns complete
+journal authentication and database/event reconciliation before the H4064 check;
+the inventory does not establish signing history. Historical receipts remain
+unchanged. Small metadata and historical immutable records retain their hashes.
+
+The S08 reward/fee path reuses a private, exact checked staking-history prefix
+through checked native begin/finish transitions. Public encode, decode and hashing
+retain full validation; changed bytes, context, pending effects or unsupported
+owner/evidence/monetary state cannot use that receipt. The receipt is not serialized
+and grants no authority. Measure actual cold startup during the next necessary
+continuation, then reuse those services for the ten-block checkpoint and remaining
+work. Do not rerun the retained copy merely to attribute test-only reference-audit
+time; the first copy check passed correctness in 139.108 seconds and missed its
+60-second total-time target. That test duration is not a native startup result.

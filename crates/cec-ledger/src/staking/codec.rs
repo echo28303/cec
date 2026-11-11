@@ -7,6 +7,29 @@ const MAGIC: &[u8; 8] = b"CECSTK\x0a\x00";
 const EXTENSION_MAGIC: &[u8; 8] = b"CECSTK\x10\x00";
 const S07_MAGIC: &[u8; 8] = b"CECSTK\x0e\x00";
 pub const MAX_STATE_BYTES: usize = 16 * 1024 * 1024;
+
+/// A private receipt, not another representation of ledger state. A clone can
+/// reuse it only while its exact canonical bytes and omitted context still
+/// match. The public codec always performs its independent full-history audit.
+#[derive(Clone, Default)]
+pub(super) struct CheckedRewardHistory(Option<RewardHistorySeal>);
+
+#[derive(Clone)]
+struct RewardHistorySeal {
+    bytes_hash: Id,
+    binding: Id,
+    extension: Option<Id>,
+    phase: Option<BlockEffects>,
+}
+
+// Whether a State has an audit receipt cannot affect state/record equivalence.
+impl PartialEq for CheckedRewardHistory {
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+impl Eq for CheckedRewardHistory {}
+
 /// Conservative complete-lifetime envelope for the supported one-history domain.
 /// Let C be appended claims, D accepted deposits and R all exit/move requests. Each
 /// request consumes a distinct earlier claim and appends its typed lock, so
@@ -255,6 +278,10 @@ impl State {
     pub fn encode(&self) -> Result<Vec<u8>> {
         self.validate()?;
         self.validate_durable()?;
+        self.encode_fields()
+    }
+    /// Only the byte writer is shared; callers own the appropriate audit.
+    fn encode_fields(&self) -> Result<Vec<u8>> {
         let active = self
             .operational_extension
             .as_ref()
@@ -558,13 +585,124 @@ impl State {
         Ok(b)
     }
     pub fn state_hash(&self) -> Result<Id> {
-        self.encode_with_hash().map(|(_, hash)| hash)
+        let bytes = self.encode()?;
+        Ok(digest(b"CEC/DPoS/durable-state/v1", &[&bytes]))
     }
     pub(crate) fn encode_with_hash(&self) -> Result<(Vec<u8>, Id)> {
-        let bytes = self.encode()?;
+        self.validate()?;
+        let bytes = self.encode_fields()?;
         let hash = digest(b"CEC/DPoS/durable-state/v1", &[&bytes]);
+        if self.in_progress.is_some() || !self.checked_reward_history_matches(hash) {
+            self.validate_durable()?;
+        }
         Ok((bytes, hash))
     }
+
+    fn reward_history_only(&self) -> bool {
+        self.config.local_profile == cec_core::pndr_s28_capacity::SwapsS08Local::identity()
+            && self.commitments.is_empty()
+            && self.spent.is_empty()
+            && self.consumed.is_empty()
+            && self.requests.is_empty()
+            && self.entries.is_empty()
+            && self.evidence.is_empty()
+            && self.evidence_verdicts.is_empty()
+            && self.serious_events.is_empty()
+            && !self.halted_no_eligible
+            && self.monetary.is_none()
+            && self.monetary_debits.is_empty()
+            && self.transient_reserve_captures.is_empty()
+            && self.transient_move_flows.is_empty()
+            && self.transient_entry_units.is_empty()
+            && self.completion_steps == 0
+            && self.completion_active == 0
+            && self.completion_unrequested == 0
+            && self.pools.values().all(|p| {
+                p.commission.credits.is_empty()
+                    && p.commission.reserve_results.is_empty()
+                    && p.commission.claimed_units == Units::ZERO
+                    && p.commission.claimed_reserve == Units::ZERO
+                    && p.commission.reserve_predecessor == 0
+                    && p.paid_native == 0
+                    && p.paid_by_height.is_empty()
+                    && p.funded_deposits == 0
+                    && p.held == Units::ZERO
+                    && p.unbonded == Units::ZERO
+                    && p.completion_carries == [0; 2]
+            })
+    }
+
+    pub(super) fn checked_reward_history_matches(&self, hash: Id) -> bool {
+        self.reward_history_only()
+            && self.checked_reward_history.0.as_ref().is_some_and(|seal| {
+                seal.bytes_hash == hash
+                    && seal.binding == self.binding
+                    // An armed permit is omitted from bytes at its anchor.
+                    && seal.extension == self.operational_extension.as_ref().map(|e| e.identity())
+                    // The codec omits all pending effects, including exits.
+                    && seal.phase == self.in_progress
+            })
+    }
+
+    fn retain_checked_reward_history(&mut self, hash: Id) {
+        self.checked_reward_history =
+            CheckedRewardHistory(self.reward_history_only().then(|| RewardHistorySeal {
+                bytes_hash: hash,
+                binding: self.binding,
+                extension: self.operational_extension.as_ref().map(|e| e.identity()),
+                phase: self.in_progress.clone(),
+            }));
+    }
+
+    pub(super) fn check_initial_reward_history(&mut self) -> Result<()> {
+        if self.reward_history_only() {
+            self.validate_durable()?;
+            let bytes = self.encode_fields()?;
+            self.retain_checked_reward_history(digest(b"CEC/DPoS/durable-state/v1", &[&bytes]));
+        }
+        Ok(())
+    }
+
+    /// Called only after checked native begin/finish and their next.validate().
+    /// The already-audited prefix plus those unchanged transitions establishes
+    /// the appended row. An owner operation or changed pending effect breaks the
+    /// receipt, leaving the ordinary complete audit in encode_with_hash intact.
+    pub(super) fn inherit_checked_reward_history(&mut self, previous: &Self) -> Result<()> {
+        self.checked_reward_history = CheckedRewardHistory::default();
+        if !self.reward_history_only()
+            || !previous.reward_history_only()
+            || self.binding != previous.binding
+            || self.config != previous.config
+            || self.genesis.artifact_identity() != previous.genesis.artifact_identity()
+            || self.genesis.partition().state_digest()
+                != previous.genesis.partition().state_digest()
+            || self.operational_extension != previous.operational_extension
+        {
+            return Ok(());
+        }
+        let consecutive_phase = match (&previous.in_progress, &self.in_progress) {
+            (None, Some(_)) => previous.height.checked_add(1) == Some(self.height),
+            (Some(_), None) => previous.height == self.height,
+            _ => false,
+        };
+        if !consecutive_phase {
+            return Ok(());
+        }
+        let previous_bytes = previous.encode_fields()?;
+        let previous_hash = digest(b"CEC/DPoS/durable-state/v1", &[&previous_bytes]);
+        if !previous.checked_reward_history_matches(previous_hash) {
+            if previous.in_progress.is_some() {
+                // A partial block cannot establish a fresh durable prefix.
+                return Ok(());
+            }
+            previous.validate()?;
+            previous.validate_durable()?;
+        }
+        let bytes = self.encode_fields()?;
+        self.retain_checked_reward_history(digest(b"CEC/DPoS/durable-state/v1", &[&bytes]));
+        Ok(())
+    }
+
     /// Rebuild immutable construction from independently authenticated genesis; no fallback/reset.
     pub fn decode(genesis: &Genesis, trust: &Trust, config: Config, b: &[u8]) -> Result<Self> {
         if b.len() > MAX_STATE_BYTES {
@@ -1003,11 +1141,12 @@ impl State {
         {
             return Err(Reject::Authorization);
         }
-        s.validate()?;
-        s.validate_durable()?;
-        if s.encode()? != b {
+        // encode performs both fresh audits once, before retaining a receipt.
+        let bytes = s.encode()?;
+        if bytes != b {
             return Err(Reject::Encoding);
         }
+        s.retain_checked_reward_history(digest(b"CEC/DPoS/durable-state/v1", &[&bytes]));
         Ok(s)
     }
     fn replay_commission_phase(

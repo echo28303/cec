@@ -1043,6 +1043,96 @@ class OperationalPerformanceTests(unittest.TestCase):
                 self.assertEqual(report['status'],'FAIL');self.assertEqual(report['error'],'RPC_UNAVAILABLE')
             finally:probe.close()
 
+class OperationalJournalImagesTests(unittest.TestCase):
+    def fixture(self,root):
+        def save(name,value):
+            path=root/name;path.parent.mkdir(parents=True,exist_ok=True)
+            path.write_bytes(value if isinstance(value,bytes) else journey.base.encoded(value));path.chmod(0o600)
+            return path
+        for name in journey.OPERATIONAL_JOURNALS:save(name,b'private test journal')
+        images={name:journey.operational_journal_image(root/name) for name in journey.OPERATIONAL_JOURNALS}
+        receipt=dict(journal_file_images=images,immutable_files_sha256={},store_metadata_sha256={})
+        return save,receipt
+
+    def test_exact_four_images_and_every_image_field_are_required(self):
+        with tempfile.TemporaryDirectory() as directory,mock.patch.object(journey,'ROOT',Path(directory)):
+            _,receipt=self.fixture(Path(directory));journey.validate_operational_journal_images(receipt)
+            first=journey.OPERATIONAL_JOURNALS[0]
+            for change in ('missing','extra','crossed',*journey.JOURNAL_IMAGE_FIELDS):
+                bad=copy.deepcopy(receipt)
+                if change=='missing':bad['journal_file_images'].pop(first)
+                elif change=='extra':bad['journal_file_images']['extra.bin']=bad['journal_file_images'][first]
+                elif change=='crossed':bad['journal_file_images'][first]=bad['journal_file_images'][journey.OPERATIONAL_JOURNALS[1]]
+                else:bad['journal_file_images'][first][change]+=1
+                with self.subTest(change=change),self.assertRaises(RuntimeError):journey.validate_operational_journal_images(bad)
+
+    def test_journals_and_resolved_aliases_are_forbidden_in_both_hash_maps(self):
+        with tempfile.TemporaryDirectory() as directory,mock.patch.object(journey,'ROOT',Path(directory)):
+            root=Path(directory);_,receipt=self.fixture(root);first=journey.OPERATIONAL_JOURNALS[0]
+            alias=root/'alias';alias.symlink_to(root/first)
+            for map_name in ('immutable_files_sha256','store_metadata_sha256'):
+                for name in (first,str(root/first),first.replace('/identity/','/identity/./'),'alias'):
+                    bad=copy.deepcopy(receipt);bad[map_name][name]='claimed hash'
+                    with self.subTest(map=map_name,name=name),mock.patch.object(journey,'sha',side_effect=AssertionError('journal hashing attempted')):
+                        with self.assertRaisesRegex(RuntimeError,'JOURNAL_MUST_NOT_BE_HASHED'):journey.validate_operational_journal_images(bad)
+
+    def test_private_canonical_single_link_file_is_required(self):
+        for change in ('symlink','hardlink','permissions','owner'):
+            with self.subTest(change=change),tempfile.TemporaryDirectory() as directory,mock.patch.object(journey,'ROOT',Path(directory)):
+                root=Path(directory);_,receipt=self.fixture(root);path=root/journey.OPERATIONAL_JOURNALS[0]
+                if change=='symlink':
+                    moved=path.with_name('moved');path.rename(moved);path.symlink_to(moved)
+                elif change=='hardlink':journey.os.link(path,path.with_name('alias'))
+                elif change=='permissions':path.chmod(0o644)
+                else:
+                    actual=path.lstat()
+                    bad=type('Stat',(),dict(st_mode=actual.st_mode,st_uid=actual.st_uid+1,st_nlink=1))()
+                    with mock.patch.object(Path,'lstat',return_value=bad),self.assertRaises(RuntimeError):journey.operational_journal_image(path)
+                    continue
+                with self.assertRaises(RuntimeError):journey.validate_operational_journal_images(receipt)
+
+    def test_same_bytes_replacement_still_changes_journal_identity(self):
+        with tempfile.TemporaryDirectory() as directory,mock.patch.object(journey,'ROOT',Path(directory)):
+            root=Path(directory);_,receipt=self.fixture(root);path=root/journey.OPERATIONAL_JOURNALS[0]
+            replacement=path.with_name('replacement');replacement.write_bytes(b'private test journal');replacement.chmod(0o600);replacement.replace(path)
+            with self.assertRaisesRegex(RuntimeError,'JOURNAL_FILE_IMAGE_CHANGED'):journey.validate_operational_journal_images(receipt)
+
+    def test_actual_stopped_validator_hashes_small_metadata_and_never_journals(self):
+        with tempfile.TemporaryDirectory() as directory,mock.patch.object(journey,'ROOT',Path(directory)):
+            root=Path(directory);save,receipt=self.fixture(root)
+            for name in (journey.PREVIOUS_HANDOVER_USED,journey.PROTECTED_HANDOVER_TIME_PIN,journey.PROTECTED_HANDOVER_TIME_QUERY,
+                         journey.OPERATIONAL_BASE_PIN,journey.OPERATIONAL_BASE_QUERY,'small.json','native/meta','native/processes.json'):
+                save(name,b'retained test metadata')
+            save(journey.OPERATIONAL_DECISION,dict(stopped_reconciliation_sha256='aa'*32,
+                consumed_handover_marker_sha256=journey.sha(root/journey.PREVIOUS_HANDOVER_USED),
+                consumed_handover_pin_sha256=journey.sha(root/journey.PROTECTED_HANDOVER_TIME_PIN),
+                original_query_sha256=journey.sha(root/journey.PROTECTED_HANDOVER_TIME_QUERY)))
+            cleanup=save('cleanup-test.json',dict(owned_children=[],native_stop_complete=True,cleanup_overrun_seconds=0))
+            receipt.update(schema='cec-swaps-s08-operational-extension-stopped-state-v1',status='PASS',scope='STOPPED_INVENTORY_ONLY',
+                owner_decision_sha256=journey.OPERATIONAL_OWNER_SHA,anchor_reconciliation_sha256='aa'*32,
+                retained_files_unchanged=True,owner_endpoints_absent=True,native_records=4,absent_owned_pids=[],closed_ports=[],
+                process_records_sha256=journey.sha(root/'native/processes.json'),cleanup_file=cleanup.name,cleanup_sha256=journey.sha(cleanup),
+                checkpoint_height=4064,checkpoint_block_hash_hex='a1'*32,checkpoint_state_hash_hex='b2'*32)
+            receipt['immutable_files_sha256']['small.json']=journey.sha(root/'small.json')
+            receipt['store_metadata_sha256']['native/meta']=journey.sha(root/'native/meta')
+            save(journey.OPERATIONAL_STOPPED,receipt);hashed=[];actual_sha=journey.sha
+            def hash_metadata(path):
+                self.assertNotIn(Path(path),{root/name for name in journey.OPERATIONAL_JOURNALS})
+                hashed.append(Path(path));return actual_sha(path)
+            with mock.patch.object(journey,'sha',side_effect=hash_metadata),mock.patch.object(journey,'unit3_stopped',return_value=dict(
+                    absent_pids=[],native_records=4,closed_ports=[])),mock.patch.object(journey,'OPERATIONAL_BASE_PIN_SHA',actual_sha(root/journey.OPERATIONAL_BASE_PIN)),\
+                    mock.patch.object(journey,'OPERATIONAL_BASE_QUERY_SHA',actual_sha(root/journey.OPERATIONAL_BASE_QUERY)):
+                result=journey.operational_stopped()
+            self.assertEqual(result['native_records'],4)
+            self.assertIn(root/'small.json',hashed);self.assertIn(root/'native/meta',hashed)
+            self.assertIn(root/journey.OPERATIONAL_STOPPED,hashed)
+            for map_name in ('immutable_files_sha256','store_metadata_sha256'):
+                bad=copy.deepcopy(receipt);bad[map_name][journey.OPERATIONAL_JOURNALS[0]]='untrusted hash'
+                save(journey.OPERATIONAL_STOPPED,bad)
+                with mock.patch.object(journey,'sha',side_effect=AssertionError('hash reached before journal rejection')),\
+                        mock.patch.object(journey,'unit3_stopped',side_effect=AssertionError('late image validation')):
+                    with self.assertRaisesRegex(RuntimeError,'JOURNAL_MUST_NOT_BE_HASHED'):journey.operational_stopped()
+
 
 if __name__ == '__main__':
     unittest.main()
