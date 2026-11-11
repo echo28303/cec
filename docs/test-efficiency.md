@@ -241,3 +241,24 @@ If that original startup stopped before any engine, provider, Core or Claim phas
 Collect one protection snapshot in a selected immutable DATA read. Validate its outbox once, reuse the checked outputs for the frame checks, and check current selection at both edges. The snapshot still binds the same request, intent, candidate, frames, native selection and generation. The proof scheduler can skip network-only retained/protection phases when no proof is queued. The actual network preparation, handoff, result, ESCAPE and socket-write boundaries retain their current checks.
 
 The retained native writer reconstructs its authenticated journal before opening ABCI. At H2671 all four nodes reached the managed 300-second wait without opening their sockets. If that exact startup stops before engines, providers or the Claim actor, check the stopped process census and signed tip. A fixed controller correction can pre-open the original four tracked nodes under a 450-second cap and the existing action deadline, then let the frozen launcher adopt those same process identities for ordinary engine startup. Budget 700 seconds for startup, retain the 3,400-second tail forecast, and consume the correction once. Keep all original signer, profile and journal checks.
+
+Before another retained S08 continuation, inventory the actual financial-handover
+count and remaining signed height from stopped evidence before an expensive
+restart. The 2026-11-11 stopped cut is H3825/signed H3826, with eight completed
+seal/release transitions on every validator: references
+1→82→2307→2952→2967→2982→3312→3327→3342. The enrolled legacy capacity permits
+eight transitions; its ninth seal returned MALFORMED before any HTTP write guard.
+Existing prepaid/carried paths still require current financial readiness and
+cannot bypass that limit.
+
+Only 269 blocks remain below monitor height 4095, which cannot accommodate the
+maintained 6300-second full/4700-second late forecasts at 12-second blocks. Time
+alone cannot fix either bound. Both bounds belong to the authenticated
+profile/storage contract; do not reset a counter, reinterpret the profile or
+silently raise a controller constant.
+
+The final host handover.used is consumed and binds the selected time pin, clock
+and query; an absent guest-mirror marker is not evidence of unused authority.
+Preserve that marker, all earlier UNKNOWN outcomes, the original candidate/proof
+and input locks. The same frozen full replay proves Fund only at this cut;
+Claim/onward completion and the corrected final write window remain unverified.
