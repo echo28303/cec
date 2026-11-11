@@ -1,40 +1,81 @@
-# DPoS S09 entry: bounded fee-aware ordinary admission
+# DPoS S09: fee-market handoff and bounded ordinary admission
 
-## Current P1 implementation (2026-11-11)
+## Current handoff (S09-P2, 2026-11-11)
 
-S09-P1 implements the bounded ordinary admission path in
-[`admission.rs`](../crates/cec-node/src/admission.rs),
-[`Node`](../crates/cec-node/src/lib.rs) and
-[`runtime`](../crates/cec-node/src/runtime.rs). The displaced FIFO and collecting-ID
-set are removed. Only genuine checked current NAM2 facts enter the registry;
-canonical bytes and authenticated context/policy stay bound to the accepted ID.
-Exact duplicates keep one charge and their original local ordinal, including at
-saturation. A duplicate whose original lease finishes before insertion performs
-fresh admission before acquiring a new ordinal.
+Accepted implementation: source `ab53475a442180b587053d6df71c86ba053dd64d`,
+[P1 report](https://github.com/echo28303/cec-support/blob/c53e94e7d99118858b09ccd3e7197d9274bb6f4e/reports/CEC-DPoS/S09-P1/SUMMARY.md).
+P1 is **PASS at bounded implementation and focused offline scope**. P2 reconciles
+source/documentation and constructs exactly one future
+[S10-P1 public staking-authority observation](dpos-s10-entry.md); it changes no
+runtime. S10 requires a subsequent instruction in a **NEW S10 session**.
 
-The queue uses the descriptor-derived count, canonical-byte and candidate-work
-caps below. A bounded scan reuses exact `compare_rates`, with known complete
-receipts before known duties, followed by ordinary verified rates, ordinal and
-full ID. Zero fees remain valid. The narrow writer view prepares bounded retained
-facts while serialized, then takes the anchor fence and queue mutex. A checked
-queue generation forces retry if concurrent acceptance changed the final set.
-Ready publication uses that same queue mutex. Consensus and financial pauses keep
-queue age/accounting; historical complete receipt exceptions and the 250ms resume
-fallback remain.
+### Implemented owners and preserved boundaries
 
-One shared active lease holds the ID, accounting and collector slot through its
-async task and all started blocking closures. Both durable workers and storage
-read workers capture that lease; cancellation cannot release it early. Shutdown
-joins tasks and waits for active leases before dropping ephemeral scheduling
-state. Durable reservations, signing history and UNKNOWN remote exposure remain
-owned by the existing writer/collector/recovery paths. Peer, conditional-fee,
-publication and checkpoint routes keep their separate limits.
+| Owner / existing interface | Implemented behavior and scope |
+| --- | --- |
+| Node [`admission.rs`](../crates/cec-node/src/admission.rs), [`submit_payment` / `validate_observed_for`](../crates/cec-node/src/lib.rs), runtime `next_admitted` | One queued/active registry replaces FIFO and collecting IDs. Full NAM2 proof validation supplies immutable exact bytes/ID/fee/context/policy/work; canonical re-encoding must match. Exact duplicate keeps its single charge/original ordinal, including at saturation; if its last lease finishes before insertion, new acceptance revalidates. Checked count/canonical-byte/candidate-work caps derive from existing configuration and policy. Zero fees remain valid. |
+| Store [`with_admission_view`](../crates/cec-store/src/writer.rs), [`financial_handover`](../crates/cec-store/src/financial_handover.rs), core [`conditional_bindings_for`](../crates/cec-core/src/protocol_conditional.rs), anchor [`read_guard`](../crates/cec-node/src/anchor_sync/admission.rs) | Serialized knowledge includes private duties, H01 facts and exact first retained receipt. Contribution index plus eight target-slot probes avoid lifetime scans. Writer → anchor fence → admission mutex; checked generation retry classifies the final queued set, including concurrent admissions. Read/classification errors preserve entries and fail closed. |
+| Node [`runtime`](../crates/cec-node/src/runtime.rs), [`work`](../crates/cec-node/src/work.rs), [`collector`](../crates/cec-node/src/collector.rs) | Complete-receipt tier precedes reserved/partial duties; ordinary candidates use exact decreasing fee/work, original ordinal, full ID. Shared lease owns ID, active accounting and collector capacity through the task and every started blocking closure. Ready publication uses the queue mutex; pause preserves age/charges, resume has a 250ms fallback. Live authority/retained lookup remain at their original boundaries. Shutdown wiring joins tasks and waits for leases; full process qualification is separate below. |
+| NAM [`candidate_resources`, `ResourcePolicy`](../crates/cec-nam/src/fees.rs), [`compare_rates`](../crates/cec-nam/src/fee_selection.rs), ledger [`fee_market`](../crates/cec-ledger/src/fee_market.rs), ABCI [`application`](../crates/cec-abci/src/application.rs) | Existing seven-dimensional, versioned DEVELOPMENT resources, independent byte/work caps, exact rational comparison, complete-group accounting and mandatory completion reserve. P1 queue work is candidate-local, not complete FeeGroup/checkpoint work or measured CPU. No second fee engine or recalibration. |
+| Shared [`fee contract`](nam-fees.md), core/store conditional machinery, wallet [`pndr_send`](../crates/cec-wallet/src/pndr_send.rs) / [`pndr_owner_restore`](../crates/cec-wallet/src/pndr_owner_restore.rs) | Immutable Transfer target, independently authorized/disjoint CEC funding, eight certified slots, exact retained uncertainty/retry, H01 continuity, atomic group settlement and terminal-only retirement/reuse. Private delivery and recovery still require retained protected data. Local absence, Busy, timeout and queue cleanup never unlock funding. |
+| Ledger [`finish_finalized`](../crates/cec-ledger/src/staking/scheduler.rs), [`state_view`](../crates/cec-ledger/src/state_view.rs), wallet [`fee_estimator`](../crates/cec-wallet/src/fee_estimator.rs) / [`pndr_send_store`](../crates/cec-wallet/src/pndr_send_store.rs) | Existing exact-once holding credit/consumption/debit and actual S+F allocation. Authenticated bounded-history advice/manual-zero choice and persisted exact fee approval already exist. Advice is not spending authority; no unattended escalation, estimator rewrite or new wallet facade. |
 
-Focused offline evidence and publication identities are recorded in
-[the P1 report](https://github.com/echo28303/cec-support/blob/codex/dpos/reports/CEC-DPoS/S09-P1/SUMMARY.md).
-This implementation adds no eviction, replacement, queue journal, fee engine,
-wallet change, new admission profile or activation. Whole S09 remains unqualified;
-stop before P2. OPEN-10/20/21, L01, Z1/Z2 and whole-S07/S08 limits remain unchanged.
+Ordinary `SubmitPayment` retains the actual
+[`network_admission_allowed`, `payment_id`, `check_payment_kind`](../crates/cec-ledger/src/descriptor.rs)
+gates: Transfer; zero/funded Register, Mint, Burn and NAM issuer Rotate; only the
+currently selected DPoS claim/swap subsets. Standalone FeeContribution,
+NativeReward, raw claims and DPoS administrative `CECRET01`/`CECROT01`/`CECERM01`/
+`CECRRM01` are outside this lane. Issuer Rotate is not operator rotation. Closed
+S07/S08 core/operational profiles gain no node/wallet admission from P1. Separate
+peer, fee-collector, retained publication, checkpoint and recovery routes/capacities
+remain authoritative; reserve-only/certify-only retention does not auto-publish.
+No eviction, replacement, journal, new admission class, fee floor or inclusion
+promise was added. UNKNOWN remote exposure remains UNKNOWN.
+
+### Evidence at its actual boundary
+
+The immutable P1 report owns the following distinct results, not a single native
+journey:
+
+- **Genuine handler/dispatch/collector/writer:** fee1/fee9 proved Transfers through
+  actual SubmitPayment, production dispatch functions and loopback peers. Direct
+  ordering, concurrent acceptance/final-set retry, invalid-proof refusal, exact
+  retained retry, consensus pause/resume and a real durable reservation closure
+  held across async cancellation passed. The fixture does not run
+  `runtime::run_inner` as a complete managed process.
+- **Financial pause:** receipt scheduling used a test injection. It does not prove
+  an end-to-end native financial handover or production monitor transition.
+- **Separate H01/conditional case:** genuine cryptography and guarded writer
+  install/reopen/release, interrupted Stage/reopen, exact commit/fee10 and retired
+  funding checks; its engine coordinates are **DATA**. It is not the node case.
+- **Later affected evidence:** final queue error/panic tests and runtime JoinSet
+  bound compilation are separate from the earlier genuine executable. P1 records
+  source/lock/features and role lineage; frozen initializer/node/wallet roles are
+  not the executing genuine node-test role.
+
+The full runtime process composition, production readiness monitor, signal and
+ordered process shutdown journey, native finality and public/adversarial overload
+remain **unqualified**. Source wiring and component interfaces do not establish
+those claims. Revisit process composition when that boundary changes or an
+explicit rollout milestone needs it; no automatic campaign follows from P2.
+Original compilation failures, zero-test selector and corrected actual tests stay
+in P1 history. NAM S10–S12, PR01-H, S06 and S08 retain their own source/profile/
+executed-role bindings; P2 executes none of them.
+
+### OPEN-14–18: implemented portions and remaining work
+
+| Item | Implemented portion / evidence scope | Remaining work | Responsible owner and concrete trigger |
+| --- | --- | --- | --- |
+| OPEN-14 conditional native operation | Target/funding/slots/group settlement and terminal retirement exist; NAM S10 native, S11/S12 current evidence at their own bindings; P1 separately checks H01 writer continuity. | Qualify any newly selected target class or acceleration rollout, including protection, contribution races and recovery assumptions. | `cec-core`/`cec-store` conditional owners and wallet PNDR owner; before widening classes or public acceleration activation. P1 globally closes nothing. |
+| OPEN-15 reserved financial recovery | Serialized intents/votes/exclusions, original RC/receipt lookup, H01 carry, immutable retries and terminal-only release exist. P1 demonstrates active scheduling lifetime and a separate writer recovery case. | Cover the newly admitted lifecycle/fault boundary and its retained-data/quorum availability; loss of quorum may block progress. | Store/core signing and wallet recovery owners; when a lifecycle/recovery path changes or its activation is selected. No timeout unlock or queue-derived refund. |
+| OPEN-16 resources/block limits | Existing DEVELOPMENT policy `fd5d41eadb2214e341ccb2cbfcc66427490d53b2aabb7f13453e546b83cdef49`, weights `[1,63,884499,812,1349,84929,134442]`, 131072 bytes/40000000 work; independent caps and complete-group/common work. P1 uses each actual descriptor policy, not an assumed universal policy. | Representative hardware/worst supported shapes, workload/throughput qualification when needed. | NAM resource and ledger proposal maintainers; changed expensive primitive/profile or pre-testnet integration. Historical workstation samples are not p99/low-end qualification. |
+| OPEN-17 local budgets | Existing API/cache/worker/transport bounds plus P1 verified tiers, deterministic ties, checked queue/active charges and real blocking lifetime. | Public pressure/protected progress, production process composition where relevant, and permanent-state growth limits. | Node/network owners with ledger state/resource owners; explicit public-node rollout or changed process/state boundary. Local component PASS is not overload qualification. |
+| OPEN-18 advice/spending parameters | Authenticated advice, exact/manual-zero approval, independent authorized additions and eight slots already exist; NAM/owner evidence remains scoped. | Operational suggestion windows/confidence, repeat policy and cumulative/concurrent spending ceilings for public acceleration. | Wallet product/fee-policy decision owner; before wallet acceleration rollout. P2 appoints no parameter, automatic increase or estimator authority. |
+
+The concrete next consumer gap and separate W04/W05 dependency inventory are in
+[the single S10 entry](dpos-s10-entry.md). Whole S07/S08/S09 remain unqualified;
+OPEN-10/20/21 stay open, L01 observation-only, jail/unjail and Treasury payout
+disabled, Z1/Z2 UNRESOLVED. Stop before S09-P3 or S10 execution.
 
 ## Historical S08-P8 construction contract
 
