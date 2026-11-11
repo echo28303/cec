@@ -70,6 +70,7 @@ OPERATIONAL_MUTABLE_ROLES = {'node','generator','wallet_test','wallet','suppleme
 
 
 _OPERATIONAL_EXTENSION_VERIFIED = object()
+_OPERATIONAL_EXECUTABLE_IMAGES = {}
 
 
 class VerifiedOperationalExtension:
@@ -170,6 +171,20 @@ def _operational_pin(row,expected=None,check_bytes=True):
     return path
 
 
+def _operational_executable_pin(row):
+    """Reuse verified immutable bytes, never selection or current authority."""
+    path=_operational_pin(row,check_bytes=False)
+    before=observer_file_image(path)
+    need(before[5]&0o111 and not before[5]&0o222,'S08_OPERATIONAL_IMMUTABLE_EXECUTABLE')
+    expected=(row['sha256_hex'],before)
+    if _OPERATIONAL_EXECUTABLE_IMAGES.get(path) != expected:
+        need(sha(path)==row['sha256_hex'],'S08_OPERATIONAL_PIN_CHANGED')
+        need(_operational_pin(row,check_bytes=False)==path and observer_file_image(path)==before,
+             'S08_OPERATIONAL_PIN_CHANGED_DURING_READ')
+        _OPERATIONAL_EXECUTABLE_IMAGES[path]=expected
+    return path
+
+
 def _operational_source_head():
     return subprocess.check_output(['git','rev-parse','HEAD'],cwd=C,text=True,timeout=30).strip()
 
@@ -202,7 +217,7 @@ def operational_roles(value,check_builds=False):
          and all(roles[name] == previous[name] for name in previous if name not in OPERATIONAL_MUTABLE_ROLES),
          'S08_OPERATIONAL_UNAFFECTED_ROLE_PINS')
     for row in roles.values():
-        path=_operational_pin(row,check_bytes=check_builds)
+        path=_operational_executable_pin(row) if check_builds else _operational_pin(row,check_bytes=False)
         need(path.stat().st_mode & 0o111 and not path.stat().st_mode & 0o222,'S08_OPERATIONAL_IMMUTABLE_EXECUTABLE')
     metadata=value.get('_build_metadata')
     need(isinstance(metadata,dict) and metadata,'S08_OPERATIONAL_BUILD_METADATA')
@@ -246,7 +261,7 @@ def operational_host_execution(metadata,roles):
          and host['driver_source_sha256']==host['driver']['sha256_hex']==sha(C/'scripts/cec-lab'),
          'S08_OPERATIONAL_QUALIFIED_HOST_EXECUTION')
     for name in ('driver','generator'):
-        path=_operational_pin(host[name])
+        path=_operational_executable_pin(host[name])
         need(path.stat().st_mode&0o111 and not path.stat().st_mode&0o222,'S08_OPERATIONAL_IMMUTABLE_HOST_EXECUTABLE')
     return host
 

@@ -4374,12 +4374,19 @@ impl PndrOwnerServices {
                 Ok((private.generation, private.source_selection_sha))
             },
         )?;
+        let mut projections = BTreeMap::new();
         for (decision, generation) in decisions.iter().zip(generations) {
             let intent = decision.intent();
-            let frozen = wallet.store.resume_export(intent.native_head, generation)?;
-            let (state, pending) =
-                frozen.retained_escape_projection(&context, identity, operation)?;
-            if state != intent.local_state || pending.as_slice() != current.as_slice() {
+            let key = (intent.native_head, generation);
+            // Several authenticated decisions may name the same ancestor. Its
+            // complete immutable DATA needs one audit in this observation;
+            // every decision still has its own intent/state comparison.
+            if let std::collections::btree_map::Entry::Vacant(entry) = projections.entry(key) {
+                let frozen = wallet.store.resume_export(intent.native_head, generation)?;
+                entry.insert(frozen.retained_escape_projection(&context, identity, operation)?);
+            }
+            let (state, pending) = projections.get(&key).ok_or(WalletError::Artifact)?;
+            if *state != intent.local_state || pending.as_slice() != current.as_slice() {
                 return Err(WalletError::Artifact);
             }
         }

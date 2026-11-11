@@ -558,7 +558,12 @@ impl State {
         Ok(b)
     }
     pub fn state_hash(&self) -> Result<Id> {
-        Ok(digest(b"CEC/DPoS/durable-state/v1", &[&self.encode()?]))
+        self.encode_with_hash().map(|(_, hash)| hash)
+    }
+    pub(crate) fn encode_with_hash(&self) -> Result<(Vec<u8>, Id)> {
+        let bytes = self.encode()?;
+        let hash = digest(b"CEC/DPoS/durable-state/v1", &[&bytes]);
+        Ok((bytes, hash))
     }
     /// Rebuild immutable construction from independently authenticated genesis; no fallback/reset.
     pub fn decode(genesis: &Genesis, trust: &Trust, config: Config, b: &[u8]) -> Result<Self> {
@@ -1899,14 +1904,19 @@ impl State {
                     .filter(|(id, r)| r.accepted_height <= *h && !entry_assigned.contains_key(*id))
                     .map(|(id, _)| *id)
                     .collect::<Vec<_>>();
-                let mut projection_state = self.clone();
+                // Most profiles only read this state during projection. Cloning
+                // the complete retained history at every historical epoch made
+                // each durable audit copy that history repeatedly. Only the
+                // monetary accountant below needs a private projected overlay.
+                let mut projection_state = std::borrow::Cow::Borrowed(self);
                 if monetary.is_some() {
-                    projection_state.monetary = monetary.clone();
-                    projection_state.pools = accounts.clone();
-                    projection_state.current = current.clone();
-                    projection_state.height = *h;
-                    projection_state.history = history.clone();
-                    projection_state.schedules = schedules.clone();
+                    let projected = projection_state.to_mut();
+                    projected.monetary = monetary.clone();
+                    projected.pools = accounts.clone();
+                    projected.current = current.clone();
+                    projected.height = *h;
+                    projected.history = history.clone();
+                    projected.schedules = schedules.clone();
                 }
                 let entries = entry::projection(
                     &projection_state,
@@ -1917,8 +1927,9 @@ impl State {
                     *h,
                 )?;
                 if entries.monetary.is_some() {
-                    projection_state.monetary = entries.monetary.clone();
-                    projection_state.pools = entries.accounts.clone();
+                    let projected = projection_state.to_mut();
+                    projected.monetary = entries.monetary.clone();
+                    projected.pools = entries.accounts.clone();
                 }
                 let projection = redelegation::projection(
                     &projection_state,

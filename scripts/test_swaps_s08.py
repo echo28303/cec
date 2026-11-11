@@ -17,6 +17,53 @@ journey=importlib.util.module_from_spec(spec)
 spec.loader.exec_module(journey)
 
 class S08ControllerTests(unittest.TestCase):
+    def test_operational_executable_reuses_checked_image_and_rechecks_replacement(self):
+        with tempfile.TemporaryDirectory() as directory, mock.patch.dict(journey._OPERATIONAL_EXECUTABLE_IMAGES, clear=True):
+            path=Path(directory)/'generator'
+            path.write_bytes(b'checked executable');path.chmod(0o555)
+            row=dict(path=str(path),sha256_hex=journey.sha(path))
+            with mock.patch.object(journey,'sha',wraps=journey.sha) as digest:
+                for _ in range(20):
+                    self.assertEqual(journey._operational_executable_pin(row),path)
+                self.assertEqual(digest.call_count,1)
+                replacement=path.with_name('replacement')
+                replacement.write_bytes(path.read_bytes());replacement.chmod(0o555);replacement.replace(path)
+                self.assertEqual(journey._operational_executable_pin(row),path)
+                self.assertEqual(digest.call_count,2)
+                with self.assertRaisesRegex(RuntimeError,'S08_OPERATIONAL_PIN_CHANGED'):
+                    journey._operational_executable_pin(dict(row,sha256_hex='00'*32))
+                self.assertEqual(digest.call_count,3)
+
+    def test_operational_executable_refuses_changed_bytes_mode_and_path(self):
+        for change in ('bytes','mode','symlink'):
+            with self.subTest(change=change), tempfile.TemporaryDirectory() as directory, mock.patch.dict(journey._OPERATIONAL_EXECUTABLE_IMAGES, clear=True):
+                path=Path(directory)/'generator'
+                path.write_bytes(b'original');path.chmod(0o555)
+                row=dict(path=str(path),sha256_hex=journey.sha(path))
+                journey._operational_executable_pin(row)
+                before=path.stat()
+                if change=='bytes':
+                    path.chmod(0o755);path.write_bytes(b'modified');path.chmod(0o555)
+                    os.utime(path,ns=(before.st_atime_ns,before.st_mtime_ns))
+                elif change=='mode':path.chmod(0o755)
+                else:
+                    actual=path.with_name('actual');path.rename(actual);path.symlink_to(actual)
+                with self.assertRaisesRegex(RuntimeError,'S08_OPERATIONAL_'):
+                    journey._operational_executable_pin(row)
+
+    def test_operational_executable_does_not_cache_an_unstable_read(self):
+        with tempfile.TemporaryDirectory() as directory, mock.patch.dict(journey._OPERATIONAL_EXECUTABLE_IMAGES, clear=True):
+            path=Path(directory)/'generator'
+            path.write_bytes(b'original');path.chmod(0o555)
+            row=dict(path=str(path),sha256_hex=journey.sha(path))
+            digest=journey.sha
+            def changing(path):
+                result=digest(path);path.chmod(0o444);return result
+            with mock.patch.object(journey,'sha',side_effect=changing):
+                with self.assertRaisesRegex(RuntimeError,'S08_OPERATIONAL_PIN_CHANGED_DURING_READ'):
+                    journey._operational_executable_pin(row)
+            self.assertNotIn(path,journey._OPERATIONAL_EXECUTABLE_IMAGES)
+
     def test_native_ready_reobserves_busy_status_without_repeating_handover(self):
         old = (7).to_bytes(8, 'little').hex() + '11'*32
         new = (12).to_bytes(8, 'little').hex() + '22'*32

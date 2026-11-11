@@ -2687,14 +2687,27 @@ fn swaps_s08_fast_epoch_snapshot_and_retained_state() {
     let f = build_fixture_count(100_000, true, 4);
     let mut config = f.state.config;
     config.local_profile = cec_core::pndr_s28_capacity::SwapsS08Local::identity();
-    let swaps = State::initialize(&f.state.genesis, &f.trust, config).unwrap();
+    let mut swaps = State::initialize(&f.state.genesis, &f.trust, config).unwrap();
     assert_eq!(swaps.config().epoch_blocks(), 5);
     assert!(swaps.is_snapshot(5));
     assert!(swaps.is_snapshot(10));
     assert!(!swaps.is_snapshot(6));
     assert_eq!((1..=4096).filter(|h| swaps.is_snapshot(*h)).count(), 819);
-    let restored =
-        State::decode(&swaps.genesis, &f.trust, config, &swaps.encode().unwrap()).unwrap();
+    // Several retained snapshots exercise borrowed projection during the full
+    // durable audit, including nonzero reward accounting and an early bad row.
+    for height in 1..=25 {
+        block(&mut swaps, height, height * 100);
+    }
+    assert!(swaps.monetary.is_none());
+    let before = swaps.clone();
+    let (bytes, hash) = swaps.encode_with_hash().unwrap();
+    assert_eq!(hash, swaps.state_hash().unwrap());
+    assert!(swaps == before);
+    let restored = State::decode(&swaps.genesis, &f.trust, config, &bytes).unwrap();
+    assert_eq!(restored.encode().unwrap(), bytes);
+    let mut corrupt = restored.clone();
+    corrupt.blocks.get_mut(&1).unwrap().reward_atoms += 1;
+    assert!(corrupt.encode().is_err());
     assert_eq!(restored.config().epoch_blocks(), 5);
     assert_eq!(restored.is_snapshot(5), swaps.is_snapshot(5));
     config.local_profile =

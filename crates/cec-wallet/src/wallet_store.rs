@@ -625,7 +625,9 @@ impl WalletStore {
             #[cfg(test)]
             intent_reservation_failure: None,
         };
-        store.audit()?;
+        store.ensure_committed()?;
+        // One complete audit of this immutable reader covers engine, credit,
+        // ordered history and blobs, plus the export-only intent checks.
         audit_export_engine(&mut store.engine)?;
         pndr_recovery::audit_joint_keys(&mut store)?;
         #[cfg(feature = "pndr-send-candidate")]
@@ -2573,6 +2575,10 @@ pub(crate) fn audit_export_engine(engine: &mut IndexedStore) -> Result<()> {
                         .ok_or(WalletError::Artifact)?;
                     let (actual, sequence, blob) = if kind == 0 {
                         let op: OperationRecord = decode(&record)?;
+                        validate_blob(&op.bytes)?;
+                        if op.bytes.length > cec_nam::operation::MAX_CANDIDATE as u64 {
+                            return Err(WalletError::Artifact);
+                        }
                         let inputless = if op.owned_real_inputs.is_empty() {
                             let mut bytes = Zeroizing::new(Vec::new());
                             for index in 0..op.bytes.chunks {
@@ -2589,8 +2595,12 @@ pub(crate) fn audit_export_engine(engine: &mut IndexedStore) -> Result<()> {
                         };
                         if (op.owned_real_inputs.is_empty() && !inputless)
                             || op.owned_real_inputs.len() > cec_nam::note::INPUTS
-                            || op.bytes.length > cec_nam::operation::MAX_CANDIDATE as u64
+                            || (!inputless && !valid_scope(&op.owned_real_inputs))
                             || (!valid_scope(&op.candidate_scope) && !inputless)
+                            || op
+                                .owned_real_inputs
+                                .iter()
+                                .any(|nf| !op.candidate_scope.contains(nf))
                         {
                             return Err(WalletError::Artifact);
                         }

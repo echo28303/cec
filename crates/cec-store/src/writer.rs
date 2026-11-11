@@ -25,7 +25,7 @@ use cec_core::{
     wire::{Phase, Reader},
 };
 use cec_crypto::{CheckedPayment, NativeCrypto};
-use cec_ledger::{CheckpointDelta, Ledger, PreparedCheckpoint};
+use cec_ledger::{Ledger, PreparedCheckpoint};
 use ed25519_dalek::{Signer, SigningKey};
 use im::{OrdMap, OrdSet};
 use std::{
@@ -609,7 +609,7 @@ fn applied_record(tx: Id, height: u64, index: u32) -> Record {
 }
 fn ledger_records(
     s: &State,
-    delta: Option<&CheckpointDelta>,
+    prepared: Option<&PreparedCheckpoint>,
     _previous: Option<&Ledger>,
     metrics: Option<&PerformanceMetrics>,
 ) -> Result<Vec<Record>, StoreError> {
@@ -618,6 +618,12 @@ fn ledger_records(
         return ledger_records_reference(s, _previous);
     }
     let l = &s.ledger;
+    if prepared.is_some_and(|p| {
+        p.context() != l.context() || p.state_hash() != l.state_hash() || p.height() != l.height()
+    }) {
+        return Err(StoreError::Integrity);
+    }
+    let delta = prepared.map(PreparedCheckpoint::delta);
     let mut out = ledger_head_records(l);
     out.push(Record::new(
         "tree_state",
@@ -627,11 +633,14 @@ fn ledger_records(
             .map_err(cec_ledger::LedgerError::Nam)?,
     ));
     if let Some(staking) = l.staking() {
-        out.push(Record::new(
-            "tree_state",
-            b"dpos/live-staking",
-            staking.encode().map_err(cec_ledger::LedgerError::Staking)?,
-        ));
+        let bytes = match prepared {
+            Some(prepared) => prepared
+                .staking_bytes()
+                .ok_or(StoreError::Integrity)?
+                .to_vec(),
+            None => staking.encode().map_err(cec_ledger::LedgerError::Staking)?,
+        };
+        out.push(Record::new("tree_state", b"dpos/live-staking", bytes));
     }
     if delta.is_some() {
         let block = l.block_context().engine_hash.ok_or(StoreError::Integrity)?;
@@ -1512,7 +1521,7 @@ impl State {
                 }
 
                 let ledger_delta_records =
-                    ledger_records(self, Some(prepared.delta()), Some(&previous), metrics)?;
+                    ledger_records(self, Some(&prepared), Some(&previous), metrics)?;
                 #[cfg(test)]
                 assert_record_equivalence(
                     &ledger_delta_records,

@@ -383,6 +383,22 @@ pub(crate) fn staking_hash(
     block: BlockContext,
     native: Option<Id>,
 ) -> Result<Id> {
+    staking_hash_checked(
+        base,
+        staking
+            .map(staking::State::state_hash)
+            .transpose()
+            .map_err(LedgerError::Staking)?,
+        block,
+        native,
+    )
+}
+fn staking_hash_checked(
+    base: Id,
+    staking: Option<Id>,
+    block: BlockContext,
+    native: Option<Id>,
+) -> Result<Id> {
     let Some(staking) = staking else {
         return Ok(base);
     };
@@ -393,12 +409,7 @@ pub(crate) fn staking_hash(
         .unwrap_or([0; 12]);
     Ok(hash(
         "CEC-DPOS-STATE-v1",
-        &[
-            &base,
-            &staking.state_hash().map_err(LedgerError::Staking)?,
-            &time,
-            &native.unwrap_or([0; 32]),
-        ],
+        &[&base, &staking, &time, &native.unwrap_or([0; 32])],
     )?)
 }
 /// Persistent committed nullifier-to-transaction index.
@@ -897,6 +908,9 @@ pub struct PreparedCheckpoint {
     payments: Arc<Vec<VerifiedPayment>>,
     delta: Arc<CheckpointDelta>,
     next: State,
+    // Canonical bytes from the same complete durable validation that produced
+    // next.hash. Only this opaque checkpoint may carry them to persistence.
+    staking_bytes: Option<Arc<Vec<u8>>>,
     native_authenticated: bool,
     validator_update: Option<Vec<staking::Power>>,
 }
@@ -909,6 +923,9 @@ impl PreparedCheckpoint {
     }
     pub fn staking(&self) -> Option<&staking::State> {
         self.next.staking.as_ref()
+    }
+    pub fn staking_bytes(&self) -> Option<&[u8]> {
+        self.staking_bytes.as_ref().map(|bytes| bytes.as_slice())
     }
     pub fn native_authenticated(&self) -> bool {
         self.native_authenticated
@@ -1660,13 +1677,21 @@ impl Ledger {
             next.fee_digest,
         )?;
         // Preview may contain hypothetical claim effects but never native finality.
+        let mut staking_bytes = None;
         if evaluation.native_authenticated || next.staking.is_none() {
-            next.hash = staking_hash(
+            let checked = next
+                .staking
+                .as_ref()
+                .map(staking::State::encode_with_hash)
+                .transpose()
+                .map_err(LedgerError::Staking)?;
+            next.hash = staking_hash_checked(
                 next.hash,
-                next.staking.as_ref(),
+                checked.as_ref().map(|(_, hash)| *hash),
                 next.block_context,
                 next.native_context,
             )?;
+            staking_bytes = checked.map(|(bytes, _)| Arc::new(bytes));
         }
         let delta = CheckpointDelta {
             first_commitment_position: self.tree_size(),
@@ -1687,6 +1712,7 @@ impl Ledger {
             payments: Arc::new(effects.payments),
             delta: Arc::new(delta),
             next,
+            staking_bytes,
             native_authenticated: evaluation.native_authenticated,
             validator_update: evaluation.validator_update,
         })

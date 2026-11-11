@@ -2212,7 +2212,8 @@ pub(crate) fn retained_escape_projection_from_data(
     {
         return Err(WalletError::RecoveryGuarded);
     }
-    data.audit_pndr_send()?;
+    // The sole FrozenExport caller already performed audit_publication_candidate,
+    // including the complete send audit on this same immutable reader.
     Ok((
         data.pndr_send_local_state(&operation.native_command)?,
         retained_pending_projection(&mut data, operation.native_command)?,
