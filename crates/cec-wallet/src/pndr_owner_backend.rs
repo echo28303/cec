@@ -3842,9 +3842,18 @@ impl PndrOwnerBackend {
                 .wallet
                 .store
                 .pndr_swap_protected_candidate_completion(&row.native_command)?;
-            let effective = protected
+            let prior = protected
                 .as_ref()
                 .map_or(&retained.completion, |row| &row.completion);
+            let readiness =
+                if protected.is_some() && row.retained_completion.as_ref() != Some(prior) {
+                    self.wallet
+                        .store
+                        .pndr_swap_protected_readiness_completion(&row.native_command)?
+                } else {
+                    None
+                };
+            let effective = readiness.as_ref().map_or(prior, |row| &row.completion);
             if row.retained_completion.as_ref() != Some(effective)
                 || retained.trade != row.trade
                 || retained.command != row.policy.command
@@ -5710,6 +5719,24 @@ impl Backend for PndrOwnerBackend {
             }
         }
         if self.policy.paused || self.inflight.is_some() {
+            return Ok(None);
+        }
+        #[cfg(feature = "pndr-local-network-candidate")]
+        let staking_proof_waiting = self.staking_proof.is_some();
+        #[cfg(not(feature = "pndr-local-network-candidate"))]
+        let staking_proof_waiting = false;
+        // These phases can only prepare or dispatch a network job. A proof
+        // turn cannot change them, and the network turn independently checks
+        // the current monitor before preparation, handoff and release.
+        if pool == Pool::Proof
+            && !staking_proof_waiting
+            && self.pending.as_ref().is_some_and(|pending| {
+                matches!(
+                    pending.phase,
+                    Phase::RetainedReady | Phase::ProtectionReady | Phase::ReleaseReady
+                )
+            })
+        {
             return Ok(None);
         }
         if let Some(operation) = self

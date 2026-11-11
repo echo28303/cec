@@ -284,6 +284,9 @@ pub(crate) struct LegacyContinuation {
 pub(crate) const S08_PROTECTED_PIN: &str = "swap-s08-protected-claim-continuation.json";
 pub(crate) const S08_PROTECTED_CLOCK: &str = "s08-protected-claim-started.json";
 pub(crate) const S08_PROTECTED_QUERY: &str = "s08-protected-claim-query.json";
+pub(crate) const S08_READINESS_PIN: &str = "swap-s08-protected-claim-readiness.json";
+pub(crate) const S08_READINESS_CLOCK: &str = "s08-protected-claim-readiness-started.json";
+pub(crate) const S08_READINESS_QUERY: &str = "s08-protected-claim-readiness-query.json";
 pub(crate) const S08_PROTECTED_CLOCK_SCHEMA: &str = "cec-swaps-s08-protected-claim-clock-v1";
 pub(crate) const S08_PROTECTED_PIN_SCHEMA: &str = "cec-swaps-s08-protected-claim-pin-v1";
 const S08_COMMAND: &str = "629d90668817ea2307fa1ed66ed5cc7f";
@@ -303,6 +306,7 @@ pub(crate) struct ProtectedS08 {
     pin: PinnedFile,
     deadline: Instant,
     used: bool,
+    readiness: bool,
 }
 
 pub(crate) enum OriginalContinuation {
@@ -313,11 +317,9 @@ pub(crate) enum OriginalContinuation {
 impl OriginalContinuation {
     pub(crate) fn load(config: &OwnerRuntimeConfig) -> Result<Option<Self>> {
         let owner = Path::new(cec_core::pndr_swaps_s08_binding::RESTORED_OWNER_ROOT);
-        if let Some(pin) = config
-            .swap_claim_continuation
-            .as_ref()
-            .filter(|pin| pin.path == owner.join(S08_PROTECTED_PIN))
-        {
+        if let Some(pin) = config.swap_claim_continuation.as_ref().filter(|pin| {
+            pin.path == owner.join(S08_PROTECTED_PIN) || pin.path == owner.join(S08_READINESS_PIN)
+        }) {
             return ProtectedS08::load(config, owner, pin)
                 .map(|selected| Some(Self::ProtectedS08(selected)));
         }
@@ -377,6 +379,7 @@ impl ProtectedS08 {
     fn load(config: &OwnerRuntimeConfig, owner: &Path, pin: &PinnedFile) -> Result<Self> {
         let root = Path::new(cec_core::pndr_swaps_s08_binding::RUN_ROOT);
         let data = owner.join("restored/data");
+        let readiness = pin.path == owner.join(S08_READINESS_PIN);
         require(
             config.owner_root == owner
                 && config.wallet_directory == data
@@ -396,8 +399,18 @@ impl ProtectedS08 {
         .map_err(|_| WalletError::Artifact)?;
         require(
             selected.schema == S08_PROTECTED_PIN_SCHEMA
-                && selected.clock.path == root.join(S08_PROTECTED_CLOCK)
-                && selected.query.path == root.join(S08_PROTECTED_QUERY),
+                && selected.clock.path
+                    == root.join(if readiness {
+                        S08_READINESS_CLOCK
+                    } else {
+                        S08_PROTECTED_CLOCK
+                    })
+                && selected.query.path
+                    == root.join(if readiness {
+                        S08_READINESS_QUERY
+                    } else {
+                        S08_PROTECTED_QUERY
+                    }),
         )?;
         let clock = json(&selected.clock)?;
         let deadline = original_deadline(
@@ -412,6 +425,7 @@ impl ProtectedS08 {
             pin: pin.clone(),
             deadline,
             used: false,
+            readiness,
         })
     }
 
@@ -427,6 +441,7 @@ impl ProtectedS08 {
         let clock = json(&self.selected.clock)?;
         require(
             clock["schema"] == S08_PROTECTED_CLOCK_SCHEMA
+                && (clock["readiness_correction"] == true) == self.readiness
                 && clock["expected"]["command_id_hex"] == S08_COMMAND
                 && clock["expected"]["native_command_hex"] == S08_NATIVE
                 && clock["expected"]["trade_id_hex"] == S08_TRADE
@@ -456,20 +471,37 @@ impl ProtectedS08 {
             approval.branch == 2 && approval.fee == 1 && hex::encode(approval.trade) == S08_TRADE,
         )?;
         let native = operation.native_command;
-        let protected = wallet
-            .store
-            .pndr_swap_protected_candidate_completion(&native)?
-            .ok_or(WalletError::RecoveryGuarded)?;
-        let retained = wallet
-            .store
-            .check_protected_candidate_current(&protected, view)?;
-        let clock = self.check_clock(&protected.completion)?;
+        let (retained, completion) = if self.readiness {
+            let selected = wallet
+                .store
+                .pndr_swap_protected_readiness_completion(&native)?
+                .ok_or(WalletError::RecoveryGuarded)?;
+            (
+                wallet
+                    .store
+                    .check_protected_readiness_current(&selected, view)?,
+                selected.completion,
+            )
+        } else {
+            let selected = wallet
+                .store
+                .pndr_swap_protected_candidate_completion(&native)?
+                .ok_or(WalletError::RecoveryGuarded)?;
+            (
+                wallet
+                    .store
+                    .check_protected_candidate_current(&selected, view)?,
+                selected.completion,
+            )
+        };
+        let clock = self.check_clock(&completion)?;
         self.pin
             .private_bytes(32768)
             .map_err(|_| WalletError::Artifact)?;
         let query = json(&self.selected.query)?;
         require(
             query["schema"] == "cec-swaps-s08-protected-claim-query-v1"
+                && (query["readiness_correction"] == true) == self.readiness
                 && query["original_command_id"] == S08_COMMAND
                 && query["native_command_hex"] == S08_NATIVE
                 && query["trade_id_hex"] == S08_TRADE
@@ -483,7 +515,7 @@ impl ProtectedS08 {
                 && query["candidate_sha256"] == hex::encode(retained.candidate_sha256)
                 && query["proof_sha256"] == hex::encode(retained.proof_sha256),
         )?;
-        self.check_clock(&protected.completion)?;
+        self.check_clock(&completion)?;
         consume_marker(
             &self.pin.path.with_extension("used"),
             self.pin.sha256_hex.as_bytes(),

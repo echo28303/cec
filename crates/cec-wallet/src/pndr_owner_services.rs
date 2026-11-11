@@ -284,20 +284,21 @@ pub(crate) struct ProtectionSnapshot {
 }
 impl ProtectionSnapshot {
     fn capture(wallet: &mut WalletV2, command: Id) -> Result<Self> {
-        let outbox = wallet
-            .store
-            .pndr_outbox(&command)?
-            .ok_or(WalletError::Artifact)?;
+        #[cfg(test)]
+        let started = Instant::now();
+        let (candidate, local_state, selection, generation) =
+            wallet.store.pndr_send_protection_snapshot(&command)?;
+        #[cfg(test)]
+        eprintln!(
+            "PNDR_PROTECTION_SNAPSHOT elapsed_ms={}",
+            started.elapsed().as_millis()
+        );
         Ok(Self {
             command,
-            candidate: Sha256::digest(&outbox.bytes).into(),
-            local_state: wallet.store.pndr_send_local_state(&command)?,
-            selection: wallet
-                .store
-                .joint_head()?
-                .selection_hash()
-                .map_err(|_| WalletError::History)?,
-            generation: wallet.store.generation(),
+            candidate,
+            local_state,
+            selection,
+            generation,
         })
     }
     fn check(self, current: Self) -> Result<()> {

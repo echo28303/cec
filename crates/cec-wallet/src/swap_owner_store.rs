@@ -756,6 +756,9 @@ pub(crate) struct NativeRecoveryState {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub protected_candidate_completion:
         Option<crate::wallet_store::pndr_workflow_store::ProtectedCandidateCompletion>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protected_readiness_completion:
+        Option<crate::wallet_store::pndr_workflow_store::ProtectedReadinessCompletion>,
     pub bitcoin_approval: Option<BitcoinApprovalData>,
     pub bitcoin_reservations: Vec<BitcoinReservationData>,
     pub funding: Vec<FundingData>,
@@ -1042,6 +1045,13 @@ impl NativeRecoveryState {
         if let Some(protected) = &self.protected_candidate_completion {
             protected.check_snapshot(
                 self.retained_candidate_completion
+                    .as_ref()
+                    .ok_or(WalletError::History)?,
+            )?;
+        }
+        if let Some(readiness) = &self.protected_readiness_completion {
+            readiness.check_snapshot(
+                self.protected_candidate_completion
                     .as_ref()
                     .ok_or(WalletError::History)?,
             )?;
@@ -1965,6 +1975,17 @@ impl WalletStore {
         if protected != snapshot.protected_candidate_completion {
             return Err(WalletError::History);
         }
+        let readiness = match snapshot
+            .monitor_successor
+            .as_ref()
+            .or(snapshot.monitor.as_ref())
+        {
+            Some(row) => self.pndr_swap_protected_readiness_completion(&row.native_command)?,
+            None => None,
+        };
+        if readiness != snapshot.protected_readiness_completion {
+            return Err(WalletError::History);
+        }
         let completion = self.swap_monitor_completion(&snapshot.trade.id)?;
         let completion_enrollment: Option<crate::swap_monitor::MonitorData> =
             self.optional(&key(MONITOR_COMPLETION, &snapshot.trade.id))?;
@@ -2250,6 +2271,10 @@ impl WalletStore {
             Some(row) => self.pndr_swap_protected_candidate_completion(&row.native_command)?,
             None => None,
         };
+        let protected_readiness_completion = match monitor_successor.as_ref().or(monitor.as_ref()) {
+            Some(row) => self.pndr_swap_protected_readiness_completion(&row.native_command)?,
+            None => None,
+        };
         let monitor_completion_enrollment = self.optional(&key(MONITOR_COMPLETION, &trade.id))?;
         let public_preimage = match monitor_successor.as_ref().or(monitor.as_ref()) {
             Some(monitor) => self.swap_public_preimage(&monitor.native_command)?,
@@ -2347,6 +2372,7 @@ impl WalletStore {
             claim_recovery_unit4_reissue_state,
             retained_candidate_completion,
             protected_candidate_completion,
+            protected_readiness_completion,
             bitcoin_approval,
             bitcoin_reservations,
             funding,

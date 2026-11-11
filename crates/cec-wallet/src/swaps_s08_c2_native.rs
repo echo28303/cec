@@ -320,9 +320,12 @@ impl Run {
     }
 
     fn retained_candidate_query(&self, target: u64) -> Check<(Value, String)> {
-        use crate::pndr_owner_backend::claim_continuation::S08_PROTECTED_QUERY;
+        use crate::pndr_owner_backend::claim_continuation::{
+            S08_PROTECTED_QUERY, S08_READINESS_QUERY,
+        };
         use crate::wallet_store::{CurrentState, IntentState};
         let protected = std::env::var_os(PROTECTED_CLAIM_ENV).is_some();
+        let readiness = protected_readiness_selected(&self.root);
         let new_time =
             protected || std::env::var_os("CEC_SWAPS_S08_RETAINED_COMPLETION_SELECTION").is_some();
         let (selected, selection_digest, supplement, supplement_digest) = if protected {
@@ -414,9 +417,30 @@ impl Run {
         } else {
             None
         };
+        let previous_protected = if readiness {
+            let row = ck(
+                owner
+                    .wallet
+                    .store
+                    .pndr_swap_protected_candidate_completion(&native),
+                "S08_READINESS_PREVIOUS_PROTECTED_TIME",
+            )?
+            .ok_or("S08_READINESS_PREVIOUS_PROTECTED_TIME_REQUIRED")?;
+            need(
+                hex::encode(row.completion.supplement)
+                    == selected["previous_protected_clock_sha256"],
+                "S08_READINESS_PREVIOUS_PROTECTED_TIME_MATCH",
+            )?;
+            Some(row)
+        } else {
+            None
+        };
         let previous = predecessor
             .as_ref()
             .map_or(&grant.completion, |row| &row.completion);
+        let previous = previous_protected
+            .as_ref()
+            .map_or(previous, |row| &row.completion);
         let mut completion = previous.clone();
         if new_time {
             completion.supplement = supplement_digest;
@@ -585,7 +609,24 @@ impl Run {
                 ),
                 "S08_RETAINED_TIME_CURRENT_POLICIES",
             )?;
-            if let Some(previous) = predecessor {
+            if let Some(previous) = previous_protected {
+                let row = crate::wallet_store::pndr_workflow_store::ProtectedReadinessCompletion {
+                    native_command: native,
+                    previous_protected_completion_digest: ck(
+                        previous.digest(),
+                        "S08_READINESS_PREVIOUS_DIGEST",
+                    )?,
+                    completion,
+                };
+                ck(
+                    owner
+                        .wallet
+                        .store
+                        .retain_swap_protected_readiness_completion(row, &mut owner.view),
+                    "S08_READINESS_INSTALL_FIXED_TIME",
+                )?;
+                report["protected_time_installed"] = json!(true);
+            } else if let Some(previous) = predecessor {
                 let row = crate::wallet_store::pndr_workflow_store::ProtectedCandidateCompletion {
                     native_command: native,
                     previous_retained_completion_digest: ck(
@@ -629,6 +670,9 @@ impl Run {
         drop(owner);
         let name = if protected {
             report["schema"] = json!("cec-swaps-s08-protected-claim-query-v1");
+            if readiness {
+                report["readiness_correction"] = json!(true);
+            }
             report["time_owner_decision_sha256"] = supplement["time_owner_decision_sha256"].clone();
             report["status"] = json!(if retained_candidate_ready(&report, true)
                 && report["protected_time_installed"] == true
@@ -637,7 +681,12 @@ impl Run {
             } else {
                 "REFUSED"
             });
-            S08_PROTECTED_QUERY.to_owned()
+            if readiness {
+                S08_READINESS_QUERY
+            } else {
+                S08_PROTECTED_QUERY
+            }
+            .to_owned()
         } else {
             format!(
                 "{}.json",
@@ -674,7 +723,8 @@ impl Run {
 
     pub(super) fn protected_claim_continue(&self, target: u64) -> Check {
         use crate::pndr_owner_backend::claim_continuation::{
-            S08_PROTECTED_CLOCK, S08_PROTECTED_PIN, S08_PROTECTED_PIN_SCHEMA,
+            S08_PROTECTED_CLOCK, S08_PROTECTED_PIN, S08_PROTECTED_PIN_SCHEMA, S08_READINESS_CLOCK,
+            S08_READINESS_PIN,
         };
         need(
             std::env::var_os(PROTECTED_CLAIM_ENV).is_some(),
@@ -682,11 +732,16 @@ impl Run {
         )?;
         let (report, name) = self.retained_candidate_query(target)?;
         need(report["status"] == "PASS", "S08_PROTECTED_QUERY_REQUIRED")?;
+        let (pin_file, clock) = if protected_readiness_selected(&self.root) {
+            (S08_READINESS_PIN, S08_READINESS_CLOCK)
+        } else {
+            (S08_PROTECTED_PIN, S08_PROTECTED_CLOCK)
+        };
         save(
-            &self.owner(1).join(S08_PROTECTED_PIN),
+            &self.owner(1).join(pin_file),
             &json!({
                 "schema": S08_PROTECTED_PIN_SCHEMA,
-                "clock": pin(&self.root.join(S08_PROTECTED_CLOCK))?,
+                "clock": pin(&self.root.join(clock))?,
                 "query": pin(&self.root.join(name))?,
             }),
         )?;

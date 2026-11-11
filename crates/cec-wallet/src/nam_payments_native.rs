@@ -348,11 +348,22 @@ fn swaps_s08_c1_authority_worker_roles(prior: &Value, correction: &Value) -> Che
 }
 
 const PROTECTED_CLAIM_SELECTION: &str = "s08-protected-claim-selection.json";
+const PROTECTED_READINESS_SELECTION: &str = "s08-protected-claim-readiness-selection.json";
 const PROTECTED_CLAIM_ENV: &str = "CEC_SWAPS_S08_PROTECTED_CLAIM_SELECTION";
 const PROTECTED_CLOCK_ENV: &str = "CEC_SWAPS_S08_PROTECTED_CLAIM_CLOCK";
 
+fn protected_readiness_selected(root: &Path) -> bool {
+    std::env::var_os(PROTECTED_CLAIM_ENV).as_deref()
+        == Some(root.join(PROTECTED_READINESS_SELECTION).as_os_str())
+}
+
 fn swaps_s08_protected_claim_selection(root: &Path) -> Check<(Vec<u8>, Value)> {
-    let path = root.join(PROTECTED_CLAIM_SELECTION);
+    let readiness = protected_readiness_selected(root);
+    let path = root.join(if readiness {
+        PROTECTED_READINESS_SELECTION
+    } else {
+        PROTECTED_CLAIM_SELECTION
+    });
     need(
         cec_core::pndr_swaps_s08_binding::is_fixture_root(root)
             && std::env::var_os(PROTECTED_CLAIM_ENV).as_deref() == Some(path.as_os_str())
@@ -394,6 +405,7 @@ fn swaps_s08_protected_claim_selection(root: &Path) -> Check<(Vec<u8>, Value)> {
             && selected["offline_complete"] == true
             && selected["root"] == root.to_string_lossy().as_ref()
             && context["protected_claim"] == true
+            && (context["readiness_correction"] == true) == readiness
             && context["root"] == selected["root"]
             && context["restored_owner"] == cec_core::pndr_swaps_s08_binding::RESTORED_OWNER_ROOT,
         "S08_PROTECTED_SELECTED_EXACT_ORIGINAL",
@@ -413,15 +425,27 @@ fn swaps_s08_protected_claim_selection(root: &Path) -> Check<(Vec<u8>, Value)> {
         ),
         (
             "stopped_state_sha256",
-            "retained-completion-terminal-stopped-state.json",
+            if readiness {
+                "protected-claim-readiness-stopped-state.json"
+            } else {
+                "retained-completion-terminal-stopped-state.json"
+            },
         ),
         (
             "stopped_reconciliation_sha256",
-            "protected-claim-stopped-reconciliation.json",
+            if readiness {
+                "protected-claim-readiness-stopped-reconciliation.json"
+            } else {
+                "protected-claim-stopped-reconciliation.json"
+            },
         ),
         (
             "time_owner_decision_sha256",
-            "protected-claim-owner-decision.json",
+            if readiness {
+                "protected-claim-readiness-owner-decision.json"
+            } else {
+                "protected-claim-owner-decision.json"
+            },
         ),
     ] {
         need(
@@ -429,13 +453,47 @@ fn swaps_s08_protected_claim_selection(root: &Path) -> Check<(Vec<u8>, Value)> {
             "S08_PROTECTED_AUTHENTICATED_PREDECESSORS",
         )?;
     }
+    if readiness {
+        for (field, file) in [
+            (
+                "previous_protected_selection_sha256",
+                PROTECTED_CLAIM_SELECTION,
+            ),
+            (
+                "previous_protected_clock_sha256",
+                crate::pndr_owner_backend::claim_continuation::S08_PROTECTED_CLOCK,
+            ),
+            (
+                "previous_protected_owner_decision_sha256",
+                "protected-claim-owner-decision.json",
+            ),
+            (
+                "previous_protected_pin_sha256",
+                "restored/bob/swap-s08-protected-claim-continuation.json",
+            ),
+            (
+                "previous_protected_used_sha256",
+                "restored/bob/swap-s08-protected-claim-continuation.used",
+            ),
+        ] {
+            need(
+                selected[field] == hex::encode(Sha256::digest(read(&root.join(file), 1 << 20)?)),
+                "S08_PROTECTED_READINESS_AUTHENTICATED_PREDECESSORS",
+            )?;
+        }
+    }
     Ok((raw, selected))
 }
 
 fn swaps_s08_protected_claim_context(root: &Path) -> Check<(Value, Id, Value, Id)> {
-    use crate::pndr_owner_backend::claim_continuation::S08_PROTECTED_CLOCK;
+    use crate::pndr_owner_backend::claim_continuation::{S08_PROTECTED_CLOCK, S08_READINESS_CLOCK};
     let (raw, selected) = swaps_s08_protected_claim_selection(root)?;
-    let path = root.join(S08_PROTECTED_CLOCK);
+    let readiness = protected_readiness_selected(root);
+    let path = root.join(if readiness {
+        S08_READINESS_CLOCK
+    } else {
+        S08_PROTECTED_CLOCK
+    });
     need(
         std::env::var_os(PROTECTED_CLOCK_ENV).as_deref() == Some(path.as_os_str()),
         "S08_PROTECTED_EXPLICIT_CLOCK",
@@ -444,7 +502,8 @@ fn swaps_s08_protected_claim_context(root: &Path) -> Check<(Value, Id, Value, Id
     let current: Value = ck(serde_json::from_slice(&bytes), "S08_PROTECTED_CLOCK")?;
     let selection: Id = Sha256::digest(raw).into();
     need(
-        current["selection_sha256"] == hex::encode(selection),
+        current["selection_sha256"] == hex::encode(selection)
+            && (current["readiness_correction"] == true) == readiness,
         "S08_PROTECTED_SELECTED_CLOCK",
     )?;
     for field in [
@@ -462,6 +521,21 @@ fn swaps_s08_protected_claim_context(root: &Path) -> Check<(Value, Id, Value, Id
             current[field] == selected[field] && current[field].is_string(),
             "S08_PROTECTED_CLOCK_LINEAGE",
         )?;
+    }
+    if readiness {
+        for field in [
+            "previous_protected_selection_sha256",
+            "previous_protected_clock_sha256",
+            "previous_protected_owner_decision_sha256",
+            "previous_protected_query_sha256",
+            "previous_protected_pin_sha256",
+            "previous_protected_used_sha256",
+        ] {
+            need(
+                current[field] == selected[field] && current[field].is_string(),
+                "S08_PROTECTED_READINESS_CLOCK_LINEAGE",
+            )?;
+        }
     }
     let marker = ck(
         serde_json::from_slice(&read(&root.join("original-owner-offline.json"), 262144)?),
@@ -505,7 +579,11 @@ fn select_swaps_s08_protected_claim_workers(root: &Path, roles: &mut Value) -> C
     let (_, selected) = swaps_s08_protected_claim_selection(root)?;
     let prior: Value = ck(
         serde_json::from_slice(&read(
-            &root.join("s08-retained-completion-execution-correction.json"),
+            &root.join(if protected_readiness_selected(root) {
+                PROTECTED_CLAIM_SELECTION
+            } else {
+                "s08-retained-completion-execution-correction.json"
+            }),
             1 << 20,
         )?),
         "S08_PROTECTED_PRIOR_ROLES",

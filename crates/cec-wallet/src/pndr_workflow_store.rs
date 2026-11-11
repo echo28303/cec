@@ -30,6 +30,7 @@ const SWAP_CLAIM_UNIT4_REISSUE: &[u8] = b"p/swap-claim-proof-recovery-unit4-reis
 const SWAP_CLAIM_UNIT4_REISSUE_STATE: &[u8] = b"swap-claim-proof-recovery-unit4-reissue-state/";
 const SWAP_RETAINED_COMPLETION: &[u8] = b"p/swap-retained-candidate-completion/";
 const SWAP_PROTECTED_COMPLETION: &[u8] = b"p/swap-protected-candidate-completion/";
+const SWAP_PROTECTED_READINESS_COMPLETION: &[u8] = b"p/swap-protected-readiness-completion/";
 pub(crate) const ROTATION_RECOVERY_COMMAND: &str = "cfc4740bc9c41ebc24d075b3e9b4b1f7";
 pub(crate) const ROTATION_RECOVERY_NATIVE: &str =
     "06aa4c12a272f258c00a02074e113f3fca1e3da2e0bad0eca188c2dc5b47dfc8";
@@ -455,9 +456,34 @@ pub(crate) struct ProtectedCandidateCompletion {
     pub completion: crate::swap_monitor::CompletionGrant,
 }
 impl ProtectedCandidateCompletion {
+    pub(crate) fn digest(&self) -> Result<Id> {
+        Ok(cec_nam::digest(
+            b"CEC/SWAP/protected-candidate-completion/v1",
+            &[&serde_json::to_vec(self).map_err(|_| WalletError::Artifact)?],
+        ))
+    }
     pub(super) fn check_snapshot(&self, previous: &RetainedCandidateCompletion) -> Result<()> {
         if self.native_command != previous.native_command
             || self.previous_retained_completion_digest != previous.digest()?
+        {
+            return Err(WalletError::History);
+        }
+        self.completion
+            .check_retained_successor(&previous.completion)
+    }
+}
+/// A fixed successor after the protected attempt stopped in NativeReady.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ProtectedReadinessCompletion {
+    pub native_command: Id,
+    pub previous_protected_completion_digest: Id,
+    pub completion: crate::swap_monitor::CompletionGrant,
+}
+impl ProtectedReadinessCompletion {
+    pub(super) fn check_snapshot(&self, previous: &ProtectedCandidateCompletion) -> Result<()> {
+        if self.native_command != previous.native_command
+            || self.previous_protected_completion_digest != previous.digest()?
         {
             return Err(WalletError::History);
         }
@@ -1483,25 +1509,34 @@ impl WalletStore {
             .pndr_swap_retained_candidate_completion(&row.native_command)?
             .ok_or(WalletError::History)?;
         row.check_snapshot(&previous)?;
-        self.check_retained_completion_install(&previous, &row.completion, view, true)?;
+        self.check_protected_candidate_stage(&previous, &row.completion, view)?;
+        Ok(previous)
+    }
+    fn check_protected_candidate_stage(
+        &mut self,
+        previous: &RetainedCandidateCompletion,
+        completion: &crate::swap_monitor::CompletionGrant,
+        view: &mut cec_abci::incremental::VerifiedIncremental,
+    ) -> Result<()> {
+        self.check_retained_completion_install(previous, completion, view, true)?;
         let frames = self
-            .pndr_frames(&row.native_command)?
+            .pndr_frames(&previous.native_command)?
             .ok_or(WalletError::RecoveryGuarded)?;
         let outbox = self
-            .pndr_outbox(&row.native_command)?
+            .pndr_outbox(&previous.native_command)?
             .ok_or(WalletError::History)?;
         if frames.is_empty()
             || frames.len() != outbox.outputs.len()
-            || !self.pndr_workflow_proof_dispatched(&row.native_command)?
+            || !self.pndr_workflow_proof_dispatched(&previous.native_command)?
         {
             return Err(WalletError::RecoveryGuarded);
         }
         self.check_native_writable()?;
         self.check_joint_selection(view.selection_hash())?;
-        if row.completion.local_remaining().is_none() {
+        if completion.local_remaining().is_none() {
             return Err(WalletError::RecoveryGuarded);
         }
-        Ok(previous)
+        Ok(())
     }
     fn select_swap_protected_candidate_completion(
         &mut self,
@@ -1525,6 +1560,109 @@ impl WalletStore {
         self.commit(batch)?;
         if self
             .pndr_swap_protected_candidate_completion(&row.native_command)?
+            .as_ref()
+            != Some(&row)
+        {
+            return Err(WalletError::PersistenceUncertain);
+        }
+        Ok(true)
+    }
+    pub(crate) fn pndr_swap_protected_readiness_completion(
+        &mut self,
+        native: &Id,
+    ) -> Result<Option<ProtectedReadinessCompletion>> {
+        self.ensure_committed()?;
+        if !self.synchronizing()
+            && let Some((frozen, context, wallet)) = self.engine.prepare_selected_send_audit()?
+        {
+            let selected = frozen.selection_hash();
+            let generation = frozen.generation();
+            let row = frozen.swap_protected_readiness_completion_data(&context, wallet, native)?;
+            self.engine
+                .check_selected_send_audit(selected, generation, &context, wallet)?;
+            return Ok(row);
+        }
+        self.swap_protected_readiness_completion_rows(native, None)
+    }
+    fn swap_protected_readiness_completion_rows(
+        &mut self,
+        native: &Id,
+        previous: Option<&ProtectedCandidateCompletion>,
+    ) -> Result<Option<ProtectedReadinessCompletion>> {
+        self.ensure_committed()?;
+        let row: Option<ProtectedReadinessCompletion> =
+            self.optional(&key(SWAP_PROTECTED_READINESS_COMPLETION, native))?;
+        if let Some(row) = row.as_ref() {
+            if row.native_command != *native {
+                return Err(WalletError::History);
+            }
+            if let Some(previous) = previous {
+                row.check_snapshot(previous)?;
+            } else {
+                let previous = self
+                    .swap_protected_candidate_completion_rows(native, None)?
+                    .ok_or(WalletError::History)?;
+                row.check_snapshot(&previous)?;
+            }
+        }
+        Ok(row)
+    }
+    pub(crate) fn check_protected_readiness_current(
+        &mut self,
+        row: &ProtectedReadinessCompletion,
+        view: &mut cec_abci::incremental::VerifiedIncremental,
+    ) -> Result<RetainedCandidateCompletion> {
+        self.check_native_writable()?;
+        self.check_joint_selection(view.selection_hash())?;
+        let previous = self
+            .pndr_swap_retained_candidate_completion(&row.native_command)?
+            .ok_or(WalletError::History)?;
+        let protected = self
+            .swap_protected_candidate_completion_rows(&row.native_command, Some(&previous))?
+            .ok_or(WalletError::History)?;
+        row.check_snapshot(&protected)?;
+        self.check_protected_candidate_stage(&previous, &row.completion, view)?;
+        Ok(previous)
+    }
+    pub(crate) fn retain_swap_protected_readiness_completion(
+        &mut self,
+        row: ProtectedReadinessCompletion,
+        view: &mut cec_abci::incremental::VerifiedIncremental,
+    ) -> Result<bool> {
+        self.check_protected_readiness_current(&row, view)?;
+        self.select_swap_protected_readiness_completion(row)
+    }
+    fn select_swap_protected_readiness_completion(
+        &mut self,
+        row: ProtectedReadinessCompletion,
+    ) -> Result<bool> {
+        let previous = self
+            .swap_protected_candidate_completion_rows(&row.native_command, None)?
+            .ok_or(WalletError::History)?;
+        row.check_snapshot(&previous)?;
+        if row.completion.local_remaining().is_none() {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        if let Some(old) =
+            self.swap_protected_readiness_completion_rows(&row.native_command, Some(&previous))?
+        {
+            return if old == row {
+                Ok(false)
+            } else {
+                Err(WalletError::RecoveryGuarded)
+            };
+        }
+        let mut batch = self.batch();
+        batch.retained(
+            key(SWAP_PROTECTED_READINESS_COMPLETION, &row.native_command),
+            &row,
+        )?;
+        if row.completion.local_remaining().is_none() {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        self.commit(batch)?;
+        if self
+            .pndr_swap_protected_readiness_completion(&row.native_command)?
             .as_ref()
             != Some(&row)
         {
@@ -1644,6 +1782,8 @@ impl WalletStore {
         let retained = self.pndr_swap_retained_candidate_completion(&old.native_command)?;
         let protected =
             self.swap_protected_candidate_completion_rows(&old.native_command, retained.as_ref())?;
+        let readiness =
+            self.swap_protected_readiness_completion_rows(&old.native_command, protected.as_ref())?;
         let Some(retained) = retained else {
             return Ok(old.clone());
         };
@@ -1651,7 +1791,10 @@ impl WalletStore {
         if row.trade != retained.trade || row.policy.command != retained.command {
             return Err(WalletError::History);
         }
-        row.retained_completion = Some(protected.map_or(retained.completion, |row| row.completion));
+        row.retained_completion = Some(readiness.map_or_else(
+            || protected.map_or(retained.completion, |row| row.completion),
+            |row| row.completion,
+        ));
         row.check(&self.swap_trade(&row.trade)?)?;
         Ok(row)
     }
@@ -1690,6 +1833,26 @@ impl WalletStore {
             if k != key(SWAP_PROTECTED_COMPLETION, &row.native_command)
                 || self
                     .pndr_swap_protected_candidate_completion(&row.native_command)?
+                    .as_ref()
+                    != Some(&row)
+            {
+                return Err(WalletError::History);
+            }
+        }
+        let readiness = self.engine.prefix(
+            SWAP_PROTECTED_READINESS_COMPLETION,
+            None,
+            65,
+            indexed_store::MAX_PAGE_BYTES,
+        )?;
+        if readiness.next.is_some() || readiness.rows.len() > 64 {
+            return Err(WalletError::History);
+        }
+        for (k, raw) in readiness.rows {
+            let row: ProtectedReadinessCompletion = decode(&raw)?;
+            if k != key(SWAP_PROTECTED_READINESS_COMPLETION, &row.native_command)
+                || self
+                    .pndr_swap_protected_readiness_completion(&row.native_command)?
                     .as_ref()
                     != Some(&row)
             {
@@ -3754,6 +3917,24 @@ pub(crate) fn swap_protected_candidate_completion_data(
     Ok(row)
 }
 
+pub(crate) fn swap_protected_readiness_completion_data(
+    reader: crate::indexed_store::IndexedStore,
+    context: &cec_abci::joint_head::Context,
+    wallet: Id,
+    native: &Id,
+) -> Result<Option<ProtectedReadinessCompletion>> {
+    let mut data = crate::wallet_store::pndr_recovery::retained_projection_store(reader)?;
+    data.check_workflow_audit_context(context)?;
+    let row = data.swap_protected_readiness_completion_rows(native, None)?;
+    if row
+        .as_ref()
+        .is_some_and(|row| row.completion.authority.wallet != wallet)
+    {
+        return Err(WalletError::History);
+    }
+    Ok(row)
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -4049,7 +4230,7 @@ pub(crate) mod tests {
         trade: &crate::wallet_store::swap_owner_store::TradeData,
         previous: &SwapClaimRecoveryUnit4Reissue,
         wallet: Id,
-    ) -> ProtectedCandidateCompletion {
+    ) -> ProtectedReadinessCompletion {
         use crate::wallet_store::pndr_send_store::{
             ExposurePresumption, RetainedOutput, SignedOutboxData,
         };
@@ -4323,6 +4504,53 @@ pub(crate) mod tests {
                 _ => assert!(observed.is_err()),
             }
         }
+        let protected_key = key(SWAP_PROTECTED_COMPLETION, &native);
+        let protected_bytes = store.engine.read(&protected_key).unwrap().unwrap();
+        let mut completion = protected.completion.clone();
+        completion.supplement = [133; 32];
+        completion.started_monotonic_ns += 1;
+        completion.action_deadline_monotonic_ns += 1;
+        completion.bounds.start_unix += 1;
+        completion.bounds.deadline_unix += 1;
+        let readiness = ProtectedReadinessCompletion {
+            native_command: native,
+            previous_protected_completion_digest: protected.digest().unwrap(),
+            completion,
+        };
+        let mut crossed = readiness.clone();
+        crossed.previous_protected_completion_digest[0] ^= 1;
+        assert!(
+            store
+                .select_swap_protected_readiness_completion(crossed)
+                .is_err()
+        );
+        assert!(
+            store
+                .select_swap_protected_readiness_completion(readiness.clone())
+                .unwrap()
+        );
+        assert!(
+            !store
+                .select_swap_protected_readiness_completion(readiness.clone())
+                .unwrap()
+        );
+        assert_eq!(
+            store
+                .engine
+                .read(&protected_key)
+                .unwrap()
+                .unwrap()
+                .as_slice(),
+            protected_bytes.as_slice()
+        );
+        assert!(
+            claim_frozen_case(store, wallet, 0, |frozen, context, wallet| {
+                frozen.swap_protected_readiness_completion_data(context, wallet, &native)
+            })
+            .unwrap()
+            .as_ref()
+                == Some(&readiness)
+        );
         let mut batch = store.batch();
         batch
             .current(
@@ -4359,7 +4587,7 @@ pub(crate) mod tests {
                 == Some(&protected)
         );
         claim_recovery_snapshot_case(store, trade, native);
-        protected
+        readiness
     }
     fn claim_recovery_snapshot_case(
         store: &mut WalletStore,
@@ -4445,6 +4673,9 @@ pub(crate) mod tests {
             protected_candidate_completion: store
                 .pndr_swap_protected_candidate_completion(&native)
                 .unwrap(),
+            protected_readiness_completion: store
+                .pndr_swap_protected_readiness_completion(&native)
+                .unwrap(),
             bitcoin_approval: None,
             bitcoin_reservations: vec![],
             funding: vec![],
@@ -4455,6 +4686,12 @@ pub(crate) mod tests {
         assert!(reopened.claim_recovery_unit4_reissue.as_ref() == Some(&unit4));
         assert!(reopened.claim_recovery_unit4_reissue_state.as_ref() == Some(&unit4_state));
         assert!(reopened.protected_candidate_completion == snapshot.protected_candidate_completion);
+        assert!(reopened.protected_readiness_completion == snapshot.protected_readiness_completion);
+        if reopened.protected_readiness_completion.is_some() {
+            let mut crossed = reopened.clone();
+            crossed.protected_candidate_completion = None;
+            assert!(crossed.validate().is_err());
+        }
         if reopened.protected_candidate_completion.is_some() {
             let mut missing = reopened.clone();
             missing.retained_candidate_completion = None;

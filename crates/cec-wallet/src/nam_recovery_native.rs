@@ -582,7 +582,14 @@ impl Run {
             && std::env::var_os(PROTECTED_CLAIM_ENV).is_some()
             && std::env::var("CEC_SWAPS_S08_PHASE").as_deref() == Ok("protected-claim-continue")
         {
-            let path = root.join(crate::pndr_owner_backend::claim_continuation::S08_PROTECTED_PIN);
+            use crate::pndr_owner_backend::claim_continuation::{
+                S08_PROTECTED_PIN, S08_READINESS_PIN,
+            };
+            let path = root.join(if protected_readiness_selected(&self.root) {
+                S08_READINESS_PIN
+            } else {
+                S08_PROTECTED_PIN
+            });
             if path.exists() {
                 config["swap_claim_continuation"] = json!(pin(&path)?);
             }

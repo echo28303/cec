@@ -2302,7 +2302,7 @@ class Journey:
         save(ROOT/f'fee-{label}-{count}.json', value)
         return value
 
-    def fee_control(self, node, kind, **fields):
+    def fee_control(self, node, kind, *, allow_status_busy=False, **fields):
         token = (self.native_directory/f"validators/{node['operator_id']}/metrics-token").read_text().strip()
         request = urllib.request.Request('http://'+node['api_address']+'/v0',
             data=encoded(dict(operation='nam_s10_control',action=dict(kind=kind,**fields))),
@@ -2322,6 +2322,10 @@ class Journey:
                 self.fee_record('control-'+node['operator_id']+'-'+kind,value)
                 cache[node['operator_id']]=value
                 self._fee_status_cache=cache
+        # Only the bounded readiness poll can treat an exact read-only BUSY
+        # response as a missing observation. Mutating controls still refuse.
+        if allow_status_busy and kind == 'status' and value == dict(ok=False, code='BUSY', data=None):
+            return None
         need(value.get('ok') is True and isinstance(value.get('data'),dict),'FEE_CURRENT_CONTROL_REFUSED')
         return value['data']
 
@@ -2364,6 +2368,10 @@ class Journey:
     def fee_ready(self):
         nodes=self.run.manifest['validators']; states=[self.fee_control(node,'status') for node in nodes]
         if all(row['financial_ready'] for row in states):return
+        self.fee_handover(nodes)
+        need(all(self.fee_control(node,'status')['financial_ready'] for node in nodes),'FEE_CURRENT_H01_READY')
+
+    def fee_handover(self, nodes):
         reports=[self.fee_control(node,'seal')['report_b64'] for node in nodes]
         manifest=self.fee_assemble(dict(operation='manifest',reports_hex=[base64.b64decode(row,validate=True).hex() for row in reports]))
         acks=[]
@@ -2374,7 +2382,6 @@ class Journey:
         for node in nodes:
             digest=self.fee_upload(node,'completion',bytes.fromhex(complete['completion_hex']))
             self.fee_control(node,'release',sha256_hex=digest)
-        need(all(self.fee_control(node,'status')['financial_ready'] for node in nodes),'FEE_CURRENT_H01_READY')
 
     def fee_tx(self,stage):
         paths=list(ROOT.glob(f'fee-{stage}-*-snapshot.json'))

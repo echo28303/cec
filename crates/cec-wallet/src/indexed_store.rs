@@ -192,6 +192,27 @@ impl FrozenExport {
         self.reader.check_current()?;
         crate::wallet_store::pndr_send_store::audit_pndr_send_data(self.reader, context)
     }
+    /// Finite protection binding DATA. The live caller owns both selected-head
+    /// checks; this reader carries no protection or release authority.
+    #[cfg(feature = "pndr-send-candidate")]
+    pub(crate) fn pndr_send_protection_data(
+        mut self,
+        context: &JointContext,
+        wallet: Hash,
+        command: &Hash,
+    ) -> Result<(Hash, Hash)> {
+        if self.reader.anchor.wallet != wallet
+            || self.reader.anchor.context != context_digest(context)?
+        {
+            return Err(WalletError::Network);
+        }
+        self.reader.check_current()?;
+        crate::wallet_store::pndr_send_store::pndr_send_protection_data(
+            self.reader,
+            context,
+            command,
+        )
+    }
     /// One consumed SwapClaim permit's immutable rows. The live caller owns
     /// both selected-head edges and rechecks its clock after the final edge.
     #[cfg(feature = "pndr-send-candidate")]
@@ -363,6 +384,28 @@ impl FrozenExport {
         }
         self.reader.check_current()?;
         crate::wallet_store::pndr_workflow_store::swap_protected_candidate_completion_data(
+            self.reader,
+            context,
+            wallet,
+            native,
+        )
+    }
+    /// Protected readiness completion and its original retained lineage.
+    #[cfg(feature = "pndr-send-candidate")]
+    pub(crate) fn swap_protected_readiness_completion_data(
+        mut self,
+        context: &JointContext,
+        wallet: Hash,
+        native: &Hash,
+    ) -> Result<Option<crate::wallet_store::pndr_workflow_store::ProtectedReadinessCompletion>>
+    {
+        if self.reader.anchor.wallet != wallet
+            || self.reader.anchor.context != context_digest(context)?
+        {
+            return Err(WalletError::Network);
+        }
+        self.reader.check_current()?;
+        crate::wallet_store::pndr_workflow_store::swap_protected_readiness_completion_data(
             self.reader,
             context,
             wallet,

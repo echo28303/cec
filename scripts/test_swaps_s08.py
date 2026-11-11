@@ -6,6 +6,8 @@ import importlib.util
 from pathlib import Path
 import socket
 import tempfile
+import time
+from types import SimpleNamespace
 import unittest
 from unittest import mock
 
@@ -15,6 +17,43 @@ journey=importlib.util.module_from_spec(spec)
 spec.loader.exec_module(journey)
 
 class S08ControllerTests(unittest.TestCase):
+    def test_native_ready_reobserves_busy_status_without_repeating_handover(self):
+        old = (7).to_bytes(8, 'little').hex() + '11'*32
+        new = (12).to_bytes(8, 'little').hex() + '22'*32
+        def row(authority, ready=False):
+            return dict(consensus_ready=True, financial_ready=ready, sealed=False,
+                        pending_transition_id_hex=None, pending_transition_b64=None,
+                        effective_authority_hex=authority)
+        for crossed in (False, True):
+            with self.subTest(crossed=crossed):
+                samples = iter([*[row(old)]*8, None, *[row(new)]*7,
+                                None, row(old if crossed else new), *[row(new)]*6,
+                                *[row(new, True)]*4])
+                end = time.monotonic_ns() + 300*10**9
+                current = SimpleNamespace(capture=SimpleNamespace(deadline_ns=end),
+                    recovery_deadline_ns=end, run=SimpleNamespace(manifest={'validators':range(4)}),
+                    height=lambda:10, history=mock.Mock(), fee_handover=mock.Mock(),
+                    fee_record=mock.Mock())
+                def control(_node, kind, *, allow_status_busy):
+                    self.assertEqual(kind, 'status')
+                    self.assertTrue(allow_status_busy)
+                    return next(samples)
+                def until(action, predicate, code, *, seconds):
+                    for _ in range(4):
+                        result = action()
+                        if predicate(result):
+                            return result
+                    self.fail(code)
+                current.fee_control, current.until = control, until
+                if crossed:
+                    with self.assertRaisesRegex(RuntimeError, 'S06_WINDOW_STILL_CURRENT'):
+                        journey.previous.Journey.financial_ready(current, end/10**9)
+                    current.fee_handover.assert_not_called()
+                else:
+                    journey.previous.Journey.financial_ready(current, end/10**9)
+                    current.fee_handover.assert_called_once_with(range(4))
+                self.assertEqual((current.capture.deadline_ns, current.recovery_deadline_ns), (end, end))
+
     def selected(self,plan):
         with tempfile.TemporaryDirectory() as directory:
             path=Path(directory)/'plan.json';path.write_bytes(journey.base.encoded(plan))
@@ -2708,6 +2747,60 @@ class ProtectedClaimControllerTests(unittest.TestCase):
                 for key,value in [('initial_protection',False),('protected_time_installed',False),('proof_sha256','44'*32),('transaction_id_hex','55'*32)]:
                     save(journey.PROTECTED_QUERY,dict(query,**{key:value}))
                     with self.subTest(key=key),self.assertRaises(RuntimeError):journey.load_protected_claim_query(0,selected)
+
+
+    def test_readiness_correction_requires_explicit_new_clock_and_previous_consumption(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            save, retained, previous = self.scaffold(root)
+            with mock.patch.object(journey,'ROOT',root), mock.patch.object(journey.time,'monotonic_ns',return_value=1), mock.patch.object(journey.time,'time',return_value=1):
+                previous_clock = journey.new_bounded_retained_clock(previous, journey.PROTECTED_SELECTION,
+                    'cec-swaps-s08-protected-claim-clock-v1', journey.PROTECTED_JOINS)
+            save(journey.PROTECTED_CLOCK, previous_clock)
+            save(journey.PROTECTED_QUERY, dict(retained='previous query'))
+            save(journey.PREVIOUS_PROTECTED_PIN, dict(retained='previous pin'))
+            (root/journey.PREVIOUS_PROTECTED_USED).write_text(journey.sha(root/journey.PREVIOUS_PROTECTED_PIN))
+            save(journey.PROTECTED_READINESS_STOPPED, dict(native_records=280))
+            save(journey.PROTECTED_READINESS_RECONCILIATION, dict(checked_height=2670,signed_successor=2671))
+            decision = dict(journey.read(root/journey.PROTECTED_DECISION),
+                schema='cec-swaps-s08-protected-claim-readiness-owner-decision-v1',readiness_correction=True)
+            decision.update({key:journey.sha(root/name) for key,name in journey.PROTECTED_READINESS_LINEAGE.items()})
+            save(journey.PROTECTED_READINESS_DECISION, decision)
+            files = dict(previous['context']['retained_files'])
+            for name in (*journey.PROTECTED_READINESS_LINEAGE.values(),journey.PROTECTED_READINESS_DECISION):
+                files[name] = journey.sha(root/name)
+            selected = dict(previous,readiness_correction=True,
+                time_owner_decision_sha256=journey.sha(root/journey.PROTECTED_READINESS_DECISION),
+                **{key:decision[key] for key in journey.PROTECTED_READINESS_JOINS if key!='time_owner_decision_sha256'})
+            selected['context'] = dict(previous['context'],readiness_correction=True,stopped=dict(native_records=280),
+                stopped_state_file=journey.PROTECTED_READINESS_STOPPED,retained_files=files)
+            selected['roles'] = dict(previous['roles'],wallet_test=dict(path='/objects/readiness-sdk',sha256_hex='readiness-sdk'))
+            save(journey.PROTECTED_READINESS_SELECTION, selected)
+            originals = {name:(root/name).read_bytes() for name in (journey.PROTECTED_SELECTION,journey.PROTECTED_CLOCK,
+                journey.PROTECTED_DECISION,journey.PROTECTED_QUERY,journey.PREVIOUS_PROTECTED_PIN,journey.PREVIOUS_PROTECTED_USED)}
+            with mock.patch.object(journey,'ROOT',root), mock.patch.object(journey,'retained_completion_selection',return_value=retained),\
+                 mock.patch.object(journey,'protected_claim_stopped',return_value=selected['context']['stopped']):
+                with self.assertRaisesRegex(RuntimeError,'S08_PROTECTED_READINESS_EXPLICIT_ACTION'):
+                    journey.Journey(unit4_completion=True,postproof=True,protected=True)
+                profile = dict(CEC_SWAPS_S08_PROTECTED_CLAIM_SELECTION=str(root/journey.PROTECTED_READINESS_SELECTION),
+                               CEC_SWAPS_S08_PHASE='validate-profile')
+                journey.require_protected_claim_env(profile,profile=True)
+                self.assertFalse((root/journey.PROTECTED_READINESS_CLOCK).exists())
+                with self.assertRaises(RuntimeError):
+                    journey.require_protected_claim_env(dict(profile,CEC_SWAPS_S08_PHASE='protected-claim-continue',CEC_SWAPS_S08_TRADE=journey.C1_TRADE),profile=True)
+                marker = journey.start_protected_claim(selected)
+                self.assertEqual(marker['previous_protected_clock_sha256'],journey.sha(root/journey.PROTECTED_CLOCK))
+                self.assertEqual(marker['action_deadline_monotonic_ns']-marker['started_monotonic_ns'],6600*10**9)
+                self.assertEqual(marker['deadline_monotonic_ns']-marker['action_deadline_monotonic_ns'],600*10**9)
+                self.assertEqual(journey.selected_service_parent(),marker)
+                with self.assertRaises(RuntimeError):journey.validate_protected_claim_clock(previous_clock)
+                with self.assertRaises(RuntimeError):journey.start_protected_claim(selected)
+                with self.assertRaises(RuntimeError):journey.load_protected_claim_query(0,selected)
+                crossed = copy.deepcopy(selected)
+                crossed['context']['candidate_identity']['proof_sha256'] = '44'*32
+                with self.assertRaises(RuntimeError):journey.protected_claim_selection(crossed,readiness=True)
+            for name, raw in originals.items():
+                self.assertEqual((root/name).read_bytes(),raw)
 
 
 if __name__=='__main__':unittest.main()
