@@ -9,6 +9,11 @@ or public activation is included. Existing Catalog,
 financial journal, archive and portable view encodings retain their contracts.
 Historical file-only wallets remain separate; missing state never selects them.
 
+[S09 Catalog continuity](CATALOG-CONTINUITY.md) adds a dedicated original-master
+adoption boundary with destination-owned wrapping and record protection. It
+preserves the original root and independent Catalog key without fabricating
+`ProtectedSetup` initialization or weakening `SelectedOwner` issuance.
+
 ## Trusted APIs and ownership
 
 [`protected_setup`](../../crates/cec-wallet/src/protected_setup.rs) exposes only

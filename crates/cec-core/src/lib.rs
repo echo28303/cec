@@ -29,6 +29,7 @@ pub mod pndr_swaps_s06_binding;
 pub mod pndr_wallet_s01b_binding;
 pub mod pndr_wallet_s02_binding;
 pub mod pndr_wallet_s08_binding;
+pub mod pndr_wallet_s09_binding;
 pub use pndr_publication::s28_capacity as pndr_s28_capacity;
 pub mod pndr_in_process;
 pub mod pndr_s28_grant;
@@ -79,3 +80,6 @@ pub enum Error {
     #[error("INVALID_STATE")]
     InvalidState,
 }
+
+/// Authenticated private master Catalog lineage (separate from account FENCE).
+pub mod pndr_catalog_authority;

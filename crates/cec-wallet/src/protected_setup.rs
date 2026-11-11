@@ -23,6 +23,8 @@ use std::{
     path::{Path, PathBuf},
 };
 use zeroize::{Zeroize, Zeroizing};
+#[path = "protected_catalog_source.rs"]
+mod catalog_continuity;
 #[path = "protected_owner.rs"]
 mod owner;
 pub use owner::{SelectedAnnotations, SelectedOwner};
@@ -278,6 +280,8 @@ struct Payload {
     material: Option<Material>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     imports: Option<imports::ImportCustody>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    catalog_continuity: Option<crate::protected_catalog::CatalogContinuity>,
 }
 impl Drop for Payload {
     fn drop(&mut self) {
@@ -377,7 +381,7 @@ fn next_payload_phase(data: &Payload) -> Result<&'static [u8]> {
     }
 }
 fn validate_payload_transition(old: &Payload, new: &Payload, phase: &[u8]) -> Result<()> {
-    if old.imports != new.imports {
+    if old.imports != new.imports || old.catalog_continuity != new.catalog_continuity {
         return Err(WalletError::RecoveryGuarded);
     }
     let valid = match phase {
@@ -1091,6 +1095,7 @@ impl ProtectedSetup {
             allocation_receipt: None,
             material: None,
             imports: None,
+            catalog_continuity: None,
         };
         let protection = match protection {
             Protection::Unprotected => vault::Protection::Unprotected,
@@ -1345,6 +1350,9 @@ impl ProtectedSetup {
             })
         {
             return Err(WalletError::RecoveryGuarded);
+        }
+        if let Some(continuity) = &data.catalog_continuity {
+            continuity.validate_bounds()?;
         }
         Ok(data)
     }

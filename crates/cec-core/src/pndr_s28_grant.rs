@@ -35,6 +35,8 @@ pub const S06_ROOTS: [&str; 2] = [
 /// original enrollment, native authority and service grants remain mandatory.
 pub const WALLET_W04_W05_S01B_ROOT: &str =
     "/media/echo/WD4TB1/privacy_coin/cec_subagents/wallet-w04-w05/cec/.local/w04-w05-s01b-native";
+pub const WALLET_W04_W05_S09_ROOT: &str =
+    "/media/echo/WD4TB1/privacy_coin/cec_subagents/wallet-w04-w05/cec/.local/w09r3";
 pub const WALLET_W04_W05_S08_ROOT: &str =
     "/media/echo/WD4TB1/privacy_coin/cec_subagents/wallet-w04-w05/cec/.local/w08r6";
 /// Finite W03 S03 native account integration scopes; no wildcard enrollment.
@@ -852,6 +854,9 @@ pub fn verify_local_endpoint_files(
     let wallet_s01b = root
         .parent()
         .is_some_and(|parent| parent == std::path::Path::new(WALLET_W04_W05_S01B_ROOT));
+    let wallet_s09 = root
+        .parent()
+        .is_some_and(|parent| parent == std::path::Path::new(WALLET_W04_W05_S09_ROOT));
     let wallet_s08 = root
         .parent()
         .is_some_and(|parent| parent == std::path::Path::new(WALLET_W04_W05_S08_ROOT));
@@ -867,7 +872,18 @@ pub fn verify_local_endpoint_files(
             .any(|run| parent == std::path::Path::new(run))
     });
     need(
-        (i5 || p6 || p7 || p9 || p10 || p11 || nam_s10 || nam_s12 || s06 || swaps || wallet_s01b || wallet_s08)
+        (i5 || p6
+            || p7
+            || p9
+            || p10
+            || p11
+            || nam_s10
+            || nam_s12
+            || s06
+            || swaps
+            || wallet_s01b
+            || wallet_s08
+            || wallet_s09)
             == (expected_capacity == DposI5Local::identity()),
     )?;
     let enrollment = read_endpoint_authority(&root.join("enrollment"))?;
@@ -880,6 +896,10 @@ pub fn verify_local_endpoint_files(
     verify_local_archive_authority(&original, &enrollment, &kit, [&a, &b], expected_capacity)
 }
 fn s28_endpoint_root(endpoint: &std::path::Path) -> Result<std::path::PathBuf> {
+    let s09 = std::path::Path::new(WALLET_W04_W05_S09_ROOT).join("p");
+    if endpoint.as_os_str() == s09.join("c.sock").as_os_str() {
+        return Ok(s09);
+    }
     let s08 = std::path::Path::new(WALLET_W04_W05_S08_ROOT).join("p");
     if endpoint == s08.join("c.sock") {
         return Ok(s08);
@@ -1065,6 +1085,29 @@ mod tests {
         assert!(
             s28_endpoint_root(&std::path::PathBuf::from(format!(
                 "{WALLET_W04_W05_S01B_ROOT}-other/p/c.sock"
+            )))
+            .is_err()
+        );
+    }
+    #[test]
+    fn wallet_s09_endpoint_has_no_historical_or_neighbor_alias() {
+        let root = std::path::Path::new(WALLET_W04_W05_S09_ROOT);
+        assert_eq!(
+            s28_endpoint_root(&root.join("p/c.sock")).unwrap(),
+            root.join("p")
+        );
+        for tail in [
+            "q/c.sock",
+            "c/recovered/c.sock",
+            "p/c.sock/extra",
+            "p/./c.sock",
+            "p/../p/c.sock",
+        ] {
+            assert!(s28_endpoint_root(&root.join(tail)).is_err());
+        }
+        assert!(
+            s28_endpoint_root(&std::path::PathBuf::from(format!(
+                "{WALLET_W04_W05_S09_ROOT}-other/p/c.sock"
             )))
             .is_err()
         );

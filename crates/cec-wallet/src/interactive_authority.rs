@@ -103,6 +103,8 @@ pub(crate) enum LocalAction {
     ExchangeResend,
     ExchangeReconcile,
     SharedWriterEnrollment,
+    CatalogEnrollment,
+    CatalogRecovery,
 }
 #[derive(Clone)]
 pub(crate) struct AuthenticationStamp {

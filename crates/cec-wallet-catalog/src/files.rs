@@ -140,6 +140,50 @@ impl Lease {
         Ok(lease)
     }
 
+    /// Resume only a private empty/lock-only adoption directory. The caller has
+    /// already authenticated the exact current payload with its original key and
+    /// scope. Existing locks are opened, never replaced or reset.
+    pub(crate) fn acquire_empty_adoption(path: &Path) -> Result<Self> {
+        let path = absolute(path)?;
+        let dir = private_dir(&path)?;
+        let check_entries = || -> Result<()> {
+            for entry in fs::read_dir(&path).map_err(io)? {
+                if entry.map_err(io)?.file_name() != LOCK {
+                    return Err(Error::Conflict);
+                }
+            }
+            Ok(())
+        };
+        check_entries()?;
+        let lock_path = path.join(LOCK);
+        match fs::symlink_metadata(&lock_path) {
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                let lock = OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                    .open(&lock_path)
+                    .map_err(io)?;
+                private_metadata(&lock.metadata().map_err(io)?, false)?;
+                lock.sync_all().map_err(io)?;
+                dir.sync_all().map_err(io)?;
+            }
+            Err(_) => return Err(Error::Io),
+        }
+        let lease = Self::acquire(&path, false)?;
+        check_entries()?;
+        lease.lock.sync_all().map_err(io)?;
+        lease.dir.sync_all().map_err(io)?;
+        // The earlier creation may have stopped before syncing its parent entry.
+        File::open(path.parent().ok_or(Error::Permissions)?)
+            .and_then(|parent| parent.sync_all())
+            .map_err(io)?;
+        Ok(lease)
+    }
+
     pub(crate) fn check(&self) -> Result<()> {
         let dir = private_dir(&self.path)?;
         let lock = checked_file(&self.path.join(LOCK))?;

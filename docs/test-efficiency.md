@@ -105,6 +105,27 @@ Updating this repository does not update ChatGPT project settings.
 
 ## Protected owner fixture (W04/W05 S01B)
 
+S09 has its own bounded `scripts/wallet-w04-w05-s09.py` selection and fresh
+authorization. Its minimum financial recovery fixture reuses the genuine
+two-block signed-history construction with authenticated 12000 ms blocks and
+five-block epochs, plus real provider stores. It requires no validator campaign
+or new payment to establish recovered-owner startup/reopen and a quote. Keep
+Catalog writability and financial recovery results separate. Original S01B/S08
+paths, deadlines, failed attempts and signed-worker pins remain unchanged.
+For source-denied recovery, pass the exact bounded independent original factors
+through the S09 tagged native rebind carrier; sharing source `/dev/shm` would
+invalidate isolation. Every recovery process has its own empty filesystem and
+only allowlisted saved package/companion, destination, immutable helpers,
+provider interfaces and authenticated public history.
+
+Catalog's new dependency on existing core authority types changes only its
+workspace lock dependency list, including its existing Ed25519 test dependency.
+That still changes NAM's lock-bound proof identity: build fresh S09 Rust roles
+against the new lock and preserve every historical role/profile binding. The
+retained Go observer is reusable only with its authenticated supported
+descriptor schema and cadence profile; current source bytes alone do not attest
+an older executable.
+
 The bounded `scripts/wallet-w04-w05-s01b.py` controller runs one selected owner,
 two real protection domains and the minimum two-block signed history in an
 empty filesystem. It admits the exact new S01B permit, not an old S06 runtime.

@@ -817,8 +817,10 @@ fn checked_committed_replay(
 pub(super) fn successor_fence_work(work: &Path, capacity: w::Capacity) -> bool {
     if capacity == w::Capacity::DposI5LocalV1 {
         return work.as_os_str() == Path::new(l::PRIVATE_DPOS_I5).join("r/send").as_os_str()
-            || l::current_local_root(work)
-                .is_some_and(|root| l::is_wallet_s08_root(&root) && work == root.join("p/send"))
+            || l::current_local_root(work).is_some_and(|root| {
+                (l::is_wallet_s08_root(&root) || l::is_wallet_s09_root(&root))
+                    && work == root.join("p/send")
+            })
             || work.as_os_str()
                 == Path::new(pndr_mailbox::pndr_s28_grant::WALLET_W04_W05_S01B_ROOT)
                     .join("p/send")

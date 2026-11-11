@@ -805,8 +805,8 @@ pub(super) fn i5_recovery_inputs(driver: &Driver) -> Result<Option<[PathBuf; 3]>
     if driver.sender.pair.capacity != w::Capacity::DposI5LocalV1 {
         return Ok(None);
     }
-    if let Some(root) =
-        l::current_local_root(&driver.sender.work).filter(|root| l::is_wallet_s01b_root(root))
+    if let Some(root) = l::current_local_root(&driver.sender.work)
+        .filter(|root| l::is_wallet_s01b_root(root) || l::is_wallet_s09_root(root))
     {
         super::wallet_s01b::admission(&root)?;
         l::need(
@@ -1218,7 +1218,8 @@ fn checked_stages(
                         )
                 })
             });
-        let s08 = l::current_local_root(&driver.sender.work).is_some_and(|root| l::is_wallet_s08_root(&root));
+        let s08 = l::current_local_root(&driver.sender.work)
+            .is_some_and(|root| l::is_wallet_s08_root(&root));
         let s08_recovered = if successor && s08 {
             Some(s19::checked_s08_recovered_entries(driver, prefix, domain)?)
         } else {
@@ -1238,7 +1239,9 @@ fn checked_stages(
                 .into_string()
                 .map_err(|_| Error::Invalid)?;
             if work == &driver.sender.work
-                && s08_recovered.as_ref().is_some_and(|names| names.contains(&name))
+                && s08_recovered
+                    .as_ref()
+                    .is_some_and(|names| names.contains(&name))
             {
                 continue;
             }

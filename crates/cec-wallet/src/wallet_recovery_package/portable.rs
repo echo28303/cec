@@ -480,6 +480,11 @@ pub struct InactiveImport {
     package_id: [u8; 32],
 }
 impl InactiveImport {
+    /// Consumed only by the native protected-master adoption boundary. No public
+    /// imported value can turn captured metadata into a writable Catalog.
+    pub(crate) fn into_validated_master(self) -> Result<super::ValidatedMasterMaterial> {
+        super::ValidatedMasterMaterial::from_package(self.package)
+    }
     pub fn summary(&self) -> &RecoveryPreview {
         self.package.summary()
     }

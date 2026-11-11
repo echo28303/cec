@@ -11,19 +11,19 @@ use std::{
 
 const KEY: [u8; 32] = *b"W03-S02-SYNTHETIC-STORAGE-KEY!!!";
 const LABEL: &str = "S02 distinctive synthetic private label sentinel never intended for financial enrollment or operational credentials";
-fn key() -> StorageKey {
+pub(crate) fn key() -> StorageKey {
     StorageKey::from_bytes(KEY)
 }
-fn scope() -> Scope {
+pub(crate) fn scope() -> Scope {
     Scope {
         wallet_id: [0x81; 32],
         root_ref: [0x92; 32],
     }
 }
 
-struct Temp(PathBuf);
+pub(crate) struct Temp(pub(crate) PathBuf);
 impl Temp {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         use rand_core::RngCore;
         let mut bytes = [0; 16];
         rand_core::OsRng.try_fill_bytes(&mut bytes).unwrap();
@@ -31,10 +31,10 @@ impl Temp {
         DirBuilder::new().mode(0o700).create(&path).unwrap();
         Self(path)
     }
-    fn live(&self) -> PathBuf {
+    pub(crate) fn live(&self) -> PathBuf {
         self.0.join("live")
     }
-    fn checkpoint(&self) -> PathBuf {
+    pub(crate) fn checkpoint(&self) -> PathBuf {
         self.0.join("checkpoint.enc")
     }
 }
@@ -46,10 +46,10 @@ impl Drop for Temp {
         }
     }
 }
-fn error<T>(result: Result<T>, expected: Error) {
+pub(crate) fn error<T>(result: Result<T>, expected: Error) {
     assert_eq!(result.err(), Some(expected));
 }
-fn command(store: &Catalog, id: u8, action: Action) -> Command {
+pub(crate) fn command(store: &Catalog, id: u8, action: Action) -> Command {
     Command {
         scope: scope(),
         request_id: [id; 32],
@@ -57,7 +57,7 @@ fn command(store: &Catalog, id: u8, action: Action) -> Command {
         action,
     }
 }
-fn allocate(store: &Catalog, id: u8, namespace: u8) -> Command {
+pub(crate) fn allocate(store: &Catalog, id: u8, namespace: u8) -> Command {
     command(
         store,
         id,

@@ -747,6 +747,41 @@ impl ServiceSigner {
 }
 
 impl ServiceSigner {
+    pub(crate) fn catalog_authority_record(
+        &self,
+        index: u64,
+        previous: Id,
+        authorization: &[u8],
+    ) -> Result<Vec<u8>> {
+        let mut body = super::catalog_authority::wire::Record::body(index, previous, authorization)
+            .map_err(|_| Error::Invalid)?;
+        body.extend(
+            self.key
+                .sign(&super::catalog_authority::wire::signing_message(&body))
+                .to_bytes(),
+        );
+        self.metrics.add(metric::RECEIPT_SIGN, 1);
+        Ok(body)
+    }
+    pub(crate) fn catalog_authority_observation(
+        &self,
+        e: &super::catalog_authority::wire::Enrollment,
+        domain: usize,
+        challenge: Id,
+        index: u64,
+        head: Id,
+    ) -> Result<Vec<u8>> {
+        let mut body =
+            super::catalog_authority::wire::observation_body(e, domain, challenge, index, head)
+                .map_err(|_| Error::Invalid)?;
+        body.extend(
+            self.key
+                .sign(&super::catalog_authority::wire::signing_message(&body))
+                .to_bytes(),
+        );
+        self.metrics.add(metric::RECEIPT_SIGN, 1);
+        Ok(body)
+    }
     /// Typed v2 publication records only; no caller-supplied signing domain.
     pub(crate) fn publication_record(
         &self,

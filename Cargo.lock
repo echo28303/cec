@@ -915,9 +915,11 @@ dependencies = [
 name = "cec-wallet-catalog"
 version = "0.1.0"
 dependencies = [
+ "cec-core",
  "cec-swap-core",
  "cec-wallet-keys",
  "chacha20poly1305 0.10.1",
+ "ed25519-dalek",
  "hex",
  "libc",
  "rand_core 0.6.4",

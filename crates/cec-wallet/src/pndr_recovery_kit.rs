@@ -1147,6 +1147,52 @@ impl SoftwareRecoveryKitV1 {
         )
     }
 
+    /// Recheck the selected current-format package's actual original factors in
+    /// tmpfs. Independent kit custody does not require the unavailable source
+    /// vault or grant a current writer epoch.
+    #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
+    pub(crate) fn materialize_recovered_original(
+        trust: &KitTrust,
+        expected: &ExpectedKitAccount,
+        kit: &[u8],
+        card: &[u8],
+        pin: &ArchiveWorkerPin,
+    ) -> Result<ProtectedKitInputs> {
+        Self::check_recovered_card(trust, card)?;
+        let staging = crate::protected_worker::MemoryWorkspace::new()?;
+        let path = staging.path().join("original-kit");
+        write(&path, kit)?;
+        let request = KitCheckRequest {
+            trust: trust.clone(),
+            factor: RecoveryFactor::SoftwareRecoveryKitV1,
+            kit: path,
+            worker: ArchiveWorkerPin {
+                path: pin.path.clone(),
+                sha256: pin.sha256,
+            },
+            workspace: staging.path().join("check"),
+        };
+        let (checked, material) = Self::checked_with_isolation(&request, Some(expected), true)?;
+        Self::stage_protected_inputs(
+            trust,
+            &request.kit,
+            checked,
+            material.ok_or(WalletError::Artifact)?,
+            crate::protected_worker::MemoryWorkspace::new()?,
+        )
+    }
+
+    /// Portable FullWallet factors retain the original JSON recovery card.
+    /// The protected source-vault's internal binary trust record is a different
+    /// carrier and is never interpreted or converted by this recovery route.
+    #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
+    fn check_recovered_card(trust: &KitTrust, card: &[u8]) -> Result<()> {
+        if crate::wallet_recovery_package::parse_card(card)? != *trust {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        Ok(())
+    }
+
     fn stage_protected_inputs(
         trust: &KitTrust,
         kit: &Path,
@@ -1539,6 +1585,43 @@ impl SoftwareRecoveryKitV1 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
+    #[test]
+    fn recovered_package_card_uses_exact_json_grammar_and_independent_trust() {
+        let trust = KitTrust {
+            original: [1; 160],
+            receive_root: [2; 32],
+            change_root: [3; 32],
+            required_until: 1000,
+            transport: TransportMode::Off,
+        };
+        let card = serde_json::json!({"original":hex::encode(trust.original),
+            "receive_root":hex::encode(trust.receive_root),"change_root":hex::encode(trust.change_root),
+            "required_until":trust.required_until,"transport":trust.transport});
+        let raw = serde_json::to_vec(&card).unwrap();
+        SoftwareRecoveryKitV1::check_recovered_card(&trust, &raw).unwrap();
+        let mut substituted = trust.clone();
+        substituted.original[0] ^= 1;
+        assert!(matches!(
+            SoftwareRecoveryKitV1::check_recovered_card(&substituted, &raw),
+            Err(WalletError::RecoveryGuarded)
+        ));
+        let mut binary = Vec::new();
+        encode_trust(&trust, &mut binary);
+        assert!(matches!(
+            SoftwareRecoveryKitV1::check_recovered_card(&trust, &binary),
+            Err(WalletError::Artifact)
+        ));
+        let mut extra = card;
+        extra["unexpected"] = serde_json::json!(true);
+        assert!(matches!(
+            SoftwareRecoveryKitV1::check_recovered_card(
+                &trust,
+                &serde_json::to_vec(&extra).unwrap()
+            ),
+            Err(WalletError::Artifact)
+        ));
+    }
     #[test]
     fn independent_account_binding_checks_each_delivery_role_and_context_field() {
         use cec_crypto::pndr_nd1::{Context, Purpose};

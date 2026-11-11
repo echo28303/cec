@@ -119,6 +119,65 @@ pub(crate) fn root_capture_binding(
     hash.update(catalog.digest);
     hash.finalize().into()
 }
+/// Private stable lineage commitment. The independent Catalog key is the HKDF
+/// input; no public root fingerprint or capture generation enters this binding.
+pub(crate) fn master_lineage_binding(
+    root: &[u8; 32],
+    key: &[u8; 32],
+    scope: cec_wallet_catalog::Scope,
+) -> Result<[u8; 32]> {
+    let mut info = b"CEC-S09-ORIGINAL-MASTER-LINEAGE-v1\0".to_vec();
+    info.extend(master_scope_binding(scope));
+    info.extend(master_derivation_binding());
+    let mut binding = [0; 32];
+    hkdf::Hkdf::<Sha256>::new(Some(root), key)
+        .expand(&info, &mut binding)
+        .map_err(|_| WalletError::Crypto)?;
+    Ok(binding)
+}
+pub(crate) fn master_scope_binding(scope: cec_wallet_catalog::Scope) -> [u8; 32] {
+    scope.authority_binding()
+}
+pub(crate) fn master_derivation_binding() -> [u8; 32] {
+    digest(b"CEC-S09-DERIVATION-v1\0CEC wallet keys\0DevV1\0network/account-index/purpose")
+}
+
+/// Original secrets can leave validated package framing only inside the trusted
+/// native module. Imported origins/factors remain attached to the same package;
+/// they are never reinterpreted as root-derived descendants.
+pub(crate) struct ValidatedMasterMaterial {
+    root: Zeroizing<[u8; 32]>,
+    key: Zeroizing<[u8; 32]>,
+    package: ValidatedRecoveryPackage,
+}
+impl ValidatedMasterMaterial {
+    fn from_package(package: ValidatedRecoveryPackage) -> Result<Self> {
+        let payload = if wire::is_current(&package._raw) {
+            wire::decode_current(&package._raw)?.derived
+        } else {
+            wire::decode_portable(&package._raw)?
+        };
+        require(payload.catalog == package.preview.catalog)?;
+        Ok(Self {
+            root: payload.root,
+            key: payload.key,
+            package,
+        })
+    }
+    pub(crate) fn package(&self) -> &ValidatedRecoveryPackage {
+        &self.package
+    }
+    pub(crate) fn lineage(&self) -> Result<[u8; 32]> {
+        master_lineage_binding(&self.root, &self.key, self.package.preview.catalog.scope)
+    }
+    pub(crate) fn with_original<T>(
+        &self,
+        use_material: impl FnOnce(&[u8; 32], &[u8; 32], &[u8]) -> Result<T>,
+    ) -> Result<T> {
+        use_material(&self.root, &self.key, &self.package._raw)
+    }
+}
+
 /// The caller selects retained original setup directories; payload bytes never
 /// select a filesystem path or checker executable.
 pub struct FactorFiles {

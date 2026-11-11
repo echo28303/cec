@@ -39,7 +39,9 @@ const DPOS_P11_ROOT: &str =
 const WALLET_W03_S06_ROOT: &str =
     "/media/echo/WD4TB1/privacy_coin/cec_subagents/wallet-w03/cec/.local/w03-s06";
 const PROTECTED_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec_subagents/wallet-w04-w05/cec/.local/w04-w05-s01b-native/protected-worker";
-const ROOTS: [&str; 29] = [
+const S09_PROTECTED_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec_subagents/wallet-w04-w05/cec/.local/w09r3/protected-worker";
+const ROOTS: [&str; 30] = [
+    S09_PROTECTED_ROOT,
     PROTECTED_ROOT,
     WALLET_W03_S06_ROOT,
     pndr_private::s28_grant::WALLET_W03_S07_ROOTS[0],
@@ -183,8 +185,11 @@ fn inside(path: &Path) -> Result<()> {
 fn parent(path: &Path) -> Result<()> {
     inside(path)?;
     let directory = path.parent().ok_or(Error::Storage)?;
-    if path.starts_with(PROTECTED_ROOT) {
-        protected_isolation()?;
+    if let Some(root) = [PROTECTED_ROOT, S09_PROTECTED_ROOT]
+        .into_iter()
+        .find(|root| path.starts_with(root))
+    {
+        protected_isolation(Path::new(root))?;
     }
     for part in directory.ancestors() {
         let meta = fs::symlink_metadata(part).map_err(|_| Error::Storage)?;
@@ -211,9 +216,9 @@ fn parent(path: &Path) -> Result<()> {
 // This route is intentionally unusable from a normal host checkout: root and
 // private workspace are tmpfs, PID1 belongs to this new namespace, and the
 // network namespace has only its isolated loopback device.
-fn protected_isolation() -> Result<()> {
+fn protected_isolation(root: &Path) -> Result<()> {
     use std::{ffi::CString, os::unix::ffi::OsStrExt};
-    for path in [Path::new("/"), Path::new(PROTECTED_ROOT)] {
+    for path in [Path::new("/"), root] {
         let text = CString::new(path.as_os_str().as_bytes()).map_err(|_| Error::Storage)?;
         let mut stat: libc::statfs = unsafe { std::mem::zeroed() };
         need(
@@ -405,6 +410,7 @@ fn run(raw: &[u8]) -> Result<u8> {
     if local && tag != IN_PROCESS_TAG {
         need(
             i5 == (original_path.starts_with(PROTECTED_ROOT)
+                || original_path.starts_with(S09_PROTECTED_ROOT)
                 || original_path.starts_with(NAM_S10_PREFLIGHT_ROOT)
                 || original_path.starts_with(NAM_S10_ROOT)
                 || original_path.starts_with(NAM_S12_PREFLIGHT_ROOT)

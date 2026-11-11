@@ -1057,6 +1057,26 @@ impl Vault {
         payload: &[u8],
         protection: Protection<'_>,
     ) -> Result<Self> {
+        Self::create_inner(dir, id, payload, protection, false)
+    }
+    /// Trusted original-master adoption may continue an empty pre-ciphertext
+    /// directory with its retained LOCK. Saved candidates still require the
+    /// exact authenticated resume API; this never replaces existing bytes.
+    pub(crate) fn create_recovered(
+        dir: &Path,
+        id: [u8; 32],
+        payload: &[u8],
+        protection: Protection<'_>,
+    ) -> Result<Self> {
+        Self::create_inner(dir, id, payload, protection, true)
+    }
+    fn create_inner(
+        dir: &Path,
+        id: [u8; 32],
+        payload: &[u8],
+        protection: Protection<'_>,
+        allow_empty_prefix: bool,
+    ) -> Result<Self> {
         if payload.len() > MAX_PAYLOAD {
             return Err(Error::Limit);
         }
@@ -1087,6 +1107,13 @@ impl Vault {
                             let name = io(entry)?.file_name();
                             if name != "LOCK" && name != INTENT && name != DESCRIPTOR {
                                 return Err(Error::Invalid);
+                            }
+                        }
+                    }
+                    _ if allow_empty_prefix => {
+                        for entry in io(fs::read_dir(dir))? {
+                            if io(entry)?.file_name() != "LOCK" {
+                                return Err(Error::Pending);
                             }
                         }
                     }
@@ -1249,6 +1276,74 @@ impl Vault {
             envelope: persisted,
             dek: saved_key,
             payload: saved_payload,
+        })
+    }
+    /// Complete the exact original password/unprotected create ciphertext.
+    /// Factor creates retain their independent registration/readback protocol.
+    pub(crate) fn resume_created_original(
+        dir: &Path,
+        id: [u8; 32],
+        current: Unlock<'_>,
+        validate: impl FnOnce(&[u8]) -> Result<()>,
+    ) -> Result<Self> {
+        if matches!(current, Unlock::Factor { .. }) {
+            return Err(Error::Authentication);
+        }
+        let lock = lock(dir, false)?;
+        let candidate = exists(dir, "CANDIDATE")?;
+        if candidate && exists(dir, "CURRENT")? {
+            return Err(Error::Pending);
+        }
+        for entry in io(fs::read_dir(dir))? {
+            let name = io(entry)?.file_name();
+            if name != "LOCK" && name != "CANDIDATE" && name != "CURRENT" {
+                return Err(Error::Pending);
+            }
+        }
+        let name = if candidate { "CANDIDATE" } else { "CURRENT" };
+        let raw = read(dir, name)?;
+        let saved = Envelope::decode(&raw, &id)?;
+        let shape = match &current {
+            Unlock::Unprotected => saved.clear.is_some() && saved.slots.is_empty(),
+            Unlock::Password { slot, .. } => {
+                saved.clear.is_none() && saved.slots.len() == 1 && saved.slots[0].id == *slot
+            }
+            Unlock::Factor { .. } => false,
+        };
+        if saved.base != 0
+            || saved.generation != 1
+            || saved.mutation != [0; 32]
+            || !shape
+            || saved.slots.iter().any(|s| s.factor.is_some())
+        {
+            return Err(Error::Stale);
+        }
+        let (dek, payload) = saved.unlock_bound(&current)?;
+        validate(&payload)?;
+        let held = io(lock.metadata())?;
+        let named = io(fs::symlink_metadata(dir.join("LOCK")))?;
+        if (held.dev(), held.ino()) != (named.dev(), named.ino())
+            || !named.is_file()
+            || named.file_type().is_symlink()
+            || named.nlink() != 1
+            || read(dir, name)?.as_slice() != raw.as_slice()
+            || (candidate && exists(dir, "CURRENT")?)
+            || (!candidate && exists(dir, "CANDIDATE")?)
+        {
+            return Err(Error::Stale);
+        }
+        if candidate {
+            select_candidate(dir)?;
+        } else {
+            sync_dir(dir)?;
+        }
+        Ok(Self {
+            dir: dir.into(),
+            lock,
+            selected_hash: Sha256::digest(&*raw).into(),
+            envelope: saved,
+            dek,
+            payload,
         })
     }
     /// Complete only the original saved S04 create. Fresh decryption owns the
@@ -2214,6 +2309,100 @@ mod tests {
     const PAYLOAD: &[u8] = b"synthetic-vault-custody-sentinel-unchanged-identity";
     fn pw(slot: [u8; 16], password: &[u8]) -> Unlock<'_> {
         Unlock::Password { slot, password }
+    }
+
+    #[test]
+    fn recovered_original_create_resumes_only_exact_initial_candidate() {
+        for protected in [false, true] {
+            let scratch = Scratch::new();
+            let dir = scratch.vault();
+            let method = || {
+                if protected {
+                    Protection::Password {
+                        slot: A,
+                        password: b" original ",
+                    }
+                } else {
+                    Protection::Unprotected
+                }
+            };
+            let credential = || {
+                if protected {
+                    pw(A, b" original ")
+                } else {
+                    Unlock::Unprotected
+                }
+            };
+            fail_next_selection();
+            assert!(matches!(
+                Vault::create_recovered(&dir, ID, PAYLOAD, method()),
+                Err(Error::Pending)
+            ));
+            let candidate = read(&dir, "CANDIDATE").unwrap();
+            assert!(!exists(&dir, "CURRENT").unwrap());
+            assert!(Vault::open(&dir, ID, credential()).is_err());
+            // A wrong intended adoption leaves the actual retained candidate
+            // untouched rather than silently selecting or replacing its keys.
+            assert!(
+                Vault::resume_created_original(&dir, ID, credential(), |_| Err(
+                    Error::Authentication
+                ))
+                .is_err()
+            );
+            assert_eq!(
+                read(&dir, "CANDIDATE").unwrap().as_slice(),
+                candidate.as_slice()
+            );
+            if protected {
+                assert!(
+                    Vault::resume_created_original(&dir, ID, pw(A, b"wrong"), |_| Ok(())).is_err()
+                );
+            }
+            let vault = Vault::resume_created_original(&dir, ID, credential(), |bytes| {
+                if bytes == PAYLOAD {
+                    Ok(())
+                } else {
+                    Err(Error::Authentication)
+                }
+            })
+            .unwrap();
+            assert_eq!(vault.payload(), PAYLOAD);
+            assert_eq!(
+                read(&dir, "CURRENT").unwrap().as_slice(),
+                candidate.as_slice()
+            );
+            drop(vault);
+            // Lost terminal local reply can authenticate the same selected
+            // original ciphertext without regenerating its DEK or record key.
+            let reopened = Vault::resume_created_original(&dir, ID, credential(), |bytes| {
+                if bytes == PAYLOAD {
+                    Ok(())
+                } else {
+                    Err(Error::Authentication)
+                }
+            })
+            .unwrap();
+            assert_eq!(reopened.payload(), PAYLOAD);
+        }
+    }
+    #[test]
+    fn recovered_create_preserves_empty_prefix_lock_and_refuses_saved_bytes() {
+        let scratch = Scratch::new();
+        let dir = scratch.vault();
+        crate::secret_store::create_private_dir(&dir).unwrap();
+        let held = lock(&dir, true).unwrap();
+        let identity = io(held.metadata()).unwrap().ino();
+        drop(held);
+        assert!(Vault::create(&dir, ID, PAYLOAD, Protection::Unprotected).is_err());
+        let vault = Vault::create_recovered(&dir, ID, PAYLOAD, Protection::Unprotected).unwrap();
+        assert_eq!(vault.lock.metadata().unwrap().ino(), identity);
+        let selected = read(&dir, "CURRENT").unwrap();
+        drop(vault);
+        assert!(Vault::create_recovered(&dir, ID, b"changed", Protection::Unprotected).is_err());
+        assert_eq!(
+            read(&dir, "CURRENT").unwrap().as_slice(),
+            selected.as_slice()
+        );
     }
 
     // Deterministic provider material exercises custody, not physical hardware.

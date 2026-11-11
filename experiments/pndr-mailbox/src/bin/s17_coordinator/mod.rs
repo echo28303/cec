@@ -1476,9 +1476,11 @@ impl Driver {
                 .open(dir.join(format!("{name}.{suffix}")))
                 .map_err(|_| Error::StorageUnavailable)
         };
-        if l::current_local_root(&self.sender.work)
-            .is_some_and(|root| l::is_wallet_s01b_root(&root) || l::is_wallet_s08_root(&root))
-        {
+        if l::current_local_root(&self.sender.work).is_some_and(|root| {
+            l::is_wallet_s01b_root(&root)
+                || l::is_wallet_s08_root(&root)
+                || l::is_wallet_s09_root(&root)
+        }) {
             let mut call = wallet_s01b::worker(self, role, paths)?;
             call.command
                 .stdin(Stdio::null())

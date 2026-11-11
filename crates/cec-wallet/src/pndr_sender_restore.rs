@@ -269,6 +269,55 @@ impl PinnedArchiveWorker {
         )
     }
 
+    /// Independent original-factor recovery into exact S09 destination custody.
+    /// The original opening comes only from the authenticated recovered archive
+    /// descriptor, checked against the selected signed native publication below.
+    pub(crate) fn recover_original_protected_sender_archive(
+        &self,
+        original: &Original,
+        backend: &Path,
+        pair: &Pair,
+        current: &Committed,
+        committed_history: &[Committed],
+        providers: [&CatalogObjects; 2],
+        private_root: &Path,
+        quarantine: &Path,
+        resume_existing: bool,
+        archive_codec: cec_abci::pndr_transport::ArchiveCodec,
+    ) -> Result<GuardedJointRecovery> {
+        let destination = Path::new(cec_core::pndr_wallet_s09_binding::RESTORED_OWNER_ROOT);
+        if quarantine != destination.join("reconstruction/restored")
+            || self.archive_authority_root(private_root) != destination
+            || !self.protected
+            || self.credential.is_none()
+            || self.archive_identity.is_none()
+            || self.import_verifier.is_none()
+            || self.custody_marker.is_none()
+            || pair.original != original.0
+            || pair.capacity != Capacity::DposI5LocalV1
+            || !matches!(
+                archive_codec,
+                cec_abci::pndr_transport::ArchiveCodec::DposI5LocalV1
+            )
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        crate::protected_worker::require_tmpfs(private_root)?;
+        self.recover_discovered_sender_archive_mode(
+            original,
+            backend,
+            pair,
+            current,
+            committed_history,
+            providers,
+            private_root,
+            quarantine,
+            resume_existing,
+            true,
+            archive_codec,
+        )
+    }
+
     /// Import the exact original publication selected by an already verified
     /// device FENCE into its destination-owned quarantine.
     pub(crate) fn recover_shared_fenced_sender_archive(
@@ -483,7 +532,8 @@ impl PinnedArchiveWorker {
                 || !match crate::pndr_owner_restore::RecoveryProfile::from_destination(recovery)? {
                     // The fresh protected profile is admitted only by the
                     // selected-custody branch above, never the file route.
-                    crate::pndr_owner_restore::RecoveryProfile::WalletW04W05S01b => false,
+                    crate::pndr_owner_restore::RecoveryProfile::WalletW04W05S01b
+                    | crate::pndr_owner_restore::RecoveryProfile::WalletW04W05S09 => false,
                     crate::pndr_owner_restore::RecoveryProfile::ReserveP10 => {
                         crate::pndr_owner_restore::p10_imported_guarded_resume(recovery)?
                     }

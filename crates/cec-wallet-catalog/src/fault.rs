@@ -12,6 +12,8 @@ pub(crate) enum Point {
     ResyncDirectory,
     CheckpointReadback,
     ReceiptPublish,
+    AdoptionGuardDurable,
+    AdoptionLeaseDurable,
 }
 enum Effect {
     Error(Error),
@@ -24,6 +26,9 @@ pub(crate) fn fail(point: Point, error: Error) {
 }
 pub(crate) fn stop_after_durable(marker: PathBuf) {
     NEXT.with(|v| *v.borrow_mut() = Some((Point::AfterDurable, Effect::Stop(marker))));
+}
+pub(crate) fn stop_after_adoption_guard(marker: PathBuf) {
+    NEXT.with(|v| *v.borrow_mut() = Some((Point::AdoptionGuardDurable, Effect::Stop(marker))));
 }
 pub(crate) fn hit(point: Point) -> Result<()> {
     let effect = NEXT.with(|v| {

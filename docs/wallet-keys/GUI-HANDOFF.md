@@ -1,5 +1,11 @@
 # W03 GUI backend handoff
 
+The [S09 Catalog and original-master boundary](CATALOG-CONTINUITY.md) extends
+the Linux native backend with authenticated Catalog coordination and protected
+adoption. Historical low-level checkpoint/import and W03 selection APIs below
+retain their stated limits. Package validation, current metadata, financial
+recovery and explicit recovered Start remain separate gates.
+
 S09 development integration, reviewed 2026-11-08 against source
 `d188c9760db4cc6b5842d8acea22d00963b9e940` and support
 `0e7a43070b7642e08412ec2ea4ce107de3f30b92`. This is a caller contract for the

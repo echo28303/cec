@@ -1,5 +1,10 @@
 # W04/W05 S05 portable protected recovery
 
+The [S09 continuity companion and adoption path](CATALOG-CONTINUITY.md) can
+compose these saved formats with independently current metadata and enrolled
+recovery authority. Ordinary package imports remain inactive; a pre-S09 package
+does not gain writable authority automatically.
+
 The Linux `wallet-accounts-candidate` backend adds
 [`wallet_recovery_package::portable`](../../crates/cec-wallet/src/wallet_recovery_package/portable.rs).
 Its format is separate from the W03 age format below. `InactiveImport` exposes

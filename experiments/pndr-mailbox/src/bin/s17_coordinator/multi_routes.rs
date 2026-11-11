@@ -1218,7 +1218,7 @@ mod tests {
 }
 
 fn staged_route_count_allowed(root: &Path, count: usize) -> bool {
-    if l::is_wallet_s01b_root(root) || l::is_wallet_s08_root(root) {
+    if l::is_wallet_s01b_root(root) || l::is_wallet_s08_root(root) || l::is_wallet_s09_root(root) {
         // Stage-1 initialization retains its original self delivery route.
         count == 1
     } else {
@@ -1239,7 +1239,8 @@ pub(super) fn initialize_staged(
 ) -> Result<()> {
     let root = l::current_local_root(&driver.sender.work).ok_or(Error::Denied)?;
     l::need(staged_route_count_allowed(&root, peers.len()))?;
-    if l::is_wallet_s01b_root(&root) || l::is_wallet_s08_root(&root) {
+    if l::is_wallet_s01b_root(&root) || l::is_wallet_s08_root(&root) || l::is_wallet_s09_root(&root)
+    {
         super::wallet_s01b::admission(&root)?;
         let own = driver.own_receive.as_ref().ok_or(Error::Denied)?;
         let peer = &peers[0].0;

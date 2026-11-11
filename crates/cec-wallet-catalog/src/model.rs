@@ -28,6 +28,18 @@ pub struct Scope {
     pub root_ref: [u8; 32],
 }
 
+impl Scope {
+    /// Domain-separated opaque Catalog association used by lineage enrollment.
+    /// This authenticates the scope bytes, never possession of a financial root.
+    pub fn authority_binding(&self) -> [u8; 32] {
+        let mut hash = Sha256::new();
+        hash.update(b"CEC-S09-CATALOG-SCOPE-v1\0");
+        hash.update(self.wallet_id);
+        hash.update(self.root_ref);
+        hash.finalize().into()
+    }
+}
+
 /// Independently retained semantic freshness floor, never a ciphertext hash.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -368,6 +380,19 @@ impl Body {
             replay.generation = next;
         }
         Ok(replay)
+    }
+
+    /// Last accepted immutable request, used only to identify a retained
+    /// encrypted staging artifact after interrupted reconciliation cleanup.
+    pub(crate) fn last_request_id(&self) -> Option<[u8; 32]> {
+        match (self.requests.last(), self.imports.last()) {
+            (Some(derived), Some(imported)) if imported.generation > derived.generation => {
+                Some(imported.command.request_id)
+            }
+            (Some(derived), _) => Some(derived.command.request_id),
+            (None, Some(imported)) => Some(imported.command.request_id),
+            (None, None) => None,
+        }
     }
 
     pub(crate) fn identity(&self) -> Result<Expectation> {
@@ -717,6 +742,37 @@ impl Stored {
             }
         }
         Ok(())
+    }
+
+    /// Preserve the newest authenticated local capture receipt across adoption.
+    /// The selected semantic body remains unchanged; replay below validates any
+    /// retained local receipt against that body's original accepted history.
+    pub(crate) fn with_newest_checked(&self, local: &Self) -> Result<Self> {
+        self.validate()?;
+        local.validate()?;
+        let checked = match (&self.checked, &local.checked) {
+            (Some(selected), Some(retained)) => {
+                if selected.identity.generation == retained.identity.generation
+                    && selected != retained
+                {
+                    return Err(Error::Conflict);
+                }
+                if retained.identity.generation > selected.identity.generation {
+                    Some(retained.clone())
+                } else {
+                    Some(selected.clone())
+                }
+            }
+            (None, retained) => retained.clone(),
+            (selected, None) => selected.clone(),
+        };
+        let merged = Self {
+            body: self.body.clone(),
+            checked,
+        };
+        merged.validate()?;
+        encode(&merged)?;
+        Ok(merged)
     }
 
     /// Never substitutes a captured body for the current locked body.

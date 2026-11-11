@@ -6,6 +6,14 @@ product gaps after S09 integration. Its decision/readiness map is the current
 W03 status reference. The stage notes below identify which slice introduced each
 capability; they do not limit the current tree to the S00 parent.
 
+W04/W05 [S09 Catalog continuity](CATALOG-CONTINUITY.md) adds a separate
+authenticated allocator lineage and original-master adoption path. An S09-capable
+saved package plus its independently protected continuity material and current
+providers can recover later metadata and continue allocation. Operational factor
+coverage, financial recovery, current account ownership and explicit recovered
+Start remain separate. Historical W03 checkpoint/import APIs retain their stated
+inactive semantics.
+
 S00 inspected source `154e4d76406c04e69995e724cb78662ec5eef7d1` on
 `codex/wallet-w03`, with support parent
 `95ae125c330e9fd69de3aaaf562e5e7f48bc5c2f`. This is a development baseline,

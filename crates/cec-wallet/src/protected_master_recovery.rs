@@ -1,0 +1,1087 @@
+//! Native-only adoption of the original master. Captured material never creates
+//! a new root, scope, receipt or local setup history. Remote current admission
+//! and account financial recovery remain separate trust boundaries.
+use crate::{
+    Result, WalletError, local_vault as vault, pndr_owner_setup as setup,
+    protected_catalog::CatalogContinuity,
+    protected_records::{RecordPurpose, SelectedRecordKey},
+    protected_setup::{Credential, Protection},
+    wallet_recovery_package::{
+        self as recovery, AccountExpectation, IntendedCapture, OfflineChecker,
+        SelectedRecoveryAccount, ValidatedMasterMaterial, files,
+    },
+};
+use age::{secrecy::ExposeSecret, x25519};
+use cec_abci::local_custody::{self, MARKER, VAULT_DIRECTORY};
+use cec_core::{Id, pndr_catalog_authority as authority};
+use cec_wallet_catalog::{Catalog, Expectation, Receipt, Scope, StorageKey};
+use cec_wallet_keys::DerivationPath;
+use ed25519_dalek::SigningKey;
+use rand_core::{OsRng, RngCore};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+use zeroize::{Zeroize, Zeroizing};
+
+const COMPANION: &[u8] = b"CECS09LC\x01";
+const MAX_COMPANION: usize = 65536;
+fn require(ok: bool) -> Result<()> {
+    if ok {
+        Ok(())
+    } else {
+        Err(WalletError::RecoveryGuarded)
+    }
+}
+fn refused<T>(_: T) -> WalletError {
+    WalletError::RecoveryGuarded
+}
+fn vault_error(error: vault::Error) -> WalletError {
+    match error {
+        vault::Error::Hardware(e) => WalletError::Hardware(e),
+        vault::Error::Passkey(e) => WalletError::Passkey(e),
+        vault::Error::Busy => WalletError::Busy,
+        vault::Error::Authentication => WalletError::Encryption,
+        vault::Error::Io => WalletError::Io,
+        vault::Error::Limit => WalletError::Limit,
+        vault::Error::Stale => WalletError::JournalRollback,
+        _ => WalletError::RecoveryGuarded,
+    }
+}
+fn random() -> Result<Id> {
+    let mut id = [0; 32];
+    OsRng
+        .try_fill_bytes(&mut id)
+        .map_err(|_| WalletError::Entropy)?;
+    require(id != [0; 32])?;
+    Ok(id)
+}
+fn hash(bytes: &[u8]) -> Id {
+    Sha256::digest(bytes).into()
+}
+fn location(path: &Path) -> Id {
+    hash(path.as_os_str().as_encoded_bytes())
+}
+fn unlock<'a>(credential: &'a Credential<'a>) -> vault::Unlock<'a> {
+    match credential {
+        Credential::Unprotected => vault::Unlock::Unprotected,
+        Credential::Password { slot, password } => vault::Unlock::Password {
+            slot: *slot,
+            password,
+        },
+        Credential::Hardware {
+            material,
+            operation_id,
+        } => vault::Unlock::Factor {
+            material: vault::FactorMaterial::Hardware(material),
+            operation_id: *operation_id,
+        },
+        Credential::Passkey {
+            material,
+            operation_id,
+        } => vault::Unlock::Factor {
+            material: vault::FactorMaterial::Passkey(material),
+            operation_id: *operation_id,
+        },
+    }
+}
+fn protection(value: Protection<'_>) -> vault::Protection<'_> {
+    match value {
+        Protection::Unprotected => vault::Protection::Unprotected,
+        Protection::Password { slot, password } => vault::Protection::Password { slot, password },
+        Protection::Hardware {
+            enrollment,
+            operation_id,
+            readback,
+        } => vault::Protection::Factor {
+            enrollment: vault::FactorMaterial::Hardware(enrollment),
+            operation_id,
+            readback: vault::FactorReadback::Hardware(readback),
+        },
+        Protection::Passkey {
+            enrollment,
+            operation_id,
+            readback,
+        } => vault::Protection::Factor {
+            enrollment: vault::FactorMaterial::Passkey(enrollment),
+            operation_id,
+            readback: vault::FactorReadback::Passkey(readback),
+        },
+    }
+}
+#[derive(Clone, Copy)]
+pub(crate) enum AdoptionKind {
+    AuthorizedPeer,
+    Recovery,
+}
+impl AdoptionKind {
+    fn wire(self) -> u8 {
+        match self {
+            Self::AuthorizedPeer => authority::HANDOFF,
+            Self::Recovery => authority::RECOVER,
+        }
+    }
+}
+/// Bind the exact replacement local custody, rather than only its signing key.
+pub(crate) fn adoption_command(directory: &Path, id: Id, lineage: Id, request: Id) -> Id {
+    let mut bytes = b"CEC-S09-MASTER-ADOPTION-v1\0".to_vec();
+    bytes.extend(id);
+    bytes.extend(lineage);
+    bytes.extend(request);
+    bytes.extend((directory.as_os_str().as_encoded_bytes().len() as u64).to_be_bytes());
+    bytes.extend(directory.as_os_str().as_encoded_bytes());
+    authority::command_identity(&bytes)
+}
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Companion {
+    version: u16,
+    root_binding: Id,
+    scope: Scope,
+    continuity: CatalogContinuity,
+}
+fn check_continuity(
+    continuity: &CatalogContinuity,
+    root_binding: Id,
+    scope: Scope,
+) -> Result<authority::Enrollment> {
+    continuity.validate_bounds()?;
+    let enrollment =
+        authority::Enrollment::authenticate(&continuity.enrollment).map_err(refused)?;
+    require(
+        enrollment.root == root_binding
+            && enrollment.scope == recovery::master_scope_binding(scope)
+            && enrollment.derivation == recovery::master_derivation_binding(),
+    )?;
+    if let Some(secret) = continuity.recovery_secret {
+        require(SigningKey::from_bytes(&secret).verifying_key().to_bytes() == enrollment.recovery)?;
+    }
+    Ok(enrollment)
+}
+/// The caller invokes this only after the existing native sensitive export gate.
+/// The saved encrypted companion, plus its independent recovery identity, must
+/// survive source loss. Reusing a path accepts only identical authenticated data.
+pub(crate) fn save_companion(
+    path: &Path,
+    continuity: &CatalogContinuity,
+    root_binding: Id,
+    scope: Scope,
+    current: &authority::Current,
+    recipient: &x25519::Recipient,
+    identity: &x25519::Identity,
+) -> Result<()> {
+    let enrollment = check_continuity(continuity, root_binding, scope)?;
+    require(
+        current.decision().enrollment() == &enrollment
+            && continuity.recovery_secret.is_some()
+            && continuity.pending.is_none(),
+    )?;
+    current
+        .authorize_writer(
+            SigningKey::from_bytes(&continuity.device_secret)
+                .verifying_key()
+                .to_bytes(),
+        )
+        .map_err(refused)?;
+    require(recipient.to_string() == identity.to_public().to_string())?;
+    let encoded = Zeroizing::new(serde_json::to_vec(continuity).map_err(refused)?);
+    let copied = serde_json::from_slice(&encoded).map_err(refused)?;
+    let record = Companion {
+        version: 1,
+        root_binding,
+        scope,
+        continuity: copied,
+    };
+    let plaintext = Zeroizing::new(serde_json::to_vec(&record).map_err(refused)?);
+    require(plaintext.len() <= MAX_COMPANION)?;
+    if !files::exists(path)? {
+        let mut bytes = COMPANION.to_vec();
+        bytes.extend(age::encrypt(recipient, &plaintext).map_err(|_| WalletError::Crypto)?);
+        files::publish_new(path, &bytes)?;
+    }
+    let bytes = files::read(path, MAX_COMPANION + 4096)?;
+    let saved = decrypt_companion(&bytes, identity)?;
+    require(saved.as_slice() == plaintext.as_slice())?;
+    files::resync(path, &bytes)
+}
+fn decrypt_companion(bytes: &[u8], identity: &x25519::Identity) -> Result<Zeroizing<Vec<u8>>> {
+    require(bytes.starts_with(COMPANION) && bytes.len() <= MAX_COMPANION + 4096)?;
+    use std::io::Read;
+    let decryptor = age::Decryptor::new_buffered(&bytes[COMPANION.len()..]).map_err(refused)?;
+    let mut reader = decryptor
+        .decrypt(std::iter::once(identity as &dyn age::Identity))
+        .map_err(refused)?;
+    let mut plaintext = Zeroizing::new(Vec::new());
+    Read::by_ref(&mut reader)
+        .take(MAX_COMPANION as u64 + 1)
+        .read_to_end(&mut plaintext)
+        .map_err(refused)?;
+    require(plaintext.len() <= MAX_COMPANION)?;
+    Ok(plaintext)
+}
+pub(crate) fn open_companion(
+    path: &Path,
+    identity: &x25519::Identity,
+    material: &ValidatedMasterMaterial,
+) -> Result<CatalogContinuity> {
+    let bytes = files::read(path, MAX_COMPANION + 4096)?;
+    let plaintext = decrypt_companion(&bytes, identity)?;
+    let record: Companion = serde_json::from_slice(&plaintext).map_err(refused)?;
+    require(
+        record.version == 1
+            && record.root_binding == material.lineage()?
+            && record.scope == material.package().summary().catalog.scope,
+    )?;
+    check_continuity(&record.continuity, record.root_binding, record.scope)?;
+    files::resync(path, &bytes)?;
+    Ok(record.continuity)
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OwnerCustody {
+    operation: Id,
+    binding: Id,
+    directory: PathBuf,
+    allocation: Receipt,
+    association: Id,
+    context: Id,
+    record_key: Id,
+    wrapping: Vec<u8>,
+}
+impl Drop for OwnerCustody {
+    fn drop(&mut self) {
+        self.record_key.zeroize();
+        self.wrapping.zeroize();
+    }
+}
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Payload {
+    version: u16,
+    vault_id: Id,
+    location: Id,
+    root: Id,
+    catalog_key: Id,
+    captured: Expectation,
+    root_binding: Id,
+    body_digest: Id,
+    record_key: Id,
+    adoption: Id,
+    adoption_kind: u8,
+    adoption_draft: Vec<u8>,
+    continuity: CatalogContinuity,
+    owners: Vec<OwnerCustody>,
+}
+impl Drop for Payload {
+    fn drop(&mut self) {
+        self.root.zeroize();
+        self.catalog_key.zeroize();
+        self.record_key.zeroize();
+    }
+}
+/// Separate original-master custody. This is neither ProtectedSetup nor a
+/// SelectedOwner and cannot satisfy their original initialization contracts.
+pub(crate) struct ProtectedMasterRecovery {
+    directory: PathBuf,
+    id: Id,
+    vault: vault::Vault,
+}
+impl ProtectedMasterRecovery {
+    fn load(&self) -> Result<Payload> {
+        require(local_custody::read_marker(&self.directory).map_err(refused)? == Some(self.id))?;
+        self.vault.is_protected().map_err(vault_error)?;
+        let data: Payload = serde_json::from_slice(self.vault.payload()).map_err(refused)?;
+        require(
+            data.version == 1
+                && data.vault_id == self.id
+                && data.location == location(&self.directory)
+                && data.root_binding
+                    == recovery::master_lineage_binding(
+                        &data.root,
+                        &data.catalog_key,
+                        data.captured.scope,
+                    )?
+                && matches!(data.adoption_kind, authority::HANDOFF | authority::RECOVER)
+                && data.owners.len() <= recovery::MAX_ACCOUNTS,
+        )?;
+        check_continuity(&data.continuity, data.root_binding, data.captured.scope)?;
+        Self::check_adoption_draft(&data, &self.directory, self.id)?;
+        Ok(data)
+    }
+    fn records(&self, data: &Payload) -> Result<SelectedRecordKey> {
+        SelectedRecordKey::from_persisted(
+            data.record_key,
+            self.id,
+            data.root_binding,
+            data.body_digest,
+            &self.directory,
+        )
+        .map_err(refused)
+    }
+    fn check_lineage(data: &Payload, current: &authority::Current) -> Result<()> {
+        let enrollment =
+            check_continuity(&data.continuity, data.root_binding, data.captured.scope)?;
+        require(current.decision().enrollment() == &enrollment)?;
+        let captured = &data.captured;
+        let matches = |state: &authority::State| {
+            state.generation == captured.generation && state.digest == captured.digest
+        };
+        let mut captured_in_lineage = matches(&enrollment.initial);
+        for raw in current.decision().records().iter().skip(1) {
+            let record = authority::Record::parse(raw, &enrollment).map_err(refused)?;
+            let n = record
+                .authorization
+                .len()
+                .checked_sub(64)
+                .ok_or(WalletError::RecoveryGuarded)?;
+            let change = authority::Change::parse(&record.authorization[..n]).map_err(refused)?;
+            captured_in_lineage |= matches(&change.after);
+        }
+        require(captured_in_lineage)?;
+        Ok(())
+    }
+    fn admit(data: &Payload, current: &authority::Current) -> Result<()> {
+        Self::check_lineage(data, current)?;
+        current
+            .authorize_writer(
+                SigningKey::from_bytes(&data.continuity.device_secret)
+                    .verifying_key()
+                    .to_bytes(),
+            )
+            .map_err(refused)
+    }
+    /// Stage destination-owned original custody before an irreversible remote
+    /// handoff/recovery. No Catalog exists and no writable capability is issued.
+    pub(crate) fn stage_adoption(
+        directory: &Path,
+        id: Id,
+        material: &ValidatedMasterMaterial,
+        continuity: CatalogContinuity,
+        current: &authority::Current,
+        request: Id,
+        kind: AdoptionKind,
+        method: Protection<'_>,
+    ) -> Result<Self> {
+        require(id != [0; 32] && request != [0; 32])?;
+        setup::private_directory(directory.parent().ok_or(WalletError::Permissions)?)?;
+        let captured = material.package().summary().catalog.clone();
+        let root_binding = material.lineage()?;
+        let (root, catalog_key, body_digest) =
+            material.with_original(|root, key, raw| Ok((*root, *key, hash(raw))))?;
+        let mut data = Payload {
+            version: 1,
+            vault_id: id,
+            location: location(directory),
+            root,
+            catalog_key,
+            captured,
+            root_binding,
+            body_digest,
+            record_key: random()?,
+            adoption: request,
+            adoption_kind: kind.wire(),
+            adoption_draft: Vec::new(),
+            continuity,
+            owners: Vec::new(),
+        };
+        Self::check_lineage(&data, current)?;
+        require(data.continuity.pending.is_none())?;
+        let destination_writer = SigningKey::from_bytes(&data.continuity.device_secret)
+            .verifying_key()
+            .to_bytes();
+        if matches!(kind, AdoptionKind::AuthorizedPeer) {
+            require(
+                current
+                    .decision()
+                    .enrollment()
+                    .peers
+                    .contains(&destination_writer),
+            )?;
+        }
+        let command = adoption_command(directory, id, data.root_binding, request);
+        let change = match current.decision().change() {
+            Some(change) if change.request == request => {
+                require(
+                    change.command == command
+                        && change.kind == kind.wire()
+                        && change.next_writer == destination_writer,
+                )?;
+                change.clone()
+            }
+            _ => {
+                let change = authority::Change {
+                    lineage: current
+                        .decision()
+                        .enrollment()
+                        .identity()
+                        .map_err(refused)?,
+                    request,
+                    command,
+                    predecessor: current.decision().head(),
+                    epoch: current.decision().epoch(),
+                    before: *current.decision().state(),
+                    after: *current.decision().state(),
+                    next_writer: destination_writer,
+                    kind: kind.wire(),
+                };
+                change.check(current.decision()).map_err(refused)?;
+                change
+            }
+        };
+        data.adoption_draft = change.encode().map_err(refused)?;
+        prepare_prefix(directory, id)?;
+        let encoded = Zeroizing::new(serde_json::to_vec(&data).map_err(refused)?);
+        let vault = vault::Vault::create_recovered(
+            &directory.join(VAULT_DIRECTORY),
+            id,
+            &encoded,
+            protection(method),
+        )
+        .map_err(vault_error)?;
+        let custody = Self {
+            directory: directory.into(),
+            id,
+            vault,
+        };
+        custody.retain_package(material)?;
+        Ok(custody)
+    }
+    pub(crate) fn adopt(
+        directory: &Path,
+        id: Id,
+        material: ValidatedMasterMaterial,
+        continuity: CatalogContinuity,
+        current: &authority::Current,
+        request: Id,
+        kind: AdoptionKind,
+        method: Protection<'_>,
+    ) -> Result<Self> {
+        current
+            .authorize_writer(
+                SigningKey::from_bytes(&continuity.device_secret)
+                    .verifying_key()
+                    .to_bytes(),
+            )
+            .map_err(refused)?;
+        let change = current
+            .decision()
+            .change()
+            .ok_or(WalletError::RecoveryGuarded)?;
+        require(
+            change.kind == kind.wire()
+                && change.request == request
+                && change.command == adoption_command(directory, id, material.lineage()?, request),
+        )?;
+        let custody = Self::stage_adoption(
+            directory, id, &material, continuity, current, request, kind, method,
+        )?;
+        custody.finish_adoption(current)?;
+        Ok(custody)
+    }
+    /// Reopen the exact initial saved envelope, including its original DEK,
+    /// local record key and original request. Factor creates use their own
+    /// registration readback route and are refused by this bounded API.
+    pub(crate) fn resume_stage_adoption(
+        directory: &Path,
+        id: Id,
+        material: &ValidatedMasterMaterial,
+        continuity: &CatalogContinuity,
+        current: &authority::Current,
+        request: Id,
+        kind: AdoptionKind,
+        credential: Credential<'_>,
+    ) -> Result<Self> {
+        setup::private_directory(directory)?;
+        require(local_custody::read_marker(directory).map_err(refused)? == Some(id))?;
+        let validate = |bytes: &[u8]| -> std::result::Result<(), vault::Error> {
+            let data: Payload = serde_json::from_slice(bytes).map_err(|_| vault::Error::Invalid)?;
+            let valid = || -> Result<()> {
+                require(
+                    data.version == 1
+                        && data.vault_id == id
+                        && data.location == location(directory)
+                        && data.adoption == request
+                        && data.adoption_kind == kind.wire()
+                        && data.root_binding == material.lineage()?
+                        && data.record_key != [0; 32]
+                        && data.captured == material.package().summary().catalog
+                        && data.continuity == *continuity
+                        && data.owners.is_empty(),
+                )?;
+                material.with_original(|root, key, raw| {
+                    require(
+                        root == &data.root
+                            && key == &data.catalog_key
+                            && hash(raw) == data.body_digest,
+                    )
+                })?;
+                Self::check_adoption_draft(&data, directory, id)?;
+                Self::check_lineage(&data, current)
+            };
+            valid().map_err(|_| vault::Error::Authentication)
+        };
+        let vault = vault::Vault::resume_created_original(
+            &directory.join(VAULT_DIRECTORY),
+            id,
+            unlock(&credential),
+            validate,
+        )
+        .map_err(vault_error)?;
+        let custody = Self {
+            directory: directory.into(),
+            id,
+            vault,
+        };
+        custody.retain_package(material)?;
+        Ok(custody)
+    }
+    /// Recover an interrupted first selection using its original authenticated
+    /// saved request and destination key, even when no coordinator draft exists.
+    /// Independent original material and enrollment still come from the checked
+    /// recovery set; no candidate-supplied provider trust is accepted.
+    pub(crate) fn resume_stage_saved(
+        directory: &Path,
+        id: Id,
+        material: &ValidatedMasterMaterial,
+        trusted: &CatalogContinuity,
+        current: &authority::Current,
+        credential: Credential<'_>,
+    ) -> Result<Self> {
+        setup::private_directory(directory)?;
+        require(local_custody::read_marker(directory).map_err(refused)? == Some(id))?;
+        let validate = |bytes: &[u8]| -> std::result::Result<(), vault::Error> {
+            let data: Payload = serde_json::from_slice(bytes).map_err(|_| vault::Error::Invalid)?;
+            let valid = || -> Result<()> {
+                require(
+                    data.version == 1
+                        && data.vault_id == id
+                        && data.location == location(directory)
+                        && data.root_binding == material.lineage()?
+                        && data.record_key != [0; 32]
+                        && data.captured == material.package().summary().catalog
+                        && data.owners.is_empty()
+                        && data.continuity.enrollment == trusted.enrollment
+                        && data.continuity.recovery_secret == trusted.recovery_secret,
+                )?;
+                material.with_original(|root, key, raw| {
+                    require(
+                        root == &data.root
+                            && key == &data.catalog_key
+                            && hash(raw) == data.body_digest,
+                    )
+                })?;
+                Self::check_lineage(&data, current)?;
+                Self::check_adoption_draft(&data, directory, id)?;
+                Ok(())
+            };
+            valid().map_err(|_| vault::Error::Authentication)
+        };
+        let vault = vault::Vault::resume_created_original(
+            &directory.join(VAULT_DIRECTORY),
+            id,
+            unlock(&credential),
+            validate,
+        )
+        .map_err(vault_error)?;
+        let custody = Self {
+            directory: directory.into(),
+            id,
+            vault,
+        };
+        custody.load()?;
+        custody.retain_package(material)?;
+        Ok(custody)
+    }
+    pub(crate) fn open(directory: &Path, id: Id, current: Credential<'_>) -> Result<Self> {
+        setup::private_directory(directory)?;
+        require(local_custody::read_marker(directory).map_err(refused)? == Some(id))?;
+        let vault = vault::Vault::open(&directory.join(VAULT_DIRECTORY), id, unlock(&current))
+            .map_err(vault_error)?;
+        let custody = Self {
+            directory: directory.into(),
+            id,
+            vault,
+        };
+        custody.load()?;
+        Ok(custody)
+    }
+    fn retain_package(&self, material: &ValidatedMasterMaterial) -> Result<()> {
+        let data = self.load()?;
+        require(
+            material.lineage()? == data.root_binding
+                && material.package().summary().catalog == data.captured,
+        )?;
+        material.with_original(|root, key, raw| {
+            require(
+                root == &data.root && key == &data.catalog_key && hash(raw) == data.body_digest,
+            )?;
+            let path = self.directory.join("captured-master");
+            let records = self.records(&data)?;
+            if !files::exists(&path)? {
+                let encrypted = records
+                    .seal(
+                        &path,
+                        RecordPurpose::RecoveryArtifact,
+                        raw,
+                        recovery::MAX_PLAINTEXT,
+                    )
+                    .map_err(refused)?;
+                files::publish_new(&path, &encrypted)?;
+            }
+            let saved = files::read(
+                &path,
+                recovery::MAX_PLAINTEXT + crate::protected_records::OVERHEAD,
+            )?;
+            require(
+                records
+                    .open(
+                        &path,
+                        RecordPurpose::RecoveryArtifact,
+                        &saved,
+                        recovery::MAX_PLAINTEXT,
+                    )
+                    .map_err(refused)?
+                    .as_slice()
+                    == raw,
+            )?;
+            files::resync(&path, &saved)
+        })
+    }
+    /// Complete only the retained original remote decision. Before this step
+    /// staged destination custody has no Catalog and grants no allocator use.
+    pub(crate) fn finish_adoption(&self, current: &authority::Current) -> Result<()> {
+        let data = self.load()?;
+        Self::admit(&data, current)?;
+        let change = current
+            .decision()
+            .change()
+            .ok_or(WalletError::RecoveryGuarded)?;
+        require(
+            change.encode().map_err(refused)? == data.adoption_draft
+                && change.kind == data.adoption_kind
+                && change.request == data.adoption
+                && change.command
+                    == adoption_command(&self.directory, self.id, data.root_binding, data.adoption),
+        )?;
+        let path = self.directory.join("captured-master");
+        let saved = files::read(
+            &path,
+            recovery::MAX_PLAINTEXT + crate::protected_records::OVERHEAD,
+        )?;
+        let raw = self
+            .records(&data)?
+            .open(
+                &path,
+                RecordPurpose::RecoveryArtifact,
+                &saved,
+                recovery::MAX_PLAINTEXT,
+            )
+            .map_err(refused)?;
+        require(hash(&raw) == data.body_digest)?;
+        let body = if recovery::wire::is_current(&raw) {
+            recovery::wire::decode_current(&raw)?.derived
+        } else {
+            recovery::wire::decode_portable(&raw)?
+        };
+        require(
+            *body.root == data.root
+                && *body.key == data.catalog_key
+                && body.catalog == data.captured,
+        )?;
+        Catalog::adopt_current(
+            &self.directory.join("catalog"),
+            StorageKey::from_bytes(data.catalog_key),
+            data.captured.scope,
+            current,
+        )
+        .map_err(refused)?;
+        Ok(())
+    }
+    pub(crate) fn continue_adoption(
+        &self,
+        material: &ValidatedMasterMaterial,
+        current: &authority::Current,
+    ) -> Result<()> {
+        self.retain_package(material)?;
+        self.finish_adoption(current)
+    }
+    fn check_adoption_draft(data: &Payload, directory: &Path, id: Id) -> Result<authority::Change> {
+        require(!data.adoption_draft.is_empty() && data.adoption_draft.len() <= 1024)?;
+        let change = authority::Change::parse(&data.adoption_draft).map_err(refused)?;
+        let enrollment =
+            check_continuity(&data.continuity, data.root_binding, data.captured.scope)?;
+        require(
+            change.lineage == enrollment.identity().map_err(refused)?
+                && change.request == data.adoption
+                && change.kind == data.adoption_kind
+                && change.command
+                    == adoption_command(directory, id, data.root_binding, data.adoption)
+                && change.before == change.after
+                && change.next_writer
+                    == SigningKey::from_bytes(&data.continuity.device_secret)
+                        .verifying_key()
+                        .to_bytes(),
+        )?;
+        Ok(change)
+    }
+    /// Original pre-dispatch transition bytes survive the gap between local
+    /// Vault selection and coordinator journal publication. A saved body is
+    /// required before any caller can use these bytes for remote dispatch.
+    pub(crate) fn catalog_adoption_draft(&self) -> Result<Vec<u8>> {
+        let data = self.load()?;
+        Self::check_adoption_draft(&data, &self.directory, self.id)?;
+        let path = self.directory.join("captured-master");
+        let saved = files::read(
+            &path,
+            recovery::MAX_PLAINTEXT + crate::protected_records::OVERHEAD,
+        )?;
+        let raw = self
+            .records(&data)?
+            .open(
+                &path,
+                RecordPurpose::RecoveryArtifact,
+                &saved,
+                recovery::MAX_PLAINTEXT,
+            )
+            .map_err(refused)?;
+        require(hash(&raw) == data.body_digest)?;
+        let body = if recovery::wire::is_current(&raw) {
+            recovery::wire::decode_current(&raw)?.derived
+        } else {
+            recovery::wire::decode_portable(&raw)?
+        };
+        require(
+            *body.root == data.root
+                && *body.key == data.catalog_key
+                && body.catalog == data.captured,
+        )?;
+        files::resync(&path, &saved)?;
+        Ok(data.adoption_draft.clone())
+    }
+    pub(crate) fn catalog_record_key(&self) -> Result<SelectedRecordKey> {
+        let data = self.load()?;
+        self.records(&data)
+    }
+    pub(crate) fn catalog(&self, current: &authority::Current) -> Result<Catalog> {
+        let data = self.load()?;
+        Self::admit(&data, current)?;
+        let expected = Expectation {
+            scope: data.captured.scope,
+            generation: current.decision().state().generation,
+            digest: current.decision().state().digest,
+        };
+        let catalog = Catalog::open(
+            &self.directory.join("catalog"),
+            StorageKey::from_bytes(data.catalog_key),
+            data.captured.scope,
+            Some(&expected),
+        )
+        .map_err(refused)?;
+        require(catalog.identity().map_err(refused)? == expected)?;
+        Ok(catalog)
+    }
+    pub(crate) fn catalog_continuity(&self) -> Result<Option<CatalogContinuity>> {
+        let data = self.load()?;
+        let encoded = Zeroizing::new(serde_json::to_vec(&data.continuity).map_err(refused)?);
+        Ok(Some(serde_json::from_slice(&encoded).map_err(refused)?))
+    }
+    pub(crate) fn continuity_catalog(&self) -> Result<Catalog> {
+        let data = self.load()?;
+        Catalog::open(
+            &self.directory.join("catalog"),
+            StorageKey::from_bytes(data.catalog_key),
+            data.captured.scope,
+            Some(&data.captured),
+        )
+        .map_err(refused)
+    }
+    pub(crate) fn check_catalog_enrollment(
+        &self,
+        enrollment: &authority::Enrollment,
+    ) -> Result<()> {
+        let data = self.load()?;
+        require(
+            enrollment.root == data.root_binding
+                && enrollment.scope == recovery::master_scope_binding(data.captured.scope)
+                && enrollment.derivation == recovery::master_derivation_binding(),
+        )
+    }
+    pub(crate) fn save_catalog_continuity(
+        &mut self,
+        mutation: Id,
+        base_generation: u64,
+        current: &Credential<'_>,
+        continuity: CatalogContinuity,
+    ) -> Result<()> {
+        let mut data = self.load()?;
+        check_continuity(&continuity, data.root_binding, data.captured.scope)?;
+        require(
+            data.continuity.enrollment == continuity.enrollment
+                && data.continuity.device_secret == continuity.device_secret
+                && data.continuity.recovery_secret == continuity.recovery_secret,
+        )?;
+        data.continuity = continuity;
+        let encoded = Zeroizing::new(serde_json::to_vec(&data).map_err(refused)?);
+        self.vault
+            .apply(
+                mutation,
+                base_generation,
+                unlock(current),
+                vault::Change::Payload(&encoded),
+            )
+            .map_err(vault_error)
+    }
+    pub(crate) fn authenticate(&self, current: Credential<'_>) -> Result<()> {
+        self.load()?;
+        self.vault
+            .authenticate_current(unlock(&current))
+            .map_err(vault_error)
+    }
+    pub(crate) fn configuration_check(&self) -> Result<Arc<dyn Fn() -> bool + Send + Sync>> {
+        self.load()?;
+        self.vault.configuration_check().map_err(vault_error)
+    }
+    pub(crate) fn configuration_generation(&self) -> u64 {
+        self.vault.generation()
+    }
+    pub(crate) fn is_protected(&self) -> Result<bool> {
+        self.vault.is_protected().map_err(vault_error)
+    }
+    pub(crate) fn interaction_scope(&self) -> Id {
+        let mut bytes = b"CEC-S09-MASTER-INTERACTION-v1\0".to_vec();
+        bytes.extend(self.id);
+        bytes.extend(location(&self.directory));
+        hash(&bytes)
+    }
+    pub(crate) fn select_covered_account(
+        &self,
+        path: DerivationPath,
+        intended: &IntendedCapture,
+        checker: &OfflineChecker,
+        helpers: Option<&cec_disclosure::account_view::PinnedHelpers>,
+        current: &authority::Current,
+    ) -> Result<SelectedRecoveryAccount> {
+        let data = self.load()?;
+        let catalog = self.catalog(current)?;
+        let record = self.directory.join("captured-master");
+        let encrypted = files::read(
+            &record,
+            recovery::MAX_PLAINTEXT + crate::protected_records::OVERHEAD,
+        )?;
+        let raw = self
+            .records(&data)?
+            .open(
+                &record,
+                RecordPurpose::RecoveryArtifact,
+                &encrypted,
+                recovery::MAX_PLAINTEXT,
+            )
+            .map_err(refused)?;
+        require(hash(&raw) == data.body_digest)?;
+        let package = match helpers {
+            Some(helpers) => {
+                recovery::validate_portable_with_imports(raw, intended, checker, helpers)?
+            }
+            None => recovery::validate_portable(raw, intended, checker)?,
+        };
+        let expected: &AccountExpectation = intended
+            .accounts
+            .iter()
+            .find(|a| a.account.path == path)
+            .ok_or(WalletError::RecoveryGuarded)?;
+        require(
+            catalog
+                .lookup_request(expected.allocation.command.request_id)
+                .map_err(refused)?
+                == Some(&expected.allocation),
+        )?;
+        let row = catalog
+            .accounts()
+            .map_err(refused)?
+            .iter()
+            .find(|a| a.path == path)
+            .ok_or(WalletError::RecoveryGuarded)?;
+        require(
+            row.backend == expected.account.backend
+                && row.dependencies == expected.account.dependencies
+                && !row.archived,
+        )?;
+        package.select_portable_account(path, expected)
+    }
+    pub(crate) fn check_owner_custody(
+        &self,
+        records: &SelectedRecordKey,
+        binding: Id,
+    ) -> Result<()> {
+        let data = self.load()?;
+        require(records.vault_id() == self.id)?;
+        let owner = data
+            .owners
+            .iter()
+            .find(|o| o.binding == binding && o.directory == records.root())
+            .ok_or(WalletError::RecoveryGuarded)?;
+        let expected = SelectedRecordKey::from_persisted(
+            owner.record_key,
+            self.id,
+            owner.association,
+            owner.context,
+            &owner.directory,
+        )
+        .map_err(refused)?;
+        require(expected.same_account_scope(records))
+    }
+    /// Authenticate the exact captured Derived account against this original
+    /// master and independently current Catalog before a native Restore preview.
+    /// No destination custody or financial operation is created here.
+    pub(crate) fn check_recovery_selection(
+        &self,
+        selected: &SelectedRecoveryAccount,
+        current: &authority::Current,
+    ) -> Result<()> {
+        let data = self.load()?;
+        let catalog = self.catalog(current)?;
+        require(
+            selected.allocation().command.scope == data.captured.scope
+                && catalog
+                    .lookup_request(selected.allocation().command.request_id)
+                    .map_err(refused)?
+                    == Some(selected.allocation()),
+        )?;
+        selected.with_original_material(|leaf, summary, _, _| {
+            let root = cec_wallet_keys::RootSecret::from_bytes(data.root);
+            let expected = root.derive_nam_account_seed(selected.allocation().path);
+            require(
+                expected.borrow_for_nam() == leaf
+                    && crate::nam_owner_from_seed(leaf)? == summary.owner,
+            )
+        })?;
+        let row = catalog
+            .accounts()
+            .map_err(refused)?
+            .iter()
+            .find(|row| row.path == selected.allocation().path)
+            .ok_or(WalletError::RecoveryGuarded)?;
+        selected.check_current_catalog_row(row)
+    }
+    pub(crate) fn prepare_owner(
+        &mut self,
+        selected: SelectedRecoveryAccount,
+        destination: &Path,
+        operation: Id,
+        catalog_current: &authority::Current,
+        current: Credential<'_>,
+    ) -> Result<crate::protected_recovered_owner::PendingRecoveredOwner> {
+        self.vault
+            .authenticate_current(unlock(&current))
+            .map_err(vault_error)?;
+        self.check_recovery_selection(&selected, catalog_current)?;
+        let mut data = self.load()?;
+        let summary = selected.summary();
+        let association = summary.association;
+        let context = hash(&summary.trust.original[..128]);
+        let allocation = selected.allocation().clone();
+        let mut binding_bytes = b"CEC-S09-RECOVERED-ALLOCATION-v1\0".to_vec();
+        binding_bytes.extend(serde_json::to_vec(&allocation).map_err(refused)?);
+        binding_bytes.extend(association);
+        binding_bytes.extend(data.root_binding);
+        let binding = hash(&binding_bytes);
+        require(operation != [0; 32] && destination.is_absolute())?;
+        let found = data
+            .owners
+            .iter()
+            .position(|o| o.allocation.path == allocation.path);
+        let index = match found {
+            Some(i) => i,
+            None => {
+                require(data.owners.len() < recovery::MAX_ACCOUNTS)?;
+                let wrapping = x25519::Identity::generate();
+                data.owners.push(OwnerCustody {
+                    operation,
+                    binding,
+                    directory: destination.into(),
+                    allocation: allocation.clone(),
+                    association,
+                    context,
+                    record_key: random()?,
+                    wrapping: wrapping.to_string().expose_secret().as_bytes().to_vec(),
+                });
+                let encoded = Zeroizing::new(serde_json::to_vec(&data).map_err(refused)?);
+                self.vault
+                    .apply(
+                        operation,
+                        self.vault.generation(),
+                        unlock(&current),
+                        vault::Change::Payload(&encoded),
+                    )
+                    .map_err(vault_error)?;
+                data.owners.len() - 1
+            }
+        };
+        let owner = &data.owners[index];
+        require(
+            owner.operation == operation
+                && owner.binding == binding
+                && owner.directory == destination
+                && owner.allocation == allocation
+                && owner.association == association
+                && owner.context == context,
+        )?;
+        if !destination.exists() {
+            setup::new_directory(destination)?;
+        }
+        setup::private_directory(destination)?;
+        let marker = destination.join(MARKER);
+        if !files::exists(&marker)? {
+            require(
+                std::fs::read_dir(destination)
+                    .map_err(|_| WalletError::Io)?
+                    .next()
+                    .is_none(),
+            )?;
+            files::publish_new(&marker, &local_custody::marker_bytes(self.id))?;
+        }
+        require(local_custody::read_marker(destination).map_err(refused)? == Some(self.id))?;
+        let records = SelectedRecordKey::from_persisted(
+            owner.record_key,
+            self.id,
+            association,
+            context,
+            destination,
+        )
+        .map_err(refused)?;
+        let wrapping = std::str::from_utf8(&owner.wrapping)
+            .map_err(refused)?
+            .parse()
+            .map_err(refused)?;
+        crate::protected_recovered_owner::PendingRecoveredOwner::new(
+            selected, operation, binding, records, wrapping,
+        )
+    }
+}
+/// A pre-envelope prefix may contain only the immutable local marker and an
+/// empty/LOCK-only Vault. Saved ciphertext is handled exclusively by resume.
+fn prepare_prefix(directory: &Path, id: Id) -> Result<()> {
+    if !directory.exists() {
+        setup::new_directory(directory)?;
+    }
+    setup::private_directory(directory)?;
+    let marker = directory.join(MARKER);
+    if !files::exists(&marker)? {
+        require(
+            std::fs::read_dir(directory)
+                .map_err(|_| WalletError::Io)?
+                .next()
+                .is_none(),
+        )?;
+        files::publish_new(&marker, &local_custody::marker_bytes(id))?;
+    }
+    require(local_custody::read_marker(directory).map_err(refused)? == Some(id))?;
+    for entry in std::fs::read_dir(directory).map_err(|_| WalletError::Io)? {
+        let name = entry.map_err(|_| WalletError::Io)?.file_name();
+        require(name == MARKER || name == VAULT_DIRECTORY)?;
+    }
+    Ok(())
+}
