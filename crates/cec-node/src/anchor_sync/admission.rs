@@ -2,7 +2,7 @@
 //! Successful native STATUS is an epoch barrier for earlier catch-up requests.
 
 use cec_api::{Code, Result};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 #[derive(Default)]
 struct State {
@@ -19,7 +19,18 @@ pub struct RequestGuard {
     generation: u64,
 }
 
+pub(crate) struct ReadGuard<'a>(MutexGuard<'a, State>);
+impl ReadGuard<'_> {
+    pub(crate) fn paused(&self) -> bool {
+        self.0.paused
+    }
+}
+
 impl Admission {
+    pub(crate) fn read_guard(&self) -> Result<ReadGuard<'_>> {
+        self.0.lock().map(ReadGuard).map_err(|_| Code::SafetyHalt)
+    }
+
     pub fn paused(&self) -> bool {
         self.0.lock().map_or(true, |state| state.paused)
     }

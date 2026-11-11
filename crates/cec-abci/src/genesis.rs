@@ -95,6 +95,8 @@ enum ObserverProfile {
     S08,
     S08Rotation,
     S08EmergencyRemoval,
+    S08RotationRemoval,
+    S08OperationalEntry,
     SwapsS04,
 }
 
@@ -1101,6 +1103,26 @@ impl ApplicationGenesis {
             ObserverProfile::S08Rotation,
         )
     }
+    pub fn load_rotation_removal_component(
+        helper: &Path,
+        engine_genesis: &Path,
+        blocks_directory: &Path,
+        expected_engine_sha256: Id,
+        expected_config_hash: Id,
+        artifacts: Arc<Artifacts>,
+        trusted: &InitializationTrust,
+    ) -> Result<Self, BootstrapError> {
+        Self::load_evidence_component(
+            helper,
+            engine_genesis,
+            blocks_directory,
+            expected_engine_sha256,
+            expected_config_hash,
+            artifacts,
+            trusted,
+            ObserverProfile::S08RotationRemoval,
+        )
+    }
     pub fn load_emergency_removal_component(
         helper: &Path,
         engine_genesis: &Path,
@@ -1121,6 +1143,98 @@ impl ApplicationGenesis {
             ObserverProfile::S08EmergencyRemoval,
         )
     }
+    /// Genesis-only inspection for the fixed closed operational-entry audit.
+    /// No RPC/history evidence verifier or runtime admission is attached.
+    pub(crate) fn audit_operational_entry(
+        helper: &Path,
+        engine_genesis: &Path,
+        expected_engine_sha256: Id,
+        expected_config_hash: Id,
+        artifacts: Arc<Artifacts>,
+        trusted: &InitializationTrust,
+        cancel: Arc<AtomicBool>,
+        deadline: Instant,
+    ) -> Result<Self, BootstrapError> {
+        let genesis = Self::load_nam_with_observer(
+            helper,
+            engine_genesis,
+            expected_engine_sha256,
+            expected_config_hash,
+            artifacts,
+            trusted,
+            cancel,
+            deadline,
+            ObserverProfile::S08OperationalEntry,
+        )?;
+        let descriptor = genesis.ledger.descriptor();
+        if !descriptor.dpos_operational_entry()
+            || descriptor.network_admission_allowed()
+            || descriptor.staking_config().is_none_or(|config| {
+                config.local_profile != cec_ledger::staking::operational_entry_profile()
+            })
+        {
+            return Err(BootstrapError::Contract);
+        }
+        Ok(genesis)
+    }
+
+    /// Exact closed native application profile. The live evidence source is
+    /// selected independently from the genesis bytes and bound to this loader.
+    pub fn load_operational_entry(
+        helper: &Path,
+        engine_genesis: &Path,
+        rpc: &str,
+        expected_engine_sha256: Id,
+        expected_config_hash: Id,
+        artifacts: Arc<Artifacts>,
+        trusted: &InitializationTrust,
+    ) -> Result<Self, BootstrapError> {
+        let mut genesis = Self::load_nam_with_observer(
+            helper,
+            engine_genesis,
+            expected_engine_sha256,
+            expected_config_hash,
+            artifacts,
+            trusted,
+            Arc::new(AtomicBool::new(false)),
+            Instant::now() + crate::native::DEFAULT_NATIVE_WAIT,
+            ObserverProfile::S08OperationalEntry,
+        )?;
+        let verifier = cec_ledger::evidence_verifier::EvidenceVerifier::from_pinned_rpc(
+            genesis
+                .native_executable()
+                .ok_or(BootstrapError::Contract)?,
+            engine_genesis,
+            rpc,
+            expected_engine_sha256,
+        )?;
+        genesis.ledger.bind_evidence_verifier(Arc::new(verifier))?;
+        Ok(genesis)
+    }
+
+    /// The P6 public observer accepts history only through its exact keyed pin.
+    /// It cannot construct the live ABCI application.
+    pub fn load_operational_entry_component(
+        helper: &Path,
+        engine_genesis: &Path,
+        blocks_directory: &Path,
+        expected_engine_sha256: Id,
+        expected_config_hash: Id,
+        artifacts: Arc<Artifacts>,
+        trusted: &InitializationTrust,
+    ) -> Result<Self, BootstrapError> {
+        Self::load_evidence_component(
+            helper,
+            engine_genesis,
+            blocks_directory,
+            expected_engine_sha256,
+            expected_config_hash,
+            artifacts,
+            trusted,
+            ObserverProfile::S08OperationalEntry,
+        )
+    }
+
     fn load_evidence_component(
         helper: &Path,
         engine_genesis: &Path,
@@ -1303,6 +1417,16 @@ impl ApplicationGenesis {
             ObserverProfile::S08Rotation => {
                 NativeExecutable::pin_rotation_controlled(helper, cancel.clone(), deadline)?
             }
+            ObserverProfile::S08RotationRemoval => {
+                NativeExecutable::pin_rotation_removal_controlled(helper, cancel.clone(), deadline)?
+            }
+            ObserverProfile::S08OperationalEntry => {
+                NativeExecutable::pin_operational_entry_controlled(
+                    helper,
+                    cancel.clone(),
+                    deadline,
+                )?
+            }
             ObserverProfile::S08EmergencyRemoval => {
                 NativeExecutable::pin_emergency_removal_controlled(
                     helper,
@@ -1354,6 +1478,8 @@ impl ApplicationGenesis {
                     | ObserverProfile::S08
                     | ObserverProfile::S08Rotation
                     | ObserverProfile::S08EmergencyRemoval
+                    | ObserverProfile::S08RotationRemoval
+                    | ObserverProfile::S08OperationalEntry
             ) != ledger.descriptor().dpos_s07_core()
             || matches!(observer, ObserverProfile::S08)
                 != ledger
@@ -1376,6 +1502,19 @@ impl ApplicationGenesis {
                 .descriptor()
                 .staking_config()
                 .is_some_and(|c| c.emergency_removal())
+        {
+            return Err(BootstrapError::Contract);
+        }
+        if matches!(observer, ObserverProfile::S08RotationRemoval)
+            != ledger
+                .descriptor()
+                .staking_config()
+                .is_some_and(|c| c.rotation_removal())
+        {
+            return Err(BootstrapError::Contract);
+        }
+        if matches!(observer, ObserverProfile::S08OperationalEntry)
+            != ledger.descriptor().dpos_operational_entry()
         {
             return Err(BootstrapError::Contract);
         }
@@ -1543,12 +1682,14 @@ impl ApplicationGenesis {
     pub(crate) fn native_power_mode(&self) -> NativePowerMode {
         match self.native_executable.as_ref() {
             Some(executable)
-                if executable.rotation()
+                if (executable.rotation()
+                    || (executable.operational_entry()
+                        && self.ledger.descriptor().dpos_operational_entry()))
                     && self
                         .ledger
                         .descriptor()
                         .staking_config()
-                        .is_some_and(|c| c.rotation()) =>
+                        .is_some_and(|c| c.rotation_history()) =>
             {
                 NativePowerMode::S08Rotation
             }

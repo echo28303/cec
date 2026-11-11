@@ -19,37 +19,40 @@ impl State {
     pub fn emergency_removal_receipt(&self) -> Option<&EmergencyRemovalReceipt> {
         self.emergency_removal.as_ref()
     }
-    pub fn is_disabled(&self, pool: Id) -> bool {
+    fn removal_position(&self) -> Option<(Id, u64, u32)> {
         self.emergency_removal
             .as_ref()
-            .is_some_and(|r| r.request.pool == pool)
+            .map(|r| (r.request.pool, r.accepted_height, r.accepted_operation))
+            .or_else(|| {
+                self.removal_after_rotation
+                    .as_ref()
+                    .map(|r| (r.request.pool, r.accepted_height, r.accepted_operation))
+            })
+    }
+    pub fn is_disabled(&self, pool: Id) -> bool {
+        self.removal_position().is_some_and(|(p, _, _)| p == pool)
     }
     pub(super) fn disabled_for_selection(&self, pool: Id, height: u64) -> bool {
-        self.emergency_removal
-            .as_ref()
-            .is_some_and(|r| r.request.pool == pool && height >= r.accepted_height)
+        self.removal_position()
+            .is_some_and(|(p, h, _)| p == pool && height >= h)
     }
     pub(super) fn entry_precedes_emergency_removal(&self, record: &EntryRecord) -> bool {
-        self.emergency_removal.as_ref().is_none_or(|r| {
-            r.request.pool != record.pending.pool
-                || (record.accepted_height, record.accepted_operation)
-                    < (r.accepted_height, r.accepted_operation)
+        self.removal_position().is_none_or(|(pool, h, op)| {
+            pool != record.pending.pool
+                || (record.accepted_height, record.accepted_operation) < (h, op)
         })
     }
     pub(super) fn move_precedes_emergency_removal(&self, request: &scheduler::Request) -> bool {
         let scheduler::RequestMode::Move(movement) = &request.mode else {
             return true;
         };
-        self.emergency_removal.as_ref().is_none_or(|r| {
-            r.request.pool != movement.destination
-                || (request.requested_height, movement.accepted_operation)
-                    < (r.accepted_height, r.accepted_operation)
+        self.removal_position().is_none_or(|(pool, h, op)| {
+            pool != movement.destination
+                || (request.requested_height, movement.accepted_operation) < (h, op)
         })
     }
     pub(super) fn emergency_removal_accepted_at(&self, height: u64) -> bool {
-        self.emergency_removal
-            .as_ref()
-            .is_some_and(|r| r.accepted_height == height)
+        self.removal_position().is_some_and(|(_, h, _)| h == height)
     }
     pub(crate) fn check_emergency_removal(
         &self,

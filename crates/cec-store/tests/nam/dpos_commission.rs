@@ -402,7 +402,7 @@ fn genuine_commission_fee_owner_and_durable_replay() {
     claims.verify(&valid).unwrap();
     st.check(&valid.statement).unwrap();
     let mut amount = valid.statement.clone();
-    amount.outputs[0].1.units = Units::new(shares.metadata.units.get() + 1).unwrap();
+    amount.outputs[0].1.units = Units::new(shares.metadata.units.get() + 1).unwrap().into();
     assert!(st.check(&amount).is_err());
     let mut wrong_owner = valid.statement.clone();
     wrong_owner.genesis_owner = owner(71);

@@ -263,6 +263,7 @@ enum ObserverExecution {
     SwapsS04FixedFour,
     S07Evidence,
     S08Rotation,
+    S08OperationalEntry,
 }
 pub struct NativeExecutable {
     file: File,
@@ -320,6 +321,34 @@ impl NativeExecutable {
             include_bytes!("../../../artifacts/abci-observer-s08-rotation-lock.json"),
         )
     }
+    pub fn pin_rotation_removal_controlled(
+        binary: &Path,
+        cancel: Arc<AtomicBool>,
+        deadline: Instant,
+    ) -> Result<Self, NativeError> {
+        Self::pin_evidence_controlled(
+            binary,
+            cancel,
+            deadline,
+            include_bytes!("../../../artifacts/abci-observer-s08-rotation-removal-lock.json"),
+        )
+    }
+    pub fn pin_operational_entry_controlled(
+        binary: &Path,
+        cancel: Arc<AtomicBool>,
+        deadline: Instant,
+    ) -> Result<Self, NativeError> {
+        let executable = Self::pin_evidence_controlled(
+            binary,
+            cancel,
+            deadline,
+            include_bytes!("../../../artifacts/abci-observer-s08-operational-entry-lock.json"),
+        )?;
+        if !executable.operational_entry() {
+            return Err(NativeError::BinaryPin);
+        }
+        Ok(executable)
+    }
     fn pin_evidence_controlled(
         binary: &Path,
         cancel: Arc<AtomicBool>,
@@ -337,6 +366,7 @@ impl NativeExecutable {
         let execution = match lock.capability.as_str() {
             "cec-dpos-s07-evidence-v1" => ObserverExecution::S07Evidence,
             "cec-dpos-s08-rotation-v1" => ObserverExecution::S08Rotation,
+            "cec-dpos-s08-operational-entry-v1" => ObserverExecution::S08OperationalEntry,
             _ => return Err(NativeError::BinaryPin),
         };
         let mut work = VerifierPinWork::default();
@@ -422,8 +452,11 @@ impl NativeExecutable {
     pub fn rotation(&self) -> bool {
         matches!(self.execution, ObserverExecution::S08Rotation)
     }
+    pub fn operational_entry(&self) -> bool {
+        matches!(self.execution, ObserverExecution::S08OperationalEntry)
+    }
     pub fn evidence_history(&self) -> bool {
-        self.s07_evidence() || self.rotation()
+        self.s07_evidence() || self.rotation() || self.operational_entry()
     }
     pub fn s07_evidence(&self) -> bool {
         matches!(self.execution, ObserverExecution::S07Evidence)
@@ -506,7 +539,7 @@ impl NativeProcess {
         let live_evidence = arguments
             .iter()
             .any(|a| *a == std::ffi::OsStr::new("--verify-finalized-evidence"));
-        if live_evidence && !executable.s07_evidence() {
+        if live_evidence && !(executable.s07_evidence() || executable.operational_entry()) {
             return Err(NativeError::Protocol);
         }
         if executable.rotation()
@@ -541,7 +574,9 @@ impl NativeProcess {
             return Err(NativeError::Protocol);
         }
         let mut selected_arguments = arguments.to_vec();
-        if executable.rotation() {
+        if executable.operational_entry() {
+            selected_arguments.push(std::ffi::OsStr::new("--cec-dpos-s08-operational-entry"));
+        } else if executable.rotation() {
             selected_arguments.push(std::ffi::OsStr::new("--cec-dpos-s08-rotation"));
         } else if executable.s06_subset() || executable.s07_evidence() {
             selected_arguments.push(std::ffi::OsStr::new("--s06-known-subset"));

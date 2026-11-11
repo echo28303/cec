@@ -7,7 +7,7 @@ use cec_core::{
     wire::{Context, Phase},
 };
 use cec_crypto::{CheckedPayment, NativeCrypto};
-use cec_ledger::{Ledger, PreparedCheckpoint};
+use cec_ledger::{Ledger, PreparedCheckpoint, evidence_verifier::ReplayHistoryVerifier};
 #[cfg(test)]
 use std::sync::{Condvar, Mutex};
 
@@ -23,20 +23,29 @@ pub(crate) struct Validated {
 }
 impl Validated {
     pub fn new(ledger: &Ledger, crypto: &NativeCrypto, event: &Event) -> Result<Self, StoreError> {
-        Self::validate(ledger, crypto, event, false)
+        Self::validate(ledger, crypto, event, false, None)
+    }
+    pub fn replay(
+        ledger: &Ledger,
+        crypto: &NativeCrypto,
+        event: &Event,
+        history: Option<&ReplayHistoryVerifier>,
+    ) -> Result<Self, StoreError> {
+        Self::validate(ledger, crypto, event, false, history)
     }
     pub fn admission(
         ledger: &Ledger,
         crypto: &NativeCrypto,
         event: &Event,
     ) -> Result<Self, StoreError> {
-        Self::validate(ledger, crypto, event, true)
+        Self::validate(ledger, crypto, event, true, None)
     }
     fn validate(
         ledger: &Ledger,
         crypto: &NativeCrypto,
         event: &Event,
         admission: bool,
+        replay: Option<&ReplayHistoryVerifier>,
     ) -> Result<Self, StoreError> {
         if admission
             && !ledger.descriptor().network_admission_allowed()
@@ -61,7 +70,7 @@ impl Validated {
                 },
                 _ => return Err(StoreError::Configuration),
             };
-            let mut validated = Self::validate(ledger, crypto, &original, admission)?;
+            let mut validated = Self::validate(ledger, crypto, &original, admission, replay)?;
             validated.event = event.clone();
             return Ok(validated);
         }
@@ -224,11 +233,14 @@ impl Validated {
                     height: *height,
                     time: *time,
                 };
-                let prepared = match native_input {
-                    Some(input) => {
+                let prepared = match (native_input, replay) {
+                    (Some(input), Some(replay)) => ledger.prepare_replay_with_native_context(
+                        crypto, context, entries, input, replay,
+                    )?,
+                    (Some(input), None) => {
                         ledger.prepare_with_native_context(crypto, context, entries, input)?
                     }
-                    None => ledger.prepare_with_context(crypto, context, entries)?,
+                    (None, _) => ledger.prepare_with_context(crypto, context, entries)?,
                 };
                 if (ledger.staking().is_some() && !prepared.native_authenticated())
                     || prepared.native_block_input()?.as_ref() != native_input.as_ref()

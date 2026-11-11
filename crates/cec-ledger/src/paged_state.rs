@@ -940,6 +940,7 @@ impl PagedLedger {
             .map_err(LedgerError::Staking)?;
             descriptor.check_rotation_state(&state)?;
             descriptor.check_emergency_removal_state(&state)?;
+            descriptor.check_rotation_removal_state(&state)?;
             if state
                 .retirement_receipt()
                 .is_some_and(|r| r.request.context != descriptor.retirement_context(&state))
@@ -1170,6 +1171,7 @@ impl PagedLedger {
             self.state_hash(),
             block,
             native,
+            self.staking(),
         )?;
         let evaluation = Evaluator::new(self, &descriptor, context)
             .with_block_context(block)

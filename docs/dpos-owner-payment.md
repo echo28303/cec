@@ -161,6 +161,25 @@ pending; a different command, work selection or completion invalidates it. It
 does not repeat the original operation or grant current signing/spending
 authority. The fixed IPC reply windows and every fresh financial guard remain.
 
+S10-P2 preserves exact `cec-dpos-owner-status-v1` quantities in that handoff.
+`claims[].units` and `claims[].exposures[].basis` use the producer's existing
+`lifetime_value` representation: JSON u64 numbers when they fit, otherwise
+canonical decimal strings above u64 and through `MAX_CLAIM_SHARES`. The consumer
+reuses `private_quantity::deserialize` only at those two fields. Numeric zero
+retains its existing shape acceptance; small strings, noncanonical/out-of-domain
+values and wrong types refuse. Every other numeric field and closed allowlist,
+the nested reply bound and complete response limit remain unchanged. Capture
+retains the original response exactly except for freshness `current` → `cached`.
+
+The focused S10-P2 checks use production encoding, a serialized `RuntimeResponse`
+and the real capture boundary, plus real actor/IPC with wide DATA and deterministic
+lost-receiver gates. This establishes encoder/consumer and once-only transport
+compatibility, not authenticated `CurrentWallet::dpos_status`, wide monetary
+provenance or spending/recovery qualification. Managed actors still retain their
+existing authorization/generation and work gates; this does not enable their
+late cache. Results/provenance are in
+`cec-support/reports/CEC-DPoS/S10-P2/SUMMARY.md`.
+
 While the exact owned staking proof or submission job is in flight, Status
 returns payload-free `Deferred/TransportBusy` before provider refresh. This
 reports only worker occupancy. Completed status and every financial command

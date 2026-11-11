@@ -44,6 +44,19 @@ func (g *guard) terminalRequest(height int64, block []byte) error {
 	if f := g.terminalFence; f != nil && (height != f.Height || hex.EncodeToString(block) != f.BlockHash) {
 		return errors.New("application execution beyond terminal block refused")
 	}
+	if a := g.operational; a != nil {
+		// The app's live inspector needs Comet RPC. A mismatched persisted
+		// floor must not turn NewNode's handshake into pre-RPC replay.
+		if a.state == nil || a.blocks == nil {
+			return errors.New("operational pre-RPC FinalizeBlock replay refused")
+		}
+		if height < 1 || height > operationalMaxHeight || len(block) != 32 {
+			return errors.New("operational finalization context refused")
+		}
+		if height > a.closedThrough {
+			a.closedThrough = height
+		}
+	}
 	return nil
 }
 

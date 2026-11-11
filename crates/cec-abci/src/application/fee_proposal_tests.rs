@@ -46,6 +46,7 @@ fn app(ledger: &Ledger, crypto: Arc<cec_crypto::NativeCrypto>, budget: u128) -> 
         crypto,
         handshake_observed: Arc::new(AtomicBool::new(false)),
         native_source: None,
+        operational_projection: None,
         optional_selection: Some((131072, budget)),
     }
 }

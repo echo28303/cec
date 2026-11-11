@@ -350,7 +350,7 @@ pub fn cec_roster(
     let snapshot = staking
         .authority_snapshot(height)
         .map_err(LedgerError::Staking)?;
-    let slots = if staking.config().rotation() || staking.config().emergency_removal() {
+    let slots = if staking.config().rotation_history() || staking.config().emergency_removal() {
         Some(descriptor.financial_pool_slots()?)
     } else {
         None
@@ -991,7 +991,9 @@ fn check_evidence_verifier_binding(
     descriptor: &NetworkDescriptor,
     verifier: &evidence_verifier::EvidenceVerifier,
 ) -> Result<()> {
-    if !descriptor.dpos_s07_core() {
+    if !descriptor.dpos_s07_core()
+        || descriptor.dpos_operational_entry() != verifier.operational_entry()
+    {
         return Err(LedgerError::Profile);
     }
     if descriptor.native_genesis_sha() != Some(verifier.genesis_sha()) {
@@ -1007,6 +1009,7 @@ fn verify_native_evidence(
     parent_hash: Id,
     block: BlockContext,
     native: &NativeBlockInput,
+    staking: Option<&staking::State>,
 ) -> Result<Option<evidence_verifier::CheckedEvidenceBatch>> {
     // An empty caller list cannot suppress evidence in the signed block.
     if !descriptor.dpos_s07_core() {
@@ -1023,6 +1026,7 @@ fn verify_native_evidence(
             parent_hash,
             block,
             native,
+            staking,
         )
         .map(Some)
 }
@@ -1033,6 +1037,39 @@ impl Ledger {
         self.evidence_verifier
             .as_ref()
             .is_some_and(|v| v.history_matches(path))
+    }
+    /// Live finalization cannot silently use an offline replay verifier.
+    pub fn evidence_rpc_matches(&self, rpc: &str) -> bool {
+        self.evidence_verifier
+            .as_ref()
+            .is_some_and(|v| v.rpc_matches(rpc))
+    }
+    /// Derive a retained-replay source from this authenticated live binding.
+    /// Neither this ledger nor checkpoints prepared from it change source.
+    pub fn replay_history_verifier(
+        &self,
+        history: &std::path::Path,
+    ) -> Result<evidence_verifier::ReplayHistoryVerifier> {
+        let live = self
+            .evidence_verifier
+            .as_ref()
+            .ok_or(LedgerError::PublicStateCorrupt)?;
+        check_evidence_verifier_binding(self.descriptor(), live)?;
+        live.replay_history(history)
+    }
+    /// Refuse a history source derived from a different live application.
+    pub fn check_replay_history_verifier(
+        &self,
+        replay: &evidence_verifier::ReplayHistoryVerifier,
+    ) -> Result<()> {
+        if !self
+            .evidence_verifier
+            .as_ref()
+            .is_some_and(|live| replay.matches_live(live))
+        {
+            return Err(LedgerError::PublicStateCorrupt);
+        }
+        check_evidence_verifier_binding(self.descriptor(), &replay.history)
     }
     pub fn initialize_nam(
         _crypto: &NativeCrypto,
@@ -1255,11 +1292,23 @@ impl Ledger {
                 .and_then(|r| r.identity())
                 .map_err(LedgerError::Nam);
         }
+        if cec_nam::dpos::admin::RemoveAfterRotation::is_request(body) {
+            if !self
+                .descriptor
+                .staking_config()
+                .is_some_and(|c| c.rotation_removal())
+            {
+                return Err(LedgerError::UnsupportedKind);
+            }
+            return cec_nam::dpos::admin::RemoveAfterRotation::decode(body)
+                .and_then(|r| r.identity())
+                .map_err(LedgerError::Nam);
+        }
         if cec_nam::dpos::admin::Rotate::is_request(body) {
             if !self
                 .descriptor
                 .staking_config()
-                .is_some_and(|c| c.rotation())
+                .is_some_and(|c| c.rotation_history())
             {
                 return Err(LedgerError::UnsupportedKind);
             }
@@ -1573,13 +1622,43 @@ impl Ledger {
         entries: &[Vec<u8>],
         native: &NativeBlockInput,
     ) -> Result<PreparedCheckpoint> {
+        self.prepare_with_native_verifier(
+            crypto,
+            block,
+            entries,
+            native,
+            self.evidence_verifier.as_deref(),
+        )
+    }
+    /// Authenticate one retained Stage using explicit signed history. The
+    /// ordinary native callback continues to use the original live RPC source.
+    pub fn prepare_replay_with_native_context(
+        &self,
+        crypto: &NativeCrypto,
+        block: BlockContext,
+        entries: &[Vec<u8>],
+        native: &NativeBlockInput,
+        replay: &evidence_verifier::ReplayHistoryVerifier,
+    ) -> Result<PreparedCheckpoint> {
+        self.check_replay_history_verifier(replay)?;
+        self.prepare_with_native_verifier(crypto, block, entries, native, Some(&replay.history))
+    }
+    fn prepare_with_native_verifier(
+        &self,
+        crypto: &NativeCrypto,
+        block: BlockContext,
+        entries: &[Vec<u8>],
+        native: &NativeBlockInput,
+        verifier: Option<&evidence_verifier::EvidenceVerifier>,
+    ) -> Result<PreparedCheckpoint> {
         let checked = verify_native_evidence(
             self.descriptor(),
-            self.evidence_verifier.as_deref(),
+            verifier,
             self.context(),
             self.state_hash(),
             block,
             native,
+            self.staking(),
         )?;
         let mut view = state_view::MemoryView { ledger: self };
         let evaluation = state_view::Evaluator::new(&mut view, self.descriptor(), self.context())

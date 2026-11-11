@@ -46,6 +46,7 @@ type nativeSyncControl struct {
 	p3Keys        map[string]bool
 	s06           bool
 	s07           bool
+	operational   bool
 	parameters    types.ConsensusParams
 	hasPeers      bool
 	snapshot      func() syncNativeSnapshot
@@ -84,21 +85,34 @@ func newNativeSyncControl(options launchOptions, n *node.Node, g *guard) (*nativ
 	}
 	id, retained := g.id, *g.bound
 	possession, result := g.genesisPopIntent, g.genesisPopResult
+	operational, successor := g.operational, g.successor
 	g.mu.Unlock()
-	genesis, expected, err := validatedGenesis(options.Home, id, options)
-	if err != nil || retained != expected {
-		return nil, errors.New("native sync frozen context refused")
-	}
-	p3Keys, err := dposP3SyncKeys(genesis, expected, id, possession, result)
-	if err != nil {
-		return nil, err
-	}
+	nodeID := id.NodeID
+	var genesis *types.GenesisDoc
+	var p3Keys map[string]bool
 	var i5Key []byte
-	if p3Keys == nil {
-		i5Key, err = dposI5SyncKey(genesis, expected, id, possession, result)
-	}
-	if err != nil {
-		return nil, err
+	var err error
+	if operational != nil {
+		genesis = operational.genesis
+		if successor != nil {
+			nodeID = successor.OriginalNodeID
+		}
+	} else {
+		var expected binding
+		genesis, expected, err = validatedGenesis(options.Home, id, options)
+		if err != nil || retained != expected {
+			return nil, errors.New("native sync frozen context refused")
+		}
+		p3Keys, err = dposP3SyncKeys(genesis, expected, id, possession, result)
+		if err != nil {
+			return nil, err
+		}
+		if p3Keys == nil {
+			i5Key, err = dposI5SyncKey(genesis, expected, id, possession, result)
+		}
+		if err != nil {
+			return nil, err
+		}
 	}
 	configuration, err := loadConfiguration(options.Home)
 	if err != nil || checkConfiguration(configuration, options.Home) != nil {
@@ -117,7 +131,7 @@ func newNativeSyncControl(options launchOptions, n *node.Node, g *guard) (*nativ
 		return nil, errors.New("native sync session entropy unavailable")
 	}
 	control := &nativeSyncControl{
-		context:  syncContext{RunID: expected.RunID, CECConfigHash: expected.CECConfigHash, GenesisSHA256: expected.GenesisSHA256, NodeID: id.NodeID},
+		context:  syncContext{RunID: retained.RunID, CECConfigHash: retained.CECConfigHash, GenesisSHA256: retained.GenesisSHA256, NodeID: nodeID},
 		ownerUID: uint32(os.Geteuid()), nonce: hex.EncodeToString(nonce[:]), chainID: genesis.ChainID,
 		validatorHash: types.NewValidatorSet(validators).Hash(), i5Key: i5Key, p3Keys: p3Keys, s06: possession != nil && possession.Schema == "cec-dpos-s06-genesis-pop-v1", parameters: *genesis.ConsensusParams,
 		hasPeers: strings.TrimSpace(configuration.P2P.PersistentPeers) != "", now: time.Now, tickets: make(chan *syncRestartTicket, 1),
@@ -131,6 +145,24 @@ func newNativeSyncControl(options launchOptions, n *node.Node, g *guard) (*nativ
 		state := environment.ConsensusState.GetState()
 		after := n.ConsensusReactor().WaitSync()
 		return syncNativeSnapshot{State: state, BlockSync: before || after}
+	}
+	if operational != nil {
+		control.operational = true
+		control.snapshot = func() syncNativeSnapshot {
+			// Unlike legacy readiness observations, P6 STATUS certifies a
+			// coherent local application/native floor. It still advances
+			// the original control epoch in evaluate.
+			g.mu.Lock()
+			defer g.mu.Unlock()
+			if err := g.currentState(); err != nil {
+				return syncNativeSnapshot{}
+			}
+			view, err := g.readOperationalView()
+			if err != nil {
+				return syncNativeSnapshot{}
+			}
+			return syncNativeSnapshot{State: view.state, BlockSync: n.ConsensusReactor().WaitSync()}
+		}
 	}
 	control.healthy = func() bool {
 		g.mu.Lock()
@@ -222,7 +254,15 @@ func (c *nativeSyncControl) validI5Set(set *types.ValidatorSet) bool {
 }
 
 func (c *nativeSyncControl) validState(state sm.State) bool {
-	validAuthority := false
+	// The operational snapshot is populated only by the joined managed
+	// store/projection verifier. This lane never accepts a hint or ticket.
+	validAuthority := c.operational
+	if c.operational {
+		return state.ChainID == c.chainID && state.InitialHeight == 1 &&
+			state.LastBlockHeight >= 0 && state.LastBlockHeight <= operationalMaxHeight &&
+			state.Validators != nil && state.NextValidators != nil &&
+			reflect.DeepEqual(state.ConsensusParams, c.parameters) && len(state.AppHash) == 32
+	}
 	if c.p3Keys != nil {
 		validAuthority = c.validP3Set(state.Validators) && c.validP3Set(state.NextValidators) && (state.LastBlockHeight == 0 || c.validP3Set(state.LastValidators))
 		if c.s06 || c.s07 {
@@ -332,6 +372,9 @@ func (c *nativeSyncControl) evaluate(request syncRequest, peerUID uint32, deadli
 	}
 	if c.closed.Load() {
 		return c.response(request, view, "BUSY", "STOPPING")
+	}
+	if c.operational && request.Command != "status" {
+		return refuse("OPERATIONAL_ENTRY_STATUS_ONLY")
 	}
 	if c.s07 && request.Command != "status" {
 		return refuse("S07_RECOVERY_UNAUTHORIZED")

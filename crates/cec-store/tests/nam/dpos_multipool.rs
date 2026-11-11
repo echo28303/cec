@@ -474,7 +474,7 @@ fn genuine_multipool_fee_claims_and_durable_replay() {
     claims.verify(&foreign).unwrap();
     assert!(st.check(&foreign.statement).is_err());
     let mut forged = shares.clone();
-    forged.metadata.units = Units::new(shares.metadata.units.get() + 1).unwrap();
+    forged.metadata.units = Units::new(shares.metadata.units.get() + 1).unwrap().into();
     let forged = claims
         .prove(&adoption(st, &forged, secret, &memory))
         .unwrap();

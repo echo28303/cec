@@ -89,6 +89,9 @@ func namGenesisDigest(domain string, parts ...[]byte) []byte {
 	return h.Sum(nil)
 }
 func genesisPopResultSchema(requestSchema string) string {
+	if requestSchema == operationalGenesisPopSchema {
+		return "cec-s08-operational-entry-genesis-pop-result-v1"
+	}
 	if requestSchema == "cec-s07-h01-genesis-pop-v1" {
 		return "cec-s07-h01-genesis-pop-result-v1"
 	} else if requestSchema == "cec-swaps-s06-genesis-pop-v1" {
@@ -147,7 +150,7 @@ func genesisPopMessage(request genesisPopRequest, publicKey string) ([]byte, err
 	ss06 := request.Schema == "cec-swaps-s06-genesis-pop-v1"
 	s04 := request.Schema == "cec-swaps-s04-genesis-pop-v1"
 	s06 := request.Schema == "cec-dpos-s06-genesis-pop-v1"
-	s07 := request.Schema == "cec-s07-h01-genesis-pop-v1"
+	s07 := request.Schema == "cec-s07-h01-genesis-pop-v1" || request.Schema == operationalGenesisPopSchema
 	profileOK := request.Schema == "cec-dpos-i5-genesis-pop-v1" && r.InitialCommission == 0 && r.Commission == 0 && r.MaximumCommission == 0 && r.SelfBondMinimum <= 3_000_000_000_000 && r.Metadata == "CEC DPoS I5 isolated development"
 	if p3 || p5 || p6 || p7 || p9 || p10 || p11 || s10 || s12 || s06 || s04 || s07 || s05 || ss06 {
 		metadata := "CEC DPoS S05 P3 isolated development"
@@ -222,7 +225,7 @@ func genesisPopMessage(request genesisPopRequest, publicKey string) ([]byte, err
 func (g *guard) acceptGenesisPop(r record) error {
 	switch r.Kind {
 	case "GENESIS_POP_INTENT":
-		if r.Sequence != 2 || g.bound != nil || g.genesisPopIntent != nil || g.genesisPopResult != nil || g.pending != nil {
+		if r.Sequence != 2 || g.id.CustodyRole != "" || g.bound != nil || g.genesisPopIntent != nil || g.genesisPopResult != nil || g.pending != nil {
 			return errors.New("genesis possession intent sequence")
 		}
 		request, err := decodeGenesisPop(r.Data)
@@ -266,7 +269,7 @@ func signGenesisPop(home, directory string, request genesisPopRequest) (genesisP
 		return empty, err
 	}
 	defer g.Close()
-	if g.bound != nil || g.pending != nil || g.halted {
+	if g.bound != nil || g.id.CustodyRole != "" || g.pending != nil || g.halted {
 		return empty, errors.New("genesis possession key unavailable")
 	}
 	message, err := genesisPopMessage(request, g.id.PublicKey)

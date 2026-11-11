@@ -89,6 +89,18 @@ fn fresh_key(path: &Path) -> SigningKey {
     key
 }
 pub(super) fn initialize(root: &Path) -> (cec_nam::genesis_partition::Plan, [u8; 32]) {
+    let (plan, registration_context, _) = initialize_fixture(root, None);
+    (plan, registration_context)
+}
+
+pub(super) fn initialize_fixture(
+    root: &Path,
+    operational: Option<&financial_handover::OperationalEntryFixtureKeys<'_>>,
+) -> (
+    cec_nam::genesis_partition::Plan,
+    [u8; 32],
+    cec_nam::dpos::admin::Context,
+) {
     assert!(!root.join("public.json").exists());
     let public: [_; 4] = std::array::from_fn(|i| {
         fs::create_dir(root.join(format!("v{i}/writer"))).unwrap();
@@ -100,8 +112,16 @@ pub(super) fn initialize(root: &Path) -> (cec_nam::genesis_partition::Plan, [u8;
         fresh_key(&root.join(format!("v{i}/engine/config/priv_validator_key.json")))
     });
     let artifacts = Arc::new(Artifacts::derive().unwrap());
-    let (mut fixture, plan) =
-        financial_handover::fixture_with_native_keys_and_plan(&public, artifacts, &keys);
+    let (mut fixture, plan) = if let Some(operational) = operational {
+        financial_handover::fixture_with_operational_entry_keys(
+            &public,
+            artifacts,
+            &keys,
+            operational,
+        )
+    } else {
+        financial_handover::fixture_with_native_keys_and_plan(&public, artifacts, &keys)
+    };
     let registration_context = plan
         .registration_context(
             fixture.genesis.allocations(),
@@ -110,9 +130,21 @@ pub(super) fn initialize(root: &Path) -> (cec_nam::genesis_partition::Plan, [u8;
         )
         .unwrap();
     let mut descriptor: Value = serde_json::from_slice(&fixture.descriptor).unwrap();
-    descriptor["schema_version"] = json!("cec-network-dpos-s07-core-v1");
-    descriptor["staking"]["local_profile_hex"] =
-        json!(hex::encode(cec_ledger::staking::s07_profile()));
+    let (schema, profile, public_schema) = if operational.is_some() {
+        (
+            "cec-network-dpos-s08-operational-entry-local-v1",
+            cec_ledger::staking::operational_entry_profile(),
+            "cec-s08-operational-entry-native-public-v1",
+        )
+    } else {
+        (
+            "cec-network-dpos-s07-core-v1",
+            cec_ledger::staking::s07_profile(),
+            "cec-s07-p3-native-public-v1",
+        )
+    };
+    descriptor["schema_version"] = json!(schema);
+    descriptor["staking"]["local_profile_hex"] = json!(hex::encode(profile));
     descriptor["staking"]["trust_seconds"] = json!(5 * 86400);
     descriptor["staking"]["evidence_seconds"] = json!(6 * 86400);
     descriptor["staking"]["unbonding_seconds"] = json!(7 * 86400);
@@ -134,11 +166,17 @@ pub(super) fn initialize(root: &Path) -> (cec_nam::genesis_partition::Plan, [u8;
     };
     save(
         root.join("public.json"),
-        &json!({"schema":"cec-s07-p3-native-public-v1","chain_id":ledger.chain_id(),"config_hash_hex":hex::encode(ledger.context().config),"app_hash_hex":hex::encode(ledger.state_hash()),"app_state":serde_json::from_slice::<Value>(&app.encode().unwrap()).unwrap(),"trust":{"artifact":hex::encode(fixture.trust.genesis.artifact),"proof":hex::encode(fixture.trust.genesis.proof),"policy":hex::encode(fixture.trust.genesis.policy),"descriptor":hex::encode(fixture.trust.descriptor)},"powers":powers.iter().map(|p|json!({"pool_hex":hex::encode(p.pool),"consensus_hex":hex::encode(p.consensus),"power":p.power})).collect::<Vec<_>>(),"offender_pool_hex":hex::encode(offender.pool),"offender_consensus_hex":hex::encode(offender.consensus)}),
+        &json!({"schema":public_schema,"chain_id":ledger.chain_id(),"config_hash_hex":hex::encode(ledger.context().config),"app_hash_hex":hex::encode(ledger.state_hash()),"app_state":serde_json::from_slice::<Value>(&app.encode().unwrap()).unwrap(),"trust":{"artifact":hex::encode(fixture.trust.genesis.artifact),"proof":hex::encode(fixture.trust.genesis.proof),"policy":hex::encode(fixture.trust.genesis.policy),"descriptor":hex::encode(fixture.trust.descriptor)},"powers":powers.iter().map(|p|json!({"pool_hex":hex::encode(p.pool),"consensus_hex":hex::encode(p.consensus),"power":p.power})).collect::<Vec<_>>(),"offender_pool_hex":hex::encode(offender.pool),"offender_consensus_hex":hex::encode(offender.consensus)}),
     );
-    (plan, registration_context)
+    (
+        plan,
+        registration_context,
+        ledger
+            .descriptor()
+            .retirement_context(ledger.staking().unwrap()),
+    )
 }
-fn trust(public: &Value) -> InitializationTrust {
+pub(super) fn trust(public: &Value) -> InitializationTrust {
     let t = &public["trust"];
     InitializationTrust {
         genesis: cec_nam::genesis::Trust {
