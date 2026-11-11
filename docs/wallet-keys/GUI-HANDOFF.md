@@ -335,7 +335,7 @@ error display codes. Preserve both operation identity and actual status/code.
 Historical reports below are reused at their recorded source/artifact/input scope;
 S11 code or construction checks do not refresh those results. W04/W05 links are
 pinned to support `28f3fccf7578bf9b701734acaffa5c1b40f5ff92`, corresponding to the
-reviewed S10 source `bffd4f852391c228c34ceb67324980399c0e440b`. S09's earlier caller
+reviewed S10 source `bffd4f852391c228c34ceb67324980399c0e440b`. W03 S09's earlier caller
 baseline was source `d188c9760db4cc6b5842d8acea22d00963b9e940`, support
 `0e7a43070b7642e08412ec2ea4ce107de3f30b92`. Preserve these as historical identities.
 
