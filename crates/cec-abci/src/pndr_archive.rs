@@ -30,6 +30,8 @@ const NOFOLLOW: i32 = 0x20000;
 pub struct Verifier {
     executable: Arc<File>,
     binary: Id,
+    executable_stamp: (u64, i64, i64),
+    reader_adoption: Option<cec_core::pndr_swaps_s08_extension::VerifiedReaderAdoption>,
     root: PathBuf,
     seconds: u64,
     supplemental: Option<Box<Verifier>>,
@@ -92,6 +94,8 @@ impl Verifier {
         Ok(Self {
             executable: Arc::new(file),
             binary: expected,
+            executable_stamp: (after.len(), after.ctime(), after.ctime_nsec()),
+            reader_adoption: None,
             root: private_root.to_path_buf(),
             seconds,
             supplemental: None,
@@ -230,13 +234,80 @@ impl Verifier {
     /// inputs and descriptors within one shared verification deadline.
     pub fn with_supplemental(mut self, supplemental: Self) -> Result<Self> {
         if self.supplemental.is_some()
+            || self.reader_adoption.is_some()
             || supplemental.supplemental.is_some()
+            || supplemental.reader_adoption.is_some()
             || self.binary == supplemental.binary
         {
             return Err(Error::Protocol);
         }
         self.supplemental = Some(Box::new(supplemental));
         Ok(self)
+    }
+    /// Explicit implementation adoption does not rewrite the enrolled identity.
+    /// This is the sole path that permits two isolated invocations of one SHA.
+    pub fn with_reader_adoption(
+        mut self,
+        supplemental: Self,
+        adoption: cec_core::pndr_swaps_s08_extension::VerifiedReaderAdoption,
+    ) -> Result<Self> {
+        if self.supplemental.is_some()
+            || self.reader_adoption.is_some()
+            || supplemental.supplemental.is_some()
+            || supplemental.reader_adoption.is_some()
+            || self.binary != adoption.reader_identity()
+            || supplemental.binary != adoption.supplemental_identity()
+            || adoption.enrolled_identity() == self.binary
+            || self.root.canonicalize().map_err(|_| Error::Permissions)?
+                == supplemental
+                    .root
+                    .canonicalize()
+                    .map_err(|_| Error::Permissions)?
+        {
+            return Err(Error::Protocol);
+        }
+        adoption.check_current().map_err(|_| Error::Protocol)?;
+        self.supplemental = Some(Box::new(supplemental));
+        self.reader_adoption = Some(adoption);
+        self.check_reader_selection()?;
+        Ok(self)
+    }
+    pub fn enrolled_identity(&self) -> Id {
+        self.reader_adoption
+            .as_ref()
+            .map_or(self.binary, |adoption| adoption.enrolled_identity())
+    }
+    pub fn adoption_identity(&self) -> Option<Id> {
+        self.reader_adoption
+            .as_ref()
+            .map(|adoption| adoption.identity())
+    }
+    pub fn adoption_permit_identity(&self) -> Option<Id> {
+        self.reader_adoption
+            .as_ref()
+            .map(|adoption| adoption.permit_identity())
+    }
+    pub fn check_reader_selection(&self) -> Result<()> {
+        let metadata = self.executable.metadata().map_err(|_| Error::Io)?;
+        if (metadata.len(), metadata.ctime(), metadata.ctime_nsec()) != self.executable_stamp {
+            return Err(Error::Protocol);
+        }
+        if let Some(adoption) = &self.reader_adoption {
+            adoption.check_current().map_err(|_| Error::Protocol)?;
+            if self.binary != adoption.reader_identity()
+                || self.enrolled_identity() != adoption.enrolled_identity()
+                || self
+                    .supplemental
+                    .as_ref()
+                    .is_none_or(|extra| extra.binary != adoption.supplemental_identity())
+            {
+                return Err(Error::Protocol);
+            }
+        }
+        if let Some(extra) = &self.supplemental {
+            extra.check_reader_selection()?;
+        }
+        Ok(())
     }
     pub fn binary_identity(&self) -> Id {
         self.binary
@@ -275,6 +346,12 @@ impl Verifier {
         identity: &[u8],
         archive: Vec<u8>,
     ) -> Result<ProtectedArchive> {
+        self.check_reader_selection()?;
+        if let Some(adoption) = &self.reader_adoption {
+            adoption
+                .check_original(&original)
+                .map_err(|_| Error::Protocol)?;
+        }
         let seconds = self
             .supplemental
             .as_ref()
@@ -282,36 +359,109 @@ impl Verifier {
         let deadline = Instant::now()
             .checked_add(Duration::from_secs(seconds))
             .ok_or(Error::Protocol)?;
-        let primary = self.verify_before(
-            original,
-            binding,
-            head,
-            source_head,
-            source_private,
-            identity,
-            archive,
-            deadline,
-        )?;
-        if let Some(supplemental) = &self.supplemental {
-            let checked = supplemental.verify_before(
+        let primary = if self.reader_adoption.is_some() {
+            self.verify_parallel_before(
+                self.supplemental.as_deref().ok_or(Error::Protocol)?,
                 original,
-                primary.binding.clone(),
+                binding,
                 head,
                 source_head,
                 source_private,
                 identity,
-                primary.bytes.clone(),
+                archive,
+                deadline,
+            )?
+        } else {
+            let primary = self.verify_before(
+                original,
+                binding,
+                head,
+                source_head,
+                source_private,
+                identity,
+                archive,
                 deadline,
             )?;
-            if checked.descriptor != primary.descriptor {
-                return Err(Error::Protocol);
+            if let Some(supplemental) = &self.supplemental {
+                self.check_reader_selection()?;
+                let checked = supplemental.verify_before(
+                    original,
+                    primary.binding.clone(),
+                    head,
+                    source_head,
+                    source_private,
+                    identity,
+                    primary.bytes.clone(),
+                    deadline,
+                )?;
+                if checked.descriptor != primary.descriptor {
+                    return Err(Error::Protocol);
+                }
             }
+            primary
+        };
+        final_reader_check(deadline, || self.check_reader_selection())?;
+        // Actual execution and enrolled identity remain separate, even when a
+        // checked implementation adoption preserves an older enrollment.
+        Ok(primary)
+    }
+    /// Only the checked adoption lane calls this in production. Each existing
+    /// subprocess path retains its own child, writer, timeout, kill and reap.
+    fn verify_parallel_before(
+        &self,
+        supplemental: &Verifier,
+        original: [u8; 160],
+        binding: NativeBinding,
+        head: &[u8],
+        source_head: &[u8],
+        source_private: &[u8],
+        identity: &[u8],
+        archive: Vec<u8>,
+        deadline: Instant,
+    ) -> Result<ProtectedArchive> {
+        if self.root.canonicalize().map_err(|_| Error::Permissions)?
+            == supplemental
+                .root
+                .canonicalize()
+                .map_err(|_| Error::Permissions)?
+        {
+            return Err(Error::Protocol);
         }
-        if Instant::now() >= deadline {
-            return Err(Error::Guarded);
+        let supplemental_binding = binding.clone();
+        let supplemental_archive = archive.clone();
+        let (primary, checked) = std::thread::scope(|scope| {
+            let secondary = scope.spawn(move || {
+                supplemental.verify_before(
+                    original,
+                    supplemental_binding,
+                    head,
+                    source_head,
+                    source_private,
+                    identity,
+                    supplemental_archive,
+                    deadline,
+                )
+            });
+            let primary = self.verify_before(
+                original,
+                binding,
+                head,
+                source_head,
+                source_private,
+                identity,
+                archive,
+                deadline,
+            );
+            // Join even on primary refusal. Both owned subprocesses must finish
+            // or reach the same existing absolute kill/reap deadline.
+            let checked = secondary.join().map_err(|_| Error::Io);
+            (primary, checked)
+        });
+        let primary = primary?;
+        let checked = checked??;
+        if checked.descriptor != primary.descriptor {
+            return Err(Error::Protocol);
         }
-        // The returned token was minted by the actual enrolled executable;
-        // supplementary acceptance cannot relabel or replace that identity.
         Ok(primary)
     }
     fn run_private(
@@ -604,6 +754,12 @@ impl Verifier {
         if Instant::now() >= deadline {
             return Err(Error::Guarded);
         }
+        self.check_reader_selection()?;
+        if let Some(adoption) = &self.reader_adoption {
+            adoption
+                .check_original(&original)
+                .map_err(|_| Error::Protocol)?;
+        }
         if archive.is_empty()
             || archive.len() > MAX_ARCHIVE
             || head.is_empty()
@@ -665,6 +821,8 @@ impl Verifier {
             binding,
             original,
             binary: self.binary,
+            enrolled: self.enrolled_identity(),
+            adoption: self.adoption_identity(),
             bytes: archive,
             descriptor,
         })
@@ -825,12 +983,22 @@ pub fn pinned_runtime_libraries(executable: &File) -> Result<BTreeMap<PathBuf, A
     }
     Ok(files)
 }
+
+fn final_reader_check(deadline: Instant, current: impl FnOnce() -> Result<()>) -> Result<()> {
+    current()?;
+    if Instant::now() >= deadline {
+        return Err(Error::Guarded);
+    }
+    Ok(())
+}
 /// No public constructor, deserializer or writable byte accessor. Only the
 /// exact successful native parser/auditor subprocess above mints this token.
 pub struct ProtectedArchive {
     binding: NativeBinding,
     original: [u8; 160],
     binary: Id,
+    enrolled: Id,
+    adoption: Option<Id>,
     bytes: Vec<u8>,
     descriptor: Vec<u8>,
 }
@@ -839,17 +1007,29 @@ impl ProtectedArchive {
         &self,
         binding: &NativeBinding,
         original: &[u8; 160],
-        binary: Id,
+        verifier: &Verifier,
     ) -> Result<()> {
+        verifier.check_reader_selection()?;
         if self.binding != *binding
             || self.original != *original
-            || self.binary != binary
+            || self.binary != verifier.binary_identity()
+            || self.enrolled != verifier.enrolled_identity()
+            || self.adoption != verifier.adoption_identity()
             || self.bytes.len() as u64 != binding.archive_length
             || digest(&self.bytes) != binding.archive_digest
         {
             return Err(Error::Protocol);
         }
         Ok(())
+    }
+    pub fn reader_identity(&self) -> Id {
+        self.binary
+    }
+    pub fn enrolled_identity(&self) -> Id {
+        self.enrolled
+    }
+    pub fn adoption_identity(&self) -> Option<Id> {
+        self.adoption
     }
     pub(crate) fn bytes(&self) -> &[u8] {
         &self.bytes
@@ -1015,8 +1195,21 @@ mod tests {
             assert_eq!(root.0.join("extra.ran").exists(), primary_mode != 1);
             if let Ok(checked) = result {
                 let (binding, archive) = data();
-                checked.validate(&binding, &ORIGINAL, primary_id).unwrap();
-                assert!(checked.validate(&binding, &ORIGINAL, extra_id).is_err());
+                checked.validate(&binding, &ORIGINAL, &verifier).unwrap();
+                assert_eq!(checked.binary, primary_id);
+                assert_eq!(checked.enrolled, primary_id);
+                assert_eq!(checked.adoption, None);
+                assert_ne!(checked.binary, extra_id);
+                let mut crossed = checked;
+                crossed.binary = extra_id;
+                assert!(crossed.validate(&binding, &ORIGINAL, &verifier).is_err());
+                crossed.binary = primary_id;
+                crossed.enrolled = extra_id;
+                assert!(crossed.validate(&binding, &ORIGINAL, &verifier).is_err());
+                crossed.enrolled = primary_id;
+                crossed.adoption = Some([9; 32]);
+                assert!(crossed.validate(&binding, &ORIGINAL, &verifier).is_err());
+                let checked = crossed;
                 assert_eq!(checked.bytes(), archive);
                 assert_eq!(checked.descriptor(), b"same");
             }
@@ -1050,6 +1243,88 @@ mod tests {
             Err(Error::Guarded)
         ));
         assert!(!root.0.join("expired.ran").exists());
+    }
+    #[test]
+    fn parallel_reader_join_requires_both_helpers_equal_descriptor_and_shared_deadline() {
+        // Exercise the private execution join, not typed adoption eligibility.
+        // Its successful helpers are framing DATA; real archive acceptance uses
+        // the separate opt-in retained-data test below.
+        for (primary_mode, extra_mode, delay, accepted) in [
+            (0, 0, 600, true),
+            (1, 0, 20, false),
+            (0, 1, 20, false),
+            (0, 2, 0, false),
+            (0, 3, 0, false),
+            (0, 0, 1200, false),
+        ] {
+            let primary_root = Scratch::new();
+            let extra_root = Scratch::new();
+            let primary = primary_root.helper("parallel-primary", primary_mode, delay);
+            let extra = extra_root.helper("parallel-extra", extra_mode, delay);
+            let (binding, archive) = data();
+            let result = primary.verify_parallel_before(
+                &extra,
+                ORIGINAL,
+                binding,
+                HEAD,
+                SOURCE,
+                PRIVATE,
+                IDENTITY,
+                archive,
+                Instant::now() + Duration::from_secs(1),
+            );
+            assert!(result.is_ok() == accepted);
+            assert!(primary_root.0.join("parallel-primary.ran").exists());
+            assert!(extra_root.0.join("parallel-extra.ran").exists());
+            if delay == 1200 {
+                assert!(matches!(result, Err(Error::Guarded)));
+                for directory in [&primary_root.0, &extra_root.0] {
+                    let statuses = fs::read_dir(directory)
+                        .unwrap()
+                        .filter_map(|row| {
+                            let path = row.unwrap().path();
+                            path.extension()
+                                .is_some_and(|v| v == "status")
+                                .then_some(path)
+                        })
+                        .collect::<Vec<_>>();
+                    assert!(statuses.len() == 1);
+                    assert!(
+                        fs::read_to_string(&statuses[0])
+                            .unwrap()
+                            .contains("timeout=true")
+                    );
+                }
+            }
+        }
+    }
+    #[test]
+    fn final_reader_revalidation_cannot_return_after_shared_deadline() {
+        let mut checked = false;
+        let result = final_reader_check(Instant::now() + Duration::from_millis(1), || {
+            checked = true;
+            std::thread::sleep(Duration::from_millis(5));
+            Ok(())
+        });
+        assert!(checked && matches!(result, Err(Error::Guarded)));
+        assert!(final_reader_check(Instant::now() + Duration::from_secs(1), || Ok(())).is_ok());
+    }
+    #[test]
+    fn pinned_reader_mutation_refuses_before_subprocess_or_completion_token() {
+        let root = Scratch::new();
+        let verifier = root.helper("changed", 0, 0);
+        let path = root.0.join("changed");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+        OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap()
+            .write_all(b"\n# mutated reader\n")
+            .unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o500)).unwrap();
+        assert!(verifier.check_reader_selection().is_err());
+        assert!(verify(&verifier).is_err());
+        assert!(!root.0.join("changed.ran").exists());
     }
     #[test]
     fn supplemental_verification_refuses_aliases_and_chains() {
@@ -1209,5 +1484,231 @@ mod tests {
                 .unwrap_or(0),
             0
         );
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod genuine_reader_adoption_tests {
+    use super::*;
+    use cec_core::pndr_swaps_s08_extension::{
+        READER_ADOPTION_FILE, RUN_ROOT, VerifiedOperationalExtension, VerifiedReaderAdoption,
+    };
+    use std::os::unix::fs::DirBuilderExt;
+
+    struct PrivateInput(Vec<u8>);
+    impl Drop for PrivateInput {
+        fn drop(&mut self) {
+            for byte in &mut self.0 {
+                unsafe { std::ptr::write_volatile(byte, 0) };
+            }
+        }
+    }
+    fn read_private(path: &Path, maximum: u64) -> Vec<u8> {
+        assert!(path.is_absolute() && path.canonicalize().unwrap() == path);
+        let mut file = OpenOptions::new()
+            .read(true)
+            .custom_flags(NOFOLLOW)
+            .open(path)
+            .unwrap();
+        let before = file.metadata().unwrap();
+        assert!(
+            before.is_file()
+                && before.uid() == owner().unwrap()
+                && before.mode() & 0o077 == 0
+                && before.len() <= maximum
+        );
+        let mut raw = Vec::new();
+        Read::by_ref(&mut file)
+            .take(maximum + 1)
+            .read_to_end(&mut raw)
+            .unwrap();
+        let after = file.metadata().unwrap();
+        assert!(
+            raw.len() as u64 == before.len()
+                && (
+                    before.dev(),
+                    before.ino(),
+                    before.len(),
+                    before.mtime(),
+                    before.mtime_nsec()
+                ) == (
+                    after.dev(),
+                    after.ino(),
+                    after.len(),
+                    after.mtime(),
+                    after.mtime_nsec()
+                )
+        );
+        raw
+    }
+    fn opted_in_file(name: &str) -> PathBuf {
+        PathBuf::from(
+            std::env::var_os(name).expect("explicit genuine-reader fixture path required"),
+        )
+    }
+    fn take<'a>(raw: &'a [u8], at: &mut usize, count: usize) -> &'a [u8] {
+        let end = at.checked_add(count).unwrap();
+        let value = raw
+            .get(*at..end)
+            .expect("complete retained helper frame required");
+        *at = end;
+        value
+    }
+    fn blob<'a>(raw: &'a [u8], at: &mut usize, maximum: usize) -> &'a [u8] {
+        let size = u32::from_be_bytes(take(raw, at, 4).try_into().unwrap()) as usize;
+        assert!(size > 0 && size <= maximum);
+        take(raw, at, size)
+    }
+    fn expect_file_digest(name: &str, bytes: &[u8]) {
+        let expected = std::env::var(name).expect("explicit retained fixture SHA256 required");
+        assert!(
+            expected == hex::encode(digest(bytes)),
+            "retained fixture digest differs"
+        );
+    }
+
+    /// Real retained H3505 archive auditing only: two executions of one adopted
+    /// reader implementation, not independent implementations or >4096 native qualification.
+    #[test]
+    #[ignore = "requires explicit genuine retained request/descriptor paths and selected reader-adoption metadata"]
+    fn s08_reader_adoption_real_retained_archive_two_invocations() {
+        let request_path = opted_in_file("CEC_S08_READER_GENUINE_REQUEST");
+        let descriptor_path = opted_in_file("CEC_S08_READER_GENUINE_DESCRIPTOR");
+        let input = PrivateInput(read_private(&request_path, MAX_ARCHIVE as u64 + 65536));
+        let expected_descriptor = PrivateInput(read_private(&descriptor_path, 24576));
+        expect_file_digest("CEC_S08_READER_GENUINE_REQUEST_SHA256", &input.0);
+        expect_file_digest(
+            "CEC_S08_READER_GENUINE_DESCRIPTOR_SHA256",
+            &expected_descriptor.0,
+        );
+        assert!(!expected_descriptor.0.is_empty());
+        let mut at = 0;
+        assert!(take(&input.0, &mut at, INPUT.len()) == INPUT);
+        let original: [u8; 160] = take(&input.0, &mut at, 160).try_into().unwrap();
+        let binding = NativeBinding::parse(take(
+            &input.0,
+            &mut at,
+            cec_core::pndr_publication::NATIVE_BINDING_BYTES,
+        ))
+        .unwrap();
+        assert!(binding.command_kind == 2);
+        let head = blob(&input.0, &mut at, 4096);
+        let source = blob(&input.0, &mut at, 4096);
+        let private = blob(&input.0, &mut at, 4096);
+        let identity = blob(&input.0, &mut at, 256);
+        assert!(head != source && digest(head) == binding.head && digest(source) == binding.parent);
+        let archive_length = u64::from_be_bytes(take(&input.0, &mut at, 8).try_into().unwrap());
+        assert!(archive_length > 0 && archive_length <= MAX_ARCHIVE as u64);
+        let archive = take(&input.0, &mut at, archive_length as usize);
+        assert!(
+            at == input.0.len()
+                && digest(archive) == binding.archive_digest
+                && archive_length == binding.archive_length
+        );
+
+        let root = Path::new(RUN_ROOT);
+        let permit_raw = read_private(&root.join("s08-operational-extension-permit.json"), 16384);
+        let permit = VerifiedOperationalExtension::verify(&permit_raw).unwrap();
+        let adoption = VerifiedReaderAdoption::verify(
+            &read_private(&root.join(READER_ADOPTION_FILE), 16384),
+            &permit,
+        )
+        .unwrap();
+        adoption.check_current().unwrap();
+        adoption.check_original(&original).unwrap();
+        let selected = cec_core::cj::parse_unique(
+            &read_private(
+                &root.join("s08-operational-extension-selection-r4.json"),
+                1 << 20,
+            ),
+            1 << 20,
+        )
+        .unwrap();
+        let roles_raw = read_private(
+            &root.join("s08-operational-extension-roles-r4.json"),
+            1 << 20,
+        );
+        assert!(selected["roles"]["sha256_hex"] == hex::encode(digest(&roles_raw)));
+        let roles = cec_core::cj::parse_unique(&roles_raw, 1 << 20).unwrap();
+        let reader_path = PathBuf::from(roles["supplemental_verifier"]["path"].as_str().unwrap());
+        assert!(
+            roles["supplemental_verifier"]["sha256_hex"] == hex::encode(adoption.reader_identity())
+                && adoption.reader_identity() == adoption.supplemental_identity()
+        );
+
+        // Keep only owned scratch copies; retained original inputs and ROOT
+        // authority files are never written. Preserve helper logs for diagnosis.
+        let parent = request_path.parent().unwrap();
+        assert!(!parent.starts_with(root));
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let scratch = parent.join(format!(
+            "qualified-reader-check-{}-{nonce}",
+            std::process::id()
+        ));
+        fs::DirBuilder::new().mode(0o700).create(&scratch).unwrap();
+        let primary_root = scratch.join("primary");
+        let supplemental_root = scratch.join("supplemental");
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&primary_root)
+            .unwrap();
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&supplemental_root)
+            .unwrap();
+        let primary =
+            Verifier::pin(&reader_path, adoption.reader_identity(), &primary_root, 60).unwrap();
+        let supplemental = Verifier::pin(
+            &reader_path,
+            adoption.supplemental_identity(),
+            &supplemental_root,
+            60,
+        )
+        .unwrap();
+        let verifier = primary
+            .with_reader_adoption(supplemental, adoption.clone())
+            .unwrap();
+        let checked = verifier
+            .verify(
+                original,
+                binding.clone(),
+                head,
+                source,
+                private,
+                identity,
+                archive.to_vec(),
+            )
+            .unwrap();
+        assert!(
+            checked.descriptor() == expected_descriptor.0.as_slice(),
+            "genuine descriptor differs from retained successful descriptor"
+        );
+        assert!(
+            checked.reader_identity() == adoption.reader_identity()
+                && checked.enrolled_identity() == adoption.enrolled_identity()
+                && checked.enrolled_identity() != checked.reader_identity()
+                && checked.adoption_identity() == Some(adoption.identity())
+        );
+        checked.validate(&binding, &original, &verifier).unwrap();
+        assert!(
+            hex::encode(checked.enrolled_identity())
+                == cec_core::pndr_swaps_s08_extension::ENROLLED_PRIMARY_SHA256
+        );
+        for directory in [&primary_root, &supplemental_root] {
+            let statuses = fs::read_dir(directory)
+                .unwrap()
+                .filter_map(|entry| {
+                    let path = entry.unwrap().path();
+                    (path.extension().is_some_and(|suffix| suffix == "status")).then_some(path)
+                })
+                .collect::<Vec<_>>();
+            assert!(statuses.len() == 1);
+            let status = fs::read_to_string(&statuses[0]).unwrap();
+            assert!(status.starts_with("exit=0 success=true timeout=false "));
+        }
+        adoption.check_current().unwrap();
     }
 }

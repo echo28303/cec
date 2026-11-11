@@ -380,7 +380,7 @@ fn connect_selected(endpoint: &Path) -> Result<UnixStream> {
     selected.check_current().map_err(|_| Error::Permissions)?;
     let (_, after) = checked_endpoint(endpoint)?;
     check_endpoint_identity(&before, &after)?;
-    check_owner_peer(&stream, before.uid(), endpoint)?;
+    check_owner_peer(&stream, before.uid())?;
     stream.set_nonblocking(false).map_err(|_| Error::Io)?;
     selected.check_current().map_err(|_| Error::Permissions)?;
     Ok(stream)
@@ -431,25 +431,17 @@ fn owner_peer_credentials(stream: &UnixStream) -> Result<OwnerPeerCredentials> {
     Ok(credentials)
 }
 #[cfg(target_os = "linux")]
-fn owner_peer_credentials_allowed(endpoint: &Path, owner: u32, pid: i32, uid: u32) -> bool {
-    // The selected S08 source-denied replacements use private PID namespaces
-    // while their declared original coordinators stay in the ancestor namespace.
-    // Linux reports that real kernel-authenticated peer as PID zero, not a
-    // visible positive PID. Only these source-bound endpoints admit that meaning;
-    // UID, pinned private parent/socket inode and signed enrollment/currentness
-    // checks remain mandatory. No package or caller flag can select this case.
-    uid == owner
-        && (pid > 0
-            || pid == 0
-                && (endpoint
-                    == Path::new(cec_core::pndr_swaps_s08_binding::RUN_ROOT).join("q/c.sock")
-                    || endpoint
-                        == Path::new(cec_core::pndr_wallet_s08_binding::RUN_ROOT).join("p/c.sock")))
+fn owner_peer_credentials_allowed(owner: u32, pid: i32, uid: u32) -> bool {
+    // Preserve current main's namespace-aware transport admission. Linux may
+    // report PID zero for a peer in an ancestor PID namespace; the mapped UID,
+    // private parent/socket and pinned inode checks establish local ownership.
+    // Provider signatures and current writer checks still own protocol authority.
+    uid == owner && pid >= 0
 }
 #[cfg(target_os = "linux")]
-fn check_owner_peer(stream: &UnixStream, owner: u32, endpoint: &Path) -> Result<()> {
+fn check_owner_peer(stream: &UnixStream, owner: u32) -> Result<()> {
     let credentials = owner_peer_credentials(stream)?;
-    if owner_peer_credentials_allowed(endpoint, owner, credentials.pid, credentials.uid) {
+    if owner_peer_credentials_allowed(owner, credentials.pid, credentials.uid) {
         Ok(())
     } else {
         Err(Error::Permissions)
@@ -1047,9 +1039,9 @@ mod tests {
         let before = fs::symlink_metadata(&endpoint).unwrap();
         let mut client = connect_owner_nonblocking(&endpoint).unwrap();
         let (mut server, _) = listener.accept().unwrap();
-        check_owner_peer(&client, before.uid(), &endpoint).unwrap();
+        check_owner_peer(&client, before.uid()).unwrap();
         assert_eq!(
-            check_owner_peer(&client, before.uid().wrapping_add(1), &endpoint),
+            check_owner_peer(&client, before.uid().wrapping_add(1)),
             Err(Error::Permissions)
         );
         client.write_all(b"x").unwrap();
@@ -1074,50 +1066,20 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn s08_ancestor_peer_credentials_keep_uid_and_exact_endpoint_scope() {
-        let selected = Path::new(cec_core::pndr_swaps_s08_binding::RUN_ROOT).join("q/c.sock");
+    fn owner_peer_credentials_accept_namespace_pid_zero_and_require_owner_uid() {
         let owner = 1000;
-        assert!(owner_peer_credentials_allowed(&selected, owner, 123, owner));
-        assert!(owner_peer_credentials_allowed(&selected, owner, 0, owner));
-        let shared = Path::new(cec_core::pndr_wallet_s08_binding::RUN_ROOT).join("p/c.sock");
-        assert!(owner_peer_credentials_allowed(&shared, owner, 0, owner));
-        assert!(!owner_peer_credentials_allowed(&shared, owner, -1, owner));
-        assert!(!owner_peer_credentials_allowed(
-            &shared,
-            owner,
-            0,
-            owner + 1
-        ));
-        for crossed in [
-            selected.with_file_name("other.sock"),
-            selected
-                .parent()
-                .unwrap()
-                .parent()
-                .unwrap()
-                .join("p/c.sock"),
-            Path::new(cec_core::pndr_swaps_s07_binding::RUN_ROOT).join("q/c.sock"),
-            shared.with_file_name("other.sock"),
-        ] {
-            assert!(!owner_peer_credentials_allowed(&crossed, owner, 0, owner));
-            assert!(owner_peer_credentials_allowed(&crossed, owner, 123, owner));
+        for pid in [0, 123] {
+            assert!(owner_peer_credentials_allowed(owner, pid, owner));
+            assert!(!owner_peer_credentials_allowed(owner, pid, owner + 1));
         }
-        for pid in [-1, 0, 123] {
-            assert!(!owner_peer_credentials_allowed(
-                &selected,
-                owner,
-                pid,
-                owner + 1
-            ));
-        }
-        assert!(!owner_peer_credentials_allowed(&selected, owner, -1, owner));
+        assert!(!owner_peer_credentials_allowed(owner, -1, owner));
     }
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn s08_ancestor_peer_connects_only_the_dummy_selected_socket_in_private_pid_namespace() {
+    fn owner_ancestor_peer_connects_the_pinned_dummy_socket_in_private_pid_namespace() {
         const CHILD: &str = "CEC_S08_DUMMY_SOCKET_CHILD";
-        const SELECTOR: &str = "pndr_transport::tests::s08_ancestor_peer_connects_only_the_dummy_selected_socket_in_private_pid_namespace";
+        const SELECTOR: &str = "pndr_transport::tests::owner_ancestor_peer_connects_the_pinned_dummy_socket_in_private_pid_namespace";
         let fixture = Path::new(cec_core::pndr_swaps_s08_binding::RUN_ROOT);
         let endpoint = fixture.join("q/c.sock");
         if std::env::var_os(CHILD).is_some() {
@@ -1129,17 +1091,10 @@ mod tests {
             assert_eq!(credentials.pid, 0);
             assert_eq!(credentials.uid, before.uid());
             assert_eq!(
-                check_owner_peer(&stream, before.uid() + 1, &endpoint),
+                check_owner_peer(&stream, before.uid() + 1),
                 Err(Error::Permissions)
             );
-            assert_eq!(
-                check_owner_peer(
-                    &stream,
-                    before.uid(),
-                    &endpoint.with_file_name("crossed.sock")
-                ),
-                Err(Error::Permissions)
-            );
+            assert!(connect_owner_nonblocking(&endpoint.with_file_name("crossed.sock")).is_err());
             stream.write_all(b"selected ancestor peer").unwrap();
             println!(
                 "S08_DUMMY_ANCESTOR_PEER_PASS pid=0 uid_checked=true selected_socket_checked=true"

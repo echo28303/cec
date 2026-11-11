@@ -220,9 +220,9 @@ impl Run {
             &self.owner(1).join("swap-s08-operational-extension.json"),
             &json!({
             "schema":"cec-swaps-s08-operational-extension-pin-v1",
-            "clock":pin(&self.root.join("s08-operational-extension-started.json"))?,
+            "clock":pin(&self.root.join("s08-operational-extension-started-r4.json"))?,
             "query":pin(&query_path)?,"permit":pin(&self.root.join("s08-operational-extension-permit.json"))?,
-            "execution_selection":pin(&self.root.join("s08-operational-extension-selection.json"))?,
+            "execution_selection":pin(&self.root.join("s08-operational-extension-selection-r4.json"))?,
             "predecessor_used":pin(&before_used)?}),
         )?;
         self.c2_continue_mode(target, None, Some(query))

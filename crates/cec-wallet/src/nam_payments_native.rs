@@ -3638,13 +3638,13 @@ fn swaps_s08_operational_selection(
             && Path::new(&permit_path) == root.join("s08-operational-extension-permit.json")
             && std::env::var_os("CEC_SWAPS_S08_OPERATIONAL_EXTENSION_SELECTION").as_deref()
                 == Some(
-                    root.join("s08-operational-extension-selection.json")
+                    root.join("s08-operational-extension-selection-r4.json")
                         .as_os_str(),
                 ),
         "S08_EXTENSION_EXACT_SELECTION",
     )?;
     let raw = read(
-        &root.join("s08-operational-extension-selection.json"),
+        &root.join("s08-operational-extension-selection-r4.json"),
         1 << 20,
     )?;
     let selected = ck(
@@ -3701,8 +3701,105 @@ fn swaps_s08_operational_selection(
     )?;
     Ok(Some((token, selected)))
 }
+fn check_swaps_s08_operational_retained_roles(
+    roles: &Value,
+    chosen: &Value,
+    selected: &Value,
+) -> Check<()> {
+    let before = roles.as_object().ok_or("S08_EXTENSION_PRIOR_ROLES")?;
+    let after = chosen.as_object().ok_or("S08_EXTENSION_ROLES")?;
+    need(
+        after.keys().all(|name| {
+            before.contains_key(name)
+                || matches!(
+                    name.as_str(),
+                    "wallet" | "supplemental_verifier" | "node" | "generator" | "_build_metadata"
+                )
+        }) && after.contains_key("supplemental_verifier")
+            && chosen["verifier"] == roles["verifier"]
+            && before.iter().all(|(name, previous)| {
+                after.get(name).is_some_and(|current| {
+                    matches!(
+                        name.as_str(),
+                        "wallet_test"
+                            | "wallet"
+                            | "supplemental_verifier"
+                            | "provider"
+                            | "current_discovery"
+                            | "history"
+                    ) || current == previous
+                })
+            })
+            && ["node", "generator"]
+                .iter()
+                .all(|name| chosen[*name] == selected[*name]),
+        "S08_EXTENSION_RETAINED_ROLES",
+    )
+}
+
+#[test]
+fn swaps_s08_operational_retained_roles_accepts_actual_runtime_shape() {
+    // Retained runtime.json predates the supplemental auditor: these are its
+    // actual role names. Pin qualification is checked by the selection loader.
+    let original = json!({
+        "archive":"archive", "contact":"contact", "current_discovery":"old-provider",
+        "envelope":"envelope", "escrow":"escrow", "helper":"helper", "history":"history",
+        "provider":"old-provider", "seal":"seal", "verifier":"enrolled-primary",
+        "wallet_test":"old-sdk"
+    });
+    assert!(original.get("supplemental_verifier").is_none());
+    let selected = json!({"node":"new-node", "generator":"new-generator"});
+    let mut chosen = original.clone();
+    for (name, value) in [
+        ("wallet_test", "new-sdk"),
+        ("wallet", "new-wallet"),
+        ("provider", "new-provider"),
+        ("current_discovery", "new-provider"),
+        ("history", "qualified-history"),
+        ("supplemental_verifier", "new-auditor"),
+        ("node", "new-node"),
+        ("generator", "new-generator"),
+    ] {
+        chosen[name] = json!(value);
+    }
+    chosen["_build_metadata"] = json!({});
+    assert!(check_swaps_s08_operational_retained_roles(&original, &chosen, &selected).is_ok());
+    for name in original.as_object().unwrap().keys() {
+        let mut missing = chosen.clone();
+        missing.as_object_mut().unwrap().remove(name);
+        assert!(
+            check_swaps_s08_operational_retained_roles(&original, &missing, &selected).is_err()
+        );
+    }
+    for name in [
+        "archive", "contact", "envelope", "escrow", "helper", "seal", "verifier",
+    ] {
+        let mut changed = chosen.clone();
+        changed[name] = json!("changed-retained-role");
+        assert!(
+            check_swaps_s08_operational_retained_roles(&original, &changed, &selected).is_err()
+        );
+    }
+    let mut foreign = chosen.clone();
+    foreign["unqualified_extra"] = json!("extra");
+    assert!(check_swaps_s08_operational_retained_roles(&original, &foreign, &selected).is_err());
+    let mut missing = chosen.clone();
+    missing
+        .as_object_mut()
+        .unwrap()
+        .remove("supplemental_verifier");
+    assert!(check_swaps_s08_operational_retained_roles(&original, &missing, &selected).is_err());
+    for name in ["node", "generator"] {
+        let mut crossed = chosen.clone();
+        crossed[name] = json!("crossed-selection");
+        assert!(
+            check_swaps_s08_operational_retained_roles(&original, &crossed, &selected).is_err()
+        );
+    }
+}
+
 fn select_swaps_s08_operational_workers(root: &Path, roles: &mut Value) -> Check<bool> {
-    let Some((_, selected)) = swaps_s08_operational_selection(root)? else {
+    let Some((extension, selected)) = swaps_s08_operational_selection(root)? else {
         return Ok(false);
     };
     let file: PinnedFile = ck(
@@ -3714,33 +3811,7 @@ fn select_swaps_s08_operational_workers(root: &Path, roles: &mut Value) -> Check
         cec_core::cj::parse_unique(&bytes, 1 << 20),
         "S08_EXTENSION_ROLES_JSON",
     )?;
-    let before = roles.as_object().ok_or("S08_EXTENSION_PRIOR_ROLES")?;
-    let after = chosen.as_object().ok_or("S08_EXTENSION_ROLES")?;
-    need(
-        after.keys().all(|name| {
-            before.contains_key(name)
-                || matches!(
-                    name.as_str(),
-                    "wallet" | "node" | "generator" | "_build_metadata"
-                )
-        }) && chosen["verifier"] == roles["verifier"]
-            && before.iter().all(|(name, previous)| {
-                after.get(name).is_some_and(|current| {
-                    matches!(
-                        name.as_str(),
-                        "wallet_test"
-                            | "wallet"
-                            | "supplemental_verifier"
-                            | "provider"
-                            | "current_discovery"
-                    ) || current == previous
-                })
-            })
-            && ["node", "generator"]
-                .iter()
-                .all(|name| chosen[*name] == selected[*name]),
-        "S08_EXTENSION_RETAINED_ROLES",
-    )?;
+    check_swaps_s08_operational_retained_roles(roles, &chosen, &selected)?;
     let metadata = chosen
         .get("_build_metadata")
         .and_then(Value::as_object)
@@ -3765,6 +3836,7 @@ fn select_swaps_s08_operational_workers(root: &Path, roles: &mut Value) -> Check
                 "supplemental_verifier",
                 "provider",
                 "current_discovery",
+                "history",
                 "node",
                 "generator",
             ]
@@ -3780,6 +3852,7 @@ fn select_swaps_s08_operational_workers(root: &Path, roles: &mut Value) -> Check
         "wallet",
         "supplemental_verifier",
         "provider",
+        "history",
         "node",
         "generator",
     ] {
@@ -3789,6 +3862,37 @@ fn select_swaps_s08_operational_workers(root: &Path, roles: &mut Value) -> Check
         )?;
         ck(pin.worker(), "S08_EXTENSION_ACTUAL_ROLE")?;
     }
+    let reader: PinnedFile = ck(
+        serde_json::from_value(chosen["_build_metadata"]["reader_adoption"].clone()),
+        "S08_READER_ADOPTION_PIN",
+    )?;
+    need(
+        reader.path == root.join(cec_core::pndr_swaps_s08_extension::READER_ADOPTION_FILE),
+        "S08_READER_ADOPTION_PATH",
+    )?;
+    let adoption = ck(
+        cec_core::pndr_swaps_s08_extension::VerifiedReaderAdoption::verify(
+            &ck(reader.private_bytes(16384), "S08_READER_ADOPTION_BYTES")?,
+            &extension,
+        ),
+        "S08_READER_ADOPTION",
+    )?;
+    need(
+        adoption.enrolled_identity()
+            == hash(
+                chosen["verifier"]["sha256_hex"]
+                    .as_str()
+                    .ok_or("S08_READER_ENROLLED")?,
+            )?
+            && adoption.reader_identity()
+                == hash(
+                    chosen["supplemental_verifier"]["sha256_hex"]
+                        .as_str()
+                        .ok_or("S08_READER_ACTUAL")?,
+                )?,
+        "S08_READER_ACTUAL_ROLE",
+    )?;
+    ck(adoption.check_current(), "S08_READER_CURRENT_SELECTION")?;
     use std::os::unix::fs::MetadataExt;
     let actual = ck(
         std::fs::metadata(ck(std::env::current_exe(), "S08_EXTENSION_SELF")?),
@@ -4693,7 +4797,7 @@ impl Run {
                         && std::env::var_os("CEC_SWAPS_S08_OPERATIONAL_EXTENSION_CLOCK").as_deref()
                             == Some(
                                 self.root
-                                    .join("s08-operational-extension-started.json")
+                                    .join("s08-operational-extension-started-r4.json")
                                     .as_os_str(),
                             ),
                     "S08_EXTENSION_CONTINUE_SELECTED",

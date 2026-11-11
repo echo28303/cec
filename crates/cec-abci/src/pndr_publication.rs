@@ -239,6 +239,21 @@ fn check_operational_extension_binding(
     }
     Ok(())
 }
+fn check_operational_tail_identity(
+    capacity: wire::Capacity,
+    pair: Id,
+    extension: &cec_core::pndr_swaps_s08_extension::VerifiedOperationalExtension,
+    participant_pair: Id,
+    participant_permit: Id,
+) -> Result<()> {
+    if capacity != wire::Capacity::DposI5LocalV1
+        || pair != participant_pair
+        || extension.identity() != participant_permit
+    {
+        return Err(Error::Protocol);
+    }
+    Ok(())
+}
 fn read_operational_effect_file(path: &Path, max: u64) -> Result<Vec<u8>> {
     if path.canonicalize().map_err(|_| Error::Guarded)? != path {
         return Err(Error::Permissions);
@@ -298,11 +313,13 @@ fn check_operational_effect_clock(
     let permit =
         read_operational_effect_file(&root.join("s08-operational-extension-permit.json"), 16384)?;
     let selection = read_operational_effect_file(
-        &root.join("s08-operational-extension-selection.json"),
+        &root.join("s08-operational-extension-selection-r4.json"),
         1 << 20,
     )?;
-    let selected_clock =
-        read_operational_effect_file(&root.join("s08-operational-extension-started.json"), 16384)?;
+    let selected_clock = read_operational_effect_file(
+        &root.join("s08-operational-extension-started-r4.json"),
+        16384,
+    )?;
     if permit != extension.canonical_bytes()
         || <Id>::from(Sha256::digest(&selection)) != clock.selection_digest()
         || selected_clock != clock.canonical_bytes()
@@ -310,6 +327,17 @@ fn check_operational_effect_clock(
         return Err(Error::Guarded);
     }
     clock.check_live(extension).map_err(|_| Error::Guarded)
+}
+fn prepared_reader_epoch(encoded_marker: &[u8], actual_reader: Id, adoption: Option<Id>) -> Id {
+    if let Some(adoption) = adoption {
+        let mut binding = b"CEC-PNDR-NATIVE-READER-ADOPTION-EPOCH-v1\0".to_vec();
+        binding.extend(encoded_marker);
+        binding.extend(actual_reader);
+        binding.extend(adoption);
+        wire::digest(&binding)
+    } else {
+        wire::digest(encoded_marker)
+    }
 }
 impl Authority {
     /// The pair comes from original owner-authenticated enrollment; floors are
@@ -381,11 +409,24 @@ impl Authority {
         self.successor.as_ref()
     }
     fn marker_epoch(&self) -> Result<MarkerEpoch> {
+        self.verifier.check_reader_selection()?;
+        if self
+            .verifier
+            .adoption_permit_identity()
+            .is_some_and(|permit| {
+                self.operational_extension
+                    .as_ref()
+                    .map(|extension| extension.identity())
+                    != Some(permit)
+            })
+        {
+            return Err(Error::Protocol);
+        }
         Ok(MarkerEpoch {
             pair: self.pair_identity()?,
             generation: self.generation,
             session: self.session,
-            verifier: self.verifier.binary_identity(),
+            verifier: self.verifier.enrolled_identity(),
             arrangement: self.successor.as_ref().map(|a| ArrangementStamp {
                 enrollment: a.enrollment_identity(),
                 arrangement: a.arrangement_identity(),
@@ -397,7 +438,11 @@ impl Authority {
     /// This identity is private DATA and supplies no writer permission itself.
     pub(crate) fn epoch_identity(&self) -> Result<Id> {
         let encoded = encode_marker(self.marker_epoch()?, [Floor::genesis(&self.pair)?; 2]);
-        Ok(wire::digest(&encoded))
+        Ok(prepared_reader_epoch(
+            &encoded,
+            self.verifier.binary_identity(),
+            self.verifier.adoption_identity(),
+        ))
     }
     pub fn diagnostic_position(&self) -> Result<DiagnosticPosition<'_>> {
         let d = self.diagnostics.lock().map_err(|_| Error::Guarded)?;
@@ -459,6 +504,43 @@ impl Authority {
             self.pair_identity()?,
             &extension,
         )?;
+        self.operational_extension = Some(extension);
+        Ok(self)
+    }
+    /// Admit only a separately checked original Alice/Carol tail participant.
+    /// This changes the height envelope, never the pair, financial command
+    /// eligibility, enrollment marker or independent live-effect clock.
+    pub fn with_operational_tail_participant(
+        mut self,
+        extension: cec_core::pndr_swaps_s08_extension::VerifiedOperationalExtension,
+        participant: cec_core::pndr_swaps_s08_extension::VerifiedOperationalTailParticipant,
+    ) -> Result<Self> {
+        if self
+            .operational_extension
+            .as_ref()
+            .is_some_and(|old| old.identity() != extension.identity())
+        {
+            return Err(Error::Protocol);
+        }
+        participant
+            .check_original(&self.pair.original)
+            .map_err(|_| Error::Protocol)?;
+        check_operational_tail_identity(
+            self.capacity(),
+            self.pair_identity()?,
+            &extension,
+            participant.pair_identity(),
+            participant.permit_identity(),
+        )?;
+        let original = &self.pair.original;
+        if !extension.matches_context(
+            original[..32].try_into().map_err(|_| Error::Protocol)?,
+            original[32..64].try_into().map_err(|_| Error::Protocol)?,
+            original[64..96].try_into().map_err(|_| Error::Protocol)?,
+            original[96..128].try_into().map_err(|_| Error::Protocol)?,
+        ) {
+            return Err(Error::Protocol);
+        }
         self.operational_extension = Some(extension);
         Ok(self)
     }
@@ -871,11 +953,7 @@ impl Authority {
     ) -> Result<Committed> {
         let result = (|| {
             self.check_operational_effect()?;
-            archive.validate(
-                candidate,
-                &self.pair.original,
-                self.verifier.binary_identity(),
-            )?;
+            archive.validate(candidate, &self.pair.original, &self.verifier)?;
             self.check_archive_admission(archive)?;
             self.check_operational_effect()?;
             let committed = self.verified(self.transport.publish(
@@ -1095,7 +1173,7 @@ impl Authority {
         if old.enrollment != anchor.enrollment_identity()
             || old.generation >= anchor.arrangement_generation()
             || !anchor.contains_arrangement(old.arrangement, old.generation)
-            || previous.epoch.verifier != self.verifier.binary_identity()
+            || previous.epoch.verifier != self.verifier.enrolled_identity()
             || previous.epoch.generation > anchor.writer_generation()
             || (previous.epoch.generation == anchor.writer_generation()
                 && previous.epoch.session != anchor.session())
@@ -1378,7 +1456,7 @@ mod tests {
         let selection = b"immutable selected operational execution DATA";
         let selection_id: Id = Sha256::digest(selection).into();
         let boot = fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap();
-        let mut value = serde_json::json!({"schema":CLOCK_SCHEMA,"root":RUN_ROOT,"owner_decision_sha256":DECISION_SHA256,
+        let mut value = serde_json::json!({"schema":CLOCK_SCHEMA,"root":RUN_ROOT,"owner_decision_sha256":DECISION_SHA256,"time_owner_decision_sha256":hex::encode([43;32]),
             "selection_sha256":hex::encode(selection_id),"permit_sha256":hex::encode(permit.permit_sha256()),"boot_id":boot.trim(),
             "started_monotonic_ns":mono,"action_deadline_monotonic_ns":mono+8_400_000_000_000u64,"deadline_monotonic_ns":mono+9_000_000_000_000u64,
             "start_unix":unix,"action_deadline_unix":unix+8400,"deadline_unix":unix+9000,"budget_seconds":9000,"cleanup_reserve_seconds":600});
@@ -1388,8 +1466,8 @@ mod tests {
             "s08-operational-extension-permit.json",
             permit.canonical_bytes(),
         );
-        write("s08-operational-extension-selection.json", selection);
-        write("s08-operational-extension-started.json", &raw);
+        write("s08-operational-extension-selection-r4.json", selection);
+        write("s08-operational-extension-started-r4.json", &raw);
         assert_eq!(check_operational_effect_clock(None, None, &root), Ok(()));
         assert_eq!(
             check_operational_effect_clock(Some(&permit), None, &root),
@@ -1397,20 +1475,23 @@ mod tests {
         );
         check_operational_effect_clock(Some(&permit), Some(&clock), &root).unwrap();
         write(
-            "s08-operational-extension-selection.json",
+            "s08-operational-extension-selection-r4.json",
             b"crossed selected execution",
         );
         assert_eq!(
             check_operational_effect_clock(Some(&permit), Some(&clock), &root),
             Err(Error::Guarded)
         );
-        write("s08-operational-extension-selection.json", selection);
-        write("s08-operational-extension-started.json", b"crossed clock");
+        write("s08-operational-extension-selection-r4.json", selection);
+        write(
+            "s08-operational-extension-started-r4.json",
+            b"crossed clock",
+        );
         assert_eq!(
             check_operational_effect_clock(Some(&permit), Some(&clock), &root),
             Err(Error::Guarded)
         );
-        write("s08-operational-extension-started.json", &raw);
+        write("s08-operational-extension-started-r4.json", &raw);
         write("s08-operational-extension-permit.json", b"crossed permit");
         assert_eq!(
             check_operational_effect_clock(Some(&permit), Some(&clock), &root),
@@ -1429,7 +1510,7 @@ mod tests {
         value["deadline_unix"] = (unix - 1).into();
         let expired = cec_core::cj::encode(&value).unwrap();
         let historical_clock = permit.verify_clock_binding(&expired, selection_id).unwrap();
-        write("s08-operational-extension-started.json", &expired);
+        write("s08-operational-extension-started-r4.json", &expired);
         assert_eq!(
             check_operational_effect_clock(Some(&permit), Some(&historical_clock), &root),
             Err(Error::Guarded)
@@ -1441,6 +1522,97 @@ mod tests {
         );
         assert_eq!(permit.max_native_height(), 4608);
         fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn operational_tail_identity_joins_do_not_widen_the_default_bob_pair_guard() {
+        use cec_core::pndr_swaps_s08_extension::{
+            TAIL_ALICE_PAIR_ID_HEX, TAIL_CAROL_PAIR_ID_HEX, VerifiedOperationalExtension,
+            approved_permit_bytes,
+        };
+        let extension =
+            VerifiedOperationalExtension::verify(&approved_permit_bytes().unwrap()).unwrap();
+        let alice: Id = hex::decode(TAIL_ALICE_PAIR_ID_HEX)
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let carol: Id = hex::decode(TAIL_CAROL_PAIR_ID_HEX)
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let context = extension.original_context();
+        let mut original = [0u8; 160];
+        for (slot, value) in original[..128].chunks_exact_mut(32).zip([
+            context.network,
+            context.config,
+            context.profile,
+            context.genesis,
+        ]) {
+            slot.copy_from_slice(&value);
+        }
+        // The core private checked type owns the full Original160 hash and
+        // Alice/Carol whitelist. Here exercise the actual Authority join and
+        // unchanged Bob path without storing any private Original160 fixture.
+        for pair in [alice, carol] {
+            check_operational_tail_identity(
+                wire::Capacity::DposI5LocalV1,
+                pair,
+                &extension,
+                pair,
+                extension.identity(),
+            )
+            .unwrap();
+            assert_eq!(
+                check_operational_extension_binding(
+                    wire::Capacity::DposI5LocalV1,
+                    &original,
+                    pair,
+                    &extension
+                ),
+                Err(Error::Protocol)
+            );
+            assert_eq!(
+                check_operational_tail_identity(
+                    wire::Capacity::S28LocalV1,
+                    pair,
+                    &extension,
+                    pair,
+                    extension.identity()
+                ),
+                Err(Error::Protocol)
+            );
+        }
+        assert_eq!(
+            check_operational_tail_identity(
+                wire::Capacity::DposI5LocalV1,
+                alice,
+                &extension,
+                carol,
+                extension.identity()
+            ),
+            Err(Error::Protocol)
+        );
+        assert_eq!(
+            check_operational_tail_identity(
+                wire::Capacity::DposI5LocalV1,
+                extension.publication_pair_identity(),
+                &extension,
+                alice,
+                extension.identity()
+            ),
+            Err(Error::Protocol)
+        );
+        let mut crossed_permit = extension.identity();
+        crossed_permit[0] ^= 1;
+        assert_eq!(
+            check_operational_tail_identity(
+                wire::Capacity::DposI5LocalV1,
+                alice,
+                &extension,
+                alice,
+                crossed_permit
+            ),
+            Err(Error::Protocol)
+        );
     }
     #[test]
     fn operational_height_envelope_requires_exact_original_publication_context() {
@@ -1502,6 +1674,37 @@ mod tests {
                 Err(Error::Protocol)
             );
         }
+    }
+    #[test]
+    fn reader_adoption_preserves_enrolled_marker_but_binds_prepared_epoch() {
+        let pair = [17; 32];
+        let enrolled = [23; 32];
+        let reader = [29; 32];
+        let epoch = MarkerEpoch {
+            pair,
+            generation: 2,
+            session: [31; 32],
+            verifier: enrolled,
+            arrangement: None,
+        };
+        let floors = [Floor {
+            revision: 0,
+            cut: pair,
+        }; 2];
+        let old = encode_marker(epoch, floors);
+        let reopened = decode_marker(&old).unwrap();
+        assert!(reopened.epoch == epoch && reopened.epoch.verifier == enrolled);
+        assert_eq!(encode_marker(reopened.epoch, reopened.floors), old);
+        let ordinary = prepared_reader_epoch(&old, enrolled, None);
+        assert_eq!(ordinary, wire::digest(&old));
+        let adopted = prepared_reader_epoch(&old, reader, Some([37; 32]));
+        assert_ne!(adopted, ordinary);
+        assert_ne!(adopted, prepared_reader_epoch(&old, reader, Some([41; 32])));
+        assert_ne!(
+            adopted,
+            prepared_reader_epoch(&old, [43; 32], Some([37; 32]))
+        );
+        assert_eq!(decode_marker(&old).unwrap().epoch.verifier, enrolled);
     }
     #[test]
     fn unavailable_never_masks_a_peer_observation_refusal() {
