@@ -308,6 +308,8 @@ pub(crate) struct ProtectionSnapshot {
     local_state: Id,
     selection: Id,
     generation: u64,
+    wallet: Id,
+    context: [Id; 4],
 }
 impl ProtectionSnapshot {
     fn capture(wallet: &mut WalletV2, command: Id) -> Result<Self> {
@@ -315,6 +317,7 @@ impl ProtectionSnapshot {
         let started = Instant::now();
         let (candidate, local_state, selection, generation) =
             wallet.store.pndr_send_protection_snapshot(&command)?;
+        let (identity, context) = Self::identity(wallet)?;
         #[cfg(test)]
         eprintln!(
             "PNDR_PROTECTION_SNAPSHOT elapsed_ms={}",
@@ -326,6 +329,35 @@ impl ProtectionSnapshot {
             local_state,
             selection,
             generation,
+            wallet: identity,
+            context,
+        })
+    }
+    fn identity(wallet: &WalletV2) -> Result<(Id, [Id; 4])> {
+        let head = wallet.store.joint_head()?;
+        let context = head.expected_context();
+        Ok((
+            head.wallet_identity().map_err(|_| WalletError::History)?,
+            [
+                context.network,
+                context.config,
+                context.profile,
+                context.genesis,
+            ],
+        ))
+    }
+    /// Reuse only the immutable DATA inside one observation. The live writer,
+    /// selected generation, wallet and context are checked at every old edge.
+    fn check_current(self, wallet: &mut WalletV2, command: Id) -> Result<()> {
+        wallet.store.check_native_writable()?;
+        wallet.store.check_joint_selection(self.selection)?;
+        let (identity, context) = Self::identity(wallet)?;
+        self.check(Self {
+            command,
+            generation: wallet.store.generation(),
+            wallet: identity,
+            context,
+            ..self
         })
     }
     fn check(self, current: Self) -> Result<()> {
@@ -352,6 +384,7 @@ impl ProtectionSnapshot {
         let mut hash = Sha256::new();
         hash.update(b"CEC-PNDR-PARTIAL-SEAL-FRAMES-v1\0");
         hash.update(serde_json::to_vec(&frames).map_err(|_| WalletError::Artifact)?);
+        let (identity, context) = Self::identity(wallet)?;
         Ok(Self {
             command,
             candidate: Sha256::digest(&outbox.bytes).into(),
@@ -362,6 +395,8 @@ impl ProtectionSnapshot {
                 .selection_hash()
                 .map_err(|_| WalletError::History)?,
             generation: wallet.store.generation(),
+            wallet: identity,
+            context,
         })
     }
 }
@@ -978,14 +1013,18 @@ mod protection_snapshot_tests {
             local_state: [3; 32],
             selection: [4; 32],
             generation: 5,
+            wallet: [7; 32],
+            context: [[8; 32]; 4],
         };
         assert!(expected.check(expected).is_ok());
-        let mut changed = [expected; 5];
+        let mut changed = [expected; 7];
         changed[0].command = [6; 32];
         changed[1].candidate = [6; 32];
         changed[2].local_state = [6; 32];
         changed[3].selection = [6; 32];
         changed[4].generation += 1;
+        changed[5].wallet = [6; 32];
+        changed[6].context[0] = [6; 32];
         for current in changed {
             let before = current;
             assert!(matches!(
@@ -4323,6 +4362,17 @@ impl PndrOwnerServices {
     ) -> Result<ExposureObservation> {
         let command = operation.native_command;
         let snapshot = ProtectionSnapshot::capture(wallet, command)?;
+        self.retained_exposure_with_snapshot(wallet, operation, native, snapshot)
+    }
+    fn retained_exposure_with_snapshot(
+        &self,
+        wallet: &mut WalletV2,
+        operation: &WorkflowOperation,
+        native: &Authority,
+        snapshot: ProtectionSnapshot,
+    ) -> Result<ExposureObservation> {
+        let command = operation.native_command;
+        snapshot.check_current(wallet, command)?;
         let decisions = native
             .lookup_escapes(command, snapshot.candidate)
             .map_err(|_| WalletError::RecoveryGuarded)?;
@@ -4330,7 +4380,7 @@ impl PndrOwnerServices {
             return Err(WalletError::Limit);
         }
         if decisions.is_empty() {
-            snapshot.check(ProtectionSnapshot::capture(wallet, command)?)?;
+            snapshot.check_current(wallet, command)?;
             return Ok(ExposureObservation::Unknown);
         }
         if !wallet.store.pndr_workflow_initial_protection(&command)? {
@@ -4390,9 +4440,7 @@ impl PndrOwnerServices {
                 return Err(WalletError::Artifact);
             }
         }
-        snapshot.check(ProtectionSnapshot::capture(wallet, command)?)?;
-        wallet.store.check_native_writable()?;
-        wallet.store.check_joint_selection(snapshot.selection)?;
+        snapshot.check_current(wallet, command)?;
         Ok(ExposureObservation::AuthenticatedPossible {
             decisions: decisions.len(),
         })
@@ -4607,7 +4655,7 @@ impl PndrOwnerServices {
                 }
             }
         } else {
-            self.retained_exposure(wallet, operation, &authority)?
+            self.retained_exposure_with_snapshot(wallet, operation, &authority, snapshot)?
         };
         if partial_seal && !partial_seal_exposure_allowed(initial_observed, &exposure) {
             return Err(WalletError::RecoveryGuarded);
@@ -4623,11 +4671,11 @@ impl PndrOwnerServices {
         let _ = exposure;
         #[cfg(test)]
         eprintln!("PNDR_RETAINED_PREPARE archive-protection");
-        snapshot.check(if partial_seal {
-            ProtectionSnapshot::capture_partial_seal(wallet, command)?
+        if partial_seal {
+            snapshot.check(ProtectionSnapshot::capture_partial_seal(wallet, command)?)?;
         } else {
-            ProtectionSnapshot::capture(wallet, command)?
-        })?;
+            snapshot.check_current(wallet, command)?;
+        }
         Ok((authority, snapshot, initial_observed))
     }
 

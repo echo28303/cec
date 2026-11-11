@@ -800,6 +800,19 @@ fn checked_operational_effect_lease(
     }
     Ok(next)
 }
+fn operational_effect_lease_key(
+    clock: &cec_core::pndr_swaps_s08_extension::VerifiedOperationalClock,
+) -> Result<&'static [u8], StoreError> {
+    match clock
+        .effect_lease()
+        .ok_or(StoreError::Integrity)?
+        .run_ordinal
+    {
+        2 => Ok(b"swaps-s08-operational-effect-lease-2"),
+        3 => Ok(b"swaps-s08-operational-effect-lease-3"),
+        _ => Err(StoreError::Integrity),
+    }
+}
 impl State {
     /// A verified, durable terminal Stage closes financial signing while H is
     /// completed. Only the activated ledger claims that H has committed.
@@ -1063,12 +1076,9 @@ impl State {
                     *selection,
                     self.operational_checkpoint()?,
                 )?;
+                let key = operational_effect_lease_key(&next)?;
                 self.operational_clock = Some(next);
-                records.push(Record::new(
-                    "meta",
-                    b"swaps-s08-operational-effect-lease-2",
-                    event.encode()?,
-                ));
+                records.push(Record::new("meta", key, event.encode()?));
             }
             Event::OperationalExtension {
                 permit,
@@ -4034,6 +4044,275 @@ mod operational_copy_tests {
         assert_eq!(hash_file(&journal, Some(prefix_length)), prefix);
     }
     #[test]
+    #[ignore = "one explicitly selected closed-node COPY; full DATA replay, no writer or repair"]
+    fn s08_closed_copy_read_only_replay_timing() {
+        use std::{collections::BTreeSet, panic::AssertUnwindSafe, time::Instant};
+
+        const COPY: &str = "/media/echo/WD4TB1/privacy_coin/cec_subagents/swaps-s01-source/.local/CEC-SWAPS/S08/build/c2r/operational-extension/read-only-replay-fixture";
+        type FileImage = (u64, u64, u64, i64, i64, i64, i64, u32, u32, u32, u64);
+        fn census(path: &Path, root: &Path, uid: u32, out: &mut BTreeMap<PathBuf, FileImage>) {
+            let m = fs::symlink_metadata(path).unwrap();
+            assert!(!m.file_type().is_symlink());
+            assert!(m.is_file() || m.is_dir());
+            assert_eq!(m.uid(), uid);
+            assert_eq!(m.mode() & 0o077, 0, "fixture must be owner-only");
+            if m.is_file() {
+                assert_eq!(m.nlink(), 1, "fixture must not share original file inodes");
+            }
+            assert!(out.len() < 4096, "bounded single-node fixture required");
+            out.insert(
+                path.strip_prefix(root).unwrap().to_owned(),
+                (
+                    m.dev(),
+                    m.ino(),
+                    m.len(),
+                    m.mtime(),
+                    m.mtime_nsec(),
+                    m.ctime(),
+                    m.ctime_nsec(),
+                    m.mode(),
+                    m.uid(),
+                    m.gid(),
+                    m.nlink(),
+                ),
+            );
+            if m.is_dir() {
+                for entry in fs::read_dir(path).unwrap() {
+                    census(&entry.unwrap().path(), root, uid, out);
+                }
+            }
+        }
+
+        let total = Instant::now();
+        let selected = PathBuf::from(
+            std::env::var_os("CEC_S08_REPLAY_FIXTURE").expect("explicit closed-copy opt-in required"),
+        );
+        assert_eq!(selected, PathBuf::from(COPY));
+        let copy = selected.canonicalize().unwrap();
+        assert_eq!(copy, selected, "fixture aliases are forbidden");
+        assert!(!copy.starts_with(extension::RUN_ROOT));
+        check_private(&copy, true).unwrap();
+        let uid = fs::symlink_metadata(&copy).unwrap().uid();
+        let mut before = BTreeMap::new();
+        census(&copy, &copy, uid, &mut before);
+        let names = |path: &Path| {
+            fs::read_dir(path)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name())
+                .collect::<BTreeSet<_>>()
+        };
+        assert_eq!(
+            names(&copy),
+            [
+                "fixture.json",
+                "app-state.json",
+                "engine-genesis.json",
+                "pndr-local-authorization.json",
+                "identity",
+                "cec-data"
+            ]
+            .into_iter()
+            .map(std::ffi::OsString::from)
+            .collect()
+        );
+        assert_eq!(
+            names(&copy.join("identity")),
+            [std::ffi::OsString::from("cec-continuity.bin")].into()
+        );
+        let metadata_path = copy.join("fixture.json");
+        assert!(fs::metadata(&metadata_path).unwrap().len() <= 16 * 1024);
+        let metadata: serde_json::Value =
+            serde_json::from_slice(&fs::read(metadata_path).unwrap()).unwrap();
+        assert_eq!(
+            metadata
+                .as_object()
+                .unwrap()
+                .keys()
+                .map(String::as_str)
+                .collect::<BTreeSet<_>>(),
+            [
+                "schema",
+                "scope",
+                "source_root",
+                "source_node",
+                "original_services_stopped",
+                "expected_height",
+                "expected_state_hash_hex",
+                "expected_guard_public_key_hex",
+                "expected_guard_sequence",
+                "expected_guard_hash_hex"
+            ]
+            .into()
+        );
+        assert_eq!(
+            metadata["schema"],
+            "cec-swaps-s08-read-only-replay-fixture-v1"
+        );
+        assert_eq!(metadata["scope"], "COPIED_CLOSED_NODE_DATA_ONLY");
+        assert_eq!(metadata["source_root"], extension::RUN_ROOT);
+        assert_eq!(metadata["source_node"], "v000");
+        assert_eq!(metadata["original_services_stopped"], true);
+        let id = |field: &str| -> Id {
+            let value: Id = hex::decode(metadata[field].as_str().unwrap())
+                .unwrap()
+                .try_into()
+                .unwrap();
+            assert_ne!(value, [0; 32]);
+            value
+        };
+        let expected_height = metadata["expected_height"].as_u64().unwrap();
+        let expected_state = id("expected_state_hash_hex");
+        let expected_key = id("expected_guard_public_key_hex");
+        let expected_sequence = metadata["expected_guard_sequence"].as_u64().unwrap();
+        let expected_hash = id("expected_guard_hash_hex");
+        assert!(
+            (extension::ACTIVATION_HEIGHT..=extension::MAX_NATIVE_HEIGHT).contains(&expected_height)
+        );
+        assert!(expected_sequence > 0);
+        let mut guard_seconds = 0.0;
+        let mut database_seconds = 0.0;
+        let mut replay_seconds = 0.0;
+        let mut setup_seconds = 0.0;
+        let mut batches = 0usize;
+        let mut verified = false;
+        let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
+            let permit =
+                VerifiedOperationalExtension::verify(&extension::approved_permit_bytes().unwrap())
+                    .unwrap();
+            let initial = genesis(&copy, &permit)
+                .with_operational_extension(permit)
+                .unwrap();
+            let resources = WriterResourceLimits {
+                max_journal_bytes: extension::JOURNAL_MAX_BYTES,
+                ..Default::default()
+            };
+            resources.check().unwrap();
+            let mut crypto = NativeCrypto::new();
+            crypto
+                .configure_verification(resources.proof_workers, resources.queued_verifications)
+                .unwrap();
+            setup_seconds = total.elapsed().as_secs_f64();
+            let guard_started = Instant::now();
+            let declined = Guard::open_checked(&copy.join("identity/cec-continuity.bin"), |guard| {
+                guard_seconds = guard_started.elapsed().as_secs_f64();
+                assert!(guard.pending.is_none(), "pending recovery is forbidden");
+                // The checked parser can expose a truncated final frame to its
+                // callback. Require the exact complete header + prepare/commit
+                // frame sizes before accepting any DATA; never repair that tail.
+                let complete_length = guard
+                    .batches
+                    .iter()
+                    .try_fold(80u64, |length, batch| {
+                        length
+                            .checked_add(batch.records.encoded_len())?
+                            .checked_add(190)
+                    })
+                    .unwrap();
+                assert_eq!(guard.len()?, complete_length, "torn or trailing guard DATA");
+                assert_eq!(guard.public_key, expected_key);
+                assert_eq!(guard.committed_seq, expected_sequence);
+                assert_eq!(guard.committed_hash, expected_hash);
+                let mut state = State::new(initial, guard.public_key, guard.nonce)?;
+                check_initialization(guard, &state, &crypto)?;
+
+                let database_started = Instant::now();
+                let diagnostics = copy.with_file_name(format!(
+                    "read-only-replay-diagnostics-{}-{}",
+                    std::process::id(),
+                    SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .unwrap()
+                        .as_nanos()
+                ));
+                let database =
+                    crate::ForensicStore::open_existing(&copy.join("cec-data"), &diagnostics)?;
+                let mut expected = expected_image(&guard.batches)?;
+                for (index, family) in crate::COLUMN_FAMILIES.iter().enumerate() {
+                    let index = u8::try_from(index).unwrap();
+                    let range = expected.range((index, Vec::new())..(index + 1, Vec::new()));
+                    let (rows, bytes) =
+                        range.fold((0usize, 0usize), |(rows, bytes), ((_, key), value)| {
+                            (
+                                rows.checked_add(1).unwrap(),
+                                bytes
+                                    .checked_add(key.len())
+                                    .unwrap()
+                                    .checked_add(value.len())
+                                    .unwrap(),
+                            )
+                        });
+                    // Keep the existing bounded forensic reader. Unexpected
+                    // rows/bytes and every native iterator error must refuse.
+                    for (key, value) in database.rows(family, rows, bytes)? {
+                        assert!(
+                            expected
+                                .remove(&(index, key))
+                                .is_some_and(|want| want == value),
+                            "database differs from authenticated guard records"
+                        );
+                    }
+                }
+                assert!(
+                    expected.is_empty(),
+                    "database is missing guard-derived records"
+                );
+                assert!(database.rows("default", 0, 0)?.is_empty());
+                drop(database);
+                database_seconds = database_started.elapsed().as_secs_f64();
+
+                let replay_started = Instant::now();
+                let mut publications = PublicationIndex::default();
+                for (index, batch) in guard.batches.iter().enumerate() {
+                    let event = batch_event(batch)?;
+                    let (records, _) = state.apply(&crypto, &event, batch.seq, None, None)?;
+                    assert!(
+                        records.records() == batch.records.records(),
+                        "ordinary replay record mismatch at sequence {}",
+                        batch.seq
+                    );
+                    publications.insert(index, batch, &event)?;
+                }
+                check_journal_headroom(
+                    guard.len()?,
+                    state.financial.credit,
+                    resources.max_journal_bytes,
+                )?;
+                assert_eq!(state.ledger.height(), expected_height);
+                assert_eq!(state.ledger.state_hash(), expected_state);
+                replay_seconds = replay_started.elapsed().as_secs_f64();
+                batches = guard.batches.len();
+                verified = true;
+                // open_checked's documented callback runs before tail repair
+                // or returning a writable Guard. Always decline that capability,
+                // including after success; no key, writer or signer is created.
+                Err::<(), _>(StoreError::FastPathDisabled)
+            });
+            assert!(verified, "complete DATA verification did not finish");
+            assert!(matches!(declined, Err(StoreError::FastPathDisabled)));
+        }));
+        let mut after = BTreeMap::new();
+        census(&copy, &copy, uid, &mut after);
+        assert_eq!(before, after, "fixture files or metadata changed");
+        if let Err(error) = result {
+            std::panic::resume_unwind(error);
+        }
+        let total_seconds = total.elapsed().as_secs_f64();
+        eprintln!(
+            "S08_READ_ONLY_REPLAY {}",
+            serde_json::json!({
+                "scope":"ONE_CLOSED_NODE_COPY_DATA_ONLY", "correctness":"PASS",
+                "performance_target_seconds":60, "performance_target_met":total_seconds < 60.0,
+                "total_seconds":total_seconds, "setup_seconds":setup_seconds,
+                "guard_seconds":guard_seconds, "database_seconds":database_seconds,
+                "replay_seconds":replay_seconds, "height":expected_height, "batches":batches,
+                "fixture_unchanged":true, "writer_opened":false, "repair_permitted":false,
+                "new_signatures":0, "new_proofs":0, "new_native_blocks":0,
+                "test_reference_equivalence":true, "filesystem_cache":"UNCONTROLLED"
+            })
+        );
+    }
+
+    #[test]
     #[ignore = "explicit stopped r2 history COPY, about 5GiB disk plus complete replay twice; never signs"]
     fn s08_actual_stopped_anchor_unsigned_activation_reopen_copy() {
         let selected = std::env::var_os("CEC_S08_OPERATIONAL_COPY_ROOT")
@@ -4147,6 +4426,47 @@ mod operational_effect_lease_tests {
             .is_err()
         );
 
+        let selection3 = [46; 32];
+        let mut third = serde_json::from_slice::<serde_json::Value>(&raw).unwrap();
+        third["schema"] = ext::CLOCK_RUN3_SCHEMA.into();
+        third["selection_sha256"] = hex::encode(selection3).into();
+        third["run_ordinal"] = 3.into();
+        third["predecessor_clock_sha256"] = hex::encode(next.clock_sha256()).into();
+        third["checkpoint_height"] = ext::RUN3_CHECKPOINT_HEIGHT.into();
+        third["checkpoint_block_hash_hex"] = ext::RUN3_CHECKPOINT_BLOCK_HEX.into();
+        third["checkpoint_state_hash_hex"] = ext::RUN3_CHECKPOINT_STATE_HEX.into();
+        third["started_monotonic_ns"] = 3.into();
+        third["action_deadline_monotonic_ns"] = 10_200_000_000_003u64.into();
+        third["deadline_monotonic_ns"] = 10_800_000_000_003u64.into();
+        third["start_unix"] = 3.into();
+        third["action_deadline_unix"] = 10203.into();
+        third["deadline_unix"] = 10803.into();
+        let checkpoint3 = OperationalCheckpoint {
+            height: ext::RUN3_CHECKPOINT_HEIGHT,
+            block_hash: fixed_id(ext::RUN3_CHECKPOINT_BLOCK_HEX),
+            state_hash: fixed_id(ext::RUN3_CHECKPOINT_STATE_HEX),
+        };
+        let raw3 = cj::encode(&third).unwrap();
+        let run3 = checked_operational_effect_lease(&permit, &next, &raw3, selection3, checkpoint3)
+            .unwrap();
+        assert!(run3.check_live(&permit).is_err());
+        assert!(
+            checked_operational_effect_lease(&permit, &old, &raw3, selection3, checkpoint3)
+                .is_err()
+        );
+        assert!(
+            checked_operational_effect_lease(&permit, &next, &raw3, selection3, checkpoint)
+                .is_err()
+        );
+        assert!(
+            checked_operational_effect_lease(&permit, &run3, &raw3, selection3, checkpoint3)
+                .is_err()
+        );
+        assert_ne!(
+            operational_effect_lease_key(&next).unwrap(),
+            operational_effect_lease_key(&run3).unwrap()
+        );
+
         let mut random = [0; 16];
         rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut random);
         let root = std::env::temp_dir().join(format!(
@@ -4196,22 +4516,46 @@ mod operational_effect_lease_tests {
             &mut guard,
             vec![
                 Record::new("meta", codec::event_key(2), event.encode().unwrap()),
-                Record::new("meta", b"effect-lease-2", raw.clone()),
+                Record::new(
+                    "meta",
+                    operational_effect_lease_key(&next).unwrap(),
+                    raw.clone(),
+                ),
+            ],
+        );
+        let prefix2 = fs::read(&guard_path).unwrap();
+        let event3 = Event::OperationalEffectLease {
+            permit_identity: permit.identity(),
+            selection: selection3,
+            clock: raw3.clone(),
+        };
+        persist(
+            &mut store,
+            &mut guard,
+            vec![
+                Record::new("meta", codec::event_key(3), event3.encode().unwrap()),
+                Record::new(
+                    "meta",
+                    operational_effect_lease_key(&run3).unwrap(),
+                    raw3.clone(),
+                ),
             ],
         );
         let current_hash = guard.committed_hash;
-        assert!(fs::read(&guard_path).unwrap().starts_with(&prefix));
+        assert!(fs::read(&guard_path).unwrap().starts_with(&prefix2));
+        assert!(prefix2.starts_with(&prefix));
         drop(guard);
         drop(store);
         let (guard, ()) = Guard::open_checked(&guard_path, |g| {
-            if g.public_key != public || g.committed_seq != 2 || g.committed_hash != current_hash {
+            if g.public_key != public || g.committed_seq != 3 || g.committed_hash != current_hash {
                 return Err(StoreError::Integrity);
             }
             Ok(())
         })
         .unwrap();
         let store = Store::open_existing(&root.join("database")).unwrap();
-        assert!(batch_event(guard.batches.last().unwrap()).unwrap() == event);
+        assert!(batch_event(&guard.batches[1]).unwrap() == event);
+        assert!(batch_event(guard.batches.last().unwrap()).unwrap() == event3);
         assert_eq!(store.get("meta", b"base-clock").unwrap().unwrap(), old_raw);
         assert_eq!(
             store.get("meta", b"ledger").unwrap().unwrap(),
@@ -4222,7 +4566,10 @@ mod operational_effect_lease_tests {
             31u64.to_le_bytes()
         );
         assert_eq!(store.get("meta", b"handover-count").unwrap().unwrap(), [8]);
-        let retained = store.get("meta", b"effect-lease-2").unwrap().unwrap();
+        let retained = store
+            .get("meta", operational_effect_lease_key(&next).unwrap())
+            .unwrap()
+            .unwrap();
         assert_eq!(
             checked_operational_effect_lease(&permit, &old, &retained, selection, checkpoint)
                 .unwrap(),
@@ -4232,6 +4579,17 @@ mod operational_effect_lease_tests {
             <[u8; 32]>::from(Sha256::digest(&retained)),
             next.clock_sha256()
         );
+        let retained3 = store
+            .get("meta", operational_effect_lease_key(&run3).unwrap())
+            .unwrap()
+            .unwrap();
+        assert_eq!(retained3, raw3);
+        assert_eq!(
+            checked_operational_effect_lease(&permit, &next, &retained3, selection3, checkpoint3)
+                .unwrap(),
+            run3
+        );
+        assert!(run3.check_live(&permit).is_err());
         drop(store);
         drop(guard);
         drop(identity);

@@ -347,6 +347,10 @@ pub(crate) struct MonitorData {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub operational_effect_lease:
         Option<crate::wallet_store::pndr_workflow_store::OperationalEffectLease>,
+    /// Run 2 remains in its original field, including in recovery snapshots.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operational_effect_lease_run3:
+        Option<crate::wallet_store::pndr_workflow_store::OperationalEffectLease>,
     pub mode: Mode,
     pub ticks: u32,
     pub next_due_unix: u64,
@@ -378,6 +382,7 @@ impl MonitorData {
             retained_completion: None,
             operational_completion: None,
             operational_effect_lease: None,
+            operational_effect_lease_run3: None,
             mode: Mode::Enabled,
             ticks: 0,
             last_check_unix: None,
@@ -458,19 +463,34 @@ impl MonitorData {
             )?;
         }
         if let Some(lease) = &self.operational_effect_lease {
+            if lease.run_ordinal != 2 {
+                return Err(WalletError::History);
+            }
             lease.check_base(
                 self.operational_completion
                     .as_ref()
                     .ok_or(WalletError::History)?,
             )?;
         }
+        if let Some(lease) = &self.operational_effect_lease_run3 {
+            lease.check_previous(
+                self.operational_completion
+                    .as_ref()
+                    .ok_or(WalletError::History)?,
+                self.operational_effect_lease.as_ref(),
+            )?;
+        }
         let bounds = self.action_bounds();
         // A time-only overlay preserves the actual prior recovery progress;
         // those authenticated timestamps do not become new action authority.
         let prior_operational = self
-            .operational_effect_lease
-            .as_ref()
+            .effect_lease()
             .and(self.operational_completion.as_ref())
+            .map(|row| &row.completion);
+        let prior_lease = self
+            .operational_effect_lease_run3
+            .as_ref()
+            .and(self.operational_effect_lease.as_ref())
             .map(|row| &row.completion);
         let prior_recovery = self
             .retained_completion
@@ -495,6 +515,10 @@ impl MonitorData {
                 && prior_operational.is_none_or(|grant| {
                     self.next_due_unix < grant.bounds.start_unix
                         || self.next_due_unix > grant.bounds.deadline_unix
+                })
+                && prior_lease.is_none_or(|grant| {
+                    self.next_due_unix < grant.bounds.start_unix
+                        || self.next_due_unix > grant.bounds.deadline_unix
                 }))
             || self.last_check_unix.is_some_and(|t| {
                 (t < self.policy.bounds.start_unix || t >= self.policy.bounds.deadline_unix)
@@ -506,6 +530,9 @@ impl MonitorData {
                         t < grant.bounds.start_unix || t >= grant.bounds.deadline_unix
                     })
                     && prior_operational.is_none_or(|grant| {
+                        t < grant.bounds.start_unix || t >= grant.bounds.deadline_unix
+                    })
+                    && prior_lease.is_none_or(|grant| {
                         t < grant.bounds.start_unix || t >= grant.bounds.deadline_unix
                     })
             })
@@ -526,6 +553,7 @@ impl MonitorData {
             && self.retained_completion == other.retained_completion
             && self.operational_completion == other.operational_completion
             && self.operational_effect_lease == other.operational_effect_lease
+            && self.operational_effect_lease_run3 == other.operational_effect_lease_run3
     }
     pub(crate) fn check_original_operation(
         &self,
@@ -560,9 +588,15 @@ impl MonitorData {
             &[&serde_json::to_vec(self).map_err(|_| WalletError::Artifact)?],
         ))
     }
-    pub(crate) fn action_bounds(&self) -> &Bounds {
-        self.operational_effect_lease
+    pub(crate) fn effect_lease(
+        &self,
+    ) -> Option<&crate::wallet_store::pndr_workflow_store::OperationalEffectLease> {
+        self.operational_effect_lease_run3
             .as_ref()
+            .or(self.operational_effect_lease.as_ref())
+    }
+    pub(crate) fn action_bounds(&self) -> &Bounds {
+        self.effect_lease()
             .map(|row| &row.completion.bounds)
             .or_else(|| {
                 self.operational_completion
@@ -576,7 +610,7 @@ impl MonitorData {
             .unwrap_or(&self.policy.bounds)
     }
     pub(crate) fn local_action_remaining(&self) -> Option<std::time::Duration> {
-        if let Some(row) = &self.operational_effect_lease {
+        if let Some(row) = self.effect_lease() {
             return row.completion.local_remaining();
         }
         if let Some(row) = &self.operational_completion {

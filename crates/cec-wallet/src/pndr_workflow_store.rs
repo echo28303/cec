@@ -37,6 +37,7 @@ pub(crate) const OPERATIONAL_BASE_PIN_SHA256: &str =
 pub(crate) const OPERATIONAL_BASE_QUERY_SHA256: &str =
     "2cb5d0a893deafa36b04f964db150164cf7aa262e4571f343a4b9fcd3a451008";
 const SWAP_OPERATIONAL_EFFECT_LEASE: &[u8] = b"p/swap-operational-effect-lease-run2/";
+const SWAP_OPERATIONAL_EFFECT_LEASE_RUN3: &[u8] = b"p/swap-operational-effect-lease-run3/";
 const SWAP_OPERATIONAL_COMPLETION: &[u8] = b"p/swap-operational-claim-completion/";
 const SWAP_PROTECTED_RELEASE_COMPLETION: &[u8] = b"p/swap-protected-release-completion/";
 const SWAP_PROTECTED_READINESS_COMPLETION: &[u8] = b"p/swap-protected-readiness-completion/";
@@ -660,8 +661,8 @@ impl OperationalClaimCompletion {
         Ok(())
     }
 }
-/// Run2 changes only the effect interval of an already installed operational
-/// completion. The original row, proof, candidate and consumption slot remain.
+/// An exact run changes only the effect interval of the original completion.
+/// Run 3 is appended separately; an observed Run 2 row is never replaced.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct OperationalEffectLease {
@@ -674,23 +675,40 @@ pub(crate) struct OperationalEffectLease {
     pub predecessor_clock_sha256: Id,
     pub master_authorization_sha256: Id,
     pub run_ordinal: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub predecessor_effect_lease_digest: Option<Id>,
     pub completion: crate::swap_monitor::CompletionGrant,
 }
 impl OperationalEffectLease {
     pub(crate) fn digest(&self) -> Result<Id> {
+        let domain: &[u8] = match self.run_ordinal {
+            2 => b"CEC/SWAP/operational-effect-lease-run2/v1",
+            3 => b"CEC/SWAP/operational-effect-lease-run3/v1",
+            _ => return Err(WalletError::History),
+        };
         Ok(cec_nam::digest(
-            b"CEC/SWAP/operational-effect-lease-run2/v1",
+            domain,
             &[&serde_json::to_vec(self).map_err(|_| WalletError::Artifact)?],
         ))
     }
     pub(crate) fn check_base(&self, base: &OperationalClaimCompletion) -> Result<()> {
+        let predecessor_matches = match self.run_ordinal {
+            2 => {
+                self.predecessor_clock_sha256 == base.completion.supplement
+                    && self.predecessor_effect_lease_digest.is_none()
+            }
+            3 => {
+                hex::encode(self.predecessor_clock_sha256)
+                    == cec_core::pndr_swaps_s08_extension::RUN3_PREDECESSOR_CLOCK_SHA256
+            }
+            _ => false,
+        };
         if self.native_command != base.native_command
             || self.base_operational_completion_digest != base.digest()?
             || self.operational_extension_identity != base.operational_extension_identity
-            || self.predecessor_clock_sha256 != base.completion.supplement
+            || !predecessor_matches
             || hex::encode(self.master_authorization_sha256)
                 != "6238f3002190fa2006536d3a7564e21f0b50c131b7ea62a70ab1eff5fc9d2da9"
-            || self.run_ordinal != 2
             || hex::encode(self.base_pin_sha256) != OPERATIONAL_BASE_PIN_SHA256
             || hex::encode(self.base_query_sha256) != OPERATIONAL_BASE_QUERY_SHA256
             || self.execution_selection_sha256 == [0; 32]
@@ -699,6 +717,41 @@ impl OperationalEffectLease {
             return Err(WalletError::History);
         }
         self.completion.check_retained_successor(&base.completion)
+    }
+    /// A missing old row is DATA observed under the same selected snapshot.
+    /// Its later appearance, disappearance or replacement invalidates Run 3.
+    pub(crate) fn check_previous(
+        &self,
+        base: &OperationalClaimCompletion,
+        previous: Option<&Self>,
+    ) -> Result<()> {
+        self.check_base(base)?;
+        if self.run_ordinal != 3
+            || self.predecessor_effect_lease_digest != previous.map(Self::digest).transpose()?
+        {
+            return Err(WalletError::History);
+        }
+        if let Some(previous) = previous {
+            previous.check_base(base)?;
+            if previous.run_ordinal != 2
+                || previous.completion.supplement != self.predecessor_clock_sha256
+            {
+                return Err(WalletError::History);
+            }
+            self.completion
+                .check_retained_successor(&previous.completion)?;
+        }
+        Ok(())
+    }
+    fn storage_key(&self) -> Result<Vec<u8>> {
+        Ok(key(
+            match self.run_ordinal {
+                2 => SWAP_OPERATIONAL_EFFECT_LEASE,
+                3 => SWAP_OPERATIONAL_EFFECT_LEASE_RUN3,
+                _ => return Err(WalletError::History),
+            },
+            &self.native_command,
+        ))
     }
     pub(crate) fn check_clock(
         &self,
@@ -728,6 +781,7 @@ pub(crate) struct RetainedSwapReconciliationData {
     pub handover: Option<ProtectedHandoverCompletion>,
     pub operational_completion: Option<OperationalClaimCompletion>,
     pub operational_effect_lease: Option<OperationalEffectLease>,
+    pub operational_effect_lease_run3: Option<OperationalEffectLease>,
     pub operation: WorkflowOperation,
     pub request: super::pndr_send_store::SendRequestData,
     pub intent: IntentData,
@@ -1704,6 +1758,11 @@ impl WalletStore {
             self.swap_operational_completion_rows(&native, handover.as_ref(), retained.as_ref())?;
         let operational_effect_lease =
             self.swap_operational_effect_lease_rows(&native, operational_completion.as_ref())?;
+        let operational_effect_lease_run3 = self.swap_operational_effect_lease_run3_rows(
+            &native,
+            operational_completion.as_ref(),
+            operational_effect_lease.as_ref(),
+        )?;
         let operation = self
             .pndr_workflow_operation(&command)?
             .ok_or(WalletError::History)?;
@@ -1732,6 +1791,7 @@ impl WalletStore {
             handover,
             operational_completion,
             operational_effect_lease,
+            operational_effect_lease_run3,
             operation,
             request,
             intent,
@@ -2390,6 +2450,7 @@ impl WalletStore {
     ) -> Result<(
         Option<OperationalClaimCompletion>,
         Option<OperationalEffectLease>,
+        Option<OperationalEffectLease>,
     )> {
         self.ensure_committed()?;
         if !self.synchronizing()
@@ -2404,7 +2465,9 @@ impl WalletStore {
         }
         let base = self.swap_operational_completion_rows(native, None, None)?;
         let lease = self.swap_operational_effect_lease_rows(native, base.as_ref())?;
-        Ok((base, lease))
+        let run3 =
+            self.swap_operational_effect_lease_run3_rows(native, base.as_ref(), lease.as_ref())?;
+        Ok((base, lease, run3))
     }
     pub(crate) fn pndr_swap_operational_effect_lease(
         &mut self,
@@ -2412,6 +2475,13 @@ impl WalletStore {
     ) -> Result<Option<OperationalEffectLease>> {
         self.pndr_swap_operational_effect_data(native)
             .map(|row| row.1)
+    }
+    pub(crate) fn pndr_swap_operational_effect_lease_run3(
+        &mut self,
+        native: &Id,
+    ) -> Result<Option<OperationalEffectLease>> {
+        self.pndr_swap_operational_effect_data(native)
+            .map(|row| row.2)
     }
     fn swap_operational_effect_lease_rows(
         &mut self,
@@ -2428,10 +2498,27 @@ impl WalletStore {
                     .swap_operational_completion_rows(native, None, None)?
                     .ok_or(WalletError::History)?,
             };
-            if row.native_command != *native {
+            if row.native_command != *native || row.run_ordinal != 2 {
                 return Err(WalletError::History);
             }
             row.check_base(&base)?;
+        }
+        Ok(row)
+    }
+    fn swap_operational_effect_lease_run3_rows(
+        &mut self,
+        native: &Id,
+        base: Option<&OperationalClaimCompletion>,
+        previous: Option<&OperationalEffectLease>,
+    ) -> Result<Option<OperationalEffectLease>> {
+        self.ensure_committed()?;
+        let row: Option<OperationalEffectLease> =
+            self.optional(&key(SWAP_OPERATIONAL_EFFECT_LEASE_RUN3, native))?;
+        if let Some(row) = &row {
+            if row.native_command != *native {
+                return Err(WalletError::History);
+            }
+            row.check_previous(base.ok_or(WalletError::History)?, previous)?;
         }
         Ok(row)
     }
@@ -2442,17 +2529,17 @@ impl WalletStore {
         permit: &cec_core::pndr_swaps_s08_extension::VerifiedOperationalExtension,
         clock: &cec_core::pndr_swaps_s08_extension::VerifiedOperationalClock,
     ) -> Result<bool> {
-        let base = self
-            .pndr_swap_operational_completion(&row.native_command)?
-            .ok_or(WalletError::History)?;
-        row.check_base(&base)?;
+        let (base, previous, installed) =
+            self.pndr_swap_operational_effect_data(&row.native_command)?;
+        let base = base.ok_or(WalletError::History)?;
+        row.check_previous(&base, previous.as_ref())?;
         row.check_clock(clock)?;
         clock
             .check_live(permit)
             .map_err(|_| WalletError::RecoveryGuarded)?;
         self.check_operational_completion_with_grant(&base, &row.completion, view, permit)?;
         check_unused_operational_marker()?;
-        if let Some(old) = self.pndr_swap_operational_effect_lease(&row.native_command)? {
+        if let Some(old) = installed {
             return if old == row {
                 Ok(false)
             } else {
@@ -2460,10 +2547,7 @@ impl WalletStore {
             };
         }
         let mut batch = self.batch();
-        batch.retained(
-            key(SWAP_OPERATIONAL_EFFECT_LEASE, &row.native_command),
-            &row,
-        )?;
+        batch.retained(row.storage_key()?, &row)?;
         self.check_native_writable()?;
         self.check_joint_selection(view.selection_hash())?;
         check_unused_operational_marker()?;
@@ -2487,7 +2571,7 @@ impl WalletStore {
             return Err(WalletError::PersistenceUncertain);
         }
         if self
-            .pndr_swap_operational_effect_lease(&row.native_command)?
+            .pndr_swap_operational_effect_lease_run3(&row.native_command)?
             .as_ref()
             != Some(&row)
         {
@@ -2728,6 +2812,11 @@ impl WalletStore {
         ));
         let lease =
             self.swap_operational_effect_lease_rows(&old.native_command, operational.as_ref())?;
+        let run3 = self.swap_operational_effect_lease_run3_rows(
+            &old.native_command,
+            operational.as_ref(),
+            lease.as_ref(),
+        )?;
         if old
             .operational_effect_lease
             .as_ref()
@@ -2735,7 +2824,15 @@ impl WalletStore {
         {
             return Err(WalletError::History);
         }
+        if old
+            .operational_effect_lease_run3
+            .as_ref()
+            .is_some_and(|old| run3.as_ref() != Some(old))
+        {
+            return Err(WalletError::History);
+        }
         row.operational_effect_lease = lease;
+        row.operational_effect_lease_run3 = run3;
         row.operational_completion = operational;
         row.check(&self.swap_trade(&row.trade)?)?;
         Ok(row)
@@ -2881,24 +2978,27 @@ impl WalletStore {
                 return Err(WalletError::History);
             }
         }
-        let leases = self.engine.prefix(
-            SWAP_OPERATIONAL_EFFECT_LEASE,
-            None,
-            65,
-            indexed_store::MAX_PAGE_BYTES,
-        )?;
-        if leases.next.is_some() || leases.rows.len() > 64 {
-            return Err(WalletError::History);
-        }
-        for (k, raw) in leases.rows {
-            let row: OperationalEffectLease = decode(&raw)?;
-            if k != key(SWAP_OPERATIONAL_EFFECT_LEASE, &row.native_command)
-                || self
-                    .pndr_swap_operational_effect_lease(&row.native_command)?
-                    .as_ref()
-                    != Some(&row)
-            {
+        for (prefix, ordinal) in [
+            (SWAP_OPERATIONAL_EFFECT_LEASE, 2),
+            (SWAP_OPERATIONAL_EFFECT_LEASE_RUN3, 3),
+        ] {
+            let leases = self
+                .engine
+                .prefix(prefix, None, 65, indexed_store::MAX_PAGE_BYTES)?;
+            if leases.next.is_some() || leases.rows.len() > 64 {
                 return Err(WalletError::History);
+            }
+            for (k, raw) in leases.rows {
+                let row: OperationalEffectLease = decode(&raw)?;
+                let (_, old, current) =
+                    self.pndr_swap_operational_effect_data(&row.native_command)?;
+                let expected = if ordinal == 2 { old } else { current };
+                if row.run_ordinal != ordinal
+                    || k != row.storage_key()?
+                    || expected.as_ref() != Some(&row)
+                {
+                    return Err(WalletError::History);
+                }
             }
         }
         Ok(())
@@ -5039,21 +5139,27 @@ pub(crate) fn swap_operational_effect_data(
 ) -> Result<(
     Option<OperationalClaimCompletion>,
     Option<OperationalEffectLease>,
+    Option<OperationalEffectLease>,
 )> {
     let mut data = crate::wallet_store::pndr_recovery::retained_projection_store(reader)?;
     data.check_workflow_audit_context(context)?;
     let base = data.swap_operational_completion_rows(native, None, None)?;
     let lease = data.swap_operational_effect_lease_rows(native, base.as_ref())?;
+    let run3 =
+        data.swap_operational_effect_lease_run3_rows(native, base.as_ref(), lease.as_ref())?;
     if base
         .as_ref()
         .is_some_and(|r| r.completion.authority.wallet != wallet)
         || lease
             .as_ref()
             .is_some_and(|r| r.completion.authority.wallet != wallet)
+        || run3
+            .as_ref()
+            .is_some_and(|r| r.completion.authority.wallet != wallet)
     {
         return Err(WalletError::History);
     }
-    Ok((base, lease))
+    Ok((base, lease, run3))
 }
 fn check_unused_operational_marker() -> Result<()> {
     let path = std::path::Path::new(cec_core::pndr_swaps_s08_binding::RESTORED_OWNER_ROOT)
@@ -5248,6 +5354,7 @@ pub(crate) mod tests {
             .try_into()
             .unwrap(),
             run_ordinal: 2,
+            predecessor_effect_lease_digest: None,
             completion,
         };
         lease.check_base(&base).unwrap();
@@ -5333,6 +5440,7 @@ pub(crate) mod tests {
                 .try_into()
                 .unwrap(),
             run_ordinal: 2,
+            predecessor_effect_lease_digest: None,
             completion,
         };
         lease.check_base(&base).unwrap();
@@ -5347,6 +5455,106 @@ pub(crate) mod tests {
         assert!(crossed.check_clock(&clock).is_err());
         crossed = lease.clone();
         crossed.predecessor_clock_sha256[0] ^= 1;
+        assert!(crossed.check_clock(&clock).is_err());
+    }
+    #[test]
+    fn operational_run3_lease_preserves_run2_presence_bytes_and_refusals() {
+        use cec_core::pndr_swaps_s08_extension::*;
+        let (permit, _, base) = operational_completion_data();
+        let id = |raw: &str| -> Id { hex::decode(raw).unwrap().try_into().unwrap() };
+        let mut previous = OperationalEffectLease {
+            native_command: base.native_command,
+            base_operational_completion_digest: base.digest().unwrap(),
+            base_pin_sha256: id(OPERATIONAL_BASE_PIN_SHA256),
+            base_query_sha256: id(OPERATIONAL_BASE_QUERY_SHA256),
+            operational_extension_identity: permit.identity(),
+            execution_selection_sha256: [24; 32],
+            predecessor_clock_sha256: base.completion.supplement,
+            master_authorization_sha256: id(EFFECT_MASTER_SHA256),
+            run_ordinal: 2,
+            predecessor_effect_lease_digest: None,
+            completion: base.completion.clone(),
+        };
+        previous.completion.supplement = id(RUN3_PREDECESSOR_CLOCK_SHA256);
+        previous.completion.started_monotonic_ns += 10;
+        previous.completion.action_deadline_monotonic_ns += 10;
+        previous.completion.bounds.start_unix += 10;
+        previous.completion.bounds.deadline_unix += 10;
+        previous.check_base(&base).unwrap();
+        let previous_bytes = encode(&previous).unwrap();
+        assert!(
+            !serde_json::to_value(&previous)
+                .unwrap()
+                .as_object()
+                .unwrap()
+                .contains_key("predecessor_effect_lease_digest")
+        );
+        assert_eq!(
+            previous.digest().unwrap(),
+            cec_nam::digest(
+                b"CEC/SWAP/operational-effect-lease-run2/v1",
+                &[&serde_json::to_vec(&previous).unwrap()],
+            )
+        );
+        let selection = [25; 32];
+        let wire = serde_json::json!({
+            "schema":CLOCK_RUN3_SCHEMA,"root":RUN_ROOT,"owner_decision_sha256":DECISION_SHA256,
+            "time_owner_decision_sha256":hex::encode([31;32]),"selection_sha256":hex::encode(selection),
+            "permit_sha256":hex::encode(permit.permit_sha256()),"boot_id":base.completion.boot_id,
+            "started_monotonic_ns":30000000000u64,"action_deadline_monotonic_ns":10230000000000u64,
+            "deadline_monotonic_ns":10830000000000u64,"start_unix":300,"action_deadline_unix":10500,
+            "deadline_unix":11100,"budget_seconds":10800,"cleanup_reserve_seconds":600,
+            "master_authorization_sha256":EFFECT_MASTER_SHA256,"run_ordinal":3,
+            "predecessor_clock_sha256":RUN3_PREDECESSOR_CLOCK_SHA256,
+            "checkpoint_height":RUN3_CHECKPOINT_HEIGHT,"checkpoint_block_hash_hex":RUN3_CHECKPOINT_BLOCK_HEX,
+            "checkpoint_state_hash_hex":RUN3_CHECKPOINT_STATE_HEX
+        });
+        let clock = permit
+            .verify_clock_binding(&serde_json::to_vec(&wire).unwrap(), selection)
+            .unwrap();
+        let mut next = previous.clone();
+        next.run_ordinal = 3;
+        next.execution_selection_sha256 = selection;
+        next.predecessor_clock_sha256 = id(RUN3_PREDECESSOR_CLOCK_SHA256);
+        next.predecessor_effect_lease_digest = Some(previous.digest().unwrap());
+        crate::pndr_owner_backend::claim_continuation::stamp_operational_inner_clock(
+            &mut next.completion,
+            &clock,
+            30_000_000_000,
+            300,
+        )
+        .unwrap();
+        next.check_previous(&base, Some(&previous)).unwrap();
+        next.check_clock(&clock).unwrap();
+        assert!(clock.check_live(&permit).is_err());
+        assert!(next.completion.local_remaining().is_none());
+        assert_ne!(previous.storage_key().unwrap(), next.storage_key().unwrap());
+        assert!(next.check_previous(&base, None).is_err());
+        let mut absent = next.clone();
+        absent.predecessor_effect_lease_digest = None;
+        absent.check_previous(&base, None).unwrap();
+        assert!(absent.check_previous(&base, Some(&previous)).is_err());
+        let bytes = encode(&next).unwrap();
+        let reopened: OperationalEffectLease = decode(&bytes).unwrap();
+        reopened.check_previous(&base, Some(&previous)).unwrap();
+        assert!(encode(&previous).unwrap() == previous_bytes);
+        assert!(encode(&reopened).unwrap() == bytes);
+        for field in 0..8 {
+            let mut wrong = next.clone();
+            match field {
+                0 => wrong.predecessor_effect_lease_digest = Some([0; 32]),
+                1 => wrong.predecessor_clock_sha256[0] ^= 1,
+                2 => wrong.run_ordinal = 4,
+                3 => wrong.completion.request_digest[0] ^= 1,
+                4 => wrong.completion.intent_digest[0] ^= 1,
+                5 => wrong.completion.public_preimage_digest[0] ^= 1,
+                6 => wrong.completion.authority.session[0] ^= 1,
+                _ => wrong.base_operational_completion_digest[0] ^= 1,
+            }
+            assert!(wrong.check_previous(&base, Some(&previous)).is_err());
+        }
+        let mut crossed = next;
+        crossed.execution_selection_sha256[0] ^= 1;
         assert!(crossed.check_clock(&clock).is_err());
     }
     fn claim_frozen_case<T>(
@@ -5744,6 +5952,9 @@ pub(crate) mod tests {
                 .unwrap(),
             operational_completion: store.pndr_swap_operational_completion(&native).unwrap(),
             operational_effect_lease: store.pndr_swap_operational_effect_lease(&native).unwrap(),
+            operational_effect_lease_run3: store
+                .pndr_swap_operational_effect_lease_run3(&native)
+                .unwrap(),
             operation: store.pndr_workflow_operation(&command).unwrap().unwrap(),
             request: store.pndr_send_request(&native).unwrap().unwrap(),
             trade: store.swap_trade(&trade_id).unwrap(),
@@ -5776,6 +5987,10 @@ pub(crate) mod tests {
         assert!(
             encode(&actual.operational_effect_lease).unwrap()
                 == encode(&expected.operational_effect_lease).unwrap()
+        );
+        assert!(
+            encode(&actual.operational_effect_lease_run3).unwrap()
+                == encode(&expected.operational_effect_lease_run3).unwrap()
         );
         assert!(encode(&actual.operation).unwrap() == encode(&expected.operation).unwrap());
         assert!(encode(&actual.request).unwrap() == encode(&expected.request).unwrap());
@@ -6566,6 +6781,9 @@ pub(crate) mod tests {
                 .unwrap(),
             operational_completion: store.pndr_swap_operational_completion(&native).unwrap(),
             operational_effect_lease: store.pndr_swap_operational_effect_lease(&native).unwrap(),
+            operational_effect_lease_run3: store
+                .pndr_swap_operational_effect_lease_run3(&native)
+                .unwrap(),
             bitcoin_approval: None,
             bitcoin_reservations: vec![],
             funding: vec![],
@@ -6575,6 +6793,14 @@ pub(crate) mod tests {
         let reopened = NativeRecoveryState::from_canonical(&raw).unwrap();
         assert!(reopened.operational_completion.is_none());
         assert!(reopened.operational_effect_lease.is_none());
+        assert!(reopened.operational_effect_lease_run3.is_none());
+        assert!(
+            !serde_json::from_slice::<serde_json::Value>(&raw)
+                .unwrap()
+                .as_object()
+                .unwrap()
+                .contains_key("operational_effect_lease_run3")
+        );
         assert!(
             !serde_json::to_value(&reopened)
                 .unwrap()

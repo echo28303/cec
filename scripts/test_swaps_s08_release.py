@@ -541,7 +541,7 @@ class OperationalExtensionTests(unittest.TestCase):
         save(journey.OPERATIONAL_PERMIT,dict(approved_data=True))
         decision_path=save(journey.OPERATIONAL_DECISION,dict(consumed_handover_marker_sha256='44'*32))
         save(journey.OPERATIONAL_STOPPED,dict(retained_inventory=True,failure_receipt_sha256='ee'*32,
-            checkpoint_height=3951,checkpoint_block_hash_hex='a1'*32,checkpoint_state_hash_hex='b2'*32))
+            checkpoint_height=4064,checkpoint_block_hash_hex='a1'*32,checkpoint_state_hash_hex='b2'*32))
         save(journey.OPERATIONAL_BASE_QUERY,dict(completion_authority=dict(boot_id='original',supplement=[0]*32,
             started_monotonic_ns=1,action_deadline_monotonic_ns=2,bounds=dict(start_unix=1,deadline_unix=2,max_height=4607,max_ticks=64))))
         save(journey.OPERATIONAL_BASE_PIN,dict(original_pin=True))
@@ -570,22 +570,22 @@ class OperationalExtensionTests(unittest.TestCase):
             native_command_hex=journey.C1_NATIVE_COMMAND,trade_id_hex=journey.C1_TRADE)
         save(journey.OPERATIONAL_MASTER,master)
         save(journey.OPERATIONAL_PRIOR_RUN,dict(schema='cec-swaps-s08-authorized-run-started-v1',authorization_sha256=journey.sha(root/journey.OPERATIONAL_MASTER),
-            authorized_run_ordinal=1,maximum_runs=5,remaining_additional_runs=4,clock_sha256=journey.sha(root/journey.OPERATIONAL_PRIOR_CLOCK),
+            authorized_run_ordinal=2,maximum_runs=5,remaining_additional_runs=3,clock_sha256=journey.sha(root/journey.OPERATIONAL_PRIOR_CLOCK),
             selection_sha256=journey.sha(root/journey.OPERATIONAL_PRIOR_SELECTION)))
         approval=dict(schema='cec-swaps-s08-operational-extension-time-owner-decision-v1',root=str(root),status='APPROVED',
             scope='EXACT_ORIGINAL_OPERATIONAL_EXTENSION_TIME_ONLY',explicit_allowance_approval=True,new_independent_user_reply=False,
             authorization_request=master['authorization_request'],authorization_reply=master['authorization_reply'],
-            authorization_record_sha256=journey.sha(root/journey.OPERATIONAL_MASTER),authorized_run_count=5,authorized_run_ordinal=2,
+            authorization_record_sha256=journey.sha(root/journey.OPERATIONAL_MASTER),authorized_run_count=5,authorized_run_ordinal=3,
             base_query_sha256=journey.sha(root/journey.OPERATIONAL_BASE_QUERY),base_pin_sha256=journey.sha(root/journey.OPERATIONAL_BASE_PIN),
             prior_selection_sha256=journey.sha(root/journey.OPERATIONAL_PRIOR_SELECTION),prior_clock_sha256=journey.sha(root/journey.OPERATIONAL_PRIOR_CLOCK),
             failure_receipt_sha256='ee'*32,budget_seconds=10800,action_seconds=10200,cleanup_reserve_seconds=600,
             original_command_id=journey.C1_COMMAND,native_command_hex=journey.C1_NATIVE_COMMAND,trade_id_hex=journey.C1_TRADE,
             new_claim_proof_allowed=False,new_financial_command_allowed=False,preserve_prior_clocks_and_consumed_records=True)
         save(journey.OPERATIONAL_TIME_OWNER,approval)
-        clock=dict(schema='cec-swaps-s08-operational-extension-clock-v3',root=str(root),owner_decision_sha256=selected['owner_decision_sha256'],
+        clock=dict(schema='cec-swaps-s08-operational-extension-clock-v4',root=str(root),owner_decision_sha256=selected['owner_decision_sha256'],
             selection_sha256=journey.sha(root/journey.OPERATIONAL_SELECTION),permit_sha256=selected['permit']['sha256_hex'],
             time_owner_decision_sha256=journey.sha(root/journey.OPERATIONAL_TIME_OWNER),master_authorization_sha256=journey.sha(root/journey.OPERATIONAL_MASTER),
-            run_ordinal=2,predecessor_clock_sha256=journey.sha(root/journey.OPERATIONAL_PRIOR_CLOCK),checkpoint_height=3951,
+            run_ordinal=3,predecessor_clock_sha256=journey.sha(root/journey.OPERATIONAL_PRIOR_CLOCK),checkpoint_height=4064,
             checkpoint_block_hash_hex='a1'*32,checkpoint_state_hash_hex='b2'*32,boot_id=Path('/proc/sys/kernel/random/boot_id').read_text().strip(),started_monotonic_ns=now,action_deadline_monotonic_ns=now+10200*10**9,
             deadline_monotonic_ns=now+10800*10**9,start_unix=unix,action_deadline_unix=unix+10200,deadline_unix=unix+10800,budget_seconds=10800,cleanup_reserve_seconds=600)
         helper=dict(schema='cec-swaps-s08-operational-extension-verified-v1',status='VERIFIED_OPERATIONAL_EXTENSION_DATA',
@@ -701,11 +701,11 @@ class OperationalExtensionTests(unittest.TestCase):
                 self.assertFalse((root/journey.OPERATIONAL_CLOCK).exists())
                 for key,value in (('new_independent_user_reply',True),('explicit_allowance_approval',False),('prior_clock_sha256','00'*32),('budget_seconds',7200),('native_command_hex','00'*32)):
                     save(journey.OPERATIONAL_TIME_OWNER,dict(approval,**{key:value}))
-                    with self.assertRaisesRegex(RuntimeError,'EXACT_MASTER_RUN2_ALLOCATION'):journey.start_operational_clock(selected)
+                    with self.assertRaisesRegex(RuntimeError,'EXACT_MASTER_RUN3_ALLOCATION'):journey.start_operational_clock(selected)
                     self.assertFalse((root/journey.OPERATIONAL_CLOCK).exists())
                 save(journey.OPERATIONAL_TIME_OWNER,approval)
                 made=journey.start_operational_clock(selected)
-                self.assertEqual(made['schema'],'cec-swaps-s08-operational-extension-clock-v3')
+                self.assertEqual(made['schema'],'cec-swaps-s08-operational-extension-clock-v4')
                 self.assertEqual(made['time_owner_decision_sha256'],journey.sha(root/journey.OPERATIONAL_TIME_OWNER))
                 self.assertEqual((root/journey.OPERATIONAL_PRIOR_CLOCK).read_bytes(),old)
                 with self.assertRaises(RuntimeError):journey.start_operational_clock(selected)
@@ -789,7 +789,7 @@ class OperationalExtensionTests(unittest.TestCase):
                         elif change=='budget':bad['budget_seconds']=7200
                         elif change=='boot':bad['boot_id']='crossed'
                         elif change=='master':bad['master_authorization_sha256']='00'*32
-                        elif change=='ordinal':bad['run_ordinal']=3
+                        elif change=='ordinal':bad['run_ordinal']=4
                         elif change=='checkpoint':bad['checkpoint_state_hash_hex']='ff'*32
                         elif change=='old-schema':bad['schema']='cec-swaps-s08-operational-extension-clock-v2'
                         elif change=='expired':
@@ -840,9 +840,9 @@ class OperationalExtensionTests(unittest.TestCase):
                 operational_extension_identity='55'*32,predecessor_consumed_marker_sha256='44'*32,initial_protection=True,signed_stage_verified=True,
                 retained_time_installed=True,financial_command_issued=False,completion_authority=grant,
                 base_operational_completion_digest='66'*32,effect_lease_digest='77'*32,base_query_sha256=journey.sha(root/journey.OPERATIONAL_BASE_QUERY),
-                base_pin_sha256=journey.sha(root/journey.OPERATIONAL_BASE_PIN),master_authorization_sha256=journey.sha(root/journey.OPERATIONAL_MASTER),run_ordinal=2,
+                base_pin_sha256=journey.sha(root/journey.OPERATIONAL_BASE_PIN),master_authorization_sha256=journey.sha(root/journey.OPERATIONAL_MASTER),run_ordinal=3,
                 observation=dict(status='PASS',source_bound=True,saved_policies_valid=True,service_credit_authorization_verified=True,
-                    current_height=3952,owner_actor_started=False,proof_jobs_started=0,network_jobs_started=0))
+                    current_height=4065,owner_actor_started=False,proof_jobs_started=0,network_jobs_started=0))
             path=save(journey.OPERATIONAL_QUERY,query)
             pin=dict(schema='cec-swaps-s08-operational-effect-lease-pin-v1',
                 base_pin=dict(path=str(root/journey.OPERATIONAL_BASE_PIN),sha256_hex=journey.sha(root/journey.OPERATIONAL_BASE_PIN)),
@@ -887,10 +887,10 @@ class OperationalExtensionTests(unittest.TestCase):
             root=Path(directory);save,selected,roles,clock,helper,primary=self.scaffold(root);save(journey.OPERATIONAL_CLOCK,clock)
             with self.patches(root,selected,primary):
                 lease=dict(clock_sha256_hex=journey.sha(root/journey.OPERATIONAL_CLOCK),selection_sha256_hex=journey.sha(root/journey.OPERATIONAL_SELECTION),
-                    run_ordinal=2,master_authorization_sha256=journey.OPERATIONAL_MASTER_SHA,predecessor_clock_sha256=journey.OPERATIONAL_PRIOR_CLOCK_SHA,
+                    run_ordinal=3,master_authorization_sha256=journey.OPERATIONAL_MASTER_SHA,predecessor_clock_sha256=journey.OPERATIONAL_PRIOR_CLOCK_SHA,
                     **journey.operational_checkpoint())
                 extension=dict(permit_digest_hex='55'*32,max_handovers=14,max_native_height=4608,monitor_max_height=4607,effect_lease=lease)
-                rows=[dict(consensus_ready=True,signing_halted=False,config_hash_hex='config',profile_id_hex='profile',height=3952,
+                rows=[dict(consensus_ready=True,signing_halted=False,config_hash_hex='config',profile_id_hex='profile',height=4065,
                     financial=dict(operational_extension=copy.deepcopy(extension))) for _ in range(4)]
                 value=object.__new__(journey.Journey);value.operational_extension=type('Token',(),dict(_permit_digest_hex='55'*32))()
                 value.run=type('Run',(),dict(manifest=dict(config_hash_hex='config',profile_id_hex='profile'),
@@ -899,8 +899,85 @@ class OperationalExtensionTests(unittest.TestCase):
                 value.require_operational_node_activation()
                 rows[3]['financial']['operational_extension']['effect_lease']['clock_sha256_hex']='00'*32
                 with self.assertRaisesRegex(RuntimeError,'CURRENT_JOURNAL_CLOCK_LEASES'):value.require_operational_node_activation()
-                rows[3]['financial']['operational_extension']['effect_lease']=lease;rows[3]['height']=3950
+                rows[3]['financial']['operational_extension']['effect_lease']=lease;rows[3]['height']=4063
                 with self.assertRaisesRegex(RuntimeError,'CURRENT_JOURNAL_CLOCK_LEASES'):value.require_operational_node_activation()
+
+class OperationalPerformanceTests(unittest.TestCase):
+    def probe(self,root):
+        records=[dict(operator=f'v{i:03d}',kind=kind,pid=100+i*2+j,start_ticks=7)
+                 for i in range(4) for j,kind in enumerate(('node','engine'))]
+        warmed=journey.threading.Event();observing=journey.threading.Event()
+        class Probe(journey.OperationalPerformanceProbe):
+            def _process_sample(self):
+                return {str(row['pid']):dict(operator=row['operator'],kind=row['kind'],cpu_seconds=1,rss_bytes=4096,rss_high_water_bytes=8192,
+                    rchar=100,wchar=20,read_bytes=10,write_bytes=5) for row in self.records}
+            def _health(self):
+                if not hasattr(self,'initial_health'):
+                    self.initial_health=True;observing.set();return [dict(height=4064) for _ in range(4)]
+                if not warmed.wait(1):raise RuntimeError('STARTUP_DID_NOT_OVERLAP')
+                return [dict(height=4074) for _ in range(4)]
+            def _rpc(self,index,method,height):
+                from datetime import datetime,timezone
+                header=dict(height=str(height),time=datetime.fromtimestamp((height-4064)*12,timezone.utc).isoformat())
+                block_id=dict(hash=f'{height:064x}')
+                if method=='block':value=dict(block_id=block_id,block=dict(header=header,data=dict(txs=None)))
+                else:value=dict(signed_header=dict(header=header,commit=dict(height=str(height),block_id=block_id,
+                    signatures=[dict(block_id_flag=2,signature='observed-public-signature') for _ in range(4)])))
+                return value,'aa'*32
+        run=type('Run',(),dict(check_process=lambda self,r:True))()
+        value=type('Journey',(),dict(run=run,capture=type('Capture',(),dict(deadline_ns=journey.time.monotonic_ns()+7000*10**9))()))()
+        probe=Probe(value,records,dict(native_preopen_and_adoption_seconds=4,fresh_profile_handoff_seconds=2,
+            offline_sdk_profile_seconds=3,artifact_setup_seconds=5))
+        return probe,warmed,observing
+
+    def test_ten_empty_commits_overlap_startup_and_gate_before_claim(self):
+        with tempfile.TemporaryDirectory() as directory,mock.patch.object(journey,'ROOT',Path(directory)):
+            root=Path(directory);probe,warmed,observing=self.probe(root);probe.start()
+            try:
+                self.assertTrue(observing.wait(1))
+                self.assertFalse(probe.done.is_set())
+                self.assertFalse((root/'s08-operational-extension-performance-r6.json').exists())
+                # Ordinary provider/Core readiness can progress while observation
+                # waits for the same ten blocks; no separate restart or chain.
+                warmed.set();report=probe.finish()
+                self.assertEqual(report['status'],'PASS')
+                self.assertEqual([row['height'] for row in report['blocks']],list(range(4065,4075)))
+                self.assertEqual(report['observed_commit_intervals_seconds'],[12]*9)
+                self.assertIn('NOT_INDEPENDENT_SIGNATURE_VERIFICATION',report['commit_evidence'])
+                self.assertEqual(len(report['process_metrics']),8)
+                self.assertEqual(report['cold_process_metrics_since_spawn']['100']['rss_high_water_bytes'],8192)
+                self.assertEqual(report['cold_process_metrics_since_spawn']['100']['rchar'],100)
+                self.assertEqual(report['process_metrics']['100']['rchar'],0)
+                self.assertEqual(report['native_preopen_and_adoption_seconds'],4)
+            finally:probe.close()
+
+    def test_actual_commit_projection_refuses_nonempty_crossed_and_missing_quorum(self):
+        with tempfile.TemporaryDirectory() as directory:
+            for change in ('nonempty','crossed','missing-quorum'):
+                probe,_,_=self.probe(Path(directory));original=probe._rpc
+                def rpc(index,method,height):
+                    value,digest=original(index,method,height)
+                    if index==3:
+                        if change=='nonempty' and method=='block':value['block']['data']['txs']=['unexpected']
+                        elif change=='crossed':
+                            if method=='block':value['block_id']['hash']='ff'*32
+                            else:value['signed_header']['commit']['block_id']['hash']='ff'*32
+                        elif change=='missing-quorum' and method=='commit':value['signed_header']['commit']['signatures']=[]
+                    return value,digest
+                probe._rpc=rpc
+                with self.subTest(change=change),self.assertRaisesRegex(RuntimeError,'PERFORMANCE_'):
+                    probe._committed(4065)
+
+    def test_failed_background_observation_cannot_pass_claim_gate(self):
+        with tempfile.TemporaryDirectory() as directory,mock.patch.object(journey,'ROOT',Path(directory)):
+            probe,_,_=self.probe(Path(directory))
+            probe._health=lambda:(_ for _ in ()).throw(RuntimeError('RPC_UNAVAILABLE'))
+            probe.start()
+            try:
+                with self.assertRaisesRegex(RuntimeError,'GATE_BEFORE_CLAIM'):probe.finish()
+                report=journey.read(Path(directory)/'s08-operational-extension-performance-r6.json')
+                self.assertEqual(report['status'],'FAIL');self.assertEqual(report['error'],'RPC_UNAVAILABLE')
+            finally:probe.close()
 
 
 if __name__ == '__main__':

@@ -53,8 +53,8 @@ impl Run {
             "S08_OPERATIONAL_EXACT_ROW_SELECTION",
         )?;
         need(
-            data.operational_effect_lease.is_none(),
-            "S08_OPERATIONAL_RUN2_LEASE_NOT_RESELECTED",
+            data.operational_effect_lease_run3.is_none(),
+            "S08_OPERATIONAL_RUN3_LEASE_NOT_RESELECTED",
         )?;
         let base_pin_path = self.owner(1).join("swap-s08-operational-extension.json");
         need(
@@ -258,7 +258,8 @@ impl Run {
             let (base_pin, base_query) = base_lineage
                 .as_ref()
                 .ok_or("S08_OPERATIONAL_BASE_LINEAGE")?;
-            let binding = clock.effect_lease().ok_or("S08_OPERATIONAL_RUN2_CLOCK")?;
+            let binding = clock.effect_lease().ok_or("S08_OPERATIONAL_RUN3_CLOCK")?;
+            need(binding.run_ordinal == 3, "S08_OPERATIONAL_RUN3_ORDINAL")?;
             let row = crate::wallet_store::pndr_workflow_store::OperationalEffectLease {
                 native_command: claim.native_command,
                 base_operational_completion_digest: ck(
@@ -285,6 +286,11 @@ impl Run {
                 predecessor_clock_sha256: binding.predecessor_clock_sha256,
                 master_authorization_sha256: binding.master_authorization_sha256,
                 run_ordinal: binding.run_ordinal,
+                predecessor_effect_lease_digest: data
+                    .operational_effect_lease
+                    .as_ref()
+                    .map(|old| ck(old.digest(), "S08_OPERATIONAL_RUN2_DATA_DIGEST"))
+                    .transpose()?,
                 completion: completion.clone(),
             };
             ck(
@@ -294,7 +300,7 @@ impl Run {
                     permit,
                     clock,
                 ),
-                "S08_OPERATIONAL_RETAIN_RUN2_EFFECT_LEASE",
+                "S08_OPERATIONAL_RETAIN_RUN3_EFFECT_LEASE",
             )?;
             Some(row)
         } else {
@@ -341,9 +347,11 @@ impl Run {
             query["master_authorization_sha256"] =
                 json!(hex::encode(lease.master_authorization_sha256));
             query["run_ordinal"] = json!(lease.run_ordinal);
+            query["predecessor_effect_lease_digest"] =
+                json!(lease.predecessor_effect_lease_digest.map(hex::encode));
         }
         let query_path = self.root.join(if lease.is_some() {
-            "s08-operational-extension-query-r5.json"
+            "s08-operational-extension-query-r6.json"
         } else {
             "s08-operational-extension-query.json"
         });
@@ -353,13 +361,13 @@ impl Run {
             save(
                 &self
                     .owner(1)
-                    .join("swap-s08-operational-effect-lease-r5.json"),
+                    .join("swap-s08-operational-effect-lease-r6.json"),
                 &json!({
                     "schema":"cec-swaps-s08-operational-effect-lease-pin-v1",
                     "base_pin":base_pin,"base_query":base_query,
-                    "clock":pin(&self.root.join("s08-operational-extension-started-r5.json"))?,
+                    "clock":pin(&self.root.join("s08-operational-extension-started-r6.json"))?,
                     "query":pin(&query_path)?,"permit":pin(&self.root.join("s08-operational-extension-permit.json"))?,
-                    "execution_selection":pin(&self.root.join("s08-operational-extension-selection-r5.json"))?
+                    "execution_selection":pin(&self.root.join("s08-operational-extension-selection-r6.json"))?
                 }),
             )?;
         } else {

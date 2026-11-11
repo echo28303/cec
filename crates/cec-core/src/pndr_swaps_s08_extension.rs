@@ -9,7 +9,15 @@ pub const RUN_ROOT: &str =
 pub const SCHEMA: &str = "cec-swaps-s08-operational-extension-permit-v1";
 pub const CLOCK_SCHEMA: &str = "cec-swaps-s08-operational-extension-clock-v2";
 pub const CLOCK_LEASE_SCHEMA: &str = "cec-swaps-s08-operational-extension-clock-v3";
+pub const CLOCK_RUN3_SCHEMA: &str = "cec-swaps-s08-operational-extension-clock-v4";
 pub const EFFECT_CLOCK_SCHEMA: &str = CLOCK_LEASE_SCHEMA;
+pub const RUN3_PREDECESSOR_CLOCK_SHA256: &str =
+    "7f6f237e6e23384d04ef270776868083f6e2d365e985ce10a8f9febbc1f4e6e6";
+pub const RUN3_CHECKPOINT_HEIGHT: u64 = 4064;
+pub const RUN3_CHECKPOINT_BLOCK_HEX: &str =
+    "a3e681dcf70f993e368a93c3aa49d844e20c94f51772806ad7efba3b0672a831";
+pub const RUN3_CHECKPOINT_STATE_HEX: &str =
+    "6ea9f3a055e1e74cfd102ed7ef23233a82f289c2ec1817039cc3e5f6b889529e";
 pub const EFFECT_MASTER_SHA256: &str =
     "6238f3002190fa2006536d3a7564e21f0b50c131b7ea62a70ab1eff5fc9d2da9";
 pub const EFFECT_CHECKPOINT_HEIGHT: u64 = 3951;
@@ -408,7 +416,8 @@ impl VerifiedOperationalExtension {
         selection: Id,
     ) -> Result<Option<OperationalEffectLeaseBinding>> {
         let v = cj::parse_unique(raw, MAX_PERMIT_BYTES)?;
-        let effect = v["schema"] == EFFECT_CLOCK_SCHEMA;
+        let run3 = v["schema"] == CLOCK_RUN3_SCHEMA;
+        let effect = v["schema"] == CLOCK_LEASE_SCHEMA || run3;
         let mut fields = vec![
             "schema",
             "root",
@@ -462,18 +471,33 @@ impl VerifiedOperationalExtension {
         if !effect {
             return Ok(None);
         }
+        let (ordinal, height, block, state) = if run3 {
+            (
+                3,
+                RUN3_CHECKPOINT_HEIGHT,
+                RUN3_CHECKPOINT_BLOCK_HEX,
+                RUN3_CHECKPOINT_STATE_HEX,
+            )
+        } else {
+            (
+                2,
+                EFFECT_CHECKPOINT_HEIGHT,
+                EFFECT_CHECKPOINT_BLOCK_HEX,
+                EFFECT_CHECKPOINT_STATE_HEX,
+            )
+        };
         if v["master_authorization_sha256"] != EFFECT_MASTER_SHA256
-            || n("checkpoint_height")? != EFFECT_CHECKPOINT_HEIGHT
-            || v["checkpoint_block_hash_hex"] != EFFECT_CHECKPOINT_BLOCK_HEX
-            || v["checkpoint_state_hash_hex"] != EFFECT_CHECKPOINT_STATE_HEX
-            || n("run_ordinal")? != 2
+            || n("checkpoint_height")? != height
+            || v["checkpoint_block_hash_hex"] != block
+            || v["checkpoint_state_hash_hex"] != state
+            || n("run_ordinal")? != ordinal
             || !(ACTIVATION_HEIGHT..=MAX_NATIVE_HEIGHT).contains(&n("checkpoint_height")?)
         {
             return Err(Error::InvalidAuthorization);
         }
         Ok(Some(OperationalEffectLeaseBinding {
             master_authorization_sha256: i("master_authorization_sha256")?,
-            run_ordinal: 2,
+            run_ordinal: ordinal as u8,
             predecessor_clock_sha256: i("predecessor_clock_sha256")?,
             checkpoint: OperationalCheckpoint {
                 height: n("checkpoint_height")?,
@@ -530,7 +554,16 @@ impl VerifiedOperationalClock {
     /// No temporal check of the retained predecessor is made here.
     pub fn check_successor_of(&self, prior: &Self) -> Result<()> {
         let binding = self.effect_lease.ok_or(Error::InvalidAuthorization)?;
-        if prior.effect_lease.is_some()
+        // Exactly two reviewed renewals, not an open-ended ordinal chain.
+        let allowed = match (binding.run_ordinal, prior.effect_lease) {
+            (2, None) => true,
+            (3, Some(previous)) => {
+                previous.run_ordinal == 2
+                    && previous.master_authorization_sha256 == binding.master_authorization_sha256
+            }
+            _ => false,
+        };
+        if !allowed
             || self.permit != prior.permit
             || binding.predecessor_clock_sha256 != prior.clock_sha256()
             || self.selection == prior.selection
@@ -661,7 +694,7 @@ impl VerifiedOperationalTailParticipant {
 }
 
 pub const READER_ADOPTION_SCHEMA: &str = "cec-swaps-s08-operational-reader-adoption-v1";
-pub const READER_ADOPTION_FILE: &str = "s08-operational-extension-reader-adoption-r5.json";
+pub const READER_ADOPTION_FILE: &str = "s08-operational-extension-reader-adoption-r6.json";
 pub const READER_ADOPTION_SCOPE: &str = "READER_IMPLEMENTATION_ONLY_FOR_APPROVED_EXTENSION";
 pub const READER_ADOPTION_BASIS: &str =
     "EXISTING_STANDING_COMPLETION_GRANT_AND_APPROVED_OPERATIONAL_EXTENSION";
@@ -776,7 +809,7 @@ impl VerifiedReaderAdoption {
     pub fn check_current(&self) -> Result<()> {
         use std::path::Path;
         let root = Path::new(RUN_ROOT);
-        let selection_path = root.join("s08-operational-extension-selection-r5.json");
+        let selection_path = root.join("s08-operational-extension-selection-r6.json");
         let permit_path = root.join("s08-operational-extension-permit.json");
         if std::env::var_os("CEC_SWAPS_S08_OPERATIONAL_EXTENSION_SELECTION").as_deref()
             != Some(selection_path.as_os_str())
@@ -814,7 +847,7 @@ impl VerifiedReaderAdoption {
         let roles = cj::parse_unique(
             &reader_pin(
                 &selection["roles"],
-                &root.join("s08-operational-extension-roles-r5.json"),
+                &root.join("s08-operational-extension-roles-r6.json"),
                 1 << 20,
             )?,
             1 << 20,
@@ -1112,6 +1145,91 @@ mod tests {
             .unwrap();
         expired.check_successor_of(&old).unwrap();
         assert!(expired.check_live(&permit).is_err());
+
+        // A fixed third run may succeed the retained, expired second run,
+        // never the original activation directly or another third-run clock.
+        let third_selection = [46; 32];
+        let mut third = next.clone();
+        third["schema"] = CLOCK_RUN3_SCHEMA.into();
+        third["selection_sha256"] = hex::encode(third_selection).into();
+        third["run_ordinal"] = 3.into();
+        third["predecessor_clock_sha256"] = hex::encode(expired.clock_sha256()).into();
+        third["checkpoint_height"] = RUN3_CHECKPOINT_HEIGHT.into();
+        third["checkpoint_block_hash_hex"] = RUN3_CHECKPOINT_BLOCK_HEX.into();
+        third["checkpoint_state_hash_hex"] = RUN3_CHECKPOINT_STATE_HEX.into();
+        third["started_monotonic_ns"] = mono.into();
+        third["action_deadline_monotonic_ns"] = (mono + 10_200_000_000_000u64).into();
+        third["deadline_monotonic_ns"] = (mono + 10_800_000_000_000u64).into();
+        third["start_unix"] = unix.into();
+        third["action_deadline_unix"] = (unix + 10200).into();
+        third["deadline_unix"] = (unix + 10800).into();
+        let run3 = permit
+            .verify_live_clock(&cj::encode(&third).unwrap(), third_selection)
+            .unwrap();
+        run3.check_successor_of(&expired).unwrap();
+        assert_eq!(run3.effect_lease().unwrap().run_ordinal, 3);
+        assert!(run3.check_successor_of(&old).is_err());
+        assert!(run3.check_successor_of(&run3).is_err());
+        for (key, value) in [
+            ("schema", serde_json::json!(CLOCK_LEASE_SCHEMA)),
+            ("run_ordinal", serde_json::json!(4)),
+            (
+                "checkpoint_height",
+                serde_json::json!(EFFECT_CHECKPOINT_HEIGHT),
+            ),
+            (
+                "checkpoint_block_hash_hex",
+                serde_json::json!(EFFECT_CHECKPOINT_BLOCK_HEX),
+            ),
+            (
+                "checkpoint_state_hash_hex",
+                serde_json::json!(EFFECT_CHECKPOINT_STATE_HEX),
+            ),
+            (
+                "master_authorization_sha256",
+                serde_json::json!(hex::encode([9; 32])),
+            ),
+            ("budget_seconds", serde_json::json!(9000)),
+        ] {
+            let mut crossed = third.clone();
+            crossed[key] = value;
+            assert!(
+                permit
+                    .verify_clock_binding(&cj::encode(&crossed).unwrap(), third_selection)
+                    .is_err(),
+                "{key}"
+            );
+        }
+        let mut crossed = third.clone();
+        crossed["predecessor_clock_sha256"] = hex::encode(old.clock_sha256()).into();
+        assert!(
+            permit
+                .verify_clock_binding(&cj::encode(&crossed).unwrap(), third_selection)
+                .unwrap()
+                .check_successor_of(&expired)
+                .is_err()
+        );
+        // Expiry affects live effects, not replay of the complete v2/v3/v4 DATA chain.
+        third["started_monotonic_ns"] = 3.into();
+        third["action_deadline_monotonic_ns"] = 10_200_000_000_003u64.into();
+        third["deadline_monotonic_ns"] = 10_800_000_000_003u64.into();
+        third["start_unix"] = (unix - 10800).into();
+        third["action_deadline_unix"] = (unix - 600).into();
+        third["deadline_unix"] = unix.into();
+        let expired3 = permit
+            .verify_clock_binding(&cj::encode(&third).unwrap(), third_selection)
+            .unwrap();
+        expired3.check_successor_of(&expired).unwrap();
+        assert!(expired3.check_live(&permit).is_err());
+        assert!(expired.check_successor_of(&expired3).is_err());
+        assert_eq!(
+            (
+                permit.max_handovers(),
+                permit.max_native_height(),
+                permit.monitor_max_height()
+            ),
+            (14, 4608, 4607)
+        );
     }
 
     #[test]

@@ -771,6 +771,9 @@ pub(crate) struct NativeRecoveryState {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub operational_effect_lease:
         Option<crate::wallet_store::pndr_workflow_store::OperationalEffectLease>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operational_effect_lease_run3:
+        Option<crate::wallet_store::pndr_workflow_store::OperationalEffectLease>,
     pub bitcoin_approval: Option<BitcoinApprovalData>,
     pub bitcoin_reservations: Vec<BitcoinReservationData>,
     pub funding: Vec<FundingData>,
@@ -1111,10 +1114,21 @@ impl NativeRecoveryState {
             }
         }
         if let Some(lease) = &self.operational_effect_lease {
+            if lease.run_ordinal != 2 {
+                return Err(WalletError::History);
+            }
             lease.check_base(
                 self.operational_completion
                     .as_ref()
                     .ok_or(WalletError::History)?,
+            )?;
+        }
+        if let Some(lease) = &self.operational_effect_lease_run3 {
+            lease.check_previous(
+                self.operational_completion
+                    .as_ref()
+                    .ok_or(WalletError::History)?,
+                self.operational_effect_lease.as_ref(),
             )?;
         }
         if [
@@ -1136,6 +1150,10 @@ impl NativeRecoveryState {
                     .operational_effect_lease
                     .as_ref()
                     .is_some_and(|row| self.operational_effect_lease.as_ref() != Some(row))
+                || monitor
+                    .operational_effect_lease_run3
+                    .as_ref()
+                    .is_some_and(|row| self.operational_effect_lease_run3.as_ref() != Some(row))
         }) {
             return Err(WalletError::History);
         }
@@ -2091,26 +2109,18 @@ impl WalletStore {
         if handover != snapshot.protected_handover_completion {
             return Err(WalletError::History);
         }
-        let operational = match snapshot
+        let (operational, lease, run3) = match snapshot
             .monitor_successor
             .as_ref()
             .or(snapshot.monitor.as_ref())
         {
-            Some(row) => self.pndr_swap_operational_completion(&row.native_command)?,
-            None => None,
+            Some(row) => self.pndr_swap_operational_effect_data(&row.native_command)?,
+            None => (None, None, None),
         };
-        if operational != snapshot.operational_completion {
-            return Err(WalletError::History);
-        }
-        let lease = match snapshot
-            .monitor_successor
-            .as_ref()
-            .or(snapshot.monitor.as_ref())
+        if operational != snapshot.operational_completion
+            || lease != snapshot.operational_effect_lease
+            || run3 != snapshot.operational_effect_lease_run3
         {
-            Some(row) => self.pndr_swap_operational_effect_lease(&row.native_command)?,
-            None => None,
-        };
-        if lease != snapshot.operational_effect_lease {
             return Err(WalletError::History);
         }
 
@@ -2411,14 +2421,11 @@ impl WalletStore {
             Some(row) => self.pndr_swap_protected_handover_completion(&row.native_command)?,
             None => None,
         };
-        let operational_completion = match monitor_successor.as_ref().or(monitor.as_ref()) {
-            Some(row) => self.pndr_swap_operational_completion(&row.native_command)?,
-            None => None,
-        };
-        let operational_effect_lease = match monitor_successor.as_ref().or(monitor.as_ref()) {
-            Some(row) => self.pndr_swap_operational_effect_lease(&row.native_command)?,
-            None => None,
-        };
+        let (operational_completion, operational_effect_lease, operational_effect_lease_run3) =
+            match monitor_successor.as_ref().or(monitor.as_ref()) {
+                Some(row) => self.pndr_swap_operational_effect_data(&row.native_command)?,
+                None => (None, None, None),
+            };
         let monitor_completion_enrollment = self.optional(&key(MONITOR_COMPLETION, &trade.id))?;
         let public_preimage = match monitor_successor.as_ref().or(monitor.as_ref()) {
             Some(monitor) => self.swap_public_preimage(&monitor.native_command)?,
@@ -2521,6 +2528,7 @@ impl WalletStore {
             protected_handover_completion,
             operational_completion,
             operational_effect_lease,
+            operational_effect_lease_run3,
             bitcoin_approval,
             bitcoin_reservations,
             funding,
@@ -3725,8 +3733,7 @@ pub(crate) fn swap_monitor_data(
     if row
         .as_ref()
         .and_then(|row| {
-            row.operational_effect_lease
-                .as_ref()
+            row.effect_lease()
                 .map(|row| &row.completion)
                 .or_else(|| {
                     row.operational_completion

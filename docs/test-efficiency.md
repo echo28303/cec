@@ -398,3 +398,23 @@ fresh actual-height check. A larger time allowance never overrides the height,
 policy, funded-service or financial guards. The new r5 selection/roles/adoption,
 query/lease and clock files preserve all r4 records and the actual first-run
 clock; starting remains after offline checks and stopped inventory.
+
+Run2 stopped normally when both archive verifiers reached their fixed 60-second
+deadline. Their retained status files show timeouts at 59.970/59.975 seconds;
+`HistoryTiming`'s `scoped=false, remaining_ms=0` means no scoped deadline and is
+not an expiry diagnosis. The failed archive remains private, but its complete
+input frame and accepted descriptor were not retained. Do not fabricate an exact
+requalification or assume the staged Run2 lease is absent.
+
+Run3 uses separate r6 files and a v4 clock over the actual stopped H4064 cut,
+with the same material permit and the owner's five-run authorization. Preserve
+the v2/v3 clocks, original completion, any selected or staged Run2 DATA, and the
+sole original consumption marker. Append a distinct Run3 lease that binds the
+observed Run2 digest or absence. No proof, command, input, signing history,
+credit or handover count is reset. The first ten empty committed blocks are an
+observational performance checkpoint before any Claim action; overlap collection
+with normal service readiness and reuse the same services afterward. Measure
+cold reopening against the 60-second target and bound the ten-block observation
+at 180 seconds. Keep the 6300/4700/1300-second forecasts and recheck actual height
+after the probe. A private replay timing does not replace signed-public replay
+or wallet-tail evidence.
