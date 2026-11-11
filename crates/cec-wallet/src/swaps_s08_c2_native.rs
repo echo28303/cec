@@ -328,12 +328,16 @@ impl Run {
         let readiness = protected_readiness_selected(&self.root);
         let release = protected_release_selected(&self.root);
         let handover = protected_handover_selected(&self.root);
+        let handover_time = protected_handover_time_selected(&self.root);
         let execution = protected_release_execution_selected(&self.root);
         if execution || handover {
             use crate::pndr_owner_backend::claim_continuation::{
-                S08_HANDOVER_PIN, S08_HANDOVER_QUERY, S08_RELEASE_PIN, S08_RELEASE_QUERY,
+                S08_HANDOVER_PIN, S08_HANDOVER_QUERY, S08_HANDOVER_TIME_PIN,
+                S08_HANDOVER_TIME_QUERY, S08_RELEASE_PIN, S08_RELEASE_QUERY,
             };
-            let (query, pin) = if handover {
+            let (query, pin) = if handover_time {
+                (S08_HANDOVER_TIME_QUERY, S08_HANDOVER_TIME_PIN)
+            } else if handover {
                 (S08_HANDOVER_QUERY, S08_HANDOVER_PIN)
             } else {
                 (S08_RELEASE_QUERY, S08_RELEASE_PIN)
@@ -341,7 +345,9 @@ impl Run {
             for path in [
                 self.root.join(query),
                 self.owner(1).join(pin),
-                self.owner(1).join(pin).with_extension("used"),
+                self.owner(1)
+                    .join(if handover_time { S08_HANDOVER_PIN } else { pin })
+                    .with_extension("used"),
             ] {
                 need(
                     matches!(std::fs::symlink_metadata(path), Err(error) if error.kind() == std::io::ErrorKind::NotFound),
@@ -402,14 +408,34 @@ impl Run {
                 "S08_RETAINED_QUERY_HISTORY",
             )?;
         }
-        let (child, state) = ck(
+        let data = ck(
             owner
                 .wallet
                 .store
-                .pndr_swap_claim_recovery_unit4_reissue(&native),
-            "S08_RETAINED_UNIT4_QUERY",
-        )?
-        .ok_or("S08_RETAINED_UNIT4_REQUIRED")?;
+                .pndr_retained_swap_reconciliation_data(command, native, trade, fee),
+            "S08_RETAINED_RECONCILIATION_DATA",
+        )?;
+        let crate::wallet_store::pndr_workflow_store::RetainedSwapReconciliationData {
+            child,
+            state,
+            retained: selected_retained,
+            protected: selected_protected,
+            readiness: selected_readiness,
+            release: selected_release,
+            handover: selected_handover,
+            operation,
+            request,
+            intent,
+            trade: saved_trade,
+            outbox,
+            intent_state,
+            current_state,
+            fee_lock: lock,
+            initial_protection: initial,
+            proof_dispatched,
+            frames,
+            binding_digests: digests,
+        } = data;
         let grant = &child.consumed.grant;
         let consumed_digest = hex::encode(ck(grant.digest(), "S08_RETAINED_GRANT_DIGEST")?);
         need(
@@ -424,14 +450,7 @@ impl Run {
             "S08_RETAINED_ACTUAL_CURRENT_UNIT4",
         )?;
         let predecessor = if protected {
-            let row = ck(
-                owner
-                    .wallet
-                    .store
-                    .pndr_swap_retained_candidate_completion(&native),
-                "S08_PROTECTED_PREVIOUS_TIME",
-            )?
-            .ok_or("S08_PROTECTED_PREVIOUS_TIME_REQUIRED")?;
+            let row = selected_retained.ok_or("S08_PROTECTED_PREVIOUS_TIME_REQUIRED")?;
             need(
                 hex::encode(row.completion.supplement) == selected["previous_clock_sha256"],
                 "S08_PROTECTED_PREVIOUS_TIME_MATCH",
@@ -441,14 +460,7 @@ impl Run {
             None
         };
         let previous_protected = if readiness {
-            let row = ck(
-                owner
-                    .wallet
-                    .store
-                    .pndr_swap_protected_candidate_completion(&native),
-                "S08_READINESS_PREVIOUS_PROTECTED_TIME",
-            )?
-            .ok_or("S08_READINESS_PREVIOUS_PROTECTED_TIME_REQUIRED")?;
+            let row = selected_protected.ok_or("S08_READINESS_PREVIOUS_PROTECTED_TIME_REQUIRED")?;
             need(
                 hex::encode(row.completion.supplement)
                     == selected["previous_protected_clock_sha256"],
@@ -460,26 +472,12 @@ impl Run {
         };
         if execution {
             need(
-                ck(
-                    owner
-                        .wallet
-                        .store
-                        .pndr_swap_protected_release_completion(&native),
-                    "S08_RELEASE_EXECUTION_SELECTED_SLOT",
-                )?
-                .is_none(),
+                selected_release.is_none(),
                 "S08_RELEASE_EXECUTION_UNUSED_SLOT_REQUIRED",
             )?;
         }
         let previous_readiness = if release {
-            let row = ck(
-                owner
-                    .wallet
-                    .store
-                    .pndr_swap_protected_readiness_completion(&native),
-                "S08_RELEASE_PREVIOUS_READINESS_TIME",
-            )?
-            .ok_or("S08_RELEASE_PREVIOUS_READINESS_TIME_REQUIRED")?;
+            let row = selected_readiness.ok_or("S08_RELEASE_PREVIOUS_READINESS_TIME_REQUIRED")?;
             need(
                 hex::encode(row.completion.supplement)
                     == selected["previous_protected_clock_sha256"],
@@ -490,19 +488,29 @@ impl Run {
             None
         };
         let previous_release = if handover {
-            let row = ck(
-                owner
-                    .wallet
-                    .store
-                    .pndr_swap_protected_release_completion(&native),
-                "S08_HANDOVER_PREVIOUS_RELEASE",
-            )?
-            .ok_or("S08_HANDOVER_PREVIOUS_RELEASE_REQUIRED")?;
+            let row = selected_release.ok_or("S08_HANDOVER_PREVIOUS_RELEASE_REQUIRED")?;
             need(
                 hex::encode(row.completion.supplement) == selected["previous_release_clock_sha256"],
                 "S08_HANDOVER_PREVIOUS_RELEASE_MATCH",
             )?;
             Some(row)
+        } else {
+            None
+        };
+        let previous_handover = if handover_time {
+            let row = selected_handover.ok_or("S08_UNUSED_HANDOVER_TIME_BASE_REQUIRED")?;
+            let base = row
+                .unused_time_predecessor
+                .as_deref()
+                .unwrap_or(&row)
+                .clone();
+            need(
+                base.unused_time_predecessor.is_none()
+                    && hex::encode(base.completion.supplement)
+                        == selected["previous_handover_clock_sha256"],
+                "S08_UNUSED_HANDOVER_TIME_BASE_MATCH",
+            )?;
+            Some(base)
         } else {
             None
         };
@@ -516,6 +524,9 @@ impl Run {
             .as_ref()
             .map_or(previous, |row| &row.completion);
         let previous = previous_release
+            .as_ref()
+            .map_or(previous, |row| &row.completion);
+        let previous = previous_handover
             .as_ref()
             .map_or(previous, |row| &row.completion);
         let mut completion = previous.clone();
@@ -546,59 +557,19 @@ impl Run {
             completion.local_remaining().is_some(),
             "S08_RETAINED_CURRENT_TIME_REQUIRED",
         )?;
-        let operation = ck(
-            owner.wallet.store.pndr_workflow_operation(&command),
-            "S08_RETAINED_OPERATION",
-        )?
-        .ok_or("S08_RETAINED_OPERATION_REQUIRED")?;
-        let request = ck(
-            owner.wallet.store.pndr_send_request(&native),
-            "S08_RETAINED_REQUEST",
-        )?
-        .ok_or("S08_RETAINED_REQUEST_REQUIRED")?;
-        let intent = ck(
-            owner.wallet.store.intent_data(&native),
-            "S08_RETAINED_INTENT",
-        )?;
-        let saved_trade = ck(
-            owner.wallet.store.swap_trade(&trade),
-            "S08_RETAINED_TRADE_DATA",
-        )?;
-        let outbox = ck(
-            owner.wallet.store.pndr_outbox(&native),
-            "S08_RETAINED_OUTBOX",
-        )?
-        .ok_or("S08_RETAINED_OUTBOX_REQUIRED_NO_REPROOF")?;
         let candidate = ck(
             cec_nam::operation::Candidate::decode(&outbox.bytes),
             "S08_RETAINED_CANDIDATE",
         )?;
         let candidate_id = ck(candidate.identity(), "S08_RETAINED_CANDIDATE_ID")?;
-        let proved = matches!(ck(owner.wallet.store.intent_state(&native),"S08_RETAINED_INTENT_STATE")?,Some(IntentState::Proved{tx}) if tx==outbox.tx);
-        let pending = ck(
-            owner.wallet.store.state_data(&outbox.tx),
-            "S08_RETAINED_SIGNED_STATE",
-        )?
-        .is_some_and(|row| row.state == CurrentState::Pending);
+        let proved = matches!(intent_state,Some(IntentState::Proved{tx}) if tx==outbox.tx);
+        let pending = current_state.is_some_and(|row| row.state == CurrentState::Pending);
         let applied = ck(owner.view.applied(&outbox.tx), "S08_RETAINED_APPLIED")?;
         let winner = ck(
             owner.view.spend(&saved_trade.consumption),
             "S08_RETAINED_CN",
         )?;
         let fee_spent = ck(owner.view.spend(&fee), "S08_RETAINED_FEE_SPEND")?;
-        let lock = ck(owner.wallet.store.lock_data(&fee), "S08_RETAINED_FEE_LOCK")?;
-        let initial = ck(
-            owner.wallet.store.pndr_workflow_initial_protection(&native),
-            "S08_RETAINED_INITIAL_PROTECTION",
-        )?;
-        let proof_dispatched = ck(
-            owner.wallet.pndr_owner_proof_dispatched(native),
-            "S08_RETAINED_PROOF_MARK",
-        )?;
-        let frames = ck(
-            owner.wallet.store.pndr_frames(&native),
-            "S08_RETAINED_FRAMES",
-        )?;
         let now = ck(services.trusted_now(), "S08_RETAINED_TRUSTED_TIME")?;
         let policies = owner
             .wallet
@@ -606,11 +577,6 @@ impl Run {
             .is_ok();
         let signed_stage =
             services.observe_retained_signed_stage(&mut owner.wallet, &mut owner.view, &operation);
-        let digests = ck(
-            owner.wallet.store.swap_claim_binding_digests(&native),
-            "S08_RETAINED_ORIGINAL_DIGESTS",
-        )?
-        .ok_or("S08_RETAINED_ORIGINAL_DIGESTS_REQUIRED")?;
         let mut report = json!({"schema":"cec-swaps-s08-retained-candidate-reconciliation-v1","source_bound":true,
             "selection_sha256":hex::encode(selection_digest),"supplement_sha256":hex::encode(supplement_digest),
             "original_command_id":hex::encode(command),"native_command_hex":hex::encode(native),"trade_id_hex":hex::encode(trade),
@@ -686,7 +652,26 @@ impl Run {
                 ),
                 "S08_RETAINED_TIME_CURRENT_POLICIES",
             )?;
-            if let Some(previous) = previous_release {
+            if let Some(previous) = previous_handover {
+                report["previous_handover_completion_digest_hex"] = json!(hex::encode(ck(
+                    previous.digest(),
+                    "S08_UNUSED_HANDOVER_TIME_BASE_DIGEST"
+                )?));
+                let row = crate::wallet_store::pndr_workflow_store::ProtectedHandoverCompletion {
+                    native_command: native,
+                    previous_release_completion_digest: previous.previous_release_completion_digest,
+                    completion,
+                    unused_time_predecessor: Some(Box::new(previous)),
+                };
+                ck(
+                    owner
+                        .wallet
+                        .store
+                        .retain_swap_unused_handover_time_amendment(row, &mut owner.view),
+                    "S08_UNUSED_HANDOVER_INSTALL_TIME_AMENDMENT",
+                )?;
+                report["protected_time_installed"] = json!(true);
+            } else if let Some(previous) = previous_release {
                 let row = crate::wallet_store::pndr_workflow_store::ProtectedHandoverCompletion {
                     native_command: native,
                     previous_release_completion_digest: ck(
@@ -694,6 +679,7 @@ impl Run {
                         "S08_HANDOVER_PREVIOUS_DIGEST",
                     )?,
                     completion,
+                    unused_time_predecessor: None,
                 };
                 ck(
                     owner
@@ -781,6 +767,9 @@ impl Run {
         drop(owner);
         let name = if protected {
             report["schema"] = json!("cec-swaps-s08-protected-claim-query-v1");
+            if handover_time {
+                report["handover_time_amendment"] = json!(true);
+            }
             if handover {
                 report["handover_successor"] = json!(true);
                 report["release_successor"] = json!(false);
@@ -805,7 +794,9 @@ impl Run {
             } else {
                 "REFUSED"
             });
-            if handover {
+            if handover_time {
+                crate::pndr_owner_backend::claim_continuation::S08_HANDOVER_TIME_QUERY
+            } else if handover {
                 S08_HANDOVER_QUERY
             } else if release {
                 S08_RELEASE_QUERY
@@ -860,7 +851,9 @@ impl Run {
         )?;
         let (report, name) = self.retained_candidate_query(target)?;
         need(report["status"] == "PASS", "S08_PROTECTED_QUERY_REQUIRED")?;
-        let pin_file = if protected_handover_selected(&self.root) {
+        let pin_file = if protected_handover_time_selected(&self.root) {
+            crate::pndr_owner_backend::claim_continuation::S08_HANDOVER_TIME_PIN
+        } else if protected_handover_selected(&self.root) {
             S08_HANDOVER_PIN
         } else if protected_release_selected(&self.root) {
             S08_RELEASE_PIN
@@ -1055,9 +1048,10 @@ impl Run {
                 }
                 save(&self.root.join(format!("{label}-operation-reconciled.json")),&before)?;
                 let response=if retained_operation_query(&before,&command,&transaction,protected)? {
-                    // RELEASE/HANDOVER prephase5300 includes query/open already completed here.
-                    // HANDOVER4200 retains first-success residual2590 + unopened tail1161 + margin449.
-                    need(deadline.saturating_duration_since(Instant::now()) >= Duration::from_secs(if protected_handover_selected(&self.root) || protected_release_selected(&self.root) { 4200 } else if protected { 3000 } else { 2500 }),
+                    // Time-amendment prephase6300 includes query/open already completed here.
+                    // Its late4700 covers the fully priced future4595; no DATA savings credit.
+                    // Original RELEASE/HANDOVER keep their independently selected late4200 bound.
+                    need(deadline.saturating_duration_since(Instant::now()) >= Duration::from_secs(if protected_handover_time_selected(&self.root) { 4700 } else if protected_handover_selected(&self.root) || protected_release_selected(&self.root) { 4200 } else if protected { 3000 } else { 2500 }),
                         "S08_RETAINED_FULL_TAIL_HEADROOM")?;
                     let request=ck(client.retain(TypedRuntimeCommand::Swap{operation:Swap::Continue{command_id:command.clone()}}),"S08_RETAINED_RETAIN_ORDINARY_CONTINUE")?;
                     let response=ck(client.deliver_once(&request),"S08_RETAINED_ORDINARY_CONTINUE")?;

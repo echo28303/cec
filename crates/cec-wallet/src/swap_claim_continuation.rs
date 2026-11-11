@@ -284,6 +284,9 @@ pub(crate) struct LegacyContinuation {
 pub(crate) const S08_PROTECTED_PIN: &str = "swap-s08-protected-claim-continuation.json";
 pub(crate) const S08_PROTECTED_CLOCK: &str = "s08-protected-claim-started.json";
 pub(crate) const S08_PROTECTED_QUERY: &str = "s08-protected-claim-query.json";
+pub(crate) const S08_HANDOVER_TIME_PIN: &str = "swap-s08-protected-claim-handover-time.json";
+pub(crate) const S08_HANDOVER_TIME_CLOCK: &str = "s08-protected-claim-handover-time-started.json";
+pub(crate) const S08_HANDOVER_TIME_QUERY: &str = "s08-protected-claim-handover-time-query.json";
 pub(crate) const S08_HANDOVER_PIN: &str = "swap-s08-protected-claim-handover.json";
 pub(crate) const S08_HANDOVER_CLOCK: &str = "s08-protected-claim-handover-started.json";
 pub(crate) const S08_HANDOVER_QUERY: &str = "s08-protected-claim-handover-query.json";
@@ -318,6 +321,7 @@ pub(crate) struct ProtectedS08 {
     release: bool,
     release_execution: bool,
     handover: bool,
+    handover_time: bool,
 }
 
 pub(crate) enum OriginalContinuation {
@@ -333,6 +337,7 @@ impl OriginalContinuation {
                 || pin.path == owner.join(S08_READINESS_PIN)
                 || pin.path == owner.join(S08_RELEASE_PIN)
                 || pin.path == owner.join(S08_HANDOVER_PIN)
+                || pin.path == owner.join(S08_HANDOVER_TIME_PIN)
         }) {
             return ProtectedS08::load(config, owner, pin)
                 .map(|selected| Some(Self::ProtectedS08(selected)));
@@ -373,7 +378,7 @@ impl OriginalContinuation {
     ) -> Result<()> {
         match self {
             Self::Legacy(selected) => selected.consume(wallet, view, operation, now),
-            Self::ProtectedS08(selected) => selected.consume(wallet, view, operation),
+            Self::ProtectedS08(selected) => selected.consume(wallet, view, operation, now),
         }
     }
 
@@ -395,7 +400,8 @@ impl ProtectedS08 {
         let data = owner.join("restored/data");
         let readiness = pin.path == owner.join(S08_READINESS_PIN);
         let release = pin.path == owner.join(S08_RELEASE_PIN);
-        let handover = pin.path == owner.join(S08_HANDOVER_PIN);
+        let handover_time = pin.path == owner.join(S08_HANDOVER_TIME_PIN);
+        let handover = handover_time || pin.path == owner.join(S08_HANDOVER_PIN);
         require(
             config.owner_root == owner
                 && config.wallet_directory == data
@@ -418,7 +424,9 @@ impl ProtectedS08 {
         require(
             selected.schema == S08_PROTECTED_PIN_SCHEMA
                 && selected.clock.path
-                    == root.join(if handover {
+                    == root.join(if handover_time {
+                        S08_HANDOVER_TIME_CLOCK
+                    } else if handover {
                         S08_HANDOVER_CLOCK
                     } else if release_execution {
                         S08_RELEASE_EXECUTION_CLOCK
@@ -430,7 +438,9 @@ impl ProtectedS08 {
                         S08_PROTECTED_CLOCK
                     })
                 && selected.query.path
-                    == root.join(if handover {
+                    == root.join(if handover_time {
+                        S08_HANDOVER_TIME_QUERY
+                    } else if handover {
                         S08_HANDOVER_QUERY
                     } else if release {
                         S08_RELEASE_QUERY
@@ -443,7 +453,8 @@ impl ProtectedS08 {
         let clock = json(&selected.clock)?;
         require(
             (clock["release_execution_successor"] == true) == release_execution
-                && (clock["handover_successor"] == true) == handover,
+                && (clock["handover_successor"] == true) == handover
+                && (clock["handover_time_amendment"] == true) == handover_time,
         )?;
         let deadline = original_deadline(
             clock["action_deadline_monotonic_ns"]
@@ -461,6 +472,7 @@ impl ProtectedS08 {
             release,
             release_execution,
             handover,
+            handover_time,
         })
     }
 
@@ -480,6 +492,7 @@ impl ProtectedS08 {
                 && (clock["release_successor"] == true) == self.release
                 && (clock["release_execution_successor"] == true) == self.release_execution
                 && (clock["handover_successor"] == true) == self.handover
+                && (clock["handover_time_amendment"] == true) == self.handover_time
                 && clock["expected"]["command_id_hex"] == S08_COMMAND
                 && clock["expected"]["native_command_hex"] == S08_NATIVE
                 && clock["expected"]["trade_id_hex"] == S08_TRADE
@@ -497,6 +510,7 @@ impl ProtectedS08 {
         wallet: &mut WalletV2,
         view: &mut VerifiedIncremental,
         operation: &WorkflowOperation,
+        now: u64,
     ) -> Result<()> {
         require(
             !self.used
@@ -514,6 +528,7 @@ impl ProtectedS08 {
                 .store
                 .pndr_swap_protected_handover_completion(&native)?
                 .ok_or(WalletError::RecoveryGuarded)?;
+            require(selected.unused_time_predecessor.is_some() == self.handover_time)?;
             (
                 wallet
                     .store
@@ -565,6 +580,7 @@ impl ProtectedS08 {
                 && (query["release_successor"] == true) == self.release
                 && (query["release_execution_successor"] == true) == self.release_execution
                 && (query["handover_successor"] == true) == self.handover
+                && (query["handover_time_amendment"] == true) == self.handover_time
                 && query["original_command_id"] == S08_COMMAND
                 && query["native_command_hex"] == S08_NATIVE
                 && query["trade_id_hex"] == S08_TRADE
@@ -578,15 +594,35 @@ impl ProtectedS08 {
                 && query["candidate_sha256"] == hex::encode(retained.candidate_sha256)
                 && query["proof_sha256"] == hex::encode(retained.proof_sha256),
         )?;
+        if self.handover_time {
+            let request = wallet
+                .store
+                .pndr_send_request(&native)?
+                .ok_or(WalletError::RecoveryGuarded)?;
+            wallet.pndr_check_saved_creation(&request, now)?;
+        }
+        // Current service authority remains checked at the actual protection
+        // effect edge. Consuming this slot never bypasses that fresh guard.
         self.check_clock(&completion)?;
-        consume_marker(
-            &self.pin.path.with_extension("used"),
-            self.pin.sha256_hex.as_bytes(),
-        )?;
+        // A time sidecar renews only completion time, never the one-use slot.
+        let used = protected_s08_used_path(&self.pin.path, self.handover_time)?;
+        consume_marker(&used, self.pin.sha256_hex.as_bytes())?;
         self.used = true;
         Ok(())
     }
 }
+fn protected_s08_used_path(pin: &Path, handover_time: bool) -> Result<std::path::PathBuf> {
+    if handover_time {
+        Ok(pin
+            .parent()
+            .ok_or(WalletError::RecoveryGuarded)?
+            .join(S08_HANDOVER_PIN)
+            .with_extension("used"))
+    } else {
+        Ok(pin.with_extension("used"))
+    }
+}
+
 fn digest(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
 }
@@ -1690,12 +1726,21 @@ mod tests {
         assert!(consume_marker(&release, b"replacement").is_err());
         assert_eq!(std::fs::read(&readiness).unwrap(), b"readiness");
         assert_eq!(std::fs::read(&release).unwrap(), b"release");
-        let handover = path.join("swap-s08-protected-claim-handover.used");
-        consume_marker(&handover, b"handover").unwrap();
-        assert!(consume_marker(&handover, b"replacement").is_err());
+        let base_pin = path.join(S08_HANDOVER_PIN);
+        let amended_pin = path.join(S08_HANDOVER_TIME_PIN);
+        let handover = protected_s08_used_path(&base_pin, false).unwrap();
+        let amended_use = protected_s08_used_path(&amended_pin, true).unwrap();
+        assert_eq!(handover, amended_use);
+        let amended_pin_sha256 = digest(b"fixed-handover-time-sidecar");
+        consume_marker(&amended_use, amended_pin_sha256.as_bytes()).unwrap();
+        assert!(consume_marker(&amended_use, b"second-amendment").is_err());
+        assert!(consume_marker(&handover, b"prior-base-pin").is_err());
+        assert_eq!(
+            std::fs::read(&handover).unwrap(),
+            amended_pin_sha256.as_bytes()
+        );
         assert_eq!(std::fs::read(&release).unwrap(), b"release");
-        assert_eq!(std::fs::read(&handover).unwrap(), b"handover");
-
+        assert!(!amended_pin.with_extension("used").exists());
         let empty = path.join("empty-stderr");
         consume_marker(&empty, b"").unwrap();
         let pin = PinnedFile {

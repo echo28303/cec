@@ -55,10 +55,10 @@ class ProtectedReleaseTests(unittest.TestCase):
 
     def guarded_selection(self, previous):
         original = journey.protected_claim_selection
-        def select(value=None, check_retained=True, readiness=False, release=False, execution=False,handover=False):
+        def select(value=None, check_retained=True, readiness=False, release=False, execution=False,handover=False,handover_time=False):
             if readiness and not release:
                 return previous
-            return original(value,check_retained,readiness,release,execution,handover)
+            return original(value,check_retained,readiness,release,execution,handover,handover_time)
         return mock.patch.object(journey,'protected_claim_selection',side_effect=select)
 
     def test_release_clock_preserves_predecessor_and_requires_explicit_entry(self):
@@ -231,9 +231,9 @@ class ProtectedReleaseTests(unittest.TestCase):
             save(journey.PROTECTED_HANDOVER_SELECTION,selected)
             before = {name:(root/name).read_bytes() for name in journey.PROTECTED_HANDOVER_LINEAGE.values()}
             original = journey.protected_claim_selection
-            def select(value=None,check_retained=True,readiness=False,release=False,execution=False,handover=False):
+            def select(value=None,check_retained=True,readiness=False,release=False,execution=False,handover=False,handover_time=False):
                 if execution:return executed
-                return original(value,check_retained,readiness,release,execution,handover)
+                return original(value,check_retained,readiness,release,execution,handover,handover_time)
             with mock.patch.object(journey,'ROOT',root),mock.patch.object(journey,'protected_claim_selection',side_effect=select),mock.patch.object(journey,'protected_claim_stopped',return_value=selected['context']['stopped']):
                 journey.protected_claim_selection(selected,handover=True)
                 with self.assertRaisesRegex(RuntimeError,'HANDOVER_EXPLICIT_ACTION'):journey.Journey(unit4_completion=True,postproof=True,protected=True,release=True,release_execution=True)
@@ -265,6 +265,91 @@ class ProtectedReleaseTests(unittest.TestCase):
             for name,raw in before.items():self.assertEqual((root/name).read_bytes(),raw)
             self.assertFalse((root/journey.PROTECTED_HANDOVER_QUERY).exists())
             self.assertFalse((root/'restored/bob/swap-s08-protected-claim-handover.used').exists())
+
+
+    def test_unused_time_amendment_forecast_prices_all_latest_stages(self):
+        previous = dict(estimate_basis='FIRST_SUCCESSFUL_WRITE_PATH_NOT_UPPER_BOUND',optimization_savings_credited_seconds=0,
+            modeled_after_query_first_success_with_post_claim_seconds=3750.686889)
+        forecast = journey.protected_handover_time_forecast(previous,1016.376247,1386.870831,193.434649)
+        self.assertAlmostEqual(forecast['modeled_first_success_with_post_claim_seconds'],6174.832369)
+        self.assertEqual((forecast['action_seconds'],forecast['before_continue_action_seconds'],forecast['service_startup_seconds'],forecast['preopen_seconds']),(6300,4700,1150,900))
+        self.assertAlmostEqual(forecast['audit_history_replay_margin_seconds'],125.167631)
+        self.assertAlmostEqual(forecast['after_query_margin_seconds'],105.473111)
+        self.assertEqual(forecast['named_remaining_reserves'],dict(recovered_dual_audit_seconds=300,history_reserve_seconds=120,signed_replay_seconds=300,contingency_seconds=123.84))
+        self.assertEqual(forecast['finite_data_optimization_credit_seconds'],0)
+        self.assertGreater(forecast['action_seconds']+forecast['service_startup_seconds'],6600)
+        self.assertLess(forecast['measured_query_seconds']+forecast['measured_actor_open_seconds']+forecast['before_continue_action_seconds'],forecast['action_seconds'])
+        with self.assertRaises(RuntimeError):journey.protected_handover_time_forecast(previous,1150,1386.870831,193.434649)
+        with self.assertRaises(RuntimeError):journey.protected_handover_time_forecast(previous,1016.376247,1500,193.434649)
+
+    def test_unused_handover_time_amendment_preserves_original_pin_and_sole_marker(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            save,_,release = self.scaffold(root)
+            for name in set(journey.PROTECTED_HANDOVER_TIME_LINEAGE.values()):
+                if not (root/name).exists():save(name,dict(retained=name))
+            save(journey.PROTECTED_HANDOVER_DECISION,journey.read(root/journey.PROTECTED_RELEASE_DECISION))
+            save(journey.PROTECTED_HANDOVER_CLOCK,dict(expired='old clock is lineage DATA'))
+            previous = dict(release,handover_successor=True,release_successor=False,release_execution_successor=False)
+            previous['context'] = dict(release['context'],handover_successor=True,release_successor=False,release_execution_successor=False,
+                stopped=dict(native_records=304),stopped_state_file=journey.PROTECTED_HANDOVER_STOPPED)
+            save(journey.PROTECTED_HANDOVER_SELECTION,previous)
+            decision = dict(journey.read(root/journey.PROTECTED_HANDOVER_DECISION),
+                schema='cec-swaps-s08-protected-claim-handover-time-owner-decision-v1',handover_successor=True,
+                handover_time_amendment=True,release_successor=False,release_execution_successor=False,readiness_correction=False)
+            decision.update({key:journey.sha(root/name) for key,name in journey.PROTECTED_HANDOVER_TIME_LINEAGE.items()})
+            save(journey.PROTECTED_HANDOVER_TIME_DECISION,decision)
+            files = dict(previous['context']['retained_files'])
+            for name in (*journey.PROTECTED_HANDOVER_TIME_LINEAGE.values(),journey.PROTECTED_HANDOVER_TIME_DECISION):files[name]=journey.sha(root/name)
+            selected = dict(previous,handover_time_amendment=True,
+                time_owner_decision_sha256=journey.sha(root/journey.PROTECTED_HANDOVER_TIME_DECISION),
+                **{key:decision[key] for key in journey.PROTECTED_HANDOVER_TIME_JOINS if key!='time_owner_decision_sha256'})
+            selected['roles'] = dict(previous['roles'],wallet_test=dict(path='/objects/time-sdk',sha256_hex='time-sdk'))
+            selected['context'] = dict(previous['context'],handover_time_amendment=True,stopped=dict(native_records=312),
+                stopped_state_file=journey.PROTECTED_HANDOVER_TIME_STOPPED,retained_files=files,
+                remaining_forecast=dict(action_seconds=6300,cleanup_seconds=600,service_startup_seconds=1150,preopen_seconds=900,before_continue_action_seconds=4700))
+            save(journey.PROTECTED_HANDOVER_TIME_SELECTION,selected)
+            before = {name:(root/name).read_bytes() for name in journey.PROTECTED_HANDOVER_TIME_LINEAGE.values()}
+            original = journey.protected_claim_selection
+            def select(value=None,check_retained=True,readiness=False,release=False,execution=False,handover=False,handover_time=False):
+                if handover and not handover_time:return previous
+                return original(value,check_retained,readiness,release,execution,handover,handover_time)
+            with mock.patch.object(journey,'ROOT',root),mock.patch.object(journey,'protected_claim_selection',side_effect=select),mock.patch.object(journey,'protected_claim_stopped',return_value=selected['context']['stopped']):
+                journey.protected_claim_selection(selected,handover=True,handover_time=True)
+                with self.assertRaisesRegex(RuntimeError,'HANDOVER_TIME_EXPLICIT_ACTION'):journey.Journey(unit4_completion=True,postproof=True,protected=True,handover=True)
+                with self.assertRaisesRegex(RuntimeError,'FORECAST_EXCEEDS_PROSPECTIVE_ACTION_BUDGET'):journey.start_protected_claim(selected)
+                self.assertFalse((root/journey.PROTECTED_HANDOVER_TIME_CLOCK).exists())
+                # Validate lineage independently of the refused planning gate,
+                # using only a temporary test record and the unchanged7200 format.
+                clock=journey.new_bounded_retained_clock(selected,journey.PROTECTED_HANDOVER_TIME_SELECTION,'cec-swaps-s08-protected-claim-clock-v1',journey.PROTECTED_HANDOVER_TIME_JOINS)
+                clock.update(handover_time_amendment=True,handover_successor=True,release_successor=False,release_execution_successor=False,readiness_correction=False)
+                save(journey.PROTECTED_HANDOVER_TIME_CLOCK,clock)
+                journey.validate_protected_claim_clock(clock)
+                self.assertTrue(clock['handover_time_amendment'])
+                self.assertTrue(clock['handover_successor'])
+                for field in journey.PROTECTED_HANDOVER_TIME_JOINS:self.assertEqual(clock[field],selected[field])
+                self.assertEqual(journey.selected_service_parent(),clock)
+                self.assertEqual(clock['deadline_monotonic_ns']-clock['action_deadline_monotonic_ns'],600*10**9)
+                with self.assertRaises(RuntimeError):journey.start_protected_claim(selected)
+                with self.assertRaises(RuntimeError):journey.validate_protected_claim_clock(dict(clock,previous_handover_pin_sha256='00'*32))
+                bad=copy.deepcopy(selected);bad['context']['candidate_identity']['proof_sha256']='ff'*32
+                with self.assertRaises(RuntimeError):journey.protected_claim_selection(bad,handover=True,handover_time=True)
+                env=dict(CEC_SWAPS_S08_PROTECTED_CLAIM_SELECTION=str(root/journey.PROTECTED_HANDOVER_TIME_SELECTION),
+                    CEC_SWAPS_S08_PROTECTED_CLAIM_CLOCK=str(root/journey.PROTECTED_HANDOVER_TIME_CLOCK),CEC_SWAPS_S08_PHASE='protected-claim-continue',
+                    CEC_SWAPS_S08_TRADE=journey.C1_TRADE,CEC_NAM_PHASE_DEADLINE_NS=str(clock['action_deadline_monotonic_ns']))
+                journey.require_protected_claim_env(env)
+                with self.assertRaises(RuntimeError):journey.require_protected_claim_env(dict(env,CEC_SWAPS_S08_PROTECTED_CLAIM_CLOCK=str(root/journey.PROTECTED_HANDOVER_CLOCK)))
+                actor=object.__new__(journey.Journey);actor.protected_claim=actor.postproof=selected;actor.total_deadline_ns=clock['deadline_monotonic_ns']
+                with mock.patch.object(journey,'validate_protected_claim_clock',return_value=(actor.total_deadline_ns,clock['action_deadline_monotonic_ns'])):
+                    for remaining,accepted in ((6600,False),(6550,False)):
+                        with mock.patch.object(journey.time,'monotonic_ns',return_value=clock['action_deadline_monotonic_ns']-remaining*10**9):
+                            if accepted:actor.require_postproof_headroom(startup=True)
+                            else:
+                                with self.assertRaises(RuntimeError):actor.require_postproof_headroom(startup=True)
+            for name,raw in before.items():self.assertEqual((root/name).read_bytes(),raw)
+            self.assertFalse((root/journey.PREVIOUS_HANDOVER_USED).exists())
+            self.assertFalse((root/journey.PROTECTED_HANDOVER_TIME_QUERY).exists())
+            self.assertFalse((root/journey.PROTECTED_HANDOVER_TIME_PIN).exists())
 
 
 if __name__ == '__main__':

@@ -150,7 +150,7 @@ def service_mounts(roles,query_only=False):
     tree = view/'root'
     # These records select independently reviewed software and public native
     # context. Original request/results/history trees never enter this view.
-    for name in ('runtime.json','owners.json','limits.json','controller-parent.json','original-owner-offline.json',C1_SELECTION,C1_SUPPLEMENT,C1_EXECUTION,C1_EXECUTION_CONSUMED,C1_AUTHORITY,C1_AUTHORITY_CONSUMED,C1_PREPROOF,C1_PREPROOF_CONSUMED,'c1-monitor-activation.json',C2_SELECTION,C2_SUPPLEMENT,C2_EXECUTION,C2R_SELECTION,C2R_SUPPLEMENT,C2R_OWNER_DECISION,C2R_FINAL_QUERY,'c2r-failed-actor.json',C2R_EXECUTION,C2R_QUERY_SELECTION,'c2r-status-failed-actor.json',STARTUP_REISSUE_SELECTION,STARTUP_REISSUE_SUPPLEMENT,STARTUP_REISSUE_DECISION,STARTUP_REISSUE_EXECUTION,STARTUP_REISSUE_EXECUTION_2,UNIT2_QUERY_SELECTION,UNIT2_SUPPLEMENT,UNIT2_DECISION,UNIT3_SELECTION,UNIT3_SUPPLEMENT,UNIT3_DECISION,UNIT3_EXECUTION,UNIT3_QUERY,UNIT3_STOPPED,UNIT3_UNKNOWN_EVIDENCE,UNIT4_SELECTION,UNIT4_SUPPLEMENT,UNIT4_DECISION,UNIT4_UNKNOWN,UNIT4_STOPPED,UNIT4_EXECUTION,UNIT4_COMPLETION_SELECTION,UNIT4_COMPLETION_SUPPLEMENT,UNIT4_COMPLETION_DECISION,UNIT4_COMPLETION_STOPPED,UNIT4_COMPLETION_REPLAY,UNIT4_POSTPROOF_SELECTION,UNIT4_POSTPROOF_STOPPED,RETAINED_COMPLETION_SELECTION,RETAINED_COMPLETION_SUPPLEMENT,RETAINED_COMPLETION_DECISION,'retained-completion-headroom-refusal.json',RETAINED_EXECUTION,RETAINED_EXECUTION_STARTED,RETAINED_EXECUTION_STOPPED,'retained-candidate-reconciliation.json','retained-completion-preflight.json',PROTECTED_SELECTION,PROTECTED_CLOCK,PROTECTED_DECISION,PROTECTED_STOPPED,PROTECTED_RECONCILIATION,PROTECTED_QUERY,PROTECTED_READINESS_SELECTION,PROTECTED_READINESS_CLOCK,PROTECTED_READINESS_DECISION,PROTECTED_READINESS_STOPPED,PROTECTED_READINESS_RECONCILIATION,PROTECTED_READINESS_QUERY,PROTECTED_RELEASE_SELECTION,PROTECTED_RELEASE_CLOCK,PROTECTED_RELEASE_DECISION,PROTECTED_RELEASE_STOPPED,PROTECTED_RELEASE_RECONCILIATION,PROTECTED_RELEASE_EXECUTION_SELECTION,PROTECTED_RELEASE_EXECUTION_CLOCK,PROTECTED_RELEASE_EXECUTION_DECISION,PROTECTED_RELEASE_EXECUTION_STOPPED,PROTECTED_RELEASE_EXECUTION_COMPARISON,PROTECTED_HANDOVER_SELECTION,PROTECTED_HANDOVER_CLOCK,PROTECTED_HANDOVER_DECISION,PROTECTED_HANDOVER_STOPPED,PROTECTED_HANDOVER_RECONCILIATION,PROTECTED_RELEASE_QUERY):
+    for name in ('runtime.json','owners.json','limits.json','controller-parent.json','original-owner-offline.json',C1_SELECTION,C1_SUPPLEMENT,C1_EXECUTION,C1_EXECUTION_CONSUMED,C1_AUTHORITY,C1_AUTHORITY_CONSUMED,C1_PREPROOF,C1_PREPROOF_CONSUMED,'c1-monitor-activation.json',C2_SELECTION,C2_SUPPLEMENT,C2_EXECUTION,C2R_SELECTION,C2R_SUPPLEMENT,C2R_OWNER_DECISION,C2R_FINAL_QUERY,'c2r-failed-actor.json',C2R_EXECUTION,C2R_QUERY_SELECTION,'c2r-status-failed-actor.json',STARTUP_REISSUE_SELECTION,STARTUP_REISSUE_SUPPLEMENT,STARTUP_REISSUE_DECISION,STARTUP_REISSUE_EXECUTION,STARTUP_REISSUE_EXECUTION_2,UNIT2_QUERY_SELECTION,UNIT2_SUPPLEMENT,UNIT2_DECISION,UNIT3_SELECTION,UNIT3_SUPPLEMENT,UNIT3_DECISION,UNIT3_EXECUTION,UNIT3_QUERY,UNIT3_STOPPED,UNIT3_UNKNOWN_EVIDENCE,UNIT4_SELECTION,UNIT4_SUPPLEMENT,UNIT4_DECISION,UNIT4_UNKNOWN,UNIT4_STOPPED,UNIT4_EXECUTION,UNIT4_COMPLETION_SELECTION,UNIT4_COMPLETION_SUPPLEMENT,UNIT4_COMPLETION_DECISION,UNIT4_COMPLETION_STOPPED,UNIT4_COMPLETION_REPLAY,UNIT4_POSTPROOF_SELECTION,UNIT4_POSTPROOF_STOPPED,RETAINED_COMPLETION_SELECTION,RETAINED_COMPLETION_SUPPLEMENT,RETAINED_COMPLETION_DECISION,'retained-completion-headroom-refusal.json',RETAINED_EXECUTION,RETAINED_EXECUTION_STARTED,RETAINED_EXECUTION_STOPPED,'retained-candidate-reconciliation.json','retained-completion-preflight.json',PROTECTED_SELECTION,PROTECTED_CLOCK,PROTECTED_DECISION,PROTECTED_STOPPED,PROTECTED_RECONCILIATION,PROTECTED_QUERY,PROTECTED_READINESS_SELECTION,PROTECTED_READINESS_CLOCK,PROTECTED_READINESS_DECISION,PROTECTED_READINESS_STOPPED,PROTECTED_READINESS_RECONCILIATION,PROTECTED_READINESS_QUERY,PROTECTED_RELEASE_SELECTION,PROTECTED_RELEASE_CLOCK,PROTECTED_RELEASE_DECISION,PROTECTED_RELEASE_STOPPED,PROTECTED_RELEASE_RECONCILIATION,PROTECTED_RELEASE_EXECUTION_SELECTION,PROTECTED_RELEASE_EXECUTION_CLOCK,PROTECTED_RELEASE_EXECUTION_DECISION,PROTECTED_RELEASE_EXECUTION_STOPPED,PROTECTED_RELEASE_EXECUTION_COMPARISON,PROTECTED_HANDOVER_SELECTION,PROTECTED_HANDOVER_CLOCK,PROTECTED_HANDOVER_DECISION,PROTECTED_HANDOVER_STOPPED,PROTECTED_HANDOVER_RECONCILIATION,PROTECTED_RELEASE_QUERY,PROTECTED_HANDOVER_TIME_SELECTION,PROTECTED_HANDOVER_TIME_CLOCK,PROTECTED_HANDOVER_TIME_DECISION,PROTECTED_HANDOVER_TIME_STOPPED,PROTECTED_HANDOVER_QUERY):
         source = ROOT/name
         if source.exists():
             need(source.is_file() and not source.is_symlink(),'S08_SAFE_SERVICE_RECORD')
@@ -231,7 +231,7 @@ def service_mounts(roles,query_only=False):
         validate_c2r_execution(read(ROOT/C2R_EXECUTION))
         manifest['c2r_execution_correction_sha256']=sha(ROOT/C2R_EXECUTION)
     if (ROOT/active_protected_selection_file()).exists():
-        protected_claim_selection(check_retained=False, readiness=protected_readiness_selected(),release=protected_release_selected(),execution=protected_release_execution_selected(),handover=protected_handover_selected())
+        protected_claim_selection(check_retained=False, readiness=protected_readiness_selected(),release=protected_release_selected(),execution=protected_release_execution_selected(),handover=protected_handover_selected(),handover_time=protected_handover_time_selected())
         manifest['protected_claim_selection_sha256']=sha(ROOT/active_protected_selection_file())
     elif (ROOT/RETAINED_COMPLETION_SELECTION).exists():
         retained_completion_selection(check_retained=False);manifest['retained_completion_selection_sha256']=sha(ROOT/RETAINED_COMPLETION_SELECTION)
@@ -305,7 +305,7 @@ class CoreService:
         replace_view(self.view/'root'/name,source.read_bytes())
     def collect(self):
         tree = self.view/'root'
-        for source in list((tree/'results').glob('*'))+list(tree.glob('s08-*-snapshot.json'))+list(tree.glob('core-loss-preflight.json'))+list(tree.glob('monitor-completion.json'))+list(tree.glob('package-activation.json'))+list(tree.glob('s08-c1-*.json'))+list(tree.glob('c1-*.json'))+list(tree.glob('c2-*.json'))+list(tree.glob('c2r-*.json'))+list(tree.glob('startup-reissue-*.json'))+list(tree.glob('unit2-consumption-reconciliation*.json'))+list(tree.glob('unit3-recovery-preflight*.json'))+list(tree.glob('unit4-recovery-preflight*.json'))+list(tree.glob('unit4-consumption-reconciliation*.json'))+list(tree.glob('retained-completion-preflight*.json'))+list(tree.glob('retained-candidate-reconciliation*.json'))+list(tree.glob(PROTECTED_QUERY))+list(tree.glob(PROTECTED_READINESS_QUERY))+list(tree.glob(PROTECTED_RELEASE_QUERY))+list(tree.glob(PROTECTED_HANDOVER_QUERY)):
+        for source in list((tree/'results').glob('*'))+list(tree.glob('s08-*-snapshot.json'))+list(tree.glob('core-loss-preflight.json'))+list(tree.glob('monitor-completion.json'))+list(tree.glob('package-activation.json'))+list(tree.glob('s08-c1-*.json'))+list(tree.glob('c1-*.json'))+list(tree.glob('c2-*.json'))+list(tree.glob('c2r-*.json'))+list(tree.glob('startup-reissue-*.json'))+list(tree.glob('unit2-consumption-reconciliation*.json'))+list(tree.glob('unit3-recovery-preflight*.json'))+list(tree.glob('unit4-recovery-preflight*.json'))+list(tree.glob('unit4-consumption-reconciliation*.json'))+list(tree.glob('retained-completion-preflight*.json'))+list(tree.glob('retained-candidate-reconciliation*.json'))+list(tree.glob(PROTECTED_QUERY))+list(tree.glob(PROTECTED_READINESS_QUERY))+list(tree.glob(PROTECTED_RELEASE_QUERY))+list(tree.glob(PROTECTED_HANDOVER_QUERY))+list(tree.glob(PROTECTED_HANDOVER_TIME_QUERY)):
             need(source.is_file() and not source.is_symlink(),'S08_SERVICE_RESULT_FILE')
             destination = ROOT/source.relative_to(tree)
             if destination.exists(): need(destination.read_bytes() == source.read_bytes(),'S08_ORIGINAL_RESULT_UNCHANGED')
@@ -2841,7 +2841,7 @@ def protected_readiness_startup_stopped(selected):
 
 def preopen_protected_readiness_nodes(run, stopped, action_deadline_ns, preopen_seconds=READINESS_PREOPEN_SECONDS):
     """Let the original four nodes reopen before the unchanged engine start."""
-    need(preopen_seconds in (450,600,850), 'S08_PROTECTED_FIXED_PREOPEN_BUDGET')
+    need(preopen_seconds in (450,600,850,900), 'S08_PROTECTED_FIXED_PREOPEN_BUDGET')
     deadline = min(action_deadline_ns, time.monotonic_ns()+preopen_seconds*10**9)
     with run.lock():
         need(time.monotonic_ns() < deadline, 'S08_READINESS_STARTUP_PREOPEN_DEADLINE')
@@ -2948,10 +2948,30 @@ PROTECTED_HANDOVER_LINEAGE = dict(PROTECTED_RELEASE_EXECUTION_LINEAGE,
     previous_release_pin_sha256=PREVIOUS_RELEASE_PIN,
     previous_release_used_sha256=PREVIOUS_RELEASE_USED)
 PROTECTED_HANDOVER_JOINS = (*PROTECTED_HANDOVER_LINEAGE, 'expected_consumed_grant_digest_hex', 'time_owner_decision_sha256')
+PROTECTED_HANDOVER_TIME_SELECTION = 's08-protected-claim-handover-time-selection.json'
+PROTECTED_HANDOVER_TIME_CLOCK = 's08-protected-claim-handover-time-started.json'
+PROTECTED_HANDOVER_TIME_DECISION = 'protected-claim-handover-time-owner-decision.json'
+PROTECTED_HANDOVER_TIME_QUERY = 's08-protected-claim-handover-time-query.json'
+PROTECTED_HANDOVER_TIME_STOPPED = 'protected-claim-handover-headroom-stopped-state.json'
+PREVIOUS_HANDOVER_PIN = 'restored/bob/swap-s08-protected-claim-handover.json'
+PREVIOUS_HANDOVER_USED = 'restored/bob/swap-s08-protected-claim-handover.used'
+PROTECTED_HANDOVER_TIME_PIN = 'restored/bob/swap-s08-protected-claim-handover-time.json'
+PROTECTED_HANDOVER_TIME_LINEAGE = dict(PROTECTED_HANDOVER_LINEAGE,
+    stopped_state_sha256=PROTECTED_HANDOVER_TIME_STOPPED,
+    previous_handover_selection_sha256=PROTECTED_HANDOVER_SELECTION,
+    previous_handover_clock_sha256=PROTECTED_HANDOVER_CLOCK,
+    previous_handover_owner_decision_sha256=PROTECTED_HANDOVER_DECISION,
+    previous_handover_query_sha256=PROTECTED_HANDOVER_QUERY,
+    previous_handover_pin_sha256=PREVIOUS_HANDOVER_PIN)
+PROTECTED_HANDOVER_TIME_JOINS = (*PROTECTED_HANDOVER_TIME_LINEAGE, 'expected_consumed_grant_digest_hex', 'time_owner_decision_sha256')
+
+
+def protected_handover_time_selected():
+    return (ROOT/PROTECTED_HANDOVER_TIME_SELECTION).exists()
 
 
 def protected_handover_selected():
-    return (ROOT/PROTECTED_HANDOVER_SELECTION).exists()
+    return protected_handover_time_selected() or (ROOT/PROTECTED_HANDOVER_SELECTION).exists()
 
 
 def protected_release_execution_selected():
@@ -3016,6 +3036,100 @@ def protected_release_startup_stopped(previous):
          and all(row['kind'] == 'node' and row['terminal'] == 'STOPPED_PIDFD_EXIT_OBSERVED' for row in nodes)
          and sorted(row['operator'] for row in nodes) == ['v000','v001','v002','v003'], 'S08_RELEASE_EXECUTION_CURRENT_NODE_ONLY_STOP')
     return dict(stopped, absent_pids=sorted(pids))
+
+
+def protected_handover_time_stopped():
+    previous = read(ROOT/PROTECTED_HANDOVER_SELECTION)
+    stopped = read(ROOT/PROTECTED_HANDOVER_TIME_STOPPED)
+    current = unit3_stopped(retry=True)
+    cleanup = read(ROOT/stopped['cleanup_file'])
+    stop = read(ROOT/stopped['stop_file'])
+    clock = read(ROOT/PROTECTED_HANDOVER_CLOCK)
+    pids = set(current['absent_pids']) | set(stopped['absent_owned_pids'])
+    need(stopped['schema'] == 'cec-swaps-s08-protected-handover-headroom-stopped-state-v1'
+         and stopped['status'] == 'PASS' and stopped['scope'] == 'STOPPED_INVENTORY_ONLY'
+         and stopped['selection_sha256'] == sha(ROOT/PROTECTED_HANDOVER_SELECTION)
+         and stopped['clock_sha256'] == sha(ROOT/PROTECTED_HANDOVER_CLOCK)
+         and stopped['query_sha256'] == sha(ROOT/PROTECTED_HANDOVER_QUERY)
+         and stopped['pin_sha256'] == sha(ROOT/PREVIOUS_HANDOVER_PIN) and stopped['used_present'] is False
+         and stopped['retained_files_unchanged'] is True and stopped['retained_files_checked'] == len(previous['context']['retained_files'])
+         and stopped['process_records_sha256'] == sha(ROOT/'native/processes.json')
+         and stopped['native_records'] == current['native_records'] and stopped['closed_ports'] == current['closed_ports']
+         and all(type(pid) is int and pid > 1 and not Path('/proc',str(pid)).exists() for pid in pids)
+         and sha(ROOT/stopped['cleanup_file']) == stopped['cleanup_sha256'] and sha(ROOT/stopped['stop_file']) == stopped['stop_sha256']
+         and cleanup['native_stop_complete'] is True and cleanup['success'] is False and cleanup['cleanup_overrun_seconds'] == 0
+         and cleanup['original_parent_deadline_ns'] == clock['deadline_monotonic_ns']
+         and stop['operation'] == 'stop' and stop['success'] is True and stop['result']['history_preserved'] is True,
+         'S08_HANDOVER_TIME_EXACT_UNUSED_STOP')
+    prefix = 'core/service-view/root/s08-protected-original-continue-attempt-3'
+    capture = 'captures/s08-protected-claim-continue-04'
+    actor = read(ROOT/(prefix+'-actor.json'))
+    observed = read(ROOT/(prefix+'-operation-reconciled.json'))
+    operation = observed['contact_payment']['operation']
+    need(actor['outcome'] == 'stopped' and (actor['proof_jobs_started'],actor['network_jobs_started'],actor['worker_failures']) == (0,0,0)
+         and observed['schema'] == 'cec-wallet-runtime-ipc-v1' and observed['status'] == 'observed' and observed['error_code'] is None
+         and observed['command_id'] == operation['command_id'] == C1_COMMAND
+         and operation['transaction_id_hex'] == previous['context']['candidate_identity']['transaction_id_hex']
+         and operation['financial'] == 'outcome_uncertain' and operation['initial_protection'] == 'established'
+         and operation['protection'] == 'protected' and operation['freshness'] == 'cached'
+         and read(ROOT/(capture+'/wait.json')) == dict(actual_exit=101,native_ready_handoff=True,timed_out=False)
+         and b'S08_RETAINED_FULL_TAIL_HEADROOM' in (ROOT/(capture+'/stderr')).read_bytes()
+         and not any(os.path.lexists(ROOT/(prefix+'-'+suffix+'.json')) for suffix in ('continue','continue-uncertainty','after-unknown-query')),
+         'S08_HANDOVER_TIME_HEADROOM_REFUSED_BEFORE_CONTINUE')
+    for name in (PREVIOUS_HANDOVER_USED,PROTECTED_HANDOVER_TIME_QUERY,'core/service-view/root/'+PROTECTED_HANDOVER_TIME_QUERY,
+                 PROTECTED_HANDOVER_TIME_PIN,'restored/bob/swap-s08-protected-claim-handover-time.used'):
+        need(not os.path.lexists(ROOT/name), 'S08_HANDOVER_TIME_ONE_UNUSED_ORIGINAL_MARKER')
+    need(read(ROOT/PREVIOUS_HANDOVER_PIN) == dict(schema='cec-swaps-s08-protected-claim-pin-v1',
+             clock=dict(path=str(ROOT/PROTECTED_HANDOVER_CLOCK),sha256_hex=sha(ROOT/PROTECTED_HANDOVER_CLOCK)),
+             query=dict(path=str(ROOT/PROTECTED_HANDOVER_QUERY),sha256_hex=sha(ROOT/PROTECTED_HANDOVER_QUERY))),
+         'S08_HANDOVER_TIME_PRESERVED_ORIGINAL_PIN')
+    return dict(current,absent_pids=sorted(pids),cleanup_file=stopped['cleanup_file'],cleanup_sha256=stopped['cleanup_sha256'],
+                stop_file=stopped['stop_file'],stop_sha256=stopped['stop_sha256'],process_records_sha256=stopped['process_records_sha256'])
+
+
+def protected_handover_time_forecast(previous, startup_seconds, query_seconds, actor_open_seconds):
+    named_reserves = dict(recovered_dual_audit_seconds=300,history_reserve_seconds=120,
+                          signed_replay_seconds=300,contingency_seconds=123.84)
+    residual = previous['modeled_after_query_first_success_with_post_claim_seconds']+sum(named_reserves.values())
+    first_success = query_seconds+actor_open_seconds+residual
+    need(previous['estimate_basis'] == 'FIRST_SUCCESSFUL_WRITE_PATH_NOT_UPPER_BOUND'
+         and previous['optimization_savings_credited_seconds'] == 0
+         and 0 < startup_seconds < 1150 and query_seconds > 0 and actor_open_seconds > 0
+         and 0 < first_success < 6300 and 0 < residual < 4700
+         and query_seconds+actor_open_seconds+4700 < 6300,
+         'S08_HANDOVER_TIME_ALL_STAGE_COSTS_FIT_WITHOUT_PROJECTED_SAVINGS')
+    return dict(previous,action_seconds=6300,cleanup_seconds=600,service_startup_seconds=1150,preopen_seconds=900,
+                before_continue_action_seconds=4700,named_remaining_reserves=named_reserves,measured_startup_seconds=startup_seconds,
+                measured_query_seconds=query_seconds,measured_actor_open_seconds=actor_open_seconds,
+                modeled_first_success_with_post_claim_seconds=first_success,
+                modeled_after_query_first_success_with_post_claim_seconds=residual,
+                audit_history_replay_margin_seconds=6300-first_success,after_query_margin_seconds=4700-residual,
+                optimization_savings_credited_seconds=0,finite_data_optimization_credit_seconds=0,
+                startup_includes='all postclock profile/preopen/adoption/history/provider/Core work before phase')
+
+
+def protected_claim_handover_time_context():
+    previous = protected_claim_selection(handover=True)
+    stopped = protected_handover_time_stopped()
+    # This immutable installed query supplies identity and old authority DATA;
+    # the amendment installer and ordinary Continue own fresh current checks.
+    load_protected_claim_query(0,previous)
+    capture = 'captures/s08-protected-claim-continue-04'
+    prefix = 'core/service-view/root/s08-protected-original-continue-attempt-3'
+    phase_start = (ROOT/(capture+'/process.json')).stat().st_mtime_ns
+    clock = read(ROOT/PROTECTED_HANDOVER_CLOCK)
+    startup_seconds = phase_start/10**9-clock['start_unix']
+    query_seconds = ((ROOT/'core/service-view/root'/PROTECTED_HANDOVER_QUERY).stat().st_mtime_ns-phase_start)/10**9
+    actor_open_seconds = ((ROOT/(prefix+'-operation-reconciled.json')).stat().st_mtime_ns-(ROOT/(prefix+'-config.json')).stat().st_mtime_ns)/10**9
+    forecast = protected_handover_time_forecast(previous['context']['remaining_forecast'],startup_seconds,query_seconds,actor_open_seconds)
+    files = dict(previous['context']['retained_files'])
+    for name in (*PROTECTED_HANDOVER_TIME_LINEAGE.values(),PROTECTED_HANDOVER_TIME_DECISION,stopped['cleanup_file'],stopped['stop_file'],
+                 'core/service-view/root/'+PROTECTED_HANDOVER_QUERY,
+                 *(prefix+'-'+suffix+'.json' for suffix in ('actor','operation-before','operation-reconciled','config')),
+                 *(capture+'/'+name for name in ('process.json','wait.json','stderr','stdout','native-ready-parent.json'))):
+        files[name] = sha(ROOT/name)
+    return dict(previous['context'],handover_time_amendment=True,stopped=stopped,
+                stopped_state_file=PROTECTED_HANDOVER_TIME_STOPPED,remaining_forecast=forecast,retained_files=files)
 
 
 def protected_handover_stopped():
@@ -3212,15 +3326,15 @@ def protected_readiness_selected():
 
 
 def active_protected_selection_file():
-    return PROTECTED_HANDOVER_SELECTION if protected_handover_selected() else PROTECTED_RELEASE_EXECUTION_SELECTION if protected_release_execution_selected() else PROTECTED_RELEASE_SELECTION if protected_release_selected() else PROTECTED_READINESS_SELECTION if protected_readiness_selected() else PROTECTED_SELECTION
+    return PROTECTED_HANDOVER_TIME_SELECTION if protected_handover_time_selected() else PROTECTED_HANDOVER_SELECTION if protected_handover_selected() else PROTECTED_RELEASE_EXECUTION_SELECTION if protected_release_execution_selected() else PROTECTED_RELEASE_SELECTION if protected_release_selected() else PROTECTED_READINESS_SELECTION if protected_readiness_selected() else PROTECTED_SELECTION
 
 
 def active_protected_clock_file():
-    return PROTECTED_HANDOVER_CLOCK if protected_handover_selected() else PROTECTED_RELEASE_EXECUTION_CLOCK if protected_release_execution_selected() else PROTECTED_RELEASE_CLOCK if protected_release_selected() else PROTECTED_READINESS_CLOCK if protected_readiness_selected() else PROTECTED_CLOCK
+    return PROTECTED_HANDOVER_TIME_CLOCK if protected_handover_time_selected() else PROTECTED_HANDOVER_CLOCK if protected_handover_selected() else PROTECTED_RELEASE_EXECUTION_CLOCK if protected_release_execution_selected() else PROTECTED_RELEASE_CLOCK if protected_release_selected() else PROTECTED_READINESS_CLOCK if protected_readiness_selected() else PROTECTED_CLOCK
 
 
 def active_protected_query_file():
-    return PROTECTED_HANDOVER_QUERY if protected_handover_selected() else PROTECTED_RELEASE_QUERY if protected_release_selected() else PROTECTED_READINESS_QUERY if protected_readiness_selected() else PROTECTED_QUERY
+    return PROTECTED_HANDOVER_TIME_QUERY if protected_handover_time_selected() else PROTECTED_HANDOVER_QUERY if protected_handover_selected() else PROTECTED_RELEASE_QUERY if protected_release_selected() else PROTECTED_READINESS_QUERY if protected_readiness_selected() else PROTECTED_QUERY
 
 
 def protected_claim_readiness_context():
@@ -3278,13 +3392,13 @@ def protected_claim_readiness_context():
     return dict(previous['context'], readiness_correction=True, stopped=stopped, stopped_state_file=PROTECTED_READINESS_STOPPED, retained_files=files)
 
 
-def protected_claim_decision(readiness=False,release=False,execution=False,handover=False):
-    decision = read(ROOT/(PROTECTED_HANDOVER_DECISION if handover else PROTECTED_RELEASE_EXECUTION_DECISION if execution else PROTECTED_RELEASE_DECISION if release else PROTECTED_READINESS_DECISION if readiness else PROTECTED_DECISION))
-    prior = read(ROOT/(PROTECTED_RELEASE_EXECUTION_DECISION if handover else PROTECTED_RELEASE_DECISION if execution else PROTECTED_READINESS_DECISION if release else PROTECTED_DECISION if readiness else RETAINED_COMPLETION_DECISION))
-    lineage = PROTECTED_HANDOVER_LINEAGE if handover else PROTECTED_RELEASE_EXECUTION_LINEAGE if execution else PROTECTED_RELEASE_LINEAGE if release else PROTECTED_READINESS_LINEAGE if readiness else PROTECTED_LINEAGE
-    schema = 'cec-swaps-s08-protected-claim-handover-owner-decision-v1' if handover else 'cec-swaps-s08-protected-claim-release-execution-owner-decision-v1' if execution else 'cec-swaps-s08-protected-claim-release-owner-decision-v1' if release else 'cec-swaps-s08-protected-claim-readiness-owner-decision-v1' if readiness else 'cec-swaps-s08-protected-claim-owner-decision-v1'
+def protected_claim_decision(readiness=False,release=False,execution=False,handover=False,handover_time=False):
+    decision = read(ROOT/(PROTECTED_HANDOVER_TIME_DECISION if handover_time else PROTECTED_HANDOVER_DECISION if handover else PROTECTED_RELEASE_EXECUTION_DECISION if execution else PROTECTED_RELEASE_DECISION if release else PROTECTED_READINESS_DECISION if readiness else PROTECTED_DECISION))
+    prior = read(ROOT/(PROTECTED_HANDOVER_DECISION if handover_time else PROTECTED_RELEASE_EXECUTION_DECISION if handover else PROTECTED_RELEASE_DECISION if execution else PROTECTED_READINESS_DECISION if release else PROTECTED_DECISION if readiness else RETAINED_COMPLETION_DECISION))
+    lineage = PROTECTED_HANDOVER_TIME_LINEAGE if handover_time else PROTECTED_HANDOVER_LINEAGE if handover else PROTECTED_RELEASE_EXECUTION_LINEAGE if execution else PROTECTED_RELEASE_LINEAGE if release else PROTECTED_READINESS_LINEAGE if readiness else PROTECTED_LINEAGE
+    schema = 'cec-swaps-s08-protected-claim-handover-time-owner-decision-v1' if handover_time else 'cec-swaps-s08-protected-claim-handover-owner-decision-v1' if handover else 'cec-swaps-s08-protected-claim-release-execution-owner-decision-v1' if execution else 'cec-swaps-s08-protected-claim-release-owner-decision-v1' if release else 'cec-swaps-s08-protected-claim-readiness-owner-decision-v1' if readiness else 'cec-swaps-s08-protected-claim-owner-decision-v1'
     original = read(ROOT/RETAINED_COMPLETION_SELECTION)
-    need(decision['schema'] == schema and decision.get('readiness_correction', False) is readiness and decision.get('release_successor', False) is release and decision.get('release_execution_successor', False) is execution and decision.get('handover_successor', False) is handover
+    need(decision['schema'] == schema and decision.get('readiness_correction', False) is readiness and decision.get('release_successor', False) is release and decision.get('release_execution_successor', False) is execution and decision.get('handover_successor', False) is handover and decision.get('handover_time_amendment', False) is handover_time
          and decision['scope'] == PROTECTED_SCOPE and decision['mode'] == PROTECTED_MODE
          and decision['explicit_owner_approval'] is True
          and decision['authorization_basis'] == 'CONTINUING_COMPLETION_AUTHORITY'
@@ -3299,7 +3413,9 @@ def protected_claim_decision(readiness=False,release=False,execution=False,hando
     return decision
 
 
-def protected_claim_stopped(readiness=False,release=False,execution=False,handover=False):
+def protected_claim_stopped(readiness=False,release=False,execution=False,handover=False,handover_time=False):
+    if handover_time:
+        return protected_handover_time_stopped()
     if handover:
         return protected_handover_stopped()
     if execution:
@@ -3386,14 +3502,16 @@ def protected_claim_context():
                 stopped_state_file=PROTECTED_STOPPED, candidate_identity=candidate, remaining_forecast=forecast, retained_files=files)
 
 
-def protected_claim_selection(value=None, check_retained=True, readiness=False,release=False,execution=False,handover=False):
-    selection_file = PROTECTED_HANDOVER_SELECTION if handover else PROTECTED_RELEASE_EXECUTION_SELECTION if execution else PROTECTED_RELEASE_SELECTION if release else PROTECTED_READINESS_SELECTION if readiness else PROTECTED_SELECTION
-    decision_file = PROTECTED_HANDOVER_DECISION if handover else PROTECTED_RELEASE_EXECUTION_DECISION if execution else PROTECTED_RELEASE_DECISION if release else PROTECTED_READINESS_DECISION if readiness else PROTECTED_DECISION
-    stopped_file = PROTECTED_HANDOVER_STOPPED if handover else PROTECTED_RELEASE_EXECUTION_STOPPED if execution else PROTECTED_RELEASE_STOPPED if release else PROTECTED_READINESS_STOPPED if readiness else PROTECTED_STOPPED
-    joins = PROTECTED_HANDOVER_JOINS if handover else PROTECTED_RELEASE_EXECUTION_JOINS if execution else PROTECTED_RELEASE_JOINS if release else PROTECTED_READINESS_JOINS if readiness else PROTECTED_JOINS
+def protected_claim_selection(value=None, check_retained=True, readiness=False,release=False,execution=False,handover=False,handover_time=False):
+    selection_file = PROTECTED_HANDOVER_TIME_SELECTION if handover_time else PROTECTED_HANDOVER_SELECTION if handover else PROTECTED_RELEASE_EXECUTION_SELECTION if execution else PROTECTED_RELEASE_SELECTION if release else PROTECTED_READINESS_SELECTION if readiness else PROTECTED_SELECTION
+    decision_file = PROTECTED_HANDOVER_TIME_DECISION if handover_time else PROTECTED_HANDOVER_DECISION if handover else PROTECTED_RELEASE_EXECUTION_DECISION if execution else PROTECTED_RELEASE_DECISION if release else PROTECTED_READINESS_DECISION if readiness else PROTECTED_DECISION
+    stopped_file = PROTECTED_HANDOVER_TIME_STOPPED if handover_time else PROTECTED_HANDOVER_STOPPED if handover else PROTECTED_RELEASE_EXECUTION_STOPPED if execution else PROTECTED_RELEASE_STOPPED if release else PROTECTED_READINESS_STOPPED if readiness else PROTECTED_STOPPED
+    joins = PROTECTED_HANDOVER_TIME_JOINS if handover_time else PROTECTED_HANDOVER_JOINS if handover else PROTECTED_RELEASE_EXECUTION_JOINS if execution else PROTECTED_RELEASE_JOINS if release else PROTECTED_READINESS_JOINS if readiness else PROTECTED_JOINS
     selected = read(ROOT/selection_file) if value is None else value
-    decision = protected_claim_decision(readiness=readiness,release=release,execution=execution,handover=handover)
-    if handover:
+    decision = protected_claim_decision(readiness=readiness,release=release,execution=execution,handover=handover,handover_time=handover_time)
+    if handover_time:
+        prior = original = protected_claim_selection(check_retained=check_retained,handover=True)
+    elif handover:
         prior = original = protected_claim_selection(check_retained=check_retained,release=True,execution=True)
     elif execution:
         prior = original = protected_claim_selection(check_retained=check_retained,release=True)
@@ -3408,7 +3526,11 @@ def protected_claim_selection(value=None, check_retained=True, readiness=False,r
     mutable_roles = {'wallet_test','wallet','supplemental_verifier'}
     changed_context = {'scope','protected_claim','stopped','stopped_state_file','remaining_forecast','retained_files'}
     changed_context.add('readiness_correction' if readiness or release or handover else 'candidate_identity')
-    if handover:
+    if handover_time:
+        changed_context.add('handover_time_amendment')
+        need(all(context['retained_files'].get(name) == sha(ROOT/name) for name in
+                 (*PROTECTED_HANDOVER_TIME_LINEAGE.values(),PROTECTED_HANDOVER_TIME_DECISION)), 'S08_HANDOVER_TIME_PINNED_UNUSED_PREDECESSOR')
+    elif handover:
         changed_context.update(('handover_successor','release_successor','release_execution_successor'))
         need(all(context['retained_files'].get(name) == sha(ROOT/name) for name in
                  (*PROTECTED_HANDOVER_LINEAGE.values(),PROTECTED_HANDOVER_DECISION)), 'S08_HANDOVER_PINNED_PREVIOUS_RELEASE')
@@ -3432,13 +3554,14 @@ def protected_claim_selection(value=None, check_retained=True, readiness=False,r
          and selected.get('release_successor', False) is release and context.get('release_successor', False) is release
          and selected.get('release_execution_successor', False) is execution and context.get('release_execution_successor', False) is execution
          and selected.get('handover_successor', False) is handover and context.get('handover_successor', False) is handover
+         and selected.get('handover_time_amendment', False) is handover_time and context.get('handover_time_amendment', False) is handover_time
          and all(selected[key] == decision[key] for key in joins if key != 'time_owner_decision_sha256')
          and selected['time_owner_decision_sha256'] == sha(ROOT/decision_file)
          and {key: item for key, item in context.items() if key not in changed_context}
              == {key: item for key, item in original['context'].items() if key not in changed_context}
          and context['stopped_state_file'] == stopped_file
          and all(context['retained_files'].get(name) == digest for name, digest in prior['context']['retained_files'].items())
-         and context['remaining_forecast']['action_seconds'] == (5300 if release or handover else 3400) and context['remaining_forecast']['cleanup_seconds'] == 600
+         and context['remaining_forecast']['action_seconds'] == (6300 if handover_time else 5300 if release or handover else 3400) and context['remaining_forecast']['cleanup_seconds'] == 600
          and all(re.fullmatch('[0-9a-f]{64}', context['candidate_identity'][key]) for key in PROTECTED_CANDIDATE)
          and set(roles) == set(prior['roles']) and roles['wallet_test'] != prior['roles']['wallet_test']
          and all(roles[name] == prior['roles'][name] for name in roles if name not in mutable_roles)
@@ -3449,15 +3572,15 @@ def protected_claim_selection(value=None, check_retained=True, readiness=False,r
     return selected
 
 
-def publish_protected_claim(roles_path, readiness=False,release=False,execution=False,handover=False):
-    selection_file = PROTECTED_HANDOVER_SELECTION if handover else PROTECTED_RELEASE_EXECUTION_SELECTION if execution else PROTECTED_RELEASE_SELECTION if release else PROTECTED_READINESS_SELECTION if readiness else PROTECTED_SELECTION
-    clock_file = PROTECTED_HANDOVER_CLOCK if handover else PROTECTED_RELEASE_EXECUTION_CLOCK if execution else PROTECTED_RELEASE_CLOCK if release else PROTECTED_READINESS_CLOCK if readiness else PROTECTED_CLOCK
-    decision_file = PROTECTED_HANDOVER_DECISION if handover else PROTECTED_RELEASE_EXECUTION_DECISION if execution else PROTECTED_RELEASE_DECISION if release else PROTECTED_READINESS_DECISION if readiness else PROTECTED_DECISION
-    joins = PROTECTED_HANDOVER_JOINS if handover else PROTECTED_RELEASE_EXECUTION_JOINS if execution else PROTECTED_RELEASE_JOINS if release else PROTECTED_READINESS_JOINS if readiness else PROTECTED_JOINS
+def publish_protected_claim(roles_path, readiness=False,release=False,execution=False,handover=False,handover_time=False):
+    selection_file = PROTECTED_HANDOVER_TIME_SELECTION if handover_time else PROTECTED_HANDOVER_SELECTION if handover else PROTECTED_RELEASE_EXECUTION_SELECTION if execution else PROTECTED_RELEASE_SELECTION if release else PROTECTED_READINESS_SELECTION if readiness else PROTECTED_SELECTION
+    clock_file = PROTECTED_HANDOVER_TIME_CLOCK if handover_time else PROTECTED_HANDOVER_CLOCK if handover else PROTECTED_RELEASE_EXECUTION_CLOCK if execution else PROTECTED_RELEASE_CLOCK if release else PROTECTED_READINESS_CLOCK if readiness else PROTECTED_CLOCK
+    decision_file = PROTECTED_HANDOVER_TIME_DECISION if handover_time else PROTECTED_HANDOVER_DECISION if handover else PROTECTED_RELEASE_EXECUTION_DECISION if execution else PROTECTED_RELEASE_DECISION if release else PROTECTED_READINESS_DECISION if readiness else PROTECTED_DECISION
+    joins = PROTECTED_HANDOVER_TIME_JOINS if handover_time else PROTECTED_HANDOVER_JOINS if handover else PROTECTED_RELEASE_EXECUTION_JOINS if execution else PROTECTED_RELEASE_JOINS if release else PROTECTED_READINESS_JOINS if readiness else PROTECTED_JOINS
     need(not os.path.lexists(ROOT/selection_file) and not os.path.lexists(ROOT/clock_file), 'S08_PROTECTED_SELECTION_ONCE')
-    decision = protected_claim_decision(readiness=readiness,release=release,execution=execution,handover=handover)
-    context = protected_claim_handover_context() if handover else protected_claim_release_execution_context() if execution else protected_claim_release_context() if release else protected_claim_readiness_context() if readiness else protected_claim_context()
-    prior = read(ROOT/(PROTECTED_RELEASE_EXECUTION_SELECTION if handover else PROTECTED_RELEASE_SELECTION if execution else PROTECTED_READINESS_SELECTION if release else PROTECTED_SELECTION if readiness else RETAINED_EXECUTION))
+    decision = protected_claim_decision(readiness=readiness,release=release,execution=execution,handover=handover,handover_time=handover_time)
+    context = protected_claim_handover_time_context() if handover_time else protected_claim_handover_context() if handover else protected_claim_release_execution_context() if execution else protected_claim_release_context() if release else protected_claim_readiness_context() if readiness else protected_claim_context()
+    prior = read(ROOT/(PROTECTED_HANDOVER_SELECTION if handover_time else PROTECTED_RELEASE_EXECUTION_SELECTION if handover else PROTECTED_RELEASE_SELECTION if execution else PROTECTED_READINESS_SELECTION if release else PROTECTED_SELECTION if readiness else RETAINED_EXECUTION))
     pin = read(roles_path)['supplemental_verifier']
     image = Path(pin['path'])
     need(image.is_absolute() and image.resolve() == image and sha(image) == pin['sha256_hex'], 'S08_PROTECTED_CURRENT_AUDITOR')
@@ -3471,10 +3594,12 @@ def publish_protected_claim(roles_path, readiness=False,release=False,execution=
     wallet_digest = runtime['roles']['wallet']['sha256']
     supplemental = dict(path=str(store.object(supplemental_digest)), sha256_hex=supplemental_digest)
     roles.update(wallet=dict(path=str(store.object(wallet_digest)), sha256_hex=wallet_digest), supplemental_verifier=supplemental)
-    need(protected_claim_stopped(readiness=readiness,release=release,execution=execution,handover=handover) == context['stopped'], 'S08_PROTECTED_STOPPED_INVENTORY_UNCHANGED')
+    need(protected_claim_stopped(readiness=readiness,release=release,execution=execution,handover=handover,handover_time=handover_time) == context['stopped'], 'S08_PROTECTED_STOPPED_INVENTORY_UNCHANGED')
     selected = dict(schema='cec-swaps-s08-protected-claim-selection-v1', root=str(ROOT), scope=PROTECTED_SCOPE, mode=PROTECTED_MODE, offline_complete=True,
                     **{key: decision[key] for key in joins if key != 'time_owner_decision_sha256'}, time_owner_decision_sha256=sha(ROOT/decision_file),
                     context=context, runtime_build=runtime_id, worker_build=worker_id, supplemental_build=supplemental_build, roles=roles, supplemental_verifier=supplemental)
+    if handover_time:
+        selected['handover_time_amendment'] = True
     if handover:
         selected.update(handover_successor=True,release_successor=False,release_execution_successor=False,readiness_correction=False)
     if execution:
@@ -3483,32 +3608,40 @@ def publish_protected_claim(roles_path, readiness=False,release=False,execution=
         selected.update(release_successor=True,readiness_correction=False)
     elif readiness:
         selected['readiness_correction'] = True
-    protected_claim_selection(selected, readiness=readiness,release=release,execution=execution,handover=handover)
+    protected_claim_selection(selected, readiness=readiness,release=release,execution=execution,handover=handover,handover_time=handover_time)
     persist_c1_record(ROOT/selection_file, selected)
 
 
 def validate_protected_claim_clock(value, now=None, unix=None, boot=None):
+    handover_time = protected_handover_time_selected()
     handover = protected_handover_selected()
     execution = protected_release_execution_selected()
     release = protected_release_selected()
     readiness = protected_readiness_selected()
-    selected = protected_claim_selection(check_retained=False, readiness=readiness,release=release,execution=execution,handover=handover)
-    joins = PROTECTED_HANDOVER_JOINS if handover else PROTECTED_RELEASE_EXECUTION_JOINS if execution else PROTECTED_RELEASE_JOINS if release else PROTECTED_READINESS_JOINS if readiness else PROTECTED_JOINS
-    need(value.get('readiness_correction', False) is readiness and value.get('release_successor', False) is release and value.get('release_execution_successor', False) is execution and value.get('handover_successor', False) is handover, 'S08_PROTECTED_EXACT_CLOCK_SCOPE')
+    selected = protected_claim_selection(check_retained=False, readiness=readiness,release=release,execution=execution,handover=handover,handover_time=handover_time)
+    joins = PROTECTED_HANDOVER_TIME_JOINS if handover_time else PROTECTED_HANDOVER_JOINS if handover else PROTECTED_RELEASE_EXECUTION_JOINS if execution else PROTECTED_RELEASE_JOINS if release else PROTECTED_READINESS_JOINS if readiness else PROTECTED_JOINS
+    need(value.get('readiness_correction', False) is readiness and value.get('release_successor', False) is release and value.get('release_execution_successor', False) is execution and value.get('handover_successor', False) is handover and value.get('handover_time_amendment', False) is handover_time, 'S08_PROTECTED_EXACT_CLOCK_SCOPE')
     return validate_bounded_retained_clock(value, selected, active_protected_selection_file(), 'cec-swaps-s08-protected-claim-clock-v1', joins, now, unix, boot)
 
 
 def start_protected_claim(selected):
+    handover_time = selected.get('handover_time_amendment', False)
     handover = selected.get('handover_successor', False)
     execution = selected.get('release_execution_successor', False)
     release = selected.get('release_successor', False)
     readiness = selected.get('readiness_correction', False)
     clock_file = active_protected_clock_file()
-    need(handover is protected_handover_selected() and execution is protected_release_execution_selected() and release is protected_release_selected() and readiness is protected_readiness_selected() and not os.path.lexists(ROOT/clock_file)
-         and selected == protected_claim_selection(readiness=readiness,release=release,execution=execution,handover=handover)
-         and protected_claim_stopped(readiness=readiness,release=release,execution=execution,handover=handover) == selected['context']['stopped'], 'S08_PROTECTED_CLOCK_ONCE_AFTER_OFFLINE_AND_STOPPED')
-    joins = PROTECTED_HANDOVER_JOINS if handover else PROTECTED_RELEASE_EXECUTION_JOINS if execution else PROTECTED_RELEASE_JOINS if release else PROTECTED_READINESS_JOINS if readiness else PROTECTED_JOINS
+    need(handover_time is protected_handover_time_selected() and handover is protected_handover_selected() and execution is protected_release_execution_selected() and release is protected_release_selected() and readiness is protected_readiness_selected() and not os.path.lexists(ROOT/clock_file)
+         and selected == protected_claim_selection(readiness=readiness,release=release,execution=execution,handover=handover,handover_time=handover_time)
+         and protected_claim_stopped(readiness=readiness,release=release,execution=execution,handover=handover,handover_time=handover_time) == selected['context']['stopped'], 'S08_PROTECTED_CLOCK_ONCE_AFTER_OFFLINE_AND_STOPPED')
+    joins = PROTECTED_HANDOVER_TIME_JOINS if handover_time else PROTECTED_HANDOVER_JOINS if handover else PROTECTED_RELEASE_EXECUTION_JOINS if execution else PROTECTED_RELEASE_JOINS if release else PROTECTED_READINESS_JOINS if readiness else PROTECTED_JOINS
+    if handover_time:
+        forecast = selected['context']['remaining_forecast']
+        need(forecast['action_seconds']+forecast['service_startup_seconds'] < 6600,
+             'S08_HANDOVER_TIME_FORECAST_EXCEEDS_PROSPECTIVE_ACTION_BUDGET')
     value = new_bounded_retained_clock(selected, active_protected_selection_file(), 'cec-swaps-s08-protected-claim-clock-v1', joins)
+    if handover_time:
+        value['handover_time_amendment'] = True
     if handover:
         value.update(handover_successor=True,release_successor=False,release_execution_successor=False,readiness_correction=False)
     if execution:
@@ -3540,7 +3673,7 @@ def require_protected_claim_env(env, profile=False):
         path = ROOT/'requests'/expected_file
         need(env.get('CEC_SWAPS_S08_REQUEST') == str(path), 'S08_PROTECTED_EXACT_TAIL_REQUEST_PATH')
         require_protected_tail_request(name, read(path))
-    protected_claim_selection(check_retained=False, readiness=protected_readiness_selected(),release=protected_release_selected(),execution=protected_release_execution_selected(),handover=protected_handover_selected())
+    protected_claim_selection(check_retained=False, readiness=protected_readiness_selected(),release=protected_release_selected(),execution=protected_release_execution_selected(),handover=protected_handover_selected(),handover_time=protected_handover_time_selected())
     if (ROOT/active_protected_clock_file()).exists():
         need(env.get('CEC_SWAPS_S08_PROTECTED_CLAIM_CLOCK') == str(ROOT/active_protected_clock_file()), 'S08_PROTECTED_EXPLICIT_CURRENT_CLOCK')
         _, action = validate_protected_claim_clock(read(ROOT/active_protected_clock_file()))
@@ -3550,17 +3683,18 @@ def require_protected_claim_env(env, profile=False):
 
 
 def load_protected_claim_query(started_unix_ns, selected):
+    handover_time = selected.get('handover_time_amendment', False)
     handover = selected.get('handover_successor', False)
     execution = selected.get('release_execution_successor', False)
     release = selected.get('release_successor', False)
     readiness = selected.get('readiness_correction', False)
-    path = ROOT/(PROTECTED_HANDOVER_QUERY if handover else PROTECTED_RELEASE_QUERY if release else PROTECTED_READINESS_QUERY if readiness else PROTECTED_QUERY)
-    selection_file = PROTECTED_HANDOVER_SELECTION if handover else PROTECTED_RELEASE_EXECUTION_SELECTION if execution else PROTECTED_RELEASE_SELECTION if release else PROTECTED_READINESS_SELECTION if readiness else PROTECTED_SELECTION
-    clock_file = PROTECTED_HANDOVER_CLOCK if handover else PROTECTED_RELEASE_EXECUTION_CLOCK if execution else PROTECTED_RELEASE_CLOCK if release else PROTECTED_READINESS_CLOCK if readiness else PROTECTED_CLOCK
+    path = ROOT/(PROTECTED_HANDOVER_TIME_QUERY if handover_time else PROTECTED_HANDOVER_QUERY if handover else PROTECTED_RELEASE_QUERY if release else PROTECTED_READINESS_QUERY if readiness else PROTECTED_QUERY)
+    selection_file = PROTECTED_HANDOVER_TIME_SELECTION if handover_time else PROTECTED_HANDOVER_SELECTION if handover else PROTECTED_RELEASE_EXECUTION_SELECTION if execution else PROTECTED_RELEASE_SELECTION if release else PROTECTED_READINESS_SELECTION if readiness else PROTECTED_SELECTION
+    clock_file = PROTECTED_HANDOVER_TIME_CLOCK if handover_time else PROTECTED_HANDOVER_CLOCK if handover else PROTECTED_RELEASE_EXECUTION_CLOCK if execution else PROTECTED_RELEASE_CLOCK if release else PROTECTED_READINESS_CLOCK if readiness else PROTECTED_CLOCK
     need(path.is_file() and not path.is_symlink() and path.stat().st_mtime_ns >= started_unix_ns, 'S08_PROTECTED_FRESH_EXACT_QUERY')
     query = read(path)
     need(query['schema'] == 'cec-swaps-s08-protected-claim-query-v1' and query['status'] == 'PASS'
-         and query.get('readiness_correction', False) is readiness and query.get('release_successor', False) is release and query.get('release_execution_successor', False) is execution and query.get('handover_successor', False) is handover
+         and query.get('readiness_correction', False) is readiness and query.get('release_successor', False) is release and query.get('release_execution_successor', False) is execution and query.get('handover_successor', False) is handover and query.get('handover_time_amendment', False) is handover_time
          and query['source_bound'] is True and query['signed_stage_verified'] is True
          and query['initial_protection'] is True and query['protected_time_installed'] is True and query['retained_time_installed'] is True
          and query['financial_command_issued'] is False and query['owner_actor_started'] is False
@@ -5318,14 +5452,15 @@ def require_service_selection(selection):
 
 
 class Journey(native.Journey):
-    def __init__(self,query_only=False,unit2_query=False,unit3=False,unit4=False,unit4_completion=False,postproof=False,protected=False,readiness=False,startup_controller_sha256=None,release=False,release_execution=False,handover=False):
+    def __init__(self,query_only=False,unit2_query=False,unit3=False,unit4=False,unit4_completion=False,postproof=False,protected=False,readiness=False,startup_controller_sha256=None,release=False,release_execution=False,handover=False,handover_time=False):
+        need(handover_time is protected_handover_time_selected() and (not handover_time or handover), 'S08_HANDOVER_TIME_EXPLICIT_ACTION')
         need(handover is protected_handover_selected() and (not handover or protected), 'S08_HANDOVER_EXPLICIT_ACTION')
         need(release_execution is protected_release_execution_selected() and (not release_execution or release), 'S08_RELEASE_EXECUTION_EXPLICIT_ACTION')
         need(release is protected_release_selected() and (not release or protected), 'S08_PROTECTED_RELEASE_EXPLICIT_ACTION')
         need(readiness is protected_readiness_selected() and (not readiness or protected), 'S08_PROTECTED_READINESS_EXPLICIT_ACTION')
         need(not (ROOT/active_protected_selection_file()).exists() or protected,'S08_PROTECTED_EXPLICIT_ACTION')
         need(not protected or (postproof and unit4_completion),'S08_PROTECTED_EXACT_ORIGINAL_ENTRY')
-        self.protected_claim=protected_claim_selection(readiness=readiness,release=release,execution=release_execution,handover=handover) if protected else None
+        self.protected_claim=protected_claim_selection(readiness=readiness,release=release,execution=release_execution,handover=handover,handover_time=handover_time) if protected else None
         self.readiness_startup_correction = None
         if startup_controller_sha256 is not None:
             need(readiness and not release and re.fullmatch('[0-9a-f]{64}',startup_controller_sha256)
@@ -5394,7 +5529,7 @@ class Journey(native.Journey):
         if correction is not None:
             original=read(ROOT/'artifact-bindings.json')
             if self.c2 is not None:
-                previous=read(ROOT/(PROTECTED_RELEASE_EXECUTION_SELECTION if handover else PROTECTED_RELEASE_SELECTION if release_execution else PROTECTED_READINESS_SELECTION if release else PROTECTED_SELECTION if readiness else RETAINED_EXECUTION)) if self.protected_claim else self.postproof if self.postproof_correction else self.unit3 if self.postproof else read(ROOT/UNIT4_EXECUTION) if self.unit4_completion else (self.unit3 if self.unit3_correction is not None else read(ROOT/UNIT3_EXECUTION) if (ROOT/UNIT3_EXECUTION).exists() else read(ROOT/UNIT3_SELECTION)) if self.unit4 else (self.unit3 if self.unit3_correction is not None else read(ROOT/UNIT2_QUERY_SELECTION)) if self.unit3 is not None else read(ROOT/STARTUP_REISSUE_EXECUTION_2) if self.unit2_query is not None else self.startup_reissue if self.startup_execution is not None else read(ROOT/C2R_EXECUTION) if self.startup_reissue is not None else self.c2r if self.query_selection is not None or self.c2r_execution is not None else read(ROOT/C2_EXECUTION) if self.c2r is not None else self.c2 if self.c2_execution is not None else read(ROOT/C1_PREPROOF)
+                previous=read(ROOT/(PROTECTED_HANDOVER_SELECTION if handover_time else PROTECTED_RELEASE_EXECUTION_SELECTION if handover else PROTECTED_RELEASE_SELECTION if release_execution else PROTECTED_READINESS_SELECTION if release else PROTECTED_SELECTION if readiness else RETAINED_EXECUTION)) if self.protected_claim else self.postproof if self.postproof_correction else self.unit3 if self.postproof else read(ROOT/UNIT4_EXECUTION) if self.unit4_completion else (self.unit3 if self.unit3_correction is not None else read(ROOT/UNIT3_EXECUTION) if (ROOT/UNIT3_EXECUTION).exists() else read(ROOT/UNIT3_SELECTION)) if self.unit4 else (self.unit3 if self.unit3_correction is not None else read(ROOT/UNIT2_QUERY_SELECTION)) if self.unit3 is not None else read(ROOT/STARTUP_REISSUE_EXECUTION_2) if self.unit2_query is not None else self.startup_reissue if self.startup_execution is not None else read(ROOT/C2R_EXECUTION) if self.startup_reissue is not None else self.c2r if self.query_selection is not None or self.c2r_execution is not None else read(ROOT/C2_EXECUTION) if self.c2r is not None else self.c2 if self.c2_execution is not None else read(ROOT/C1_PREPROOF)
                 current=self.postproof_correction or self.postproof or self.unit3_correction or self.unit3 or self.unit2_query or self.startup_execution or self.startup_reissue or self.query_selection or self.c2r_execution or self.c2r or self.c2_execution or self.c2
                 _,old_runtime=base.validated_build_selection(store,previous['runtime_build'])
                 _,old_workers=base.validated_build_selection(store,previous['worker_build'])
@@ -5964,11 +6099,12 @@ class Journey(native.Journey):
         correction=getattr(self,'postproof_correction',None)
         before_effect=0 if protected else correction['context']['pre_effect_forecast']['pre_effect_query_and_actor_seconds'] if correction else 450
         # The retry retains actual 705.134s query/actor evidence plus margin.
+        handover_time = bool(protected and self.protected_claim.get('handover_time_amendment',False))
         handover = bool(protected and self.protected_claim.get('handover_successor',False))
         release = bool(protected and self.protected_claim.get('release_successor',False))
         execution = bool(release and self.protected_claim.get('release_execution_successor',False))
         startup_reserve = 1150 if handover else 850 if execution else READINESS_STARTUP_RESERVE_SECONDS if release or getattr(self,'readiness_startup_correction',None) else 350
-        need(seconds==(5300 if release or handover else 3400 if protected else 2500) and before_effect in (0,450,900) and (action-time.monotonic_ns())/10**9>seconds+before_effect+(startup_reserve if startup else 0)
+        need(seconds==(6300 if handover_time else 5300 if release or handover else 3400 if protected else 2500) and before_effect in (0,450,900) and (action-time.monotonic_ns())/10**9>seconds+before_effect+(startup_reserve if startup else 0)
              and self.total_deadline_ns-action==600*10**9,'S08_POSTPROOF_COMPLETE_TAIL_AND_CLEANUP_HEADROOM')
         if not startup:
             now=time.time();height=self.height()
@@ -5980,6 +6116,7 @@ class Journey(native.Journey):
         prospective=(ROOT/RETAINED_COMPLETION_SELECTION).exists()
         protected=getattr(self,'protected_claim',None) is not None
         startup_correction = getattr(self,'readiness_startup_correction',None)
+        handover_time = bool(protected and self.protected_claim.get('handover_time_amendment',False))
         handover = bool(protected and self.protected_claim.get('handover_successor',False))
         release = bool(protected and self.protected_claim.get('release_successor',False))
         execution = bool(release and self.protected_claim.get('release_execution_successor',False))
@@ -5992,7 +6129,7 @@ class Journey(native.Journey):
             need(not retry and not os.path.lexists(ROOT/active_protected_clock_file())
                  and not os.path.lexists(ROOT/active_protected_query_file()),'S08_PROTECTED_ONE_EXPLICIT_START')
             if handover or release or protected_readiness_selected():
-                names = ('swap-s08-protected-claim-handover.json','swap-s08-protected-claim-handover.used') if handover else ('swap-s08-protected-claim-release.json','swap-s08-protected-claim-release.used') if release else ('swap-s08-protected-claim-readiness.json','swap-s08-protected-claim-readiness.used')
+                names = ('swap-s08-protected-claim-handover-time.json','swap-s08-protected-claim-handover.used') if handover_time else ('swap-s08-protected-claim-handover.json','swap-s08-protected-claim-handover.used') if handover else ('swap-s08-protected-claim-release.json','swap-s08-protected-claim-release.used') if release else ('swap-s08-protected-claim-readiness.json','swap-s08-protected-claim-readiness.used')
                 need(not any(os.path.lexists(ROOT/'restored/bob'/name) for name in names),
                     'S08_PROTECTED_READINESS_NEW_PIN_UNTOUCHED')
         elif retry:
@@ -6021,7 +6158,7 @@ class Journey(native.Journey):
             stopped = protected_readiness_startup_stopped(self.protected_claim)
             need(stopped == startup_correction['stopped'], 'S08_READINESS_STARTUP_STOPPED_EVIDENCE_UNCHANGED')
         else:
-            stopped=protected_claim_stopped(readiness=protected_readiness_selected(),release=release,execution=execution,handover=handover) if protected else retained_execution_stopped() if retry else unit4_postproof_stopped()
+            stopped=protected_claim_stopped(readiness=protected_readiness_selected(),release=release,execution=execution,handover=handover,handover_time=handover_time) if protected else retained_execution_stopped() if retry else unit4_postproof_stopped()
             need(stopped==(self.postproof_correction if retry else self.postproof)['context']['stopped'],'S08_POSTPROOF_SELECTED_CURRENT_STOPPED_STATE')
         if retry:
             persist_c1_record(ROOT/RETAINED_EXECUTION_STARTED,dict(schema='cec-swaps-s08-retained-completion-execution-started-v1',
@@ -6061,7 +6198,7 @@ class Journey(native.Journey):
                             preopen_seconds=READINESS_PREOPEN_SECONDS, startup_reserve_seconds=READINESS_STARTUP_RESERVE_SECONDS,
                             financial_tail_seconds=3400, cleanup_reserve_seconds=600, checked_monotonic_ns=time.monotonic_ns()))
                     adoption_deadline = min(self.capture.deadline_ns,time.monotonic_ns()+(1000 if handover else 750 if execution else 600)*10**9)
-                    nodes = preopen_protected_readiness_nodes(self.run,stopped,adoption_deadline,preopen_seconds=850 if handover else 600 if execution else 450)
+                    nodes = preopen_protected_readiness_nodes(self.run,stopped,adoption_deadline,preopen_seconds=900 if handover_time else 850 if handover else 600 if execution else 450)
                     self.clock(resume=True)
                     self.lifecycle('s08-protected-readiness-startup-adopt','start',deadline_ns=adoption_deadline)
                     require_protected_readiness_adoption(self.run,stopped,nodes)
@@ -6504,7 +6641,7 @@ class Journey(native.Journey):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('action',choices=('prepare-protected-claim-handover','resume-protected-claim-handover','prepare-protected-claim-release-execution','resume-protected-claim-release-execution','prepare-protected-claim-release','resume-protected-claim-release','retry-protected-readiness-startup','prepare-protected-claim-readiness','resume-protected-claim-readiness','prepare-protected-claim','resume-protected-claim','prepare-retained-completion-execution-correction','retry-retained-completion','prepare-retained-completion','resume-retained-completion','prepare-unit4-postproof','resume-unit4-postproof','prepare-unit4-completion-allowance','resume-unit4-completion-allowance','prepare-unit4-execution-correction','retry-unit4-continuation','prepare-unit4-continuation','resume-unit4-continuation','prepare-unit3-amendment','correct-unit3-amendment','resume-unit3-amendment','retry-unit3-amendment','prepare-unit2-query','reconcile-unit2-query','prepare-startup-reissue-execution-correction','prepare-startup-reissue','resume-startup-reissue','retry-startup-reissue','prepare-c2r-query','reconcile-c2r','prepare-c2r-execution-correction','prepare-c2r','resume-c2r','retry-c2r','prepare-c2-execution-correction','prepare-c2','resume-c2','retry-c2','prepare-c1-preproof-correction','prepare-c1-authority-correction','prepare-c1-execution-correction','prepare-c1','resume-c1','retry-c1','plan','core-preflight','prepare','correct-preterms','resume-preterms','correct-bob-route','resume-bob-route','correct-core-launch','resume-core-launch','correct-core-executor','resume-core-executor','correct-funded-monitor','resume-funded-monitor','correct-funded-profile','resume-funded-profile','correct-postimport','resume-postimport','correct-postactivation','resume-postactivation','correct-postactivation-startup','resume-postactivation-startup','run'))
+    parser.add_argument('action',choices=('prepare-protected-claim-handover-time','resume-protected-claim-handover-time','prepare-protected-claim-handover','resume-protected-claim-handover','prepare-protected-claim-release-execution','resume-protected-claim-release-execution','prepare-protected-claim-release','resume-protected-claim-release','retry-protected-readiness-startup','prepare-protected-claim-readiness','resume-protected-claim-readiness','prepare-protected-claim','resume-protected-claim','prepare-retained-completion-execution-correction','retry-retained-completion','prepare-retained-completion','resume-retained-completion','prepare-unit4-postproof','resume-unit4-postproof','prepare-unit4-completion-allowance','resume-unit4-completion-allowance','prepare-unit4-execution-correction','retry-unit4-continuation','prepare-unit4-continuation','resume-unit4-continuation','prepare-unit3-amendment','correct-unit3-amendment','resume-unit3-amendment','retry-unit3-amendment','prepare-unit2-query','reconcile-unit2-query','prepare-startup-reissue-execution-correction','prepare-startup-reissue','resume-startup-reissue','retry-startup-reissue','prepare-c2r-query','reconcile-c2r','prepare-c2r-execution-correction','prepare-c2r','resume-c2r','retry-c2r','prepare-c2-execution-correction','prepare-c2','resume-c2','retry-c2','prepare-c1-preproof-correction','prepare-c1-authority-correction','prepare-c1-execution-correction','prepare-c1','resume-c1','retry-c1','plan','core-preflight','prepare','correct-preterms','resume-preterms','correct-bob-route','resume-bob-route','correct-core-launch','resume-core-launch','correct-core-executor','resume-core-executor','correct-funded-monitor','resume-funded-monitor','correct-funded-profile','resume-funded-profile','correct-postimport','resume-postimport','correct-postactivation','resume-postactivation','correct-postactivation-startup','resume-postactivation-startup','run'))
     parser.add_argument('--root',type=Path,required=True)
     parser.add_argument('--roles',type=Path)
     parser.add_argument('--plan',type=Path)
@@ -6526,6 +6663,12 @@ def main():
         need(all(path is not None and path.is_file() and not path.is_symlink()
                  for path in (args.roles,args.plan,args.engine_guard_candidate)),'S08_REQUIRED_PREPARE_INPUTS')
         prepare(args)
+    elif args.action == 'prepare-protected-claim-handover-time':
+        need(args.roles is not None and args.roles.is_file() and args.plan is None and args.engine_guard_candidate is None,'S08_HANDOVER_TIME_OFFLINE_ROLES')
+        publish_protected_claim(args.roles,handover=True,handover_time=True)
+    elif args.action == 'resume-protected-claim-handover-time':
+        need(args.roles is None and args.plan is None and args.engine_guard_candidate is None,'S08_HANDOVER_TIME_FROZEN_ACTION')
+        Journey(unit4_completion=True,postproof=True,protected=True,handover=True,handover_time=True).execute_postproof()
     elif args.action == 'prepare-protected-claim-handover':
         need(args.roles is not None and args.roles.is_file() and args.plan is None and args.engine_guard_candidate is None,'S08_HANDOVER_OFFLINE_ROLES')
         publish_protected_claim(args.roles,handover=True)

@@ -454,6 +454,33 @@ impl FrozenExport {
             native,
         )
     }
+    /// Finite fixture DATA only; no mutable authority or writer escapes.
+    #[cfg(all(test, feature = "pndr-send-candidate"))]
+    pub(crate) fn retained_swap_reconciliation_data(
+        mut self,
+        context: &JointContext,
+        wallet: Hash,
+        command: [u8; 16],
+        native: Hash,
+        trade: Hash,
+        fee: Hash,
+    ) -> Result<crate::wallet_store::pndr_workflow_store::RetainedSwapReconciliationData> {
+        if self.reader.anchor.wallet != wallet
+            || self.reader.anchor.context != context_digest(context)?
+        {
+            return Err(WalletError::Network);
+        }
+        self.reader.check_current()?;
+        crate::wallet_store::pndr_workflow_store::retained_swap_reconciliation_data(
+            self.reader,
+            context,
+            wallet,
+            command,
+            native,
+            trade,
+            fee,
+        )
+    }
     /// The stage table must independently justify remaining generations. The
     /// object reserve must cover their authenticated per-generation maximum;
     /// every later selection still checks its exact byte and object growth.
