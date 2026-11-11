@@ -44,6 +44,41 @@ against rollback of an entire copied custody/store history. See the
 [backend contract](wallet-keys/W06-W10-BACKEND.md) and
 [recovery contract](wallet-keys/RECOVERY-PACKAGE.md).
 
+## W06–W10 S03 local copy records
+
+Local `saved-copy-records-v1` uses `CECREC01` purpose `saved-copy-records-v1`,
+with an HKDF-SHA256 key derived inside original master custody from the private
+root, vault-ID salt and `CEC-S03-MASTER-COPY-RECORD-v1` domain. An account-sharing
+or exported Catalog key cannot derive it. The authenticated custody
+`copy_records_initialized` fact distinguishes never-created from initialized
+missing/corrupt selection. These private local bytes are not a portable backup.
+
+The canonical closed JSON snapshot is version 1. It binds original Catalog scope,
+generation/parent digest, at most four captures, 32 location records and 256 exact
+operations. A capture retains body version 3, package identity and original
+expectation bytes once. The existing `CECW07F2` expectation bundle contains the
+length-prefixed portable plan and schema-3 intended/approval records with complete
+EOF and an 8 MiB bound. Copy records support current enrolled plans through this
+same codec; exchange opening/sealing still require their one-password plan.
+Existing one-password expectation bytes and portable encryption are unchanged.
+
+Each location retains private path/label, original/current operation IDs, capture
+reference, optional exact ciphertext hash/length, latest attempt/cut and separate
+last successful owning verification (original operation, local Unix milliseconds,
+actual method/slot). Explicit advisory postponement and last successful selection
+are independent. Snapshot plaintext is bounded to 64 MiB; refusal never evicts
+records or truncates coverage. Time is historical local wall-clock DATA and does
+not order revisions or supply an external freshness guarantee.
+
+`saved-copy-records-v1-candidate` retains the original encrypted snapshot;
+selection atomically replaces only local bookkeeping after final admission and
+readback. Package destinations/candidates are immutable. Exact-operation restart
+reconciles retained bytes without resealing or refreshing a receipt. Missing
+initialized state, corrupt/unknown formats, changed originals, scope mismatches,
+stale parents and wrong-purpose ciphertext refuse. Full copied-history rollback
+is not independently detectable. No pruning, synchronization or portable receipt
+format is introduced.
+
 ## S10 companion opening record
 
 S11 adds [native caller composition](wallet-keys/GUI-HANDOFF.md) without changing

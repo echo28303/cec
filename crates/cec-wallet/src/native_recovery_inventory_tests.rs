@@ -221,6 +221,7 @@ fn observation(local: LocalRecoveryFacts, captured: CapturedFacts) -> RecoveryOb
         exposure: Exposure::UserDeclaredPossibleExposure,
         exposure_observed: Some(now),
         applied_personal: None,
+        saved_copies: None,
     }
 }
 #[test]
@@ -281,6 +282,7 @@ fn s01_component_mixed_scope_unavailable_and_safe_output() {
             "personal_records",
             "refresh",
             "rows",
+            "saved_copies",
             "selected_capture",
             "validator_applicability",
             "validator_signing_history",

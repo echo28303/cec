@@ -463,3 +463,34 @@ No S06 or earlier retained deadline or service horizon is renewed.
 Simplification: one protected composition around the unchanged catalog and kit
 validators, with a private bounded codec; no projected second catalog, persistent
 receipt service, mutable imported catalog, generic archive or recovery engine.
+
+
+## W06–W10 S03 owning saved-copy observations
+
+The ordinary native saved-copy caller is documented in
+[GUI-HANDOFF](GUI-HANDOFF.md#s03-saved-copy-caller). It reuses the current v3 body,
+`CECW05RP` protector, original schema-3 expectations and every existing financial
+and personal validator. Local copy records are outside the portable body; the
+receipt cannot be recursively included in the package whose ciphertext it hashes.
+
+`import_file` and `import_file_with_imports` retain one selected private descriptor
+across full authentication/validation and recheck that descriptor, name, parent,
+exact bytes/length and private-file rules. Only this owning path mints a saved-file
+receipt. `import_bytes`, enrollment inventory, export hash and local unlock
+success cannot do so. The receipt records only the method/slot exercised by the
+successful opening; other enrolled methods remain untested. It grants no restore,
+financial writer, enrollment or current service authority.
+
+Per-location receipt storage joins that result to independently retained original
+capture expectations under original-master custody. Another path requires its
+own owning check. Original historical local wall time and last successful receipt
+survive reopen and failed later checks. Uncertain copy-record selection reconciles
+only its original encrypted candidate; it does not repeat package encryption or
+claim a new opening. Saved ciphertext and consumed seal markers remain immutable.
+
+Current v3 original-master/complete-set and selected financial adoption refusals
+remain in force. A supported complete-set route still requires its exact
+`RecoverySetExpectation`, matching FullWallet/continuity companion/protected
+opener, scope/root/enrollment and independent component identities. S03 neither
+omits personal records nor downgrades to obtain a financial pass. Provider/history
+retention, trust and opening dependencies remain separate; rehearsal is NOT_RUN.

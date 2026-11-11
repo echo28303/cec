@@ -9,12 +9,20 @@ use std::{
         fd::{AsRawFd, FromRawFd},
         unix::{
             ffi::OsStrExt,
-            fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
+            fs::{DirBuilderExt, FileExt, MetadataExt, OpenOptionsExt},
         },
     },
 };
 fn same(a: &fs::Metadata, b: &fs::Metadata) -> bool {
     a.dev() == b.dev() && a.ino() == b.ino()
+}
+fn unchanged(a: &fs::Metadata, b: &fs::Metadata) -> bool {
+    same(a, b)
+        && a.len() == b.len()
+        && a.mtime() == b.mtime()
+        && a.mtime_nsec() == b.mtime_nsec()
+        && a.ctime() == b.ctime()
+        && a.ctime_nsec() == b.ctime_nsec()
 }
 fn parent(path: &Path) -> Result<File> {
     require(
@@ -125,6 +133,102 @@ fn read_checked(path: &Path, cap: usize, parent: Option<(u64, u64)>) -> Result<Z
     require(raw.len() as u64 == len)?;
     visible(path, &dir, &f)?;
     Ok(raw)
+}
+/// A single private file selection retained across decryption and validation.
+/// Neither a pathname nor a separately computed digest can construct this lease.
+pub(crate) struct SavedRead {
+    path: PathBuf,
+    directory: File,
+    file: File,
+    raw: Zeroizing<Vec<u8>>,
+}
+pub(crate) struct SavedIdentity {
+    path: PathBuf,
+    directory: File,
+    file: File,
+    digest: [u8; 32],
+    len: u64,
+}
+impl SavedRead {
+    pub(crate) fn open(path: &Path, cap: usize) -> Result<Self> {
+        let (directory, mut file) = open(path)?;
+        let before = file.metadata().map_err(|_| WalletError::Io)?;
+        let len = before.len();
+        require(len <= cap as u64)?;
+        let mut raw = Zeroizing::new(Vec::new());
+        Read::by_ref(&mut file)
+            .take(cap as u64 + 1)
+            .read_to_end(&mut raw)
+            .map_err(|_| WalletError::Io)?;
+        require(raw.len() as u64 == len)?;
+        visible(path, &directory, &file)?;
+        require(unchanged(
+            &before,
+            &file.metadata().map_err(|_| WalletError::Io)?,
+        ))?;
+        Ok(Self {
+            path: path.to_path_buf(),
+            directory,
+            file,
+            raw,
+        })
+    }
+    pub(crate) fn bytes(&self) -> &[u8] {
+        &self.raw
+    }
+    /// Called only after the owning validator accepts these exact bytes.
+    pub(crate) fn finish(self) -> Result<SavedIdentity> {
+        let identity = SavedIdentity {
+            path: self.path,
+            directory: self.directory,
+            file: self.file,
+            digest: digest(&self.raw),
+            len: self.raw.len() as u64,
+        };
+        identity.recheck(&identity.path)?;
+        Ok(identity)
+    }
+}
+impl SavedIdentity {
+    pub(crate) fn digest(&self) -> [u8; 32] {
+        self.digest
+    }
+    pub(crate) fn len(&self) -> u64 {
+        self.len
+    }
+    pub(crate) fn recheck(&self, path: &Path) -> Result<()> {
+        require(path.as_os_str() == self.path.as_os_str())?;
+        visible(path, &self.directory, &self.file)?;
+        let before = self.file.metadata().map_err(|_| WalletError::Io)?;
+        require(before.len() == self.len)?;
+        // Read from the originally selected descriptor, never reopen a new
+        // object under the name after expensive opening/validation work.
+        let mut hash = Sha256::new();
+        let mut total = 0u64;
+        let mut buffer = Zeroizing::new([0u8; 16384]);
+        loop {
+            let n = self
+                .file
+                .read_at(&mut *buffer, total)
+                .map_err(|_| WalletError::Io)?;
+            if n == 0 {
+                break;
+            }
+            total = total.checked_add(n as u64).ok_or(WalletError::Limit)?;
+            require(total <= self.len)?;
+            hash.update(&buffer[..n]);
+        }
+        require(total == self.len && <[u8; 32]>::from(hash.finalize()) == self.digest)?;
+        require(unchanged(
+            &before,
+            &self.file.metadata().map_err(|_| WalletError::Io)?,
+        ))?;
+        self.file
+            .sync_all()
+            .and_then(|_| self.directory.sync_all())
+            .map_err(|_| WalletError::Io)?;
+        visible(path, &self.directory, &self.file)
+    }
 }
 pub(crate) fn resync(path: &Path, expected: &[u8]) -> Result<()> {
     resync_checked(path, expected, None)
@@ -269,5 +373,49 @@ impl Drop for Scratch {
         if !self.finished {
             let _ = self.remove();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn saved_selection_binds_exact_location_descriptor_and_bytes() {
+        let mut nonce = [0; 16];
+        OsRng.try_fill_bytes(&mut nonce).unwrap();
+        let directory =
+            std::env::temp_dir().join(format!("cec-saved-selection-{}", hex::encode(nonce)));
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&directory)
+            .unwrap();
+        let path = directory.join("package");
+        let sibling = directory.join("sibling");
+        let bytes = b"selected ciphertext bytes";
+        publish_new(&path, bytes).unwrap();
+        publish_new(&sibling, bytes).unwrap();
+        let selected = SavedRead::open(&path, 1024).unwrap();
+        assert_eq!(selected.bytes(), bytes);
+        let identity = selected.finish().unwrap();
+        assert_eq!(identity.digest(), digest(bytes));
+        assert_eq!(identity.len(), bytes.len() as u64);
+        identity.recheck(&path).unwrap();
+        // Equal bytes at a distinct location do not inherit this selection.
+        assert!(identity.recheck(&sibling).is_err());
+        // An equal replacement at the original name is a distinct descriptor.
+        fs::rename(&sibling, &path).unwrap();
+        assert!(identity.recheck(&path).is_err());
+        let replacement = SavedRead::open(&path, 1024).unwrap().finish().unwrap();
+        let mut writer = OpenOptions::new().write(true).open(&path).unwrap();
+        writer.write_all(b"changed").unwrap();
+        writer.sync_all().unwrap();
+        assert!(replacement.recheck(&path).is_err());
+        // An alteration during the owning validation gap prevents completion.
+        let pending = SavedRead::open(&path, 1024).unwrap();
+        writer.set_len(1).unwrap();
+        writer.sync_all().unwrap();
+        assert!(pending.finish().is_err());
+        fs::remove_dir_all(directory).unwrap();
     }
 }

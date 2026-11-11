@@ -25,6 +25,8 @@ use std::{
 use zeroize::{Zeroize, Zeroizing};
 #[path = "protected_catalog_source.rs"]
 mod catalog_continuity;
+#[path = "protected_copy_records.rs"]
+pub(crate) mod copies;
 #[path = "protected_owner.rs"]
 mod owner;
 #[path = "protected_personal_records.rs"]
@@ -290,6 +292,8 @@ struct Payload {
     catalog_continuity: Option<crate::protected_catalog::CatalogContinuity>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     personal_records_initialized: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    copy_records_initialized: bool,
 }
 impl Drop for Payload {
     fn drop(&mut self) {
@@ -392,6 +396,7 @@ fn validate_payload_transition(old: &Payload, new: &Payload, phase: &[u8]) -> Re
     if old.imports != new.imports
         || old.catalog_continuity != new.catalog_continuity
         || old.personal_records_initialized != new.personal_records_initialized
+        || old.copy_records_initialized != new.copy_records_initialized
     {
         return Err(WalletError::RecoveryGuarded);
     }
@@ -1108,6 +1113,7 @@ impl ProtectedSetup {
             imports: None,
             catalog_continuity: None,
             personal_records_initialized: false,
+            copy_records_initialized: false,
         };
         let protection = match protection {
             Protection::Unprotected => vault::Protection::Unprotected,

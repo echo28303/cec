@@ -270,6 +270,47 @@ states remain distinct; signed requests authenticate the issuer, not the eventua
 payment sender (`SenderIdentity::Unverified`). Preserve unknown and unavailable
 values instead of displaying empty/zero/failed.
 
+## S03 saved-copy caller
+
+Use the ordinary library's existing `prepare_composed_recovery`,
+`resume_composed_recovery` and exact sensitive export admission. Open the
+session-bound `CopyRecords` with `open_copy_records` before preparing an export;
+first-store initialization changes custody configuration, so reacquire any older
+personal-record capability afterward. `NativeOpening::resume_copy_records`
+reconciles only a retained first-store initialization with the normal opening
+lifecycle registered before credentials are acquired.
+
+1. Register the actual owning preview using `register_saved_copy` with fresh
+   original operation/copy IDs and a private label. This is Prepared only.
+2. `export_saved_copy_composed` uses that exact frozen action, selected native
+   destination and approved package methods. Its hash means Saved, not opened.
+3. Explicit `verify_saved_copy` supplies the package credential. The
+   `verify_saved_copy_with` acquisition closure receives a bounded session check;
+   check it before and after any native factor acquisition. Successful owning
+   file opening persists an opaque receipt; failures retain successful history.
+4. For another selected local file, `register_copy_location` creates an unchecked
+   location. It needs its own verify call. Labels never dispatch network requests.
+5. Use a fresh operation for a genuinely new verification observation. A lost
+   bookkeeping reply uses `reconcile_copy_records` with the exact original ID;
+   it must not acquire material, reseal or manufacture another timestamp.
+6. `copy_list` reads cached facts only. `refresh_copy_records` explicitly acquires
+   protected records and surfaces failures while retaining historical facts.
+   `record_copy_observation` explicitly joins owning copy records into S01;
+   `recovery_inventory` remains pure. Never feed a serialized display DTO back
+   as evidence. `postpone_copy_verification` is durable advisory, not an admission
+   gate and not a substitute for verification.
+
+Display `latest`, latest operation/time/failure and `last_success` separately.
+A guarded pending selection exposes its original operation/copy reference;
+reconcile that exact original instead of showing its unselected success as Verified.
+`Verified` means the recorded local opening observation, not current file/service
+availability, independent location survival, complete recovery or financial
+restoration. Preserve original local Unix-millisecond clock basis across reopen.
+Expose Unsupported complete-set/financial adoption, Unknown services and all
+other gaps in Simple mode. Conceal/discard copied private views on revocation.
+No path, opening material, root, raw package or trust object belongs in renderer
+serialization. See the [backend contract](W06-W10-BACKEND.md#s03-explicit-saved-copies).
+
 ## S02 personal-record caller
 
 The ordinary-library native APIs are
@@ -334,7 +375,7 @@ The view separates selected recorded financial/viewing factors, unknown current
 factors/context, audit gaps, service dependencies, saved-copy verification,
 metadata freshness, pending originals, exposure and unestablished usability.
 Always expose every gap/action in Simple mode. `whole_wallet_complete` is false;
-`later_inventory_unknown` stays true. Unsupported personal records, external
+`later_inventory_unknown` stays true. Missing personal-record coverage, unsupported external
 swap closure and validator history are explicit, with validator applicability
 unknown. Imported viewing never implies spending. A portable import opened from
 exchange bytes does not prove a saved file was verified; only the owning saved

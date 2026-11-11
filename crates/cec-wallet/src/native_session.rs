@@ -40,6 +40,12 @@ pub use recovery::{RecoveryAction, RecoveryExportAction};
 #[path = "native_session_portable.rs"]
 mod portable;
 pub use portable::PortableRecoveryAction;
+pub(crate) use portable::validate_copy_capture;
+#[path = "native_saved_copies.rs"]
+mod saved_copies;
+pub use saved_copies::{
+    CopyCheckState, CopyFailure, CopyRecords, CopyRecordsView, CopyVerificationView, SavedCopyView,
+};
 #[path = "native_session_selected_spending.rs"]
 mod selected_spending;
 pub use selected_spending::SelectedSpendingAction;

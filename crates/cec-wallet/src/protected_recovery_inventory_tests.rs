@@ -2,7 +2,9 @@
 //! provider registration, restoration or retained campaign input is exercised.
 use super::*;
 use crate::{
-    native_session::{MaterialState, NativeWallet, RecoveryEvidence, RecoveryOrigin},
+    native_session::{
+        CopyCheckState, MaterialState, NativeWallet, RecoveryEvidence, RecoveryOrigin,
+    },
     personal_records::{PersonalAccount, PersonalMutation, PersonalValue},
     pndr_recovery_kit::ArchiveWorkerPin,
     selected_spending,
@@ -12,13 +14,9 @@ use crate::{
     },
 };
 use cec_disclosure::{
-    account_view::{
-        self as view, Content, Delivery, ImportExpectations, NativeContext, PinnedHelpers,
-        ReadScope,
-    },
-    bounded_worker::{self, Limits, PinnedSealWorker},
+    account_view::{self as view, ImportExpectations, PinnedHelpers},
+    bounded_worker::PinnedSealWorker,
 };
-use ed25519_dalek::{Signer, SigningKey};
 use std::{
     collections::BTreeSet,
     fs,
@@ -69,190 +67,11 @@ fn opening() -> MethodMaterial {
         password: Zeroizing::new(b"S01 disposable recovery".to_vec()),
     }
 }
-// Source paths are installation inputs. Hashes bind compatible existing helper
-// builds; copying freezes executable bytes without changing mutable build files.
-fn helper(root: &Path, variable: &str, name: &str, expected: &str) -> (PathBuf, Id) {
-    let source =
-        PathBuf::from(std::env::var_os(variable).expect("explicit S01 public helper required"));
-    let bytes = fs::read(source).unwrap();
-    let digest: Id = Sha256::digest(&bytes).into();
-    assert_eq!(hex::encode(digest), expected);
-    let path = root.join(name);
-    fs::write(&path, bytes).unwrap();
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o500)).unwrap();
-    (path, digest)
-}
-fn delivery(worker: &PinnedSealWorker) -> (Zeroizing<[u8; 32]>, Vec<u8>) {
-    let response = bounded_worker::exchange(
-        worker,
-        b"PNDRNAMF\x01\x01",
-        Instant::now() + Duration::from_secs(30),
-        Limits {
-            input: 10,
-            output: 1248,
-            diagnostic: 4096,
-        },
-        &[],
-    )
-    .unwrap_or_else(|error| panic!("S01 ND1 helper refused: {:?}", error.kind()))
-    .into_stdout();
-    assert_eq!(response.len(), 1248);
-    (
-        Zeroizing::new(response[..32].try_into().unwrap()),
-        response[32..].to_vec(),
-    )
-}
-fn signed(key: &SigningKey, domain: &[u8], mut body: Vec<u8>) -> Vec<u8> {
-    let mut message = domain.to_vec();
-    message.push(1);
-    message.extend((body.len() as u32).to_be_bytes());
-    message.extend(&body);
-    body.extend(key.sign(&message).to_bytes());
-    body
-}
-// These are untrusted fixture inputs, with real test-only native signatures.
-// The unchanged owning scope and crypto helpers validate every encoded byte;
-// constructing them here does not create a validated handle or enrolled scope.
-fn scopes() -> Vec<ReadScope> {
-    (0..4)
-        .map(|i| {
-            let domain = (i % 2) as u8;
-            let key = SigningKey::from_bytes(&[51 + domain; 32]);
-            let public_key = key.verifying_key().to_bytes();
-            let service: Id =
-                Sha256::digest([b"CEC-PNDR-S09-SERVICE\x01".as_slice(), &public_key].concat())
-                    .into();
-            let namespace = [21 + i as u8; 32];
-            let mut read = b"PNDRS09C\x03".to_vec();
-            for id in [[1; 32], service, namespace, [8; 32]] {
-                read.extend(id);
-            }
-            read.push(2);
-            read.extend(16u32.to_be_bytes());
-            read.extend(1024u64.to_be_bytes());
-            read.extend(64u32.to_be_bytes());
-            read.extend(1u64.to_be_bytes());
-            assert_eq!(read.len(), 162);
-            let mut discover = b"PNDRS11C\x01".to_vec();
-            for id in [[1; 32], service, namespace, [4; 32], [7; 32]] {
-                discover.extend(id);
-            }
-            discover.extend(1u64.to_be_bytes());
-            discover.extend([1, 8]);
-            assert_eq!(discover.len(), 179);
-            ReadScope {
-                role: 1 + (i / 2) as u8,
-                domain,
-                network: [1; 32],
-                service,
-                public_key,
-                failure_domain: [10 + domain; 32],
-                namespace,
-                account: [5; 32],
-                policy: [6; 32],
-                catalog: [4; 32],
-                configuration: [9; 32],
-                max_events: 64,
-                generation: 1,
-                read: signed(&key, b"CEC-PNDR-S09-AUTH\x01", read),
-                discover: signed(&key, b"CEC-PNDR-S11-AUTH\x01", discover),
-            }
-        })
-        .collect()
-}
-fn references(pair: &[ReadScope]) -> (Id, Id) {
-    let mut directory = b"PNDRS17-CONTACT-DIRECTORY\x01".to_vec();
-    let mut policy = b"PNDRS17-CONTACT-POLICY\x01".to_vec();
-    for s in pair {
-        for id in [
-            s.network,
-            s.service,
-            s.public_key,
-            s.failure_domain,
-            s.namespace,
-            s.account,
-            s.policy,
-            s.catalog,
-            s.configuration,
-        ] {
-            directory.extend(id);
-        }
-        directory.extend(s.max_events.to_be_bytes());
-        for id in [s.account, s.policy, s.configuration] {
-            policy.extend(id);
-        }
-        policy.extend(s.max_events.to_be_bytes());
-    }
-    (
-        Sha256::digest(directory).into(),
-        Sha256::digest(policy).into(),
-    )
-}
-fn content(worker: &PinnedSealWorker) -> Content {
-    let context = NativeContext {
-        network: [1; 32],
-        configuration: [2; 32],
-        profile: [3; 32],
-        genesis: [4; 32],
-    };
-    let mut owner = [0; 32];
-    owner[0] = 9;
-    let scopes = scopes();
-    let (_, recovery) = delivery(worker);
-    let deliveries = (1..=2)
-        .map(|role| {
-            let (seed, public) = delivery(worker);
-            let issuer = cec_crypto::pndr_contacts::ContactIssuer::generate().unwrap();
-            let root = issuer.public_key().contact_exchange_bytes();
-            let (directory, policy) =
-                references(&scopes[(role as usize - 1) * 2..role as usize * 2]);
-            let mut bundle = b"PNDRS08B\x02".to_vec();
-            bundle.extend(1u16.to_be_bytes());
-            bundle.extend(root);
-            for id in [
-                context.network,
-                context.configuration,
-                context.profile,
-                context.genesis,
-            ] {
-                bundle.extend(id);
-            }
-            bundle.extend(1u64.to_be_bytes());
-            bundle.extend([0; 32]);
-            bundle.extend(10u64.to_be_bytes());
-            bundle.extend(20u64.to_be_bytes());
-            bundle.push(4);
-            bundle.extend(owner);
-            bundle.extend(1u64.to_be_bytes());
-            bundle.extend(public);
-            bundle.extend(1u64.to_be_bytes());
-            bundle.extend(&recovery);
-            bundle.push(0);
-            for suite in [0x647au16, 1, 3] {
-                bundle.extend(suite.to_be_bytes());
-            }
-            for id in [directory, [6; 32], policy, [8; 32]] {
-                bundle.extend(id);
-            }
-            bundle.push(1);
-            assert_eq!(bundle.len(), cec_crypto::pndr_contacts::BUNDLE_BODY_LEN);
-            bundle.extend(issuer.sign_bundle(&bundle).unwrap());
-            Delivery {
-                role,
-                generation: 1,
-                seed,
-                contact_root: root,
-                bundle,
-            }
-        })
-        .collect();
-    Content {
-        owner,
-        context,
-        deliveries,
-        scopes,
-    }
-}
+// Share only test input builders with ordinary-library integration; no
+// application implementation is source-included by that integration target.
+#[path = "../tests/support/saved_copy_fixture.rs"]
+mod saved_copy_fixture;
+use saved_copy_fixture::{content, helper};
 
 const PRIVATE_MARKER: &str = "S02_PRIVATE_PERSONAL_RECORD_MARKER";
 
@@ -448,6 +267,28 @@ fn source_unavailable_personal_snapshot_child() {
     .unwrap();
     assert_eq!(package.status(), "INACTIVE_IMPORT");
     assert!(package.inventory_saved_file_verified());
+    // The isolated child asserts the same opaque owning saved-file evidence
+    // consumed by native copy bookkeeping. Its exit status is test evidence,
+    // never a receipt transferred to the source wallet.
+    let saved = package.saved_file_verification().unwrap();
+    saved
+        .verify_location(Path::new("/input/saved.cecrp"))
+        .unwrap();
+    assert_eq!(saved.body_version(), 3);
+    assert_eq!(saved.package_id(), plan.package_id());
+    assert_eq!(saved.ciphertext_digest(), package.ciphertext_digest());
+    assert_eq!(
+        saved.ciphertext_len(),
+        fs::metadata("/input/saved.cecrp").unwrap().len()
+    );
+    assert_eq!(
+        saved.exercised_method(),
+        crate::native_session::OpeningMethod::Password
+    );
+    assert_eq!(saved.exercised_slot(), [3; 16]);
+    assert_eq!(saved.enrolled_methods().len(), 1);
+    assert!(saved.verified_at_unix_ms() > 0);
+    assert!(saved.verify_location(Path::new("/input/plan")).is_err());
     let snapshot = package.verified_personal_snapshot().unwrap();
     let records = snapshot.records();
     assert!(records.iter().any(
@@ -577,6 +418,10 @@ fn genuine_saved_viewing_package_projects_owning_validation() {
         .unwrap()
         .open_methods(current())
         .unwrap();
+    // Initialize both protected collections before retaining live handles;
+    // each first initialization advances the authenticated custody generation.
+    drop(wallet.open_personal_records(&session, current()).unwrap());
+    let mut copies = wallet.open_copy_records(&session, current()).unwrap();
     let personal = wallet.open_personal_records(&session, current()).unwrap();
     let note = PersonalMutation {
         request_id: [41; 32],
@@ -762,8 +607,20 @@ fn genuine_saved_viewing_package_projects_owning_validation() {
     let mut changed_approval = preview.clone();
     changed_approval.personal.as_mut().unwrap().snapshot.digest[0] ^= 1;
     wallet
-        .export_composed_recovery(
+        .register_saved_copy(
             &session,
+            &mut copies,
+            &action,
+            [71; 32],
+            [72; 32],
+            "private predecessor P",
+        )
+        .unwrap();
+    wallet
+        .export_saved_copy_composed(
+            &session,
+            &mut copies,
+            [72; 32],
             action,
             current(),
             None,
@@ -775,6 +632,10 @@ fn genuine_saved_viewing_package_projects_owning_validation() {
             },
         )
         .unwrap();
+    let saved_only = wallet.copy_list(&session, &copies).unwrap();
+    assert_eq!(saved_only.copies.len(), 1);
+    assert_eq!(saved_only.copies[0].latest, CopyCheckState::Saved);
+    assert!(saved_only.copies[0].last_success.is_none());
     assert!(
         portable::import_file_with_imports(
             &saved,
@@ -803,6 +664,22 @@ fn genuine_saved_viewing_package_projects_owning_validation() {
         .is_err()
     );
     source_unavailable_open(&root.0, &saved, &plan, &intended, &preview);
+    // Local custody enrollment does not enroll a package opening slot.
+    assert!(
+        portable::import_file_with_imports(
+            &saved,
+            &plan,
+            MethodMaterial::Password {
+                slot: [2; 16],
+                password: Zeroizing::new(b"S01 disposable view custody".to_vec()),
+            },
+            &intended,
+            &preview,
+            &checker,
+            &helpers,
+        )
+        .is_err()
+    );
     // An authenticated in-memory/exchange opening is genuine package evidence,
     // but cannot appoint itself verified saved-file evidence.
     let raw_opened = portable::import_bytes(
@@ -815,16 +692,367 @@ fn genuine_saved_viewing_package_projects_owning_validation() {
         Some(&helpers),
     )
     .unwrap();
-    let package = portable::import_file_with_imports(
-        &saved,
-        &plan,
-        opening(),
-        &intended,
-        &preview,
-        &checker,
-        &helpers,
-    )
-    .unwrap();
+    assert!(raw_opened.saved_file_verification().is_err());
+    let package = wallet
+        .verify_saved_copy(
+            &session,
+            &mut copies,
+            [72; 32],
+            [73; 32],
+            opening(),
+            &checker,
+            &helpers,
+        )
+        .unwrap();
+    let receipt = package.saved_file_verification().unwrap();
+    receipt.verify_location(&saved).unwrap();
+    assert_eq!(receipt.body_version(), 3);
+    assert_eq!(receipt.package_id(), plan.package_id());
+    assert_eq!(receipt.ciphertext_digest(), package.ciphertext_digest());
+    assert_eq!(
+        receipt.ciphertext_len(),
+        fs::metadata(&saved).unwrap().len()
+    );
+    assert_eq!(
+        receipt.exercised_method(),
+        crate::native_session::OpeningMethod::Password
+    );
+    assert_eq!(receipt.exercised_slot(), [3; 16]);
+    assert_eq!(receipt.enrolled_methods().len(), 1);
+    let predecessor_bytes = fs::read(&saved).unwrap();
+    let verified_copy = wallet.copy_list(&session, &copies).unwrap();
+    let predecessor_fact = verified_copy.copies[0].clone();
+    assert_eq!(predecessor_fact.latest, CopyCheckState::Verified);
+    assert_eq!(predecessor_fact.body_version, 3);
+    assert_eq!(predecessor_fact.package_id, plan.package_id());
+    assert_eq!(predecessor_fact.content_digest, preview.content_digest);
+    assert_eq!(
+        predecessor_fact.ciphertext_digest,
+        Some(receipt.ciphertext_digest())
+    );
+    assert_eq!(
+        predecessor_fact.ciphertext_len,
+        Some(receipt.ciphertext_len())
+    );
+    assert_eq!(
+        predecessor_fact.personal.as_ref(),
+        Some(&preview.personal.as_ref().unwrap().snapshot)
+    );
+    assert_eq!(
+        predecessor_fact
+            .last_success
+            .as_ref()
+            .unwrap()
+            .observed_unix_ms,
+        receipt.verified_at_unix_ms()
+    );
+    assert_eq!(
+        predecessor_fact.last_success.as_ref().unwrap().method,
+        crate::native_session::OpeningMethod::Password
+    );
+    assert_eq!(
+        predecessor_fact.last_success.as_ref().unwrap().slot,
+        [3; 16]
+    );
+    assert_eq!(
+        predecessor_fact.financial_adoption,
+        MaterialState::Unsupported
+    );
+    assert_eq!(predecessor_fact.complete_set, MaterialState::Unsupported);
+    // Component commitment refusal is structural only: this v3 package has no
+    // independently verified CECS09LC companion or hardware set opener. Neither
+    // missing components nor another file may be relabelled a complete set.
+    {
+        use crate::wallet_recovery_set::{
+            ComponentIdentity, RecoverySetEnvelope, RecoverySetExpectation,
+        };
+        let expected_companion = b"independently expected CECS09LC component";
+        let expected_set = RecoverySetExpectation {
+            set_id: [84; 32],
+            root_binding: [85; 32],
+            enrollment: [86; 32],
+            scope: preview.catalog.scope,
+            package: ComponentIdentity::of(&predecessor_bytes),
+            companion: ComponentIdentity::of(expected_companion),
+            companion_recipient: [87; 32],
+        };
+        let absent_opener = root.0.join("absent-set-opener");
+        for (package_component, companion_component) in [
+            (predecessor_bytes.as_slice(), [].as_slice()),
+            (predecessor_bytes.as_slice(), predecessor_bytes.as_slice()),
+            (corrupted.as_slice(), expected_companion.as_slice()),
+        ] {
+            assert!(matches!(
+                RecoverySetEnvelope::inspect(
+                    &absent_opener,
+                    &expected_set,
+                    package_component,
+                    companion_component,
+                ),
+                Err(WalletError::RecoveryGuarded)
+            ));
+        }
+        assert!(!absent_opener.exists());
+    }
+    assert_eq!(
+        predecessor_fact.service_availability,
+        MaterialState::Unknown
+    );
+    assert!(!predecessor_fact.restored && !predecessor_fact.independent_survival_established);
+    assert_ne!(saved_only, verified_copy);
+    let second = root.0.join("second.cecrp");
+    fs::copy(&saved, &second).unwrap();
+    fs::set_permissions(&second, fs::Permissions::from_mode(0o600)).unwrap();
+    // Identical ciphertext at Q is a distinct selection and has no success
+    // until its own read/open. P's opaque receipt cannot verify Q's location.
+    assert!(receipt.verify_location(&second).is_err());
+    wallet
+        .register_copy_location(
+            &session,
+            &mut copies,
+            [72; 32],
+            [74; 32],
+            [75; 32],
+            &second,
+            "private independent Q",
+        )
+        .unwrap();
+    let registered_q = wallet.copy_list(&session, &copies).unwrap();
+    assert!(
+        registered_q
+            .copies
+            .iter()
+            .find(|c| c.reference == [74; 32])
+            .unwrap()
+            .last_success
+            .is_none()
+    );
+    assert_eq!(
+        registered_q
+            .copies
+            .iter()
+            .find(|c| c.reference == [72; 32])
+            .unwrap(),
+        &predecessor_fact
+    );
+    let selected_path = directory.join("saved-copy-records-v1");
+    let candidate_path = directory.join("saved-copy-records-v1-candidate");
+    let selected_before_q = fs::read(&selected_path).unwrap();
+    crate::protected_setup::copies::fail_next_candidate_selection();
+    assert!(matches!(
+        wallet.verify_saved_copy(
+            &session,
+            &mut copies,
+            [74; 32],
+            [76; 32],
+            opening(),
+            &checker,
+            &helpers,
+        ),
+        Err(WalletError::PersistenceUncertain)
+    ));
+    let interrupted_at_unix_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    let retained_candidate = fs::read(&candidate_path).unwrap();
+    assert_eq!(fs::read(&selected_path).unwrap(), selected_before_q);
+    assert_eq!(fs::read(&saved).unwrap(), predecessor_bytes);
+    let interrupted = wallet.copy_list(&session, &copies).unwrap();
+    assert_eq!(
+        interrupted
+            .copies
+            .iter()
+            .find(|c| c.reference == [72; 32])
+            .unwrap(),
+        &predecessor_fact
+    );
+    assert!(
+        interrupted
+            .copies
+            .iter()
+            .find(|c| c.reference == [74; 32])
+            .unwrap()
+            .last_success
+            .is_none()
+    );
+    wallet.close().unwrap();
+    drop(personal);
+    drop(copies);
+    let (mut wallet, session) = NativeWallet::begin_open(&directory, [11; 32])
+        .unwrap()
+        .open_methods(current())
+        .unwrap();
+    let mut copies = wallet.open_copy_records(&session, current()).unwrap();
+    let personal = wallet.open_personal_records(&session, current()).unwrap();
+    for unrelated in [[83; 32], [75; 32]] {
+        assert!(
+            wallet
+                .reconcile_copy_records(&session, &mut copies, unrelated)
+                .is_err()
+        );
+        assert_eq!(fs::read(&candidate_path).unwrap(), retained_candidate);
+        assert_eq!(fs::read(&selected_path).unwrap(), selected_before_q);
+    }
+    // The admitted original remains uncertain while its verified file is
+    // absent or changed. Neither refusal consumes/replaces the candidate.
+    let interrupted_q = root.0.join("interrupted-q.cecrp");
+    fs::rename(&second, &interrupted_q).unwrap();
+    assert!(
+        wallet
+            .reconcile_copy_records(&session, &mut copies, [76; 32])
+            .is_err()
+    );
+    assert_eq!(fs::read(&candidate_path).unwrap(), retained_candidate);
+    assert_eq!(fs::read(&selected_path).unwrap(), selected_before_q);
+    fs::write(&second, &corrupted).unwrap();
+    fs::set_permissions(&second, fs::Permissions::from_mode(0o600)).unwrap();
+    assert!(
+        wallet
+            .reconcile_copy_records(&session, &mut copies, [76; 32])
+            .is_err()
+    );
+    assert_eq!(fs::read(&candidate_path).unwrap(), retained_candidate);
+    assert_eq!(fs::read(&selected_path).unwrap(), selected_before_q);
+    fs::remove_file(&second).unwrap();
+    fs::rename(&interrupted_q, &second).unwrap();
+    let reconciled = wallet
+        .reconcile_copy_records(&session, &mut copies, [76; 32])
+        .unwrap();
+    assert!(!candidate_path.exists());
+    // Exact selected ciphertext proves continuation used the retained original
+    // receipt and observation, without another seal, opening or timestamp.
+    assert_eq!(fs::read(&selected_path).unwrap(), retained_candidate);
+    assert_eq!(fs::read(&saved).unwrap(), predecessor_bytes);
+    assert_eq!(fs::read(&second).unwrap(), predecessor_bytes);
+    let reconciled_q = reconciled
+        .copies
+        .iter()
+        .find(|c| c.reference == [74; 32])
+        .unwrap();
+    assert_eq!(reconciled_q.latest, CopyCheckState::Verified);
+    assert_eq!(
+        reconciled_q.ciphertext_digest,
+        Some(package.ciphertext_digest())
+    );
+    let original_q_success = reconciled_q.last_success.as_ref().unwrap();
+    assert_eq!(original_q_success.operation, [76; 32]);
+    assert!(original_q_success.observed_unix_ms <= interrupted_at_unix_ms);
+    assert_eq!(
+        original_q_success.method,
+        crate::native_session::OpeningMethod::Password
+    );
+    assert_eq!(original_q_success.slot, [3; 16]);
+    assert_eq!(
+        reconciled
+            .copies
+            .iter()
+            .find(|c| c.reference == [72; 32])
+            .unwrap(),
+        &predecessor_fact
+    );
+    let both_verified = wallet.copy_list(&session, &copies).unwrap();
+    let q_success = both_verified
+        .copies
+        .iter()
+        .find(|c| c.reference == [74; 32])
+        .unwrap()
+        .last_success
+        .clone();
+    assert!(q_success.is_some());
+    assert_ne!(registered_q, both_verified);
+    // A non-predecessor disposable location owns both corruption attempts.
+    let damaged = root.0.join("damaged.cecrp");
+    fs::write(&damaged, &corrupted).unwrap();
+    fs::set_permissions(&damaged, fs::Permissions::from_mode(0o600)).unwrap();
+    wallet
+        .register_copy_location(
+            &session,
+            &mut copies,
+            [72; 32],
+            [77; 32],
+            [78; 32],
+            &damaged,
+            "disposable damaged location",
+        )
+        .unwrap();
+    assert!(
+        wallet
+            .verify_saved_copy(
+                &session,
+                &mut copies,
+                [77; 32],
+                [79; 32],
+                opening(),
+                &checker,
+                &helpers
+            )
+            .is_err()
+    );
+    fs::write(&damaged, &predecessor_bytes[..predecessor_bytes.len() / 2]).unwrap();
+    assert!(
+        wallet
+            .verify_saved_copy(
+                &session,
+                &mut copies,
+                [77; 32],
+                [80; 32],
+                opening(),
+                &checker,
+                &helpers
+            )
+            .is_err()
+    );
+    assert!(fs::read(&saved).unwrap() == predecessor_bytes);
+    let with_failures = wallet.copy_list(&session, &copies).unwrap();
+    assert_eq!(
+        with_failures
+            .copies
+            .iter()
+            .find(|c| c.reference == [72; 32])
+            .unwrap(),
+        &predecessor_fact
+    );
+    let failed = with_failures
+        .copies
+        .iter()
+        .find(|c| c.reference == [77; 32])
+        .unwrap();
+    assert_eq!(failed.latest, CopyCheckState::Failed);
+    assert!(failed.last_success.is_none());
+    let held_second = root.0.join("held-second.cecrp");
+    fs::rename(&second, &held_second).unwrap();
+    assert!(
+        wallet
+            .verify_saved_copy(
+                &session,
+                &mut copies,
+                [74; 32],
+                [81; 32],
+                opening(),
+                &checker,
+                &helpers
+            )
+            .is_err()
+    );
+    let missing_q = wallet.copy_list(&session, &copies).unwrap();
+    let q = missing_q
+        .copies
+        .iter()
+        .find(|c| c.reference == [74; 32])
+        .unwrap();
+    assert_eq!(q.latest, CopyCheckState::Failed);
+    assert_eq!(q.last_success, q_success);
+    assert_eq!(
+        missing_q
+            .copies
+            .iter()
+            .find(|c| c.reference == [72; 32])
+            .unwrap(),
+        &predecessor_fact
+    );
+    assert!(fs::read(&saved).unwrap() == predecessor_bytes);
+    fs::rename(&held_second, &second).unwrap();
     assert!(package.summary().accounts.is_empty());
     assert_eq!(
         package.verified_personal_snapshot().unwrap().summary(),
@@ -996,6 +1224,82 @@ fn genuine_saved_viewing_package_projects_owning_validation() {
             },
         )
         .unwrap();
+    // Original independently retained scope remains the validator for old
+    // bytes after current metadata changes; verification never recaptures it.
+    let old_again = wallet
+        .verify_saved_copy(
+            &session,
+            &mut copies,
+            [72; 32],
+            [82; 32],
+            opening(),
+            &checker,
+            &helpers,
+        )
+        .unwrap();
+    assert!(old_again.summary() == &preview);
+    assert_eq!(old_again.ciphertext_digest(), package.ciphertext_digest());
+    // Durable owning copy evidence explicitly joins S01 without taking a
+    // renderer DTO or acquiring package/custody data during projection.
+    let mut from_copies = wallet.observe_recovery(&session, current(), None).unwrap();
+    wallet
+        .record_copy_observation(&session, &mut from_copies, &copies)
+        .unwrap();
+    let projected_copies = wallet.recovery_inventory(&session, &from_copies).unwrap();
+    assert!(
+        projected_copies
+            .saved_copies
+            .as_ref()
+            .unwrap()
+            .copies
+            .iter()
+            .any(|c| c.reference == [72; 32] && c.last_success.is_some())
+    );
+    assert!(
+        projected_copies
+            .selected_capture
+            .as_ref()
+            .unwrap()
+            .saved_copy_verified
+    );
+    assert!(
+        projected_copies.capture_verified.is_none(),
+        "durable history must not invent an Instant"
+    );
+    assert!(!projected_copies.personal.current_matches_capture);
+    assert!(
+        projected_copies
+            .rows
+            .iter()
+            .any(|r| r.origin == RecoveryOrigin::ImportedViewing
+                && r.financial_material == MaterialState::Included)
+    );
+    assert!(!projected_copies.whole_wallet_complete);
+    let copy_selection_before = fs::read(directory.join("saved-copy-records-v1")).unwrap();
+    for _ in 0..3 {
+        assert_eq!(
+            wallet.recovery_inventory(&session, &from_copies).unwrap(),
+            projected_copies
+        );
+    }
+    assert_eq!(
+        fs::read(directory.join("saved-copy-records-v1")).unwrap(),
+        copy_selection_before
+    );
+    let private_output = serde_json::to_string(&projected_copies).unwrap();
+    assert!(!private_output.contains(PRIVATE_MARKER));
+    assert!(!private_output.contains(saved.to_str().unwrap()));
+    assert!(!private_output.contains(directory.to_str().unwrap()));
+    let old_receipt = wallet.copy_list(&session, &copies).unwrap();
+    assert_eq!(
+        old_receipt
+            .copies
+            .iter()
+            .find(|c| c.reference == [72; 32])
+            .unwrap()
+            .personal,
+        predecessor_fact.personal
+    );
     wallet
         .refresh_recovery(&session, current(), &mut observation)
         .unwrap();
@@ -1029,8 +1333,40 @@ fn genuine_saved_viewing_package_projects_owning_validation() {
         crate::native_session::ObservationState::RetainedLocal
     );
     fs::rename(&held_catalog, directory.join("catalog")).unwrap();
+    let durable_copies = wallet.copy_list(&session, &copies).unwrap();
+    let safe = serde_json::to_string(&durable_copies).unwrap();
+    assert!(!safe.contains(PRIVATE_MARKER));
+    assert!(!safe.contains(root.0.to_str().unwrap()));
+    assert!(!format!("{copies:?} {durable_copies:?}").contains("private predecessor P"));
     wallet.close().unwrap();
     drop(personal);
+    drop(copies);
+    let (mut reopened_copies_wallet, reopened_copies_session) =
+        NativeWallet::begin_open(&directory, [11; 32])
+            .unwrap()
+            .open_methods(current())
+            .unwrap();
+    let reopened_copies = reopened_copies_wallet
+        .open_copy_records(&reopened_copies_session, current())
+        .unwrap();
+    assert_eq!(
+        reopened_copies_wallet
+            .copy_list(&reopened_copies_session, &reopened_copies)
+            .unwrap(),
+        durable_copies
+    );
+    // Display reuses authenticated local facts and never replaces the original
+    // verification cuts with a fresh display-time observation.
+    for _ in 0..3 {
+        assert_eq!(
+            reopened_copies_wallet
+                .copy_list(&reopened_copies_session, &reopened_copies)
+                .unwrap(),
+            durable_copies
+        );
+    }
+    reopened_copies_wallet.close().unwrap();
+    drop(reopened_copies);
     // The saved-file opening above was source-unavailable. Application is a
     // separate real path into independently authenticated earlier custody of
     // the same original wallet, restored only at its original native path.

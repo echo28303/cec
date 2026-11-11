@@ -1,7 +1,8 @@
 # W06–W10 backend integration and record scopes
 
 S00 established the integration contract. S01 adds the bounded native recovery
-inventory; S02 adds protected personal records and FullWallet composition below. The inspected
+inventory; S02 adds protected personal records and FullWallet composition, and S03 adds
+private verified saved-copy records below. The inspected
 2026-11-11 foundation is source `9570354146a6b469a4d8e74d90f436e475cb73b6`,
 support `0ebcd581679c09e22ed3b19905a90a196c17790c`. It includes delivered W04/W05
 source `2da7b34a00fa56cd8248771de09c88ba264c2d25` and its [S11 handoff][w04-s11].
@@ -20,7 +21,7 @@ the named boundary only when its missing behavior is selected.
 | --- | --- | --- |
 | S01 recovery coverage | [NativeCatalog::inventory](../../crates/cec-wallet/src/native_catalog.rs), [complete recovery-set adapters](../../crates/cec-wallet/src/native_catalog_recovery_set.rs), [wallet_recovery_package](../../crates/cec-wallet/src/wallet_recovery_package.rs), [wallet_replacement::InventoryEntry/InventoryProvenance](../../crates/cec-wallet/src/wallet_replacement.rs) | S01 implements [NativeWallet recovery inventory](../../crates/cec-wallet/src/native_recovery_inventory.rs) over authenticated local custody/Catalog and opaque capture/package results. [W04/W05 S06][w04-s06] and [S09][w04-s09] retain their original financial/Catalog scopes. Replacement caller declarations are not authenticated coverage; service/financial readiness remains unestablished without its owner. |
 | S02 personal records; S08 synchronization | [personal records](../../crates/cec-wallet/src/personal_records.rs), [native adapter](../../crates/cec-wallet/src/native_personal_records.rs), [master custody](../../crates/cec-wallet/src/protected_personal_records.rs) | S02 implements bounded protected local records, exact revisions/tombstones, default FullWallet composition, inactive saved-file opening and deliberate same-original-wallet metadata application. Account labels remain Catalog-owned. S08 transport, membership and distributed conflict handling remain later work. |
-| S03 saved copies; S04 revisions | [NativeWallet::{prepare_composed_recovery,resume_composed_recovery,export_composed_recovery}](../../crates/cec-wallet/src/native_session_portable.rs), [recovery package](RECOVERY-PACKAGE.md) | [S05][w04-s05]/[S06][w04-s06] demonstrate protected saved-file opening and inactive imports within their method/input scope. S03 owns copy/readback/opened/restore facts; S04 owns a new narrow standing revision policy and lineage. One-use export approval is not standing policy. |
+| S03 saved copies; S04 revisions | [NativeWallet::{prepare_composed_recovery,resume_composed_recovery,export_composed_recovery}](../../crates/cec-wallet/src/native_session_portable.rs), [recovery package](RECOVERY-PACKAGE.md) | [S05][w04-s05]/[S06][w04-s06] demonstrate protected saved-file opening and inactive imports within their method/input scope. S03 implements explicit per-location saved/opened observations and private durable copy records; restoration remains separate and unsupported for current v3. S04 owns a new narrow standing revision policy and lineage. One-use export approval is not standing policy. |
 | S05 original-master/per-account restore | [CatalogOpening::preview_owner_restore, MasterOwnerSelection and recovered stages](../../crates/cec-wallet/src/native_catalog_owner.rs), [restore](RESTORE.md), [Catalog continuity](CATALOG-CONTINUITY.md) | [S09][w04-s09] executed original-master recovery, allocation 7, covered Derived-owner Restore/FENCE, explicit Start, quote and cold reopen. S05 owns resumable job/per-account progress, uncovered dependencies and deliberate pause; imported-account financial activation is not established by that result. |
 | S06 original pending operations | [RuntimeClient / RetainedCommand](../../crates/cec-wallet/src/runtime_client.rs), [original-operation semantics](GUI-HANDOFF.md#actionable-failures-and-original-operation-ownership) | Existing retain/load/query_original and specific continue_original_contact_payment/continue_original_swap/staking continuations own request identity and effects. S06 owns a scoped review/eligible-action projection, using original journals rather than a new financial journal. Historical S08 lost-reply evidence retains its original scope. |
 | S07 fixed-role exchange / Known Access | [native_session_exchange](../../crates/cec-wallet/src/native_session_exchange.rs), [paired_exchange](../../crates/cec-wallet/src/paired_exchange.rs), [protected exchange records](../../crates/cec-wallet/src/native_exchange_records.rs) | [S07][w04-s07] executed all three inactive exchange kinds and interrupted reconciliation. Adopt the protocol; S07 owns the missing bounded authenticated Known Access projection described below. |
@@ -222,7 +223,7 @@ exact substitutions and unchanged metadata versus changed dependencies; they do
 not establish a genuine financial package or restore. See the S01 support report
 for executed commands and the genuine view-only saved-package validation boundary.
 
-Stop before S03. S07/S09 joins, W04/W05 overall PARTIAL, S10 UNKNOWN/expired
+S03 extends these observations below. S07/S09 joins, W04/W05 overall PARTIAL, S10 UNKNOWN/expired
 allowance, physical-platform deferrals and public activation limits remain as
 recorded above.
 
@@ -290,6 +291,60 @@ the last facts/cuts with a gap. Display remains pure and returns no record conte
 paths, receipts, trust cards, credentials or raw packages. Direct private record
 reads return only explicit selected metadata fields; Debug and errors conceal
 content. The trusted host must discard/conceal copied content on revocation.
+
+## S03 explicit saved copies
+
+The [native copy adapter](../../crates/cec-wallet/src/native_saved_copies.rs)
+composes the existing prepare/resume/export path with one bounded
+[protected copy store](../../crates/cec-wallet/src/protected_copy_records.rs).
+It adds no backup encryption scheme, portable format, financial journal,
+automatic revision policy, database, upload service or pruning.
+
+Open `CopyRecords` once with `open_copy_records` under original master custody.
+Register the owning `PortableRecoveryAction` with `register_saved_copy`, then
+call `export_saved_copy_composed`. Prepared and Saved establish no successful
+opening. Explicit `verify_saved_copy` (or its checked acquisition closure variant)
+opens that stored native path with the selected package credential through the
+actual owning saved-file validator. Original protected plan/intended/schema-3
+approval bytes supply expectations, including every account/origin/context and
+the personal cut. No new source capture is taken when verifying an old copy.
+The source DEK, local enrollment, hash alone and in-memory import are insufficient.
+
+The opaque saved-only receipt binds authenticated EOF, ciphertext hash/length,
+body version, capture summary, original descriptor/path/parent and the actual
+exercised method/slot. Enrolled descriptors are displayed separately. Successful
+observation time is original local `SystemTime` Unix milliseconds, not trusted
+network time, revision order, a process `Instant` or the time of reopening.
+Reopening retains historical observation, never a fresh availability probe.
+
+Each copy has an immutable native location and original operation; each later
+attempt has its own operation/cut/outcome. A second location starts Prepared and
+requires its own read/open, even for equal bytes. Neither labels nor filenames
+establish independent survival; hard links are refused by existing private I/O.
+Later missing/changed files preserve last successful history alongside the new
+failure. Failed successors do not replace the last successful selection.
+The initialization anchor, exact candidate, selection, lock and custody guards
+reuse existing local persistence. Explicit `reconcile_copy_records` selects only
+the retained original, without resealing or refreshing its successful timestamp.
+Unknown writes never grant authority to discard a candidate or repeat encryption.
+
+`copy_list` is a pure cached projection. Only explicit `refresh_copy_records`
+reacquires protected copy data; failure preserves the prior facts with a gap.
+`record_copy_observation` attaches same-session owning records to S01, including
+saved capture identity and separate metadata coverage. All essential gaps remain
+available in Simple mode. Views allowlist labels, opaque references, cuts, method
+facts and status; paths, credentials, raw packages/trust records and keys stay
+native. Revocation denies late publication and leaves durable originals intact.
+
+`postpone_copy_verification` persists explicit advisory postponement. It creates
+no Verified record and is not consulted by receiving, quote, send, owner start or
+setup admission. Current financial-factor/history/custody checks still govern.
+Current v3 financial adoption and complete-set/master composition remain
+Unsupported, services Unknown, restoration and rehearsal unestablished.
+Required trust/opening material, continuity-companion/protected-opener joins and
+provider/history dependencies retain their existing owning contracts; a metadata
+opening cannot replace them. Full local custody/history rollback has no external
+anchor. S04 policy and S05 financial orchestration remain outside this slice.
 
 [w04-s05]: https://github.com/echo28303/cec-support/blob/ff0aee567e430e77e83f2cb2b66b3b51d3e0700c/reports/CEC-W04-W05/S05/SUMMARY.md
 [w04-s06]: https://github.com/echo28303/cec-support/blob/ff0aee567e430e77e83f2cb2b66b3b51d3e0700c/reports/CEC-W04-W05/S06/SUMMARY.md

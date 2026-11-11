@@ -288,6 +288,19 @@ impl NativeOpening {
             NativeWallet::resume_personal_initialization(&self.directory, self.vault_id, current);
         self.complete_finished(result)
     }
+    /// Resume the retained original copy-record initialization only.
+    pub fn resume_copy_records(self, current: Credential<'_>) -> Result<(NativeWallet, Session)> {
+        if matches!(
+            current,
+            Credential::Hardware { .. } | Credential::Passkey { .. }
+        ) {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        self.ensure_pending()?;
+        let result =
+            NativeWallet::resume_copy_initialization(&self.directory, self.vault_id, current);
+        self.complete_finished(result)
+    }
     pub fn open_recovered(
         self,
         current: Credential<'_>,

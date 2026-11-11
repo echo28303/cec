@@ -115,6 +115,7 @@ pub struct PersonalRecoveryFacts {
 pub struct RecoveryInventory {
     pub rows: Vec<RecoveryRow>,
     pub catalog_generation: Option<u64>,
+    pub saved_copies: Option<super::saved_copies::CopyRecordsView>,
     #[serde(skip)]
     pub catalog_observed: Instant,
     #[serde(skip)]
@@ -149,13 +150,13 @@ pub(crate) struct LocalRecoveryFacts {
     pub(crate) personal: Option<crate::personal_records::PersonalSummary>,
 }
 #[derive(Clone)]
-struct CapturedFacts {
-    identity: Expectation,
-    accounts: Vec<(Account, Receipt)>,
-    imports: Vec<ImportReceipt>,
-    preview: RecoveryPreview,
-    display: CaptureFacts,
-    verified_at: Option<Instant>,
+pub(super) struct CapturedFacts {
+    pub(super) identity: Expectation,
+    pub(super) accounts: Vec<(Account, Receipt)>,
+    pub(super) imports: Vec<ImportReceipt>,
+    pub(super) preview: RecoveryPreview,
+    pub(super) display: CaptureFacts,
+    pub(super) verified_at: Option<Instant>,
 }
 /// In-memory facts under the original session. No serde/Debug, public fields,
 /// ready flags, mutation constructors, authority or persistence of its own.
@@ -171,6 +172,7 @@ pub struct RecoveryObservation {
     exposure: Exposure,
     exposure_observed: Option<Instant>,
     applied_personal: Option<crate::personal_records::PersonalSummary>,
+    saved_copies: Option<super::saved_copies::CopyRecordsView>,
 }
 impl RecoveryEvidence<'_> {
     fn acquire(self) -> Result<CapturedFacts> {
@@ -195,7 +197,7 @@ impl RecoveryEvidence<'_> {
                 c.summary().clone(),
                 Some(c.package_id()),
                 Some(c.ciphertext_digest()),
-                c.inventory_methods(),
+                vec![c.inventory_exercised_method()],
                 c.inventory_saved_file_verified(),
                 true,
             ),
@@ -282,6 +284,7 @@ impl NativeWallet {
             exposure: Exposure::Unassessed,
             exposure_observed: None,
             applied_personal: None,
+            saved_copies: None,
         };
         drop(custody);
         self.authority
@@ -335,6 +338,32 @@ impl NativeWallet {
                 }
             })
             .map_err(refused)?
+    }
+    /// Explicitly attach this session's owning protected copy observations.
+    /// The renderer cannot supply a display DTO as affirmative evidence.
+    pub fn record_copy_observation(
+        &self,
+        session: &Session,
+        observation: &mut RecoveryObservation,
+        records: &super::saved_copies::CopyRecords,
+    ) -> Result<()> {
+        self.check_recovery_observation(session, observation)?;
+        let view = self.copy_list(session, records)?;
+        let captured = self.saved_copy_capture(session, records)?;
+        if let Some(c) = &captured {
+            if observation.local.identity.as_ref().map(|i| i.scope) != Some(c.identity.scope) {
+                return Err(WalletError::RecoveryGuarded);
+            }
+        }
+        self.authority
+            .publish_session(session, || {
+                observation.saved_copies = Some(view);
+                if let Some(c) = captured {
+                    observation.captured = Some(c);
+                    observation.capture_observed = Some(Instant::now());
+                }
+            })
+            .map_err(refused)
     }
     /// Retain an explicitly labeled user declaration, never a safety assessment.
     /// It cannot clear exposure, grant authority or change captured material.
@@ -534,6 +563,7 @@ fn project(observation: &RecoveryObservation) -> RecoveryInventory {
     };
     RecoveryInventory {
         rows,
+        saved_copies: observation.saved_copies.clone(),
         catalog_generation: local.identity.as_ref().map(|e| e.generation),
         catalog_observed: observation.catalog_observed,
         refresh_attempted: observation.attempted,

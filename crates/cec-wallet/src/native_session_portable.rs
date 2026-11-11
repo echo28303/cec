@@ -45,6 +45,43 @@ impl PortableRecoveryAction {
     }
 }
 
+// Copy facts reuse the current FullWallet expectation bundle. Exchange opening
+// and sealing still explicitly require their one-password plan.
+pub(super) type SavedCopyExpectation = FullWalletExchangeExpectation;
+
+pub(crate) fn validate_copy_capture(
+    raw: &[u8],
+    package: Id,
+    scope: cec_wallet_catalog::Scope,
+    summary: Option<&RecoveryPreview>,
+) -> Result<()> {
+    let expected = SavedCopyExpectation::decode(raw)?;
+    require(expected.plan.package_id() == package && expected.intended.catalog.scope == scope)?;
+    if let Some(summary) = summary {
+        require(&expected.preview == summary)?;
+    }
+    Ok(())
+}
+
+impl PortableRecoveryAction {
+    pub(super) fn copy_expectation(&self) -> Result<SavedCopyExpectation> {
+        Ok(SavedCopyExpectation {
+            plan: PortablePlan::decode(&self.operation.plan.encode())?,
+            intended: self.operation.intended.clone(),
+            preview: self.operation.preview.clone(),
+        })
+    }
+    pub(super) fn copy_destination(&self) -> &Path {
+        &self.operation.destination.path
+    }
+    pub(super) fn check_copy_session(&self, wallet: &NativeWallet) -> Result<()> {
+        wallet
+            .authority
+            .check_session(&self.session)
+            .map_err(refused)
+    }
+}
+
 struct FrozenDestination {
     path: PathBuf,
     device: u64,
@@ -704,18 +741,14 @@ impl NativeWallet {
 // exchange budget applies to the actual encoded inventory, with no truncation.
 const FULL_WALLET_EXPECTATION_MAX: usize = 8 * 1024 * 1024;
 const FULL_WALLET_EXPECTATION_MAGIC: &[u8; 8] = b"CECW07F2";
-// Existing one-slot Password plan: context 10, package ID 32, nonce 24, count
-// 1, kind 1, slot ID 16, slot nonce 24, descriptor length 2 and descriptor 48.
-const FULL_WALLET_PASSWORD_PLAN_LEN: usize = 158;
 
 pub(crate) struct FullWalletExchangeExpectation {
-    plan: PortablePlan,
-    intended: IntendedCapture,
-    preview: RecoveryPreview,
+    pub(super) plan: PortablePlan,
+    pub(super) intended: IntendedCapture,
+    pub(super) preview: RecoveryPreview,
 }
 impl FullWalletExchangeExpectation {
     fn validate(&self) -> Result<()> {
-        let _ = self.password_slot()?;
         require(
             self.intended.catalog == self.preview.catalog
                 && self.intended.personal == self.preview.personal
@@ -746,10 +779,9 @@ impl FullWalletExchangeExpectation {
         }
     }
 
-    fn encode(&self) -> Result<Zeroizing<Vec<u8>>> {
+    pub(super) fn encode(&self) -> Result<Zeroizing<Vec<u8>>> {
         self.validate()?;
         let plan = self.plan.encode();
-        require(plan.len() == FULL_WALLET_PASSWORD_PLAN_LEN)?;
         let mut encoded = Zeroizing::new(FULL_WALLET_EXPECTATION_MAGIC.to_vec());
         append(&mut encoded, &plan)?;
         append_exchange_record(&mut encoded, &IntendedRecord::new(&self.intended))?;
@@ -763,7 +795,7 @@ impl FullWalletExchangeExpectation {
         }
         let mut r = Reader(raw);
         require(r.take(FULL_WALLET_EXPECTATION_MAGIC.len())? == FULL_WALLET_EXPECTATION_MAGIC)?;
-        let plan = PortablePlan::decode(r.bytes(FULL_WALLET_PASSWORD_PLAN_LEN)?)?;
+        let plan = PortablePlan::decode(r.bytes(CONTEXT_MAX)?)?;
         let intended: IntendedRecord =
             serde_json::from_slice(r.bytes(FULL_WALLET_EXPECTATION_MAX)?)
                 .map_err(|_| WalletError::Artifact)?;
@@ -1113,6 +1145,30 @@ mod tests {
             FullWalletExchangeExpectation::decode(&vec![0; FULL_WALLET_EXPECTATION_MAX + 1]),
             Err(WalletError::Limit)
         ));
+        // Copy expectations support enrolled alternatives through the same
+        // codec; the exchange password-only opener keeps its narrower guard.
+        let mut local_bytes =
+            crate::native_hardware::HardwareDescriptor::test_fixture([8; 32], [9; 16], 10).encode();
+        let key = p256::ecdsa::SigningKey::from_bytes((&[1; 32]).into()).unwrap();
+        let at = local_bytes.len() - 64;
+        local_bytes[at..]
+            .copy_from_slice(&key.verifying_key().to_encoded_point(false).as_bytes()[1..]);
+        let local = crate::native_hardware::HardwareDescriptor::decode(&local_bytes).unwrap();
+        let hardware =
+            crate::native_hardware::PackageHardwareDescriptor::reuse(&local, [3; 32], [10; 16])
+                .unwrap();
+        expectation.plan = PortablePlan::new(
+            [3; 32],
+            vec![
+                MethodDescriptor::password([4; 16]).unwrap(),
+                MethodDescriptor::Hardware(hardware),
+            ],
+        )
+        .unwrap();
+        expectation.preview.recipient_commitment = expectation.plan.context_commitment();
+        let multi = FullWalletExchangeExpectation::decode(&expectation.encode().unwrap()).unwrap();
+        assert_eq!(multi.plan.methods().count(), 2);
+        assert!(multi.password_slot().is_err());
         expectation.preview.current.as_mut().unwrap().root_binding = [7; 32];
         assert!(expectation.encode().is_err());
     }
