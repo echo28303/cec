@@ -452,6 +452,37 @@ impl InteractiveAuthority {
         h.update(binding);
         self.preview_exact(session, ActionClass::Sensitive, h.finalize().into())
     }
+    /// Deliberate metadata-only application. The binding is produced by the
+    /// native same-wallet adapter, never a runtime command or financial grant.
+    pub(crate) fn preview_personal_import(
+        &self,
+        session: &Session,
+        binding: &[u8; 32],
+    ) -> Result<ActionPreview> {
+        self.preview_exact(
+            session,
+            ActionClass::Ordinary,
+            self.personal_import_digest(binding),
+        )
+    }
+    fn personal_import_digest(&self, binding: &[u8; 32]) -> [u8; 32] {
+        let mut h = Sha256::new();
+        h.update(b"CEC-W06-W10-PERSONAL-APPLICATION-v1\0");
+        h.update(self.scope);
+        h.update(binding);
+        h.finalize().into()
+    }
+    pub(crate) fn consume_personal_import(
+        &self,
+        wire: &WireAuthorization,
+        binding: &[u8; 32],
+    ) -> Result<()> {
+        self.consume(
+            Some(wire),
+            ActionClass::Ordinary,
+            self.personal_import_digest(binding),
+        )
+    }
     fn preview_exact(
         &self,
         session: &Session,

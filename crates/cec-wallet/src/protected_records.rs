@@ -27,6 +27,7 @@ pub enum RecordPurpose {
     RecoveryCard,
     PairedExchange,
     CatalogContinuity,
+    PersonalRecords,
 }
 impl RecordPurpose {
     fn label(self) -> &'static str {
@@ -41,6 +42,7 @@ impl RecordPurpose {
             Self::RecoveryCard => "recovery-card",
             Self::PairedExchange => "paired-exchange-v1",
             Self::CatalogContinuity => "catalog-continuity-v1",
+            Self::PersonalRecords => "personal-records-v1",
         }
     }
 }

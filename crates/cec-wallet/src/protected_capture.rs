@@ -254,6 +254,7 @@ pub(crate) struct ProtectedCapture<'a> {
     intended: IntendedCapture,
     accounts: Vec<Account>,
     capture: RecoveryCapture,
+    personal_binding: Id,
 }
 
 impl ProtectedSetup {
@@ -300,24 +301,47 @@ impl ProtectedSetup {
             data.catalog_expected.as_ref(),
         )
         .map_err(catalog_error)?;
+        // The own-only route has no imported-material validators. An imported
+        // Catalog must use composed capture rather than omit its factors.
+        if !catalog.imports().map_err(catalog_error)?.is_empty() {
+            return Err(WalletError::RecoveryGuarded);
+        }
         let catalog_binding = catalog.capture_source_binding().map_err(catalog_error)?;
         let (original, account, factor) = capture_original(self, &data, &catalog, request)?;
         let accounts = catalog.accounts().map_err(catalog_error)?.to_vec();
+        let personal = self.personal_snapshot()?;
+        let personal_binding = personal.commitment();
+        let identity = catalog.identity().map_err(catalog_error)?;
         let intended = IntendedCapture {
-            current: None,
+            personal: Some(recovery::PersonalCaptureSummary::capture(
+                identity.scope,
+                &personal,
+            )),
+            current: Some(recovery::CurrentInventoryExpectation {
+                root_binding: recovery::root_capture_binding(
+                    &data.root,
+                    &data.catalog_key,
+                    &identity,
+                ),
+                imports: vec![],
+            }),
             catalog: catalog.identity().map_err(catalog_error)?,
             accounts: vec![account],
         };
         // All Catalog rows enter the encrypted checkpoint. The shared validator
         // enumerates known uncovered rows instead of claiming one kit covers all.
         let checkpoint = Zeroizing::new(catalog.capture_checkpoint_bytes().map_err(catalog_error)?);
-        let raw = recovery::wire::encode_portable(&recovery::wire::Payload {
-            root: Zeroizing::new(data.root),
-            key: Zeroizing::new(data.catalog_key),
-            checkpoint,
-            catalog: intended.catalog.clone(),
-            recipient: context,
-            factors: vec![factor],
+        let raw = recovery::wire::encode_current(&recovery::wire::CurrentPayload {
+            personal,
+            imports: vec![],
+            derived: recovery::wire::Payload {
+                root: Zeroizing::new(data.root),
+                key: Zeroizing::new(data.catalog_key),
+                checkpoint,
+                catalog: intended.catalog.clone(),
+                recipient: context,
+                factors: vec![factor],
+            },
         })?;
         let capture = recovery::validate_portable(raw, &intended, checker)?.into_capture();
         let mut hash = Sha256::new();
@@ -337,6 +361,7 @@ impl ProtectedSetup {
         // otherwise self-consistent Catalog. Only this opaque digest leaves.
         hash.update(data.root);
         hash.update(data.catalog_key);
+        hash.update(personal_binding);
         let guard = ProtectedCapture {
             custody: self,
             catalog,
@@ -349,6 +374,7 @@ impl ProtectedSetup {
             intended,
             accounts,
             capture,
+            personal_binding,
         };
         guard.recheck()?;
         Ok(guard)
@@ -359,6 +385,7 @@ impl ProtectedCapture<'_> {
     pub(crate) fn recheck(&self) -> Result<()> {
         if !(self.configuration)()
             || self.custody.generation() != self.generation
+            || self.custody.personal_snapshot()?.commitment() != self.personal_binding
             || vault_identity(self.custody)? != self.vault_identity
             || self.catalog.identity().map_err(catalog_error)? != self.intended.catalog
             || self
@@ -508,6 +535,7 @@ pub(crate) struct ProtectedComposedCapture<'a> {
     accounts: Vec<Account>,
     capture: RecoveryCapture,
     records: SelectedRecordKey,
+    personal_binding: Id,
 }
 impl ProtectedSetup {
     pub(crate) fn capture_composed_recovery(
@@ -566,10 +594,16 @@ impl ProtectedSetup {
         let records = self.portable_import_record_key()?;
         let mut imports = self.portable_import_materials(&catalog, checker, helpers)?;
         imports.sort_by_key(|i| i.receipt.command.metadata.identity.digest());
-        if imports.is_empty() {
+        if imports.is_empty() && factors.is_empty() {
             return Err(WalletError::RecoveryGuarded);
         }
+        let personal = self.personal_snapshot()?;
+        let personal_binding = personal.commitment();
         let intended = IntendedCapture {
+            personal: Some(recovery::PersonalCaptureSummary::capture(
+                identity.scope,
+                &personal,
+            )),
             catalog: identity.clone(),
             accounts: original_accounts,
             current: Some(recovery::CurrentInventoryExpectation {
@@ -588,6 +622,7 @@ impl ProtectedSetup {
             }),
         };
         let raw = recovery::wire::encode_current(&recovery::wire::CurrentPayload {
+            personal,
             derived: recovery::wire::Payload {
                 root: Zeroizing::new(data.root),
                 key: Zeroizing::new(data.catalog_key),
@@ -618,6 +653,7 @@ impl ProtectedSetup {
         h.update(vault_identity.1.to_be_bytes());
         h.update(catalog_binding);
         h.update(import_binding);
+        h.update(personal_binding);
         if let Some(original) = &original {
             h.update(original.binding);
         }
@@ -636,6 +672,7 @@ impl ProtectedSetup {
             accounts,
             capture,
             records,
+            personal_binding,
         };
         guard.recheck()?;
         Ok(guard)
@@ -645,6 +682,7 @@ impl ProtectedComposedCapture<'_> {
     pub(crate) fn recheck(&self) -> Result<()> {
         if !(self.configuration)()
             || self.custody.generation() != self.generation
+            || self.custody.personal_snapshot()?.commitment() != self.personal_binding
             || vault_identity(self.custody)? != self.vault_identity
             || self.catalog.identity().map_err(catalog_error)? != self.intended.catalog
             || self

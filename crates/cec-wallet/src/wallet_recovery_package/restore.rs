@@ -70,11 +70,9 @@ impl ValidatedRecoveryPackage {
         path: DerivationPath,
         intended: &AccountExpectation,
     ) -> Result<SelectedRecoveryAccount> {
-        let payload = if wire::is_current(&self._raw) {
-            wire::decode_current(&self._raw)?.derived
-        } else {
-            wire::decode_portable(&self._raw)?
-        };
+        // This selected financial adapter has no metadata application contract.
+        require(self.preview.personal.is_none())?;
+        let payload = wire::decode_portable(&self._raw)?;
         self.select_decoded_account(path, intended, payload)
     }
 
@@ -612,6 +610,7 @@ mod tests {
             _raw: raw,
             snapshot,
             preview: RecoveryPreview {
+                personal: None,
                 current: None,
                 content_digest: [0; 32],
                 recipient_commitment: [16; 32],

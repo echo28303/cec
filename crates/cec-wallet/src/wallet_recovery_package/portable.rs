@@ -483,6 +483,13 @@ pub struct InactiveImport {
     package_id: [u8; 32],
 }
 impl InactiveImport {
+    /// Only native lifecycle/application code receives authenticated contents.
+    pub(crate) fn verified_personal_snapshot(
+        &self,
+    ) -> Result<crate::personal_records::PersonalSnapshot> {
+        require(self.saved_file_verified)?;
+        self.package.verified_personal_snapshot()
+    }
     pub(crate) fn inventory_verified_at(&self) -> std::time::Instant {
         self.verified_at
     }
@@ -722,6 +729,7 @@ mod tests {
             validate_portable(
                 body,
                 &IntendedCapture {
+                    personal: None,
                     current: None,
                     catalog: Expectation {
                         scope: cec_wallet_catalog::Scope {

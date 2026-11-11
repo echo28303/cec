@@ -45,6 +45,7 @@ impl ProtectedSetup {
                 contexts: vec![],
                 imports: vec![],
                 obligations,
+                personal: Some(self.personal_snapshot()?.summary()),
             });
         }
         let catalog = self.continuity_catalog()?;
@@ -82,6 +83,7 @@ impl ProtectedSetup {
             contexts,
             imports: catalog.imports().map_err(catalog_error)?.to_vec(),
             obligations,
+            personal: Some(self.personal_snapshot()?.summary()),
         })
     }
 }

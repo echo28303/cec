@@ -80,9 +80,15 @@ pub use shared_host::{
 mod recovery_inventory;
 pub(crate) use recovery_inventory::LocalRecoveryFacts;
 pub use recovery_inventory::{
-    CaptureFacts, Exposure, MaterialState, ObservationState, OpeningMethod, RecoveryAccountRef,
-    RecoveryEvidence, RecoveryInventory, RecoveryNextAction, RecoveryObligations,
-    RecoveryObservation, RecoveryOrigin, RecoveryRow, Usability,
+    CaptureFacts, Exposure, MaterialState, ObservationState, OpeningMethod, PersonalRecoveryFacts,
+    RecoveryAccountRef, RecoveryEvidence, RecoveryInventory, RecoveryNextAction,
+    RecoveryObligations, RecoveryObservation, RecoveryOrigin, RecoveryRow, Usability,
+};
+#[path = "native_personal_records.rs"]
+mod personal_records;
+pub use personal_records::{
+    AppliedPersonalRecords, PersonalAccountView, PersonalApplication, PersonalContextView,
+    PersonalOrigin, PersonalRecordView, PersonalRecords, PersonalRecordsView, PersonalValueView,
 };
 use views::NativeViews;
 #[cfg(all(test, feature = "pndr-local-network-candidate"))]

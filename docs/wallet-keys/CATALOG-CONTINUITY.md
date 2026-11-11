@@ -80,6 +80,13 @@ destination installation completes only its original authenticated selection.
 
 ## Source-unavailable recovery
 
+S02 adds mandatory personal records to current FullWallet v3. Its inactive
+saved-file validator and metadata-only same-wallet application support that
+snapshot; the original-master/complete-set financial adoption adapter explicitly
+refuses metadata-bearing input pending its separate composition. The historical
+S09/S10 results below retain their pinned formats and scope. No metadata is
+silently dropped or converted, and opening grants no Catalog or financial writer.
+
 An S09 recovery set comprises an actual saved protected FullWallet package,
 independently protected continuity companion, enrolled recovery authorization
 and available current providers. Save it after genuine lineage enrollment.

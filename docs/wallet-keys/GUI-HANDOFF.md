@@ -140,7 +140,11 @@ eligible credential registers no replacement key and does not reuse local DEK,
 salts or method context.
 
 The selected complete-set source starts from already saved FullWallet/companion
-files. `export_composed_recovery` also accepts a native method-acquisition callback:
+files. Current S02 metadata-bearing FullWallet v3 is explicitly refused by its
+financial adoption adapter until that composition is selected; inactive validation
+and same-original-wallet personal-record application remain available. Historical
+S09/S10 financial results retain their pinned body formats and scope.
+`export_composed_recovery` also accepts a native method-acquisition callback:
 password material is externally composable, but hardware/passkey package creation
 workers remain crate-private. External provider-acquisition adapters for that source
 callback are still missing; the saved-hardware opening method above does not supply
@@ -265,6 +269,34 @@ uses `state`, with snake_case variants. Pending/dismissed/approved/paid request
 states remain distinct; signed requests authenticate the issuer, not the eventual
 payment sender (`SenderIdentity::Unverified`). Preserve unknown and unavailable
 values instead of displaying empty/zero/failed.
+
+## S02 personal-record caller
+
+The ordinary-library native APIs are
+`NativeWallet::{open_personal_records,personal_records,mutate_personal_records,
+preview_personal_application,apply_personal_records,record_personal_application}`.
+Open the opaque `PersonalRecords` capability with current master authentication
+once per live session. Subsequent edits need that session, exact mutation request
+and selected parent revision; they do not prompt for a password per label edit.
+Register `NativeOpening` lifecycle before authentication; use its explicit
+`resume_personal_records` only for retained first-store initialization.
+
+`PersonalMutation` is closed typed input. Display uses `PersonalRecordsView`,
+`PersonalRecordView`, `PersonalValueView` and flattened context/account fields;
+never serialize raw custody, package or receipt structures. Exact monetary
+template amounts are decimal integers in the display. `PersonalApplication`
+exposes its exact `authorization_preview`; use ordinary `approve`, then apply
+that exact action. Only a real saved-file `InactiveImport` can supply the source.
+Opening remains inactive; same-wallet application needs independently authenticated
+destination custody and does not grant a financial writer or Catalog authority.
+
+Conflicts return `PERSONAL_RECORD_CONFLICT`; uncertainty retains the original
+request/candidate. Reopen and reconcile that original rather than inventing a new
+mutation or resetting the store. Lock wins over late publication, even if an
+original metadata write became durable. Conceal/discard already-copied private
+DTOs on revocation. Contacts/templates remain advisory data; create a later
+payment through owning destination/context validation and fresh exact consent.
+See the [S02 backend contract](W06-W10-BACKEND.md#s02-protected-personal-records-and-backup-composition).
 
 ## S01 native recovery inventory caller
 

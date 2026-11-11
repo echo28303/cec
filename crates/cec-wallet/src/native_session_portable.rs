@@ -496,7 +496,14 @@ impl NativeWallet {
             operation.plan.package_id() == package_id
                 && operation.generation == custody.generation(),
         )?;
-        require(operation.intended.current.is_some() == helpers.is_some())?;
+        require(
+            operation
+                .intended
+                .current
+                .as_ref()
+                .is_none_or(|c| c.imports.is_empty())
+                || helpers.is_some(),
+        )?;
         let capture = capture_source(
             &custody,
             borrow_credential(&current),
@@ -589,7 +596,15 @@ impl NativeWallet {
             custody.generation() == self.configuration_generation
                 && custody.generation() == action.operation.generation,
         )?;
-        require(action.operation.intended.current.is_some() == helpers.is_some())?;
+        require(
+            action
+                .operation
+                .intended
+                .current
+                .as_ref()
+                .is_none_or(|c| c.imports.is_empty())
+                || helpers.is_some(),
+        )?;
         let capture = capture_source(
             &custody,
             borrow_credential(&current),
@@ -688,7 +703,7 @@ impl NativeWallet {
 // their arrays alone can occupy over 6 MiB across 4096 receipts. The fixed 8 MiB
 // exchange budget applies to the actual encoded inventory, with no truncation.
 const FULL_WALLET_EXPECTATION_MAX: usize = 8 * 1024 * 1024;
-const FULL_WALLET_EXPECTATION_MAGIC: &[u8; 8] = b"CECW07F1";
+const FULL_WALLET_EXPECTATION_MAGIC: &[u8; 8] = b"CECW07F2";
 // Existing one-slot Password plan: context 10, package ID 32, nonce 24, count
 // 1, kind 1, slot ID 16, slot nonce 24, descriptor length 2 and descriptor 48.
 const FULL_WALLET_PASSWORD_PLAN_LEN: usize = 158;
@@ -703,6 +718,8 @@ impl FullWalletExchangeExpectation {
         let _ = self.password_slot()?;
         require(
             self.intended.catalog == self.preview.catalog
+                && self.intended.personal == self.preview.personal
+                && self.intended.personal.is_some()
                 && self.preview.recipient_commitment == self.plan.context_commitment(),
         )?;
         match (&self.intended.current, &self.preview.current) {
@@ -774,9 +791,14 @@ impl FullWalletExchangeExpectation {
         helpers: Option<&cec_disclosure::account_view::PinnedHelpers>,
     ) -> Result<crate::wallet_recovery_package::portable::InactiveImport> {
         require(opening.len() == 32)?;
-        // Only the installation selects the checker and view helpers. A v1
-        // offer does not need view helpers, even if they are installed.
-        let helpers = if self.intended.current.is_some() {
+        // Only installation selects the checker and view helpers. Own-only
+        // current captures do not require imported-view validators.
+        let helpers = if self
+            .intended
+            .current
+            .as_ref()
+            .is_some_and(|c| !c.imports.is_empty())
+        {
             Some(helpers.ok_or(WalletError::RecoveryGuarded)?)
         } else {
             None
@@ -1050,8 +1072,15 @@ mod tests {
         };
         let plan =
             PortablePlan::new([3; 32], vec![MethodDescriptor::password([4; 16]).unwrap()]).unwrap();
+        let personal = Some(
+            crate::wallet_recovery_package::PersonalCaptureSummary::capture(
+                scope,
+                &crate::personal_records::PersonalSnapshot::empty(scope).unwrap(),
+            ),
+        );
         let mut expectation = FullWalletExchangeExpectation {
             intended: IntendedCapture {
+                personal: personal.clone(),
                 catalog: catalog.clone(),
                 accounts: vec![],
                 current: Some(CurrentInventoryExpectation {
@@ -1060,6 +1089,7 @@ mod tests {
                 }),
             },
             preview: RecoveryPreview {
+                personal,
                 catalog,
                 accounts: vec![],
                 content_digest: [6; 32],

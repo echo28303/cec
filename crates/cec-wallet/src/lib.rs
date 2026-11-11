@@ -46,6 +46,8 @@ pub mod native_session;
 pub(crate) mod native_session_recovered_master;
 #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
 pub mod paired_exchange;
+#[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
+pub mod personal_records;
 #[cfg(feature = "pndr-send-candidate")]
 pub mod pndr_api;
 #[cfg(feature = "pndr-recovery-candidate")]
@@ -285,6 +287,8 @@ pub enum WalletError {
     UnknownOperation,
     #[error("RECOVERY_NOT_AUTHORIZED_OR_GUARDED")]
     RecoveryGuarded,
+    #[error("PERSONAL_RECORD_CONFLICT")]
+    PersonalConflict,
     #[error("TERMINAL_OR_SUPERSEDED_OPERATION")]
     TerminalOperation,
 }

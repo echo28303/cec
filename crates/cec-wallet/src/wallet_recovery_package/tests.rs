@@ -277,6 +277,7 @@ fn disposable_catalog_coverage_distinguishes_metadata_factors_and_later_accounts
         _raw: Zeroizing::new(vec![]),
         snapshot,
         preview: RecoveryPreview {
+            personal: None,
             current: None,
             content_digest: [12; 32],
             recipient_commitment: [13; 32],
@@ -421,6 +422,7 @@ fn current_synthetic() -> wire::CurrentPayload {
         generation: 7,
     };
     wire::CurrentPayload {
+        personal: crate::personal_records::PersonalSnapshot::empty(derived.catalog.scope).unwrap(),
         derived,
         imports: vec![wire::ImportedFactor {
             receipt,
@@ -431,6 +433,10 @@ fn current_synthetic() -> wire::CurrentPayload {
 }
 fn current_intended(p: &wire::CurrentPayload) -> IntendedCapture {
     IntendedCapture {
+        personal: Some(PersonalCaptureSummary::capture(
+            p.derived.catalog.scope,
+            &p.personal,
+        )),
         catalog: p.derived.catalog.clone(),
         accounts: vec![],
         current: Some(CurrentInventoryExpectation {
@@ -468,7 +474,7 @@ fn s06_current_framing_has_explicit_zero_derived_factor_dispatch() {
     malformed.push(0);
     assert!(wire::decode_current(&malformed).is_err());
     malformed = raw.to_vec();
-    malformed[9] = 3;
+    malformed[9] = 2;
     assert!(wire::portable_context(&malformed).is_err());
     // A duplicated identity cannot gain authority by changing its origin tag.
     let mut duplicate = wire::decode_current(&raw).unwrap().imports.remove(0);
@@ -515,6 +521,7 @@ fn s06_current_intended_and_approval_records_preserve_exact_imports() {
             .is_err()
     );
     let preview = RecoveryPreview {
+        personal: intended.personal.clone(),
         content_digest: digest(&wire::encode_current(&p).unwrap()),
         recipient_commitment: p.derived.recipient,
         catalog: intended.catalog.clone(),
@@ -532,4 +539,132 @@ fn s06_current_intended_and_approval_records_preserve_exact_imports() {
     let mut old = intended.clone();
     old.current = None;
     assert!(records::IntendedRecord::new(&old).intended().is_err());
+}
+
+#[test]
+fn s02_current_full_wallet_requires_scoped_snapshot_and_refuses_v2() {
+    let p = current_synthetic();
+    let raw = wire::encode_current(&p).unwrap();
+    assert_eq!(&raw[..10], b"CECW05RB\x00\x03");
+    let decoded = wire::decode_current(&raw).unwrap();
+    assert!(decoded.personal == p.personal);
+    assert_eq!(decoded.personal.commitment(), p.personal.commitment());
+
+    let mut old_version = raw.to_vec();
+    old_version[9] = 2;
+    assert!(wire::decode_current(&old_version).is_err());
+    assert!(wire::portable_context(&old_version).is_err());
+    let mut wrong_scope = current_synthetic();
+    wrong_scope.derived.catalog.scope.wallet_id[0] ^= 1;
+    assert!(wire::encode_current(&wrong_scope).is_err());
+
+    // Framing and independent trust records distinguish an authenticated empty
+    // snapshot from absent metadata. No financial validity is claimed here.
+    let intended = current_intended(&p);
+    let mut absent = serde_json::to_value(records::IntendedRecord::new(&intended)).unwrap();
+    absent.as_object_mut().unwrap().remove("personal");
+    assert!(
+        serde_json::from_value::<records::IntendedRecord>(absent)
+            .unwrap()
+            .intended()
+            .is_err()
+    );
+    let mut old_record = serde_json::to_value(records::IntendedRecord::new(&intended)).unwrap();
+    old_record["schema"] = serde_json::json!(2);
+    assert!(
+        serde_json::from_value::<records::IntendedRecord>(old_record)
+            .unwrap()
+            .intended()
+            .is_err()
+    );
+    let mut foreign = intended.clone();
+    foreign.personal.as_mut().unwrap().scope.wallet_id[0] ^= 1;
+    assert!(records::IntendedRecord::new(&foreign).intended().is_err());
+}
+
+#[test]
+fn s02_current_own_only_composition_keeps_factors_and_empty_snapshot() {
+    let mut p = current_synthetic();
+    p.derived = synthetic();
+    p.imports.clear();
+    let raw = wire::encode_current(&p).unwrap();
+    let decoded = wire::decode_current(&raw).unwrap();
+    assert!(decoded.imports.is_empty());
+    assert_eq!(decoded.derived.factors.len(), p.derived.factors.len());
+    assert!(decoded.personal == p.personal);
+    assert_eq!(
+        wire::encode_current(&decoded).unwrap().as_slice(),
+        raw.as_slice()
+    );
+    let mut no_metadata = raw.to_vec();
+    let snapshot_bytes = p.personal.canonical_bytes().unwrap();
+    no_metadata.truncate(no_metadata.len() - snapshot_bytes.len() - 4);
+    assert!(wire::decode_current(&no_metadata).is_err());
+}
+
+#[test]
+fn s02_personal_account_references_require_checkpoint_receipts_even_after_delete() {
+    use crate::personal_records::{
+        PersonalAccount, PersonalMutation, PersonalSnapshot, PersonalValue,
+    };
+    let dir = temp();
+    let mut framing = current_synthetic();
+    let scope = framing.derived.catalog.scope;
+    let mut catalog =
+        Catalog::create_new(&dir.join("catalog"), StorageKey::from_bytes([3; 32]), scope).unwrap();
+    let mut command = framing.imports.remove(0).receipt.command;
+    command.expected_generation = 0;
+    let receipt = catalog.execute_import(&command).unwrap();
+    let checkpoint = catalog.capture_checkpoint_bytes().unwrap();
+    let catalog =
+        ImportedSnapshot::from_bytes(&checkpoint, &StorageKey::from_bytes([3; 32]), scope, None)
+            .unwrap();
+    let intended = IntendedCapture {
+        catalog: catalog.identity().unwrap(),
+        accounts: vec![],
+        current: None,
+        personal: None,
+    };
+    let mutation = PersonalMutation {
+        request_id: [31; 32],
+        record_id: [32; 32],
+        expected_parent: None,
+        value: Some(PersonalValue::Note {
+            account: Some(PersonalAccount::Imported {
+                receipt: receipt.clone(),
+            }),
+            text: "private context fixture".into(),
+            categories: vec![],
+        }),
+    };
+    let valid = PersonalSnapshot::empty(scope)
+        .unwrap()
+        .successor(&mutation)
+        .unwrap();
+    validate_personal_contexts(&valid, &catalog, &[1; 32], &intended).unwrap();
+    let mut foreign = receipt;
+    foreign.command.metadata.identity.genesis[0] ^= 1;
+    let forged = PersonalSnapshot::empty(scope)
+        .unwrap()
+        .successor(&PersonalMutation {
+            value: Some(PersonalValue::Note {
+                account: Some(PersonalAccount::Imported { receipt: foreign }),
+                text: "private forged context".into(),
+                categories: vec![],
+            }),
+            ..mutation
+        })
+        .unwrap();
+    assert!(validate_personal_contexts(&forged, &catalog, &[1; 32], &intended).is_err());
+    let deleted = forged
+        .successor(&PersonalMutation {
+            request_id: [33; 32],
+            record_id: [32; 32],
+            expected_parent: Some(forged.records()[0].revision),
+            value: None,
+        })
+        .unwrap();
+    assert!(deleted.records()[0].value.is_none());
+    assert!(validate_personal_contexts(&deleted, &catalog, &[1; 32], &intended).is_err());
+    fs::remove_dir_all(dir).unwrap();
 }

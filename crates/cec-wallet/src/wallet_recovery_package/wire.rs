@@ -4,11 +4,12 @@ use super::*;
 use cec_wallet_keys::{DerivationVersion, Purpose};
 const MAGIC: &[u8; 10] = b"CECW03RC\x00\x01";
 const PORTABLE_MAGIC: &[u8; 10] = b"CECW05RB\x00\x01";
-const CURRENT_MAGIC: &[u8; 10] = b"CECW05RB\x00\x02";
+const CURRENT_MAGIC: &[u8; 10] = b"CECW05RB\x00\x03";
 const MAX_IMPORT_RECEIPT: usize = 16384;
 pub(crate) struct CurrentPayload {
     pub derived: Payload,
     pub imports: Vec<ImportedFactor>,
+    pub personal: crate::personal_records::PersonalSnapshot,
 }
 pub(crate) struct ImportedFactor {
     pub receipt: cec_wallet_catalog::ImportReceipt,
@@ -52,6 +53,7 @@ fn blob(out: &mut Vec<u8>, bytes: &[u8], cap: usize) -> Result<()> {
 pub(crate) fn encode(p: &Payload) -> Result<Zeroizing<Vec<u8>>> {
     encode_with(p, MAGIC, false)
 }
+#[cfg(test)]
 pub(crate) fn encode_portable(p: &Payload) -> Result<Zeroizing<Vec<u8>>> {
     encode_with(p, PORTABLE_MAGIC, false)
 }
@@ -195,7 +197,10 @@ pub(crate) fn is_current(raw: &[u8]) -> bool {
     raw.starts_with(CURRENT_MAGIC)
 }
 pub(crate) fn encode_current(p: &CurrentPayload) -> Result<Zeroizing<Vec<u8>>> {
-    require(!p.imports.is_empty() && p.imports.len() <= MAX_IMPORTED_FACTORS)?;
+    require(
+        (!p.imports.is_empty() || !p.derived.factors.is_empty())
+            && p.imports.len() <= MAX_IMPORTED_FACTORS,
+    )?;
     let mut out = encode_with(&p.derived, CURRENT_MAGIC, true)?;
     out.extend((p.imports.len() as u16).to_be_bytes());
     let mut previous = None;
@@ -208,6 +213,16 @@ pub(crate) fn encode_current(p: &CurrentPayload) -> Result<Zeroizing<Vec<u8>>> {
         out.extend(imported.minimum_required_until.to_be_bytes());
         blob(&mut out, &imported.material, MAX_IMPORTED_MATERIAL)?;
     }
+    let personal = Zeroizing::new(p.personal.canonical_bytes()?);
+    // Decode against independent Catalog scope before publishing any body.
+    let decoded =
+        crate::personal_records::PersonalSnapshot::decode(&personal, p.derived.catalog.scope)?;
+    require(decoded == p.personal)?;
+    blob(
+        &mut out,
+        &personal,
+        crate::personal_records::MAX_SNAPSHOT_BYTES,
+    )?;
     require(out.len() <= MAX_PLAINTEXT)?;
     Ok(out)
 }
@@ -215,7 +230,7 @@ pub(crate) fn decode_current(raw: &[u8]) -> Result<CurrentPayload> {
     let (derived, at) = decode_with(raw, CURRENT_MAGIC, true, false)?;
     let mut reader = Reader { raw, at };
     let count = u16::from_be_bytes(reader.array()?) as usize;
-    require(count > 0 && count <= MAX_IMPORTED_FACTORS)?;
+    require((count > 0 || !derived.factors.is_empty()) && count <= MAX_IMPORTED_FACTORS)?;
     let mut imports = Vec::with_capacity(count);
     let mut previous = None;
     for _ in 0..count {
@@ -235,6 +250,13 @@ pub(crate) fn decode_current(raw: &[u8]) -> Result<CurrentPayload> {
             material,
         });
     }
+    let personal = reader.blob(crate::personal_records::MAX_SNAPSHOT_BYTES)?;
+    let personal =
+        crate::personal_records::PersonalSnapshot::decode(&personal, derived.catalog.scope)?;
     require(reader.at == raw.len())?;
-    Ok(CurrentPayload { derived, imports })
+    Ok(CurrentPayload {
+        derived,
+        imports,
+        personal,
+    })
 }

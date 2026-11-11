@@ -98,6 +98,17 @@ pub struct RecoveryObligations {
     pub catalog_operations_complete: bool,
     pub reservations: MaterialState,
 }
+/// Owning metadata facts at separate cuts. A saved historical cut does not
+/// become current after an edit, and an inactive opening is not application.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct PersonalRecoveryFacts {
+    pub local: Option<crate::personal_records::PersonalSummary>,
+    pub captured: Option<crate::personal_records::PersonalSummary>,
+    pub current_matches_capture: bool,
+    pub saved_copy_verified: bool,
+    pub inactive_opened: bool,
+    pub applied: Option<crate::personal_records::PersonalSummary>,
+}
 /// Explicit allowlist for trusted private display, including Simple mode. No
 /// native context/receipt/trust/package structures, credential or path is exposed.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
@@ -119,6 +130,7 @@ pub struct RecoveryInventory {
     pub later_inventory_unknown: bool,
     pub whole_wallet_complete: bool,
     pub personal_records: MaterialState,
+    pub personal: PersonalRecoveryFacts,
     pub external_swap_closure: MaterialState,
     pub validator_signing_history: MaterialState,
     pub validator_applicability: MaterialState,
@@ -134,6 +146,7 @@ pub(crate) struct LocalRecoveryFacts {
     pub(crate) contexts: Vec<(cec_wallet_keys::DerivationPath, [[u8; 32]; 4], Id)>,
     pub(crate) imports: Vec<ImportReceipt>,
     pub(crate) obligations: RecoveryObligations,
+    pub(crate) personal: Option<crate::personal_records::PersonalSummary>,
 }
 #[derive(Clone)]
 struct CapturedFacts {
@@ -157,6 +170,7 @@ pub struct RecoveryObservation {
     refresh: ObservationState,
     exposure: Exposure,
     exposure_observed: Option<Instant>,
+    applied_personal: Option<crate::personal_records::PersonalSummary>,
 }
 impl RecoveryEvidence<'_> {
     fn acquire(self) -> Result<CapturedFacts> {
@@ -267,6 +281,7 @@ impl NativeWallet {
             refresh: ObservationState::RetainedLocal,
             exposure: Exposure::Unassessed,
             exposure_observed: None,
+            applied_personal: None,
         };
         drop(custody);
         self.authority
@@ -347,6 +362,25 @@ impl NativeWallet {
         let view = project(observation);
         self.authority
             .publish_session(session, || view)
+            .map_err(refused)
+    }
+    /// Attach only an actual native application result from this same live
+    /// wallet. This does not mark financial factors or the package restored.
+    pub fn record_personal_application(
+        &self,
+        session: &Session,
+        observation: &mut RecoveryObservation,
+        applied: &super::personal_records::AppliedPersonalRecords,
+    ) -> Result<()> {
+        self.check_recovery_observation(session, observation)?;
+        applied.check(self, session)?;
+        if observation.local.identity.as_ref().map(|i| i.scope) != Some(applied.scope()) {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        self.authority
+            .publish_session(session, || {
+                observation.applied_personal = Some(applied.summary().clone());
+            })
             .map_err(refused)
     }
 }
@@ -479,6 +513,25 @@ fn project(observation: &RecoveryObservation) -> RecoveryInventory {
     {
         actions.push(RecoveryNextAction::ReviewOriginalOperation);
     }
+    let captured_personal = captured.and_then(|c| c.preview.personal.as_ref());
+    let personal = PersonalRecoveryFacts {
+        local: local.personal.clone(),
+        captured: captured_personal.map(|p| p.snapshot.clone()),
+        current_matches_capture: captured_personal
+            .is_some_and(|p| local.personal.as_ref() == Some(&p.snapshot)),
+        saved_copy_verified: captured_personal.is_some()
+            && captured.is_some_and(|c| c.display.saved_copy_verified),
+        inactive_opened: captured_personal.is_some()
+            && captured.is_some_and(|c| c.display.opened_on_this_platform),
+        applied: observation.applied_personal.clone(),
+    };
+    let personal_records = if personal.local.is_none() {
+        MaterialState::Unknown
+    } else if personal.current_matches_capture {
+        MaterialState::Included
+    } else {
+        MaterialState::Missing
+    };
     RecoveryInventory {
         rows,
         catalog_generation: local.identity.as_ref().map(|e| e.generation),
@@ -491,7 +544,8 @@ fn project(observation: &RecoveryObservation) -> RecoveryInventory {
         exposure_observed: observation.exposure_observed,
         later_inventory_unknown: true,
         whole_wallet_complete: false,
-        personal_records: MaterialState::Unsupported,
+        personal_records,
+        personal,
         external_swap_closure: MaterialState::Unsupported,
         validator_signing_history: MaterialState::Unsupported,
         validator_applicability: MaterialState::Unknown,

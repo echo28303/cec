@@ -5,6 +5,45 @@ obsolete implementations and migrate current callers together. Backward
 compatibility requires an explicit later user request; it is not supplied by a
 fallback, feature flag, alternate executable or silent state conversion.
 
+## W06–W10 S02 personal records and FullWallet composition
+
+The current portable FullWallet body is `CECW05RB` version 3. It retains the
+root/Catalog and original/imported factor fields and appends one mandatory
+big-endian u32 length and bounded canonical personal snapshot. Version 2 is
+refused without conversion. The distinct version-1 financial-purpose readers
+retain their existing positive-factor contract and establish no personal-record
+coverage. Retained historical packages are unchanged. The outer portable
+`CECW05RP` protector, package methods and financial-factor validators are reused.
+
+The snapshot purpose is `CEC-W06-PERSONAL-SNAPSHOT-v1`, version 1. It binds the
+private original Catalog scope, a bounded ordered revision prefix and exact
+request, stable record, parent and content identities, including tombstones.
+Canonical UTF-8 JSON has one representation, explicit closed variants, complete
+EOF and no unknown fields. Limits are 128 record identities, 512 revisions,
+4096 text bytes, 16 KiB per value and 1 MiB per snapshot. Overflow refuses;
+records and tombstones are never truncated or evicted. A wallet-wide record
+does not acquire an invented financial account or genesis.
+
+The current independently retained intended/approval records use schema 3 and
+bind the exact personal scope, revision generation, counts and digest, including
+authenticated empty snapshots. FullWallet exchange expectations use `CECW07F2`.
+Frozen native continuations retain the exact body and approval; a changed source
+snapshot requires a new admission. Current consumers validate the same snapshot
+or explicitly refuse their unsupported financial adoption path. In particular,
+the original-master/complete-set and selected portable financial restore adapters
+refuse metadata-bearing bodies pending their separately selected composition;
+inactive opening and same-original-wallet metadata application are supported.
+
+Local files reuse `CECREC01` under the dedicated `personal-records-v1` purpose
+and a master-custody HKDF domain. They bind their local directory/path, original
+wallet scope and bounds; copying their ciphertext is not portable recovery.
+An authenticated custody initialization fact distinguishes never-created empty
+from missing initialized data. Atomic candidate/selection publication retains an
+uncertain original for exact reconciliation. There is no independent anchor
+against rollback of an entire copied custody/store history. See the
+[backend contract](wallet-keys/W06-W10-BACKEND.md) and
+[recovery contract](wallet-keys/RECOVERY-PACKAGE.md).
+
 ## S10 companion opening record
 
 S11 adds [native caller composition](wallet-keys/GUI-HANDOFF.md) without changing

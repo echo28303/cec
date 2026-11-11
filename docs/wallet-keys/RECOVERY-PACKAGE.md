@@ -134,17 +134,36 @@ original identity/context and exact factors. Included viewing is revalidated
 with the original view codec and pinned helpers, and supplies no financial
 recovery. A captured import never becomes a descendant of the backup root.
 
-The explicitly selected current body is `CECW05RB` version 2. It carries the
-same root/Catalog fields with bounded origin-specific factors, allowing zero
-own factors when it contains valid imported material. The schema-2 intended
-record binds the independently authenticated root and Catalog; the approval
-binds the exact body and coverage. An included import or a RootRef cannot
-authenticate the backup root. The S05 `CECW05RP` version-1 protector and method
-contexts remain unchanged. Current `portable::import_file_with_imports` validates
-v2 with independently selected original and view checkers. Historical
-`portable::import_file` remains the v1 path with its original positive-factor
-requirement. Neither path converts unsupported bytes or promotes a checkpoint.
+The explicitly selected current body is `CECW05RB` version 3. It carries the
+same root/Catalog fields with bounded origin-specific factors and a mandatory
+bounded personal-record snapshot, allowing zero own factors when it contains
+valid imported material. The schema-3 intended record binds the independently
+authenticated root, Catalog and exact personal snapshot; the approval binds the
+same body and coverage. An included import or a RootRef cannot authenticate the
+backup root. The S05 `CECW05RP` version-1 protector and method contexts remain
+unchanged. Current `portable::import_file_with_imports` validates v3 with
+independently selected original and view checkers. The distinct active v1 purpose
+retains its original positive-factor requirement and cannot acquire personal
+coverage. Version 2 refuses without conversion or promotion of a checkpoint.
 Native composed capture checks its 16-import bound before opening material.
+
+Personal records are included by default, even when the authenticated cut is
+empty. Capture, intended preview, exact approval, source recheck, saved bytes and
+owning validation bind the same scope/revision/counts/digest. All existing required
+financial recovery material and validators remain required. Native local record
+ciphertext is path-bound; the portable body carries canonical snapshot content
+under the existing package encryption, never local record keys, paths or slots.
+
+Actual saved-file opening returns an inactive authenticated snapshot. The native
+`preview_personal_application`/`apply_personal_records` adapter requires separately
+authenticated custody of the same original wallet and exact destination/snapshot
+consent. It rewraps under that destination's protection and atomically refuses
+conflicting or stale imports before destructive writes. A local newer value or
+tombstone cannot be rewound by an old backup. Application does not install a
+Catalog writer, financial owner, provider authority or FENCE result. The existing
+complete-set/original-master and selected portable financial adapters explicitly
+refuse metadata-bearing bodies until their separate composition is selected.
+No cold-master financial restoration is established by metadata application.
 
 `export_composed_recovery` and `resume_composed_recovery` use the same fresh
 CURRENT admission and exact encrypted continuation. Recipient and protected
@@ -207,7 +226,7 @@ The outer limit adds the fixed framing, expectation budget, kind-specific inner
 and opening limits, 8-byte file tag, 512-byte age header budget, 16-byte nonce
 and 16-byte tag per started 64-KiB plaintext chunk.
 
-FullWallet expectations contain `CECW07F1` and three little-endian u32
+FullWallet expectations contain `CECW07F2` and three little-endian u32
 length-prefixed fields. These hold the 158-byte single-Password `PortablePlan`,
 canonical `IntendedRecord` and canonical `ApprovalRecord`. The 8-MiB cap
 covers the complete encoded inventory. For example, 4,096 uncovered import
@@ -221,7 +240,7 @@ buffers and transported solely within outer encryption. The source freezes the
 approved inner body because a new Catalog capture uses a fresh checkpoint
 ciphertext. Source revalidation checks the original custody and expected
 inventory. Retry publishes only the retained carrier. The receiver validates
-the original expected root binding for v2, imported origins and coverage with
+the original expected root binding for v3, imported origins, personal snapshot and coverage with
 installation-pinned checkers. It retains a separate opaque inactive result
 that can reopen under fresh local approval while preserving its own root and
 Catalog. Later accounts remain Unknown.
@@ -230,6 +249,13 @@ See [native custody](LOCAL-CUSTODY.md#s07-paired-exchange-custody) and the
 [trusted host handoff](GUI-HANDOFF.md#selected-sharing-and-current-writer-readiness).
 
 # W03 S06 protected portable recovery composition
+
+This section documents retained W03 financial-factor bytes and their explicit
+readers. The old `capture`/`export_saved` producers are test-only fixtures; normal
+native callers produce FullWallet v3 with the personal snapshot by default.
+Reading a retained v1 package supplies no personal-record coverage or current
+whole-wallet claim. `NativeWallet` selected `RecoveryExportAction` is a separate
+path-bound kit/card rewrap with no root/Catalog/FullWallet body.
 
 The Linux `wallet-accounts-candidate` owner API in
 [`wallet_recovery_package`](../../crates/cec-wallet/src/wallet_recovery_package.rs)

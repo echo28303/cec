@@ -69,6 +69,7 @@ fn fixture() -> (LocalRecoveryFacts, CapturedFacts) {
         derived_owners: vec![(path(0), [12; 32])],
         contexts: vec![(path(0), context, [13; 32])],
         imports: vec![],
+        personal: None,
         obligations: RecoveryObligations {
             original_requests: vec![[14; 32]],
             known_pending_count: 1,
@@ -102,6 +103,7 @@ fn fixture() -> (LocalRecoveryFacts, CapturedFacts) {
         }],
         known_uncovered: vec![],
         current: None,
+        personal: None,
     };
     let captured = CapturedFacts {
         identity,
@@ -218,6 +220,7 @@ fn observation(local: LocalRecoveryFacts, captured: CapturedFacts) -> RecoveryOb
         refresh: ObservationState::RetainedLocal,
         exposure: Exposure::UserDeclaredPossibleExposure,
         exposure_observed: Some(now),
+        applied_personal: None,
     }
 }
 #[test]
@@ -256,7 +259,7 @@ fn s01_component_mixed_scope_unavailable_and_safe_output() {
             .all(|r| r.usability == Usability::NotEstablished)
     );
     assert!(!view.whole_wallet_complete && view.later_inventory_unknown);
-    assert_eq!(view.personal_records, MaterialState::Unsupported);
+    assert_eq!(view.personal_records, MaterialState::Unknown);
     assert_eq!(view.validator_applicability, MaterialState::Unknown);
     let keys = serde_json::to_value(&view)
         .unwrap()
@@ -274,6 +277,7 @@ fn s01_component_mixed_scope_unavailable_and_safe_output() {
             "external_swap_closure",
             "later_inventory_unknown",
             "obligations",
+            "personal",
             "personal_records",
             "refresh",
             "rows",

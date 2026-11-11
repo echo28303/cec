@@ -499,6 +499,7 @@ fn backend_error_class(error: &WalletError) -> &'static str {
         WalletError::Entropy => "entropy",
         WalletError::UnknownOperation => "unknown_operation",
         WalletError::RecoveryGuarded => "recovery_guarded",
+        WalletError::PersonalConflict => "personal_record_conflict",
         WalletError::TerminalOperation => "terminal_operation",
     }
 }
