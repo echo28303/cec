@@ -447,3 +447,33 @@ financial join passed with the first cut incomplete and
 under a new immutable selection for the current runner. The original
 P6 shutdown failure and offline correction remain historical
 evidence. [Follow-up evidence](https://github.com/echo28303/cec-support/blob/21e3eb47fe3a833617a1d74e391d8780be0b4e61/reports/CEC-DPoS/S08-P6/FOLLOWUP-01.md).
+
+## P7 ordinary restart of a used successor
+
+Ordinary guarded `start` can reopen a used successor after its
+rotation takes effect. After the same-tip handshake, the caller's floor
+must equal the independently joined native stores and committed CEC
+projection. The guard requires the same bound receipt and slot lease,
+next-set membership, a replay-verified native COMMIT with the first
+signing height at E, and intact FilePV state. The current floor must
+extend the retained authority. A valid private decision at F+1 stays
+in history when the committed floor is F. PoP, binding, an authority
+record or a public commit cannot establish completed private signing.
+The E−1 entry and safe retry branches remain available. Operational
+control remains STATUS-only.
+
+In the fresh P7 case, the initial successor stopped normally with its
+app and surviving peers live. Ordinary restart reverified F=8 and
+L=8, preserving the same custody, original-slot stores and writer.
+The restarted process durably precommitted C=9. Its signature
+matched the successor's necessary vote in the canonical LastCommit
+carried by signed H10, which authenticated S(9). A new H9 financial
+observation matched that checkpoint, the original four financial
+slots and the incomplete first cut with `financial_ready=false`.
+All five native incarnations stopped normally.
+
+The native result uses runtime
+`5efcbaf7a6f7e165c51213c0b19a1c993e1be0d8` and artifact build
+`017f94367212a3d33d277022b0610b1f87947bd50f072d7d85632c965c66881e`.
+The P6 and F1 outcomes above remain historical.
+[P7 evidence](https://github.com/echo28303/cec-support/blob/d6c088068ab639cc914507fafe050976ec7fa5be/reports/CEC-DPoS/S08-P7/SUMMARY.md).
