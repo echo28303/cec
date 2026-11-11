@@ -341,7 +341,8 @@ class Journey(base.Journey):
                      'S04_HANDOVER_EXACT_ORIGINAL_FOUR')
             reference = value['target_authority']['effective_height']-1
             need(type(reference) is int and 0 < reference < 4096, 'S04_HANDOVER_REFERENCE')
-            self.history(reference+1)
+            # Signed handover DATA uses no checkpoint history. Normal steps and
+            # finality capture it outside the current financial-authority window.
             self.fee_height = reference
         return value
 

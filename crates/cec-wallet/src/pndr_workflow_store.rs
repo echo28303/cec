@@ -30,6 +30,7 @@ const SWAP_CLAIM_UNIT4_REISSUE: &[u8] = b"p/swap-claim-proof-recovery-unit4-reis
 const SWAP_CLAIM_UNIT4_REISSUE_STATE: &[u8] = b"swap-claim-proof-recovery-unit4-reissue-state/";
 const SWAP_RETAINED_COMPLETION: &[u8] = b"p/swap-retained-candidate-completion/";
 const SWAP_PROTECTED_COMPLETION: &[u8] = b"p/swap-protected-candidate-completion/";
+const SWAP_PROTECTED_HANDOVER_COMPLETION: &[u8] = b"p/swap-protected-handover-completion/";
 const SWAP_PROTECTED_RELEASE_COMPLETION: &[u8] = b"p/swap-protected-release-completion/";
 const SWAP_PROTECTED_READINESS_COMPLETION: &[u8] = b"p/swap-protected-readiness-completion/";
 pub(crate) const ROTATION_RECOVERY_COMMAND: &str = "cfc4740bc9c41ebc24d075b3e9b4b1f7";
@@ -507,9 +508,34 @@ pub(crate) struct ProtectedReleaseCompletion {
     pub completion: crate::swap_monitor::CompletionGrant,
 }
 impl ProtectedReleaseCompletion {
+    pub(crate) fn digest(&self) -> Result<Id> {
+        Ok(cec_nam::digest(
+            b"CEC/SWAP/protected-release-completion/v1",
+            &[&serde_json::to_vec(self).map_err(|_| WalletError::Artifact)?],
+        ))
+    }
     pub(super) fn check_snapshot(&self, previous: &ProtectedReadinessCompletion) -> Result<()> {
         if self.native_command != previous.native_command
             || self.previous_readiness_completion_digest != previous.digest()?
+        {
+            return Err(WalletError::History);
+        }
+        self.completion
+            .check_retained_successor(&previous.completion)
+    }
+}
+/// One fixed successor to the retained release row after prequeue refusal.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ProtectedHandoverCompletion {
+    pub native_command: Id,
+    pub previous_release_completion_digest: Id,
+    pub completion: crate::swap_monitor::CompletionGrant,
+}
+impl ProtectedHandoverCompletion {
+    pub(super) fn check_snapshot(&self, previous: &ProtectedReleaseCompletion) -> Result<()> {
+        if self.native_command != previous.native_command
+            || self.previous_release_completion_digest != previous.digest()?
         {
             return Err(WalletError::History);
         }
@@ -1799,6 +1825,109 @@ impl WalletStore {
         }
         Ok(true)
     }
+    pub(crate) fn pndr_swap_protected_handover_completion(
+        &mut self,
+        native: &Id,
+    ) -> Result<Option<ProtectedHandoverCompletion>> {
+        self.ensure_committed()?;
+        if !self.synchronizing()
+            && let Some((frozen, context, wallet)) = self.engine.prepare_selected_send_audit()?
+        {
+            let selected = frozen.selection_hash();
+            let generation = frozen.generation();
+            let row = frozen.swap_protected_handover_completion_data(&context, wallet, native)?;
+            self.engine
+                .check_selected_send_audit(selected, generation, &context, wallet)?;
+            return Ok(row);
+        }
+        self.swap_protected_handover_completion_rows(native, None)
+    }
+    fn swap_protected_handover_completion_rows(
+        &mut self,
+        native: &Id,
+        previous: Option<&ProtectedReleaseCompletion>,
+    ) -> Result<Option<ProtectedHandoverCompletion>> {
+        self.ensure_committed()?;
+        let row: Option<ProtectedHandoverCompletion> =
+            self.optional(&key(SWAP_PROTECTED_HANDOVER_COMPLETION, native))?;
+        if let Some(row) = row.as_ref() {
+            if row.native_command != *native {
+                return Err(WalletError::History);
+            }
+            if let Some(previous) = previous {
+                row.check_snapshot(previous)?;
+            } else {
+                let previous = self
+                    .swap_protected_release_completion_rows(native, None)?
+                    .ok_or(WalletError::History)?;
+                row.check_snapshot(&previous)?;
+            }
+        }
+        Ok(row)
+    }
+    pub(crate) fn check_protected_handover_current(
+        &mut self,
+        row: &ProtectedHandoverCompletion,
+        view: &mut cec_abci::incremental::VerifiedIncremental,
+    ) -> Result<RetainedCandidateCompletion> {
+        self.check_native_writable()?;
+        self.check_joint_selection(view.selection_hash())?;
+        let previous = self
+            .pndr_swap_retained_candidate_completion(&row.native_command)?
+            .ok_or(WalletError::History)?;
+        let protected = self
+            .pndr_swap_protected_release_completion(&row.native_command)?
+            .ok_or(WalletError::History)?;
+        row.check_snapshot(&protected)?;
+        self.check_protected_candidate_stage(&previous, &row.completion, view)?;
+        Ok(previous)
+    }
+    pub(crate) fn retain_swap_protected_handover_completion(
+        &mut self,
+        row: ProtectedHandoverCompletion,
+        view: &mut cec_abci::incremental::VerifiedIncremental,
+    ) -> Result<bool> {
+        self.check_protected_handover_current(&row, view)?;
+        self.select_swap_protected_handover_completion(row)
+    }
+    fn select_swap_protected_handover_completion(
+        &mut self,
+        row: ProtectedHandoverCompletion,
+    ) -> Result<bool> {
+        let previous = self
+            .swap_protected_release_completion_rows(&row.native_command, None)?
+            .ok_or(WalletError::History)?;
+        row.check_snapshot(&previous)?;
+        if row.completion.local_remaining().is_none() {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        if let Some(old) =
+            self.swap_protected_handover_completion_rows(&row.native_command, Some(&previous))?
+        {
+            return if old == row {
+                Ok(false)
+            } else {
+                Err(WalletError::RecoveryGuarded)
+            };
+        }
+        let mut batch = self.batch();
+        batch.retained(
+            key(SWAP_PROTECTED_HANDOVER_COMPLETION, &row.native_command),
+            &row,
+        )?;
+        if row.completion.local_remaining().is_none() {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        self.commit(batch)?;
+        if self
+            .pndr_swap_protected_handover_completion(&row.native_command)?
+            .as_ref()
+            != Some(&row)
+        {
+            return Err(WalletError::PersistenceUncertain);
+        }
+        Ok(true)
+    }
     /// The caller first checks the genuine retained signed stage and current
     /// saved policies/service admission. This boundary independently checks
     /// current writer/view, Pending candidate, native spends, locks and expiry.
@@ -1915,6 +2044,8 @@ impl WalletStore {
             self.swap_protected_readiness_completion_rows(&old.native_command, protected.as_ref())?;
         let release =
             self.swap_protected_release_completion_rows(&old.native_command, readiness.as_ref())?;
+        let handover =
+            self.swap_protected_handover_completion_rows(&old.native_command, release.as_ref())?;
         let Some(retained) = retained else {
             return Ok(old.clone());
         };
@@ -1922,10 +2053,15 @@ impl WalletStore {
         if row.trade != retained.trade || row.policy.command != retained.command {
             return Err(WalletError::History);
         }
-        row.retained_completion = Some(release.map_or_else(
+        row.retained_completion = Some(handover.map_or_else(
             || {
-                readiness.map_or_else(
-                    || protected.map_or(retained.completion, |row| row.completion),
+                release.map_or_else(
+                    || {
+                        readiness.map_or_else(
+                            || protected.map_or(retained.completion, |row| row.completion),
+                            |row| row.completion,
+                        )
+                    },
                     |row| row.completion,
                 )
             },
@@ -2009,6 +2145,26 @@ impl WalletStore {
             if k != key(SWAP_PROTECTED_RELEASE_COMPLETION, &row.native_command)
                 || self
                     .pndr_swap_protected_release_completion(&row.native_command)?
+                    .as_ref()
+                    != Some(&row)
+            {
+                return Err(WalletError::History);
+            }
+        }
+        let handover = self.engine.prefix(
+            SWAP_PROTECTED_HANDOVER_COMPLETION,
+            None,
+            65,
+            indexed_store::MAX_PAGE_BYTES,
+        )?;
+        if handover.next.is_some() || handover.rows.len() > 64 {
+            return Err(WalletError::History);
+        }
+        for (k, raw) in handover.rows {
+            let row: ProtectedHandoverCompletion = decode(&raw)?;
+            if k != key(SWAP_PROTECTED_HANDOVER_COMPLETION, &row.native_command)
+                || self
+                    .pndr_swap_protected_handover_completion(&row.native_command)?
                     .as_ref()
                     != Some(&row)
             {
@@ -4109,6 +4265,24 @@ pub(crate) fn swap_protected_release_completion_data(
     Ok(row)
 }
 
+pub(crate) fn swap_protected_handover_completion_data(
+    reader: crate::indexed_store::IndexedStore,
+    context: &cec_abci::joint_head::Context,
+    wallet: Id,
+    native: &Id,
+) -> Result<Option<ProtectedHandoverCompletion>> {
+    let mut data = crate::wallet_store::pndr_recovery::retained_projection_store(reader)?;
+    data.check_workflow_audit_context(context)?;
+    let row = data.swap_protected_handover_completion_rows(native, None)?;
+    if row
+        .as_ref()
+        .is_some_and(|row| row.completion.authority.wallet != wallet)
+    {
+        return Err(WalletError::History);
+    }
+    Ok(row)
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -4232,6 +4406,24 @@ pub(crate) mod tests {
             let mut row: ProtectedCandidateCompletion = decode(raw)?;
             row.completion.action_deadline_monotonic_ns = row.completion.started_monotonic_ns + 1;
             row.completion.bounds.deadline_unix = row.completion.bounds.start_unix + 1;
+            *raw = encode(&row)?.to_vec();
+        }
+        if fault == 18 {
+            rows.retain(|(key, _)| !key.starts_with(SWAP_PROTECTED_RELEASE_COMPLETION));
+        }
+        if fault == 19 || fault == 20 {
+            let (_, raw) = rows
+                .iter_mut()
+                .find(|(key, _)| key.starts_with(SWAP_PROTECTED_HANDOVER_COMPLETION))
+                .ok_or(WalletError::Request)?;
+            let mut row: ProtectedHandoverCompletion = decode(raw)?;
+            if fault == 19 {
+                row.previous_release_completion_digest[0] ^= 1;
+            } else {
+                row.completion.action_deadline_monotonic_ns =
+                    row.completion.started_monotonic_ns + 1;
+                row.completion.bounds.deadline_unix = row.completion.bounds.start_unix + 1;
+            }
             *raw = encode(&row)?.to_vec();
         }
         if fault == 15 {
@@ -4422,7 +4614,7 @@ pub(crate) mod tests {
         trade: &crate::wallet_store::swap_owner_store::TradeData,
         previous: &SwapClaimRecoveryUnit4Reissue,
         wallet: Id,
-    ) -> ProtectedReleaseCompletion {
+    ) -> ProtectedHandoverCompletion {
         use crate::wallet_store::pndr_send_store::{
             ExposurePresumption, RetainedOutput, SignedOutboxData,
         };
@@ -4814,6 +5006,72 @@ pub(crate) mod tests {
                 _ => assert!(read.is_err()),
             }
         }
+        let release_key = key(SWAP_PROTECTED_RELEASE_COMPLETION, &native);
+        let release_bytes = store.engine.read(&release_key).unwrap().unwrap();
+        let mut completion = release.completion.clone();
+        completion.supplement = [135; 32];
+        completion.started_monotonic_ns += 1;
+        completion.action_deadline_monotonic_ns += 1;
+        completion.bounds.start_unix += 1;
+        completion.bounds.deadline_unix += 1;
+        let handover = ProtectedHandoverCompletion {
+            native_command: native,
+            previous_release_completion_digest: release.digest().unwrap(),
+            completion,
+        };
+        let mut crossed = handover.clone();
+        crossed.previous_release_completion_digest[0] ^= 1;
+        assert!(
+            store
+                .select_swap_protected_handover_completion(crossed)
+                .is_err()
+        );
+        let mut expired = handover.clone();
+        expired.completion.action_deadline_monotonic_ns =
+            expired.completion.started_monotonic_ns + 1;
+        expired.completion.bounds.deadline_unix = expired.completion.bounds.start_unix + 1;
+        assert!(
+            store
+                .select_swap_protected_handover_completion(expired)
+                .is_err()
+        );
+        assert!(
+            store
+                .select_swap_protected_handover_completion(handover.clone())
+                .unwrap()
+        );
+        assert!(
+            !store
+                .select_swap_protected_handover_completion(handover.clone())
+                .unwrap()
+        );
+        let mut replacement = handover.clone();
+        replacement.completion.supplement[0] ^= 1;
+        assert!(
+            store
+                .select_swap_protected_handover_completion(replacement)
+                .is_err()
+        );
+        assert_eq!(
+            store.engine.read(&release_key).unwrap().unwrap().as_slice(),
+            release_bytes.as_slice()
+        );
+        for fault in [0, 1, 2, 3, 6, 10, 11, 13, 15, 16, 18, 19, 20] {
+            let read = claim_frozen_case(store, wallet, fault, |frozen, context, wallet| {
+                frozen.swap_protected_handover_completion_data(context, wallet, &native)
+            });
+            match fault {
+                0 => assert!(read.unwrap().as_ref() == Some(&handover)),
+                20 => assert!(
+                    read.unwrap()
+                        .unwrap()
+                        .completion
+                        .local_remaining()
+                        .is_none()
+                ),
+                _ => assert!(read.is_err()),
+            }
+        }
         let mut batch = store.batch();
         batch
             .current(
@@ -4856,8 +5114,15 @@ pub(crate) mod tests {
                 .as_ref()
                 == Some(&release)
         );
+        assert!(
+            store
+                .pndr_swap_protected_handover_completion(&native)
+                .unwrap()
+                .as_ref()
+                == Some(&handover)
+        );
         claim_recovery_snapshot_case(store, trade, native);
-        release
+        handover
     }
     fn claim_recovery_snapshot_case(
         store: &mut WalletStore,
@@ -4949,6 +5214,9 @@ pub(crate) mod tests {
             protected_release_completion: store
                 .pndr_swap_protected_release_completion(&native)
                 .unwrap(),
+            protected_handover_completion: store
+                .pndr_swap_protected_handover_completion(&native)
+                .unwrap(),
             bitcoin_approval: None,
             bitcoin_reservations: vec![],
             funding: vec![],
@@ -4961,6 +5229,27 @@ pub(crate) mod tests {
         assert!(reopened.protected_candidate_completion == snapshot.protected_candidate_completion);
         assert!(reopened.protected_readiness_completion == snapshot.protected_readiness_completion);
         assert!(reopened.protected_release_completion == snapshot.protected_release_completion);
+        assert!(reopened.protected_handover_completion == snapshot.protected_handover_completion);
+        if reopened.protected_handover_completion.is_some() {
+            let mut missing = reopened.clone();
+            missing.protected_release_completion = None;
+            assert!(missing.validate().is_err());
+            let mut crossed = reopened.clone();
+            crossed
+                .protected_handover_completion
+                .as_mut()
+                .unwrap()
+                .previous_release_completion_digest[0] ^= 1;
+            assert!(crossed.validate().is_err());
+        } else {
+            assert!(
+                !serde_json::to_value(&reopened)
+                    .unwrap()
+                    .as_object()
+                    .unwrap()
+                    .contains_key("protected_handover_completion")
+            );
+        }
         if reopened.protected_release_completion.is_some() {
             let mut missing = reopened.clone();
             missing.protected_readiness_completion = None;

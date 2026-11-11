@@ -3862,7 +3862,15 @@ impl PndrOwnerBackend {
             } else {
                 None
             };
-            let effective = release.as_ref().map_or(prior, |row| &row.completion);
+            let prior = release.as_ref().map_or(prior, |row| &row.completion);
+            let handover = if release.is_some() && row.retained_completion.as_ref() != Some(prior) {
+                self.wallet
+                    .store
+                    .pndr_swap_protected_handover_completion(&row.native_command)?
+            } else {
+                None
+            };
+            let effective = handover.as_ref().map_or(prior, |row| &row.completion);
             if row.retained_completion.as_ref() != Some(effective)
                 || retained.trade != row.trade
                 || retained.command != row.policy.command

@@ -347,6 +347,7 @@ fn swaps_s08_c1_authority_worker_roles(prior: &Value, correction: &Value) -> Che
     Ok(correction["roles"].clone())
 }
 
+const PROTECTED_HANDOVER_SELECTION: &str = "s08-protected-claim-handover-selection.json";
 const PROTECTED_CLAIM_SELECTION: &str = "s08-protected-claim-selection.json";
 const PROTECTED_RELEASE_EXECUTION_SELECTION: &str =
     "s08-protected-claim-release-execution-selection.json";
@@ -354,6 +355,11 @@ const PROTECTED_RELEASE_SELECTION: &str = "s08-protected-claim-release-selection
 const PROTECTED_READINESS_SELECTION: &str = "s08-protected-claim-readiness-selection.json";
 const PROTECTED_CLAIM_ENV: &str = "CEC_SWAPS_S08_PROTECTED_CLAIM_SELECTION";
 const PROTECTED_CLOCK_ENV: &str = "CEC_SWAPS_S08_PROTECTED_CLAIM_CLOCK";
+
+fn protected_handover_selected(root: &Path) -> bool {
+    std::env::var_os(PROTECTED_CLAIM_ENV).as_deref()
+        == Some(root.join(PROTECTED_HANDOVER_SELECTION).as_os_str())
+}
 
 fn protected_release_execution_selected(root: &Path) -> bool {
     std::env::var_os(PROTECTED_CLAIM_ENV).as_deref()
@@ -370,7 +376,9 @@ fn protected_claim_clock_for_selection(root: &Path, selection: &Path) -> Option<
     use crate::pndr_owner_backend::claim_continuation::{
         S08_PROTECTED_CLOCK, S08_READINESS_CLOCK, S08_RELEASE_CLOCK, S08_RELEASE_EXECUTION_CLOCK,
     };
-    if selection == root.join(PROTECTED_RELEASE_EXECUTION_SELECTION) {
+    if selection == root.join(PROTECTED_HANDOVER_SELECTION) {
+        Some(crate::pndr_owner_backend::claim_continuation::S08_HANDOVER_CLOCK)
+    } else if selection == root.join(PROTECTED_RELEASE_EXECUTION_SELECTION) {
         Some(S08_RELEASE_EXECUTION_CLOCK)
     } else if selection == root.join(PROTECTED_RELEASE_SELECTION) {
         Some(S08_RELEASE_CLOCK)
@@ -399,7 +407,10 @@ fn swaps_s08_protected_claim_selection(root: &Path) -> Check<(Vec<u8>, Value)> {
     let readiness = protected_readiness_selected(root);
     let release = protected_release_selected(root);
     let execution = protected_release_execution_selected(root);
-    let path = root.join(if execution {
+    let handover = protected_handover_selected(root);
+    let path = root.join(if handover {
+        PROTECTED_HANDOVER_SELECTION
+    } else if execution {
         PROTECTED_RELEASE_EXECUTION_SELECTION
     } else if release {
         PROTECTED_RELEASE_SELECTION
@@ -454,10 +465,24 @@ fn swaps_s08_protected_claim_selection(root: &Path) -> Check<(Vec<u8>, Value)> {
             && (selected["release_successor"] == true) == release
             && (selected["release_execution_successor"] == true) == execution
             && (context["release_execution_successor"] == true) == execution
+            && (selected["handover_successor"] == true) == handover
+            && (context["handover_successor"] == true) == handover
             && context["root"] == selected["root"]
             && context["restored_owner"] == cec_core::pndr_swaps_s08_binding::RESTORED_OWNER_ROOT,
         "S08_PROTECTED_SELECTED_EXACT_ORIGINAL",
     )?;
+    if handover {
+        need(
+            [
+                "readiness_correction",
+                "release_successor",
+                "release_execution_successor",
+            ]
+            .iter()
+            .all(|field| selected[*field] == false && context[*field] == false),
+            "S08_HANDOVER_EXCLUSIVE_FLAGS",
+        )?;
+    }
     for (field, file) in [
         (
             "original_selection_sha256",
@@ -473,7 +498,9 @@ fn swaps_s08_protected_claim_selection(root: &Path) -> Check<(Vec<u8>, Value)> {
         ),
         (
             "stopped_state_sha256",
-            if execution {
+            if handover {
+                "protected-claim-handover-stopped-state.json"
+            } else if execution {
                 "protected-claim-release-startup-stopped-state.json"
             } else if release {
                 "protected-claim-release-stopped-state.json"
@@ -485,7 +512,9 @@ fn swaps_s08_protected_claim_selection(root: &Path) -> Check<(Vec<u8>, Value)> {
         ),
         (
             "stopped_reconciliation_sha256",
-            if execution {
+            if handover {
+                "protected-claim-handover-stopped-reconciliation.json"
+            } else if execution {
                 "protected-claim-release-startup-signed-tip-comparison.json"
             } else if release {
                 "protected-claim-release-stopped-reconciliation.json"
@@ -497,7 +526,9 @@ fn swaps_s08_protected_claim_selection(root: &Path) -> Check<(Vec<u8>, Value)> {
         ),
         (
             "time_owner_decision_sha256",
-            if execution {
+            if handover {
+                "protected-claim-handover-owner-decision.json"
+            } else if execution {
                 "protected-claim-release-execution-owner-decision.json"
             } else if release {
                 "protected-claim-release-owner-decision.json"
@@ -513,11 +544,11 @@ fn swaps_s08_protected_claim_selection(root: &Path) -> Check<(Vec<u8>, Value)> {
             "S08_PROTECTED_AUTHENTICATED_PREDECESSORS",
         )?;
     }
-    if readiness || release {
+    if readiness || release || handover {
         for (field, file) in [
             (
                 "previous_protected_selection_sha256",
-                if release {
+                if release || handover {
                     PROTECTED_READINESS_SELECTION
                 } else {
                     PROTECTED_CLAIM_SELECTION
@@ -525,7 +556,7 @@ fn swaps_s08_protected_claim_selection(root: &Path) -> Check<(Vec<u8>, Value)> {
             ),
             (
                 "previous_protected_clock_sha256",
-                if release {
+                if release || handover {
                     crate::pndr_owner_backend::claim_continuation::S08_READINESS_CLOCK
                 } else {
                     crate::pndr_owner_backend::claim_continuation::S08_PROTECTED_CLOCK
@@ -533,7 +564,7 @@ fn swaps_s08_protected_claim_selection(root: &Path) -> Check<(Vec<u8>, Value)> {
             ),
             (
                 "previous_protected_owner_decision_sha256",
-                if release {
+                if release || handover {
                     "protected-claim-readiness-owner-decision.json"
                 } else {
                     "protected-claim-owner-decision.json"
@@ -541,7 +572,7 @@ fn swaps_s08_protected_claim_selection(root: &Path) -> Check<(Vec<u8>, Value)> {
             ),
             (
                 "previous_protected_pin_sha256",
-                if release {
+                if release || handover {
                     "restored/bob/swap-s08-protected-claim-readiness.json"
                 } else {
                     "restored/bob/swap-s08-protected-claim-continuation.json"
@@ -549,7 +580,7 @@ fn swaps_s08_protected_claim_selection(root: &Path) -> Check<(Vec<u8>, Value)> {
             ),
             (
                 "previous_protected_used_sha256",
-                if release {
+                if release || handover {
                     "restored/bob/swap-s08-protected-claim-readiness.used"
                 } else {
                     "restored/bob/swap-s08-protected-claim-continuation.used"
@@ -562,7 +593,7 @@ fn swaps_s08_protected_claim_selection(root: &Path) -> Check<(Vec<u8>, Value)> {
             )?;
         }
     }
-    if release {
+    if release || handover {
         need(
             selected["previous_protected_query_sha256"]
                 == hex::encode(Sha256::digest(read(
@@ -572,24 +603,57 @@ fn swaps_s08_protected_claim_selection(root: &Path) -> Check<(Vec<u8>, Value)> {
             "S08_RELEASE_AUTHENTICATED_PREVIOUS_QUERY",
         )?;
     }
-    if execution {
+    if execution || handover {
         for (field, file) in [
             (
                 "previous_release_selection_sha256",
-                PROTECTED_RELEASE_SELECTION,
+                if handover {
+                    PROTECTED_RELEASE_EXECUTION_SELECTION
+                } else {
+                    PROTECTED_RELEASE_SELECTION
+                },
             ),
             (
                 "previous_release_clock_sha256",
-                crate::pndr_owner_backend::claim_continuation::S08_RELEASE_CLOCK,
+                if handover {
+                    crate::pndr_owner_backend::claim_continuation::S08_RELEASE_EXECUTION_CLOCK
+                } else {
+                    crate::pndr_owner_backend::claim_continuation::S08_RELEASE_CLOCK
+                },
             ),
             (
                 "previous_release_owner_decision_sha256",
-                "protected-claim-release-owner-decision.json",
+                if handover {
+                    "protected-claim-release-execution-owner-decision.json"
+                } else {
+                    "protected-claim-release-owner-decision.json"
+                },
             ),
         ] {
             need(
                 selected[field] == hex::encode(Sha256::digest(read(&root.join(file), 1 << 20)?)),
                 "S08_RELEASE_EXECUTION_AUTHENTICATED_PREDECESSORS",
+            )?;
+        }
+    }
+    if handover {
+        for (field, file) in [
+            (
+                "previous_release_query_sha256",
+                crate::pndr_owner_backend::claim_continuation::S08_RELEASE_QUERY,
+            ),
+            (
+                "previous_release_pin_sha256",
+                "restored/bob/swap-s08-protected-claim-release.json",
+            ),
+            (
+                "previous_release_used_sha256",
+                "restored/bob/swap-s08-protected-claim-release.used",
+            ),
+        ] {
+            need(
+                selected[field] == hex::encode(Sha256::digest(read(&root.join(file), 1 << 20)?)),
+                "S08_HANDOVER_AUTHENTICATED_RELEASE_USE",
             )?;
         }
     }
@@ -601,6 +665,7 @@ fn swaps_s08_protected_claim_context(root: &Path) -> Check<(Value, Id, Value, Id
     let readiness = protected_readiness_selected(root);
     let release = protected_release_selected(root);
     let execution = protected_release_execution_selected(root);
+    let handover = protected_handover_selected(root);
     let path = root.join(protected_claim_clock_file(root)?);
     need(
         std::env::var_os(PROTECTED_CLOCK_ENV).as_deref() == Some(path.as_os_str()),
@@ -613,7 +678,8 @@ fn swaps_s08_protected_claim_context(root: &Path) -> Check<(Value, Id, Value, Id
         current["selection_sha256"] == hex::encode(selection)
             && (current["readiness_correction"] == true) == readiness
             && (current["release_successor"] == true) == release
-            && (current["release_execution_successor"] == true) == execution,
+            && (current["release_execution_successor"] == true) == execution
+            && (current["handover_successor"] == true) == handover,
         "S08_PROTECTED_SELECTED_CLOCK",
     )?;
     for field in [
@@ -632,7 +698,7 @@ fn swaps_s08_protected_claim_context(root: &Path) -> Check<(Value, Id, Value, Id
             "S08_PROTECTED_CLOCK_LINEAGE",
         )?;
     }
-    if readiness || release {
+    if readiness || release || handover {
         for field in [
             "previous_protected_selection_sha256",
             "previous_protected_clock_sha256",
@@ -647,7 +713,7 @@ fn swaps_s08_protected_claim_context(root: &Path) -> Check<(Value, Id, Value, Id
             )?;
         }
     }
-    if execution {
+    if execution || handover {
         for field in [
             "previous_release_selection_sha256",
             "previous_release_clock_sha256",
@@ -656,6 +722,18 @@ fn swaps_s08_protected_claim_context(root: &Path) -> Check<(Value, Id, Value, Id
             need(
                 current[field] == selected[field] && current[field].is_string(),
                 "S08_RELEASE_EXECUTION_CLOCK_LINEAGE",
+            )?;
+        }
+    }
+    if handover {
+        for field in [
+            "previous_release_query_sha256",
+            "previous_release_pin_sha256",
+            "previous_release_used_sha256",
+        ] {
+            need(
+                current[field] == selected[field] && current[field].is_string(),
+                "S08_HANDOVER_CLOCK_RELEASE_USE",
             )?;
         }
     }
@@ -701,7 +779,9 @@ fn select_swaps_s08_protected_claim_workers(root: &Path, roles: &mut Value) -> C
     let (_, selected) = swaps_s08_protected_claim_selection(root)?;
     let prior: Value = ck(
         serde_json::from_slice(&read(
-            &root.join(if protected_release_execution_selected(root) {
+            &root.join(if protected_handover_selected(root) {
+                PROTECTED_RELEASE_EXECUTION_SELECTION
+            } else if protected_release_execution_selected(root) {
                 PROTECTED_RELEASE_SELECTION
             } else if protected_release_selected(root) {
                 PROTECTED_READINESS_SELECTION
@@ -8538,6 +8618,33 @@ fn native_ready_swaps_s08_selected_completion_parent(
                     == (context["release_execution_successor"] == true)
                 && (selection["release_execution_successor"] == true)
                     == (supplement["release_execution_successor"] == true)
+                && (selection["handover_successor"] == true)
+                    == (context["handover_successor"] == true)
+                && (selection["handover_successor"] == true)
+                    == (supplement["handover_successor"] == true)
+                && (selection["handover_successor"] != true
+                    || (selection["release_successor"] == false
+                        && context["release_successor"] == false
+                        && supplement["release_successor"] == false
+                        && selection["release_execution_successor"] == false
+                        && context["release_execution_successor"] == false
+                        && supplement["release_execution_successor"] == false
+                        && selection["readiness_correction"] == false
+                        && context["readiness_correction"] == false
+                        && supplement["readiness_correction"] == false
+                        && [
+                            "previous_release_selection_sha256",
+                            "previous_release_clock_sha256",
+                            "previous_release_owner_decision_sha256",
+                            "previous_release_query_sha256",
+                            "previous_release_pin_sha256",
+                            "previous_release_used_sha256",
+                        ]
+                        .iter()
+                        .all(|field| {
+                            supplement[*field].is_string()
+                                && supplement[*field] == selection[*field]
+                        })))
                 && (selection["release_execution_successor"] != true
                     || (selection["release_successor"] == true
                         && [
@@ -9065,6 +9172,64 @@ fn s08_protected_release_clock_is_separate_and_preserves_protected_scope() {
         assert!(!check(&execution_selection, &crossed));
         crossed[field] = json!("crossed");
         assert!(!check(&execution_selection, &crossed));
+    }
+    assert_eq!(
+        protected_claim_clock_for_selection(
+            Path::new(root),
+            &Path::new(root).join(PROTECTED_HANDOVER_SELECTION)
+        ),
+        Some(crate::pndr_owner_backend::claim_continuation::S08_HANDOVER_CLOCK)
+    );
+    let mut handover_selection = selected.clone();
+    let mut handover = current.clone();
+    handover_selection["handover_successor"] = json!(true);
+    handover_selection["context"]["handover_successor"] = json!(true);
+    handover["handover_successor"] = json!(true);
+    for field in [
+        "release_successor",
+        "release_execution_successor",
+        "readiness_correction",
+    ] {
+        handover_selection[field] = json!(false);
+        handover_selection["context"][field] = json!(false);
+        handover[field] = json!(false);
+    }
+    for (index, field) in [
+        "previous_release_selection_sha256",
+        "previous_release_clock_sha256",
+        "previous_release_owner_decision_sha256",
+        "previous_release_query_sha256",
+        "previous_release_pin_sha256",
+        "previous_release_used_sha256",
+    ]
+    .iter()
+    .enumerate()
+    {
+        handover_selection[*field] = json!(format!("{:02x}", index + 11).repeat(32));
+        handover[*field] = handover_selection[*field].clone();
+    }
+    assert!(check(&handover_selection, &handover));
+    assert!(!check(&handover_selection, &execution));
+    assert!(!check(&execution_selection, &handover));
+    for field in [
+        "handover_successor",
+        "previous_release_clock_sha256",
+        "previous_release_query_sha256",
+        "previous_release_pin_sha256",
+        "previous_release_used_sha256",
+    ] {
+        let mut crossed = handover.clone();
+        crossed.as_object_mut().unwrap().remove(field);
+        assert!(!check(&handover_selection, &crossed));
+    }
+    for field in [
+        "release_successor",
+        "release_execution_successor",
+        "readiness_correction",
+    ] {
+        let mut crossed = handover.clone();
+        crossed[field] = json!(true);
+        assert!(!check(&handover_selection, &crossed));
     }
 }
 

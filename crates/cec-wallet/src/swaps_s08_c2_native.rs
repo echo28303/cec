@@ -321,21 +321,27 @@ impl Run {
 
     fn retained_candidate_query(&self, target: u64) -> Check<(Value, String)> {
         use crate::pndr_owner_backend::claim_continuation::{
-            S08_PROTECTED_QUERY, S08_READINESS_QUERY, S08_RELEASE_QUERY,
+            S08_HANDOVER_QUERY, S08_PROTECTED_QUERY, S08_READINESS_QUERY, S08_RELEASE_QUERY,
         };
         use crate::wallet_store::{CurrentState, IntentState};
         let protected = std::env::var_os(PROTECTED_CLAIM_ENV).is_some();
         let readiness = protected_readiness_selected(&self.root);
         let release = protected_release_selected(&self.root);
+        let handover = protected_handover_selected(&self.root);
         let execution = protected_release_execution_selected(&self.root);
-        if execution {
+        if execution || handover {
             use crate::pndr_owner_backend::claim_continuation::{
-                S08_RELEASE_PIN, S08_RELEASE_QUERY,
+                S08_HANDOVER_PIN, S08_HANDOVER_QUERY, S08_RELEASE_PIN, S08_RELEASE_QUERY,
+            };
+            let (query, pin) = if handover {
+                (S08_HANDOVER_QUERY, S08_HANDOVER_PIN)
+            } else {
+                (S08_RELEASE_QUERY, S08_RELEASE_PIN)
             };
             for path in [
-                self.root.join(S08_RELEASE_QUERY),
-                self.owner(1).join(S08_RELEASE_PIN),
-                self.owner(1).join(S08_RELEASE_PIN).with_extension("used"),
+                self.root.join(query),
+                self.owner(1).join(pin),
+                self.owner(1).join(pin).with_extension("used"),
             ] {
                 need(
                     matches!(std::fs::symlink_metadata(path), Err(error) if error.kind() == std::io::ErrorKind::NotFound),
@@ -483,6 +489,23 @@ impl Run {
         } else {
             None
         };
+        let previous_release = if handover {
+            let row = ck(
+                owner
+                    .wallet
+                    .store
+                    .pndr_swap_protected_release_completion(&native),
+                "S08_HANDOVER_PREVIOUS_RELEASE",
+            )?
+            .ok_or("S08_HANDOVER_PREVIOUS_RELEASE_REQUIRED")?;
+            need(
+                hex::encode(row.completion.supplement) == selected["previous_release_clock_sha256"],
+                "S08_HANDOVER_PREVIOUS_RELEASE_MATCH",
+            )?;
+            Some(row)
+        } else {
+            None
+        };
         let previous = predecessor
             .as_ref()
             .map_or(&grant.completion, |row| &row.completion);
@@ -490,6 +513,9 @@ impl Run {
             .as_ref()
             .map_or(previous, |row| &row.completion);
         let previous = previous_readiness
+            .as_ref()
+            .map_or(previous, |row| &row.completion);
+        let previous = previous_release
             .as_ref()
             .map_or(previous, |row| &row.completion);
         let mut completion = previous.clone();
@@ -660,7 +686,24 @@ impl Run {
                 ),
                 "S08_RETAINED_TIME_CURRENT_POLICIES",
             )?;
-            if let Some(previous) = previous_readiness {
+            if let Some(previous) = previous_release {
+                let row = crate::wallet_store::pndr_workflow_store::ProtectedHandoverCompletion {
+                    native_command: native,
+                    previous_release_completion_digest: ck(
+                        previous.digest(),
+                        "S08_HANDOVER_PREVIOUS_DIGEST",
+                    )?,
+                    completion,
+                };
+                ck(
+                    owner
+                        .wallet
+                        .store
+                        .retain_swap_protected_handover_completion(row, &mut owner.view),
+                    "S08_HANDOVER_INSTALL_FIXED_TIME",
+                )?;
+                report["protected_time_installed"] = json!(true);
+            } else if let Some(previous) = previous_readiness {
                 let row = crate::wallet_store::pndr_workflow_store::ProtectedReleaseCompletion {
                     native_command: native,
                     previous_readiness_completion_digest: ck(
@@ -738,6 +781,12 @@ impl Run {
         drop(owner);
         let name = if protected {
             report["schema"] = json!("cec-swaps-s08-protected-claim-query-v1");
+            if handover {
+                report["handover_successor"] = json!(true);
+                report["release_successor"] = json!(false);
+                report["release_execution_successor"] = json!(false);
+                report["readiness_correction"] = json!(false);
+            }
             if execution {
                 report["release_execution_successor"] = json!(true);
             }
@@ -756,7 +805,9 @@ impl Run {
             } else {
                 "REFUSED"
             });
-            if release {
+            if handover {
+                S08_HANDOVER_QUERY
+            } else if release {
                 S08_RELEASE_QUERY
             } else if readiness {
                 S08_READINESS_QUERY
@@ -800,7 +851,8 @@ impl Run {
 
     pub(super) fn protected_claim_continue(&self, target: u64) -> Check {
         use crate::pndr_owner_backend::claim_continuation::{
-            S08_PROTECTED_PIN, S08_PROTECTED_PIN_SCHEMA, S08_READINESS_PIN, S08_RELEASE_PIN,
+            S08_HANDOVER_PIN, S08_PROTECTED_PIN, S08_PROTECTED_PIN_SCHEMA, S08_READINESS_PIN,
+            S08_RELEASE_PIN,
         };
         need(
             std::env::var_os(PROTECTED_CLAIM_ENV).is_some(),
@@ -808,7 +860,9 @@ impl Run {
         )?;
         let (report, name) = self.retained_candidate_query(target)?;
         need(report["status"] == "PASS", "S08_PROTECTED_QUERY_REQUIRED")?;
-        let pin_file = if protected_release_selected(&self.root) {
+        let pin_file = if protected_handover_selected(&self.root) {
+            S08_HANDOVER_PIN
+        } else if protected_release_selected(&self.root) {
             S08_RELEASE_PIN
         } else if protected_readiness_selected(&self.root) {
             S08_READINESS_PIN
@@ -1001,9 +1055,9 @@ impl Run {
                 }
                 save(&self.root.join(format!("{label}-operation-reconciled.json")),&before)?;
                 let response=if retained_operation_query(&before,&command,&transaction,protected)? {
-                    // RELEASE prephase5300 includes query/open already completed here.
-                    // Future-only4200 covers measured residual2575 + unopened tail1161 + margin464.
-                    need(deadline.saturating_duration_since(Instant::now()) >= Duration::from_secs(if protected_release_selected(&self.root) { 4200 } else if protected { 3000 } else { 2500 }),
+                    // RELEASE/HANDOVER prephase5300 includes query/open already completed here.
+                    // HANDOVER4200 retains first-success residual2590 + unopened tail1161 + margin449.
+                    need(deadline.saturating_duration_since(Instant::now()) >= Duration::from_secs(if protected_handover_selected(&self.root) || protected_release_selected(&self.root) { 4200 } else if protected { 3000 } else { 2500 }),
                         "S08_RETAINED_FULL_TAIL_HEADROOM")?;
                     let request=ck(client.retain(TypedRuntimeCommand::Swap{operation:Swap::Continue{command_id:command.clone()}}),"S08_RETAINED_RETAIN_ORDINARY_CONTINUE")?;
                     let response=ck(client.deliver_once(&request),"S08_RETAINED_ORDINARY_CONTINUE")?;

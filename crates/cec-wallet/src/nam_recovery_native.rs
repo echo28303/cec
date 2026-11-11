@@ -583,9 +583,11 @@ impl Run {
             && std::env::var("CEC_SWAPS_S08_PHASE").as_deref() == Ok("protected-claim-continue")
         {
             use crate::pndr_owner_backend::claim_continuation::{
-                S08_PROTECTED_PIN, S08_READINESS_PIN, S08_RELEASE_PIN,
+                S08_HANDOVER_PIN, S08_PROTECTED_PIN, S08_READINESS_PIN, S08_RELEASE_PIN,
             };
-            let path = root.join(if protected_release_selected(&self.root) {
+            let path = root.join(if protected_handover_selected(&self.root) {
+                S08_HANDOVER_PIN
+            } else if protected_release_selected(&self.root) {
                 S08_RELEASE_PIN
             } else if protected_readiness_selected(&self.root) {
                 S08_READINESS_PIN

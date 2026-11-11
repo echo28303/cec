@@ -1543,6 +1543,7 @@ fn s08_relocation_keeps_original_dependency_and_requires_exact_snapshot() {
         protected_candidate_completion: None,
         protected_readiness_completion: None,
         protected_release_completion: None,
+        protected_handover_completion: None,
         bitcoin_approval: None,
         bitcoin_reservations: vec![],
         funding: vec![],

@@ -284,6 +284,9 @@ pub(crate) struct LegacyContinuation {
 pub(crate) const S08_PROTECTED_PIN: &str = "swap-s08-protected-claim-continuation.json";
 pub(crate) const S08_PROTECTED_CLOCK: &str = "s08-protected-claim-started.json";
 pub(crate) const S08_PROTECTED_QUERY: &str = "s08-protected-claim-query.json";
+pub(crate) const S08_HANDOVER_PIN: &str = "swap-s08-protected-claim-handover.json";
+pub(crate) const S08_HANDOVER_CLOCK: &str = "s08-protected-claim-handover-started.json";
+pub(crate) const S08_HANDOVER_QUERY: &str = "s08-protected-claim-handover-query.json";
 pub(crate) const S08_RELEASE_PIN: &str = "swap-s08-protected-claim-release.json";
 pub(crate) const S08_RELEASE_EXECUTION_CLOCK: &str =
     "s08-protected-claim-release-execution-started.json";
@@ -314,6 +317,7 @@ pub(crate) struct ProtectedS08 {
     readiness: bool,
     release: bool,
     release_execution: bool,
+    handover: bool,
 }
 
 pub(crate) enum OriginalContinuation {
@@ -328,6 +332,7 @@ impl OriginalContinuation {
             pin.path == owner.join(S08_PROTECTED_PIN)
                 || pin.path == owner.join(S08_READINESS_PIN)
                 || pin.path == owner.join(S08_RELEASE_PIN)
+                || pin.path == owner.join(S08_HANDOVER_PIN)
         }) {
             return ProtectedS08::load(config, owner, pin)
                 .map(|selected| Some(Self::ProtectedS08(selected)));
@@ -390,6 +395,7 @@ impl ProtectedS08 {
         let data = owner.join("restored/data");
         let readiness = pin.path == owner.join(S08_READINESS_PIN);
         let release = pin.path == owner.join(S08_RELEASE_PIN);
+        let handover = pin.path == owner.join(S08_HANDOVER_PIN);
         require(
             config.owner_root == owner
                 && config.wallet_directory == data
@@ -412,7 +418,9 @@ impl ProtectedS08 {
         require(
             selected.schema == S08_PROTECTED_PIN_SCHEMA
                 && selected.clock.path
-                    == root.join(if release_execution {
+                    == root.join(if handover {
+                        S08_HANDOVER_CLOCK
+                    } else if release_execution {
                         S08_RELEASE_EXECUTION_CLOCK
                     } else if release {
                         S08_RELEASE_CLOCK
@@ -422,7 +430,9 @@ impl ProtectedS08 {
                         S08_PROTECTED_CLOCK
                     })
                 && selected.query.path
-                    == root.join(if release {
+                    == root.join(if handover {
+                        S08_HANDOVER_QUERY
+                    } else if release {
                         S08_RELEASE_QUERY
                     } else if readiness {
                         S08_READINESS_QUERY
@@ -431,7 +441,10 @@ impl ProtectedS08 {
                     }),
         )?;
         let clock = json(&selected.clock)?;
-        require((clock["release_execution_successor"] == true) == release_execution)?;
+        require(
+            (clock["release_execution_successor"] == true) == release_execution
+                && (clock["handover_successor"] == true) == handover,
+        )?;
         let deadline = original_deadline(
             clock["action_deadline_monotonic_ns"]
                 .as_u64()
@@ -447,6 +460,7 @@ impl ProtectedS08 {
             readiness,
             release,
             release_execution,
+            handover,
         })
     }
 
@@ -465,6 +479,7 @@ impl ProtectedS08 {
                 && (clock["readiness_correction"] == true) == self.readiness
                 && (clock["release_successor"] == true) == self.release
                 && (clock["release_execution_successor"] == true) == self.release_execution
+                && (clock["handover_successor"] == true) == self.handover
                 && clock["expected"]["command_id_hex"] == S08_COMMAND
                 && clock["expected"]["native_command_hex"] == S08_NATIVE
                 && clock["expected"]["trade_id_hex"] == S08_TRADE
@@ -494,7 +509,18 @@ impl ProtectedS08 {
             approval.branch == 2 && approval.fee == 1 && hex::encode(approval.trade) == S08_TRADE,
         )?;
         let native = operation.native_command;
-        let (retained, completion) = if self.release {
+        let (retained, completion) = if self.handover {
+            let selected = wallet
+                .store
+                .pndr_swap_protected_handover_completion(&native)?
+                .ok_or(WalletError::RecoveryGuarded)?;
+            (
+                wallet
+                    .store
+                    .check_protected_handover_current(&selected, view)?,
+                selected.completion,
+            )
+        } else if self.release {
             let selected = wallet
                 .store
                 .pndr_swap_protected_release_completion(&native)?
@@ -538,6 +564,7 @@ impl ProtectedS08 {
                 && (query["readiness_correction"] == true) == self.readiness
                 && (query["release_successor"] == true) == self.release
                 && (query["release_execution_successor"] == true) == self.release_execution
+                && (query["handover_successor"] == true) == self.handover
                 && query["original_command_id"] == S08_COMMAND
                 && query["native_command_hex"] == S08_NATIVE
                 && query["trade_id_hex"] == S08_TRADE
@@ -1663,6 +1690,11 @@ mod tests {
         assert!(consume_marker(&release, b"replacement").is_err());
         assert_eq!(std::fs::read(&readiness).unwrap(), b"readiness");
         assert_eq!(std::fs::read(&release).unwrap(), b"release");
+        let handover = path.join("swap-s08-protected-claim-handover.used");
+        consume_marker(&handover, b"handover").unwrap();
+        assert!(consume_marker(&handover, b"replacement").is_err());
+        assert_eq!(std::fs::read(&release).unwrap(), b"release");
+        assert_eq!(std::fs::read(&handover).unwrap(), b"handover");
 
         let empty = path.join("empty-stderr");
         consume_marker(&empty, b"").unwrap();

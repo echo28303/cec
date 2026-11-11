@@ -63,6 +63,98 @@ class S08ControllerTests(unittest.TestCase):
                 self.assertEqual(current.fee_height, 11)
                 self.assertEqual((current.capture.deadline_ns, current.recovery_deadline_ns), (end, end))
 
+    def test_native_ready_runs_inherited_handover_without_history_in_window(self):
+        old = (7).to_bytes(8, 'little').hex() + '11'*32
+        new = (12).to_bytes(8, 'little').hex() + '22'*32
+        nodes = [dict(operator_id=f'v{i:03d}') for i in range(4)]
+        keys = [f'{i+1:02x}'*32 for i in range(4)]
+        reports = [f'report-{i}'.encode() for i in range(4)]
+        acks = [f'ack-{i}'.encode() for i in range(4)]
+        raw = dict(manifest=b'assembled manifest', completion=b'assembled completion')
+        def row(authority, ready=False):
+            return dict(consensus_ready=True, financial_ready=ready, sealed=False,
+                        pending_transition_id_hex=None, pending_transition_b64=None,
+                        effective_authority_hex=authority)
+        for refusal in (None, 'member', 'reference', 'authority'):
+            with self.subTest(refusal=refusal), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                current = object.__new__(journey.Journey)
+                current.native_directory = root/'native'
+                current.native_directory.mkdir()
+                journey.base.save(current.native_directory/'generated-public.json', dict(validators=[
+                    dict(node, cec_public_key_hex=key) for node, key in zip(nodes, keys)]))
+                current.run = SimpleNamespace(manifest=dict(validators=nodes), binary=lambda _: 'generator')
+                end = time.monotonic_ns() + 300*10**9
+                events, controls, assemblies = [], [], []
+                samples = iter([*[row(old)]*8, *[row(new)]*8,
+                                *[row(old if refusal == 'authority' else new, True)]*4])
+                def history(through):
+                    self.assertNotIn('window', events)
+                    events.append(('history', through))
+                def until(action, predicate, code, *, seconds):
+                    result = action()
+                    self.assertTrue(predicate(result), code)
+                    if code == 'S06_NEW_COMMON_AUTHORITY_WINDOW':
+                        events.append('window')
+                    return result
+                # Only subprocess output and validator I/O are doubled. The
+                # inherited handover, both assembler methods and upload run.
+                def assemble(_label, argv, _env, _timeout):
+                    self.assertEqual(argv[1:5], ['__p5_assemble', current.native_directory, root/'history', 11])
+                    request = journey.base.read(argv[-2])
+                    operation = request['operation']
+                    assemblies.append(operation)
+                    self.assertIn('window', events)
+                    if operation == 'manifest':
+                        self.assertEqual(request, dict(operation='manifest', reports_hex=[r.hex() for r in reports]))
+                        members = [dict(cec_key_hex=key, power=1) for key in keys]
+                        value = dict(manifest_hex=raw['manifest'].hex(), old_members=members,
+                                     target_members=copy.deepcopy(members), target_authority=dict(effective_height=12))
+                        if refusal == 'member': value['target_members'][0]['cec_key_hex'] = 'ff'*32
+                        if refusal == 'reference': value['target_authority']['effective_height'] = 1
+                    else:
+                        self.assertEqual(request, dict(operation='completion', manifest_hex=raw['manifest'].hex(),
+                                                       acks_hex=[a.hex() for a in acks]))
+                        value = dict(completion_hex=raw['completion'].hex())
+                    journey.base.save(argv[-1], value)
+                def control(node, kind, **fields):
+                    if kind == 'status':
+                        self.assertEqual(fields, dict(allow_status_busy=True))
+                        return next(samples)
+                    index = nodes.index(node)
+                    controls.append((kind, index))
+                    if kind == 'seal': return dict(report_b64=journey.base.base64.b64encode(reports[index]).decode())
+                    if kind == 'upload':
+                        content = raw[fields['record']]
+                        self.assertEqual(fields, dict(record=fields['record'], sha256_hex=journey.base.hashlib.sha256(content).hexdigest(),
+                            total_bytes=len(content), offset=0, chunk_b64=journey.base.base64.b64encode(content).decode()))
+                        return dict(received_bytes=len(content))
+                    self.assertIn(kind, ('install', 'release'))
+                    content = raw['manifest' if kind == 'install' else 'completion']
+                    self.assertEqual(fields, dict(sha256_hex=journey.base.hashlib.sha256(content).hexdigest()))
+                    return dict(ack_b64=journey.base.base64.b64encode(acks[index]).decode()) if kind == 'install' else dict(released=True)
+                current.capture = SimpleNamespace(deadline_ns=end, call=assemble)
+                current.recovery_deadline_ns = end
+                current.height, current.history, current.until = lambda:10, history, until
+                current.fee_control, current.fee_record = control, mock.Mock()
+                errors = dict(member='S04_HANDOVER_EXACT_ORIGINAL_FOUR', reference='S04_HANDOVER_REFERENCE',
+                              authority='S06_WINDOW_STILL_CURRENT')
+                with mock.patch.object(journey.base, 'ROOT', root):
+                    if refusal:
+                        with self.assertRaisesRegex(RuntimeError, errors[refusal]):
+                            current.financial_ready(end/10**9)
+                    else:
+                        current.financial_ready(end/10**9)
+                expected = [('seal', i) for i in range(4)]
+                if refusal not in ('member', 'reference'):
+                    expected += [(kind, i) for i in range(4) for kind in ('upload', 'install')]
+                    expected += [(kind, i) for i in range(4) for kind in ('upload', 'release')]
+                self.assertEqual(controls, expected)
+                self.assertEqual(assemblies, ['manifest'] if refusal in ('member', 'reference') else ['manifest', 'completion'])
+                self.assertEqual(events, [('history', 10), 'window'])
+                self.assertEqual(current.fee_height, 11)
+                self.assertEqual((current.capture.deadline_ns, current.recovery_deadline_ns), (end, end))
+
     def selected(self,plan):
         with tempfile.TemporaryDirectory() as directory:
             path=Path(directory)/'plan.json';path.write_bytes(journey.base.encoded(plan))
