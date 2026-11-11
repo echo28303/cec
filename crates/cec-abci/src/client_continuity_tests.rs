@@ -770,3 +770,124 @@ fn genuine_guarded_handler_full_reopen_clock_frontier_and_exact_recovery() {
     assert_eq!(hashes(&inputs), before);
     fs::remove_dir_all(&j.work).unwrap(); // successful owned scratch only; failure evidence remains
 }
+
+#[test]
+#[ignore = "fresh six-block S10 signed COMPONENT; exact current observer and fixture required"]
+fn genuine_s10_six_block_one_shot_and_guarded_staking_snapshots() {
+    let fresh = super::super::tests::s10_fixture_and_one_shot();
+    let expected = fresh.projection;
+    let hash = fresh.hash6;
+    let at = fresh.now;
+    let j = Journey {
+        pin: fresh.work.join("independent-header.json"),
+        work: fresh.work,
+        engine: fresh.engine,
+        blocks: fresh.blocks,
+        helper: fresh.helper,
+        profile_dir: fresh.profile_dir,
+        profile: fresh.profile,
+        engine_sha: fresh.engine_sha,
+        config: fresh.config,
+        identity: fresh.identity,
+    };
+    let inputs = std::iter::once(j.engine.clone())
+        .chain(fs::read_dir(&j.blocks).unwrap().map(|e| e.unwrap().path()))
+        .collect::<Vec<_>>();
+    let original = hashes(&inputs);
+    let guard = j.work.join("guard");
+    let check = |report: CurrentObservation, record: &Record| {
+        let value = serde_json::to_value(&report).unwrap();
+        assert_eq!(value["schema"], "cec-s07-current-client-observation-v2");
+        assert_eq!(value["staking_authorities"], expected);
+        assert_eq!(value["state_height"], 5);
+        assert_eq!(value["anchor_height"], 6);
+        receipt(report, record);
+    };
+    check(
+        j.invoke(&guard, GuardMode::Create, 6, hash, [at; 4])
+            .unwrap(),
+        &j.selected(&guard),
+    );
+    check(
+        j.invoke(&guard, GuardMode::Open, 6, hash, [at; 4]).unwrap(),
+        &j.selected(&guard),
+    );
+    assert_eq!(j.selected(&guard).revision, 2);
+    // Exact selected recovery re-verifies the same history; revision may advance.
+    check(
+        j.invoke(&guard, GuardMode::Recover, 6, hash, [at; 4])
+            .unwrap(),
+        &j.selected(&guard),
+    );
+    let before = j.selected(&guard);
+    assert_eq!(before.revision, 3);
+    // Complete durable stage fault uses the existing backend. Drop all handles
+    // and reconstruct ClientTrust from the same independent pin on recovery.
+    let staged = j.stage_genuine(&guard, 6, hash, at);
+    let stage_bytes = fs::read(guard.join("stage")).unwrap();
+    let selected_bytes = fs::read(guard.join("selected")).unwrap();
+    for (mode, pin) in [(GuardMode::Open, hash), (GuardMode::Recover, [0x55; 32])] {
+        assert!(j.invoke(&guard, mode, 6, pin, []).is_err());
+        assert_eq!(fs::read(guard.join("stage")).unwrap(), stage_bytes);
+        assert_eq!(fs::read(guard.join("selected")).unwrap(), selected_bytes);
+    }
+    check(
+        j.invoke(&guard, GuardMode::Recover, 6, hash, [at; 4])
+            .unwrap(),
+        &j.selected(&guard),
+    );
+    assert_eq!(j.selected(&guard).revision, staged.revision + 1);
+    let selected = j.selected(&guard);
+    // Retained conflicts and rollback cannot return the v2 projection.
+    assert!(
+        j.invoke(&guard, GuardMode::Open, 6, [0x55; 32], [at])
+            .is_err()
+    );
+    assert_eq!(j.selected(&guard), selected);
+    assert!(
+        j.invoke(
+            &guard,
+            GuardMode::Open,
+            6,
+            hash,
+            [t(at.seconds - 1, at.nanos)]
+        )
+        .is_err()
+    );
+    assert_eq!(j.selected(&guard), selected);
+    // The unchanged finish check refuses expiry after durable selection. The
+    // committed DATA remains selected and its valid refusal floor is retained.
+    let expiry = t(
+        selected.anchor_time.seconds + TRUST_SECONDS,
+        selected.anchor_time.nanos,
+    );
+    assert_eq!(
+        j.invoke(&guard, GuardMode::Open, 6, hash, [at, at, at, expiry])
+            .unwrap_err()
+            .to_string(),
+        "S07_CLIENT_TRUST_EXPIRED"
+    );
+    let refused = j.selected(&guard);
+    assert!(refused.same_facts(&selected));
+    assert_eq!(refused.time_floor, expiry);
+    assert!(j.invoke(&guard, GuardMode::Open, 6, hash, [at]).is_err());
+    assert_eq!(j.selected(&guard), refused);
+    // Separate test-owned instance preserves corruption rather than repairing it.
+    let corrupt = j.work.join("corrupt-guard");
+    check(
+        j.invoke(&corrupt, GuardMode::Create, 6, hash, [at; 4])
+            .unwrap(),
+        &j.selected(&corrupt),
+    );
+    let path = corrupt.join("selected");
+    let mut bytes = fs::read(&path).unwrap();
+    bytes[0] ^= 1;
+    fs::write(&path, &bytes).unwrap();
+    assert!(j.invoke(&corrupt, GuardMode::Open, 6, hash, []).is_err());
+    assert_eq!(fs::read(&path).unwrap(), bytes);
+    assert_eq!(hashes(&inputs), original);
+    eprintln!(
+        "S10 PASS one-shot + guarded selected/staged reopen, identical staking snapshots; refusal/corrupt state retained at {}",
+        j.work.display()
+    );
+}

@@ -31,6 +31,8 @@ pub enum ClientTrustError {
     FutureAnchor,
     #[error("S07_CLIENT_TRUST_EXPIRED")]
     Expired,
+    #[error("S07_CLIENT_STAKING_PROJECTION_INVALID")]
+    Staking,
     #[error(transparent)]
     Replay(#[from] ReplayError),
     #[error(transparent)]
@@ -239,6 +241,7 @@ pub struct CurrentObservation {
     anchor_time: ConsensusTime,
     evaluated_at: ConsensusTime,
     expires_at: ConsensusTime,
+    staking_authorities: staking_observation::StakingAuthorities,
     #[serde(skip_serializing_if = "Option::is_none")]
     continuity: Option<continuity::ContinuityReceipt>,
 }
@@ -329,10 +332,22 @@ impl ClientTrust {
         Ok(())
     }
     pub fn observe(&mut self, clock: &mut impl ClientClock) -> Result<CurrentObservation> {
+        // Finish the bounded public projection before the existing use-time
+        // sample. A projection failure cannot release a partial observation.
+        let ledger = self.replay.ledger();
+        let staking = ledger.staking().ok_or(ClientTrustError::Staking)?;
+        if !ledger.descriptor().dpos_s07_core()
+            || ledger.descriptor().network_admission_allowed()
+            || staking.config().local_profile != cec_ledger::staking::s07_profile()
+            || staking.config().trust_seconds != TRUST_SECONDS as u64
+        {
+            return Err(ClientTrustError::Context);
+        }
+        let staking_authorities = staking_observation::project(staking, ledger.height())?;
         let now = self.read_clock(clock)?;
         self.anchor.usable(now)?;
         Ok(CurrentObservation {
-            schema: "cec-s07-current-client-observation-v1",
+            schema: "cec-s07-current-client-observation-v2",
             status: "S07_CLIENT_TRUST_VALID_AT_CHECKED_TIME",
             chain_id: self.identity.chain_id.clone(),
             engine_genesis_sha256: hex::encode(self.identity.engine_genesis_sha256),
@@ -348,6 +363,7 @@ impl ClientTrust {
             anchor_time: self.anchor.time,
             evaluated_at: now,
             expires_at: self.anchor.expires,
+            staking_authorities,
             continuity: None,
         })
     }
@@ -452,3 +468,6 @@ pub use guard_store::ClientGuardError;
 #[path = "client_continuity.rs"]
 mod continuity;
 pub use continuity::{GuardMode, guarded_observe};
+
+#[path = "client_staking_observation.rs"]
+mod staking_observation;

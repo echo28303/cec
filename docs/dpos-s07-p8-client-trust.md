@@ -144,9 +144,29 @@ cec-abci-node --s07-client-observe \
 ```
 
 The pin above must name header 8. Successful JSON has schema
-`cec-s07-current-client-observation-v1`, status
+`cec-s07-current-client-observation-v2`, status
 `S07_CLIENT_TRUST_VALID_AT_CHECKED_TIME`, complete chain identity, F state height,
 state hash/root, F+1 anchor height/hash/time, `evaluated_at` and `expires_at`.
+The S10-P1 extension adds exactly one `staking_authorities` object. Its
+`pool_ids` is the complete strictly sorted registered public pool-ID list
+(current admitted bound4096), including pools absent from authority sets.
+`finalized`, `anchor` and `emitted` query the sealed replay's scheduler at F,
+F+1 and F+2. Each snapshot has exactly `queried_height`, `effective_height`,
+`snapshot_id_hex` and `powers`; each power row has exactly `pool_id_hex`,
+`consensus_key_hex` and `power`. All new heights and powers are canonical unsigned
+decimal **strings**; existing outer coordinates retain their types. IDs/keys are
+full32-byte lowercase hex. Actual effective heights and identities are retained,
+including legitimate repeated snapshots. Existing scheduler ordering, unique
+pool/key, nonzero/aggregate power bounds and registered membership are enforced.
+
+Projection finishes before the existing observe clock sample, adds no clock read,
+and refuses the entire observation on a height mismatch, overflow or failed
+lookup. It derives only from the sealed replay, with no owner inventory, claim,
+plan, wallet nullifier association, custody path or recovery material. The F+1
+header authenticates state F; emitted F+2 is its immutable schedule, not evidence
+that block F+2 occurred. Absence proves only non-membership at that cut. No private
+value, redemption eligibility or signing permission follows. Reports v1 and v2
+are DATA and are both refused as independent pins; no report converter exists.
 There is no `latest` assertion or persistent spending permission.
 
 For historical S07 inspection, use `--replay --s07-development` with the same
@@ -163,6 +183,17 @@ expiry and existing native/replay errors. The command needs no wallet secret,
 recovery seed, signing record, database or service socket. Inputs/history remain
 read-only; replay updates only its own in-memory ledger.
 
+## Current S10-P1 verification
+
+The fresh six-block signed offline COMPONENT and actual one-shot/guarded handler
+checks are recorded in `cec-support/reports/CEC-DPoS/S10-P1/SUMMARY.md`.
+They compare complete registered IDs and exact replay snapshots at5/6/7 at F=5
+with fixture pin H6, including the reward-driven emitted change at7. This purpose-
+required S07 fixture retains five-block epochs and scripted one-second blocks;
+no native daemon or global timing change is selected. Scripted time and fixture
+pin origin remain DATA assumptions. Historical P8/P9 binaries, proof/lock pins,
+results and failures are not repinned or relabeled.
+
 ## Verification and remaining integration boundary
 
 The focused checks and actual artifact identities are recorded in
@@ -171,7 +202,7 @@ and CEC state binding are distinct from scripted clock, peer-multiplicity and
 independent-pin-origin COMPONENT assumptions. No five-day wait, new proof/payment,
 validator/provider service or historical campaign is required for this boundary.
 
-Fresh focused result: **4/4 PASS**, comprising three DATA cases and one genuine
+Historical P8 focused result (before the S10-P1 extension): **4/4 PASS**, comprising three DATA cases and one genuine
 retained-history integration through public-material loading and the exact CLI
 handler (30.60 seconds total runtime). It covers F/F+1, expiry at use and during
 renewal, recent-pin recovery, clock/context/refusal cases and unchanged original

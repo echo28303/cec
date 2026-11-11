@@ -128,6 +128,7 @@ fn data_pin_parser_is_bounded_and_does_not_promote_reports_or_trusted_booleans()
     assert_eq!(parse_pin(&valid).unwrap().header_height(), 2);
     for (field, replacement) in [
         ("schema", json!("cec-s07-current-client-observation-v1")),
+        ("schema", json!("cec-s07-current-client-observation-v2")),
         ("header_height", json!(1)),
         ("header_height", json!(u64::MAX)),
         ("header_hash", json!("AB".repeat(32))),
@@ -383,7 +384,7 @@ fn genuine_retained_signed_history_client_trust_and_cli_handler() {
         .observe_s07_with_clock(genesis.clone(), &mut clock)
         .unwrap();
     let value = serde_json::to_value(&observation).unwrap();
-    assert_eq!(value["schema"], "cec-s07-current-client-observation-v1");
+    assert_eq!(value["schema"], "cec-s07-current-client-observation-v2");
     assert_eq!(value["status"], "S07_CLIENT_TRUST_VALID_AT_CHECKED_TIME");
     assert_eq!(value["state_height"], 1);
     assert_eq!(value["anchor_height"], 2);
@@ -693,4 +694,330 @@ fn genuine_retained_signed_history_client_trust_and_cli_handler() {
     assert_eq!(genesis.ledger().state_hash(), initial_hash);
     assert_eq!(manifest(&inputs), before_inputs);
     fs::remove_dir_all(work).unwrap(); // Fresh owned copies only; failures retain diagnostics.
+}
+
+#[path = "s07_fixture.rs"]
+mod s10_signed_fixture;
+
+pub(super) struct S10Fixture {
+    pub work: PathBuf,
+    pub engine: PathBuf,
+    pub blocks: PathBuf,
+    pub helper: PathBuf,
+    pub profile_dir: PathBuf,
+    pub profile: NamProfileFiles,
+    pub engine_sha: Id,
+    pub config: Id,
+    pub identity: ChainIdentity,
+    pub hash6: Id,
+    pub projection: Value,
+    pub now: ConsensusTime,
+}
+
+/// Exactly one fresh current fixture, shared by one-shot and guarded checks.
+/// Four fresh test signing keys; empty user entries and no evidence. Real common
+/// verification/replay at each step; no financial owner/store or native daemon.
+pub(super) fn s10_fixture_and_one_shot() -> S10Fixture {
+    use crate::{
+        genesis::EngineAppState,
+        nam_fixtures::{self as f, financial_handover},
+    };
+    use cec_crypto::NativeCrypto;
+    use ed25519_dalek::SigningKey;
+    use s10_signed_fixture::{BlockRequest, Driver};
+    use std::io::Read;
+
+    let helper = PathBuf::from(std::env::var_os("CEC_S07_OBSERVER").expect("current S07 observer"));
+    let binary =
+        PathBuf::from(std::env::var_os("CEC_S07_FIXTURE_BIN").expect("matched S07 fixture"));
+    let work = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../.local/dpos-s10-p1")
+        .join(format!(
+            "signed-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+    private_dir(&work);
+    let work = work.canonicalize().unwrap();
+    eprintln!("S10 fresh signed COMPONENT {}", work.display());
+    let public = work.join("public");
+    private_dir(&public);
+    let keys: [SigningKey; 4] = std::array::from_fn(|_| {
+        let mut bytes = [0; 32];
+        fs::File::open("/dev/urandom")
+            .unwrap()
+            .read_exact(&mut bytes)
+            .unwrap();
+        let key = SigningKey::from_bytes(&bytes);
+        bytes.fill(0);
+        key
+    });
+    // CEC roster keys are a separate public test domain. Reusing the native
+    // keys here correctly fails descriptor key-separation validation.
+    let owners = std::array::from_fn(|i| {
+        SigningKey::from_bytes(&[91 + i as u8; 32])
+            .verifying_key()
+            .to_bytes()
+    });
+    let artifacts = Arc::new(cec_nam::proof::Artifacts::derive().unwrap());
+    let mut fixture =
+        financial_handover::fixture_with_native_keys(&owners, artifacts.clone(), &keys);
+    let mut descriptor: Value = serde_json::from_slice(&fixture.descriptor).unwrap();
+    descriptor["schema_version"] = json!("cec-network-dpos-s07-core-v1");
+    descriptor["staking"]["local_profile_hex"] =
+        json!(hex::encode(cec_ledger::staking::s07_profile()));
+    descriptor["staking"]["trust_seconds"] = json!(5 * 86400);
+    descriptor["staking"]["evidence_seconds"] = json!(6 * 86400);
+    descriptor["staking"]["unbonding_seconds"] = json!(7 * 86400);
+    fixture.descriptor = f::cj::encode(&descriptor).unwrap();
+    fixture.trust.descriptor = cec_ledger::descriptor_digest(&fixture.descriptor);
+    let unbound = fixture.ledger(&NativeCrypto::new());
+    assert_eq!(unbound.staking().unwrap().config().epoch_blocks(), 5);
+    assert!(unbound.descriptor().dpos_s07_core());
+    assert!(!unbound.descriptor().network_admission_allowed());
+    let app = EngineAppState {
+        network_descriptor: fixture.descriptor.clone(),
+        nam_genesis: fixture.genesis_bytes.clone(),
+        config_hash: unbound.context().config,
+    };
+    let powers = unbound.staking().unwrap().authority_at(1).unwrap();
+    let validators = keys.iter().map(|k| json!({"seed_hex":hex::encode(k.to_bytes()),"power":powers.iter().find(|p|p.consensus==k.verifying_key().to_bytes()).unwrap().power})).collect::<Vec<_>>();
+    let mut driver = Driver::new(&binary, &public);
+    let init = driver.call(json!({"op":"init","chain_id":unbound.chain_id(),"app_state_hex":hex::encode(app.encode().unwrap()),"app_hash_hex":hex::encode(unbound.state_hash()),"validators":validators}));
+    drop(keys);
+    let engine_sha = id(init["genesis_sha256"].as_str().unwrap());
+    let engine = public.join("engine-genesis.json");
+    let blocks = public.join("blocks");
+    let config = unbound.context().config;
+    let genesis = ApplicationGenesis::load_s07_component(
+        &helper,
+        &engine,
+        &blocks,
+        engine_sha,
+        config,
+        artifacts.clone(),
+        &fixture.trust,
+    )
+    .unwrap();
+    let mut order = powers.clone();
+    order.sort_by_key(|p| p.consensus);
+    let mut replay: Option<VerifiedReplay> = None;
+    let mut expected = None;
+    let mut hash6 = [0; 32];
+    for height in 1..=6 {
+        let before = replay.as_ref().map_or(genesis.ledger(), |r| r.ledger());
+        let vector = |h| {
+            let at = before.staking().unwrap().authority_at(h).unwrap();
+            order
+                .iter()
+                .map(|p| {
+                    at.iter()
+                        .find(|a| a.consensus == p.consensus)
+                        .map_or(0, |a| a.power)
+                })
+                .collect::<Vec<_>>()
+        };
+        let current = vector(height);
+        let next = vector(height + 1);
+        let mut request = BlockRequest::new(height, before.state_hash(), &[]);
+        request.current_powers = Some(&current);
+        request.next_powers = Some(&next);
+        let answer = driver.block(request);
+        let verified = if let Some(prior) = &replay {
+            prior
+                .qualification_extend_until(
+                    &genesis,
+                    &helper,
+                    &engine,
+                    &blocks,
+                    height,
+                    Instant::now() + Duration::from_secs(120),
+                )
+                .unwrap()
+        } else {
+            VerifiedReplay::replay_until(
+                &genesis,
+                &helper,
+                &engine,
+                &blocks,
+                height,
+                Instant::now() + Duration::from_secs(120),
+            )
+            .unwrap()
+        };
+        assert_eq!(
+            verified.ledger().block_context().engine_hash,
+            Some(id(answer["block_hash_hex"].as_str().unwrap()))
+        );
+        if height == 5 {
+            expected = Some(verified.ledger().clone());
+        }
+        if height == 6 {
+            hash6 = id(answer["block_hash_hex"].as_str().unwrap());
+        }
+        replay = Some(verified);
+    }
+    driver.finish(); // reaped before any handler/guard invocation
+    let expected = expected.unwrap();
+    let state = expected.staking().unwrap();
+    assert_eq!(state.height(), 5);
+    assert!(state.funded_subsidy_atoms() > 0);
+    assert_eq!(state.funded_fee_atoms(), 0);
+    let snapshot = |h| {
+        let s = state.authority_snapshot(h).unwrap();
+        json!({"queried_height":h.to_string(),"effective_height":s.effective_height.to_string(),"snapshot_id_hex":hex::encode(s.identity),"powers":s.powers.iter().map(|p|json!({"pool_id_hex":hex::encode(p.pool),"consensus_key_hex":hex::encode(p.consensus),"power":p.power.to_string()})).collect::<Vec<_>>()})
+    };
+    let projection = json!({"pool_ids":state.pool_ids().iter().map(hex::encode).collect::<Vec<_>>(),"finalized":snapshot(5),"anchor":snapshot(6),"emitted":snapshot(7)});
+    assert_eq!(
+        state.authority_snapshot(5).unwrap().powers,
+        state.authority_snapshot(6).unwrap().powers
+    );
+    assert_ne!(
+        state.authority_snapshot(6).unwrap().powers,
+        state.authority_snapshot(7).unwrap().powers,
+        "first epoch reward must change the emitted power"
+    );
+    assert!(state.authority_snapshot(8).is_err());
+    assert!(super::staking_observation::project(state, 4).is_err());
+    let profile_dir = work.join("profile");
+    private_dir(&profile_dir);
+    fs::write(
+        profile_dir.join("nam-parameters.bin"),
+        artifacts.parameter_bytes(),
+    )
+    .unwrap();
+    fs::write(
+        profile_dir.join("nam-verifier.bin"),
+        artifacts.verifier_bytes(),
+    )
+    .unwrap();
+    fs::write(
+        profile_dir.join("Cargo.lock"),
+        include_bytes!("../../../Cargo.lock"),
+    )
+    .unwrap();
+    let pins = fixture.trust;
+    fs::write(profile_dir.join("initialization-trust.json"),serde_json::to_vec(&json!({"schema":"cec-nam-initialization-trust-v1","genesis_artifact":hex::encode(pins.genesis.artifact),"proof":hex::encode(pins.genesis.proof),"policy":hex::encode(pins.genesis.policy),"descriptor":hex::encode(pins.descriptor)})).unwrap()).unwrap();
+    let profile = NamProfileFiles::load(&profile_dir).unwrap();
+    let identity = ChainIdentity::from_genesis(&genesis).unwrap();
+    let pin_path = work.join("independent-header.json");
+    let mut arguments = args(
+        &engine,
+        &blocks,
+        &helper,
+        &profile_dir,
+        &pin_path,
+        engine_sha,
+        config,
+    );
+    set_arg(&mut arguments, "--height", "5");
+    let options = NodeOptions::parse(arguments.into_iter()).unwrap();
+    let anchor_time = replay
+        .as_ref()
+        .unwrap()
+        .blocks()
+        .last()
+        .unwrap()
+        .consensus_time
+        .unwrap();
+    let now = time(anchor_time.seconds + 1, anchor_time.nanos);
+    let expiry = time(anchor_time.seconds + TRUST_SECONDS, anchor_time.nanos);
+    fs::write(
+        &pin_path,
+        serde_json::to_vec(&pin_json(&identity, 6, hash6)).unwrap(),
+    )
+    .unwrap();
+    let loaded = options.load_genesis(&profile).unwrap();
+    assert!(options.load_writer(&loaded).is_err());
+    let mut clock = ScriptClock::fixed(now, 3);
+    let report = options
+        .observe_s07_with_clock(loaded.clone(), &mut clock)
+        .unwrap();
+    assert!(clock.0.is_empty());
+    let value = serde_json::to_value(report).unwrap();
+    assert_eq!(value["schema"], "cec-s07-current-client-observation-v2");
+    assert_eq!(value["state_height"], 5); // unchanged numeric outer coordinates
+    assert_eq!(value["anchor_height"], 6);
+    assert_eq!(value["state_hash"], hex::encode(expected.state_hash()));
+    assert_eq!(value["root"], hex::encode(expected.root()));
+    assert_eq!(value["staking_authorities"], projection);
+    assert!(parse_pin(&value).is_err());
+    fs::write(
+        work.join("one-shot.json"),
+        serde_json::to_vec_pretty(&value).unwrap(),
+    )
+    .unwrap();
+    // Actual handler refusals use the same signed history, with no replacement
+    // fixture or reset. Scripted clocks and fixture pin origin remain DATA.
+    for times in [
+        vec![expiry; 3],
+        vec![now, time(now.seconds - 1, now.nanos)],
+        vec![],
+    ] {
+        assert!(
+            options
+                .observe_s07_with_clock(loaded.clone(), &mut ScriptClock::new(times))
+                .is_err()
+        );
+    }
+    for bad_pin in [pin_json(&identity, 6, [0x55; 32]), {
+        let mut p = pin_json(&identity, 6, hash6);
+        p["config_hash"] = json!("66".repeat(32));
+        p
+    }] {
+        fs::write(&pin_path, serde_json::to_vec(&bad_pin).unwrap()).unwrap();
+        assert!(
+            options
+                .observe_s07_with_clock(loaded.clone(), &mut ScriptClock::fixed(now, 3))
+                .is_err()
+        );
+    }
+    fs::write(
+        &pin_path,
+        serde_json::to_vec(&pin_json(&identity, 6, hash6)).unwrap(),
+    )
+    .unwrap();
+    // Modified transport is a separate disposable copy; preserve original bytes.
+    let modified = work.join("modified-blocks");
+    copy_blocks(&blocks, &modified);
+    let path = modified.join("commit-6.json");
+    let mut commit: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    let sig = commit
+        .pointer_mut("/signed_header/commit/signatures/0/signature")
+        .unwrap();
+    let text = sig.as_str().unwrap();
+    let mut changed = text.as_bytes().to_vec();
+    changed[0] = if changed[0] == b'A' { b'B' } else { b'A' };
+    *sig = json!(String::from_utf8(changed).unwrap());
+    fs::write(&path, serde_json::to_vec(&commit).unwrap()).unwrap();
+    assert!(
+        ClientTrust::bootstrap(
+            &loaded,
+            &helper,
+            &engine,
+            &modified,
+            IndependentHeaderPin::load(&pin_path).unwrap(),
+            &mut ScriptClock::fixed(now, 2),
+            Instant::now() + Duration::from_secs(120)
+        )
+        .is_err()
+    );
+    fs::write(work.join("provenance.json"),serde_json::to_vec_pretty(&json!({"cargo_lock_sha256":hex::encode(sha(include_bytes!("../../../Cargo.lock"))),"proof":hex::encode(artifacts.identity()),"descriptor":hex::encode(pins.descriptor),"profile":hex::encode(cec_ledger::staking::s07_profile()),"observer_sha256":hex::encode(sha(&fs::read(&helper).unwrap())),"fixture_sha256":hex::encode(sha(&fs::read(&binary).unwrap())),"header6":hex::encode(hash6),"blocks":6,"epoch_blocks":5,"block_seconds":1,"scope":"signed offline COMPONENT; scripted time and fixture pin origin DATA"})).unwrap()).unwrap();
+    S10Fixture {
+        work,
+        engine,
+        blocks,
+        helper,
+        profile_dir,
+        profile,
+        engine_sha,
+        config,
+        identity,
+        hash6,
+        projection,
+        now,
+    }
 }

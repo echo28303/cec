@@ -1,8 +1,57 @@
 # DPoS S10 entry: public staking authorities at the checked observation cut
 
-**Exactly one selected work order: S10-P1. Construction only; execution NOT_RUN
-in S09-P2.** Start in a **NEW S10 Codex session**, only after a subsequent owner
+**Exactly one selected work order: S10-P1. Execution was NOT_RUN in S09-P2;
+the subsequently authorized implementation is described below.** Start in a **NEW S10 Codex session**, only after a subsequent owner
 instruction. This is DPoS S10, not W04/W05's separate portability S10.
+
+## S10-P1 implementation (2026-11-11)
+
+The subsequent owner instruction activated this single work order. The existing
+one-shot and guarded handlers now produce `cec-s07-current-client-observation-v2`
+with `staking_authorities` from the sealed replay. The pin and continuity-record
+formats are unchanged. The detailed schema and trust requirements below remain
+the contract; the construction/NOT_RUN statements describe S09-P2's dated scope,
+not the later implementation result. Current checks, exact build provenance,
+review and limitations are recorded in
+`cec-support/reports/CEC-DPoS/S10-P1/SUMMARY.md`.
+
+The focused current fixture is
+`client_trust::continuity::tests::genuine_s10_six_block_one_shot_and_guarded_staking_snapshots`.
+One six-block fixture feeds actual one-shot and guarded handlers; common replay
+independently supplies full expected snapshots at5/6/7 and the first reward-driven
+power change at7. No historical P8/P9 artifact is repinned. Use the current matched
+`CEC_S07_OBSERVER` and `CEC_S07_FIXTURE_BIN`, selected from the isolated build:
+
+```sh
+python3 scripts/abci-observer-build.py --isolated --s07-evidence \
+  --candidate-lock .local/NEW/observer-lock.json \
+  --shared-build-root /media/echo/WD4TB1/privacy_coin/cec \
+  --test-filter '^TestS2ConsensusTimeSignedNanosFullSuffix$'
+```
+
+Create the fresh `.local/NEW` parent first; keep the emitted observer/fixture
+paths and source hashes together. A candidate build is not automatically the
+admitted verifier: its observer SHA256 must equal the S07 lock compiled into
+`cec-ledger` (`artifacts/abci-observer-s07-evidence-lock.json`). Later S08 Go
+source may produce a different candidate; do not update the S07 pin merely to
+run this test. S10-P1 reuses the exact admitted S07 pair from the P12 build,
+verifying every source hash against source
+`3d3cef0beda6c6c63e4371ffeacd07f62d7b9849` and both executable hashes against its
+retained lock/provenance. Fresh current Rust genesis/proof/lock replay establishes
+compatibility; no old signed history or P8/P9 pin is repinned.
+
+Rust checks use release/locked/offline,
+`pndr-local-network-candidate,local-fault-tests`, `CARGO_BUILD_JOBS=16` and
+`cargo test -j 16` before `--`. Worktree builds needing bindgen use the actual
+installed compiler and library separately: on this workstation
+`CLANG_PATH=/media/echo/WD4TB1/privacy_coin/cec/.local/toolchains/clang18/usr/bin/clang-18`
+and `LIBCLANG_PATH=/usr/lib/llvm-18/lib`. Reuse a compatible Cargo target; build
+only changed roles. No provider or wallet campaign is required.
+
+Simplification: one current report producer and the existing scheduler validation;
+no v1 fallback, converter, copied economic calculation, service, durable index or
+private-wallet path. Only obsolete live v1 assertions were updated. No protocol
+or recovery path is removed. S10-P2 and S11 remain unselected.
 
 ## Outcome and demonstrated gap
 
