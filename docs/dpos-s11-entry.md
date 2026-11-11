@@ -1,4 +1,4 @@
-# DPoS S11: offline authenticated genesis audits
+# DPoS S11: authenticated audits and closed service entry
 
 **S11-P1 implements this offline audit contract.** The owner selected its
 implementation in a new S11 session after S10-P3 construction. The
@@ -6,7 +6,17 @@ implementation in a new S11 session after S10-P3 construction. The
 construction-only NOT_RUN scope. This command grants no public-network or signer
 activation. The subsequent owner instruction selects the separate
 [S11-P2 native-genesis consumer](#s11-p2-closed-native-genesis-audit) below.
-Stop before S11-P3 or S12.
+
+Current map (2026-11-11): P1 is raw-NAM library evidence; P2 adds actual-node
+native-genesis audit evidence, including its preserved first assertion FAIL and
+corrected same-fixture PASS. S08's operational service ran through its fixture;
+ordinary CLI service startup/reopen remains NOT_RUN. The
+[S11-P3 local service-entry contract](dpos-s11-local-service-entry.md) settles one
+explicit prospective route, original-identity create/open rules, local resources
+and exactly one bounded S11-P4 work order. P3 is documentation/source-inventory
+and construction only; implementation requires a subsequent instruction. Neither
+the audits nor this construction qualify whole S11 or select S12.
+The dated P2 execution stopped before P3/S12. Current P3 stops before P4/S12.
 
 ## Outcome, source and ownership
 
@@ -384,4 +394,4 @@ this initial native-binding evidence; OPEN-23 policy remains separate.
 OPEN-10/20/21 remain open, L01 observation-only, Z1/Z2 UNRESOLVED, jail/unjail and
 Treasury payout disabled. Whole S07–S11/testnet remain unqualified. No native
 network, signed replay, provider/wallet campaign, main merge or public activation
-is selected. Stop before S11-P3/S12.
+is selected. P2's dated stop boundary was before S11-P3/S12.
