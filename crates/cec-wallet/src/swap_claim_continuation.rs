@@ -285,6 +285,8 @@ pub(crate) const S08_PROTECTED_PIN: &str = "swap-s08-protected-claim-continuatio
 pub(crate) const S08_PROTECTED_CLOCK: &str = "s08-protected-claim-started.json";
 pub(crate) const S08_PROTECTED_QUERY: &str = "s08-protected-claim-query.json";
 pub(crate) const S08_HANDOVER_TIME_PIN: &str = "swap-s08-protected-claim-handover-time.json";
+pub(crate) const S08_HANDOVER_TIME_STARTUP_CLOCK: &str =
+    "s08-protected-claim-handover-time-startup-started.json";
 pub(crate) const S08_HANDOVER_TIME_CLOCK: &str = "s08-protected-claim-handover-time-started.json";
 pub(crate) const S08_HANDOVER_TIME_QUERY: &str = "s08-protected-claim-handover-time-query.json";
 pub(crate) const S08_HANDOVER_PIN: &str = "swap-s08-protected-claim-handover.json";
@@ -322,6 +324,7 @@ pub(crate) struct ProtectedS08 {
     release_execution: bool,
     handover: bool,
     handover_time: bool,
+    time_startup: bool,
 }
 
 pub(crate) enum OriginalContinuation {
@@ -421,10 +424,14 @@ impl ProtectedS08 {
         .map_err(|_| WalletError::Artifact)?;
         let release_execution =
             release && selected.clock.path == root.join(S08_RELEASE_EXECUTION_CLOCK);
+        let time_startup =
+            handover_time && selected.clock.path == root.join(S08_HANDOVER_TIME_STARTUP_CLOCK);
         require(
             selected.schema == S08_PROTECTED_PIN_SCHEMA
                 && selected.clock.path
-                    == root.join(if handover_time {
+                    == root.join(if time_startup {
+                        S08_HANDOVER_TIME_STARTUP_CLOCK
+                    } else if handover_time {
                         S08_HANDOVER_TIME_CLOCK
                     } else if handover {
                         S08_HANDOVER_CLOCK
@@ -454,7 +461,8 @@ impl ProtectedS08 {
         require(
             (clock["release_execution_successor"] == true) == release_execution
                 && (clock["handover_successor"] == true) == handover
-                && (clock["handover_time_amendment"] == true) == handover_time,
+                && (clock["handover_time_amendment"] == true) == handover_time
+                && (clock["handover_time_startup_execution"] == true) == time_startup,
         )?;
         let deadline = original_deadline(
             clock["action_deadline_monotonic_ns"]
@@ -473,6 +481,7 @@ impl ProtectedS08 {
             release_execution,
             handover,
             handover_time,
+            time_startup,
         })
     }
 
@@ -493,6 +502,7 @@ impl ProtectedS08 {
                 && (clock["release_execution_successor"] == true) == self.release_execution
                 && (clock["handover_successor"] == true) == self.handover
                 && (clock["handover_time_amendment"] == true) == self.handover_time
+                && (clock["handover_time_startup_execution"] == true) == self.time_startup
                 && clock["expected"]["command_id_hex"] == S08_COMMAND
                 && clock["expected"]["native_command_hex"] == S08_NATIVE
                 && clock["expected"]["trade_id_hex"] == S08_TRADE
@@ -577,6 +587,7 @@ impl ProtectedS08 {
                 && (query["release_execution_successor"] == true) == self.release_execution
                 && (query["handover_successor"] == true) == self.handover
                 && (query["handover_time_amendment"] == true) == self.handover_time
+                && (query["handover_time_startup_execution"] == true) == self.time_startup
                 && query["original_command_id"] == S08_COMMAND
                 && query["native_command_hex"] == S08_NATIVE
                 && query["trade_id_hex"] == S08_TRADE
@@ -1962,11 +1973,27 @@ mod tests {
             release_execution: false,
             handover: true,
             handover_time: true,
+            time_startup: false,
         };
         checked.check_clock(&grant).unwrap();
         later.supplement = grant.supplement;
         assert!(completion_clock_interval_matches(&clock, &later, true));
         assert!(checked.check_clock(&later).is_err()); // Not started yet.
+        let mut startup_clock = clock.clone();
+        startup_clock["handover_time_startup_execution"] = serde_json::json!(true);
+        let raw = serde_json::to_vec(&startup_clock).unwrap();
+        let startup_path = path.join("startup-inner-clock.json");
+        consume_marker(&startup_path, &raw).unwrap();
+        let mut startup_grant = grant.clone();
+        startup_grant.supplement = full_id(&digest(&raw)).unwrap();
+        checked.selected.clock = PinnedFile {
+            path: startup_path,
+            sha256_hex: digest(&raw),
+        };
+        assert!(checked.check_clock(&startup_grant).is_err());
+        checked.time_startup = true;
+        checked.check_clock(&startup_grant).unwrap();
+        checked.time_startup = false;
         let mut expired = grant.clone();
         expired.started_monotonic_ns = mono - 2_000_000_000;
         expired.action_deadline_monotonic_ns = mono - 1_000_000_000;

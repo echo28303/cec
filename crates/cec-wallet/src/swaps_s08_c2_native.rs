@@ -351,6 +351,7 @@ impl Run {
         let release = protected_release_selected(&self.root);
         let handover = protected_handover_selected(&self.root);
         let handover_time = protected_handover_time_selected(&self.root);
+        let time_startup = protected_handover_time_startup_selected(&self.root);
         let execution = protected_release_execution_selected(&self.root);
         if execution || handover {
             use crate::pndr_owner_backend::claim_continuation::{
@@ -458,6 +459,14 @@ impl Run {
             frames,
             binding_digests: digests,
         } = data;
+        if time_startup {
+            need(
+                selected_handover
+                    .as_ref()
+                    .is_some_and(|row| row.unused_time_predecessor.is_none()),
+                "S08_TIME_STARTUP_UNUSED_AMENDMENT_REQUIRED",
+            )?;
+        }
         let grant = &child.consumed.grant;
         let consumed_digest = hex::encode(ck(grant.digest(), "S08_RETAINED_GRANT_DIGEST")?);
         need(
@@ -805,6 +814,9 @@ impl Run {
         drop(owner);
         let name = if protected {
             report["schema"] = json!("cec-swaps-s08-protected-claim-query-v1");
+            if time_startup {
+                report["handover_time_startup_execution"] = json!(true);
+            }
             if handover_time {
                 report["handover_time_amendment"] = json!(true);
             }
