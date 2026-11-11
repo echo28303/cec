@@ -7,6 +7,9 @@ fallback, feature flag, alternate executable or silent state conversion.
 
 ## S10 companion opening record
 
+S11 adds [native caller composition](wallet-keys/GUI-HANDOFF.md) without changing
+these bytes, Cargo.lock, historical proof identities or saved recovery formats.
+
 The Linux complete recovery set adds a distinct `CECS10CO` envelope, version 1.
 Existing FullWallet, `CECPHW01`, `CECS09LC` and local `CECHW001` bytes retain
 their meanings. The new file is at most 4096 bytes and contains only a canonical

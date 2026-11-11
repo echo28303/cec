@@ -105,11 +105,18 @@ Updating this repository does not update ChatGPT project settings.
 
 ## Protected owner fixture (W04/W05 S01B)
 
-S10 Linux has a fresh `scripts/wallet-w04-w05-s10.py` admission. Its minimum
-two-block signed history still authenticates 12000 ms and five-block epochs;
-the genuine owner path restores, Starts, quotes and cold reopens without a new
-payment or validator campaign. Preserve historical S09 R1/R2 and S08 R5 guards.
-Windows/macOS are deferred by owner direction, not inferred from Linux results.
+S11 independent integration uses an external normal-library construction example
+and focused nonphysical checks; see [GUI-HANDOFF](wallet-keys/GUI-HANDOFF.md).
+It starts no services/chain and does not run the S10 journey, receipt audit or
+saved-boundary continuations. Physical Linux lifecycle, Windows/macOS and the
+remaining S10 native qualification are deferred by the owner.
+
+The S10 procedures below are historical selections, not currently eligible
+commands or renewed authority. `scripts/wallet-w04-w05-s10.py` selected a minimum
+two-block signed history authenticating 12000 ms and five-block epochs. Its
+intended path included Restore, Start, quote and cold reopen without a new payment
+or validator campaign. Actual completion stopped after Restore/FENCE and Start;
+quote/healthy close/financial cold reopen are NOT_RUN. Preserve S09 R1/R2 and S08 R5.
 
 Before the physical run, compile the changed wallet and source-including worker
 roles with 16 jobs, publish immutable artifacts with their consumed source,

@@ -79,6 +79,11 @@ impl NativeDesktopLifecycle {
     pub fn subscribe_session(lifecycle: NativeLifecycle) -> Result<Self> {
         Self::start(Sink::Session(lifecycle))
     }
+    /// Catalog and original-master openings share this route through their
+    /// exact subsequent opaque stages. Attach before the first prompt.
+    pub fn subscribe_catalog(lifecycle: crate::native_catalog::CatalogLifecycle) -> Result<Self> {
+        Self::start(Sink::Catalog(lifecycle))
+    }
     /// Trusted recovered-owner host seam. Retain this handle alongside the exact
     /// authority through restore and cold-open session handoffs. The host still
     /// conceals its UI and services owned-worker cleanup after revocation.

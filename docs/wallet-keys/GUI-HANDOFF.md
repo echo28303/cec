@@ -1,118 +1,160 @@
-# W03 GUI backend handoff
+# W03–W05 GUI backend handoff
 
-S10 adds the Linux complete-set and destination-hardware previews described in
-[Catalog continuity](CATALOG-CONTINUITY.md#s10-complete-linux-hardware-recovery-set).
-The native host must register lifecycle before prompts. The selected Linux
-adapter authenticates logind and XFCE screensaver signals and revokes openings,
-Catalog and recovered-owner authority before cleanup. A source-denied child
-receives only a bounded, inherited anonymous revocation pipe from the pinned
-native host; lost relay/EOF revokes too. Resume/unlock never reauthenticates,
-minimize/app switch do not lock, and default timers remain off. App/last-window
-close still uses the trusted native lifecycle callback.
+This is the maintained caller contract for the current wallet backend. An external
+trusted Rust host uses `native_session::NativeWallet`, `native_catalog::NativeCatalog`
+and their specific opaque sharing/recovered-master adapters. The renderer requests
+choices and displays reviewed projections; the host owns independent trust,
+credentials, exact approval, sessions, lifecycle, sensitive files and native handles.
+The selected existing owner actor remains the sole financial engine.
 
-Actual OS-event delivery and physical factor outcomes are reported separately
-from policy tests. Windows/macOS implementation and qualification are deferred
-by owner direction; no new graphical wallet or cross-desktop support is claimed.
+S11 adds the missing normal-build composition. It does not add a graphical wallet,
+HTTP/Tauri/JSON command layer or arbitrary runtime admission. The ordinary library
+consumer is [native_backend_handoff.rs](../../crates/cec-wallet/examples/native_backend_handoff.rs),
+with a focused password/custody check in [native_host.rs](../../crates/cec-wallet/tests/native_host.rs); S08–S10
+ignored journey/peer selectors remain development fixtures, not application APIs.
+See the [S11 report](https://github.com/echo28303/cec-support/blob/codex/wallet-w04-w05/reports/CEC-W04-W05/S11/SUMMARY.md)
+for the actual new checks. Construction checks establish callable types, ownership
+and gates only. Newly composed hardware, provider/FENCE and financial branches
+remain construction-only; historical native evidence retains its original scope.
+Overall W04/W05 and all-platform integrated closure remain **PARTIAL**.
 
-The [S09 Catalog and original-master boundary](CATALOG-CONTINUITY.md) extends
-the Linux native backend with authenticated Catalog coordination and protected
-adoption. Historical low-level checkpoint/import and W03 selection APIs below
-retain their stated limits. Package validation, current metadata, financial
-recovery and explicit recovered Start remain separate gates.
+Authoritative details stay in the [authority inventory](README.md#current-authority-inventory),
+[derivation](DERIVATION.md), [accounts](ACCOUNTS.md), [local custody](LOCAL-CUSTODY.md),
+[Catalog continuity](CATALOG-CONTINUITY.md), [recovery package](RECOVERY-PACKAGE.md),
+[selected sharing](SELECTED-ACCOUNT-SHARING.md), [restore](RESTORE.md),
+[account view](ACCOUNT-VIEW.md), [observation](OBSERVATION.md),
+[replacement](REPLACEMENT.md) and [current format registry](../current-data-formats.md).
+Those contracts own byte encodings and recovery dependencies; this handoff does not
+introduce a migration, fallback reader or replacement format.
 
-S09 development integration, reviewed 2026-11-08 against source
-`d188c9760db4cc6b5842d8acea22d00963b9e940` and support
-`0e7a43070b7642e08412ec2ea4ce107de3f30b92`. This is a caller contract for the
-existing backend, not a GUI implementation, permanent enrollment freeze or
-consumer-wallet qualification. The [authority inventory](README.md#current-authority-inventory)
-and linked format contracts remain authoritative for their detailed encodings.
+## Native ownership, methods and lifecycle
 
-The trusted coordinator selects one account. The existing owner actor retains
-financial mutation, reservations, proofs, durable intent/outbox and recovery
-guards. A UI mode (Simple/Advanced/Expert), catalog row, imported package, displayed
-balance or cached response confers no authority. W03 supplies no second financial
-engine, generic wallet facade, Tauri command or HTTP/JSON bridge for its libraries.
+The table notation **L** means Linux + `wallet-accounts-candidate`, which includes
+`pndr-send-candidate`; **N** additionally requires `pndr-local-network-candidate`.
+See the actual [features](../../crates/cec-wallet/Cargo.toml) and
+[module gates](../../crates/cec-wallet/src/lib.rs). Public Rust methods below are
+native APIs, never renderer endpoints. Unless specified otherwise they return
+`cec_wallet::Result<T>` / `WalletError`. Client errors are `ClientError`; Catalog,
+view and observer libraries retain their own error types.
+These are declaration gates. The selected S11 consumer build enables both wallet
+accounts and local-network candidates; smaller test-harness feature combinations
+have inherited compilation gaps and are not qualified by this handoff.
 
-W04/W05 S01A/S01B adds trusted Rust [local custody](LOCAL-CUSTODY.md): real
-password OR slots, explicit unprotected mode, exact transitions, selected
-financial initialization, original recovery, service protection and protected
-owner/storage consumers. `initialize` remains pre-recovery;
-`enroll → protect → save_recovery` reaches checked material before `start`.
-`SelectedOwner` contains only selected account authority. Actual same-account
-restore and password reopening retain original signed authority and guards.
-S02 now supplies the native unlock/action boundary described in
-[LOCAL-CUSTODY](LOCAL-CUSTODY.md#s02-native-interaction-and-exact-actions); no visual
-GUI or ordinary secret getter is added. Runtime and recovery evidence remain scoped to the selected
-local fixture in the S01B support summary.
+| Public surface and implementation | Gate | Independent host input | Capability and effects | Admission, lifecycle and continuation |
+| --- | --- | --- | --- | --- |
+| `NativeWallet::begin_open`; `NativeOpening::{open,open_methods,open_recovery,open_recovered}` in [native_session_open](../../crates/cec-wallet/src/native_session_open.rs) | L | Exact private directory/vault identity; selected account, setup request/environment where required; current password or explicit unprotected credential | Opening, then opaque wallet/session. Method-only and inactive recovery openings have narrower scope than selected financial custody. | Register `OpeningLifecycle` before prompting. Consuming opening authenticates and publishes atomically against revocation. No raw selected-owner construction. |
+| `NativeOpening::{create_hardware,initialize_hardware,open_hardware,open_methods_hardware,open_recovery_hardware,open_recovered_hardware}` and corresponding passkey methods | L | Explicit supported method/slot, independent account/context and native provider selection | Native-owned factor operation and opaque wallet/session; actual saved readback where the operation requires it | Use backend-owned ceremonies; no renderer-supplied factor result. Interrupted method/create APIs resume the exact saved descriptor/candidate/generation with their own fresh admission. |
+| `NativeWallet::{preview_command,approve,runtime_client,start}` in [native_session](../../crates/cec-wallet/src/native_session.rs) | L; selected runtime can require N | Exact selected configuration, command/quote and original client socket/state | One-use `ActionPreview` / `WireAuthorization`, managed client and explicit owner start | Ordinary exact consent uses the live session. It does not impose an extra arbitrary factor ceremony. Changed terms/context/command cannot reuse a grant. |
+| `NativeWallet::{preview_method,change_method,resume_method,authorize_sensitive,confirm_unprotected_sensitive}`; native hardware/passkey variants | L | Exact method mutation, current local credential, selected slot/context | Opaque preview/grant; durable exact method candidate/selection | Sensitive actions require their exact fresh CURRENT admission. Authenticated internal CURRENT successors may preserve the original live session and retire old grants; no blind refresh. Stale/foreign transitions and revocation refuse. |
+| `NativeWallet::{prepare_public_history_repair,repair_public_history}` in [native_session_repair](../../crates/cec-wallet/src/native_session_repair.rs) | L | Selected verified reconstructible public history and exact repair intent | `PublicHistoryRepairPlan` and actual repair outcome | Exact fresh sensitive admission; missing private factors, disagreement or uncertain money cannot become automatic repair/reset. |
+| `NativeWallet::{lifecycle_handle,lifecycle,interaction_status,finish_pending_cleanup,lock,close}` | L | Native event/window ownership and selected cleanup owner | Immediate interaction revocation plus explicit stop/join status | Conceal projections before waiting for cleanup. Retain the handle through pending cleanup; abrupt process termination is not healthy close. |
+| `NativeDesktopLifecycle::{subscribe_opening,subscribe_session,subscribe_catalog}` in [native_desktop_lifecycle](../../crates/cec-wallet/src/native_desktop_lifecycle.rs) | L; selected logind/XFCE dependencies | Original opening/session/Catalog lifecycle handle; authenticated native OS services | Owned subscription; startup/drop and observed event routes have separate meanings | Attach before the first prompt and retain through all opaque stages. App/last-window close still needs host notifications. Raw authority subscription stays crate-private. |
 
-## Callable surfaces and build boundaries
+Supported local methods are independent **password OR passkey OR security key**;
+password fallback is optional. Password bytes must be nonempty and at most 1024
+bytes; short passwords are supported, with no invented minimum-strength gate.
+Explicit unprotected mode has no authentication-based locking claim and never
+becomes a fallback after protected authentication fails. Unsupported methods,
+missing providers and wrong scope refuse truthfully. Local/package enrollment
+are separate choices; removing a local slot neither removes a device credential
+nor revokes a copied vault/package.
 
-The names below are actual Rust methods/types, not proposed transport endpoints.
-Unless noted, wallet methods return `cec_wallet::Result<T>` (`WalletError`).
-Client methods use `runtime_client::Result<T>` (`ClientError`); catalog methods
-use `cec_wallet_catalog::Result<T>` (`cec_wallet_catalog::Error`). Consumer viewing
-and observation retain their module-specific errors.
+The USB route uses the recorded development RP `cec-wallet-local.dev.invalid`,
+non-discoverable ES256, hmac-secret, USB HID, touch and existing Client PIN policy.
+PIN entry belongs only to hidden native UI. Do not automatically retry PINs or
+uncertain enrollment. The Chrome/GPM route uses the owned broker, disposable
+`localhost` RP and one retained exact loopback origin per ceremony; encrypted PRF
+output goes directly to Rust. It is not an exclusive production RP or evidence of
+offline GPM. See the [factor contract](LOCAL-CUSTODY.md#s03-native-local-security-key)
+and [passkey contract](LOCAL-CUSTODY.md#s04-development-passkey-boundary).
 
-| Surface | Availability and entrypoints | Required selection and result |
-| --- | --- | --- |
-| Derivation | Standalone `cec-wallet-keys`; [library](../../crates/cec-wallet-keys/src/lib.rs), [contract](DERIVATION.md). `RootSecret::derive_nam_account_seed(DerivationPath) -> NamAccountSeed`; leaf `borrow_for_nam() -> &[u8; 32]`. | Trusted high-entropy `[u8; 32]` root; `DevV1`, namespace `[u8; 32]`, account `u32`, `FinancialSeed`. No RNG, storage, CLI or network namespace assignment in this crate. |
-| Private catalog | Linux local filesystem; standalone `cec-wallet-catalog`. [Catalog](../../crates/cec-wallet-catalog/src/store.rs) `create_new/open`, `execute(&Command) -> Result<Receipt>`, `identity/accounts/lookup_request/coverage`, `checkpoint`. | Independent `StorageKey`, expected `Scope`, optional independent `Expectation` floor and private path. `Command` binds scope, request ID, expected generation and [Action](../../crates/cec-wallet-catalog/src/model.rs). No financial authority or backend opening. |
-| Selected setup and startup | Linux + `wallet-accounts-candidate` (includes `pndr-send-candidate`); [AllocatedAccount](../../crates/cec-wallet/src/wallet_accounts.rs), [setup contract](ACCOUNTS.md). `authenticate`, `create`, `query`, `protect`, `reconcile_dependencies`, `start`. Library only. | Live Catalog + root + exact original allocation receipt/path produce a leaf-only handle. Setup additionally needs `AccountBinding`, exact `CreateWallet`, `SetupEnvironment` and service settings. Returns `SetupStatus`, `ProtectedEnrollment`, or `OwnerRuntimeHandle`; ordinary unselected startup refuses derived/restored bindings. |
-| Ordinary receiving/payment | Existing Unix IPC and [RuntimeClient](../../crates/cec-wallet/src/runtime_client.rs); contact operations require `pndr-send-candidate`. [pndr_api](../../crates/cec-wallet/src/pndr_api.rs), [owner API](../../crates/cec-wallet/PNDR-OWNER-API.md). | Already admitted selected owner, original client state/socket, checked contact history, exact context/asset/quote and separate approval. Typed `pndr_api::Response` or `RuntimeResponse`; no W03-specific send engine. |
-| Fixed disclosures | `pndr-send-candidate` owner IPC/client and CLI; portable `cec-disclosure` receipt/control/snapshot/grant verification. [Contract](../disclosure/CONTRACT.md). | Exact selector, preview approval, challenge, mode, independent genesis/history and original cut. Sensitive explicit disclosure, not a reusable account credential or ordinary status. |
-| Reusable account view | Owner `account_view::{preview,export}`: Linux + `wallet-accounts-candidate`. Consumer [account_view](../../crates/cec-disclosure/src/account_view.rs), `Observer`, `ObservationCache`: Linux; no W03 Cargo gate in `cec-disclosure`. | Original account/setup/service association, approved recipient/content and pinned helpers; `Preview`, protected bytes, `ValidatedAccountView`. Independent observer additionally supplies trusted provider mapping, signed histories and separate cache key. See [package](ACCOUNT-VIEW.md) and [observation](OBSERVATION.md). |
-| Protected recovery | Linux + `wallet-accounts-candidate`; [wallet_recovery_package](../../crates/cec-wallet/src/wallet_recovery_package.rs) and [selected restore](../../crates/cec-wallet/src/wallet_recovery_package/restore.rs). Library only. | Root/catalog/key and original selected factors, independent expectations, approved recipient/content and pinned checker. Inactive `ValidatedRecoveryPackage`; explicit account selection/guarded restore returns `RestoredAccount`. See [package](RECOVERY-PACKAGE.md) and [restore](RESTORE.md). |
-| Exposure response | Same Linux/W03 gate; [wallet_replacement](../../crates/cec-wallet/src/wallet_replacement.rs), [contract](REPLACEMENT.md). Library only. | Authenticated source, declared exposure/namespaces/obligations, protected parent or independent new root, setup and checked saved factors. Preparation/readiness, separate `ApprovedPayment`, exact retained operation, then partial `Progress`. |
-| Staking / swaps | `TypedRuntimeCommand::Staking`: `pndr-local-network-candidate`; `Swap`: `pndr-send-candidate`. [DPoS](../../crates/cec-wallet/src/dpos_owner.rs), [swaps](../../crates/cec-wallet/src/swap_owner.rs). | Actual owner additionally requires DposS06Local/configured staking context or SwapsS04Local descriptor; Claim requires `native_only_test: true`. These are typed, development-scoped positions and operations, not ordinary liquid notes or general GUI activation. |
+Default idle/absolute timers are `None`. Minimize and application switch do not
+lock; unlock/wake do not authenticate. Manual lock, native lock/session/power
+revocation and last-window close invalidate interaction before cleanup. Pending
+prompts or successful late workers cannot revive a revoked generation. A local
+method failure preserves only other still-valid sessions/alternatives; a later
+lock always wins. The selected Linux subscription has actual startup/drop
+evidence, while successful physical lock/sleep delivery remains deferred.
+Windows/macOS and other desktop adapters are not qualified by Linux source.
+The source-denied route's inherited anonymous lifecycle pipe is native-launcher
+bound; EOF/loss revokes and does not authorize replacement processes.
 
-See the actual [Cargo features](../../crates/cec-wallet/Cargo.toml) and
-[module gates](../../crates/cec-wallet/src/lib.rs). A local-network feature does
-not admit arbitrary roots, identities or profiles. Portable bytes and vectors
-do not establish Windows/macOS runtime or transport support. Native W03 helpers
-such as `wallet_w03_s07_adapter.rs` are closed development fixtures, not public
-GUI methods. No new launch root or runtime admission is supplied by this document.
+## Selected sharing and current writer readiness
 
-### Catalog and account composition
+Sharing preserves the receiving wallet's own root/private accounts. Root-free
+spending imports and bounded original viewing scope remain inactive until their
+separate required admission. A viewing import never upgrades to spending. Detailed
+carrier and factor rules are in [selected sharing](SELECTED-ACCOUNT-SHARING.md).
 
-`Scope { wallet_id: [u8;32], root_ref: [u8;32] }` is private metadata, not a root
-fingerprint or proof of custody. `Expectation` carries scope, generation `u64`
-and digest. `Action` supports `Allocate`, `Rename`, `SetArchived`,
-`DeclareDependencies`, `DeclareBackend`. Archiving is reversible; no removal or
-index-reuse action exists. Backend references and dependency IDs are opaque,
-not filesystem paths, credentials or authority to retire old material.
+| Public surface and implementation | Gate | Independent host input | Capability and effects | Admission, lifecycle and continuation |
+| --- | --- | --- | --- | --- |
+| `NativeWallet::{selected_spending_preview,export_selected_spending}` in [native_session_selected_spending](../../crates/cec-wallet/src/native_session_selected_spending.rs) | L | Selected original account/request, recipient and native destination binding, checked factors, retention floor and private saved path | `SelectedSpendingAction`, bounded factor inventory and encrypted root-free selected file | Display exact scope/recipient/destination; fresh CURRENT export consumes the exact sensitive action. No source root/Catalog is transferred. |
+| `ProtectedSetup::{import_spending_saved,import_viewing_saved,reopen_imported_spending,reopen_imported_viewing}` | L | Receiver credential/custody, exact independent approval/identity/authority digest, saved carrier and pinned checkers/helpers | `ImportedSpending` / `ImportedViewing`, original receipt and inactive status | Match independent expected context; successful decryption/import does not confer writer authority. Retained uncertain imports reconcile their original candidate. |
+| `NativeWallet::{create_exchange_request,preview_exchange_export,confirm_exchange_export,export_exchange,preview_exchange_import,confirm_exchange_import,import_exchange}` in [native_session_exchange](../../crates/cec-wallet/src/native_session_exchange.rs) | L | Direct intended-peer QR1/QR2 scans, one `ExchangeKind`, native source/destination and pinned checkers | Pairing request/confirmation, exact preview and `ExchangeResult`/receipt; local inactive acceptance | Trusted host owns display/scanner. Carrier-supplied QR or a renderer match flag cannot authorize the peer. Saved export is not delivery. Exact resend/reconcile/reopen/resume methods preserve original identity and CURRENT. |
+| `NativeWallet::{shared_writer_source,shared_writer_import}` in [native_shared_host](../../crates/cec-wallet/src/native_shared_host.rs) | N | Source current credential/request/checker, or receiver `ProtectedSetup` plus credential and independent spending expectation/checker | Opaque `SharedWriterEndpoint`; no leaf, factor or record-key getter | Source capture is bound to the selected live scope and CURRENT generation. Imported endpoint must match the wallet's method-only session/custody. |
+| `SharedWriterRelationship::{pair,reopen}`; `NativeWallet::{preview_shared_enrollment,enroll_shared_relationship}` | N | Both authenticated endpoints and independent coordinator verification key; each side's exact sensitive grant | Opaque relationship; durable account-scoped enrollment on each side | Separate exact enrollment approval on both wallets. Reopen authenticates the original retained relationship; no implicit peer trust or writer grant. |
+| `SharedWriterHolder::new`; `SharedWriterRestore::{imported,original}`; `SharedWriterCoordinator::new`; `SharedWriterRuntime::configure` | N | Held authenticated peer/session + dispatch signer; restore request/checkers; native prepare/configure closures; independent worker/profile/transport settings | Opaque holder, pending restore and coordinator; borrowed configuration capability fills retained owner layout/pins and applies existing checks | Internal pending/owner/record types remain private. Prepare receives coordinator-selected operation/predecessor generation. It cannot substitute another owner or bypass exact S08 destination/profile checks. Runtime configuration paths stay native-only. |
+| `NativeWallet::{select_shared_writer,start_shared_writer}` | N | Enrolled endpoint/relationship, coordinator and bounded deadline | Installs selected coordination; existing sole actor starts only after actual readiness | Source actor quiesces only without unresolved monetary/worker/reservation/publication work. Retained operation reconciliation, authenticated writer epoch/FENCE and fresh runtime checks remain required. Unreachable/guarded holder/provider remains guarded. Ordinary commands/client/lifecycle/close continue through `NativeWallet`. |
 
-`AllocatedAccount::authenticate(&Catalog, &RootSecret, Scope, &Receipt,
-DerivationPath) -> Result<AllocatedAccount>` checks the original live allocation.
-A serialized receipt or imported snapshot cannot substitute for that Catalog.
-The handle retains only the terminal financial leaf; root custody stays with
-trusted creation/recovery coordination. `AccountBinding` joins the declared
-backend to `AccountContext { network, configuration, profile, genesis }` (four
-32-byte IDs), independently of the derivation namespace. `create/query/protect`
-retain the exact setup request and context; `start(..., OwnerRuntimeConfig)`
-passes the selected account to the sole actor. No sibling/root authority enters
-ordinary actor configuration or IPC. Acquisition order is Catalog → setup →
-financial writer.
+The shared coordinator is the closed **S08 development** route. It does not supply
+a general authenticated transport between independent production hosts. An added
+transport must preserve the same native endpoint/relationship/dispatch boundary
+and exact protected operation through restart. Native locks conceal projections
+without erasing any admitted durable transfer or unknown monetary request.
+Camera/physical QR and mobile UX remain unrun.
 
-`Coverage.metadata` is `MetadataFreshness::{NeverCaptured,
-CatalogMetadataChecked, MetadataOlder}`. `Coverage.known` is
-`KnownCoverage::{NeverCaptured, CompleteForKnownDeclarations,
-MissingKnownAccountsOrDependencies { accounts, dependencies }}`. These are Rust
-enums, not a newly defined GUI wire schema. `Enrollment::Unenrolled`,
-`MaterialStatus::Pending`, `IndependentMaterialStatus::Unknown` and
-`FullRecoveryStatus::FullRecoveryExportNotImplemented` describe S02's metadata
-checkpoint subsystem. They do not say S03 setup or S06 recovery is absent.
-Labels can stale metadata without losing known path coverage; new accounts or
-changed factor declarations can invalidate coverage. `ImportedSnapshot` has
-read-only enumeration and original allocation lookup, no writable promotion;
-`LaterAccounts::Unknown` and `later_account_count() == None` remain explicit.
+## Catalog, complete recovery set and original-master owner
 
-`SetupState` has `AwaitingServiceProtection`, `SaveRecoveryKit`, `CheckSavedKit`,
-`ReadyToReceive`, `ServiceUnavailable`, `MissingRecoveryFactor`,
-`RecoveryNeedsAttention`; it is not serialized by a GUI binding. A retained
-ReadyToReceive stage is not a fresh availability challenge.
-`SetupStatus.service_protection_verified` covers only challenges completed by
-that protection call. Missing independent factors remain necessary even when
-the financial leaf is available.
+Do not collapse these stages: local opening → saved package/complete-set
+verification → original-master/Catalog recovery → covered original account
+Restore/FENCE → explicit recovered policy/Start → contact/quote/payment.
+Each establishes distinct authority. Original-master recovery retains the original
+root, current Catalog metadata and allocator lineage; it does not substitute a
+fresh root or manufacture an allocation receipt. Older selected-account restoration
+and existing-vault recovery retain their narrower contracts.
+
+| Public surface and implementation | Gate | Independent host input | Capability and effects | Admission, lifecycle and continuation |
+| --- | --- | --- | --- | --- |
+| `NativeCatalog::begin_opening`; `CatalogOpening::{open_source,open_source_resume,open_recovered,begin_recovery,resume_recovery_staging}` in [native_catalog](../../crates/cec-wallet/src/native_catalog.rs) and [opening](../../crates/cec-wallet/src/native_catalog_opening.rs) | L | Exact directory/vault identity/current method and provider endpoints; recovery additionally needs validated inactive master material, companion, opening identity and destination protection | `CatalogOpening`/`CatalogLifecycle`, then opaque Catalog/session; staged original-master custody | Subscribe lifecycle before a prompt. Endpoints select transport, not signing trust. Source-denied recovery uses independently authenticated saved material, rather than requiring the lost source vault. |
+| `CatalogOpening::{open_source_hardware,open_recovered_hardware}`; `NativeCatalog::{recover_with_key,save_companion_with_key}` in [native_catalog_recovery_set](../../crates/cec-wallet/src/native_catalog_recovery_set.rs) | L | Exact opening or preview, enrolled local slot, native hint; companion additionally needs independently native-owned recipient identity | Existing Catalog/session or exact recovery/companion effects | Each wrapper owns a fresh CURRENT hardware assertion and retires it. Original lifecycle, grant/current-head checks and retained operation remain required; no reusable factor result escapes. |
+| `NativeCatalog::{preview_enrollment,enroll,preview_peer_enrollment,enroll_peer,preview_companion,save_companion,preview_recovery,recover,resume_recovery}` | L | Independent providers/network/capabilities, exact peer/recovery inputs, intended private destination and current credential | Exact actions; retained enrollment/companion/adoption/recovery operations | Fresh scoped sensitive approval for standing authority. Preserve original journal intent through uncertainty; resume/reconcile exact originals, never reset or regenerate authority. |
+| `NativeCatalog::{inventory,refresh,current_snapshot,apply,execute,execute_import,reconcile}` | L | Live session; exact command/request/generation or import receipt | Scoped inventory/expectation, authenticated `Current`, exact receipt/pending command | `Current` is native authenticated context, not a renderer projection. Current metadata and Catalog writer admission do not grant a financial writer. `Stale/Conflict/Uncertain` keep their actual meanings. |
+| `NativeWallet::{prepare_composed_recovery,resume_composed_recovery,export_composed_recovery}` in [native_session_portable](../../crates/cec-wallet/src/native_session_portable.rs) | L | Independent intended capture, package methods/recipient, pinned checker/helpers and exact saved destination | `PortableRecoveryAction`, covered/uncovered preview and protected FullWallet package | Explicit package enrollment; exact CURRENT export plus real saved-file readback. Local credential reuse derives fresh package inputs. Package coverage does not imply future provider availability or later-account completeness. |
+| `PortableOpening::open_hardware_package` in [native_catalog_recovery_set](../../crates/cec-wallet/src/native_catalog_recovery_set.rs) | L | `begin_portable_open(package_id)`, selected saved package/slot, independent `IntendedCapture`/`RecoveryPreview`, checker/helpers and native device hint | Opaque `InactiveImport`; fresh hardware factor and plaintext remain Rust-owned | Attach opening lifecycle first; authenticate the exact saved method/context and semantic capture. Import is inactive and does not enroll destination custody. |
+| `NativeCatalog::{prepare_hardware_recovery_set,resume_hardware_recovery_set,export_hardware_recovery_set}` and `prepare_hardware_recovery_set_with_key` / `resume_hardware_recovery_set_with_key` / `export_hardware_recovery_set_with_key` | L | Exact FullWallet/companion/opening files, independent set/root/enrollment/scope/recipient/component expectations, local current method, separate native companion identity and explicit set/slot selection | `HardwareRecoverySetAction` then `VerifiedRecoverySet`; encrypted retained plan/candidate and actual saved opening record | Exact sensitive export binds all three components and current Catalog head. `with_key` owns fresh local CURRENT assertions; the complete-set assertion/readback remains distinct. Resume uses original independently captured expectations, never candidate-supplied trust. |
+| `CatalogOpening::{prepare_saved_hardware_recovery,prepare_hardware_recovery}`; `HardwareRecoveryDestination::confirm` | L | Inactive package, exact saved companion/opening record and independent `RecoverySetExpectation`, saved package method, private destination/identity/slot/operation/provider endpoints | Opaque destination-protection preview; confirmation performs fresh local derivation/readback and returns Catalog/session | Prefer saved-opening composition to keep companion identity inside Rust. Lower-level native composition accepts an already independently authenticated identity. Package access does not authorize local enrollment or later Catalog/financial FENCE. Explicit confirmation cannot originate from a renderer success flag. |
+| `CatalogOpening::{preview_owner_restore,preview_owner_restore_hardware}` in [native_catalog_owner](../../crates/cec-wallet/src/native_catalog_owner.rs); `MasterOwnerSelection` | L | Independently checked original-master destination/ID, path/intended/checker/helpers, authenticated `catalog_current`, original operation and exact `OwnerRestoreRequest` | `MasterOwnerRestore`, native exact authorization preview; no provider/FENCE effects during preview | Existing opening lifecycle is bound through every opaque stage. Selected original factors and current Catalog row/lineage are checked; raw master/key/owner construction remains private. |
+| `MasterOwnerRestore::{restore,restore_hardware,confirm_unprotected_restore}`; `RecoveredMasterOwner::{open,open_hardware}` | L | Fresh actual local credential or deliberately unprotected confirmation; exact original restore action | Admitted durable inactive owner, then `RecoveredMasterWallet`; Restore can commit custody/history/FENCE | Exact action/request/Catalog cut and original factors remain bound. Authenticated internal CURRENT transition preserves only the original live session. Publication after slow work is under authority: revocation drops late returned handles but does not undo durable effects. Open reauthenticates destination custody. |
+| `RecoveredMasterWallet::{configure_runtime,recovered_start_preview,recovered_start_policy,approve_recovered_start,approve_recovered_start_hardware,confirm_unprotected_recovered_start,start_recovered}` | L; selected development runtime requires its actual N configuration | Independent config/genesis/deadline; explicit `pause_first`; fresh local credential for exact Start | `MasterStart`, selected `RecoveredPolicy`, exact one-use grant and sole owner start | Display actual Pause policy and `local_pause_was_not_restored`; its generation stays internally bound and rechecks at Start. No archived Pause sidecar or implicit startup. Unprotected confirmation is unavailable for protected custody. |
+| `RecoveredMasterWallet::{preview_command,approve,client,lifecycle_handle,lock,close}` | L | Exact ordinary command, original socket/private client state and native events | Existing exact grants, managed `RuntimeClient`, lifecycle/cleanup ownership | Same ordinary-command and UNKNOWN rules as original owners. Revoke/conceal before join; retain cleanup ownership. No raw `NativeRecoveredWallet`, `RecoveredOwner`, `StartAdmission` or record-key export. |
+
+The recovered-original-owner runtime remains closed to the exact **S09/S10**
+development destination roots, coordinator sockets, original factors, participant/
+worker/profile/transport bindings, `DposI5LocalV1` codec and existing finite bounds.
+The wrapper does not admit arbitrary paths or production configuration. It grants
+no new run/deadline. Source constants and [Catalog continuity](CATALOG-CONTINUITY.md)
+own those exact bindings. Saved-format contracts remain separate: FullWallet,
+continuity companion, `CECS10CO` v1 companion-opening record with a separately
+salted `CECSHW01` method, and package `CECPHW01` / `CECPPK01` methods. Reusing an
+eligible credential registers no replacement key and does not reuse local DEK,
+salts or method context.
+
+The selected complete-set source starts from already saved FullWallet/companion
+files. `export_composed_recovery` also accepts a native method-acquisition callback:
+password material is externally composable, but hardware/passkey package creation
+workers remain crate-private. External provider-acquisition adapters for that source
+callback are still missing; the saved-hardware opening method above does not supply
+them. Shared-writer factories likewise expose the existing credential/custody inputs,
+without new hardware/passkey prompt wrappers. Original-master recovery exposes
+password/unprotected and dedicated hardware wrappers; an external passkey prompt
+bridge for this specific recovered-master flow remains unavailable. Existing local
+passkey opening and historical S04/S05 qualification retain their own scope.
+
+Owner-local Pause, client receipts, optional annotations and observation caches
+are outside the financial recovery archive. Normal local reopen preserves existing
+policy. Reconstructed owners show their actual local policy, which may be the
+existing unpaused default; explicit recovered Start can choose Pause first.
+Original requests, reservations and unknown effects remain independent obligations.
 
 ## Existing transport, exact payment and status
 
@@ -154,6 +196,10 @@ The Discover DTO validates 1–32, but the current owner handler executes exactl
 come from protected setup; `VerifyContact` is an explicit trust event, not
 proof of funds or authorization to pay a received request.
 
+`RetainedCommand::command()` exposes the original immutable typed intent for
+native exact preview after retain/load. It confers no authority and contains
+private payment terms; do not serialize it to a renderer.
+
 For an ordinary payment:
 
 1. Inspect the checked contact and get a quote. The quote binds ordered exact
@@ -164,10 +210,13 @@ For an ordinary payment:
    `retain_contact_confirmation(command_id: String, quote: pndr_api::Quote)
    -> Result<RetainedCommand>` before dispatch. The local ID and request hash
    bind the saved approval; changed bytes under the same ID refuse.
-3. `deliver_or_query_contact_payment(&RetainedCommand) -> Result<RuntimeResponse>`
-   dispatches once or queries the original attempted command. `deliver_once`
-   durably records an attempted/unknown receipt before IPC. Missing replies do
-   not prove absence or authorize another proof/payment.
+3. Under a managed native session, preview the retained exact command through
+   `NativeWallet::preview_command`, approve it through `approve`, then call
+   `RuntimeClient::deliver_once_authorized`. The client durably records an
+   attempted/unknown receipt before IPC. The existing unmanaged
+   `deliver_or_query_contact_payment` convenience path dispatches once or queries
+   the original attempted command; it does not grant managed authority. Missing
+   replies do not prove absence or authorize another proof/payment.
 4. `query_original(&RetainedCommand)` reconciles the exact retained request.
    `continue_original_contact_payment(&RetainedCommand)` validates that original
    approval/attempt and asks the actor to continue the accepted operation with
@@ -217,149 +266,54 @@ states remain distinct; signed requests authenticate the issuer, not the eventua
 payment sender (`SenderIdentity::Unverified`). Preserve unknown and unavailable
 values instead of displaying empty/zero/failed.
 
-## Viewing, recovery and replacement composition
+## Other W03 composition and safe projections
 
-Fixed CEC-VIEW grants bind selected records, original mode/challenge/cut and
-independent audit key. Receipt verification needs genuine signed history,
-including successor R=F+1. A control-only proof leaves spent status NotChecked.
-Keep fixed grants separate from reusable delivery-key access and later observation.
+The pure `cec-wallet-keys::RootSecret`/`DerivationPath`/`NamAccountSeed` primitives
+and private `cec-wallet-catalog::Catalog` remain native setup/recovery tools.
+`AllocatedAccount::authenticate` checks the live Catalog, root, scope and original
+allocation receipt; the resulting ordinary account retains only a terminal leaf.
+`AccountBinding` binds network/configuration/profile/genesis separately from the
+derivation namespace. Acquisition stays Catalog → setup → financial writer.
+Archiving is reversible metadata; there is no index reuse/removal action.
+Imported snapshots enumerate/read original allocations without writable promotion;
+later account count remains unknown. Metadata freshness, known coverage, enrollment,
+material readiness and actual service availability are different states. Historical
+checkpoint `FullRecoveryExportNotImplemented` labels describe that subsystem,
+not the later protected package or master recovery APIs.
 
-Owner `account_view::preview(...) -> Result<cec_disclosure::account_view::Preview>`
-requires the authenticated allocated account, live Catalog, binding, original
-setup/environment/service settings, history trust, recipient and pinned helpers.
-`export` takes the same selection plus approved Preview and absent private
-destination, reauthenticates it and writes only protected bytes.
-Consumer `account_view::import(ciphertext: &[u8], identity: &Identity,
-expected: &ImportExpectations, helpers: &PinnedHelpers)
--> Result<ValidatedAccountView, account_view::Error>` requires independently
-expected owner, native context and content digest. Encryption alone authenticates
-no owner. Explicit replacement checks the prior digest; it never unions authority.
+| Selected W03 surface | Current composition and limit |
+| --- | --- |
+| Setup `AllocatedAccount::{create,query,protect,start}` | [ACCOUNTS](ACCOUNTS.md) owns exact request/context/service input. `SetupStatus` and protection readiness are scoped; missing independent factors remain required and retained readiness is not a new provider challenge. |
+| Fixed disclosures and reusable account view | [Disclosure](../disclosure/CONTRACT.md), [account view](ACCOUNT-VIEW.md) and [observation](OBSERVATION.md) keep exact recipient/content/challenge/cut and independent signed history/helper trust. Control-only proof leaves spent status NotChecked; viewing/key decryption does not imply all-origin completeness or available balance. Native preview/export/observer handles stay session-bound. |
+| Older selected package restore | [RECOVERY-PACKAGE](RECOVERY-PACKAGE.md) and [RESTORE](RESTORE.md) own capture guards, approved saved readback, independent account/factor expectations and `SelectedRecoveryAccount::{restore,resume}`. Imported/validated packages are inactive. These selected routes alone do not recover writable Catalog or discover later accounts; the original-master route above is separate. |
+| Exposure response | [REPLACEMENT](REPLACEMENT.md) composes assessment, checked replacement custody, exact quote/approval, original retained payment and selected receipt verification. `Progress` and readiness preserve provenance/obligations. Even verified selected scope remains PARTIAL; `whole_wallet_complete()` / `whole_root_complete()` remain false. No automatic sweep, root-wide revocation, refund or cancellation follows. |
+| Staking/swaps | `TypedRuntimeCommand::Staking` requires N and the selected DposS06Local context; `Swap` requires `pndr-send-candidate` and its actual SwapsS04Local descriptor. They are development positions/operations with exact continuation and recovery rules, not ordinary liquid notes or general activation. [DPoS](../../crates/cec-wallet/src/dpos_owner.rs) / [swap owner](../../crates/cec-wallet/src/swap_owner.rs) own current semantics. |
 
-The package contains the two original delivery seeds and exact signed object
-READ/catalog DISCOVER scopes. Delivery-key possession is key-wide decryption,
-including future reuse; a copied key/plaintext cannot be remotely revoked.
-No financial leaf, contact issuer, writer/recovery/ESCAPE credential or validator
-secret is included. `read_scopes()` intentionally exposes viewer bearer material
-to the authorized reader; it is not a public status projection.
+No ordinary projection may include financial root/leaf, wrapping/storage/recovery
+keys, credential-derived output, plaintext recovery material, bearer viewer scopes,
+private witnesses or native operational paths. Opaque secret/custody handles stay
+native-owned and are not serialized. `SetupStatus.directory`, restore-report paths
+and worker/configuration data serve in-process composition; do not serialize the
+whole struct just because some fields appear harmless. Preview identifiers,
+contacts and amounts remain privacy-sensitive.
 
-`Observer::create/reopen/request/accept_poll/observe/replace` uses an independent
-`CacheKey`, `ObservationCache`, pinned reader/helpers, expected package and
-`Histories` (`BTreeMap<u64, VerifiedReplay>`). It opens no owner wallet. Its
-[CLI](../../crates/cec-disclosure/src/bin/cec-account-observer.rs) accepts
-`cec-account-observer create|poll|reopen|observe|replace PRIVATE_CONFIG` (one
-operation and one path). Configuration supplies pins, independent trust, private
-paths, finite deadline and bounded read limits; it is not a public GUI DTO.
-The separate [cec-disclosure verifier](../../crates/cec-disclosure/src/bin/cec-disclosure.rs)
-handles fixed disclosure verification, not owner activation.
+`NativeWallet` uses live-session display/destination accessors for private previews.
+`MasterStart` policy is projected through `recovered_start_policy` only while live.
+Revocation conceals projections immediately. Sensitive snapshot/disclosure/control,
+recovery export and reveal results use their exact grants and native sinks; they
+are not ordinary status. [native_secret_output](../../crates/cec-wallet/src/native_secret_output.rs)
+requires finite nonblocking `NativeSecretSink` ownership, no gate reentry and reveal
+closure on revoke. Clipboard cleanup conditionally clears only the host's own
+content and remains best effort; physical OS clipboard delivery is unqualified.
 
-Observer reports expose receipt/proof/later cuts separately, decimal-string note
-amounts and explicit gaps. `ObjectStatus` is OutsideCurrentFrameSize,
-GetUnavailable, MalformedFrame, OpeningUnresolved, ReceiptPending or VerifiedReceipt.
-Reader `Outcome` is Complete, Unavailable, Refused, Incomplete, KnownRollback,
-KnownFork or Limit. `SpentStatus::{NotChecked, Unspent { cut_height },
-Spent { cut_height, height, transaction_index, transaction }}` projects to
-`UNKNOWN`, `UNSPENT_AT_CUT`, `SPENT_AT_CUT`; absent proof is UNKNOWN. Report
-`status: VERIFIED` does not remove incomplete scopes or mean an available balance.
-Ordinary Transfer evidence is not genesis, issuance, staking or swap-origin
-completeness. Neither a missing stopped-store row nor a quiet catalog proves
-complete unspent history. Stake/escrow entitlements remain typed positions.
+Ordinary `RuntimeResponse`/payment replies have explicit data and exact
+`Response::valid_for` checks. Nested staking/swap `serde_json::Value` receives
+generic placement/object checks, not universal semantic validation. Project
+reviewed fields after their dedicated schema/identity checks; never forward the
+raw union or nested payload automatically. DPoS retained `submission_reply` is
+informational transport data, not inclusion, refusal, release or finality evidence.
 
-Recovery `CaptureGuard::acquire` holds the current Catalog/selected source guards.
-`capture` takes zeroizing root/key/checkpoint buffers, `IntendedCapture`, recipient,
-guard and checker, returning `RecoveryCapture` with `RecoveryPreview`.
-`export_saved` requires exact preview approval, recipient/opening identity,
-independent expectations/checker/destination and guard; `check_saved` authenticates
-the actual saved file and rechecks current source before returning
-`CheckedSavedRecovery`. Factor coverage is not future provider availability.
-Limits are 16 selected account factors, 63 MiB plaintext and 64 MiB ciphertext;
-these do not reduce the catalog's separate allocation capacity.
-
-`import_file` returns an inactive `ValidatedRecoveryPackage`. Its summary and
-`coverage_against` distinguish metadata equality and uncovered current paths;
-later account count remains unknown. Selecting factors does not attenuate the
-contained root's authority. `select_account(path, &AccountExpectation)` requires
-the exact captured allocation/account/owner/context/trust/digests. Then
-`SelectedRecoveryAccount::{restore,resume}` consumes an independently selected
-`TrustedRestoreExecution`, including original pins, paths and absolute deadline,
-through the existing engine: retained guard, original obligations, authenticated
-history/archive, successor FENCE and disk reopen. W03 S07 routes remain finite
-development paths, not arbitrary destination support.
-
-`materialize_originals` only stages the selected original factors for trusted
-coordination. `adopt(&RestoredAccount)` reuses the exact same account/material
-and prior destination/report without another FENCE or freshness claim.
-`bind_existing` authenticates originals and completes ordinary start/stop after
-process restart. `RestoredAccount::start(config, deadline)` always performs fresh
-identity/current-authority checks. None recovers a writable shared Catalog,
-discovers later accounts, restores the whole wallet or restarts validator signing.
-Archives, original providers/horizons, authenticated history and compatible
-software remain dependencies. Audit/viewer keys and private signing history are
-separate obligations. The standalone kit still has an unencrypted software
-credential; S06's approved outer package protects the entire selected aggregate.
-
-Replacement `Assessment::declare` takes authenticated `SourceAccount`,
-`Exposure::{ViewingMaterial, FinancialLeaf, FinancialRoot, UnknownWider}`,
-assessor, protected-parent declaration, namespaces and obligations. Viewing
-exposure needs a distinct receiving account; leaf exposure can use a new account
-under a separately protected parent; root/unknown wider exposure needs independent
-root authority. `prepare_same_root` requires a live Catalog and protected parent.
-`prepare_independent` generates fresh OS entropy and calls a trusted durable
-custody callback; those secret bytes must never cross a GUI/log/status boundary.
-`PreparedReplacement::authenticate_existing` verifies retained preparation
-provenance rather than relabeling old authority.
-
-`create/query/protect/ready` compose original setup plus `CheckedSavedRecovery`.
-`ReadyReplacement::verify_contact` and source verification bind exact current
-contacts; `VerifiedDestination::approve` compares the entire independently
-approved quote. `ApprovedPayment::retain/load` preserves original association;
-`RetainedReplacementPayment` uses the ordinary client for dispatch/query/continue.
-`verify_received_scope` joins original workflow/outbox/proof and selected receipt
-eligibility, producing `VerifiedReceiptScope` with exact `u128` asset totals,
-`u64` fee/inclusion height and authenticated cut.
-
-`Progress` preserves separate financial/delivery/protection/freshness fields,
-declared inventory provenance, namespaces and unresolved obligations. `Readiness`
-has AssessmentRequired, PreparingReplacement, ReadyForExactApproval,
-OriginalPendingOrUncertain, ReceiptVerificationPending, SelectedOrdinaryScopeVerified.
-Even the last state is PARTIAL: `whole_wallet_complete()` and
-`whole_root_complete()` both return false. Initial protection stays in the
-underlying ActivityItem; do not infer it from current protection alone.
-Caller-declared inventory is not an authenticated complete balance. Old receiving
-destinations, copied viewing material, other assets/accounts, bonds, reservations,
-recovery factors and unassessed responsibilities survive one selected payment.
-
-## Ordinary projections, trust and actionable failures
-
-S09 traced the ordinary status, received-spendability, contact/payment/activity,
-staking and swap producers and their IPC/client validation. No traced ordinary
-producer copies financial root/leaf, storage/recovery key, bearer credential,
-privileged secret path or proof witness into its projection. This is a bounded
-source review, not a universal claim about every internal Rust value.
-
-`RuntimeResponse` and payment DTOs serialize explicit data and have no Debug
-derive. Payment replies receive `Response::valid_for` checks against the exact
-command. Nested `staking`/`swap` are `Option<serde_json::Value>`: generic IPC
-validates placement/object shape, not every nested field. Producers enforce their
-descriptor/owner/approval checks; dedicated lookup/continuation helpers validate
-their exact schemas/identities. DPoS `plans[].submission_reply` includes retained
-native transport data and is informational, not inclusion, refusal or release
-authority. A later GUI should project reviewed fields, not blindly forward this
-raw nested payload or treat JSON shape as authenticated financial evidence.
-
-The same response union also carries deliberately approved sensitive disclosure,
-control and snapshot exports, restricted to their exact commands. They are not
-ordinary/public status data and cannot enter generic financial retention.
-Viewer `read_scopes`, protected export buffers and recovery custody callbacks
-likewise belong only to separately authorized sensitive operations.
-
-`RootSecret`, `NamAccountSeed`, `AllocatedAccount`, `ValidatedAccountView`, recovery
-capture/package/selected handles and `StorageKey` have no ordinary secret
-serialization/Debug interface. Preview/summary identifiers, asset amounts and
-contact metadata remain privacy-sensitive even without secret authority.
-Catalog metadata Serde is private internal data. `SetupStatus.directory`,
-`OwnerRestoreReport` paths and trusted worker/configuration paths are necessary
-in-process composition data, not automatic GUI responses; do not serialize them
-wholesale or remove them from the trusted engine.
+## Actionable failures and original-operation ownership
 
 | Caller problem | Existing classes and required response |
 | --- | --- |
@@ -376,357 +330,70 @@ the caller must not invent a more specific diagnosis. Runtime `ResponseCode`
 serializes SCREAMING_SNAKE_CASE; other libraries retain their own content-free
 error display codes. Preserve both operation identity and actual status/code.
 
-## Decision and readiness map
+## Decision evidence and deferred qualification
 
-Historical evidence below is reused at its original source/cut, not rerun or
-relabelled as execution of S09 bytes. The pinned
-[W03 reports](https://github.com/echo28303/cec-support/tree/0e7a43070b7642e08412ec2ea4ce107de3f30b92/reports/CEC-W03)
-contain per-slice scope and failures/continuations.
+Historical reports below are reused at their recorded source/artifact/input scope;
+S11 code or construction checks do not refresh those results. W04/W05 links are
+pinned to support `28f3fccf7578bf9b701734acaffa5c1b40f5ff92`, corresponding to the
+reviewed S10 source `bffd4f852391c228c34ceb67324980399c0e440b`. S09's earlier caller
+baseline was source `d188c9760db4cc6b5842d8acea22d00963b9e940`, support
+`0e7a43070b7642e08412ec2ea4ce107de3f30b92`. Preserve these as historical identities.
 
-| Approved decision | Implemented / demonstrated | Remaining limit |
+| W04/W05 decision | Reused implementation/native evidence | Limit the host must display/preserve |
 | --- | --- | --- |
-| W03.01 A — protected root, hardened branches | `cec-wallet-keys`, Catalog and selected account adapter; S01 independent vectors/API checks and S03 derived native owner/sole actor. | Development-v1, trusted root custody. Consumer unlock/protection and external cryptographic review are pending; no permanent namespace or enrollment authorization. |
-| W03.02 A — hybrid purpose/lifecycle keys | Financial derivation plus existing independent delivery/contact/provider/recovery/audit/validator authorities; S03 setup and S06/S07 factor preservation. | Root alone cannot restore independent factors or private signing history. No multi-device spending or validator recovery authorization. |
-| W03.03 A — versioned derivation/discovery before enrollment | Fixed DevV1 bytes/vectors, durable exact allocation and read-only checkpoints; S02 persistence/retry/coverage checks. | Unsupported versions refuse; no migration/reset. Permanent network IDs, reviewed cryptography and enrollment freeze remain pending. Old captures do not discover later accounts. |
-| W03.04 **B** — fixed grants plus reusable account view | CEC-VIEW fixed grants; S04 protected original scopes and independent import; S05 genuine independent observer/original-proof/later-spent evidence. | Selected ordinary Transfer coverage, key-wide decryption and explicit cuts. No all-origin completeness, universal revocation or general available-balance API. |
-| W03.05 A — guided scoped replacement | S08 assessment/preparation, checked destination recovery, separate exact approval and selected receipt verification; 43 focused checks and one native independent-root P/Q case. | Wallet/root response **PARTIAL**; no automatic sweep/archive, recovery of ownership, or universal old-key revocation. |
-| W03.06 A — protected portable recovery, no raw-secret UI | S06 saved-file authentication/source-denied inactive import; S07 original-device-denied selected restores, ordinary reopens and exact lost-reply continuation. | Supported local development routes only; external archive/services/history remain required. No writable catalog recovery, whole-wallet completeness, raw-root/spending export UI or consumer hardware policy. |
+| W04.01 protected custody/transfer | [S01A](https://github.com/echo28303/cec-support/blob/28f3fccf7578bf9b701734acaffa5c1b40f5ff92/reports/CEC-W04-W05/S01A/SUMMARY.md) initialization; [S01B](https://github.com/echo28303/cec-support/blob/28f3fccf7578bf9b701734acaffa5c1b40f5ff92/reports/CEC-W04-W05/S01B/SUMMARY.md) protected owner/recovery; [S06](https://github.com/echo28303/cec-support/blob/28f3fccf7578bf9b701734acaffa5c1b40f5ff92/reports/CEC-W04-W05/S06/SUMMARY.md) independent roots/root-free selected imports | Initialization, decrypted material, inactive import, current Catalog and financial writer are separate. Own uncovered accounts and foreign origins remain visible. |
+| W04.01 exchange/sequential use | [S07](https://github.com/echo28303/cec-support/blob/28f3fccf7578bf9b701734acaffa5c1b40f5ff92/reports/CEC-W04-W05/S07/SUMMARY.md) PNG QR/native-process exchange; [S08](https://github.com/echo28303/cec-support/blob/28f3fccf7578bf9b701734acaffa5c1b40f5ff92/reports/CEC-W04-W05/S08/SUMMARY.md) two genuine self-payments, A→B→A, stale-writer refusal and exact lost-reply reconciliation | Physical scanning/camera unrun; S07 acceptance inactive. S08 R5 is a separate retained guarded monetary request. |
+| W04.02/.03/.03a native authority/exact approval/lifecycle | [S02](https://github.com/echo28303/cec-support/blob/28f3fccf7578bf9b701734acaffa5c1b40f5ff92/reports/CEC-W04-W05/S02/SUMMARY.md) IPC/dispatch/publication gates, exact reservation/Lock/reopen and timers off; [S10](https://github.com/echo28303/cec-support/blob/28f3fccf7578bf9b701734acaffa5c1b40f5ff92/reports/CEC-W04-W05/S10/SUMMARY.md) CURRENT/revocation fixes and subscription startup | Physical event delivery deferred. Ordinary exact consent differs from sensitive authentication. Revocation cannot erase obligations or revive late results. |
+| W04.04/.05/.06 method changes/output/repair | S01/S02 method replacement retains other slots/identity; native controlled sinks and one verified reconstructible public-history repair | Local removal cannot revoke copied keys. OS clipboard unrun. Private disagreement, missing factors and uncertain money do not permit repair/reset. W03 root response stays PARTIAL. |
+| W05.01/.02/.04 local/package methods/readback | [S03](https://github.com/echo28303/cec-support/blob/28f3fccf7578bf9b701734acaffa5c1b40f5ff92/reports/CEC-W04-W05/S03/SUMMARY.md) second-key USB; [S04](https://github.com/echo28303/cec-support/blob/28f3fccf7578bf9b701734acaffa5c1b40f5ff92/reports/CEC-W04-W05/S04/SUMMARY.md) controlled Linux Chrome/GPM; [S05](https://github.com/echo28303/cec-support/blob/28f3fccf7578bf9b701734acaffa5c1b40f5ff92/reports/CEC-W04-W05/S05/SUMMARY.md) password/GPM/key saved-file source-denied inactive imports | Only recorded method/environment/scope qualifies. Local/package enrollment differ. Optional fallback remains optional; no inferred offline GPM, production RP or cross-desktop support. |
+| W05.03 hardware signing | Dedicated hardware signing is distinct from factor-assisted software custody | Dedicated in-device CEC signing/proving remains unqualified and outside this seam. |
+| W05.05 portability/current recovery | [S09](https://github.com/echo28303/cec-support/blob/28f3fccf7578bf9b701734acaffa5c1b40f5ff92/reports/CEC-W04-W05/S09/SUMMARY.md) Linux original-master recovery, allocation7, covered-owner quote/cold reopen; S10 hardware complete-set readback, destination custody, Catalog and Restore/FENCE/Start | S10 contact UNKNOWN; quote/healthy close/cold reopen incomplete. Windows/macOS and cross-desktop recovery deferred. S09 does not complete distinct S10 state. |
+| W05.06 failed authentication | S03 actual absence/Escape; S04 cancellation/unavailable selected credential/final-method refusal/surviving alternate access; S02/S10 late-result checks | Preserve only still-valid state; later lock wins. Unknown causes cannot be relabeled cancellation, nonexecution or rollback. |
 
-S01–S08 are implemented staged foundations, not a consumer-ready wallet. DevV1
-source and vectors remain stable; freeze decisions must preserve the exact
-committed byte contract or introduce a reviewed new version. W04/W05 S01A/S01B
-local password, selected owner and original recovery custody are implemented.
-S02 native unlock/action grants and the S03 Linux USB HID factor adapter are
-implemented. Physical support is qualified only for the recorded owner-selected Linux USB
-HID/libfido2 route and its Client PIN/UP/UV policy; platform
-passkeys, recovery/discovery UX and GUI design remain pending. Cross-platform transport, public activation, permanent enrollment
-and real-fund use are not qualified/authorized by S09.
+W03's [pinned reports](https://github.com/echo28303/cec-support/tree/0e7a43070b7642e08412ec2ea4ce107de3f30b92/reports/CEC-W03)
+retain the distinct decisions: W03.01 protected DevV1 root/hardened financial
+branches; W03.02 independent purpose/lifecycle authorities; W03.03 fixed versioned
+derivation/allocation/discovery; W03.04 **B** fixed grants plus reusable account
+view; W03.05 guided scoped replacement; W03.06 protected portable recovery without
+raw-secret UI. Local protection, Catalog and master recovery now have the later
+W04/W05 surfaces above. Permanent namespace/enrollment freeze, external crypto
+review, all-origin viewing/balance, copied-key revocation and whole-root response
+are not implied. Root alone still cannot recover independent factors or private
+validator signing history.
 
-At the selected support baseline:
+W03 S08's native independent-root P/Q case remains historical: source
+`ddd9d1f37db27fcf8894f24447a4710703f1a327`, support
+`88d98d0f580932c12158207d054c5da84bfe6e87`; 37 CEC + 37 NAM01, fee 1, inclusion H28,
+financial F30/signed R31 and eligible recipient/change outputs. Its selected
+success and exact lost-reply reconciliation did not discharge other assets,
+bonds, old destinations, factors or unknown obligations. Related VIEW, DPoS and
+swap reports retain their own cuts and qualification; this document does not
+predict or complete an independent campaign.
 
-- [S08](https://github.com/echo28303/cec-support/blob/88d98d0f580932c12158207d054c5da84bfe6e87/reports/CEC-W03/S08/SUMMARY.md)
-  used source `ddd9d1f37db27fcf8894f24447a4710703f1a327`: 37 CEC + 37 NAM01,
-  fee 1; original reply loss reconciled without another proof. Inclusion H28,
-  financial F30/signed R31; P 962 CEC/663 NAM01/900 NAM02, Q 67 CEC/37 NAM01.
-  Recipient and change outputs were eligible. Original bonds, old destinations,
-  other assets/factors and unknown obligations remain; wallet/root stays PARTIAL.
-- [VIEW S08](https://github.com/echo28303/cec-support/blob/0e7a43070b7642e08412ec2ea4ce107de3f30b92/reports/CEC-VIEW/S08/SUMMARY.md)
-  fixed-disclosure acceptance remains at its original cuts. Its old wider DPoS
-  IN_PROGRESS statement is historical, superseded for current status by S06.
-- [DPoS S06](https://github.com/echo28303/cec-support/blob/0e7a43070b7642e08412ec2ea4ce107de3f30b92/reports/CEC-DPoS/S06/SUMMARY.md)
-  is PASS at isolated DEVELOPMENT scope: lifecycle, original-kit recovery,
-  exact payout spend, stopped replay/accounting at F3753/signed 3754. This grants
-  no public validator activation or all-origin viewing.
-- [Swaps S04](https://github.com/echo28303/cec-support/blob/0e7a43070b7642e08412ec2ea4ce107de3f30b92/reports/CEC-SWAPS/S04/SUMMARY.md)
-  is IN_PROGRESS: R13 Claim, original payout spend and same-FENCE restore
-  completed; mature Refund, its original payout spend and final eight-effect
-  replay are missing at this checkpoint. No statement here predicts an active
-  sibling run or completes that campaign.
+The retained S10 tail is exactly **`unknown / QUERY_COMMAND / no_payload`**.
+The stopped receipt audit passed: the original encrypted receipt authenticated
+and all **253 destination file contents were unchanged**. That cannot prove
+VerifyContact never executed or diagnose IPC failure, timeout, invalid reply or
+managed-call failure. Completed original-owner/FENCE state remains retained.
+Its original process ended under SIGTERM (-15); quote, healthy close and financial
+cold reopen are **NOT_RUN**. Original S10 native outcome remains **PARTIAL / FAIL**,
+and its allowance expired. There is no runnable S11 query/retry/renewal procedure.
+Preserve its request/receipt, saved set, destination custody, original immutable
+worker/proof identities, private failures and completed durable recovery.
+S09 R1/R2, S08 R5 and first-key enrollment uncertainty remain separate and retained.
 
-S09 reconciles the already-merged exact swap restore routes and shared signed
-discovery/successor-FENCE checks without widening W03 admission. Provider source
-retains request-local authenticated read/audit reuse, bounded parallel audits,
-64-object/64 MiB aggregate GET (8 MiB each; 67,132,496 framed bytes), and separate
-bounded publication-certificate batches. Fresh audits, authorization, receipts,
-WAL, two-copy protection and uncertainty remain required. Any later execution
-must select matching immutable provider/source-including worker provenance;
-current source alone does not update a frozen executable. S09 documentation
-verification starts no services, renews no historical deadline and makes no
-new throughput, payment or recovery claim.
+| Deferred work | Required later evidence/authority |
+| --- | --- |
+| S10 original contact UNKNOWN | Diagnose/reconcile the exact original request through a currently valid supported path. Preserve unknown receipt, original identity and obligations; no inferred nonexecution or replacement request. |
+| S10 quote, healthy close, cold reopen | New specifically authorized bounded work with valid current admission. Expired continuation/deadline is ineligible; historical S09 success does not complete S10. |
+| Linux lock/sleep | Observed real events through the selected subscription while a factor is genuinely pending, with revocation and late-result behavior. Injected enums/startup alone cannot qualify delivery. |
+| Windows/macOS/cross-desktop | Actual factor, filesystem, process, lifecycle and IPC adapters plus source-denied complete-set restore/protected reopening on every claimed desktop. Portable bytes do not establish interoperability. |
+| Camera/mobile/other providers/dedicated hardware signing | Their separate supported scope and qualification; current unrun/unsupported states remain. |
+| W03 whole-wallet/root compromise response | Separate authenticated coverage and outstanding obligations. A selected payment, protected transfer or method removal cannot remotely revoke copied keys/backups. |
 
-S01B recovery retains the existing archive boundary: owner-local Pause policy,
-client receipts, optional annotations and observation caches are not added to the
-financial recovery archive. Source Pause survives normal password reopen; a
-reconstructed owner with no policy sidecar starts with the existing unpaused
-default. S02 requires fresh recovered-owner authentication and an exact explicit native
-Start displaying that actual policy, with ordinary Pause available first. Original
-commands, UNKNOWN and current floors remain unchanged.
-
-
-## Native factor handoff through S03
-
-Use `native_session::NativeWallet` as the application owner. Call `begin_open`
-before presenting a factor prompt and register its OpeningLifecycle immediately.
-The consuming NativeOpening methods perform authentication and atomic publication;
-raw synchronous factories are crate-private. Raw SelectedOwner
-construction and consumers are crate-private. The host selects the actual
-account/context, starts the owner explicitly, and receives only opaque native
-session/preview/action/consumer handles plus reviewed private projections.
-Ordinary payments approve the full current command once under a live session;
-sensitive outputs use their native destination-bound preview and fresh CURRENT
-factor. `WireAuthorization` is opaque, has no public Serde implementation and
-cannot authorize a changed action or destination. Do not bridge a raw RuntimeResponse
-union wholesale to a renderer; fixed outputs stay in their native consumers.
-
-Native factor adapters must complete the same original challenge/session/config
-binding after actual enrolled-method verification. Cancellation, unavailable
-hardware and failed authentication must leave another valid session intact.
-The gate rechecks CURRENT and interactive generation after asynchronous work;
-late success cannot undo Lock. Do not create a recently-authenticated timer,
-replace exact approval with factor success, expose prospective factor bytes, or
-use a renderer boolean to call the authenticated native path. The S03 hardware path performs real enrollment/verification; unsupported
-profiles and portable recovery scope refuse before credential creation.
-
-Bind native lifecycle notifications to `NativeLifecycle::notify` immediately,
-including while a factor prompt is open; service `finish_pending_cleanup` and
-respect cleanup status. Multiple wallet windows are counted natively. Default
-session timers remain absent. The current tests exercise the adapter and native
-Linux processes; actual OS event/clipboard subscriptions require their own
-observed evidence. A trusted secret sink must be finite, nonblocking, avoid gate
-reentry, close reveal on revoke and conditionally clean only its own clipboard
-content. Native output/Observer/annotation close methods free ephemeral handles
-without deleting retained private evidence.
-
-Normal reopen uses original client records and query-first continuation. It
-never treats missing replies, locked windows or failed prompts as cancellation,
-refund or authority for replacement IDs. Recovery remains existing-vault dependent;
-only fresh authenticated recovered selection plus actual-policy preview and
-explicit Start admits new interaction. Pause is a separate operational choice.
-
-
-### S04 adapter seam and S03 limits
-
-The native security-key provider is
-[`native_hardware`](../../crates/cec-wallet/src/native_hardware.rs); the session
-adapter owns enrollment and assertion lifetimes. Use backend-owned hardware
-opening/action methods, not a renderer-supplied credential result. Register the
-original opening lifecycle before the native prompt; later operations use the
-existing wallet lifecycle/session/action. Each sensitive action obtains a new
-ceremony and actual CURRENT authentication. Generic password entrypoints cannot
-be used to replay a hardware-opening result as later fresh authentication.
-
-Hardware method descriptions name local-vault scope. The fixed native development
-RP is `cec-wallet-local.dev.invalid`, with dedicated non-discoverable ES256,
-ordinary hmac-secret, USB HID, touch and existing Client PIN verification. The PIN
-belongs only in the trusted hidden native terminal prompt. Errors distinguish
-absence, unsupported capability, PIN prerequisite/rejection/block, cancellation,
-deadline, I/O, wrong credential/context and uncertain enrollment (with redacted
-stage/cause and optional scalar provider status), and distinguish local PIN
-input refusal from authenticator PIN status, without exposing
-PINs, credential IDs, provider outputs or keys. Never automatically retry PINs or
-an uncertain registration. A pending candidate resumes only its original saved
-descriptor, mutation and generation, with fresh CURRENT and candidate verification.
-
-See [local custody](LOCAL-CUSTODY.md#s03-native-local-security-key) for wrapping,
-readback and cancellation ownership, and the support S03 report for the observed
-device/library/firmware and actual physical evidence. Local removal affects the
-selected slot only. It does not delete device credentials or revoke copied vaults.
-This seam does not qualify browser origins, synced/platform passkeys, portable
-recovery, NFC, hardware transaction signing or another desktop. S04 must define
-its own real provider and origin binding while preserving these native gates.
-
-
-S03 physical qualification passed on the owner-selected USB key identified in
-[local custody](LOCAL-CUSTODY.md#s03-native-local-security-key), including actual
-financial custody through `initialize_hardware`, independent-process key-only
-reopening and exact saved-candidate continuation. The initial failed key attempt
-and all interrupted results remain retained; they are not relabeled as successes.
-The coordinator exposes local method scope and typed errors, keeps transient
-factor material inside one owned operation, and requires a new ceremony for
-later sensitive actions. Native host event subscriptions, NFC, other desktops,
-synced/platform passkeys and portable recovery are not qualified by this result.
-
-### S04 trusted development passkey adapter
-
-The dedicated [passkey provider](../../crates/cec-wallet/src/native_passkey.rs)
-and [packaged broker](../../crates/cec-wallet/passkey-broker/) extend the same
-native opening/action boundary. This is a trusted Chrome/GPM ceremony component,
-separate from ordinary wallet rendering. Its transient PRF output is encrypted
-directly to Rust; ordinary application DTOs cannot construct passkey material or
-receive the launch capability. Use native passkey opening and exact-action APIs,
-with the original lifecycle registered before prompts. Each later sensitive
-action freshly authenticates actual CURRENT. Do not expose the Rust credential
-union, broker file access or general loopback HTTP access to an ordinary renderer.
-
-[The S04 custody contract](LOCAL-CUSTODY.md#s04-development-passkey-boundary)
-describes direct passkey-only creation/Protect, independent OR methods, exact
-receipt/candidate continuation, cancellation cleanup and scoped removal. The RP
-is disposable-development `localhost`, with one native-retained exact loopback
-origin per ceremony. It is not an exclusive production RP. Owner account
-readiness belongs in provider-owned UI before a finite action; a browser support
-Boolean does not establish GPM readiness, PRF capability or financial custody.
-
-Whole S04 qualification remains incomplete until the support S04 report records
-real GPM saved-candidate decryption, separate-process selected financial reopening
-and a fresh exact action. Component checks, virtual authenticators and retained
-S03 hardware evidence cannot supply that claim. Portable package enrollment,
-destination recovery and S05 remain outside this local adapter.
-
-S04's first intended GPM registration was cancelled at initial provider PIN setup;
-no usable receipt or custody selection exists, and provider creation remains
-UNKNOWN. Keep that original intent and profile private. Redacted stage/cause
-diagnostics added afterward cannot reconstruct its original native cause. A new
-independent enrollment requires explicit authority rather than automatic retry.
-Later owner-authorized GPM03 established saved-candidate decryption and genuine
-selected financial reopening. Consult the support S04 report for each remaining
-check and its actual scope before building on this adapter.
-
-The subsequent USB/NFC-key browser-PRF result is retained separately and does not
-qualify GPM. Its successful password removal at an expected-cancel check remains
-committed; a fixture assertion cannot roll it back. The later GPM03 case used
-fresh private custody after USB-key removal and owner confirmation of GPM. Its
-intended provider Cancel also returned success and committed password removal.
-Continue its exact selected state; do not repeat creation or that mutation.
-Use the CEC page's Cancel before Continue to demonstrate broker cancellation
-without racing immediate provider completion. Preserve each failed observation.
-
-For the real provider-cancellation check, approve the initial opening, return to
-the native terminal for readiness, then Continue and cancel the next Google PIN
-prompt. The following fresh assertion for the same exact action must succeed
-within its original deadline. Preserve typed cancellation ambiguity and record
-the owner's actual UI observation separately; either closed cancellation label
-is valid refusal evidence, while unexpected success must be reconciled.
-
-
-S04's local Linux Chrome157/GPM route is qualified at the scope recorded in the
-support S04 report: actual saved readback, separate-process genuine financial
-reopening, fresh exact authority, cancellation/refusal, local removal and the
-one exact interrupted AddPasskey continuation. The controlled signed-out profile
-proved refusal when the enrolled GPM credential was not offered; it did not test
-a provider outage. All owned processes stopped; failed/UNKNOWN history and the
-private GPM profile remain retained. S05 can use this tested local method contract;
-portable enrollment/destination decryption remain separate work.
-
-
-### S05 portable provider composition
-
-Portable package enrollment is an explicit separate choice. The native
-coordinator may select an eligible existing credential with
-`native_hardware::PackageHardwareDescriptor::reuse` or
-`native_passkey::PackagePasskeyDescriptor::reuse`, supplying the frozen package ID
-and package slot ID. This copies required public identity and creates fresh
-package derivation inputs; it does not register another credential or transfer a
-local vault slot. The wire tags `CECPHW01` and `CECPPK01` and exact input/HKDF domains
-are fixed in [the custody contract](LOCAL-CUSTODY.md#s05-explicit-portable-provider-methods).
-Local-only descriptors and material retain their refusal at the package boundary.
-
-The crate-private `PackageHardwareWorker::authenticate` and
-`PackagePasskeyWorker::authenticate` obtain fresh opaque material for the exact
-package protection-context commitment, operation and original deadline. A trusted
-browser profile additionally binds `CeremonyPurpose::PackageDerive` or
-`PackageOpen`; the owned broker authenticates those explicit purposes in its
-encrypted PRF return. The UI names portable package use. PIN/password entry stays
-in private native/provider UI. An ordinary renderer receives no PRF, KEK, package
-key, root or material-construction API. Opening prompts still require the original
-OpeningLifecycle; source actions require NativeLifecycle and fresh exact CURRENT
-authorization, with None/None timers and unchanged 120-second admission bounds.
-
-A newly derived key is not saved-file checked status. Retire enrollment material,
-read the actual saved package descriptors and obtain fresh material for complete
-authentication and semantic validation. Keep a retained interrupted candidate's
-package ID, capture, method set and destination; another ceremony needs its own
-fresh exact admission when the original expires. Show bounded inventory, coverage,
-dependencies and inactive result only. The S05 handle does not expose restore/start,
-financial writer, FENCE, allocation or Catalog promotion.
-
-The [S05 report](https://github.com/echo28303/cec-support/blob/main/reports/CEC-W04-W05/S05/SUMMARY.md)
-records genuine password, GPM and second-YubiKey saved-file/source-denied inactive
-imports of one captured aggregate. These passed independently of component tests
-and JavaScript vectors. Same-host source denial does not qualify cross-desktop
-recovery. GPM used its online provider; local method removal does not revoke
-existing package copies.
-
-
-When provider access is required by the source-denied GPM route, the native host
-may use `BrowserProfile::with_package_proxy` only after binding a package purpose.
-It selects a nonzero 127.0.0.1 proxy inside the private network namespace; the
-owned broker remains direct on its loopback origin. The host's upstream proxy
-must deny host/private services and permit only intended public HTTPS provider
-access. A proxy flag alone is not a source-denial result. No proxy option broadens
-local-vault ceremonies or allows arbitrary Chrome flags.
-
-The Linux isolated importer pins Chrome's dynamically loaded NSS soft-token,
-crypto and root-certificate modules, including their runtime dependencies, as
-individual public files. An `ldd` scan of Chrome alone is insufficient for TLS.
-Its browser HOME is private bounded tmpfs, separate from the recovery checker's
-empty plaintext workspace. The owned nested display and filtered Secret Service
-proxy are explicit provider surfaces; host display/process aliases and direct
-host networking remain denied.
-The provider proxy also permits the exact production GPM enclave hostname
-`enclave.ua5v.com`, as identified by Chromium's enclave constants. Its parent,
-siblings and subdomains gain no exception; public-IP checks still apply.
-
-## S06 native selected sharing
-
-Render the original identity, native context, factor inventory, recipient and
-saved path from `SelectedSpendingAction` before the exact CURRENT export. The
-receiver supplies its independently protected public recipient and native
-destination binding. Keep the approval and expected authority digest on the
-trusted native side. The selected spending file contains no source root or
-Catalog and is never a portable full-wallet backup. Use the existing protected
-account-view preview/export for viewing.
-
-Present `ImportedSpending` and `ImportedViewing` as inactive, with original
-identity and receipt. Do not offer start, writer or implicit view-to-spend
-upgrade. When backing up a destination with imports, display the composed
-preview and its covered and uncovered inventory before approval. Unknown later
-accounts remain Unknown. See [selected sharing](SELECTED-ACCOUNT-SHARING.md)
-and [recovery formats](RECOVERY-PACKAGE.md).
-
-## S07 paired device exchange
-
-The trusted native host owns both display and scanner inputs. The user scans
-QR1 directly from the intended receiver's display and QR2 directly from the
-intended source's display. Keep scanner input and exact action approval on the
-trusted side of the renderer boundary. A carrier-supplied QR, a relayed image
-or a renderer's match flag cannot authorize a peer. This ceremony assumes
-trusted endpoints and supplies no distance-bounding guarantee.
-
-1. On the receiver, call `create_exchange_request` in a protected session with
-   CURRENT and one `ExchangeKind`. Display `PairingRequest::to_qr()`.
-2. On the source, pass the scanned QR1, native-selected source and private
-   output path to `preview_exchange_export`. Display `exchange_export_scope`
-   with the intended peer and `exchange_export_destination`. With Password
-   CURRENT, use
-   `confirm_exchange_export`. Hardware and Passkey use the existing native
-   exact action ceremony and pass the resulting grant to `export_exchange`.
-3. Display the returned `PairingConfirmation::to_qr()` only after the saved
-   output succeeds. This records local publication. Delivery is unknown.
-4. On the receiver, pass scanned QR2 and the selected saved file to
-   `preview_exchange_import` in the active session. Display
-   `exchange_import_scope` as the source's authenticated offered scope
-   pending inner validation. Use `confirm_exchange_import` with Password
-   CURRENT and the installation-pinned checkers. Hardware and Passkey use
-   their existing native exact action ceremony and pass the grant to
-   `import_exchange`.
-5. Present the returned `ExchangeResult` as local inactive acceptance. Its
-   `ExchangeReceipt` binds the request, kind, carrier digest and local result.
-   The private payload is inactive selected spending, inactive selected viewing
-   or an opaque FullWallet import. Read it through `exchange_result_payload`
-   while the session remains current. After a selected import advances CURRENT,
-   reopen the receiver and reconcile the original receipt to show private details.
-
-Use `preview_exchange_resend` / `resend_exchange` on the source and
-`preview_exchange_reconcile` / `confirm_exchange_import` on the receiver for
-exact admitted operations. If an admitted selected import has an uncertain
-S06 vault candidate, `resume_exchange_import_vault` checks the exact saved
-carrier and selects only that candidate before opening a fresh session.
-A completed FullWallet can reopen from retained
-custody through `preview_exchange_reopen` and fresh confirmation. Conceal
-previews when the native lifecycle revokes the session.
-
-The backend supplies bounded QR text. Camera UI, mobile or other desktop
-integration, returned acknowledgements and writer handoff are outside this
-surface. See the [QR and carrier format](RECOVERY-PACKAGE.md#w04w05-s07-paired-exchange-format)
-and [custody rules](LOCAL-CUSTODY.md#s07-paired-exchange-custody).
-
-## S08 shared-account readiness
-
-A native host establishes a protected relationship for the selected Spending
-import through exact enrollment approvals on both wallets. Ordinary Start on
-the destination then asks the native coordinator for readiness before a quote.
-The coordinator selects an exact retained operation or stages an authenticated
-destination and asks the current holder's actor to quiesce. The source refuses
-while monetary commands, worker results, reservations or publication remain
-unresolved. The destination starts through the same financial runtime after
-guarded restoration under the committed writer epoch. Payment approval still
-binds the exact ordinary command and quote.
-
-The local coordinator accepts authenticated native handles for its current
-holder and destination. A transport between independent hosts must preserve
-this admission boundary and deliver the exact protected operation through
-restart. A provider or holder that cannot be reached leaves the account guarded.
-The initial relationship remains account scoped. Lock and session revocation
-conceal runtime projections and preserve any admitted durable operation.
-
-See [selected-account sharing](SELECTED-ACCOUNT-SHARING.md#s08-shared-spending-writer).
+Further native qualification must follow the [test-efficiency runbook](../test-efficiency.md),
+retain fresh locked audits/current authority/corruption/accounting/response/WAL
+safeguards and verify matching immutable worker/source provenance. A source commit
+does not update a frozen executable or historical proof binding. No production
+activation, public validator operation, real-fund use or arbitrary new run is
+authorized by this handoff.

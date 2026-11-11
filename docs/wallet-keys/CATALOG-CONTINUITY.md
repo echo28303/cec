@@ -1,4 +1,12 @@
-# S09 Catalog continuity and original-master recovery
+# Catalog continuity and original-master recovery
+
+The current external trusted Rust host uses the public `NativeCatalog` and
+`CatalogOpening` APIs plus opaque `MasterOwnerRestore`, `RecoveredMasterOwner`
+and `RecoveredMasterWallet` in
+[`native_catalog_owner`](../../crates/cec-wallet/src/native_catalog_owner.rs).
+See [GUI-HANDOFF](GUI-HANDOFF.md) for actual methods, independent inputs,
+lifecycle ownership, safe projections and construction versus runtime evidence.
+Raw master custody, record keys and financial owner construction stay private.
 
 The Catalog authority is separate from per-account financial authority. The
 Linux native path in [`native_catalog`](../../crates/cec-wallet/src/native_catalog.rs)
@@ -110,8 +118,9 @@ the same private destination boundary before ordinary startup.
 Package authentication, current metadata, factor coverage, financial writer
 admission, history, observed spendability, a usable quote and Catalog writability
 are separate results. A quote is not evidence of a new settlement. Native
-verification results belong in the S09 support report; S10 platform portability
-and public activation remain outside this slice.
+verification results belong in the historical S09/S10 support reports. S11 adds
+caller composition; platform portability remains deferred and public activation
+remains unauthorized.
 
 ## S10 complete Linux hardware recovery set
 
@@ -142,6 +151,10 @@ Windows and macOS are deferred by the owner because native targets are unavailab
 This implementation does not qualify cross-desktop W05.05. Actual Linux results and
 remaining physical-event coverage belong in `reports/CEC-W04-W05/S10/SUMMARY.md`
 in the matching support worktree.
+That retained attempt completed Restore/FENCE and explicit Start. Its authenticated
+contact receipt remains `unknown / QUERY_COMMAND / no_payload`; quote, healthy
+close and financial cold reopen are NOT_RUN and its allowance expired. S11 neither
+reopens it nor repeats its completed stopped-state receipt audit.
 
 ## Simplification
 

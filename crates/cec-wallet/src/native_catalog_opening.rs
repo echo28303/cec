@@ -18,6 +18,19 @@ struct Shared {
 #[derive(Clone)]
 pub struct CatalogLifecycle(Arc<Shared>);
 impl CatalogLifecycle {
+    /// Move an existing opening's event route to its next opaque native stage.
+    /// The revoked bit is never reset, including between two factor prompts.
+    pub(super) fn bind_authority(&self, gate: &Arc<InteractiveAuthority>) -> Result<()> {
+        let mut state = self.0.state.lock().map_err(refused)?;
+        if state.revoked {
+            drop(state);
+            gate.revoke();
+            return Err(WalletError::RecoveryGuarded);
+        }
+        state.target = Some(Arc::downgrade(gate));
+        state.closed = None;
+        Ok(())
+    }
     pub(crate) fn check_pending(&self) -> Result<()> {
         if self.0.state.lock().map_err(refused)?.revoked {
             Err(WalletError::RecoveryGuarded)
@@ -76,6 +89,16 @@ pub struct CatalogOpening {
     completed: bool,
 }
 impl CatalogOpening {
+    pub(super) fn finish_owner<T>(
+        mut self,
+        work: impl FnOnce() -> Result<(T, Arc<InteractiveAuthority>)>,
+    ) -> Result<T> {
+        self.check_pending()?;
+        let (value, gate) = work()?;
+        self.lifecycle.bind_authority(&gate)?;
+        self.completed = true;
+        Ok(value)
+    }
     pub fn lifecycle_handle(&self) -> CatalogLifecycle {
         self.lifecycle.clone()
     }
@@ -205,5 +228,43 @@ impl NativeCatalog {
     }
     pub fn timers(&self) -> SessionTimers {
         SessionTimers::default()
+    }
+}
+
+#[cfg(test)]
+mod host_lifecycle_tests {
+    use super::*;
+    #[test]
+    fn owner_lifecycle_rebinding_preserves_revocation_and_denies_late_publication() {
+        let opening = NativeCatalog::begin_opening();
+        let lifecycle = opening.lifecycle_handle();
+        let first = InteractiveAuthority::new([1; 32], true, [2; 32]).unwrap();
+        let session = first
+            .open_session_if(&first.authentication_stamp().unwrap())
+            .unwrap();
+        let first = opening
+            .finish_owner(|| Ok((first.clone(), first.clone())))
+            .unwrap();
+        assert!(!lifecycle.notify(LifecycleEvent::ApplicationSwitch).unwrap());
+        assert!(first.check_session(&session).is_ok());
+        let next = InteractiveAuthority::new([1; 32], true, [3; 32]).unwrap();
+        let next_session = next
+            .open_session_if(&next.authentication_stamp().unwrap())
+            .unwrap();
+        lifecycle.bind_authority(&next).unwrap();
+        assert!(next.check_session(&next_session).is_ok());
+        lifecycle.notify(LifecycleEvent::ManualLock).unwrap();
+        assert!(next.check_session(&next_session).is_err());
+        assert!(lifecycle.check_pending().is_err());
+        let late = InteractiveAuthority::new([1; 32], true, [4; 32]).unwrap();
+        assert!(lifecycle.bind_authority(&late).is_err());
+        let opening = NativeCatalog::begin_opening();
+        let life = opening.lifecycle_handle();
+        let result = opening.finish_owner(|| {
+            life.notify(LifecycleEvent::ManualLock)?;
+            Ok(((), late.clone()))
+        });
+        assert!(result.is_err());
+        assert!(!late.active());
     }
 }

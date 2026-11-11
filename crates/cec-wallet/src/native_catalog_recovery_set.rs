@@ -144,10 +144,10 @@ fn retain(key: &SelectedRecordKey, path: &Path, raw: &[u8], max: usize) -> Resul
     files::publish_new(path, &encrypted)?;
     require(retained_read(key, path, max)?.as_slice() == raw)
 }
-fn wait_material(
-    worker: RecoverySetHardwareWorker,
+pub(super) fn wait_native<T: Send + 'static>(
+    worker: crate::native_hardware::OwnedWorker<T>,
     check: &dyn Fn() -> Result<()>,
-) -> Result<RecoverySetHardwareMaterial> {
+) -> Result<T> {
     loop {
         if let Err(error) = check() {
             worker.cancel();
@@ -161,6 +161,12 @@ fn wait_material(
         }
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
+}
+fn wait_material(
+    worker: RecoverySetHardwareWorker,
+    check: &dyn Fn() -> Result<()>,
+) -> Result<RecoverySetHardwareMaterial> {
+    wait_native(worker, check)
 }
 
 impl NativeCatalog {
@@ -197,7 +203,7 @@ impl NativeCatalog {
     /// source's own enrollment. The resulting new preview explicitly adds the
     /// companion opening identity to the exported recovery authority.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn prepare_hardware_recovery_set(
+    pub fn prepare_hardware_recovery_set(
         &self,
         session: &Session,
         current: Credential<'_>,
@@ -273,7 +279,7 @@ impl NativeCatalog {
     }
     /// Re-admit the saved original after interruption. Expected trust comes from
     /// the original independent capture, never from a candidate header.
-    pub(crate) fn resume_hardware_recovery_set(
+    pub fn resume_hardware_recovery_set(
         &self,
         session: &Session,
         current: Credential<'_>,
@@ -298,7 +304,7 @@ impl NativeCatalog {
     }
     /// Exact sensitive admission, initial assertion, retained ciphertext, then a
     /// separate assertion after all initial opening secrets have been dropped.
-    pub(crate) fn export_hardware_recovery_set(
+    pub fn export_hardware_recovery_set(
         &self,
         session: &Session,
         action: HardwareRecoverySetAction,
@@ -420,7 +426,7 @@ pub struct HardwareRecoveryDestination {
 }
 impl CatalogOpening {
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn prepare_hardware_recovery(
+    pub fn prepare_hardware_recovery(
         self,
         inactive: crate::wallet_recovery_package::portable::InactiveImport,
         package: &Path,
@@ -578,7 +584,7 @@ impl HardwareRecoveryDestination {
     pub fn authorization_preview(&self) -> &ActionPreview {
         &self.approval
     }
-    pub(crate) fn confirm(
+    pub fn confirm(
         mut self,
         confirmed: bool,
         hint: DeviceHint,
@@ -743,5 +749,258 @@ mod destination_path_tests {
         std::fs::remove_file(&vault).unwrap();
         std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o755)).unwrap();
         assert!(saved_destination_exists(&directory).is_err());
+    }
+}
+
+impl crate::native_session::PortableOpening {
+    /// Open one explicitly selected saved hardware package method. The factor
+    /// and plaintext stay in Rust; the result remains an inactive import.
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_hardware_package(
+        self,
+        package: &Path,
+        slot: [u8; 16],
+        hint: DeviceHint,
+        intended: &crate::wallet_recovery_package::IntendedCapture,
+        approval: &crate::wallet_recovery_package::RecoveryPreview,
+        checker: &crate::wallet_recovery_package::OfflineChecker,
+        helpers: Option<&cec_disclosure::account_view::PinnedHelpers>,
+    ) -> Result<crate::wallet_recovery_package::portable::InactiveImport> {
+        use crate::wallet_recovery_package::portable::{self, MethodDescriptor, MethodMaterial};
+        self.finish(|opening| {
+            opening.check_pending()?;
+            let plan = portable::saved_plan(package)?;
+            let descriptor = plan
+                .methods()
+                .find_map(|method| match method {
+                    MethodDescriptor::Hardware(d) if d.slot_id() == slot => Some(d.clone()),
+                    _ => None,
+                })
+                .ok_or(WalletError::RecoveryGuarded)?;
+            let operation = random()?;
+            let material = wait_native(
+                crate::native_hardware::PackageHardwareWorker::authenticate(
+                    descriptor.clone(),
+                    operation,
+                    opening.deadline(),
+                    hint,
+                    plan.context_commitment(),
+                )?,
+                &|| opening.check_pending(),
+            )?;
+            let method = MethodMaterial::Hardware {
+                descriptor,
+                material,
+                operation,
+            };
+            match helpers {
+                Some(helpers) => portable::import_file_with_imports(
+                    package, &plan, method, intended, approval, checker, helpers,
+                ),
+                None => portable::import_file(package, &plan, method, intended, approval, checker),
+            }
+        })
+    }
+}
+
+impl CatalogOpening {
+    /// Open the exact independently expected saved companion record natively,
+    /// then prepare separate destination-local protection consent. No identity
+    /// getter or assertion output is exposed to an external host.
+    #[allow(clippy::too_many_arguments)]
+    pub fn prepare_saved_hardware_recovery(
+        self,
+        inactive: crate::wallet_recovery_package::portable::InactiveImport,
+        package: &Path,
+        companion: &Path,
+        opening: &Path,
+        expected: &RecoverySetExpectation,
+        descriptor: &crate::native_hardware::PackageHardwareDescriptor,
+        directory: &Path,
+        id: Id,
+        slot: [u8; 16],
+        operation: Id,
+        endpoints: [PathBuf; 2],
+        hint: DeviceHint,
+    ) -> Result<HardwareRecoveryDestination> {
+        self.check_pending()?;
+        let deadline = Instant::now() + crate::native_hardware::MAX_OPERATION;
+        let check = || {
+            require(Instant::now() < deadline)?;
+            self.check_pending()
+        };
+        let package_bytes = files::read(package, crate::wallet_recovery_package::MAX_CIPHERTEXT)?;
+        let companion_bytes = files::read(companion, MAX_COMPANION_BYTES)?;
+        let envelope =
+            RecoverySetEnvelope::inspect(opening, expected, &package_bytes, &companion_bytes)?;
+        let assertion = random()?;
+        let material = wait_material(
+            RecoverySetHardwareWorker::authenticate(
+                envelope.descriptor().clone(),
+                assertion,
+                deadline,
+                hint,
+                envelope.context(),
+            )?,
+            &check,
+        )?;
+        let identity = envelope.open(
+            opening,
+            &package_bytes,
+            &companion_bytes,
+            &material,
+            assertion,
+        )?;
+        material.retire();
+        check()?;
+        self.prepare_hardware_recovery(
+            inactive, package, companion, &identity, expected, descriptor, directory, id, slot,
+            operation, endpoints,
+        )
+    }
+}
+
+impl NativeCatalog {
+    /// Same exact source preparation, using a fresh assertion against the
+    /// actual local CURRENT descriptor rather than a host-supplied factor result.
+    #[allow(clippy::too_many_arguments)]
+    pub fn prepare_hardware_recovery_set_with_key(
+        &self,
+        session: &Session,
+        current_slot: [u8; 16],
+        hint: DeviceHint,
+        set_id: Id,
+        slot: [u8; 16],
+        hardware: &HardwareDescriptor,
+        package: &Path,
+        companion: &Path,
+        opening: &Path,
+        identity: x25519::Identity,
+        inactive: crate::wallet_recovery_package::portable::InactiveImport,
+    ) -> Result<HardwareRecoverySetAction> {
+        super::owner::with_hardware(
+            &self.directory,
+            self.key.vault_id(),
+            current_slot,
+            hint,
+            || self.gate.check_session(session).map_err(refused),
+            |current| {
+                self.prepare_hardware_recovery_set(
+                    session, current, set_id, slot, hardware, package, companion, opening,
+                    identity, inactive,
+                )
+            },
+        )
+    }
+    pub fn export_hardware_recovery_set_with_key(
+        &self,
+        session: &Session,
+        action: HardwareRecoverySetAction,
+        current_slot: [u8; 16],
+        hint: DeviceHint,
+    ) -> Result<VerifiedRecoverySet> {
+        super::owner::with_hardware(
+            &self.directory,
+            self.key.vault_id(),
+            current_slot,
+            hint.clone(),
+            || self.gate.check_session(session).map_err(refused),
+            |current| self.export_hardware_recovery_set(session, action, current, hint),
+        )
+    }
+}
+
+impl CatalogOpening {
+    pub fn open_source_hardware(
+        self,
+        directory: &Path,
+        id: Id,
+        slot: [u8; 16],
+        hint: DeviceHint,
+        endpoints: [PathBuf; 2],
+    ) -> Result<(NativeCatalog, Session)> {
+        let life = self.lifecycle_handle();
+        super::owner::with_hardware(
+            directory,
+            id,
+            slot,
+            hint,
+            || life.check_pending(),
+            |current| self.open_source(directory, id, current, endpoints),
+        )
+    }
+    pub fn open_recovered_hardware(
+        self,
+        directory: &Path,
+        id: Id,
+        slot: [u8; 16],
+        hint: DeviceHint,
+        endpoints: [PathBuf; 2],
+    ) -> Result<(NativeCatalog, Session)> {
+        let life = self.lifecycle_handle();
+        super::owner::with_hardware(
+            directory,
+            id,
+            slot,
+            hint,
+            || life.check_pending(),
+            |current| self.open_recovered(directory, id, current, endpoints),
+        )
+    }
+}
+impl NativeCatalog {
+    pub fn recover_with_key(
+        &mut self,
+        session: &Session,
+        action: CatalogRecoveryAction,
+        slot: [u8; 16],
+        hint: DeviceHint,
+    ) -> Result<()> {
+        let directory = self.directory.clone();
+        let gate = self.gate.clone();
+        super::owner::with_hardware(
+            &directory,
+            self.key.vault_id(),
+            slot,
+            hint,
+            || gate.check_session(session).map_err(refused),
+            |current| self.recover(session, action, current, false),
+        )
+    }
+    pub fn save_companion_with_key(
+        &mut self,
+        session: &Session,
+        action: CompanionAction,
+        identity: &age::x25519::Identity,
+        slot: [u8; 16],
+        hint: DeviceHint,
+    ) -> Result<()> {
+        let directory = self.directory.clone();
+        let gate = self.gate.clone();
+        super::owner::with_hardware(
+            &directory,
+            self.key.vault_id(),
+            slot,
+            hint,
+            || gate.check_session(session).map_err(refused),
+            |current| self.save_companion(session, action, identity, current, false),
+        )
+    }
+    pub fn resume_hardware_recovery_set_with_key(
+        &self,
+        session: &Session,
+        slot: [u8; 16],
+        hint: DeviceHint,
+        opening: &Path,
+        expected: &RecoverySetExpectation,
+    ) -> Result<HardwareRecoverySetAction> {
+        super::owner::with_hardware(
+            &self.directory,
+            self.key.vault_id(),
+            slot,
+            hint,
+            || self.gate.check_session(session).map_err(refused),
+            |current| self.resume_hardware_recovery_set(session, current, opening, expected),
+        )
     }
 }

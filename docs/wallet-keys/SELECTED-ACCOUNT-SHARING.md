@@ -6,6 +6,12 @@ accounts and allocation history. Import establishes inactive custody.
 [S08 writer admission](#s08-shared-spending-writer) is a separate operation
 available only for a validated Spending origin.
 
+The [current native handoff](GUI-HANDOFF.md) exposes ordinary-library opaque
+`SharedWriterEndpoint/Relationship/Coordinator/Restore/Runtime` composition in
+[`native_shared_host`](../../crates/cec-wallet/src/native_shared_host.rs).
+The existing S08 readiness/FENCE engine and exact development admission remain
+unchanged. Public Rust accessibility grants no new run, writer or production scope.
+
 | Kind | Authority retained |
 | --- | --- |
 | Selected spending | One terminal financial leaf, original owner and full native context, and the checked original kit and card. |
@@ -58,7 +64,7 @@ services, archives and verified public history remain separate obligations.
 
 ## S07 paired selected sharing
 
-The [native ceremony](GUI-HANDOFF.md#s07-paired-device-exchange) uses two
+The [native ceremony](GUI-HANDOFF.md#selected-sharing-and-current-writer-readiness) uses two
 trusted display scans and one [protected carrier](RECOVERY-PACKAGE.md#w04w05-s07-paired-exchange-format).
 For both selected kinds, the original protected inner format and the outer
 carrier use the receiver's same fresh per-request age identity. The distinct

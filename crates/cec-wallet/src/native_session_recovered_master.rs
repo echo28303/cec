@@ -67,6 +67,11 @@ pub(crate) struct NativeOwnerRestore {
     generation: u64,
     protected: bool,
 }
+impl OwnerRestoreAction {
+    pub(crate) fn authorization_preview(&self) -> &ActionPreview {
+        &self.approval
+    }
+}
 fn credential_again<'a>(current: &'a Credential<'a>) -> Credential<'a> {
     match current {
         Credential::Unprotected => Credential::Unprotected,
@@ -324,6 +329,33 @@ impl Drop for NativeOwnerRestore {
 }
 
 impl NativeRecoveredWallet {
+    pub(crate) fn publish_start_policy(
+        &self,
+        session: &Session,
+        action: &RecoveredStart,
+    ) -> Result<crate::native_session::RecoveredPolicy> {
+        self.selected(session)?;
+        self.authority
+            .check_session(&action.session)
+            .map_err(refused)?;
+        self.authority
+            .pending_sensitive_deadline(session, &action.approval)
+            .map_err(refused)?;
+        self.authority
+            .publish_session(session, || crate::native_session::RecoveredPolicy {
+                paused: action.paused(),
+                local_pause_was_not_restored: action.local_pause_was_not_restored(),
+                pause_first: action.pause_first(),
+            })
+            .map_err(refused)
+    }
+    pub(crate) fn configure_runtime(
+        &self,
+        session: &Session,
+        config: OwnerRuntimeConfig,
+    ) -> Result<OwnerRuntimeConfig> {
+        self.selected(session)?.configure_restored(config)
+    }
     /// Trusted native host attaches its inherited lifecycle before any preview
     /// or dispatch; this handle never crosses the renderer boundary.
     pub(crate) fn lifecycle_authority(&self) -> Arc<InteractiveAuthority> {

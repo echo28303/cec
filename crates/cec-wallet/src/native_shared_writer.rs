@@ -304,7 +304,11 @@ impl Relationship {
 }
 
 impl NativeWallet {
-    fn check_shared_endpoint(&self, session: &Session, endpoint: &Endpoint) -> Result<()> {
+    pub(super) fn check_shared_endpoint(
+        &self,
+        session: &Session,
+        endpoint: &Endpoint,
+    ) -> Result<()> {
         self.authority.check_session(session).map_err(refused)?;
         require(self.vault_id == endpoint.records.vault_id())?;
         if endpoint.derived {

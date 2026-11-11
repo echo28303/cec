@@ -1,5 +1,11 @@
 # Local custody — W04/W05 implementation
 
+The current native caller map and evidence limits are maintained in
+[GUI-HANDOFF](GUI-HANDOFF.md). S11 supplies ordinary-library master-recovery
+and shared-writer composition; it does not repeat the historical native runs
+below. Physical Linux lifecycle, Windows/macOS and the unfinished S10 financial
+tail are owner-deferred; overall W04/W05 remains PARTIAL.
+
 S01A supplies the versioned local vault and selected financial initialization.
 S01B continues the same account through original software recovery enrollment,
 real service protection, checked encrypted recovery material, owner operation and
@@ -281,7 +287,7 @@ actual storage engines and codecs. The application reaches these consumers throu
 handles; raw selected constructors and consumers are crate-private. No CLI/RPC
 secret getter or master authority is transferred into actors.
 
-## Evidence and next slice
+## Historical S01A/S01B evidence
 
 Focused real password/OR/mode/tamper/refusal and interrupted payload/selection
 checks accompany one genuine offline native-genesis integration. The latter uses
@@ -752,7 +758,8 @@ records exact callers, source identities, commands and limits. Chrome/profile
 isolation, trusted broker code and actual unwrap are part of this development
 qualification; no native-only GPM API, external audit, exclusive production RP,
 actual sync destination, portable recovery or OS-event subscription claim follows.
-Owned processes are stopped and private provider state is retained. Stop before S05.
+That S04 session stopped with private provider state retained; later S05 evidence
+is recorded below. Its stop instruction is historical.
 
 
 ## S05 explicit portable provider methods
@@ -829,8 +836,9 @@ post-publication interruption resumed exactly the original candidate under fresh
 CURRENT admission. Source files and inodes remained unchanged. GPM required its
 online enclave/provider route; no offline or cross-desktop GPM claim follows.
 The [S05 report](https://github.com/echo28303/cec-support/blob/main/reports/CEC-W04-W05/S05/SUMMARY.md)
-retains failures and exact execution identities. Stop before S06; no actor,
-financial writer, FENCE, allocation or writable recovery was exercised.
+retains failures and exact execution identities. That S05 session exercised no actor,
+financial writer, FENCE, allocation or writable recovery; later slices have their
+own evidence and authority.
 
 ## S06 inactive imported custody
 
@@ -877,7 +885,7 @@ original before reconciling its result. Expiry or lost replies leave pending
 reservations in force. The receiver retains the per-request key while the
 retained operation or opaque FullWallet result relies on it.
 
-See the [native ceremony](GUI-HANDOFF.md#s07-paired-device-exchange) and
+See the [native ceremony](GUI-HANDOFF.md#selected-sharing-and-current-writer-readiness) and
 [protected carrier format](RECOVERY-PACKAGE.md#w04w05-s07-paired-exchange-format).
 
 ## S08 shared-account destination custody

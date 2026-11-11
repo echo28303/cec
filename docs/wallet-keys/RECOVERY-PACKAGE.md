@@ -20,7 +20,9 @@ Its format is separate from the W03 age format below. `InactiveImport` exposes
 bounded summaries and the captured account inventory, with unknown later-account
 count. It has no `select_account`, restore, actor, writer, FENCE or allocation API.
 A captured checkpoint establishes captured identity, never current allocator
-freshness. Writable recovery remains S09; cross-desktop qualification remains S10.
+freshness. The [current native handoff](GUI-HANDOFF.md) composes S09/S10 writable
+recovery through opaque Rust capabilities. Cross-desktop qualification remains
+owner-deferred; the retained S10 financial tail is incomplete.
 Same-host Linux qualification passed for password, the qualified GPM credential
 and the qualified second YubiKey, each freshly opening the same saved package in
 a separate source-denied process. The [support S05 summary](https://github.com/echo28303/cec-support/blob/main/reports/CEC-W04-W05/S05/SUMMARY.md)
@@ -225,7 +227,7 @@ that can reopen under fresh local approval while preserving its own root and
 Catalog. Later accounts remain Unknown.
 
 See [native custody](LOCAL-CUSTODY.md#s07-paired-exchange-custody) and the
-[trusted host handoff](GUI-HANDOFF.md#s07-paired-device-exchange).
+[trusted host handoff](GUI-HANDOFF.md#selected-sharing-and-current-writer-readiness).
 
 # W03 S06 protected portable recovery composition
 

@@ -65,8 +65,16 @@ pub use secret_output::{
     FixedSnapshotAction, NativeSecretSink, SnapshotKeyHandle,
 };
 #[cfg(feature = "pndr-local-network-candidate")]
+#[path = "native_shared_host.rs"]
+mod shared_host;
+#[cfg(feature = "pndr-local-network-candidate")]
 #[path = "native_shared_writer.rs"]
 pub(crate) mod shared_writer;
+#[cfg(feature = "pndr-local-network-candidate")]
+pub use shared_host::{
+    SharedWriterCoordinator, SharedWriterEndpoint, SharedWriterHolder, SharedWriterRelationship,
+    SharedWriterRestore, SharedWriterRuntime,
+};
 
 use views::NativeViews;
 #[cfg(all(test, feature = "pndr-local-network-candidate"))]

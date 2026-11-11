@@ -51,6 +51,12 @@ pub use opening::{CatalogLifecycle, CatalogOpening};
 #[path = "native_catalog_recovery_set.rs"]
 mod recovery_set;
 pub use recovery_set::{HardwareRecoveryDestination, HardwareRecoverySetAction};
+#[path = "native_catalog_owner.rs"]
+mod owner;
+pub use owner::{
+    MasterOwnerRestore, MasterOwnerSelection, MasterStart, RecoveredMasterOwner,
+    RecoveredMasterWallet,
+};
 // JSON encodes a ciphertext byte in at most four bytes (three digits and a
 // delimiter). Bound one original enrollment payload plus one pending payload.
 const MAX_JOURNAL_BYTES: usize = 2 * a::MAX_PAYLOAD * 4 + 65_536;
@@ -1183,7 +1189,7 @@ impl NativeCatalog {
         self.journal.pending = None;
         self.persist()
     }
-    pub(crate) fn current_snapshot(&self, session: &Session) -> Result<Current> {
+    pub fn current_snapshot(&self, session: &Session) -> Result<Current> {
         self.gate.check_session(session).map_err(refused)?;
         self.publish(session, self.current()?)
     }
