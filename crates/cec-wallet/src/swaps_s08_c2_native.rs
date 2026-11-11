@@ -327,6 +327,22 @@ impl Run {
         let protected = std::env::var_os(PROTECTED_CLAIM_ENV).is_some();
         let readiness = protected_readiness_selected(&self.root);
         let release = protected_release_selected(&self.root);
+        let execution = protected_release_execution_selected(&self.root);
+        if execution {
+            use crate::pndr_owner_backend::claim_continuation::{
+                S08_RELEASE_PIN, S08_RELEASE_QUERY,
+            };
+            for path in [
+                self.root.join(S08_RELEASE_QUERY),
+                self.owner(1).join(S08_RELEASE_PIN),
+                self.owner(1).join(S08_RELEASE_PIN).with_extension("used"),
+            ] {
+                need(
+                    matches!(std::fs::symlink_metadata(path), Err(error) if error.kind() == std::io::ErrorKind::NotFound),
+                    "S08_RELEASE_EXECUTION_UNUSED_FILES_REQUIRED",
+                )?;
+            }
+        }
         let new_time =
             protected || std::env::var_os("CEC_SWAPS_S08_RETAINED_COMPLETION_SELECTION").is_some();
         let (selected, selection_digest, supplement, supplement_digest) = if protected {
@@ -436,6 +452,19 @@ impl Run {
         } else {
             None
         };
+        if execution {
+            need(
+                ck(
+                    owner
+                        .wallet
+                        .store
+                        .pndr_swap_protected_release_completion(&native),
+                    "S08_RELEASE_EXECUTION_SELECTED_SLOT",
+                )?
+                .is_none(),
+                "S08_RELEASE_EXECUTION_UNUSED_SLOT_REQUIRED",
+            )?;
+        }
         let previous_readiness = if release {
             let row = ck(
                 owner
@@ -709,6 +738,9 @@ impl Run {
         drop(owner);
         let name = if protected {
             report["schema"] = json!("cec-swaps-s08-protected-claim-query-v1");
+            if execution {
+                report["release_execution_successor"] = json!(true);
+            }
             if release {
                 report["release_successor"] = json!(true);
                 report["readiness_correction"] = json!(false);
@@ -768,8 +800,7 @@ impl Run {
 
     pub(super) fn protected_claim_continue(&self, target: u64) -> Check {
         use crate::pndr_owner_backend::claim_continuation::{
-            S08_PROTECTED_CLOCK, S08_PROTECTED_PIN, S08_PROTECTED_PIN_SCHEMA, S08_READINESS_CLOCK,
-            S08_READINESS_PIN, S08_RELEASE_CLOCK, S08_RELEASE_PIN,
+            S08_PROTECTED_PIN, S08_PROTECTED_PIN_SCHEMA, S08_READINESS_PIN, S08_RELEASE_PIN,
         };
         need(
             std::env::var_os(PROTECTED_CLAIM_ENV).is_some(),
@@ -777,13 +808,14 @@ impl Run {
         )?;
         let (report, name) = self.retained_candidate_query(target)?;
         need(report["status"] == "PASS", "S08_PROTECTED_QUERY_REQUIRED")?;
-        let (pin_file, clock) = if protected_release_selected(&self.root) {
-            (S08_RELEASE_PIN, S08_RELEASE_CLOCK)
+        let pin_file = if protected_release_selected(&self.root) {
+            S08_RELEASE_PIN
         } else if protected_readiness_selected(&self.root) {
-            (S08_READINESS_PIN, S08_READINESS_CLOCK)
+            S08_READINESS_PIN
         } else {
-            (S08_PROTECTED_PIN, S08_PROTECTED_CLOCK)
+            S08_PROTECTED_PIN
         };
+        let clock = protected_claim_clock_file(&self.root)?;
         save(
             &self.owner(1).join(pin_file),
             &json!({

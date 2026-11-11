@@ -55,10 +55,10 @@ class ProtectedReleaseTests(unittest.TestCase):
 
     def guarded_selection(self, previous):
         original = journey.protected_claim_selection
-        def select(value=None, check_retained=True, readiness=False, release=False):
+        def select(value=None, check_retained=True, readiness=False, release=False, execution=False):
             if readiness and not release:
                 return previous
-            return original(value,check_retained,readiness,release)
+            return original(value,check_retained,readiness,release,execution)
         return mock.patch.object(journey,'protected_claim_selection',side_effect=select)
 
     def test_release_clock_preserves_predecessor_and_requires_explicit_entry(self):
@@ -128,6 +128,58 @@ class ProtectedReleaseTests(unittest.TestCase):
                         if accepted:actor.require_postproof_headroom(startup=startup)
                         else:
                             with self.assertRaises(RuntimeError):actor.require_postproof_headroom(startup=startup)
+
+
+    def test_startup_execution_gets_a_new_clock_but_keeps_the_unused_release_and_readiness_lineage(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            save,previous,release = self.scaffold(root)
+            save(journey.PROTECTED_RELEASE_CLOCK,dict(historical='expired unused RELEASE clock'))
+            save(journey.PROTECTED_RELEASE_EXECUTION_STOPPED,dict(native_records=296))
+            save(journey.PROTECTED_RELEASE_EXECUTION_COMPARISON,dict(status='PASS',existing_full_replay_reused=True))
+            decision = dict(journey.read(root/journey.PROTECTED_RELEASE_DECISION),
+                schema='cec-swaps-s08-protected-claim-release-execution-owner-decision-v1',release_execution_successor=True)
+            decision.update({key:journey.sha(root/name) for key,name in journey.PROTECTED_RELEASE_EXECUTION_LINEAGE.items()})
+            save(journey.PROTECTED_RELEASE_EXECUTION_DECISION,decision)
+            files = dict(release['context']['retained_files'])
+            for name in (*journey.PROTECTED_RELEASE_EXECUTION_LINEAGE.values(),journey.PROTECTED_RELEASE_EXECUTION_DECISION):
+                files[name] = journey.sha(root/name)
+            selected = dict(release,release_execution_successor=True,
+                time_owner_decision_sha256=journey.sha(root/journey.PROTECTED_RELEASE_EXECUTION_DECISION),
+                **{key:decision[key] for key in journey.PROTECTED_RELEASE_EXECUTION_JOINS if key!='time_owner_decision_sha256'})
+            selected['roles'] = dict(release['roles'],wallet_test=dict(path='/objects/execution-sdk',sha256_hex='execution-sdk'))
+            selected['context'] = dict(release['context'],release_execution_successor=True,stopped=dict(native_records=296),
+                stopped_state_file=journey.PROTECTED_RELEASE_EXECUTION_STOPPED,retained_files=files,
+                remaining_forecast=dict(release['context']['remaining_forecast'],service_startup_seconds=850,preopen_seconds=600))
+            save(journey.PROTECTED_RELEASE_EXECUTION_SELECTION,selected)
+            before = {name:(root/name).read_bytes() for name in (journey.PROTECTED_RELEASE_SELECTION,journey.PROTECTED_RELEASE_CLOCK,
+                journey.PROTECTED_RELEASE_DECISION,journey.PROTECTED_READINESS_CLOCK,journey.PREVIOUS_READINESS_USED)}
+            with mock.patch.object(journey,'ROOT',root),self.guarded_selection(previous),mock.patch.object(journey,'protected_claim_stopped',return_value=selected['context']['stopped']):
+                journey.protected_claim_selection(selected,release=True,execution=True)
+                with self.assertRaisesRegex(RuntimeError,'RELEASE_EXECUTION_EXPLICIT_ACTION'):
+                    journey.Journey(unit4_completion=True,postproof=True,protected=True,release=True)
+                marker = journey.start_protected_claim(selected)
+                self.assertTrue(marker['release_execution_successor'])
+                self.assertTrue(marker['release_successor'])
+                self.assertFalse(marker['readiness_correction'])
+                self.assertEqual(marker['previous_release_clock_sha256'],journey.sha(root/journey.PROTECTED_RELEASE_CLOCK))
+                self.assertEqual(marker['previous_protected_clock_sha256'],journey.sha(root/journey.PROTECTED_READINESS_CLOCK))
+                self.assertEqual(marker['action_deadline_monotonic_ns']-marker['started_monotonic_ns'],6600*10**9)
+                self.assertEqual(journey.selected_service_parent(),marker)
+                with self.assertRaises(RuntimeError):journey.validate_protected_claim_clock(dict(marker,release_execution_successor=False))
+                with self.assertRaises(RuntimeError):journey.start_protected_claim(selected)
+                self.assertFalse((root/journey.PROTECTED_RELEASE_QUERY).exists())
+                self.assertFalse((root/'restored/bob/swap-s08-protected-claim-release.used').exists())
+                actor = object.__new__(journey.Journey)
+                actor.protected_claim = actor.postproof = selected
+                actor.total_deadline_ns = marker['deadline_monotonic_ns']
+                with mock.patch.object(journey,'validate_protected_claim_clock',return_value=(actor.total_deadline_ns,marker['action_deadline_monotonic_ns'])):
+                    for remaining,accepted in ((6151,True),(6150,False)):
+                        with mock.patch.object(journey.time,'monotonic_ns',return_value=marker['action_deadline_monotonic_ns']-remaining*10**9):
+                            if accepted:actor.require_postproof_headroom(startup=True)
+                            else:
+                                with self.assertRaises(RuntimeError):actor.require_postproof_headroom(startup=True)
+            for name,raw in before.items():self.assertEqual((root/name).read_bytes(),raw)
 
 
 if __name__ == '__main__':

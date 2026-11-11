@@ -285,6 +285,8 @@ pub(crate) const S08_PROTECTED_PIN: &str = "swap-s08-protected-claim-continuatio
 pub(crate) const S08_PROTECTED_CLOCK: &str = "s08-protected-claim-started.json";
 pub(crate) const S08_PROTECTED_QUERY: &str = "s08-protected-claim-query.json";
 pub(crate) const S08_RELEASE_PIN: &str = "swap-s08-protected-claim-release.json";
+pub(crate) const S08_RELEASE_EXECUTION_CLOCK: &str =
+    "s08-protected-claim-release-execution-started.json";
 pub(crate) const S08_RELEASE_CLOCK: &str = "s08-protected-claim-release-started.json";
 pub(crate) const S08_RELEASE_QUERY: &str = "s08-protected-claim-release-query.json";
 pub(crate) const S08_READINESS_PIN: &str = "swap-s08-protected-claim-readiness.json";
@@ -311,6 +313,7 @@ pub(crate) struct ProtectedS08 {
     used: bool,
     readiness: bool,
     release: bool,
+    release_execution: bool,
 }
 
 pub(crate) enum OriginalContinuation {
@@ -404,10 +407,14 @@ impl ProtectedS08 {
                 .map_err(|_| WalletError::Artifact)?,
         )
         .map_err(|_| WalletError::Artifact)?;
+        let release_execution =
+            release && selected.clock.path == root.join(S08_RELEASE_EXECUTION_CLOCK);
         require(
             selected.schema == S08_PROTECTED_PIN_SCHEMA
                 && selected.clock.path
-                    == root.join(if release {
+                    == root.join(if release_execution {
+                        S08_RELEASE_EXECUTION_CLOCK
+                    } else if release {
                         S08_RELEASE_CLOCK
                     } else if readiness {
                         S08_READINESS_CLOCK
@@ -424,6 +431,7 @@ impl ProtectedS08 {
                     }),
         )?;
         let clock = json(&selected.clock)?;
+        require((clock["release_execution_successor"] == true) == release_execution)?;
         let deadline = original_deadline(
             clock["action_deadline_monotonic_ns"]
                 .as_u64()
@@ -438,6 +446,7 @@ impl ProtectedS08 {
             used: false,
             readiness,
             release,
+            release_execution,
         })
     }
 
@@ -455,6 +464,7 @@ impl ProtectedS08 {
             clock["schema"] == S08_PROTECTED_CLOCK_SCHEMA
                 && (clock["readiness_correction"] == true) == self.readiness
                 && (clock["release_successor"] == true) == self.release
+                && (clock["release_execution_successor"] == true) == self.release_execution
                 && clock["expected"]["command_id_hex"] == S08_COMMAND
                 && clock["expected"]["native_command_hex"] == S08_NATIVE
                 && clock["expected"]["trade_id_hex"] == S08_TRADE
@@ -527,6 +537,7 @@ impl ProtectedS08 {
             query["schema"] == "cec-swaps-s08-protected-claim-query-v1"
                 && (query["readiness_correction"] == true) == self.readiness
                 && (query["release_successor"] == true) == self.release
+                && (query["release_execution_successor"] == true) == self.release_execution
                 && query["original_command_id"] == S08_COMMAND
                 && query["native_command_hex"] == S08_NATIVE
                 && query["trade_id_hex"] == S08_TRADE

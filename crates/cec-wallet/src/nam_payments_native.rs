@@ -348,14 +348,46 @@ fn swaps_s08_c1_authority_worker_roles(prior: &Value, correction: &Value) -> Che
 }
 
 const PROTECTED_CLAIM_SELECTION: &str = "s08-protected-claim-selection.json";
+const PROTECTED_RELEASE_EXECUTION_SELECTION: &str =
+    "s08-protected-claim-release-execution-selection.json";
 const PROTECTED_RELEASE_SELECTION: &str = "s08-protected-claim-release-selection.json";
 const PROTECTED_READINESS_SELECTION: &str = "s08-protected-claim-readiness-selection.json";
 const PROTECTED_CLAIM_ENV: &str = "CEC_SWAPS_S08_PROTECTED_CLAIM_SELECTION";
 const PROTECTED_CLOCK_ENV: &str = "CEC_SWAPS_S08_PROTECTED_CLAIM_CLOCK";
 
-fn protected_release_selected(root: &Path) -> bool {
+fn protected_release_execution_selected(root: &Path) -> bool {
     std::env::var_os(PROTECTED_CLAIM_ENV).as_deref()
-        == Some(root.join(PROTECTED_RELEASE_SELECTION).as_os_str())
+        == Some(root.join(PROTECTED_RELEASE_EXECUTION_SELECTION).as_os_str())
+}
+
+fn protected_release_selected(root: &Path) -> bool {
+    protected_release_execution_selected(root)
+        || std::env::var_os(PROTECTED_CLAIM_ENV).as_deref()
+            == Some(root.join(PROTECTED_RELEASE_SELECTION).as_os_str())
+}
+
+fn protected_claim_clock_for_selection(root: &Path, selection: &Path) -> Option<&'static str> {
+    use crate::pndr_owner_backend::claim_continuation::{
+        S08_PROTECTED_CLOCK, S08_READINESS_CLOCK, S08_RELEASE_CLOCK, S08_RELEASE_EXECUTION_CLOCK,
+    };
+    if selection == root.join(PROTECTED_RELEASE_EXECUTION_SELECTION) {
+        Some(S08_RELEASE_EXECUTION_CLOCK)
+    } else if selection == root.join(PROTECTED_RELEASE_SELECTION) {
+        Some(S08_RELEASE_CLOCK)
+    } else if selection == root.join(PROTECTED_READINESS_SELECTION) {
+        Some(S08_READINESS_CLOCK)
+    } else if selection == root.join(PROTECTED_CLAIM_SELECTION) {
+        Some(S08_PROTECTED_CLOCK)
+    } else {
+        None
+    }
+}
+
+fn protected_claim_clock_file(root: &Path) -> Check<&'static str> {
+    let selection =
+        std::env::var_os(PROTECTED_CLAIM_ENV).ok_or("S08_PROTECTED_EXPLICIT_SELECTION_REQUIRED")?;
+    protected_claim_clock_for_selection(root, Path::new(&selection))
+        .ok_or_else(|| "S08_PROTECTED_EXACT_SELECTION_AND_PHASE".to_owned())
 }
 
 fn protected_readiness_selected(root: &Path) -> bool {
@@ -366,7 +398,10 @@ fn protected_readiness_selected(root: &Path) -> bool {
 fn swaps_s08_protected_claim_selection(root: &Path) -> Check<(Vec<u8>, Value)> {
     let readiness = protected_readiness_selected(root);
     let release = protected_release_selected(root);
-    let path = root.join(if release {
+    let execution = protected_release_execution_selected(root);
+    let path = root.join(if execution {
+        PROTECTED_RELEASE_EXECUTION_SELECTION
+    } else if release {
         PROTECTED_RELEASE_SELECTION
     } else if readiness {
         PROTECTED_READINESS_SELECTION
@@ -417,6 +452,8 @@ fn swaps_s08_protected_claim_selection(root: &Path) -> Check<(Vec<u8>, Value)> {
             && (context["readiness_correction"] == true) == readiness
             && (context["release_successor"] == true) == release
             && (selected["release_successor"] == true) == release
+            && (selected["release_execution_successor"] == true) == execution
+            && (context["release_execution_successor"] == true) == execution
             && context["root"] == selected["root"]
             && context["restored_owner"] == cec_core::pndr_swaps_s08_binding::RESTORED_OWNER_ROOT,
         "S08_PROTECTED_SELECTED_EXACT_ORIGINAL",
@@ -436,7 +473,9 @@ fn swaps_s08_protected_claim_selection(root: &Path) -> Check<(Vec<u8>, Value)> {
         ),
         (
             "stopped_state_sha256",
-            if release {
+            if execution {
+                "protected-claim-release-startup-stopped-state.json"
+            } else if release {
                 "protected-claim-release-stopped-state.json"
             } else if readiness {
                 "protected-claim-readiness-stopped-state.json"
@@ -446,7 +485,9 @@ fn swaps_s08_protected_claim_selection(root: &Path) -> Check<(Vec<u8>, Value)> {
         ),
         (
             "stopped_reconciliation_sha256",
-            if release {
+            if execution {
+                "protected-claim-release-startup-signed-tip-comparison.json"
+            } else if release {
                 "protected-claim-release-stopped-reconciliation.json"
             } else if readiness {
                 "protected-claim-readiness-stopped-reconciliation.json"
@@ -456,7 +497,9 @@ fn swaps_s08_protected_claim_selection(root: &Path) -> Check<(Vec<u8>, Value)> {
         ),
         (
             "time_owner_decision_sha256",
-            if release {
+            if execution {
+                "protected-claim-release-execution-owner-decision.json"
+            } else if release {
                 "protected-claim-release-owner-decision.json"
             } else if readiness {
                 "protected-claim-readiness-owner-decision.json"
@@ -529,23 +572,36 @@ fn swaps_s08_protected_claim_selection(root: &Path) -> Check<(Vec<u8>, Value)> {
             "S08_RELEASE_AUTHENTICATED_PREVIOUS_QUERY",
         )?;
     }
+    if execution {
+        for (field, file) in [
+            (
+                "previous_release_selection_sha256",
+                PROTECTED_RELEASE_SELECTION,
+            ),
+            (
+                "previous_release_clock_sha256",
+                crate::pndr_owner_backend::claim_continuation::S08_RELEASE_CLOCK,
+            ),
+            (
+                "previous_release_owner_decision_sha256",
+                "protected-claim-release-owner-decision.json",
+            ),
+        ] {
+            need(
+                selected[field] == hex::encode(Sha256::digest(read(&root.join(file), 1 << 20)?)),
+                "S08_RELEASE_EXECUTION_AUTHENTICATED_PREDECESSORS",
+            )?;
+        }
+    }
     Ok((raw, selected))
 }
 
 fn swaps_s08_protected_claim_context(root: &Path) -> Check<(Value, Id, Value, Id)> {
-    use crate::pndr_owner_backend::claim_continuation::{
-        S08_PROTECTED_CLOCK, S08_READINESS_CLOCK, S08_RELEASE_CLOCK,
-    };
     let (raw, selected) = swaps_s08_protected_claim_selection(root)?;
     let readiness = protected_readiness_selected(root);
     let release = protected_release_selected(root);
-    let path = root.join(if release {
-        S08_RELEASE_CLOCK
-    } else if readiness {
-        S08_READINESS_CLOCK
-    } else {
-        S08_PROTECTED_CLOCK
-    });
+    let execution = protected_release_execution_selected(root);
+    let path = root.join(protected_claim_clock_file(root)?);
     need(
         std::env::var_os(PROTECTED_CLOCK_ENV).as_deref() == Some(path.as_os_str()),
         "S08_PROTECTED_EXPLICIT_CLOCK",
@@ -556,7 +612,8 @@ fn swaps_s08_protected_claim_context(root: &Path) -> Check<(Value, Id, Value, Id
     need(
         current["selection_sha256"] == hex::encode(selection)
             && (current["readiness_correction"] == true) == readiness
-            && (current["release_successor"] == true) == release,
+            && (current["release_successor"] == true) == release
+            && (current["release_execution_successor"] == true) == execution,
         "S08_PROTECTED_SELECTED_CLOCK",
     )?;
     for field in [
@@ -587,6 +644,18 @@ fn swaps_s08_protected_claim_context(root: &Path) -> Check<(Value, Id, Value, Id
             need(
                 current[field] == selected[field] && current[field].is_string(),
                 "S08_PROTECTED_READINESS_CLOCK_LINEAGE",
+            )?;
+        }
+    }
+    if execution {
+        for field in [
+            "previous_release_selection_sha256",
+            "previous_release_clock_sha256",
+            "previous_release_owner_decision_sha256",
+        ] {
+            need(
+                current[field] == selected[field] && current[field].is_string(),
+                "S08_RELEASE_EXECUTION_CLOCK_LINEAGE",
             )?;
         }
     }
@@ -632,7 +701,9 @@ fn select_swaps_s08_protected_claim_workers(root: &Path, roles: &mut Value) -> C
     let (_, selected) = swaps_s08_protected_claim_selection(root)?;
     let prior: Value = ck(
         serde_json::from_slice(&read(
-            &root.join(if protected_release_selected(root) {
+            &root.join(if protected_release_execution_selected(root) {
+                PROTECTED_RELEASE_SELECTION
+            } else if protected_release_selected(root) {
                 PROTECTED_READINESS_SELECTION
             } else if protected_readiness_selected(root) {
                 PROTECTED_CLAIM_SELECTION
@@ -8463,6 +8534,22 @@ fn native_ready_swaps_s08_selected_completion_parent(
                     == (context["release_successor"] == true)
                 && (selection["release_successor"] == true)
                     == (supplement["release_successor"] == true)
+                && (selection["release_execution_successor"] == true)
+                    == (context["release_execution_successor"] == true)
+                && (selection["release_execution_successor"] == true)
+                    == (supplement["release_execution_successor"] == true)
+                && (selection["release_execution_successor"] != true
+                    || (selection["release_successor"] == true
+                        && [
+                            "previous_release_selection_sha256",
+                            "previous_release_clock_sha256",
+                            "previous_release_owner_decision_sha256",
+                        ]
+                        .iter()
+                        .all(|field| {
+                            supplement[*field].is_string()
+                                && supplement[*field] == selection[*field]
+                        })))
                 && (selection["release_successor"] != true
                     || (context["readiness_correction"] != true
                         && supplement["readiness_correction"] != true))
@@ -8923,6 +9010,62 @@ fn s08_protected_release_clock_is_separate_and_preserves_protected_scope() {
         start + 6_600_000_000_000,
         SwapsS08CompletionParent::ProtectedCandidate
     ));
+    // Startup-only execution chooses a separately recorded current clock for
+    // the still-unused RELEASE slot. Old packet hashes are lineage, not time.
+    let execution_clock =
+        crate::pndr_owner_backend::claim_continuation::S08_RELEASE_EXECUTION_CLOCK;
+    assert_eq!(
+        protected_claim_clock_for_selection(
+            Path::new(root),
+            &Path::new(root).join(PROTECTED_RELEASE_EXECUTION_SELECTION)
+        ),
+        Some(execution_clock)
+    );
+    assert_eq!(
+        protected_claim_clock_for_selection(
+            Path::new(root),
+            &Path::new(root).join(PROTECTED_RELEASE_SELECTION)
+        ),
+        Some(crate::pndr_owner_backend::claim_continuation::S08_RELEASE_CLOCK)
+    );
+    assert!(
+        protected_claim_clock_for_selection(
+            Path::new(root),
+            &Path::new(root).join("unselected-execution.json")
+        )
+        .is_none()
+    );
+    let mut execution_selection = selected.clone();
+    execution_selection["release_execution_successor"] = json!(true);
+    execution_selection["context"]["release_execution_successor"] = json!(true);
+    let mut execution = current.clone();
+    execution["release_execution_successor"] = json!(true);
+    for (index, field) in [
+        "previous_release_selection_sha256",
+        "previous_release_clock_sha256",
+        "previous_release_owner_decision_sha256",
+    ]
+    .iter()
+    .enumerate()
+    {
+        execution_selection[*field] = json!(format!("{:02x}", index + 1).repeat(32));
+        execution[*field] = execution_selection[*field].clone();
+    }
+    assert!(check(&execution_selection, &execution));
+    assert!(!check(&execution_selection, &current));
+    assert!(!check(&selected, &execution));
+    for field in [
+        "release_execution_successor",
+        "previous_release_selection_sha256",
+        "previous_release_clock_sha256",
+        "previous_release_owner_decision_sha256",
+    ] {
+        let mut crossed = execution.clone();
+        crossed.as_object_mut().unwrap().remove(field);
+        assert!(!check(&execution_selection, &crossed));
+        crossed[field] = json!("crossed");
+        assert!(!check(&execution_selection, &crossed));
+    }
 }
 
 #[test]
