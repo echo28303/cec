@@ -3,9 +3,11 @@
 **Historical S04-I1 scope.** The implementation/admission and unfinished-feature
 statements below describe that slice, not the current DPoS inventory. Later
 implemented behavior and bounded evidence are reconciled in the
-[current S10 handoff](dpos-s10-entry.md); the
-[S11-P1 contract](dpos-s11-entry.md) describes the implemented offline audit around the
-existing authenticator, not a new genesis verifier or public-network admission.
+[current S11 audit/service map](dpos-s11-entry.md) and the
+[S12 stopped-history exporter](dpos-s12-entry.md). These link the bounded
+implemented results and their native-only limits; the prospective
+[S13-P1 rotation mode](dpos-s13-entry.md) remains NOT_RUN pending a new session
+and subsequent instruction. None adds public-network admission.
 Original numerical fixtures and dated evidence below remain unchanged.
 
 This is core initialization/storage integration. Full DPoS/native activation is

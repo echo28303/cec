@@ -34,7 +34,8 @@ history is an explicit dependency, never a hidden RPC-failure fallback.
 | [genesis.rs](../crates/cec-abci/src/genesis.rs): `load_operational_entry`; [lib.rs](../crates/cec-ledger/src/lib.rs): `Ledger::{replay_history_verifier,check_replay_history_verifier}` | Independent profile/native/config pins and live RPC verifier. An explicit history directory derives a checked per-opening replay dependency from that same authenticated verifier. |
 | [writer.rs](../crates/cec-store/src/writer.rs): `open_nam_with_limits_and_replay_history` | Explicit history is used only for retained Stage verification. Live ledgers and prepared checkpoints retain RPC; no verifier replacement, fallback or persistent verification cache. |
 | [application.rs](../crates/cec-abci/src/application.rs), [application_operational_entry.rs](../crates/cec-abci/src/application_operational_entry.rs) | Existing operational application, current context/helper/RPC checks and writer-owned projection publication. Query facts join complete construction facts; no new financial/resource-status API. |
-| [s11_stopped_history_capture_test.go](../tools/engine-guard/s11_stopped_history_capture_test.go), [dpos-s11-retained-reopen.py](../scripts/dpos-s11-retained-reopen.py) | Accepted test-only history producer and bounded retained controller. A production stopped-history exporter is the separate prospective S12-P1 gap. |
+| [exporter main](../tools/stopped-native-history/main.go), [reader.go](../tools/stopped-native-history/reader.go), [encoding.go](../tools/stopped-native-history/encoding.go), [build script](../scripts/stopped-native-history-build.py) | Implemented separate finite `cec-dpos-export-native-history` for one original, unrotated stopped home. Shared bounded reader/join/encoding; genuine F4 export and unchanged observer consumption passed at S12-P1's native-only scope. |
+| [S11 stopped test wrapper](../tools/engine-guard/s11_stopped_history_capture_test.go), [dpos-s11-retained-reopen.py](../scripts/dpos-s11-retained-reopen.py) | Historical three-home capture/controller and P4/F1/F2 evidence retain their campaign bindings and outcomes; shared core does not renew those allowances. |
 
 F2's live phase took **38.691187 seconds**; committed/signing maxima were [4,4,4].
 Native exits were zero and all owned groups/helper descendants reaped. Expected
@@ -44,13 +45,19 @@ not independently authenticated by H4. F2 reused the F1 node with matching
 production inputs and rebuilt its fixture/changed the controller. The existing
 common-floor inspector sufficed; no unequal-floor adapter was demonstrated.
 
-P5 reconciles documentation/source inventory and constructs exactly one
-prospective [S12-P1 single-home stopped-history exporter](dpos-s12-entry.md).
-Implementation and all executable S12 checks are NOT_RUN; a new Codex session
-and subsequent instruction are required. No service allowance is renewed.
+P5's documentation/source inventory and prospective S12-P1 construction are
+dated history. The subsequent [S12-P1 exporter](dpos-s12-entry.md) and
+[owning report](https://github.com/echo28303/cec-support/blob/1353100cb000c54b7365fd10280ddde3fc3c4590/reports/CEC-DPoS/S12-P1/SUMMARY.md)
+establish bounded single-home implementation and genuine stopped F4 native-history
+verification PASS. Its fourteen-file inventory/manifest is separate from observer
+consumption; the unchanged-authority case needed none of five redundant validator
+files. It establishes no changed-authority export, private S(F), signing recovery,
+writer reopen or fresh consensus. S12-P2 constructs one [S13-P1 mode](dpos-s13-entry.md),
+with S13 implementation/executable checks NOT_RUN pending a new session and
+subsequent instruction. No service allowance is renewed.
 OPEN-10/20/21 remain open, L01 observation-only, Z1/Z2 UNRESOLVED; jail/unjail and
 Treasury payout disabled; OPEN-22 partial and OPEN-23 real distribution policy
-separate. Whole S07–S11/testnet remain unqualified.
+separate. Whole S07–S12/testnet remain unqualified.
 
 **Historical S11-P3 construction, 2026-11-11.** The following sections through
 “Construction boundary” retain the original prospective interface/work order and
@@ -665,4 +672,4 @@ accounting, timing, review and publication. P4/F1 failures, including reconstruc
 slot-3 arithmetic and F1's timeout, remain unchanged in their original reports.
 All open gates, whole S07–S11/testnet nonqualification and pathname/rollback/
 physical-fault limitations remain. F2's dated stop was before S11-P5/S12; the
-current P5 construction boundary is stated above.
+P5 construction boundary is historical; current S12/S13 scopes are stated above.

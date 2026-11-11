@@ -6,7 +6,7 @@ contract. Accepted synced implementation baselines are source
 `9570354146a6b469a4d8e74d90f436e475cb73b6`, support
 `0ebcd581679c09e22ed3b19905a90a196c17790c`. Current results and the separate
 historical scopes are recorded in
-[the S12-P1 report](https://github.com/echo28303/cec-support/blob/codex/dpos/reports/CEC-DPoS/S12-P1/SUMMARY.md).
+[the S12-P1 report](https://github.com/echo28303/cec-support/blob/1353100cb000c54b7365fd10280ddde3fc3c4590/reports/CEC-DPoS/S12-P1/SUMMARY.md).
 
 The exporter has a separate explicit-file build and CLI; signing-guard production
 dispatch, build lists, libraries and artifact locks receive no S12 changes.
@@ -49,7 +49,19 @@ original-cohort history independently of `verifyView`'s canonical fallback.
 
 The selected genuine stopped F4 export and unchanged observer consumption passed.
 This establishes bounded single-home native closure only; whole S07–S12/testnet
-remain unqualified, and S12-P2/S13 are not selected.
+remain unqualified. The subsequent S12-P2 instruction selects documentation
+reconciliation and exactly one prospective [S13-P1 effective-rotation mode](dpos-s13-entry.md).
+All S13 implementation/executable checks remain NOT_RUN; a new Codex session and
+subsequent instruction are required. P2 stops before S12-P3/S13 execution.
+
+P1's fourteen closure files totaled 38,888 bytes, plus the report. Its selected
+export/observer elapsed times were 0.040724s / 0.010398s, not development or network
+performance measurements. The original report preserves build01's compile failure,
+build02, review fixes before build03 (F+2 scheduled equality and pre-open timeout
+identity), and corrected retained-output post-processing errors. No second genuine
+export/observer execution was needed. Preliminary process visibility had six
+unavailable entries; the command's actual lease/DB/source checks own the bounded
+result. Artifact compilation provenance remains separate from final Git HEAD.
 
 The report is closed twenty-field DATA. Its sorted file manifest digest covers
 every emitted closure file. The observer's framed `cec-s07-evidence-v1` result
@@ -320,7 +332,11 @@ protocol/economic rule, observer or application change is selected. Follow
 cryptographic coverage. No Rust build is expected; any later required authorized
 Rust build defaults to `CARGO_BUILD_JOBS=16` and Cargo `-j 16`.
 
-## Selected verification and stop
+## S12-P1 verification and historical P5 boundary
+
+**P1 completed:** the owning report above records the actual checks and bounded
+F4 result. The work-order language below describes that selected P1 verification;
+it does not grant another invocation in P2.
 
 S12-P1 selects focused new-command dispatch/input/report and
 fresh-output checks, plus relevant active/missing/replaced lease/LOCK, source
@@ -346,7 +362,8 @@ native result under original pins. The report alone is insufficient. Do not add
 a Rust writer reopen or claim private-state recovery/payment completion. Broader
 public replay is not selected; absent separate replay, report native closure only.
 
-The original P4 home is **reported** stopped at F4 in
+**Historical P5 candidate selection (before P1 execution).** The original P4 home was
+**reported** stopped at F4 in
 [F2](https://github.com/echo28303/cec-support/blob/b38e933f8e20c5c3fd6ba72faf3ab288806e38ad/reports/CEC-DPoS/S11-P4/FOLLOWUP-02.md).
 It is a future candidate, not inspected in P5. The later instruction must first
 establish current availability/ownership/state/original pins/provenance. If
@@ -355,8 +372,9 @@ provision/bind, reopen a writer or restart services to manufacture evidence.
 No old P4/F1/F2 or S06 allowance is renewed or carried forward.
 
 S12-P1 publishes its focused implementation/result with separate source/
-support commits and honest PASS/FAIL/BLOCKED/NOT_RUN scopes. It selects no further
-S12 work. P5 itself stops here, before S11-P6/S12 execution. OPEN-10/20/21 remain
+support commits and honest PASS/FAIL/BLOCKED/NOT_RUN scopes. Its original stop
+before S12-P2/S13 and P5's earlier stop before S11-P6/S12 execution are historical. S12-P2 now selects only documentation and the one
+[S13-P1 contract](dpos-s13-entry.md), not S13 execution. OPEN-10/20/21 remain
 open, L01 observation-only, Z1/Z2 UNRESOLVED; jail/unjail and Treasury payout stay
 disabled; OPEN-22 partial and OPEN-23 real distribution policy separate. No public
 activation, trust distribution, recovery-root, rollback/physical-fault or
