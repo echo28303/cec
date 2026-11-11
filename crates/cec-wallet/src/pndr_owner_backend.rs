@@ -6799,7 +6799,29 @@ impl Backend for PndrOwnerBackend {
                     {
                         return Err(WalletError::Limit);
                     }
-                    if let Some(height) = self.config.history_target {
+                    // Sync owns queued discovery even when another lane was
+                    // busy at admission. Refresh here, after that worker completes,
+                    // so the same turn imports against authenticated live history.
+                    let shared_history = self
+                        .services
+                        .genesis()
+                        .ledger()
+                        .descriptor()
+                        .local_pndr_authorization()
+                        .is_some_and(|permit| {
+                            permit.manifest()["schema_version"]
+                                == cec_core::pndr_wallet_s08_binding::AUTHORIZATION_SCHEMA
+                        });
+                    if shared_history {
+                        self.services.refresh_shared_account_history(
+                            &mut self.wallet,
+                            &mut self.view,
+                            history_observation_deadline(
+                                self.config.observation_deadline,
+                                Instant::now(),
+                            )?,
+                        )?;
+                    } else if let Some(height) = self.config.history_target {
                         self.services.advance_history(
                             &mut self.wallet,
                             &mut self.view,
@@ -6920,6 +6942,50 @@ impl Backend for PndrOwnerBackend {
         }
         Ok(())
     }
+    #[cfg(all(feature = "wallet-accounts-candidate", feature = "pndr-local-network-candidate", target_os = "linux"))]
+    fn shared_writer_lane_idle(&self) -> bool {
+        !self.frozen() && self.pending_request.is_none() && self.request_work.is_none()
+    }
+
+    #[cfg(all(feature = "wallet-accounts-candidate", feature = "pndr-local-network-candidate", target_os = "linux"))]
+    fn shared_writer_source(&mut self) -> Result<crate::native_session::shared_writer::Source> {
+        let (status, _, _) = self.wallet.runtime_status()?;
+        if self.services.record_key().is_none()
+            || self.frozen()
+            || self.pending_request.is_some()
+            || status.active_ordinary != 0
+            || status.synchronizing
+            || status.seed_only_guard
+            || status.contradiction_guard
+            || !self.wallet.store.inspection_locks()?.is_empty()
+            || !self.wallet.store.runtime_job_active(None, 1)?.is_empty()
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        self.wallet.store.check_native_writable()?;
+        self.wallet.refresh_view(&mut self.view)?;
+        let owner = crate::nam_owner_from_seed(
+            self.wallet.store.seed_copy()?.as_slice().try_into().map_err(|_| WalletError::Artifact)?,
+        )?;
+        let head = self.wallet.store.joint_head()?;
+        head.check_successor_handoff_source()
+            .map_err(|_| WalletError::RecoveryGuarded)?;
+        let (authority, pair, predecessor) = self
+            .services
+            .checked_retained_writer(self.view.selection_hash())?;
+        if predecessor.statement().native.public_record != self.view.public_record_hash() {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        Ok(crate::native_session::shared_writer::Source::from_quiesced(
+            self.services.clone(),
+            authority,
+            pair,
+            predecessor,
+            head.keyring_directory().to_owned(),
+            owner,
+        ))
+    }
+
     fn cancel_all_durable(&mut self, reason: DeferReason) -> std::result::Result<(), ActorError> {
         self.control_jobs.clear();
         self.snapshot_jobs.clear();

@@ -60,6 +60,30 @@ impl ValidatedRecoveryPackage {
         path: DerivationPath,
         intended: &AccountExpectation,
     ) -> Result<SelectedRecoveryAccount> {
+        self.select_decoded_account(path, intended, wire::decode(&self._raw)?)
+    }
+
+    /// Explicit portable/current-body selection for the trusted full-master
+    /// recovery adapter. Ordinary InactiveImport has no selection escape.
+    pub(crate) fn select_portable_account(
+        &self,
+        path: DerivationPath,
+        intended: &AccountExpectation,
+    ) -> Result<SelectedRecoveryAccount> {
+        let payload = if wire::is_current(&self._raw) {
+            wire::decode_current(&self._raw)?.derived
+        } else {
+            wire::decode_portable(&self._raw)?
+        };
+        self.select_decoded_account(path, intended, payload)
+    }
+
+    fn select_decoded_account(
+        &self,
+        path: DerivationPath,
+        intended: &AccountExpectation,
+        payload: wire::Payload,
+    ) -> Result<SelectedRecoveryAccount> {
         require(path == intended.account.path)?;
         let summary = self
             .preview
@@ -83,7 +107,6 @@ impl ValidatedRecoveryPackage {
                 && summary.kit_digest == intended.kit_digest
                 && summary.card_digest == intended.card_digest,
         )?;
-        let payload = wire::decode(&self._raw)?;
         let factor = payload
             .factors
             .into_iter()
@@ -110,6 +133,30 @@ impl ValidatedRecoveryPackage {
     }
 }
 impl SelectedRecoveryAccount {
+    /// Scoped native-only access to an already authenticated original leaf and
+    /// original factors. It creates no writer or current-history authority.
+    pub(crate) fn with_original_material<T>(
+        &self,
+        use_material: impl FnOnce(&[u8; 32], &FactorSummary, &[u8], &[u8]) -> Result<T>,
+    ) -> Result<T> {
+        use_material(
+            self.leaf.borrow_for_nam(),
+            &self.summary,
+            &self.kit,
+            &self.card,
+        )
+    }
+
+    /// Current Derived metadata may rename the captured row, but cannot change
+    /// its original backend/dependency binding or reactivate an archived row.
+    pub(crate) fn check_current_catalog_row(&self, row: &Account) -> Result<()> {
+        require(
+            row.path == self.account.path
+                && row.backend == self.account.backend
+                && row.dependencies == self.account.dependencies,
+        )
+    }
+
     pub fn summary(&self) -> &FactorSummary {
         &self.summary
     }
@@ -565,6 +612,7 @@ mod tests {
             _raw: raw,
             snapshot,
             preview: RecoveryPreview {
+                current: None,
                 content_digest: [0; 32],
                 recipient_commitment: [16; 32],
                 catalog: catalog.identity().unwrap(),

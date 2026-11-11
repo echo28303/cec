@@ -196,6 +196,10 @@ impl NativeOpening {
             shared: self.shared.clone(),
         }
     }
+    #[cfg(test)]
+    pub(crate) fn test_check_pending(&self) -> Result<()> {
+        self.ensure_pending()
+    }
     fn ensure_pending(&self) -> Result<()> {
         if self.shared.state.lock().map_err(refused)?.revoked {
             return Err(WalletError::RecoveryGuarded);

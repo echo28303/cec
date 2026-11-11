@@ -1969,7 +1969,12 @@ fn protect_wallet_with_custody(
         || settings.discovery_key_cipher.path != root.join("receive-key.cipher")
         || settings.receive_enrollment.path != settings.endpoint_root.join("own-receive-enrollment")
         || settings.enrollment.path != settings.endpoint_root.join("enrollment")
-        || settings.writer_context.path != settings.endpoint_root.join("writer-context")
+        || settings.writer_context.path
+            != if root == Path::new(cec_core::pndr_wallet_s08_binding::OWNER_ROOT) {
+                root.join("writer-context")
+            } else {
+                settings.endpoint_root.join("writer-context")
+            }
     {
         return Err(WalletError::Request);
     }

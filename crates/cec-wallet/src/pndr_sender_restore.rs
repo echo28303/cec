@@ -264,6 +264,121 @@ impl PinnedArchiveWorker {
             private_root,
             absent_quarantine,
             false,
+            false,
+            archive_codec,
+        )
+    }
+
+    /// Independent original-factor recovery into exact S09 destination custody.
+    /// The original opening comes only from the authenticated recovered archive
+    /// descriptor, checked against the selected signed native publication below.
+    pub(crate) fn recover_original_protected_sender_archive(
+        &self,
+        original: &Original,
+        backend: &Path,
+        pair: &Pair,
+        current: &Committed,
+        committed_history: &[Committed],
+        providers: [&CatalogObjects; 2],
+        private_root: &Path,
+        quarantine: &Path,
+        resume_existing: bool,
+        archive_codec: cec_abci::pndr_transport::ArchiveCodec,
+    ) -> Result<GuardedJointRecovery> {
+        let destination = self.archive_authority_root(private_root);
+        if ![
+            cec_core::pndr_wallet_s09_binding::RESTORED_OWNER_ROOT,
+            cec_core::pndr_wallet_s10_binding::RESTORED_OWNER_ROOT,
+        ]
+        .into_iter()
+        .any(|root| destination == Path::new(root))
+            || quarantine != destination.join("reconstruction/restored")
+            || self.archive_authority_root(private_root) != destination
+            || !self.protected
+            || self.credential.is_none()
+            || self.archive_identity.is_none()
+            || self.import_verifier.is_none()
+            || self.custody_marker.is_none()
+            || pair.original != original.0
+            || pair.capacity != Capacity::DposI5LocalV1
+            || !matches!(
+                archive_codec,
+                cec_abci::pndr_transport::ArchiveCodec::DposI5LocalV1
+            )
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        crate::protected_worker::require_tmpfs(private_root)?;
+        self.recover_discovered_sender_archive_mode(
+            original,
+            backend,
+            pair,
+            current,
+            committed_history,
+            providers,
+            private_root,
+            quarantine,
+            resume_existing,
+            true,
+            archive_codec,
+        )
+    }
+
+    /// Import the exact original publication selected by an already verified
+    /// device FENCE into its destination-owned quarantine.
+    pub(crate) fn recover_shared_fenced_sender_archive(
+        &self,
+        original: &Original,
+        backend: &Path,
+        pair: &Pair,
+        current: &Committed,
+        committed_history: &[Committed],
+        providers: [&CatalogObjects; 2],
+        private_root: &Path,
+        quarantine: &Path,
+        resume_existing: bool,
+        archive_codec: cec_abci::pndr_transport::ArchiveCodec,
+    ) -> Result<GuardedJointRecovery> {
+        let destination = quarantine
+            .parent()
+            .and_then(Path::parent)
+            .ok_or(WalletError::Permissions)?;
+        if !cec_core::pndr_wallet_s08_binding::is_destination(destination)
+            || quarantine != destination.join("reconstruction/restored")
+            || self.archive_authority_root(private_root) != destination
+            || !self.protected
+            || self.credential.is_none()
+            || self.archive_identity.is_none()
+            || self.import_verifier.is_none()
+            || self.custody_marker.is_none()
+        {
+            return Err(WalletError::Permissions);
+        }
+        crate::protected_worker::require_tmpfs(private_root)?;
+        if current.statement().kind != cec_core::pndr_publication::FENCE
+            || pair.original != original.0
+            || pair.capacity != Capacity::DposI5LocalV1
+            || !matches!(
+                archive_codec,
+                cec_abci::pndr_transport::ArchiveCodec::DposI5LocalV1
+            )
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        // The caller authenticated the exact device transition. The common
+        // decoder selects the committed same-head PUBLISH's archive, including
+        // when the direct predecessor is another FENCE.
+        self.recover_discovered_sender_archive_mode(
+            original,
+            backend,
+            pair,
+            current,
+            committed_history,
+            providers,
+            private_root,
+            quarantine,
+            resume_existing,
+            true,
             archive_codec,
         )
     }
@@ -322,6 +437,7 @@ impl PinnedArchiveWorker {
             private_root,
             quarantine,
             true,
+            false,
             archive_codec,
         )
     }
@@ -367,6 +483,7 @@ impl PinnedArchiveWorker {
                 private_root,
                 quarantine,
                 true,
+                false,
                 archive_codec,
             );
         }
@@ -389,6 +506,7 @@ impl PinnedArchiveWorker {
                 private_root,
                 quarantine,
                 true,
+                false,
                 archive_codec,
             );
         }
@@ -422,7 +540,9 @@ impl PinnedArchiveWorker {
                 || !match crate::pndr_owner_restore::RecoveryProfile::from_destination(recovery)? {
                     // The fresh protected profile is admitted only by the
                     // selected-custody branch above, never the file route.
-                    crate::pndr_owner_restore::RecoveryProfile::WalletW04W05S01b => false,
+                    crate::pndr_owner_restore::RecoveryProfile::WalletW04W05S01b
+                    | crate::pndr_owner_restore::RecoveryProfile::WalletW04W05S09
+                    | crate::pndr_owner_restore::RecoveryProfile::WalletW04W05S10 => false,
                     crate::pndr_owner_restore::RecoveryProfile::ReserveP10 => {
                         crate::pndr_owner_restore::p10_imported_guarded_resume(recovery)?
                     }
@@ -478,6 +598,7 @@ impl PinnedArchiveWorker {
                 private_root,
                 quarantine,
                 true,
+                false,
                 archive_codec,
             );
         }
@@ -524,6 +645,7 @@ impl PinnedArchiveWorker {
             private_root,
             quarantine,
             true,
+            false,
             archive_codec,
         )?;
         descriptor.check_store(&mut recovered.store)?;
@@ -544,6 +666,7 @@ impl PinnedArchiveWorker {
         private_root: &Path,
         quarantine: &Path,
         resume_existing: bool,
+        shared: bool,
         archive_codec: cec_abci::pndr_transport::ArchiveCodec,
     ) -> Result<GuardedJointRecovery> {
         macro_rules! archive_stage {
@@ -625,6 +748,7 @@ impl PinnedArchiveWorker {
             quarantine,
             Some(&publication),
             resume_existing,
+            shared,
             pair.capacity,
             archive_codec,
         )

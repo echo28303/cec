@@ -82,7 +82,22 @@ def libraries(path):
     return found
 
 
-def run(args):
+def run(args, *, scenario=None):
+    # S06 reuses this exact isolation/process owner for a fresh setup-only
+    # fixture. This is an internal finite selector, never an arbitrary command.
+    need(scenario in (None, 's06'), 'unsupported fixture scenario')
+    s06 = scenario == 's06'
+    selected_selector = ('wallet_w04_w05_s06_native::fresh_composition_source'
+                         if s06 else SELECTOR)
+    if s06:
+        need(not args.worker_probe and args.storage is not None
+             and args.runtime_state is None and args.retain_runtime,
+             'S06 requires fresh explicit backing and retained private runtime')
+        need(not any((args.resume_pre_enrollment, args.resume_enrolled_before_protection,
+                      args.resume_protection, args.resume_owner_before_first_delivery,
+                      args.resume_owner_unknown_before_start, args.resume_after_pause_reopen,
+                      args.resume_import_before_fence, args.resume_fenced_restoration,
+                      args.resume_completed_restoration)), 'S06 admits no historical continuation')
     need(C == EXPECTED_C and args.roles.resolve(strict=True) == args.roles,
          'exact reviewed checkout and selected roles required')
     need(not args.worker_probe or args.storage is None, 'worker probe mounts no host backing storage')
@@ -109,7 +124,7 @@ def run(args):
          'continuation requires explicit existing storage and no worker probe')
     storage = None if args.worker_probe else ROOT if args.storage is None else args.storage
     if args.storage is not None:
-        base = EXPECTED_C / '.local/s01b-build'
+        base = EXPECTED_C / ('.local/s06-build' if s06 else '.local/s01b-build')
         private_dir(base)
         need(storage.is_absolute() and '..' not in storage.parts
              and storage != base and storage.is_relative_to(base)
@@ -132,6 +147,7 @@ def run(args):
     need(max(len(os.fsencode(path)) for path in sockets) <= 107, 'bounded Unix socket namespace required')
     raw = args.roles.read_bytes()
     need(len(raw) <= 262144, 'bounded role selection required')
+    roles_digest = hashlib.sha256(raw).hexdigest() if s06 else None
     selected = json.loads(raw)
     need(set(selected) == {'schema', 'roles', 'source_files_sha256'}
          and selected['schema'] == 'cec-wallet-w04-w05-s01b-artifacts-v1'
@@ -147,6 +163,9 @@ def run(args):
                         'experiments/pndr-mailbox/src/bin/s17_coordinator/s26.rs',
                         'experiments/pndr-mailbox/src/bin/s17_coordinator/w03_staged.rs',
                         'experiments/pndr-mailbox/src/bin/s17_coordinator/wallet_s01b.rs'}
+    if s06:
+        required_sources |= {'crates/cec-wallet/src/wallet_w04_w05_s06_native.rs',
+                             'scripts/wallet-w04-w05-s06.py'}
     need(type(sources) is dict and required_sources <= set(sources),
          'actual source-including worker provenance required')
     for name, digest in sources.items():
@@ -287,7 +306,7 @@ def run(args):
                 command += ['--setenv', 'CEC_S01B_RESUME_FENCED_RESTORATION', '1']
             if args.resume_completed_restoration:
                 command += ['--setenv', 'CEC_S01B_RESUME_COMPLETED_RESTORATION', '1']
-        selector_name = WORKER_PROBE_SELECTOR if args.worker_probe else SELECTOR
+        selector_name = WORKER_PROBE_SELECTOR if args.worker_probe else selected_selector
         command += ['--', selected['roles']['wallet_test']['path'], '--exact', selector_name,
                     '--ignored', '--nocapture', '--test-threads=1']
         captures = Path(tempfile.mkdtemp(prefix='cec-s01b-captures-', dir='/dev/shm'))
@@ -349,16 +368,18 @@ def run(args):
                 output.flush()
                 output.close()
         result = (captures / 'stdout').read_bytes()
-        representative = b'S01B_REPRESENTATIVE_PASS' in result
+        completion = b'S06_COMPOSITION_FIXTURE_PASS' if s06 else b'S01B_REPRESENTATIVE_PASS'
+        representative = completion in result
         need(failure is None and code == 0 and b'running 1 test' in result
              and b'1 passed; 0 failed; 0 ignored' in result
              and (not representative if args.worker_probe or (runtime_state is not None and not representative_resume) else representative),
              f'native fixture failed ({failure or code}); private tmpfs captures retained at {captures}')
         if representative:
-            harness = b'test ' + REPRESENTATIVE_SELECTOR.encode('ascii') + b' ... '
+            harness = b'test ' + (selected_selector if s06 else REPRESENTATIVE_SELECTOR).encode('ascii') + b' ... '
             lines = [line[len(harness):] if line.startswith(harness) else line for line in result.splitlines()]
-            markers = [line for line in lines if re.fullmatch(
-                rb'S01B_REPRESENTATIVE_PASS signed_history_height=2 source_verified_height=[1-9][0-9]{0,19} epoch_blocks=5 block_interval_ms=12000 retained_pause=observed restore_fence=verified elapsed_ms=[0-9]{1,10}', line)]
+            pattern = (rb'S06_COMPOSITION_FIXTURE_PASS source_accounts=2 destinations=2 destination_accounts=1 epoch_blocks=5 block_interval_ms=12000 actor_started=false payment_count=0 restore_count=0 elapsed_ms=[0-9]{1,10}'
+                       if s06 else rb'S01B_REPRESENTATIVE_PASS signed_history_height=2 source_verified_height=[1-9][0-9]{0,19} epoch_blocks=5 block_interval_ms=12000 retained_pause=observed restore_fence=verified elapsed_ms=[0-9]{1,10}')
+            markers = [line for line in lines if re.fullmatch(pattern, line)]
             need(len(markers) == 1, 'one bounded public completion marker required')
             print(markers[0].decode('ascii'))
         shutil.rmtree(captures)
@@ -374,7 +395,16 @@ def run(args):
             private_runtime = None
         else:
             print(f'S01B_PRIVATE_RUNTIME_RETAINED path={private_runtime}')
-        if args.worker_probe:
+        if s06:
+            role_record = storage/'s06-source-selection.json'
+            with role_record.open('x', encoding='ascii') as record:
+                json.dump({'roles_sha256':roles_digest, 'runtime':str(private_runtime),
+                           'runtime_identity':list(runtime_identity)}, record)
+                record.write('\n')
+                record.flush()
+                os.fsync(record.fileno())
+            print('PASS fresh S06 setup-only fixture; owned namespace and children stopped; private custody retained')
+        elif args.worker_probe:
             print('PASS nested S01B worker crypto probe; no host account storage mounted')
         elif runtime_state is not None and not representative_resume:
             print('PASS retained S01B runtime component diagnostic; owned namespace and children stopped')

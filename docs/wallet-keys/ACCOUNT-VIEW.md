@@ -205,3 +205,15 @@ and verify the actual selected provider executable. These optimize locked-reques
 audit/read reuse without removing fresh audits or durability/authorization checks.
 S04 pure parsers/ND1 do not execute that provider path. Original S03 binaries,
 manifests, private state, evidence and live-run limits remain retained.
+
+## W04/W05 S06 imported viewing
+
+The existing protected account-view export and `CECAVI01` / `CECAVE01` formats
+are unchanged. `ProtectedSetup::import_viewing_saved` opens the actual saved
+file against independently supplied owner, native context and content digest.
+Destination custody retains a distinct inactive viewing origin and the exact
+original delivery/READ/DISCOVER authority. A composed FullWallet backup can
+preserve it, without introducing a financial leaf or contact signing. Scope,
+key-wide decryption and completeness limits above still apply. A viewing row
+cannot become spending by union, relabeling or another import. See
+[selected sharing](SELECTED-ACCOUNT-SHARING.md).

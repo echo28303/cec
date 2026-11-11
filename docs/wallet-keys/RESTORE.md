@@ -5,6 +5,11 @@ The Linux `wallet-accounts-candidate` boundary composes the unchanged
 engine and ordinary owner actor. Import remains inactive. This local development
 adapter does not recover a writable Catalog or authorize validator signing.
 
+The separate [S09 original-master path](CATALOG-CONTINUITY.md) joins a checked
+current-format package to independently retained Catalog continuity. The
+historical selection adapter described below keeps its original inactive/local
+semantics.
+
 ## Selection, recovery and ordinary startup
 
 [`ValidatedRecoveryPackage::select_account`](../../crates/cec-wallet/src/wallet_recovery_package/restore.rs)

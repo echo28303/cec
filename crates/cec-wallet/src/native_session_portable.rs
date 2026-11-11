@@ -37,10 +37,10 @@ impl PortableRecoveryAction {
     pub(crate) fn portable_plan(&self) -> &PortablePlan {
         &self.operation.plan
     }
-    pub(crate) fn recovery_preview(&self) -> &RecoveryPreview {
+    pub fn recovery_preview(&self) -> &RecoveryPreview {
         &self.operation.preview
     }
-    pub(crate) fn intended_capture(&self) -> &IntendedCapture {
+    pub fn intended_capture(&self) -> &IntendedCapture {
         &self.operation.intended
     }
 }
@@ -234,6 +234,71 @@ fn retain_exact(records: &SelectedRecordKey, path: &Path, raw: &[u8], max: usize
     require(protected_read(records, path, max)?.as_slice() == raw)
 }
 
+enum RecoverySourceCapture<'a> {
+    Original(crate::protected_setup::ProtectedCapture<'a>),
+    Composed(crate::protected_setup::ProtectedComposedCapture<'a>),
+}
+impl RecoverySourceCapture<'_> {
+    fn recheck(&self) -> Result<()> {
+        match self {
+            Self::Original(c) => c.recheck(),
+            Self::Composed(c) => c.recheck(),
+        }
+    }
+    fn body(&self) -> &[u8] {
+        match self {
+            Self::Original(c) => c.body(),
+            Self::Composed(c) => c.body(),
+        }
+    }
+    fn preview(&self) -> &RecoveryPreview {
+        match self {
+            Self::Original(c) => c.preview(),
+            Self::Composed(c) => c.preview(),
+        }
+    }
+    fn intended(&self) -> &IntendedCapture {
+        match self {
+            Self::Original(c) => c.intended(),
+            Self::Composed(c) => c.intended(),
+        }
+    }
+    fn record_key(&self) -> SelectedRecordKey {
+        match self {
+            Self::Original(c) => c.record_key(),
+            Self::Composed(c) => c.record_key(),
+        }
+    }
+    fn source_binding(&self) -> Id {
+        match self {
+            Self::Original(c) => c.source_binding(),
+            Self::Composed(c) => c.source_binding(),
+        }
+    }
+}
+fn capture_source<'a>(
+    custody: &'a ProtectedSetup,
+    current: Credential<'_>,
+    request: Option<&setup::CreateWallet>,
+    context: Id,
+    checker: &OfflineChecker,
+    helpers: Option<&cec_disclosure::account_view::PinnedHelpers>,
+) -> Result<RecoverySourceCapture<'a>> {
+    match helpers {
+        Some(helpers) => custody
+            .capture_composed_recovery(current, request, context, checker, helpers)
+            .map(RecoverySourceCapture::Composed),
+        None => custody
+            .capture_portable(
+                current,
+                request.ok_or(WalletError::RecoveryGuarded)?,
+                context,
+                checker,
+            )
+            .map(RecoverySourceCapture::Original),
+    }
+}
+
 impl NativeWallet {
     /// The source remains inactive. This only captures and protects a frozen
     /// plan/body; no provider operation or destination publication occurs here.
@@ -247,6 +312,48 @@ impl NativeWallet {
         destination: &Path,
         checker: &OfflineChecker,
     ) -> Result<PortableRecoveryAction> {
+        self.prepare_recovery_inner(
+            session,
+            current,
+            Some(request),
+            plan,
+            destination,
+            checker,
+            None,
+        )
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn prepare_composed_recovery(
+        &self,
+        session: &Session,
+        current: Credential<'_>,
+        own_original: Option<&setup::CreateWallet>,
+        plan: PortablePlan,
+        destination: &Path,
+        checker: &OfflineChecker,
+        helpers: &cec_disclosure::account_view::PinnedHelpers,
+    ) -> Result<PortableRecoveryAction> {
+        self.prepare_recovery_inner(
+            session,
+            current,
+            own_original,
+            plan,
+            destination,
+            checker,
+            Some(helpers),
+        )
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_recovery_inner(
+        &self,
+        session: &Session,
+        current: Credential<'_>,
+        request: Option<&setup::CreateWallet>,
+        plan: PortablePlan,
+        destination: &Path,
+        checker: &OfflineChecker,
+        helpers: Option<&cec_disclosure::account_view::PinnedHelpers>,
+    ) -> Result<PortableRecoveryAction> {
         self.authority.check_session(session).map_err(refused)?;
         let destination = FrozenDestination::capture(destination)?;
         require(!destination.path.starts_with(&self.directory))?;
@@ -254,11 +361,13 @@ impl NativeWallet {
         let custody =
             ProtectedSetup::open(&self.directory, self.vault_id, borrow_credential(&current))?;
         require(custody.generation() == self.configuration_generation)?;
-        let capture = custody.capture_portable(
+        let capture = capture_source(
+            &custody,
             borrow_credential(&current),
             request,
             plan.context_commitment(),
             checker,
+            helpers,
         )?;
         let operation = FrozenOperation {
             plan,
@@ -318,6 +427,48 @@ impl NativeWallet {
         operation_root: &Path,
         checker: &OfflineChecker,
     ) -> Result<PortableRecoveryAction> {
+        self.resume_recovery_inner(
+            session,
+            current,
+            Some(request),
+            package_id,
+            operation_root,
+            checker,
+            None,
+        )
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn resume_composed_recovery(
+        &self,
+        session: &Session,
+        current: Credential<'_>,
+        own_original: Option<&setup::CreateWallet>,
+        package_id: Id,
+        operation_root: &Path,
+        checker: &OfflineChecker,
+        helpers: &cec_disclosure::account_view::PinnedHelpers,
+    ) -> Result<PortableRecoveryAction> {
+        self.resume_recovery_inner(
+            session,
+            current,
+            own_original,
+            package_id,
+            operation_root,
+            checker,
+            Some(helpers),
+        )
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn resume_recovery_inner(
+        &self,
+        session: &Session,
+        current: Credential<'_>,
+        request: Option<&setup::CreateWallet>,
+        package_id: Id,
+        operation_root: &Path,
+        checker: &OfflineChecker,
+        helpers: Option<&cec_disclosure::account_view::PinnedHelpers>,
+    ) -> Result<PortableRecoveryAction> {
         self.authority.check_session(session).map_err(refused)?;
         require(!operation_root.starts_with(&self.directory))?;
         let custody =
@@ -325,8 +476,13 @@ impl NativeWallet {
         require(custody.generation() == self.configuration_generation)?;
         // Authenticate only to obtain the existing selected record capability;
         // source capture is rechecked under its full guard before admission.
-        let source_records =
-            custody.portable_source_records(borrow_credential(&current), request)?;
+        let source_records = match helpers {
+            Some(_) => custody.portable_import_record_key()?,
+            None => custody.portable_source_records(
+                borrow_credential(&current),
+                request.ok_or(WalletError::RecoveryGuarded)?,
+            )?,
+        };
         let records = source_records
             .portable_continuation(package_id, operation_root)
             .map_err(refused)?;
@@ -340,11 +496,14 @@ impl NativeWallet {
             operation.plan.package_id() == package_id
                 && operation.generation == custody.generation(),
         )?;
-        let capture = custody.capture_portable(
+        require(operation.intended.current.is_some() == helpers.is_some())?;
+        let capture = capture_source(
+            &custody,
             borrow_credential(&current),
             request,
             operation.plan.context_commitment(),
             checker,
+            helpers,
         )?;
         require(capture.source_binding() == operation.source)?;
         capture.recheck()?;
@@ -367,6 +526,56 @@ impl NativeWallet {
             &dyn Fn() -> Result<()>,
         ) -> Result<Vec<MethodMaterial>>,
     ) -> Result<Id> {
+        self.export_recovery_inner(
+            session,
+            action,
+            current,
+            Some(request),
+            checker,
+            None,
+            acquire,
+        )
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn export_composed_recovery(
+        &self,
+        session: &Session,
+        action: PortableRecoveryAction,
+        current: Credential<'_>,
+        own_original: Option<&setup::CreateWallet>,
+        checker: &OfflineChecker,
+        helpers: &cec_disclosure::account_view::PinnedHelpers,
+        acquire: impl FnOnce(
+            &PortablePlan,
+            Instant,
+            &dyn Fn() -> Result<()>,
+        ) -> Result<Vec<MethodMaterial>>,
+    ) -> Result<Id> {
+        self.export_recovery_inner(
+            session,
+            action,
+            current,
+            own_original,
+            checker,
+            Some(helpers),
+            acquire,
+        )
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn export_recovery_inner(
+        &self,
+        session: &Session,
+        action: PortableRecoveryAction,
+        current: Credential<'_>,
+        request: Option<&setup::CreateWallet>,
+        checker: &OfflineChecker,
+        helpers: Option<&cec_disclosure::account_view::PinnedHelpers>,
+        acquire: impl FnOnce(
+            &PortablePlan,
+            Instant,
+            &dyn Fn() -> Result<()>,
+        ) -> Result<Vec<MethodMaterial>>,
+    ) -> Result<Id> {
         self.authority
             .check_session(&action.session)
             .map_err(refused)?;
@@ -380,11 +589,14 @@ impl NativeWallet {
             custody.generation() == self.configuration_generation
                 && custody.generation() == action.operation.generation,
         )?;
-        let capture = custody.capture_portable(
+        require(action.operation.intended.current.is_some() == helpers.is_some())?;
+        let capture = capture_source(
+            &custody,
             borrow_credential(&current),
             request,
             action.operation.plan.context_commitment(),
             checker,
+            helpers,
         )?;
         require(
             capture.source_binding() == action.operation.source
@@ -470,6 +682,303 @@ impl NativeWallet {
     }
 }
 
+// The FullWallet expectation bundle shares the existing closed trust codecs.
+// Its cumulative serialization budget is checked before issuing a preview.
+// Uncovered imports are whole receipts with 13 byte-array fields each, so even
+// their arrays alone can occupy over 6 MiB across 4096 receipts. The fixed 8 MiB
+// exchange budget applies to the actual encoded inventory, with no truncation.
+const FULL_WALLET_EXPECTATION_MAX: usize = 8 * 1024 * 1024;
+const FULL_WALLET_EXPECTATION_MAGIC: &[u8; 8] = b"CECW07F1";
+// Existing one-slot Password plan: context 10, package ID 32, nonce 24, count
+// 1, kind 1, slot ID 16, slot nonce 24, descriptor length 2 and descriptor 48.
+const FULL_WALLET_PASSWORD_PLAN_LEN: usize = 158;
+
+pub(crate) struct FullWalletExchangeExpectation {
+    plan: PortablePlan,
+    intended: IntendedCapture,
+    preview: RecoveryPreview,
+}
+impl FullWalletExchangeExpectation {
+    fn validate(&self) -> Result<()> {
+        let _ = self.password_slot()?;
+        require(
+            self.intended.catalog == self.preview.catalog
+                && self.preview.recipient_commitment == self.plan.context_commitment(),
+        )?;
+        match (&self.intended.current, &self.preview.current) {
+            (Some(intended), Some(preview)) => require(
+                intended.root_binding == preview.root_binding
+                    && intended.imports == preview.imports,
+            ),
+            (None, None) => Ok(()),
+            _ => Err(WalletError::RecoveryGuarded),
+        }
+    }
+
+    fn password_slot(&self) -> Result<[u8; 16]> {
+        let mut methods = self.plan.methods();
+        match (methods.next(), methods.next()) {
+            (
+                Some(crate::wallet_recovery_package::portable::MethodDescriptor::Password {
+                    slot,
+                    ..
+                }),
+                None,
+            ) => Ok(*slot),
+            _ => Err(WalletError::RecoveryGuarded),
+        }
+    }
+
+    fn encode(&self) -> Result<Zeroizing<Vec<u8>>> {
+        self.validate()?;
+        let plan = self.plan.encode();
+        require(plan.len() == FULL_WALLET_PASSWORD_PLAN_LEN)?;
+        let mut encoded = Zeroizing::new(FULL_WALLET_EXPECTATION_MAGIC.to_vec());
+        append(&mut encoded, &plan)?;
+        append_exchange_record(&mut encoded, &IntendedRecord::new(&self.intended))?;
+        append_exchange_record(&mut encoded, &ApprovalRecord::new(&self.preview))?;
+        Ok(encoded)
+    }
+
+    pub(crate) fn decode(raw: &[u8]) -> Result<Self> {
+        if raw.len() > FULL_WALLET_EXPECTATION_MAX {
+            return Err(WalletError::Limit);
+        }
+        let mut r = Reader(raw);
+        require(r.take(FULL_WALLET_EXPECTATION_MAGIC.len())? == FULL_WALLET_EXPECTATION_MAGIC)?;
+        let plan = PortablePlan::decode(r.bytes(FULL_WALLET_PASSWORD_PLAN_LEN)?)?;
+        let intended: IntendedRecord =
+            serde_json::from_slice(r.bytes(FULL_WALLET_EXPECTATION_MAX)?)
+                .map_err(|_| WalletError::Artifact)?;
+        let preview: ApprovalRecord = serde_json::from_slice(r.bytes(FULL_WALLET_EXPECTATION_MAX)?)
+            .map_err(|_| WalletError::Artifact)?;
+        require(r.0.is_empty())?;
+        let value = Self {
+            plan,
+            intended: intended.intended()?,
+            preview: preview.approval()?,
+        };
+        require(value.encode()?.as_slice() == raw)?;
+        Ok(value)
+    }
+
+    pub(crate) fn preview(&self) -> &RecoveryPreview {
+        &self.preview
+    }
+
+    pub(crate) fn open(
+        &self,
+        inner: &[u8],
+        opening: &[u8],
+        checker: &OfflineChecker,
+        helpers: Option<&cec_disclosure::account_view::PinnedHelpers>,
+    ) -> Result<crate::wallet_recovery_package::portable::InactiveImport> {
+        require(opening.len() == 32)?;
+        // Only the installation selects the checker and view helpers. A v1
+        // offer does not need view helpers, even if they are installed.
+        let helpers = if self.intended.current.is_some() {
+            Some(helpers.ok_or(WalletError::RecoveryGuarded)?)
+        } else {
+            None
+        };
+        crate::wallet_recovery_package::portable::import_bytes(
+            inner,
+            &self.plan,
+            MethodMaterial::Password {
+                slot: self.password_slot()?,
+                password: Zeroizing::new(opening.to_vec()),
+            },
+            &self.intended,
+            &self.preview,
+            checker,
+            helpers,
+        )
+    }
+}
+
+fn append_exchange_record(out: &mut Vec<u8>, record: &impl serde::Serialize) -> Result<()> {
+    struct BudgetWriter<'a>(&'a mut Vec<u8>);
+    impl std::io::Write for BudgetWriter<'_> {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            let limit = || std::io::Error::other("FullWallet exchange inventory limit");
+            let next = self.0.len().checked_add(bytes.len()).ok_or_else(limit)?;
+            if next > FULL_WALLET_EXPECTATION_MAX {
+                return Err(limit());
+            }
+            let capacity = self.0.capacity();
+            if next > capacity {
+                let target = capacity
+                    .saturating_mul(2)
+                    .max(next)
+                    .min(FULL_WALLET_EXPECTATION_MAX);
+                self.0
+                    .try_reserve_exact(target - self.0.len())
+                    .map_err(|_| limit())?;
+            }
+            self.0.extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let start = out.len();
+    let mut writer = BudgetWriter(out);
+    std::io::Write::write_all(&mut writer, &[0; 4]).map_err(|_| WalletError::Limit)?;
+    serde_json::to_writer(writer, record).map_err(|error| {
+        if error.is_io() {
+            WalletError::Limit
+        } else {
+            WalletError::Artifact
+        }
+    })?;
+    let len = u32::try_from(out.len() - start - 4).map_err(|_| WalletError::Limit)?;
+    out[start..start + 4].copy_from_slice(&len.to_le_bytes());
+    Ok(())
+}
+
+/// A source capture under its original recovery guards.
+pub(crate) struct FullWalletExchangeCapture<'a> {
+    capture: RecoverySourceCapture<'a>,
+    expectation: FullWalletExchangeExpectation,
+    encoded: Zeroizing<Vec<u8>>,
+}
+
+/// The native preview owns these already validated bytes until approval. The
+/// body cannot be recaptured for sealing: a fresh Catalog checkpoint is
+/// randomized even when the original authenticated source is unchanged.
+pub(crate) struct FullWalletExchangeFrozen {
+    body: Zeroizing<Vec<u8>>,
+    expectation: FullWalletExchangeExpectation,
+    encoded: Zeroizing<Vec<u8>>,
+    source: Id,
+}
+
+pub(crate) struct FullWalletExchangeRecheck<'a>(RecoverySourceCapture<'a>);
+
+impl FullWalletExchangeRecheck<'_> {
+    pub(crate) fn recheck(&self) -> Result<()> {
+        self.0.recheck()
+    }
+}
+
+impl<'a> FullWalletExchangeCapture<'a> {
+    pub(crate) fn capture(
+        custody: &'a ProtectedSetup,
+        current: Credential<'_>,
+        own_original: Option<&setup::CreateWallet>,
+        checker: &OfflineChecker,
+        helpers: Option<&cec_disclosure::account_view::PinnedHelpers>,
+    ) -> Result<Self> {
+        use crate::wallet_recovery_package::portable::MethodDescriptor;
+
+        let mut slot = [0; 16];
+        OsRng
+            .try_fill_bytes(&mut slot)
+            .map_err(|_| WalletError::Entropy)?;
+        let plan = PortablePlan::new(random()?, vec![MethodDescriptor::password(slot)?])?;
+        let capture = capture_source(
+            custody,
+            current,
+            own_original,
+            plan.context_commitment(),
+            checker,
+            helpers,
+        )?;
+        let expectation = FullWalletExchangeExpectation {
+            plan,
+            intended: capture.intended().clone(),
+            preview: capture.preview().clone(),
+        };
+        let encoded = expectation.encode()?;
+        capture.recheck()?;
+        Ok(Self {
+            capture,
+            expectation,
+            encoded,
+        })
+    }
+
+    pub(crate) fn freeze(self) -> FullWalletExchangeFrozen {
+        FullWalletExchangeFrozen {
+            body: Zeroizing::new(self.capture.body().to_vec()),
+            source: self.capture.source_binding(),
+            expectation: self.expectation,
+            encoded: self.encoded,
+        }
+    }
+
+    pub(crate) fn recapture(
+        custody: &'a ProtectedSetup,
+        current: Credential<'_>,
+        own_original: Option<&setup::CreateWallet>,
+        checker: &OfflineChecker,
+        helpers: Option<&cec_disclosure::account_view::PinnedHelpers>,
+        source: Id,
+        expectations: &[u8],
+    ) -> Result<FullWalletExchangeRecheck<'a>> {
+        let approved = FullWalletExchangeExpectation::decode(expectations)?;
+        let capture = capture_source(
+            custody,
+            current,
+            own_original,
+            approved.plan.context_commitment(),
+            checker,
+            helpers,
+        )?;
+        require(capture.source_binding() == source)?;
+        let mut preview = capture.preview().clone();
+        // The original body remains the only eligible body. Check every
+        // semantic expectation against this fully validated current source.
+        preview.content_digest = approved.preview.content_digest;
+        let current_expectations = FullWalletExchangeExpectation {
+            plan: approved.plan,
+            intended: capture.intended().clone(),
+            preview,
+        };
+        require(current_expectations.encode()?.as_slice() == expectations)?;
+        capture.recheck()?;
+        Ok(FullWalletExchangeRecheck(capture))
+    }
+}
+
+impl FullWalletExchangeFrozen {
+    pub(crate) fn expectations(&self) -> &[u8] {
+        &self.encoded
+    }
+
+    pub(crate) fn preview(&self) -> &RecoveryPreview {
+        self.expectation.preview()
+    }
+
+    pub(crate) fn source_binding(&self) -> Id {
+        self.source
+    }
+
+    /// Consumed only after exact source admission is durable. A retry uses
+    /// the saved candidate, even if this function or a later reply was lost.
+    pub(crate) fn seal(self) -> Result<(Zeroizing<Vec<u8>>, Zeroizing<[u8; 32]>)> {
+        let slot = self.expectation.password_slot()?;
+        // The opening representation is exactly 32 raw random bytes, also
+        // used byte-for-byte as the S05 Password input.
+        let mut secret = Zeroizing::new([0; 32]);
+        OsRng
+            .try_fill_bytes(&mut *secret)
+            .map_err(|_| WalletError::Entropy)?;
+        let candidate = PortableCandidate::seal_body(
+            &self.expectation.plan,
+            &self.body,
+            vec![MethodMaterial::Password {
+                slot,
+                password: Zeroizing::new(secret.to_vec()),
+            }],
+        )?;
+        Ok((candidate.into_bytes(), secret))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -483,6 +992,99 @@ mod tests {
             .create(&path)
             .unwrap();
         path
+    }
+
+    #[test]
+    fn exchange_full_wallet_expectations_roundtrip_preserves_complete_inventory() {
+        use crate::wallet_recovery_package::{
+            CurrentInventoryExpectation, CurrentInventorySummary, ImportedExpectation,
+            portable::MethodDescriptor,
+        };
+        use cec_wallet_catalog::{
+            Expectation, ImportCommand, ImportMetadata, ImportReceipt, ImportedIdentity,
+            ImportedOrigin, Scope,
+        };
+
+        let scope = Scope {
+            wallet_id: [250; 32],
+            root_ref: [251; 32],
+        };
+        let mut receipt = ImportReceipt {
+            command: ImportCommand {
+                scope,
+                request_id: [252; 32],
+                expected_generation: 1,
+                metadata: ImportMetadata {
+                    identity: ImportedIdentity {
+                        owner: [253; 32],
+                        network: [254; 32],
+                        configuration: [255; 32],
+                        profile: [249; 32],
+                        genesis: [248; 32],
+                    },
+                    origin: ImportedOrigin::Viewing,
+                    authority_digest: [247; 32],
+                    scope_digest: [246; 32],
+                    material_id: [245; 32],
+                    coverage_digest: [244; 32],
+                },
+                approval_digest: [243; 32],
+            },
+            generation: 2,
+        };
+        let imports = vec![ImportedExpectation {
+            receipt: receipt.clone(),
+            minimum_required_until: 3,
+        }];
+        let uncovered: Vec<_> = (0..192)
+            .map(|i| {
+                receipt.command.request_id[0] = i;
+                receipt.command.metadata.identity.owner[0] = i;
+                receipt.clone()
+            })
+            .collect();
+        let catalog = Expectation {
+            scope,
+            generation: 2,
+            digest: [242; 32],
+        };
+        let plan =
+            PortablePlan::new([3; 32], vec![MethodDescriptor::password([4; 16]).unwrap()]).unwrap();
+        let mut expectation = FullWalletExchangeExpectation {
+            intended: IntendedCapture {
+                catalog: catalog.clone(),
+                accounts: vec![],
+                current: Some(CurrentInventoryExpectation {
+                    root_binding: [5; 32],
+                    imports: imports.clone(),
+                }),
+            },
+            preview: RecoveryPreview {
+                catalog,
+                accounts: vec![],
+                content_digest: [6; 32],
+                recipient_commitment: plan.context_commitment(),
+                known_uncovered: vec![],
+                current: Some(CurrentInventorySummary {
+                    root_binding: [5; 32],
+                    imports,
+                    known_uncovered_imports: uncovered,
+                }),
+            },
+            plan,
+        };
+        let mut encoded = expectation.encode().unwrap();
+        assert!(encoded.len() > 256 * 1024);
+        let opened = FullWalletExchangeExpectation::decode(&encoded).unwrap();
+        assert!(opened.preview() == expectation.preview());
+        encoded.push(0);
+        assert!(FullWalletExchangeExpectation::decode(&encoded).is_err());
+        assert!(matches!(
+            FullWalletExchangeExpectation::decode(&vec![0; FULL_WALLET_EXPECTATION_MAX + 1]),
+            Err(WalletError::Limit)
+        ));
+        expectation.preview.current.as_mut().unwrap().root_binding = [7; 32];
+        assert!(expectation.encode().is_err());
     }
 
     #[test]

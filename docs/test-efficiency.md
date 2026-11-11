@@ -109,6 +109,99 @@ Updating this repository does not update ChatGPT project settings.
 
 ## Protected owner fixture (W04/W05 S01B)
 
+S11 independent integration uses an external normal-library construction example
+and focused nonphysical checks; see [GUI-HANDOFF](wallet-keys/GUI-HANDOFF.md).
+It starts no services/chain and does not run the S10 journey, receipt audit or
+saved-boundary continuations. Physical Linux lifecycle, Windows/macOS and the
+remaining S10 native qualification are deferred by the owner.
+
+The S10 procedures below are historical selections, not currently eligible
+commands or renewed authority. `scripts/wallet-w04-w05-s10.py` selected a minimum
+two-block signed history authenticating 12000 ms and five-block epochs. Its
+intended path included Restore, Start, quote and cold reopen without a new payment
+or validator campaign. Actual completion stopped after Restore/FENCE and Start;
+quote/healthy close/financial cold reopen are NOT_RUN. Preserve S09 R1/R2 and S08 R5.
+
+Before the physical run, compile the changed wallet and source-including worker
+roles with 16 jobs, publish immutable artifacts with their consumed source,
+lock/features and native library provenance, then run the launcher's `--check-only`
+against the exact manifest/public credential descriptor/HID node. Run `--ready`
+only in the operator's concrete trusted terminal after displaying numbered
+PIN/touch purposes. This reuses an existing credential; it does not register,
+delete or reset a key. The source-denied child receives only named encrypted
+recovery files, independent expectations, destination state, exact services
+(including both receiver configs), selected HID/terminal and a bounded inherited
+lifecycle pipe. No raw companion identity or CEC password file is admitted.
+
+The fresh launcher accepts an absent S10 root and a finite original deadline,
+retaining private evidence on failure. Its exact `--resume-saved-fullwallet`
+continuation is limited to the stopped pre-companion checkpoint: the original nine
+saved recovery files, source custody, service identities, 16 noncaller roles and
+original deadline remain fixed. It reopens existing custody and saved FullWallet;
+it does not recreate, reenroll or recapture. Appended continuation records preserve
+the original FAIL. Existing companion, destination or FENCE state refuses this
+selector. An uncertain attempt is not permission to repeat it or extend its deadline.
+Diagnose the actual failed component and preserve its candidate/FENCE before any
+further specifically justified continuation. A single `--retry-empty-pin` restart
+accepts only the recorded local empty-input refusal before factor submission, with
+all checkpoint/custody bytes unchanged. `--resume-complete-set` instead requires
+all 18 saved-set/service checkpoint files, the exact recorded pre-custody failure,
+and an empty destination. It skips source exports and proceeds through the original
+source-denied destination and cold reopen. Both append separate records and retain
+the original deadline and worker pins. A host-only NativeCatalog correction retains
+the verifier's original source snapshot separately: that executable's finite entry
+modes do not reach the changed GUI custody API; it is not relabeled as rebuilt.
+`--resume-pre-fence` is limited to the exact marker-only destination left by the
+first custody-preparation refusal. It authenticates all 34 retained files, preserves
+the original OwnerCustody operation and allocation, and neither reexports nor
+replays Catalog recovery. Its original deadline is not renewable. The corrected
+native owner handoff adopts only the authenticated CURRENT produced by its own
+payload update while the original session remains live; concurrent revocation wins.
+
+The S10 retained attempt subsequently completed Restore/FENCE and explicit Start,
+but its original VerifyContact did not yield the required contact before it was
+stopped. Quote, healthy close and financial cold reopen are unqualified. The
+original allowance is expired. Preserve that request/receipt and the completed
+owner instead of relaunching the financial journey. VerifyContact is synchronous:
+its native host now requires an observed matching contact and immediately retains
+an unresolved outcome instead of silently polling until the deadline.
+
+The ignored `wallet_w04_w05_s10_native::journey::inspect_original_verify_contact_receipt`
+selector supports a separate read-only stopped-state audit. Its preflight hashes
+all destination files and validates saved shapes before any PIN; read-only public
+page objects keep their legitimate permissions. The audit uses one fresh hidden
+PIN/touch with its own local 120-second factor bound and a native lifecycle pipe,
+authenticates only the original encrypted request/receipt, emits closed status
+fields, and requires unchanged destination bytes. It starts no owner/provider,
+dispatches no request, and grants no extension of the expired financial allowance.
+Each private terminal attempt must use distinct captures so restarting a stopped
+window cannot overwrite evidence or fail on an existing log filename.
+
+Native screen-lock or sleep evidence is separate from injected event-policy tests
+and must not disrupt an unrelated workstation session without a ready operator
+procedure.
+
+S09 has its own bounded `scripts/wallet-w04-w05-s09.py` selection and fresh
+authorization. Its minimum financial recovery fixture reuses the genuine
+two-block signed-history construction with authenticated 12000 ms blocks and
+five-block epochs, plus real provider stores. It requires no validator campaign
+or new payment to establish recovered-owner startup/reopen and a quote. Keep
+Catalog writability and financial recovery results separate. Original S01B/S08
+paths, deadlines, failed attempts and signed-worker pins remain unchanged.
+For source-denied recovery, pass the exact bounded independent original factors
+through the S09 tagged native rebind carrier; sharing source `/dev/shm` would
+invalidate isolation. Every recovery process has its own empty filesystem and
+only allowlisted saved package/companion, destination, immutable helpers,
+provider interfaces and authenticated public history.
+
+Catalog's new dependency on existing core authority types changes only its
+workspace lock dependency list, including its existing Ed25519 test dependency.
+That still changes NAM's lock-bound proof identity: build fresh S09 Rust roles
+against the new lock and preserve every historical role/profile binding. The
+retained Go observer is reusable only with its authenticated supported
+descriptor schema and cadence profile; current source bytes alone do not attest
+an older executable.
+
 The bounded `scripts/wallet-w04-w05-s01b.py` controller runs one selected owner,
 two real protection domains and the minimum two-block signed history in an
 empty filesystem. It admits the exact new S01B permit, not an old S06 runtime.
@@ -426,3 +519,53 @@ using the pinned historical execution artifacts for `r2`; current-format compone
 checks do not qualify replay of those historical bytes. Main uses extension tag
 `CECSTK\x16\x00` and explicitly refuses the historical `CECSTK\x10\x00`
 wrapper without converting or resetting retained state.
+
+### S08 live shared-account fixture
+
+The S08 runner admits a fresh signed DposS06Local chain with 12000 ms
+checkpoints and five-block epochs. It uses the native payment endpoint and
+independent signed-history endpoint from the S08 permit. The S01B/S02
+retained-history services remain setup and recovery fixtures.
+
+Select the current immutable wallet caller, source-including coordinator and
+provider, and matching archive, contact, history, engine and proof artifacts
+through the S08 launcher. Its preflight checks the current source closure,
+S08 purpose, roles and pinned Cargo.lock. Reserve cleanup time before setup.
+The host coordinator and its daemon children have an independently recorded
+executable identity. Retained continuations preserve every original signed request-worker
+pin when only that host implementation needs correction. Verify
+the actual daemon source closure and the original request-worker closure
+separately. The finite original clock, grants and execution deadline still
+bound the continuation.
+
+S08 Sync retains its existing queued discovery. The completed discovery turn
+fetches and verifies live signed history before importing notes. This keeps
+a request admitted during busy work on the same reconciliation path. A
+retained candidate with observed native inclusion first takes this history
+path under its original command and proof.
+
+The focused journey uses one payment before transfer and one after restore.
+Return readiness uses a fresh quote. Preserve original proof, candidate,
+request and provider-decision records through any interrupted continuation.
+
+Consensus startup readiness does not establish native financial readiness.
+The S08 runner uses the existing signed validator handover controller at
+each epoch. It retains the exact transition before sealing, assembles the
+original operators' reports, installs the manifest on every target, and
+releases only the verified completion. Keep that controller active through
+payment submission. A retained payment continuation queries its original
+command first and uses its existing outbox through ordinary Continue. It
+preserves the original proof, reservation, clock and runtime deadline.
+
+S08 fresh-history checks measured roughly 330 ms both before and after an
+actor read. Contact-policy and received-witness observations therefore use
+the existing finite observational reply allowance. Their old 800 ms actor
+allowance returned UNKNOWN while valid reads continued. Payment mutation,
+framing, queue capacities and the original native/service deadlines retain
+their existing bounds.
+
+The source-denied destination uses a separate PID namespace. Linux can report
+its selected coordinator's peer PID as zero. Owner-local PNDR admission uses
+the kernel-mapped owner UID, private parent/socket permissions and pinned
+inodes across connect. Signed provider evidence and current writer checks
+remain the protocol-authority boundary.

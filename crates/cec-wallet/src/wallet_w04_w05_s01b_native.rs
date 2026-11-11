@@ -77,6 +77,11 @@ fn tmpfs(path: &Path) {
 fn retained_runtime_resume() -> bool {
     [
         "CEC_S01B_RESUME_PROTECTION",
+        "CEC_W04_W05_S09_RESUME_PROTECTED",
+        "CEC_W04_W05_S09_RESUME_OWNER",
+        "CEC_W04_W05_S10_RESUME_SAVED",
+        "CEC_W04_W05_S10_RESUME_COMPLETE_SET",
+        "CEC_W04_W05_S10_RESUME_PRE_FENCE",
         "CEC_S01B_RESUME_OWNER_BEFORE_FIRST_DELIVERY",
         "CEC_S01B_RESUME_OWNER_UNKNOWN_BEFORE_START",
         "CEC_S01B_RESUME_AFTER_PAUSE_REOPEN",
@@ -159,6 +164,7 @@ pub(crate) fn selected_roles(schema: &str) -> BTreeMap<String, Role> {
 }
 
 pub(crate) struct NativeFixture {
+    pub run: PathBuf,
     pub genesis: Arc<ApplicationGenesis>,
     pub engine: PathBuf,
     pub history: PathBuf,
@@ -167,7 +173,7 @@ pub(crate) struct NativeFixture {
 }
 impl NativeFixture {
     /// Open the exact retained runtime without creating or rewriting inputs.
-    fn load_existing(selected_roles: BTreeMap<String, Role>) -> Self {
+    pub(crate) fn load_existing(selected_roles: BTreeMap<String, Role>) -> Self {
         let native = root().join("native");
         let engine = native.join("public/engine-genesis.json");
         let history = native.join("public/blocks");
@@ -207,6 +213,7 @@ impl NativeFixture {
             .unwrap(),
         );
         Self {
+            run: root().to_owned(),
             genesis,
             engine,
             history,
@@ -373,6 +380,7 @@ impl NativeFixture {
             "history_helper_path":roles["helper"].path,"history_helper_sha256_hex":roles["helper"].sha256_hex,"binding":selected}),
         );
         Self {
+            run: root().to_owned(),
             genesis,
             engine,
             history,
@@ -384,13 +392,42 @@ impl NativeFixture {
     /// generic Go signed-history driver is used with a freshly authenticated
     /// 12-second/five-block profile; no S07/S06 runtime permit is reused.
     pub(crate) fn build(roles: BTreeMap<String, Role>, owner: Id) -> Self {
-        Self::build_kind(roles, owner, false)
+        Self::build_kind(roles, owner, false, root(), false, false)
     }
     pub(crate) fn build_s02(roles: BTreeMap<String, Role>, owner: Id) -> Self {
-        Self::build_kind(roles, owner, true)
+        Self::build_kind(roles, owner, true, root(), false, false)
     }
-    fn build_kind(roles: BTreeMap<String, Role>, owner: Id, s02: bool) -> Self {
-        let native = root().join("native");
+    /// Fresh S09 cryptographic history; no historical permit is reselected.
+    pub(crate) fn build_s09(roles: BTreeMap<String, Role>, owner: Id) -> Self {
+        Self::build_kind(
+            roles,
+            owner,
+            true,
+            Path::new(cec_core::pndr_wallet_s09_binding::RUN_ROOT),
+            true,
+            false,
+        )
+    }
+    /// Fresh S10 Linux authority, established before recovery custody exists.
+    pub(crate) fn build_s10(roles: BTreeMap<String, Role>, owner: Id) -> Self {
+        Self::build_kind(
+            roles,
+            owner,
+            true,
+            Path::new(cec_core::pndr_wallet_s10_binding::RUN_ROOT),
+            false,
+            true,
+        )
+    }
+    fn build_kind(
+        roles: BTreeMap<String, Role>,
+        owner: Id,
+        s02: bool,
+        run: &Path,
+        s09: bool,
+        s10: bool,
+    ) -> Self {
+        let native = run.join("native");
         directory(&native);
         let public = native.join("public");
         directory(&public);
@@ -420,12 +457,20 @@ impl NativeFixture {
             assert_eq!(opening.owner.bytes(), owner);
             assert_eq!(opening.amount, 1000);
         }
-        let binding_schema = if s02 {
+        let binding_schema = if s10 {
+            cec_core::pndr_wallet_s10_binding::SCHEMA
+        } else if s09 {
+            cec_core::pndr_wallet_s09_binding::SCHEMA
+        } else if s02 {
             cec_core::pndr_wallet_s02_binding::SCHEMA
         } else {
             binding::SCHEMA
         };
-        let authorization_schema = if s02 {
+        let authorization_schema = if s10 {
+            cec_core::pndr_wallet_s10_binding::AUTHORIZATION_SCHEMA
+        } else if s09 {
+            cec_core::pndr_wallet_s09_binding::AUTHORIZATION_SCHEMA
+        } else if s02 {
             cec_core::pndr_wallet_s02_binding::AUTHORIZATION_SCHEMA
         } else {
             AUTHORIZATION_SCHEMA
@@ -471,10 +516,28 @@ impl NativeFixture {
                 )
             })
             .collect::<serde_json::Map<_, _>>();
-        let selected = json!({"schema_version":binding_schema,"restored_owner_root":binding::RESTORED_OWNER_ROOT,
+        let restored_root = if s10 {
+            cec_core::pndr_wallet_s10_binding::RESTORED_OWNER_ROOT
+        } else if s09 {
+            cec_core::pndr_wallet_s09_binding::RESTORED_OWNER_ROOT
+        } else {
+            binding::RESTORED_OWNER_ROOT
+        };
+        let owner_root = if s10 {
+            cec_core::pndr_wallet_s10_binding::OWNER_ROOT
+        } else if s09 {
+            cec_core::pndr_wallet_s09_binding::OWNER_ROOT
+        } else {
+            binding::OWNER_ROOT
+        };
+        let selected = json!({"schema_version":binding_schema,"restored_owner_root":restored_root,
             "capacity_id_hex":hex::encode(cec_core::pndr_publication::Capacity::DposI5LocalV1.identity()),
-            "owners":[{"owner":"alice","owner_key_hex":hex::encode(owner),"owner_root":binding::OWNER_ROOT,"endpoint_root":root().join("p")}],"workers":workers});
-        if s02 {
+            "owners":[{"owner":"alice","owner_key_hex":hex::encode(owner),"owner_root":owner_root,"endpoint_root":run.join("p")}],"workers":workers});
+        if s10 {
+            cec_core::pndr_wallet_s10_binding::verify(&selected).unwrap();
+        } else if s09 {
+            cec_core::pndr_wallet_s09_binding::verify(&selected).unwrap();
+        } else if s02 {
             cec_core::pndr_wallet_s02_binding::verify(&selected).unwrap();
         } else {
             binding::verify(&selected).unwrap();
@@ -486,7 +549,7 @@ impl NativeFixture {
             let config = folder.join("signed-fixture-config");
             // This public input identifies the unlaunched native configuration.
             // There is no Comet process or application API in this fixture.
-            write(&config, b"S01B signed-history component; cadence_ms=12000; epoch_blocks=5\n");
+            write(&config, if s10 { b"S10 signed-history component; cadence_ms=12000; epoch_blocks=5\n" } else if s09 { b"S09 signed-history component; cadence_ms=12000; epoch_blocks=5\n" } else { b"S01B signed-history component; cadence_ms=12000; epoch_blocks=5\n" });
             let pool = fixture.genesis.partition().pools().iter().find(|pool| pool.registration.consensus == member.comet_public_key).unwrap();
             json!({"cec_public_key_hex":hex::encode(member.cec_public_key),"comet_public_key_hex":hex::encode(member.comet_public_key),
                 "transport_peer_id":member.transport_peer_id.to_string(),"engine_node_id":format!("{:040x}", index+1),
@@ -578,14 +641,14 @@ impl NativeFixture {
             fs::Permissions::from_mode(0o400),
         )
         .unwrap();
-        write(&root().join("clock"), &112u64.to_be_bytes());
-        write(&root().join("funding-origin"), &112u64.to_be_bytes());
+        write(&run.join("clock"), &112u64.to_be_bytes());
+        write(&run.join("funding-origin"), &112u64.to_be_bytes());
         let history_trust = native.join("history-trust");
         save(
             &history_trust,
-            &json!({"schema":if s02 { crate::pndr_owner_restore::WALLET_S02_HISTORY_SOURCE_SCHEMA } else { crate::pndr_owner_restore::WALLET_S01B_HISTORY_SOURCE_SCHEMA },
+            &json!({"schema":if s10 { crate::pndr_owner_restore::WALLET_S10_HISTORY_SOURCE_SCHEMA } else if s09 { crate::pndr_owner_restore::WALLET_S09_HISTORY_SOURCE_SCHEMA } else if s02 { crate::pndr_owner_restore::WALLET_S02_HISTORY_SOURCE_SCHEMA } else { crate::pndr_owner_restore::WALLET_S01B_HISTORY_SOURCE_SCHEMA },
             "history":{"schema":crate::pndr_owner_restore::CURRENT_HISTORY_SOURCE_SCHEMA,
-                "profile":if s02 { "wallet-w04-w05-s02-local-v1" } else { "wallet-w04-w05-s01b-local-v1" }, "source":{"schema":crate::pndr_owner_restore::HISTORY_SOURCE_SCHEMA,
+                "profile":if s10 { cec_core::pndr_wallet_s10_binding::PROFILE } else if s09 { cec_core::pndr_wallet_s09_binding::PROFILE } else if s02 { "wallet-w04-w05-s02-local-v1" } else { "wallet-w04-w05-s01b-local-v1" }, "source":{"schema":crate::pndr_owner_restore::HISTORY_SOURCE_SCHEMA,
                 "engine_genesis_sha256_hex":hex::encode(genesis.engine_sha256()),"address":HISTORY_ADDRESS},
                 "genesis_artifact_hex":hex::encode(fixture.trust.genesis.artifact),"proof_hex":hex::encode(fixture.trust.genesis.proof),
                 "policy_hex":hex::encode(fixture.trust.genesis.policy),"descriptor_hex":hex::encode(fixture.trust.descriptor),
@@ -595,7 +658,7 @@ impl NativeFixture {
         // Retain only the explicitly public, already verified bootstrap. No
         // private fixture directory, diagnostic file, signing seed or service
         // capability crosses this separate ordinary-storage mount.
-        let retained = root().join("public-retained");
+        let retained = run.join("public-retained");
         assert!(fs::read_dir(&retained).unwrap().next().is_none());
         let copy_public = |from: &Path, to: &Path| {
             assert!(fs::metadata(from).unwrap().len() <= 32 * 1024 * 1024);
@@ -638,6 +701,7 @@ impl NativeFixture {
             }
         }
         Self {
+            run: run.to_owned(),
             genesis,
             engine,
             history,
@@ -670,7 +734,17 @@ impl ServiceProcess {
         label: &str,
         selected: &crate::protected_setup::SelectedOwner,
     ) -> Self {
-        let captures = root().join("runtime-captures");
+        Self::start_at(root(), role, args, label, selected, false)
+    }
+    pub(crate) fn start_at(
+        run: &Path,
+        role: &Role,
+        args: &[&std::ffi::OsStr],
+        label: &str,
+        selected: &crate::protected_setup::SelectedOwner,
+        isolate_network: bool,
+    ) -> Self {
+        let captures = run.join("runtime-captures");
         if !captures.exists() {
             directory(&captures);
         }
@@ -683,7 +757,40 @@ impl ServiceProcess {
                 .open(captures.join(format!("{label}.{kind}")))
                 .unwrap()
         };
-        let mut command = Command::new(&role.path);
+        let mut command = if isolate_network {
+            // The outer caller has the native loopback API. The Unix-only
+            // coordinator keeps the existing empty-network admission check.
+            let mut sandbox = Command::new("/usr/bin/bwrap");
+            sandbox.args([
+                "--unshare-user",
+                "--unshare-pid",
+                "--unshare-net",
+                "--die-with-parent",
+                "--bind",
+                "/",
+                "/",
+                "--proc",
+                "/proc",
+                "--dev-bind",
+                "/dev/null",
+                "/dev/null",
+                "--dev-bind",
+                "/dev/urandom",
+                "/dev/urandom",
+                "--tmpfs",
+            ]);
+            sandbox
+                .arg(run.join("a"))
+                .arg("--tmpfs")
+                .arg(run.join("b"))
+                .arg("--tmpfs")
+                .arg(run.join("c"))
+                .args(["--tmpfs", "/inputs"]);
+            sandbox.args(["--remount-ro", "/", "--"]).arg(&role.path);
+            sandbox
+        } else {
+            Command::new(&role.path)
+        };
         command
             .args(args)
             .env_clear()
@@ -726,7 +833,7 @@ impl ServiceProcess {
             saved.join(saved_label),
         )
     }
-    fn wait_path(&mut self, path: &Path, deadline: Instant) {
+    pub(crate) fn wait_path(&mut self, path: &Path, deadline: Instant) {
         while !path.exists() {
             assert!(
                 self.0.try_wait().unwrap().is_none(),
@@ -785,7 +892,7 @@ impl Drop for ServiceProcess {
         }
     }
 }
-fn path_blob(out: &mut Vec<u8>, path: &Path) {
+pub(crate) fn path_blob(out: &mut Vec<u8>, path: &Path) {
     let raw = path.as_os_str().as_bytes();
     assert!(raw.len() <= 1000);
     out.extend((raw.len() as u32).to_be_bytes());
@@ -816,7 +923,7 @@ impl NativeFixture {
         selected: &crate::protected_setup::SelectedOwner,
     ) -> ServiceProcess {
         let resume = retained_runtime_resume();
-        let staging = root().join("w");
+        let staging = self.run.as_path().join("w");
         if !resume {
             directory(&staging);
         }
@@ -849,19 +956,26 @@ impl NativeFixture {
             .unwrap();
         let mut plan = b"PNDRW03STAGE\x01".to_vec();
         plan.push(1);
-        for path in [root(), &root().join("clock"), &self.roles["archive"].path] {
+        for path in [
+            self.run.as_path(),
+            &self.run.as_path().join("clock"),
+            &self.roles["archive"].path,
+        ] {
             path_blob(&mut plan, path);
         }
         plan.extend(hex::decode(&self.roles["archive"].sha256_hex).unwrap());
         plan.extend([1, 0]);
-        let path = root().join("services.plan");
+        let path = self.run.as_path().join("services.plan");
         if resume {
             assert!(
                 fs::read(&path).unwrap() == plan,
                 "retained service plan changed"
             );
             for name in ["clock", "funding-origin"] {
-                assert_eq!(fs::read(root().join(name)).unwrap(), 112u64.to_be_bytes());
+                assert_eq!(
+                    fs::read(self.run.as_path().join(name)).unwrap(),
+                    112u64.to_be_bytes()
+                );
             }
         } else {
             write(&path, &plan);
@@ -874,14 +988,17 @@ impl NativeFixture {
         } else {
             "coordinator".to_owned()
         };
-        let mut process = ServiceProcess::start(
+        let mut process = ServiceProcess::start_at(
+            &self.run,
             &self.roles["coordinator"],
             &[std::ffi::OsStr::new("--local-current"), path.as_os_str()],
             &label,
             selected,
+            cec_core::pndr_wallet_s09_binding::is_fixture_root(&self.run)
+                || cec_core::pndr_wallet_s10_binding::is_fixture_root(&self.run),
         );
         process.wait_path(
-            &root().join("p/c.sock"),
+            &self.run.as_path().join("p/c.sock"),
             Instant::now() + Duration::from_secs(180),
         );
         process
@@ -897,7 +1014,8 @@ impl NativeFixture {
         } else {
             "history".to_owned()
         };
-        let process = ServiceProcess::start(
+        let process = ServiceProcess::start_at(
+            &self.run,
             &self.roles["history"],
             &[
                 std::ffi::OsStr::new("--manifest"),
@@ -911,6 +1029,7 @@ impl NativeFixture {
             ],
             &label,
             selected,
+            false,
         );
         let end = Instant::now() + Duration::from_secs(30);
         while std::net::TcpStream::connect(HISTORY_ADDRESS).is_err() {
@@ -923,7 +1042,7 @@ impl NativeFixture {
         &self,
         selected: &crate::protected_setup::SelectedOwner,
     ) -> crate::pndr_owner_runtime::ServiceSettings {
-        let endpoint = root().join("p");
+        let endpoint = self.run.as_path().join("p");
         let receive = selected_pin(selected, "receive-key.cipher", 65536);
         let recipients = BTreeMap::from([(
             receive.sha256_hex.clone(),
@@ -932,10 +1051,10 @@ impl NativeFixture {
                 "key_cipher":receive,
             }),
         )]);
-        serde_json::from_value(json!({"archive_codec":"dpos_i5_local_v1","current_local_plan":physical_pin(&root().join("provider-setup-plan-p")),
+        serde_json::from_value(json!({"archive_codec":"dpos_i5_local_v1","current_local_plan":physical_pin(&self.run.as_path().join("provider-setup-plan-p")),
             "endpoint_root":endpoint,"enrollment":physical_pin(&endpoint.join("enrollment")),"receive_enrollment":physical_pin(&endpoint.join("own-receive-enrollment")),
             "writer_context":physical_pin(&endpoint.join("writer-context")),"original":selected_pin(selected,"original",160),
-            "recovery_backend":selected_pin(selected,"recovery-backend",234),"clock":root().join("clock"),"recipients":recipients,
+            "recovery_backend":selected_pin(selected,"recovery-backend",234),"clock":self.run.as_path().join("clock"),"recipients":recipients,
             "sender_key_cipher":selected_pin(selected,"change-key.cipher",65536),"discovery_original":physical_pin(&endpoint.join("own-receive-original")),
             "discovery_key_cipher":selected_pin(selected,"receive-key.cipher",65536),"archive_worker":self.roles["archive"].pin(),
             "archive_verifier":self.roles["verifier"].pin(),"envelope_worker":self.roles["envelope"].pin(),"provider_worker":self.roles["provider"].pin(),
@@ -950,17 +1069,17 @@ impl NativeFixture {
         let owner = selected.directory();
         let settings = self.settings(selected);
         serde_json::from_value(json!({"schema":crate::pndr_owner_runtime::SCHEMA,"owner_root":owner,"wallet_directory":owner.join("wallet"),
-            "keyring_directory":owner.join("keyring"),"socket":root().join("o"),"open_mode":"published",
+            "keyring_directory":owner.join("keyring"),"socket":self.run.as_path().join("o"),"open_mode":"published",
             "expected":{"network_hex":hex::encode(c.network),"config_hex":hex::encode(c.config),"profile_hex":hex::encode(c.profile),"genesis_hex":hex::encode(self.genesis.ledger().genesis_hash())},
             "own_contact_root_hex":hex::encode(card.receive_root),"own_change_root_hex":hex::encode(card.change_root),
-            "engine_genesis":physical_pin(&self.engine),"profile_directory":root().join("native/profile"),"history_helper":self.roles["helper"].pin(),
+            "engine_genesis":physical_pin(&self.engine),"profile_directory":self.run.as_path().join("native/profile"),"history_helper":self.roles["helper"].pin(),
             "history_blocks":self.history,"public_pages":owner.join("public-pages"),"contact_history_worker":self.roles["contact"].pin(),"seal_worker":self.roles["seal"].pin(),
-            "escrow_worker":null,"services":settings_value(&settings),"release":{"mode":"local","authorization":physical_pin(&root().join("native/pndr-local-authorization.json")),
+            "escrow_worker":null,"services":settings_value(&settings),"release":{"mode":"local","authorization":physical_pin(&self.run.as_path().join("native/pndr-local-authorization.json")),
             "api_address":"127.0.0.1:29300","maximum_response_bytes":65536,"timeout_ms":30000},"requests":null,
             "startup_timeout_seconds":300,"proof_timeout_seconds":300,"seal_timeout_ms":30000,"history_target":2})).unwrap()
     }
 }
-fn settings_value(s: &crate::pndr_owner_runtime::ServiceSettings) -> Value {
+pub(crate) fn settings_value(s: &crate::pndr_owner_runtime::ServiceSettings) -> Value {
     let recipients = s
         .recipients
         .iter()

@@ -277,6 +277,7 @@ fn disposable_catalog_coverage_distinguishes_metadata_factors_and_later_accounts
         _raw: Zeroizing::new(vec![]),
         snapshot,
         preview: RecoveryPreview {
+            current: None,
             content_digest: [12; 32],
             recipient_commitment: [13; 32],
             catalog: catalog.identity().unwrap(),
@@ -386,4 +387,149 @@ fn disposable_catalog_coverage_distinguishes_metadata_factors_and_later_accounts
     assert_eq!(package.catalog().accounts().len(), 1);
     drop(catalog);
     fs::remove_dir_all(dir).unwrap();
+}
+
+// Synthetic framing/trust-record fixtures only. These do not claim a valid
+// original spending/viewing import or a recoverable financial account.
+fn current_synthetic() -> wire::CurrentPayload {
+    use cec_wallet_catalog::{
+        ImportCommand, ImportMetadata, ImportReceipt, ImportedIdentity, ImportedOrigin,
+    };
+    let mut derived = synthetic();
+    derived.factors.clear();
+    let receipt = ImportReceipt {
+        command: ImportCommand {
+            scope: derived.catalog.scope,
+            request_id: [0x71; 32],
+            expected_generation: 6,
+            metadata: ImportMetadata {
+                identity: ImportedIdentity {
+                    owner: [0x72; 32],
+                    network: [0x73; 32],
+                    configuration: [0x74; 32],
+                    profile: [0x75; 32],
+                    genesis: [0x76; 32],
+                },
+                origin: ImportedOrigin::Spending,
+                authority_digest: [0x77; 32],
+                scope_digest: [0x78; 32],
+                material_id: [0x79; 32],
+                coverage_digest: [0x7a; 32],
+            },
+            approval_digest: [0x7b; 32],
+        },
+        generation: 7,
+    };
+    wire::CurrentPayload {
+        derived,
+        imports: vec![wire::ImportedFactor {
+            receipt,
+            minimum_required_until: 17,
+            material: Zeroizing::new(b"SYNTHETIC-IMPORTED-AUTHORITY-NOT-VALID".to_vec()),
+        }],
+    }
+}
+fn current_intended(p: &wire::CurrentPayload) -> IntendedCapture {
+    IntendedCapture {
+        catalog: p.derived.catalog.clone(),
+        accounts: vec![],
+        current: Some(CurrentInventoryExpectation {
+            root_binding: root_capture_binding(&p.derived.root, &p.derived.key, &p.derived.catalog),
+            imports: p
+                .imports
+                .iter()
+                .map(|i| ImportedExpectation {
+                    receipt: i.receipt.clone(),
+                    minimum_required_until: i.minimum_required_until,
+                })
+                .collect(),
+        }),
+    }
+}
+#[test]
+fn s06_current_framing_has_explicit_zero_derived_factor_dispatch() {
+    let mut p = current_synthetic();
+    assert!(wire::encode_portable(&p.derived).is_err());
+    let raw = wire::encode_current(&p).unwrap();
+    assert!(wire::decode_portable(&raw).is_err());
+    assert!(wire::decode(&raw).is_err());
+    let decoded = wire::decode_current(&raw).unwrap();
+    assert!(decoded.derived.factors.is_empty());
+    assert!(decoded.imports[0].receipt == p.imports[0].receipt);
+    assert_eq!(
+        wire::encode_current(&decoded).unwrap().as_slice(),
+        raw.as_slice()
+    );
+    assert_eq!(wire::portable_context(&raw).unwrap(), p.derived.recipient);
+    for n in [0, 9, 214, raw.len() - 1] {
+        assert!(wire::decode_current(&raw[..n]).is_err());
+    }
+    let mut malformed = raw.to_vec();
+    malformed.push(0);
+    assert!(wire::decode_current(&malformed).is_err());
+    malformed = raw.to_vec();
+    malformed[9] = 3;
+    assert!(wire::portable_context(&malformed).is_err());
+    // A duplicated identity cannot gain authority by changing its origin tag.
+    let mut duplicate = wire::decode_current(&raw).unwrap().imports.remove(0);
+    duplicate.receipt.command.metadata.origin = cec_wallet_catalog::ImportedOrigin::Viewing;
+    p.imports.push(duplicate);
+    assert!(wire::encode_current(&p).is_err());
+    p.imports.clear();
+    assert!(wire::encode_current(&p).is_err());
+}
+#[test]
+fn s06_import_or_rootref_alone_never_authenticates_current_root() {
+    let mut p = current_synthetic();
+    let intended = current_intended(&p);
+    let independent = intended.current.as_ref().unwrap();
+    check_current_root(&p, independent).unwrap();
+    p.derived.root[0] ^= 1;
+    // The exact same Catalog/RootRef and imported factors still cannot replace B.
+    assert!(check_current_root(&p, independent).is_err());
+    p.derived.root[0] ^= 1;
+    p.derived.key[0] ^= 1;
+    assert!(check_current_root(&p, independent).is_err());
+    p.derived.key[0] ^= 1;
+    p.derived.catalog.generation += 1;
+    assert!(check_current_root(&p, independent).is_err());
+    p.derived.catalog.generation -= 1;
+    let mut no_root_custody = independent.clone();
+    no_root_custody.root_binding = [0; 32];
+    assert!(check_current_root(&p, &no_root_custody).is_err());
+}
+#[test]
+fn s06_current_intended_and_approval_records_preserve_exact_imports() {
+    let p = current_synthetic();
+    let intended = current_intended(&p);
+    let encoded = serde_json::to_vec(&records::IntendedRecord::new(&intended)).unwrap();
+    let decoded: records::IntendedRecord = serde_json::from_slice(&encoded).unwrap();
+    let decoded = decoded.intended().unwrap();
+    assert!(decoded.accounts.is_empty() && decoded.current == intended.current);
+    let mut schema_one: serde_json::Value = serde_json::from_slice(&encoded).unwrap();
+    schema_one["schema"] = serde_json::json!(1);
+    assert!(
+        serde_json::from_value::<records::IntendedRecord>(schema_one)
+            .unwrap()
+            .intended()
+            .is_err()
+    );
+    let preview = RecoveryPreview {
+        content_digest: digest(&wire::encode_current(&p).unwrap()),
+        recipient_commitment: p.derived.recipient,
+        catalog: intended.catalog.clone(),
+        accounts: vec![],
+        known_uncovered: vec![path(0)],
+        current: Some(CurrentInventorySummary {
+            root_binding: intended.current.as_ref().unwrap().root_binding,
+            imports: intended.current.as_ref().unwrap().imports.clone(),
+            known_uncovered_imports: vec![],
+        }),
+    };
+    let encoded = serde_json::to_vec(&records::ApprovalRecord::new(&preview)).unwrap();
+    let decoded: records::ApprovalRecord = serde_json::from_slice(&encoded).unwrap();
+    assert!(decoded.approval().unwrap() == preview);
+    let mut old = intended.clone();
+    old.current = None;
+    assert!(records::IntendedRecord::new(&old).intended().is_err());
 }

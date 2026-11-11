@@ -139,6 +139,28 @@ impl SelectedOwner {
         account_view::protected_export(&content, recipient, approval, helpers, destination)
     }
 
+    /// Reproject the exact approved view and hold its original setup lease
+    /// until the native exchange operation finishes.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn with_exchange_view<T>(
+        &self,
+        request: &setup::CreateWallet,
+        env: &setup::SetupEnvironment<'_>,
+        settings: &ServiceSettings,
+        history_trust: &Path,
+        recipient: &portable::Recipient,
+        approval: &Preview,
+        helpers: &PinnedHelpers,
+        work: impl FnOnce(&Content) -> Result<T>,
+    ) -> Result<T> {
+        let _lease = self.setup_lease()?;
+        let content = self.project_selected(request, env, settings, history_trust, helpers)?;
+        if portable::preview(&content, recipient).map_err(|_| WalletError::Artifact)? != *approval {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        work(&content)
+    }
+
     /// Create the real encrypted observer cache after validating the selected
     /// owner's interoperable package. The independent cache key is never saved
     /// beside the cache or derived from delivery/financial material.

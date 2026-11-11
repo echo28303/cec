@@ -11,19 +11,19 @@ use std::{
 
 const KEY: [u8; 32] = *b"W03-S02-SYNTHETIC-STORAGE-KEY!!!";
 const LABEL: &str = "S02 distinctive synthetic private label sentinel never intended for financial enrollment or operational credentials";
-fn key() -> StorageKey {
+pub(crate) fn key() -> StorageKey {
     StorageKey::from_bytes(KEY)
 }
-fn scope() -> Scope {
+pub(crate) fn scope() -> Scope {
     Scope {
         wallet_id: [0x81; 32],
         root_ref: [0x92; 32],
     }
 }
 
-struct Temp(PathBuf);
+pub(crate) struct Temp(pub(crate) PathBuf);
 impl Temp {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         use rand_core::RngCore;
         let mut bytes = [0; 16];
         rand_core::OsRng.try_fill_bytes(&mut bytes).unwrap();
@@ -31,10 +31,10 @@ impl Temp {
         DirBuilder::new().mode(0o700).create(&path).unwrap();
         Self(path)
     }
-    fn live(&self) -> PathBuf {
+    pub(crate) fn live(&self) -> PathBuf {
         self.0.join("live")
     }
-    fn checkpoint(&self) -> PathBuf {
+    pub(crate) fn checkpoint(&self) -> PathBuf {
         self.0.join("checkpoint.enc")
     }
 }
@@ -46,10 +46,10 @@ impl Drop for Temp {
         }
     }
 }
-fn error<T>(result: Result<T>, expected: Error) {
+pub(crate) fn error<T>(result: Result<T>, expected: Error) {
     assert_eq!(result.err(), Some(expected));
 }
-fn command(store: &Catalog, id: u8, action: Action) -> Command {
+pub(crate) fn command(store: &Catalog, id: u8, action: Action) -> Command {
     Command {
         scope: scope(),
         request_id: [id; 32],
@@ -57,7 +57,7 @@ fn command(store: &Catalog, id: u8, action: Action) -> Command {
         action,
     }
 }
-fn allocate(store: &Catalog, id: u8, namespace: u8) -> Command {
+pub(crate) fn allocate(store: &Catalog, id: u8, namespace: u8) -> Command {
     command(
         store,
         id,
@@ -881,4 +881,52 @@ fn replaced_lock_or_selected_file_invalidates_existing_handle() {
     fs::write(t.live().join(SELECTED), bytes).unwrap();
     error(c.accounts(), Error::Conflict);
     error(c.coverage(), Error::Poisoned);
+}
+
+#[test]
+fn imported_origin_durable_lost_reply_reopens_original_and_checkpoints_without_allocation() {
+    let t = Temp::new();
+    let mut c = Catalog::create_new(&t.live(), key(), scope()).unwrap();
+    let original = c.execute(&allocate(&c, 1, 7)).unwrap();
+    let command = ImportCommand {
+        scope: scope(),
+        request_id: [2; 32],
+        expected_generation: 1,
+        metadata: ImportMetadata {
+            identity: ImportedIdentity {
+                owner: [3; 32],
+                network: [4; 32],
+                configuration: [5; 32],
+                profile: [6; 32],
+                genesis: [7; 32],
+            },
+            origin: ImportedOrigin::Spending,
+            authority_digest: [8; 32],
+            scope_digest: [9; 32],
+            material_id: [10; 32],
+            coverage_digest: [11; 32],
+        },
+        approval_digest: [12; 32],
+    };
+    fault::fail(Point::AfterDurable, Error::Uncertain);
+    error(c.execute_import(&command), Error::Uncertain);
+    error(c.imports(), Error::Poisoned);
+    drop(c);
+    let mut c = Catalog::open(&t.live(), key(), scope(), None).unwrap();
+    let receipt = c.execute_import(&command).unwrap();
+    assert!(receipt.command == command && receipt.generation == 2);
+    assert!(c.imports().unwrap().len() == 1);
+    assert!(c.lookup_import_request(command.request_id).unwrap() == Some(&receipt));
+    let next = c.execute(&allocate(&c, 3, 7)).unwrap();
+    assert!(next.path.account_index == 1);
+    assert!(c.accounts().unwrap()[0].path == original.path);
+    c.checkpoint(&t.checkpoint()).unwrap();
+    let identity = c.identity().unwrap();
+    let snapshot =
+        ImportedSnapshot::read(&t.checkpoint(), &key(), scope(), Some(&identity)).unwrap();
+    assert!(snapshot.imports() == [receipt.clone()]);
+    assert!(snapshot.import_receipt(&command.metadata.identity).unwrap() == Some(&receipt));
+    assert!(snapshot.lookup_import_request(command.request_id) == Some(&receipt));
+    assert!(snapshot.allocation_receipt(original.path) == Some(&original));
+    assert!(snapshot.accounts().len() == 2);
 }

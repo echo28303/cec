@@ -38,6 +38,8 @@ mod witness;
 pub const MAX_PLAINTEXT: usize = 63 * 1024 * 1024;
 pub const MAX_CIPHERTEXT: usize = 64 * 1024 * 1024;
 pub const MAX_ACCOUNTS: usize = 16;
+pub const MAX_IMPORTED_FACTORS: usize = 16;
+pub const MAX_IMPORTED_MATERIAL: usize = 4 * 1024 * 1024;
 pub const MAX_KIT: usize = 3 * 1024 * 1024;
 pub const MAX_CARD: usize = 4096;
 const OUTER: &[u8; 8] = b"CECW03RE";
@@ -75,7 +77,107 @@ pub struct AccountExpectation {
 pub struct IntendedCapture {
     pub catalog: Expectation,
     pub accounts: Vec<AccountExpectation>,
+    /// Present only for the explicit origin-aware current FullWallet body.
+    pub current: Option<CurrentInventoryExpectation>,
 }
+/// Independently retained custody binding and accepted import receipts. Neither
+/// a package-supplied RootRef nor an imported account can supply this binding.
+#[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CurrentInventoryExpectation {
+    pub root_binding: [u8; 32],
+    pub imports: Vec<ImportedExpectation>,
+}
+#[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ImportedExpectation {
+    pub receipt: cec_wallet_catalog::ImportReceipt,
+    pub minimum_required_until: u64,
+}
+#[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CurrentInventorySummary {
+    pub root_binding: [u8; 32],
+    pub imports: Vec<ImportedExpectation>,
+    pub known_uncovered_imports: Vec<cec_wallet_catalog::ImportReceipt>,
+}
+/// Computed only from independently authenticated source custody before export.
+/// Validation receives this commitment as trusted intended capture, never from
+/// the body it is checking. The later approval also binds exact root-bearing bytes.
+pub(crate) fn root_capture_binding(
+    root: &[u8; 32],
+    key: &[u8; 32],
+    catalog: &Expectation,
+) -> [u8; 32] {
+    let mut hash = Sha256::new();
+    hash.update(b"CEC-S06-FULLWALLET-ROOT-CUSTODY-v1\0");
+    hash.update(root);
+    hash.update(key);
+    hash.update(catalog.scope.wallet_id);
+    hash.update(catalog.scope.root_ref);
+    hash.update(catalog.generation.to_be_bytes());
+    hash.update(catalog.digest);
+    hash.finalize().into()
+}
+/// Private stable lineage commitment. The independent Catalog key is the HKDF
+/// input; no public root fingerprint or capture generation enters this binding.
+pub(crate) fn master_lineage_binding(
+    root: &[u8; 32],
+    key: &[u8; 32],
+    scope: cec_wallet_catalog::Scope,
+) -> Result<[u8; 32]> {
+    let mut info = b"CEC-S09-ORIGINAL-MASTER-LINEAGE-v1\0".to_vec();
+    info.extend(master_scope_binding(scope));
+    info.extend(master_derivation_binding());
+    let mut binding = [0; 32];
+    hkdf::Hkdf::<Sha256>::new(Some(root), key)
+        .expand(&info, &mut binding)
+        .map_err(|_| WalletError::Crypto)?;
+    Ok(binding)
+}
+pub(crate) fn master_scope_binding(scope: cec_wallet_catalog::Scope) -> [u8; 32] {
+    scope.authority_binding()
+}
+pub(crate) fn master_derivation_binding() -> [u8; 32] {
+    digest(b"CEC-S09-DERIVATION-v1\0CEC wallet keys\0DevV1\0network/account-index/purpose")
+}
+
+/// Original secrets can leave validated package framing only inside the trusted
+/// native module. Imported origins/factors remain attached to the same package;
+/// they are never reinterpreted as root-derived descendants.
+pub(crate) struct ValidatedMasterMaterial {
+    root: Zeroizing<[u8; 32]>,
+    key: Zeroizing<[u8; 32]>,
+    package: ValidatedRecoveryPackage,
+}
+impl ValidatedMasterMaterial {
+    fn from_package(package: ValidatedRecoveryPackage) -> Result<Self> {
+        let payload = if wire::is_current(&package._raw) {
+            wire::decode_current(&package._raw)?.derived
+        } else {
+            wire::decode_portable(&package._raw)?
+        };
+        require(payload.catalog == package.preview.catalog)?;
+        Ok(Self {
+            root: payload.root,
+            key: payload.key,
+            package,
+        })
+    }
+    pub(crate) fn package(&self) -> &ValidatedRecoveryPackage {
+        &self.package
+    }
+    pub(crate) fn lineage(&self) -> Result<[u8; 32]> {
+        master_lineage_binding(&self.root, &self.key, self.package.preview.catalog.scope)
+    }
+    pub(crate) fn with_original<T>(
+        &self,
+        use_material: impl FnOnce(&[u8; 32], &[u8; 32], &[u8]) -> Result<T>,
+    ) -> Result<T> {
+        use_material(&self.root, &self.key, &self.package._raw)
+    }
+}
+
 /// The caller selects retained original setup directories; payload bytes never
 /// select a filesystem path or checker executable.
 pub struct FactorFiles {
@@ -194,6 +296,7 @@ pub struct RecoveryPreview {
     pub catalog: Expectation,
     pub accounts: Vec<FactorSummary>,
     pub known_uncovered: Vec<DerivationPath>,
+    pub current: Option<CurrentInventorySummary>,
 }
 #[derive(Clone, PartialEq, Eq)]
 pub struct FactorSummary {
@@ -301,15 +404,30 @@ impl ValidatedRecoveryPackage {
                 uncovered.push(row.path);
             }
         }
+        let uncovered_imports = current
+            .imports()
+            .map_err(catalog_error)?
+            .iter()
+            .filter(|receipt| {
+                !self
+                    .preview
+                    .current
+                    .as_ref()
+                    .is_some_and(|saved| saved.imports.iter().any(|e| &e.receipt == *receipt))
+            })
+            .map(|receipt| receipt.command.metadata.identity)
+            .collect();
         Ok(CurrentCoverage {
             metadata_matches: identity == self.preview.catalog,
             uncovered,
+            uncovered_imports,
         })
     }
 }
 pub struct CurrentCoverage {
     pub metadata_matches: bool,
     pub uncovered: Vec<DerivationPath>,
+    pub uncovered_imports: Vec<cec_wallet_catalog::ImportedIdentity>,
 }
 /// Constructed only after actual file authentication and current guarded recheck.
 /// This describes the saved capture at validation time, never future freshness.
@@ -475,7 +593,8 @@ fn validate(
     checker: &OfflineChecker,
 ) -> Result<ValidatedRecoveryPackage> {
     let payload = wire::decode(&raw)?;
-    validate_body(raw, payload, intended, checker, false)
+    require(intended.current.is_none())?;
+    validate_body(raw, payload, intended, checker, false, None, None)
 }
 pub(crate) fn validate_portable(
     raw: Zeroizing<Vec<u8>>,
@@ -483,7 +602,102 @@ pub(crate) fn validate_portable(
     checker: &OfflineChecker,
 ) -> Result<ValidatedRecoveryPackage> {
     let payload = wire::decode_portable(&raw)?;
-    validate_body(raw, payload, intended, checker, true)
+    require(intended.current.is_none())?;
+    validate_body(raw, payload, intended, checker, true, None, None)
+}
+/// Current origin-aware validation is an explicit dispatch. Imported material is
+/// revalidated through its original financial/viewing validators; it never enters
+/// the destination root derivation path.
+pub(crate) fn validate_portable_with_imports(
+    raw: Zeroizing<Vec<u8>>,
+    intended: &IntendedCapture,
+    checker: &OfflineChecker,
+    helpers: &cec_disclosure::account_view::PinnedHelpers,
+) -> Result<ValidatedRecoveryPackage> {
+    if !wire::is_current(&raw) {
+        return validate_portable(raw, intended, checker);
+    }
+    let payload = wire::decode_current(&raw)?;
+    let expected = intended
+        .current
+        .as_ref()
+        .ok_or(WalletError::RecoveryGuarded)?;
+    check_current_root(&payload, expected)?;
+    let snapshot = ImportedSnapshot::from_bytes(
+        &payload.derived.checkpoint,
+        &StorageKey::from_bytes(*payload.derived.key),
+        intended.catalog.scope,
+        Some(&intended.catalog),
+    )
+    .map_err(catalog_error)?;
+    for (imported, expected) in payload.imports.iter().zip(&expected.imports) {
+        require(
+            imported.receipt == expected.receipt
+                && imported.minimum_required_until == expected.minimum_required_until
+                && snapshot
+                    .import_receipt(&imported.receipt.command.metadata.identity)
+                    .map_err(catalog_error)?
+                    == Some(&imported.receipt),
+        )?;
+        crate::protected_setup::imports::validate_import_material(
+            &imported.material,
+            &imported.receipt,
+            expected.minimum_required_until,
+            checker,
+            helpers,
+        )?;
+    }
+    // A derived account remains genuine and uncovered without a checked kit.
+    // This also refuses a root/import identity collision, rather than inventing
+    // Allocate ancestry for an imported leaf.
+    let root = RootSecret::from_bytes(*payload.derived.root);
+    for row in snapshot.accounts() {
+        require(snapshot.allocation_receipt(row.path).is_some())?;
+        let owner =
+            crate::nam_owner_from_seed(root.derive_nam_account_seed(row.path).borrow_for_nam())?;
+        require(
+            !snapshot
+                .imports()
+                .iter()
+                .any(|i| i.command.metadata.identity.owner == owner),
+        )?;
+    }
+    let summary = CurrentInventorySummary {
+        root_binding: expected.root_binding,
+        imports: expected.imports.clone(),
+        known_uncovered_imports: snapshot
+            .imports()
+            .iter()
+            .filter(|receipt| !expected.imports.iter().any(|e| &e.receipt == *receipt))
+            .cloned()
+            .collect(),
+    };
+    validate_body(
+        raw,
+        payload.derived,
+        intended,
+        checker,
+        true,
+        Some(summary),
+        Some(snapshot),
+    )
+}
+fn check_current_root(
+    payload: &wire::CurrentPayload,
+    expected: &CurrentInventoryExpectation,
+) -> Result<()> {
+    require(
+        expected.root_binding != [0; 32]
+            && expected.root_binding
+                == root_capture_binding(
+                    &payload.derived.root,
+                    &payload.derived.key,
+                    &payload.derived.catalog,
+                )
+            && !expected.imports.is_empty()
+            && expected.imports.len() <= MAX_IMPORTED_FACTORS
+            && payload.imports.len() == expected.imports.len(),
+    )
 }
 fn validate_body(
     raw: Zeroizing<Vec<u8>>,
@@ -491,19 +705,26 @@ fn validate_body(
     intended: &IntendedCapture,
     checker: &OfflineChecker,
     protected_original_check: bool,
+    current: Option<CurrentInventorySummary>,
+    authenticated_snapshot: Option<ImportedSnapshot>,
 ) -> Result<ValidatedRecoveryPackage> {
     require(
         payload.catalog == intended.catalog && payload.factors.len() == intended.accounts.len(),
     )?;
-    let key = StorageKey::from_bytes(*payload.key);
-    let snapshot = ImportedSnapshot::from_bytes(
-        &payload.checkpoint,
-        &key,
-        intended.catalog.scope,
-        Some(&intended.catalog),
-    )
-    .map_err(catalog_error)?;
+    let snapshot = if let Some(snapshot) = authenticated_snapshot {
+        snapshot
+    } else {
+        let key = StorageKey::from_bytes(*payload.key);
+        ImportedSnapshot::from_bytes(
+            &payload.checkpoint,
+            &key,
+            intended.catalog.scope,
+            Some(&intended.catalog),
+        )
+        .map_err(catalog_error)?
+    };
     require(snapshot.identity().map_err(catalog_error)? == intended.catalog)?;
+    require(current.is_some() || snapshot.imports().is_empty())?;
     let root = RootSecret::from_bytes(*payload.root);
     let scratch = files::Scratch::new(&checker.workspace)?;
     let mut accounts = Vec::new();
@@ -539,7 +760,11 @@ fn validate_body(
                 && b.genesis == expected.expected.genesis,
         )?;
         let kit = scratch.path.join(format!("kit-{index}"));
-        files::publish_new(&kit, &factor.kit)?;
+        if protected_original_check {
+            files::publish_tmpfs_new(&kit, &factor.kit)?;
+        } else {
+            files::publish_new(&kit, &factor.kit)?;
+        }
         let check = if protected_original_check {
             SoftwareRecoveryKitV1::self_check_expected_protected
         } else {
@@ -637,6 +862,7 @@ fn validate_body(
         catalog: intended.catalog.clone(),
         accounts,
         known_uncovered,
+        current,
     };
     scratch.finish()?;
     Ok(ValidatedRecoveryPackage {

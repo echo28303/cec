@@ -4,6 +4,17 @@ use super::*;
 use cec_wallet_keys::{DerivationVersion, Purpose};
 const MAGIC: &[u8; 10] = b"CECW03RC\x00\x01";
 const PORTABLE_MAGIC: &[u8; 10] = b"CECW05RB\x00\x01";
+const CURRENT_MAGIC: &[u8; 10] = b"CECW05RB\x00\x02";
+const MAX_IMPORT_RECEIPT: usize = 16384;
+pub(crate) struct CurrentPayload {
+    pub derived: Payload,
+    pub imports: Vec<ImportedFactor>,
+}
+pub(crate) struct ImportedFactor {
+    pub receipt: cec_wallet_catalog::ImportReceipt,
+    pub minimum_required_until: u64,
+    pub material: Zeroizing<Vec<u8>>,
+}
 pub(crate) struct Payload {
     pub root: Zeroizing<[u8; 32]>,
     pub key: Zeroizing<[u8; 32]>,
@@ -39,13 +50,13 @@ fn blob(out: &mut Vec<u8>, bytes: &[u8], cap: usize) -> Result<()> {
     Ok(())
 }
 pub(crate) fn encode(p: &Payload) -> Result<Zeroizing<Vec<u8>>> {
-    encode_with(p, MAGIC)
+    encode_with(p, MAGIC, false)
 }
 pub(crate) fn encode_portable(p: &Payload) -> Result<Zeroizing<Vec<u8>>> {
-    encode_with(p, PORTABLE_MAGIC)
+    encode_with(p, PORTABLE_MAGIC, false)
 }
-fn encode_with(p: &Payload, magic: &[u8; 10]) -> Result<Zeroizing<Vec<u8>>> {
-    require(!p.factors.is_empty() && p.factors.len() <= MAX_ACCOUNTS)?;
+fn encode_with(p: &Payload, magic: &[u8; 10], allow_empty: bool) -> Result<Zeroizing<Vec<u8>>> {
+    require((allow_empty || !p.factors.is_empty()) && p.factors.len() <= MAX_ACCOUNTS)?;
     let mut out = Zeroizing::new(magic.to_vec());
     out.extend(p.recipient);
     out.extend(p.catalog.scope.wallet_id);
@@ -99,12 +110,17 @@ impl<'a> Reader<'a> {
     }
 }
 pub(crate) fn decode(raw: &[u8]) -> Result<Payload> {
-    decode_with(raw, MAGIC)
+    decode_with(raw, MAGIC, false, true).map(|(p, _)| p)
 }
 pub(crate) fn decode_portable(raw: &[u8]) -> Result<Payload> {
-    decode_with(raw, PORTABLE_MAGIC)
+    decode_with(raw, PORTABLE_MAGIC, false, true).map(|(p, _)| p)
 }
-fn decode_with(raw: &[u8], magic: &[u8; 10]) -> Result<Payload> {
+fn decode_with(
+    raw: &[u8],
+    magic: &[u8; 10],
+    allow_empty: bool,
+    eof: bool,
+) -> Result<(Payload, usize)> {
     require(raw.len() <= MAX_PLAINTEXT)?;
     let mut r = Reader { raw, at: 0 };
     require(r.take(magic.len())? == magic)?;
@@ -122,7 +138,7 @@ fn decode_with(raw: &[u8], magic: &[u8; 10]) -> Result<Payload> {
     let key = Zeroizing::new(r.array()?);
     let checkpoint = r.blob(cec_wallet_catalog::MAX_CHECKPOINT_CIPHERTEXT_BYTES)?;
     let count = u16::from_be_bytes(r.array()?) as usize;
-    require(count > 0 && count <= MAX_ACCOUNTS)?;
+    require((allow_empty || count > 0) && count <= MAX_ACCOUNTS)?;
     require(count.checked_mul(82).is_some_and(|n| n <= raw.len() - r.at))?;
     let mut factors = Vec::with_capacity(count);
     let mut previous = None;
@@ -152,13 +168,73 @@ fn decode_with(raw: &[u8], magic: &[u8; 10]) -> Result<Payload> {
             card,
         });
     }
-    require(r.at == raw.len())?;
-    Ok(Payload {
-        root,
-        key,
-        catalog,
-        recipient,
-        checkpoint,
-        factors,
-    })
+    require(!eof || r.at == raw.len())?;
+    Ok((
+        Payload {
+            root,
+            key,
+            catalog,
+            recipient,
+            checkpoint,
+            factors,
+        },
+        r.at,
+    ))
+}
+
+/// Version dispatch is deliberately confined to FullWallet protection. Historical
+/// decoders keep their positive-factor and exact-purpose checks unchanged.
+pub(crate) fn portable_context(raw: &[u8]) -> Result<[u8; 32]> {
+    if is_current(raw) {
+        Ok(decode_current(raw)?.derived.recipient)
+    } else {
+        Ok(decode_portable(raw)?.recipient)
+    }
+}
+pub(crate) fn is_current(raw: &[u8]) -> bool {
+    raw.starts_with(CURRENT_MAGIC)
+}
+pub(crate) fn encode_current(p: &CurrentPayload) -> Result<Zeroizing<Vec<u8>>> {
+    require(!p.imports.is_empty() && p.imports.len() <= MAX_IMPORTED_FACTORS)?;
+    let mut out = encode_with(&p.derived, CURRENT_MAGIC, true)?;
+    out.extend((p.imports.len() as u16).to_be_bytes());
+    let mut previous = None;
+    for imported in &p.imports {
+        let order = imported.receipt.command.metadata.identity.digest();
+        require(previous.is_none_or(|p| p < order))?;
+        previous = Some(order);
+        let receipt = serde_json::to_vec(&imported.receipt).map_err(|_| WalletError::Artifact)?;
+        blob(&mut out, &receipt, MAX_IMPORT_RECEIPT)?;
+        out.extend(imported.minimum_required_until.to_be_bytes());
+        blob(&mut out, &imported.material, MAX_IMPORTED_MATERIAL)?;
+    }
+    require(out.len() <= MAX_PLAINTEXT)?;
+    Ok(out)
+}
+pub(crate) fn decode_current(raw: &[u8]) -> Result<CurrentPayload> {
+    let (derived, at) = decode_with(raw, CURRENT_MAGIC, true, false)?;
+    let mut reader = Reader { raw, at };
+    let count = u16::from_be_bytes(reader.array()?) as usize;
+    require(count > 0 && count <= MAX_IMPORTED_FACTORS)?;
+    let mut imports = Vec::with_capacity(count);
+    let mut previous = None;
+    for _ in 0..count {
+        let encoded = reader.blob(MAX_IMPORT_RECEIPT)?;
+        let receipt: cec_wallet_catalog::ImportReceipt =
+            serde_json::from_slice(&encoded).map_err(|_| WalletError::Artifact)?;
+        // One representation and ordering, including the original immutable receipt.
+        require(serde_json::to_vec(&receipt).map_err(|_| WalletError::Artifact)? == *encoded)?;
+        let order = receipt.command.metadata.identity.digest();
+        require(previous.is_none_or(|p| p < order))?;
+        previous = Some(order);
+        let minimum_required_until = u64::from_be_bytes(reader.array()?);
+        let material = reader.blob(MAX_IMPORTED_MATERIAL)?;
+        imports.push(ImportedFactor {
+            receipt,
+            minimum_required_until,
+            material,
+        });
+    }
+    require(reader.at == raw.len())?;
+    Ok(CurrentPayload { derived, imports })
 }

@@ -82,6 +82,29 @@ mod tests {
     }
 }
 
+fn private_resume_failure(stage: &'static str, error: Error) -> Error {
+    #[cfg(feature = "pndr-local-network-candidate")]
+    {
+        let class = match error {
+            Error::Io => "IO",
+            Error::Permissions => "PERMISSIONS",
+            Error::Busy => "BUSY",
+            Error::Codec => "CODEC",
+            Error::Limit => "LIMIT",
+            Error::Foreign => "FOREIGN",
+            Error::Stale => "STALE",
+            Error::Corrupt => "CORRUPT",
+            Error::InitializationRequired => "INITIALIZATION_REQUIRED",
+            Error::Poisoned => "POISONED",
+            Error::Unsupported => "UNSUPPORTED",
+        };
+        eprintln!("PNDR_PRIVATE_REOPEN stage={stage} class={class}");
+    }
+    #[cfg(not(feature = "pndr-local-network-candidate"))]
+    let _ = stage;
+    error
+}
+
 impl OpenedJointHead {
     fn intent_path(&self, parent: Hash) -> PathBuf {
         self.intent_path_kind(parent, false)
@@ -362,8 +385,9 @@ impl OpenedJointHead {
         {
             return Err(Error::Corrupt);
         }
-        let archive =
-            self.verify_retained_publication_archive(&mut prepared, intent.archive.to_vec())?;
+        let archive = self
+            .verify_retained_publication_archive(&mut prepared, intent.archive.to_vec())
+            .map_err(|error| private_resume_failure("VERIFY_ARCHIVE", error))?;
         if archive.descriptor() != intent.descriptor {
             return Err(Error::Corrupt);
         }
@@ -372,8 +396,10 @@ impl OpenedJointHead {
         // the shared decision/current observations still precede local selection.
         authority
             .attach_prepared(&self.keyring, prepared.binding())
-            .map_err(publication_error)?;
-        self.finish_retained_publication(prepared, Some(archive))?;
+            .map_err(publication_error)
+            .map_err(|error| private_resume_failure("ATTACH_PREPARED", error))?;
+        self.finish_retained_publication(prepared, Some(archive))
+            .map_err(|error| private_resume_failure("FINISH_PRIVATE", error))?;
         Ok(())
     }
 }

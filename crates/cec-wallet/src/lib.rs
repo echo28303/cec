@@ -3,6 +3,8 @@
 #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
 pub mod account_view;
 pub mod bench_events;
+#[cfg(feature = "wallet-accounts-candidate")]
+pub(crate) mod catalog_client;
 pub mod cli;
 #[cfg(feature = "pndr-local-network-candidate")]
 pub mod dpos_genesis;
@@ -30,12 +32,20 @@ mod local_vault;
 mod nam_payments_checks;
 #[cfg(all(test, feature = "pndr-local-network-candidate"))]
 mod nam_payments_native;
+#[cfg(feature = "wallet-accounts-candidate")]
+pub mod native_catalog;
+#[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
+pub mod native_desktop_lifecycle;
 #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
 pub mod native_hardware;
 #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
 pub mod native_passkey;
 #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
 pub mod native_session;
+#[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
+pub(crate) mod native_session_recovered_master;
+#[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
+pub mod paired_exchange;
 #[cfg(feature = "pndr-send-candidate")]
 pub mod pndr_api;
 #[cfg(feature = "pndr-recovery-candidate")]
@@ -89,7 +99,13 @@ pub mod pndr_send_protection;
 pub mod pndr_snapshot;
 mod private_authority_store;
 mod private_network;
+#[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
+pub(crate) mod protected_catalog;
+#[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
+pub(crate) mod protected_master_recovery;
 pub mod protected_records;
+#[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
+pub(crate) mod protected_recovered_owner;
 #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
 pub mod protected_setup;
 #[cfg(feature = "pndr-send-candidate")]
@@ -99,6 +115,8 @@ pub mod runtime_client;
 mod runtime_history;
 pub mod runtime_ipc;
 mod secret_store;
+#[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
+pub mod selected_spending;
 #[cfg(feature = "pndr-send-candidate")]
 pub mod swap_monitor;
 #[cfg(feature = "pndr-send-candidate")]
@@ -118,8 +136,6 @@ mod wallet_v2;
     target_os = "linux"
 ))]
 mod wallet_w04_w05_s01b_native;
-#[cfg(all(test, feature = "wallet-accounts-candidate", feature = "pndr-local-network-candidate", target_os = "linux"))]
-mod wallet_w04_w05_s05_native;
 #[cfg(all(
     test,
     feature = "wallet-accounts-candidate",
@@ -134,6 +150,48 @@ mod wallet_w04_w05_s02_native;
     target_os = "linux"
 ))]
 mod wallet_w04_w05_s02_recovery_native;
+#[cfg(all(
+    test,
+    feature = "wallet-accounts-candidate",
+    feature = "pndr-local-network-candidate",
+    target_os = "linux"
+))]
+mod wallet_w04_w05_s05_native;
+#[cfg(all(
+    test,
+    feature = "wallet-accounts-candidate",
+    feature = "pndr-local-network-candidate",
+    target_os = "linux"
+))]
+mod wallet_w04_w05_s06_native;
+#[cfg(all(
+    test,
+    feature = "wallet-accounts-candidate",
+    feature = "pndr-local-network-candidate",
+    target_os = "linux"
+))]
+mod wallet_w04_w05_s07_native;
+#[cfg(all(
+    test,
+    feature = "wallet-accounts-candidate",
+    feature = "pndr-local-network-candidate",
+    target_os = "linux"
+))]
+mod wallet_w04_w05_s08_native;
+#[cfg(all(
+    test,
+    feature = "wallet-accounts-candidate",
+    feature = "pndr-local-network-candidate",
+    target_os = "linux"
+))]
+mod wallet_w04_w05_s09_native;
+#[cfg(all(
+    test,
+    feature = "wallet-accounts-candidate",
+    feature = "pndr-local-network-candidate",
+    target_os = "linux"
+))]
+mod wallet_w04_w05_s10_native;
 
 pub mod current_wallet;
 pub use current_wallet::CurrentWallet;
@@ -142,6 +200,8 @@ pub use current_wallet::CurrentWallet;
 pub mod wallet_accounts;
 #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
 pub mod wallet_recovery_package;
+#[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
+pub mod wallet_recovery_set;
 #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
 pub mod wallet_replacement;
 

@@ -1,7 +1,8 @@
 //! Owner-local byte transport over the genuine provider handlers. No listener,
 //! daemon, authority registry or cached audit is installed by this module.
 use crate::{
-    Error, Metrics, Result, admission, catalog, journal, protocol, publication, store::Store,
+    Error, Metrics, Result, admission, catalog, catalog_authority, journal, protocol, publication,
+    store::Store,
 };
 use std::{
     panic::{AssertUnwindSafe, catch_unwind},
@@ -33,12 +34,16 @@ pub(crate) enum Operation<'a> {
     ),
     Journal(&'a journal::Header12, &'a [u8]),
     Publication(&'a publication::Header, &'a [u8]),
+    CatalogAuthority(&'a catalog_authority::Header, &'a [u8]),
     Object(&'a protocol::Header, &'a [u8]),
     Objects(&'a [protocol::Header]),
 }
 
 pub(crate) fn execute(store: &Store, operation: Operation<'_>) -> Result<Vec<u8>> {
     Ok(match operation {
+        Operation::CatalogAuthority(h, body) => {
+            catalog_authority::response(Ok(store.handle_catalog_authority(h, body)?))
+        }
         Operation::Admission(h, body) => {
             admission::response(h.op, &h.request, Ok(store.handle10(h, body)?)).to_vec()
         }
@@ -129,6 +134,7 @@ enum Family {
     CatalogPages,
     Journal,
     Publication,
+    CatalogAuthority,
     Objects,
 }
 
@@ -155,7 +161,9 @@ fn exchange(store: &Store, metrics: &Metrics, request: &[u8]) -> (Vec<u8>, bool)
             .map_err(|_| Error::Invalid)?;
         let declared = u32::from_be_bytes(prefix) as usize;
         if !(crate::migration::HEADER.min(catalog::HEADER)
-            ..=crate::migration::MAX_FRAME.max(admission::MAX_FRAME))
+            ..=crate::migration::MAX_FRAME
+                .max(admission::MAX_FRAME)
+                .max(catalog_authority::MAX_FRAME))
             .contains(&declared)
             || declared.checked_add(4) != Some(request.len())
         {
@@ -165,6 +173,15 @@ fn exchange(store: &Store, metrics: &Metrics, request: &[u8]) -> (Vec<u8>, bool)
         let tag = payload.get(..9).ok_or(Error::Invalid)?;
         let pin = store.pin();
         match tag {
+            b"PNDRCATQ\x01" => {
+                family = Family::CatalogAuthority;
+                let (fixed, body) = frame::<{ catalog_authority::HEADER }>(payload)?;
+                let h = catalog_authority::Header::parse(declared, fixed)?;
+                store.authorize_catalog_authority_header(&h)?;
+                authorized = true;
+                execute(store, Operation::CatalogAuthority(&h, body))
+            }
+
             b"PNDRS28Q\x02" => {
                 family = Family::CatalogPages;
                 let (fixed, rest) = frame::<{ catalog::PAGE_BATCH_FIXED }>(payload)?;
@@ -309,6 +326,7 @@ fn exchange(store: &Store, metrics: &Metrics, request: &[u8]) -> (Vec<u8>, bool)
             Family::Catalog => catalog::response(op, &query, Err(error)).to_vec(),
             Family::Journal => journal::response(op, &query, Err(error)).to_vec(),
             Family::Publication => publication::response(op, &query, Err(error)).to_vec(),
+            Family::CatalogAuthority => catalog_authority::response(Err(error)),
             Family::CatalogPages => catalog::page_batch_response(&[], Err(error))
                 .unwrap_or_else(|_| protocol::response(0, &[0; 32], Err(Error::Denied)))
                 .to_vec(),

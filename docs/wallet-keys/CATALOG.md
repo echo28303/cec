@@ -7,6 +7,15 @@ reservations, signing history or owner runtime. It opens no referenced material.
 An allocation is **Unenrolled**; independent material remains **Pending** and its
 custody **Unknown**. A metadata checkpoint is not an S06 wallet recovery package.
 
+The [S09 continuity path](CATALOG-CONTINUITY.md) adds authenticated cross-device
+serialization and original-master recovery above these local semantics.
+Enrolled stores refuse direct new semantic mutations; inactive checkpoints
+retain their read-only contract.
+The selected local ciphertext may differ from the provider payload only for
+authenticated local checked-capture bookkeeping. Refresh retains the greatest
+valid capture generation and refuses conflicting equal-generation receipts;
+the semantic body and authoritative head remain exact.
+
 ## Trusted boundary and API
 
 `Scope { wallet_id: [u8;32], root_ref: [u8;32] }` is immutable private metadata.

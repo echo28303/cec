@@ -1,4 +1,10 @@
-# Local custody — W04/W05 S01A through S05 implementation
+# Local custody — W04/W05 implementation
+
+The current native caller map and evidence limits are maintained in
+[GUI-HANDOFF](GUI-HANDOFF.md). S11 supplies ordinary-library master-recovery
+and shared-writer composition; it does not repeat the historical native runs
+below. Physical Linux lifecycle, Windows/macOS and the unfinished S10 financial
+tail are owner-deferred; overall W04/W05 remains PARTIAL.
 
 S01A supplies the versioned local vault and selected financial initialization.
 S01B continues the same account through original software recovery enrollment,
@@ -9,7 +15,22 @@ or public activation is included. Existing Catalog,
 financial journal, archive and portable view encodings retain their contracts.
 Historical file-only wallets remain separate; missing state never selects them.
 
+[S09 Catalog continuity](CATALOG-CONTINUITY.md) adds a dedicated original-master
+adoption boundary with destination-owned wrapping and record protection. It
+preserves the original root and independent Catalog key without fabricating
+`ProtectedSetup` initialization or weakening `SelectedOwner` issuance.
+
 ## Trusted APIs and ownership
+
+S10 Linux recovery reuses an explicitly selected eligible portable hardware
+credential through `PackageHardwareDescriptor::reuse_for_local`. It preserves
+the public credential/RP identity while creating fresh `CECHW001` vault/slot and
+HMAC/HKDF salts. The destination reserves the exact operation and descriptor
+before asserting; it creates a new DEK and retires initial keys before saved
+readback. An interrupted initial candidate resumes its exact ciphertext,
+original root/writer/request and record keys. It never creates a replacement
+credential or falls back to a password. See the
+[complete recovery-set contract](CATALOG-CONTINUITY.md#s10-complete-linux-hardware-recovery-set).
 
 [`protected_setup`](../../crates/cec-wallet/src/protected_setup.rs) exposes only
 Rust backend composition; no CLI/RPC, serializer or root/key getter is added:
@@ -266,7 +287,7 @@ actual storage engines and codecs. The application reaches these consumers throu
 handles; raw selected constructors and consumers are crate-private. No CLI/RPC
 secret getter or master authority is transferred into actors.
 
-## Evidence and next slice
+## Historical S01A/S01B evidence
 
 Focused real password/OR/mode/tamper/refusal and interrupted payload/selection
 checks accompany one genuine offline native-genesis integration. The latter uses
@@ -737,7 +758,8 @@ records exact callers, source identities, commands and limits. Chrome/profile
 isolation, trusted broker code and actual unwrap are part of this development
 qualification; no native-only GPM API, external audit, exclusive production RP,
 actual sync destination, portable recovery or OS-event subscription claim follows.
-Owned processes are stopped and private provider state is retained. Stop before S05.
+That S04 session stopped with private provider state retained; later S05 evidence
+is recorded below. Its stop instruction is historical.
 
 
 ## S05 explicit portable provider methods
@@ -814,5 +836,90 @@ post-publication interruption resumed exactly the original candidate under fresh
 CURRENT admission. Source files and inodes remained unchanged. GPM required its
 online enclave/provider route; no offline or cross-desktop GPM claim follows.
 The [S05 report](https://github.com/echo28303/cec-support/blob/main/reports/CEC-W04-W05/S05/SUMMARY.md)
-retains failures and exact execution identities. Stop before S06; no actor,
-financial writer, FENCE, allocation or writable recovery was exercised.
+retains failures and exact execution identities. That S05 session exercised no actor,
+financial writer, FENCE, allocation or writable recovery; later slices have their
+own evidence and authority.
+
+## S06 inactive imported custody
+
+`ProtectedSetup` generates the receiving age identity independently and keeps
+it under the selected local protection. A separate vault-held key protects
+imported material. It is not derived from the Catalog key carried by FullWallet
+backups. Catalog receipts contain public identity/context and exact operation
+bindings; the native protected record contains the original authority. An
+authenticated row alone supplies no usable material.
+
+A protected pending import reserves the exact request before material
+publication. Reopen reconciles the original material and receipt, then advances
+the custody-held Catalog freshness floor. A completed exact duplicate returns
+the original receipt without another row, blob or generation. Missing material
+guards inactive reopen; a backup lists unavailable imports as uncovered. See
+[selected sharing](SELECTED-ACCOUNT-SHARING.md) for the limits and continuation.
+
+
+## S07 paired exchange custody
+
+The receiver generates a fresh age X25519 identity and opaque destination token
+per request. Before displaying QR1, native code protects the private identity
+and its mapping to the actual receiving custody and Catalog scope in
+owner-private scratch. The scratch record key lives only for the native
+interaction. Once admitted, the original request, QR2, carrier and private
+receiving mapping are retained under wallet-held record protection before
+inner validation can publish imported material.
+
+One pairing is live per native coordinator. Live admission uses a monotonic
+ten-minute limit independent of the one-use sensitive action's 120-second
+lifetime. Duplicate scans do not extend either deadline. Expiry drops the transient
+receiving key or frozen source body. Session timers remain None/None. Lock, restart and the existing revoking lifecycle events
+invalidate unadmitted pairings and conceal their private preview. A saved
+transcript cannot restore a session or grant.
+
+The source binds the capture, expectations and private output location in
+one exact sensitive action. It records admission and retains the original
+encrypted carrier before no-clobber publication. Exact saved-file readback
+precedes the protected local publication receipt.
+A missing candidate after admission is guarded. The admitted source
+continuation revalidates current source custody and resends those same
+bytes. Receiver continuation reauthenticates CURRENT and binds the retained
+original before reconciling its result. Expiry or lost replies leave pending
+reservations in force. The receiver retains the per-request key while the
+retained operation or opaque FullWallet result relies on it.
+
+See the [native ceremony](GUI-HANDOFF.md#selected-sharing-and-current-writer-readiness) and
+[protected carrier format](RECOVERY-PACKAGE.md#w04w05-s07-paired-exchange-format).
+
+## S08 shared-account destination custody
+
+The destination reopens the original Spending receipt and checks the protected
+material and recovery floor through its own vault and Catalog. An independent
+local wrapping identity is retained under a key derived from the destination's
+nonportable import custody, independently of its Catalog key. The restored
+operation uses a separate scoped record key bound to the actual relationship
+and exact operation. The original protected vault,
+root, Catalog key, sibling accounts and allocation records stay local to
+their respective wallets.
+
+The static selected kit supplies the original software backend and the eight
+account-specific recovery roles. The immutable current archive still has the
+encryption identity of the selected financial ciphertext. After validating the
+signed FENCE and reconstructing and auditing that archive, native code seals
+the archive opening key to the destination wrapping identity in its selected
+protected record. This preserves the signed native head and encrypted archive
+bytes. The runtime opens the original ciphertext through that recovered key.
+The reconstruction worker receives the selected destination, checked original
+factors and immutable worker inputs in a private namespace. Source vault and
+source-local keys stay with the source. Plaintext scratch uses checked tmpfs.
+
+Only a complete matching operation issues the private runtime capability.
+Reopening checks the destination's retained certificate, original account
+binding, disk selection and admitted epoch. The ordinary runtime still
+requires current dual-provider authority. A lock, restart or uncertain reply
+preserves reservations, Catalog origin and the retained epoch. A historical
+epoch refuses writable use. See the [shared spending contract](SELECTED-ACCOUNT-SHARING.md#s08-shared-spending-writer).
+
+An interrupted S08 restore before archive import can reopen the exact custody
+marker, unchanged selected engine genesis and empty history cache. The original
+signed operation and current providers are checked again. Financial keyring or
+other unexpected partial state follows its guarded continuation rules.
+Later handoffs retain separate operation-bound destination directories and
+record keys, preserving previous operational state and Catalog allocations.

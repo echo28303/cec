@@ -1,12 +1,28 @@
 # W04/W05 S05 portable protected recovery
 
+The [S09 continuity companion and adoption path](CATALOG-CONTINUITY.md) can
+compose these saved formats with independently current metadata and enrolled
+recovery authority. Ordinary package imports remain inactive; a pre-S09 package
+does not gain writable authority automatically.
+
+S10's [complete hardware set](CATALOG-CONTINUITY.md#s10-complete-linux-hardware-recovery-set)
+keeps the FullWallet and companion formats unchanged and protects the companion's
+independent age identity in a separately salted, typed envelope. Password-free
+recovery requires all three saved files, independently trusted expectations,
+the selected live security key and retained provider/history dependencies.
+The authenticator's existing PIN/touch remains required. Local custody uses its
+own fresh context and actual saved readback; opening a portable package grants
+neither destination enrollment nor financial recovery authority.
+
 The Linux `wallet-accounts-candidate` backend adds
 [`wallet_recovery_package::portable`](../../crates/cec-wallet/src/wallet_recovery_package/portable.rs).
 Its format is separate from the W03 age format below. `InactiveImport` exposes
 bounded summaries and the captured account inventory, with unknown later-account
 count. It has no `select_account`, restore, actor, writer, FENCE or allocation API.
 A captured checkpoint establishes captured identity, never current allocator
-freshness. Writable recovery remains S09; cross-desktop qualification remains S10.
+freshness. The [current native handoff](GUI-HANDOFF.md) composes S09/S10 writable
+recovery through opaque Rust capabilities. Cross-desktop qualification remains
+owner-deferred; the retained S10 financial tail is incomplete.
 Same-host Linux qualification passed for password, the qualified GPM credential
 and the qualified second YubiKey, each freshly opening the same saved package in
 a separate source-denied process. The [support S05 summary](https://github.com/echo28303/cec-support/blob/main/reports/CEC-W04-W05/S05/SUMMARY.md)
@@ -105,6 +121,113 @@ locks, rejects revoked/late or foreign-package completion and publishes no
 interactive session. The cryptographic function itself creates no session.
 Each advertised method needs a real separate-process source-denied saved open;
 component tests and local unlock evidence cannot establish this claim.
+
+# W04/W05 S06 origin-aware FullWallet recovery
+
+`NativeWallet::prepare_composed_recovery` captures the authenticated local root
+and Catalog, plus authorized imported spending and viewing material. The host
+can select a checked own original; a real derived row without a selected
+original factor remains known uncovered. The checkpoint retains every accepted
+allocation and import receipt, including imports whose protected material is
+unavailable. Included imported spending is checked with its own terminal leaf,
+original identity/context and exact factors. Included viewing is revalidated
+with the original view codec and pinned helpers, and supplies no financial
+recovery. A captured import never becomes a descendant of the backup root.
+
+The explicitly selected current body is `CECW05RB` version 2. It carries the
+same root/Catalog fields with bounded origin-specific factors, allowing zero
+own factors when it contains valid imported material. The schema-2 intended
+record binds the independently authenticated root and Catalog; the approval
+binds the exact body and coverage. An included import or a RootRef cannot
+authenticate the backup root. The S05 `CECW05RP` version-1 protector and method
+contexts remain unchanged. Current `portable::import_file_with_imports` validates
+v2 with independently selected original and view checkers. Historical
+`portable::import_file` remains the v1 path with its original positive-factor
+requirement. Neither path converts unsupported bytes or promotes a checkpoint.
+Native composed capture checks its 16-import bound before opening material.
+
+`export_composed_recovery` and `resume_composed_recovery` use the same fresh
+CURRENT admission and exact encrypted continuation. Recipient and protected
+local import-record keys are not backup fields; viewing material is confined to
+its own independently wrapped view envelope inside the encrypted backup.
+The result is still `INACTIVE_IMPORT`. Later accounts remain Unknown. Service
+horizons, live archives and authenticated public history remain external, and a
+backup supplies no actor, writer, FENCE, restore/start or allocator permission.
+See [selected sharing](SELECTED-ACCOUNT-SHARING.md) for the import boundary.
+
+# W04/W05 S07 paired exchange format
+
+The Linux native host exchanges one protected FullWallet, selected spending or
+selected viewing file. The two independent display scans authenticate the
+intended peers. The saved carrier is untrusted until matched against QR2 from
+the intended source display.
+
+Both QR messages use ASCII `CEC-S07:` followed by canonical unpadded Base64url.
+The absolute limits are 512 decoded bytes and 704 encoded bytes including the
+prefix. The only kind bytes are 1 (FullWallet), 2 (selected spending) and 3
+(selected viewing). Fields appear in the order shown, with unsigned 64-bit
+integers in big-endian order.
+
+| Message | Exact length | Fields |
+| --- | --- | --- |
+| QR1 | 143 decoded bytes, 199 ASCII bytes | `CECS07R1`, kind, 32-byte random request ID, 62-byte canonical age X25519 recipient, 32-byte opaque destination token, expiry in Unix seconds. |
+| QR2 | 145 decoded bytes, 202 ASCII bytes | `CECS07C1`, kind, 32-byte request commitment, 32-byte source commitment, 32-byte expectation commitment, saved carrier length, saved carrier SHA-256. |
+
+The request commitment is SHA-256 of canonical decoded QR1 under the request
+domain. The source and expectation commitments include that request commitment
+under distinct domains. The former also binds the source capture and
+generation, and the latter binds the exact typed expectations. The public QR
+messages contain no private key, opening secret, stable wallet/account
+identifier or coverage inventory.
+
+The carrier starts with `CECS07A1` and an age file encrypted to the fresh QR1
+recipient. Its authenticated plaintext starts with `CECS07E1`, exact decoded
+QR1, 32-byte source capture, big-endian u64 generation and big-endian u32
+lengths for expectations and the inner package. The exact typed expectations
+and one protected inner package follow. FullWallet adds its raw 32-byte
+package-only password followed by 65,536 authenticated zero bytes. The fixed
+zero suffix overwrites the complete plaintext staging buffer of the pinned
+age writer before it is released. The receiver requires the exact zero suffix
+and reads the password into zeroizing storage.
+The receiver matches saved length and SHA-256 before
+opening those same bytes and verifies the repeated bindings and authenticated
+EOF. No incoming field selects a filesystem path, executable or network
+endpoint.
+
+The carrier's fixed plaintext framing is 199 bytes. Inner ciphertext keeps its
+own format limit.
+
+| Kind | Expectation limit (bytes) | Inner limit (bytes) | Outer limit (bytes) |
+| --- | ---: | ---: | ---: |
+| FullWallet | 8,388,608 | 67,108,864 | 75,582,239 |
+| Selected spending | 344 | 3,215,872 | 3,217,751 |
+| Selected viewing | 2,330 | 65,536 | 68,633 |
+
+The outer limit adds the fixed framing, expectation budget, kind-specific inner
+and opening limits, 8-byte file tag, 512-byte age header budget, 16-byte nonce
+and 16-byte tag per started 64-KiB plaintext chunk.
+
+FullWallet expectations contain `CECW07F1` and three little-endian u32
+length-prefixed fields. These hold the 158-byte single-Password `PortablePlan`,
+canonical `IntendedRecord` and canonical `ApprovalRecord`. The 8-MiB cap
+covers the complete encoded inventory. For example, 4,096 uncovered import
+receipts can use more than 6 MiB for their byte arrays alone. A capture exceeding
+the cap refuses before approval. It retains every covered and uncovered row
+when it fits.
+
+FullWallet uses the unchanged S05 Password protector and Argon2id parameters.
+Its package-only password is 32 fresh random bytes held in zeroizing native
+buffers and transported solely within outer encryption. The source freezes the
+approved inner body because a new Catalog capture uses a fresh checkpoint
+ciphertext. Source revalidation checks the original custody and expected
+inventory. Retry publishes only the retained carrier. The receiver validates
+the original expected root binding for v2, imported origins and coverage with
+installation-pinned checkers. It retains a separate opaque inactive result
+that can reopen under fresh local approval while preserving its own root and
+Catalog. Later accounts remain Unknown.
+
+See [native custody](LOCAL-CUSTODY.md#s07-paired-exchange-custody) and the
+[trusted host handoff](GUI-HANDOFF.md#selected-sharing-and-current-writer-readiness).
 
 # W03 S06 protected portable recovery composition
 

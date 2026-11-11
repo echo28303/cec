@@ -23,12 +23,18 @@ use std::{
     path::{Path, PathBuf},
 };
 use zeroize::{Zeroize, Zeroizing};
+#[path = "protected_catalog_source.rs"]
+mod catalog_continuity;
 #[path = "protected_owner.rs"]
 mod owner;
 pub use owner::{SelectedAnnotations, SelectedOwner};
+pub(crate) use owner::{DeviceRestoreDecision, PendingSharedOwner, SharedImportBinding, SharedOwner};
 #[path = "protected_capture.rs"]
 mod capture;
-pub(crate) use capture::ProtectedCapture;
+pub(crate) use capture::{ProtectedCapture, ProtectedComposedCapture};
+#[path = "protected_imports.rs"]
+pub(crate) mod imports;
+pub use imports::{ImportedAccountApproval, ImportedSpending, ImportedViewing};
 
 /// Exact bytes, including short passwords and whitespace. Blank is refused.
 pub enum Protection<'a> {
@@ -272,6 +278,10 @@ struct Payload {
     catalog_expected: Option<Expectation>,
     allocation_receipt: Option<Receipt>,
     material: Option<Material>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    imports: Option<imports::ImportCustody>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    catalog_continuity: Option<crate::protected_catalog::CatalogContinuity>,
 }
 impl Drop for Payload {
     fn drop(&mut self) {
@@ -371,6 +381,9 @@ fn next_payload_phase(data: &Payload) -> Result<&'static [u8]> {
     }
 }
 fn validate_payload_transition(old: &Payload, new: &Payload, phase: &[u8]) -> Result<()> {
+    if old.imports != new.imports || old.catalog_continuity != new.catalog_continuity {
+        return Err(WalletError::RecoveryGuarded);
+    }
     let valid = match phase {
         b"catalog-creating" => {
             new.catalog_phase == CatalogPhase::Creating
@@ -1081,6 +1094,8 @@ impl ProtectedSetup {
             catalog_expected: None,
             allocation_receipt: None,
             material: None,
+            imports: None,
+            catalog_continuity: None,
         };
         let protection = match protection {
             Protection::Unprotected => vault::Protection::Unprotected,
@@ -1139,7 +1154,7 @@ impl ProtectedSetup {
         }
         let vault=vault::Vault::resume_created_passkey(&directory.join(VAULT_DIRECTORY),id,slot,operation,readback,|bytes|{
             let data:Payload=serde_json::from_slice(bytes).map_err(|_|vault::Error::Invalid)?;
-            if data.version!=1 || data.vault_id!=id || data.location!=location(directory) || data.allocation.request_id!=allocation_id || data.allocation.expected_generation!=0 || data.catalog_phase!=CatalogPhase::NeverCreated || data.catalog_expected.is_some() || data.allocation_receipt.is_some() || data.material.is_some() || !matches!(&data.allocation.action,Action::Allocate{version:DerivationVersion::DevV1,namespace:n,label:l} if *n==namespace && l==label) {return Err(vault::Error::Authentication)}
+            if data.version!=1 || data.vault_id!=id || data.location!=location(directory) || data.allocation.request_id!=allocation_id || data.allocation.expected_generation!=0 || data.catalog_phase!=CatalogPhase::NeverCreated || data.catalog_expected.is_some() || data.allocation_receipt.is_some() || data.material.is_some() || data.imports.is_some() || !matches!(&data.allocation.action,Action::Allocate{version:DerivationVersion::DevV1,namespace:n,label:l} if *n==namespace && l==label) {return Err(vault::Error::Authentication)}
             Ok(())
         }).map_err(vault_error)?;
         let this = Self {
@@ -1215,6 +1230,26 @@ impl ProtectedSetup {
         vault::Vault::intent_context(&directory.join(VAULT_DIRECTORY), id, slot, operation)
             .map_err(vault_error)
     }
+    /// Derive a separate local record key without enrolling a persistent peer
+    /// identity or mutating CURRENT during request creation.
+    pub(crate) fn exchange_record_key(
+        &self,
+    ) -> Result<crate::protected_records::SelectedRecordKey> {
+        let data = self.load()?;
+        let mut key = Zeroizing::new([0; 32]);
+        hkdf::Hkdf::<Sha256>::new(Some(&self.id), &data.catalog_key)
+            .expand(b"CEC-S07-LOCAL-EXCHANGE-RECORD-v1", key.as_mut())
+            .map_err(|_| WalletError::RecoveryGuarded)?;
+        crate::protected_records::SelectedRecordKey::from_persisted(
+            *key,
+            self.id,
+            data.allocation.scope.wallet_id,
+            data.allocation.scope.root_ref,
+            &self.directory,
+        )
+        .map_err(|_| WalletError::RecoveryGuarded)
+    }
+
     pub fn generation(&self) -> u64 {
         self.vault.generation()
     }
@@ -1306,11 +1341,18 @@ impl ProtectedSetup {
             || data.vault_id != self.id
             || data.location != location(&self.directory)
             || !matches!(data.allocation.action, Action::Allocate { .. })
+            || data
+                .imports
+                .as_ref()
+                .is_some_and(|imports| !imports.valid(data.allocation.scope))
             || data.material.as_ref().is_some_and(|m| {
                 m.secrets.len() != 224 || m.wrapping.len() > 256 || m.request.len() > 32768
             })
         {
             return Err(WalletError::RecoveryGuarded);
+        }
+        if let Some(continuity) = &data.catalog_continuity {
+            continuity.validate_bounds()?;
         }
         Ok(data)
     }
@@ -1344,6 +1386,13 @@ impl ProtectedSetup {
             return Err(WalletError::Request);
         }
         let mut data = self.load()?;
+        if data
+            .imports
+            .as_ref()
+            .is_some_and(imports::ImportCustody::has_pending)
+        {
+            return Err(WalletError::PersistenceUncertain);
+        }
         let catalog_path = self.directory.join("catalog");
         let mut catalog = if data.catalog_phase == CatalogPhase::NeverCreated {
             if fs::symlink_metadata(&catalog_path).is_ok() {

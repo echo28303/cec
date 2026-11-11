@@ -6,6 +6,8 @@
 use ed25519_dalek::{Signature, VerifyingKey};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
+#[path = "pndr_device_fence.rs"]
+pub mod device_fence;
 #[path = "pndr_s28_capacity.rs"]
 pub mod s28_capacity;
 pub use s28_capacity::{DposI5Local, S28Local};

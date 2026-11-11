@@ -1276,6 +1276,13 @@ pub(crate) fn coordinator_request_for_capacity(
     body: &[u8],
     capacity: Capacity,
 ) -> Result<Vec<u8>> {
+    use cec_core::pndr_publication::device_fence::{DeviceFenceRequest, OPERATION, RECONCILE_OPERATION};
+    let device_fence = matches!(op, OPERATION | RECONCILE_OPERATION);
+    if device_fence
+        && (capacity != Capacity::DposI5LocalV1 || body.len() != DeviceFenceRequest::SIGNED_BYTES)
+    {
+        return Err(Error::Incomplete);
+    }
     if capacity == Capacity::DposI5LocalV1 && op == 43 {
         // All-copy provider replacement/migration remains outside I5.
         return Err(Error::Domain);
@@ -1331,7 +1338,14 @@ pub(crate) fn coordinator_request_for_capacity(
         crate::wallet_store::pndr_recovery::verify_s28_endpoint_authority(endpoint)
             .map_err(|_| Error::Authority)?;
     }
-    if let Some(deadline) = coordinator_s06_fence_deadline(endpoint, op, capacity) {
+    if device_fence {
+        let deadline = std::time::Instant::now().checked_add(timeout).ok_or(Error::Authority)?;
+        let deadline = coordinator_parent_deadline().map_or(deadline, |parent| parent.min(deadline));
+        let budget = coordinator_budget_until(deadline)?;
+        let stream = cec_abci::pndr_transport::connect_owner_nonblocking(endpoint)
+            .map_err(|_| Error::Authority)?;
+        coordinator_exchange_with_deadline(stream, op, body, capacity, budget, true, Some(deadline))
+    } else if let Some(deadline) = coordinator_s06_fence_deadline(endpoint, op, capacity) {
         // Original-pair takeover authenticates the complete inventory before
         // and after FENCE. Keep the restore invocation's original expiry;
         // neither a connection nor incremental I/O grants another interval.
@@ -1444,6 +1458,7 @@ pub(crate) fn coordinator_upload_only(
     )?)
 }
 fn coordinator_timeout(op: u8, capacity: Capacity) -> std::time::Duration {
+    use cec_core::pndr_publication::device_fence::{OPERATION, RECONCILE_OPERATION};
     // The extended profile's upload reply, challenged evidence and discovery
     // all read the complete finite provider catalogs/objects through Tor.
     // S28 all-copy verification covers five complete migrated namespaces and
@@ -1453,7 +1468,7 @@ fn coordinator_timeout(op: u8, capacity: Capacity) -> std::time::Duration {
     // Keep the established finite native-publication budget.
     std::time::Duration::from_secs(if capacity == Capacity::S28LocalV1 && op == 43 {
         7200
-    } else if matches!(op, 18 | 21 | 32 | 34 | 35 | 40 | 44) {
+    } else if matches!(op, 18 | 21 | 32 | 34 | 35 | 40 | 44 | OPERATION | RECONCILE_OPERATION) {
         600
     } else {
         120

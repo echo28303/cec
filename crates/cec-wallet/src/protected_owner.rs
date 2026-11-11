@@ -16,6 +16,10 @@ pub use views::SelectedAnnotations;
 #[path = "protected_restore_owner.rs"]
 mod restore_owner;
 
+#[path = "protected_shared_owner.rs"]
+mod shared_owner;
+pub(crate) use shared_owner::{DeviceRestoreDecision, PendingSharedOwner, SharedImportBinding, SharedOwner};
+
 #[derive(Serialize, Deserialize, PartialEq, Eq)]
 pub(super) enum OperationPhase {
     Keys,
@@ -1689,13 +1693,21 @@ impl ProtectedSetup {
         request: &setup::CreateWallet,
         env: &setup::SetupEnvironment<'_>,
     ) -> Result<SelectedOwner> {
+        let binding = self.verifier_diagnostic_account_binding(env)?;
+        self.selected_owner(current, &binding, request, env)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn verifier_diagnostic_account_binding(
+        &self,
+        env: &setup::SetupEnvironment<'_>,
+    ) -> Result<AccountBinding> {
         let data = self.load()?;
         let material = data.material.as_ref().ok_or(WalletError::RecoveryGuarded)?;
-        let binding = AccountBinding {
+        Ok(AccountBinding {
             context: crate::wallet_accounts::AccountContext::from_setup(env),
             backend: material.backend.clone(),
-        };
-        self.selected_owner(current, &binding, request, env)
+        })
     }
 
     /// Reauthenticate retained vault/Catalog and the actual saved encrypted kit.

@@ -432,17 +432,19 @@ fn owner_peer_credentials(stream: &UnixStream) -> Result<OwnerPeerCredentials> {
 }
 #[cfg(target_os = "linux")]
 fn owner_peer_credentials_allowed(endpoint: &Path, owner: u32, pid: i32, uid: u32) -> bool {
-    // S08's source-denied replacement is in a private PID namespace while its
-    // explicitly declared original coordinator stays in the ancestor namespace.
+    // The selected S08 source-denied replacements use private PID namespaces
+    // while their declared original coordinators stay in the ancestor namespace.
     // Linux reports that real kernel-authenticated peer as PID zero, not a
-    // visible positive PID. This one source-bound endpoint admits that meaning;
+    // visible positive PID. Only these source-bound endpoints admit that meaning;
     // UID, pinned private parent/socket inode and signed enrollment/currentness
     // checks remain mandatory. No package or caller flag can select this case.
     uid == owner
         && (pid > 0
             || pid == 0
-                && endpoint
-                    == Path::new(cec_core::pndr_swaps_s08_binding::RUN_ROOT).join("q/c.sock"))
+                && (endpoint
+                    == Path::new(cec_core::pndr_swaps_s08_binding::RUN_ROOT).join("q/c.sock")
+                    || endpoint
+                        == Path::new(cec_core::pndr_wallet_s08_binding::RUN_ROOT).join("p/c.sock")))
 }
 #[cfg(target_os = "linux")]
 fn check_owner_peer(stream: &UnixStream, owner: u32, endpoint: &Path) -> Result<()> {
@@ -1077,6 +1079,15 @@ mod tests {
         let owner = 1000;
         assert!(owner_peer_credentials_allowed(&selected, owner, 123, owner));
         assert!(owner_peer_credentials_allowed(&selected, owner, 0, owner));
+        let shared = Path::new(cec_core::pndr_wallet_s08_binding::RUN_ROOT).join("p/c.sock");
+        assert!(owner_peer_credentials_allowed(&shared, owner, 0, owner));
+        assert!(!owner_peer_credentials_allowed(&shared, owner, -1, owner));
+        assert!(!owner_peer_credentials_allowed(
+            &shared,
+            owner,
+            0,
+            owner + 1
+        ));
         for crossed in [
             selected.with_file_name("other.sock"),
             selected
@@ -1086,6 +1097,7 @@ mod tests {
                 .unwrap()
                 .join("p/c.sock"),
             Path::new(cec_core::pndr_swaps_s07_binding::RUN_ROOT).join("q/c.sock"),
+            shared.with_file_name("other.sock"),
         ] {
             assert!(!owner_peer_credentials_allowed(&crossed, owner, 0, owner));
             assert!(owner_peer_credentials_allowed(&crossed, owner, 123, owner));

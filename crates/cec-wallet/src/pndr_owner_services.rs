@@ -182,6 +182,7 @@ pub(crate) struct PndrOwnerServices {
     envelope: PinnedWorker,
     supplemental_archive_verifier: Option<WorkerPin>,
     protected: Option<ProtectedServiceState>,
+    pinned_writer: Option<[u8; 40]>,
 }
 
 /// Constructed from real provider inventory and the selected sender archive.
@@ -427,17 +428,80 @@ fn bootstrap_binding_matches(
     binding.command_kind == 3 && binding.parent == [0; 32] && binding.head == head
 }
 
+fn is_recovered_master(restored: &Path) -> bool {
+    restored == Path::new(cec_core::pndr_wallet_s09_binding::RESTORED_OWNER_ROOT)
+        || restored == Path::new(cec_core::pndr_wallet_s10_binding::RESTORED_OWNER_ROOT)
+}
+
 fn restored_service_inputs(restored: &Path) -> PathBuf {
-    if restored == Path::new(cec_core::pndr_wallet_s01b_binding::RESTORED_OWNER_ROOT) {
+    if is_recovered_master(restored)
+        || restored == Path::new(cec_core::pndr_wallet_s01b_binding::RESTORED_OWNER_ROOT)
+        || cec_core::pndr_wallet_s08_binding::is_destination(restored)
+    {
         restored.join("owner")
     } else {
         restored.join("original-inputs")
     }
 }
 
-fn uses_original_discovery_descriptor(profile: crate::pndr_owner_restore::RecoveryProfile) -> bool {
-    profile.is_wallet_w03_s07()
-        || profile == crate::pndr_owner_restore::RecoveryProfile::WalletW04W05S01b
+/// During original-factor restoration the service owner is the nested inputs
+/// directory; ordinary runtime uses the restored root. Both must read only the
+/// same exact signed public FENCE after the existing layout check.
+fn protected_restore_fence_path(
+    original: &Path,
+    endpoint: &Path,
+    writer: &Path,
+    owner: &Path,
+) -> Option<PathBuf> {
+    let restored = recovery_same_pair_restore_layout(original, endpoint, writer, owner)?;
+    (is_recovered_master(&restored) || cec_core::pndr_wallet_s08_binding::is_destination(&restored))
+        .then(|| restored.join("same-pair-fence"))
+}
+
+#[cfg(test)]
+#[test]
+fn recovered_public_fence_uses_validated_root_for_nested_inputs_and_runtime() {
+    use cec_core::pndr_wallet_s09_binding as s09;
+    let root = Path::new(s09::RESTORED_OWNER_ROOT);
+    let inputs = root.join("owner");
+    let original = inputs.join("original");
+    let endpoint = Path::new(s09::RUN_ROOT).join("p");
+    let writer = root.join("writer-context");
+    for owner in [root, inputs.as_path()] {
+        assert_eq!(
+            protected_restore_fence_path(&original, &endpoint, &writer, owner),
+            Some(root.join("same-pair-fence"))
+        );
+    }
+    assert!(
+        protected_restore_fence_path(&original, &endpoint, &writer, &root.join("unselected"))
+            .is_none()
+    );
+    assert!(
+        protected_restore_fence_path(&original, &endpoint.with_file_name("q"), &writer, root)
+            .is_none()
+    );
+    assert!(
+        protected_restore_fence_path(&original, &endpoint, &root.join("other-writer"), root)
+            .is_none()
+    );
+}
+
+fn original_discovery_endpoint(restored: &Path) -> Result<Option<PathBuf>> {
+    if cec_core::pndr_wallet_s08_binding::is_destination(restored) {
+        return Ok(Some(
+            Path::new(cec_core::pndr_wallet_s08_binding::RUN_ROOT).join("p"),
+        ));
+    }
+    let profile = crate::pndr_owner_restore::RecoveryProfile::from_destination(restored)?;
+    Ok((profile.is_wallet_w03_s07()
+        || matches!(
+            profile,
+            crate::pndr_owner_restore::RecoveryProfile::WalletW04W05S01b
+                | crate::pndr_owner_restore::RecoveryProfile::WalletW04W05S09
+                | crate::pndr_owner_restore::RecoveryProfile::WalletW04W05S10
+        ))
+    .then(|| profile.run_root().join(profile.coordinator_role())))
 }
 
 /// Route only identical imported scope bytes through the original worker's
@@ -448,9 +512,7 @@ fn w03_discovery_descriptor(
     imported: (&Path, &[u8]),
     descriptor: (&Path, &[u8]),
 ) -> Result<PathBuf> {
-    let profile = crate::pndr_owner_restore::RecoveryProfile::from_destination(restored)?;
-    if !uses_original_discovery_descriptor(profile)
-        || endpoint != profile.run_root().join(profile.coordinator_role())
+    if original_discovery_endpoint(restored)?.as_deref() != Some(endpoint)
         || imported.1.is_empty()
         || imported.1 != descriptor.1
         || ![
@@ -466,6 +528,68 @@ fn w03_discovery_descriptor(
         return Err(WalletError::Network);
     }
     Ok(descriptor.0.to_path_buf())
+}
+
+#[cfg(test)]
+#[test]
+fn s08_discovery_descriptor_keeps_exact_peer_and_original_scopes() {
+    use cec_core::pndr_wallet_s08_binding as s08;
+    let endpoint = Path::new(s08::RUN_ROOT).join("p");
+    for restored in [
+        PathBuf::from(s08::IMPORT_ROOT),
+        PathBuf::from(s08::RETURN_ROOT),
+        s08::operation_destination(s08::IMPORT_ROOT, [7; 32], 3).unwrap(),
+    ] {
+        assert_eq!(
+            original_discovery_endpoint(&restored).unwrap().as_deref(),
+            Some(endpoint.as_path()),
+        );
+        for (name, public) in [
+            ("receive-discovery", "own-receive-original"),
+            ("change-discovery", "sender-original"),
+        ] {
+            let imported = restored.join("owner").join(name);
+            let descriptor = endpoint.join(public);
+            let bytes = b"authenticated original scope";
+            assert_eq!(
+                w03_discovery_descriptor(
+                    &restored,
+                    &endpoint,
+                    (&imported, bytes),
+                    (&descriptor, bytes),
+                )
+                .unwrap(),
+                descriptor,
+            );
+            assert!(
+                w03_discovery_descriptor(
+                    &restored,
+                    &endpoint,
+                    (&imported, bytes),
+                    (&descriptor, b"changed scope"),
+                )
+                .is_err()
+            );
+            assert!(
+                w03_discovery_descriptor(
+                    &restored,
+                    &Path::new(s08::RUN_ROOT).join("q"),
+                    (&imported, bytes),
+                    (&descriptor, bytes),
+                )
+                .is_err()
+            );
+            assert!(
+                w03_discovery_descriptor(
+                    &restored,
+                    &endpoint,
+                    (&restored.join("original-inputs").join(name), bytes),
+                    (&descriptor, bytes),
+                )
+                .is_err()
+            );
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1749,7 +1873,28 @@ fn original_operator_self_route(
 
 impl PndrOwnerServices {
     pub(crate) fn read_record(&self, path: &Path, maximum: usize) -> Result<Zeroizing<Vec<u8>>> {
-        read_service_record(self.protected.as_ref(), path, maximum)
+        let raw = read_service_record(self.protected.as_ref(), path, maximum)?;
+        if path == self.config.writer_context
+            && self
+                .pinned_writer
+                .is_some_and(|expected| raw.as_slice() != expected)
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        Ok(raw)
+    }
+
+    pub(crate) fn with_pinned_writer(mut self, epoch: [u8; 40]) -> Result<Self> {
+        if self.protected.is_none()
+            || self
+                .read_record(&self.config.writer_context, 40)?
+                .as_slice()
+                != epoch
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        self.pinned_writer = Some(epoch);
+        Ok(self)
     }
 
     pub(crate) fn financial_identity(&self) -> Option<&age::x25519::Identity> {
@@ -1776,6 +1921,9 @@ impl PndrOwnerServices {
                             Some(
                                 cec_core::pndr_wallet_s01b_binding::SCHEMA
                                     | cec_core::pndr_wallet_s02_binding::SCHEMA
+                                    | cec_core::pndr_wallet_s08_binding::SCHEMA
+                                    | cec_core::pndr_wallet_s09_binding::SCHEMA
+                                    | cec_core::pndr_wallet_s10_binding::SCHEMA
                             )
                         )
                     })
@@ -1800,9 +1948,13 @@ impl PndrOwnerServices {
                     &self.config.endpoint_root,
                     &self.config.writer_context,
                     &self.config.owner_root,
-                ) == Some(PathBuf::from(
-                    cec_core::pndr_wallet_s01b_binding::RESTORED_OWNER_ROOT,
-                ));
+                )
+                .is_some_and(|path| {
+                    is_recovered_master(&path)
+                        || path
+                            == Path::new(cec_core::pndr_wallet_s01b_binding::RESTORED_OWNER_ROOT)
+                        || cec_core::pndr_wallet_s08_binding::is_destination(&path)
+                });
                 if owner.endpoint_root != self.config.endpoint_root || (!source && !restored) {
                     return Err(WalletError::RecoveryGuarded);
                 }
@@ -2361,16 +2513,25 @@ impl PndrOwnerServices {
             {
                 return Err(WalletError::Network);
             }
-            let saved = crate::pndr_owner_restore::RecoveryProfile::from_destination(&restored)?
-                .history(
-                    &self.read_record(
-                        &restored_service_inputs(&restored).join("history-trust"),
-                        crate::pndr_owner_restore::MAX_HISTORY_SOURCE_BYTES,
-                    )?,
-                    &original.0,
-                )?;
-            if self.config.history_helper.path != saved.history_helper_path
-                || hex::encode(self.config.history_helper.sha256) != saved.history_helper_sha256_hex
+            let raw_history = self.read_record(
+                &restored_service_inputs(&restored).join("history-trust"),
+                crate::pndr_owner_restore::MAX_HISTORY_SOURCE_BYTES,
+            )?;
+            let (helper_path, helper_sha256) =
+                if cec_core::pndr_wallet_s08_binding::is_destination(&restored) {
+                    let saved = crate::pndr_owner_restore::decode_protected_wallet_history(
+                        &raw_history,
+                        &original.0,
+                    )?;
+                    (saved.history_helper_path, saved.history_helper_sha256_hex)
+                } else {
+                    let saved =
+                        crate::pndr_owner_restore::RecoveryProfile::from_destination(&restored)?
+                            .history(&raw_history, &original.0)?;
+                    (saved.history_helper_path, saved.history_helper_sha256_hex)
+                };
+            if self.config.history_helper.path != helper_path
+                || hex::encode(self.config.history_helper.sha256) != helper_sha256
             {
                 return Err(WalletError::Network);
             }
@@ -2418,32 +2579,41 @@ impl PndrOwnerServices {
             self.genesis.ledger().genesis_hash(),
         ]
         .concat();
-        let expected_plan =
-            if cec_core::pndr_wallet_s01b_binding::is_fixture_root(Path::new(run_root)) {
-                Path::new(run_root).join("provider-setup-plan-p")
-            } else if cec_core::pndr_s28_grant::WALLET_W03_S07_ROOTS
-                .iter()
-                .chain(cec_core::pndr_s28_grant::WALLET_W03_S08_ROOTS.iter())
-                .any(|root| Path::new(run_root) == Path::new(root))
-            {
-                let role = selected
-                    .endpoint_root
-                    .file_name()
-                    .and_then(|name| name.to_str())
-                    .ok_or(WalletError::Network)?;
-                if !matches!(role, "p" | "q") {
-                    return Err(WalletError::Network);
-                }
-                Path::new(run_root).join(format!("provider-setup-plan-{role}"))
-            } else {
-                Path::new(run_root).join("provider-setup-plan")
-            };
+        let s08 = cec_core::pndr_wallet_s08_binding::is_fixture_root(Path::new(run_root));
+        let expected_plan = if s08
+            || cec_core::pndr_wallet_s09_binding::is_fixture_root(Path::new(run_root))
+            || cec_core::pndr_wallet_s10_binding::is_fixture_root(Path::new(run_root))
+            || cec_core::pndr_wallet_s01b_binding::is_fixture_root(Path::new(run_root))
+        {
+            Path::new(run_root).join("provider-setup-plan-p")
+        } else if cec_core::pndr_s28_grant::WALLET_W03_S07_ROOTS
+            .iter()
+            .chain(cec_core::pndr_s28_grant::WALLET_W03_S08_ROOTS.iter())
+            .any(|root| Path::new(run_root) == Path::new(root))
+        {
+            let role = selected
+                .endpoint_root
+                .file_name()
+                .and_then(|name| name.to_str())
+                .ok_or(WalletError::Network)?;
+            if !matches!(role, "p" | "q") {
+                return Err(WalletError::Network);
+            }
+            Path::new(run_root).join(format!("provider-setup-plan-{role}"))
+        } else {
+            Path::new(run_root).join("provider-setup-plan")
+        };
         if self.config.original != selected.owner_root.join("original")
             || self.config.recovery_backend != selected.owner_root.join("recovery-backend")
             || self.config.sender_key_cipher != selected.owner_root.join("change-key.cipher")
             || self.config.receive_enrollment
                 != selected.endpoint_root.join("own-receive-enrollment")
-            || self.config.writer_context != selected.endpoint_root.join("writer-context")
+            || self.config.writer_context
+                != if s08 {
+                    selected.owner_root.join("writer-context")
+                } else {
+                    selected.endpoint_root.join("writer-context")
+                }
             || ![
                 ("own-receive-original", "receive-key.cipher"),
                 ("sender-original", "change-key.cipher"),
@@ -2600,6 +2770,14 @@ impl PndrOwnerServices {
                     Path::new(cec_core::pndr_wallet_s01b_binding::RESTORED_OWNER_ROOT)
                         .join("same-pair-fence"),
                 );
+                if let Some(fence) = protected_restore_fence_path(
+                    &config.original,
+                    &config.endpoint_root,
+                    &config.writer_context,
+                    &config.owner_root,
+                ) {
+                    public_paths.insert(fence);
+                }
                 let verifier_root = workspace(&config.owner_root, "selected-import-verifier")?;
                 let import_verifier = cec_abci::pndr_archive::Verifier::pin(
                     &config.archive_verifier.path,
@@ -2733,6 +2911,7 @@ impl PndrOwnerServices {
             archive,
             envelope,
             supplemental_archive_verifier: None,
+            pinned_writer: None,
             protected,
         };
         let original = services.original()?;
@@ -3010,7 +3189,17 @@ impl PndrOwnerServices {
     }
 
     fn current_local_capacity(&self) -> Result<bool> {
-        if self.nam_restored_source()?.is_some() {
+        macro_rules! capacity_stage {
+            ($name:literal, $result:expr) => {
+                $result.inspect_err(|error| {
+                    eprintln!(
+                        concat!("PNDR_OWNER_CAPACITY stage=", $name, " class={}"),
+                        error
+                    )
+                })
+            };
+        }
+        if capacity_stage!("NAM_SOURCE", self.nam_restored_source())?.is_some() {
             let selected = self.selection()?.ok_or(WalletError::RecoveryGuarded)?;
             if selected.anchor.arrangement_generation() == 0
                 || selected.anchor.original() != &self.original()?.0
@@ -3179,8 +3368,14 @@ impl PndrOwnerServices {
             if f.kind != cec_core::pndr_publication::FENCE || f.native.parent != f.native.head {
                 return Err(WalletError::RecoveryGuarded);
             }
-            let writer = self.read_record(&self.config.writer_context, 40)?;
-            let expected = i5_fenced_writer_epoch(f.generation, f.next_session, &writer)?;
+            let writer = capacity_stage!(
+                "WRITER_CONTEXT",
+                self.read_record(&self.config.writer_context, 40)
+            )?;
+            let expected = capacity_stage!(
+                "FENCE_EPOCH",
+                i5_fenced_writer_epoch(f.generation, f.next_session, &writer)
+            )?;
             use cec_abci::pndr_publication::Transport;
             let transport = UnixTransport::new_for_capacity_with_archive_codec(
                 &self.config.endpoint_root.join("c.sock"),
@@ -3188,9 +3383,12 @@ impl PndrOwnerServices {
                 self.config.archive_codec,
             )
             .map_err(|_| WalletError::RecoveryGuarded)?;
-            let publication = transport
-                .current_publication()
-                .map_err(|_| WalletError::RecoveryGuarded)?;
+            let publication = capacity_stage!(
+                "CURRENT_PUBLICATION",
+                transport
+                    .current_publication()
+                    .map_err(|_| WalletError::RecoveryGuarded)
+            )?;
             let statement = cec_core::pndr_publication::Statement::parse_for_capacity(
                 &publication.statement,
                 pair.capacity,
@@ -3203,6 +3401,9 @@ impl PndrOwnerServices {
             )
             .map_err(|_| WalletError::RecoveryGuarded)?;
             if crate::pndr_owner_restore::epoch(&current)? != expected {
+                eprintln!(
+                    "PNDR_OWNER_CAPACITY stage=CURRENT_EPOCH_MATCH class=RECOVERY_NOT_AUTHORIZED_OR_GUARDED"
+                );
                 return Err(WalletError::RecoveryGuarded);
             }
             // connect()/write-time guards still independently challenge both
@@ -4251,6 +4452,18 @@ impl PndrOwnerServices {
         &self,
         selected: Id,
     ) -> Result<(Arc<Authority>, cec_core::pndr_publication::Statement)> {
+        let (authority, _, committed) = self.checked_retained_writer(selected)?;
+        Ok((authority, committed.statement().clone()))
+    }
+
+    pub(crate) fn checked_retained_writer(
+        &self,
+        selected: Id,
+    ) -> Result<(
+        Arc<Authority>,
+        cec_core::pndr_publication::Pair,
+        cec_core::pndr_publication::Committed,
+    )> {
         let authority = self.connect()?;
         let enrollment = self.enrollment()?;
         let (pair, _, _) = guarded(protection::enrollment_context(&enrollment))?;
@@ -4289,7 +4502,7 @@ impl PndrOwnerServices {
         {
             return Err(WalletError::RecoveryGuarded);
         }
-        Ok((authority, statement.clone()))
+        Ok((authority, pair, committed))
     }
 
     /// Classify only this same immutable pending payment. Positive exposure is
@@ -4872,6 +5085,56 @@ impl PndrOwnerServices {
         self.advance_history_input(wallet, view, height, deadline, true)
     }
 
+    /// Use the independent native history endpoint authenticated by the live
+    /// shared-account permit. The downloaded height is a hint until the
+    /// ordinary replay and private reconciliation commit it.
+    pub(crate) fn refresh_shared_account_history(
+        &self,
+        wallet: &mut WalletV2,
+        view: &mut VerifiedIncremental,
+        deadline: Instant,
+    ) -> Result<()> {
+        let descriptor = self.genesis.ledger().descriptor();
+        let permit = descriptor
+            .local_pndr_authorization()
+            .ok_or(WalletError::Network)?;
+        let manifest = permit.manifest();
+        if manifest["schema_version"] != cec_core::pndr_wallet_s08_binding::AUTHORIZATION_SCHEMA {
+            return Err(WalletError::Network);
+        }
+        if self.protected.is_none()
+            || !descriptor.dpos_s06_local()
+            || !self.check_selected_original_services()?
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        let address: std::net::SocketAddr = manifest["nodes"][1]["api_address"]
+            .as_str()
+            .ok_or(WalletError::Network)?
+            .parse()
+            .map_err(|_| WalletError::Network)?;
+        if !address.ip().is_loopback() || address.port() == 0 {
+            return Err(WalletError::Network);
+        }
+        let history = crate::runtime_history::HistoryConfig {
+            address,
+            private_network: None,
+            cache: self.config.history_blocks.clone(),
+            request_timeout: Duration::from_secs(30),
+        };
+        let tip = crate::runtime_history::download_p10_snapshot(
+            &history,
+            view.height(),
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            deadline,
+        )
+        .map_err(|_| WalletError::History)?;
+        if tip > view.height() {
+            self.advance_downloaded_history(wallet, view, tip, deadline)?;
+        }
+        Ok(())
+    }
+
     /// Resolve an uncertain selected local Swap candidate from independently authenticated
     /// original history before considering another outward release. The source
     /// tip selects bounded DATA; exact native replay and normal outbox joins
@@ -5007,26 +5270,39 @@ impl PndrOwnerServices {
                         &self.config.owner_root,
                     );
                     if let Some(restored) = restored {
-                        let observed = if restored
-                            == Path::new(cec_core::pndr_wallet_s01b_binding::RESTORED_OWNER_ROOT)
+                        let observed = if is_recovered_master(&restored)
+                            || restored
+                                == Path::new(
+                                    cec_core::pndr_wallet_s01b_binding::RESTORED_OWNER_ROOT,
+                                )
+                            || cec_core::pndr_wallet_s08_binding::is_destination(&restored)
                         {
                             // Read the selected encrypted original history input;
                             // no legacy original-inputs directory is mounted.
                             if self.protected.is_none() || !self.current_local_capacity()? {
                                 return Err(WalletError::RecoveryGuarded);
                             }
-                            let saved =
-                                crate::pndr_owner_restore::RecoveryProfile::WalletW04W05S01b
-                                    .history(
-                                        &self.read_record(
-                                            &restored_service_inputs(&restored)
-                                                .join("history-trust"),
-                                            crate::pndr_owner_restore::MAX_HISTORY_SOURCE_BYTES,
-                                        )?,
-                                        &self.original()?.0,
-                                    )?;
+                            let raw_history = self.read_record(
+                                &restored_service_inputs(&restored).join("history-trust"),
+                                crate::pndr_owner_restore::MAX_HISTORY_SOURCE_BYTES,
+                            )?;
+                            let original = self.original()?;
+                            let history =
+                                if cec_core::pndr_wallet_s08_binding::is_destination(&restored) {
+                                    crate::pndr_owner_restore::decode_protected_wallet_history(
+                                        &raw_history,
+                                        &original.0,
+                                    )?
+                                    .history
+                                } else {
+                                    crate::pndr_owner_restore::RecoveryProfile::from_destination(
+                                        &restored,
+                                    )?
+                                    .history(&raw_history, &original.0)?
+                                    .history
+                                };
                             let config = crate::runtime_history::HistoryConfig {
-                                address: saved.history.source.address,
+                                address: history.source.address,
                                 private_network: None,
                                 cache: self.config.history_blocks.clone(),
                                 request_timeout: Duration::from_secs(30),
@@ -5145,8 +5421,18 @@ impl PndrOwnerServices {
         &self,
         deadline: Option<Instant>,
     ) -> Result<Option<(pndr_recovery::RecoveredDeliveryKey, Vec<Vec<u8>>)>> {
+        macro_rules! stage {
+            ($name:literal, $result:expr) => {
+                $result.inspect_err(|error| {
+                    eprintln!(
+                        concat!("PNDR_OWNER_DISCOVERY stage=", $name, " class={}"),
+                        error
+                    )
+                })
+            };
+        }
         check_discovery_deadline(deadline)?;
-        let root = self.private_workspace("catalog-discovery")?;
+        let root = stage!("WORKSPACE", self.private_workspace("catalog-discovery"))?;
         let output = root.join("objects");
         let mut request;
         if let Some(bootstrap) = &self.config.replacement_bootstrap {
@@ -5177,12 +5463,10 @@ impl PndrOwnerServices {
                 &self.config.writer_context,
                 &self.config.owner_root,
             ) {
-                if uses_original_discovery_descriptor(
-                    crate::pndr_owner_restore::RecoveryProfile::from_destination(&restored)?,
-                ) {
+                if original_discovery_endpoint(&restored)?.is_some() {
                     // Preserve the complete original kit/context/enrollment,
                     // worker, FENCE and current-writer checks before routing.
-                    if !self.current_local_capacity()? {
+                    if !stage!("CAPACITY", self.current_local_capacity())? {
                         return Err(WalletError::RecoveryGuarded);
                     }
                     let name = match self
@@ -5196,14 +5480,26 @@ impl PndrOwnerServices {
                         _ => return Err(WalletError::Network),
                     };
                     let descriptor = self.config.endpoint_root.join(name);
-                    discovery = w03_discovery_descriptor(
-                        &restored,
-                        &self.config.endpoint_root,
-                        (
-                            &self.config.discovery_original,
-                            &self.read_record(&self.config.discovery_original, 4096)?,
-                        ),
-                        (&descriptor, &self.read_record(&descriptor, 4096)?),
+                    discovery = stage!(
+                        "DESCRIPTOR_BINDING",
+                        w03_discovery_descriptor(
+                            &restored,
+                            &self.config.endpoint_root,
+                            (
+                                &self.config.discovery_original,
+                                &stage!(
+                                    "IMPORTED_DESCRIPTOR",
+                                    self.read_record(&self.config.discovery_original, 4096)
+                                )?,
+                            ),
+                            (
+                                &descriptor,
+                                &stage!(
+                                    "ENDPOINT_DESCRIPTOR",
+                                    self.read_record(&descriptor, 4096)
+                                )?
+                            ),
+                        )
                     )?;
                 }
             }
@@ -5234,43 +5530,61 @@ impl PndrOwnerServices {
         } else {
             &self.config.provider_worker
         };
-        invoke_provider(worker, &request_path, &root, deadline)?;
+        stage!(
+            "PROVIDER",
+            invoke_provider(worker, &request_path, &root, deadline)
+        )?;
         check_discovery_deadline(deadline)?;
         let enrollment = self.enrollment()?;
         let (pair, _, _) = guarded(protection::enrollment_context(&enrollment))?;
         let bound = {
-            pndr_recovery::verify_s28_endpoint_authority(
-                &self.config.endpoint_root.join("c.sock"),
+            stage!(
+                "ENDPOINT_AUTHORITY",
+                pndr_recovery::verify_s28_endpoint_authority(
+                    &self.config.endpoint_root.join("c.sock"),
+                )
             )?;
             S28Local::MAX_INVENTORY_BYTES
         };
-        let raw = self.read_record(&output, bound)?;
-        let copies = decode_discovery(&raw, pair.capacity)?;
+        let raw = stage!("OBJECTS", self.read_record(&output, bound))?;
+        let copies = stage!("DECODE_OBJECTS", decode_discovery(&raw, pair.capacity))?;
         if copies[0].len() != copies[1].len()
             || copies[0]
                 .iter()
                 .any(|value| copies[1].iter().filter(|other| *other == value).count() != 1)
         {
+            eprintln!(
+                "PNDR_OWNER_DISCOVERY stage=OBJECTS_AGREEMENT class=RECOVERY_NOT_AUTHORIZED_OR_GUARDED"
+            );
             return Err(WalletError::RecoveryGuarded);
         }
         if copies[0].is_empty() {
             check_discovery_deadline(deadline)?;
             return Ok(None);
         }
-        let key = self.read_record(&self.config.discovery_key_cipher, 65536)?;
+        let key = stage!(
+            "KEY_CIPHER",
+            self.read_record(&self.config.discovery_key_cipher, 65536)
+        )?;
         if copies[0]
             .iter()
             .filter(|value| value.as_slice() == key.as_slice())
             .count()
             != 1
         {
+            eprintln!(
+                "PNDR_OWNER_DISCOVERY stage=KEY_MEMBERSHIP class=RECOVERY_NOT_AUTHORIZED_OR_GUARDED"
+            );
             return Err(WalletError::RecoveryGuarded);
         }
-        let recovered = self.archive.recover_delivery_key(
-            &self.original()?,
-            &self.config.recovery_backend,
-            &key,
-            &root,
+        let recovered = stage!(
+            "RECOVER_KEY",
+            self.archive.recover_delivery_key(
+                &self.original()?,
+                &self.config.recovery_backend,
+                &key,
+                &root,
+            )
         )?;
         check_discovery_deadline(deadline)?;
         Ok(Some((recovered, copies[0].clone())))
@@ -6422,6 +6736,16 @@ fn provider_discovery_deadline(
     Ok(deadline)
 }
 
+fn mailbox_failure_class(stderr: &[u8]) -> Option<u8> {
+    let raw = stderr
+        .strip_prefix(b"S17_MAILBOX_DRIVER FAIL ")?
+        .strip_suffix(b"\n")?;
+    if raw.len() != 1 || !(b'1'..=b'9').contains(&raw[0]) {
+        return None;
+    }
+    Some(raw[0] - b'0')
+}
+
 fn invoke_provider(
     pin: &WorkerPin,
     request: &Path,
@@ -6517,10 +6841,18 @@ fn invoke_provider(
     write_new(&captures.join("wait.json"), &serde_json::to_vec(&serde_json::json!({
         "actual_exit":status.code(), "actual_signal":status.signal(), "deadline_or_wait_error":false
     })).map_err(|_| WalletError::Artifact)?)?;
-    if status.code() != Some(0)
-        || !read(&captures.join("stderr"), 4096)?.is_empty()
-        || read(&captures.join("stdout"), 4096)?.as_slice() != b"S17_MAILBOX_DRIVER PASS\n"
-    {
+    let stderr = read(&captures.join("stderr"), 4096)?;
+    let stdout = read(&captures.join("stdout"), 4096)?;
+    let stdout_match = stdout.as_slice() == b"S17_MAILBOX_DRIVER PASS\n";
+    if status.code() != Some(0) || !stderr.is_empty() || !stdout_match {
+        eprintln!(
+            "PNDR_OWNER_PROVIDER stage=RESULT exit_code={:?} signal={:?} stdout_match={} stderr_len={} mailbox_failure_class={:?}",
+            status.code(),
+            status.signal(),
+            stdout_match,
+            stderr.len(),
+            mailbox_failure_class(&stderr)
+        );
         return Err(WalletError::RecoveryGuarded);
     }
     Ok(())
@@ -6529,6 +6861,24 @@ fn invoke_provider(
 #[cfg(test)]
 mod current_local_capacity_tests {
     use super::*;
+    #[test]
+    fn provider_failure_diagnostic_only_accepts_closed_numeric_protocol() {
+        for class in 1..=9 {
+            assert_eq!(
+                mailbox_failure_class(format!("S17_MAILBOX_DRIVER FAIL {class}\n").as_bytes()),
+                Some(class)
+            );
+        }
+        for refused in [
+            b"S17_MAILBOX_DRIVER FAIL 0\n".as_slice(),
+            b"S17_MAILBOX_DRIVER FAIL 10\n",
+            b"S17_MAILBOX_DRIVER FAIL 7\nextra",
+            b"S17_MAILBOX_DRIVER FAIL 07\n",
+            b"private worker text",
+        ] {
+            assert_eq!(mailbox_failure_class(refused), None);
+        }
+    }
     #[test]
     fn provider_discovery_keeps_original_parent_and_narrows_explicit_scope() {
         let start = Instant::now();
@@ -6996,13 +7346,38 @@ pub(crate) fn recovery_same_pair_restore_layout(
     writer: &Path,
     owner_root: &Path,
 ) -> Option<PathBuf> {
+    if cec_core::pndr_wallet_s08_binding::is_destination(owner_root)
+        && original == owner_root.join("owner/original")
+        && writer == owner_root.join("writer-context")
+        && endpoint == Path::new(cec_core::pndr_wallet_s08_binding::RUN_ROOT).join("p")
+    {
+        return Some(owner_root.to_path_buf());
+    }
     selected_recovery_layout(
-        crate::pndr_owner_restore::RecoveryProfile::WalletW04W05S01b,
+        crate::pndr_owner_restore::RecoveryProfile::WalletW04W05S10,
         original,
         endpoint,
         writer,
         owner_root,
     )
+    .or_else(|| {
+        selected_recovery_layout(
+            crate::pndr_owner_restore::RecoveryProfile::WalletW04W05S09,
+            original,
+            endpoint,
+            writer,
+            owner_root,
+        )
+    })
+    .or_else(|| {
+        selected_recovery_layout(
+            crate::pndr_owner_restore::RecoveryProfile::WalletW04W05S01b,
+            original,
+            endpoint,
+            writer,
+            owner_root,
+        )
+    })
     .or_else(|| p10_same_pair_restore_layout(original, endpoint, writer, owner_root))
     .or_else(|| p11_same_pair_restore_layout(original, endpoint, writer, owner_root))
     .or_else(|| {
@@ -7938,9 +8313,10 @@ mod selected_service_custody_tests {
                     .is_none()
             );
         }
-        assert!(uses_original_discovery_descriptor(
-            crate::pndr_owner_restore::RecoveryProfile::from_destination(restored).unwrap(),
-        ));
+        assert_eq!(
+            original_discovery_endpoint(restored).unwrap().as_deref(),
+            Some(endpoint.as_path()),
+        );
         assert!(
             recovery_same_pair_restore_layout(
                 &restored.join("original-inputs/original"),
@@ -7981,6 +8357,60 @@ mod selected_service_custody_tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn s09_recovery_routes_only_original_factors_and_exact_destination() {
+        let restored = Path::new(cec_core::pndr_wallet_s09_binding::RESTORED_OWNER_ROOT);
+        let endpoint = Path::new(cec_core::pndr_wallet_s09_binding::RUN_ROOT).join("p");
+        let original = restored.join("owner/original");
+        let writer = restored.join("writer-context");
+        for owner in [restored.to_path_buf(), restored.join("owner")] {
+            assert_eq!(
+                recovery_same_pair_restore_layout(&original, &endpoint, &writer, &owner),
+                Some(restored.to_path_buf())
+            );
+        }
+        assert_eq!(
+            original_discovery_endpoint(restored).unwrap(),
+            Some(endpoint.clone())
+        );
+        for (original, endpoint, writer, owner) in [
+            (
+                restored.join("original-inputs/original"),
+                endpoint.clone(),
+                writer.clone(),
+                restored.to_path_buf(),
+            ),
+            (
+                original.clone(),
+                endpoint.with_file_name("q"),
+                writer.clone(),
+                restored.to_path_buf(),
+            ),
+            (
+                original.clone(),
+                endpoint.clone(),
+                restored.join("owner/writer-context"),
+                restored.to_path_buf(),
+            ),
+            (
+                original.clone(),
+                endpoint.clone(),
+                writer.clone(),
+                restored.join("nested"),
+            ),
+            (
+                original.clone(),
+                Path::new(cec_core::pndr_wallet_s08_binding::RUN_ROOT).join("p"),
+                writer.clone(),
+                restored.to_path_buf(),
+            ),
+        ] {
+            assert!(
+                recovery_same_pair_restore_layout(&original, &endpoint, &writer, &owner).is_none()
+            );
+        }
     }
 
     #[test]

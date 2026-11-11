@@ -72,6 +72,17 @@ impl OriginalBackendCandidate {
     }
 }
 
+fn selected_endpoint_scope(endpoint: &Path) -> bool {
+    [
+        cec_core::pndr_wallet_s01b_binding::RUN_ROOT,
+        cec_core::pndr_wallet_s08_binding::RUN_ROOT,
+        cec_core::pndr_wallet_s09_binding::RUN_ROOT,
+        cec_core::pndr_wallet_s10_binding::RUN_ROOT,
+    ]
+    .into_iter()
+    .any(|root| endpoint == Path::new(root).join("p"))
+}
+
 /// Files are never created until the actual filesystem has been authenticated
 /// as tmpfs. Per-invocation worker isolation mounts only this directory.
 pub(crate) struct MemoryWorkspace {
@@ -95,8 +106,8 @@ impl MemoryWorkspace {
     /// the selected endpoint. Keep that exact namespace on verified tmpfs;
     /// this constructor grants no provider or financial authority.
     pub(crate) fn new_under_selected_endpoint(endpoint: &Path) -> Result<Self> {
-        let expected = Path::new(cec_core::pndr_wallet_s01b_binding::RUN_ROOT).join("p");
-        if endpoint != expected
+        let selected = selected_endpoint_scope(endpoint);
+        if !selected
             || endpoint
                 .canonicalize()
                 .map_err(|_| WalletError::Permissions)?
@@ -300,6 +311,20 @@ mod workspace_tests {
     use super::*;
     #[test]
     fn selected_endpoint_rejects_arbitrary_tmpfs_and_drop_preserves_replacement() -> Result<()> {
+        let run = Path::new(cec_core::pndr_wallet_s09_binding::RUN_ROOT);
+        assert!(selected_endpoint_scope(&run.join("p")));
+        for refused in [
+            run.to_owned(),
+            run.join("q"),
+            run.join("p/child"),
+            run.join("c/recovered"),
+            PathBuf::from(format!(
+                "{}-unselected/p",
+                cec_core::pndr_wallet_s09_binding::RUN_ROOT
+            )),
+        ] {
+            assert!(!selected_endpoint_scope(&refused));
+        }
         let workspace = MemoryWorkspace::new()?;
         assert!(MemoryWorkspace::new_under_selected_endpoint(workspace.path()).is_err());
         let path = workspace.path().to_owned();

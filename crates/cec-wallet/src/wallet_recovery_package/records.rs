@@ -38,6 +38,8 @@ pub(crate) struct IntendedRecord {
     schema: u16,
     catalog: Expectation,
     accounts: Vec<AccountRecord>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    current: Option<CurrentInventoryExpectation>,
 }
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -61,7 +63,8 @@ struct AccountRecord {
 impl IntendedRecord {
     pub(crate) fn new(value: &IntendedCapture) -> Self {
         Self {
-            schema: 1,
+            schema: if value.current.is_some() { 2 } else { 1 },
+            current: value.current.clone(),
             catalog: value.catalog.clone(),
             accounts: value
                 .accounts
@@ -88,9 +91,12 @@ impl IntendedRecord {
     }
     pub(crate) fn intended(self) -> Result<IntendedCapture> {
         require(
-            self.schema == 1 && !self.accounts.is_empty() && self.accounts.len() <= MAX_ACCOUNTS,
+            ((self.schema == 1 && self.current.is_none() && !self.accounts.is_empty())
+                || (self.schema == 2 && valid_current_expectation(self.current.as_ref())))
+                && self.accounts.len() <= MAX_ACCOUNTS,
         )?;
         Ok(IntendedCapture {
+            current: self.current,
             catalog: self.catalog,
             accounts: self
                 .accounts
@@ -131,6 +137,8 @@ pub(crate) struct ApprovalRecord {
     catalog: Expectation,
     accounts: Vec<SummaryRecord>,
     known_uncovered: Vec<PathRecord>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    current: Option<CurrentInventorySummary>,
 }
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -153,7 +161,8 @@ struct SummaryRecord {
 impl ApprovalRecord {
     pub(crate) fn new(p: &RecoveryPreview) -> Self {
         Self {
-            schema: 1,
+            schema: if p.current.is_some() { 2 } else { 1 },
+            current: p.current.clone(),
             content_digest: p.content_digest,
             recipient_commitment: p.recipient_commitment,
             catalog: p.catalog.clone(),
@@ -182,9 +191,19 @@ impl ApprovalRecord {
     }
     pub(crate) fn approval(self) -> Result<RecoveryPreview> {
         require(
-            self.schema == 1 && !self.accounts.is_empty() && self.accounts.len() <= MAX_ACCOUNTS,
+            ((self.schema == 1 && self.current.is_none() && !self.accounts.is_empty())
+                || (self.schema == 2
+                    && self.current.as_ref().is_some_and(|c| {
+                        c.known_uncovered_imports.len() <= 4096
+                            && valid_current_expectation(Some(&CurrentInventoryExpectation {
+                                root_binding: c.root_binding,
+                                imports: c.imports.clone(),
+                            }))
+                    })))
+                && self.accounts.len() <= MAX_ACCOUNTS,
         )?;
         Ok(RecoveryPreview {
+            current: self.current,
             content_digest: self.content_digest,
             recipient_commitment: self.recipient_commitment,
             catalog: self.catalog,
@@ -226,4 +245,16 @@ fn hex_array<const N: usize>(s: &str) -> Result<[u8; N]> {
         .map_err(|_| WalletError::Artifact)?
         .try_into()
         .map_err(|_| WalletError::Artifact)
+}
+
+fn valid_current_expectation(current: Option<&CurrentInventoryExpectation>) -> bool {
+    current.is_some_and(|c| {
+        c.root_binding != [0; 32]
+            && !c.imports.is_empty()
+            && c.imports.len() <= MAX_IMPORTED_FACTORS
+            && c.imports.windows(2).all(|w| {
+                w[0].receipt.command.metadata.identity.digest()
+                    < w[1].receipt.command.metadata.identity.digest()
+            })
+    })
 }

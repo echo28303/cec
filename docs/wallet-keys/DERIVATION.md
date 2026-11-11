@@ -148,8 +148,18 @@ owner. [S04/S05 viewing](OBSERVATION.md) and [S06/S07 recovery](RESTORE.md) are
 separate implemented consumers with their own authority and coverage boundaries.
 An older capture cannot discover later accounts merely by deriving more leaves.
 
-The [current decision/readiness map](GUI-HANDOFF.md#decision-and-readiness-map)
+The [current decision/readiness map](GUI-HANDOFF.md#decision-evidence-and-deferred-qualification)
 keeps development-v1/vector stability separate from an enrollment freeze.
 Permanent namespaces, external cryptographic review, consumer protection/unlock
 (including W04.01), mnemonic/hardware policy and enrollment remain unresolved.
 This pure library supplies none of those policies and performs no runtime cutover.
+
+## Imported origins
+
+Catalog derived rows still require their genuine Allocate receipt and derive
+only from their own wallet root. S06 imported spending and viewing use the
+original owner and full native network/configuration/profile/genesis tuple.
+An import cannot consume a derived index, fabricate ancestry or overwrite a
+local account. The imported terminal leaf stays in wallet-private custody;
+`NamAccountSeed` does not gain a public raw constructor. See
+[selected sharing](SELECTED-ACCOUNT-SHARING.md).

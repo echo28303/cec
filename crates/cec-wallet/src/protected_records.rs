@@ -25,6 +25,8 @@ pub enum RecordPurpose {
     RecoveryArtifact,
     RecoveryKit,
     RecoveryCard,
+    PairedExchange,
+    CatalogContinuity,
 }
 impl RecordPurpose {
     fn label(self) -> &'static str {
@@ -37,6 +39,8 @@ impl RecordPurpose {
             Self::RecoveryArtifact => "recovery-artifact",
             Self::RecoveryKit => "recovery-kit",
             Self::RecoveryCard => "recovery-card",
+            Self::PairedExchange => "paired-exchange-v1",
+            Self::CatalogContinuity => "catalog-continuity-v1",
         }
     }
 }
@@ -152,6 +156,9 @@ impl SelectedRecordKey {
             .zip(other.0.binding.iter())
             .fold(0u8, |difference, (left, right)| difference | (left ^ right))
             == 0
+    }
+    pub(crate) fn root(&self) -> &Path {
+        &self.0.root
     }
     /// Nonsecret selected vault identity; this exposes no key material.
     pub(crate) fn vault_id(&self) -> [u8; 32] {

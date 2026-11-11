@@ -14,6 +14,8 @@ use std::{
     },
 };
 
+const S10_WORKSPACE: &str = "/media/echo/WD4TB1/privacy_coin/cec_subagents/wallet-w04-w05/cec/.local/w10r1/protected-worker";
+const S09_WORKSPACE: &str = "/media/echo/WD4TB1/privacy_coin/cec_subagents/wallet-w04-w05/cec/.local/w09r3/protected-worker";
 const WORKSPACE: &str = "/media/echo/WD4TB1/privacy_coin/cec_subagents/wallet-w04-w05/cec/.local/w04-w05-s01b-native/protected-worker";
 
 fn tmpfs(path: &Path) -> Result<()> {
@@ -27,7 +29,12 @@ fn tmpfs(path: &Path) -> Result<()> {
 /// A normal checkout can never select this route by adding its pathname.
 /// The fixture launcher exposes only encrypted account directories from host.
 pub(super) fn admission(root: &Path) -> Result<()> {
-    l::need(l::is_wallet_s01b_root(root))?;
+    l::need(
+        l::is_wallet_s01b_root(root)
+            || l::is_wallet_s08_root(root)
+            || l::is_wallet_s09_root(root)
+            || l::is_wallet_s10_root(root),
+    )?;
     tmpfs(Path::new("/"))?;
     tmpfs(root)?;
     l::need(!Path::new("/home").exists() && !Path::new("/run").exists())?;
@@ -64,6 +71,13 @@ impl WorkerCall {
 pub(super) fn worker(driver: &Driver, role: u8, paths: &[&Path]) -> Result<WorkerCall> {
     let root = l::current_local_root(&driver.sender.work).ok_or(Error::Denied)?;
     admission(&root)?;
+    let workspace = if l::is_wallet_s10_root(&root) {
+        S10_WORKSPACE
+    } else if l::is_wallet_s09_root(&root) {
+        S09_WORKSPACE
+    } else {
+        WORKSPACE
+    };
     l::need(driver.sender.pair.capacity == w::Capacity::DposI5LocalV1)?;
     let input_count = match role {
         2 | 3 => {
@@ -103,7 +117,7 @@ pub(super) fn worker(driver: &Driver, role: u8, paths: &[&Path]) -> Result<Worke
     for (index, (source, bound)) in initial.iter().zip(bounds).enumerate() {
         let name = format!("input-{index}");
         l::write(&call.directory.join(&name), &l::read(source, bound)?)?;
-        path_blob(&mut request, &Path::new(WORKSPACE).join(name))?;
+        path_blob(&mut request, &Path::new(workspace).join(name))?;
     }
     for (index, source) in paths.iter().enumerate() {
         // Only original provider/coordinator DATA can be translated. An account
@@ -125,7 +139,7 @@ pub(super) fn worker(driver: &Driver, role: u8, paths: &[&Path]) -> Result<Worke
             call.outputs
                 .push((call.directory.join(&name), source.to_path_buf(), bound));
         }
-        path_blob(&mut request, &Path::new(WORKSPACE).join(name))?;
+        path_blob(&mut request, &Path::new(workspace).join(name))?;
     }
     l::write(&call.directory.join("request"), &request)?;
     let fd = driver.owner_worker.as_raw_fd();
@@ -152,7 +166,7 @@ pub(super) fn worker(driver: &Driver, role: u8, paths: &[&Path]) -> Result<Worke
             call.command.args(["--ro-bind", path, path]);
         }
     }
-    let mut parents = Path::new(WORKSPACE)
+    let mut parents = Path::new(workspace)
         .ancestors()
         .filter(|path| *path != Path::new("/"))
         .collect::<Vec<_>>();
@@ -163,22 +177,22 @@ pub(super) fn worker(driver: &Driver, role: u8, paths: &[&Path]) -> Result<Worke
     call.command
         .args(["--ro-bind-fd", &fd.to_string(), "/archive-worker", "--bind"])
         .arg(&call.directory)
-        .arg(WORKSPACE)
+        .arg(workspace)
         .args([
             "--remount-ro",
             "/proc",
             "--chdir",
-            WORKSPACE,
+            workspace,
             "--setenv",
             "HOME",
-            WORKSPACE,
+            workspace,
             "--setenv",
             "TMPDIR",
             "/tmp",
             "--",
             "/archive-worker",
         ])
-        .arg(Path::new(WORKSPACE).join("request"));
+        .arg(Path::new(workspace).join("request"));
     unsafe {
         call.command.pre_exec(move || {
             if libc::fcntl(fd, libc::F_SETFD, 0) < 0 {
@@ -211,6 +225,30 @@ pub(super) fn rebind_inputs(driver: &Driver, body: &[u8]) -> Result<Vec<u8>> {
     let root = l::current_local_root(&driver.sender.work).ok_or(Error::Denied)?;
     admission(&root)?;
     let mut r = l::Cursor::new(body);
+    if l::is_wallet_s09_root(&root) || l::is_wallet_s10_root(&root) {
+        // The source-denied destination has its own tmpfs namespace. Carry only
+        // its explicitly recovered original factors over the existing private
+        // Unix transport, never a source/provider filesystem alias.
+        r.tag(b"PNDRW09REBIND\x01")?;
+        let original = r.blob(160)?.to_vec();
+        let backend = r.blob(234)?.to_vec();
+        let recovery = r.blob(16384)?.to_vec();
+        r.end()?;
+        l::need(original.as_slice() == driver.sender.pair.original && backend.len() == 234)?;
+        let destination = root.join("p/restore-inputs");
+        s26::directory(&destination)?;
+        tmpfs(&destination)?;
+        let mut normalized = Vec::new();
+        for (name, bytes) in ["original", "software-backend", "service-recovery"]
+            .into_iter()
+            .zip([original, backend, recovery])
+        {
+            let path = destination.join(name);
+            s26::stable(&path, &bytes)?;
+            path_blob(&mut normalized, &path)?;
+        }
+        return Ok(normalized);
+    }
     let mut paths = Vec::new();
     for expected in ["original", "software-backend", "service-recovery"] {
         let value = std::str::from_utf8(r.blob(1000)?).map_err(|_| Error::Invalid)?;

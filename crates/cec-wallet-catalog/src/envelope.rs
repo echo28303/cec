@@ -12,6 +12,8 @@ pub(crate) const MAX_CIPHERTEXT: usize = HEADER + MAX_PLAINTEXT + 16;
 pub(crate) enum Kind {
     Live = 1,
     Checkpoint = 2,
+    Lineage = 3,
+    Candidate = 4,
 }
 
 fn aad(header: &[u8], scope: Scope) -> Vec<u8> {

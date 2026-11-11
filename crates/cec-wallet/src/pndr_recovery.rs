@@ -1856,6 +1856,15 @@ pub(crate) struct GuardedJointRecovery {
     store: WalletStore,
     inspection: Inspection,
 }
+impl GuardedJointRecovery {
+    fn shared_archive_opening(&mut self) -> Result<age::x25519::Identity> {
+        let selected = pndr_native::capture_joint(&mut self.store.engine)?;
+        std::str::from_utf8(&selected.identity)
+            .map_err(|_| WalletError::Encryption)?
+            .parse()
+            .map_err(|_| WalletError::Encryption)
+    }
+}
 pub(crate) struct HistoryBoundJointRecovery {
     guarded: GuardedJointRecovery,
     replay: cec_abci::incremental::GuardedRecoveryReplay,
@@ -2375,6 +2384,13 @@ fn history_stage(_stage: u16) {
     eprintln!("PNDR_NATIVE_HISTORY_AUDIT_STAGE={}", _stage);
 }
 impl HistoryBoundJointRecovery {
+    /// After exact archive and history reconstruction, recover the immutable
+    /// archive's inner key for destination-owned wrapping.
+    pub(crate) fn shared_archive_opening(&mut self) -> Result<age::x25519::Identity> {
+        self.check_current()?;
+        self.guarded.shared_archive_opening()
+    }
+
     #[cfg(test)]
     pub(crate) fn audit_sibling_refusal(&mut self, other: &mut Self) -> Result<()> {
         self.check_current()?;
@@ -3702,7 +3718,11 @@ impl PinnedArchiveWorker {
         let fixture = Path::new(crate::protected_worker::WORKER_NAMESPACE)
             .parent()
             .ok_or(WalletError::Permissions)?;
-        if !authority_root.starts_with(fixture)
+        if !(authority_root.starts_with(fixture)
+            || authority_root == Path::new(cec_core::pndr_wallet_s08_binding::OWNER_ROOT)
+            || cec_core::pndr_wallet_s08_binding::is_destination(authority_root)
+            || authority_root == Path::new(cec_core::pndr_wallet_s08_binding::RUN_ROOT).join("p")
+            || s09_protected_authority_scope(authority_root))
             || authority_root
                 .canonicalize()
                 .map_err(|_| WalletError::Permissions)?
@@ -3779,6 +3799,18 @@ impl PinnedArchiveWorker {
         target: &Path,
         resume: bool,
     ) -> Result<GuardedJointRecovery> {
+        self.import_recovered_archive_with_opening(original, raw, archive, target, resume, None)
+    }
+
+    fn import_recovered_archive_with_opening(
+        &self,
+        original: &Original,
+        raw: &[u8],
+        archive: &Path,
+        target: &Path,
+        resume: bool,
+        archive_opening: Option<&age::x25519::Identity>,
+    ) -> Result<GuardedJointRecovery> {
         if !self.protected {
             return import_joint(original, raw, archive, target, None);
         }
@@ -3787,12 +3819,15 @@ impl PinnedArchiveWorker {
             .import_verifier
             .as_ref()
             .ok_or(WalletError::RecoveryGuarded)?;
-        let identity = self
-            .archive_identity
-            .as_ref()
+        let identity = archive_opening
+            .or(self.archive_identity.as_ref())
             .ok_or(WalletError::RecoveryGuarded)?;
         let descriptor = JointDescriptor::decode(raw, original)?;
-        self.check_protected_archive_identity(&descriptor)?;
+        if identity.to_string().expose_secret().as_bytes()
+            != descriptor.selection.identity.as_slice()
+        {
+            return Err(WalletError::Encryption);
+        }
         let archive_bytes = Zeroizing::new(crate::secret_store::read_private(
             archive,
             crate::pndr_archive_verifier::ARCHIVE_CAP as usize,
@@ -4631,6 +4666,7 @@ impl PinnedArchiveWorker {
         quarantine: &Path,
         selected: Option<&cec_core::pndr_publication::NativeBinding>,
         resume_existing: bool,
+        shared: bool,
         capacity: cec_core::pndr_publication::Capacity,
         archive_codec: cec_abci::pndr_transport::ArchiveCodec,
     ) -> Result<GuardedJointRecovery> {
@@ -4702,9 +4738,22 @@ impl PinnedArchiveWorker {
             DESCRIPTOR_CAP,
         )?);
         let authenticated_descriptor = JointDescriptor::decode(&raw, original)?;
-        self.check_protected_archive_identity(&authenticated_descriptor)?;
+        let archive_opening = if shared {
+            if !self.protected || selected.is_none() {
+                return Err(WalletError::RecoveryGuarded);
+            }
+            Some(
+                std::str::from_utf8(&authenticated_descriptor.selection.identity)
+                    .map_err(|_| WalletError::Encryption)?
+                    .parse::<age::x25519::Identity>()
+                    .map_err(|_| WalletError::Encryption)?,
+            )
+        } else {
+            self.check_protected_archive_identity(&authenticated_descriptor)?;
+            None
+        };
         if let Some(native) = selected {
-            let descriptor = authenticated_descriptor;
+            let descriptor = &authenticated_descriptor;
             if Sha256::digest(&descriptor.selection.head).as_slice() != native.head
                 || descriptor.inspection.archive != native.archive_digest
                 || descriptor.archive_length != native.archive_length
@@ -4719,9 +4768,9 @@ impl PinnedArchiveWorker {
             // low-level import journal: acquire and audit the exact retained
             // DATA instead of reconstructing over an existing destination.
             if self.protected {
-                let identity = self
-                    .archive_identity
+                let identity = archive_opening
                     .as_ref()
+                    .or(self.archive_identity.as_ref())
                     .ok_or(WalletError::RecoveryGuarded)?;
                 let parent = quarantine.parent().ok_or(WalletError::Permissions)?;
                 let marker = cec_abci::local_custody::read_marker(parent)
@@ -4737,7 +4786,14 @@ impl PinnedArchiveWorker {
                 reopen_guarded_joint(original, &raw, &archive, quarantine)?
             }
         } else {
-            self.import_recovered_archive(original, &raw, &archive, quarantine, false)?
+            self.import_recovered_archive_with_opening(
+                original,
+                &raw,
+                &archive,
+                quarantine,
+                false,
+                archive_opening.as_ref(),
+            )?
         };
         if let Some(native) = selected {
             let head = guarded.store.joint_head()?;
@@ -5249,6 +5305,20 @@ mod descriptor_tests {
     }
 }
 
+/// Fresh S09 protected custody admits exactly the original account, recovered
+/// account and provider endpoint. Its enclosing master/root is not authority.
+#[cfg(feature = "pndr-send-candidate")]
+fn s09_protected_authority_scope(path: &Path) -> bool {
+    use cec_core::pndr_wallet_s09_binding as s09;
+    use cec_core::pndr_wallet_s10_binding as s10;
+    path == Path::new(s09::OWNER_ROOT)
+        || path == Path::new(s09::RESTORED_OWNER_ROOT)
+        || path == Path::new(s09::RUN_ROOT).join("p")
+        || path == Path::new(s10::OWNER_ROOT)
+        || path == Path::new(s10::RESTORED_OWNER_ROOT)
+        || path == Path::new(s10::RUN_ROOT).join("p")
+}
+
 /// Select only the maintained local contexts. A root selects candidate DATA;
 /// the shared signature/configuration verifier supplies the parser authority.
 #[cfg(feature = "pndr-send-candidate")]
@@ -5263,6 +5333,9 @@ fn s28_archive_run(path: &Path) -> Result<std::path::PathBuf> {
         return Err(WalletError::Permissions);
     }
     [
+        cec_core::pndr_wallet_s09_binding::RUN_ROOT,
+        cec_core::pndr_wallet_s10_binding::RUN_ROOT,
+        cec_core::pndr_wallet_s08_binding::RUN_ROOT,
         "/media/echo/WD4TB1/privacy_coin/cec_subagents/wallet-w04-w05/cec/.local/w04-w05-s01b-native",
         "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S04-I5/run-r3-01",
         cec_core::pndr_p6_binding::RUN_ROOT,
@@ -5364,6 +5437,9 @@ fn s28_archive_roles(run: &Path, recovering: bool) -> &'static [&'static str] {
         || run == Path::new(cec_core::pndr_p9_binding::RUN_ROOT)
         || run == Path::new(cec_core::pndr_p10_binding::RUN_ROOT)
         || run == Path::new(cec_core::pndr_p11_binding::RUN_ROOT)
+        || cec_core::pndr_wallet_s08_binding::is_fixture_root(run)
+        || cec_core::pndr_wallet_s09_binding::is_fixture_root(run)
+        || cec_core::pndr_wallet_s10_binding::is_fixture_root(run)
     {
         &["p"]
     } else if recovering {
@@ -6760,6 +6836,47 @@ fn same_pair_i5_archive_keeps_original_provider_authority() {
 #[cfg(all(test, feature = "pndr-send-candidate"))]
 mod protected_worker_tests {
     use super::*;
+    #[test]
+    fn s09_protected_worker_scope_and_original_archive_route_are_exact() {
+        use cec_core::pndr_wallet_s09_binding as s09;
+        let run = Path::new(s09::RUN_ROOT);
+        for accepted in [
+            Path::new(s09::OWNER_ROOT).to_owned(),
+            Path::new(s09::RESTORED_OWNER_ROOT).to_owned(),
+            run.join("p"),
+        ] {
+            assert!(s09_protected_authority_scope(&accepted));
+            assert_eq!(s28_archive_run(&accepted).unwrap(), run);
+            assert_eq!(
+                local_archive_capacity(&accepted).unwrap(),
+                cec_core::pndr_publication::Capacity::DposI5LocalV1
+            );
+        }
+        for refused in [
+            run.to_owned(),
+            run.join("a/vault"),
+            run.join("c/vault"),
+            run.join("p/child"),
+            run.join("q"),
+            Path::new(s09::OWNER_ROOT).join("keyring"),
+            Path::new(s09::RESTORED_OWNER_ROOT).join("child"),
+        ] {
+            assert!(!s09_protected_authority_scope(&refused));
+        }
+        assert!(
+            s28_archive_run(&std::path::PathBuf::from(format!(
+                "{}-unselected/p",
+                s09::RUN_ROOT
+            )))
+            .is_err()
+        );
+        assert_eq!(s28_archive_roles(run, false), &["p"]);
+        assert_eq!(s28_archive_roles(run, true), &["p"]);
+        assert_eq!(
+            s28_archive_roles(Path::new(cec_core::pndr_wallet_s08_binding::RUN_ROOT), true),
+            &["p"]
+        );
+    }
     #[test]
     #[ignore = "requires freshly pinned S01B worker and authorized fixture namespace"]
     fn real_protected_original_worker_roundtrip_and_refusals() {

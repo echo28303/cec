@@ -5,6 +5,39 @@ obsolete implementations and migrate current callers together. Backward
 compatibility requires an explicit later user request; it is not supplied by a
 fallback, feature flag, alternate executable or silent state conversion.
 
+## S10 companion opening record
+
+S11 adds [native caller composition](wallet-keys/GUI-HANDOFF.md) without changing
+these bytes, Cargo.lock, historical proof identities or saved recovery formats.
+
+The Linux complete recovery set adds a distinct `CECS10CO` envelope, version 1.
+Existing FullWallet, `CECPHW01`, `CECS09LC` and local `CECHW001` bytes retain
+their meanings. The new file is at most 4096 bytes and contains only a canonical
+74-byte age identity encrypted with XChaCha20-Poly1305; its body is exactly
+90 bytes including the tag. No general archive paths or executable selections
+are accepted.
+
+The authenticated header is the eight-byte magic, big-endian u16 version,
+eight 32-byte commitments (set, root, enrollment, scope wallet/root, package,
+companion, companion recipient), package and companion lengths as big-endian
+u64, big-endian u16 descriptor length and descriptor, 24-byte nonce and
+big-endian u16 body length. Complete outer EOF is required. Independent expected
+commitments must match before the factor is used; a header is not trusted input.
+
+`CECSHW01` has profile `[3,1,1,1,1,1,1,1]`, followed by set ID, slot ID,
+independent seed/HKDF salt, original credential user/RP/ID/ES256 public key in
+the bounded hardware descriptor grammar. Its raw HMAC salt is SHA256 of
+`CEC/S10/hardware/companion-opening/input/v1`, set ID, slot ID and seed.
+HKDF-SHA256 uses its independent salt and
+`CEC/S10/hardware/companion-opening/KEK/v1`, full descriptor and envelope context.
+The context is SHA256 of `CEC/S10/companion-opening/context/v1` plus a zero byte
+and the complete header. Package/local descriptors and keys cannot substitute.
+
+Publication preserves the exact original ciphertext. A separately authenticated
+saved readback with a distinct native operation follows initial-key retirement.
+This is an opening format; Catalog and financial recovery authority remain
+separate. See [the recovery contract](wallet-keys/CATALOG-CONTINUITY.md#s10-complete-linux-hardware-recovery-set).
+
 ## NAM funded operations and fee groups
 
 The current body grammar is `NAM2`; obsolete `NAM1` bodies are refused without
@@ -396,3 +429,32 @@ owner proof; the common reducer owns current monetary legality. Ordinary financi
 admission remains disabled; the explicit test-only S07 application admits only
 empty transaction blocks for the bounded evidence/removal qualification. See the
 [S07 evidence and monetary boundary](dpos-native-exit.md#s07-authenticated-evidence-at-development-scope).
+
+## W04/W05 S08 device writer handoff
+
+The local S08 coordinator uses op 47 for dispatch and op 48 for exact
+reconciliation of a retained same-pair FENCE. A canonical signed device request
+commits the pair, operation ID, destination and staged-state digest, predecessor
+statement, effective writer epoch and head, successor session and both grants.
+The existing provider FENCE request field commits this request. The provider
+statement and five-record certificate retain their existing format.
+
+Provider retained-stage audits authenticate each `device-fence-<operation>`
+directory against its signed request, predecessor, complete certificate, saved
+successor grants and physical catalog records. The current installed epoch
+selects one exact successor. Every operation remains part of the existing
+funding, quota, receipt and protection checks during later payments.
+
+Each wallet protects its relationship, operation intent and decision under
+local custody. The destination's guarded restore retains its exact admitted
+epoch and archive opening under its own protection. The original financial
+archive ciphertext, account identity, Catalog origins and original provider
+history remain bound to the selected account. S07 exchange outputs remain
+inactive.
+
+Operational destinations are selected from the authenticated predecessor
+generation and exact operation ID. The retained first import and first return
+keep their base bindings. Later generations use a canonical operation-specific
+sibling directory. Each directory retains its own protected state, writer epoch
+and completion receipt. The native runtime client selects that admitted record
+root automatically.

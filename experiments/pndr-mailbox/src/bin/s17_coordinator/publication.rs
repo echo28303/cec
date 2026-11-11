@@ -817,6 +817,11 @@ fn checked_committed_replay(
 pub(super) fn successor_fence_work(work: &Path, capacity: w::Capacity) -> bool {
     if capacity == w::Capacity::DposI5LocalV1 {
         return work.as_os_str() == Path::new(l::PRIVATE_DPOS_I5).join("r/send").as_os_str()
+            || l::current_local_root(work).is_some_and(|root| {
+                (l::is_wallet_s08_root(&root)
+                    || (l::is_wallet_s09_root(&root) || l::is_wallet_s10_root(&root)))
+                    && work == root.join("p/send")
+            })
             || work.as_os_str()
                 == Path::new(pndr_mailbox::pndr_s28_grant::WALLET_W04_W05_S01B_ROOT)
                     .join("p/send")
@@ -1345,6 +1350,62 @@ mod successor_tests {
                 ));
             }
         }
+    }
+
+    #[test]
+    fn wallet_s08_successor_requires_exact_operation_epoch_and_original_route() {
+        let (pair, statement, raw) = signed_fence_for_capacity(w::Capacity::DposI5LocalV1);
+        let proof =
+            w::Committed::verify(&pair, statement.clone(), raw.each_ref().map(Vec::as_slice))
+                .unwrap();
+        let root = Path::new(pndr_mailbox::pndr_s28_grant::WALLET_W04_W05_S08_ROOT);
+        let work = root.join("p/send");
+        let writers = [
+            (
+                statement.generation + 1,
+                statement.next_session,
+                statement.next_grants[0],
+            ),
+            (
+                statement.generation + 1,
+                statement.next_session,
+                statement.next_grants[1],
+            ),
+        ];
+        assert!(s26_successor_fence_matches(
+            &work,
+            &proof,
+            statement.native.head,
+            writers
+        ));
+        for domain in 0..2 {
+            let mut stale = writers;
+            stale[domain].0 -= 1;
+            assert!(!s26_successor_fence_matches(
+                &work,
+                &proof,
+                statement.native.head,
+                stale
+            ));
+            let mut wrong = writers;
+            wrong[domain].2 = [99; 32];
+            assert!(!s26_successor_fence_matches(
+                &work,
+                &proof,
+                statement.native.head,
+                wrong
+            ));
+        }
+        assert!(!s26_successor_fence_matches(
+            &root.join("q/send"),
+            &proof,
+            statement.native.head,
+            writers
+        ));
+        assert!(!successor_fence_work(&work, w::Capacity::S28LocalV1));
+        assert!(!s26_successor_fence_matches(
+            &work, &proof, [99; 32], writers
+        ));
     }
 
     #[test]

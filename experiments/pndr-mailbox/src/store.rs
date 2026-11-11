@@ -25,6 +25,8 @@ use zeroize::Zeroizing;
 pub mod admission;
 #[path = "catalog.rs"]
 pub mod catalog;
+#[path = "catalog_authority.rs"]
+pub mod catalog_authority;
 #[path = "journal.rs"]
 pub mod journal;
 #[path = "migration.rs"]
@@ -1196,6 +1198,7 @@ impl Store {
                         return Err(Error::IntegrityFailure);
                     }
                 }
+                _ if self.catalog_authority_key(k, v) => (),
                 _ if self.journal_key(k, v) => (),
                 _ if self.publication_key(k, v) => (),
                 _ if self.catalog_key(k, v) => (),
@@ -1294,6 +1297,7 @@ impl Store {
         self.journal_audit()?;
         self.publication_audit(ledger.as_ref(), &associations, &rows)?;
         self.migration_audit()?;
+        self.catalog_authority_audit()?;
         finish(total, &associations, ledger.as_ref(), objects.payloads)
     }
     #[cfg(test)]

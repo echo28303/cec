@@ -11,6 +11,7 @@ use std::{
 mod controls;
 pub(super) mod current_local;
 pub(super) mod delivery;
+mod device_fence;
 pub(crate) mod in_process;
 mod multi_routes;
 pub(super) mod preflight;
@@ -2149,9 +2150,11 @@ impl Driver {
                 .open(dir.join(format!("{name}.{suffix}")))
                 .map_err(|_| Error::StorageUnavailable)
         };
-        if l::current_local_root(&self.sender.work)
-            .is_some_and(|root| l::is_wallet_s01b_root(&root))
-        {
+        if l::current_local_root(&self.sender.work).is_some_and(|root| {
+            l::is_wallet_s01b_root(&root)
+                || l::is_wallet_s08_root(&root)
+                || (l::is_wallet_s09_root(&root) || l::is_wallet_s10_root(&root))
+        }) {
             let mut call = wallet_s01b::worker(self, role, paths)?;
             call.command
                 .stdin(Stdio::null())
@@ -3279,6 +3282,21 @@ impl Driver {
         result
     }
     fn handle_inner(&mut self, op: u8, body: &[u8]) -> Result<Vec<u8>> {
+        if let Some(root) = device_fence::root(self) {
+            if matches!(
+                op,
+                w::device_fence::OPERATION | w::device_fence::RECONCILE_OPERATION
+            ) {
+                let _deadline = l::s23_request_scope(Instant::now() + Duration::from_secs(600));
+                return device_fence::handle(
+                    self,
+                    &root,
+                    body,
+                    op == w::device_fence::RECONCILE_OPERATION,
+                );
+            }
+            device_fence::check_admission(self, op)?;
+        }
         if self.replacement.is_some()
             && (matches!(op, 32 | 33 | 36 | 40..=43)
                 || (op == 44 && body.is_empty() && s30::is_nam_replacement(self)))

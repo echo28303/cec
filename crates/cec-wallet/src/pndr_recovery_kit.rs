@@ -22,6 +22,9 @@ const MANIFEST: &[u8] = b"CEC-S26-KIT-MANIFEST\x02";
 const MAX_FILE: usize = 262_144;
 const MAX_KIT: usize = 3 * 1024 * 1024;
 
+#[path = "selected_spending/kit_scope.rs"]
+mod selected_scope;
+
 #[derive(Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TransportMode {
@@ -983,7 +986,10 @@ fn semantic_check(
         crate::pndr_owner_restore::CurrentHistorySourceV2::decode(history_bytes, &trust.original)?;
     if matches!(
         history.profile.as_str(),
-        "nam-s12-local-v1" | "dpos-s06-local-v3" | "wallet-w04-w05-s01b-local-v1"
+        "nam-s12-local-v1"
+            | "dpos-s06-local-v3"
+            | "wallet-w04-w05-s01b-local-v1"
+            | "wallet-w04-w05-s08-local-v1"
     ) && (sender.capacity != cec_core::pndr_publication::Capacity::DposI5LocalV1
         || checked
             .files
@@ -1095,6 +1101,127 @@ fn decode_checked(raw: &[u8], trust: &KitTrust) -> Result<(Checked, Zeroizing<Ve
 }
 
 impl SoftwareRecoveryKitV1 {
+    /// Finite selected-spending profile, deliberately narrower than a valid
+    /// full kit. Pure nested checks never resolve historical locator strings.
+    pub(crate) fn self_check_selected_spending(
+        request: &KitCheckRequest,
+        expected: &ExpectedKitAccount,
+    ) -> Result<BoundKitCheckReport> {
+        // Reject unrelated/optional authority before invoking the independently
+        // pinned original checker. Incoming paths never choose that checker.
+        let raw = read(&request.kit, MAX_KIT)?;
+        let (candidate, _) = decode_checked(&raw, &request.trust)?;
+        selected_scope::check(&candidate, &request.trust, expected)?;
+        let (checked, material) = Self::checked_with_isolation(request, Some(expected), true)?;
+        selected_scope::check(&checked, &request.trust, expected)?;
+        Ok(BoundKitCheckReport {
+            report: KitCheckReport {
+                kit: request.kit.clone(),
+                read_back_authenticated: true,
+                original_files: checked.files.len(),
+                transport: request.trust.transport,
+            },
+            material: material.ok_or(WalletError::Artifact)?,
+            roles: checked.files.iter().map(|(role, _)| *role).collect(),
+        })
+    }
+
+    /// Recheck only the selected original factors and expose them within an
+    /// owned tmpfs workspace. This carries no local wrapping identity or
+    /// current writer authority.
+    pub(crate) fn materialize_selected_spending(
+        request: &KitCheckRequest,
+        expected: &ExpectedKitAccount,
+    ) -> Result<ProtectedKitInputs> {
+        let raw = read(&request.kit, MAX_KIT)?;
+        let (candidate, _) = decode_checked(&raw, &request.trust)?;
+        selected_scope::check(&candidate, &request.trust, expected)?;
+        let (checked, material) = Self::checked_with_isolation(request, Some(expected), true)?;
+        selected_scope::check(&checked, &request.trust, expected)?;
+        Self::stage_protected_inputs(
+            &request.trust,
+            &request.kit,
+            checked,
+            material.ok_or(WalletError::Artifact)?,
+            crate::protected_worker::MemoryWorkspace::new()?,
+        )
+    }
+
+    /// Recheck the selected current-format package's actual original factors in
+    /// tmpfs. Independent kit custody does not require the unavailable source
+    /// vault or grant a current writer epoch.
+    #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
+    pub(crate) fn materialize_recovered_original(
+        trust: &KitTrust,
+        expected: &ExpectedKitAccount,
+        kit: &[u8],
+        card: &[u8],
+        pin: &ArchiveWorkerPin,
+    ) -> Result<ProtectedKitInputs> {
+        Self::check_recovered_card(trust, card)?;
+        let staging = crate::protected_worker::MemoryWorkspace::new()?;
+        let path = staging.path().join("original-kit");
+        write(&path, kit)?;
+        let request = KitCheckRequest {
+            trust: trust.clone(),
+            factor: RecoveryFactor::SoftwareRecoveryKitV1,
+            kit: path,
+            worker: ArchiveWorkerPin {
+                path: pin.path.clone(),
+                sha256: pin.sha256,
+            },
+            workspace: staging.path().join("check"),
+        };
+        let (checked, material) = Self::checked_with_isolation(&request, Some(expected), true)?;
+        Self::stage_protected_inputs(
+            trust,
+            &request.kit,
+            checked,
+            material.ok_or(WalletError::Artifact)?,
+            crate::protected_worker::MemoryWorkspace::new()?,
+        )
+    }
+
+    /// Portable FullWallet factors retain the original JSON recovery card.
+    /// The protected source-vault's internal binary trust record is a different
+    /// carrier and is never interpreted or converted by this recovery route.
+    #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
+    fn check_recovered_card(trust: &KitTrust, card: &[u8]) -> Result<()> {
+        if crate::wallet_recovery_package::parse_card(card)? != *trust {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        Ok(())
+    }
+
+    fn stage_protected_inputs(
+        trust: &KitTrust,
+        kit: &Path,
+        checked: Checked,
+        material: CheckedKitMaterial,
+        workspace: crate::protected_worker::MemoryWorkspace,
+    ) -> Result<ProtectedKitInputs> {
+        write(&workspace.path().join("original"), &trust.original)?;
+        write(&workspace.path().join("software-backend"), &checked.backend)?;
+        for (role, bytes) in &checked.files {
+            write(&workspace.path().join(role.file_name()), bytes)?;
+        }
+        write(
+            &workspace.path().join("kit-materialized"),
+            b"CEC-S26-ORIGINAL-INPUTS-ONLY\n",
+        )?;
+        let report = BoundKitCheckReport {
+            report: KitCheckReport {
+                kit: kit.to_owned(),
+                read_back_authenticated: true,
+                original_files: checked.files.len(),
+                transport: trust.transport,
+            },
+            material,
+            roles: checked.files.iter().map(|(role, _)| *role).collect(),
+        };
+        Ok(ProtectedKitInputs { workspace, report })
+    }
+
     fn protected_worker(
         custody: &ProtectedKitCustody<'_>,
         pin: &ArchiveWorkerPin,
@@ -1253,26 +1380,7 @@ impl SoftwareRecoveryKitV1 {
             Some(custody.expected),
         )?
         .ok_or(WalletError::Artifact)?;
-        write(&workspace.path().join("original"), &custody.trust.original)?;
-        write(&backend, &checked.backend)?;
-        for (role, bytes) in &checked.files {
-            write(&workspace.path().join(role.file_name()), bytes)?;
-        }
-        write(
-            &workspace.path().join("kit-materialized"),
-            b"CEC-S26-ORIGINAL-INPUTS-ONLY\n",
-        )?;
-        let report = BoundKitCheckReport {
-            report: KitCheckReport {
-                kit: kit.to_owned(),
-                read_back_authenticated: true,
-                original_files: checked.files.len(),
-                transport: custody.trust.transport,
-            },
-            material,
-            roles: checked.files.iter().map(|(role, _)| *role).collect(),
-        };
-        Ok(ProtectedKitInputs { workspace, report })
+        Self::stage_protected_inputs(custody.trust, kit, checked, material, workspace)
     }
     /// Inspect original public identity DATA, without claiming authenticity.
     /// Restore may use this when the user trusts custody of the original secret
@@ -1477,6 +1585,43 @@ impl SoftwareRecoveryKitV1 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
+    #[test]
+    fn recovered_package_card_uses_exact_json_grammar_and_independent_trust() {
+        let trust = KitTrust {
+            original: [1; 160],
+            receive_root: [2; 32],
+            change_root: [3; 32],
+            required_until: 1000,
+            transport: TransportMode::Off,
+        };
+        let card = serde_json::json!({"original":hex::encode(trust.original),
+            "receive_root":hex::encode(trust.receive_root),"change_root":hex::encode(trust.change_root),
+            "required_until":trust.required_until,"transport":trust.transport});
+        let raw = serde_json::to_vec(&card).unwrap();
+        SoftwareRecoveryKitV1::check_recovered_card(&trust, &raw).unwrap();
+        let mut substituted = trust.clone();
+        substituted.original[0] ^= 1;
+        assert!(matches!(
+            SoftwareRecoveryKitV1::check_recovered_card(&substituted, &raw),
+            Err(WalletError::RecoveryGuarded)
+        ));
+        let mut binary = Vec::new();
+        encode_trust(&trust, &mut binary);
+        assert!(matches!(
+            SoftwareRecoveryKitV1::check_recovered_card(&trust, &binary),
+            Err(WalletError::Artifact)
+        ));
+        let mut extra = card;
+        extra["unexpected"] = serde_json::json!(true);
+        assert!(matches!(
+            SoftwareRecoveryKitV1::check_recovered_card(
+                &trust,
+                &serde_json::to_vec(&extra).unwrap()
+            ),
+            Err(WalletError::Artifact)
+        ));
+    }
     #[test]
     fn independent_account_binding_checks_each_delivery_role_and_context_field() {
         use cec_crypto::pndr_nd1::{Context, Purpose};

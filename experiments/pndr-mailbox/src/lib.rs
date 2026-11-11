@@ -21,7 +21,7 @@ pub mod pndr_s28_capacity;
 pub mod pndr_s28_grant;
 pub mod protocol;
 pub mod store;
-pub use store::{admission, catalog, journal, migration, publication};
+pub use store::{admission, catalog, catalog_authority, journal, migration, publication};
 
 use protocol::{Header, MAX_REQUEST, REQUEST_FIXED};
 use std::{
@@ -580,6 +580,7 @@ impl Node {
                         let mut s11 = false;
                         let mut s12e = false;
                         let mut s12pub = false;
+                        let mut master_catalog = false;
                         let mut s13 = false;
                         let mut authorized = false;
                         let mut s28_maintenance_work = false;
@@ -591,7 +592,7 @@ impl Node {
                             read_deadline(&mut stream, &mut prefix, deadline, &metrics)?;
                             let declared = u32::from_be_bytes(prefix) as usize;
                             if !(migration::HEADER.min(catalog::HEADER)
-                                ..=migration::MAX_FRAME.max(admission::MAX_FRAME))
+                                ..=migration::MAX_FRAME.max(admission::MAX_FRAME).max(catalog_authority::MAX_FRAME))
                                 .contains(&declared)
                             {
                                 return Err(Error::Invalid);
@@ -606,7 +607,19 @@ impl Node {
                             s12e = &tag[..8] == b"PNDRJ12Q";
                             s12pub = &tag[..8] == b"PNDRPUBQ";
                             s13 = &tag[..8] == b"PNDRM13Q";
-                            if s28_batch {
+                            master_catalog = &tag == b"PNDRCATQ\x01";
+                            if master_catalog {
+                                if !(catalog_authority::HEADER..=catalog_authority::MAX_FRAME).contains(&declared) { return Err(Error::Invalid); }
+                                let mut fixed=Zeroizing::new(vec![0;catalog_authority::HEADER]);fixed[..9].copy_from_slice(&tag);
+                                read_deadline(&mut stream,&mut fixed[9..],deadline,&metrics)?;
+                                let header=catalog_authority::Header::parse(declared,&fixed)?;
+                                store.authorize_catalog_authority_header(&header)?;authorized=true;
+                                metrics.add(metric::BODY_LIVE,header.length as u64);metrics.peak(metric::BODY_PEAK,metrics.snapshot()[metric::BODY_LIVE]);
+                                let _body=BodyPermit{metrics:metrics.clone(),length:header.length as u64};
+                                let mut body=Zeroizing::new(vec![0;header.length]);read_deadline(&mut stream,&mut body,deadline,&metrics)?;
+                                s28_maintenance_work=true;
+                                in_process::execute(&store,in_process::Operation::CatalogAuthority(&header,&body))
+                            } else if s28_batch {
                                 if !allow_s28_batch {
                                     return Err(Error::Denied);
                                 }
@@ -955,6 +968,8 @@ impl Node {
                                     // Clients must retain uncertainty after dispatch;
                                     // this is not an authenticated not-sent assertion.
                                     protocol::response(0, &[0; 32], Err(Error::Denied))
+                                } else if master_catalog {
+                                    Zeroizing::new(catalog_authority::response(Err(e)))
                                 } else if s28_catalog_batch {
                                     catalog::page_batch_response(&[], Err(e)).unwrap_or_else(|_| {
                                         protocol::response(0, &[0; 32], Err(Error::Denied))

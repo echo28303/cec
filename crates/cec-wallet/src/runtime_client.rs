@@ -207,7 +207,10 @@ impl RetainedCommand {
     pub fn local_request_id(&self) -> &str {
         &self.record.local_request_id
     }
-    pub(crate) fn command(&self) -> &TypedRuntimeCommand {
+    /// Exact retained bytes expressed as the checked native command, for a
+    /// trusted host's preview/approval. This is private intent, not a renderer
+    /// projection or dispatch authority; never serialize it wholesale to a UI.
+    pub fn command(&self) -> &TypedRuntimeCommand {
         &self.record.request.command
     }
     pub fn command_id(&self) -> Option<&str> {

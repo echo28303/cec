@@ -7,9 +7,11 @@ compile_error!("cec-wallet-catalog currently supports Linux local filesystems on
 
 mod envelope;
 mod files;
+mod lineage;
 mod model;
 mod store;
 
+pub use lineage::{StagedCandidate, StagedResolution};
 pub use model::*;
 pub use store::{Catalog, ImportedSnapshot, LaterAccounts};
 

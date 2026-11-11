@@ -315,9 +315,7 @@ impl PortableCandidate {
         materials: Vec<MethodMaterial>,
         key: Zeroizing<[u8; 32]>,
     ) -> Result<Self> {
-        let payload = wire::decode_portable(body)?;
-        require(payload.recipient == plan.context_commitment())?;
-        drop(payload);
+        require(wire::portable_context(body)? == plan.context_commitment())?;
         let prepared = Self::prepare_methods(plan, materials)?;
         Self::seal_prepared(plan, body, prepared, key)
     }
@@ -358,7 +356,7 @@ impl PortableCandidate {
             prepared.context == plan.context_commitment()
                 && prepared.keys.len() == plan.slots.len(),
         )?;
-        require(wire::decode_portable(body)?.recipient == prepared.context)?;
+        require(wire::portable_context(body)? == prepared.context)?;
         let context = plan.encode();
         let content = tagged(b"CEC-S05-CONTENT-v1\0", body);
         let mut header = MAGIC.to_vec();
@@ -386,6 +384,9 @@ impl PortableCandidate {
     }
     pub(crate) fn as_bytes(&self) -> &[u8] {
         &self.bytes
+    }
+    pub(crate) fn into_bytes(self) -> Zeroizing<Vec<u8>> {
+        self.bytes
     }
     pub(crate) fn from_retained(plan: &PortablePlan, bytes: &[u8]) -> Result<Self> {
         let parsed = parse(bytes)?;
@@ -468,7 +469,7 @@ fn open_body(
     unseal(&key_array, &p.plan.nonce, p.header, &mut body)?;
     require(
         tagged(b"CEC-S05-CONTENT-v1\0", &body) == p.content
-            && wire::decode_portable(&body)?.recipient == p.plan.context_commitment(),
+            && wire::portable_context(&body)? == p.plan.context_commitment(),
     )?;
     Ok(body)
 }
@@ -479,11 +480,19 @@ pub struct InactiveImport {
     package_id: [u8; 32],
 }
 impl InactiveImport {
+    /// Consumed only by the native protected-master adoption boundary. No public
+    /// imported value can turn captured metadata into a writable Catalog.
+    pub(crate) fn into_validated_master(self) -> Result<super::ValidatedMasterMaterial> {
+        super::ValidatedMasterMaterial::from_package(self.package)
+    }
     pub fn summary(&self) -> &RecoveryPreview {
         self.package.summary()
     }
     pub fn captured_accounts(&self) -> &[Account] {
         self.package.snapshot.accounts()
+    }
+    pub fn captured_imports(&self) -> &[cec_wallet_catalog::ImportReceipt] {
+        self.package.snapshot.imports()
     }
     pub fn later_account_count(&self) -> Option<u64> {
         None
@@ -510,17 +519,59 @@ pub fn import_file(
     checker: &OfflineChecker,
 ) -> Result<InactiveImport> {
     let raw = files::read(path, MAX_CIPHERTEXT)?;
-    let body = open_body(&raw, plan, material)?;
+    let inactive = import_bytes(&raw, plan, material, intended, approval, checker, None)?;
+    files::resync(path, &raw)?;
+    Ok(inactive)
+}
+/// Explicit current-body import; original S05 import remains a v1-only route.
+/// Trusted helper pins are installation inputs, never supplied by the package.
+pub fn import_file_with_imports(
+    path: &Path,
+    plan: &PortablePlan,
+    material: MethodMaterial,
+    intended: &IntendedCapture,
+    approval: &RecoveryPreview,
+    checker: &OfflineChecker,
+    helpers: &cec_disclosure::account_view::PinnedHelpers,
+) -> Result<InactiveImport> {
+    let raw = files::read(path, MAX_CIPHERTEXT)?;
+    let inactive = import_bytes(
+        &raw,
+        plan,
+        material,
+        intended,
+        approval,
+        checker,
+        Some(helpers),
+    )?;
+    files::resync(path, &raw)?;
+    Ok(inactive)
+}
+
+// S07 opens these same checked inner bytes from its authenticated saved outer
+// file. Both direct and paired imports use the original inactive validators.
+pub(crate) fn import_bytes(
+    raw: &[u8],
+    plan: &PortablePlan,
+    material: MethodMaterial,
+    intended: &IntendedCapture,
+    approval: &RecoveryPreview,
+    checker: &OfflineChecker,
+    helpers: Option<&cec_disclosure::account_view::PinnedHelpers>,
+) -> Result<InactiveImport> {
+    let body = open_body(raw, plan, material)?;
     require(
         approval.recipient_commitment == plan.context_commitment()
             && approval.content_digest == digest(&body),
     )?;
-    let package = validate_portable(body, intended, checker)?;
+    let package = match helpers {
+        Some(helpers) => validate_portable_with_imports(body, intended, checker, helpers)?,
+        None => validate_portable(body, intended, checker)?,
+    };
     require(package.summary() == approval)?;
-    files::resync(path, &raw)?;
     Ok(InactiveImport {
         package,
-        ciphertext_digest: digest(&raw),
+        ciphertext_digest: digest(raw),
         package_id: plan.package_id,
     })
 }
@@ -641,6 +692,7 @@ mod tests {
             validate_portable(
                 body,
                 &IntendedCapture {
+                    current: None,
                     catalog: Expectation {
                         scope: cec_wallet_catalog::Scope {
                             wallet_id: [0; 32],

@@ -644,6 +644,11 @@ impl Node {
                     "cec-swaps-s05-local-network-authorization-v1"
                 } else if descriptor.swaps_s04_local() {
                     "cec-swaps-s04-local-network-authorization-v1"
+                } else if descriptor.dpos_s06_local()
+                    && permit.manifest()["schema_version"]
+                        == cec_core::pndr_wallet_s08_binding::AUTHORIZATION_SCHEMA
+                {
+                    cec_core::pndr_wallet_s08_binding::AUTHORIZATION_SCHEMA
                 } else if descriptor.dpos_s06_local() {
                     "cec-dpos-s06-local-network-authorization-v3"
                 } else if descriptor.nam_s12_local() {

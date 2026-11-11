@@ -40,6 +40,17 @@ pub use recovery::{RecoveryAction, RecoveryExportAction};
 #[path = "native_session_portable.rs"]
 mod portable;
 pub use portable::PortableRecoveryAction;
+#[path = "native_session_selected_spending.rs"]
+mod selected_spending;
+pub use selected_spending::SelectedSpendingAction;
+#[path = "native_session_exchange.rs"]
+mod exchange;
+#[path = "paired_exchange_selected.rs"]
+pub(crate) mod exchange_selected;
+pub use exchange::{
+    ExchangeCheckers, ExchangeExportAction, ExchangeImportAction, ExchangePayload, ExchangePreview,
+    ExchangeReceipt, ExchangeResult, ExchangeSource,
+};
 #[path = "native_session_repair.rs"]
 mod repair;
 #[cfg(all(test, feature = "pndr-local-network-candidate"))]
@@ -53,6 +64,18 @@ pub use secret_output::{
     AuditOutputAction, AuditOutputDescription, AuditOutputMode, ControlAction, DisclosureAction,
     FixedSnapshotAction, NativeSecretSink, SnapshotKeyHandle,
 };
+#[cfg(feature = "pndr-local-network-candidate")]
+#[path = "native_shared_host.rs"]
+mod shared_host;
+#[cfg(feature = "pndr-local-network-candidate")]
+#[path = "native_shared_writer.rs"]
+pub(crate) mod shared_writer;
+#[cfg(feature = "pndr-local-network-candidate")]
+pub use shared_host::{
+    SharedWriterCoordinator, SharedWriterEndpoint, SharedWriterHolder, SharedWriterRelationship,
+    SharedWriterRestore, SharedWriterRuntime,
+};
+
 use views::NativeViews;
 #[cfg(all(test, feature = "pndr-local-network-candidate"))]
 pub(crate) use views::verify_native_selected_views;
@@ -168,6 +191,8 @@ pub struct NativeWallet {
     pub(crate) authority: Arc<InteractiveAuthority>,
     pub(crate) selected: Option<SelectedOwner>,
     runtime: Option<OwnerRuntimeHandle>,
+    #[cfg(feature = "pndr-local-network-candidate")]
+    shared_writer: Option<shared_writer::SelectedUse>,
     pub(crate) configuration_generation: u64,
     pub(crate) views: NativeViews,
     protected: bool,
@@ -177,6 +202,7 @@ pub struct NativeWallet {
     hardware_cancelled: Arc<AtomicBool>,
     cleanup_failed: bool,
     method: Option<StagedMethod>,
+    exchange: exchange::ExchangeState,
 }
 impl NativeWallet {
     fn from_authenticated(
@@ -197,6 +223,17 @@ impl NativeWallet {
         authority
             .bind_configuration_check(configuration_check)
             .map_err(refused)?;
+        let exchange = exchange::ExchangeState::default();
+        let weak = Arc::downgrade(&exchange);
+        authority
+            .on_revoke(Arc::new(move || {
+                if let Some(exchange) = weak.upgrade() {
+                    if let Ok(mut live) = exchange.lock() {
+                        live.take();
+                    }
+                }
+            }))
+            .map_err(refused)?;
         let stamp = authority.authentication_stamp().map_err(refused)?;
         let session = authority.open_session_if(&stamp).map_err(refused)?;
         Ok((
@@ -206,6 +243,8 @@ impl NativeWallet {
                 authority,
                 selected,
                 runtime: None,
+                #[cfg(feature = "pndr-local-network-candidate")]
+                shared_writer: None,
                 configuration_generation: generation,
                 views: NativeViews::default(),
                 protected,
@@ -215,6 +254,7 @@ impl NativeWallet {
                 hardware_cancelled: Arc::new(AtomicBool::new(false)),
                 cleanup_failed: false,
                 method: None,
+                exchange,
             },
             session,
         ))
@@ -323,6 +363,9 @@ impl NativeWallet {
         SessionTimers::default()
     }
     pub fn interaction_status(&self) -> InteractionStatus {
+        let retained = self.selected.is_some() || self.runtime.is_some() || self.method.is_some();
+        #[cfg(feature = "pndr-local-network-candidate")]
+        let retained = retained || self.shared_writer.is_some();
         InteractionStatus {
             active: self.authority.active(),
             protection: if self.protected {
@@ -331,8 +374,7 @@ impl NativeWallet {
                 LocalProtection::Unprotected
             },
             cleanup_failed: self.cleanup_failed,
-            cleanup_pending: !self.authority.active()
-                && (self.selected.is_some() || self.runtime.is_some() || self.method.is_some()),
+            cleanup_pending: !self.authority.active() && retained,
         }
     }
     pub(crate) fn selected(&self, session: &Session) -> Result<&SelectedOwner> {
@@ -348,15 +390,42 @@ impl NativeWallet {
         if self.recovery_only {
             return Err(WalletError::RecoveryGuarded);
         }
-        let selected = self.selected(session)?;
+        let records = self.runtime_records(session)?;
+        #[cfg(feature = "pndr-local-network-candidate")]
+        let shared_state;
+        #[cfg(feature = "pndr-local-network-candidate")]
+        let state = if self.shared_writer.is_some() {
+            shared_state = records.root().join("runtime-client");
+            match std::fs::symlink_metadata(&shared_state) {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    crate::secret_store::create_private_dir(&shared_state)?;
+                }
+                Err(_) => return Err(WalletError::Io),
+                Ok(_) => crate::secret_store::private_dir(&shared_state)?,
+            }
+            shared_state.as_path()
+        } else {
+            state
+        };
         RuntimeClient::open_protected_managed(
             socket,
             state,
-            selected.records().clone(),
+            records.clone(),
             self.authority.clone(),
             session.clone(),
         )
         .map_err(refused)
+    }
+    fn runtime_records(
+        &self,
+        session: &Session,
+    ) -> Result<&crate::protected_records::SelectedRecordKey> {
+        self.authority.check_session(session).map_err(refused)?;
+        #[cfg(feature = "pndr-local-network-candidate")]
+        if let Some(shared) = &self.shared_writer {
+            return shared.records();
+        }
+        Ok(self.selected(session)?.records())
     }
     /// Called only for an explicit native Start. Recovered custody additionally
     /// requires its actual policy preview and fresh action authentication.
@@ -368,6 +437,10 @@ impl NativeWallet {
     ) -> Result<()> {
         if self.recovered || self.recovery_only || self.runtime.is_some() {
             return Err(WalletError::RecoveryGuarded);
+        }
+        #[cfg(feature = "pndr-local-network-candidate")]
+        if self.shared_writer.is_some() {
+            return self.start_shared(session, deadline);
         }
         self.start_selected(session, config, deadline)
     }
@@ -395,7 +468,7 @@ impl NativeWallet {
         session: &Session,
         command: &TypedRuntimeCommand,
     ) -> Result<ActionPreview> {
-        self.selected(session)?;
+        self.runtime_records(session)?;
         if classify(command) != ActionClass::Ordinary {
             return Err(WalletError::RecoveryGuarded);
         }
@@ -468,6 +541,10 @@ impl NativeWallet {
             .map(OwnerRuntimeHandle::stop)
             .transpose();
         self.selected = None;
+        #[cfg(feature = "pndr-local-network-candidate")]
+        {
+            self.shared_writer = None;
+        }
         match stopped {
             Ok(report) => {
                 self.cleanup_failed = report.as_ref().is_some_and(|r| r.terminal_error.is_some());

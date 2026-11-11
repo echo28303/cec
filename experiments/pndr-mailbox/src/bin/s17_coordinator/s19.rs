@@ -452,14 +452,15 @@ impl StartupPendingNative {
         work: &Path,
         capacity: w::Capacity,
     ) -> bool {
-        s12_same_pair_work(work)
+        (s12_same_pair_work(work) || s08_sender(work))
             && capacity == w::Capacity::DposI5LocalV1
             && self.serial > 1
             && self.serial <= w::S28Local::MAX_PUBLICATIONS as u64
             && !self.unsealed
             && !self.reconciled
             && self.statement.is_none()
-            && self.binding.command_kind == 2
+            && (self.binding.command_kind == 2
+                || s08_sender(work) && self.binding.command_kind == 1)
             && self.binding.parent != [0; 32]
             && self.binding.head != self.binding.parent
             && self.intent.is_empty()
@@ -630,7 +631,10 @@ impl StartupPendingNative {
         };
         let matches = (if self.binding.command_kind == 1 {
             current_nam_sender(work)
-                && pending_parent_matches(statement, &self.binding, &current.statement, pair_id)
+                && (pending_parent_matches(statement, &self.binding, &current.statement, pair_id)
+                    || s08_private_statement_parent_matches(
+                        work, statement, &self.binding, &current.statement, pair_id,
+                    ))
                 && statement.native.head != statement.native.parent
         } else {
             nam_history_pending_parent_matches(
@@ -880,7 +884,11 @@ fn current_nam_sender(work: &Path) -> bool {
             && ["p", "q", "r"]
                 .iter()
                 .any(|owner| work == root.join(owner).join("send"))
-    })
+    }) || s08_sender(work)
+}
+fn s08_sender(work: &Path) -> bool {
+    l::current_local_root(work)
+        .is_some_and(|root| l::is_wallet_s08_root(&root) && work == root.join("p/send"))
 }
 fn w03_imported_sender(work: &Path) -> bool {
     pndr_mailbox::pndr_s28_grant::WALLET_W03_S07_ROOTS
@@ -904,7 +912,7 @@ fn s12_history_parent_matches(
     parent: &w::Statement,
     pair: p::Id,
 ) -> bool {
-    s12_same_pair_work(work)
+    (s12_same_pair_work(work) || s08_sender(work))
         && parent.capacity == w::Capacity::DposI5LocalV1
         && matches!(parent.kind, w::PUBLISH | w::FENCE)
         && parent.pair == pair
@@ -915,6 +923,42 @@ fn s12_history_parent_matches(
         && binding.private_manifest != parent.native.private_manifest
         && (parent.kind != w::FENCE || parent.native.parent == parent.native.head)
 }
+fn s08_private_parent_matches(
+    work: &Path,
+    binding: &w::NativeBinding,
+    parent: &w::Statement,
+    pair: p::Id,
+) -> bool {
+    s08_sender(work)
+        && parent.capacity == w::Capacity::DposI5LocalV1
+        && matches!(parent.kind, w::PUBLISH | w::FENCE)
+        && parent.pair == pair
+        && binding.command_kind == 1
+        && binding.parent == parent.native.head
+        && binding.head != binding.parent
+        && binding.public_record == parent.native.public_record
+        && binding.private_manifest != parent.native.private_manifest
+        && (parent.kind != w::FENCE || parent.native.parent == parent.native.head)
+}
+fn s08_private_statement_parent_matches(
+    work: &Path,
+    statement: &w::Statement,
+    binding: &w::NativeBinding,
+    parent: &w::Statement,
+    pair: p::Id,
+) -> bool {
+    s08_private_parent_matches(work, binding, parent, pair)
+        && statement.capacity == parent.capacity
+        && statement.pair == pair
+        && statement.kind == w::PUBLISH
+        && statement.native == *binding
+        && (if parent.kind == w::FENCE {
+            parent.generation.checked_add(1) == Some(statement.generation)
+                && parent.next_session == statement.session
+        } else {
+            parent.generation == statement.generation && parent.session == statement.session
+        })
+}
 fn pre_statement_parent_matches(
     work: &Path,
     binding: &w::NativeBinding,
@@ -923,6 +967,7 @@ fn pre_statement_parent_matches(
 ) -> bool {
     bare_pending_parent_matches(binding, parent, pair)
         || s12_history_parent_matches(work, binding, parent, pair)
+        || s08_private_parent_matches(work, binding, parent, pair)
 }
 // A NAM history candidate may be retained as quarantined DATA on same-owner
 // startup. This does not authorize its public change: discovery can finish an
@@ -943,7 +988,8 @@ fn nam_history_pending_parent_matches(
                 .any(|owner| work == root.join(owner).join("send"))
     }) && parent.capacity == statement.capacity
         && statement.kind == w::PUBLISH
-        && (parent.kind == w::PUBLISH || s12_same_pair_work(work) && parent.kind == w::FENCE)
+        && (parent.kind == w::PUBLISH
+            || (s12_same_pair_work(work) || s08_sender(work)) && parent.kind == w::FENCE)
         && statement.native.command_kind == 2
         && statement.native == *binding
         && statement.pair == pair
@@ -1475,11 +1521,121 @@ fn i5_unsealed_parent_matches(
 fn load_startup_pending(driver: &Driver) -> Result<Option<StartupPendingNative>> {
     startup_pending_stage("LOAD_PENDING", || load_startup_pending_at(driver, false))
 }
+pub(super) fn require_no_pending_publication(driver: &Driver) -> Result<()> {
+    l::need(load_startup_pending(driver)?.is_none())
+}
+// S08 retains each signed decision under its operation, including its
+// authenticated predecessor. A singleton recovery directory cannot name it.
+fn s08_retained_fences(
+    sender: &Coordinator,
+) -> Result<Vec<(PathBuf, v::Transaction, v::Transaction)>> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    use w::device_fence::DeviceFenceRequest;
+    l::need(s08_sender(&sender.work))?;
+    let root = l::current_local_root(&sender.work).ok_or(Error::Denied)?;
+    let native = root.join("native");
+    pndr_mailbox::private_root(&native)?;
+    let mut file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
+        .open(native.join("s08-dispatch-key"))
+        .map_err(|_| Error::StorageUnavailable)?;
+    let metadata = file.metadata().map_err(|_| Error::StorageUnavailable)?;
+    l::need(
+        metadata.is_file()
+            && metadata.uid() == unsafe { libc::geteuid() }
+            && metadata.mode() & 0o7777 == 0o400
+            && metadata.nlink() == 1
+            && metadata.len() == 32,
+    )?;
+    let mut key = [0; 32];
+    file.read_exact(&mut key).map_err(|_| Error::StorageUnavailable)?;
+    l::need(file.read(&mut [0]).map_err(|_| Error::StorageUnavailable)? == 0 && key != [0; 32])?;
+    let mut history = Vec::new();
+    let mut count = 0;
+    for entry in std::fs::read_dir(&sender.work).map_err(|_| Error::StorageUnavailable)? {
+        let directory = entry.map_err(|_| Error::StorageUnavailable)?.path();
+        let Some(name) = directory.file_name().and_then(|name| name.to_str()) else {
+            return Err(Error::Denied);
+        };
+        if !name.starts_with("device-fence-") {
+            continue;
+        }
+        count += 1;
+        l::need(count <= sender.pair.capacity.max_transactions())?;
+        pndr_mailbox::private_root(&directory)?;
+        if !directory.join("committed").try_exists().map_err(|_| Error::StorageUnavailable)? {
+            continue;
+        }
+        let signed = l::read(&directory.join("request"), DeviceFenceRequest::SIGNED_BYTES)?;
+        let request = checked(DeviceFenceRequest::authenticate(&signed, key))?;
+        l::need(name == format!("device-fence-{}", hex_id(&request.operation)))?;
+        let transaction = |name| -> Result<v::Transaction> {
+            v::Transaction::parse(
+                &l::read(&directory.join(name), sender.pair.capacity.max_body())?,
+                &sender.pair,
+            )
+        };
+        let before = transaction("predecessor")?;
+        let fence = transaction("committed")?;
+        checked(request.check_transition(
+            &certificate(&sender.pair, &before)?,
+            &certificate(&sender.pair, &fence)?,
+        ))?;
+        history.push((directory, before, fence));
+    }
+    Ok(history)
+}
+
+fn s08_saved_fence_writers(sender: &Coordinator, proof: &w::Committed) -> Result<[j::Capability12; 2]> {
+    let mut selected = None;
+    for (directory, _, fence) in s08_retained_fences(sender)? {
+        if fence.statement != *proof.statement() {
+            continue;
+        }
+        let mut writers = Vec::new();
+        for domain in 0..2 {
+            let raw = l::read(&directory.join(format!("recovered-writer-{domain}")), j::CAP_LEN12)?;
+            let service = &sender.services[domain];
+            let writer = j::Capability12::parse(&raw, &service.enrollment.pin, &sender.m)?;
+            l::need(*writer.fields() == cap_fields(
+                &service.enrollment,
+                j::WRITER,
+                proof.statement().generation.checked_add(1).ok_or(Error::Invalid)?,
+                proof.statement().next_session,
+                proof.statement().next_grants[domain],
+            ))?;
+            writers.push(writer);
+        }
+        let writers: [j::Capability12; 2] = writers.try_into().map_err(|_| Error::Invalid)?;
+        l::need(selected.replace(writers).is_none())?;
+    }
+    selected.ok_or(Error::MissingObject)
+}
 fn pending_predecessor(
     driver: &Driver,
     binding: &w::NativeBinding,
     predecessor: &(w::Statement, Vec<u8>),
 ) -> Result<(w::Statement, Vec<u8>)> {
+    if s08_sender(&driver.sender.work) && matches!(binding.command_kind, 1 | 2) {
+        let mut history = s08_retained_fences(&driver.sender)?;
+        history.sort_by_key(|(_, _, fence)| fence.statement.generation);
+        let mut selected = predecessor.clone();
+        for (_, before, fence) in history {
+            if before.statement == selected.0
+                && before.encode()? == selected.1
+                && pre_statement_parent_matches(
+                    &driver.sender.work,
+                    binding,
+                    &fence.statement,
+                    checked(driver.sender.pair.identity())?,
+                )
+            {
+                selected = (fence.statement.clone(), fence.encode()?);
+            }
+        }
+        return Ok(selected);
+    }
     if s12_same_pair_work(&driver.sender.work) && binding.command_kind == 2 {
         let path = driver.sender.work.join("fence/committed");
         if path.try_exists().map_err(|_| Error::StorageUnavailable)? {
@@ -1850,6 +2006,12 @@ fn load_startup_pending_at(
                 &binding,
                 &parent,
                 checked(driver.sender.pair.identity())?,
+            ) || s08_private_statement_parent_matches(
+                &driver.sender.work,
+                &statement,
+                &binding,
+                &parent,
+                checked(driver.sender.pair.identity())?,
             ) || (!original_s30_binding
                 && (i5_sealed_pending_parent_matches(
                     &driver.sender.work,
@@ -1914,6 +2076,117 @@ fn load_startup_pending_at(
 #[cfg(test)]
 mod startup_pending_tests {
     use super::*;
+    #[test]
+    fn s08_fence_stage_layout_requires_the_complete_operation_record() -> Result<()> {
+        use std::os::unix::fs::DirBuilderExt;
+        let fixture = PreflightFixture::new()?;
+        let directory = fixture.0.join("device-fence");
+        std::fs::DirBuilder::new().mode(0o700).create(&directory)
+            .map_err(|_| Error::StorageUnavailable)?;
+        for name in s08_fence_file_names() {
+            fixture.write(&format!("device-fence/{name}"), b"synthetic layout only")?;
+        }
+        check_s08_fence_files(&directory)?;
+        fixture.write("device-fence/unbound-success", b"synthetic layout only")?;
+        assert!(check_s08_fence_files(&directory).is_err());
+        std::fs::remove_file(directory.join("unbound-success")).map_err(|_| Error::StorageUnavailable)?;
+        std::fs::remove_file(directory.join("request")).map_err(|_| Error::StorageUnavailable)?;
+        assert!(check_s08_fence_files(&directory).is_err());
+        Ok(())
+    }
+    #[test]
+    fn s08_retained_history_after_fence_keeps_exact_pre_statement_request() -> Result<()> {
+        let work = Path::new(pndr_mailbox::pndr_s28_grant::WALLET_W04_W05_S08_ROOT).join("p/send");
+        let (pair, fence) = signed_terminal_for(0, false, w::Capacity::DposI5LocalV1, true)?;
+        assert!(current_nam_sender(&work));
+        assert!(!s12_same_pair_work(&work));
+        let mut binding = fence.statement.native.clone();
+        binding.parent = binding.head;
+        binding.head = [90; 32];
+        binding.command_kind = 2;
+        binding.private_manifest = [91; 32];
+        binding.public_record = [92; 32];
+        let pending = StartupPendingNative {
+            serial: 47,
+            reconciled: false,
+            unsealed: false,
+            statement: None,
+            binding,
+            descriptor: b"retained-descriptor".to_vec(),
+            pre_statement: Some(PreStatementData {
+                stage: PreStatementStage::ParentBound,
+                sealed: Some([[93; 32], [94; 32]]),
+                preflight: None,
+            }),
+            intent: Vec::new(),
+            control: [0; 32],
+        };
+        pending.check_uncommitted_parent(&work, &pair, &fence)?;
+        pending.check_uncommitted_serial(46)?;
+        assert!(pending.permits_s12_pending_discovery(32, &[], &work, pair.capacity));
+        assert!(!pending.permits_s12_pending_discovery(33, &[], &work, pair.capacity));
+        let mut request = pending.binding.encode().to_vec();
+        l::blob(&mut request, &pending.descriptor)?;
+        request.extend(pending.binding.archive_length.to_be_bytes());
+        request.extend(b"retained-archive");
+        pending.check_request(&request)?;
+        *request.last_mut().ok_or(Error::Invalid)? ^= 1;
+        assert!(pending.check_request(&request).is_err());
+        let mut foreign = fence.statement.clone();
+        foreign.native.head = [95; 32];
+        foreign.native.parent = foreign.native.head;
+        let foreign = signed_statement(&pair, foreign, 10, false)?;
+        assert!(pending.check_uncommitted_parent(&work, &pair, &foreign).is_err());
+        assert!(!current_nam_sender(
+            &Path::new(pndr_mailbox::pndr_s28_grant::WALLET_W04_W05_S08_ROOT).join("q/send")
+        ));
+        Ok(())
+    }
+    #[test]
+    fn s08_private_after_fence_keeps_public_record_and_exact_successor_epoch() -> Result<()> {
+        let work = Path::new(pndr_mailbox::pndr_s28_grant::WALLET_W04_W05_S08_ROOT).join("p/send");
+        let (pair, fence) = signed_terminal_for(0, false, w::Capacity::DposI5LocalV1, true)?;
+        let mut binding = fence.statement.native.clone();
+        binding.parent = binding.head;
+        binding.head = [90; 32];
+        binding.command_kind = 1;
+        binding.private_manifest = [91; 32];
+        let mut pending = StartupPendingNative {
+            serial: 47,
+            reconciled: false,
+            unsealed: false,
+            statement: None,
+            binding,
+            descriptor: b"retained-descriptor".to_vec(),
+            pre_statement: Some(PreStatementData {
+                stage: PreStatementStage::ParentBound,
+                sealed: Some([[93; 32], [94; 32]]),
+                preflight: None,
+            }),
+            intent: Vec::new(),
+            control: [0; 32],
+        };
+        pending.check_uncommitted_parent(&work, &pair, &fence)?;
+        assert!(pending.permits_s12_pending_discovery(32, &[], &work, pair.capacity));
+        let mut statement = fence.statement.clone();
+        statement.kind = w::PUBLISH;
+        statement.generation += 1;
+        statement.session = fence.statement.next_session;
+        statement.native = pending.binding.clone();
+        statement.next_session = [0; 32];
+        statement.next_grants = [[0; 32]; 2];
+        pending.statement = Some(statement);
+        pending.check_uncommitted_parent(&work, &pair, &fence)?;
+        pending.statement.as_mut().ok_or(Error::Invalid)?.generation -= 1;
+        assert!(pending.check_uncommitted_parent(&work, &pair, &fence).is_err());
+        pending.statement = None;
+        pending.binding.public_record[0] ^= 1;
+        assert!(pending.check_uncommitted_parent(&work, &pair, &fence).is_err());
+        pending.binding.public_record[0] ^= 1;
+        pending.binding.private_manifest = fence.statement.native.private_manifest;
+        assert!(pending.check_uncommitted_parent(&work, &pair, &fence).is_err());
+        Ok(())
+    }
     #[test]
     #[ignore = "stopped S12 pre-FENCE-successor retained DATA; read-only and no services"]
     fn s12_retained_fence_restart_preserves_candidate_and_old_writer_capture() -> Result<()> {
@@ -5704,6 +5977,7 @@ pub(super) fn discover_current_startup(
     if pending.is_none()
         && driver.sender.pair.capacity == w::Capacity::DposI5LocalV1
         && published_successor_restart_work(&driver.sender.work)
+        && !s08_sender(&driver.sender.work)
     {
         let current = driver.sender.current()?;
         certificate(&driver.sender.pair, &current)?;
@@ -6128,6 +6402,133 @@ pub(super) fn checked_i5_recovered_entries(
     )
 }
 
+fn s08_fence_file_names() -> std::collections::BTreeSet<String> {
+    let mut names = i5_fence_file_names();
+    for name in ["publication-request", "next-session", "next-grant-0", "next-grant-1"] {
+        names.remove(name);
+    }
+    names.extend(["request", "predecessor", "recovered-writer-0", "recovered-writer-1"].map(str::to_owned));
+    names
+}
+
+fn check_s08_fence_files(directory: &Path) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    pndr_mailbox::private_root(directory)?;
+    let expected = s08_fence_file_names();
+    let mut actual = std::collections::BTreeSet::new();
+    for entry in std::fs::read_dir(directory).map_err(|_| Error::StorageUnavailable)? {
+        let entry = entry.map_err(|_| Error::StorageUnavailable)?;
+        let name = entry.file_name().into_string().map_err(|_| Error::Denied)?;
+        let metadata = std::fs::symlink_metadata(entry.path()).map_err(|_| Error::StorageUnavailable)?;
+        l::need(
+            expected.contains(&name)
+                && actual.insert(name)
+                && metadata.is_file()
+                && metadata.uid() == unsafe { libc::geteuid() }
+                && metadata.mode() & 0o7777 == 0o600,
+        )?;
+    }
+    l::need(actual == expected)
+}
+
+/// Verify every retained S08 FENCE against its signed operation, the current
+/// installed writer and this call's authenticated physical catalog.
+pub(super) fn checked_s08_recovered_entries(
+    driver: &Driver,
+    prefix: &c::VerifiedCatalogPrefix,
+    domain: usize,
+) -> Result<std::collections::BTreeSet<String>> {
+    let sender = &driver.sender;
+    l::need(
+        s08_sender(&sender.work)
+            && domain < 2
+            && sender.s13.is_none()
+            && driver.startup_pending.is_none(),
+    )?;
+    let current = sender.current()?;
+    certificate(&sender.pair, &current)?;
+    let (generation, session) = if current.statement.kind == w::FENCE {
+        (current.statement.generation.checked_add(1).ok_or(Error::Invalid)?, current.statement.next_session)
+    } else {
+        (current.statement.generation, current.statement.session)
+    };
+    let now = sender.now()?;
+    let mut selected = false;
+    let mut accepted = std::collections::BTreeSet::new();
+    for (directory, _, fence) in s08_retained_fences(sender)? {
+        check_s08_fence_files(&directory)?;
+        let proof = certificate(&sender.pair, &fence)?;
+        let statement = proof.statement();
+        let epoch = statement.generation.checked_add(1).ok_or(Error::Invalid)?;
+        let installed = epoch == generation && statement.next_session == session;
+        l::need(!installed || !selected)?;
+        selected |= installed;
+        for index in 0..2 {
+            let raw = l::read(&directory.join(format!("recovered-writer-{index}")), j::CAP_LEN12)?;
+            let service = &sender.services[index];
+            let writer = j::Capability12::parse(&raw, &service.enrollment.pin, &sender.m)?;
+            l::need(*writer.fields() == cap_fields(
+                &service.enrollment, j::WRITER, epoch, statement.next_session, statement.next_grants[index],
+            ))?;
+            if installed {
+                l::need(service.writer.as_ref().is_some_and(|actual| actual.bytes() == writer.bytes()))?;
+            }
+        }
+        let scope = i5_bare_writer_scope(&sender.pair, &proof)?;
+        for name in [format!("recovered-writer-scope-{epoch}"), format!("writer-scope-{epoch}")] {
+            l::need(l::read(&sender.work.join(&name), 4096)?.as_slice() == scope)?;
+            accepted.insert(name);
+        }
+        l::need(l::read(&directory.join("statement"), sender.pair.capacity.max_statement())?.as_slice() == checked(statement.encode())?)?;
+        let intent = l::read(&directory.join("intent"), sender.pair.capacity.max_statement())?;
+        l::need(
+            checked(checked(w::Intent::parse_for_capacity(&intent, sender.pair.capacity))?.finish(statement.intents))? == *statement
+                && l::read(&directory.join("control-restored"), sender.pair.capacity.max_statement())?.as_slice() == intent.as_slice(),
+        )?;
+        check_staging_owner(driver, &directory, 4, &[&directory.join("intent"), &directory.join("control")])?;
+        check_staging_owner(driver, &directory, 5, &[&directory.join("control"), &directory.join("control-restored")])?;
+        let control = l::read(&directory.join("control"), control_bytes(sender.pair.capacity) as usize)?;
+        let member = decode_association(&statement.intents[domain])?;
+        let receipt = prefix.objects().iter().find(|receipt| a::Association::from_receipt(receipt) == member)
+            .ok_or(Error::MissingObject)?;
+        receipt.verify_bytes(&control, &sender.m)?;
+        l::need(
+            l::read(&directory.join(format!("receipt-{domain}-00")), p::RECEIPT_LEN)?.as_slice() == receipt.bytes()
+                && l::read(&directory.join(format!("request-{domain}-00")), 32)?.as_slice() == receipt.fields().put_request,
+        )?;
+        let raw = l::read(&directory.join(format!("protected-{domain}-0")), a::MAX_PROTECTED)?;
+        let protected = prefix.retained_sets().iter().find(|set| set.bytes() == raw.as_slice())
+            .ok_or(Error::MissingObject)?;
+        protected.current_at(now)?;
+        let fields = protected.fields();
+        let mut reference = [0; 64];
+        reference[..32].copy_from_slice(&fields.original_grant);
+        reference[32..].copy_from_slice(&fields.original_request);
+        let service = &sender.services[domain];
+        let expected = fields.expected_body(&service.enrollment.pin)?;
+        let time = l::read(&directory.join(format!("set-time-{domain}-0")), 8)?;
+        let mut planned = fields.clone();
+        planned.admitted_at = u64::from_be_bytes(time.as_slice().try_into().map_err(|_| Error::Invalid)?);
+        planned.recorded_at = planned.admitted_at;
+        planned.charge = a::cost(planned.units, planned.admitted_at, planned.until)?;
+        a::Protected::verify_request_timing(&raw, &service.enrollment.pin, &planned, now, &sender.m)?;
+        l::need(
+            fields.namespace == service.enrollment.namespace
+                && fields.account == service.enrollment.account
+                && fields.policy == service.enrollment.policy
+                && fields.members == [member]
+                && statement.closure[domain].sets.contains(&reference)
+                && l::read(&directory.join(format!("set-{domain}-0")), 32)?.as_slice() == fields.original_request
+                && l::read(&directory.join(format!("expected-{domain}-0")), a::MAX_PROTECTED)?.as_slice() == planned.expected_body(&service.enrollment.pin)?
+                && l::read(&directory.join(format!("expected-actual-{domain}-0")), a::MAX_PROTECTED)?.as_slice() == expected
+                && l::read(&directory.join(format!("protected-response-{domain}-0")), a::MAX_PROTECTED)?.as_slice() == raw.as_slice(),
+        )?;
+        accepted.insert(directory.file_name().and_then(|name| name.to_str()).ok_or(Error::Denied)?.to_owned());
+    }
+    l::need(selected)?;
+    Ok(accepted)
+}
+
 fn checked_published_restart_writers(
     work: &Path,
     pair: &w::Pair,
@@ -6172,6 +6573,9 @@ pub(super) fn saved_fence_writers(
     sender: &Coordinator,
     proof: &w::Committed,
 ) -> Result<[j::Capability12; 2]> {
+    if s08_sender(&sender.work) {
+        return s08_saved_fence_writers(sender, proof);
+    }
     l::need(
         s12_same_pair_work(&sender.work)
             && sender.s13.is_none()
@@ -6804,15 +7208,15 @@ pub(super) fn discover_s12_pending_current(driver: &mut Driver) -> Result<Vec<u8
     let current = driver.sender.current()?;
     let proof = certificate(&driver.sender.pair, &current)?;
     pending.check_uncommitted_parent(&driver.sender.work, &driver.sender.pair, &current)?;
-    l::need(
-        proof.statement().kind == w::FENCE
-            && l::read(
+    l::need(proof.statement().kind == w::FENCE)?;
+    if !s08_sender(&driver.sender.work) {
+        l::need(l::read(
                 &driver.sender.work.join("fence/committed"),
                 driver.sender.pair.capacity.max_body(),
             )?
             .as_slice()
-                == current.encode()?,
-    )?;
+                == current.encode()?)?;
+    }
     let expected = saved_fence_writers(&driver.sender, &proof)?;
     l::need(
         driver
