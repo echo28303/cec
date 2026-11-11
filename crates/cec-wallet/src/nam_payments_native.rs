@@ -704,6 +704,30 @@ fn swaps_s08_protected_claim_selection(root: &Path) -> Check<(Vec<u8>, Value)> {
             )?;
         }
     }
+    if handover_time {
+        let decision: Value = ck(
+            serde_json::from_slice(&read(
+                &root.join("protected-claim-handover-time-owner-decision.json"),
+                1 << 20,
+            )?),
+            "S08_UNUSED_HANDOVER_ALLOWANCE_DECISION",
+        )?;
+        need(
+            decision["explicit_allowance_approval"] == true
+                && decision["new_independent_user_reply"] == true
+                && decision["budget_seconds"] == 9000
+                && decision["action_seconds"] == 8400
+                && decision["cleanup_reserve_seconds"] == 600
+                && ["allowance_approval_quote", "allowance_approval_question"]
+                    .iter()
+                    .all(|field| {
+                        decision[*field]
+                            .as_str()
+                            .is_some_and(|v| !v.trim().is_empty())
+                    }),
+            "S08_UNUSED_HANDOVER_EXPLICIT_ALLOWANCE",
+        )?;
+    }
     Ok((raw, selected))
 }
 
@@ -8617,6 +8641,13 @@ fn native_ready_swaps_s08_selected_completion_parent(
             crate::pndr_owner_backend::claim_continuation::S08_PROTECTED_CLOCK_SCHEMA
         }
     };
+    let amendment = matches!(kind, SwapsS08CompletionParent::ProtectedCandidate)
+        && selection["handover_time_amendment"] == true;
+    let (action_seconds, budget_seconds): (u128, u128) = if amendment {
+        (8400, 9000)
+    } else {
+        (6600, 7200)
+    };
     let number = |name: &str| supplement[name].as_u64().map(u128::from);
     let (Some(start), Some(action), Some(deadline), Some(start_unix)) = (
         number("started_monotonic_ns"),
@@ -8768,15 +8799,15 @@ fn native_ready_swaps_s08_selected_completion_parent(
             std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
                 .is_ok_and(|actual| actual.trim() == boot)
         })
-        && supplement["budget_seconds"] == 7200
+        && supplement["budget_seconds"].as_u64().map(u128::from) == Some(budget_seconds)
         && supplement["cleanup_reserve_seconds"] == 600
         && supplement["maximum_height"] == 4096
         && supplement["monitor_max_height"] == 4095
         && supplement["max_ticks"] == 64
-        && start.checked_add(6_600_000_000_000) == Some(action)
-        && start.checked_add(7_200_000_000_000) == Some(deadline)
-        && start_unix.checked_add(6600) == number("action_deadline_unix")
-        && start_unix.checked_add(7200) == number("deadline_unix")
+        && start.checked_add(action_seconds * 1_000_000_000) == Some(action)
+        && start.checked_add(budget_seconds * 1_000_000_000) == Some(deadline)
+        && start_unix.checked_add(action_seconds) == number("action_deadline_unix")
+        && start_unix.checked_add(budget_seconds) == number("deadline_unix")
         && start <= now
         && now < end
         && end <= phase
@@ -9326,6 +9357,12 @@ fn s08_protected_release_clock_is_separate_and_preserves_protected_scope() {
     time_selection["handover_time_amendment"] = json!(true);
     time_selection["context"]["handover_time_amendment"] = json!(true);
     time["handover_time_amendment"] = json!(true);
+    time["budget_seconds"] = json!(9000);
+    time["action_deadline_monotonic_ns"] = json!((start + 8_400_000_000_000) as u64);
+    time["deadline_monotonic_ns"] = json!((start + 9_000_000_000_000) as u64);
+    time["action_deadline_unix"] = json!(9400);
+    time["deadline_unix"] = json!(10000);
+
     for (index, field) in [
         "previous_handover_selection_sha256",
         "previous_handover_clock_sha256",
@@ -9340,6 +9377,10 @@ fn s08_protected_release_clock_is_separate_and_preserves_protected_scope() {
         time[*field] = time_selection[*field].clone();
     }
     assert!(check(&time_selection, &time));
+    let mut historical_outer = time.clone();
+    historical_outer["handover_time_amendment"] = json!(false);
+    assert!(!check(&handover_selection, &historical_outer));
+
     assert!(!check(&time_selection, &handover));
     assert!(!check(&handover_selection, &time));
     for field in [

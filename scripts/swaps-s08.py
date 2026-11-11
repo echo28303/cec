@@ -2700,17 +2700,25 @@ def validate_retained_completion_supplement(value,now=None,unix=None,boot=None):
     return validate_bounded_retained_clock(value, selected, RETAINED_COMPLETION_SELECTION, 'cec-swaps-s08-retained-completion-local-supplement-v1', RETAINED_COMPLETION_JOINS, now, unix, boot)
 
 
+def bounded_retained_clock_seconds(selected, schema):
+    # Only the fixed UNUSED Handover time amendment has a larger outer clock.
+    # The native typed Claim grant retains its independent <=6600s interval.
+    amendment = schema == 'cec-swaps-s08-protected-claim-clock-v1' and selected.get('handover_time_amendment',False) is True
+    return (9000,8400) if amendment else (7200,6600)
+
+
 def validate_bounded_retained_clock(value, selected, selection_file, schema, joins, now, unix, boot):
     now=time.monotonic_ns() if now is None else now;unix=int(time.time()) if unix is None else unix
     boot=Path('/proc/sys/kernel/random/boot_id').read_text().strip() if boot is None else boot
+    budget,actions=bounded_retained_clock_seconds(selected,schema)
     need(value['schema']==schema and value['root']==str(ROOT)
          and value['restored_owner']==str(ROOT/'restored/bob') and value['scope']==selected['scope'] and value['mode']==selected['mode']
          and value['financial_slot']==4 and value['existing_unit4_slot_only'] is True and value['new_proofs_authorized']==value['new_financial_children_authorized']==0
          and value['selection_sha256']==sha(ROOT/selection_file) and all(value[key]==selected[key] for key in joins)
          and value['boot_id']==boot and all(type(value[key]) is int for key in ('started_monotonic_ns','action_deadline_monotonic_ns','deadline_monotonic_ns','start_unix','action_deadline_unix','deadline_unix'))
-         and value['budget_seconds']==7200 and value['cleanup_reserve_seconds']==600
-         and value['action_deadline_monotonic_ns']==value['started_monotonic_ns']+6600*10**9 and value['deadline_monotonic_ns']==value['started_monotonic_ns']+7200*10**9
-         and value['action_deadline_unix']==value['start_unix']+6600 and value['deadline_unix']==value['start_unix']+7200
+         and value['budget_seconds']==budget and value['cleanup_reserve_seconds']==600
+         and value['action_deadline_monotonic_ns']==value['started_monotonic_ns']+actions*10**9 and value['deadline_monotonic_ns']==value['started_monotonic_ns']+budget*10**9
+         and value['action_deadline_unix']==value['start_unix']+actions and value['deadline_unix']==value['start_unix']+budget
          and value['started_monotonic_ns']<=now<value['action_deadline_monotonic_ns'] and value['start_unix']<=unix<value['action_deadline_unix']
          and abs((now-value['started_monotonic_ns'])//10**9-(unix-value['start_unix']))<=2
          and value['expected']==selected['context']['expected'] and value['current_stopped_verification']==selected['context']['stopped']
@@ -2731,11 +2739,12 @@ def start_retained_completion(selected):
 
 
 def new_bounded_retained_clock(selected, selection_file, schema, joins):
+    budget,actions=bounded_retained_clock_seconds(selected,schema)
     started=time.monotonic_ns();unix=int(time.time())
     return dict(schema=schema,root=str(ROOT),restored_owner=str(ROOT/'restored/bob'),scope=selected['scope'],mode=selected['mode'],
         financial_slot=4,existing_unit4_slot_only=True,new_proofs_authorized=0,new_financial_children_authorized=0,selection_sha256=sha(ROOT/selection_file),
         **{key:selected[key] for key in joins},boot_id=Path('/proc/sys/kernel/random/boot_id').read_text().strip(),started_monotonic_ns=started,start_unix=unix,
-        action_deadline_monotonic_ns=started+6600*10**9,deadline_monotonic_ns=started+7200*10**9,action_deadline_unix=unix+6600,deadline_unix=unix+7200,budget_seconds=7200,cleanup_reserve_seconds=600,
+        action_deadline_monotonic_ns=started+actions*10**9,deadline_monotonic_ns=started+budget*10**9,action_deadline_unix=unix+actions,deadline_unix=unix+budget,budget_seconds=budget,cleanup_reserve_seconds=600,
         expected=selected['context']['expected'],current_stopped_verification=selected['context']['stopped'],original_ticks=3,effective_ticks=4,max_ticks=64,maximum_height=4096,monitor_max_height=4095)
 
 
@@ -2839,10 +2848,27 @@ def protected_readiness_startup_stopped(selected):
     return receipt
 
 
-def preopen_protected_readiness_nodes(run, stopped, action_deadline_ns, preopen_seconds=READINESS_PREOPEN_SECONDS):
+def protected_handover_preopen_deadlines(action_deadline_ns, now=None):
+    now=time.monotonic_ns() if now is None else now
+    need(type(action_deadline_ns) is int and type(now) is int, 'S08_HANDOVER_PREOPEN_ABSOLUTE_CLOCK')
+    adoption_deadline=action_deadline_ns-6300*10**9
+    preopen_deadline=min(now+1800*10**9,adoption_deadline-300*10**9)
+    need(now < preopen_deadline, 'S08_HANDOVER_PREOPEN_FULL_PHASE_AND_POST_NODE_RESERVE')
+    return preopen_deadline,adoption_deadline
+
+
+def preopen_protected_readiness_nodes(run, stopped, action_deadline_ns, preopen_seconds=READINESS_PREOPEN_SECONDS, preopen_deadline_ns=None):
     """Let the original four nodes reopen before the unchanged engine start."""
-    need(preopen_seconds in (450,600,850,900), 'S08_PROTECTED_FIXED_PREOPEN_BUDGET')
-    deadline = min(action_deadline_ns, time.monotonic_ns()+preopen_seconds*10**9)
+    if preopen_deadline_ns is None:
+        need(preopen_seconds in (450,600,850), 'S08_PROTECTED_FIXED_PREOPEN_BUDGET')
+        deadline = min(action_deadline_ns,time.monotonic_ns()+preopen_seconds*10**9)
+    else:
+        need(protected_handover_time_selected() and preopen_seconds == READINESS_PREOPEN_SECONDS
+             and type(preopen_deadline_ns) is int and time.monotonic_ns() < preopen_deadline_ns
+             and preopen_deadline_ns <= action_deadline_ns-(6300+300)*10**9
+             and preopen_deadline_ns <= time.monotonic_ns()+1800*10**9,
+             'S08_HANDOVER_PREOPEN_DERIVED_ABSOLUTE_RESERVE')
+        deadline=preopen_deadline_ns
     with run.lock():
         need(time.monotonic_ns() < deadline, 'S08_READINESS_STARTUP_PREOPEN_DEADLINE')
         run.require_reference_signing()
@@ -3094,18 +3120,21 @@ def protected_handover_time_forecast(previous, startup_seconds, query_seconds, a
     first_success = query_seconds+actor_open_seconds+residual
     need(previous['estimate_basis'] == 'FIRST_SUCCESSFUL_WRITE_PATH_NOT_UPPER_BOUND'
          and previous['optimization_savings_credited_seconds'] == 0
-         and 0 < startup_seconds < 1150 and query_seconds > 0 and actor_open_seconds > 0
+         and 0 < startup_seconds < 1300 and query_seconds > 0 and actor_open_seconds > 0
          and 0 < first_success < 6300 and 0 < residual < 4700
          and query_seconds+actor_open_seconds+4700 < 6300,
          'S08_HANDOVER_TIME_ALL_STAGE_COSTS_FIT_WITHOUT_PROJECTED_SAVINGS')
-    return dict(previous,action_seconds=6300,cleanup_seconds=600,service_startup_seconds=1150,preopen_seconds=900,
+    return dict(previous,action_seconds=6300,cleanup_seconds=600,service_startup_seconds=1300,
+                preopen_max_seconds=1800,post_node_startup_reserve_seconds=300,
                 before_continue_action_seconds=4700,named_remaining_reserves=named_reserves,measured_startup_seconds=startup_seconds,
                 measured_query_seconds=query_seconds,measured_actor_open_seconds=actor_open_seconds,
                 modeled_first_success_with_post_claim_seconds=first_success,
                 modeled_after_query_first_success_with_post_claim_seconds=residual,
                 audit_history_replay_margin_seconds=6300-first_success,after_query_margin_seconds=4700-residual,
                 optimization_savings_credited_seconds=0,finite_data_optimization_credit_seconds=0,
-                startup_includes='all postclock profile/preopen/adoption/history/provider/Core work before phase')
+                startup_includes='all postclock profile/preopen/adoption/history/provider/Core work before phase',
+                startup_growth_uncertainty='authenticated journal reopen367s@H2671,526.9s@H2987,811.66s@H3347; stoppedH3490',
+                startup_performance_credit_seconds=0)
 
 
 def protected_claim_handover_time_context():
@@ -3402,11 +3431,13 @@ def protected_claim_decision(readiness=False,release=False,execution=False,hando
          and decision['scope'] == PROTECTED_SCOPE and decision['mode'] == PROTECTED_MODE
          and decision['explicit_owner_approval'] is True
          and decision['authorization_basis'] == 'CONTINUING_COMPLETION_AUTHORITY'
-         and decision['new_independent_user_reply'] is False
+         and decision['new_independent_user_reply'] is handover_time
+         and (not handover_time or (decision.get('explicit_allowance_approval') is True
+              and all(isinstance(decision.get(key),str) and decision[key].strip() for key in ('allowance_approval_quote','allowance_approval_question'))))
          and all(decision[key] == prior[key] for key in ('user_authorization_quote', 'completion_quote', 'authorization_context_question'))
          and decision['financial_slot'] == 4 and decision['existing_unit4_slot_only'] is True
          and decision['new_proofs_authorized'] == decision['new_financial_children_authorized'] == 0
-         and (decision['budget_seconds'], decision['action_seconds'], decision['cleanup_reserve_seconds']) == (7200, 6600, 600)
+         and (decision['budget_seconds'], decision['action_seconds'], decision['cleanup_reserve_seconds']) == ((9000,8400,600) if handover_time else (7200,6600,600))
          and all(decision[key] == sha(ROOT/name) for key, name in lineage.items())
          and decision['expected_consumed_grant_digest_hex'] == original['expected_consumed_grant_digest_hex'],
          'S08_PROTECTED_EXACT_CONTINUING_OWNER_AUTHORITY')
@@ -3637,7 +3668,8 @@ def start_protected_claim(selected):
     joins = PROTECTED_HANDOVER_TIME_JOINS if handover_time else PROTECTED_HANDOVER_JOINS if handover else PROTECTED_RELEASE_EXECUTION_JOINS if execution else PROTECTED_RELEASE_JOINS if release else PROTECTED_READINESS_JOINS if readiness else PROTECTED_JOINS
     if handover_time:
         forecast = selected['context']['remaining_forecast']
-        need(forecast['action_seconds']+forecast['service_startup_seconds'] < 6600,
+        _,actions=bounded_retained_clock_seconds(selected,'cec-swaps-s08-protected-claim-clock-v1')
+        need(forecast['action_seconds']+forecast['service_startup_seconds'] < actions,
              'S08_HANDOVER_TIME_FORECAST_EXCEEDS_PROSPECTIVE_ACTION_BUDGET')
     value = new_bounded_retained_clock(selected, active_protected_selection_file(), 'cec-swaps-s08-protected-claim-clock-v1', joins)
     if handover_time:
@@ -3705,7 +3737,24 @@ def load_protected_claim_query(started_unix_ns, selected):
          and query['original_command_id'] == C1_COMMAND and query['native_command_hex'] == C1_NATIVE_COMMAND and query['trade_id_hex'] == C1_TRADE
          and all(query[key] == selected['context']['candidate_identity'][key] for key in PROTECTED_CANDIDATE),
          'S08_PROTECTED_EXACT_ORIGINAL_CANDIDATE_AND_CURRENT_CLOCK')
+    if handover_time:
+        require_protected_inner_clock(query['completion_authority'],read(ROOT/clock_file),sha(ROOT/clock_file))
     return query
+
+
+def require_protected_inner_clock(grant,clock,digest):
+    bounds=grant['bounds']
+    keys=('started_monotonic_ns','action_deadline_monotonic_ns')
+    need(grant['boot_id'] == clock['boot_id'] and bytes(grant['supplement']).hex() == digest
+         and all(type(grant[key]) is int for key in keys)
+         and all(type(bounds[key]) is int for key in ('start_unix','deadline_unix'))
+         and clock['started_monotonic_ns'] <= grant['started_monotonic_ns'] < grant['action_deadline_monotonic_ns'] <= clock['action_deadline_monotonic_ns']
+         and grant['action_deadline_monotonic_ns']-grant['started_monotonic_ns'] <= 6600*10**9
+         and clock['start_unix'] <= bounds['start_unix'] < bounds['deadline_unix'] <= clock['action_deadline_unix']
+         and bounds['deadline_unix']-bounds['start_unix'] <= 6600
+         and abs((grant['started_monotonic_ns']-clock['started_monotonic_ns'])//10**9-(bounds['start_unix']-clock['start_unix'])) <= 2
+         and abs((grant['action_deadline_monotonic_ns']-clock['started_monotonic_ns'])//10**9-(bounds['deadline_unix']-clock['start_unix'])) <= 2,
+         'S08_HANDOVER_TIME_TYPED_INNER_GRANT_SUBORDINATE_TO_OUTER_CLOCK')
 
 
 def require_retained_completion_env(env,profile=False):
@@ -6103,7 +6152,7 @@ class Journey(native.Journey):
         handover = bool(protected and self.protected_claim.get('handover_successor',False))
         release = bool(protected and self.protected_claim.get('release_successor',False))
         execution = bool(release and self.protected_claim.get('release_execution_successor',False))
-        startup_reserve = 1150 if handover else 850 if execution else READINESS_STARTUP_RESERVE_SECONDS if release or getattr(self,'readiness_startup_correction',None) else 350
+        startup_reserve = 1300 if handover_time else 1150 if handover else 850 if execution else READINESS_STARTUP_RESERVE_SECONDS if release or getattr(self,'readiness_startup_correction',None) else 350
         need(seconds==(6300 if handover_time else 5300 if release or handover else 3400 if protected else 2500) and before_effect in (0,450,900) and (action-time.monotonic_ns())/10**9>seconds+before_effect+(startup_reserve if startup else 0)
              and self.total_deadline_ns-action==600*10**9,'S08_POSTPROOF_COMPLETE_TAIL_AND_CLEANUP_HEADROOM')
         if not startup:
@@ -6197,8 +6246,12 @@ class Journey(native.Journey):
                             **{key:parent[key] for key in ('started_monotonic_ns','action_deadline_monotonic_ns','deadline_monotonic_ns')},
                             preopen_seconds=READINESS_PREOPEN_SECONDS, startup_reserve_seconds=READINESS_STARTUP_RESERVE_SECONDS,
                             financial_tail_seconds=3400, cleanup_reserve_seconds=600, checked_monotonic_ns=time.monotonic_ns()))
-                    adoption_deadline = min(self.capture.deadline_ns,time.monotonic_ns()+(1000 if handover else 750 if execution else 600)*10**9)
-                    nodes = preopen_protected_readiness_nodes(self.run,stopped,adoption_deadline,preopen_seconds=900 if handover_time else 850 if handover else 600 if execution else 450)
+                    if handover_time:
+                        preopen_deadline,adoption_deadline=protected_handover_preopen_deadlines(self.capture.deadline_ns)
+                        nodes=preopen_protected_readiness_nodes(self.run,stopped,self.capture.deadline_ns,preopen_deadline_ns=preopen_deadline)
+                    else:
+                        adoption_deadline=min(self.capture.deadline_ns,time.monotonic_ns()+(1000 if handover else 750 if execution else 600)*10**9)
+                        nodes=preopen_protected_readiness_nodes(self.run,stopped,adoption_deadline,preopen_seconds=850 if handover else 600 if execution else 450)
                     self.clock(resume=True)
                     self.lifecycle('s08-protected-readiness-startup-adopt','start',deadline_ns=adoption_deadline)
                     require_protected_readiness_adoption(self.run,stopped,nodes)

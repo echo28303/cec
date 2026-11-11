@@ -496,11 +496,7 @@ impl ProtectedS08 {
                 && clock["expected"]["command_id_hex"] == S08_COMMAND
                 && clock["expected"]["native_command_hex"] == S08_NATIVE
                 && clock["expected"]["trade_id_hex"] == S08_TRADE
-                && clock["boot_id"] == grant.boot_id
-                && clock["started_monotonic_ns"] == grant.started_monotonic_ns
-                && clock["action_deadline_monotonic_ns"] == grant.action_deadline_monotonic_ns
-                && clock["start_unix"] == grant.bounds.start_unix
-                && clock["action_deadline_unix"] == grant.bounds.deadline_unix,
+                && completion_clock_interval_matches(&clock, grant, self.handover_time),
         )?;
         Ok(clock)
     }
@@ -611,6 +607,99 @@ impl ProtectedS08 {
         Ok(())
     }
 }
+/// A longer fixture allowance cannot enlarge a Claim's generic 6600-second
+/// grant. Only the unused-Handover amendment may carry a contained interval.
+pub(crate) fn completion_clock_interval_matches(
+    clock: &serde_json::Value,
+    grant: &crate::swap_monitor::CompletionGrant,
+    subordinate: bool,
+) -> bool {
+    if !grant.valid() || clock["boot_id"].as_str() != Some(grant.boot_id.as_str()) {
+        return false;
+    }
+    if !subordinate {
+        return clock["started_monotonic_ns"].as_u64() == Some(grant.started_monotonic_ns)
+            && clock["action_deadline_monotonic_ns"].as_u64()
+                == Some(grant.action_deadline_monotonic_ns)
+            && clock["start_unix"].as_u64() == Some(grant.bounds.start_unix)
+            && clock["action_deadline_unix"].as_u64() == Some(grant.bounds.deadline_unix);
+    }
+    let (Some(start), Some(end), Some(total), Some(unix), Some(unix_end), Some(unix_total)) = (
+        clock["started_monotonic_ns"].as_u64(),
+        clock["action_deadline_monotonic_ns"].as_u64(),
+        clock["deadline_monotonic_ns"].as_u64(),
+        clock["start_unix"].as_u64(),
+        clock["action_deadline_unix"].as_u64(),
+        clock["deadline_unix"].as_u64(),
+    ) else {
+        return false;
+    };
+    let Some(delta_mono) = grant.started_monotonic_ns.checked_sub(start) else {
+        return false;
+    };
+    let Some(delta_unix) = grant
+        .bounds
+        .start_unix
+        .checked_sub(unix)
+        .and_then(|n| n.checked_mul(1_000_000_000))
+    else {
+        return false;
+    };
+    let paired_duration =
+        (grant.bounds.deadline_unix - grant.bounds.start_unix).checked_mul(1_000_000_000);
+    clock["handover_time_amendment"] == true
+        && clock["handover_successor"] == true
+        && clock["readiness_correction"] == false
+        && clock["release_successor"] == false
+        && clock["release_execution_successor"] == false
+        && clock["budget_seconds"] == 9000
+        && clock["cleanup_reserve_seconds"] == 600
+        && start.checked_add(8_400_000_000_000) == Some(end)
+        && start.checked_add(9_000_000_000_000) == Some(total)
+        && unix.checked_add(8400) == Some(unix_end)
+        && unix.checked_add(9000) == Some(unix_total)
+        && grant.action_deadline_monotonic_ns <= end
+        && grant.bounds.deadline_unix <= unix_end
+        && delta_mono.abs_diff(delta_unix) <= 1_000_000_000
+        && paired_duration == Some(grant.action_deadline_monotonic_ns - grant.started_monotonic_ns)
+}
+
+/// Only time DATA changes here. Installation still requires the existing live
+/// wallet/authority/stage guards and the original unused capability marker.
+pub(crate) fn stamp_unused_handover_inner_clock(
+    grant: &mut crate::swap_monitor::CompletionGrant,
+    outer: &serde_json::Value,
+    now_mono: u64,
+    now_unix: u64,
+) -> Result<()> {
+    let mono_end = outer["action_deadline_monotonic_ns"]
+        .as_u64()
+        .ok_or(WalletError::RecoveryGuarded)?;
+    let unix_end = outer["action_deadline_unix"]
+        .as_u64()
+        .ok_or(WalletError::RecoveryGuarded)?;
+    let mono_seconds = mono_end
+        .checked_sub(now_mono)
+        .ok_or(WalletError::RecoveryGuarded)?
+        / 1_000_000_000;
+    let unix_seconds = unix_end
+        .checked_sub(now_unix)
+        .ok_or(WalletError::RecoveryGuarded)?;
+    // Round down to a common whole-second interval; both real clocks stay
+    // inside the outer action deadline, including subsecond boundary cases.
+    let seconds = 6600u64.min(mono_seconds).min(unix_seconds);
+    require(seconds > 0)?;
+    grant.started_monotonic_ns = now_mono;
+    grant.action_deadline_monotonic_ns = now_mono
+        .checked_add(seconds * 1_000_000_000)
+        .ok_or(WalletError::RecoveryGuarded)?;
+    grant.bounds.start_unix = now_unix;
+    grant.bounds.deadline_unix = now_unix
+        .checked_add(seconds)
+        .ok_or(WalletError::RecoveryGuarded)?;
+    require(completion_clock_interval_matches(outer, grant, true))
+}
+
 fn protected_s08_used_path(pin: &Path, handover_time: bool) -> Result<std::path::PathBuf> {
     if handover_time {
         Ok(pin
@@ -1741,6 +1830,168 @@ mod tests {
         );
         assert_eq!(std::fs::read(&release).unwrap(), b"release");
         assert!(!amended_pin.with_extension("used").exists());
+        // Exercise the actual capability clock check, with a current inner
+        // Claim interval. This is timing DATA, not a wallet/proof capability.
+        let mono = monotonic_ns().unwrap();
+        let unix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let boot = std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
+            .unwrap()
+            .trim()
+            .to_owned();
+        let clock = serde_json::json!({"schema":S08_PROTECTED_CLOCK_SCHEMA,
+            "handover_time_amendment":true,"handover_successor":true,"readiness_correction":false,"release_successor":false,"release_execution_successor":false,
+            "budget_seconds":9000,"cleanup_reserve_seconds":600,"boot_id":boot,
+            "started_monotonic_ns":mono,"action_deadline_monotonic_ns":mono+8_400_000_000_000u64,"deadline_monotonic_ns":mono+9_000_000_000_000u64,
+            "start_unix":unix,"action_deadline_unix":unix+8400,"deadline_unix":unix+9000,
+            "expected":{"command_id_hex":S08_COMMAND,"native_command_hex":S08_NATIVE,"trade_id_hex":S08_TRADE}});
+        let mut grant = crate::swap_monitor::CompletionGrant {
+            c1_progress_digest: [1; 32],
+            c1_grant_digest: [2; 32],
+            request_digest: [3; 32],
+            intent_digest: [4; 32],
+            public_preimage_digest: [5; 32],
+            authority: crate::swap_monitor::RecoveredAuthority {
+                wallet: [6; 32],
+                pair: [7; 32],
+                generation: 2,
+                session: [8; 32],
+            },
+            supplement: [9; 32],
+            boot_id: boot,
+            started_monotonic_ns: mono,
+            action_deadline_monotonic_ns: mono + 6_600_000_000_000u64,
+            bounds: crate::swap_monitor::Bounds {
+                start_unix: unix,
+                deadline_unix: unix + 6600,
+                max_height: 4095,
+                max_ticks: 64,
+                poll_seconds: 1,
+                max_backoff_seconds: 1,
+            },
+        };
+        stamp_unused_handover_inner_clock(&mut grant, &clock, mono, unix).unwrap();
+        assert!(grant.valid());
+        assert_eq!(
+            grant.action_deadline_monotonic_ns - grant.started_monotonic_ns,
+            6_600_000_000_000
+        );
+        let mut later = grant.clone();
+        stamp_unused_handover_inner_clock(
+            &mut later,
+            &clock,
+            mono + 2_403_000_000_000,
+            unix + 2403,
+        )
+        .unwrap();
+        assert_eq!(later.bounds.deadline_unix - later.bounds.start_unix, 5997);
+        assert_eq!(later.action_deadline_monotonic_ns, mono + 8_400_000_000_000);
+        assert!(completion_clock_interval_matches(&clock, &later, true));
+        assert!(!completion_clock_interval_matches(&clock, &later, false));
+        let mut original_clock = clock.clone();
+        original_clock["started_monotonic_ns"] = serde_json::json!(grant.started_monotonic_ns);
+        original_clock["action_deadline_monotonic_ns"] =
+            serde_json::json!(grant.action_deadline_monotonic_ns);
+        original_clock["start_unix"] = serde_json::json!(grant.bounds.start_unix);
+        original_clock["action_deadline_unix"] = serde_json::json!(grant.bounds.deadline_unix);
+        assert!(completion_clock_interval_matches(
+            &original_clock,
+            &grant,
+            false
+        ));
+        for field in 0..5 {
+            let mut crossed = grant.clone();
+            match field {
+                0 => {
+                    crossed.started_monotonic_ns = mono - 1;
+                    crossed.bounds.start_unix = unix - 1;
+                }
+                1 => {
+                    crossed.started_monotonic_ns = mono + 2_000_000_000;
+                }
+                2 => {
+                    crossed.action_deadline_monotonic_ns += 1;
+                }
+                3 => {
+                    crossed.action_deadline_monotonic_ns += 1_000_000_000;
+                    crossed.bounds.deadline_unix += 1;
+                }
+                _ => {
+                    crossed.boot_id = "crossed".into();
+                }
+            }
+            assert!(!completion_clock_interval_matches(&clock, &crossed, true));
+            if field == 3 {
+                assert!(!crossed.valid());
+            } // Generic >6600 remains refused.
+        }
+        let mut outside = later.clone();
+        outside.action_deadline_monotonic_ns += 1_000_000_000;
+        outside.bounds.deadline_unix += 1;
+        assert!(!completion_clock_interval_matches(&clock, &outside, true));
+        assert!(
+            stamp_unused_handover_inner_clock(
+                &mut later,
+                &clock,
+                mono + 8_400_000_000_000,
+                unix + 8400
+            )
+            .is_err()
+        );
+        let raw = serde_json::to_vec(&clock).unwrap();
+        let clock_path = path.join("actual-inner-clock.json");
+        consume_marker(&clock_path, &raw).unwrap();
+        grant.supplement = full_id(&digest(&raw)).unwrap();
+        let clock_pin = PinnedFile {
+            path: clock_path,
+            sha256_hex: digest(&raw),
+        };
+        let mut checked = ProtectedS08 {
+            selected: ProtectedSelection {
+                schema: S08_PROTECTED_PIN_SCHEMA.into(),
+                clock: clock_pin.clone(),
+                query: clock_pin.clone(),
+            },
+            pin: clock_pin,
+            deadline: Instant::now() + Duration::from_secs(60),
+            used: false,
+            readiness: false,
+            release: false,
+            release_execution: false,
+            handover: true,
+            handover_time: true,
+        };
+        checked.check_clock(&grant).unwrap();
+        later.supplement = grant.supplement;
+        assert!(completion_clock_interval_matches(&clock, &later, true));
+        assert!(checked.check_clock(&later).is_err()); // Not started yet.
+        let mut expired = grant.clone();
+        expired.started_monotonic_ns = mono - 2_000_000_000;
+        expired.action_deadline_monotonic_ns = mono - 1_000_000_000;
+        expired.bounds.start_unix = unix - 2;
+        expired.bounds.deadline_unix = unix - 1;
+        assert!(expired.valid());
+        let mut old_start = clock.clone();
+        old_start["started_monotonic_ns"] = serde_json::json!(mono - 10_000_000_000);
+        old_start["action_deadline_monotonic_ns"] = serde_json::json!(mono + 8_390_000_000_000u64);
+        old_start["deadline_monotonic_ns"] = serde_json::json!(mono + 8_990_000_000_000u64);
+        old_start["start_unix"] = serde_json::json!(unix - 10);
+        old_start["action_deadline_unix"] = serde_json::json!(unix + 8390);
+        old_start["deadline_unix"] = serde_json::json!(unix + 8990);
+        let raw = serde_json::to_vec(&old_start).unwrap();
+        let expired_clock_path = path.join("expired-inner-clock.json");
+        consume_marker(&expired_clock_path, &raw).unwrap();
+        expired.supplement = full_id(&digest(&raw)).unwrap();
+        checked.selected.clock = PinnedFile {
+            path: expired_clock_path,
+            sha256_hex: digest(&raw),
+        };
+        assert!(completion_clock_interval_matches(
+            &old_start, &expired, true
+        ));
+        assert!(checked.check_clock(&expired).is_err()); // Expired, despite valid containment.
         let empty = path.join("empty-stderr");
         consume_marker(&empty, b"").unwrap();
         let pin = PinnedFile {

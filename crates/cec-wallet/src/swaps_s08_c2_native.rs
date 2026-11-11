@@ -2,6 +2,28 @@
 //! authenticated wallet/journal state supplies knowledge and financial authority.
 use super::*;
 
+/// Pair actual local wall/monotonic time. The provider clock remains an
+/// independently checked source for current service/policy eligibility.
+fn retained_inner_clock_now() -> Check<(u64, u64)> {
+    let unix = ck(
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH),
+        "S08_INNER_SYSTEM_CLOCK",
+    )?
+    .as_secs();
+    let mut mono: libc::timespec = unsafe { std::mem::zeroed() };
+    need(
+        unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut mono) } == 0
+            && mono.tv_sec >= 0
+            && mono.tv_nsec >= 0,
+        "S08_INNER_MONOTONIC_CLOCK",
+    )?;
+    let ns = ck(
+        u64::try_from(mono.tv_sec as u128 * 1_000_000_000 + mono.tv_nsec as u128),
+        "S08_INNER_CLOCK_SIZE",
+    )?;
+    Ok((ns, unix))
+}
+
 fn pending_original_query(
     response: &crate::runtime_ipc::RuntimeResponse,
     command: &str,
@@ -548,6 +570,10 @@ impl Run {
             completion.bounds.deadline_unix = supplement["action_deadline_unix"]
                 .as_u64()
                 .ok_or("S08_RETAINED_NEW_END_UNIX")?;
+            if handover_time {
+                let (mono, unix) = retained_inner_clock_now()?;
+                ck(crate::pndr_owner_backend::claim_continuation::stamp_unused_handover_inner_clock(&mut completion, &supplement, mono, unix), "S08_INNER_CONTAINED_INTERVAL")?;
+            }
             ck(
                 completion.check_retained_successor(previous),
                 "S08_RETAINED_SAME_PROVED_ORIGINAL_NEW_TIME",
@@ -652,6 +678,18 @@ impl Run {
                 ),
                 "S08_RETAINED_TIME_CURRENT_POLICIES",
             )?;
+            if handover_time {
+                let (mono, unix) = retained_inner_clock_now()?;
+                ck(crate::pndr_owner_backend::claim_continuation::stamp_unused_handover_inner_clock(&mut completion, &supplement, mono, unix), "S08_INNER_CONTAINED_INTERVAL")?;
+                ck(
+                    completion.check_retained_successor(previous),
+                    "S08_INNER_ACTUAL_PREDECESSOR",
+                )?;
+                report["completion_authority"] = ck(
+                    serde_json::to_value(&completion),
+                    "S08_INNER_ACTUAL_INSTALLED_GRANT",
+                )?;
+            }
             if let Some(previous) = previous_handover {
                 report["previous_handover_completion_digest_hex"] = json!(hex::encode(ck(
                     previous.digest(),
@@ -1051,7 +1089,12 @@ impl Run {
                     // Time-amendment prephase6300 includes query/open already completed here.
                     // Its late4700 covers the fully priced future4595; no DATA savings credit.
                     // Original RELEASE/HANDOVER keep their independently selected late4200 bound.
-                    need(deadline.saturating_duration_since(Instant::now()) >= Duration::from_secs(if protected_handover_time_selected(&self.root) { 4700 } else if protected_handover_selected(&self.root) || protected_release_selected(&self.root) { 4200 } else if protected { 3000 } else { 2500 }),
+                    let outer_remaining = deadline.saturating_duration_since(Instant::now());
+                    let remaining = if protected_handover_time_selected(&self.root) {
+                        outer_remaining.min(completion.local_remaining().ok_or("S08_RETAINED_INNER_EXPIRED")?)
+                            .min(Duration::from_secs(completion.bounds.deadline_unix.saturating_sub(ck(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH),"S08_RETAINED_WALL_CLOCK")?.as_secs())))
+                    } else { outer_remaining };
+                    need(remaining >= Duration::from_secs(if protected_handover_time_selected(&self.root) { 4700 } else if protected_handover_selected(&self.root) || protected_release_selected(&self.root) { 4200 } else if protected { 3000 } else { 2500 }),
                         "S08_RETAINED_FULL_TAIL_HEADROOM")?;
                     let request=ck(client.retain(TypedRuntimeCommand::Swap{operation:Swap::Continue{command_id:command.clone()}}),"S08_RETAINED_RETAIN_ORDINARY_CONTINUE")?;
                     let response=ck(client.deliver_once(&request),"S08_RETAINED_ORDINARY_CONTINUE")?;

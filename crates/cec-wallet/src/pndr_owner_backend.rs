@@ -4077,12 +4077,11 @@ impl PndrOwnerBackend {
         let trade = self.wallet.store.swap_trade(&row.trade)?;
         if digest != grant.supplement
             || value["schema"] != schema
-            || value["start_unix"].as_u64() != Some(grant.bounds.start_unix)
-            || value["action_deadline_unix"].as_u64() != Some(grant.bounds.deadline_unix)
-            || value["started_monotonic_ns"].as_u64() != Some(grant.started_monotonic_ns)
-            || value["action_deadline_monotonic_ns"].as_u64()
-                != Some(grant.action_deadline_monotonic_ns)
-            || value["boot_id"].as_str() != Some(grant.boot_id.as_str())
+            || !claim_continuation::completion_clock_interval_matches(
+                &value,
+                grant,
+                protected.is_some() && value["handover_time_amendment"] == true,
+            )
             || expected["trade_id_hex"].as_str() != Some(hex::encode(row.trade).as_str())
             || expected["command_id_hex"].as_str() != Some(hex::encode(row.policy.command).as_str())
             || expected["native_command_hex"].as_str()

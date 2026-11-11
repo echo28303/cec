@@ -80,6 +80,7 @@ class ProtectedReleaseTests(unittest.TestCase):
                 self.assertEqual(journey.selected_service_parent(),marker)
                 with self.assertRaises(RuntimeError):journey.start_protected_claim(selected)
                 with self.assertRaises(RuntimeError):journey.validate_protected_claim_clock(dict(marker,release_successor=False))
+                with self.assertRaises(RuntimeError):journey.validate_protected_claim_clock(dict(marker,budget_seconds=9000,action_deadline_monotonic_ns=marker['action_deadline_monotonic_ns']+1800*10**9,deadline_monotonic_ns=marker['deadline_monotonic_ns']+1800*10**9,action_deadline_unix=marker['action_deadline_unix']+1800,deadline_unix=marker['deadline_unix']+1800))
                 with self.assertRaises(RuntimeError):journey.validate_protected_claim_clock(marker,now=marker['action_deadline_monotonic_ns'])
                 bad = copy.deepcopy(selected)
                 bad['context']['candidate_identity']['proof_sha256'] = '99'*32
@@ -272,14 +273,14 @@ class ProtectedReleaseTests(unittest.TestCase):
             modeled_after_query_first_success_with_post_claim_seconds=3750.686889)
         forecast = journey.protected_handover_time_forecast(previous,1016.376247,1386.870831,193.434649)
         self.assertAlmostEqual(forecast['modeled_first_success_with_post_claim_seconds'],6174.832369)
-        self.assertEqual((forecast['action_seconds'],forecast['before_continue_action_seconds'],forecast['service_startup_seconds'],forecast['preopen_seconds']),(6300,4700,1150,900))
+        self.assertEqual((forecast['action_seconds'],forecast['before_continue_action_seconds'],forecast['service_startup_seconds'],forecast['preopen_max_seconds'],forecast['post_node_startup_reserve_seconds']),(6300,4700,1300,1800,300))
         self.assertAlmostEqual(forecast['audit_history_replay_margin_seconds'],125.167631)
         self.assertAlmostEqual(forecast['after_query_margin_seconds'],105.473111)
         self.assertEqual(forecast['named_remaining_reserves'],dict(recovered_dual_audit_seconds=300,history_reserve_seconds=120,signed_replay_seconds=300,contingency_seconds=123.84))
         self.assertEqual(forecast['finite_data_optimization_credit_seconds'],0)
         self.assertGreater(forecast['action_seconds']+forecast['service_startup_seconds'],6600)
         self.assertLess(forecast['measured_query_seconds']+forecast['measured_actor_open_seconds']+forecast['before_continue_action_seconds'],forecast['action_seconds'])
-        with self.assertRaises(RuntimeError):journey.protected_handover_time_forecast(previous,1150,1386.870831,193.434649)
+        with self.assertRaises(RuntimeError):journey.protected_handover_time_forecast(previous,1300,1386.870831,193.434649)
         with self.assertRaises(RuntimeError):journey.protected_handover_time_forecast(previous,1016.376247,1500,193.434649)
 
     def test_unused_handover_time_amendment_preserves_original_pin_and_sole_marker(self):
@@ -296,7 +297,9 @@ class ProtectedReleaseTests(unittest.TestCase):
             save(journey.PROTECTED_HANDOVER_SELECTION,previous)
             decision = dict(journey.read(root/journey.PROTECTED_HANDOVER_DECISION),
                 schema='cec-swaps-s08-protected-claim-handover-time-owner-decision-v1',handover_successor=True,
-                handover_time_amendment=True,release_successor=False,release_execution_successor=False,readiness_correction=False)
+                handover_time_amendment=True,release_successor=False,release_execution_successor=False,readiness_correction=False,
+                explicit_allowance_approval=True,new_independent_user_reply=True,allowance_approval_quote='Yes',
+                allowance_approval_question='Approve one9000total/8400action/600cleanup time allowance?',budget_seconds=9000,action_seconds=8400)
             decision.update({key:journey.sha(root/name) for key,name in journey.PROTECTED_HANDOVER_TIME_LINEAGE.items()})
             save(journey.PROTECTED_HANDOVER_TIME_DECISION,decision)
             files = dict(previous['context']['retained_files'])
@@ -307,7 +310,7 @@ class ProtectedReleaseTests(unittest.TestCase):
             selected['roles'] = dict(previous['roles'],wallet_test=dict(path='/objects/time-sdk',sha256_hex='time-sdk'))
             selected['context'] = dict(previous['context'],handover_time_amendment=True,stopped=dict(native_records=312),
                 stopped_state_file=journey.PROTECTED_HANDOVER_TIME_STOPPED,retained_files=files,
-                remaining_forecast=dict(action_seconds=6300,cleanup_seconds=600,service_startup_seconds=1150,preopen_seconds=900,before_continue_action_seconds=4700))
+                remaining_forecast=dict(action_seconds=6300,cleanup_seconds=600,service_startup_seconds=1300,preopen_max_seconds=1800,post_node_startup_reserve_seconds=300,before_continue_action_seconds=4700))
             save(journey.PROTECTED_HANDOVER_TIME_SELECTION,selected)
             before = {name:(root/name).read_bytes() for name in journey.PROTECTED_HANDOVER_TIME_LINEAGE.values()}
             original = journey.protected_claim_selection
@@ -317,14 +320,15 @@ class ProtectedReleaseTests(unittest.TestCase):
             with mock.patch.object(journey,'ROOT',root),mock.patch.object(journey,'protected_claim_selection',side_effect=select),mock.patch.object(journey,'protected_claim_stopped',return_value=selected['context']['stopped']):
                 journey.protected_claim_selection(selected,handover=True,handover_time=True)
                 with self.assertRaisesRegex(RuntimeError,'HANDOVER_TIME_EXPLICIT_ACTION'):journey.Journey(unit4_completion=True,postproof=True,protected=True,handover=True)
-                with self.assertRaisesRegex(RuntimeError,'FORECAST_EXCEEDS_PROSPECTIVE_ACTION_BUDGET'):journey.start_protected_claim(selected)
-                self.assertFalse((root/journey.PROTECTED_HANDOVER_TIME_CLOCK).exists())
-                # Validate lineage independently of the refused planning gate,
-                # using only a temporary test record and the unchanged7200 format.
-                clock=journey.new_bounded_retained_clock(selected,journey.PROTECTED_HANDOVER_TIME_SELECTION,'cec-swaps-s08-protected-claim-clock-v1',journey.PROTECTED_HANDOVER_TIME_JOINS)
-                clock.update(handover_time_amendment=True,handover_successor=True,release_successor=False,release_execution_successor=False,readiness_correction=False)
-                save(journey.PROTECTED_HANDOVER_TIME_CLOCK,clock)
-                journey.validate_protected_claim_clock(clock)
+                save(journey.PROTECTED_HANDOVER_TIME_DECISION,dict(decision,new_independent_user_reply=False))
+                with self.assertRaises(RuntimeError):journey.protected_claim_decision(handover=True,handover_time=True)
+                save(journey.PROTECTED_HANDOVER_TIME_DECISION,dict(decision,allowance_approval_quote=''))
+                with self.assertRaises(RuntimeError):journey.protected_claim_decision(handover=True,handover_time=True)
+                save(journey.PROTECTED_HANDOVER_TIME_DECISION,decision)
+                clock=journey.start_protected_claim(selected)
+                self.assertEqual(clock['budget_seconds'],9000)
+                self.assertEqual(clock['action_deadline_monotonic_ns']-clock['started_monotonic_ns'],8400*10**9)
+                self.assertEqual(clock['deadline_monotonic_ns']-clock['started_monotonic_ns'],9000*10**9)
                 self.assertTrue(clock['handover_time_amendment'])
                 self.assertTrue(clock['handover_successor'])
                 for field in journey.PROTECTED_HANDOVER_TIME_JOINS:self.assertEqual(clock[field],selected[field])
@@ -341,7 +345,7 @@ class ProtectedReleaseTests(unittest.TestCase):
                 with self.assertRaises(RuntimeError):journey.require_protected_claim_env(dict(env,CEC_SWAPS_S08_PROTECTED_CLAIM_CLOCK=str(root/journey.PROTECTED_HANDOVER_CLOCK)))
                 actor=object.__new__(journey.Journey);actor.protected_claim=actor.postproof=selected;actor.total_deadline_ns=clock['deadline_monotonic_ns']
                 with mock.patch.object(journey,'validate_protected_claim_clock',return_value=(actor.total_deadline_ns,clock['action_deadline_monotonic_ns'])):
-                    for remaining,accepted in ((6600,False),(6550,False)):
+                    for remaining,accepted in ((7601,True),(7600,False)):
                         with mock.patch.object(journey.time,'monotonic_ns',return_value=clock['action_deadline_monotonic_ns']-remaining*10**9):
                             if accepted:actor.require_postproof_headroom(startup=True)
                             else:
@@ -350,6 +354,36 @@ class ProtectedReleaseTests(unittest.TestCase):
             self.assertFalse((root/journey.PREVIOUS_HANDOVER_USED).exists())
             self.assertFalse((root/journey.PROTECTED_HANDOVER_TIME_QUERY).exists())
             self.assertFalse((root/journey.PROTECTED_HANDOVER_TIME_PIN).exists())
+
+
+    def test_amendment_outer_clock_does_not_widen_the_inner_typed_grant(self):
+        schema='cec-swaps-s08-protected-claim-clock-v1'
+        self.assertEqual(journey.bounded_retained_clock_seconds(dict(handover_time_amendment=True),schema),(9000,8400))
+        self.assertEqual(journey.bounded_retained_clock_seconds(dict(handover_time_amendment=True),'cec-swaps-s08-retained-completion-local-supplement-v1'),(7200,6600))
+        self.assertEqual(journey.bounded_retained_clock_seconds({},schema),(7200,6600))
+        clock=dict(boot_id='sameboot',started_monotonic_ns=1000*10**9,action_deadline_monotonic_ns=9400*10**9,start_unix=100,action_deadline_unix=8500)
+        digest='11'*32
+        grant=dict(boot_id='sameboot',supplement=list(bytes.fromhex(digest)),started_monotonic_ns=2200*10**9,
+            action_deadline_monotonic_ns=8800*10**9,bounds=dict(start_unix=1300,deadline_unix=7900))
+        journey.require_protected_inner_clock(grant,clock,digest)
+        crossed=[]
+        crossed.append(dict(grant,action_deadline_monotonic_ns=9400*10**9,bounds=dict(start_unix=1300,deadline_unix=8500)))
+        crossed.append(dict(grant,started_monotonic_ns=999*10**9,bounds=dict(start_unix=99,deadline_unix=7900)))
+        crossed.append(dict(grant,action_deadline_monotonic_ns=9401*10**9,bounds=dict(start_unix=1300,deadline_unix=8501)))
+        crossed.append(dict(grant,boot_id='otherboot'))
+        crossed.append(dict(grant,bounds=dict(start_unix=1303,deadline_unix=7903)))
+        for value in crossed:
+            with self.subTest(value=value),self.assertRaises(RuntimeError):journey.require_protected_inner_clock(value,clock,digest)
+        with self.assertRaises(RuntimeError):journey.require_protected_inner_clock(grant,clock,'22'*32)
+
+
+    def test_amendment_preopen_reserves_the_phase_and_post_node_startup(self):
+        second=10**9
+        self.assertEqual(journey.protected_handover_preopen_deadlines(10000*second,1000*second),(2800*second,3700*second))
+        self.assertEqual(journey.protected_handover_preopen_deadlines(10000*second,2000*second),(3400*second,3700*second))
+        self.assertEqual(journey.protected_handover_preopen_deadlines(10000*second,3399*second),(3400*second,3700*second))
+        with self.assertRaises(RuntimeError):journey.protected_handover_preopen_deadlines(10000*second,3400*second)
+        with self.assertRaises(RuntimeError):journey.protected_handover_preopen_deadlines(10000*second,3500*second)
 
 
 if __name__ == '__main__':
