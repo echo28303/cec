@@ -283,7 +283,7 @@ func (g *guard) GetPubKey() (crypto.PubKey, error) {
 // check authenticates the signing identity; the H/R/S journal still fences
 // conflicting signed bytes. Other profiles retain the original exact index.
 func (g *guard) validVoteIndex(index int32) bool {
-	if g.genesisPopIntent != nil && g.genesisPopResult != nil && (g.genesisPopIntent.Schema == "cec-dpos-s05-p3-genesis-pop-v1" || g.genesisPopIntent.Schema == "cec-dpos-s05-p5-genesis-pop-v1" || g.genesisPopIntent.Schema == "cec-nam-s10-genesis-pop-v1" || g.genesisPopIntent.Schema == "cec-nam-s12-genesis-pop-v1" || g.genesisPopIntent.Schema == "cec-dpos-s06-genesis-pop-v1" || g.genesisPopIntent.Schema == "cec-swaps-s04-genesis-pop-v1" || g.genesisPopIntent.Schema == "cec-s07-h01-genesis-pop-v1" || g.genesisPopIntent.Schema == "cec-swaps-s05-genesis-pop-v1" || g.genesisPopIntent.Schema == "cec-swaps-s06-genesis-pop-v1") {
+	if g.genesisPopIntent != nil && g.genesisPopResult != nil && (g.genesisPopIntent.Schema == "cec-dpos-s05-p3-genesis-pop-v1" || g.genesisPopIntent.Schema == "cec-dpos-s05-p5-genesis-pop-v1" || g.genesisPopIntent.Schema == "cec-nam-s10-genesis-pop-v1" || g.genesisPopIntent.Schema == "cec-nam-s12-genesis-pop-v1" || g.genesisPopIntent.Schema == "cec-dpos-s06-genesis-pop-v1" || g.genesisPopIntent.Schema == "cec-swaps-s04-genesis-pop-v1" || g.genesisPopIntent.Schema == "cec-s07-h01-genesis-pop-v1" || g.genesisPopIntent.Schema == "cec-swaps-s05-genesis-pop-v1" || g.genesisPopIntent.Schema == "cec-swaps-s06-genesis-pop-v1" || g.genesisPopIntent.Schema == "cec-swaps-s08-genesis-pop-v1" || g.genesisPopIntent.Schema == "cec-swaps-s07-genesis-pop-v1") {
 		return index >= 0 && index < 4
 	}
 	return g.bound != nil && index == g.bound.ValidatorIndex

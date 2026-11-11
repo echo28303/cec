@@ -33,6 +33,52 @@ passed earlier-kit restore, guarded same-destination continuation, ordinary
 reopen and recovered-note spending with that healthy pair. S09's one-copy-loss
 result remains historical mechanism evidence at its original formats.
 
+## S08 funded-swap checkpoint
+
+[`swap_recovery`](src/swap_recovery.rs) composes the original software kit/card
+with one current trade, complete external encrypted journal/head/wrapping
+identity, the exact external signing factor, original selection provenance and
+the enrolled monitor policy. It uses the existing owner and external writer
+leases through saved-file validation. A selected trade label does not reduce
+the authority of its copied private key or native kit; capture refuses known
+uncovered shared-signer obligations. This route requires no new Catalog/root.
+
+Capture, inactive import and activation are separate operations. Capture checks
+independent intended identities, publishes an encrypted owner-private file
+without replacement, reopens it through authenticated EOF and rechecks its
+guarded sources. Its separate immutable receipt commits to the canonical
+contents, actual ciphertext, owner/trade/role, external sequence/head and native
+checkpoint. Retain and select that latest expectation independently before loss.
+Finding a receipt beside an old package does not establish freshness. Later
+signing invalidates current checkpoint coverage until another checked capture;
+rolling back every independent expectation cannot be detected by this format.
+
+Import authenticates bounded typed contents and the independently supplied
+receipt without opening an actor, contacting providers, signing or fencing.
+Explicit [`swap_recovery_activation`](src/swap_recovery_activation.rs) selects
+runtime capabilities independently, materializes the original kit, uses genuine
+native recovery/current FENCE and normal disk reopen, then rejoins the complete
+original external history. Relocation retains original approval, terms, C/N,
+signer, monetary policy, chain/deployment identities and all original attempts;
+it records a checked current runtime association rather than rewriting history.
+An incomplete installation stays guarded. Ordinary missing-history refusal
+continues outside this operation.
+
+Imported active records remain disclosure-uncertain. Missing current external
+history forbids dependent new external signing or reservation release; valid
+original native protective rights can still be established from authenticated
+native state and a genuinely observed matching public preimage. A native FENCE
+or filesystem lock does not revoke an external key copied to another device.
+The selected takeover stops the original owner and denies its private sources.
+Providers, native history and the checked Core/EVM service remain declared
+dependencies rather than client-package contents. Every original signed cutoff,
+fee ceiling and finite run/service bound remains in force.
+
+The S08 fixture uses its distinct strict four-validator profile, authenticated
+12-second blocks and five-block epochs. Its current selected journey and focused
+external components establish their own evidence; S04–S07 results below retain
+their historical scopes. Public activation and S09 remain separate.
+
 ## S04 original-kit swap recovery
 
 The implemented S04 route selects `SwapsS04HistorySourceV1`, schema

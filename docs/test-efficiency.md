@@ -82,6 +82,10 @@ Use the provider read-reuse implementation introduced by CEC commit [`9c89aef34c
 - A successful native admission followed by collector `NOT_READY` remains an uncertain original transaction. Reconcile it through the original query and retained continuation; preserve candidate bytes, locks and all consumed cuts. Any additional bounded continuation must explicitly bind the failed attempt and earlier allowances instead of resetting their deadlines or markers. A failed public export after confirmation remains observation-only work.
 
 
+- For Swap Claim recovery permits, validate the complete retained DATA on one immutable selected reader per check, using the existing selected-send audit scope. Authenticate the live selection/generation/context/wallet and current writer at both edges, recheck expiry after the traversal, and retain original/child/mode/unsigned/partial-frame checks. Never retain that reader or mutable authority across requests. Administrative recovery and separate service preflights remain independent. The effective reissued getter also reuses its child reader's original validation rather than performing the same original subtree twice; no elapsed saving is claimed without measurement. The common effective-record getter now owns that selected DATA scope, including reads used by post-consumption verification and monitor deadlines. Metadata presence derives from the same complete result, removing its separate reader adapter and repeated predecessor traversal. The full read-only monitor selector likewise shares one selected DATA reader across original/successor/completion/recovery projections; both scheduler deadline checks still perform their own fresh observation and retain their distinct failure and permit-consumption behavior. Standalone recovery projection, complete swap-owner audit and recovery-binding traversals also use finite selected scopes, retaining all orphan/dispatch/unsigned/partial-frame checks and deriving binding source_head from the captured selection. Keep scopes separate across history refresh, witness reconstruction and service admission. Existing stage timers identify projection, reconciliation, reservation, service and response work; remaining scalar response reads are not a demonstrated whole-workflow speedup. Historical/component fallbacks and previously readable expired, Proved, paused or revoked DATA retain their existing semantics; no permit is created.
+- The S08 Core executor retains bounded private stderr as chunks arrive, before the terminal response. Use those stage lines to diagnose a stalled preparation without attaching to an owned process merely to locate its phase. A partial log, Accepted Continue or absent outbox cannot establish zero worker jobs; preserve UNKNOWN until actual terminal or financial evidence resolves it. The separately authorized Unit4 continuation binds the latest consumed Unit3 grant and missing terminal evidence, and performs fresh writer-locked reconciliation inside its own single 7,200-second allowance before considering its one fixed new child. Earlier clocks and consumed rows remain retained; no new allowance follows automatically. A fixed append-only software correction after a normally stopped metadata-only failure may retry the still-unused Unit4 capability under the same original clock; bind the actual failed request/reply/actor and stopped inventory, and refuse any already-consumed Unit4 row.
+
+
 ## Privacy Coin ChatGPT project instruction
 
 The following concise text is suitable for the project's custom instructions.
@@ -222,3 +226,134 @@ fresh audits, authority, response limits and WAL requirements above still apply.
 Keep the 3300-second inner and 3600-second outer budgets; diagnose the first
 failed stage before any new attempt. A missed completion report after real
 reservation calls for reconciliation of that original, not another Confirm.
+
+### CEC-SWAPS S08 selected fixture
+
+S08 selects `SwapsS08Local`, with four validators, authenticated 12,000 ms blocks
+and five-block epochs, only at
+`/media/echo/WD4TB1/privacy_coin/cec_subagents/swaps-s01-source/.local/CEC-SWAPS/S08/r2`.
+The chosen replacement `r2` is the sole maintained S08 fixture root. The prior
+`r1` preparation failed before native services or funding because its generated
+Rust identity used the S07 domain while the Go guard correctly required S08.
+Retain its signed genesis, keys, failure records and never-reinitialize marker
+exactly as created; do not rebind, reset or copy that state into `r2`. The new
+fixture needs new identities and isolated native/Core state under its unchanged
+finite policy. No fallback or retry ladder is admitted.
+
+Its replacement destination is `restored/bob`. Its profile identity is
+`e6df6597b8fd4d34868f0cb7f3ea49d1a657bf1d8c052f9d3b80e3531c10b1fc`.
+S07 and earlier roots, private histories, allowances and build pins remain separate.
+
+Use the S08 plan/binding through `scripts/cec-lab`; it checks the exact fresh root,
+clock, committee, selected worker files and guard/observer pins before writer
+initialization. `__initialize_swaps_s08_writers <root>/native` binds only pristine
+original validator identities after canonical genesis and permit generation; it
+refuses existing writer databases. Reopen an initialized run through ordinary lab
+loading or the S08 wallet runtime; do not rerun writer initialization or regenerate
+genesis. The S08 observer record reuses the unchanged reviewed fixed-four Go
+observer executable; the S08 guard has its own reviewed source/binary candidate.
+
+S08 reuses the existing original-kit recovery/FENCE engine. Before device loss,
+kit checks read `saved-recovery`; after the authenticated loss marker, restoration
+reads only the inactive-import staging kit/card in `s08-import/native`, with check
+workspaces in `recovery-checks`. The selected package adapter checks recovered
+state while held and again after normal disk reopen. These path selectors supply
+data routing; they do not grant native signing or external-key authority.
+
+The S08 controller queries the pinned generator afresh with two Rayon workers
+under the existing 30-second limit, then passes that checked identity through the
+unchanged active-profile validation. The measured query took 19.700 seconds;
+one worker exhausted the same limit doing CPU work. Retain the held executable
+descriptor, before/after identity checks and exact cache binding; a historical
+query result is not a fresh profile check.
+
+Core and the restored owner share a private user/PID namespace so the unchanged
+Core executable/configuration/RPC verifier can inspect its declared service.
+Original Bob/Carol state and host process-root aliases remain hidden. The
+declared host coordinator is outside that PID namespace: only the exact S08
+`r2/q/c.sock` endpoint admits kernel peer PID zero, with matching UID and all
+pinned-parent/socket and authenticated native-authority checks retained.
+
+The two resident idle ticks measured 30.279 and 24.073 seconds. At the retained
+Core height, each made 913 CLI calls; unchanged tick two appended zero journal
+bytes. The adapter still scans from its anchor separately for public preimages
+and canonical attempts. Its two-second due interval is not a latency result or
+an incremental-scan claim. Revisit shared checked reads when larger history or
+production monitoring becomes an active requirement.
+
+Refresh the owned regtest Core service with its existing real-block helper
+immediately before the restored monitor tick. Recovery and startup can outlast
+the selected tip-age bound, and Core can briefly report initial block download
+after restart. Preserve the original freshness policy and wall clock. A first
+Deferred or Unknown reply must end the fixture through normal owner stop/report
+instead of waiting on status indefinitely. Retain its receipt and reconcile the
+original command before another tick; no financial uncertainty is released.
+
+The separately owner-authorized **S08-C1** continuation uses the same activated
+`r2/restored/bob` and original Claim. Finish offline code, affected builds, focused
+checks, review and artifact selection before `resume-c1` consumes its distinct
+7,200-second allowance. Its action deadline is at most start plus 6,600 seconds,
+with 600 reserved for cleanup; record boot, monotonic and Unix clocks before the
+first retained service restart. Bind the final 72-process stopped audit, not an
+older consumed 56/64-process correction. The selected supplement must reach the
+controller, elapsed observer, phases, native-ready handshake, Core executor and
+successor monitor grant. A controller timer alone cannot replace an old service
+parent. Keep frozen unaffected roles and the old parent/enrollment unchanged.
+
+Reconcile actual current recovered authority, original workflow/outbox, C/N and
+original fee note before issuance; reprice the complete Claim/onward/replay tail
+after startup and audits. Fresh committed native history and real Core blocks
+must satisfy the unchanged 300-second freshness checks. Preserve original
+64-tick usage, monitor/native height limits 4095/4096, service horizons and signed
+trade clocks. An explicit corrected retry uses the same remaining grant after
+normal owner stop and original-operation reconciliation, never a renewed clock,
+fresh root, repeated funding or repeated recovery campaign.
+
+The recovered publication epoch includes its enrolled primary verifier identity.
+C1 keeps that primary and selects a required current supplemental auditor through
+the existing dual-audit path; both inspect identical archive/context bytes and
+must agree. An execution correction retains the initial failed selection and
+same C1 clock. Its stopped-state hash is evidence of the original epoch file;
+ongoing checks pin immutable epoch fields while native anti-rollback checks own
+normal publication-floor advancement.
+
+An automatic admission can stop before its first proof. Reconcile the exact
+retained workflow/request and durable dispatch bit before an explicitly selected
+preproof Continue; absence from native history alone is insufficient. Keep
+ordinary Continue, protected-outbox and ESCAPE guards. The selected proof and
+release deadline comes from the successor action bounds while the immutable
+original policy retains its expired deadline. Also check the authenticated signed
+first-reveal deadline independently. A refused headroom gate ends through normal
+stop and preserves the request, original inputs and reservations.
+
+Capture label allocation treats plain `{label}.json` records as occupied alongside actor config, before/after and terminal reports. A repeated query appends a new attempt filename; immutable save must never overwrite the earlier authenticated query.
+
+An explicitly owner-approved S08 time-only completion allowance can use the still-unused Unit4 financial slot. Preserve every earlier clock and failed capture; bind the new start to the latest stopped reconciliation after offline checks and review. Route one current deadline consistently through controller/Core/native-ready and wallet effects. A time-only allowance creates no financial child and never makes a consumed Unit4 permit reusable.
+
+A normally stopped S08 signed outbox can use a fixed postproof execution selection under the same current clock. Reconcile the actual candidate, original locks/C/N/fee and consumed Unit4 record first; require absent initial protection before ordinary exact Continue enters retained protection. This path creates no proof permit or financial child and must report zero additional proof jobs. A 900-second unchanged operation projection is diagnostic evidence, not proof that synchronous preparation has stopped progressing. Inspect the existing streaming stages; preserve the absolute action/cleanup deadlines and diagnose an actually unchanged stage after 15 minutes.
+
+If that stopped path no longer fits, continuing owner authority requires a distinct prospective retained-candidate time selection and start after offline checks, review and stopped inventory. Preserve the 2,500-second financial tail plus measured startup/query/actor work. Freshly validate the signed outbox before installing its one fixed candidate-completion row; never reconstruct the proof or reuse the consumed Unit4 permit. Validate that row in one finite selected DATA scope with both live edges, while current policy/service/clock/C/N/lock checks remain at installation and effects. Expired, paused or settled DATA must stay readable for audit and snapshots without authorizing an effect.
+
+Ordinary Continue can outlive its 180-second IPC reply wait while the handler continues. Preserve its exact empty UNKNOWN/QUERY_COMMAND response, query the original command, then observe without repeating Continue; never label the lost reply Accepted. A fixed SDK-only execution correction after a normal zero-job stop retains the same clock and installed grant. Its pre-start forecast includes 350 seconds for services, 900 for the measured 705-second query/actor path plus margin, and the unchanged 2,500-second financial tail. Keep the actual final 2,500-second check immediately before Continue.
+
+An already protected S08 Claim requires a separate exact-original release selection. Check stopped signed history through the latest available successor, then reconcile the original outbox and durable protection under the current restored writer. An authenticated successor time row binds the earlier retained candidate row without rewriting it. The selected runtime consumes a one-use pin for that same Claim before it can refresh protection and release. Preserve the original proof, frames, fee input and transport UNKNOWN. Ordinary protected Continue still refuses.
+
+Budget the protected continuation from the observed release stages and the existing exact-payout tail. The original protected selection reserved 350 seconds for service startup, 3,400 seconds for reconciliation through final evidence, and 600 seconds for cleanup. The later fixed release correction reserves 700 seconds for startup and 5,300 seconds before reconciliation. After the measured query and actor opening have completed, require 4,200 seconds before Continue. Those stage-specific estimates retain the unopened payout tail and margin without crediting projected optimization savings. Check the remaining allowance at each boundary. Guarded submission needs the full I/O allowance after final write authorization even when both protection and NativeReady have completed. Keep that time inside the selected absolute deadline.
+
+At NativeReady, a read-only fee status call can return `BUSY` during a commit. Treat the exact response as a missing sample inside the existing poll deadline. Read all four current statuses before accepting readiness. Any observed authority change still invalidates the selected window. Reuse the bounded same-window samples around the handover, and execute each seal, upload, install and release once. A normally stopped protected S08 attempt that refused before the final write guard can use one fixed, separately authorized readiness correction after stopped signed replay. The correction links the original protected time row and used pin and keeps the exact candidate.
+
+Keep history catch-up before selecting the fresh handover window. Manifest and completion assembly validate genesis, signed reports and acknowledgements directly. The outer readiness export cost about 24.4 seconds. Removing it exposed a second export inherited from `swaps-s04.py::fee_assemble`, which still waited 16.67 seconds after manifest assembly. That handover took 32.904 seconds before the 38.987-second final authorization and again crossed the epoch boundary. The maintained regression now exercises the actual inherited handover, assembly and upload methods. Both post-window history calls are removed, with membership, reference, BUSY, current-authority and deadline checks preserved. The resulting approximately 55-second window-to-write interval remains a projection until native completion.
+
+The original 450-second ABCI preopen cap proved insufficient at H2987. Node startup replays all authenticated guard batches before binding ABCI. The fixed startup execution correction permits 600 seconds for that replay and reserves 850 seconds for startup, retaining the 5,300-second phase and 600-second cleanup forecasts. It selects a separate prospective clock only after the failed attempt stopped and all signed tips matched the retained replay. The release query, time row and one-use pin must still be absent. Reuse that unused release slot with the explicit execution selection and preserve the original clock, failure and signing records.
+
+After a consumed release attempt, the fixed handover successor links the actual release-row digest and retains its used pin. Its next prospective allowance reserves 1,150 seconds for startup, including an 850-second preopen cap at the larger retained height. The 5,300-second phase and 4,200-second post-query estimates use the measured first-successful-write path. They exclude only 369.716 seconds of timed failed prequeue rechecks from the previous three-refusal run, with no projected history-removal savings credited. These estimates include the unopened payout tail. The runtime checks remaining headroom at each stage. Further contention retries consume the same absolute allowance.
+
+A normally stopped Handover attempt that installed its time row but refused before ordinary Continue may use one fixed UNUSED Handover time amendment under continuing owner authority. Preserve the base row, original clock/query/pin and every failed capture. The amendment embeds and checks the actual predecessor and changes only completion time; the original `swap-s08-protected-claim-handover.used` remains the sole consumption marker. Install and consume refuse an existing marker. The old query supplies candidate identity evidence, while current stage, history, policy, service and authority checks remain at installation and effect boundaries. The proposed amendment requires a separate explicit approval of one 9,000-second allowance, recorded independently of the unchanged financial authorization quotes, followed by offline checks, review and current stopped inventory. Its 8,400-second action clock and 600-second cleanup reserve apply only to this fixed unused-time amendment; every historical clock retains its original 7,200/6,600-second bounds. The code and a proposed clock alone do not authorize the Claim.
+
+The unused-time amendment reserves 1,300 seconds for all startup work. Authenticated journal reopen grew from 367 seconds at H2671 to 526.9 at H2987 and 811.66 at H3347; the stopped tip is H3490. Treat that growth as forecast uncertainty with zero performance credit. The amendment derives its preopen deadline from the current action cutoff less the full 6,300-second phase and 300 seconds for post-node startup, with a 1,800-second maximum wait. Adoption must finish before action cutoff minus 6,300 seconds. Historical paths keep their fixed caps. Its 6,300-second prephase estimate includes the latest measured 1,386.871-second query and 193.435-second actor opening plus the 3,750.687-second first-success residual and unopened payout tail, 300 seconds for recovered dual audits, 120 for history, 300 for signed replay and 123.84 contingency. The 4,700-second late gate reserves that remaining path once query and opening have completed. The 7,600-second startup-plus-phase forecast fits the proposed 8,400-second action budget. Until the separate approval is actually recorded, preparation refuses. A fresh inner typed completion grant is minted after current checks for at most 6,600 seconds and must fit inside the selected outer clock; the original proof, financial slot and sole consumption marker remain unchanged. These first-success estimates have thin margins and can be exceeded. The forecast credits zero DATA-optimization or projected handover savings. Every gate remains subordinate to the selected action cutoff, with 8,400 seconds for this amendment, and a separate 600-second cleanup reserve; an overrun ends through normal stop.
+
+The finite reconciliation DATA observation replaces repeated scalar and ancestor reads with one selected read and a final identical-head check. Current policy, service, clock, lock and native-history checks remain outside that immutable DATA scope.
+
+Collect one protection snapshot in a selected immutable DATA read. Validate its outbox once, reuse the checked outputs for the frame checks, and check current selection at both edges. The snapshot still binds the same request, intent, candidate, frames, native selection and generation. The proof scheduler can skip network-only retained/protection phases when no proof is queued. The actual network preparation, handoff, result, ESCAPE and socket-write boundaries retain their current checks.
+
+The retained native writer reconstructs its authenticated journal before opening ABCI. At H2671 all four nodes reached the managed 300-second wait without opening their sockets. If that exact startup stops before engines, providers or the Claim actor, check the stopped process census and signed tip. A fixed controller correction can pre-open the original four tracked nodes under a 450-second cap and the existing action deadline, then let the frozen launcher adopt those same process identities for ordinary engine startup. Budget 700 seconds for startup, retain the 3,400-second tail forecast, and consume the correction once. Keep all original signer, profile and journal checks.

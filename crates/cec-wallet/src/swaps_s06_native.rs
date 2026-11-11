@@ -852,7 +852,7 @@ impl Run {
 
     /// Bind the actual spendable genesis commitments before signing terms. No
     /// note, setup payment or balance label can stand in for these originals.
-    fn s06_genesis_inputs(&self, target: u64) -> Check<Value> {
+    pub(super) fn s06_genesis_inputs(&self, target: u64) -> Check<Value> {
         let mut selected = serde_json::Map::new();
         for (index, name, expected) in [
             (0, "alice", vec![1000]),

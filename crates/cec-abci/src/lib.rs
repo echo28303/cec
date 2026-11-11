@@ -40,3 +40,9 @@ mod s07_h01_component_tests;
 mod s07_native_tests;
 #[cfg(test)]
 mod s07_terminal_tests;
+
+#[cfg(any(
+    feature = "local-fault-tests",
+    feature = "pndr-local-network-candidate"
+))]
+pub mod pndr_call_metrics;

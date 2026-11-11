@@ -12,6 +12,9 @@ pub struct LocalRpc {
     endpoint: SocketAddr,
 }
 impl LocalRpc {
+    pub fn endpoint(&self) -> SocketAddr {
+        self.endpoint
+    }
     /// Restores a retained local observer without network access. This confers
     /// no write authority; adapters must independently verify chain and genesis.
     pub fn retained(endpoint: SocketAddr) -> Result<Self, Error> {

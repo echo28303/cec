@@ -23,6 +23,28 @@ spec.loader.exec_module(controller)
 
 
 class ControllerChecks(unittest.TestCase):
+    def test_only_opted_in_read_only_fee_status_accepts_exact_busy(self):
+        busy = dict(ok=False, code='BUSY', data=None)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            token = root/'validators/v001/metrics-token'
+            token.parent.mkdir(parents=True)
+            token.write_text('fixture-token')
+            response = SimpleNamespace(read=lambda _bound:json.dumps(busy).encode())
+            from contextlib import nullcontext
+            fake = SimpleNamespace(native_directory=root,
+                capture=SimpleNamespace(deadline_ns=time.monotonic_ns()+10**9),
+                lab=SimpleNamespace(MAX_RESPONSE=1024,OPENER=SimpleNamespace(open=lambda *_a,**_k:nullcontext(response))),
+                fee_record=lambda *_a:None)
+            node = dict(operator_id='v001', api_address='127.0.0.1:1')
+            self.assertIsNone(controller.Journey.fee_control(fake,node,'status',allow_status_busy=True))
+            for kind, allow in (('status', False), ('transition', True)):
+                with self.assertRaisesRegex(RuntimeError, 'FEE_CURRENT_CONTROL_REFUSED'):
+                    controller.Journey.fee_control(fake,node,kind,allow_status_busy=allow)
+            busy['code'] = 'UNAVAILABLE'
+            with self.assertRaisesRegex(RuntimeError, 'FEE_CURRENT_CONTROL_REFUSED'):
+                controller.Journey.fee_control(fake,node,'status',allow_status_busy=True)
+
     def test_s12_pool_readback_checks_ceil_reserve_fractional_carry_and_actual_source(self):
         # Fixed arithmetic DATA, independently evaluated in integer quanta.
         # This checks the readback oracle; native finality is a separate run.

@@ -4,7 +4,7 @@ use crate::{local_rpc::LocalRpc, *};
 use cec_swap_core::{
     nam_intent::{ApprovedNativeIntent, native_intent},
     nam_terms::{self as nam, ExpectedTerms, NativeContext, SignedTerms},
-    store::EncryptedJournal,
+    store::{EncryptedJournal, JournalCheckpoint, PortableJournal},
 };
 use serde_json::{Value, json};
 use std::{
@@ -366,6 +366,14 @@ struct Recovery {
     possibly_exposed: bool,
     observed_secret: Option<ObservedPreimage>,
     funding: Option<Hash>,
+    #[serde(default)]
+    runtime: Option<RuntimeAssociation>,
+}
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RuntimeAssociation {
+    original_checkpoint: Hash,
+    endpoint: std::net::SocketAddr,
 }
 /// Actual public calldata provenance, retained even if the containing transaction
 /// reverted or its block was later removed. Knowledge is not payment completion.
@@ -412,6 +420,7 @@ pub struct LocalNamAdapter {
     terms: nam::Terms,
     external: Terms,
     journal: EncryptedJournal,
+    committed_payload: [u8; 32],
     recovery: Recovery,
 }
 impl LocalNamAdapter {
@@ -463,6 +472,7 @@ impl LocalNamAdapter {
             possibly_exposed: false,
             observed_secret: None,
             funding: None,
+            runtime: None,
         };
         let journal = EncryptedJournal::create(
             directory,
@@ -475,6 +485,9 @@ impl LocalNamAdapter {
             terms: signed.offer.terms.clone(),
             external,
             journal,
+            committed_payload: hash(
+                &serde_json::to_vec(&recovery).map_err(|_| cec_swap_core::Error::State)?,
+            ),
             recovery,
         })
     }
@@ -523,7 +536,134 @@ impl LocalNamAdapter {
         let external = selected.check(&signed.offer.terms)?;
         Self::check_signer(expected.role(), signer, &external)?;
         let (journal, bytes) = EncryptedJournal::open(directory, keyring)?;
+        let mut recovery: Recovery =
+            serde_json::from_slice(&bytes).map_err(|_| cec_swap_core::Error::State)?;
+        if recovery.version != 2
+            || recovery.terms != intent.terms
+            || recovery.selected != selected
+            || recovery.role != expected.role()
+            || recovery.signer != signer
+            || recovery.emergency_reserve != emergency_reserve
+            || recovery
+                .runtime
+                .as_ref()
+                .is_some_and(|r| r.endpoint != rpc.endpoint())
+        {
+            return Err(cec_swap_core::Error::Terms);
+        }
+        if journal.restored_checkpoint()?.is_some() {
+            recovery.possibly_exposed = true;
+        }
+        let adapter = Self {
+            rpc,
+            approval,
+            terms: signed.offer.terms.clone(),
+            external,
+            journal,
+            committed_payload: hash(&bytes),
+            recovery,
+        };
+        // Reopen is observation only. It never signs or sends a retained attempt.
+        Ok(adapter)
+    }
+    /// Public retained observation needs only the independently approved actor
+    /// address. No external signing factor is read or appointed by this API.
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_observer(
+        rpc: LocalRpc,
+        signed: &SignedTerms,
+        expected: &ExpectedTerms,
+        actual_native: &NativeContext,
+        selected: SelectedLocalPolicy,
+        emergency_reserve: u128,
+        directory: &Path,
+        keyring: &Path,
+    ) -> Result<Self> {
+        let external = selected.check(&signed.offer.terms)?;
+        let signer = match expected.role() {
+            nam::Role::NativeContributor => external.recipient,
+            nam::Role::ExternalContributor => external.funder,
+        };
+        Self::open_retained(
+            rpc,
+            signed,
+            expected,
+            actual_native,
+            selected,
+            signer,
+            emergency_reserve,
+            directory,
+            keyring,
+        )
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn validate_portable(
+        portable: &PortableJournal,
+        signed: &SignedTerms,
+        expected: &ExpectedTerms,
+        actual_native: &NativeContext,
+        original: &SelectedLocalPolicy,
+        emergency_reserve: u128,
+    ) -> Result<JournalCheckpoint> {
+        let intent = native_intent(&signed.offer.terms)?;
+        ApprovedNativeIntent::restore(signed, expected, actual_native, &intent)?;
+        let external = original.check(&signed.offer.terms)?;
+        let bytes = portable.latest_payload()?;
         let recovery: Recovery =
+            serde_json::from_slice(&bytes).map_err(|_| cec_swap_core::Error::State)?;
+        Self::check_signer(expected.role(), recovery.signer, &external)?;
+        if recovery.version != 2
+            || recovery.terms != intent.terms
+            || recovery.selected != *original
+            || recovery.role != expected.role()
+            || recovery.emergency_reserve != emergency_reserve
+        {
+            return Err(cec_swap_core::Error::Terms);
+        }
+        portable.checkpoint()
+    }
+    pub fn capture_history(&self) -> Result<PortableJournal> {
+        self.journal.capture_complete()
+    }
+    pub fn journal_checkpoint(&self) -> (u64, Hash) {
+        (self.journal.sequence(), self.journal.head())
+    }
+    pub fn require_recovery_checkpoint(&self, expected: &JournalCheckpoint) -> Result<()> {
+        self.journal.require_checkpoint(expected)?;
+        if self
+            .recovery
+            .runtime
+            .as_ref()
+            .map(|runtime| runtime.original_checkpoint)
+            != Some(expected.digest)
+        {
+            return Err(cec_swap_core::Error::Rollback);
+        }
+        Ok(())
+    }
+    /// The selected original economic/deployment identity never changes. Only
+    /// the independently chosen loopback service association is recorded anew.
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_relocated(
+        rpc: LocalRpc,
+        signed: &SignedTerms,
+        expected: &ExpectedTerms,
+        actual_native: &NativeContext,
+        selected: SelectedLocalPolicy,
+        signer: Address,
+        emergency_reserve: u128,
+        directory: &Path,
+        keyring: &Path,
+    ) -> Result<Self> {
+        let intent = native_intent(&signed.offer.terms)?;
+        let approval = ApprovedNativeIntent::restore(signed, expected, actual_native, &intent)?;
+        let external = selected.check(&signed.offer.terms)?;
+        Self::check_signer(expected.role(), signer, &external)?;
+        let (journal, bytes) = EncryptedJournal::open(directory, keyring)?;
+        let original_checkpoint = journal
+            .restored_checkpoint()?
+            .ok_or(cec_swap_core::Error::SigningHistory)?;
+        let mut recovery: Recovery =
             serde_json::from_slice(&bytes).map_err(|_| cec_swap_core::Error::State)?;
         if recovery.version != 2
             || recovery.terms != intent.terms
@@ -534,15 +674,23 @@ impl LocalNamAdapter {
         {
             return Err(cec_swap_core::Error::Terms);
         }
-        let adapter = Self {
+        let head = rpc.finalized().map_err(err)?;
+        Self::check_identity(&rpc, &selected, &head)?;
+        recovery.runtime = Some(RuntimeAssociation {
+            original_checkpoint,
+            endpoint: rpc.endpoint(),
+        });
+        recovery.possibly_exposed = true;
+        let mut adapter = Self {
             rpc,
             approval,
             terms: signed.offer.terms.clone(),
             external,
             journal,
+            committed_payload: hash(&bytes),
             recovery,
         };
-        // Reopen is observation only. It never signs or sends a retained attempt.
+        adapter.commit()?;
         Ok(adapter)
     }
     fn check_signer(role: nam::Role, signer: Address, t: &Terms) -> Result<()> {
@@ -557,10 +705,16 @@ impl LocalNamAdapter {
         Ok(())
     }
     fn commit(&mut self) -> Result<()> {
-        self.journal.append(
-            self.journal.sequence(),
-            &serde_json::to_vec(&self.recovery).map_err(|_| cec_swap_core::Error::State)?,
-        )
+        self.journal.check_current()?;
+        let payload =
+            serde_json::to_vec(&self.recovery).map_err(|_| cec_swap_core::Error::State)?;
+        let digest = hash(&payload);
+        if digest == self.committed_payload {
+            return Ok(());
+        }
+        self.journal.append(self.journal.sequence(), &payload)?;
+        self.committed_payload = digest;
+        Ok(())
     }
     fn call(&self, m: &str, p: Value) -> Result<Value> {
         self.rpc.call(m, p).map_err(err)

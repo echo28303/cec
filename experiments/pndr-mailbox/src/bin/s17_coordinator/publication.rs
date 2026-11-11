@@ -834,6 +834,8 @@ pub(super) fn successor_fence_work(work: &Path, capacity: w::Capacity) -> bool {
             .chain(l::PRIVATE_SWAPS_S04_ROOTS)
             .chain(l::PRIVATE_SWAPS_S05_ROOTS)
             .chain(l::PRIVATE_SWAPS_S06_ROOTS)
+            .chain(l::PRIVATE_SWAPS_S08_ROOTS)
+            .chain(l::PRIVATE_SWAPS_S07_ROOTS)
             .any(|root| work.as_os_str() == Path::new(root).join("q/send").as_os_str())
             || pndr_mailbox::pndr_s28_grant::WALLET_W03_S07_ROOTS
                 .into_iter()

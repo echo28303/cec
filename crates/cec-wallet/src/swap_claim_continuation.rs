@@ -1,4 +1,4 @@
-//! Independently selected exact original S05 Claim and bounded S06 Fund releases.
+//! Independently selected original S05/S08 Claim and bounded S06 Fund releases.
 //! Ordinary protected Continue stays guarded. No Begin, proof or replacement path.
 use super::*;
 use crate::pndr_owner_runtime::{OwnerRuntimeConfig, PinnedFile, ReleaseSettings};
@@ -274,13 +274,444 @@ struct Selection {
     failed_native_stop: Option<PinnedFile>,
     readiness_evidence: Option<ReadinessEvidence>,
 }
-pub(crate) struct OriginalContinuation {
+pub(crate) struct LegacyContinuation {
     scope: Scope,
     selected: Selection,
     pin: PinnedFile,
     deadline: Instant,
     used: bool,
 }
+pub(crate) const S08_PROTECTED_PIN: &str = "swap-s08-protected-claim-continuation.json";
+pub(crate) const S08_PROTECTED_CLOCK: &str = "s08-protected-claim-started.json";
+pub(crate) const S08_PROTECTED_QUERY: &str = "s08-protected-claim-query.json";
+pub(crate) const S08_HANDOVER_TIME_PIN: &str = "swap-s08-protected-claim-handover-time.json";
+pub(crate) const S08_HANDOVER_TIME_CLOCK: &str = "s08-protected-claim-handover-time-started.json";
+pub(crate) const S08_HANDOVER_TIME_QUERY: &str = "s08-protected-claim-handover-time-query.json";
+pub(crate) const S08_HANDOVER_PIN: &str = "swap-s08-protected-claim-handover.json";
+pub(crate) const S08_HANDOVER_CLOCK: &str = "s08-protected-claim-handover-started.json";
+pub(crate) const S08_HANDOVER_QUERY: &str = "s08-protected-claim-handover-query.json";
+pub(crate) const S08_RELEASE_PIN: &str = "swap-s08-protected-claim-release.json";
+pub(crate) const S08_RELEASE_EXECUTION_CLOCK: &str =
+    "s08-protected-claim-release-execution-started.json";
+pub(crate) const S08_RELEASE_CLOCK: &str = "s08-protected-claim-release-started.json";
+pub(crate) const S08_RELEASE_QUERY: &str = "s08-protected-claim-release-query.json";
+pub(crate) const S08_READINESS_PIN: &str = "swap-s08-protected-claim-readiness.json";
+pub(crate) const S08_READINESS_CLOCK: &str = "s08-protected-claim-readiness-started.json";
+pub(crate) const S08_READINESS_QUERY: &str = "s08-protected-claim-readiness-query.json";
+pub(crate) const S08_PROTECTED_CLOCK_SCHEMA: &str = "cec-swaps-s08-protected-claim-clock-v1";
+pub(crate) const S08_PROTECTED_PIN_SCHEMA: &str = "cec-swaps-s08-protected-claim-pin-v1";
+const S08_COMMAND: &str = "629d90668817ea2307fa1ed66ed5cc7f";
+const S08_NATIVE: &str = "e14a6bb9d98e0e9d4af56a6dfbf274f58b0ad4fc0cca55f7b4e6337c4e6942de";
+const S08_TRADE: &str = "ce89a486c7d35d60eac64a6d58022b333b443ed35a63939fda1205177789dd24";
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProtectedSelection {
+    schema: String,
+    clock: PinnedFile,
+    query: PinnedFile,
+}
+
+pub(crate) struct ProtectedS08 {
+    selected: ProtectedSelection,
+    pin: PinnedFile,
+    deadline: Instant,
+    used: bool,
+    readiness: bool,
+    release: bool,
+    release_execution: bool,
+    handover: bool,
+    handover_time: bool,
+}
+
+pub(crate) enum OriginalContinuation {
+    Legacy(LegacyContinuation),
+    ProtectedS08(ProtectedS08),
+}
+
+impl OriginalContinuation {
+    pub(crate) fn load(config: &OwnerRuntimeConfig) -> Result<Option<Self>> {
+        let owner = Path::new(cec_core::pndr_swaps_s08_binding::RESTORED_OWNER_ROOT);
+        if let Some(pin) = config.swap_claim_continuation.as_ref().filter(|pin| {
+            pin.path == owner.join(S08_PROTECTED_PIN)
+                || pin.path == owner.join(S08_READINESS_PIN)
+                || pin.path == owner.join(S08_RELEASE_PIN)
+                || pin.path == owner.join(S08_HANDOVER_PIN)
+                || pin.path == owner.join(S08_HANDOVER_TIME_PIN)
+        }) {
+            return ProtectedS08::load(config, owner, pin)
+                .map(|selected| Some(Self::ProtectedS08(selected)));
+        }
+        Ok(LegacyContinuation::load(config)?.map(Self::Legacy))
+    }
+
+    pub(crate) fn deadline(&self) -> Instant {
+        match self {
+            Self::Legacy(selected) => selected.deadline(),
+            Self::ProtectedS08(selected) => selected.deadline,
+        }
+    }
+
+    pub(crate) fn allows(&self, command: &TypedRuntimeCommand) -> bool {
+        match self {
+            Self::Legacy(selected) => selected.allows(command),
+            Self::ProtectedS08(_) => match command {
+                TypedRuntimeCommand::Status => true,
+                TypedRuntimeCommand::CommandStatus { command_id }
+                | TypedRuntimeCommand::ContactPayment {
+                    operation: crate::pndr_api::Command::Query { command_id },
+                }
+                | TypedRuntimeCommand::Swap {
+                    operation: crate::swap_owner::Command::Continue { command_id },
+                } => command_id == S08_COMMAND,
+                _ => false,
+            },
+        }
+    }
+
+    pub(crate) fn consume(
+        &mut self,
+        wallet: &mut WalletV2,
+        view: &mut VerifiedIncremental,
+        operation: &WorkflowOperation,
+        now: u64,
+    ) -> Result<()> {
+        match self {
+            Self::Legacy(selected) => selected.consume(wallet, view, operation, now),
+            Self::ProtectedS08(selected) => selected.consume(wallet, view, operation, now),
+        }
+    }
+
+    pub(crate) fn protected_s08_clock(
+        &self,
+        grant: &crate::swap_monitor::CompletionGrant,
+    ) -> Result<serde_json::Value> {
+        let Self::ProtectedS08(selected) = self else {
+            return Err(WalletError::RecoveryGuarded);
+        };
+        require(selected.used)?;
+        selected.check_clock(grant)
+    }
+}
+
+impl ProtectedS08 {
+    fn load(config: &OwnerRuntimeConfig, owner: &Path, pin: &PinnedFile) -> Result<Self> {
+        let root = Path::new(cec_core::pndr_swaps_s08_binding::RUN_ROOT);
+        let data = owner.join("restored/data");
+        let readiness = pin.path == owner.join(S08_READINESS_PIN);
+        let release = pin.path == owner.join(S08_RELEASE_PIN);
+        let handover_time = pin.path == owner.join(S08_HANDOVER_TIME_PIN);
+        let handover = handover_time || pin.path == owner.join(S08_HANDOVER_PIN);
+        require(
+            config.owner_root == owner
+                && config.wallet_directory == data
+                && config.restored_indexed_directory.as_ref() == Some(&data)
+                && config.keyring_directory == owner.join("restored/keyring")
+                && matches!(
+                    config.open_mode,
+                    crate::pndr_owner_runtime::OpenMode::Published
+                )
+                && local_release(&config.release)
+                && config.swap_fund_continuation.is_none(),
+        )?;
+        let selected: ProtectedSelection = serde_json::from_slice(
+            &pin.private_bytes(32768)
+                .map_err(|_| WalletError::Artifact)?,
+        )
+        .map_err(|_| WalletError::Artifact)?;
+        let release_execution =
+            release && selected.clock.path == root.join(S08_RELEASE_EXECUTION_CLOCK);
+        require(
+            selected.schema == S08_PROTECTED_PIN_SCHEMA
+                && selected.clock.path
+                    == root.join(if handover_time {
+                        S08_HANDOVER_TIME_CLOCK
+                    } else if handover {
+                        S08_HANDOVER_CLOCK
+                    } else if release_execution {
+                        S08_RELEASE_EXECUTION_CLOCK
+                    } else if release {
+                        S08_RELEASE_CLOCK
+                    } else if readiness {
+                        S08_READINESS_CLOCK
+                    } else {
+                        S08_PROTECTED_CLOCK
+                    })
+                && selected.query.path
+                    == root.join(if handover_time {
+                        S08_HANDOVER_TIME_QUERY
+                    } else if handover {
+                        S08_HANDOVER_QUERY
+                    } else if release {
+                        S08_RELEASE_QUERY
+                    } else if readiness {
+                        S08_READINESS_QUERY
+                    } else {
+                        S08_PROTECTED_QUERY
+                    }),
+        )?;
+        let clock = json(&selected.clock)?;
+        require(
+            (clock["release_execution_successor"] == true) == release_execution
+                && (clock["handover_successor"] == true) == handover
+                && (clock["handover_time_amendment"] == true) == handover_time,
+        )?;
+        let deadline = original_deadline(
+            clock["action_deadline_monotonic_ns"]
+                .as_u64()
+                .ok_or(WalletError::Artifact)?,
+            monotonic_ns()?,
+            Instant::now(),
+        )?;
+        Ok(Self {
+            selected,
+            pin: pin.clone(),
+            deadline,
+            used: false,
+            readiness,
+            release,
+            release_execution,
+            handover,
+            handover_time,
+        })
+    }
+
+    fn check_clock(
+        &self,
+        grant: &crate::swap_monitor::CompletionGrant,
+    ) -> Result<serde_json::Value> {
+        require(
+            Instant::now() < self.deadline
+                && grant.local_remaining().is_some()
+                && full_id(&self.selected.clock.sha256_hex)? == grant.supplement,
+        )?;
+        let clock = json(&self.selected.clock)?;
+        require(
+            clock["schema"] == S08_PROTECTED_CLOCK_SCHEMA
+                && (clock["readiness_correction"] == true) == self.readiness
+                && (clock["release_successor"] == true) == self.release
+                && (clock["release_execution_successor"] == true) == self.release_execution
+                && (clock["handover_successor"] == true) == self.handover
+                && (clock["handover_time_amendment"] == true) == self.handover_time
+                && clock["expected"]["command_id_hex"] == S08_COMMAND
+                && clock["expected"]["native_command_hex"] == S08_NATIVE
+                && clock["expected"]["trade_id_hex"] == S08_TRADE
+                && completion_clock_interval_matches(&clock, grant, self.handover_time),
+        )?;
+        Ok(clock)
+    }
+
+    fn consume(
+        &mut self,
+        wallet: &mut WalletV2,
+        view: &mut VerifiedIncremental,
+        operation: &WorkflowOperation,
+        now: u64,
+    ) -> Result<()> {
+        require(
+            !self.used
+                && view.network_descriptor().swaps_s08_local()
+                && hex::encode(operation.command) == S08_COMMAND
+                && hex::encode(operation.native_command) == S08_NATIVE,
+        )?;
+        let approval = operation.swap().ok_or(WalletError::RecoveryGuarded)?;
+        require(
+            approval.branch == 2 && approval.fee == 1 && hex::encode(approval.trade) == S08_TRADE,
+        )?;
+        let native = operation.native_command;
+        let (retained, completion) = if self.handover {
+            let selected = wallet
+                .store
+                .pndr_swap_protected_handover_completion(&native)?
+                .ok_or(WalletError::RecoveryGuarded)?;
+            require(selected.unused_time_predecessor.is_some() == self.handover_time)?;
+            (
+                wallet
+                    .store
+                    .check_protected_handover_current(&selected, view)?,
+                selected.completion,
+            )
+        } else if self.release {
+            let selected = wallet
+                .store
+                .pndr_swap_protected_release_completion(&native)?
+                .ok_or(WalletError::RecoveryGuarded)?;
+            (
+                wallet
+                    .store
+                    .check_protected_release_current(&selected, view)?,
+                selected.completion,
+            )
+        } else if self.readiness {
+            let selected = wallet
+                .store
+                .pndr_swap_protected_readiness_completion(&native)?
+                .ok_or(WalletError::RecoveryGuarded)?;
+            (
+                wallet
+                    .store
+                    .check_protected_readiness_current(&selected, view)?,
+                selected.completion,
+            )
+        } else {
+            let selected = wallet
+                .store
+                .pndr_swap_protected_candidate_completion(&native)?
+                .ok_or(WalletError::RecoveryGuarded)?;
+            (
+                wallet
+                    .store
+                    .check_protected_candidate_current(&selected, view)?,
+                selected.completion,
+            )
+        };
+        let clock = self.check_clock(&completion)?;
+        self.pin
+            .private_bytes(32768)
+            .map_err(|_| WalletError::Artifact)?;
+        let query = json(&self.selected.query)?;
+        require(
+            query["schema"] == "cec-swaps-s08-protected-claim-query-v1"
+                && (query["readiness_correction"] == true) == self.readiness
+                && (query["release_successor"] == true) == self.release
+                && (query["release_execution_successor"] == true) == self.release_execution
+                && (query["handover_successor"] == true) == self.handover
+                && (query["handover_time_amendment"] == true) == self.handover_time
+                && query["original_command_id"] == S08_COMMAND
+                && query["native_command_hex"] == S08_NATIVE
+                && query["trade_id_hex"] == S08_TRADE
+                && query["supplement_sha256"] == self.selected.clock.sha256_hex
+                && query["selection_sha256"] == clock["selection_sha256"]
+                && query["initial_protection"] == true
+                && query["signed_stage_verified"] == true
+                && query["retained_time_installed"] == true
+                && query["financial_command_issued"] == false
+                && query["transaction_id_hex"] == hex::encode(retained.transaction)
+                && query["candidate_sha256"] == hex::encode(retained.candidate_sha256)
+                && query["proof_sha256"] == hex::encode(retained.proof_sha256),
+        )?;
+        if self.handover_time {
+            let request = wallet
+                .store
+                .pndr_send_request(&native)?
+                .ok_or(WalletError::RecoveryGuarded)?;
+            wallet.pndr_check_saved_creation(&request, now)?;
+        }
+        // Current service authority remains checked at the actual protection
+        // effect edge. Consuming this slot never bypasses that fresh guard.
+        self.check_clock(&completion)?;
+        // A time sidecar renews only completion time, never the one-use slot.
+        let used = protected_s08_used_path(&self.pin.path, self.handover_time)?;
+        consume_marker(&used, self.pin.sha256_hex.as_bytes())?;
+        self.used = true;
+        Ok(())
+    }
+}
+/// A longer fixture allowance cannot enlarge a Claim's generic 6600-second
+/// grant. Only the unused-Handover amendment may carry a contained interval.
+pub(crate) fn completion_clock_interval_matches(
+    clock: &serde_json::Value,
+    grant: &crate::swap_monitor::CompletionGrant,
+    subordinate: bool,
+) -> bool {
+    if !grant.valid() || clock["boot_id"].as_str() != Some(grant.boot_id.as_str()) {
+        return false;
+    }
+    if !subordinate {
+        return clock["started_monotonic_ns"].as_u64() == Some(grant.started_monotonic_ns)
+            && clock["action_deadline_monotonic_ns"].as_u64()
+                == Some(grant.action_deadline_monotonic_ns)
+            && clock["start_unix"].as_u64() == Some(grant.bounds.start_unix)
+            && clock["action_deadline_unix"].as_u64() == Some(grant.bounds.deadline_unix);
+    }
+    let (Some(start), Some(end), Some(total), Some(unix), Some(unix_end), Some(unix_total)) = (
+        clock["started_monotonic_ns"].as_u64(),
+        clock["action_deadline_monotonic_ns"].as_u64(),
+        clock["deadline_monotonic_ns"].as_u64(),
+        clock["start_unix"].as_u64(),
+        clock["action_deadline_unix"].as_u64(),
+        clock["deadline_unix"].as_u64(),
+    ) else {
+        return false;
+    };
+    let Some(delta_mono) = grant.started_monotonic_ns.checked_sub(start) else {
+        return false;
+    };
+    let Some(delta_unix) = grant
+        .bounds
+        .start_unix
+        .checked_sub(unix)
+        .and_then(|n| n.checked_mul(1_000_000_000))
+    else {
+        return false;
+    };
+    let paired_duration =
+        (grant.bounds.deadline_unix - grant.bounds.start_unix).checked_mul(1_000_000_000);
+    clock["handover_time_amendment"] == true
+        && clock["handover_successor"] == true
+        && clock["readiness_correction"] == false
+        && clock["release_successor"] == false
+        && clock["release_execution_successor"] == false
+        && clock["budget_seconds"] == 9000
+        && clock["cleanup_reserve_seconds"] == 600
+        && start.checked_add(8_400_000_000_000) == Some(end)
+        && start.checked_add(9_000_000_000_000) == Some(total)
+        && unix.checked_add(8400) == Some(unix_end)
+        && unix.checked_add(9000) == Some(unix_total)
+        && grant.action_deadline_monotonic_ns <= end
+        && grant.bounds.deadline_unix <= unix_end
+        && delta_mono.abs_diff(delta_unix) <= 1_000_000_000
+        && paired_duration == Some(grant.action_deadline_monotonic_ns - grant.started_monotonic_ns)
+}
+
+/// Only time DATA changes here. Installation still requires the existing live
+/// wallet/authority/stage guards and the original unused capability marker.
+pub(crate) fn stamp_unused_handover_inner_clock(
+    grant: &mut crate::swap_monitor::CompletionGrant,
+    outer: &serde_json::Value,
+    now_mono: u64,
+    now_unix: u64,
+) -> Result<()> {
+    let mono_end = outer["action_deadline_monotonic_ns"]
+        .as_u64()
+        .ok_or(WalletError::RecoveryGuarded)?;
+    let unix_end = outer["action_deadline_unix"]
+        .as_u64()
+        .ok_or(WalletError::RecoveryGuarded)?;
+    let mono_seconds = mono_end
+        .checked_sub(now_mono)
+        .ok_or(WalletError::RecoveryGuarded)?
+        / 1_000_000_000;
+    let unix_seconds = unix_end
+        .checked_sub(now_unix)
+        .ok_or(WalletError::RecoveryGuarded)?;
+    // Round down to a common whole-second interval; both real clocks stay
+    // inside the outer action deadline, including subsecond boundary cases.
+    let seconds = 6600u64.min(mono_seconds).min(unix_seconds);
+    require(seconds > 0)?;
+    grant.started_monotonic_ns = now_mono;
+    grant.action_deadline_monotonic_ns = now_mono
+        .checked_add(seconds * 1_000_000_000)
+        .ok_or(WalletError::RecoveryGuarded)?;
+    grant.bounds.start_unix = now_unix;
+    grant.bounds.deadline_unix = now_unix
+        .checked_add(seconds)
+        .ok_or(WalletError::RecoveryGuarded)?;
+    require(completion_clock_interval_matches(outer, grant, true))
+}
+
+fn protected_s08_used_path(pin: &Path, handover_time: bool) -> Result<std::path::PathBuf> {
+    if handover_time {
+        Ok(pin
+            .parent()
+            .ok_or(WalletError::RecoveryGuarded)?
+            .join(S08_HANDOVER_PIN)
+            .with_extension("used"))
+    } else {
+        Ok(pin.with_extension("used"))
+    }
+}
+
 fn digest(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
 }
@@ -1053,7 +1484,7 @@ fn exact_admission(
             && pin == owner.join(scope.pin_name()),
     )
 }
-impl OriginalContinuation {
+impl LegacyContinuation {
     pub(crate) fn load(config: &OwnerRuntimeConfig) -> Result<Option<Self>> {
         let Some((scope, pin)) = selected_pin(
             config.swap_claim_continuation.as_ref(),
@@ -1266,7 +1697,7 @@ mod tests {
             serde_json::from_slice(&raw).expect("original runtime config codec");
         let marker = root.join("w/q/swap-claim-continuation.used");
         assert!(std::fs::symlink_metadata(&marker).is_err());
-        let selected = OriginalContinuation::load(&config)
+        let selected = LegacyContinuation::load(&config)
             .expect("retained exact continuation evidence")
             .expect("explicit selection");
         assert_eq!(
@@ -1375,6 +1806,192 @@ mod tests {
         consume_marker(&marker, b"first").unwrap();
         assert!(consume_marker(&marker, b"second").is_err());
         assert_eq!(std::fs::read(&marker).unwrap(), b"first");
+        // A fixed release successor consumes a distinct pin without resetting
+        // the original/readiness consumption markers.
+        let readiness = path.join("swap-s08-protected-claim-readiness.used");
+        let release = path.join("swap-s08-protected-claim-release.used");
+        consume_marker(&readiness, b"readiness").unwrap();
+        consume_marker(&release, b"release").unwrap();
+        assert!(consume_marker(&release, b"replacement").is_err());
+        assert_eq!(std::fs::read(&readiness).unwrap(), b"readiness");
+        assert_eq!(std::fs::read(&release).unwrap(), b"release");
+        let base_pin = path.join(S08_HANDOVER_PIN);
+        let amended_pin = path.join(S08_HANDOVER_TIME_PIN);
+        let handover = protected_s08_used_path(&base_pin, false).unwrap();
+        let amended_use = protected_s08_used_path(&amended_pin, true).unwrap();
+        assert_eq!(handover, amended_use);
+        let amended_pin_sha256 = digest(b"fixed-handover-time-sidecar");
+        consume_marker(&amended_use, amended_pin_sha256.as_bytes()).unwrap();
+        assert!(consume_marker(&amended_use, b"second-amendment").is_err());
+        assert!(consume_marker(&handover, b"prior-base-pin").is_err());
+        assert_eq!(
+            std::fs::read(&handover).unwrap(),
+            amended_pin_sha256.as_bytes()
+        );
+        assert_eq!(std::fs::read(&release).unwrap(), b"release");
+        assert!(!amended_pin.with_extension("used").exists());
+        // Exercise the actual capability clock check, with a current inner
+        // Claim interval. This is timing DATA, not a wallet/proof capability.
+        let mono = monotonic_ns().unwrap();
+        let unix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let boot = std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
+            .unwrap()
+            .trim()
+            .to_owned();
+        let clock = serde_json::json!({"schema":S08_PROTECTED_CLOCK_SCHEMA,
+            "handover_time_amendment":true,"handover_successor":true,"readiness_correction":false,"release_successor":false,"release_execution_successor":false,
+            "budget_seconds":9000,"cleanup_reserve_seconds":600,"boot_id":boot,
+            "started_monotonic_ns":mono,"action_deadline_monotonic_ns":mono+8_400_000_000_000u64,"deadline_monotonic_ns":mono+9_000_000_000_000u64,
+            "start_unix":unix,"action_deadline_unix":unix+8400,"deadline_unix":unix+9000,
+            "expected":{"command_id_hex":S08_COMMAND,"native_command_hex":S08_NATIVE,"trade_id_hex":S08_TRADE}});
+        let mut grant = crate::swap_monitor::CompletionGrant {
+            c1_progress_digest: [1; 32],
+            c1_grant_digest: [2; 32],
+            request_digest: [3; 32],
+            intent_digest: [4; 32],
+            public_preimage_digest: [5; 32],
+            authority: crate::swap_monitor::RecoveredAuthority {
+                wallet: [6; 32],
+                pair: [7; 32],
+                generation: 2,
+                session: [8; 32],
+            },
+            supplement: [9; 32],
+            boot_id: boot,
+            started_monotonic_ns: mono,
+            action_deadline_monotonic_ns: mono + 6_600_000_000_000u64,
+            bounds: crate::swap_monitor::Bounds {
+                start_unix: unix,
+                deadline_unix: unix + 6600,
+                max_height: 4095,
+                max_ticks: 64,
+                poll_seconds: 1,
+                max_backoff_seconds: 1,
+            },
+        };
+        stamp_unused_handover_inner_clock(&mut grant, &clock, mono, unix).unwrap();
+        assert!(grant.valid());
+        assert_eq!(
+            grant.action_deadline_monotonic_ns - grant.started_monotonic_ns,
+            6_600_000_000_000
+        );
+        let mut later = grant.clone();
+        stamp_unused_handover_inner_clock(
+            &mut later,
+            &clock,
+            mono + 2_403_000_000_000,
+            unix + 2403,
+        )
+        .unwrap();
+        assert_eq!(later.bounds.deadline_unix - later.bounds.start_unix, 5997);
+        assert_eq!(later.action_deadline_monotonic_ns, mono + 8_400_000_000_000);
+        assert!(completion_clock_interval_matches(&clock, &later, true));
+        assert!(!completion_clock_interval_matches(&clock, &later, false));
+        let mut original_clock = clock.clone();
+        original_clock["started_monotonic_ns"] = serde_json::json!(grant.started_monotonic_ns);
+        original_clock["action_deadline_monotonic_ns"] =
+            serde_json::json!(grant.action_deadline_monotonic_ns);
+        original_clock["start_unix"] = serde_json::json!(grant.bounds.start_unix);
+        original_clock["action_deadline_unix"] = serde_json::json!(grant.bounds.deadline_unix);
+        assert!(completion_clock_interval_matches(
+            &original_clock,
+            &grant,
+            false
+        ));
+        for field in 0..5 {
+            let mut crossed = grant.clone();
+            match field {
+                0 => {
+                    crossed.started_monotonic_ns = mono - 1;
+                    crossed.bounds.start_unix = unix - 1;
+                }
+                1 => {
+                    crossed.started_monotonic_ns = mono + 2_000_000_000;
+                }
+                2 => {
+                    crossed.action_deadline_monotonic_ns += 1;
+                }
+                3 => {
+                    crossed.action_deadline_monotonic_ns += 1_000_000_000;
+                    crossed.bounds.deadline_unix += 1;
+                }
+                _ => {
+                    crossed.boot_id = "crossed".into();
+                }
+            }
+            assert!(!completion_clock_interval_matches(&clock, &crossed, true));
+            if field == 3 {
+                assert!(!crossed.valid());
+            } // Generic >6600 remains refused.
+        }
+        let mut outside = later.clone();
+        outside.action_deadline_monotonic_ns += 1_000_000_000;
+        outside.bounds.deadline_unix += 1;
+        assert!(!completion_clock_interval_matches(&clock, &outside, true));
+        assert!(
+            stamp_unused_handover_inner_clock(
+                &mut later,
+                &clock,
+                mono + 8_400_000_000_000,
+                unix + 8400
+            )
+            .is_err()
+        );
+        let raw = serde_json::to_vec(&clock).unwrap();
+        let clock_path = path.join("actual-inner-clock.json");
+        consume_marker(&clock_path, &raw).unwrap();
+        grant.supplement = full_id(&digest(&raw)).unwrap();
+        let clock_pin = PinnedFile {
+            path: clock_path,
+            sha256_hex: digest(&raw),
+        };
+        let mut checked = ProtectedS08 {
+            selected: ProtectedSelection {
+                schema: S08_PROTECTED_PIN_SCHEMA.into(),
+                clock: clock_pin.clone(),
+                query: clock_pin.clone(),
+            },
+            pin: clock_pin,
+            deadline: Instant::now() + Duration::from_secs(60),
+            used: false,
+            readiness: false,
+            release: false,
+            release_execution: false,
+            handover: true,
+            handover_time: true,
+        };
+        checked.check_clock(&grant).unwrap();
+        later.supplement = grant.supplement;
+        assert!(completion_clock_interval_matches(&clock, &later, true));
+        assert!(checked.check_clock(&later).is_err()); // Not started yet.
+        let mut expired = grant.clone();
+        expired.started_monotonic_ns = mono - 2_000_000_000;
+        expired.action_deadline_monotonic_ns = mono - 1_000_000_000;
+        expired.bounds.start_unix = unix - 2;
+        expired.bounds.deadline_unix = unix - 1;
+        assert!(expired.valid());
+        let mut old_start = clock.clone();
+        old_start["started_monotonic_ns"] = serde_json::json!(mono - 10_000_000_000);
+        old_start["action_deadline_monotonic_ns"] = serde_json::json!(mono + 8_390_000_000_000u64);
+        old_start["deadline_monotonic_ns"] = serde_json::json!(mono + 8_990_000_000_000u64);
+        old_start["start_unix"] = serde_json::json!(unix - 10);
+        old_start["action_deadline_unix"] = serde_json::json!(unix + 8390);
+        old_start["deadline_unix"] = serde_json::json!(unix + 8990);
+        let raw = serde_json::to_vec(&old_start).unwrap();
+        let expired_clock_path = path.join("expired-inner-clock.json");
+        consume_marker(&expired_clock_path, &raw).unwrap();
+        expired.supplement = full_id(&digest(&raw)).unwrap();
+        checked.selected.clock = PinnedFile {
+            path: expired_clock_path,
+            sha256_hex: digest(&raw),
+        };
+        assert!(completion_clock_interval_matches(
+            &old_start, &expired, true
+        ));
+        assert!(checked.check_clock(&expired).is_err()); // Expired, despite valid containment.
         let empty = path.join("empty-stderr");
         consume_marker(&empty, b"").unwrap();
         let pin = PinnedFile {
@@ -1527,7 +2144,7 @@ mod tests {
             serde_json::from_slice(&raw).expect("actual owner config codec");
         assert!(config.swap_claim_continuation.is_none());
         assert!(config.swap_fund_continuation.is_some());
-        let selected = OriginalContinuation::load(&config)
+        let selected = LegacyContinuation::load(&config)
             .expect("exact evidence and config")
             .expect("explicit S06 selection");
         assert_eq!(selected.scope, Scope::S06Fund);
@@ -1562,7 +2179,7 @@ mod tests {
         let raw = crate::secret_store::read_private(&path, 262144).unwrap();
         let config: OwnerRuntimeConfig = serde_json::from_slice(&raw).unwrap();
         assert!(config.swap_claim_continuation.is_none());
-        let selected = OriginalContinuation::load(&config)
+        let selected = LegacyContinuation::load(&config)
             .expect("exact retained collection evidence")
             .expect("explicit new collection selection");
         assert_eq!(selected.scope, Scope::S06FundCollection);
@@ -1591,7 +2208,7 @@ mod tests {
             serde_json::from_slice(&crate::secret_store::read_private(&path, 262144).unwrap())
                 .unwrap();
         assert!(config.swap_claim_continuation.is_none());
-        let selected = OriginalContinuation::load(&config)
+        let selected = LegacyContinuation::load(&config)
             .expect("exact r3 original query and failure evidence")
             .expect("explicit r3 selection");
         assert_eq!(selected.scope, Scope::S06R3Fund);
@@ -1670,7 +2287,7 @@ mod tests {
             serde_json::from_slice(&crate::secret_store::read_private(&path, 262144).unwrap())
                 .unwrap();
         assert!(config.swap_claim_continuation.is_none());
-        let selected = OriginalContinuation::load(&config)
+        let selected = LegacyContinuation::load(&config)
             .expect("exact consumed cap and readiness failure evidence")
             .expect("explicit readiness selection");
         assert_eq!(selected.scope, Scope::S06R3Readiness);

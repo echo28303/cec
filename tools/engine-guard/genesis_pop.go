@@ -91,6 +91,10 @@ func namGenesisDigest(domain string, parts ...[]byte) []byte {
 func genesisPopResultSchema(requestSchema string) string {
 	if requestSchema == "cec-s07-h01-genesis-pop-v1" {
 		return "cec-s07-h01-genesis-pop-result-v1"
+	} else if requestSchema == "cec-swaps-s08-genesis-pop-v1" {
+		return "cec-swaps-s08-genesis-pop-result-v1"
+	} else if requestSchema == "cec-swaps-s07-genesis-pop-v1" {
+		return "cec-swaps-s07-genesis-pop-result-v1"
 	} else if requestSchema == "cec-swaps-s06-genesis-pop-v1" {
 		return "cec-swaps-s06-genesis-pop-result-v1"
 	} else if requestSchema == "cec-swaps-s05-genesis-pop-v1" {
@@ -144,15 +148,21 @@ func genesisPopMessage(request genesisPopRequest, publicKey string) ([]byte, err
 	s10 := request.Schema == "cec-nam-s10-genesis-pop-v1"
 	s12 := request.Schema == "cec-nam-s12-genesis-pop-v1"
 	s05 := request.Schema == "cec-swaps-s05-genesis-pop-v1"
+	ss08 := request.Schema == "cec-swaps-s08-genesis-pop-v1"
+	ss07 := request.Schema == "cec-swaps-s07-genesis-pop-v1"
 	ss06 := request.Schema == "cec-swaps-s06-genesis-pop-v1"
 	s04 := request.Schema == "cec-swaps-s04-genesis-pop-v1"
 	s06 := request.Schema == "cec-dpos-s06-genesis-pop-v1"
 	s07 := request.Schema == "cec-s07-h01-genesis-pop-v1"
 	profileOK := request.Schema == "cec-dpos-i5-genesis-pop-v1" && r.InitialCommission == 0 && r.Commission == 0 && r.MaximumCommission == 0 && r.SelfBondMinimum <= 3_000_000_000_000 && r.Metadata == "CEC DPoS I5 isolated development"
-	if p3 || p5 || p6 || p7 || p9 || p10 || p11 || s10 || s12 || s06 || s04 || s07 || s05 || ss06 {
+	if p3 || p5 || p6 || p7 || p9 || p10 || p11 || s10 || s12 || s06 || s04 || s07 || s05 || ss06 || ss08 || ss07 {
 		metadata := "CEC DPoS S05 P3 isolated development"
 		if s07 {
 			metadata = "S05-P4 synthetic pool"
+		} else if ss08 {
+			metadata = "CEC SWAPS S08 isolated development"
+		} else if ss07 {
+			metadata = "CEC SWAPS S07 isolated development"
 		} else if ss06 {
 			metadata = "CEC SWAPS S06 isolated development"
 		} else if s05 {

@@ -489,7 +489,8 @@ scripts explicitly label synthetic-native setup. Build closure is
 wallet dependency). The older send-only combination's reported S05 failure is
 not a passing baseline and is not advertised by S06. The support S06 report
 separates the actual full pair, second-token component, focused build results,
-reused S04/S05 evidence and unrun scopes. Stop before S07.
+reused S04/S05 evidence and unrun scopes. S07's separately selected Bitcoin lane
+is described below; it does not expand the EVM qualification.
 
 The interrupted r2 Fund has a separate selected controller,
 `scripts/swaps-s06-continue.py`. Its original-query phase authenticates fresh
@@ -514,6 +515,353 @@ funding-time checks remain required. The original node artifact and manifest,
 signing state, deadlines and both consumed handovers remain retained. Three
 further selected handovers cover this original Fund, Claim and onward payment;
 private peer diagnostics are captured before guarded cleanup even on failure.
+
+## S07 current local Bitcoin profile
+
+`cec-swap-btc::nam::LocalNamAdapter` accepts current `SignedTerms`, independent
+`ExpectedTerms` and `ApprovedNativeIntent` directly. It reuses the same opaque
+`cec-swap-base::nam::NativeFunding` verifier and the resident owner's protected
+native commands; the historical BTC Agreement/NativeCecLeg adapter is removed.
+Full 32-byte native asset identities and separate CEC fees remain unchanged.
+
+The independently pinned Bitcoin selection binds Core regtest's executable
+hashes/version, loopback endpoint, original datadir/wallet descriptor, non-genesis
+anchor, complete canonical witness script, distinct branch keys, fee reserves
+and implemented relay/finality policy. The owner's local signer must match its
+branch before approval. Payouts are P2WPKH of those selected keys. The native
+owner atomically binds the script, hashlock and its fee reserve to one approval
+before native funding, preventing another nonce from sharing the same backing
+or secret. Exact BTC input reservations also survive owner reopen, uncertainty
+and reorgs. New trades need independent unreserved scopes and inputs.
+
+Claim and Refund have exactly two inputs: the original principal HTLC and one
+distinct confirmed actor-owned P2WPKH fee coin. Output zero pays the full signed
+BTC principal; optional output one returns nondust actor change. Both SegWit-v0
+signatures use SIGHASH_ALL. Strict PSBT maps, full parents, finalized witnesses,
+transaction fields and actual vsize/fees are checked before release. Claim fees
+belong to the native contributor; funding/refund fees to the external contributor.
+Withdrawal is absent and its ceiling is zero. Same-branch RBF retains both
+inputs, full principal and destinations, reducing only actor change. Funding RBF,
+additional fee inputs and CPFP refuse.
+
+Unsigned intent/PSBT and reservations precede signatures; signed bytes and
+txid/wtxid precede attempted dispatch. Possible secret exposure precedes signing
+or secret-bearing transport. Every Claim write, including original retransmission
+and replacement, still requires the exclusive signed reveal cutoff. Query and
+canonical acknowledgement remain read-only after it. Retained public preimage
+knowledge survives RPC failure and reorgs and can authorize protective native
+Claim under current native authority even if BTC delivery failed. Pair success
+still requires canonical exact-principal delivery.
+
+Canonical observation verifies raw transactions, witnesses, blocks, ancestry and
+confirmations around one coherent fresh tip. Chain-only UTXOs and pending spends
+remain separate. Reorgs remove settled charges and restore unresolved obligations;
+one canonical winner pays once. Refund inclusion requires previous-block MTP
+strictly greater than timestamp locktime; equality is nonfinal. Claim has no
+on-chain expiry, so a mature or pending Refund does not settle branch competition.
+
+The fresh `SwapsS07Local` profile admits exactly S07/r1 with four validators,
+authenticated 12-second blocks and five-block epochs. The controller is
+`scripts/swaps-s07.py`; Core setup/preflight is `scripts/cec-swap-btc-local.py`.
+Builds and Core/fee/maturity components precede native funding. S04 native
+refund/recovery and S05 nonzero-NAM settlement retain their historical evidence.
+The S07 support report records actual A01–A04 outcomes, accounting and unrun
+scopes. That S07 result selects no portable device-loss recovery or bounded
+crosschain-liveness claim.
+
+## S08 current-owner monitoring and funded recovery
+
+S08 composes the original native software recovery factors with the complete
+current external history and signer, then explicitly recovers a funded trade
+on a distinct owner. The [setup contract](../../crates/cec-wallet/PNDR-OWNER-SETUP.md#s08-funded-swap-checkpoint)
+defines capture, independently selected latest receipt, inactive import and
+guarded activation. The [owner API](../../crates/cec-wallet/PNDR-OWNER-API.md#bounded-current-owner-monitor)
+defines one enrolled native ProtectiveClaim under the existing sole-owner and
+original-command/reservation rules. It creates no second financial journal.
+
+The fixed-record portable journal preserves every required encrypted entry,
+the original chain/head and wrapping identity; a decoded latest payload cannot
+replace it. Relocation preserves original selection provenance and exact
+economics while independently authorizing current runtime paths. Imported
+active state remains disclosure-uncertain. An unavailable external signer does
+not erase authenticated public observations, and reorgs restore obligations
+without erasing known preimages. ETH unpaid credit and actual withdrawal
+delivery remain distinct; all token quantities retain exact u128 encoding.
+
+The fresh strict S08 profile authenticates four validators, 12,000ms blocks and
+five-block epochs. Its selected funded recovery requires the original 40-CEC and
+1,000,000-satoshi allocation, a public preimage published after capture, genuine
+native FENCE/reopen and explicit spending of the exact original native payout.
+Components share the production package and relocation APIs; synthetic native
+context never establishes actual native payment or recovery authority.
+
+The monitor automatically observes, queries originals and performs only its
+enrolled native protective Claim. External retransmission, new funding, RBF,
+refund broadcasts and onward spending remain explicit. Recovery does not renew
+signed cutoffs, fee ceilings, service capacity or run deadlines. The selected
+checkpoint assumes a separately current expectation and a quiesced original
+owner; it establishes neither always-current backup nor global clone prevention.
+Public activation, real funds and S09 remain outside this scope.
+
+S08-C1 is a separately owner-authorized continuation of the already activated
+`S08/r2/restored/bob`, after the captured monitor expired. It retains that
+enrollment, deadline, progress and original Claim command. Ordinary reenrollment
+still refuses a changed deadline. A separate successor grant binds the actual
+recovered writer authority, original policy/progress, C/N, beneficiary, exact
+original fee note and one-use local supplement. Its retained enrollment and
+current progress join atomically and participate in audit and recovery snapshots;
+an absent or rolled-back successor cannot supply current dispatch authority.
+The recovered authority is the authenticated wallet, pair, generation and session
+from the current publication epoch, with normal writable-owner and retained-epoch
+checks. The selected plain FENCE epoch does not require an S13 successor anchor.
+Pause, revocation, expiry, native Continue, ESCAPE and protected-outbox gates
+remain effective throughout asynchronous work.
+
+The selected C1 supplement starts one 7,200-second allowance immediately before
+the first retained service restart, reserves 600 seconds for cleanup and ends
+monitor actions by start plus 6,600 seconds. Controller, phases, native-ready,
+Core supervisor/executor and monitor check the same boot/clock-bound selection.
+The original controller parent, signed clocks, manifests and consumed records
+remain unchanged. `prepare-c1 --root ROOT --roles FILE` completes offline selection;
+`resume-c1 --root ROOT` consumes the distinct allowance. An explicit `retry-c1` can only use
+its remaining time after normal stop and exact-original reconciliation. It does
+not repeat capture, recovery/FENCE, activation, Fund or Carol's BTC Claim.
+
+S08-C2 separates authenticated public-preimage knowledge from native proof
+dispatch. An opaque checked association comes from the original external
+adapter and protected journal, and binds the trade, signed terms, native
+context, condition, preimage digest, C/N and original Claim command. The wallet
+store audits it on reopen and includes it in recovery snapshots. Missing,
+crossed or rolled-back evidence refuses; a caller flag, raw preimage or generic
+exposure marker supplies no permission. Known public evidence remains retained
+through source outage or reorg, independently of current financial checks.
+
+The shared proof-validation, preparation and release decision applies the
+signed first-reveal cutoff to new disclosure. A checked already-public
+preimage does not introduce that disclosure. Independent request sender and
+recipient policies, current owner/publication authority, monitor/completion
+authority, funded services, native capacity, C/N and original reservations
+remain binding. Actual dispatch is recorded only by the existing dispatch
+path; an already dispatched or uncertain original cannot authorize a second
+proof. Saved-policy status checks are read-only; financial paths still commit
+the checked policy floors.
+
+For the exact C1-admitted request, metadata-only `MonitorPublicKnowledge`
+establishes any missing association from original authenticated evidence.
+`MonitorComplete` separately enrolls C2 authority bound to that fact, the
+original request/intent and C1 grant/progress, recovered writer epoch and
+prospective supplement. It leaves the captured enrollment, expired C1 grant,
+original three/effective four ticks and financial data intact. Its enrollment
+and current state join through store audit and recovery snapshots. It cannot
+admit a new Claim or renew saved request policies.
+
+`prepare-c2 --root ROOT --roles FILE` freezes the reviewed SDK and mandatory
+current supplemental auditor alongside the enrolled primary archive verifier.
+`resume-c2 --root ROOT` persists a distinct boot/clock-bound 7,200-second
+supplement immediately before retained services restart, reserving 600 seconds
+for cleanup and ending effects at 6,600 seconds. Fresh services validate the
+original request and completion authority before exact-original `Continue`.
+An explicit `retry-c2` retains that same clock and operation after normal stop
+and reconciliation. The remaining-tail forecast is 2,500 action seconds plus
+600 cleanup seconds. No admission tick, capture, FENCE, Fund or external Claim
+is repeated. The implementation reuses the existing journal and wallet
+namespaces rather than adding an external-history subsystem.
+
+An already checked public fact is reused after a fresh audited owner query;
+the fixture does not repeat its external scan. `MonitorComplete` has a finite
+300-second actor reply wait (602 seconds for the client including a queue wave),
+covering the measured 197-second synchronous validation. Other Swap waits and
+all C2 financial/authority deadlines remain unchanged. A lost metadata reply
+requires exact grant reconciliation; it is no evidence of absent authority or
+financial completion. An append-only C2 execution correction can select a
+corrected CLI/SDK/current auditor while binding the original selection and
+consumed C2 supplement; it creates no further allowance or grant.
+
+After an accepted Continue, an empty exact-original Query timeout is a bounded
+observation, not another financial request or a refusal. The fixture retains
+the original transaction identity and continues read-only queries; it stops on
+actual refusal/guarded failure, the original parent or 15 minutes without
+progress. Uncertainty from Continue itself remains a stop condition. This does
+not override dispatch history: a stopped original with a dispatch mark and no
+outbox cannot reconstruct its discarded in-memory proof work, even when zero
+workers started. The ordinary dispatch guard does not reconstruct Swap Claim
+work.
+
+The separately owner-authorized C2R continuation permits one recovery of that
+exact marked, unsigned Claim. It retains the original dispatch/exposure records,
+request, intent, inputs, fee and C1/C2 grants. A separate Claim-only consumed
+record binds the old C2 completion, original preparation, current wallet/head,
+checked public fact, reviewed failure and owner decision, and a prospective C2R
+completion clock. It creates a nonclone process-local permit once; ordinary
+reopen, a retained consumed record or a status response cannot recreate it.
+The existing administrative recovery schema and kind gate remain unchanged.
+
+Metadata-only `MonitorRecoveryCheck` validates current policies, original
+reservations/C/N and actual accepted-root input witnesses plus full funded
+services before a permit is selected. Startup repeats those current checks
+after slow service validation, then consumes atomically at the exact selected
+head. Only the original Continue transfers the permit into proof preparation;
+proof result, protection, native-ready and release retain their ordinary checks.
+Static archive/snapshot audit preserves the consumed history after settlement
+or expiry without granting fresh effects.
+
+`prepare-c2r`, `resume-c2r` and bounded same-clock `retry-c2r` select the separately
+authorized 7,200-second allowance (6,600 action, 600 cleanup). The clock starts
+after offline checks/review/selection and stopped-state inventory, immediately
+before retained services restart. Earlier clocks and grants remain unchanged;
+the new clock governs every dependent phase and boundary. C2R does not repeat
+initial admission, Fund, external Claim or recovery/FENCE and cannot issue a
+second permit after consumption. The exact payout/onward and signed replay
+requirements remain unchanged.
+
+The fixture advances genuine signed history to its requested target before
+selecting the exact recovery head; opening a published wallet alone restores
+its retained cut. A correction before consumption retains the original unused
+grant and separately binds the updated head and evidence under the same clock.
+
+Guarded recovery startup now proceeds directly to exact-original Continue;
+its current input, policy, service and authority checks own that boundary. A
+redundant slow status RPC must not discard the newly consumed RAM permit.
+Observation uses a separate writer-locked query with no actor, recovery
+parameter or financial command.
+
+If a startup permit was nevertheless lost before Continue, a timeout or zero
+worker count does not recreate it. One separately requested startup reissue
+requires a new explicit owner decision, checked predecessor/failure evidence,
+and a distinct prospective completion clock. It appends one child disposition
+and mode while retaining the original consumed row and mode byte-for-byte.
+Current unsigned preparation, C/N, original fee locks, policies, services,
+writer and clock checks precede its atomic consumption. Audit, snapshots and
+ordinary reopen retain both records without yielding another capability.
+No startup reissue or new allowance is implied by query-only reconciliation.
+
+Startup preflight derives its prospective completion proposal from the checked
+consumed predecessor, then uses `MonitorRecoveryCheck` for current authority,
+reservations, policies and services. This removes the duplicate ordinary status
+query; the checked response and stopped reopen still join the original request
+and actual predecessor with no child. A separately selected software correction
+may replace the SDK and current supplemental auditor under the same original
+startup-reissue clock. It retains the failed capture and stopped evidence,
+original selection and owner decision; it creates no grant or renewed allowance.
+The full recovery metadata reply allows 420 seconds plus one bounded queue
+wave, following a measured 300.006-second reply expiry and roughly 55 further
+seconds to normal actor stop. Completion, financial and action deadlines stay
+independent. One fixed second software correction may retain that failed
+request/reply and the first correction under the same original clock.
+
+After an accepted Continue ends without a terminal actor report, keep its
+financial outcome unknown. The separately selected second authorized unit
+initially admits only `reconcile-unit2-query`: one direct owner/history read,
+with no actor, recovery permit, Continue or native-ready capability. Its new
+prospective clock leaves the first clock and consumed child unchanged. Report
+actual child, outbox, C/N and fee state, including presence or guarded refusals;
+query stop and zero-job counters describe this query only. They do not establish
+that the earlier attempt performed no proof work or authorize another proof.
+
+
+The owner can explicitly amend the no-reconstruction restriction for this exact
+UNKNOWN original. The fixed third unit requires that separate decision, the
+actual second-unit query and stopped inventory, and a new prospective clock.
+It appends at most one further child of the actual consumed startup child;
+neither earlier consumed row or mode is overwritten. The ordinary startup
+reissue continues to require its original zero-worker/no-Continue evidence.
+The UNKNOWN amendment does not assert that the prior proof worker count was
+zero. Its fresh guards retain the original command, unsigned preparation,
+request, intent, fee note, reservations, public fact, writer and C/N. No ordinary
+reopen or completion metadata recreates the process-local capability.
+
+The third allowance starts after offline implementation, focused checks, review
+and the current stopped inventory. It remains 7,200 seconds including 600 for
+cleanup, with the complete 2,500-second action-tail forecast. That decision
+implies no fourth unit or automatic renewal. Same-clock correction retains its
+failed attempt, old software selection and clocks.
+
+A subsequent explicit owner decision authorizes one additional fixed Unit4
+continuation of this same UNKNOWN original. It binds the actual third-unit
+grant, Accepted Continue, missing terminal report and stopped inventory. Its
+new 7,200-second clock starts only after offline implementation, checks and
+review, with 600 seconds reserved for cleanup. Every earlier clock and consumed
+row remains unchanged. Inside this clock, a fresh writer-locked query records
+the actual third-unit consumption, original preparation/outbox and signed
+C/N/fee state before any new permit is considered. Existing effects or a
+refusal stop reconstruction; absence never implies zero prior workers. Only
+then may the exact original pass current policy, service, reservation, writer
+and clock guards and append at most one separately retained fourth-unit child.
+The complete linked chain and each mode remain in audits and recovery
+snapshots. The final expiry check precedes atomic consumption. No further unit
+or renewal is implied. One explicit append-only software correction may replace
+the selected wallet, SDK and current supplemental verifier after a metadata-only
+failure and verified normal zero-worker stop, while this fourth-unit capability
+remains unused. It binds the failed query, reply, actor, cleanup and stopped
+inventory, preserves the first selection and clock, and repeats fresh guards
+before use. A consumed fourth-unit row always refuses another capability.
+
+The owner's additional completion authority may select a separately retained
+time-only allowance for the still-unused fourth-unit slot. Its own decision,
+selection and start record bind every earlier clock, selection, failure and the
+latest stopped reconciliation. It starts only after offline implementation,
+focused checks, review and current stopped inventory, with 6,600 action seconds
+and 600 cleanup seconds. The financial owner decision and one-use slot remain
+unchanged; this time record authorizes no new financial child. All controller,
+Core, native-ready, preparation, protection and release boundaries use the new
+explicit clock. Old clocks are immutable lineage, not current authorization.
+Fresh reconciliation still precedes any capability, and an already-consumed
+fourth-unit row refuses. Continuing completion authority does not renew a clock
+implicitly or change economics, policy, service, height or signing-history guards.
+
+After a normally stopped proof and seal, a fixed postproof execution selection
+may continue the exact retained signed outbox under that same current clock.
+Fresh writer-locked observation must bind its candidate, proof, original inputs,
+C/N, fee lock, consumed fourth-unit record and absent initial protection. Ordinary
+Continue enters retained protection with no proof-recovery request or new child;
+missing or crossed outbox data refuses before Continue. An initially protected
+outbox remains guarded by this path. A projection unchanged for
+900 seconds produces a diagnostic instead of aborting progressing synchronous
+work; the absolute action deadline and normal refusal/ESCAPE checks still apply.
+
+Continuing owner authority can explicitly select one new prospective allowance
+for that already signed candidate. A separately retained candidate-completion
+row binds the consumed Unit4 grant, original request/intent/public fact, exact
+transaction and candidate/proof hashes to the new clock. Installation requires
+fresh signed-stage, policy, service, C/N and original fee-lock checks before
+ordinary Continue. It supplies no proof permit or financial child. Old grants
+and clocks stay unchanged. The new time applies only to the bound outbox's
+protection/release; historical DATA remains auditable after expiry or settlement.
+Its optional monitor/snapshot fields omit absent values, preserving prior
+authenticated serialization and digests.
+
+An exact empty `UNKNOWN / QUERY_COMMAND` reply to ordinary retained Continue
+remains uncertainty: retain it and issue an actual original-operation query,
+then observe that command without repeating Continue. Explicit refusals and
+crossed or guarded results still stop. One fixed SDK correction after verified
+normal zero-job stop may retry under the same selection, installed time grant
+and clock; bind the failed attempt and current stopped inventory. Query the
+original operation before another Continue. The strict metadata gate still
+records and stops on already-applied state; it never turns settlement into
+permission for another release.
+
+Successful Claim completion still requires the exact 40-CEC payout, only that
+payout paying 39 CEC to Alice plus fee 1, and the original three-effect
+accounting and signed final replay.
+
+Effective Swap Claim recovery records and their presence flags share one
+immutable selected-reader DATA scope. Both live edges authenticate the same
+selection, generation, network context, wallet and current writer. Every
+original/child, mode and preparation join remains; historical, component and
+unsupported readers retain their existing scalar path. The snapshot returns
+DATA without a capability and cannot be reused across requests. Permit and
+effect callers retain their separate mode, unsigned-work and expiry checks,
+including expiry after the permit DATA traversal. The complete read-only
+monitor selector uses one such scope for original, successor, completion and
+recovery projection, retaining its final current-head check. Both scheduler
+deadline checks remain independent; sharing DATA within each check does not
+reuse authorization between them. Standalone recovery projection, complete
+swap-owner closure audit and recovery-binding DATA traversal use finite selected
+scopes as well; the binding's source head comes from that exact checked
+selection. Every orphan, preparation, dispatch, unsigned and partial-frame check
+remains. History refresh, accepted-root witness reconstruction, service admission
+and effect guards remain separate live boundaries. Administrative recovery and
+the independent pre-/post-preparation service checks remain unchanged.
 
 ## Selected S04 local scope and evidence boundary
 

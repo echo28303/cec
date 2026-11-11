@@ -235,6 +235,27 @@ pub(crate) fn frame_key(command: &Id, output: usize, purpose: nd1::Purpose) -> R
     Ok(k)
 }
 
+fn check_frame_shape(role: u8, purpose: nd1::Purpose, frame: &[u8]) -> Result<()> {
+    if role == 3 {
+        if purpose != nd1::Purpose::Delivery || !cec_crypto::pndr_escrow::valid_envelope(frame) {
+            return Err(WalletError::Artifact);
+        }
+    } else {
+        nd1::parse_frame(frame, purpose).map_err(|_| WalletError::Artifact)?;
+    }
+    Ok(())
+}
+
+fn send_local_state(records: [Zeroizing<Vec<u8>>; 5]) -> Id {
+    let mut h = Sha256::new();
+    h.update(b"CEC-PNDR-S17-NATIVE-STATE-v1\0");
+    for raw in records {
+        h.update((raw.len() as u64).to_be_bytes());
+        h.update(raw.as_slice());
+    }
+    h.finalize().into()
+}
+
 impl WalletStore {
     pub(crate) fn pndr_check_swap_workflow(&mut self, request: &SendRequestData) -> Result<()> {
         use crate::pndr_send_contact::CheckedReceivingPolicy;
@@ -727,15 +748,7 @@ impl WalletStore {
     ) -> Result<()> {
         let outbox = self.pndr_outbox(command)?.ok_or(WalletError::Artifact)?;
         let retained = outbox.outputs.get(output).ok_or(WalletError::Artifact)?;
-        if retained.role == 3 {
-            if purpose != nd1::Purpose::Delivery || !cec_crypto::pndr_escrow::valid_envelope(frame)
-            {
-                return Err(WalletError::Artifact);
-            }
-        } else {
-            nd1::parse_frame(frame, purpose).map_err(|_| WalletError::Artifact)?;
-        }
-        Ok(())
+        check_frame_shape(retained.role, purpose, frame)
     }
     pub(crate) fn pndr_frames(&mut self, command: &Id) -> Result<Option<Vec<DeliveryFrames>>> {
         let Some(outbox) = self.pndr_outbox(command)? else {
@@ -820,13 +833,62 @@ impl WalletStore {
             encode(&frames)?,
             self.financial_metadata_bytes()?,
         ];
-        let mut h = Sha256::new();
-        h.update(b"CEC-PNDR-S17-NATIVE-STATE-v1\0");
-        for raw in records {
-            h.update((raw.len() as u64).to_be_bytes());
-            h.update(raw.as_slice());
+        Ok(send_local_state(records))
+    }
+    /// Capture one immutable protection binding, with fresh live selection
+    /// checks at both edges. Nothing is retained across captures or jobs.
+    pub(crate) fn pndr_send_protection_snapshot(
+        &mut self,
+        command: &Id,
+    ) -> Result<(Id, Id, Id, u64)> {
+        self.ensure_committed()?;
+        if let Some((frozen, context, wallet)) = self.engine.prepare_selected_send_audit()? {
+            let selected = frozen.selection_hash();
+            let generation = frozen.generation();
+            let result = frozen.pndr_send_protection_data(&context, wallet, command);
+            self.engine
+                .check_selected_send_audit(selected, generation, &context, wallet)?;
+            let (candidate, local_state) = result?;
+            return Ok((candidate, local_state, selected, generation));
         }
-        Ok(h.finalize().into())
+        // Historical/component and unselected readers keep the original path;
+        // only a genuine selected reader may consolidate live observations.
+        let outbox = self.pndr_outbox(command)?.ok_or(WalletError::Artifact)?;
+        let local_state = self.pndr_send_local_state(command)?;
+        let selected = self
+            .joint_head()?
+            .selection_hash()
+            .map_err(|_| WalletError::History)?;
+        Ok((
+            Sha256::digest(&outbox.bytes).into(),
+            local_state,
+            selected,
+            self.generation(),
+        ))
+    }
+    // Called only on the immutable DATA reader below. Validate the full outbox
+    // once and reuse its checked output roles for each required delivery frame.
+    fn pndr_send_protection_rows(&mut self, command: &Id) -> Result<(Id, Id)> {
+        let request = self
+            .pndr_send_request(command)?
+            .ok_or(WalletError::Artifact)?;
+        let intent = self.intent_data(command)?;
+        let outbox = self.pndr_outbox(command)?.ok_or(WalletError::Artifact)?;
+        let mut frames = Vec::with_capacity(outbox.outputs.len());
+        for (index, output) in outbox.outputs.iter().enumerate() {
+            let frame_key = frame_key(command, index, nd1::Purpose::Delivery)?;
+            let note: Vec<u8> = self.required(&frame_key)?;
+            check_frame_shape(output.role, nd1::Purpose::Delivery, &note)?;
+            frames.push(DeliveryFrames { note });
+        }
+        let local_state = send_local_state([
+            encode(&request)?,
+            encode(&intent)?,
+            encode(&outbox)?,
+            encode(&frames)?,
+            self.financial_metadata_bytes()?,
+        ]);
+        Ok((Sha256::digest(&outbox.bytes).into(), local_state))
     }
     pub(crate) fn audit_pndr_send(&mut self) -> Result<()> {
         if !self.synchronizing()
@@ -933,6 +995,16 @@ pub(crate) fn audit_pndr_send_data(
         return Err(WalletError::Network);
     }
     data.audit_pndr_send_rows()
+}
+
+pub(crate) fn pndr_send_protection_data(
+    reader: IndexedStore,
+    expected: &cec_abci::joint_head::Context,
+    command: &Id,
+) -> Result<(Id, Id)> {
+    let mut data = pndr_recovery::retained_projection_store(reader)?;
+    data.check_workflow_audit_context(expected)?;
+    data.pndr_send_protection_rows(command)
 }
 
 impl Drop for SignedOutboxData {
@@ -1081,6 +1153,91 @@ mod audit_tests {
         }
         std::fs::remove_dir_all(directory).unwrap();
         result
+    }
+
+    #[test]
+    fn protection_snapshot_matches_scalar_state_and_preserves_signed_data_refusals() {
+        let (metadata, context, wallet, rows, command, _) = signed_rotation_data();
+        let snapshot = |rows| {
+            let (directory, engine) = indexed_store::tests::workflow_audit_snapshot(
+                encode(&metadata).unwrap().to_vec(),
+                wallet,
+                Sha256::digest(serde_json::to_vec(&context).unwrap()).into(),
+                rows,
+            );
+            (
+                directory,
+                pndr_recovery::retained_projection_store(engine).unwrap(),
+            )
+        };
+        let (directory, mut data) = snapshot(rows.clone());
+        let before = data.work().ciphertext_read;
+        let outbox = data.pndr_outbox(&command).unwrap().unwrap();
+        let expected = (
+            <Id>::from(Sha256::digest(&outbox.bytes)),
+            data.pndr_send_local_state(&command).unwrap(),
+        );
+        let scalar_bytes = data.work().ciphertext_read - before;
+        let before = data.work().ciphertext_read;
+        assert_eq!(data.pndr_send_protection_rows(&command).unwrap(), expected);
+        let grouped_bytes = data.work().ciphertext_read - before;
+        assert!(grouped_bytes < scalar_bytes);
+        eprintln!(
+            "PNDR_PROTECTION_SNAPSHOT_DATA scalar_ciphertext_bytes={scalar_bytes} grouped_ciphertext_bytes={grouped_bytes}"
+        );
+        assert_eq!(
+            indexed_store::tests::send_audit_frozen_snapshot(data.engine)
+                .pndr_send_protection_data(&context, wallet, &command)
+                .unwrap(),
+            expected
+        );
+        std::fs::remove_dir_all(directory).unwrap();
+
+        // Rebind the candidate identity after changing its real signature so
+        // the ordinary cryptographic outbox validation must catch the change.
+        let mut changed = rows.clone();
+        let raw = &mut changed
+            .iter_mut()
+            .find(|(row, _)| *row == key(OUTBOX, &command))
+            .unwrap()
+            .1;
+        let mut outbox: SignedOutboxData = decode(raw).unwrap();
+        let mut candidate = cec_nam::operation::Candidate::decode(&outbox.bytes).unwrap();
+        candidate.signature.as_mut().unwrap()[0] ^= 1;
+        outbox.bytes = candidate.encode().unwrap();
+        outbox.tx = candidate.identity().unwrap();
+        *raw = encode(&outbox).unwrap().to_vec();
+        let (directory, data) = snapshot(changed);
+        assert!(matches!(
+            indexed_store::tests::send_audit_frozen_snapshot(data.engine)
+                .pndr_send_protection_data(&context, wallet, &command),
+            Err(WalletError::Artifact)
+        ));
+        std::fs::remove_dir_all(directory).unwrap();
+
+        let (directory, data) = snapshot(rows.clone());
+        let mut crossed = context.clone();
+        crossed.genesis[0] ^= 1;
+        assert!(matches!(
+            indexed_store::tests::send_audit_frozen_snapshot(data.engine)
+                .pndr_send_protection_data(&crossed, wallet, &command),
+            Err(WalletError::Network)
+        ));
+        std::fs::remove_dir_all(directory).unwrap();
+
+        let (directory, data) = snapshot(rows);
+        for entry in std::fs::read_dir(directory.join("objects")).unwrap() {
+            let path = entry.unwrap().path();
+            let mut ciphertext = std::fs::read(&path).unwrap();
+            ciphertext[0] ^= 1;
+            std::fs::write(path, ciphertext).unwrap();
+        }
+        assert!(matches!(
+            indexed_store::tests::send_audit_frozen_snapshot(data.engine)
+                .pndr_send_protection_data(&context, wallet, &command),
+            Err(WalletError::Artifact)
+        ));
+        std::fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]

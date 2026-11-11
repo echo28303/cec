@@ -100,7 +100,15 @@ mod runtime_history;
 pub mod runtime_ipc;
 mod secret_store;
 #[cfg(feature = "pndr-send-candidate")]
+pub mod swap_monitor;
+#[cfg(feature = "pndr-send-candidate")]
 pub mod swap_owner;
+#[cfg(feature = "pndr-send-candidate")]
+pub mod swap_recovery;
+#[cfg(feature = "pndr-send-candidate")]
+pub mod swap_recovery_activation;
+#[cfg(all(test, feature = "pndr-local-network-candidate"))]
+mod swap_recovery_external_component;
 mod wallet_store;
 mod wallet_v2;
 #[cfg(all(

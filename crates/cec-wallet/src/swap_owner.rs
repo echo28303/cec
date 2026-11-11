@@ -51,6 +51,35 @@ pub enum Command {
     Continue {
         command_id: String,
     },
+    MonitorEnroll {
+        policy: crate::swap_monitor::Policy,
+    },
+    MonitorSucceed {
+        grant: crate::swap_monitor::SuccessorGrant,
+        trade_id_hex: String,
+    },
+    MonitorPublicKnowledge {
+        trade_id_hex: String,
+    },
+    MonitorComplete {
+        trade_id_hex: String,
+        grant: crate::swap_monitor::CompletionGrant,
+    },
+    MonitorRecoveryCheck {
+        trade_id_hex: String,
+        completion: crate::swap_monitor::CompletionGrant,
+        prior_completion_digest: Id,
+    },
+    MonitorSet {
+        trade_id_hex: String,
+        mode: crate::swap_monitor::Mode,
+    },
+    MonitorTick {
+        trade_id_hex: String,
+    },
+    MonitorStatus {
+        trade_id_hex: String,
+    },
     Status {
         trade_id_hex: Option<String>,
     },
@@ -113,6 +142,28 @@ impl Command {
                 operation,
             } => hex_id(trade_id_hex, 64) && operation.valid(),
             Self::Continue { command_id } => hex_id(command_id, 32),
+            Self::MonitorEnroll { policy } => policy.valid(),
+            Self::MonitorSucceed {
+                grant,
+                trade_id_hex,
+            } => grant.valid() && hex_id(trade_id_hex, 64),
+            Self::MonitorComplete {
+                trade_id_hex,
+                grant,
+            } => hex_id(trade_id_hex, 64) && grant.valid(),
+            Self::MonitorRecoveryCheck {
+                trade_id_hex,
+                completion,
+                prior_completion_digest,
+            } => {
+                hex_id(trade_id_hex, 64)
+                    && completion.valid()
+                    && *prior_completion_digest != [0; 32]
+            }
+            Self::MonitorPublicKnowledge { trade_id_hex }
+            | Self::MonitorSet { trade_id_hex, .. }
+            | Self::MonitorTick { trade_id_hex }
+            | Self::MonitorStatus { trade_id_hex } => hex_id(trade_id_hex, 64),
             Self::Status { trade_id_hex } => trade_id_hex.as_ref().is_none_or(|s| hex_id(s, 64)),
         }
     }
@@ -130,6 +181,17 @@ pub enum ExternalCommand {
         #[serde(with = "cec_swap_base::nam::wei")]
         max_priority_fee_per_gas: u128,
         preimage_hex: Option<String>,
+    },
+    PrepareBitcoin {
+        action: cec_swap_btc::nam::ExternalAction,
+    },
+    SignBitcoin {
+        attempt_id_hex: String,
+        preimage_hex: Option<String>,
+    },
+    ReplaceBitcoin {
+        attempt_id_hex: String,
+        fee_sats: u64,
     },
     Sign {
         attempt_id_hex: String,
@@ -175,6 +237,15 @@ impl ExternalCommand {
             | Self::Submit { attempt_id_hex }
             | Self::Query { attempt_id_hex }
             | Self::ContinueOriginal { attempt_id_hex } => hex_id(attempt_id_hex, 64),
+            Self::PrepareBitcoin { .. } => true,
+            Self::SignBitcoin {
+                attempt_id_hex,
+                preimage_hex,
+            } => hex_id(attempt_id_hex, 64) && preimage_hex.as_ref().is_none_or(|s| hex_id(s, 64)),
+            Self::ReplaceBitcoin {
+                attempt_id_hex,
+                fee_sats,
+            } => hex_id(attempt_id_hex, 64) && *fee_sats > 0,
             Self::TrackFunding { transaction_id_hex } => hex_id(transaction_id_hex, 64),
             Self::VerifyDelivery {
                 transaction_id_hex,
@@ -210,11 +281,33 @@ pub(crate) enum AbortDecision {
 /// incoming terms or command may appoint its RPC, code pins or signing key.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct ExternalSelection {
+pub(crate) struct EvmSelection {
     pub rpc: std::net::SocketAddr,
     pub policy: cec_swap_base::nam::SelectedLocalPolicy,
     pub signer_key: crate::pndr_owner_runtime::PinnedFile,
+    #[serde(with = "cec_swap_base::nam::wei")]
     pub emergency_reserve: u128,
+}
+
+/// Preserve the existing EVM selection bytes while admitting one explicit
+/// Bitcoin backend. Unknown backend tags and cross-family fields refuse.
+#[derive(Deserialize)]
+#[serde(untagged)]
+pub(crate) enum ExternalSelection {
+    Bitcoin(BitcoinSelection),
+    Evm(EvmSelection),
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum BitcoinBackend {
+    Bitcoin,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct BitcoinSelection {
+    pub backend: BitcoinBackend,
+    pub policy: cec_swap_btc::nam::SelectedLocalPolicy,
+    pub signer_key: crate::pndr_owner_runtime::PinnedFile,
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -273,4 +366,48 @@ pub(crate) fn native_context_for_descriptor(
         return Err(WalletError::Network);
     }
     Ok(context)
+}
+
+#[cfg(test)]
+mod selection_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn evm_selection_untagged_reserve_keeps_exact_u128_and_numeric_inputs() {
+        let policy = cec_swap_base::nam::SelectedLocalPolicy {
+            route: cec_swap_base::nam::LocalRoute::NativeEth,
+            genesis: [1; 32],
+            token: [0; 20],
+            token_code_hash: [0; 32],
+            escrow: [2; 20],
+            escrow_code_hash: [3; 32],
+            maximum_head_age: 300,
+            maximum_ancestry: 4096,
+        };
+        let mut selected = json!({"rpc":"127.0.0.1:1","policy":policy,
+            "signer_key":{"path":"/independent/swap-external-key","sha256_hex":hex::encode([4;32])},
+            "emergency_reserve":0});
+        for (value, expected) in [
+            (json!(0), 0),
+            (json!(u64::MAX), u128::from(u64::MAX)),
+            (json!("100000000000000000000"), 100_000_000_000_000_000_000),
+        ] {
+            selected["emergency_reserve"] = value;
+            let decoded: ExternalSelection = serde_json::from_value(selected.clone()).unwrap();
+            let ExternalSelection::Evm(decoded) = decoded else {
+                panic!("EVM selection")
+            };
+            assert_eq!(decoded.emergency_reserve, expected);
+        }
+        for invalid in [
+            json!(1.5),
+            json!(-1),
+            json!("01"),
+            json!("340282366920938463463374607431768211456"),
+        ] {
+            selected["emergency_reserve"] = invalid;
+            assert!(serde_json::from_value::<ExternalSelection>(selected.clone()).is_err());
+        }
+    }
 }

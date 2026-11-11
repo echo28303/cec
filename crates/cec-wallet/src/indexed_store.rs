@@ -192,6 +192,295 @@ impl FrozenExport {
         self.reader.check_current()?;
         crate::wallet_store::pndr_send_store::audit_pndr_send_data(self.reader, context)
     }
+    /// Finite protection binding DATA. The live caller owns both selected-head
+    /// checks; this reader carries no protection or release authority.
+    #[cfg(feature = "pndr-send-candidate")]
+    pub(crate) fn pndr_send_protection_data(
+        mut self,
+        context: &JointContext,
+        wallet: Hash,
+        command: &Hash,
+    ) -> Result<(Hash, Hash)> {
+        if self.reader.anchor.wallet != wallet
+            || self.reader.anchor.context != context_digest(context)?
+        {
+            return Err(WalletError::Network);
+        }
+        self.reader.check_current()?;
+        crate::wallet_store::pndr_send_store::pndr_send_protection_data(
+            self.reader,
+            context,
+            command,
+        )
+    }
+    /// One consumed SwapClaim permit's immutable rows. The live caller owns
+    /// both selected-head edges and rechecks its clock after the final edge.
+    #[cfg(feature = "pndr-send-candidate")]
+    pub(crate) fn check_swap_claim_recovery_permit(
+        mut self,
+        context: &JointContext,
+        wallet: Hash,
+        permit: &crate::wallet_store::pndr_workflow_store::OwnerRecoveryPermit,
+        operation: &crate::wallet_store::pndr_workflow_store::WorkflowOperation,
+    ) -> Result<()> {
+        if self.reader.anchor.wallet != wallet
+            || self.reader.anchor.context != context_digest(context)?
+        {
+            return Err(WalletError::Network);
+        }
+        self.reader.check_current()?;
+        crate::wallet_store::pndr_workflow_store::check_swap_claim_recovery_permit_data(
+            self.reader,
+            context,
+            wallet,
+            permit,
+            operation,
+        )
+    }
+    /// Recovery rows are immutable DATA, never an action permit. The live
+    /// caller checks the same selected head again before returning these facts.
+    #[cfg(feature = "pndr-send-candidate")]
+    pub(crate) fn swap_claim_recovery_data(
+        mut self,
+        context: &JointContext,
+        wallet: Hash,
+        native: &Hash,
+    ) -> Result<crate::wallet_store::pndr_workflow_store::SwapClaimRecoveryData> {
+        if self.reader.anchor.wallet != wallet
+            || self.reader.anchor.context != context_digest(context)?
+        {
+            return Err(WalletError::Network);
+        }
+        self.reader.check_current()?;
+        crate::wallet_store::pndr_workflow_store::swap_claim_recovery_data(
+            self.reader,
+            context,
+            wallet,
+            native,
+        )
+    }
+    /// Complete monitor DATA in one selected snapshot; no action authority
+    /// escapes, and the live caller must check the selected head afterward.
+    #[cfg(feature = "pndr-send-candidate")]
+    pub(crate) fn swap_monitor_data(
+        mut self,
+        context: &JointContext,
+        wallet: Hash,
+        trade: &Hash,
+    ) -> Result<Option<crate::swap_monitor::MonitorData>> {
+        if self.reader.anchor.wallet != wallet
+            || self.reader.anchor.context != context_digest(context)?
+        {
+            return Err(WalletError::Network);
+        }
+        self.reader.check_current()?;
+        crate::wallet_store::swap_owner_store::swap_monitor_data(
+            self.reader,
+            context,
+            wallet,
+            trade,
+        )
+    }
+    /// Finite prospective recovery projection from this immutable selection.
+    #[cfg(feature = "pndr-send-candidate")]
+    pub(crate) fn swap_claim_recovery_projection_data(
+        mut self,
+        context: &JointContext,
+        wallet: Hash,
+        trade: Hash,
+        prior: Hash,
+        completion: &crate::swap_monitor::CompletionGrant,
+    ) -> Result<crate::swap_monitor::MonitorData> {
+        if self.reader.anchor.wallet != wallet
+            || self.reader.anchor.context != context_digest(context)?
+        {
+            return Err(WalletError::Network);
+        }
+        self.reader.check_current()?;
+        crate::wallet_store::swap_owner_store::swap_claim_recovery_projection_data(
+            self.reader,
+            context,
+            wallet,
+            trade,
+            prior,
+            completion,
+        )
+    }
+    /// Complete swap closure audit on immutable DATA; the live caller still
+    /// owns the identical selected-head check after this consuming read.
+    #[cfg(feature = "pndr-send-candidate")]
+    pub(crate) fn audit_swap_owner_data(
+        mut self,
+        context: &JointContext,
+        wallet: Hash,
+    ) -> Result<()> {
+        if self.reader.anchor.wallet != wallet
+            || self.reader.anchor.context != context_digest(context)?
+        {
+            return Err(WalletError::Network);
+        }
+        self.reader.check_current()?;
+        crate::wallet_store::swap_owner_store::audit_swap_owner_data(self.reader, context)
+    }
+    /// Exact preparation/dispatch/unsigned DATA, bound to this captured head.
+    #[cfg(feature = "pndr-send-candidate")]
+    pub(crate) fn swap_claim_recovery_binding_data(
+        mut self,
+        context: &JointContext,
+        wallet: Hash,
+        command: [u8; 16],
+        native: Hash,
+    ) -> Result<crate::wallet_store::pndr_workflow_store::OwnerRecoveryBinding> {
+        if self.reader.anchor.wallet != wallet
+            || self.reader.anchor.context != context_digest(context)?
+        {
+            return Err(WalletError::Network);
+        }
+        self.reader.check_current()?;
+        let selected = self.selection_hash();
+        crate::wallet_store::pndr_workflow_store::swap_claim_recovery_binding_data(
+            self.reader,
+            context,
+            wallet,
+            selected,
+            command,
+            native,
+        )
+    }
+    /// Fixed retained-candidate time DATA, never a new proof/recovery permit.
+    #[cfg(feature = "pndr-send-candidate")]
+    pub(crate) fn swap_retained_candidate_completion_data(
+        mut self,
+        context: &JointContext,
+        wallet: Hash,
+        native: &Hash,
+    ) -> Result<Option<crate::wallet_store::pndr_workflow_store::RetainedCandidateCompletion>> {
+        if self.reader.anchor.wallet != wallet
+            || self.reader.anchor.context != context_digest(context)?
+        {
+            return Err(WalletError::Network);
+        }
+        self.reader.check_current()?;
+        crate::wallet_store::pndr_workflow_store::swap_retained_candidate_completion_data(
+            self.reader,
+            context,
+            wallet,
+            native,
+        )
+    }
+    /// Protected completion time and its original retained lineage.
+    #[cfg(feature = "pndr-send-candidate")]
+    pub(crate) fn swap_protected_candidate_completion_data(
+        mut self,
+        context: &JointContext,
+        wallet: Hash,
+        native: &Hash,
+    ) -> Result<Option<crate::wallet_store::pndr_workflow_store::ProtectedCandidateCompletion>>
+    {
+        if self.reader.anchor.wallet != wallet
+            || self.reader.anchor.context != context_digest(context)?
+        {
+            return Err(WalletError::Network);
+        }
+        self.reader.check_current()?;
+        crate::wallet_store::pndr_workflow_store::swap_protected_candidate_completion_data(
+            self.reader,
+            context,
+            wallet,
+            native,
+        )
+    }
+    /// Protected readiness completion and its original retained lineage.
+    #[cfg(feature = "pndr-send-candidate")]
+    pub(crate) fn swap_protected_readiness_completion_data(
+        mut self,
+        context: &JointContext,
+        wallet: Hash,
+        native: &Hash,
+    ) -> Result<Option<crate::wallet_store::pndr_workflow_store::ProtectedReadinessCompletion>>
+    {
+        if self.reader.anchor.wallet != wallet
+            || self.reader.anchor.context != context_digest(context)?
+        {
+            return Err(WalletError::Network);
+        }
+        self.reader.check_current()?;
+        crate::wallet_store::pndr_workflow_store::swap_protected_readiness_completion_data(
+            self.reader,
+            context,
+            wallet,
+            native,
+        )
+    }
+    /// Protected release completion and its original retained lineage.
+    #[cfg(feature = "pndr-send-candidate")]
+    pub(crate) fn swap_protected_release_completion_data(
+        mut self,
+        context: &JointContext,
+        wallet: Hash,
+        native: &Hash,
+    ) -> Result<Option<crate::wallet_store::pndr_workflow_store::ProtectedReleaseCompletion>> {
+        if self.reader.anchor.wallet != wallet
+            || self.reader.anchor.context != context_digest(context)?
+        {
+            return Err(WalletError::Network);
+        }
+        self.reader.check_current()?;
+        crate::wallet_store::pndr_workflow_store::swap_protected_release_completion_data(
+            self.reader,
+            context,
+            wallet,
+            native,
+        )
+    }
+    /// Protected handover completion and its original retained lineage.
+    #[cfg(feature = "pndr-send-candidate")]
+    pub(crate) fn swap_protected_handover_completion_data(
+        mut self,
+        context: &JointContext,
+        wallet: Hash,
+        native: &Hash,
+    ) -> Result<Option<crate::wallet_store::pndr_workflow_store::ProtectedHandoverCompletion>> {
+        if self.reader.anchor.wallet != wallet
+            || self.reader.anchor.context != context_digest(context)?
+        {
+            return Err(WalletError::Network);
+        }
+        self.reader.check_current()?;
+        crate::wallet_store::pndr_workflow_store::swap_protected_handover_completion_data(
+            self.reader,
+            context,
+            wallet,
+            native,
+        )
+    }
+    /// Finite fixture DATA only; no mutable authority or writer escapes.
+    #[cfg(all(test, feature = "pndr-send-candidate"))]
+    pub(crate) fn retained_swap_reconciliation_data(
+        mut self,
+        context: &JointContext,
+        wallet: Hash,
+        command: [u8; 16],
+        native: Hash,
+        trade: Hash,
+        fee: Hash,
+    ) -> Result<crate::wallet_store::pndr_workflow_store::RetainedSwapReconciliationData> {
+        if self.reader.anchor.wallet != wallet
+            || self.reader.anchor.context != context_digest(context)?
+        {
+            return Err(WalletError::Network);
+        }
+        self.reader.check_current()?;
+        crate::wallet_store::pndr_workflow_store::retained_swap_reconciliation_data(
+            self.reader,
+            context,
+            wallet,
+            command,
+            native,
+            trade,
+            fee,
+        )
+    }
     /// The stage table must independently justify remaining generations. The
     /// object reserve must cover their authenticated per-generation maximum;
     /// every later selection still checks its exact byte and object growth.

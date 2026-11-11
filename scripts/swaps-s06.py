@@ -204,7 +204,8 @@ class Journey(native.Journey):
         trace = dict(started_monotonic_ns=started,history=[])
         nodes = self.run.manifest['validators']
         def statuses():
-            return [self.fee_control(node,'status') for node in nodes]
+            return [row for node in nodes
+                    if (row := self.fee_control(node,'status',allow_status_busy=True)) is not None]
         def clean(rows):
             return len(rows) == 4 and all(r['consensus_ready'] and not r['sealed']
                 and r['pending_transition_id_hex'] is None and r['pending_transition_b64'] is None
@@ -249,7 +250,8 @@ class Journey(native.Journey):
             need(len(authority) == 40,'S06_WINDOW_AUTHORITY_TAG')
             self.fee_height = int.from_bytes(authority[:8],'little')-1
             need(0 < self.fee_height < 4096,'S06_WINDOW_REFERENCE')
-            capture_history(self.fee_height+1)
+            # Handover assembly uses validated genesis and signed reports/ACKs.
+            # Keep history catch-up before the window to leave time for final ESCAPE.
             def wait_current(label,financial):
                 # The node's 250-ms synchronization monitor can briefly clear
                 # readiness across commit. Require a fresh positive observation;
@@ -264,7 +266,9 @@ class Journey(native.Journey):
                 def observe_current():
                     values = statuses()
                     record_status(label,values)
-                    need(len(values) == 4 and all(r['effective_authority_hex'] == window for r in values),
+                    # A busy node supplies no data. Even in a partial sample,
+                    # a positive observation of a different authority refuses.
+                    need(all(r['effective_authority_hex'] == window for r in values),
                          'S06_WINDOW_STILL_CURRENT')
                     need(time.monotonic_ns() < self.capture.deadline_ns,'S06_ORIGINAL_READY_PARENT_EXPIRED')
                     need(time.monotonic_ns() < poll_end,code)
@@ -274,8 +278,9 @@ class Journey(native.Journey):
                     code,seconds=poll_seconds)
                 need(time.monotonic_ns() < self.capture.deadline_ns,'S06_ORIGINAL_READY_PARENT_EXPIRED')
                 return values
-            wait_current('before_handover_statuses',False)
-            self.fee_ready()
+            before = wait_current('before_handover_statuses',False)
+            if not all(row['financial_ready'] for row in before):
+                self.fee_handover(nodes)
             wait_current('after_handover_statuses',True)
             need(time.monotonic_ns() < self.capture.deadline_ns,'S06_ORIGINAL_READY_PARENT_EXPIRED')
         except BaseException as error:

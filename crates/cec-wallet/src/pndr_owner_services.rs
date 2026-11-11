@@ -301,20 +301,21 @@ pub(crate) struct ProtectionSnapshot {
 }
 impl ProtectionSnapshot {
     fn capture(wallet: &mut WalletV2, command: Id) -> Result<Self> {
-        let outbox = wallet
-            .store
-            .pndr_outbox(&command)?
-            .ok_or(WalletError::Artifact)?;
+        #[cfg(test)]
+        let started = Instant::now();
+        let (candidate, local_state, selection, generation) =
+            wallet.store.pndr_send_protection_snapshot(&command)?;
+        #[cfg(test)]
+        eprintln!(
+            "PNDR_PROTECTION_SNAPSHOT elapsed_ms={}",
+            started.elapsed().as_millis()
+        );
         Ok(Self {
             command,
-            candidate: Sha256::digest(&outbox.bytes).into(),
-            local_state: wallet.store.pndr_send_local_state(&command)?,
-            selection: wallet
-                .store
-                .joint_head()?
-                .selection_hash()
-                .map_err(|_| WalletError::History)?,
-            generation: wallet.store.generation(),
+            candidate,
+            local_state,
+            selection,
+            generation,
         })
     }
     fn check(self, current: Self) -> Result<()> {
@@ -628,6 +629,37 @@ fn partial_seal_binding_matches(
         && retained_stage_binding_matches(binding, head, private_manifest, public_record, false)
 }
 
+/// Resolve one observation's historical heads along a single checked prefix.
+/// These generations are DATA only; each target still needs its full projection
+/// audit, and the caller retains fresh current checks around the observation.
+fn retained_escape_ancestor_generations(
+    selected: Id,
+    mut generation: u64,
+    targets: &[Id],
+    mut read_parent: impl FnMut(Id) -> Result<(u64, Id)>,
+) -> Result<Vec<u64>> {
+    let mut ancestor = selected;
+    let mut known = BTreeMap::from([(selected, generation)]);
+    let mut generations = Vec::with_capacity(targets.len());
+    for target in targets {
+        while !known.contains_key(target) {
+            // The selected head occupies one entry before any parent is read.
+            if known.len() > S28Local::MAX_PRIVATE_GENERATIONS || generation <= 1 {
+                return Err(WalletError::RecoveryGuarded);
+            }
+            let (actual_generation, parent) = read_parent(ancestor)?;
+            if actual_generation != generation || known.contains_key(&parent) {
+                return Err(WalletError::RecoveryGuarded);
+            }
+            ancestor = parent;
+            generation -= 1;
+            known.insert(ancestor, generation);
+        }
+        generations.push(known[target]);
+    }
+    Ok(generations)
+}
+
 /// A current successor FENCE keeps the inherited owned head, but normalizes
 /// its parent to that head. Only its authenticated anchor retains the original
 /// private/history command binding. This projection grants no release permit.
@@ -883,6 +915,62 @@ fn test_withhold_later_recipient(
 #[cfg(test)]
 mod protection_snapshot_tests {
     use super::*;
+
+    #[test]
+    fn retained_escape_ancestors_share_only_one_checked_prefix() {
+        let head = |generation: u64| -> Id {
+            let mut id = [0; 32];
+            id[..8].copy_from_slice(&generation.to_be_bytes());
+            id
+        };
+        let mut reads = Vec::new();
+        let targets = [head(2), head(4), head(2), head(5)];
+        let actual = retained_escape_ancestor_generations(head(5), 5, &targets, |id| {
+            let generation = u64::from_be_bytes(id[..8].try_into().unwrap());
+            reads.push(generation);
+            Ok((generation, head(generation - 1)))
+        })
+        .unwrap();
+        assert_eq!(actual, vec![2, 4, 2, 5]);
+        assert_eq!(reads, vec![5, 4, 3]);
+
+        // Wrong generation, a cycle and a nonancestor cannot supply a target.
+        for parents in [
+            [(4, head(4)), (4, head(3))],
+            [(5, head(4)), (4, head(5))],
+            [(5, head(4)), (4, head(4))],
+        ] {
+            let mut parents = parents.into_iter();
+            assert!(matches!(
+                retained_escape_ancestor_generations(head(5), 5, &[head(3)], |_| {
+                    Ok(parents.next().unwrap())
+                }),
+                Err(WalletError::RecoveryGuarded)
+            ));
+        }
+        assert!(matches!(
+            retained_escape_ancestor_generations(head(2), 2, &[head(9)], |_| Ok((2, head(1)))),
+            Err(WalletError::RecoveryGuarded)
+        ));
+        assert!(matches!(
+            retained_escape_ancestor_generations(head(2), 2, &[head(1)], |_| {
+                Err(WalletError::History)
+            }),
+            Err(WalletError::History)
+        ));
+
+        let limit = S28Local::MAX_PRIVATE_GENERATIONS as u64;
+        let mut reads = 0;
+        assert!(matches!(
+            retained_escape_ancestor_generations(head(limit + 2), limit + 2, &[head(0)], |id| {
+                let generation = u64::from_be_bytes(id[..8].try_into().unwrap());
+                reads += 1;
+                Ok((generation, head(generation - 1)))
+            }),
+            Err(WalletError::RecoveryGuarded)
+        ));
+        assert_eq!(reads, limit);
+    }
 
     #[test]
     fn stale_protection_snapshot_refuses_before_any_selection() {
@@ -2126,12 +2214,22 @@ impl PndrOwnerServices {
         let s06 = value["schema_version"] == "cec-network-dpos-s06-local-v3";
         let swaps_s04 = value["schema_version"] == "cec-network-swaps-s04-local-v1";
         let swaps_s05 = value["schema_version"] == "cec-network-swaps-s05-local-v1";
+        let swaps_s08 = value["schema_version"] == "cec-network-swaps-s08-local-v1";
+        let swaps_s07 = value["schema_version"] == "cec-network-swaps-s07-local-v1";
         let swaps_s06 = value["schema_version"] == "cec-network-swaps-s06-local-v1";
         let p7 = value["schema_version"] == "cec-network-dpos-s05-p7-local-v1";
         let p9 = value["schema_version"] == "cec-network-dpos-s05-p9-local-v1";
         let p10 = value["schema_version"] == "cec-network-dpos-s05-p10-local-v1";
         let p11 = value["schema_version"] == "cec-network-dpos-s05-p11-local-v1";
-        let recovery = p10 || p11 || s12 || s06 || swaps_s04 || swaps_s05 || swaps_s06;
+        let recovery = p10
+            || p11
+            || s12
+            || s06
+            || swaps_s04
+            || swaps_s05
+            || swaps_s06
+            || swaps_s08
+            || swaps_s07;
         if !s10
             && !p7
             && !p9
@@ -2151,7 +2249,11 @@ impl PndrOwnerServices {
         let permit = descriptor
             .local_pndr_authorization()
             .ok_or(WalletError::Network)?;
-        let binding = if swaps_s06 {
+        let binding = if swaps_s08 {
+            cec_core::pndr_swaps_s08_binding::verify(&permit.manifest()["pndr_binding"])
+        } else if swaps_s07 {
+            cec_core::pndr_swaps_s07_binding::verify(&permit.manifest()["pndr_binding"])
+        } else if swaps_s06 {
             cec_core::pndr_swaps_s06_binding::verify(&permit.manifest()["pndr_binding"])
         } else if swaps_s05 {
             cec_core::pndr_swaps_s05_binding::verify(&permit.manifest()["pndr_binding"])
@@ -2181,7 +2283,17 @@ impl PndrOwnerServices {
             .and_then(|o| o.endpoint_root.parent())
             .and_then(Path::to_str)
             .ok_or(WalletError::Network)?;
-        let run_root = if swaps_s06 {
+        let run_root = if swaps_s08 {
+            if !cec_core::pndr_swaps_s08_binding::is_fixture_root(Path::new(s10_root)) {
+                return Err(WalletError::Network);
+            }
+            s10_root
+        } else if swaps_s07 {
+            if !cec_core::pndr_swaps_s07_binding::is_fixture_root(Path::new(s10_root)) {
+                return Err(WalletError::Network);
+            }
+            s10_root
+        } else if swaps_s06 {
             if !cec_core::pndr_swaps_s06_binding::is_fixture_root(Path::new(s10_root)) {
                 return Err(WalletError::Network);
             }
@@ -4159,69 +4271,6 @@ impl PndrOwnerServices {
         Ok((authority, statement.clone()))
     }
 
-    /// An authenticated old ESCAPE is historical exposure DATA. Match its
-    /// state against an actual retained ancestor without making that ancestor
-    /// writable or treating its old decision as current release authority.
-    pub(crate) fn retained_escape_ancestor_projection(
-        &self,
-        wallet: &mut WalletV2,
-        operation: &WorkflowOperation,
-        native: &Authority,
-        intent: &cec_core::pndr_send_protection::EscapeIntent,
-    ) -> Result<Zeroizing<Vec<u8>>> {
-        let command = operation.native_command;
-        let snapshot = ProtectionSnapshot::capture(wallet, command)?;
-        let outbox = wallet
-            .store
-            .pndr_outbox(&command)?
-            .ok_or(WalletError::Artifact)?;
-        if intent.command != command
-            || intent.candidate != <Id>::from(Sha256::digest(&outbox.bytes))
-            || intent.pair
-                != native
-                    .pair_identity()
-                    .map_err(|_| WalletError::RecoveryGuarded)?
-            || intent.generation != native.generation()
-            || intent.session != native.session()
-        {
-            return Err(WalletError::RecoveryGuarded);
-        }
-        wallet.store.check_native_writable()?;
-        let selected = snapshot.selection;
-        let head = wallet.store.joint_head()?;
-        let context = head.expected_context().clone();
-        let identity = head.wallet_identity().map_err(|_| WalletError::History)?;
-        let mut ancestor = selected;
-        let mut generation = wallet.store.generation();
-        let mut seen = BTreeMap::new();
-        while ancestor != intent.native_head {
-            if seen.len() >= S28Local::MAX_PRIVATE_GENERATIONS
-                || generation <= 1
-                || seen.insert(ancestor, generation).is_some()
-            {
-                return Err(WalletError::RecoveryGuarded);
-            }
-            let (_, private, _) = wallet
-                .store
-                .joint_head()?
-                .retained_private_backup(ancestor)
-                .map_err(|_| WalletError::History)?;
-            if private.generation != generation || private.source_selection_sha == ancestor {
-                return Err(WalletError::RecoveryGuarded);
-            }
-            ancestor = private.source_selection_sha;
-            generation -= 1;
-        }
-        let frozen = wallet.store.resume_export(ancestor, generation)?;
-        let (state, pending) = frozen.retained_escape_projection(&context, identity, operation)?;
-        if state != intent.local_state {
-            return Err(WalletError::Artifact);
-        }
-        snapshot.check(ProtectionSnapshot::capture(wallet, command)?)?;
-        wallet.store.check_joint_selection(selected)?;
-        Ok(pending)
-    }
-
     /// Classify only this same immutable pending payment. Positive exposure is
     /// preserved; every outward attempt still obtains fresh current protection
     /// and a current shared ESCAPE decision through the ordinary release path.
@@ -4233,13 +4282,8 @@ impl PndrOwnerServices {
     ) -> Result<ExposureObservation> {
         let command = operation.native_command;
         let snapshot = ProtectionSnapshot::capture(wallet, command)?;
-        let outbox = wallet
-            .store
-            .pndr_outbox(&command)?
-            .ok_or(WalletError::Artifact)?;
-        let candidate = Sha256::digest(&outbox.bytes).into();
         let decisions = native
-            .lookup_escapes(command, candidate)
+            .lookup_escapes(command, snapshot.candidate)
             .map_err(|_| WalletError::RecoveryGuarded)?;
         if decisions.len() > 16 {
             return Err(WalletError::Limit);
@@ -4252,18 +4296,55 @@ impl PndrOwnerServices {
             return Err(WalletError::RecoveryGuarded);
         }
         let current = pndr_recovery::retained_pending_projection(&mut wallet.store, command)?;
+        let pair = native
+            .pair_identity()
+            .map_err(|_| WalletError::RecoveryGuarded)?;
         for decision in &decisions {
-            let old = self.retained_escape_ancestor_projection(
-                wallet,
-                operation,
-                native,
-                decision.intent(),
-            )?;
-            if old.as_slice() != current.as_slice() {
+            let intent = decision.intent();
+            if intent.command != command
+                || intent.candidate != snapshot.candidate
+                || intent.pair != pair
+                || intent.generation != native.generation()
+                || intent.session != native.session()
+            {
+                return Err(WalletError::RecoveryGuarded);
+            }
+        }
+        wallet.store.check_native_writable()?;
+        let head = wallet.store.joint_head()?;
+        let context = head.expected_context().clone();
+        let identity = head.wallet_identity().map_err(|_| WalletError::History)?;
+        let targets = decisions
+            .iter()
+            .map(|decision| decision.intent().native_head)
+            .collect::<Vec<_>>();
+        // No effect or history refresh occurs within this observation. Reuse
+        // only this checked ancestry prefix, never a historical release permit.
+        let generations = retained_escape_ancestor_generations(
+            snapshot.selection,
+            snapshot.generation,
+            &targets,
+            |ancestor| {
+                let (_, private, _) = wallet
+                    .store
+                    .joint_head()?
+                    .retained_private_backup(ancestor)
+                    .map_err(|_| WalletError::History)?;
+                Ok((private.generation, private.source_selection_sha))
+            },
+        )?;
+        for (decision, generation) in decisions.iter().zip(generations) {
+            let intent = decision.intent();
+            let frozen = wallet.store.resume_export(intent.native_head, generation)?;
+            let (state, pending) =
+                frozen.retained_escape_projection(&context, identity, operation)?;
+            if state != intent.local_state || pending.as_slice() != current.as_slice() {
                 return Err(WalletError::Artifact);
             }
         }
         snapshot.check(ProtectionSnapshot::capture(wallet, command)?)?;
+        wallet.store.check_native_writable()?;
+        wallet.store.check_joint_selection(snapshot.selection)?;
         Ok(ExposureObservation::AuthenticatedPossible {
             decisions: decisions.len(),
         })
@@ -4300,6 +4381,19 @@ impl PndrOwnerServices {
     ) -> Result<()> {
         self.check_retained_signed_stage(wallet, view, operation, true)?;
         Ok(())
+    }
+
+    /// Fixture observation only: execute the ordinary retained signed-stage
+    /// guards without preparing protection, bootstrapping or queuing work.
+    #[cfg(test)]
+    pub(crate) fn observe_retained_signed_stage(
+        &self,
+        wallet: &mut WalletV2,
+        view: &mut VerifiedIncremental,
+        operation: &WorkflowOperation,
+    ) -> Result<bool> {
+        self.check_retained_signed_stage(wallet, view, operation, false)
+            .map(|(_, _, initial_observed)| initial_observed)
     }
 
     fn check_retained_signed_stage(
@@ -4782,8 +4876,12 @@ impl PndrOwnerServices {
             crate::pndr_owner_restore::MAX_HISTORY_SOURCE_BYTES,
         )?;
         let source: crate::pndr_owner_restore::NamS12HistorySourceV1 = if descriptor
-            .swaps_s06_local()
+            .swaps_s08_local()
         {
+            crate::pndr_owner_restore::SwapsS08HistorySourceV1::decode(&raw, &original.0)?.into()
+        } else if descriptor.swaps_s07_local() {
+            crate::pndr_owner_restore::SwapsS07HistorySourceV1::decode(&raw, &original.0)?.into()
+        } else if descriptor.swaps_s06_local() {
             crate::pndr_owner_restore::SwapsS06HistorySourceV1::decode(&raw, &original.0)?.into()
         } else if descriptor.swaps_s05_local() {
             crate::pndr_owner_restore::SwapsS05HistorySourceV1::decode(&raw, &original.0)?.into()
@@ -6345,6 +6443,26 @@ fn invoke_provider(
         Instant::now(),
     )?;
     let mut child = command.spawn().map_err(|_| WalletError::Io)?;
+    #[cfg(any(
+        feature = "local-fault-tests",
+        feature = "pndr-local-network-candidate"
+    ))]
+    let _discovery_output_metric = {
+        // Artifact sizes only. This does not observe subprocess provider RPCs
+        // or infer internal storage reads from an outer invocation.
+        struct OutputMetric(PathBuf);
+        impl Drop for OutputMetric {
+            fn drop(&mut self) {
+                if let Ok(metadata) = fs::metadata(&self.0) {
+                    cec_abci::pndr_call_metrics::discovery_output(metadata.len());
+                }
+            }
+        }
+        cec_abci::pndr_call_metrics::discovery_started(
+            fs::metadata(request).map_or(0, |metadata| metadata.len()),
+        );
+        OutputMetric(captures.join("objects"))
+    };
     let status = loop {
         let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
         let wait = unsafe {
@@ -6914,6 +7032,8 @@ pub(crate) fn recovery_same_pair_restore_layout(
             .into_iter()
             .chain([
                 crate::pndr_owner_restore::RecoveryProfile::SwapsS05,
+                crate::pndr_owner_restore::RecoveryProfile::SwapsS08,
+                crate::pndr_owner_restore::RecoveryProfile::SwapsS07,
                 crate::pndr_owner_restore::RecoveryProfile::SwapsS06,
             ])
             .find_map(|profile| {

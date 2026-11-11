@@ -542,11 +542,14 @@ external encrypted journal/keyring is isolated beneath that same wallet parent
 in `swap-external/<trade-id>` and `<trade-id>-keyring`. Before any external
 financial preparation or signing, the existing encrypted native owner store
 retains a dependency bound to the exact trade, approval, owner/role, selection
-hash and paths. A registered trade requires both original external directories;
+hash and paths. A registered trade requires both registered external directories;
 losing both cannot select fresh initialization. Incomplete or missing retained
-state refuses without reset. This dependency is not another financial journal
-or a claim that native recovery reconstructs external journal/keyring data;
-those original external files must also be retained.
+state refuses without reset. Explicit S08 activation can bind replacement paths
+while preserving the complete original chain, independent checkpoint and selection
+provenance. This dependency is not another financial journal: native recovery
+alone does not reconstruct the external journal/keyring or signing factor.
+The [protected composition](PNDR-OWNER-SETUP.md#s08-funded-swap-checkpoint)
+retains those separate factors.
 
 `External { trade_id_hex, operation }` executes inside the sole owner actor:
 
@@ -571,7 +574,7 @@ backing. Claim preparation and release still recheck that retained funding.
 The S05 fixture explicitly tracks Bob's original Fund in Alice's owner before
 the first secret-bearing preparation.
 
-Wei fee fields preserve `u128` exactly: serialization uses canonical decimal
+Wei fee fields and the selected emergency reserve preserve `u128` exactly: serialization uses canonical decimal
 strings; decoding also accepts exact JSON `u64` numbers. Floats, negatives,
 leading-zero/string aliases and overflow refuse.
 
@@ -599,6 +602,135 @@ nonserializable and borrowed from the actual authenticated owner view across
 external funding writes. External intent, exact signed bytes, nonce/fee groups
 and exposure use the existing encrypted external journal, with aggregate signed
 fee limits and unresolved reservations preserved.
+
+The current Bitcoin backend uses the same owner commands and external-history
+registration. Its closed selection is
+`{"backend":"bitcoin","policy":SelectedLocalPolicy,"signer_key":PinnedFile}`,
+where policy is `cec_swap_btc::nam::SelectedLocalPolicy`. Core paths, version,
+hashes, loopback port, original wallet/datadir/anchor, canonical script, branch
+keys and separate branch fee reserves are independently selected. Existing EVM
+selection JSON and action tags retain their existing meaning.
+
+| Bitcoin `operation` tag | Exact inputs and behavior |
+| --- | --- |
+| `prepare_bitcoin` | Typed `action`: `Fund { inputs, change_script, fee_sats }`, `Claim { fee_coin, fee_sats }` or `Refund { fee_coin, fee_sats }`; a coin contains full parent transaction and vout. Returns durable original `attempt_id_hex`. |
+| `sign_bitcoin` | Original `attempt_id_hex` and optional Claim-only `preimage_hex`; independently validates the owner's branch signer and both SIGHASH_ALL signatures. |
+| `replace_bitcoin` | Original `attempt_id_hex`, greater `fee_sats`; same two inputs, branch, principal and destinations. Funding replacement refuses. |
+| Shared operations | `submit`, `query`, `continue_original`, `track_funding`, `verify_delivery` (`Fund`, `Claim`, `Refund`), `observe`, `abort`, `status` retain original-attempt semantics. Bitcoin refuses EVM `prepare`/`sign`, allowance actions and Withdraw. |
+
+Approval atomically reserves the complete script, hashlock and own fee coin
+against a second approval. Every exact BTC input remains assigned to its original
+approval before signature or transmission, including through reorg/UNKNOWN and
+RBF. Missing original scope/history dependencies refuse native funding or new
+external risk. A retained Bitcoin journal can be observed without its missing
+signing key; further signatures still require that exact independently pinned
+key. No timeout releases reservations or selects other inputs.
+
+Bitcoin Claim/Refund input zero is the principal HTLC, input one the acting
+owner's confirmed P2WPKH fee coin. Output zero delivers the entire principal;
+optional output one returns nondust fee change, even when both output scripts or
+amounts match. Delivery identifies exact txid:vout and wtxid with checked block
+evidence. `possibly_exposed` and observed preimages never rewind. Every actual
+secret-bearing write still checks the signed reveal cutoff; read-only query and
+protective native Claim remain separate. Abort is diagnostic and never refunds.
+
+### Bounded current-owner monitor
+
+S08 adds `MonitorEnroll { policy }`, `MonitorSet { trade_id_hex, mode }`,
+`MonitorTick { trade_id_hex }` and `MonitorStatus { trade_id_hex }` to this same
+serialized owner command path. [`swap_monitor::Policy`](src/swap_monitor.rs)
+binds the original trade/approval, role, native context, terms/backend,
+beneficiary, exact fee, one stable command and finite time/height/tick bounds.
+Enrollment also retains the existing derivation's actual native command ID.
+The immutable encrypted enrollment and its joined current-state index preserve
+enabled/paused/revoked state, due time and bounded backoff. Revocation is terminal;
+pausing does not release obligations.
+
+A due tick performs fresh original observation/reconciliation and may issue
+only the enrolled native `ProtectiveClaim`. It persists intent before dispatch;
+an existing operation is queried with its original ID, retaining uncertainty
+without another proof. Manual Claim shares that command, fee and reservation
+boundary. New Fund, first external disclosure, external retransmission, RBF,
+general refunds and onward payments require explicit owner requests. The
+intentional protected native Continue guard remains unchanged.
+
+The caller schedules bounded ticks using the returned next due time. A tick
+uses the resident owner rather than reopening the wallet. Public BTC and EVM
+observation can open authenticated retained history without the external signing
+key; missing/mismatching signing material still refuses new signatures.
+Unchanged adapter payloads do not append identical journal snapshots. Fresh
+authority/ancestry/reorg checks remain necessary; source failure preserves
+UNKNOWN, reservations and monotonic public knowledge. Status exposes no keys or
+preimage. See [funded checkpoint recovery](PNDR-OWNER-SETUP.md#s08-funded-swap-checkpoint)
+for independent receipt selection and explicit activation.
+
+The separately authorized S08-C1 path adds
+`MonitorSucceed { trade_id_hex, grant }` (`op: "monitor_succeed"`). It selects a
+new retained successor for the exact original enrollment; it does not edit or
+reenroll the old policy. [`SuccessorGrant`](src/swap_monitor.rs) binds its original
+policy/progress/native command, C/N, exact fee note/nullifier, current recovered
+authority and selected local supplement, including boot and finite Unix/monotonic
+deadlines. Original tick usage and height/tick ceilings remain. Exact replay is
+idempotent; crossed, conflicting, missing or rolled-back associations refuse.
+Normal status supplies the actual authority and original-operation bindings for
+this selection without revealing a signer or preimage.
+It also derives `monitor.first_reveal_before_unix` from the authenticated retained
+trade; successor authority never extends this signed first-exposure limit.
+
+Before issuance the owner freshly reconciles the original workflow, request,
+outbox, escrow winner and fee note. Existing work is queried under its original
+identity; uncertainty grants no reconstruction, new proof or release permission.
+After an automatic admission stops before proof dispatch, the selected fixture
+may explicitly Continue the exact retained request only after fresh reconciliation
+proves no dispatch, outbox or escrow winner. Ordinary Continue still verifies the
+original intent, locks and inputs; an issued monitor receipt alone is insufficient.
+The grant permits only automatic ProtectiveClaim and observation/reconciliation.
+It authorizes no external write, Fund, Refund or ordinary transfer. The C1 fixture
+separately authorizes only the exact Claim payout's 39-CEC onward payment plus
+fee 1. Completion after the original policy's expiry requires this additional
+owner authorization; recovery and ordinary enrollment never create it.
+
+The separately authorized S08-C2 path adds metadata-only
+`MonitorPublicKnowledge { trade_id_hex }` and
+`MonitorComplete { trade_id_hex, grant }`. The first checks the original
+external adapter/journal evidence and retains its association with the exact
+trade, terms/native context, condition, digest, C/N and admitted Claim. It
+accepts no caller-supplied secret or public flag. The second enrolls separate
+completion authority for that same request, binding the checked fact,
+request/intent, C1 grant/progress, recovered writer epoch and prospective C2
+supplement. Neither command admits a new financial operation or changes C1's
+expired records, tick usage, fee note or request policies.
+
+Status exposes `public_preimage_eligibility`, checked saved-policy lifetimes,
+original reservation validity and completion lineage without exposing the
+preimage. Public knowledge and actual dispatch remain separate durable facts.
+Proof validation, preparation and release share the same checked decision:
+new disclosure still observes the signed cutoff; authenticated already-public
+evidence does not introduce that disclosure. Current policies, services,
+authority, native C/N and original-command guards still apply. See the
+[S08 contract](../../docs/swaps/nam-swap-contract.md#s08-current-owner-monitoring-and-funded-recovery)
+for the bounded C2 controller and audit/reopen rules.
+
+The separately authorized C2R fixture uses metadata-only
+`MonitorRecoveryCheck { trade_id_hex, completion, prior_completion_digest }`
+to validate recovery of the exact marked original without an outbox or prior
+candidate. It returns the checked original binding, prospective recovery
+completion, current original reservations, policies and service authority;
+it does not consume proof authority or schedule financial work.
+Dedicated fixture startup can then atomically consume a Claim-only recovery
+grant and return one nonclone RAM permit. Exact-original Continue transfers
+that permit into proof preparation. The original dispatch/exposure records and
+C1/C2 rows remain retained. Ordinary reopen and consumed history produce no
+permit; administrative recovery and ordinary Swap continuation stay separate.
+
+A separately authorized, single `SwapClaimStartupReissue` may replace a permit
+lost before Continue. It binds the exact predecessor, new owner decision and
+failure evidence, current head and a new prospective completion clock; it never
+overwrites the predecessor consumed row or recreates a permit on reopen.
+Successful guarded startup proceeds to the exact original Continue directly.
+The fixture's separate consumption query opens the writer without an actor,
+recovery parameter or financial command and validates the retained original
+preparation, native inputs and locks as observations only.
 
 The selected S05 original protected-Claim continuation uses the optional private
 `OwnerRuntimeConfig.swap_claim_continuation: PinnedFile`. It names only the

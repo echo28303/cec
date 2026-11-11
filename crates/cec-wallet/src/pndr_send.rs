@@ -166,6 +166,7 @@ pub(crate) struct PndrProofIntent {
     contribution: Option<crate::pndr_api::ContributionApproval>,
     authority_seed: Option<Zeroizing<[u8; 32]>>,
     swap: Option<SwapProof>,
+    swap_recovery: Option<crate::wallet_store::pndr_workflow_store::OwnerRecoveryPermit>,
 }
 struct SwapProof {
     plan: crate::wallet_store::swap_owner_store::SwapPlanData,
@@ -205,6 +206,50 @@ fn check_funding_release_time(
     Ok(())
 }
 impl PndrProofIntent {
+    /// Preparation-only fixture. It uses the actual saved creation and view;
+    /// no worker or monetary proof can be inferred from this test constructor.
+    #[cfg(test)]
+    pub(crate) fn component_from_request(
+        view: &VerifiedIncremental,
+        request: &IntentData,
+        saved: &SendRequestData,
+    ) -> Self {
+        Self {
+            request: request.clone(),
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            context: view.network_descriptor().nam_context().clone(),
+            artifacts: view.network_descriptor().nam_artifacts(),
+            fee: saved.fee,
+            genesis: view.genesis_hash(),
+            signing_deadline: None,
+            supply: saved.supply.clone(),
+            contribution: saved.contribution.clone(),
+            authority_seed: None,
+            swap: None,
+            swap_recovery: None,
+        }
+    }
+
+    pub(crate) fn recovery_matches(
+        &self,
+        operation: &crate::wallet_store::pndr_workflow_store::WorkflowOperation,
+    ) -> bool {
+        self.swap_recovery
+            .as_ref()
+            .is_some_and(|permit| permit.is_swap_claim() && permit.matches(operation))
+    }
+    #[cfg(test)]
+    pub(crate) fn component_from_request_with_swap_recovery(
+        view: &VerifiedIncremental,
+        request: &IntentData,
+        saved: &SendRequestData,
+        permit: crate::wallet_store::pndr_workflow_store::OwnerRecoveryPermit,
+    ) -> Self {
+        let mut intent = Self::component_from_request(view, request, saved);
+        intent.swap_recovery = Some(permit);
+        intent
+    }
     pub(crate) fn prove_current(self, crypto: &NativeCrypto) -> Result<PndrProofResult> {
         if self.signing_deadline.is_none() {
             return Err(WalletError::RecoveryGuarded);
@@ -1448,9 +1493,89 @@ impl WalletV2 {
             contribution: saved.contribution.clone(),
             authority_seed: None,
             swap: None,
+            swap_recovery: None,
         })
     }
 
+    /// Only a monitor-issued original Claim receives this additional gate.
+    /// Queries and unrelated explicit owner commands keep their existing rules.
+    pub(crate) fn pndr_swap_monitor_deadline(
+        &mut self,
+        view: &VerifiedIncremental,
+        command: Id,
+        trusted_now: &dyn Fn() -> Result<u64>,
+    ) -> Result<Option<u64>> {
+        let request = self
+            .store
+            .pndr_send_request(&command)?
+            .ok_or(WalletError::Artifact)?;
+        let Some(plan) = request.swap.as_ref().filter(|plan| plan.branch == 2) else {
+            return Ok(None);
+        };
+        let Some(row) = self.store.swap_monitor(&plan.trade)? else {
+            return Ok(None);
+        };
+        if !row.issued {
+            return Ok(None);
+        }
+        let operation = self
+            .store
+            .pndr_workflow_operation(&row.policy.command)?
+            .ok_or(WalletError::RecoveryGuarded)?;
+        if row.native_command != command
+            || operation.native_command != command
+            || operation.swap().is_none_or(|original| {
+                original.trade != plan.trade
+                    || original.branch != 2
+                    || original.fee != row.policy.fee
+            })
+            || plan.fee != row.policy.fee
+            || row.policy.native != crate::swap_owner::native_context(view)?
+            || !row.permits_action(trusted_now()?, view.height())
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        Ok(Some(row.action_bounds().deadline_unix))
+    }
+
+    /// Public knowledge and actual native dispatch are distinct facts. Only
+    /// the exact durable association from an authenticated external adapter
+    /// removes the first-disclosure deadline; all other guards stay independent.
+    pub(crate) fn pndr_claim_reveal_deadline(
+        &mut self,
+        view: &VerifiedIncremental,
+        command: Id,
+        trusted_now: u64,
+    ) -> Result<Option<u64>> {
+        let request = self
+            .store
+            .pndr_send_request(&command)?
+            .ok_or(WalletError::Artifact)?;
+        let Some(plan) = request.swap.as_ref().filter(|plan| plan.branch == 2) else {
+            return Ok(None);
+        };
+        let trade = self.store.swap_trade(&plan.trade)?;
+        let (approval, _) = trade.restore(
+            &crate::swap_owner::native_context(view)?,
+            self.nam_owner()?.bytes(),
+        )?;
+        // Reading an existing crossed/malformed association is always a hard
+        // refusal; it cannot degrade to the still-private fallback.
+        if self.store.swap_public_preimage(&command)?.is_some() {
+            return Ok(None);
+        }
+        if self.store.swap_exposed(&command)? {
+            return Ok(None);
+        }
+        approval
+            .check_new_reveal(approval.intent(), trusted_now)
+            .map_err(|_| WalletError::RecoveryGuarded)?;
+        Ok(Some(
+            approval
+                .reveal_before()
+                .map_err(|_| WalletError::RecoveryGuarded)?,
+        ))
+    }
     /// Before dispatching a proof worker, re-read the durable policy/floors and
     /// restrict its signing deadline to the remaining authenticated lifetime.
     /// The owner must prevent contact mutations until the result is reconciled.
@@ -1461,6 +1586,9 @@ impl WalletV2 {
         trusted_now: u64,
         deadline: std::time::Instant,
     ) -> Result<()> {
+        // Validation may publish contact floors or await currentness. Keep
+        // every absolute lifetime anchored before that work, never after it.
+        let checked_at = std::time::Instant::now();
         self.pndr_check_proof_intent(view, intent, trusted_now)?;
         let request = self
             .store
@@ -1472,36 +1600,37 @@ impl WalletV2 {
             .checked_sub(trusted_now)
             .filter(|n| *n > 0)
             .ok_or(WalletError::RecoveryGuarded)?;
-        let mut policy_deadline = std::time::Instant::now()
+        let mut policy_deadline = checked_at
             .checked_add(Duration::from_secs(remaining))
             .ok_or(WalletError::Limit)?;
+        if let Some(monitor_until) =
+            self.pndr_swap_monitor_deadline(view, intent.request.id, &|| Ok(trusted_now))?
+        {
+            let remaining = monitor_until
+                .checked_sub(trusted_now)
+                .filter(|seconds| *seconds > 0)
+                .ok_or(WalletError::RecoveryGuarded)?;
+            policy_deadline = policy_deadline.min(
+                checked_at
+                    .checked_add(Duration::from_secs(remaining))
+                    .ok_or(WalletError::Limit)?,
+            );
+        }
         if std::time::Instant::now() >= deadline {
             return Err(WalletError::RecoveryGuarded);
         }
-        if let Some(plan) = &request.swap {
-            if plan.branch()? == cec_nam::swap::Branch::Claim
-                && !self.store.swap_exposed(&intent.request.id)?
-            {
-                let trade = self.store.check_swap_reservation(&intent.request, plan)?;
-                let (approval, _) = trade.restore(
-                    &crate::swap_owner::native_context(view)?,
-                    self.nam_owner()?.bytes(),
-                )?;
-                approval
-                    .check_new_reveal(approval.intent(), trusted_now)
-                    .map_err(|_| WalletError::RecoveryGuarded)?;
-                let remaining = approval
-                    .reveal_before()
-                    .map_err(|_| WalletError::RecoveryGuarded)?
-                    .checked_sub(trusted_now)
-                    .filter(|n| *n > 0)
-                    .ok_or(WalletError::RecoveryGuarded)?;
-                policy_deadline = policy_deadline.min(
-                    std::time::Instant::now()
-                        .checked_add(Duration::from_secs(remaining))
-                        .ok_or(WalletError::Limit)?,
-                );
-            }
+        if let Some(reveal_before) =
+            self.pndr_claim_reveal_deadline(view, intent.request.id, trusted_now)?
+        {
+            let remaining = reveal_before
+                .checked_sub(trusted_now)
+                .filter(|n| *n > 0)
+                .ok_or(WalletError::RecoveryGuarded)?;
+            policy_deadline = policy_deadline.min(
+                checked_at
+                    .checked_add(Duration::from_secs(remaining))
+                    .ok_or(WalletError::Limit)?,
+            );
         }
         if let Some(supply) = &intent.supply {
             let signer: Id = hex::decode(&supply.signer_hex)
@@ -1532,8 +1661,21 @@ impl WalletV2 {
             };
             intent.authority_seed = Some(self.store.nam_authority_seed(purpose, signer)?);
         }
-        intent.signing_deadline = Some(deadline.min(policy_deadline));
+        let signing_deadline = deadline.min(policy_deadline);
+        if std::time::Instant::now() >= signing_deadline {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        intent.signing_deadline = Some(signing_deadline);
         Ok(())
+    }
+    #[cfg(test)]
+    pub(crate) fn pndr_test_check_proof_intent(
+        &mut self,
+        view: &mut VerifiedIncremental,
+        intent: &PndrProofIntent,
+        trusted_now: u64,
+    ) -> Result<()> {
+        self.pndr_check_proof_intent(view, intent, trusted_now)
     }
     fn pndr_check_proof_intent(
         &mut self,
@@ -1560,6 +1702,26 @@ impl WalletV2 {
         {
             return Err(WalletError::RecoveryGuarded);
         }
+        // Protective knowledge never supplies reproof authority. A dispatched
+        // Claim without its result keeps the existing uncertainty/refusal path.
+        if request.swap.as_ref().is_some_and(|plan| plan.branch == 2)
+            && self.pndr_owner_proof_dispatched(intent.request.id)?
+        {
+            let permit = intent
+                .swap_recovery
+                .as_ref()
+                .filter(|permit| permit.is_swap_claim())
+                .ok_or(WalletError::RecoveryGuarded)?;
+            let operation = self
+                .store
+                .pndr_workflow_operation(&request.local_command)?
+                .ok_or(WalletError::RecoveryGuarded)?;
+            self.store
+                .pndr_check_owner_recovery_permit(permit, &operation)?;
+        } else if intent.swap_recovery.is_some() {
+            return Err(WalletError::RecoveryGuarded);
+        }
+
         let retained = self.store.intent_data(&intent.request.id)?;
         if retained.inputs != intent.request.inputs
             || retained.anchor != intent.request.anchor
@@ -1588,19 +1750,12 @@ impl WalletV2 {
                 approval
                     .check_new_funding(approval.intent(), trusted_now)
                     .map_err(|_| WalletError::RecoveryGuarded)?;
-            } else if plan.branch()? == cec_nam::swap::Branch::Claim
-                && !self.store.swap_exposed(&intent.request.id)?
-            {
-                approval
-                    .check_new_reveal(approval.intent(), trusted_now)
-                    .map_err(|_| WalletError::RecoveryGuarded)?;
-                if view.spend(&trade.consumption).map_err(history)?.is_some() {
-                    return Err(WalletError::RecoveryGuarded);
-                }
             } else if view.spend(&trade.consumption).map_err(history)?.is_some() {
                 return Err(WalletError::RecoveryGuarded);
             }
         }
+        self.pndr_claim_reveal_deadline(view, intent.request.id, trusted_now)?;
+        self.pndr_swap_monitor_deadline(view, intent.request.id, &|| Ok(trusted_now))?;
         if let Some(c) = &request.contribution {
             Self::pndr_check_contribution_target(view, &c.request)?;
         }
@@ -2080,7 +2235,16 @@ impl WalletV2 {
                 release_refuse!("INPUT_RESERVATION");
             }
         }
-        let mut funding_before = None;
+        // A monitor's independent bound also crosses the existing final
+        // ESCAPE/socket-write clock guards. This never renews signed terms.
+        let mut funding_before = self.pndr_swap_monitor_deadline(view, command, trusted_now)?;
+        if let Some(reveal_before) =
+            self.pndr_claim_reveal_deadline(view, command, trusted_now()?)?
+        {
+            funding_before =
+                Some(funding_before.map_or(reveal_before, |bound| bound.min(reveal_before)));
+            check_funding_release_time(funding_before, trusted_now)?;
+        }
         if let Some(plan) = &request.swap {
             let trade = self.store.check_swap_reservation(&intent, plan)?;
             let (approval, _) = trade.restore(
@@ -2309,6 +2473,7 @@ impl WalletV2 {
                 .escape_intent(native_selection, publication, generation, session)
                 .map_err(|_| WalletError::RecoveryGuarded)
         );
+        check_funding_release_time(funding_before, trusted_now)?;
         let decision = release_stage!(
             "COMMIT_ESCAPE",
             authority
@@ -2454,6 +2619,30 @@ impl WalletV2 {
                 break;
             }
             after = rows.last().map(|r| r.nullifier);
+        }
+        // A selected successor authorizes only the original Claim fee note.
+        // Keep normal eligibility, current-spend and lock checks above.
+        if branch == Branch::Claim {
+            if let Some(grant) = self
+                .store
+                .swap_monitor(&trade.id)?
+                .and_then(|row| row.successor)
+            {
+                if grant.native_command != command
+                    || grant.escrow != trade.escrow
+                    || grant.consumption != trade.consumption
+                {
+                    return Err(WalletError::RecoveryGuarded);
+                }
+                let note = self
+                    .store
+                    .nam_note(&grant.fee_nullifier)?
+                    .ok_or(WalletError::RecoveryGuarded)?;
+                if note.commitment != grant.fee_note {
+                    return Err(WalletError::RecoveryGuarded);
+                }
+                available.retain(|(_, nf, _)| *nf == grant.fee_nullifier);
+            }
         }
         available.sort();
         let principal = if branch == Branch::Funding {
@@ -2632,6 +2821,33 @@ impl WalletV2 {
         sender: &CheckedReceivingPolicy,
         now: u64,
     ) -> Result<PndrBegin> {
+        self.pndr_begin_swap_inner(view, operation, recipients, sender, now, None)
+    }
+    pub(crate) fn pndr_resume_owner_authorized_swap(
+        &mut self,
+        view: &mut VerifiedIncremental,
+        operation: &crate::wallet_store::pndr_workflow_store::WorkflowOperation,
+        recipients: &[CheckedReceivingPolicy],
+        sender: &CheckedReceivingPolicy,
+        now: u64,
+        permit: crate::wallet_store::pndr_workflow_store::OwnerRecoveryPermit,
+    ) -> Result<PndrBegin> {
+        if !permit.is_swap_claim() {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        self.store
+            .pndr_check_owner_recovery_permit(&permit, operation)?;
+        self.pndr_begin_swap_inner(view, operation, recipients, sender, now, Some(permit))
+    }
+    fn pndr_begin_swap_inner(
+        &mut self,
+        view: &mut VerifiedIncremental,
+        operation: &crate::wallet_store::pndr_workflow_store::WorkflowOperation,
+        recipients: &[CheckedReceivingPolicy],
+        sender: &CheckedReceivingPolicy,
+        now: u64,
+        recovery: Option<crate::wallet_store::pndr_workflow_store::OwnerRecoveryPermit>,
+    ) -> Result<PndrBegin> {
         use cec_nam::swap::Branch;
         let approval = operation.swap().ok_or(WalletError::Request)?;
         if !approval.valid() || recipients.len() != 1 {
@@ -2660,6 +2876,20 @@ impl WalletV2 {
         }
         if self.store.pndr_outbox(&operation.native_command)?.is_some() {
             return Ok(PndrBegin::Retained);
+        }
+        if branch == Branch::Claim
+            && self.pndr_owner_proof_dispatched(operation.native_command)?
+            && recovery.is_none()
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        if recovery.is_some()
+            && self
+                .store
+                .pndr_send_request(&operation.native_command)?
+                .is_none()
+        {
+            return Err(WalletError::RecoveryGuarded);
         }
         self.pndr_validate_current_set(recipients, sender, now)?;
         self.refresh_view(view)?;
@@ -2776,6 +3006,7 @@ impl WalletV2 {
                 escrow,
                 native_bindings: native.native_bindings,
             }),
+            swap_recovery: recovery,
         }))
     }
 }
