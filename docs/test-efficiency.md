@@ -420,3 +420,9 @@ opening a writer. Resume requires
 the fresh stopped receipt before starting the selected clock; every live effect
 remains bounded by it. Historical replay may verify the same permit after expiry.
 Native completion and any performance improvement remain unverified.
+
+Current main uses a newer staking body format than this retained fixture. Keep
+using the pinned historical execution artifacts for `r2`; current-format component
+checks do not qualify replay of those historical bytes. Main uses extension tag
+`CECSTK\x16\x00` and explicitly refuses the historical `CECSTK\x10\x00`
+wrapper without converting or resetting retained state.

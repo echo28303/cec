@@ -390,7 +390,7 @@ pub(crate) fn query(node: &Node, kind: &str, id: Id) -> Result<Value> {
 mod reserve_tests {
     use super::*;
     use cec_nam::{
-        dpos::{Class, Metadata, Units, Witness},
+        dpos::{Class, Metadata, Shares, Witness},
         genesis_partition::Role,
         note::FieldBytes,
         operation::{Body, Candidate, Context, Kind},
@@ -418,7 +418,7 @@ mod reserve_tests {
                 pool: [9; 32],
                 role: Role::Delegation,
                 class: Class::Active,
-                units: Units::new(4096).unwrap(),
+                units: Shares::new(4096),
                 effective_height: 1,
                 maturity_seconds: 0,
                 reservation: [0; 32],

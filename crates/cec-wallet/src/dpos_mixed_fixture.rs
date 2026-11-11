@@ -3080,5 +3080,12 @@ mod s08_retirement_tests;
 #[path = "dpos_s08_rotation_tests.rs"]
 mod s08_rotation_tests;
 
+// These tests require the genuine signed-history observer, like retirement and
+// rotation above; a non-fault wallet build must not substitute a weaker helper.
+#[cfg(all(
+    test,
+    feature = "local-fault-tests",
+    feature = "pndr-local-network-candidate"
+))]
 #[path = "dpos_s08_emergency_removal_tests.rs"]
 mod s08_emergency_removal_tests;

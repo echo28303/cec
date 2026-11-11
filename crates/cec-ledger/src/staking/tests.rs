@@ -389,6 +389,26 @@ fn native_funded_order_immutable_result_repeat_and_codec() {
     assert_eq!(s.encode().unwrap(), bytes);
     let decoded = State::decode(&f.state.genesis, &f.trust, s.config, &bytes).unwrap();
     assert_eq!(decoded.encode().unwrap(), bytes);
+    // A complete historical S08 extension wrapper cannot be reinterpreted as
+    // main's newer staking body, even when its permit is canonical and valid.
+    let permit_raw = cec_core::pndr_swaps_s08_extension::approved_permit_bytes().unwrap();
+    let permit =
+        cec_core::pndr_swaps_s08_extension::VerifiedOperationalExtension::verify(&permit_raw)
+            .unwrap();
+    let mut old_extension = b"CECSTK\x10\x00".to_vec();
+    old_extension.extend(permit.identity());
+    old_extension.extend((permit_raw.len() as u32).to_le_bytes());
+    old_extension.extend(&permit_raw);
+    old_extension.extend(&bytes[8..]);
+    assert!(matches!(
+        State::decode(&f.state.genesis, &f.trust, s.config, &old_extension),
+        Err(Reject::Encoding)
+    ));
+    // Version refusal precedes any NAM/body interpretation at the probe too.
+    assert!(matches!(
+        State::decode_operational_data(&[], &old_extension),
+        Err(Reject::Encoding)
+    ));
     let mut trailing = bytes.clone();
     trailing.push(0);
     assert!(State::decode(&f.state.genesis, &f.trust, s.config, &trailing).is_err());

@@ -258,7 +258,7 @@ fn s07_h01_terminal_economics_pending_promises_and_restart_refusal() {
             assert!(state.requests[&id].result.is_none());
         }
         let bytes = state.encode().unwrap();
-        assert_eq!(&bytes[..8], b"CECSTK\x0e\x00");
+        assert_eq!(&bytes[..8], b"CECSTK\x11\x00");
         let mut reopened = State::decode(
             &state.genesis,
             &shared_fixture(3).trust,

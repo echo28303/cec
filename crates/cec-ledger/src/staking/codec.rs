@@ -8,7 +8,8 @@ const EMERGENCY_REMOVAL_MAGIC: &[u8; 8] = b"CECSTK\x15\x00";
 const ROTATION_MAGIC: &[u8; 8] = b"CECSTK\x14\x00";
 const S08_MAGIC: &[u8; 8] = b"CECSTK\x13\x00";
 const S07_MAGIC: &[u8; 8] = b"CECSTK\x11\x00";
-const EXTENSION_MAGIC: &[u8; 8] = b"CECSTK\x10\x00";
+// Main has a newer body layout than the frozen S08 topic format (0x10).
+const EXTENSION_MAGIC: &[u8; 8] = b"CECSTK\x16\x00";
 pub const MAX_STATE_BYTES: usize = 16 * 1024 * 1024;
 /// Conservative complete-lifetime envelope for the supported one-history domain.
 /// Let C be appended claims, D accepted deposits and R all exit/move requests. Each
@@ -240,6 +241,9 @@ impl State {
         .ok_or(Reject::Bounds)
     }
     pub fn decode_operational_data(nam_raw: &[u8], encoded: &[u8]) -> Result<Option<Self>> {
+        if encoded.starts_with(b"CECSTK\x10\x00") {
+            return Err(Reject::Encoding);
+        }
         if !encoded.starts_with(EXTENSION_MAGIC) {
             return Ok(None);
         }

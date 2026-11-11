@@ -874,18 +874,30 @@ pub(crate) fn classify(command: &TypedRuntimeCommand) -> ActionClass {
         T::Swap { operation } => {
             use crate::swap_owner::{Command as C, ExternalCommand as E};
             match operation {
-                C::Status { .. } => Read,
+                C::Status { .. } | C::MonitorStatus { .. } => Read,
                 C::Approve { .. }
                 | C::Fund { .. }
                 | C::ImportEscrow { .. }
                 | C::Claim { .. }
                 | C::ProtectiveClaim { .. }
                 | C::Refund { .. }
-                | C::Continue { .. } => Ordinary,
+                | C::Continue { .. }
+                | C::MonitorEnroll { .. }
+                | C::MonitorSucceed { .. }
+                | C::MonitorPublicKnowledge { .. }
+                | C::MonitorComplete { .. }
+                // Recovery preflight refreshes/reconciles current wallet and
+                // service state; like Sync it requires an exact action grant.
+                | C::MonitorRecoveryCheck { .. }
+                | C::MonitorSet { .. }
+                | C::MonitorTick { .. } => Ordinary,
                 C::External { operation, .. } => match operation {
                     E::Status | E::Query { .. } => Read,
                     E::Prepare { .. }
+                    | E::PrepareBitcoin { .. }
                     | E::Sign { .. }
+                    | E::SignBitcoin { .. }
+                    | E::ReplaceBitcoin { .. }
                     | E::Submit { .. }
                     | E::ContinueOriginal { .. }
                     | E::VerifyDelivery { .. }
@@ -999,6 +1011,58 @@ mod tests {
             gate.preview_runtime(&session, &TypedRuntimeCommand::Pause),
             Err(AuthorityError::Exhausted)
         ));
+    }
+    #[cfg(feature = "pndr-send-candidate")]
+    #[test]
+    fn swap_monitor_and_bitcoin_effects_require_exact_one_use_authority() {
+        use crate::swap_owner::{Command as C, ExternalCommand as E};
+        let (gate, session) = opened(true);
+        let read = gate.session_wire(&session).unwrap();
+        let trade = hex::encode([7; 32]);
+        let status = TypedRuntimeCommand::Swap {
+            operation: C::MonitorStatus {
+                trade_id_hex: trade.clone(),
+            },
+        };
+        assert!(gate.admit_runtime(None, &status).is_err());
+        assert!(gate.admit_runtime(Some(&read), &status).is_ok());
+        for operation in [
+            C::MonitorTick {
+                trade_id_hex: trade.clone(),
+            },
+            C::MonitorSet {
+                trade_id_hex: trade.clone(),
+                mode: crate::swap_monitor::Mode::Paused,
+            },
+            C::MonitorPublicKnowledge {
+                trade_id_hex: trade.clone(),
+            },
+            C::External {
+                trade_id_hex: trade.clone(),
+                operation: E::SignBitcoin {
+                    attempt_id_hex: hex::encode([8; 32]),
+                    preimage_hex: None,
+                },
+            },
+            C::External {
+                trade_id_hex: trade.clone(),
+                operation: E::ReplaceBitcoin {
+                    attempt_id_hex: hex::encode([8; 32]),
+                    fee_sats: 1,
+                },
+            },
+        ] {
+            let command = TypedRuntimeCommand::Swap { operation };
+            assert!(gate.admit_runtime(Some(&read), &command).is_err());
+            let preview = gate.preview_runtime(&session, &command).unwrap();
+            let grant = gate.approve_ordinary(&session, &preview).unwrap();
+            assert!(
+                gate.check_runtime_grant(&grant, &TypedRuntimeCommand::Resume)
+                    .is_err()
+            );
+            assert!(gate.admit_runtime(Some(&grant), &command).is_ok());
+            assert!(gate.admit_runtime(Some(&grant), &command).is_err());
+        }
     }
     #[test]
     fn sensitive_scope_config_foreign_process_and_late_authentication_refuse() {
