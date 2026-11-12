@@ -39,6 +39,8 @@ const DPOS_P11_ROOT: &str =
 const WALLET_W03_S06_ROOT: &str =
     "/media/echo/WD4TB1/privacy_coin/cec_subagents/wallet-w03/cec/.local/w03-s06";
 const PROTECTED_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec_subagents/wallet-w04-w05/cec/.local/w04-w05-s01b-native/protected-worker";
+const W06_S06_R3_PROTECTED_ROOT: &str =
+    "/media/echo/WD4TB1/privacy_coin/cec_subagents/w06-w10/cec/.local/w6s4/protected-worker";
 const W06_S06_R2_PRIMARY_PROTECTED_ROOT: &str =
     "/media/echo/WD4TB1/privacy_coin/cec_subagents/w06-w10/cec/.local/w6s2/protected-worker";
 const W06_S06_R2_REPLACEMENT_PROTECTED_ROOT: &str =
@@ -49,11 +51,12 @@ const S05B_PROTECTED_ROOT: &str =
     "/media/echo/WD4TB1/privacy_coin/cec_subagents/w06-w10/cec/.local/w5b1/protected-worker";
 const S10_PROTECTED_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec_subagents/wallet-w04-w05/cec/.local/w10r1/protected-worker";
 const S09_PROTECTED_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec_subagents/wallet-w04-w05/cec/.local/w09r3/protected-worker";
-const ROOTS: [&str; 35] = [
+const ROOTS: [&str; 36] = [
     S05B_PROTECTED_ROOT,
     W06_S06_PROTECTED_ROOT,
     W06_S06_R2_PRIMARY_PROTECTED_ROOT,
     W06_S06_R2_REPLACEMENT_PROTECTED_ROOT,
+    W06_S06_R3_PROTECTED_ROOT,
     S10_PROTECTED_ROOT,
     S09_PROTECTED_ROOT,
     PROTECTED_ROOT,
@@ -86,6 +89,23 @@ const ROOTS: [&str; 35] = [
     DPOS_P10_ROOT,
     DPOS_P11_ROOT,
 ];
+// The new route family is shared with native routing; every worker boundary
+// still validates its own path scope, isolation and authenticated capacity.
+fn local_roots() -> impl Iterator<Item = &'static str> {
+    ROOTS.into_iter().chain(
+        pndr_private::s28_grant::WALLET_W06_W10_S06_R4_ROUTES.map(|r| r.protected_root),
+    ).chain(pndr_private::s28_grant::WALLET_W06_W10_S06_R5_ROUTES.map(|r| r.protected_root))
+}
+fn protected_roots() -> impl Iterator<Item = &'static str> {
+    [
+        PROTECTED_ROOT, S09_PROTECTED_ROOT, S10_PROTECTED_ROOT,
+        S05B_PROTECTED_ROOT, W06_S06_PROTECTED_ROOT,
+        W06_S06_R2_PRIMARY_PROTECTED_ROOT, W06_S06_R2_REPLACEMENT_PROTECTED_ROOT,
+        W06_S06_R3_PROTECTED_ROOT,
+    ].into_iter().chain(
+        pndr_private::s28_grant::WALLET_W06_W10_S06_R4_ROUTES.map(|r| r.protected_root),
+    ).chain(pndr_private::s28_grant::WALLET_W06_W10_S06_R5_ROUTES.map(|r| r.protected_root))
+}
 const S28_LOCAL_TAG: &[u8] = b"PNDRS17A\x06";
 const DPOS_I5_TAG: &[u8] = b"PNDRS17A\x07";
 const IN_PROCESS_TAG: &[u8] = b"PNDRS17A\x08";
@@ -101,8 +121,7 @@ fn s28_scope(paths: &[&Path]) -> Result<()> {
             Error::Permission,
         );
     }
-    let selected = ROOTS
-        .into_iter()
+    let selected = local_roots()
         .chain(pndr_private::s28_grant::SWAPS_S04_ROOTS)
         .chain(pndr_private::s28_grant::SWAPS_S05_ROOTS)
         .chain(pndr_private::s28_grant::SWAPS_S06_ROOTS)
@@ -186,8 +205,7 @@ fn inside(path: &Path) -> Result<()> {
     }
     need(
         path.is_absolute()
-            && ROOTS
-                .into_iter()
+            && local_roots()
                 .chain(pndr_private::s28_grant::SWAPS_S04_ROOTS)
                 .chain(pndr_private::s28_grant::SWAPS_S05_ROOTS)
                 .chain(pndr_private::s28_grant::SWAPS_S06_ROOTS)
@@ -205,18 +223,7 @@ fn inside(path: &Path) -> Result<()> {
 fn parent(path: &Path) -> Result<()> {
     inside(path)?;
     let directory = path.parent().ok_or(Error::Storage)?;
-    if let Some(root) = [
-        PROTECTED_ROOT,
-        S09_PROTECTED_ROOT,
-        S10_PROTECTED_ROOT,
-        S05B_PROTECTED_ROOT,
-        W06_S06_PROTECTED_ROOT,
-        W06_S06_R2_PRIMARY_PROTECTED_ROOT,
-        W06_S06_R2_REPLACEMENT_PROTECTED_ROOT,
-    ]
-    .into_iter()
-    .find(|root| path.starts_with(root))
-    {
+    if let Some(root) = protected_roots().find(|root| path.starts_with(root)) {
         protected_isolation(Path::new(root))?;
     }
     for part in directory.ancestors() {
@@ -226,8 +233,7 @@ fn parent(path: &Path) -> Result<()> {
             Error::Storage,
         )?;
         if COMPONENT.get().is_some_and(|scope| scope.contains(part))
-            || ROOTS
-                .into_iter()
+            || local_roots()
                 .chain(pndr_private::s28_grant::SWAPS_S04_ROOTS)
                 .chain(pndr_private::s28_grant::SWAPS_S05_ROOTS)
                 .chain(pndr_private::s28_grant::SWAPS_S06_ROOTS)
@@ -439,13 +445,7 @@ fn run(raw: &[u8]) -> Result<u8> {
     r.offline_root = offline_scope(tag, role, &original_path, &backend_path)?;
     if local && tag != IN_PROCESS_TAG {
         need(
-            i5 == (original_path.starts_with(PROTECTED_ROOT)
-                || original_path.starts_with(S09_PROTECTED_ROOT)
-                || original_path.starts_with(S05B_PROTECTED_ROOT)
-                || original_path.starts_with(W06_S06_PROTECTED_ROOT)
-                || original_path.starts_with(W06_S06_R2_PRIMARY_PROTECTED_ROOT)
-                || original_path.starts_with(W06_S06_R2_REPLACEMENT_PROTECTED_ROOT)
-                || original_path.starts_with(S10_PROTECTED_ROOT)
+            i5 == (protected_roots().any(|root| original_path.starts_with(root))
                 || original_path.starts_with(NAM_S10_PREFLIGHT_ROOT)
                 || original_path.starts_with(NAM_S10_ROOT)
                 || original_path.starts_with(NAM_S12_PREFLIGHT_ROOT)
@@ -996,6 +996,96 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn w06_r3_translated_worker_scope_requires_exact_root_and_i5_codec() {
+        let root = Path::new(W06_S06_R3_PROTECTED_ROOT);
+        let original = root.join("input-0");
+        let backend = root.join("input-1");
+        assert!(inside(&root.join("request")).is_ok());
+        assert!(s28_scope(&[&original, &backend, &root.join("operation-0")]).is_ok());
+        for foreign in [
+            PathBuf::from(format!("{W06_S06_R3_PROTECTED_ROOT}-other/input-0")),
+            root.parent().unwrap().join("neighbor/input-0"),
+            root.parent()
+                .unwrap()
+                .parent()
+                .unwrap()
+                .join("w6s11/protected-worker/input-0"),
+            root.join("../protected-worker/input-0"),
+        ] {
+            assert!(inside(&foreign).is_err());
+            assert!(s28_scope(&[&original, &foreign]).is_err());
+        }
+        for old in [
+            W06_S06_PROTECTED_ROOT,
+            W06_S06_R2_PRIMARY_PROTECTED_ROOT,
+            W06_S06_R2_REPLACEMENT_PROTECTED_ROOT,
+        ] {
+            assert!(inside(&Path::new(old).join("input-0")).is_ok());
+            assert!(s28_scope(&[&original, &Path::new(old).join("input-1")]).is_err());
+        }
+        let request = |tag: &[u8]| {
+            let mut raw = tag.to_vec();
+            raw.push(2);
+            for path in [&original, &backend] {
+                let value = path.as_os_str().as_encoded_bytes();
+                raw.extend((value.len() as u32).to_be_bytes());
+                raw.extend(value);
+            }
+            raw
+        };
+        // No file is opened: the current codec reaches its missing authority
+        // fields, while the historical codec refuses before that parse.
+        assert!(matches!(run(&request(DPOS_I5_TAG)), Err(Error::Encoding)));
+        assert!(matches!(run(&request(S28_LOCAL_TAG)), Err(Error::Context)));
+    }
+
+    #[test]
+    fn w06_r4_translated_routes_keep_parser_scope_codec_and_isolation() {
+        for route in pndr_private::s28_grant::WALLET_W06_W10_S06_R4_ROUTES.into_iter()
+            .chain(pndr_private::s28_grant::WALLET_W06_W10_S06_R5_ROUTES) {
+            let root = Path::new(route.protected_root);
+            assert_eq!(root.parent(), Some(Path::new(route.root)));
+            assert!(local_roots().any(|candidate| candidate == route.protected_root));
+            assert!(protected_roots().any(|candidate| candidate == route.protected_root));
+            let original = root.join("input-0");
+            let backend = root.join("input-1");
+            assert!(inside(&original).is_ok());
+            assert!(s28_scope(&[&original, &backend, &root.join("operation-0")]).is_ok());
+            for wrong in [
+                PathBuf::from(format!("{}-other/input-0", route.protected_root)),
+                Path::new(route.root).join("neighbor/input-0"),
+                root.join("../protected-worker/input-0"),
+                root.parent().unwrap().parent().unwrap().join("w6s11/protected-worker/input-0"),
+            ] {
+                assert!(inside(&wrong).is_err());
+                assert!(s28_scope(&[&original, &wrong]).is_err());
+            }
+            for other in pndr_private::s28_grant::WALLET_W06_W10_S06_R4_ROUTES.into_iter()
+                .chain(pndr_private::s28_grant::WALLET_W06_W10_S06_R5_ROUTES) {
+                if other.root != route.root {
+                    assert!(s28_scope(&[&original, &Path::new(other.protected_root).join("input-1")]).is_err());
+                }
+            }
+            let request = |tag: &[u8], role: u8| {
+                let mut raw = tag.to_vec();
+                raw.push(role);
+                for path in [&original, &backend] {
+                    let value = path.as_os_str().as_encoded_bytes();
+                    raw.extend((value.len() as u32).to_be_bytes());
+                    raw.extend(value);
+                }
+                raw
+            };
+            assert!(matches!(run(&request(DPOS_I5_TAG, 2)), Err(Error::Encoding)));
+            assert!(matches!(run(&request(S28_LOCAL_TAG, 2)), Err(Error::Context)));
+            assert!(matches!(run(&request(DPOS_I5_TAG, 1)), Err(Error::Permission)));
+            // A host checkout cannot satisfy translated-worker isolation.
+            assert!(protected_isolation(root).is_err());
+            assert!(parent(&original).is_err());
+        }
+    }
+
     #[test]
     fn i5_shared_control_primitive_requires_distinct_plaintext_profile() {
         let selected = pndr_private::s28_capacity::DposI5Local::identity();

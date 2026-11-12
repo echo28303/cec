@@ -7295,7 +7295,14 @@ impl Backend for PndrOwnerBackend {
                                 cec_core::pndr_wallet_s08_binding::AUTHORIZATION_SCHEMA
                                 | cec_core::pndr_wallet_w06_s06_binding::AUTHORIZATION_SCHEMA
                                 | cec_core::pndr_wallet_w06_s06_r2_binding::PRIMARY_AUTHORIZATION_SCHEMA
-                                | cec_core::pndr_wallet_w06_s06_r2_binding::REPLACEMENT_AUTHORIZATION_SCHEMA))
+                                | cec_core::pndr_wallet_w06_s06_r2_binding::REPLACEMENT_AUTHORIZATION_SCHEMA
+                                | cec_core::pndr_wallet_w06_s06_r2_binding::R3_AUTHORIZATION_SCHEMA
+                                | cec_core::pndr_wallet_w06_s06_r2_binding::R5_PRIMARY_AUTHORIZATION_SCHEMA
+                                | cec_core::pndr_wallet_w06_s06_r2_binding::R4_PRIMARY_AUTHORIZATION_SCHEMA
+                                | cec_core::pndr_wallet_w06_s06_r2_binding::R5_REPLACEMENT_AUTHORIZATION_SCHEMA
+                                | cec_core::pndr_wallet_w06_s06_r2_binding::R4_REPLACEMENT_AUTHORIZATION_SCHEMA
+                                | cec_core::pndr_wallet_w06_s06_r2_binding::R5_FINAL_AUTHORIZATION_SCHEMA
+                                | cec_core::pndr_wallet_w06_s06_r2_binding::R4_FINAL_AUTHORIZATION_SCHEMA))
                         });
                     if shared_history {
                         let deadline = history_observation_deadline(

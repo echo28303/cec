@@ -694,6 +694,15 @@ after reply loss. Do not repeat Confirm, refresh its quote, move retained client
 files or infer permission from a persisted review record. A terminal original
 returns observation without another effect.
 
+`configure_runtime` preserves a caller-selected later history fetch target while
+using the saved authenticated restore height as its minimum. A requested target
+is DATA: only the existing downloader, signed replay and current/private-floor
+checks establish a later verified height. Completed Restore reopens its original
+Selection and FENCE; it does not make that historical height a permanent cap.
+Keep a real transport UNKNOWN distinct from refusal. Query/review the exact
+retained original before showing its owning stage; an ACK or quote alone does
+not establish an input reservation or a completed payment.
+
 The view exposes exact integer strings, intended recipient/asset/context,
 observed financial state, eligible effect and opaque evidence cut. It excludes
 paths, private inputs/witnesses, proof bytes, grants and master identifiers.
@@ -726,3 +735,49 @@ derives its one self-route from authenticated destination enrollment and receive
 ciphertext. The original payment's locator must match; a different or missing
 recipient dependency remains guarded. This does not qualify arbitrary recipient,
 staking, swap or request-linked continuation.
+
+S06-R4 retains this same review/approval/Continue contract and one stable original;
+it adds no automatic monetary admission. Its recovered self-recipient enrollment,
+ciphertext/locator, endpoints and capacity are validated before Confirm, and the
+effectful owner freshly revalidates them on Continue. An explicitly approved
+preparatory hold is counted separately. UNKNOWN preserves the exact protected
+request/receipt/terms and encrypted reservation; failed cold or Confirm phases
+cannot be replayed to create or refresh an original. Only the exact owning
+original can be queried or freshly approved for continuation. Completion-reply
+loss follows durable completion; repeated taps and destination-only cold opening
+must recognize the same terminal transaction without another proof or fee.
+The finite bootstrap signer carrier and three conditional pre-payment roots are
+harness authority, not caller capabilities. See the separate S06 FOLLOWUP-03
+result; earlier failed/UNKNOWN history and unsupported siblings remain visible.
+
+The original Confirm runtime reconciles UNKNOWN through typed `query_original`,
+validating that operation against the protected original attempt. It must close
+before opening a fresh observation-only runtime for recovered-operation review.
+Trying that recovered-only review in the ordinary runtime is a guarded refusal,
+not permission to re-Confirm. R4 demonstrated this distinction on one retained
+original; its later signed-checkpoint fixture defect leaves monetary acceptance
+BLOCKED (FOLLOWUP-03), despite genuine proof and zero-effect observation.
+
+S06-R5 preserves the same review/Continue API and source-denied observation flow.
+The finite native fixture now certifies the exact candidate and validates its
+complete ordered checkpoint proposal before signing. Candidate admission,
+certification, signature, authenticated replay and terminal publication are
+separate facts. A timeout preserves the same original and locks; an identical
+retry reconciles retained stages without another proof or signed height. Native
+fee evidence uses finalized payment/fee-consumption/reward records, with subsidy
+separate. The wallet still independently owns output eligibility and terminal
+locks. See support `reports/CEC-W06-W10/S06/FOLLOWUP-04.md` for actual acceptance;
+whole-wallet coverage stays PARTIAL and S07 is outside this selection.
+
+For R5, avoid serially polling both original Query and full review: both acquire
+a complete recovered checkpoint audit. Use ordinary Status only as a readiness
+hint during an already approved tail, then acquire the owning native review.
+Keep UNKNOWN/request bytes and locks intact. A fresh Terminal review requires
+no new approval or Continue; exact-original queries recover the completed
+transaction. Response-delivery waits for recovered Review/Continue and ID Query/
+CommandStatus are180s/362s; these do not renew any approval or financial horizon.
+
+The selected R5 normal-library consumer demonstrated the completed-original
+query/reply-loss/repeated-query path and a separate healthy cold terminal opening,
+with zero additional effect jobs. This qualifies the bounded self-payment path;
+whole-wallet recovery and unsupported families remain incomplete.

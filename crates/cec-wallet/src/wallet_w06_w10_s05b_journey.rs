@@ -8,8 +8,8 @@ use crate::{
     pndr_recovery_kit::{KitCheckRequest, RecoveryFactor},
     runtime_ipc::{ResponseStatus, TypedRuntimeCommand},
     wallet_recovery_package::{
-        portable::{self, MethodDescriptor, MethodMaterial, PortablePlan},
         OfflineChecker,
+        portable::{self, MethodDescriptor, MethodMaterial, PortablePlan},
     },
 };
 use age::{secrecy::ExposeSecret, x25519};
@@ -23,8 +23,8 @@ use std::{
         net::{UnixListener, UnixStream},
     },
     sync::{
-        atomic::{AtomicBool, Ordering},
         Arc,
+        atomic::{AtomicBool, Ordering},
     },
     thread::{self, JoinHandle},
 };
@@ -33,6 +33,20 @@ const PACKAGE: &str = "full-wallet.cec";
 const COMPANION: &str = "catalog-continuity.cec";
 const OWNER_OPERATION: Id = [0xb1; 32];
 const STAGE_OPERATION: Id = [0xb2; 32];
+fn finite_carrier_selected() -> bool {
+    crate::wallet_w06_w10_s06_native::is_r4() || crate::wallet_w06_w10_s06_native::is_r5()
+}
+fn original_command() -> [u8; 16] {
+    if crate::wallet_w06_w10_s06_native::is_r5() {
+        [0xbf; 16]
+    } else if crate::wallet_w06_w10_s06_native::is_r4() {
+        [0xbe; 16]
+    } else if crate::wallet_w06_w10_s06_native::is_r3() {
+        [0xbd; 16]
+    } else {
+        [0xbc; 16]
+    }
+}
 fn endpoints() -> [PathBuf; 2] {
     [root().join("p/sa/m.sock"), root().join("p/sb/m.sock")]
 }
@@ -195,15 +209,37 @@ fn phase(name: &str, started: Instant) {
 pub(crate) fn supported_derived_recovery() {
     let started = Instant::now();
     let resume = std::env::var("CEC_W06_W10_S05B_RESUME_CAPTURE").as_deref() == Ok("1");
-    let mut source = if resume {
+    let mut carrier = crate::wallet_w06_w10_s06_native::BootstrapCarrier::default();
+    let finite_carrier = finite_carrier_selected();
+    assert!(
+        !finite_carrier || !resume,
+        "R4 never resumes historical source bootstrap"
+    );
+    let mut source = if finite_carrier {
+        carrier.bootstrap("source-fresh", |owner| Source::fresh_carried(Some(owner)))
+    } else if resume {
         Source::resume_capture()
     } else {
         Source::fresh()
     };
     phase("signed-funded-source", started);
-    let services = source.services();
+    let services = if finite_carrier {
+        carrier.bootstrap("provider-and-history-services", |owner| {
+            source.services_carried(Some(owner))
+        })
+    } else {
+        source.services()
+    };
     phase("provider-and-history-services", started);
-    let card = if resume {
+    let card = if finite_carrier {
+        carrier.bootstrap("original-financial-protection", |_| {
+            let card = source.protect();
+            // Read the saved kit/card through the owning validator; protection
+            // also performs the required Catalog-provider export.
+            assert!(source.selected.retained_recovery_trust().unwrap() == card);
+            card
+        })
+    } else if resume {
         source.selected.retained_recovery_trust().unwrap()
     } else {
         source.protect()
@@ -392,14 +428,18 @@ pub(crate) fn supported_derived_recovery() {
     } else {
         let retained = wallet.personal_records(&session, &personal).unwrap();
         assert_eq!(retained.summary.tombstones, 1);
-        assert!(retained
-            .records
-            .iter()
-            .any(|r| r.id == [0xb4; 32] && r.value.is_some()));
-        assert!(retained
-            .records
-            .iter()
-            .any(|r| r.id == [0xb6; 32] && r.value.is_none()));
+        assert!(
+            retained
+                .records
+                .iter()
+                .any(|r| r.id == [0xb4; 32] && r.value.is_some())
+        );
+        assert!(
+            retained
+                .records
+                .iter()
+                .any(|r| r.id == [0xb6; 32] && r.value.is_none())
+        );
     }
     let plan =
         PortablePlan::new([0xb8; 32], vec![MethodDescriptor::password(SLOT).unwrap()]).unwrap();
@@ -497,10 +537,41 @@ pub(crate) fn supported_derived_recovery() {
     let cold = source_denied_peer(&fixture, "cold");
     assert!(lost != recovered && recovered != cold && lost != cold);
     if is_s06() {
+        if crate::wallet_w06_w10_s06_native::is_review_followup() {
+            assert!(
+                deadline().saturating_duration_since(Instant::now())
+                    >= if finite_carrier {
+                        crate::wallet_w06_w10_s06_native::r4_required_remaining(
+                            "before_explicit_hold",
+                        )
+                    } else {
+                        Duration::from_secs(5100)
+                    },
+                "preparation/startup and fresh observation must preserve the 4200-second monetary/cold tail"
+            );
+            source_denied_peer(&fixture, "hold-original");
+        }
+        if crate::wallet_w06_w10_s06_native::is_review_followup() {
+            assert!(
+                deadline().saturating_duration_since(Instant::now())
+                    >= if finite_carrier {
+                        crate::wallet_w06_w10_s06_native::r4_required_remaining(
+                            "before_fresh_observation",
+                        )
+                    } else {
+                        Duration::from_secs(4800)
+                    },
+                "fresh observation must preserve the 4200-second monetary/cold tail"
+            );
+        }
         source_denied_peer(&fixture, "observe");
         assert!(
             deadline().saturating_duration_since(Instant::now())
-                >= Duration::from_secs(if crate::wallet_w06_w10_s06_native::r2_route().is_some() {
+                >= Duration::from_secs(if crate::wallet_w06_w10_s06_native::is_r5() {
+                    2400
+                } else if finite_carrier {
+                    2100
+                } else if crate::wallet_w06_w10_s06_native::r2_route().is_some() {
                     4200
                 } else {
                     3000
@@ -510,17 +581,23 @@ pub(crate) fn supported_derived_recovery() {
         source_denied_peer(&fixture, "continue");
         assert!(
             deadline().saturating_duration_since(Instant::now())
-                >= Duration::from_secs(if crate::wallet_w06_w10_s06_native::r2_route().is_some() {
+                >= Duration::from_secs(if finite_carrier {
+                    600
+                } else if crate::wallet_w06_w10_s06_native::r2_route().is_some() {
                     900
                 } else {
                     600
                 }),
             "S06 terminal cold tail does not fit original parent"
         );
+        if finite_carrier {
+            source_denied_peer(&fixture, "accounting");
+        }
         source_denied_peer(&fixture, "terminal");
         assert!(root().join("native/monetary-inclusion").exists());
         drop(proxy);
         drop(services);
+        drop(carrier);
         phase("s06-complete-healthy-closed", started);
         return;
     }
@@ -545,9 +622,10 @@ fn source_denied_recovered_owner() {
     base::directory(&check.workspace);
     let helpers = view_helpers(&fixture);
     let phase = std::env::var("CEC_W06_W10_S05B_PHASE").unwrap();
+    let accounting = phase == "accounting";
     let hold_original = phase == "hold-original";
     let inspect_original = phase == "inspect-original" || hold_original;
-    let reopen = phase == "cold" || phase == "pending" || inspect_original;
+    let reopen = phase == "cold" || phase == "pending" || inspect_original || accounting;
     let retry_restore = phase == "recover"
         && crate::wallet_w06_w10_s06_native::r2_route().is_some()
         && std::env::var("CEC_W06_W10_S06_R2_CHILD_ATTEMPT")
@@ -638,15 +716,17 @@ fn source_denied_recovered_owner() {
             (root().join("recovery/missing-companion.cec"), identity),
             (root().join("recovery").join(COMPANION), &wrong_opener),
         ] {
-            assert!(NativeCatalog::begin_opening()
-                .begin_staged_recovery(
-                    &staged,
-                    &companion,
-                    opener,
-                    via.clone(),
-                    credential(&secret)
-                )
-                .is_err());
+            assert!(
+                NativeCatalog::begin_opening()
+                    .begin_staged_recovery(
+                        &staged,
+                        &companion,
+                        opener,
+                        via.clone(),
+                        credential(&secret)
+                    )
+                    .is_err()
+            );
             assert!(!child.exists());
             assert_eq!(
                 fs::read(
@@ -672,9 +752,11 @@ fn source_denied_recovered_owner() {
             )
             .unwrap();
         let action = native.preview_recovery(&session).unwrap();
-        assert!(native
-            .recover(&session, action, credential(&secret), false)
-            .is_err());
+        assert!(
+            native
+                .recover(&session, action, credential(&secret), false)
+                .is_err()
+        );
         save(
             &root().join("c/outage-observed"),
             &json!({"stage_operation":STAGE_OPERATION,"durable_reply_lost":true}),
@@ -772,19 +854,21 @@ fn source_denied_recovered_owner() {
             )
             .unwrap();
         drop(newer);
-        assert!(NativeCatalog::begin_opening()
-            .preview_staged_owner_restore(
-                &staged,
-                credential(&secret),
-                owner_path,
-                &check,
-                &helpers,
-                current,
-                endpoints(),
-                OWNER_OPERATION,
-                restore_request()
-            )
-            .is_err());
+        assert!(
+            NativeCatalog::begin_opening()
+                .preview_staged_owner_restore(
+                    &staged,
+                    credential(&secret),
+                    owner_path,
+                    &check,
+                    &helpers,
+                    current,
+                    endpoints(),
+                    OWNER_OPERATION,
+                    restore_request()
+                )
+                .is_err()
+        );
         assert!(!Path::new(restored_owner_root()).exists());
         let (mut fresh, fresh_session) = NativeCatalog::begin_opening()
             .open_staged_catalog(&staged, credential(&secret), endpoints())
@@ -812,9 +896,11 @@ fn source_denied_recovered_owner() {
             )
             .unwrap();
         let prior_fence = fs::read(Path::new(restored_owner_root()).join("same-pair-fence")).ok();
-        assert!(admission
-            .restore(credential(b"wrong recovery factor"))
-            .is_err());
+        assert!(
+            admission
+                .restore(credential(b"wrong recovery factor"))
+                .is_err()
+        );
         assert_eq!(
             fs::read(Path::new(restored_owner_root()).join("same-pair-fence")).ok(),
             prior_fence
@@ -857,14 +943,35 @@ fn source_denied_recovered_owner() {
             first_fence = Some(fence);
         }
         let socket = root().join(format!("c/owner-{opening}.sock"));
-        let config = owner
-            .configure_runtime(restored_config(
-                &fixture,
-                &owner,
-                &intended.accounts[0].trust,
-                &socket,
-            ))
-            .unwrap();
+        let mut proposed_config =
+            restored_config(&fixture, &owner, &intended.accounts[0].trust, &socket);
+        if accounting {
+            proposed_config.history_target = Some(4);
+        }
+        let config = owner.configure_runtime(proposed_config).unwrap();
+        if accounting {
+            assert!(finite_carrier_selected());
+            let amounts = owner
+                .test_native_output_amounts(&config, fixture.genesis.clone(), deadline())
+                .unwrap();
+            assert_eq!(amounts, vec![5, 994]);
+            let readiness = owner
+                .recovery_readiness(&config, fixture.genesis.clone(), deadline())
+                .unwrap();
+            assert_eq!(readiness.verified_height, 4);
+            assert_eq!(readiness.eligible_native_amount, 999);
+            save(
+                &root().join(if crate::wallet_w06_w10_s06_native::is_r5() {
+                    "c/s06-r5-actual-output-accounting.json"
+                } else {
+                    "c/s06-r4-actual-output-accounting.json"
+                }),
+                &json!({"actual_eligible_native_outputs":amounts,"eligible_total":readiness.eligible_native_amount.to_string(),
+                    "authenticated_height":readiness.verified_height,"financial_dispatches":0}),
+            );
+            drop(owner);
+            return;
+        }
         let external_runtime =
             restored_config_value(&fixture, &owner, &intended.accounts[0].trust, &socket);
         let socket = config.socket.clone();
@@ -905,11 +1012,163 @@ fn source_denied_recovered_owner() {
                 ));
             }
         }
+        let recipient_preflight = if crate::wallet_w06_w10_s06_native::is_review_followup()
+            && phase == "cold"
+        {
+            assert!(
+                deadline().saturating_duration_since(Instant::now())
+                    >= if finite_carrier_selected() {
+                        crate::wallet_w06_w10_s06_native::r4_required_remaining(
+                            "before_original_confirm",
+                        )
+                    } else {
+                        Duration::from_secs(5400)
+                    },
+                "effect-free preflight, preparation and observation must preserve the full monetary/cold tail before Confirm"
+            );
+            assert_eq!(config.startup_timeout_seconds, 300);
+            assert_eq!(config.proof_timeout_seconds, 300);
+            if crate::wallet_w06_w10_s06_native::is_r5() {
+                // The already recovered owner has authenticated H2. Independently
+                // replay only its public H2 to bind the finite issuer's advertised
+                // key custody to the exact current financial roster before Confirm.
+                let replay = cec_abci::observer::VerifiedReplay::replay(
+                    &fixture.genesis,
+                    &fixture.roles["helper"].path,
+                    &fixture.engine,
+                    &fixture.history,
+                    2,
+                )
+                .unwrap();
+                let ledger = replay.ledger();
+                assert_eq!(ledger.height(), 2);
+                let roster = ledger.cec_roster_at(3).unwrap();
+                let ready = cec_api::http::post_blocking_guarded_local_until(
+                    "127.0.0.1:29300".parse().unwrap(),
+                    &cec_api::Request::GetHealth,
+                    65536,
+                    Duration::from_secs(30),
+                    deadline(),
+                    || Ok(()),
+                )
+                .unwrap()
+                .into_result()
+                .unwrap();
+                assert_eq!(
+                    ready["checkpoint_path"],
+                    "production-ordered-proposal-before-sign"
+                );
+                assert_eq!(ready["height"], 2);
+                assert_eq!(ready["next_height"], 3);
+                assert_eq!(ready["certificate_custody"], true);
+                assert_eq!(ready["block_interval_ms"], 12000);
+                assert_eq!(ready["epoch_blocks"], 5);
+                assert_eq!(ready["state_hash"], hex::encode(ledger.state_hash()));
+                assert_eq!(
+                    ready["cec_roster_authority"],
+                    serde_json::to_value(roster.authority_tag().unwrap()).unwrap()
+                );
+                assert_eq!(
+                    ready["cec_keys"],
+                    json!(roster.keys().map(hex::encode).collect::<Vec<_>>())
+                );
+                save(
+                    &root().join("c/checkpoint-readiness.json"),
+                    &json!({
+                        "schema":"cec-wallet-s06-r5-effect-free-checkpoint-readiness-v1",
+                        "authenticated_h2_state_hash":hex::encode(ledger.state_hash()),
+                        "authenticated_native_tip":hex::encode(replay.native_tip()),
+                        "readiness":ready,"confirm_calls":0,"proof_starts":0,
+                        "candidate_selections":0,"financial_continue_calls":0,
+                    }),
+                );
+            }
+            let context = fixture.genesis.ledger().context();
+            let now =
+                u64::from_be_bytes(fs::read(root().join("clock")).unwrap().try_into().unwrap());
+            let policy = |role, root_id, name| {
+                let context = cec_crypto::pndr_nd1::Context::new(
+                    context.network,
+                    context.config,
+                    context.profile,
+                    fixture.genesis.ledger().genesis_hash(),
+                    cec_crypto::pndr_nd1::Purpose::Delivery,
+                    role,
+                    1,
+                )
+                .unwrap();
+                crate::pndr_send_contact::CheckedReceivingPolicy::verify(
+                    &fs::read(root().join("recovery").join(name)).unwrap(),
+                    root_id,
+                    &context,
+                    now,
+                )
+                .unwrap()
+            };
+            let recipient = policy(1, intended.accounts[0].trust.receive_root, "receive-bundle");
+            let sender = policy(2, intended.accounts[0].trust.change_root, "change-bundle");
+            let request = crate::NamPaymentRequest::new(
+                context.network,
+                vec![
+                    crate::NamPaymentLeg::new(cec_nam::note::NATIVE, recipient.destination(), "5")
+                        .unwrap(),
+                ],
+                "1",
+            )
+            .unwrap();
+            let mut native_command = Sha256::new();
+            native_command.update(b"CEC-PNDR-NAM-NATIVE-COMMAND\x01");
+            native_command.update(context.network);
+            native_command.update(fixture.genesis.ledger().genesis_hash());
+            native_command.update(intended.accounts[0].trust.receive_root);
+            native_command.update(original_command());
+            let capacity = owner
+                .preflight_proposed_payment(
+                    &config,
+                    fixture.genesis.clone(),
+                    native_command.finalize().into(),
+                    &request,
+                    std::slice::from_ref(&recipient),
+                    &sender,
+                    1,
+                )
+                .unwrap();
+            assert!(capacity.service_credit_authorization_verified);
+            assert!(capacity.admitted_head.is_none() && capacity.admission_commitment.is_none());
+            assert_eq!(capacity.recipient_members, 2);
+            save(
+                &root().join("c/recovered-recipient-preflight.json"),
+                &json!({
+                "schema":"cec-wallet-s06-r3-effect-free-recipient-preflight-v1",
+                "authenticated_destination_configuration":true,
+                "original_recipient_locator":hex::encode(recipient.locator()),
+                "recipient_bundle_id":hex::encode(recipient.bundle_id()),
+                "recipient_policy_commitment":hex::encode(recipient.policy_commitment()),
+                "recipient_members":capacity.recipient_members,
+                "native_publications_observed":capacity.native_publications_observed,
+                "native_publications_planned":capacity.native_publications_planned,
+                "service_credit_authorization_verified":true,
+                "service_prepaid":capacity.service_prepaid,"service_charge_upper":capacity.service_charge_upper,
+                "completion_reserve":capacity.completion_reserve,
+                "no_reservation_proof_publication_or_continue":true,
+                "proof_timeout_seconds":config.proof_timeout_seconds,"startup_timeout_seconds":config.startup_timeout_seconds,
+                "history_target":config.history_target}),
+            );
+            Some((
+                recipient.bundle_id(),
+                recipient.policy_commitment(),
+                recipient.generation(),
+            ))
+        } else {
+            None
+        };
         let mut wallet = owner.open(credential(&secret)).unwrap();
         if phase == "pending" {
-            assert!(wallet
-                .recovered_start_preview(&config, fixture.genesis.clone(), false, deadline())
-                .is_err());
+            assert!(
+                wallet
+                    .recovered_start_preview(&config, fixture.genesis.clone(), false, deadline())
+                    .is_err()
+            );
             wallet
                 .test_backend_start_refused(config, deadline())
                 .unwrap();
@@ -937,9 +1196,11 @@ fn source_denied_recovered_owner() {
         let policy = wallet.recovered_start_policy(&action).unwrap();
         assert!(policy.local_pause_was_not_restored);
         assert!(!policy.pause_first);
-        assert!(wallet
-            .approve_recovered_start(credential(b"wrong password"), &action)
-            .is_err());
+        assert!(
+            wallet
+                .approve_recovered_start(credential(b"wrong password"), &action)
+                .is_err()
+        );
         let grant = wallet
             .approve_recovered_start(credential(&secret), &action)
             .unwrap();
@@ -958,7 +1219,7 @@ fn source_denied_recovered_owner() {
         let client = wallet.client(&socket, &client_path).unwrap();
         let status = client.status().unwrap().payload.unwrap();
         if inspect_original {
-            let command = [0xbc; 16];
+            let command = original_command();
             let command_id = hex::encode(command);
             let mut facts = json!({"scope":if hold_original {"exact-original-approved-preparation-hold"} else {"exact-original-read-only-inspection"},"command_id":command_id,"status":status,"owning_join":false,"external_metadata_exported":false,"confirm_calls":0,"continue_calls":0});
             let mut retained_bytes = None;
@@ -978,8 +1239,14 @@ fn source_denied_recovered_owner() {
                 let held = if hold_original {
                     assert!(
                         deadline().saturating_duration_since(Instant::now())
-                            >= Duration::from_secs(3000),
-                        "original native proof 1800s + preparation 300s + settlement 600s + measured cold tail 300s must fit"
+                            >= if finite_carrier_selected() {
+                                crate::wallet_w06_w10_s06_native::r4_required_remaining(
+                                    "before_explicit_hold",
+                                )
+                            } else {
+                                Duration::from_secs(3000)
+                            },
+                        "remaining approved preparation and monetary/cold tail must fit"
                     );
                     assert!(unknown, "the exact attempted UNKNOWN receipt must remain");
                     let review = wallet
@@ -992,10 +1259,14 @@ fn source_denied_recovered_owner() {
                     facts["before_preparation"] = serde_json::to_value(&before).unwrap();
                     let held = crate::pndr_owner_backend::test_hold_confirmed(command);
                     let grant = wallet.approve_recovered_operation(&review).unwrap();
-                    // One ordinary native consent continues the immutable original.
-                    // Discard the transport result; only the real reservation signal
-                    // and subsequent owning observations establish preparation.
-                    drop(wallet.continue_recovered_operation(&client, &retained, review, &grant));
+                    // This consent prepares the same original. Its actual reply is
+                    // retained privately; no reply-loss claim is made at dispatch.
+                    let preparation =
+                        wallet.continue_recovered_operation(&client, &retained, review, &grant);
+                    facts["preparation_response"] = match preparation {
+                        Ok(response) => serde_json::to_value(&response).unwrap(),
+                        Err(error) => json!({"error":error.to_string()}),
+                    };
                     facts["continue_calls"] = json!(1);
                     facts["preparation_consent"] = json!(true);
                     Some(held)
@@ -1029,9 +1300,10 @@ fn source_denied_recovered_owner() {
                             let reservation_held = held
                                 .as_ref()
                                 .is_none_or(|signal| signal.load(Ordering::Acquire));
-                            facts["real_reservation_held"] = json!(held
-                                .as_ref()
-                                .is_some_and(|signal| signal.load(Ordering::Acquire)));
+                            facts["real_reservation_held"] = json!(
+                                held.as_ref()
+                                    .is_some_and(|signal| signal.load(Ordering::Acquire))
+                            );
                             let joined=observed && unknown && reservation_held && view.inventory_complete
                                 && matches!(view.next_effect,crate::native_session_operation_review::RecoveredOperationEffect::FirstProof)
                                 && matches!(view.financial,crate::pndr_api::FinancialState::Preparing)
@@ -1139,6 +1411,16 @@ fn source_denied_recovered_owner() {
             }
         }
         let quote = usable_quote(&client, intended.accounts[0].trust.receive_root);
+        if let Some((bundle, commitment, generation)) = recipient_preflight {
+            assert_eq!(quote.legs.len(), 1);
+            assert_eq!(
+                quote.legs[0].payment.root_hex,
+                hex::encode(intended.accounts[0].trust.receive_root)
+            );
+            assert_eq!(quote.legs[0].bundle_id_hex, hex::encode(bundle));
+            assert_eq!(quote.legs[0].policy_commitment_hex, hex::encode(commitment));
+            assert_eq!(quote.legs[0].bundle_generation, generation);
+        }
         assert_eq!(quote.fee, 1);
         assert!(quote.valid_until > 112);
         assert!(u128::from(5 + quote.fee) <= eligible_inputs.unwrap().1);
@@ -1150,9 +1432,19 @@ fn source_denied_recovered_owner() {
         if reopen {
             // Exact test-only hold after a genuine durable reservation, before
             // dispatching any proof. Preserve it for A4; do not Continue it.
-            let command: [u8; 16] = [0xbc; 16];
+            let command = original_command();
             let reserved = crate::pndr_owner_backend::test_hold_confirmed(command);
-            if is_s06() {
+            let actual_workflow_reply = if crate::wallet_w06_w10_s06_native::is_review_followup() {
+                Some(
+                    crate::runtime_client::test_drop_contact_reply_after_workflow(hex::encode(
+                        command,
+                    ))
+                    .unwrap(),
+                )
+            } else {
+                None
+            };
+            if is_s06() && actual_workflow_reply.is_none() {
                 crate::runtime_client::test_drop_contact_reply_after_reservation(
                     hex::encode(command),
                     reserved.clone(),
@@ -1162,12 +1454,20 @@ fn source_denied_recovered_owner() {
             if crate::wallet_w06_w10_s06_native::r2_route().is_some() {
                 assert!(
                     deadline().saturating_duration_since(Instant::now())
-                        >= Duration::from_secs(4200),
-                    "R2 full payment/protection/cold tail must fit before original admission"
+                        >= Duration::from_secs(if crate::wallet_w06_w10_s06_native::is_r5() {
+                            3000
+                        } else if finite_carrier_selected() {
+                            2700
+                        } else if crate::wallet_w06_w10_s06_native::is_review_followup() {
+                            5400
+                        } else {
+                            4200
+                        }),
+                    "full preparation/payment/protection/cold tail must fit before original admission"
                 );
                 save(
                     &root().join("c/original-creation-boundary.json"),
-                    &json!({"schema":"cec-wallet-s06-r2-original-creation-boundary-v1","stage":"before-retain-original-confirm","command_id":hex::encode(command),"replacement_permission_closed":true}),
+                    &json!({"schema":if crate::wallet_w06_w10_s06_native::is_review_followup() {"cec-wallet-s06-r3-original-creation-boundary-v1"} else {"cec-wallet-s06-r2-original-creation-boundary-v1"},"stage":"before-retain-original-confirm","command_id":hex::encode(command),"replacement_permission_closed":true}),
                 );
             }
             let retained = client
@@ -1178,6 +1478,17 @@ fn source_denied_recovered_owner() {
             let preview = wallet.preview_command(retained.command()).unwrap();
             let grant = wallet.approve(&preview).unwrap();
             let response = client.deliver_once_authorized(&retained, &grant).unwrap();
+            if let Some(actual) = &actual_workflow_reply {
+                let actual = actual.lock().unwrap();
+                if let Some(actual) = actual.as_ref() {
+                    // Preserve refusals/unavailability too, before any success
+                    // assertion or deliberate workflow-reply mask claim.
+                    save(
+                        &root().join("c/initial-confirm-actual-response.json"),
+                        actual,
+                    );
+                }
+            }
             if is_s06() {
                 assert!(matches!(response.status, ResponseStatus::Unknown));
                 assert!(client.test_original_receipt_is_unknown(&retained).unwrap());
@@ -1187,15 +1498,112 @@ fn source_denied_recovered_owner() {
                     ResponseStatus::Accepted | ResponseStatus::Deferred | ResponseStatus::Unknown
                 ));
             }
+            if let Some(actual) = &actual_workflow_reply {
+                let actual = actual.lock().unwrap();
+                let actual = actual
+                    .as_ref()
+                    .expect("actual owning workflow response recorded before mask");
+                assert!(
+                    matches!(
+                        actual.status,
+                        ResponseStatus::Accepted | ResponseStatus::Unknown
+                    ),
+                    "an actual refusal/deferred result is retained, never disguised as reply loss"
+                );
+                if matches!(actual.status, ResponseStatus::Accepted) {
+                    assert_eq!(
+                        actual.command_id.as_deref(),
+                        Some(hex::encode(command).as_str())
+                    );
+                }
+                // An actual transport-UNKNOWN can precede the owner's durable
+                // workflow response. Authenticate its exact owning stage now;
+                // UNKNOWN or a bare ACK alone never establishes that stage.
+                let query = client.query_original(&retained).unwrap();
+                assert!(matches!(query.status, ResponseStatus::Observed));
+                if finite_carrier_selected() {
+                    // Confirm is admitted under ordinary recovered Start.
+                    // Recovered-operation review is intentionally available only
+                    // after a fresh observation-only Start, never in this actor.
+                    // Authenticate this actor's exact typed original query now;
+                    // the next process still acquires the native review.
+                    assert!(
+                        client.validate_original_contact_attempt(&retained).unwrap()
+                            == Command::Confirm {
+                                command_id: hex::encode(command),
+                                quote: quote.clone()
+                            }
+                    );
+                    assert!(query.contact_payment.as_ref().is_some_and(|payment| {
+                        payment.valid_for(
+                            &client.validate_original_contact_attempt(&retained).unwrap(),
+                        )
+                    }));
+                    let Some(crate::pndr_api::Response::Operation { operation }) =
+                        query.contact_payment.as_ref()
+                    else {
+                        panic!("exact original owning query required after UNKNOWN");
+                    };
+                    assert_eq!(
+                        operation.command_id.as_deref(),
+                        Some(hex::encode(command).as_str())
+                    );
+                    assert!(matches!(
+                        operation.financial,
+                        crate::pndr_api::FinancialState::IntentRetained
+                            | crate::pndr_api::FinancialState::Preparing
+                    ));
+                    assert!(operation.transaction_id_hex.is_none());
+                    save(
+                        &root().join("c/initial-confirm-owning-stage.json"),
+                        &json!({
+                        "actual_status":actual.status,"workflow_reply_masked":matches!(actual.status, ResponseStatus::Accepted),
+                        "actual_transport_unknown":matches!(actual.status, ResponseStatus::Unknown),
+                        "query_status":query.status,"query_operation":operation,
+                        "fresh_observation_review_required":true,"exact_request_sha256":retained.request_sha256_hex()}),
+                    );
+                } else {
+                    let review = wallet
+                        .review_original_contact_payment(&client, &retained)
+                        .unwrap();
+                    let view = wallet.recovered_operation_view(&review).unwrap();
+                    assert!(view.inventory_complete && view.one_original_only);
+                    assert!(matches!(
+                    view.next_effect,
+                    crate::native_session_operation_review::RecoveredOperationEffect::FirstProof
+                ));
+                    assert!(matches!(
+                        view.financial,
+                        crate::pndr_api::FinancialState::IntentRetained
+                            | crate::pndr_api::FinancialState::Preparing
+                    ));
+                    assert!(view.transaction.is_none());
+                    assert_eq!(view.fee, "1");
+                    assert_eq!(view.payments.len(), 1);
+                    assert_eq!(view.payments[0].amount, "5");
+                    assert_eq!(
+                        view.payments[0].recipient_root,
+                        quote.legs[0].payment.root_hex
+                    );
+                    save(
+                        &root().join("c/initial-confirm-owning-stage.json"),
+                        &json!({
+                    "actual_status":actual.status,"workflow_reply_masked":matches!(actual.status, ResponseStatus::Accepted),
+                    "actual_transport_unknown":matches!(actual.status, ResponseStatus::Unknown),
+                    "query_status":query.status,"view":view,
+                    "exact_request_sha256":retained.request_sha256_hex()}),
+                    );
+                }
+            }
             let reservation_deadline = deadline().min(Instant::now() + Duration::from_secs(120));
-            while !reserved.load(Ordering::Acquire) {
+            while actual_workflow_reply.is_none() && !reserved.load(Ordering::Acquire) {
                 assert!(
                     Instant::now() < reservation_deadline,
                     "real durable reservation did not reach held preproof boundary"
                 );
                 thread::sleep(Duration::from_millis(20));
             }
-            if is_s06() {
+            if is_s06() && actual_workflow_reply.is_none() {
                 save(
                     &root().join("c/external-input.json"),
                     &external_input_data(command, &client_path),
@@ -1205,6 +1613,17 @@ fn source_denied_recovered_owner() {
             let original_receipt = fs::read(&receipt_path).unwrap();
             let report = wallet.close().unwrap().unwrap();
             base::healthy(&report);
+            assert_eq!(report.proof_jobs_started, 0);
+            assert_eq!(report.network_jobs_started, 0);
+            if actual_workflow_reply.is_some() {
+                save(
+                    &root().join("c/confirm-workflow-held.json"),
+                    &json!({
+                    "command_id":hex::encode(command),"confirm_calls":1,"preparation_continue_calls":0,
+                    "actual_reply_recorded_before_mask":true,"attempted_unknown_receipt":true,
+                    "real_reservation_held":reserved.load(Ordering::Acquire),"healthy_closed":true,"runtime":report}),
+                );
+            }
             assert_eq!(fs::read(&request_path).unwrap(), original_request);
             assert_eq!(fs::read(&receipt_path).unwrap(), original_receipt);
         } else {

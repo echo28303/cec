@@ -27,8 +27,10 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[path = "wallet_w06_w10_s06_certificates.rs"]
+pub(crate) mod certificates;
 #[path = "../../cec-abci/src/nam_fixtures.rs"]
-mod financial_fixture;
+pub(crate) mod financial_fixture;
 #[path = "../../cec-abci/src/s07_fixture.rs"]
 pub(crate) mod signed_fixture;
 
@@ -171,6 +173,8 @@ pub(crate) struct NativeFixture {
     pub history: PathBuf,
     pub roles: BTreeMap<String, Role>,
     pub history_trust: PathBuf,
+    // Fresh R5 financial custody only; never included in environment/exports.
+    pub certificates: std::cell::RefCell<Option<certificates::Custody>>,
 }
 impl NativeFixture {
     /// Open the exact retained runtime without creating or rewriting inputs.
@@ -220,6 +224,7 @@ impl NativeFixture {
             history,
             history_trust: native.join("history-trust"),
             roles: selected_roles,
+            certificates: std::cell::RefCell::new(None),
         }
     }
     /// Continue the original initialized allocation using only its retained
@@ -387,6 +392,7 @@ impl NativeFixture {
             history,
             roles,
             history_trust,
+            certificates: std::cell::RefCell::new(None),
         }
     }
     /// Genuine cryptography and nonzero signed empty history. The existing
@@ -451,6 +457,24 @@ impl NativeFixture {
         );
         (fixture, driver.unwrap())
     }
+    /// Install signing ownership in the finite caller before any fallible
+    /// initialization, enrollment or publication can unwind.
+    pub(crate) fn build_w06_s06_carried(
+        roles: BTreeMap<String, Role>,
+        owner: Id,
+        driver: &mut Option<signed_fixture::Driver>,
+    ) -> Self {
+        assert!(driver.is_none());
+        Self::build_kind(
+            roles,
+            owner,
+            true,
+            crate::wallet_w06_w10_s05b_native::root(),
+            false,
+            false,
+            Some(driver),
+        )
+    }
     fn build_kind(
         roles: BTreeMap<String, Role>,
         owner: Id,
@@ -467,12 +491,30 @@ impl NativeFixture {
         directory(&native);
         let public = native.join("public");
         directory(&public);
-        let cec_keys: [SigningKey; 4] = std::array::from_fn(|_| SigningKey::from_bytes(&random()));
+        let r5 = r2.is_some_and(|route| {
+            matches!(
+                route.profile,
+                "wallet-w06-w10-s06-r5-primary-local-v1"
+                    | "wallet-w06-w10-s06-r5-replacement-local-v1"
+                    | "wallet-w06-w10-s06-r5-final-local-v1"
+            )
+        });
+        let mut certificates =
+            r5.then(|| certificates::Custody::provision(&native.join("cec-certificates")));
+        let cec_keys: Option<[SigningKey; 4]> =
+            (!r5).then(|| std::array::from_fn(|_| SigningKey::from_bytes(&random())));
         let native_keys: [SigningKey; 4] =
             std::array::from_fn(|_| SigningKey::from_bytes(&random()));
-        let public_keys = cec_keys
-            .each_ref()
-            .map(|key| key.verifying_key().to_bytes());
+        let public_keys = certificates.as_ref().map_or_else(
+            || {
+                cec_keys
+                    .as_ref()
+                    .unwrap()
+                    .each_ref()
+                    .map(|key| key.verifying_key().to_bytes())
+            },
+            certificates::Custody::public_keys,
+        );
         let artifacts = Arc::new(cec_nam::proof::Artifacts::derive().unwrap());
         let mut fixture = if s02 {
             financial_fixture::financial_handover::fixture_with_native_keys_and_liquid_owner(
@@ -545,7 +587,10 @@ impl NativeFixture {
         let powers = initial.staking().unwrap().authority_at(1).unwrap();
         let validators = native_keys.iter().map(|key| json!({"seed_hex":hex::encode(key.to_bytes()),
             "power":powers.iter().find(|power| power.consensus == key.verifying_key().to_bytes()).unwrap().power})).collect::<Vec<_>>();
-        let mut driver = if r2.is_some() {
+        let retain_driver = retained_driver.is_some();
+        let mut local_driver = None;
+        let driver_slot = retained_driver.unwrap_or(&mut local_driver);
+        *driver_slot = Some(if r2.is_some() {
             signed_fixture::Driver::with_owned_lifetime(&roles["signed_fixture"].path, &public)
         } else {
             signed_fixture::Driver::with_timeout(
@@ -557,7 +602,8 @@ impl NativeFixture {
                     Duration::from_secs(600)
                 },
             )
-        };
+        });
+        let driver = driver_slot.as_mut().unwrap();
         let initialized = driver.call(json!({"op":"init","chain_id":initial.chain_id(),"app_state_hex":hex::encode(state.encode().unwrap()),
             "app_hash_hex":hex::encode(initial.state_hash()),"validators":validators}));
         drop(native_keys);
@@ -680,6 +726,9 @@ impl NativeFixture {
             .unwrap(),
         );
         let history = public.join("blocks");
+        if let Some(custody) = certificates.as_mut() {
+            custody.initialize(genesis.ledger());
+        }
         let mut replay: Option<VerifiedReplay> = None;
         let mut checkpoints = Vec::new();
         for height in 1..=2 {
@@ -693,6 +742,9 @@ impl NativeFixture {
                 VerifiedReplay::replay(&genesis, &roles["helper"].path, &engine, &history, height)
                     .unwrap();
             let ledger = verified.ledger();
+            if let Some(custody) = certificates.as_mut() {
+                custody.advance(ledger, &[]).unwrap();
+            }
             let mut entry = json!({"height":height,"replay":{"state_hash_hex":hex::encode(ledger.state_hash()),
                 "root_hex":hex::encode(ledger.root()),"tree_size":ledger.tree_size(),"engine_block_hash_hex":hex::encode(verified.native_tip())}});
             for kind in ["block", "commit"] {
@@ -705,9 +757,7 @@ impl NativeFixture {
             checkpoints.push(entry);
             replay = Some(verified);
         }
-        if let Some(retained) = retained_driver {
-            *retained = Some(driver);
-        } else {
+        if !retain_driver {
             driver.finish();
         }
         save(
@@ -724,7 +774,7 @@ impl NativeFixture {
         let history_trust = native.join("history-trust");
         save(
             &history_trust,
-            &json!({"schema":if r2.is_some() { crate::pndr_owner_restore::WALLET_W06_S06_R2_HISTORY_SOURCE_SCHEMA } else if w06_s06 { crate::pndr_owner_restore::WALLET_W06_S06_HISTORY_SOURCE_SCHEMA } else if s05b { crate::pndr_owner_restore::WALLET_S05B_HISTORY_SOURCE_SCHEMA } else if s10 { crate::pndr_owner_restore::WALLET_S10_HISTORY_SOURCE_SCHEMA } else if s09 { crate::pndr_owner_restore::WALLET_S09_HISTORY_SOURCE_SCHEMA } else if s02 { crate::pndr_owner_restore::WALLET_S02_HISTORY_SOURCE_SCHEMA } else { crate::pndr_owner_restore::WALLET_S01B_HISTORY_SOURCE_SCHEMA },
+            &json!({"schema":if let Some(route)=r2 { route.history_schema } else if w06_s06 { crate::pndr_owner_restore::WALLET_W06_S06_HISTORY_SOURCE_SCHEMA } else if s05b { crate::pndr_owner_restore::WALLET_S05B_HISTORY_SOURCE_SCHEMA } else if s10 { crate::pndr_owner_restore::WALLET_S10_HISTORY_SOURCE_SCHEMA } else if s09 { crate::pndr_owner_restore::WALLET_S09_HISTORY_SOURCE_SCHEMA } else if s02 { crate::pndr_owner_restore::WALLET_S02_HISTORY_SOURCE_SCHEMA } else { crate::pndr_owner_restore::WALLET_S01B_HISTORY_SOURCE_SCHEMA },
             "history":{"schema":crate::pndr_owner_restore::CURRENT_HISTORY_SOURCE_SCHEMA,
                 "profile":if let Some(route)=r2 { route.profile } else if w06_s06 { cec_core::pndr_wallet_w06_s06_binding::PROFILE } else if s05b { cec_core::pndr_wallet_s05b_binding::PROFILE } else if s10 { cec_core::pndr_wallet_s10_binding::PROFILE } else if s09 { cec_core::pndr_wallet_s09_binding::PROFILE } else if s02 { "wallet-w04-w05-s02-local-v1" } else { "wallet-w04-w05-s01b-local-v1" }, "source":{"schema":crate::pndr_owner_restore::HISTORY_SOURCE_SCHEMA,
                 "engine_genesis_sha256_hex":hex::encode(genesis.engine_sha256()),"address":HISTORY_ADDRESS},
@@ -785,6 +835,7 @@ impl NativeFixture {
             history,
             roles,
             history_trust,
+            certificates: std::cell::RefCell::new(certificates),
         }
     }
     pub(crate) fn environment(&self) -> crate::pndr_owner_setup::SetupEnvironment<'_> {

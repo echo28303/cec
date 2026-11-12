@@ -89,10 +89,15 @@ pub fn is_wallet_s09_root(path: &Path) -> bool {
     path.as_os_str() == Path::new(crate::pndr_s28_grant::WALLET_W04_W05_S09_ROOT).as_os_str()
 }
 pub fn is_wallet_w06_s06_root(path: &Path) -> bool {
-    path == Path::new(crate::pndr_s28_grant::WALLET_W06_W10_S06_ROOT)
+    path.as_os_str() == Path::new(crate::pndr_s28_grant::WALLET_W06_W10_S06_ROOT).as_os_str()
         || crate::pndr_s28_grant::WALLET_W06_W10_S06_R2_ROOTS
             .iter()
-            .any(|r| path == Path::new(r))
+            .chain(std::iter::once(
+                &crate::pndr_s28_grant::WALLET_W06_W10_S06_R3_ROOT,
+            ))
+            .chain(crate::pndr_s28_grant::WALLET_W06_W10_S06_R4_ROUTES.iter().map(|r| &r.root))
+            .chain(crate::pndr_s28_grant::WALLET_W06_W10_S06_R5_ROUTES.iter().map(|r| &r.root))
+            .any(|r| path.as_os_str() == Path::new(r).as_os_str())
 }
 pub fn is_wallet_s05b_root(path: &Path) -> bool {
     path.as_os_str() == Path::new(crate::pndr_s28_grant::WALLET_W06_W10_S05B_ROOT).as_os_str()
@@ -149,7 +154,9 @@ fn wallet_local_root(path: &Path) -> Option<&'static Path> {
         crate::pndr_s28_grant::WALLET_W06_W10_S06_ROOT,
         crate::pndr_s28_grant::WALLET_W06_W10_S06_R2_ROOTS[0],
         crate::pndr_s28_grant::WALLET_W06_W10_S06_R2_ROOTS[1],
-    ] {
+        crate::pndr_s28_grant::WALLET_W06_W10_S06_R3_ROOT,
+    ].into_iter().chain(crate::pndr_s28_grant::WALLET_W06_W10_S06_R4_ROUTES.map(|r| r.root))
+    .chain(crate::pndr_s28_grant::WALLET_W06_W10_S06_R5_ROUTES.map(|r| r.root)) {
         let root = Path::new(base);
         let local_scope = if is_wallet_s01b_root(root) {
             ["retained/v/account", "restored/p", "protected-worker"]
@@ -580,8 +587,11 @@ fn is_wallet_s01b_channel(path: &Path) -> bool {
         crate::pndr_s28_grant::WALLET_W06_W10_S06_ROOT,
         crate::pndr_s28_grant::WALLET_W06_W10_S06_R2_ROOTS[0],
         crate::pndr_s28_grant::WALLET_W06_W10_S06_R2_ROOTS[1],
+        crate::pndr_s28_grant::WALLET_W06_W10_S06_R3_ROOT,
     ]
     .into_iter()
+    .chain(crate::pndr_s28_grant::WALLET_W06_W10_S06_R4_ROUTES.map(|r| r.root))
+    .chain(crate::pndr_s28_grant::WALLET_W06_W10_S06_R5_ROUTES.map(|r| r.root))
     .map(Path::new)
     .find(|root| root.exists());
     let Some(fixture) = fixture else {
@@ -2143,6 +2153,34 @@ mod current_local_policy_tests {
         assert!(current_local_root(&wallet).is_some() && is_s28_capacity_path(&wallet));
         drop(component);
         std::fs::remove_dir_all(parent).unwrap();
+    }
+    #[test]
+    fn w06_r4_routes_select_exact_native_protected_and_recovered_scopes() {
+        for route in crate::pndr_s28_grant::WALLET_W06_W10_S06_R4_ROUTES.into_iter()
+            .chain(crate::pndr_s28_grant::WALLET_W06_W10_S06_R5_ROUTES) {
+            let root = Path::new(route.root);
+            assert!(is_wallet_w06_s06_root(root));
+            assert!(uses_dpos_local_capacity(root));
+            assert!(!is_dpos_s06_root(root));
+            for suffix in ["p/send", "w/p/original", "a/vault/account/original",
+                "c/recovered/owner/original", "protected-worker/backend",
+                "native/pndr-local-authorization.json", "catalog-provider-enrollment"] {
+                let path = root.join(suffix);
+                assert_eq!(current_local_root(&path).as_deref(), Some(root), "{suffix}");
+                assert!(is_s28_capacity_path(&path));
+            }
+            for suffix in ["q/send", "r/sa", "a/vault/account-other", "c/recovered-other",
+                "protected-worker-other/backend", "p/./send", "p/../q/send", "p//send"] {
+                let path = root.join(suffix);
+                assert!(current_local_root(&path).is_none(), "{suffix}");
+                assert!(!is_s28_capacity_path(&path));
+            }
+            for wrong in [root.join("child"), PathBuf::from(format!("{}-other", route.root)),
+                root.parent().unwrap().join("w6s11")] {
+                assert!(!is_wallet_w06_s06_root(&wrong));
+                assert!(current_local_root(&wrong.join("p/send")).is_none());
+            }
+        }
     }
     #[test]
     fn wallet_s01b_has_one_original_and_one_exact_recovery_destination() {

@@ -34,6 +34,23 @@ fn command_reply_waits(command: &TypedRuntimeCommand) -> (Duration, Duration) {
     #[cfg(feature = "pndr-send-candidate")]
     if matches!(
         command,
+        TypedRuntimeCommand::RecoveredOperationReview { .. }
+            | TypedRuntimeCommand::RecoveredOperationContinue { .. }
+            | TypedRuntimeCommand::CommandStatus { .. }
+            | TypedRuntimeCommand::ContactPayment {
+                operation: crate::pndr_api::Command::Query { .. }
+            }
+    ) {
+        // A genuine H4 recovered review took 35.592s, beyond the old 30s actor reply.
+        // Exact-ID Query/CommandStatus use this same delivery window in both
+        // ordinary and restricted sessions; they never authorize continuation.
+        // This bounds response delivery and one queue wave only. Current grants,
+        // action/service/proof deadlines and all admission checks are unchanged.
+        return (Duration::from_secs(180), Duration::from_secs(362));
+    }
+    #[cfg(feature = "pndr-send-candidate")]
+    if matches!(
+        command,
         TypedRuntimeCommand::Swap {
             operation: crate::swap_owner::Command::MonitorRecoveryCheck { .. }
         }
@@ -1802,7 +1819,11 @@ mod tests {
         );
         assert_eq!(
             command_reply_waits(&send()),
-            (Duration::from_secs(30), Duration::from_secs(62))
+            if cfg!(feature = "pndr-send-candidate") {
+                (Duration::from_secs(180), Duration::from_secs(362))
+            } else {
+                (Duration::from_secs(30), Duration::from_secs(62))
+            }
         );
         assert_eq!(
             command_reply_waits(&TypedRuntimeCommand::ReceivedSpendability {
@@ -1826,6 +1847,30 @@ mod tests {
             use crate::pndr_api::{
                 Command, PaymentLeg, Quote, QuoteLeg, ServiceAllowance, SupplyRequest,
             };
+            for command in [
+                TypedRuntimeCommand::RecoveredOperationReview {
+                    command_id: "01".repeat(16),
+                },
+                TypedRuntimeCommand::RecoveredOperationContinue {
+                    selection:
+                        crate::native_session_operation_review::RecoveredOperationSelection {
+                            command_id: "01".repeat(16),
+                            evidence: [2; 32],
+                            request_sha256: [3; 32],
+                        },
+                },
+                TypedRuntimeCommand::ContactPayment {
+                    operation: Command::Query {
+                        command_id: "01".repeat(16),
+                    },
+                },
+            ] {
+                command.validate().unwrap();
+                assert_eq!(
+                    command_reply_waits(&command),
+                    (Duration::from_secs(180), Duration::from_secs(362))
+                );
+            }
             let payment = PaymentLeg {
                 root_hex: "11".repeat(32),
                 asset_hex: "aa".repeat(32),
@@ -1836,9 +1881,6 @@ mod tests {
                     root_hex: "11".repeat(32),
                 },
                 Command::Discover { limit: 1 },
-                Command::Query {
-                    command_id: "01".repeat(16),
-                },
                 Command::FeeEvidence {
                     command_id: "01".repeat(16),
                 },

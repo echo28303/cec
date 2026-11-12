@@ -82,9 +82,16 @@ fn selected_endpoint_scope(endpoint: &Path) -> bool {
         cec_core::pndr_wallet_w06_s06_binding::RUN_ROOT,
         cec_core::pndr_wallet_w06_s06_r2_binding::PRIMARY.root,
         cec_core::pndr_wallet_w06_s06_r2_binding::REPLACEMENT.root,
+        cec_core::pndr_wallet_w06_s06_r2_binding::R3.root,
+        cec_core::pndr_wallet_w06_s06_r2_binding::R5_PRIMARY.root,
+        cec_core::pndr_wallet_w06_s06_r2_binding::R4_PRIMARY.root,
+        cec_core::pndr_wallet_w06_s06_r2_binding::R5_REPLACEMENT.root,
+        cec_core::pndr_wallet_w06_s06_r2_binding::R4_REPLACEMENT.root,
+        cec_core::pndr_wallet_w06_s06_r2_binding::R5_FINAL.root,
+        cec_core::pndr_wallet_w06_s06_r2_binding::R4_FINAL.root,
     ]
     .into_iter()
-    .any(|root| endpoint == Path::new(root).join("p"))
+    .any(|root| endpoint.as_os_str() == Path::new(root).join("p").as_os_str())
 }
 
 /// Files are never created until the actual filesystem has been authenticated
@@ -313,6 +320,19 @@ mod tests {
 #[cfg(test)]
 mod workspace_tests {
     use super::*;
+    #[test]
+    fn w06_r4_endpoint_workspace_selection_is_closed() {
+        for route in cec_core::pndr_wallet_w06_s06_r2_binding::R4_ROUTES.into_iter()
+            .chain(cec_core::pndr_wallet_w06_s06_r2_binding::R5_ROUTES) {
+            let root = Path::new(route.root);
+            assert!(selected_endpoint_scope(&root.join("p")));
+            assert_eq!(root.join("protected-worker"), Path::new(route.protected_root));
+            for wrong in [root.to_owned(), root.join("q"), root.join("p/child"),
+                PathBuf::from(format!("{}-other/p", route.root)), root.join("c/recovered")] {
+                assert!(!selected_endpoint_scope(&wrong));
+            }
+        }
+    }
     #[test]
     fn selected_endpoint_rejects_arbitrary_tmpfs_and_drop_preserves_replacement() -> Result<()> {
         let run = Path::new(cec_core::pndr_wallet_s09_binding::RUN_ROOT);

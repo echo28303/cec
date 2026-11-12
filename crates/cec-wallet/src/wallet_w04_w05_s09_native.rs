@@ -345,6 +345,7 @@ pub(crate) fn recovered_fixture() -> NativeFixture {
         5
     );
     NativeFixture {
+        certificates: std::cell::RefCell::new(None),
         run: root().to_owned(),
         genesis: std::sync::Arc::new(genesis),
         engine,

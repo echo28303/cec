@@ -212,6 +212,12 @@ mod wallet_w06_w10_s05b_native;
     target_os = "linux"
 ))]
 mod wallet_w06_w10_s06_native;
+#[cfg(all(test, feature = "wallet-accounts-candidate", feature = "pndr-local-network-candidate", target_os = "linux"))]
+mod wallet_w06_w10_s06_checkpoint;
+#[cfg(all(test, feature = "wallet-accounts-candidate", feature = "pndr-local-network-candidate", target_os = "linux"))]
+mod wallet_w06_w10_s06_checkpoint_tests;
+#[cfg(all(test, feature = "wallet-accounts-candidate", feature = "pndr-local-network-candidate", target_os = "linux"))]
+mod wallet_w06_w10_s06_fee;
 #[cfg(all(test,feature="wallet-accounts-candidate",feature="pndr-local-network-candidate",target_os="linux"))]
 mod wallet_w06_w10_s06_r2_preflight;
 

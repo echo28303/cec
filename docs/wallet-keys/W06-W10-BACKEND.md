@@ -617,3 +617,121 @@ passed focused tests and review but was not exercised natively before the final
 full-tail guard stopped admission. The original `SUMMARY.md` and new
 `FOLLOWUP-01.md` retain their separate cuts. Both R2 fixtures and the original
 clock are stopped/retained; their private signer cannot be reconstructed.
+
+S06-R3 selects only the independently authorized `.local/w6s4` route, with distinct
+purpose, authorization, binding and history schemas. Historical R2 meanings and
+the unresolved w6s3 original are unchanged. The restored configuration keeps the
+authenticated height as a floor and preserves a later requested fetch target;
+ordinary signed history replay and anti-rewind checks still own advancement.
+
+The production proposed-payment preflight shares current route/enrollment,
+receive-key ciphertext/locator and capacity validation with the existing original
+Continue path. It has no wallet admission capability: it cannot reserve, install
+capacity, export, prove or publish. The live Continue still performs its own fresh
+checks. A test-only recovered-owner bridge exercises this before Confirm against
+the actual destination services. Initial workflow retention, explicitly approved
+preparatory Continue/input hold, proof and durable terminal completion remain
+distinct stages. The finite carrier keeps its signer across child failures;
+caller supplements preserve every enrolled service pin and refuse production
+source drift without a reviewed compatibility selection.
+
+The R3 execution result belongs in support `reports/CEC-W06-W10/S06/FOLLOWUP-02.md`.
+Component checks alone do not establish its monetary, delivery or cold-terminal
+acceptance. No S07 or broader recovery activation follows from this route.
+
+R3 native result is **BLOCKED**. The single funded fixture stopped during initial
+protection bootstrap before any recovery child or payment original. The archive
+transport had a separate closed protected-workspace list missing w6s4, despite
+successful in-process enrollment preflight. That exact allowlist/isolation/I5
+classification is corrected; a fresh no-funded frozen-subprocess enrollment and
+seal/open round trip with refusal checks passes. Corrected coordinator bootstrap,
+actual recovered recipient availability, full protected `configure_runtime`,
+payment and cold-terminal integration remain NOT_RUN. The stopped signer cannot
+resume H3/H4; the fixture is retained without replacement or signing reset.
+
+S06-R4 repairs the bootstrap ownership boundary rather than adding a signer
+service. Its finite `BootstrapCarrier` owns the existing Driver before init and
+keeps SignedChain outside fallible source/service/protection stages and wallet
+children. An injected protection-stage failure exercises that same carrier catch,
+then same-signer progress and finish/join. An uncertain bootstrap retains its
+exact state for diagnosis and stop; it cannot automatically repeat enrollment,
+seal or publication. Direct retry of technical recovery/cold/Confirm/hold phases
+refuses. Exact-original observation/completion remains separately reviewed.
+
+The three independent R4 routes (`w6s5`, conditional `w6s6`, conditional `w6s7`)
+share one closed description across native authority, translated archive scope,
+I5 codec/isolation, Catalog export, restored services and signed history. Their
+purpose/permit/profile remain distinct. Only one monetary original (`be` ×16)
+is permitted across them. Source-denied recovered-recipient/capacity preflight
+precedes its one retained Confirm. A bound pre-payment bootstrap failure plus
+owning zero-effect records, tested diagnosis, complete shutdown and adequate
+shared tail are required for replacement; missing files or UI counters do not
+prove absence. One 7200-action/600-cleanup clock begins at first funding and
+never renews. Historical w6s3 reserved/UNKNOWN and stopped w6s4 remain unchanged.
+R4 native results are recorded separately in support
+`reports/CEC-W06-W10/S06/FOLLOWUP-03.md`; components do not establish payment PASS.
+
+R4's actual coordinator bootstrap and fresh source-denied normal-library
+observation passed. Its genuine payment acceptance is **BLOCKED**: one approved
+proof produced a valid candidate, but the fixture's `Chain::submit` put that raw
+`NAM2` candidate into signed H3. The ledger checkpoint interface requires a framed
+certified receipt, including its genuine reserve/publication certificates. H3 is
+immutable and fails replay before payment evaluation. No valid successor,
+recipient eligibility, fee settlement or terminal original was established.
+Replacement is closed after the retained original/reservation; w6s5 is stopped
+with its original UNKNOWN and candidate retained. No historical original changed.
+A future native qualification must first correct and meaningfully test this
+candidate-to-certified-checkpoint boundary under separately authorized fresh-run
+scope; padding the frame or re-signing H3 cannot repair this run.
+
+The R4 caller correction also keeps initial same-runtime Confirm reconciliation
+on the typed original Query route. Recovered-operation review intentionally
+requires a fresh observation-only Start; it is not available inside the ordinary
+runtime that admitted Confirm. The exact original request/UNKNOWN receipt remains
+unchanged, and no backend permission was widened.
+
+S06-R5 corrects the finite fixture's submit-to-sign boundary. Fresh CEC financial
+`ProvisionedIdentity`/`DurableWriter` custody supplies the exact descriptor keys,
+retains original Reserve/Publish decisions, and advances through genuine H1/H2
+replay. Consensus signing remains in the separate finite Driver. No financial or
+consensus custody is mounted into recovered wallet children. The issuer retains
+one candidate, both verified weighted certificates, the canonical selected receipt
+and outer checkpoint entry before irreversible use.
+
+`Chain::submit` now uses the production complete ordered checkpoint proposal
+fold before requesting a signature. Its checked handoff binds immutable entry
+bytes, authenticated prestate/tip, height, strictly later block time and selected
+validator powers. It rechecks at signing and uses genuine signed replay before
+checking the empty H4 successor. A proposal creates no finalized authority.
+Identical retries reconcile original certified/signed/replayed/publication stages;
+uncertain signing never authorizes a second signature at that height. Verified
+application/fee facts remain separate from terminal publication, including failure.
+
+Fee evidence comes from the exact committed payment, original nullifier,
+consumed block fee holdings and native fee/reward funding records. Scheduled
+subsidy is accounted separately; a zero terminal `ledger.fees()` balance does not
+mean no fee was charged. The recovered wallet independently checks actual
+eligible outputs 5/994 and total999. R5's selected native outcome is recorded in
+support `reports/CEC-W06-W10/S06/FOLLOWUP-04.md`; component checks alone cannot
+complete S06. Historical w6s3/w6s5 UNKNOWN originals remain unresolved.
+
+R5's genuine finalized ledger may already be H4 while its exact-original review
+reply is UNKNOWN. The measured full recovered review took35.592s; the private IPC
+reply selector now gives recovered Review/Continue and exact-ID Query/CommandStatus
+180s actor/362s client delivery windows. This applies to ordinary and restricted
+ID queries. Status remains30s/62s; grants, admission, proof/service/quote horizons,
+framing, queues and phase clocks are unchanged. A reply timeout is not a financial
+refusal or authority to release locks, repeat a proof, or replace an original.
+
+Status may gate acquisition of a fresh full native review while an approved tail
+finishes; it cannot establish terminality. A fresh native Terminal/VerifiedFinal
+review of an already completed original permits read-only exact-original queries
+and completion-reply loss/recovery checks without recreating an old grant. Owning
+recipient readiness must still establish H4, two eligible notes/999 and empty
+obligations. Each actor's actual report is retained before health assertions.
+
+R5's selected w6s8 case has genuine acceptance evidence for this path: one proof,
+matching CEC certificates, H3/H4 replay, fee1 and actual5/994 outputs; fresh
+normal-library terminal/lost-reply and cold queries recover the same transaction
+without another effect. Whole-wallet recovery stays PARTIAL and historical
+UNKNOWN originals stay unresolved; see support S06/FOLLOWUP-04.md.

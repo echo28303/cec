@@ -785,3 +785,158 @@ signer restart path. Its old carrier FAIL remains a FAIL. The normal consumer
 creates and validates its private tmpfs checker workspace before opening custody;
 its reply-loss hook treats UNKNOWN as uncertainty and still waits for a genuine
 reservation signal. Actual refusals are not turned into acceptance.
+
+### W06–W10 S06-R3 independent qualification
+
+`scripts/wallet-w06-w10-s06-r3.py` selects one fresh `.local/w6s4`, never a
+continuation/replacement of w6s3. Its new independent identities/genesis/payment
+use the authenticated 12000-ms/five-block profile. Existing-root refusal is final;
+no second R3 fixture is available. Preserve all historical wallets, clocks and
+signing state without executing them.
+
+Before funded launch, freeze matching caller/worker sources and run the actual
+guarded-worker and signer-survival preflights, Catalog export, endpoint/geometry,
+protected recipient binding and effective history-target checks. The unfunded
+signed-history component uses its independently pinned existing S07 evidence
+helper/fixture and scripted one-second timestamps; these component roles do not
+enter the R3 campaign. Preserve failed pin/configuration checks as failures.
+
+The new clock starts before setup/services: 7200 action seconds plus 600 cleanup.
+The retained prospective plan records actual ceilings separately from phase-entry
+headroom: restore900, startup300, proof300, seal30, release30, held acquisition300,
+query120 and intake120 seconds. A completed cold Restore reopens Selection rather
+than repeating the original restore. These are ceilings, not proving measurements
+or a guarantee every stage can consume its full ceiling in one finite campaign.
+Admission preserves 5400 seconds before Confirm, 5100 before preparation, 4800
+before observation, 4200 before approved completion and 900 before terminal cold
+opening. The unchanged 1500-second startup/proof/protection-finality/cold floor
+and all actual protocol limits remain. Refuse if required remaining work no longer
+fits; do not shorten a guard, renew a horizon or reset the clock.
+
+R3 retains one Confirm/UNKNOWN receipt, then explicitly approves any preparatory
+Continue needed for the genuine input hold. Fresh observation must have zero
+automatic Continue/proof/network work. A real initial transport UNKNOWN requires
+an authenticated exact-original owning query/review; refusal and bare ACK never
+select deliberate reply loss. Only durable completion permits completion-reply
+discard and destination-only cold terminal acceptance. Reuse the finite R2 carrier
+and exact source-denied supplement with `--r3`; no signer restart exists.
+The support result is `reports/CEC-W06-W10/S06/FOLLOWUP-02.md`; no outcome resolves
+w6s3 or authorizes S07.
+
+R3's funded attempt is consumed and stopped after initial protection bootstrap
+refused the worker's separate `w6s4/protected-worker` transport path. Enrollment
+alone did not exercise that path. The worker preflight now also runs the selected
+frozen executable in a fresh empty-filesystem subprocess through real enrollment,
+seal/open and refused neighbor/codec/role/original cases. It reports coordinator
+bootstrap NOT_RUN explicitly. Postfailure no-funded checks may mount fresh scratch
+at the exact R3 path while the retained host root exists; they never mount its
+wallets/state. A funded launch still refuses that root. The original H1/H2, failed
+pins, clock and zero selected-payment counts remain unchanged; stopped ephemeral
+signing authority cannot be reconstructed for H3/H4.
+
+### W06–W10 S06-R4 bootstrap and shared retry allowance
+
+`scripts/wallet-w06-w10-s06-r4.py` selects only exact fresh w6s5, then conditionally
+w6s6/w6s7 in the retained W06 worktree. Its no-funded selected-binary subprocess
+and bootstrap-carrier checks precede funding. Shared route descriptions close
+native/protected-worker/archive/export/restored-service/history joins; each trust
+boundary still validates its own pins, purpose, root, codec and authority.
+Coordinator protection plus saved kit/card readback/export is the first funded
+milestone, not a separate rehearsal. Existing roots refuse; no historical private
+state or signing identities are copied/restarted.
+
+One clock, hash-bound to the prospective stage plan and launch records, covers
+7200 action seconds and 600 cleanup seconds across all attempts, diagnosis and
+later builds. Only one new monetary original is allowed. Replacement is possible
+only before any original/intent/reservation/possible dispatch, with affirmative
+owning callsite evidence, diagnosed/tested correction, prior process shutdown and
+full remaining-tail fit. The launcher verifies exact records and selected-role
+process absence; missing files/zero UI counts cannot substitute. Uncertain
+bootstrap stops rather than replaying enrollment/seal/publication. Recovery,
+cold/Confirm and preparatory hold are not blind-retry phases.
+
+R4 removes the copied whole-journey guards: unfinished-stage entry requirements
+are launch4500, Confirm2700, hold2700, fresh observation2400, approved completion2100
+and terminal600 seconds. The unchanged full monetary-to-cold floor remains1500;
+proof/startup300, restore900, seal30, release30 and service/height/quote limits stay
+independent. The terminal600 includes cold300 plus the final private destination
+accounting read within its additional300 budget. Actual recovered note openings
+must be5/994, not merely inferred from a quote and total999. A small Python
+consistency check owns these exact Rust/Python stage constants. Guards cannot be
+reduced after launch. The retained signer survives the same injected bootstrap
+catch path before H2 progress and healthy finish/join; the old arbitrary failed
+child check alone is insufficient. The support outcome belongs only in
+`reports/CEC-W06-W10/S06/FOLLOWUP-03.md`; stop before S07.
+
+R4 consumed only w6s5. Coordinator protection/readback/export, all three no-funded
+route transports and same-carrier bootstrap fault/progress checks passed. A
+caller-only correction reconciles initial UNKNOWN through the typed original
+Query before a fresh observation-only review; all fifteen non-caller enrolled
+pins remain unchanged. Fresh normal-library observation had zero Continue/proof/
+network jobs and preserved the original ciphertexts. One approved proof then
+reached native submission, where the test chain signed a raw NAM2 candidate as H3
+instead of a certified receipt. Native admission of a candidate is not checkpoint
+admission. The retained signed H3 fails the owning outer receipt codec; it cannot
+be rewritten, skipped or repaired by signing H4. This is the exact remaining
+qualification blocker. Do not retry proof, replace the fixture after Confirm,
+restore signing keys, lower guards or run another campaign under R4. The failed
+carrier/continuation and reserved UNKNOWN remain retained; no S07 work follows.
+
+### W06–W10 S06-R5 certified checkpoint follow-up
+
+`scripts/wallet-w06-w10-s06-r5.py` configures the existing finite carrier for
+exact fresh w6s8, then conditional pre-payment replacements w6s9/w6s10. The one
+7200-action/600-cleanup clock starts only at the first funded setup. Retained
+Confirm/attempt/intent/reservation or possible dispatch closes replacement
+permanently. Historical w6s3/w6s5 are never execution inputs or resolved by R5.
+
+Before funding, run the independent genuine proof/certificate/pre-sign/fee-flow
+component and selected worker transport checks with matching immutable objects.
+The component uses fresh disposable ledger identities and real signatures/proofs;
+it is separate from the one selected wallet payment. The signing boundary uses
+the production ordered proposal evaluator without a manufactured NativeBlockInput,
+then genuine signed replay. CEC certificate custody uses original DurableWriter
+vote history, separate from the finite consensus Driver and absent from recovered
+children. Preserve exact candidate/receipt/entry and signed bytes on retry.
+
+R5 retains the unchanged1500-second monetary-to-cold floor and prices an
+additional300 seconds for certification/proposal/replay: phase entry requires
+launch4800, Confirm3000, hold3000, observation2700, completion2400 and terminal600
+seconds. These guards are prospective headroom, not measured stage durations;
+startup/proof300, restore900 and service/quote/native horizons remain independent.
+Before Confirm, recover the actual self-recipient/capacity route, effective history
+target and replayed H2 financial roster/certificate custody/checkpoint readiness.
+Fees are measured from owning finalized funding/consumption records, excluding
+subsidy, rather than a growing fee holding or archived height. Full signed
+application, recipient eligibility, original spent input, outputs5/994, fee1 and
+cold terminal recognition remain acceptance requirements. Record the actual
+outcome only in support `reports/CEC-W06-W10/S06/FOLLOWUP-04.md`; stop before S07.
+
+The selected R5 original genuinely reached certified H3 and authenticated empty
+H4; finalized records prove one applied payment, one original spend and fee1
+with subsidy accounted separately. Fresh destination output accounting reads
+5/994, total999. These facts do not replace terminal-operation/cold acceptance.
+A completed-history full recovered review measured35.592s, exceeding its prior
+30s actor reply. Query's UNKNOWN was mapped to a guarded review by the facade.
+The corrected private reply selector allows180s actor/362s client delivery for
+recovered Review/Continue and exact-ID Query/CommandStatus only. All approval,
+service, quote, proof and phase horizons and full fresh audits remain unchanged.
+
+Caller-only continuation uses an exact old/new source-hash compatibility gate for
+that reviewed private selector. The verifier consumed runtime_ipc.rs but only
+links unchanged DTO codecs; immutable selected workers have no runtime transport
+entrypoints. Keep their original objects/compilation origins and the live signer
+carrier; do not treat this exact exception as a general source-change waiver.
+Use Status as a hint before full review, and retain every failed child honestly.
+The final result and shared-clock cleanup belong in FOLLOWUP-04, not a rewritten
+historical report. The existing one-second/five-block S07 evidence fixture was
+used only for the disposable pre-sign/fee component, not S07 slice execution.
+
+Selected w6s8 completed genuine S06 acceptance: certified H3/H4, one applied
+transaction/one original spend/fee1, actual outputs5/994, terminal reply loss and
+three same-original queries, then a separate healthy cold terminal process with
+zero extra proof/network jobs. Shared elapsed4086.967s, no cleanup-reserve use or
+overrun; all selected processes stopped. The interrupted original outer selector
+remains FAIL; successful same-original supplements do not rewrite it. Only w6s8
+was funded. Whole-wallet recovery remains PARTIAL, old w6s3/w6s5 unresolved, S07
+not started. Full owning evidence is in support FOLLOWUP-04.

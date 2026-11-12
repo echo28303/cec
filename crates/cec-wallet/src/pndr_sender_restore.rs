@@ -293,6 +293,13 @@ impl PinnedArchiveWorker {
             cec_core::pndr_wallet_w06_s06_binding::RESTORED_OWNER_ROOT,
             cec_core::pndr_wallet_w06_s06_r2_binding::PRIMARY.restored,
             cec_core::pndr_wallet_w06_s06_r2_binding::REPLACEMENT.restored,
+            cec_core::pndr_wallet_w06_s06_r2_binding::R3.restored,
+            cec_core::pndr_wallet_w06_s06_r2_binding::R5_PRIMARY.restored,
+            cec_core::pndr_wallet_w06_s06_r2_binding::R4_PRIMARY.restored,
+            cec_core::pndr_wallet_w06_s06_r2_binding::R5_REPLACEMENT.restored,
+            cec_core::pndr_wallet_w06_s06_r2_binding::R4_REPLACEMENT.restored,
+            cec_core::pndr_wallet_w06_s06_r2_binding::R5_FINAL.restored,
+            cec_core::pndr_wallet_w06_s06_r2_binding::R4_FINAL.restored,
         ]
         .into_iter()
         .any(|root| destination == Path::new(root))
@@ -550,6 +557,13 @@ impl PinnedArchiveWorker {
                     | crate::pndr_owner_restore::RecoveryProfile::WalletW06W10S05b
                     | crate::pndr_owner_restore::RecoveryProfile::WalletW06W10S06R2Primary
                     | crate::pndr_owner_restore::RecoveryProfile::WalletW06W10S06R2Replacement
+                    | crate::pndr_owner_restore::RecoveryProfile::WalletW06W10S06R3
+                    | crate::pndr_owner_restore::RecoveryProfile::WalletW06W10S06R5Primary
+                    | crate::pndr_owner_restore::RecoveryProfile::WalletW06W10S06R4Primary
+                    | crate::pndr_owner_restore::RecoveryProfile::WalletW06W10S06R5Replacement
+                    | crate::pndr_owner_restore::RecoveryProfile::WalletW06W10S06R4Replacement
+                    | crate::pndr_owner_restore::RecoveryProfile::WalletW06W10S06R5Final
+                    | crate::pndr_owner_restore::RecoveryProfile::WalletW06W10S06R4Final
                     | crate::pndr_owner_restore::RecoveryProfile::WalletW06W10S06 => false,
                     crate::pndr_owner_restore::RecoveryProfile::ReserveP10 => {
                         crate::pndr_owner_restore::p10_imported_guarded_resume(recovery)?

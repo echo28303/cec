@@ -25,6 +25,37 @@ ROOT = r2.ROOTS['replacement']
 SELECTOR = 'wallet_w06_w10_s06_native::supplementary_original_child'
 EVENT = ROOT / 'control/failed-recover-1.json'
 CALLERS = {'wallet_test', 'external_test'}
+# These files are launcher inputs or cfg(test) fixture/consumer modules. They
+# are absent from the enrolled normal worker/service compilation paths. Any
+# production source change needs a separately reviewed compatibility selection;
+# immutable executable equality by itself cannot establish that separation.
+R3_CALLER_ONLY_SOURCES = {
+    'scripts/wallet-w06-w10-s06-r3.py',
+    'scripts/wallet-w06-w10-s06-r2-child.py',
+    'scripts/wallet-w06-w10-s05b.py',
+    'crates/cec-wallet/src/wallet_w06_w10_s06_native.rs',
+    'crates/cec-wallet/src/wallet_w06_w10_s05b_native.rs',
+    'crates/cec-wallet/src/wallet_w06_w10_s05b_journey.rs',
+    'crates/cec-wallet/tests/native_operation_review.rs',
+}
+
+R4_CALLER_ONLY_SOURCES = R3_CALLER_ONLY_SOURCES | {'scripts/wallet-w06-w10-s06-r4.py'}
+R5_CALLER_ONLY_SOURCES = R4_CALLER_ONLY_SOURCES | {'scripts/wallet-w06-w10-s06-r5.py'}
+
+# Exact reviewed reply-delivery correction. runtime_ipc.rs was consumed by the
+# original verifier build, but its reachable verifier path uses only unchanged
+# serde DTO codecs. Immutable worker symbol/call-site review found no transport
+# wait/server/client entrypoint. This is not a general production-source waiver.
+# Approval/action, service, quote, proof and phase horizons are unchanged.
+R5_REPLY_WAIT_SOURCE = 'crates/cec-wallet/src/runtime_ipc.rs'
+R5_REPLY_WAIT_ORIGINAL_SHA256 = '2b6ead1a9afb0f8535d7119a522eedde3ab238ab12b56af2aa981721a9c308e7'
+R5_REPLY_WAIT_CURRENT_SHA256 = '112c94488ee0cd8762db7d4921f5ca682f9e6982338e0a1214f77438bd26bb81'
+
+
+def r5_reviewed_reply_wait_compatibility(old_sources, new_sources, changed):
+    return (changed == [R5_REPLY_WAIT_SOURCE]
+            and old_sources.get(R5_REPLY_WAIT_SOURCE) == R5_REPLY_WAIT_ORIGINAL_SHA256
+            and new_sources.get(R5_REPLY_WAIT_SOURCE) == R5_REPLY_WAIT_CURRENT_SHA256)
 
 
 def load(path):
@@ -64,14 +95,49 @@ def main():
     parser.add_argument('--roles', type=Path, required=True)
     parser.add_argument('--carrier-pid', type=int, required=True)
     parser.add_argument('--carrier-start-ticks', type=int, required=True)
-    parser.add_argument('--phase', choices=('recover', 'cold', 'inspect-original', 'hold-original', 'observe', 'continue', 'terminal'), required=True)
+    parser.add_argument('--phase', choices=('recover', 'cold', 'inspect-original', 'hold-original', 'observe', 'continue', 'terminal', 'accounting'), required=True)
     parser.add_argument('--child-attempt', type=int, required=True)
     parser.add_argument('--check-only', action='store_true')
+    followup = parser.add_mutually_exclusive_group()
+    followup.add_argument('--r3', action='store_true', help='select only the independently authorized w6s4 carrier')
+    followup.add_argument('--r4', action='store_true', help='select one authorized exact R4 carrier')
+    followup.add_argument('--r5', action='store_true', help='select one authorized exact R5 carrier')
+    parser.add_argument('--attempt', choices=('r4-primary', 'r4-replacement', 'r4-final', 'r5-primary', 'r5-replacement', 'r5-final'))
+    parser.add_argument('--failed-phase', choices=('outage', 'recover', 'cold', 'hold-original', 'inspect-original', 'observe', 'continue', 'terminal'), default='recover')
+    parser.add_argument('--failed-attempt', type=int, default=1)
     args = parser.parse_args()
+    global r2, base, ROOT, EVENT
+    if args.r4 or args.r5:
+        prefix = 'r5' if args.r5 else 'r4'
+        base.need(args.attempt is not None and args.attempt.startswith(prefix + '-'), 'exact uncrossed owning carrier attempt required')
+        selected_spec = importlib.util.spec_from_file_location('s06_r4_child_primitives', C / 'scripts/wallet-w06-w10-s06-r4.py')
+        r2 = importlib.util.module_from_spec(selected_spec)
+        selected_spec.loader.exec_module(r2)
+        base = r2.base
+        if args.r5:
+            r2.configure_r5()
+        ROOT = r2.ROOTS[args.attempt]
+        EVENT = ROOT / 'control' / f'failed-{args.failed_phase}-{args.failed_attempt}.json'
+        base.need(args.phase not in ('recover', 'cold')
+                  and (ROOT / 'c/original-creation-boundary.json').is_file(),
+                  'R4 supplements continue the retained original only; no RECOVER/FENCE/Confirm replay')
+    elif args.r3:
+        selected_spec = importlib.util.spec_from_file_location('s06_r3_child_primitives', C / 'scripts/wallet-w06-w10-s06-r3.py')
+        r2 = importlib.util.module_from_spec(selected_spec)
+        selected_spec.loader.exec_module(r2)
+        base = r2.base
+        ROOT = r2.ROOTS['r3']
+        EVENT = ROOT / 'control' / f'failed-{args.failed_phase}-{args.failed_attempt}.json'
+    else:
+        base.need(args.failed_phase == 'recover' and args.failed_attempt == 1, 'historical R2 event selection unchanged')
+    base.need(args.failed_attempt > 0, 'positive original failed-child attempt required')
+    base.need((args.r4 or args.r5) or args.attempt is None, 'R4 attempt cannot cross historical carrier selection')
+    owning_attempt = args.attempt if args.r4 or args.r5 else 'r3' if args.r3 else 'replacement'
+    decision = EVENT.with_name(f'decision-{args.failed_phase}-{args.failed_attempt}.json')
     base.need(args.child_attempt >= (2 if args.phase == 'recover' else 1), 'exact positive child attempt required')
     clock = r2.parent_clock()
     launch = load(ROOT / 'launch.json')
-    base.need(launch['attempt'] == 'replacement'
+    base.need(launch['attempt'] == owning_attempt
               and launch['deadline_monotonic_ns'] == clock['action_deadline_monotonic_ns']
               and launch['cleanup_deadline_monotonic_ns'] == clock['cleanup_deadline_monotonic_ns'],
               'original replacement clock required')
@@ -86,11 +152,20 @@ def main():
     base.need(base.sha(ROOT / 'roles.json') == launch['roles_sha256'], 'original role selection changed')
     for name in set(original['roles']) - CALLERS:
         base.need(selected['roles'][name] == original['roles'][name], 'original enrolled worker/helper/service pin changed')
+    if args.r3 or args.r4 or args.r5:
+        old_sources = original['source_files_sha256']
+        new_sources = selected['source_files_sha256']
+        allowed = R5_CALLER_ONLY_SOURCES if args.r5 else R4_CALLER_ONLY_SOURCES if args.r4 else R3_CALLER_ONLY_SOURCES
+        shared = (set(old_sources) | set(new_sources)) - allowed
+        changed = sorted(name for name in shared if old_sources.get(name) != new_sources.get(name))
+        if args.r5 and r5_reviewed_reply_wait_compatibility(old_sources, new_sources, changed):
+            changed = []
+        base.need(not changed, 'follow-up supplement changes enrolled-worker consumed source without reviewed compatibility: ' + ', '.join(changed))
     event = load(EVENT)
     base.need(event['schema'] == 'cec-wallet-s06-r2-child-failure-v1'
-              and event['phase'] == 'recover' and event['attempt'] == 1
+              and event['phase'] == args.failed_phase and event['attempt'] == args.failed_attempt
               and event['signer_retained'] is True
-              and not (ROOT / 'control/decision-recover-1.json').exists(),
+              and not decision.exists(),
               'original failed child must remain held without a parent decision')
     identity = process_identity(args.carrier_pid)
     base.need(identity['start_ticks'] == args.carrier_start_ticks
@@ -128,7 +203,10 @@ def main():
     if args.phase == 'recover':
         relatives.append('recovery/catalog-continuity.cec')
     permit = load(source(scratch, 'native/pndr-local-authorization.json'))
-    base.need(permit['schema_version'] == 'cec-wallet-w06-w10-s06-r2-replacement-local-network-authorization-v1',
+    permit_schema = (f'cec-wallet-w06-w10-s06-{owning_attempt}-local-network-authorization-v1' if args.r4 or args.r5 else
+                     'cec-wallet-w06-w10-s06-r3-local-network-authorization-v1' if args.r3 else
+                     'cec-wallet-w06-w10-s06-r2-replacement-local-network-authorization-v1')
+    base.need(permit['schema_version'] == permit_schema,
               'replacement permit required')
     for node in permit['nodes']:
         path = Path(node['engine_config_path'])
@@ -172,10 +250,14 @@ def main():
            'CEC_W06_W10_S05B_DEADLINE_NS': str(clock['action_deadline_monotonic_ns']),
            'CEC_W06_W10_S06_DEADLINE_NS': str(clock['action_deadline_monotonic_ns']),
            'CEC_W06_W10_S06_R2_CLEANUP_DEADLINE_NS': str(clock['cleanup_deadline_monotonic_ns']),
-           'CEC_W06_W10_S06_R2_ATTEMPT': 'replacement',
+           'CEC_W06_W10_S06_R2_ATTEMPT': owning_attempt,
            'CEC_W06_W10_S06_R2_SUPPLEMENT_PHASE': args.phase,
            'CEC_W06_W10_S06_R2_SUPPLEMENT_ATTEMPT': str(args.child_attempt),
            'CEC_W06_W10_S06_R2_SUPPLEMENT_EVENT_SHA256': base.sha(EVENT)}
+    if args.r3 or args.r4 or args.r5:
+        env.update({'CEC_W06_W10_S06_R5' if args.r5 else 'CEC_W06_W10_S06_R4' if args.r4 else 'CEC_W06_W10_S06_R3': '1'})
+        env.update(CEC_W06_W10_S06_R2_SUPPLEMENT_FAILED_PHASE=args.failed_phase,
+                   CEC_W06_W10_S06_R2_SUPPLEMENT_FAILED_ATTEMPT=str(args.failed_attempt))
     for key, value in env.items():
         command += ['--setenv', key, value]
     command += ['--remount-ro', '/', '--chdir', str(ROOT), '--', selected['roles']['wallet_test']['path'],
@@ -191,7 +273,7 @@ def main():
         return
     lock = os.open(ROOT / 'control/supplement.lock', os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    base.need(process_identity(args.carrier_pid) == identity and not (ROOT / 'control/decision-recover-1.json').exists(),
+    base.need(process_identity(args.carrier_pid) == identity and not decision.exists(),
               'carrier changed before child launch')
     base.private_dir(private, create=True)
     base.write(private / 'launch.json', json.dumps(metadata, sort_keys=True).encode())

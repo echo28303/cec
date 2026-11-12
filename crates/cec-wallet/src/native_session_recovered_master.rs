@@ -150,6 +150,34 @@ impl NativeOwnerRestore {
                     cec_core::pndr_wallet_w06_s06_r2_binding::REPLACEMENT.root,
                 ),
                 (
+                    cec_core::pndr_wallet_w06_s06_r2_binding::R3.restored,
+                    cec_core::pndr_wallet_w06_s06_r2_binding::R3.root,
+                ),
+                (
+                    cec_core::pndr_wallet_w06_s06_r2_binding::R5_PRIMARY.restored,
+                    cec_core::pndr_wallet_w06_s06_r2_binding::R5_PRIMARY.root,
+                ),
+                (
+                    cec_core::pndr_wallet_w06_s06_r2_binding::R4_PRIMARY.restored,
+                    cec_core::pndr_wallet_w06_s06_r2_binding::R4_PRIMARY.root,
+                ),
+                (
+                    cec_core::pndr_wallet_w06_s06_r2_binding::R5_REPLACEMENT.restored,
+                    cec_core::pndr_wallet_w06_s06_r2_binding::R5_REPLACEMENT.root,
+                ),
+                (
+                    cec_core::pndr_wallet_w06_s06_r2_binding::R4_REPLACEMENT.restored,
+                    cec_core::pndr_wallet_w06_s06_r2_binding::R4_REPLACEMENT.root,
+                ),
+                (
+                    cec_core::pndr_wallet_w06_s06_r2_binding::R5_FINAL.restored,
+                    cec_core::pndr_wallet_w06_s06_r2_binding::R5_FINAL.root,
+                ),
+                (
+                    cec_core::pndr_wallet_w06_s06_r2_binding::R4_FINAL.restored,
+                    cec_core::pndr_wallet_w06_s06_r2_binding::R4_FINAL.root,
+                ),
+                (
                     cec_core::pndr_wallet_s05b_binding::RESTORED_OWNER_ROOT,
                     cec_core::pndr_wallet_s05b_binding::RUN_ROOT,
                 ),
