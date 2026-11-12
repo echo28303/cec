@@ -406,3 +406,39 @@ created. The exact next executable boundary is the original H6 member admission/
 transfer; the consumed F3 allowance grants no further service execution.
 See [FOLLOWUP-03](https://github.com/echo28303/cec-support/blob/codex/dpos/reports/CEC-DPoS/B03/FOLLOWUP-03.md).
 Original reports, coverage, failures, markers and frozen selections remain intact.
+
+## B03-F4 retained H6 member continuation (2026-11-12)
+
+`scripts/dpos-b03-f4.py` selects the same F2 instance and a separate immutable
+F4 selection/output under `.local/dpos-b03-f4/continuation-01`. Its
+`prepare-member` phase runs before services: ordinary authenticated admission
+creates the original unused v4 writer once, retains three old reports and the
+missing fourth report, transfers only checked stopped public-native stores from
+v3, constructs/reopens the ordinary v4 application without serving, binds its
+original guard, and invokes the selected inspector on that newly prepared home.
+An existing admission/database is reconciled and reopened, never recreated.
+
+`continue-member` starts all five ordinary applications at H6, checks actual
+Info/query before native startup, and resumes at E7/signature/H8. Completed
+registration, enrollment, bond and original reservation are outside its dispatch.
+The first cut retains all-old/all-target refusal and same pending-install writer
+reopen/exact ACK. Later necessary five-member financial cuts use the same ordinary
+seal/install/release APIs. Successor coordinates come from actual rotation
+inclusion and are independently checked against authenticated consensus history;
+the retained E7 member boundary never changes.
+
+Stopped anchors (including the successor anchor) and final replay remain bound
+to their exact capture history. Financial opens retain live RPC context with a
+bounded history dependency. Focused F4 routing exercises those actual loader paths
+and the selected inspector with the unchanged F2 root/schema pair. Captures use
+fresh `f4-*` children of the F2 captures directory. The exclusive, synced,
+no-follow `.local/dpos-b03-f4/native-use.json` binds one absolute 900-second window,
+780 seconds of work and 120 seconds of cleanup; shorter stop/refusal bounds stay
+45 seconds. Failed first spawns consume the allowance. No automatic post-failure
+relaunch or replacement custody follows.
+
+Simplification: the existing controller, capture worker, guarded financial APIs,
+transfer checks and reaper own the remaining path. No new chain, proof, storage
+schema, quorum, profile, recovery root or broad qualification is introduced.
+Actual disposition is recorded in support B03/FOLLOWUP-04.md; counts stay 8+4
+until every original B03 acceptance boundary is established.
