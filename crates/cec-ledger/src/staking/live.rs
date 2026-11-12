@@ -1,0 +1,314 @@
+//! Authenticated current candidate population, seeded once by immutable genesis.
+//! Receipts retain exact signed/funded candidates; they never create stake.
+use super::*;
+use cec_nam::{
+    dpos::admin::{CheckedControl, Context, ControlAction, ControlRequest},
+    genesis_partition::Registration,
+    operation::{Candidate, Kind},
+};
+
+pub const MAX_LIVE_POOLS: usize = 128;
+pub const MAX_CONTROLS: usize = 64;
+pub const LIVE_MAX_HEIGHT: u64 = 128;
+/// Closed offline application capability. No native membership/financial grant.
+pub fn live_registry_profile() -> Id {
+    static PROFILE: std::sync::OnceLock<Id> = std::sync::OnceLock::new();
+    *PROFILE.get_or_init(|| digest(b"CEC/DPoS/B02/live-registry-core/v1", &[
+        &s07_profile(), b"five-block-epochs;128-block-offline-domain;128-rows;64-controls;fixed-commission-D02-unresolved;H+2;no-native-admission",
+        include_bytes!("live.rs"), include_bytes!("registry.rs"),
+        include_bytes!("codec.rs"), include_bytes!("scheduler.rs"),
+        include_bytes!("entry.rs"), include_bytes!("mod.rs"),
+    ]))
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct LiveCandidate {
+    pub origin: Registration,
+    pub metadata: String,
+    /// Accepted voluntary predicate. Effective power remains in authority history.
+    pub paused: bool,
+    pub minimum: u64,
+    pub sequence: u64,
+    pub registered_height: u64,
+}
+impl LiveCandidate {
+    pub(super) fn from_origin(origin: Registration, registered_height: u64) -> Self {
+        Self {
+            metadata: origin.metadata.clone(),
+            paused: origin.paused,
+            minimum: origin.self_bond_minimum,
+            sequence: 0,
+            registered_height,
+            origin,
+        }
+    }
+}
+#[derive(Clone, PartialEq, Eq)]
+pub struct ControlReceipt {
+    pub candidate: Vec<u8>,
+    pub accepted_height: u64,
+    pub accepted_operation: u32,
+}
+impl ControlReceipt {
+    pub fn request(&self) -> Result<ControlRequest> {
+        control_request(&Candidate::decode(&self.candidate).map_err(|_| Reject::Encoding)?)
+    }
+}
+fn control_request(candidate: &Candidate) -> Result<ControlRequest> {
+    let Kind::DposAdmin { statement } = &candidate.body.kind else {
+        return Err(Reject::Context);
+    };
+    ControlRequest::decode(statement).map_err(|_| Reject::Encoding)
+}
+impl State {
+    pub(super) fn genesis_registry(&self) -> BTreeMap<Id, LiveCandidate> {
+        self.genesis
+            .partition()
+            .pools()
+            .iter()
+            .map(|p| {
+                (p.registration.pool, {
+                    let mut row = LiveCandidate::from_origin(
+                        p.registration.clone(),
+                        self.config.initial_height - 1,
+                    );
+                    row.minimum = row.minimum.max(self.config.protocol_minimum);
+                    row
+                })
+            })
+            .collect()
+    }
+    pub fn candidate(&self, pool: Id) -> Option<&LiveCandidate> {
+        self.live.get(&pool)
+    }
+    pub fn candidates(&self) -> impl Iterator<Item = (&Id, &LiveCandidate)> {
+        self.live.iter()
+    }
+    pub fn registration(&self, pool: Id) -> Result<&Registration> {
+        Ok(&self.live.get(&pool).ok_or(Reject::Context)?.origin)
+    }
+    pub fn control_receipt(&self, id: Id) -> Option<&ControlReceipt> {
+        self.controls.get(&id)
+    }
+    pub fn control_receipts(&self) -> impl Iterator<Item = (&Id, &ControlReceipt)> {
+        self.controls.iter()
+    }
+    pub(super) fn new_live_account(&self, r: &Registration) -> Result<PoolAccount> {
+        Ok(PoolAccount {
+            cohort: digest(
+                b"CEC/DPoS/live-registration-cohort/v1",
+                &[&self.binding, &r.pool],
+            ),
+            consensus: r.consensus,
+            minimum: r.self_bond_minimum.max(self.config.protocol_minimum),
+            initial_assets: Units::ZERO,
+            pool: Pool::new(Units::ZERO, Units::ZERO)?,
+            operator: Shares::ZERO,
+            delegation: Shares::ZERO,
+            commission: rewards::Commission::default(),
+            held: Units::ZERO,
+            paid_native: 0,
+            paid_by_height: BTreeMap::new(),
+            funded_rewards: 0,
+            funded_deposits: 0,
+            unbonded: Units::ZERO,
+            completion_carries: [0; 2],
+        })
+    }
+    fn control_base_context(&self, request: &ControlRequest) -> Result<()> {
+        if !self.config.live_registry()
+            || request.context.network != self.genesis.allocations().bootstrap().network
+            || request.context.genesis != self.genesis.artifact_identity()
+            || request.context.state_binding != self.binding
+            || request.nam_context != self.genesis.context().identity()
+        {
+            return Err(Reject::Context);
+        }
+        Ok(())
+    }
+    fn apply_control_row(
+        &self,
+        rows: &mut BTreeMap<Id, LiveCandidate>,
+        request: &ControlRequest,
+        height: u64,
+    ) -> Result<()> {
+        match &request.action {
+            ControlAction::Register {
+                registration: r, ..
+            } => {
+                if rows.len() >= MAX_LIVE_POOLS
+                    || rows.contains_key(&r.pool)
+                    || r.self_bond_minimum < self.config.protocol_minimum
+                    || rows.values().any(|row| {
+                        [row.origin.operator, row.origin.consensus]
+                            .iter()
+                            .any(|key| *key == r.operator || *key == r.consensus)
+                    })
+                    || self.rotation.as_ref().is_some_and(|old| {
+                        old.request.new_key == r.operator || old.request.new_key == r.consensus
+                    })
+                {
+                    return Err(Reject::Authorization);
+                }
+                let mut row = LiveCandidate::from_origin(r.clone(), height);
+                row.sequence = request.sequence;
+                rows.insert(r.pool, row);
+            }
+            action => {
+                let row = rows.get_mut(&request.pool).ok_or(Reject::Context)?;
+                match action {
+                    ControlAction::Metadata { metadata } => row.metadata = metadata.clone(),
+                    ControlAction::Pause => row.paused = true,
+                    // Only this one predicate changes. Retirement/evidence history stays intact.
+                    ControlAction::Return => row.paused = false,
+                    ControlAction::HigherMinimum { minimum } => {
+                        if *minimum < row.minimum || *minimum < self.config.protocol_minimum {
+                            return Err(Reject::Authorization);
+                        }
+                        row.minimum = *minimum;
+                    }
+                    ControlAction::Register { .. } => unreachable!(),
+                }
+                row.sequence = request.sequence;
+            }
+        }
+        Ok(())
+    }
+    /// Chronological reconstruction never consults today's mutable metadata for
+    /// an earlier cut. Funding is checked by the common ledger's exact replay.
+    pub(super) fn registry_at(&self, height: u64) -> Result<BTreeMap<Id, LiveCandidate>> {
+        let mut rows = self.genesis_registry();
+        if !self.config.live_registry() {
+            if !self.controls.is_empty() {
+                return Err(Reject::Context);
+            }
+            return Ok(rows);
+        }
+        if self.controls.len() > MAX_CONTROLS {
+            return Err(Reject::Bounds);
+        }
+        let mut controls = self.controls.iter().collect::<Vec<_>>();
+        controls.sort_by_key(|(_, r)| (r.accepted_height, r.accepted_operation));
+        let mut positions = BTreeSet::new();
+        let mut requests = BTreeSet::new();
+        let mut context = None;
+        for (id, receipt) in controls {
+            if receipt.accepted_height > height {
+                continue;
+            }
+            if receipt.accepted_height < self.config.initial_height
+                || !self.blocks.contains_key(&receipt.accepted_height)
+                || !positions.insert((receipt.accepted_height, receipt.accepted_operation))
+            {
+                return Err(Reject::Context);
+            }
+            let candidate = Candidate::decode(&receipt.candidate).map_err(|_| Reject::Encoding)?;
+            let request = control_request(&candidate)?;
+            self.control_base_context(&request)?;
+            if context.is_some_and(|c| c != request.context)
+                || !requests.insert((request.pool, request.request_id))
+                || candidate.identity().map_err(|_| Reject::Encoding)? != *id
+            {
+                return Err(Reject::Context);
+            }
+            context = Some(request.context);
+            let original = rows.get(&request.pool);
+            let sequence = original
+                .map_or(Some(1), |r| r.sequence.checked_add(1))
+                .ok_or(Reject::Bounds)?;
+            request
+                .verify_candidate(
+                    &candidate,
+                    request.context,
+                    original.map(|r| &r.origin),
+                    sequence,
+                )
+                .map_err(|_| Reject::Authorization)?;
+            self.apply_control_row(&mut rows, &request, receipt.accepted_height)?;
+        }
+        Ok(rows)
+    }
+    pub(super) fn validate_live_registry(&self) -> Result<()> {
+        if self.config.live_registry() && self.live.len() > MAX_LIVE_POOLS {
+            return Err(Reject::Bounds);
+        }
+        if self.controls.values().any(|r| {
+            r.accepted_height > self.height
+                || r.accepted_height < self.config.initial_height
+                || !self.blocks.contains_key(&r.accepted_height)
+        }) {
+            return Err(Reject::State);
+        }
+        if self.live != self.registry_at(self.height)? || self.live.keys().ne(self.pools.keys()) {
+            return Err(Reject::State);
+        }
+        Ok(())
+    }
+    pub fn check_live_control(
+        &self,
+        candidate: &Candidate,
+        expected: Context,
+    ) -> Result<CheckedControl> {
+        let request = control_request(candidate)?;
+        self.control_base_context(&request)?;
+        if self.halted_no_eligible || self.controls.len() >= MAX_CONTROLS {
+            return Err(Reject::Bounds);
+        }
+        if self.controls.values().any(|r| {
+            r.request()
+                .is_ok_and(|r| r.pool == request.pool && r.request_id == request.request_id)
+        }) {
+            return Err(Reject::Conflict);
+        }
+        let original = self.live.get(&request.pool);
+        let sequence = original
+            .map_or(Some(1), |r| r.sequence.checked_add(1))
+            .ok_or(Reject::Bounds)?;
+        let checked = request
+            .verify_candidate(candidate, expected, original.map(|r| &r.origin), sequence)
+            .map_err(|_| Reject::Authorization)?;
+        let mut rows = self.live.clone();
+        self.apply_control_row(&mut rows, &request, self.height)?;
+        Ok(checked)
+    }
+    pub(crate) fn accept_live_control(
+        &mut self,
+        candidate: &Candidate,
+        checked: &CheckedControl,
+        position: u32,
+    ) -> Result<()> {
+        if self.in_progress.is_none()
+            || checked.candidate_identity() != candidate.identity().map_err(|_| Reject::Encoding)?
+        {
+            return Err(Reject::Context);
+        }
+        let checked = self.check_live_control(candidate, checked.request().context)?;
+        let request = checked.request();
+        let mut next = self.clone();
+        if let ControlAction::Register { registration, .. } = &request.action {
+            next.pools
+                .insert(registration.pool, next.new_live_account(registration)?);
+            next.reserved_slots = next.reserved_slots.checked_add(16).ok_or(Reject::Bounds)?;
+        }
+        let mut rows = next.live.clone();
+        next.apply_control_row(&mut rows, request, next.height)?;
+        next.live = rows;
+        next.pools
+            .get_mut(&request.pool)
+            .ok_or(Reject::State)?
+            .minimum = next.live[&request.pool].minimum;
+        next.controls.insert(
+            checked.candidate_identity(),
+            ControlReceipt {
+                candidate: candidate.encode().map_err(|_| Reject::Encoding)?,
+                accepted_height: next.height,
+                accepted_operation: position,
+            },
+        );
+        next.validate_live_registry()?;
+        next.maximum_encoded_bytes()?;
+        next.check_completion_horizon(0)?;
+        *self = next;
+        Ok(())
+    }
+}

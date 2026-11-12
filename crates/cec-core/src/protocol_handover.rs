@@ -509,7 +509,7 @@ impl LocalState {
                 Scope::Nullifier(n) => p.nullifiers.contains(&n),
                 Scope::Authority(a) if r.kind == handover::PENDING_AUTHORITY => p
                     .authority
-                    .is_some_and(|new| new.asset() == a.asset() && new != a),
+                    .is_some_and(|new| new.pending_identity() == a.pending_identity() && new != a),
                 Scope::Authority(a) => p.authority == Some(a),
             };
             if !scope_matches {

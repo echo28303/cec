@@ -3,6 +3,7 @@ use monetary_state::{EconomicDebit, EconomicDebitKind};
 use scheduler::{
     BlockRecord, ExitResult, ObservedEvidence, PoolAccrual, Request, RequestMode, Scheduled,
 };
+const LIVE_REGISTRY_MAGIC: &[u8; 8] = b"CECSTK\x19\x00";
 const MAGIC: &[u8; 8] = b"CECSTK\x12\x00";
 const NATIVE_LIFECYCLE_MAGIC: &[u8; 8] = b"CECSTK\x18\x00";
 const ROTATION_REMOVAL_MAGIC: &[u8; 8] = b"CECSTK\x16\x00";
@@ -35,7 +36,7 @@ pub(super) fn capacity_bytes(
 ) -> Result<usize> {
     capacity_bytes_with_max(pool_count, entitlements, members, epoch_blocks, MAX_BLOCKS)
 }
-fn capacity_bytes_with_max(
+pub(super) fn capacity_bytes_with_max(
     pool_count: usize,
     entitlements: usize,
     members: usize,
@@ -101,6 +102,32 @@ fn count(b: &mut Vec<u8>, n: usize) -> Result<()> {
 fn bytes(b: &mut Vec<u8>, v: &[u8]) -> Result<()> {
     count(b, v.len())?;
     b.extend(v);
+    Ok(())
+}
+// B02 owns a distinct current-format body. Full immutable roots and current
+// accepted facts are encoded; receipts independently reconstruct their meaning.
+fn live_candidate(b: &mut Vec<u8>, row: &LiveCandidate) -> Result<()> {
+    let origin = &row.origin;
+    for id in [origin.pool, origin.operator, origin.consensus] {
+        b.extend(id);
+    }
+    b.extend(origin.financial_owner.bytes());
+    for value in [
+        origin.initial_commission,
+        origin.commission,
+        origin.maximum_commission,
+        origin.sequence,
+    ] {
+        b.extend(value.to_le_bytes());
+    }
+    u64b(b, origin.self_bond_minimum);
+    bytes(b, origin.metadata.as_bytes())?;
+    b.extend([u8::from(origin.paused), u8::from(origin.retired)]);
+    bytes(b, row.metadata.as_bytes())?;
+    b.push(u8::from(row.paused));
+    for value in [row.minimum, row.sequence, row.registered_height] {
+        u64b(b, value);
+    }
     Ok(())
 }
 fn power(b: &mut Vec<u8>, p: Power) {
@@ -195,14 +222,39 @@ fn encode_economic_debit(bytes: &mut Vec<u8>, debit: &EconomicDebit) {
 }
 
 impl State {
+    pub(super) fn live_registry_capacity_bytes(&self) -> Result<usize> {
+        let mut encoded = Vec::new();
+        count(&mut encoded, self.live.len())?;
+        for (id, row) in &self.live {
+            encoded.extend(id);
+            live_candidate(&mut encoded, row)?;
+        }
+        count(&mut encoded, self.controls.len())?;
+        for (id, receipt) in &self.controls {
+            encoded.extend(id);
+            bytes(&mut encoded, &receipt.candidate)?;
+            u64b(&mut encoded, receipt.accepted_height);
+            encoded.extend(receipt.accepted_operation.to_le_bytes());
+        }
+        encoded
+            .len()
+            .checked_add(MAX_CLAIMS * 4)
+            .ok_or(Reject::Bounds)
+    }
     /// Canonical complete-lifetime encoded bound for the authenticated domain.
     /// A durable writer can reserve native progress independently of local
     /// financial handover availability without duplicating this codec's sizes.
     pub fn maximum_encoded_bytes(&self) -> Result<usize> {
         let base = capacity_bytes_with_max(
-            self.pools.len(),
+            if self.config.live_registry() {
+                self.pools.len().max(32)
+            } else {
+                self.pools.len()
+            },
             self.genesis.partition().entitlements().len(),
-            if self.config.reserve_withdrawal() {
+            if self.config.live_registry() {
+                32
+            } else if self.config.reserve_withdrawal() {
                 cec_core::pndr_s28_capacity::DposP3Local::MEMBERS
             } else {
                 self.pools.len().min(32)
@@ -244,6 +296,13 @@ impl State {
             extra
         })
         .and_then(|n| n.checked_add(operational))
+        .and_then(|n| {
+            n.checked_add(if self.config.live_registry() {
+                self.live_registry_capacity_bytes().ok()?
+            } else {
+                0
+            })
+        })
         .filter(|n| *n <= MAX_STATE_BYTES)
         .ok_or(Reject::Bounds)
     }
@@ -286,7 +345,9 @@ impl State {
             .operational_extension
             .as_ref()
             .filter(|e| self.height > e.anchor().height);
-        let mut b = if active.is_some() {
+        let mut b = if self.config.live_registry() {
+            LIVE_REGISTRY_MAGIC
+        } else if active.is_some() {
             EXTENSION_MAGIC
         } else if self.config.native_lifecycle() {
             NATIVE_LIFECYCLE_MAGIC
@@ -311,6 +372,20 @@ impl State {
         b.extend(self.genesis.artifact_identity());
         b.extend(self.genesis.partition().state_digest());
         b.extend(config_bytes(self.config));
+        if self.config.live_registry() {
+            count(&mut b, self.live.len())?;
+            for (id, row) in &self.live {
+                b.extend(id);
+                live_candidate(&mut b, row)?;
+            }
+            count(&mut b, self.controls.len())?;
+            for (id, receipt) in &self.controls {
+                b.extend(id);
+                bytes(&mut b, &receipt.candidate)?;
+                u64b(&mut b, receipt.accepted_height);
+                b.extend(receipt.accepted_operation.to_le_bytes());
+            }
+        }
         count(&mut b, self.pools.len())?;
         for (pool_id, p) in &self.pools {
             b.extend(pool_id);
@@ -419,7 +494,7 @@ impl State {
                 RequestMode::Move(m) => {
                     b.push(3);
                     b.extend(m.destination);
-                    if self.config.removal_history() {
+                    if self.config.removal_history() || self.config.live_registry() {
                         b.extend(m.accepted_operation.to_le_bytes());
                     }
                 }
@@ -471,7 +546,10 @@ impl State {
             b.extend(r.statement);
             bytes(&mut b, &r.pending.encode()?)?;
             u64b(&mut b, r.accepted_height);
-            if self.config.retirement() || self.config.removal_history() {
+            if self.config.retirement()
+                || self.config.removal_history()
+                || self.config.live_registry()
+            {
                 b.extend(r.accepted_operation.to_le_bytes());
             }
             for height in [r.effective_height, r.realized_height, r.refunded_height] {
@@ -656,6 +734,9 @@ impl State {
         }
         let mut r = Reader { b, pos: 0 };
         let magic = r.take(8)?;
+        if config.live_registry() && magic != LIVE_REGISTRY_MAGIC {
+            return Err(Reject::Encoding);
+        }
         let extension = if magic == EXTENSION_MAGIC {
             let expected_identity = r.id()?;
             let raw = r.blob(cec_core::pndr_swaps_s08_extension::MAX_PERMIT_BYTES)?;
@@ -671,7 +752,9 @@ impl State {
         };
         if extension.is_none()
             && magic
-                != if config.native_lifecycle() {
+                != if config.live_registry() {
+                    LIVE_REGISTRY_MAGIC
+                } else if config.native_lifecycle() {
                     NATIVE_LIFECYCLE_MAGIC
                 } else if config.rotation_removal() {
                     ROTATION_REMOVAL_MAGIC
@@ -699,6 +782,37 @@ impl State {
             || r.take(72)? != config_bytes(config)
         {
             return Err(Reject::Context);
+        }
+        if config.live_registry() {
+            s.live.clear();
+            let count = r.count(MAX_LIVE_POOLS)?;
+            for _ in 0..count {
+                let id = r.id()?;
+                let row = r.live_candidate()?;
+                if id != row.origin.pool || s.live.insert(id, row).is_some() {
+                    return Err(Reject::Encoding);
+                }
+            }
+            let count = r.count(MAX_CONTROLS)?;
+            for _ in 0..count {
+                let id = r.id()?;
+                let receipt = ControlReceipt {
+                    candidate: r.blob(cec_nam::operation::MAX_CANDIDATE)?.to_vec(),
+                    accepted_height: r.u64()?,
+                    accepted_operation: r.u32()?,
+                };
+                if s.controls.insert(id, receipt).is_some() {
+                    return Err(Reject::Encoding);
+                }
+            }
+            // No missing row is reseeded: the persisted registry is checked
+            // against authenticated receipts once its final height is decoded.
+            for (id, row) in &s.live {
+                if !s.pools.contains_key(id) {
+                    s.pools.insert(*id, s.new_live_account(&row.origin)?);
+                }
+                s.pools.get_mut(id).ok_or(Reject::State)?.minimum = row.minimum;
+            }
         }
         let n = r.count(MAX_CLAIMS)?;
         if n != s.pools.len() {
@@ -833,7 +947,7 @@ impl State {
                 0 => RequestMode::Fixed,
                 3 => RequestMode::Move(redelegation::MoveRecord {
                     destination: r.id()?,
-                    accepted_operation: if config.removal_history() {
+                    accepted_operation: if config.removal_history() || config.live_registry() {
                         r.u32()?
                     } else {
                         0
@@ -916,11 +1030,12 @@ impl State {
             let statement = r.id()?;
             let pending = r.metadata()?;
             let accepted_height = r.u64()?;
-            let accepted_operation = if config.retirement() || config.removal_history() {
-                r.u32()?
-            } else {
-                0
-            };
+            let accepted_operation =
+                if config.retirement() || config.removal_history() || config.live_registry() {
+                    r.u32()?
+                } else {
+                    0
+                };
             let effective_height = if r.boolean()? { Some(r.u64()?) } else { None };
             let realized_height = if r.boolean()? { Some(r.u64()?) } else { None };
             let refunded_height = if r.boolean()? { Some(r.u64()?) } else { None };
@@ -1336,10 +1451,15 @@ impl State {
         let base = self.config.initial_height - 1;
         if self.height < base
             || self.blocks.len() as u64 != self.height - base
-            || self.pools.len() != self.genesis.partition().pools().len()
+            || self.pools.len() != self.live.len()
         {
             return Err(Reject::State);
         }
+
+        if self.registry_at(self.height)? != self.live {
+            return Err(Reject::State);
+        }
+        let mut live = self.genesis_registry();
 
         // Start at authenticated genesis and replay one accountant and scheduler.
         // Final-state maps never supply weights or override an emitted snapshot.
@@ -1366,15 +1486,9 @@ impl State {
                 .max(registration.self_bond_minimum);
             if actual.cohort != cohort
                 || actual.consensus != registration.consensus
-                || actual.minimum != minimum
                 || actual.initial_assets != initial_assets
             {
                 return Err(Reject::State);
-            }
-            for credit in actual.commission.credits.keys() {
-                if !credit_ids.insert(*credit) || credit_ids.len() > MAX_CLAIMS {
-                    return Err(Reject::State);
-                }
             }
             accounts.insert(
                 id,
@@ -1396,6 +1510,15 @@ impl State {
                     completion_carries: actual.completion_carries,
                 },
             );
+        }
+        // Credits in dynamically registered accounts share the same lifetime
+        // namespace as genesis credits; registration never resets occupancy.
+        for actual in self.pools.values() {
+            for credit in actual.commission.credits.keys() {
+                if !credit_ids.insert(*credit) || credit_ids.len() > MAX_CLAIMS {
+                    return Err(Reject::State);
+                }
+            }
         }
         let mut monetary = if self.config.pr01_h() {
             Some(self.initial_monetary_book()?)
@@ -1646,7 +1769,7 @@ impl State {
             }
         }
         let mut entry_assigned = BTreeMap::new();
-        let mut current = registry::select_all(&accounts, &BTreeSet::new(), &self.genesis)?;
+        let mut current = registry::select_all(&accounts, &BTreeSet::new(), &live)?;
         let mut history = BTreeMap::from([(self.config.initial_height, current.clone())]);
         let mut schedules: BTreeMap<u64, Scheduled> = BTreeMap::new();
         let mut assigned = BTreeMap::new();
@@ -1664,6 +1787,18 @@ impl State {
                 return Err(Reject::State);
             }
             time = (b.seconds, b.nanos);
+            // Apply accepted registry facts at their original H. Accounts begin
+            // with zero assets; existing H/H+1 authority remains immutable.
+            live = self.registry_at(*h)?;
+            for (id, row) in &live {
+                if !accounts.contains_key(id) {
+                    let mut account = self.new_live_account(&row.origin)?;
+                    account.completion_carries =
+                        self.pools.get(id).ok_or(Reject::State)?.completion_carries;
+                    accounts.insert(*id, account);
+                }
+                accounts.get_mut(id).ok_or(Reject::State)?.minimum = row.minimum;
+            }
             // Accepted principal is separate stock, never a reward or effective self-bond.
             for r in self.entries.values().filter(|r| r.accepted_height == *h) {
                 let p = accounts.get_mut(&r.pending.pool).ok_or(Reject::State)?;
@@ -1809,7 +1944,12 @@ impl State {
                 self.economic_sync(book, &mut accounts)?;
             }
             let mut positions = BTreeSet::new();
-            if self.config.removal_history() {
+            for control in self.controls.values().filter(|r| r.accepted_height == *h) {
+                if !positions.insert(control.accepted_operation) {
+                    return Err(Reject::State);
+                }
+            }
+            if self.config.removal_history() || self.config.live_registry() {
                 if let Some(r) = self
                     .emergency_removal
                     .as_ref()
@@ -1840,7 +1980,8 @@ impl State {
             for r in self.requests.values().filter(|r| r.requested_height == *h) {
                 if let RequestMode::Move(m) = &r.mode {
                     if !self.move_precedes_emergency_removal(r)
-                        || self.config.removal_history() && !positions.insert(m.accepted_operation)
+                        || (self.config.removal_history() || self.config.live_registry())
+                            && !positions.insert(m.accepted_operation)
                     {
                         return Err(Reject::State);
                     }
@@ -1888,7 +2029,7 @@ impl State {
                     && !(matches!(debit.kind, EconomicDebitKind::ReserveBranches { .. })
                         && self.requests.get(&debit.nullifier).is_some_and(|request| matches!(&request.mode,
                             RequestMode::Target(target) if target.operation_index == debit.operation_index)
-                            || self.config.removal_history() && matches!(&request.mode,
+                            || (self.config.removal_history() || self.config.live_registry()) && matches!(&request.mode,
                                 RequestMode::Move(movement) if movement.accepted_operation == debit.operation_index)))
                 { return Err(Reject::State); }
             }
@@ -2088,6 +2229,7 @@ impl State {
                     .map(|(id, _)| *id)
                     .collect::<Vec<_>>();
                 let mut projection_state = self.clone();
+                projection_state.live = live.clone();
                 if monetary.is_some() {
                     projection_state.monetary = monetary.clone();
                     projection_state.pools = accounts.clone();
@@ -2611,6 +2753,51 @@ impl<'a> Reader<'a> {
             1 => Ok(true),
             _ => Err(Reject::Encoding),
         }
+    }
+    fn live_candidate(&mut self) -> Result<LiveCandidate> {
+        let pool = self.id()?;
+        let operator = self.id()?;
+        let consensus = self.id()?;
+        let financial_owner =
+            cec_nam::note::FieldBytes::new(self.id()?).map_err(|_| Reject::Encoding)?;
+        let initial_commission = self.u32()?;
+        let commission = self.u32()?;
+        let maximum_commission = self.u32()?;
+        let sequence = self.u32()?;
+        let self_bond_minimum = self.u64()?;
+        let metadata = String::from_utf8(
+            self.blob(cec_nam::genesis_partition::MAX_METADATA)?
+                .to_vec(),
+        )
+        .map_err(|_| Reject::Encoding)?;
+        let paused = self.boolean()?;
+        let retired = self.boolean()?;
+        let origin = cec_nam::genesis_partition::Registration {
+            pool,
+            operator,
+            consensus,
+            financial_owner,
+            initial_commission,
+            commission,
+            maximum_commission,
+            self_bond_minimum,
+            metadata,
+            sequence,
+            paused,
+            retired,
+        };
+        Ok(LiveCandidate {
+            origin,
+            metadata: String::from_utf8(
+                self.blob(cec_nam::genesis_partition::MAX_METADATA)?
+                    .to_vec(),
+            )
+            .map_err(|_| Reject::Encoding)?,
+            paused: self.boolean()?,
+            minimum: self.u64()?,
+            sequence: self.u64()?,
+            registered_height: self.u64()?,
+        })
     }
     fn units(&mut self) -> Result<Units> {
         Units::decode(self.take(8)?)

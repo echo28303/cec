@@ -152,14 +152,7 @@ impl State {
             return Err(Reject::Authorization);
         }
         self.account(pool)?;
-        let registration = &self
-            .genesis
-            .partition()
-            .pools()
-            .iter()
-            .find(|p| p.registration.pool == pool)
-            .ok_or(Reject::Context)?
-            .registration;
+        let registration = self.registration(pool)?;
         if registration.retired {
             return Err(Reject::Authorization);
         }
@@ -548,14 +541,7 @@ pub(super) fn projection(
             return Err(Reject::State);
         }
         let p = accounts.get(&r.pending.pool).ok_or(Reject::State)?;
-        let registration = &state
-            .genesis
-            .partition()
-            .pools()
-            .iter()
-            .find(|g| g.registration.pool == r.pending.pool)
-            .ok_or(Reject::State)?
-            .registration;
+        let registration = state.live.get(&r.pending.pool).ok_or(Reject::State)?;
         let power = current
             .iter()
             .find(|c| c.pool == r.pending.pool)
@@ -569,11 +555,11 @@ pub(super) fn projection(
             let s = u128::from(p.pool.supply.get());
             max_backing / s + u128::from(max_backing % s != 0)
         };
-        let mut safe = !(current.len() == 3 && power == 0)
+        let mut safe = (state.config.live_registry() || !(current.len() == 3 && power == 0))
             && !state.excluded_at(r.pending.pool, height)
             && !state.key_excluded_at(p.consensus, height)
-            && !registration.paused
-            && !registration.retired
+            && (state.config.live_registry() || !registration.paused)
+            && !registration.origin.retired
             && !touched.contains(&r.pending.pool)
             && !admitted.contains(&r.pending.pool)
             // New principal has never participated in a signing population.
@@ -604,7 +590,8 @@ pub(super) fn projection(
                 } else {
                     0
                 };
-            safe = owned >= u128::from(p.minimum) * u128::from(Q);
+            safe = (state.config.live_registry() && r.pending.role == Role::Delegation)
+                || owned >= u128::from(registration.minimum) * u128::from(Q);
         }
         if safe {
             let mut candidate_accounts = out.accounts.clone();

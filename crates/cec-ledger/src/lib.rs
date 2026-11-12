@@ -52,6 +52,14 @@ pub fn authority_claim(payment: &VerifiedPayment) -> Option<cec_core::protocol::
                     })
                     .unwrap_or(s.entitlement),
             }),
+        Kind::DposAdmin { ref statement } => {
+            cec_nam::dpos::admin::ControlRequest::decode(statement)
+                .ok()
+                .map(|r| AuthorityClaim::Staking {
+                    pool: r.pool,
+                    sequence: r.sequence,
+                })
+        }
         Kind::Register { asset, .. } => Some(AuthorityClaim::Admission { asset }),
         Kind::Mint { asset, nonce, .. }
         | Kind::Burn { asset, nonce, .. }
@@ -1013,6 +1021,22 @@ fn verify_native_evidence(
     native: &NativeBlockInput,
     staking: Option<&staking::State>,
 ) -> Result<Option<evidence_verifier::CheckedEvidenceBatch>> {
+    // B02 is a separately selected offline application domain. DATA coordinates
+    // provide no evidence/native authority; no verifier or supplied evidence is
+    // admitted, and it cannot be selected for network admission.
+    if descriptor
+        .staking_config()
+        .is_some_and(|c| c.live_registry())
+    {
+        if descriptor.network_admission_allowed()
+            || descriptor.native_genesis_sha().is_some()
+            || verifier.is_some()
+            || !native.evidence.is_empty()
+        {
+            return Err(LedgerError::UnsupportedKind);
+        }
+        return Ok(None);
+    }
     // An empty caller list cannot suppress evidence in the signed block.
     if !descriptor.dpos_s07_core() {
         return Ok(None);

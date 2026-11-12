@@ -34,15 +34,29 @@ pub fn reserve_budget(genesis_leaves: u64, validators: usize) -> Result<u64> {
 /// constructing a claim is never monetary or issuer authorization.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum AuthorityClaim {
-    Admission { asset: Id },
-    Issuer { asset: Id, nonce: u64 },
-    Entitlement { identity: Id },
+    Admission {
+        asset: Id,
+    },
+    Issuer {
+        asset: Id,
+        nonce: u64,
+    },
+    Entitlement {
+        identity: Id,
+    },
+    /// Original staking administrator exclusion, independent of token issuers.
+    Staking {
+        pool: Id,
+        sequence: u64,
+    },
 }
 impl AuthorityClaim {
-    fn asset(self) -> Id {
+    fn pending_identity(self) -> (u8, Id) {
         match self {
-            Self::Admission { asset } | Self::Issuer { asset, .. } => asset,
-            Self::Entitlement { identity } => identity,
+            // Preserve existing token/entitlement ordering and exclusion.
+            Self::Admission { asset } | Self::Issuer { asset, .. } => (0, asset),
+            Self::Entitlement { identity } => (0, identity),
+            Self::Staking { pool, .. } => (1, pool),
         }
     }
 }
@@ -127,7 +141,7 @@ pub struct LocalState {
     authority_certified_owner: OrdMap<AuthorityClaim, Id>,
     authority_checkpoint_owner: OrdMap<AuthorityClaim, Id>,
     // One unresolved effective sequence per asset; terminal history stays above.
-    authority_pending: OrdMap<Id, Id>,
+    authority_pending: OrdMap<(u8, Id), Id>,
     checkpoint_spends: OrdMap<Id, Id>,
     checkpoint_tx: OrdSet<Id>,
     facts: OrdMap<Id, PaymentFacts>,
@@ -307,7 +321,7 @@ impl LocalState {
     fn authority_sequence_pending(&self, payment: &PaymentFacts) -> bool {
         payment.authority.is_some_and(|claim| {
             self.authority_pending
-                .get(&claim.asset())
+                .get(&claim.pending_identity())
                 .is_some_and(|owner| {
                     *owner != payment.tx
                         && self.owner_active(*owner)
@@ -456,7 +470,8 @@ impl LocalState {
                 .entry(claim)
                 .or_insert(payment.tx);
             self.authority_active_reservations.insert(claim, payment.tx);
-            self.authority_pending.insert(claim.asset(), payment.tx);
+            self.authority_pending
+                .insert(claim.pending_identity(), payment.tx);
         }
         self.facts.insert(payment.tx, payment.clone());
         self.reserved.insert(payment.tx);
@@ -528,7 +543,8 @@ impl LocalState {
         if let Some(claim) = payment.authority {
             self.authority_certified_owner.insert(claim, payment.tx);
             self.authority_publication_owner.insert(claim, payment.tx);
-            self.authority_pending.insert(claim.asset(), payment.tx);
+            self.authority_pending
+                .insert(claim.pending_identity(), payment.tx);
         }
         self.facts.insert(payment.tx, payment.clone());
         if !self.published.contains(&payment.tx) {
@@ -687,6 +703,59 @@ mod sharing_tests {
             authority: None,
         }
     }
+    #[test]
+    fn staking_authority_sequence_conflicts_and_projection_roundtrip() {
+        // Protocol DATA isolates exclusion from proof and ledger authority.
+        let roster =
+            Roster::from_keys(&[SigningKey::from_bytes(&[19; 32]).verifying_key().to_bytes()])
+                .unwrap();
+        let context = Context {
+            network: [1; 32],
+            config: [2; 32],
+            profile: [3; 32],
+        };
+        let mut state = LocalState::new(context, 0, &roster).unwrap();
+        let first = PaymentFacts {
+            tx: [10; 32],
+            nullifiers: vec![],
+            authority: Some(AuthorityClaim::Staking {
+                pool: [90; 32],
+                sequence: 1,
+            }),
+            output_count: 0,
+        };
+        assert_eq!(state.reserve(&first), Ok(Outcome::NewIntent));
+        assert_eq!(state.reserve(&first), Ok(Outcome::ExistingIntent));
+        let mut conflict = first.clone();
+        conflict.tx = [11; 32];
+        let before = state.clone();
+        assert_eq!(state.reserve(&conflict), Err(Error::ReservationConflict));
+        assert_eq!(state, before);
+        let mut next = conflict.clone();
+        next.authority = Some(AuthorityClaim::Staking {
+            pool: [90; 32],
+            sequence: 2,
+        });
+        assert_eq!(state.reserve(&next), Err(Error::CertifiedConflict));
+        assert_eq!(state, before);
+        // Equal raw identity bytes do not join staking and issuer lanes.
+        let mut issuer = conflict.clone();
+        issuer.tx = [12; 32];
+        issuer.authority = Some(AuthorityClaim::Issuer {
+            asset: [90; 32],
+            nonce: 1,
+        });
+        assert_eq!(state.reserve(&issuer), Ok(Outcome::NewIntent));
+        let projection = state.handover_projection().unwrap();
+        let raw = projection.encode().unwrap();
+        assert_eq!(
+            crate::handover::SafetyProjection::decode(&raw).unwrap(),
+            projection
+        );
+        assert_eq!(state.checkpoint(&[first]), Ok(CheckpointOutcome::Applied));
+        assert_eq!(state.reserve(&next), Ok(Outcome::NewIntent));
+    }
+
     #[test]
     fn retained_local_snapshots_share_history_and_copy_bounded_entries_on_reserve() {
         let roster =

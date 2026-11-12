@@ -2194,6 +2194,9 @@ mod dpos_prefix;
 #[path = "nam/dpos_reserve.rs"]
 mod dpos_reserve;
 
+#[path = "nam/dpos_b02.rs"]
+mod dpos_b02;
+
 #[path = "nam/conditional.rs"]
 mod conditional;
 

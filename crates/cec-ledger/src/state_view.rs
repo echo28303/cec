@@ -312,6 +312,7 @@ impl<'a, V: StateView> Evaluator<'a, V> {
                 | cec_nam::operation::Kind::Burn { .. }
                 | cec_nam::operation::Kind::Rotate { .. }
                 | cec_nam::operation::Kind::DposClaim { .. }
+                | cec_nam::operation::Kind::DposAdmin { .. }
                 | cec_nam::operation::Kind::Swap { .. }
         ) {
             return Err(LedgerError::UnsupportedKind);
@@ -395,6 +396,15 @@ impl<'a, V: StateView> Evaluator<'a, V> {
             return Err(LedgerError::UnsupportedKind);
         }
         let payment = self.verify(crypto, bytes)?;
+        if matches!(
+            candidate.body.kind,
+            cec_nam::operation::Kind::DposAdmin { .. }
+        ) {
+            let staking = self.view.staking().ok_or(LedgerError::UnsupportedKind)?;
+            staking
+                .check_live_control(&candidate, self.descriptor.retirement_context(&staking))
+                .map_err(LedgerError::Staking)?;
+        }
         if let Some(claim) = payment
             .nam()
             .and_then(|p| p.dpos_claim())
@@ -728,6 +738,24 @@ impl<'a, V: StateView> Evaluator<'a, V> {
                 registry
                     .apply(candidate, p.nam())
                     .map_err(LedgerError::Nam)?;
+                if matches!(
+                    candidate.body.kind,
+                    cec_nam::operation::Kind::DposAdmin { .. }
+                ) {
+                    if !native_authenticated {
+                        return Err(LedgerError::UnsupportedKind);
+                    }
+                    let staking = effects
+                        .staking
+                        .as_mut()
+                        .ok_or(LedgerError::UnsupportedKind)?;
+                    let checked = staking
+                        .check_live_control(candidate, self.descriptor.retirement_context(staking))
+                        .map_err(LedgerError::Staking)?;
+                    staking
+                        .accept_live_control(candidate, &checked, operation_position)
+                        .map_err(LedgerError::Staking)?;
+                }
                 if let Some(claim) = claim {
                     let staking = effects
                         .staking

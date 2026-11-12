@@ -271,6 +271,10 @@ excluded-signer refusal. Current remaining work is 9 backend + 4 additional
 testnet outcomes. Original A01 10+4 inventory, coverage, findings, decisions and
 gates below are unchanged.
 
+2026-11-11 B02 progress: [PARTIAL — independent live registry/admin/fees/persistence](dpos-b02-live-registry.md).
+D02 commission policy remains BLOCKED; fifth-member guarded financial activation
+remains the explicit B03 boundary. B02 stays open: **9 backend + 4 testnet** remain.
+
 These are outcomes including implementation, focused checks, documentation and
 scoped publication. Interface owners are code/workstream boundaries; **accountable
 engineers are unassigned**. A01 does not appoint an engineer, spend a campaign

@@ -3,9 +3,9 @@
 mod nam_tree;
 #[cfg(feature = "pndr-private-candidate")]
 pub mod pndr_contacts;
+pub mod pndr_escrow;
 #[cfg(feature = "pndr-private-candidate")]
 pub mod pndr_nd1;
-pub mod pndr_escrow;
 pub mod tree_pages;
 mod verification;
 use orchard::tree::MerkleHashOrchard;
@@ -271,6 +271,7 @@ impl NativeCrypto {
                 | Kind::Burn { .. }
                 | Kind::Rotate { .. }
                 | Kind::DposClaim { .. }
+                | Kind::DposAdmin { .. }
                 | Kind::Swap { .. }
         ) {
             return Err(CryptoError::WrongContext);
@@ -320,8 +321,9 @@ impl NativeCrypto {
                     })?,
             )
         } else {
-            // The parser and registry enforce exact zero-input/output/fee/root
-            // control shape and its real configured/current signature.
+            // The parser enforces the exact zero-input/output/fee/root shape.
+            // Token controls also have configured/current issuer authorization
+            // here; staking administration is checked by the staking ledger.
             None
         };
         Ok(CheckedPayment(CheckedNamOperation {

@@ -96,9 +96,9 @@ pub(super) fn validate(powers: &[Power]) -> Result<u64> {
 pub(super) fn select_all(
     accounts: &BTreeMap<Id, PoolAccount>,
     incumbents: &BTreeSet<Id>,
-    genesis: &Genesis,
+    live: &BTreeMap<Id, LiveCandidate>,
 ) -> Result<Vec<Power>> {
-    select_all_inner(accounts, incumbents, genesis, None, false)
+    select_all_inner(accounts, incumbents, live, None, false)
 }
 
 /// S07 eligibility uses the current net self-bond partition. Pool share counts
@@ -106,7 +106,7 @@ pub(super) fn select_all(
 pub(super) fn select_all_with_operator_assets(
     accounts: &BTreeMap<Id, PoolAccount>,
     incumbents: &BTreeSet<Id>,
-    genesis: &Genesis,
+    live: &BTreeMap<Id, LiveCandidate>,
     net_operator: &BTreeMap<Id, Units>,
     allow_empty_security_projection: bool,
 ) -> Result<Vec<Power>> {
@@ -116,7 +116,7 @@ pub(super) fn select_all_with_operator_assets(
     select_all_inner(
         accounts,
         incumbents,
-        genesis,
+        live,
         Some(net_operator),
         allow_empty_security_projection,
     )
@@ -125,20 +125,14 @@ pub(super) fn select_all_with_operator_assets(
 fn select_all_inner(
     accounts: &BTreeMap<Id, PoolAccount>,
     incumbents: &BTreeSet<Id>,
-    genesis: &Genesis,
+    live: &BTreeMap<Id, LiveCandidate>,
     net_operator: Option<&BTreeMap<Id, Units>>,
     allow_empty_security_projection: bool,
 ) -> Result<Vec<Power>> {
     let mut candidates = Vec::new();
     for (id, p) in accounts {
-        let registration = &genesis
-            .partition()
-            .pools()
-            .iter()
-            .find(|g| g.registration.pool == *id)
-            .ok_or(Reject::Context)?
-            .registration;
-        if registration.paused || registration.retired {
+        let registration = live.get(id).ok_or(Reject::Context)?;
+        if registration.paused || registration.origin.retired {
             continue;
         }
         match select_with_operator_assets(
@@ -146,7 +140,7 @@ fn select_all_inner(
             p.consensus,
             p.pool,
             p.operator,
-            p.minimum,
+            registration.minimum,
             net_operator.and_then(|assets| assets.get(id).copied()),
         ) {
             Ok(power) => candidates.push((power, p.pool.backing)),

@@ -63,7 +63,7 @@ impl State {
             let mut prospective = registry::select_all_with_operator_assets(
                 &accounts,
                 &self.current.iter().map(|p| p.pool).collect(),
-                &self.genesis,
+                &self.live,
                 &operator,
                 false,
             )?;
@@ -89,7 +89,7 @@ impl State {
         let prospective = registry::select_all(
             &accounts,
             &self.current.iter().map(|p| p.pool).collect(),
-            &self.genesis,
+            &self.live,
         )?;
         if self.config.funded_entry() {
             self.validate_fixed_members(&prospective)?;
@@ -720,7 +720,10 @@ impl State {
                 digest(b"CEC/DPoS/owner-request/v1", &[&s.encode()?]),
                 s.outputs[0].1.clone(),
             )?;
-            if next.config.retirement() || next.config.removal_history() {
+            if next.config.retirement()
+                || next.config.removal_history()
+                || next.config.live_registry()
+            {
                 next.entries
                     .get_mut(&s.entitlement)
                     .ok_or(Reject::State)?
@@ -765,7 +768,9 @@ impl State {
                 s.nullifiers[0].bytes(),
                 scheduler::Request {
                     mode: scheduler::RequestMode::Move(redelegation::MoveRecord {
-                        accepted_operation: if self.config.removal_history() {
+                        accepted_operation: if self.config.removal_history()
+                            || self.config.live_registry()
+                        {
                             operation_index.ok_or(Reject::Context)?
                         } else {
                             0

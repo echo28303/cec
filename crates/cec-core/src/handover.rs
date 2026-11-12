@@ -319,6 +319,11 @@ fn claim_put(out: &mut Vec<u8>, claim: AuthorityClaim) {
             out.push(3);
             out.extend(identity)
         }
+        AuthorityClaim::Staking { pool, sequence } => {
+            out.push(4);
+            out.extend(pool);
+            out.extend(sequence.to_le_bytes())
+        }
     }
 }
 fn claim_read(r: &mut Reader<'_>) -> Result<AuthorityClaim> {
@@ -330,6 +335,10 @@ fn claim_read(r: &mut Reader<'_>) -> Result<AuthorityClaim> {
         },
         3 => AuthorityClaim::Entitlement {
             identity: r.fixed()?,
+        },
+        4 => AuthorityClaim::Staking {
+            pool: r.fixed()?,
+            sequence: r.u64()?,
         },
         _ => return Err(Error::Malformed),
     })

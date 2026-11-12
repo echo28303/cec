@@ -246,14 +246,22 @@ impl Prover {
     ) -> Result<Candidate> {
         if !matches!(
             kind,
-            Kind::Register { .. } | Kind::Rotate { .. } | Kind::Mint { .. } | Kind::Burn { .. }
+            Kind::Register { .. }
+                | Kind::Rotate { .. }
+                | Kind::Mint { .. }
+                | Kind::Burn { .. }
+                | Kind::DposAdmin { .. }
         ) {
             return Err(Reject::Shape);
         }
         if context.proof != self.artifacts.identity() {
             return Err(Reject::Artifact);
         }
-        if matches!(kind, Kind::Register { .. } | Kind::Rotate { .. }) && fee == 0 {
+        if matches!(
+            kind,
+            Kind::Register { .. } | Kind::Rotate { .. } | Kind::DposAdmin { .. }
+        ) && fee == 0
+        {
             let body = Body {
                 context: context.clone(),
                 root: FieldBytes::from_field(Fp::ZERO),
@@ -480,7 +488,8 @@ fn prepare_monetary(
         Kind::Transfer
         | Kind::FeeContribution { .. }
         | Kind::Register { .. }
-        | Kind::Rotate { .. } => {}
+        | Kind::Rotate { .. }
+        | Kind::DposAdmin { .. } => {}
         _ => return Err(Reject::Shape),
     }
     if balances
@@ -598,6 +607,7 @@ fn cec_only(kind: &Kind) -> bool {
             | Kind::Register { .. }
             | Kind::Rotate { .. }
             | Kind::DposClaim { .. }
+            | Kind::DposAdmin { .. }
     )
 }
 
@@ -639,7 +649,8 @@ fn statement(body: &Body) -> Result<Vec<Fp>> {
         Kind::FeeContribution { .. }
         | Kind::Register { .. }
         | Kind::Rotate { .. }
-        | Kind::DposClaim { .. } => (1, 0, 0, note::NATIVE, 0),
+        | Kind::DposClaim { .. }
+        | Kind::DposAdmin { .. } => (1, 0, 0, note::NATIVE, 0),
         Kind::Mint { asset, amount, .. } => (0, 1, 0, asset, amount),
         Kind::Burn { asset, amount, .. } => (0, 0, 1, asset, amount),
         _ => return Err(Reject::Shape),
@@ -722,11 +733,13 @@ impl VerifiedOperation {
                     payout: claim.statement().payout_commitment.as_ref(),
                 }
             }
-            Kind::Register { .. } | Kind::Rotate { .. } => Effects::Control {
-                nullifiers: &self.0.body.nullifiers,
-                outputs: &self.0.body.outputs,
-                fee: self.0.body.fee,
-            },
+            Kind::Register { .. } | Kind::Rotate { .. } | Kind::DposAdmin { .. } => {
+                Effects::Control {
+                    nullifiers: &self.0.body.nullifiers,
+                    outputs: &self.0.body.outputs,
+                    fee: self.0.body.fee,
+                }
+            }
             Kind::Transfer | Kind::Swap { .. } => Effects::Payment {
                 nullifiers: &self.0.body.nullifiers,
                 outputs: &self.0.body.outputs,
@@ -892,7 +905,9 @@ impl Verifier {
             crate::swap::verify_native(&candidate.body, &candidate.proof, self.artifacts.clone())?;
             None
         } else {
-            self.verify_joined(&candidate.body, &candidate.proof)?;
+            if candidate.body.needs_proof() {
+                self.verify_joined(&candidate.body, &candidate.proof)?;
+            }
             None
         };
         Ok(VerifiedOperation(Arc::new(VerifiedInner {

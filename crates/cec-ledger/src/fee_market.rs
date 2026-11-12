@@ -70,7 +70,11 @@ fn advisory_candidate(
     fee: u64,
 ) -> Result<Candidate> {
     use cec_nam::operation::{Body, MAX_INPUTS, MAX_OUTPUTS};
-    let zero_control = fee == 0 && matches!(kind, Kind::Register { .. } | Kind::Rotate { .. });
+    let zero_control = fee == 0
+        && matches!(
+            kind,
+            Kind::Register { .. } | Kind::Rotate { .. } | Kind::DposAdmin { .. }
+        );
     if matches!(kind, Kind::NativeReward { .. }) {
         return Err(LedgerError::UnsupportedKind);
     }

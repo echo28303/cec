@@ -101,6 +101,7 @@ impl NetworkDescriptor {
             swap_core || swaps_s04 || swaps_s05 || swaps_s06 || swaps_s08 || swaps_s07;
         let core_handover = swap_core || v["schema_version"] == "cec-network-dpos-s05-p4-core-v1";
         let core_reserve = v["schema_version"] == "cec-network-dpos-s05-p8-core-v1";
+        let live_registry = v["schema_version"] == "cec-network-dpos-b02-live-registry-core-v1";
         let core_entry = v["schema_version"] == "cec-network-dpos-s06-entry-core-v1";
         let native_lifecycle =
             v["schema_version"] == "cec-network-dpos-b01-native-lifecycle-local-v1";
@@ -113,7 +114,8 @@ impl NetworkDescriptor {
         let rotation_core = v["schema_version"] == "cec-network-dpos-s08-rotation-core-v1";
         let s08_core = v["schema_version"] == "cec-network-dpos-s08-retirement-core-v1";
         let operational_native = operational_entry || native_lifecycle;
-        let s07_core = operational_native
+        let s07_core = live_registry
+            || operational_native
             || rotation_removal_core
             || emergency_removal_core
             || rotation_core
@@ -218,6 +220,8 @@ impl NetworkDescriptor {
                         cec_core::pndr_s28_capacity::NamS12Local::identity()
                     } else if nam_s10 {
                         cec_core::pndr_s28_capacity::NamS10Local::identity()
+                    } else if live_registry {
+                        crate::staking::live_registry_profile()
                     } else if native_lifecycle {
                         crate::staking::native_lifecycle_profile()
                     } else if operational_entry {
@@ -545,7 +549,8 @@ impl NetworkDescriptor {
     }
     /// Maintained-core evidence policy; this does not grant native admission.
     pub fn dpos_s07_core(&self) -> bool {
-        self.staking.is_some_and(|c| c.pr01_h())
+        self.staking
+            .is_some_and(|c| c.pr01_h() && !c.live_registry())
     }
     pub fn retirement_context(
         &self,
@@ -623,6 +628,13 @@ impl NetworkDescriptor {
             .collect()
     }
     pub fn check_rotation_state(&self, state: &crate::staking::State) -> Result<()> {
+        for (_, receipt) in state.control_receipts() {
+            if receipt.request().map_err(LedgerError::Staking)?.context
+                != self.retirement_context(state)
+            {
+                return Err(LedgerError::Descriptor);
+            }
+        }
         if let Some(r) = state.rotation_receipt() {
             if r.request.context != self.retirement_context(state)
                 || self
@@ -734,6 +746,28 @@ impl NetworkDescriptor {
     ) -> Result<()> {
         if self.dpos_reward_only() {
             return Err(LedgerError::UnsupportedKind);
+        }
+        if matches!(
+            candidate.body.kind,
+            cec_nam::operation::Kind::DposAdmin { .. }
+        ) && !self.staking.is_some_and(|c| c.live_registry())
+        {
+            return Err(LedgerError::UnsupportedKind);
+        }
+        if let cec_nam::operation::Kind::DposAdmin { statement } = &candidate.body.kind {
+            let request = cec_nam::dpos::admin::ControlRequest::decode(statement)
+                .map_err(LedgerError::Nam)?;
+            if let cec_nam::dpos::admin::ControlAction::Register { registration, .. } =
+                request.action
+            {
+                if self
+                    .members
+                    .iter()
+                    .any(|member| member.cec_public_key == registration.consensus)
+                {
+                    return Err(LedgerError::UnsupportedKind);
+                }
+            }
         }
         if let cec_nam::operation::Kind::Swap { statement } = &candidate.body.kind {
             let s = cec_nam::swap::Statement::decode(statement).map_err(LedgerError::Nam)?;
@@ -991,7 +1025,7 @@ impl NetworkDescriptor {
         self.policy
     }
     pub fn network_admission_allowed(&self) -> bool {
-        if self.dpos_s07_core() {
+        if self.dpos_s07_core() || self.staking.is_some_and(|c| c.live_registry()) {
             return false;
         }
         if self.swap_settlement && !self.swaps_local() {
@@ -1039,6 +1073,7 @@ impl NetworkDescriptor {
                     | cec_nam::operation::Kind::Burn { .. }
                     | cec_nam::operation::Kind::Rotate { .. }
                     | cec_nam::operation::Kind::DposClaim { .. }
+                    | cec_nam::operation::Kind::DposAdmin { .. }
                     | cec_nam::operation::Kind::Swap { .. }
             )
         {

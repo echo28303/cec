@@ -1,0 +1,513 @@
+//! Current live-candidate controls. DATA decoding never grants authority. The
+//! original administrator signs the completed NAM candidate, including funding
+//! proof; consensus possession has its own non-voting registration domain.
+use super::{Context, Id, Reader, Registration, Reject, Result, Signature, digest};
+use crate::{
+    genesis_partition,
+    operation::{Candidate, Kind},
+    put_bytes, supply,
+};
+
+const TAG: &[u8; 8] = b"CECLIVE1";
+/// Header, largest canonical bootstrap registration, and consensus possession.
+/// This is below the common candidate bound and reuses its metadata policy.
+pub const MAX_CONTROL_BYTES: usize =
+    8 + 8 * 32 + 8 + 1 + 160 + 4 * 4 + 8 + 4 + genesis_partition::MAX_METADATA + 2 + 64;
+
+#[derive(Clone, PartialEq, Eq)]
+pub enum ControlAction {
+    Register {
+        registration: Registration,
+        consensus_pop: [u8; 64],
+    },
+    Metadata {
+        metadata: String,
+    },
+    Pause,
+    Return,
+    HigherMinimum {
+        minimum: u64,
+    },
+}
+#[derive(Clone, PartialEq, Eq)]
+pub struct ControlRequest {
+    pub context: Context,
+    pub nam_context: Id,
+    pub pool: Id,
+    pub request_id: Id,
+    pub sequence: u64,
+    pub action: ControlAction,
+}
+/// Signature/context/sequence evidence only. Current registry uniqueness, role
+/// history, protocol minimum, monotonic minimum and eligibility remain owned by
+/// the authenticated staking fold. Fee ownership remains owned by NAM's proof.
+#[derive(Clone)]
+pub struct CheckedControl {
+    request: ControlRequest,
+    candidate_identity: Id,
+}
+impl CheckedControl {
+    pub fn request(&self) -> &ControlRequest {
+        &self.request
+    }
+    pub fn candidate_identity(&self) -> Id {
+        self.candidate_identity
+    }
+}
+impl ControlRequest {
+    fn body(&self, include_pop: bool) -> Result<Vec<u8>> {
+        let ids = [
+            self.context.network,
+            self.context.genesis,
+            self.context.configuration,
+            self.context.profile,
+            self.context.state_binding,
+            self.nam_context,
+            self.pool,
+            self.request_id,
+        ];
+        if ids.contains(&[0; 32]) || self.sequence == 0 {
+            return Err(Reject::Shape);
+        }
+        let mut bytes = TAG.to_vec();
+        for id in ids {
+            bytes.extend(id);
+        }
+        bytes.extend(self.sequence.to_le_bytes());
+        match &self.action {
+            ControlAction::Register {
+                registration,
+                consensus_pop,
+            } => {
+                if registration.pool != self.pool
+                    || registration.pool
+                        != genesis_partition::stable_pool_id(
+                            self.context.network,
+                            registration.operator,
+                        )
+                    || registration.commission != registration.initial_commission
+                    || registration.paused
+                {
+                    return Err(Reject::Shape);
+                }
+                bytes.push(1);
+                bytes.extend(registration.encode()?);
+                if include_pop {
+                    bytes.extend(consensus_pop);
+                }
+            }
+            ControlAction::Metadata { metadata } => {
+                if metadata.len() > genesis_partition::MAX_METADATA {
+                    return Err(Reject::Bounds);
+                }
+                bytes.push(2);
+                put_bytes(&mut bytes, metadata.as_bytes())?;
+            }
+            ControlAction::Pause => bytes.push(3),
+            ControlAction::Return => bytes.push(4),
+            ControlAction::HigherMinimum { minimum } => {
+                if *minimum == 0 {
+                    return Err(Reject::Bounds);
+                }
+                bytes.push(5);
+                bytes.extend(minimum.to_le_bytes());
+            }
+        }
+        if bytes.len() > MAX_CONTROL_BYTES {
+            return Err(Reject::Bounds);
+        }
+        Ok(bytes)
+    }
+    pub fn encode(&self) -> Result<Vec<u8>> {
+        self.body(true)
+    }
+    pub fn decode(bytes: &[u8]) -> Result<Self> {
+        if bytes.len() > MAX_CONTROL_BYTES {
+            return Err(Reject::Bounds);
+        }
+        let mut r = Reader::new(bytes);
+        if &r.array::<8>()? != TAG {
+            return Err(Reject::Encoding);
+        }
+        let context = Context {
+            network: r.array()?,
+            genesis: r.array()?,
+            configuration: r.array()?,
+            profile: r.array()?,
+            state_binding: r.array()?,
+        };
+        let nam_context = r.array()?;
+        let pool = r.array()?;
+        let request_id = r.array()?;
+        let sequence = r.u64()?;
+        let action = match r.byte()? {
+            1 => ControlAction::Register {
+                registration: Registration::decode(&mut r)?,
+                consensus_pop: r.array()?,
+            },
+            2 => ControlAction::Metadata {
+                metadata: String::from_utf8(r.bytes(genesis_partition::MAX_METADATA)?)
+                    .map_err(|_| Reject::Encoding)?,
+            },
+            3 => ControlAction::Pause,
+            4 => ControlAction::Return,
+            5 => ControlAction::HigherMinimum { minimum: r.u64()? },
+            // Commission edits have no grammar until an explicit D02 decision.
+            _ => return Err(Reject::Encoding),
+        };
+        r.end()?;
+        let request = Self {
+            context,
+            nam_context,
+            pool,
+            request_id,
+            sequence,
+            action,
+        };
+        if request.encode()? != bytes {
+            return Err(Reject::Encoding);
+        }
+        Ok(request)
+    }
+    /// Sign before constructing the completed proof-bearing administrator
+    /// candidate. Excludes PoP itself and the later administrator signature.
+    pub fn registration_pop_message(&self) -> Result<Id> {
+        if !matches!(self.action, ControlAction::Register { .. }) {
+            return Err(Reject::Shape);
+        }
+        Ok(digest(
+            b"CEC/DPoS/live-registration-possession/NOT-A-VOTE/v1",
+            &[&self.body(false)?],
+        ))
+    }
+    pub fn identity(&self) -> Result<Id> {
+        Ok(digest(
+            b"CEC/DPoS/live-control-request/v1",
+            &[&self.encode()?],
+        ))
+    }
+    pub fn authorization_signatures(&self) -> u64 {
+        1 + u64::from(matches!(self.action, ControlAction::Register { .. }))
+    }
+    /// `original` must be the immutable authenticated origin registration for an
+    /// existing pool, not a caller-provided replacement. No current key becomes
+    /// administrator through consensus rotation or fee funding.
+    pub fn verify_candidate(
+        &self,
+        candidate: &Candidate,
+        expected: Context,
+        original: Option<&Registration>,
+        expected_next_sequence: u64,
+    ) -> Result<CheckedControl> {
+        let Kind::DposAdmin { statement } = &candidate.body.kind else {
+            return Err(Reject::Shape);
+        };
+        if self.context != expected
+            || self.nam_context != candidate.body.context.identity()
+            || self.sequence != expected_next_sequence
+            || *statement != self.encode()?
+        {
+            return Err(Reject::Context);
+        }
+        let operator = match (&self.action, original) {
+            (
+                ControlAction::Register {
+                    registration,
+                    consensus_pop,
+                },
+                None,
+            ) => {
+                if self.sequence != 1 {
+                    return Err(Reject::Shape);
+                }
+                supply::key(registration.consensus)?
+                    .verify_strict(
+                        &self.registration_pop_message()?,
+                        &Signature::from_bytes(consensus_pop),
+                    )
+                    .map_err(|_| Reject::Authorization)?;
+                registration.operator
+            }
+            (ControlAction::Register { .. }, Some(_)) | (_, None) => {
+                return Err(Reject::Authorization);
+            }
+            (_, Some(registration)) => {
+                registration.encode()?;
+                if registration.pool != self.pool
+                    || registration.pool
+                        != genesis_partition::stable_pool_id(
+                            expected.network,
+                            registration.operator,
+                        )
+                {
+                    return Err(Reject::Context);
+                }
+                registration.operator
+            }
+        };
+        candidate.check_signature(&candidate.body.context, operator)?;
+        Ok(CheckedControl {
+            request: self.clone(),
+            candidate_identity: candidate.identity()?,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        note::FieldBytes,
+        operation::{Body, Context as NamContext},
+    };
+    use ed25519_dalek::{Signer, SigningKey};
+    use pasta_curves::Fp;
+
+    fn fixture() -> (ControlRequest, Candidate, SigningKey, SigningKey) {
+        let admin = SigningKey::from_bytes(&[71; 32]);
+        let consensus = SigningKey::from_bytes(&[72; 32]);
+        let nam = NamContext {
+            bootstrap: [1; 32],
+            genesis: [2; 32],
+            proof: [3; 32],
+            policy: [4; 32],
+        };
+        let context = Context {
+            network: [5; 32],
+            genesis: [6; 32],
+            configuration: [7; 32],
+            profile: [8; 32],
+            state_binding: [9; 32],
+        };
+        let pool =
+            genesis_partition::stable_pool_id(context.network, admin.verifying_key().to_bytes());
+        let registration = Registration {
+            pool,
+            operator: admin.verifying_key().to_bytes(),
+            consensus: consensus.verifying_key().to_bytes(),
+            financial_owner: FieldBytes::from_field(Fp::from(10)),
+            initial_commission: 100,
+            commission: 100,
+            maximum_commission: 200,
+            self_bond_minimum: 1,
+            metadata: String::new(),
+            sequence: 0,
+            paused: false,
+            retired: false,
+        };
+        let mut request = ControlRequest {
+            context,
+            nam_context: nam.identity(),
+            pool,
+            request_id: [11; 32],
+            sequence: 1,
+            action: ControlAction::Register {
+                registration,
+                consensus_pop: [0; 64],
+            },
+        };
+        let possession = consensus
+            .sign(&request.registration_pop_message().unwrap())
+            .to_bytes();
+        let ControlAction::Register { consensus_pop, .. } = &mut request.action else {
+            unreachable!()
+        };
+        *consensus_pop = possession;
+        let mut candidate = Candidate {
+            body: Body {
+                context: nam,
+                root: FieldBytes::from_field(Fp::from(0)),
+                nullifiers: vec![],
+                outputs: vec![],
+                fee: 0,
+                kind: Kind::DposAdmin {
+                    statement: request.encode().unwrap(),
+                },
+            },
+            proof: vec![],
+            signature: None,
+        };
+        candidate.signature = Some(
+            admin
+                .sign(&candidate.authorization_message().unwrap())
+                .to_bytes(),
+        );
+        (request, candidate, admin, consensus)
+    }
+    fn signed(request: &ControlRequest, template: &Candidate, key: &SigningKey) -> Candidate {
+        let mut candidate = template.clone();
+        candidate.body.kind = Kind::DposAdmin {
+            statement: request.encode().unwrap(),
+        };
+        candidate.signature = Some(
+            key.sign(&candidate.authorization_message().unwrap())
+                .to_bytes(),
+        );
+        candidate
+    }
+    #[test]
+    fn live_control_real_admin_possession_full_context_and_funding_bytes() {
+        let (request, candidate, admin, consensus) = fixture();
+        let checked = request
+            .verify_candidate(&candidate, request.context, None, 1)
+            .unwrap();
+        assert!(checked.request() == &request);
+        assert_eq!(checked.candidate_identity(), candidate.identity().unwrap());
+        assert_eq!(
+            crate::fees::candidate_resources(&candidate)
+                .unwrap()
+                .auth_signatures,
+            2
+        );
+        assert!(
+            request
+                .verify_candidate(
+                    &signed(&request, &candidate, &consensus),
+                    request.context,
+                    None,
+                    1
+                )
+                .is_err()
+        );
+        assert!(
+            request
+                .verify_candidate(&candidate, request.context, None, 2)
+                .is_err()
+        );
+        let ControlAction::Register { registration, .. } = &request.action else {
+            unreachable!()
+        };
+        assert!(
+            request
+                .verify_candidate(&candidate, request.context, Some(registration), 1)
+                .is_err()
+        );
+        for index in 0..5 {
+            let mut wrong = request.context;
+            let field = match index {
+                0 => &mut wrong.network,
+                1 => &mut wrong.genesis,
+                2 => &mut wrong.configuration,
+                3 => &mut wrong.profile,
+                _ => &mut wrong.state_binding,
+            };
+            field[0] ^= 1;
+            assert!(
+                request
+                    .verify_candidate(&candidate, wrong, None, 1)
+                    .is_err()
+            );
+        }
+        let mut no_pop = request.clone();
+        let ControlAction::Register { consensus_pop, .. } = &mut no_pop.action else {
+            unreachable!()
+        };
+        *consensus_pop = [0; 64];
+        assert!(
+            no_pop
+                .verify_candidate(
+                    &signed(&no_pop, &candidate, &admin),
+                    request.context,
+                    None,
+                    1
+                )
+                .is_err()
+        );
+        // Authentication binds proof bytes even though cryptographic funding
+        // verification is deliberately owned by the common monetary verifier.
+        let mut funded = candidate.clone();
+        funded.body.root = FieldBytes::from_field(Fp::from(12));
+        funded.body.nullifiers = vec![FieldBytes::from_field(Fp::from(13))];
+        funded.body.fee = 1;
+        funded.proof = vec![1];
+        funded.signature = Some(
+            admin
+                .sign(&funded.authorization_message().unwrap())
+                .to_bytes(),
+        );
+        assert!(
+            request
+                .verify_candidate(&funded, request.context, None, 1)
+                .is_ok()
+        );
+        funded.proof[0] ^= 1;
+        assert!(
+            request
+                .verify_candidate(&funded, request.context, None, 1)
+                .is_err()
+        );
+    }
+    #[test]
+    fn live_control_closed_canonical_grammar_and_origin_authority() {
+        let (request, candidate, admin, consensus) = fixture();
+        let bytes = request.encode().unwrap();
+        assert!(ControlRequest::decode(&bytes).unwrap() == request);
+        assert!(Candidate::decode(&candidate.encode().unwrap()).unwrap() == candidate);
+        for end in 0..bytes.len() {
+            assert!(ControlRequest::decode(&bytes[..end]).is_err());
+        }
+        let mut appended = bytes.clone();
+        appended.push(0);
+        assert!(ControlRequest::decode(&appended).is_err());
+        let mut unknown = bytes;
+        unknown[8 + 8 * 32 + 8] = 6;
+        assert!(ControlRequest::decode(&unknown).is_err());
+        let ControlAction::Register { registration, .. } = &request.action else {
+            unreachable!()
+        };
+        for action in [
+            ControlAction::Metadata {
+                metadata: "bounded optional description".into(),
+            },
+            ControlAction::Pause,
+            ControlAction::Return,
+            ControlAction::HigherMinimum { minimum: 2 },
+        ] {
+            let mut edit = request.clone();
+            edit.action = action;
+            edit.sequence = 2;
+            let candidate = signed(&edit, &candidate, &admin);
+            assert!(
+                edit.verify_candidate(&candidate, edit.context, Some(registration), 2)
+                    .is_ok()
+            );
+            assert_eq!(
+                crate::fees::candidate_resources(&candidate)
+                    .unwrap()
+                    .auth_signatures,
+                1
+            );
+            assert!(
+                edit.verify_candidate(
+                    &signed(&edit, &candidate, &consensus),
+                    edit.context,
+                    Some(registration),
+                    2
+                )
+                .is_err()
+            );
+            assert!(
+                edit.verify_candidate(&candidate, edit.context, None, 2)
+                    .is_err()
+            );
+        }
+        let mut oversized = request.clone();
+        oversized.action = ControlAction::Metadata {
+            metadata: "x".repeat(genesis_partition::MAX_METADATA + 1),
+        };
+        assert!(oversized.encode().is_err());
+        let mut mismatch = request.clone();
+        mismatch.nam_context = [99; 32];
+        let mut candidate = candidate.clone();
+        candidate.body.kind = Kind::DposAdmin {
+            statement: mismatch.encode().unwrap(),
+        };
+        assert!(candidate.body.validate().is_err());
+        let mut invalid = request.clone();
+        let ControlAction::Register { registration, .. } = &mut invalid.action else {
+            unreachable!()
+        };
+        registration.commission -= 1;
+        assert!(invalid.encode().is_err());
+    }
+}

@@ -253,7 +253,7 @@ pub(super) fn candidate(
     let mut powers = registry::select_all_with_operator_assets(
         &projected_accounts,
         &current.iter().map(|p| p.pool).collect(),
-        &state.genesis,
+        &state.live,
         &net_operator,
         state.security_transition_at(height),
     )?;

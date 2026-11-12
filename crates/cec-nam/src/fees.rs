@@ -90,7 +90,12 @@ pub fn candidate_resources(candidate: &Candidate) -> Result<ResourceUsage> {
     } else {
         u64::from(!candidate.proof.is_empty())
     };
-    let auth_signatures = u64::from(candidate.signature.is_some());
+    let auth_signatures = match &candidate.body.kind {
+        Kind::DposAdmin { statement } => {
+            crate::dpos::admin::ControlRequest::decode(statement)?.authorization_signatures()
+        }
+        _ => u64::from(candidate.signature.is_some()),
+    };
     let kind_queries = match &candidate.body.kind {
         Kind::Transfer => 0,
         // Prior committed head, retained native input and staking block/time.
@@ -99,6 +104,8 @@ pub fn candidate_resources(candidate: &Candidate) -> Result<ResourceUsage> {
         // Live staking checkpoint, entitlement/claim membership and immutable
         // cohort are checked in addition to the common monetary lookups.
         Kind::DposClaim { .. } => 3,
+        // Current registry, immutable origin/key history and exact sequence.
+        Kind::DposAdmin { .. } => 3,
         Kind::Register { .. }
         | Kind::Mint { .. }
         | Kind::Burn { .. }

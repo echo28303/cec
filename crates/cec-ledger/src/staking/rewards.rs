@@ -204,26 +204,10 @@ fn accrue_inner(
 }
 impl State {
     pub fn commission_rate(&self, pool: Id) -> Result<u32> {
-        Ok(self
-            .genesis
-            .partition()
-            .pools()
-            .iter()
-            .find(|p| p.registration.pool == pool)
-            .ok_or(Reject::Authorization)?
-            .registration
-            .commission)
+        Ok(self.registration(pool)?.commission)
     }
     pub fn financial_owner(&self, pool: Id) -> Result<FieldBytes> {
-        Ok(self
-            .genesis
-            .partition()
-            .pools()
-            .iter()
-            .find(|p| p.registration.pool == pool)
-            .ok_or(Reject::Authorization)?
-            .registration
-            .financial_owner)
+        Ok(self.registration(pool)?.financial_owner)
     }
     pub fn commission_credits(&self, pool: Id) -> Result<&BTreeMap<Id, CommissionCredit>> {
         Ok(&self.account(pool)?.commission.credits)

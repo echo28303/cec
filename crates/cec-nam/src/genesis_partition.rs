@@ -22,7 +22,7 @@ const STATE_HEADER_BYTES: usize =
 const ENTITLEMENT_BYTES: usize = 32 + 36 + 32 + 32 + 1 + 8 + 1;
 const LOCKED_BYTES: usize = 32 + 36 + 32 + 8 + 8 + 8 + 1 + 8 + 8 + 3 + 16 + 16;
 const MAX_RECORDS: usize = 4096;
-const MAX_METADATA: usize = 256;
+pub const MAX_METADATA: usize = 256;
 pub const COMMISSION_SCALE: u32 = 1_000_000;
 const PLAN_TAG: &[u8; 6] = b"NAMPD1";
 
@@ -184,7 +184,7 @@ pub struct Registration {
     pub retired: bool,
 }
 impl Registration {
-    fn encode(&self) -> Result<Vec<u8>> {
+    pub(crate) fn encode(&self) -> Result<Vec<u8>> {
         supply::key(self.operator)?;
         supply::key(self.consensus)?;
         if self.operator == self.consensus || self.financial_owner.is_zero() {
@@ -221,7 +221,7 @@ impl Registration {
         b.extend([u8::from(self.paused), u8::from(self.retired)]);
         Ok(b)
     }
-    fn decode(r: &mut Reader<'_>) -> Result<Self> {
+    pub(crate) fn decode(r: &mut Reader<'_>) -> Result<Self> {
         let pool = r.array()?;
         let operator = r.array()?;
         let consensus = r.array()?;
