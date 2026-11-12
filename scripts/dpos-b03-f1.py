@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The one authorized B03-F1 case; external single-use allowance and closed captures."""
+"""Bounded B03/F1 controller, reused only by the explicit task-bound F2 entry."""
 from __future__ import annotations
 import argparse
 import base64
@@ -23,6 +23,8 @@ b01 = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(b01)
 s11, s08, base = b01.s11, b01.s08, b01.base
 need, read, save, put, digest, encoded = base.need, base.read, base.save, base.put, base.digest, base.encoded
+TASK = 'B03-F1'
+DRIVER = Path(__file__).resolve()
 SELECTOR = 'b03_native_tests::followup_phase'
 ROOT = CHECKOUT / '.local/dpos-b03-f1/native-01'
 MARKER = CHECKOUT / '.local/dpos-b03-f1/native-use.json'
@@ -37,6 +39,55 @@ OLD_FAILURE = {
 _probe_spec = importlib.util.spec_from_file_location('b03_f1_existing_probe', CHECKOUT / 'scripts/dpos_b01_f1.py')
 probe = importlib.util.module_from_spec(_probe_spec)
 _probe_spec.loader.exec_module(probe)
+
+F1_ROOT = CHECKOUT / '.local/dpos-b03-f1/native-01'
+F1_FAILURE = {
+    'executed_source': '015503f84bf3456d8b2098b7212454598c74d668',
+    'profile': '144da3014a12d00bd66aca7c57909c9ec0a857a398de04a856da060e2997ff55',
+    'build': '5a0bb8bd2e469221c106fcdedf3abfcde3b520f67d2717d939216988154d2f4c',
+    'status': 'FAIL_FIRST_FINALIZE_SIGNED_CHECKPOINT_EVIDENCE_MISMATCH',
+}
+ACCEPTED_BASELINES = {
+    'source': '17a222cbce2c804b281ada57ae95274cec840252',
+    'support': 'a5c6669953d5cede494d1d512686d92760cc5e81',
+}
+# These are supported planning coordinates, never substituted for observations.
+SCHEDULE = {'epoch_blocks': 5, 'block_interval_ms': 12000,
+            'member_selection': 5, 'member_parent': 6, 'member_E': 7, 'member_follow': 8,
+            'key_selection': 10, 'key_parent': 11, 'key_E': 12, 'key_follow': 13,
+            'maximum_height': 128, 'native_seconds': 900, 'work_seconds': 780,
+            'cleanup_seconds': 120, 'ordered_stop_seconds': 45, 'refusal_seconds': 45}
+
+
+def select_f2():
+    """Only the explicitly authorized F2 entry may select this fixed binding."""
+    global TASK, DRIVER, SELECTOR, ROOT, MARKER
+    need(TASK == 'B03-F1' and CHECKOUT == EXPECTED_CHECKOUT, 'F2_SINGLE_EXACT_TASK_SELECTION')
+    TASK = 'B03-F2'
+    DRIVER = CHECKOUT / 'scripts/dpos-b03-f2.py'
+    SELECTOR = 'b03_native_tests::followup_f2_phase'
+    ROOT = CHECKOUT / '.local/dpos-b03-f2/native-01'
+    MARKER = ROOT.parent / 'native-use.json'
+
+
+def prior_cases():
+    """Read and bind consumed cases; never open their writers or change records."""
+    cases = {}
+    for name, root, expected, marker in (
+            ('B03', OLD_ROOT, OLD_FAILURE, OLD_ROOT / 'native-deadline.json'),
+            ('B03-F1', F1_ROOT, F1_FAILURE, F1_ROOT.parent / 'native-use.json')):
+        prepared, result = read(root / 'prepared.json'), read(root / 'result.json')
+        need(prepared['source_revision'] == expected['executed_source']
+             and prepared['profile'] == expected['profile'] and prepared['build_id'] == expected['build'],
+             'F2_EXACT_PRIOR_FAILURE_BINDING_'+name)
+        need(result['status'] == 'FAIL' and result['all_reaped'] and result['within_900s'],
+             'F2_PRIOR_CASE_STOPPED_FAILURE_'+name)
+        cases[name] = {'root': root_identity(root), 'failure': expected,
+                       'marker': str(marker), 'marker_sha256': digest(marker),
+                       'prepared_sha256': digest(root / 'prepared.json'),
+                       'result_sha256': digest(root / 'result.json'),
+                       'artifact_build_sha256': digest(root / 'artifact-build.json')}
+    return cases
 
 
 def root_identity(path):
@@ -80,9 +131,9 @@ def verify_materialized(root, build_id, selected):
 
 def consume_allowance(root, prepared, build_id, started, materialized=None):
     need(CHECKOUT == EXPECTED_CHECKOUT, 'F1_SINGLE_WORKTREE_ALLOWANCE')
-    need(root == ROOT and MARKER.parent == root.parent and root != OLD_ROOT, 'EXACT_F1_ALLOWANCE_TARGET')
+    need(root == ROOT and MARKER.parent == root.parent and root != OLD_ROOT, 'EXACT_TASK_ALLOWANCE_TARGET')
     need(digest(CHECKOUT / 'scripts/dpos-b03-authority-continuity.py') == OLD_DRIVER_SHA256, 'ORIGINAL_DRIVER_UNCHANGED')
-    binding = {'schema': 'cec-dpos-b03-f1-native-use-v1', 'old_root': root_identity(OLD_ROOT),
+    binding = {'schema': 'cec-dpos-'+TASK.lower()+'-native-use-v1', 'old_root': root_identity(OLD_ROOT),
                'new_root': root_identity(root), 'source_worktree': str(CHECKOUT),
                'source_revision': prepared['source_revision'], 'profile': prepared['profile'],
                'build_id': build_id, 'prepared_sha256': digest(root / 'prepared.json'),
@@ -90,6 +141,12 @@ def consume_allowance(root, prepared, build_id, started, materialized=None):
                'materialized_roles': materialized, 'artifact_build_sha256': digest(root / 'artifact-build.json') if materialized is not None else None,
                'started_monotonic': started, 'deadline_monotonic': started+900,
                'work_end_monotonic': started+780, 'partial_or_spawn_failure_consumes': True}
+    if TASK == 'B03-F2':
+        binding.update(accepted_baselines=ACCEPTED_BASELINES, prior_cases=prior_cases(),
+                       task=TASK, schedule=prepared['schedule'],
+                       handler_preflight_sha256=prepared['handler_preflight_sha256'],
+                       review_sha256=prepared['review_sha256'],
+                       shared_controller_sha256=digest(Path(__file__)))
     exclusive_record(MARKER, binding)
     return binding
 
@@ -278,9 +335,20 @@ def preflight(selection):
     store = artifacts.Store(create=False)
     build_id, build = store.select(selection)
     need({'node', 'test', 'engine', 'guard', 'helper', 'driver', 'inspector'} <= set(build['roles']), 'B03_ROLES')
-    need(build['roles']['driver']['sha256'] == digest(Path(__file__)), 'REVIEWED_DRIVER')
+    need(build['roles']['driver']['sha256'] == digest(DRIVER), 'REVIEWED_DRIVER')
     provenance = build['provenance']
-    need(provenance['boundary'] == 'B03-F1', 'B03_SELECTION')
+    need(provenance['boundary'] == TASK, 'B03_SELECTION')
+    if TASK == 'B03-F2':
+        need(build['roles'].get('shared_driver', {}).get('sha256') == digest(Path(__file__)), 'F2_REVIEWED_SHARED_DRIVER')
+        s08.git('merge-base', '--is-ancestor', ACCEPTED_BASELINES['source'], 'HEAD')
+        s08.git('-C', str(CHECKOUT.parent / 'dpos-support'), 'merge-base', '--is-ancestor', ACCEPTED_BASELINES['support'], 'HEAD')
+        prior_cases()
+        for module in (b01, s11, s08, base, probe, artifacts, b01.reaper):
+            path = Path(module.__file__).resolve().relative_to(CHECKOUT)
+            need(provenance['input_source_sha256'].get(str(path)) == digest(CHECKOUT / path),
+                 'F2_EXACT_IMPORTED_CONTROLLER_SOURCE_'+str(path))
+        need(build['roles']['inspector']['sha256'] == read(CHECKOUT / 'artifacts/engine-guard-b03-authority-continuity-lock.json')['test_binary_sha256'],
+             'F2_PINNED_STOPPED_PUBLIC_INSPECTOR')
     need(provenance['source_revision'] == s08.git('rev-parse', 'HEAD'), 'CURRENT_SOURCE_REVISION')
     for path, expected in provenance['input_source_sha256'].items():
         need(digest(CHECKOUT / path) == expected, 'EXACT_REVIEWED_SOURCE_' + path)
@@ -311,9 +379,12 @@ def ports(count):
             s.close()
 
 
-def prepare(root, store, build_id, build):
+def prepare(root, store, build_id, build, review_path=None):
     need(root == ROOT and root.is_absolute() and root.parent.resolve() == root.parent and not root.exists() and not MARKER.exists(), 'ONE_FRESH_EXACT_F1_ROOT_AND_UNUSED_ALLOWANCE')
     need(digest(CHECKOUT / 'scripts/dpos-b03-authority-continuity.py') == OLD_DRIVER_SHA256, 'ORIGINAL_DRIVER_UNCHANGED')
+    if TASK == 'B03-F2':
+        need(review_path is not None, 'F2_REVIEW_BEFORE_LIVE_FIXTURE_BINDING')
+        review_selection(read(review_path), build_id, build)
     root.mkdir(mode=0o700, parents=True)
     (root / 'bin').mkdir(mode=0o700)
     (root / 'history').mkdir(mode=0o700)
@@ -379,10 +450,11 @@ def prepare(root, store, build_id, build):
         need(handler['status'] == 'PASS' and handler['handler_check_tx'] == handler['handler_prepare_proposal'] == handler['handler_process_proposal'] == 'PASS'
              and handler['handler_state_unchanged'] is True and handler['handler_entry_sha256'] == digest(root / 'register.entry'), 'ACTUAL_PREPARED_HANDLER_PREFLIGHT')
         need(handler['epoch_blocks'] == 5 and handler['block_interval_ms'] == 12000, 'F1_AUTHENTICATED_TIMING')
-        save(root / 'prepared.json', {'build_id': build_id, 'profile': public['profile'], 'controller_sha256': digest(Path(__file__)),
+        save(root / 'prepared.json', {'build_id': build_id, 'profile': public['profile'], 'controller_sha256': digest(DRIVER),
                                       'handler_preflight_sha256': digest(root / 'preflight.json'),
                                       'source_revision': build['provenance']['source_revision'],
-                                      'candidate_sha256': {s: digest(root / f'{s}.candidate') for s in ('original', 'register', 'enroll', 'bond', 'rotate')}})
+                                      'candidate_sha256': {s: digest(root / f'{s}.candidate') for s in ('original', 'register', 'enroll', 'bond', 'rotate')},
+                                      **({'schedule': SCHEDULE, 'review_sha256': digest(review_path)} if TASK == 'B03-F2' else {})})
     finally:
         save(root / 'preparation-cleanup.json', b01.cleanup(owned))
 
@@ -426,11 +498,36 @@ def transfer_native(root, source, target, height, archive_old=False):
                                                  'public_databases': rows, 'private_custody_unchanged': True})
 
 
+def review_selection(review, build_id, build):
+    need(review.get('build_id') == build_id and review.get('profile') == build['provenance']['profile']
+         and review.get('source_revision') == build['provenance']['source_revision']
+         and review.get('controller_sha256') == digest(DRIVER), 'F2_EXACT_REVIEWED_BUILD')
+    need(review.get('focused_checks') == review.get('independent_review')
+         == review.get('signed_offline_finalization') == 'PASS', 'F2_FINALIZATION_AND_REVIEW_BEFORE_BINDING')
+    need(review.get('schedule') == SCHEDULE, 'F2_REVIEWED_SUPPORTED_SCHEDULE')
+
+
+def committed_registration(root, nodes, indices, public, height, deadline):
+    """A live ordinary Commit/Info/query milestone before dependent signing."""
+    states = {}
+    for i in indices:
+        projection = root / f'v{i}/engine/config/cec-native-authority.json'
+        state = checked_application(nodes[i]['abci'], projection, public['config_hash_hex'], None, deadline)
+        need(state['height'] >= height > 0, 'F2_ACTUAL_COMMITTED_REGISTRATION_HEAD')
+        states[i] = state
+    save(root / 'first-committed-registration.json', {
+        'status': 'PASS_ACTUAL_NATIVE_COMMIT_INFO_QUERY', 'registration_inclusion': height,
+        'registration_entry_sha256': digest(root / 'register.entry'), 'application_states': states})
+
+
 def run(root, build_id, review_path, selected_build):
     prepared, review = read(root / 'prepared.json'), read(review_path)
     need(all(review.get(k) == prepared[k] for k in ('build_id', 'profile', 'controller_sha256', 'source_revision')), 'EXACT_REVIEWED_SELECTION')
     need(review.get('focused_checks') == review.get('independent_review') == 'PASS', 'OFFLINE_CHECKS_REVIEW_FIRST')
     need(build_id == prepared['build_id'] and root == ROOT, 'EXACT_ROOT_SELECTION')
+    if TASK == 'B03-F2':
+        review_selection(review, build_id, selected_build)
+        need(prepared['schedule'] == SCHEDULE and prepared['review_sha256'] == digest(review_path), 'F2_PREPARED_REVIEW_AND_SCHEDULE')
     need(not MARKER.exists() and not (root / 'native-deadline.json').exists() and not (root / 'result.json').exists(), 'F1_SINGLE_USE_NO_RESUME')
     need(prepared['handler_preflight_sha256'] == digest(root / 'preflight.json'), 'F1_RETAINED_HANDLER_PREFLIGHT')
     need(all(digest(root / f'{s}.candidate') == h for s, h in prepared['candidate_sha256'].items()), 'ORIGINAL_CANDIDATES_RETAINED')
@@ -447,7 +544,15 @@ def run(root, build_id, review_path, selected_build):
     expected_heads = {i: {'height': 0, 'state_hash': public['app_hash_hex']} for i in range(6)}
     current_history = root / 'history'
     def budget(seconds):
-        need(work_end - time.monotonic() >= seconds, 'REMAINING_COMPLETION_AND_CLEANUP_BUDGET')
+        now = time.monotonic()
+        if TASK == 'B03-F2':
+            # Operation floors are observations, not a claim that a full tail
+            # was measured. Reviewed tail pricing is retained before launch.
+            result.setdefault('budget_observations', []).append({
+                'elapsed_seconds': now-started, 'remaining_work_seconds': work_end-now,
+                'remaining_absolute_seconds': deadline-now, 'operation_floor_seconds': seconds,
+                'cleanup_reserve_seconds': 120, 'commands_started': len(owned.records)})
+        need(work_end - now >= seconds, 'REMAINING_COMPLETION_AND_CLEANUP_BUDGET')
     def command(i):
         writer = min(i, 4)
         args = [root / 'bin/node', '--dpos-authority-continuity', '--genesis', root / f'v{i}/engine/config/genesis.json',
@@ -632,6 +737,8 @@ def run(root, build_id, review_path, selected_build):
         launch(range(4))
         registered = submit(['register'])['register']
         wait(registered)
+        if TASK == 'B03-F2':
+            committed_registration(root, nodes, active, public, registered, work_end)
         first_stop = stop('registered-before-funding')
         need(first_stop <= 3, 'PRE_H5_FUNDING_HEADROOM')
         finite_phase('enroll')
@@ -713,7 +820,7 @@ def main():
     store, build_id, build = preflight(args.artifact_build)
     need(args.root == ROOT, 'EXACT_AUTHORIZED_ROOT')
     if args.phase == 'prepare':
-        prepare(args.root, store, build_id, build)
+        prepare(args.root, store, build_id, build, args.review)
     elif args.phase == 'run':
         need(args.review is not None, 'REVIEWED_SELECTION_REQUIRED')
         run(args.root, build_id, args.review, build)

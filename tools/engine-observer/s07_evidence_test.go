@@ -52,9 +52,12 @@ type s07BlockRequest struct {
 	RetainedEvidence   string              `json:"retained_evidence_hash_hex,omitempty"`
 }
 
-// Test-only generation selects the same exact B01 descriptor/capability as the
-// production observer. Historical rotation keeps its independent selector.
+// Test-only generation selects the exact live descriptor/capability used by
+// the production observer. Historical rotation keeps its independent selector.
 func s07FixtureKeyedCapability(genesis *types.GenesisDoc) knownSubsetCapability {
+	if _, err := selectNativeCapability(genesis, b03AuthorityContinuityCapability); err == nil {
+		return b03AuthorityContinuityCapability
+	}
 	if _, err := selectNativeCapability(genesis, b01NativeLifecycleCapability); err == nil {
 		return b01NativeLifecycleCapability
 	}

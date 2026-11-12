@@ -252,3 +252,37 @@ The sole F1 allowance is consumed. Full details and per-role provenance are in
 Original SUMMARY, A01 coverage, B02/B02-F1 and both mains are preserved. No later
 outcome, S14, qualification, deployment or activation was attempted. Scoped
 ownership returns with no owned service active.
+
+## B03-F2 authorized closeout (2026-11-12)
+
+The separately authorized F2 entry is `scripts/dpos-b03-f2.py`, sharing the
+maintained F1 controller. It binds only `.local/dpos-b03-f2/native-01` and its
+exclusive external `native-use.json`; original B03/F1 custody, consumed windows
+and failures remain retained. D02/D03 are unchanged.
+
+Before live-case binding, the signed-offline regression
+`b03_finalization_tests::signed_offline_finalization` exercises the ordinary B03
+loader, actual finalized-block inspector, H1/H2 FinalizeBlock/Commit, durable
+Info/query/checkpoints and signed H2 authentication of S1. Fresh scratch identities
+and canonical signed native blocks are separate from live custody. Its finite
+public fixture transport supplies bytes without granting trust. Current-height
+commit files and future headers are absent at each finalization boundary; altered
+hash/prior-AppHash inputs refuse before durable activation. This is component
+evidence with scripted coordinates, not native consensus acceptance.
+
+The narrow test-fixture dispatcher now recognizes the existing B03 capability;
+the production helper's verification rules are unchanged. F2 uses the same
+report/ACK/reopen/controller flow and adds explicit first committed-registration
+Info/query evidence before enrollment. Exact F2 history/preflight/stopped-writer
+selectors replace F1-only test routing. No shutdown-crash exclusion was added.
+
+The sole live window remains 900 seconds from first application spawn, useful
+work 780 seconds and cleanup 120 seconds; planned stops/reopens consume the clock.
+Every ordered stop and old-key refusal retains its 45-second bound. Unexpected
+failure stops the same case without automatic relaunch. Stopped replay has a
+separate 300-second bound. Native progress and financial readiness remain distinct.
+
+Results, remaining A-F obligations, per-role provenance and publication are in
+[the F2 follow-up](https://github.com/echo28303/cec-support/blob/codex/dpos/reports/CEC-DPoS/B03/FOLLOWUP-02.md).
+B03 remains PARTIAL/BLOCKED until all original deliverables pass; no later
+backend outcome, S14, qualification or activation is selected.

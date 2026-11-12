@@ -55,3 +55,6 @@ mod s08_operational_entry_tests;
 mod b03_native_tests;
 #[cfg(test)]
 mod b03_proposal_tests;
+
+#[cfg(test)]
+mod b03_finalization_tests;

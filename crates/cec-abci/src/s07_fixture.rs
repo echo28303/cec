@@ -139,16 +139,19 @@ impl Driver {
         serde_json::to_writer(&mut self.input, &request).unwrap();
         self.input.write_all(b"\n").unwrap();
         self.input.flush().unwrap();
+        let mut diagnostics = String::new();
         loop {
             let mut line = String::new();
             assert!(
                 self.output.read_line(&mut line).unwrap() > 0,
-                "fixture stopped"
+                "fixture stopped: {diagnostics}"
             );
             assert!(line.len() < 128 * 1024);
             if let Some(raw) = line.strip_prefix("S07:") {
                 return serde_json::from_str(raw).unwrap();
             }
+            assert!(diagnostics.len() + line.len() < 128 * 1024);
+            diagnostics.push_str(&line);
         }
     }
     pub fn block(&mut self, request: BlockRequest<'_>) -> Value {

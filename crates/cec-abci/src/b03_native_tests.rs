@@ -37,6 +37,9 @@ use std::{
     time::{Duration, Instant},
 };
 const SCHEMA: &str = "cec-b03-native-authority-continuity-public-v1";
+fn followup_root(root: &Path) -> bool {
+    root.ends_with(".local/dpos-b03-f1/native-01") || root.ends_with(".local/dpos-b03-f2/native-01")
+}
 fn random() -> Id {
     let mut b = [0; 32];
     fs::File::open("/dev/urandom")
@@ -345,7 +348,7 @@ fn initialize(root: &Path) {
 }
 fn history(root: &Path) -> PathBuf {
     if let Some(selected) = std::env::var_os("CEC_B03_HISTORY") {
-        assert!(root.ends_with(".local/dpos-b03-f1/native-01"));
+        assert!(followup_root(root));
         let selected = PathBuf::from(selected);
         let canonical = selected.canonicalize().unwrap();
         assert_eq!(selected, canonical, "history path must be canonical");
@@ -544,7 +547,7 @@ fn phase(root: &Path, helper: &Path, name: &str) {
     let g = load(root, helper);
     if name == "observer-preflight" {
         // Public genesis only. No writer/native store open or signing operation.
-        assert!(root.ends_with(".local/dpos-b03-f1/native-01"));
+        assert!(followup_root(root));
         let staking = g.ledger().staking().unwrap();
         assert_eq!(
             staking.config().local_profile,
@@ -585,10 +588,10 @@ fn phase(root: &Path, helper: &Path, name: &str) {
         return;
     }
     if name == "preflight" || name == "preflight-resume" {
-        if root.ends_with(".local/dpos-b03-f1/native-01") {
+        if followup_root(root) {
             assert!(
                 !root.parent().unwrap().join("native-use.json").exists(),
-                "F1 allowance is consumed"
+                "follow-up allowance is consumed"
             );
         }
         assert!(
@@ -658,7 +661,7 @@ fn phase(root: &Path, helper: &Path, name: &str) {
             )
             .unwrap();
         let count = votes.len();
-        let f1 = root.ends_with(".local/dpos-b03-f1/native-01");
+        let f1 = followup_root(root);
         if f1 {
             let mut writers = writers;
             handler_preflight(root, helper, Arc::new(writers.remove(0)));
@@ -975,7 +978,7 @@ fn phase(root: &Path, helper: &Path, name: &str) {
                 .len(),
             1
         );
-        if root.ends_with(".local/dpos-b03-f1/native-01") {
+        if followup_root(root) {
             // Stopped, nonvoting observation only: no reserve/publish/install/release.
             let writers = open(root, &g, 5);
             let observations = writers.iter().enumerate().map(|(i,w)| {
@@ -1038,6 +1041,34 @@ fn followup_phase() {
         root,
         checkout
             .join(".local/dpos-b03-f1/native-01")
+            .canonicalize()
+            .unwrap()
+    );
+    let name = std::env::var("CEC_B03_PHASE").unwrap();
+    if name == "init" {
+        initialize(&root);
+    } else {
+        phase(
+            &root,
+            &PathBuf::from(std::env::var("CEC_B03_HELPER").unwrap()),
+            &name,
+        );
+    }
+}
+
+#[test]
+#[ignore = "one explicitly authorized independent B03-F2 case; no service spawn"]
+fn followup_f2_phase() {
+    let checkout = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap();
+    let root = PathBuf::from(std::env::var("CEC_B03_ROOT").unwrap());
+    assert_eq!(
+        root,
+        checkout
+            .join(".local/dpos-b03-f2/native-01")
             .canonicalize()
             .unwrap()
     );
