@@ -448,6 +448,9 @@ fn handler_preflight(root: &Path, helper: &Path, writer: Arc<DurableWriter>) {
         )
         .unwrap(),
     );
+    assert!(crate::observer::supported_native_staking(
+        genesis.ledger().staking().unwrap()
+    ));
     let before = writer.committed_head().unwrap();
     let sequence = writer.status().unwrap().durable_sequence;
     let reserve_count = writer.status().unwrap().reserve_count;
@@ -539,6 +542,24 @@ fn handler_preflight(root: &Path, helper: &Path, writer: Arc<DurableWriter>) {
 
 fn phase(root: &Path, helper: &Path, name: &str) {
     let g = load(root, helper);
+    if name == "observer-preflight" {
+        // Public genesis only. No writer/native store open or signing operation.
+        assert!(root.ends_with(".local/dpos-b03-f1/native-01"));
+        let staking = g.ledger().staking().unwrap();
+        assert_eq!(
+            staking.config().local_profile,
+            cec_ledger::staking::authority_continuity_profile()
+        );
+        assert!(crate::observer::supported_native_staking(staking));
+        assert_eq!(staking.authority_at(1).unwrap().len(), 4);
+        save(
+            root.parent()
+                .unwrap()
+                .join("observer-correction-check.json"),
+            &json!({"status":"PASS_PUBLIC_GENESIS_OBSERVER_PROFILE_GATE","profile":hex::encode(staking.config().local_profile),"genesis_members":4,"native_services":false,"writer_open":false}),
+        );
+        return;
+    }
     if name == "diagnose-refusal" {
         let ledger = g.ledger();
         let entry = fs::read(root.join("register.entry")).unwrap();

@@ -128,6 +128,33 @@ def app_state(address, deadline):
     return state
 
 
+class LiveActorsExited(RuntimeError):
+    def __init__(self, actors):
+        self.actors = actors
+        super().__init__('F1_LIVE_ACTOR_EXIT '+', '.join(f"{row['label']}={row['exit_code']}" for row in actors))
+
+
+def require_live_actors(actors):
+    exited = []
+    for label, process in actors:
+        code = process.poll()
+        if code is not None:
+            exited.append({'label': label, 'exit_code': code})
+    if exited:
+        raise LiveActorsExited(exited)
+
+
+def live_rpc(actors, node, request, deadline):
+    require_live_actors(actors)
+    try:
+        return s11.bounded_rpc(node, request, deadline)
+    except OSError:
+        # A dead application is primary evidence; a lost RPC endpoint may be
+        # merely its consequence. Attribute the failure once, never retry it.
+        require_live_actors(actors)
+        raise
+
+
 def exact_refusal(code, stderr):
     need(code == 1 and stderr.rstrip('\r\n') == 'B03_INELIGIBLE_IDENTITY: authenticated effective native exclusion',
          'F1_EXACT_NATURAL_AUTHENTICATED_REFUSAL')
@@ -452,7 +479,7 @@ def run(root, build_id, review_path, selected_build):
             return all('sync_info' in s11.bounded_rpc(nodes[i], '/status', work_end)[1] for i in active)
         s11.wait_until(work_end, [p for _,p in apps+engines], native_rpc_ready, 'ALL_NATIVE_RPC_READY')
     def tip():
-        return min(int(s11.bounded_rpc(nodes[i], '/status', work_end)[1]['sync_info']['latest_block_height']) for i in active)
+        return min(int(live_rpc(apps+engines, nodes[i], '/status', work_end)[1]['sync_info']['latest_block_height']) for i in active)
     def wait(height):
         s11.wait_until(work_end, [p for _, p in apps + engines], lambda: tip() >= height, f'NATIVE_HEIGHT_{height}')
     def capture(height):
@@ -529,7 +556,7 @@ def run(root, build_id, review_path, selected_build):
     def submit(stems):
         budget(40)
         for stem in stems:
-            raw, response = s11.bounded_rpc(nodes[active[0]], '/broadcast_tx_sync?tx=0x'+(root/f'{stem}.entry').read_bytes().hex(), work_end)
+            raw, response = live_rpc(apps+engines, nodes[active[0]], '/broadcast_tx_sync?tx=0x'+(root/f'{stem}.entry').read_bytes().hex(), work_end)
             put(root / f'{stem}-submission.json', raw)
             need(int(response['code']) == 0, 'EXACT_GUARDED_ENTRY_ADMISSION_'+stem)
         pending = {stem: (root/f'{stem}.entry').read_bytes() for stem in stems}
@@ -537,7 +564,7 @@ def run(root, build_id, review_path, selected_build):
         while pending:
             current = tip()
             for h in range(scanned+1,current+1):
-                _, block = s11.bounded_rpc(nodes[active[0]], f'/block?height={h}', work_end)
+                _, block = live_rpc(apps+engines, nodes[active[0]], f'/block?height={h}', work_end)
                 entries = [base64.b64decode(tx,validate=True) for tx in block['block']['data'].get('txs') or []]
                 for stem, entry in list(pending.items()):
                     if entry in entries:
@@ -650,6 +677,8 @@ def run(root, build_id, review_path, selected_build):
                       first_member_key=nodes[4]['public_key_hex'], successor_key=nodes[5]['public_key_hex'])
     except BaseException as error:
         result['error'] = f'{type(error).__name__}: {error}'
+        if isinstance(error, LiveActorsExited):
+            result['primary_failure'] = {'kind': 'LIVE_ACTOR_EXIT', 'actors': error.actors}
         raise
     finally:
         result['cleanup'] = b01.cleanup(owned, deadline)

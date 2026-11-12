@@ -9,7 +9,8 @@ from pathlib import Path
 import tempfile
 import time
 import unittest
-from unittest.mock import patch
+from urllib.error import URLError
+from unittest.mock import patch, Mock
 
 spec = importlib.util.spec_from_file_location('b03_f1_controller_test', Path(__file__).with_name('dpos-b03-f1.py'))
 f1 = importlib.util.module_from_spec(spec)
@@ -196,6 +197,32 @@ class F1Controller(unittest.TestCase):
             path.write_bytes(b'substituted-artifact')
             path.chmod(0o500)
             with self.assertRaises(ValueError):f1.verify_materialized(root,build_id,selected)
+
+    def test_submit_poll_fails_closed_on_application_exit_before_rpc(self):
+        app=Mock();app.poll.return_value=78
+        engine=Mock();engine.poll.return_value=1
+        with patch.object(f1.s11,'bounded_rpc') as rpc:
+            with self.assertRaises(f1.LiveActorsExited) as failure:
+                f1.live_rpc([('app-1-0',app),('engine-create-1-0',engine)],{},'/status',0)
+        self.assertEqual(failure.exception.actors,[{'label':'app-1-0','exit_code':78},{'label':'engine-create-1-0','exit_code':1}])
+        rpc.assert_not_called()
+
+    def test_rpc_loss_after_actor_death_reports_primary_exit_without_retry(self):
+        app=Mock();app.poll.side_effect=[None,78]
+        with patch.object(f1.s11,'bounded_rpc',side_effect=URLError('endpoint disappeared')) as rpc:
+            with self.assertRaises(f1.LiveActorsExited) as failure:
+                f1.live_rpc([('app-1-0',app)],{},'/status',0)
+        self.assertEqual(failure.exception.actors,[{'label':'app-1-0','exit_code':78}])
+        self.assertEqual(rpc.call_count,1)
+
+    def test_rpc_loss_with_live_actors_is_original_failure_without_retry(self):
+        app=Mock();app.poll.return_value=None
+        original=URLError('connection lost')
+        with patch.object(f1.s11,'bounded_rpc',side_effect=original) as rpc:
+            with self.assertRaises(URLError) as failure:
+                f1.live_rpc([('app-1-0',app)],{},'/block?height=1',0)
+        self.assertIs(failure.exception,original)
+        self.assertEqual(rpc.call_count,1)
 
     def test_original_driver_bytes_remain_exact(self):
         self.assertEqual(f1.digest(f1.CHECKOUT/'scripts/dpos-b03-authority-continuity.py'), f1.OLD_DRIVER_SHA256)
