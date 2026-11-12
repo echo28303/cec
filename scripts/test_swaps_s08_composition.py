@@ -530,6 +530,19 @@ class CheckedNs3LabTests(unittest.TestCase):
         s = controller()
         return s, s.module('s08_checked_production_lab', s.C/'scripts/cec-lab')
 
+    def test_compiled_source_hash_uses_compact_canonical_bytes_not_lab_record_format(self):
+        s, lab = self.lab()
+        compiled = dict(source_head='ab'*20, selected_features=['pndr-local', 'nam-native'],
+            source_files={'crates/cec-wallet/src/a.rs':'12'*32, 'crates/cec-core/src/b.rs':'34'*32},
+            cargo_lock_sha256='56'*32, metadata=dict(enabled=True, count=14, absent=None))
+        canonical = json.dumps(compiled, sort_keys=True, separators=(',', ':'), allow_nan=False).encode()
+        self.assertEqual(canonical, s.base.encoded(compiled))
+        self.assertNotEqual(canonical, lab.encoded(compiled))
+        self.assertEqual(lab.s08_compiled_source_sha256(compiled), s.base.hashlib.sha256(canonical).hexdigest())
+        self.assertNotEqual(lab.s08_compiled_source_sha256(compiled), s.base.hashlib.sha256(lab.encoded(compiled)).hexdigest())
+        self.assertEqual(lab.s08_compiled_source_sha256(dict(reversed(list(compiled.items())))),
+                         lab.s08_compiled_source_sha256(compiled))
+
     def test_actual_lab_selector_refuses_unchecked_and_crossed_suffixes_before_read(self):
         s, lab = self.lab()
         run = object.__new__(lab.Run)
@@ -539,6 +552,7 @@ class CheckedNs3LabTests(unittest.TestCase):
                      '_s04_application_selection', '_nam_supply_controller'):
             setattr(run, name, None)
         for name in ('s08-operational-extension-selection-r17.json',
+                     's08-operational-extension-selection-r17-checked.json',
                      's08-operational-extension-selection-r17-store-corrected.json',
                      's08-operational-extension-selection-r16-checked.json',
                      's08-operational-extension-selection-r18-checked.json'):
@@ -548,14 +562,14 @@ class CheckedNs3LabTests(unittest.TestCase):
                 loading.assert_not_called()
         with mock.patch.object(lab, 's28_node_selection_json', side_effect=RuntimeError('CHECKED_SELECTION_REACHED')) as loading:
             with self.assertRaisesRegex(RuntimeError, 'CHECKED_SELECTION_REACHED'):
-                run.select_s08_operational_extension(s.ROOT/'s08-operational-extension-selection-r17-checked.json', 'ab'*32)
+                run.select_s08_operational_extension(s.ROOT/'s08-operational-extension-selection-r17-final.json', 'ab'*32)
             loading.assert_called_once()
 
     def test_actual_lab_checked_environment_keeps_original_single_clock_name(self):
         s, lab = self.lab()
         run = object.__new__(lab.Run)
         run.path = s.ROOT/'native'
-        path = s.ROOT/'s08-operational-extension-selection-r17-checked.json'
+        path = s.ROOT/'s08-operational-extension-selection-r17-final.json'
         run._s08_operational_selection = dict(path=path, sha256='ab'*32,
             value=dict(permit=dict(path=str(s.ROOT/'s08-operational-extension-tail-permit.json'))))
         with mock.patch.object(lab, 'digest', return_value='ab'*32):
@@ -572,6 +586,9 @@ class CheckedNs3LabTests(unittest.TestCase):
         s = controller()
         s.select_further_operational_run(14)
         s.select_operational_tail()
+        # main() selects this base root before constructing the real Journey.
+        self.addCleanup(setattr, s.base, 'ROOT', s.base.ROOT)
+        s.base.ROOT = s.ROOT
         clock = s.ROOT/s.OPERATIONAL_CLOCK
         self.assertFalse(os.path.lexists(clock))
         correction = s.ns3_prestart_artifact_correction(require_unstarted=True)

@@ -960,3 +960,8 @@ selection/roles/adoption/stopped records, with the same absent `started-r17.json
 original NS3 owner and financial master. Its immutable correction record pins the
 failed selection and refusal; it grants no time or reconstruction. Check the
 actual normal lab loader and publication effect-clock guard before starting.
+The checked loader rehearsal then caught a JSON encoding mismatch in its new
+adoption digest check: use compact sorted JSON without a newline, as the existing
+producer and Rust reader do. Its fixed `r17-final` selection retains both earlier
+selections and correction records, and still uses the same single NS3 clock and
+financial master. No retained service or clock preceded these DATA refusals.

@@ -1182,6 +1182,11 @@ def s28_node_selection_json(path: Path, expected: str):
                       parse_constant=lambda _: (_ for _ in ()).throw(LabError("JSON_NUMBER")))
 
 
+def s08_compiled_source_sha256(value: dict) -> str:
+    # This contract uses canonical compact JSON, unlike lab record formatting.
+    return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()).hexdigest()
+
+
 def s08_operational_host_execution(roles: dict, selection: dict, driver_sha256: str) -> dict:
     host = roles.get("_build_metadata", {}).get("host_execution")
     require(type(host) is dict
@@ -1407,11 +1412,11 @@ class Run:
                 and self._s04_application_selection is None and self._nam_supply_controller is None,
                 "S08_EXTENSION_SELECTION_SCOPE")
         path = Path(path)
-        revision = re.fullmatch(r"s08-operational-extension-selection-r(8|9|1[0-7])(-store-corrected|-checked)?\.json", path.name)
+        revision = re.fullmatch(r"s08-operational-extension-selection-r(8|9|1[0-7])(-store-corrected|-final)?\.json", path.name)
         require(path.parent == root and revision is not None
                 and ((revision[1] != "17" and revision[2] is None)
                      or (revision[1] == "15" and revision[2] == "-store-corrected")
-                     or (revision[1] == "17" and revision[2] == "-checked"))
+                     or (revision[1] == "17" and revision[2] == "-final"))
                 and type(expected_sha256) is str and re.fullmatch(r"[0-9a-f]{64}", expected_sha256),
                 "S08_EXTENSION_SELECTION_PATH")
         value = s28_node_selection_json(path, expected_sha256)
@@ -1499,8 +1504,8 @@ class Run:
             for name in ("failed_clock", "failed_selection", "failed_cleanup", "failed_performance",
                          "original_amendment", "original_preparation", "prior_closeout"):
                 pin(authority[name], 1048576)
-            correction_pin = {"path": str(root / "s08-ns3-prestart-artifact-correction.json"),
-                              "sha256_hex": "aed7b807738fcad102288d429a47736b92c214ea3573a954a64b0351ca8ad078"}
+            correction_pin = {"path": str(root / "s08-ns3-final-prestart-artifact-correction.json"),
+                              "sha256_hex": "fa5db9f5ec38db2ae07839b7a17923755988b18181471e05e2f304ed7800fafb"}
             metadata = roles.get("_build_metadata", {})
             require(metadata.get("original_transfer_successor") == authority_pin
                     and metadata.get("ns3_prestart_correction") == correction_pin,
@@ -1515,15 +1520,20 @@ class Run:
                     and correction.get("clock_started") is False and correction.get("retained_services_started") is False
                     and correction.get("no_additional_time") is True and correction.get("no_additional_reconstruction") is True
                     and correction.get("preserve_all_prior_records") is True
-                    and correction.get("failure_stage") == "LAB_SELECTION_PATH_BEFORE_JOURNEY_CONSTRUCTION_AND_CLOCK"
+                    and correction.get("failure_stage") == "LAB_READER_ADOPTION_CANONICAL_JSON_BEFORE_CLOCK"
                     and correction.get("corrected_selection") == str(path)
                     and correction.get("corrected_roles") == str(roles_path)
-                    and correction.get("corrected_reader_adoption") == str(root / "s08-operational-extension-reader-adoption-r17-checked.json")
-                    and correction.get("corrected_stopped") == str(root / "s08-operational-extension-stopped-state-r17-checked.json"),
+                    and correction.get("corrected_reader_adoption") == str(root / "s08-operational-extension-reader-adoption-r17-final.json")
+                    and correction.get("corrected_stopped") == str(root / "s08-operational-extension-stopped-state-r17-final.json"),
                     "S08_NS3_EXACT_PRESTART_CORRECTION")
-            fixed = {"failed_selection": "s08-operational-extension-selection-r17.json",
-                     "failed_roles": "s08-operational-extension-roles-r17.json",
-                     "failed_reader_adoption": "s08-operational-extension-reader-adoption-r17.json",
+            require(correction.get("initial_correction") == {
+                "path": str(root / "s08-ns3-prestart-artifact-correction.json"),
+                "sha256_hex": "aed7b807738fcad102288d429a47736b92c214ea3573a954a64b0351ca8ad078"},
+                "S08_NS3_INITIAL_PRESTART_HISTORY")
+            pin(correction["initial_correction"], 131072)
+            fixed = {"failed_selection": "s08-operational-extension-selection-r17-checked.json",
+                     "failed_roles": "s08-operational-extension-roles-r17-checked.json",
+                     "failed_reader_adoption": "s08-operational-extension-reader-adoption-r17-checked.json",
                      "original_financial_master": "s08-original-transfer-owner-amendment-r14.json"}
             for name in ("failed_selection", "failed_roles", "failed_reader_adoption", "failed_stderr", "original_preflight", "original_financial_master"):
                 target = pin(correction[name], 1048576)
@@ -1532,8 +1542,8 @@ class Run:
                     "S08_NS3_PRESTART_FINANCIAL_MASTER")
             adopted = metadata.get("reader_adoption")
             adopted_path = pin(adopted, 16384)
-            require(adopted_path == root / "s08-operational-extension-reader-adoption-r17-checked.json"
-                    and digest(root / "s08-operational-extension-stopped-state-r17-checked.json") == value["stopped_reconciliation_sha256"],
+            require(adopted_path == root / "s08-operational-extension-reader-adoption-r17-final.json"
+                    and digest(root / "s08-operational-extension-stopped-state-r17-final.json") == value["stopped_reconciliation_sha256"],
                     "S08_NS3_CORRECTED_DEPENDENT_PATHS")
             adoption = read_json(adopted_path, 16384)
             require(adoption.get("schema") == "cec-swaps-s08-operational-reader-adoption-v1"
@@ -1547,7 +1557,7 @@ class Run:
                         == roles["supplemental_verifier"]["sha256_hex"]
                     and adoption.get("source_head") == value["source_head"]
                     and adoption.get("production_compiled_source_json_sha256")
-                        == hashlib.sha256(encoded(metadata["production_compiled_source"])).hexdigest()
+                        == s08_compiled_source_sha256(metadata["production_compiled_source"])
                     and adoption.get("scope") == "READER_IMPLEMENTATION_ONLY_FOR_APPROVED_EXTENSION"
                     and adoption.get("authority_basis") == "EXISTING_STANDING_COMPLETION_GRANT_AND_APPROVED_OPERATIONAL_EXTENSION",
                     "S08_NS3_CHECKED_READER_ADOPTION")
@@ -1644,7 +1654,7 @@ class Run:
         clock_name = selected["path"].name.replace("-selection-", "-started-")
         if selected["path"].name == "s08-operational-extension-selection-r15-store-corrected.json":
             clock_name = "s08-operational-extension-started-r15.json"
-        elif selected["path"].name == "s08-operational-extension-selection-r17-checked.json":
+        elif selected["path"].name == "s08-operational-extension-selection-r17-final.json":
             clock_name = "s08-operational-extension-started-r17.json"
         return {"CEC_SWAPS_S08_OPERATIONAL_EXTENSION": selected["value"]["permit"]["path"],
                 "CEC_SWAPS_S08_OPERATIONAL_EXTENSION_SELECTION": str(selected["path"]),
