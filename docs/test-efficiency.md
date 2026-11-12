@@ -654,6 +654,24 @@ the historical clocks, 14-handover ceiling and 6144/6143 heights. Finish offline
 profile/configuration work before the first selected live service launch starts
 this one clock; live provider/public reconciliation belongs inside it.
 
+Startup deadlines must use the selected remaining-work forecast too. The r14
+onward-only tail is 3600 seconds (3000 onward/intakes and 600 final accounting
+and replay), not the historical 6300-second Claim tail. Retain the separate
+300-second post-node startup reserve and 600-second cleanup reserve. The first
+r14 launch exposed this stale reserve before any native node or provider
+started. A narrowly bound controller correction may continue only that same
+clock after verified orderly cleanup; it does not renew time, issue another
+financial command or restore a consumed reconstruction capability.
+
+The r14 node launch must pair ordinal 11's master digest with
+`s08-original-transfer-owner-amendment-r14.json`, not the older five-further-runs
+file. The production evidence constructor and its focused file/hash test cover
+this join. A fixed executable cannot replace the node pinned by an already
+started clock's immutable selection: preserve that failed selection and stop
+rather than overwrite its artifact, rewrite its clock, or silently select a
+successor. The failed r14 startup reached this refusal before opening a writer;
+no engine, provider, onward worker or reconstruction capability was started.
+
 Recovery keeps the original Contact owner command, native command and distinct
 creation ID. Compare the immutable preparation digest with the original guarded
 receipt, while deriving the current head and ownership immediately before

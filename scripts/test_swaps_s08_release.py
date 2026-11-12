@@ -992,7 +992,7 @@ class OperationalExtensionTests(unittest.TestCase):
                             validate_operational_clock=lambda _: (clock['deadline_monotonic_ns'],clock['action_deadline_monotonic_ns']),
                             core_module=lambda:core,operational_environment_scope=journey.contextlib.nullcontext,
                             fresh_s08_profile_handoff=lambda *args:{'status':'PASS'},
-                            protected_handover_preopen_deadlines=lambda deadline:(deadline,deadline),
+                            protected_handover_preopen_deadlines=lambda deadline,**kwargs:(deadline,deadline),
                             preopen_protected_readiness_nodes=preopen,require_protected_readiness_adoption=lambda *args,**kwargs:None,
                             CoreService=lambda _:journey.contextlib.nullcontext(mock.Mock())).items():
                         stack.enter_context(mock.patch.object(journey,name,replacement))
@@ -1533,6 +1533,72 @@ class OperationalTailOnlyTests(unittest.TestCase):
                 self.assertEqual((root/name).read_bytes(),original)
                 with self.assertRaisesRegex(RuntimeError,'SELECTED_CUT'):
                     journey.Journey.snapshot(runner,'native-payout',(1,),height=4511)
+
+
+class OriginalTransferStartupCorrectionTests(unittest.TestCase):
+    def test_r14_preopen_reserves_original_tail_and_historical_default(self):
+        second=10**9
+        with mock.patch.multiple(journey,OPERATIONAL_RUN_ORDINAL=11,OPERATIONAL_TAIL_ONLY=True):
+            self.assertEqual(journey.protected_handover_preopen_deadlines(6600*second,2*second,tail_seconds=3600),
+                             (1802*second,3000*second))
+            with self.assertRaisesRegex(RuntimeError,'FULL_PHASE'):
+                journey.protected_handover_preopen_deadlines(6600*second,2*second)
+            with self.assertRaisesRegex(RuntimeError,'FULL_PHASE'):
+                journey.protected_handover_preopen_deadlines(6600*second,2700*second,tail_seconds=3600)
+        with mock.patch.multiple(journey,OPERATIONAL_RUN_ORDINAL=10,OPERATIONAL_TAIL_ONLY=True):
+            with self.assertRaisesRegex(RuntimeError,'SELECTED_TAIL'):
+                journey.protected_handover_preopen_deadlines(6600*second,2*second,tail_seconds=3600)
+
+    def test_same_clock_correction_refuses_used_clock_crossing_and_compiled_delta(self):
+        with tempfile.TemporaryDirectory() as directory:
+            c=Path(directory);root=c/'retained';root.mkdir()
+            def save(path,value):
+                path.parent.mkdir(parents=True,exist_ok=True)
+                path.write_bytes(value if isinstance(value,bytes) else journey.base.encoded(value))
+                return dict(path=str(path),sha256_hex=journey.sha(path))
+            sources={}
+            for name in ('scripts/swaps-s08.py','scripts/test_swaps_s08_release.py'):
+                pin=save(c/name,b'corrected host source')
+                sources[name]=dict(previous_sha256=journey.base.hashlib.sha256(b'old host source').hexdigest(),current_sha256=pin['sha256_hex'])
+            clock=save(root/'clock.json',dict(selection_sha256='',started_monotonic_ns=100,
+                action_deadline_monotonic_ns=6700,deadline_monotonic_ns=7300))
+            roles=save(root/'roles.json',{})
+            processes=save(root/'native/processes.json',[])
+            stopped=save(root/'stopped.json',dict(process_records_sha256=processes['sha256_hex'],native_records=428))
+            selection=save(root/'selection.json',dict(source_head='ab'*20,roles=roles,stopped_reconciliation_sha256=stopped['sha256_hex']))
+            clock=save(root/'clock.json',dict(selection_sha256=selection['sha256_hex'],started_monotonic_ns=100,
+                action_deadline_monotonic_ns=6700,deadline_monotonic_ns=7300))
+            evidence=dict(clock=clock,roles=roles,stopped=stopped,selection=selection,
+                profile=save(root/'s08-original-transfer-offline-profile-r14.json',{}),
+                offline_validation=save(root/'offline-validation.json',{}),
+                started=save(root/'s08-original-transfer-started-r14.json',dict(clock_sha256=clock['sha256_hex'],selection_sha256=selection['sha256_hex'],remaining_additional_runs=0)),
+                cleanup=save(root/'cleanup-1794495454795313075.json',dict(success=False,scope='S08-OPERATIONAL-EXTENSION',native_stop_complete=True,
+                    cleanup_overrun_seconds=0,original_parent_deadline_ns=7300,cleanup_finished_monotonic_ns=102,
+                    owned_children=[dict(pid=2147483647,label='s08-validate-profile',actual_exit=0,actual_signal=None)])),
+                native_stop=save(root/'captures/s08-native-stop-59/lifecycle.json',dict(operation='stop',success=True,same_validated_run=True,
+                    result=dict(status='STOPPED',history_preserved=True,process_records=428))),
+                stderr=save(c/'.local/CEC-SWAPS/S08/build/c2r/operational-extension/original-transfer-r14/run.stderr',
+                    b'protected_handover_preopen_deadlines(self.capture.deadline_ns)\nRuntimeError: S08_HANDOVER_PREOPEN_FULL_PHASE_AND_POST_NODE_RESERVE\n'))
+            pin=save(root/journey.TRANSFER_STARTUP_CORRECTION,dict(schema='cec-swaps-s08-original-transfer-startup-correction-v1',
+                root=str(root),source_head='ab'*20,host_sources=sources,evidence=evidence))
+            def git(args,**kwargs):
+                return b'old host source' if args[1]=='show' else 'scripts/swaps-s08.py\nscripts/test_swaps_s08_release.py\n'
+            with mock.patch.multiple(journey,C=c,ROOT=root,OPERATIONAL_RUN_ORDINAL=11,OPERATIONAL_TAIL_ONLY=True,
+                    OPERATIONAL_CLOCK='clock.json',OPERATIONAL_SELECTION='selection.json',OPERATIONAL_ROLES='roles.json',
+                    OPERATIONAL_STOPPED='stopped.json',TRANSFER_STARTUP_CLOCK_SHA=clock['sha256_hex'],
+                    _TRANSFER_STARTUP_PIN=None,_TAIL_SDK_PIN=None,_OPERATIONAL_PROBE_PIN=None),mock.patch.object(
+                    journey,'_operational_source_head',return_value='ab'*20),mock.patch.object(journey.subprocess,'check_output',side_effect=git):
+                original=(root/'clock.json').read_bytes();selected=(root/'selection.json').read_bytes()
+                journey.original_transfer_startup_correction(pin)
+                self.assertEqual((root/'clock.json').read_bytes(),original)
+                self.assertEqual((root/'selection.json').read_bytes(),selected)
+                save(root/journey.TRANSFER_STARTUP_USED,{})
+                with self.assertRaisesRegex(RuntimeError,'CORRECTION_ONCE'):journey.original_transfer_startup_correction(pin)
+                with mock.patch.object(journey.subprocess,'check_output',side_effect=lambda args,**kwargs:
+                        b'old host source' if args[1]=='show' else 'crates/cec-wallet/src/pndr_send.rs\n'):
+                    with self.assertRaisesRegex(RuntimeError,'NO_COMPILED_SOURCE_CHANGE'):journey.original_transfer_startup_correction(pin)
+                save(root/'clock.json',dict(new_clock=True))
+                with self.assertRaisesRegex(RuntimeError,'PIN_CHANGED'):journey.original_transfer_startup_correction(pin)
 
 
 class OriginalTransferClockTests(unittest.TestCase):

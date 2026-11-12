@@ -72,6 +72,10 @@ TAIL_SDK_STOPPED = 's08-tail-sdk-correction-stopped-r13.json'
 TAIL_SDK_USED = 's08-tail-sdk-correction-r13.used'
 _TAIL_SDK_PIN = None
 _TAIL_SDK_REVISION = 1
+TRANSFER_STARTUP_CORRECTION = 's08-original-transfer-startup-correction-r14.json'
+TRANSFER_STARTUP_USED = 's08-original-transfer-startup-correction-r14.used'
+TRANSFER_STARTUP_CLOCK_SHA = 'a2bc30ebd92fd01bc5dbdabdcdc173bd05db5bbdc5c8acbcd00da30ddf8d8689'
+_TRANSFER_STARTUP_PIN = None
 OPERATIONAL_READER_ADOPTION = 's08-operational-extension-reader-adoption-r8.json'
 OPERATIONAL_TIME_OWNER = 'protected-claim-operational-extension-time-owner-decision-r8.json'
 OPERATIONAL_PRIOR_SELECTION = 's08-operational-extension-selection-r7.json'
@@ -510,6 +514,7 @@ def _operational_source_head():
 def operational_performance_path(suffix=''):
     correction='-probe-corrected' if _OPERATIONAL_PROBE_PIN is not None else ''
     if _TAIL_SDK_PIN is not None:correction='-sdk-corrected'+('-02' if _TAIL_SDK_REVISION==2 else '')
+    if _TRANSFER_STARTUP_PIN is not None:correction='-preopen-corrected'
     return ROOT/f's08-operational-extension-performance-r{OPERATIONAL_RUN_ORDINAL+3}{correction}{suffix}.json'
 
 
@@ -654,8 +659,75 @@ def tail_sdk_correction(pin=None,require_used=False,check_build=False):
     return value
 
 
+def original_transfer_startup_correction(pin,require_unused=True):
+    """One host correction before any r14 native/actor start; never new time."""
+    global _TRANSFER_STARTUP_PIN
+    need(OPERATIONAL_RUN_ORDINAL==11 and OPERATIONAL_TAIL_ONLY
+         and _TAIL_SDK_PIN is None and _OPERATIONAL_PROBE_PIN is None
+         and type(pin) is dict and set(pin)=={'path','sha256_hex'}
+         and pin['path']==str(ROOT/TRANSFER_STARTUP_CORRECTION), 'S08_TRANSFER_STARTUP_EXACT_CORRECTION')
+    value=read(_operational_pin(pin,ROOT/TRANSFER_STARTUP_CORRECTION))
+    need(set(value)=={'schema','root','source_head','host_sources','evidence'}
+         and value['schema']=='cec-swaps-s08-original-transfer-startup-correction-v1'
+         and value['root']==str(ROOT) and value['source_head']==_operational_source_head(),
+         'S08_TRANSFER_STARTUP_UNCHANGED_SOURCE_HEAD')
+    sources=value['host_sources']
+    need(set(sources)=={'scripts/swaps-s08.py','scripts/test_swaps_s08_release.py'}
+         and all(set(row)=={'previous_sha256','current_sha256'}
+             and sha(C/name)==row['current_sha256']
+             and base.hashlib.sha256(subprocess.check_output(['git','show','HEAD:'+name],cwd=C,timeout=30)).hexdigest()==row['previous_sha256']
+             for name,row in sources.items()), 'S08_TRANSFER_STARTUP_ONLY_REVIEWED_HOST_SOURCES')
+    changed=subprocess.check_output(['git','diff','--name-only','HEAD','--','crates','experiments','tools','scripts','Cargo.toml','Cargo.lock'],cwd=C,text=True,timeout=30).splitlines()
+    need(set(changed)<=set(sources),'S08_TRANSFER_STARTUP_NO_COMPILED_SOURCE_CHANGE')
+    paths=dict(clock=ROOT/OPERATIONAL_CLOCK,selection=ROOT/OPERATIONAL_SELECTION,roles=ROOT/OPERATIONAL_ROLES,
+        stopped=ROOT/OPERATIONAL_STOPPED,profile=ROOT/'s08-original-transfer-offline-profile-r14.json',
+        offline_validation=ROOT/'offline-validation.json',started=ROOT/'s08-original-transfer-started-r14.json',
+        cleanup=ROOT/'cleanup-1794495454795313075.json',native_stop=ROOT/'captures/s08-native-stop-59/lifecycle.json',
+        stderr=C/'.local/CEC-SWAPS/S08/build/c2r/operational-extension/original-transfer-r14/run.stderr')
+    need(set(value['evidence'])==set(paths),'S08_TRANSFER_STARTUP_EXACT_FAILURE_EVIDENCE')
+    for name,path in paths.items():_operational_pin(value['evidence'][name],path)
+    clock=read(paths['clock']);cleanup=read(paths['cleanup']);started=read(paths['started'])
+    selected=read(paths['selection']);stopped=read(paths['stopped'])
+    need(sha(paths['clock'])==TRANSFER_STARTUP_CLOCK_SHA
+         and clock['selection_sha256']==sha(paths['selection']) and selected['source_head']==value['source_head']
+         and selected['roles']==value['evidence']['roles']
+         and selected['stopped_reconciliation_sha256']==sha(paths['stopped'])
+         and started['clock_sha256']==TRANSFER_STARTUP_CLOCK_SHA
+         and started['selection_sha256']==sha(paths['selection']) and started['remaining_additional_runs']==0,
+         'S08_TRANSFER_STARTUP_ORIGINAL_CLOCK_SELECTION')
+    error=paths['stderr'].read_text()
+    native_stop=read(paths['native_stop'])
+    need(error.endswith('RuntimeError: S08_HANDOVER_PREOPEN_FULL_PHASE_AND_POST_NODE_RESERVE\n')
+         and 'protected_handover_preopen_deadlines(self.capture.deadline_ns)' in error
+         and cleanup['success'] is False and cleanup['scope']=='S08-OPERATIONAL-EXTENSION'
+         and cleanup['native_stop_complete'] is True and cleanup['cleanup_overrun_seconds']==0
+         and cleanup['original_parent_deadline_ns']==clock['deadline_monotonic_ns']
+         and clock['started_monotonic_ns']<=cleanup['cleanup_finished_monotonic_ns']<clock['action_deadline_monotonic_ns']
+         and len(cleanup['owned_children'])==1
+         and cleanup['owned_children'][0]['label']=='s08-validate-profile'
+         and cleanup['owned_children'][0]['actual_exit']==0 and cleanup['owned_children'][0]['actual_signal'] is None
+         and not Path('/proc',str(cleanup['owned_children'][0]['pid'])).exists()
+         and sha(ROOT/'native/processes.json')==stopped['process_records_sha256'],
+         'S08_TRANSFER_STARTUP_STOPPED_BEFORE_NATIVE_AND_ACTOR')
+    need(native_stop['operation']=='stop' and native_stop['success'] is True
+         and native_stop['same_validated_run'] is True and native_stop['result']['status']=='STOPPED'
+         and native_stop['result']['history_preserved'] is True
+         and native_stop['result']['process_records']==stopped['native_records'],
+         'S08_TRANSFER_STARTUP_ORIGINAL_STOP_PRESERVED_HISTORY')
+    need(not any(os.path.lexists(ROOT/name) for name in (OPERATIONAL_QUERY,'core/service-view/root/'+OPERATIONAL_QUERY,
+         OPERATIONAL_LEASE_PIN,'captures/s08-transfer-native-onward-tail-r14',
+         's08-original-transfer-startup-capacity-r14.json','s08-operational-extension-performance-r14.json')),
+         'S08_TRANSFER_STARTUP_NO_PRIOR_FINANCIAL_OR_NATIVE_PHASE')
+    need(not require_unused or not os.path.lexists(ROOT/TRANSFER_STARTUP_USED),'S08_TRANSFER_STARTUP_CORRECTION_ONCE')
+    _TRANSFER_STARTUP_PIN=dict(pin)
+    return value
+
+
 def operational_source_matches(name,expected):
     if sha(C/name)==expected:return True
+    if _TRANSFER_STARTUP_PIN is not None:
+        row=read(_operational_pin(_TRANSFER_STARTUP_PIN,ROOT/TRANSFER_STARTUP_CORRECTION))['host_sources'].get(name)
+        return row is not None and row['previous_sha256']==expected and sha(C/name)==row['current_sha256']
     if _TAIL_SDK_PIN is not None:
         row=tail_sdk_correction()['source_files'].get(name)
         return row is not None and row['previous_sha256']==expected and sha(C/name)==row['current_sha256']
@@ -4159,25 +4231,29 @@ def protected_readiness_startup_stopped(selected):
     return receipt
 
 
-def protected_handover_preopen_deadlines(action_deadline_ns, now=None):
+def protected_handover_preopen_deadlines(action_deadline_ns, now=None, tail_seconds=6300):
     now=time.monotonic_ns() if now is None else now
     need(type(action_deadline_ns) is int and type(now) is int, 'S08_HANDOVER_PREOPEN_ABSOLUTE_CLOCK')
-    adoption_deadline=action_deadline_ns-6300*10**9
+    need(tail_seconds==6300 or (tail_seconds==3600 and OPERATIONAL_RUN_ORDINAL==11 and OPERATIONAL_TAIL_ONLY),
+         'S08_HANDOVER_PREOPEN_SELECTED_TAIL_RESERVE')
+    adoption_deadline=action_deadline_ns-tail_seconds*10**9
     preopen_deadline=min(now+1800*10**9,adoption_deadline-300*10**9)
     need(now < preopen_deadline, 'S08_HANDOVER_PREOPEN_FULL_PHASE_AND_POST_NODE_RESERVE')
     return preopen_deadline,adoption_deadline
 
 
-def preopen_protected_readiness_nodes(run, stopped, action_deadline_ns, preopen_seconds=READINESS_PREOPEN_SECONDS, preopen_deadline_ns=None, engine_records=None, operational=None):
+def preopen_protected_readiness_nodes(run, stopped, action_deadline_ns, preopen_seconds=READINESS_PREOPEN_SECONDS, preopen_deadline_ns=None, engine_records=None, operational=None, tail_seconds=6300):
     """Reopen owned nodes; the amendment starts each ready node's engine."""
     if preopen_deadline_ns is None:
         need(preopen_seconds in (450,600,850), 'S08_PROTECTED_FIXED_PREOPEN_BUDGET')
         deadline = min(action_deadline_ns,time.monotonic_ns()+preopen_seconds*10**9)
     else:
+        need(tail_seconds==6300 or (tail_seconds==3600 and operational is not None
+             and OPERATIONAL_RUN_ORDINAL==11 and OPERATIONAL_TAIL_ONLY), 'S08_HANDOVER_PREOPEN_SELECTED_TAIL_RESERVE')
         need(((operational is not None and operational_extension_height_bounds(operational)==operational_selected_bounds())
               or (not operational_selected() and protected_handover_time_selected())) and preopen_seconds == READINESS_PREOPEN_SECONDS
              and type(preopen_deadline_ns) is int and time.monotonic_ns() < preopen_deadline_ns
-             and preopen_deadline_ns <= action_deadline_ns-(6300+300)*10**9
+             and preopen_deadline_ns <= action_deadline_ns-(tail_seconds+300)*10**9
              and preopen_deadline_ns <= time.monotonic_ns()+1800*10**9,
              'S08_HANDOVER_PREOPEN_DERIVED_ABSOLUTE_RESERVE')
         deadline=preopen_deadline_ns
@@ -7751,12 +7827,14 @@ class Journey(native.Journey):
                 maximum_handovers=14,maximum_native_height=6144,monitor_maximum_height=6143,validators=capacity,
                 scope='CURRENT_WRITER_STATUS_BEFORE_PROVIDERS_AND_ORIGINAL_COMMAND',financial_authority=False))
 
-    def execute_operational(self,retry_probe=False,retry_sdk=False):
+    def execute_operational(self,retry_probe=False,retry_sdk=False,resume_transfer_startup=False):
         need(getattr(self,'operational_extension',None) is not None
-             and not (retry_sdk and retry_probe)
-             and ((retry_sdk and _TAIL_SDK_PIN is not None and not os.path.lexists(ROOT/TAIL_SDK_USED))
+             and sum((retry_sdk,retry_probe,resume_transfer_startup))<=1
+             and ((resume_transfer_startup and _TRANSFER_STARTUP_PIN is not None and not os.path.lexists(ROOT/TRANSFER_STARTUP_USED))
+                  or (retry_sdk and _TAIL_SDK_PIN is not None and not os.path.lexists(ROOT/TAIL_SDK_USED))
                   or (retry_probe is True if _OPERATIONAL_PROBE_PIN is not None else not retry_probe and not retry_sdk and not os.path.lexists(ROOT/OPERATIONAL_CLOCK))),
              'S08_OPERATIONAL_ONE_EXPLICIT_EXECUTION')
+        if resume_transfer_startup:original_transfer_startup_correction(_TRANSFER_STARTUP_PIN)
         receipt_name=TAIL_SDK_STOPPED if retry_sdk else (OPERATIONAL_PROBE_STOPPED if retry_probe else OPERATIONAL_STOPPED)
         stopped=operational_stopped(receipt_name)
         # Static permit DATA supplies prospective height room before any clock
@@ -7766,11 +7844,13 @@ class Journey(native.Journey):
         need(read(ROOT/receipt_name)['checkpoint_height']+((self.operational_tail_seconds(False) if OPERATIONAL_TAIL_ONLY else 6300)+11)//12<self.native_height_bounds()[1]
              and time.time()+seconds<horizon,'S08_OPERATIONAL_PROSPECTIVE_SERVICE_AND_HEIGHT_HEADROOM')
         profile_started=time.monotonic()
-        if not retry_probe and not retry_sdk:phase(self.capture,self.roles,'validate-profile')
+        if not retry_probe and not retry_sdk and not resume_transfer_startup:phase(self.capture,self.roles,'validate-profile')
         profile_seconds=time.monotonic()-profile_started
         prepared_profile=None
         prepared_profile_seconds=0
-        if OPERATIONAL_RUN_ORDINAL==11:
+        if resume_transfer_startup:
+            prepared_profile=read(ROOT/'s08-original-transfer-offline-profile-r14.json')
+        elif OPERATIONAL_RUN_ORDINAL==11:
             # Profile preparation is offline. Finish it before the single new
             # clock starts immediately ahead of the first live clock service.
             handoff_started=time.monotonic()
@@ -7781,10 +7861,15 @@ class Journey(native.Journey):
         offline=read(ROOT/'offline-validation.json')
         need(offline['status']=='PASS' and offline['clocks_started'] is False and offline['native_services_started'] is False
              and offline['actual_epoch_blocks']==5,'S08_OPERATIONAL_OFFLINE_PROFILE_BEFORE_CLOCK')
-        clock=read(ROOT/OPERATIONAL_CLOCK) if retry_probe or retry_sdk else start_operational_clock(self.operational_selection)
+        clock=read(ROOT/OPERATIONAL_CLOCK) if retry_probe or retry_sdk or resume_transfer_startup else start_operational_clock(self.operational_selection)
         self.total_deadline_ns,self.capture.deadline_ns=validate_operational_clock(clock)
         self.recovery_deadline_ns=self.capture.deadline_ns
         self.require_operational_headroom(startup=True)
+        if resume_transfer_startup:
+            persist_c1_record(ROOT/TRANSFER_STARTUP_USED,dict(schema='cec-swaps-s08-original-transfer-startup-correction-used-v1',
+                correction_sha256=_TRANSFER_STARTUP_PIN['sha256_hex'],clock_sha256=sha(ROOT/OPERATIONAL_CLOCK),
+                selection_sha256=sha(ROOT/OPERATIONAL_SELECTION),used_monotonic_ns=time.monotonic_ns(),
+                action_deadline_monotonic_ns=clock['action_deadline_monotonic_ns'],deadline_monotonic_ns=clock['deadline_monotonic_ns']))
         if OPERATIONAL_TAIL_ONLY and (ROOT/'journey-completion.json').exists():
             with operational_environment_scope():self.verify_final()
             return
@@ -7820,11 +7905,14 @@ class Journey(native.Journey):
                     self.clock(resume=True)
                     handoff_seconds=prepared_profile_seconds if prepared_profile is not None else time.monotonic()-handoff_started
                     cold_started=time.monotonic()
-                    preopen_deadline,adoption_deadline=protected_handover_preopen_deadlines(self.capture.deadline_ns)
+                    tail_seconds=3600 if OPERATIONAL_RUN_ORDINAL==11 else 6300
+                    if OPERATIONAL_RUN_ORDINAL==11:
+                        need(self.operational_tail_seconds(False)==tail_seconds,'S08_TRANSFER_ORIGINAL_REMAINING_TAIL_RESERVE')
+                    preopen_deadline,adoption_deadline=protected_handover_preopen_deadlines(self.capture.deadline_ns,tail_seconds=tail_seconds)
                     engines=[]
                     try:
                         nodes=preopen_protected_readiness_nodes(self.run,stopped,self.capture.deadline_ns,
-                            preopen_deadline_ns=preopen_deadline,engine_records=engines,operational=self.operational_extension)
+                            preopen_deadline_ns=preopen_deadline,engine_records=engines,operational=self.operational_extension,tail_seconds=tail_seconds)
                         self.lifecycle('s08-operational-startup-adopt','start',deadline_ns=adoption_deadline)
                         require_protected_readiness_adoption(self.run,stopped,nodes,expected_engines=engines)
                         cold_seconds=time.monotonic()-cold_started
@@ -7836,7 +7924,7 @@ class Journey(native.Journey):
                             artifact_setup_seconds=self.operational_artifact_setup_seconds,claim_phase_started=False))
                         raise
                     timings=dict(cold_start_target_seconds=60,cold_start_target_met=cold_seconds<60,native_preopen_and_adoption_seconds=cold_seconds,fresh_profile_handoff_seconds=handoff_seconds,
-                        offline_sdk_profile_seconds=profile_seconds,offline_sdk_profile_reused=retry_probe or retry_sdk,
+                        offline_sdk_profile_seconds=profile_seconds,offline_sdk_profile_reused=retry_probe or retry_sdk or resume_transfer_startup,
                         artifact_setup_seconds=self.operational_artifact_setup_seconds)
                     self.require_operational_node_activation()
                     probe=OperationalPerformanceProbe(self,nodes+engines,timings)
@@ -8403,13 +8491,14 @@ class Journey(native.Journey):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('action',choices=('retry-operational-tail','prepare-operational-tail','resume-operational-tail','prepare-further-operational-extension','resume-further-operational-extension','retry-operational-probe','prepare-operational-extension','resume-operational-extension','prepare-protected-claim-handover-time-startup','resume-protected-claim-handover-time-startup','prepare-protected-claim-handover-time','resume-protected-claim-handover-time','prepare-protected-claim-handover','resume-protected-claim-handover','prepare-protected-claim-release-execution','resume-protected-claim-release-execution','prepare-protected-claim-release','resume-protected-claim-release','retry-protected-readiness-startup','prepare-protected-claim-readiness','resume-protected-claim-readiness','prepare-protected-claim','resume-protected-claim','prepare-retained-completion-execution-correction','retry-retained-completion','prepare-retained-completion','resume-retained-completion','prepare-unit4-postproof','resume-unit4-postproof','prepare-unit4-completion-allowance','resume-unit4-completion-allowance','prepare-unit4-execution-correction','retry-unit4-continuation','prepare-unit4-continuation','resume-unit4-continuation','prepare-unit3-amendment','correct-unit3-amendment','resume-unit3-amendment','retry-unit3-amendment','prepare-unit2-query','reconcile-unit2-query','prepare-startup-reissue-execution-correction','prepare-startup-reissue','resume-startup-reissue','retry-startup-reissue','prepare-c2r-query','reconcile-c2r','prepare-c2r-execution-correction','prepare-c2r','resume-c2r','retry-c2r','prepare-c2-execution-correction','prepare-c2','resume-c2','retry-c2','prepare-c1-preproof-correction','prepare-c1-authority-correction','prepare-c1-execution-correction','prepare-c1','resume-c1','retry-c1','plan','core-preflight','prepare','correct-preterms','resume-preterms','correct-bob-route','resume-bob-route','correct-core-launch','resume-core-launch','correct-core-executor','resume-core-executor','correct-funded-monitor','resume-funded-monitor','correct-funded-profile','resume-funded-profile','correct-postimport','resume-postimport','correct-postactivation','resume-postactivation','correct-postactivation-startup','resume-postactivation-startup','run'))
+    parser.add_argument('action',choices=('retry-original-transfer-preopen','retry-operational-tail','prepare-operational-tail','resume-operational-tail','prepare-further-operational-extension','resume-further-operational-extension','retry-operational-probe','prepare-operational-extension','resume-operational-extension','prepare-protected-claim-handover-time-startup','resume-protected-claim-handover-time-startup','prepare-protected-claim-handover-time','resume-protected-claim-handover-time','prepare-protected-claim-handover','resume-protected-claim-handover','prepare-protected-claim-release-execution','resume-protected-claim-release-execution','prepare-protected-claim-release','resume-protected-claim-release','retry-protected-readiness-startup','prepare-protected-claim-readiness','resume-protected-claim-readiness','prepare-protected-claim','resume-protected-claim','prepare-retained-completion-execution-correction','retry-retained-completion','prepare-retained-completion','resume-retained-completion','prepare-unit4-postproof','resume-unit4-postproof','prepare-unit4-completion-allowance','resume-unit4-completion-allowance','prepare-unit4-execution-correction','retry-unit4-continuation','prepare-unit4-continuation','resume-unit4-continuation','prepare-unit3-amendment','correct-unit3-amendment','resume-unit3-amendment','retry-unit3-amendment','prepare-unit2-query','reconcile-unit2-query','prepare-startup-reissue-execution-correction','prepare-startup-reissue','resume-startup-reissue','retry-startup-reissue','prepare-c2r-query','reconcile-c2r','prepare-c2r-execution-correction','prepare-c2r','resume-c2r','retry-c2r','prepare-c2-execution-correction','prepare-c2','resume-c2','retry-c2','prepare-c1-preproof-correction','prepare-c1-authority-correction','prepare-c1-execution-correction','prepare-c1','resume-c1','retry-c1','plan','core-preflight','prepare','correct-preterms','resume-preterms','correct-bob-route','resume-bob-route','correct-core-launch','resume-core-launch','correct-core-executor','resume-core-executor','correct-funded-monitor','resume-funded-monitor','correct-funded-profile','resume-funded-profile','correct-postimport','resume-postimport','correct-postactivation','resume-postactivation','correct-postactivation-startup','resume-postactivation-startup','run'))
     parser.add_argument('--root',type=Path,required=True)
     parser.add_argument('--roles',type=Path)
     parser.add_argument('--plan',type=Path)
     parser.add_argument('--engine-guard-candidate',type=Path)
     parser.add_argument('--controller-sha256')
     parser.add_argument('--probe-correction-sha256')
+    parser.add_argument('--startup-correction-sha256')
     parser.add_argument('--sdk-correction-sha256')
     parser.add_argument('--sdk-correction-revision',type=int,choices=(1,2),default=1)
     parser.add_argument('--run-ordinal',type=int)
@@ -8417,9 +8506,12 @@ def main():
     need((args.controller_sha256 is not None) == (args.action == 'retry-protected-readiness-startup'), 'S08_READINESS_STARTUP_EXPLICIT_CONTROLLER_SHA')
     need(args.root == ROOT and not ROOT.is_symlink(),'S08_EXACT_ROOT')
     base.ROOT = ROOT
-    need((args.run_ordinal is not None)==(args.action in ('retry-operational-tail','prepare-operational-tail','resume-operational-tail','prepare-further-operational-extension','resume-further-operational-extension')),'S08_FURTHER_EXPLICIT_SLOT_ARGUMENT')
+    need((args.run_ordinal is not None)==(args.action in ('retry-original-transfer-preopen','retry-operational-tail','prepare-operational-tail','resume-operational-tail','prepare-further-operational-extension','resume-further-operational-extension')),'S08_FURTHER_EXPLICIT_SLOT_ARGUMENT')
     if args.run_ordinal is not None:select_further_operational_run(args.run_ordinal)
-    if args.action in ('retry-operational-tail','prepare-operational-tail','resume-operational-tail'):select_operational_tail()
+    if args.action in ('retry-original-transfer-preopen','retry-operational-tail','prepare-operational-tail','resume-operational-tail'):select_operational_tail()
+    need((args.startup_correction_sha256 is not None)==(args.action=='retry-original-transfer-preopen'),'S08_TRANSFER_STARTUP_EXPLICIT_CORRECTION_PIN')
+    if args.action=='retry-original-transfer-preopen':
+        original_transfer_startup_correction(dict(path=str(ROOT/TRANSFER_STARTUP_CORRECTION),sha256_hex=args.startup_correction_sha256))
     need((args.sdk_correction_sha256 is not None)==(args.action=='retry-operational-tail'),'S08_TAIL_SDK_EXPLICIT_CORRECTION_PIN')
     if args.action=='retry-operational-tail':
         select_tail_sdk_revision(args.sdk_correction_revision)
@@ -8443,11 +8535,11 @@ def main():
     elif args.action in ('prepare-operational-tail','prepare-operational-extension','prepare-further-operational-extension'):
         need(args.roles is not None and args.roles.is_file() and args.plan is None and args.engine_guard_candidate is None,'S08_OPERATIONAL_OFFLINE_INPUTS')
         prepare_operational_extension(args.roles)
-    elif args.action in ('retry-operational-tail','resume-operational-tail','resume-operational-extension','resume-further-operational-extension','retry-operational-probe'):
+    elif args.action in ('retry-original-transfer-preopen','retry-operational-tail','resume-operational-tail','resume-operational-extension','resume-further-operational-extension','retry-operational-probe'):
         need(args.roles is None and args.plan is None and args.engine_guard_candidate is None,'S08_OPERATIONAL_FROZEN_EXECUTION')
         setup_started=time.monotonic();value=Journey(operational=True)
         value.operational_artifact_setup_seconds=time.monotonic()-setup_started
-        value.execute_operational(retry_probe=args.action=='retry-operational-probe',retry_sdk=args.action=='retry-operational-tail')
+        value.execute_operational(retry_probe=args.action=='retry-operational-probe',retry_sdk=args.action=='retry-operational-tail',resume_transfer_startup=args.action=='retry-original-transfer-preopen')
     elif args.action == 'prepare-protected-claim-handover-time-startup':
         need(args.roles is not None and args.roles.is_file() and args.plan is None and args.engine_guard_candidate is None,'S08_HANDOVER_TIME_STARTUP_OFFLINE_ROLES')
         publish_protected_claim(args.roles,handover=True,handover_time=True,handover_time_startup=True)

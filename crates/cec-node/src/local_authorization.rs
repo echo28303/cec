@@ -338,6 +338,22 @@ fn check_pin(pin: &ExtensionPin, maximum: u64) -> Result<Vec<u8>> {
     }
     Ok(raw)
 }
+fn operational_master_evidence(
+    root: &Path,
+    ordinal: u8,
+    master_authorization_sha256: cec_core::Id,
+) -> Result<ExtensionPin> {
+    let file = match ordinal {
+        5 => "s08-five-additional-runs-owner-decision.json",
+        6..=10 => "s08-five-further-runs-owner-decision.json",
+        11 => cec_core::pndr_swaps_s08_extension::CONTACT_MASTER_FILE,
+        _ => return Err(Code::WrongNetwork),
+    };
+    Ok(ExtensionPin {
+        path: root.join(file),
+        sha256_hex: hex::encode(master_authorization_sha256),
+    })
+}
 /// Pure checked DATA attachment. No journal activation or live authority here.
 pub(crate) fn attach_selected_extension(
     config: &Config,
@@ -523,12 +539,6 @@ pub(crate) fn operational_launch(
             sha256_hex: hex::encode(original.consumed_pin_sha256),
         },
     ];
-    if paths.ordinal == 11 {
-        evidence.push(ExtensionPin {
-            path: root.join(cec_core::pndr_swaps_s08_extension::CONTACT_MASTER_FILE),
-            sha256_hex: cec_core::pndr_swaps_s08_extension::CONTACT_MASTER_SHA256.to_owned(),
-        });
-    }
     if matches!(paths.ordinal, 10 | 11) {
         let build: ExtensionPin =
             serde_json::from_value(roles["_build_metadata"]["native_observer_build"].clone())
@@ -578,14 +588,7 @@ pub(crate) fn operational_launch(
         .ok_or(Code::WrongNetwork)?;
     cec_api::id(time_decision)?;
     evidence.extend([
-        ExtensionPin {
-            path: root.join(if paths.ordinal >= 6 {
-                "s08-five-further-runs-owner-decision.json"
-            } else {
-                "s08-five-additional-runs-owner-decision.json"
-            }),
-            sha256_hex: hex::encode(lease.master_authorization_sha256),
-        },
+        operational_master_evidence(&root, paths.ordinal, lease.master_authorization_sha256)?,
         ExtensionPin {
             path: prior_path,
             sha256_hex: old_clock_sha,
@@ -620,6 +623,58 @@ pub(crate) fn operational_launch(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn operational_master_evidence_checks_contact_file_and_keeps_historical_masters() {
+        let root = std::env::temp_dir().join(format!(
+            "cec-s08-master-pin-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir(&root).unwrap();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+        // Opaque file DATA tests the production evidence-path/hash join only.
+        let files = [
+            (
+                "s08-five-additional-runs-owner-decision.json",
+                b"additional".as_slice(),
+            ),
+            (
+                "s08-five-further-runs-owner-decision.json",
+                b"further".as_slice(),
+            ),
+            (
+                cec_core::pndr_swaps_s08_extension::CONTACT_MASTER_FILE,
+                b"contact".as_slice(),
+            ),
+        ];
+        for (file, raw) in files {
+            let path = root.join(file);
+            fs::write(&path, raw).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        for ordinal in 5..=11 {
+            let raw = if ordinal == 11 {
+                b"contact".as_slice()
+            } else if ordinal >= 6 {
+                b"further".as_slice()
+            } else {
+                b"additional".as_slice()
+            };
+            let pin =
+                operational_master_evidence(&root, ordinal, Sha256::digest(raw).into()).unwrap();
+            assert_eq!(check_pin(&pin, 128).unwrap(), raw);
+        }
+        let crossed =
+            operational_master_evidence(&root, 11, Sha256::digest(b"further").into()).unwrap();
+        assert_eq!(check_pin(&crossed, 128), Err(Code::WrongNetwork));
+        for ordinal in [4, 12] {
+            assert!(operational_master_evidence(&root, ordinal, [1; 32]).is_err());
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
     #[test]
     fn operational_extension_file_pin_refuses_missing_changed_and_writable_metadata() {
         use std::os::unix::fs::{PermissionsExt, symlink};
