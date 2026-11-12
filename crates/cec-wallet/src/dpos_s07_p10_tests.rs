@@ -43,17 +43,32 @@ pub(super) fn copy_public(source: &Path, destination: &Path, tip: u64) {
 #[test]
 #[ignore = "P10 exact fresh-history observation continuation; zero new owner proofs/signatures/writers"]
 fn retained_p10_public_completion() {
+    run_retained_public_completion(false);
+}
+
+/// Reconcile a completed fresh B05/P10 financial path after a public collector
+/// failure. This path never opens the source owner, writers, keys or signer.
+pub(super) fn run_retained_public_completion(current: bool) {
     use cec_core::{
         certificate::{Receipt, ReceiptProfile},
         wire::Reader,
     };
     let started = Instant::now();
     let parent = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../.local/s07-p10")
+        .join(if current {
+            "../../.local/dpos-b05/offline-timing"
+        } else {
+            "../../.local/s07-p10"
+        })
         .canonicalize()
         .unwrap();
     let source = std::path::PathBuf::from(
-        std::env::var("CEC_S07_P10_OBSERVE_SOURCE").expect("exact new P10 source required"),
+        std::env::var(if current {
+            "CEC_B05_OBSERVE_SOURCE"
+        } else {
+            "CEC_S07_P10_OBSERVE_SOURCE"
+        })
+        .expect("exact fresh financial source required"),
     )
     .canonicalize()
     .unwrap();
@@ -156,6 +171,7 @@ fn retained_p10_public_completion() {
     let reference = row.verdict.reference_height;
     assert_eq!(reference, 3);
     let config = state.config();
+    assert_eq!(config.authority_continuity(), current);
     assert_eq!(state.funded_fee_atoms(), 0);
     assert_eq!(core.ledger.fees(), 0);
     let funded: u128 = (1..=r)
@@ -165,7 +181,11 @@ fn retained_p10_public_completion() {
     assert_eq!(core.ledger.issued() - core.initial.issued(), funded);
     core.conservation();
     let report = json!({"scope":"genuine offline financial/evidence integration; public-only completion after collector failure",
-        "reused_financial_prefix":"joined-01.log completed R/retry/payout/confirmation and H12; whole initial test remains FAIL",
+        "reused_financial_prefix":if current {
+            "selected fresh B05 source completed R/retry/payout/confirmation and H12; original failed invocation remains FAIL"
+        } else {
+            "joined-01.log completed R/retry/payout/confirmation and H12; whole initial test remains FAIL"
+        },
         "new_owner_proofs":0,"new_signatures":0,"new_writers":0,"profile":hex::encode(config.local_profile),
         "reference_height":reference,"reference_seconds":row.verdict.reference_seconds,"reference_nanos":row.verdict.reference_nanos,
         "cec_deadline_seconds":row.verdict.reference_seconds+config.evidence_seconds,"materialized":materialized,
@@ -193,8 +213,18 @@ fn retained_p10_public_completion() {
 #[test]
 #[ignore = "P10 fresh genuine signed evidence/owner/writer integration; primary owns execution"]
 fn genuine_first_late_evidence_and_mature_redeem() {
+    run_first_late_evidence_and_mature_redeem(false);
+}
+
+/// Reuse the owner/proof/accounting construction, not a retained instance.
+/// B05 selects current authority continuity and the real ABCI writer callback.
+pub(super) fn run_first_late_evidence_and_mature_redeem(current: bool) {
     let started = Instant::now();
-    let parent = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.local/s07-p10");
+    let parent = Path::new(env!("CARGO_MANIFEST_DIR")).join(if current {
+        "../../.local/dpos-b05/offline-timing"
+    } else {
+        "../../.local/s07-p10"
+    });
     assert!(parent.is_dir(), "explicit P10 execution directory required");
     let mut nonce = [0; 16];
     rand_core::OsRng.fill_bytes(&mut nonce);
@@ -213,12 +243,23 @@ fn genuine_first_late_evidence_and_mature_redeem() {
     }
     let [owner_secret, unused_liquid_owner, operator] =
         seeds.map(|s| crate::nam_spending_secret(&s).unwrap());
-    let mut core = Core::new_s07_p3(&root, owner_secret, unused_liquid_owner, operator);
+    let mut core = if current {
+        Core::new_b05(&root, owner_secret, unused_liquid_owner, operator)
+    } else {
+        Core::new_s07_p3(&root, owner_secret, unused_liquid_owner, operator)
+    };
     let initial = core.initial.clone();
     let source = core.own_pool;
     let mut store = fresh(&root.join("owner"), &initial, seeds[0]);
     let config = initial.staking().unwrap().config();
-    assert_eq!(config.local_profile, cec_ledger::staking::s07_profile());
+    assert_eq!(
+        config.local_profile,
+        if current {
+            cec_ledger::staking::authority_continuity_profile()
+        } else {
+            cec_ledger::staking::s07_profile()
+        }
+    );
     assert_eq!(
         (
             config.epoch_blocks(),
@@ -414,7 +455,7 @@ fn genuine_first_late_evidence_and_mature_redeem() {
             assert!(before.staking().unwrap().serious_events().is_empty());
             joined = core.apply_signed_retained_at(
                 candidate,
-                u64::try_from(time.seconds).unwrap() + 1,
+                u64::try_from(time.seconds).unwrap() + if current { 12 } else { 1 },
                 time.nanos,
                 native_hash,
                 true,
@@ -541,6 +582,11 @@ fn genuine_first_late_evidence_and_mature_redeem() {
         "stage_interruption_height":r,"exact_same_writer_retry":true,"independent_replay_height":r,
         "accounting_at_R":r_accounting,"redeem_transaction":hex::encode(redeem_tx),
         "elapsed_ms":started.elapsed().as_millis()});
+    let mut report = report;
+    report["authority_continuity"] = json!(current);
+    report["real_finalize_commit"] = json!(current);
+    report["scripted_component_time_jump"] = json!(true);
+    report["ordinary_block_interval_ms"] = json!(if current { 12000 } else { 1000 });
     fs::write(
         root.join("financial-result.json"),
         serde_json::to_vec_pretty(&report).unwrap(),
@@ -620,7 +666,12 @@ fn finish_public_history(
         },
         descriptor: cec_ledger::descriptor_digest(initial.descriptor().bytes()),
     };
-    let independent_genesis = ApplicationGenesis::load_s07_component(
+    let load = if initial.descriptor().dpos_authority_continuity() {
+        ApplicationGenesis::load_authority_continuity_component
+    } else {
+        ApplicationGenesis::load_s07_component
+    };
+    let independent_genesis = load(
         &helper,
         &independent.join("engine-genesis.json"),
         &independent.join("blocks"),
@@ -695,7 +746,7 @@ fn finish_public_history(
     // Exported rosters are reconstructed from signed updates and can be absent;
     // the canonical offense/reference block is an actual required dependency.
     fs::remove_file(broken.join(format!("blocks/block-{reference}.json"))).unwrap();
-    let broken_genesis = ApplicationGenesis::load_s07_component(
+    let broken_genesis = load(
         &helper,
         &broken.join("engine-genesis.json"),
         &broken.join("blocks"),

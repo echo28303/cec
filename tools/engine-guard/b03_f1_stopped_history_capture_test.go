@@ -1,6 +1,6 @@
 package main
 
-// One authorized F1 public-native closure reader. This file is test-role only;
+// Exact authorized F1/F2 public-native closure reader. This file is test-role only;
 // it never opens an identity, FilePV, signing journal, wallet, or CEC writer.
 import (
 	"bytes"
@@ -27,7 +27,24 @@ import (
 )
 
 const b03F1NativeRoot = "/media/echo/WD4TB1/privacy_coin/cec_subagents/nam-dpos-main-integration-source/.local/dpos-b03-f1/native-01"
+const b03F2NativeRoot = "/media/echo/WD4TB1/privacy_coin/cec_subagents/nam-dpos-main-integration-source/.local/dpos-b03-f2/native-01"
+const b05CaptureNativeRoot = "/media/echo/WD4TB1/privacy_coin/cec_subagents/nam-dpos-main-integration-source/.local/dpos-b05/native-01"
 const b03F1Height = int64(128)
+
+func b03FollowupCaptureSchemas(root string) (string, string) {
+	switch root {
+	case b03F1NativeRoot:
+		return "cec-b03-f1-stopped-public-history-job-v1", "cec-b03-f1-stopped-public-history-capture-v1"
+	case b05OfflineExportRoot:
+		return "cec-b05-offline-export-job-v1", "cec-b05-offline-export-capture-v1"
+	case b05CaptureNativeRoot:
+		return "cec-b05-stopped-public-history-job-v1", "cec-b05-stopped-public-history-capture-v1"
+	case b03F2NativeRoot:
+		return "cec-b03-f2-stopped-public-history-job-v1", "cec-b03-f2-stopped-public-history-capture-v1"
+	default:
+		return "", ""
+	}
+}
 
 type b03F1CaptureSlot struct {
 	Index           int    `json:"index"`
@@ -70,11 +87,15 @@ type b03F1CaptureResult struct {
 }
 
 func b03F1CaptureJobShape(j b03F1CaptureJob) error {
-	if j.Schema != "cec-b03-f1-stopped-public-history-job-v1" || j.Run != b03F1NativeRoot || !lowerHex(j.RunID, 16) || !lowerHex(j.ConfigHash, 32) || !lowerHex(j.Genesis, 32) || !lowerHex(j.Image, 32) || j.ExpectedHeight < 1 || j.ExpectedHeight > b03F1Height || len(j.Slots) < 1 || len(j.Slots) > 5 || filepath.Dir(j.Output) != filepath.Join(j.Run, "captures") || filepath.Base(j.Output) == "." {
+	jobSchema, _ := b03FollowupCaptureSchemas(j.Run)
+	if jobSchema == "" || j.Schema != jobSchema || !lowerHex(j.RunID, 16) || !lowerHex(j.ConfigHash, 32) || !lowerHex(j.Genesis, 32) || !lowerHex(j.Image, 32) || j.ExpectedHeight < 1 || j.ExpectedHeight > b03F1Height || len(j.Slots) < 1 || len(j.Slots) > 5 || filepath.Dir(j.Output) != filepath.Join(j.Run, "captures") || filepath.Base(j.Output) == "." {
 		return errors.New("B03_F1_CAPTURE_JOB_BINDING")
 	}
 	seen := map[int]bool{}
 	for _, s := range j.Slots {
+		if (j.Run == b05CaptureNativeRoot || j.Run == b05OfflineExportRoot) && s.Index > 4 {
+			return errors.New("B05_CAPTURE_SLOT_BINDING")
+		}
 		if s.Index < 0 || s.Index > 5 || seen[s.Index] || !lowerHex(s.PublicKey, 32) || !lowerHex(s.NativeConfig, 32) || !lowerHex(s.ExpectedAppHash, 32) || s.ExpectedHeight != j.ExpectedHeight {
 			return errors.New("B03_F1_CAPTURE_SLOT_BINDING")
 		}
@@ -199,7 +220,11 @@ func b03F1Capture(j b03F1CaptureJob) (result *b03F1CaptureResult, err error) {
 			PublicKey string `json:"public_key_hex"`
 		} `json:"nodes"`
 	}
-	if e != nil || json.Unmarshal(networkRaw, &network) != nil || network.RunID != j.RunID || len(network.Nodes) != 6 {
+	nodes := 6
+	if j.Run == b05CaptureNativeRoot || j.Run == b05OfflineExportRoot {
+		nodes = 5
+	}
+	if e != nil || json.Unmarshal(networkRaw, &network) != nil || network.RunID != j.RunID || len(network.Nodes) != nodes {
 		return nil, errors.New("B03_F1_CAPTURE_NETWORK_METADATA")
 	}
 	opened := []*s12CaptureStore{}
@@ -216,7 +241,8 @@ func b03F1Capture(j b03F1CaptureJob) (result *b03F1CaptureResult, err error) {
 			}
 		}
 	}()
-	result = &b03F1CaptureResult{Schema: "cec-b03-f1-stopped-public-history-capture-v1", Status: "VERIFIED_PUBLIC_NATIVE_CLOSURE_NOT_CEC_REPLAY", RunID: j.RunID, ConfigHash: j.ConfigHash, Genesis: j.Genesis, Image: j.Image, Height: j.ExpectedHeight, Unchanged: true, Scope: "Stopped public native history, weighted signatures and exact local heads. Tip commit is seen, not canonical; tip post-state and CEC authority require independent replay. No signing identity or private journal inspected."}
+	_, resultSchema := b03FollowupCaptureSchemas(j.Run)
+	result = &b03F1CaptureResult{Schema: resultSchema, Status: "VERIFIED_PUBLIC_NATIVE_CLOSURE_NOT_CEC_REPLAY", RunID: j.RunID, ConfigHash: j.ConfigHash, Genesis: j.Genesis, Image: j.Image, Height: j.ExpectedHeight, Unchanged: true, Scope: "Stopped public native history, weighted signatures and exact local heads. Tip commit is seen, not canonical; tip post-state and CEC authority require independent replay. No signing identity or private journal inspected."}
 	for _, slot := range j.Slots {
 		if network.Nodes[slot.Index].Index != slot.Index || network.Nodes[slot.Index].PublicKey != slot.PublicKey {
 			return nil, errors.New("B03_F1_CAPTURE_PUBLIC_SLOT_METADATA")
@@ -316,7 +342,7 @@ func b03F1Capture(j b03F1CaptureJob) (result *b03F1CaptureResult, err error) {
 func TestB03F1StoppedPublicCaptureFromJob(t *testing.T) {
 	path := os.Getenv("CEC_B03_F1_CAPTURE_JOB")
 	if path == "" {
-		t.Skip("no authorized F1 stopped capture job")
+		t.Skip("no authorized F1/F2 stopped capture job")
 	}
 	raw, e := readFile(path, true, maxPrivateFile)
 	var job b03F1CaptureJob
@@ -336,11 +362,54 @@ func TestB03F1StoppedPublicCaptureFromJob(t *testing.T) {
 		t.Fatal("B03_F1_CAPTURE_RESULT_SYNC")
 	}
 }
-func TestB03F1CaptureRejectsOtherRootsBeforeOpening(t *testing.T) {
-	for _, root := range []string{"/tmp/other", filepath.Dir(b03F1NativeRoot) + "/native-02", filepath.Clean(filepath.Join(b03F1NativeRoot, "../../dpos-b03/native-01"))} {
-		if b03F1CaptureJobShape(b03F1CaptureJob{Schema: "cec-b03-f1-stopped-public-history-job-v1", Run: root}) == nil {
-			t.Fatal("unapproved root accepted")
-		}
+func TestB03FollowupCaptureExactTaskBindings(t *testing.T) {
+	valid := func(root string) b03F1CaptureJob {
+		schema, _ := b03FollowupCaptureSchemas(root)
+		return b03F1CaptureJob{Schema: schema, Run: root,
+			RunID: fmt.Sprintf("%032x", 1), ConfigHash: fmt.Sprintf("%064x", 2),
+			Genesis: fmt.Sprintf("%064x", 3), Image: fmt.Sprintf("%064x", 4), ExpectedHeight: 1,
+			Output: filepath.Join(root, "captures", "fresh-data-only"),
+			Slots: []b03F1CaptureSlot{{Index: 0, PublicKey: fmt.Sprintf("%064x", 5),
+				NativeConfig: fmt.Sprintf("%064x", 6), ExpectedAppHash: fmt.Sprintf("%064x", 7), ExpectedHeight: 1}}}
+	}
+	for _, root := range []string{b03F1NativeRoot, b03F2NativeRoot} {
+		t.Run(filepath.Base(filepath.Dir(root)), func(t *testing.T) {
+			job := valid(root)
+			if err := b03F1CaptureJobShape(job); err != nil {
+				t.Fatal("authorized exact task refused", err)
+			}
+			_, resultSchema := b03FollowupCaptureSchemas(root)
+			expected := "cec-b03-f1-stopped-public-history-capture-v1"
+			if root == b03F2NativeRoot {
+				expected = "cec-b03-f2-stopped-public-history-capture-v1"
+			}
+			if resultSchema != expected {
+				t.Fatal("crossed result schema", resultSchema)
+			}
+			other := b03F1NativeRoot
+			if root == other {
+				other = b03F2NativeRoot
+			}
+			crossed := job
+			crossed.Schema, _ = b03FollowupCaptureSchemas(other)
+			if b03F1CaptureJobShape(crossed) == nil {
+				t.Fatal("crossed task/schema accepted")
+			}
+			malformed := job
+			malformed.Schema += "-unknown"
+			if b03F1CaptureJobShape(malformed) == nil {
+				t.Fatal("unknown schema accepted")
+			}
+			for _, candidate := range []string{"/tmp/other", filepath.Dir(root) + "/native-02",
+				root + "/.", filepath.Clean(filepath.Join(root, "../../dpos-b03/native-01"))} {
+				refused := job
+				refused.Run = candidate
+				refused.Output = filepath.Join(candidate, "captures", "fresh-data-only")
+				if b03F1CaptureJobShape(refused) == nil {
+					t.Fatal("unapproved root accepted", candidate)
+				}
+			}
+		})
 	}
 }
 

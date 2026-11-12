@@ -151,16 +151,19 @@ impl Driver {
         serde_json::to_writer(&mut self.input, &request).unwrap();
         self.input.write_all(b"\n").unwrap();
         self.input.flush().unwrap();
+        let mut diagnostics = String::new();
         loop {
             let mut line = String::new();
             assert!(
                 self.output.read_line(&mut line).unwrap() > 0,
-                "fixture stopped"
+                "fixture stopped: {diagnostics}"
             );
             assert!(line.len() < 128 * 1024);
             if let Some(raw) = line.strip_prefix("S07:") {
                 return serde_json::from_str(raw).unwrap();
             }
+            assert!(diagnostics.len() + line.len() < 128 * 1024);
+            diagnostics.push_str(&line);
             self.diagnostics.write_all(line.as_bytes()).unwrap();
             self.diagnostics.flush().unwrap();
         }
@@ -232,10 +235,18 @@ impl PublicRpc {
                     .parse()
                     .unwrap();
                 assert!((1..=65).contains(&height));
-                let raw: Value = serde_json::from_slice(
-                    &fs::read(history.join(format!("{kind}-{height}.json"))).unwrap(),
-                )
-                .unwrap();
+                let raw: Value = match fs::read(history.join(format!("{kind}-{height}.json"))) {
+                    Ok(bytes) => serde_json::from_slice(&bytes).unwrap(),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                        // Negative history checks must reach the verifier's
+                        // refusal, without killing this public-only transport.
+                        let body = br#"{"jsonrpc":"2.0","id":-1,"error":{"code":-32603,"message":"fixture history unavailable"}}"#;
+                        write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).unwrap();
+                        socket.write_all(body).unwrap();
+                        continue;
+                    }
+                    Err(error) => panic!("fixture history read failed: {error}"),
+                };
                 let body =
                     serde_json::to_vec(&json!({"jsonrpc":"2.0","id":-1,"result":raw})).unwrap();
                 write!(socket,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",body.len()).unwrap();

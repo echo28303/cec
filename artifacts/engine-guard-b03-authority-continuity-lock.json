@@ -62,14 +62,14 @@
     "lifecycle_entry_test.go": "9908bd67cba0bb4a7a6fa929f1efb0526907106c7c7c4a316fd20e7d61894017",
     "rotation_custody_test.go": "c59652c7acfb121a6b33443f5af0ea87c6493ad790792c56695e8059ce7a1361",
     "authority_continuity_test.go": "2aa4033e877fce8d0d8b9f2dbeec87b95f7f72defc82f0ac436eac633538f7a3",
-    "b03_f1_stopped_history_capture_test.go": "e26f081c70339e49920431bd7cbfec2ea087c94bd4e4619fad96f85e49e7a1db"
+    "b03_f1_stopped_history_capture_test.go": "affadfe63b39d5215d4a8ca7cfa8f01d0adf1242ca925f13e199b786767ec2c5"
   },
   "test_dependency_sha256": {
     "tools/stopped-native-history/reader.go": "f7170681745fe15c66fdcb3f7b8a6022549235e7898e226538e841766e1a6629",
     "tools/stopped-native-history/encoding.go": "a35a013435ca12a1abe7c8714664a627fa6d4f6eeb43f626aca4d9f4aec8175d"
   },
   "binary_sha256": "17107d18b61ba87c96e05f244c18fa521e1f98f516c855f1414d390f3ec26a50",
-  "test_binary_sha256": "37fe9a1a23d923708d431882ddc8930b4cce4d9924ab58bb12a43ee59c15666e",
+  "test_binary_sha256": "921abe903f79346b93ddc1716d3843e5fe3137f91f42c6cbfeed735687379390",
   "capability": "cec-dpos-b03-authority-continuity-v1",
   "build_flags": [
     "-p",

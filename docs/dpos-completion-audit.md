@@ -3,6 +3,9 @@
 2026-11-11 UTC. Accepted post-S13-P1 cut: source `9f3a6971c6890e8e495aa4d5346de53eb16af6cb`;
 support `5925776d8eb3225c8bb32be779dbf155f3daa57d`, both `codex/dpos`.
 
+Current B05 progress: [partial implementation and retained stopped reconciliation](dpos-b05-evidence-clocks-terminal.md).
+B05 is not closed; **7 backend + 4 testnet** remain.
+
 DPoS has substantial working accounting, real ownership proofs, native financial
 and recovery journeys, signed offline current-policy integrations, guarded native
 signing/restart, bounded admission and stopped-history tools. **Backend development
@@ -664,3 +667,121 @@ B03/B02/B02-F1 evidence and A01 coverage remain unchanged. B03 stays
 **PARTIAL/BLOCKED; 8 backend + 4 testnet remain**. See the maintained
 [B03 note](dpos-b03-authority-continuity.md) and support B03/FOLLOWUP-01.md.
 No later backend outcome, S14, qualification, deployment or activation is selected.
+
+
+## 2026-11-12 — B03-F2 finalization and retained native boundary
+
+Signed-offline B03 H1/H2 inspector/FinalizeBlock/Commit, durable reopen and signed
+H2 authentication of S1 passed, including four altered-binding refusals. The one
+fresh F2 native case committed registration H1 on all four ordinary nodes, then
+stopped native engines orderly with exit zero. Its stopped exporter rejected the
+F2 root under its remaining F1-only test-worker binding; all nine groups were
+reaped. The exact source/test-controller correction and bounded stopped public
+observation do not renew the consumed case. Native member/successor, financial
+handover/reopen, once-only settlement and signed named-final replay remain
+NOT_RUN. Original reports/coverage/failures and B02/B02-F1 remain intact.
+B03 stays **PARTIAL/BLOCKED; 8 backend + 4 testnet remain**. See the
+[B03 note](dpos-b03-authority-continuity.md) and support B03/FOLLOWUP-02.md.
+No later backend outcome, S14, qualification, deployment or activation followed.
+
+## 2026-11-12 — B03-F3 retained H1 to H6
+
+The retained F2 instance passed four-writer H1 readiness, complete native private
+history/certificate joins and exact retained enrollment/bond handler admission.
+Its one new F3 window committed enrollment H2 and self-bond H3, reached H6 on all
+four applications and stopped all native engines with exit zero. The corrected
+inspector captured H6 using the original F2 schema. All ten actual process groups
+were reaped. The next stopped anchor rejected an RPC-backed verifier where exact
+history binding was required; no relaunch followed. A narrow stopped correction
+passed independent replay and four-writer H6 checkpoint/candidate agreement on
+that same capture. No original fee7 charge or settlement occurred; all four
+financial writers remain guarded with the original candidate and restrictions.
+
+Membership startup/E7/E8 signing, native withheld-report progress, full report/ACK
+release, pending-ACK reopen, successor/refusal and original once-only settlement/
+signed final replay remain NOT_RUN. F3 is consumed. Original SUMMARY, follow-ups,
+A01 coverage and unrelated retained instances remain unchanged. B03 remains
+**PARTIAL/BLOCKED; 8 backend + 4 testnet**. See [B03 guidance](dpos-b03-authority-continuity.md)
+and support [FOLLOWUP-03](https://github.com/echo28303/cec-support/blob/codex/dpos/reports/CEC-DPoS/B03/FOLLOWUP-03.md).
+No later outcome, S14, qualification, deployment or activation followed.
+
+## 2026-11-12 — B03-F4 genuine E7/H8 member, financial closeout blocked
+
+The same F2 instance completed real stopped H6 admission of the original unused
+v4 financial identity, three-report sealing with the fourth withheld, checked
+public-only native transfer and ordinary non-serving construction/binding. Its
+one F4 window began with five applications at H6. Necessary weighted E7 signing,
+exact private-intent/certificate join, signed H8 and native progress with the
+missing old report passed. All five native engines exited zero; all twelve
+live-attempt groups were reaped. Signed member replay agrees with all five named
+H7 checkpoints, separately from actual H8 and unfinished financial work.
+
+All four old reports were obtained. Writer0 durably installed the manifest but
+its reservation import refused before ACK because the existing S06/Swaps
+LearnReservation gate omitted B03. The narrow capability correction passed a
+real retained proof/certificate validation and refusal check without new financial
+effects; the affected normal node was rebuilt but not launched. The exact partial
+installation, all reports, original duty and private histories remain retained.
+No post-failure service or financial resumption occurred.
+
+Missing target ACK refusal/pending-writer reopen/full release, successor/refusal
+and once-only original fee7 settlement with named F/F+1 remain NOT_RUN. F4 is
+consumed; B03 remains **PARTIAL/BLOCKED, 8 backend + 4 testnet**. Original reports,
+coverage, B02/B02-F1, mains and concurrent work remain intact. See [B03 guidance](dpos-b03-authority-continuity.md)
+and support [FOLLOWUP-04](https://github.com/echo28303/cec-support/blob/codex/dpos/reports/CEC-DPoS/B03/FOLLOWUP-04.md).
+No later outcome, S14, qualification, deployment or activation followed.
+
+
+## 2026-11-12 — B03-F5 closes retained authority and obligation continuity
+
+**B03 PASS; 7 backend + 4 additional testnet outcomes remain.** Original audit
+coverage and prior FAIL/BLOCKED reports remain unchanged. This dated progress
+combines original B03/F1 component evidence, F2/F3 retained funding, F4 genuine
+E7/H8 membership/missing-report progress and F5 closeout of the SAME F2 instance.
+D02/D03 and the unsupported original-admin replacement limitation are unchanged.
+
+Before services F5 resumed the exact H8 installed manifest/import/ACK, proved
+missing-v4 ACK refusal, reopened SAME USED v4/exact ACK and released all four-old/
+five-target completion. The original rotation's nonmutating handlers passed.
+The single352.7503s service window authenticated R9/H10/E12, parentH11, necessary
+successor E12 signing and real H13, then settled the SAME original fee7 candidate
+once atF14 with signedF15 and natural typed old-key exclusion before fresh signing.
+Shared financial custody stayed exclusive; no identities, proofs or reserves were
+replaced. No second service campaign or monetary retry occurred.
+
+Original controller FAIL (production error-prefix mismatch) and first stopped
+replay FAIL (fee holding mistaken for cumulative funding) remain retained. Narrow
+collector corrections and affected independent review used saved evidence only.
+Corrected strict F14/F15 replay passed all five named checkpoints, exact original
+nullifiers/outputs, self-bond100000000, fee7 funded once, subsidy and full accounting.
+All five latest H15 writers are financially ready atE12. Forty-one focused Python
+checks passed; all46 actual groups/helpers were reaped. All1808 protected historical
+files, B02/B02-F1, mains and original coverage/reports remained intact.
+
+See [maintained B03 notes](dpos-b03-authority-continuity.md) and
+[FOLLOWUP-05](https://github.com/echo28303/cec-support/blob/codex/dpos/reports/CEC-DPoS/B03/FOLLOWUP-05.md).
+Stop before later backend outcomes, S14, qualification, deployment or activation.
+
+
+## 2026-11-12 — B05 current evidence, clock and terminal integration (partial)
+
+B03 and F1–F5 stay closed and unchanged. D02/D03 and PR01-H are unchanged; D04
+exceptional repair remains OPEN. B05 added current-format signed-offline callback,
+owner and terminal fixtures, a narrowly bound stopped exporter and one-use native
+controller. It reused existing verifier, reducer, writer, owner and guard code.
+No native service started and `.local/dpos-b05/native-use.json` does not exist.
+
+The original late/mature fixture failed before its first application Stage or
+owner operation because its config directory had mode0775 rather than0700. The
+source is corrected, but its ephemeral consensus secrets did not survive cleanup.
+No identity/proof was regenerated and no replacement fixture was started. This
+required pre-native case is BLOCKED. Separate timely/terminal original invocations
+reached real durable effects; their failed collector/reopen paths and stopped
+reconciliations are reported separately, without repeated financial operations.
+
+See the [maintained B05 note](dpos-b05-evidence-clocks-terminal.md) and support
+[B05 SUMMARY](https://github.com/echo28303/cec-support/blob/codex/dpos/reports/CEC-DPoS/B05/SUMMARY.md)
+for exact checks, retained accounting, failures and limitations. Full same-block
+timely-owner, mature first-late Redeem and native F/F+1 acceptance are incomplete.
+B05 remains **PARTIAL/BLOCKED; 7 backend + 4 additional testnet outcomes remain**.
+No B04/B06/other outcome, S14, qualification, main merge or activation followed.

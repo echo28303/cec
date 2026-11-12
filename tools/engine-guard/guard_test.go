@@ -43,9 +43,12 @@ func testDirectory(t *testing.T) string {
 	return p
 }
 func fixture(t *testing.T) launchOptions {
+	return fixtureWithCECContext(t, strings.Repeat("02", 32))
+}
+func fixtureWithCECContext(t *testing.T, context string) launchOptions {
 	t.Helper()
 	root := testDirectory(t)
-	o := launchOptions{Home: filepath.Join(root, "native"), GuardDirectory: filepath.Join(root, "guard"), RunID: strings.Repeat("01", 16), CECConfigHash: strings.Repeat("02", 32)}
+	o := launchOptions{Home: filepath.Join(root, "native"), GuardDirectory: filepath.Join(root, "guard"), RunID: strings.Repeat("01", 16), CECConfigHash: context}
 	id, err := provision(o.Home, o.GuardDirectory)
 	if err != nil {
 		t.Fatalf("provision: %v", err)

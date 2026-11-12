@@ -74,6 +74,15 @@ struct SignedState {
     helper: PathBuf,
     public_root: PathBuf,
     financial_height: u64,
+    current_application: Option<CurrentApplication>,
+}
+
+/// B05 uses the ordinary current application over the original writer, while
+/// the independent signed replay still owns its own verification boundary.
+struct CurrentApplication {
+    genesis: Arc<ApplicationGenesis>,
+    engine: PathBuf,
+    rpc: signed_fixture::PublicRpc,
 }
 
 /// Selects genuine scripted misconduct; it supplies no verified Rust authority.
@@ -120,6 +129,27 @@ fn extend_signed_history(
         deadline,
     )
     .unwrap()
+}
+
+fn context_from_answer(
+    height: u64,
+    seconds: u64,
+    nanos: u32,
+    answer: &serde_json::Value,
+) -> BlockContext {
+    BlockContext {
+        height,
+        time: Some(ConsensusTime {
+            seconds: i64::try_from(seconds).unwrap(),
+            nanos,
+        }),
+        engine_hash: Some(
+            hex::decode(answer["block_hash_hex"].as_str().unwrap())
+                .unwrap()
+                .try_into()
+                .unwrap(),
+        ),
+    }
 }
 
 fn public_page_name(relative: &str) -> bool {
@@ -295,6 +325,7 @@ enum AdminMode {
     Rotate,
     EmergencyRemove,
     RotationRemoval,
+    AuthorityContinuity,
 }
 pub(super) struct Core {
     pub ledger: Ledger,
@@ -595,6 +626,27 @@ impl Core {
             100_000_000,
         )
     }
+    /// Current B03 authority/history, independently funded P10 owner lineage.
+    /// No old instance, custody, or native campaign authority is reused.
+    pub fn new_b05(root: &Path, old: FieldBytes, later: FieldBytes, operator: FieldBytes) -> Self {
+        assert!(cfg!(feature = "local-fault-tests"));
+        assert!(old != later && old != operator && later != operator);
+        Self::new_mode_with_admin(
+            root,
+            old,
+            operator,
+            true,
+            true,
+            false,
+            true,
+            false,
+            false,
+            Some(later),
+            10_000_000,
+            100_000_000,
+            AdminMode::AuthorityContinuity,
+        )
+    }
     /// P4 isolates reward redistribution from a dominant removed source to
     /// small surviving pools. These are genuine genesis funding parameters.
     pub fn new_s07_p4(
@@ -801,6 +853,7 @@ impl Core {
         s07_self_bond: u64,
         admin: AdminMode,
     ) -> Self {
+        let authority_continuity = matches!(admin, AdminMode::AuthorityContinuity);
         let retirement = matches!(admin, AdminMode::Retire);
         let combined = matches!(admin, AdminMode::RotationRemoval);
         let rotation = matches!(admin, AdminMode::Rotate | AdminMode::RotationRemoval);
@@ -1149,10 +1202,10 @@ impl Core {
         let g = Genesis::authenticate(&bytes, &trust).unwrap();
         let roster = g.partition().pools().iter().filter(|p| p.selected).zip(&public).enumerate().map(|(i, (p, key))| serde_json::json!({ "cec_public_key_hex":hex::encode(key), "comet_public_key_hex":hex::encode(p.registration.consensus), "transport_peer_id":Keypair::ed25519_from_bytes([131 + i as u8; 32]).unwrap().public().to_peer_id().to_string() })).collect::<Vec<_>>();
         let descriptor = cj::encode(&serde_json::json!({
-            "schema_version":if combined {"cec-network-dpos-s08-rotation-removal-core-v1"} else if emergency_removal {"cec-network-dpos-s08-emergency-removal-core-v1"} else if rotation {"cec-network-dpos-s08-rotation-core-v1"} else if retirement {"cec-network-dpos-s08-retirement-core-v1"} else if s07.is_some() {"cec-network-dpos-s07-core-v1"} else if entry {"cec-network-dpos-s06-entry-core-v1"} else {"cec-network-dpos-s05-p8-core-v1"}, "genesis_artifact":hex::encode(trust.artifact), "profile_id":hex::encode(artifacts.identity()), "roster":roster,
+            "schema_version":if authority_continuity {"cec-network-dpos-b03-authority-continuity-local-v1"} else if combined {"cec-network-dpos-s08-rotation-removal-core-v1"} else if emergency_removal {"cec-network-dpos-s08-emergency-removal-core-v1"} else if rotation {"cec-network-dpos-s08-rotation-core-v1"} else if retirement {"cec-network-dpos-s08-retirement-core-v1"} else if s07.is_some() {"cec-network-dpos-s07-core-v1"} else if entry {"cec-network-dpos-s06-entry-core-v1"} else {"cec-network-dpos-s05-p8-core-v1"}, "genesis_artifact":hex::encode(trust.artifact), "profile_id":hex::encode(artifacts.identity()), "roster":roster,
             "consensus_limits":{"max_transaction_bytes":cec_nam::operation::MAX_CANDIDATE,"max_frame_bytes":131072,"max_checkpoint_bytes":1048576,"max_checkpoint_transactions":64},
             "resource_policy":{"weights":[1,1,1,1,1,1,1],"max_public_bytes":policy.max_public_bytes,"max_work":policy.max_work.to_string()},
-            "staking":{"initial_height":1,"protocol_minimum":1,"trust_seconds":if delegation {432000}else{5},"evidence_seconds":if delegation {518400}else{6},"unbonding_seconds":if delegation {604800}else{7},"local_profile_hex":hex::encode(if combined {cec_ledger::staking::rotation_removal_profile()} else if emergency_removal {cec_ledger::staking::emergency_removal_profile()} else if rotation {cec_ledger::staking::rotation_profile()} else if retirement {cec_ledger::staking::s08_profile()} else if s07.is_some() {cec_ledger::staking::s07_profile()} else if entry {cec_ledger::staking::funded_entry_core_profile()} else {cec_ledger::staking::reserve_core_profile()})}
+            "staking":{"initial_height":1,"protocol_minimum":1,"trust_seconds":if delegation {432000}else{5},"evidence_seconds":if delegation {518400}else{6},"unbonding_seconds":if delegation {604800}else{7},"local_profile_hex":hex::encode(if authority_continuity {cec_ledger::staking::authority_continuity_profile()} else if combined {cec_ledger::staking::rotation_removal_profile()} else if emergency_removal {cec_ledger::staking::emergency_removal_profile()} else if rotation {cec_ledger::staking::rotation_profile()} else if retirement {cec_ledger::staking::s08_profile()} else if s07.is_some() {cec_ledger::staking::s07_profile()} else if entry {cec_ledger::staking::funded_entry_core_profile()} else {cec_ledger::staking::reserve_core_profile()})}
         })).unwrap();
         let trust = InitializationTrust {
             genesis: trust,
@@ -1207,7 +1260,9 @@ impl Core {
             if let Some(key) = &rotation_successor {
                 init_request["successor_seed_hex"] = serde_json::json!(hex::encode(key.to_bytes()));
             }
-            if rotation || emergency_removal {
+            // Keep fresh B05 test custody before handing it to the process.
+            // This does not reconstruct the lost original timing attempt.
+            if rotation || emergency_removal || authority_continuity {
                 for old in &native_signers {
                     let mut file = std::fs::OpenOptions::new()
                         .create_new(true)
@@ -1234,7 +1289,9 @@ impl Core {
                 .unwrap()
                 .try_into()
                 .unwrap();
-            let load = if combined {
+            let load = if authority_continuity {
+                ApplicationGenesis::load_authority_continuity_component
+            } else if combined {
                 ApplicationGenesis::load_rotation_removal_component
             } else if emergency_removal {
                 ApplicationGenesis::load_emergency_removal_component
@@ -1255,6 +1312,43 @@ impl Core {
                 &trust,
             )
             .unwrap();
+            let current_application = if authority_continuity {
+                // Projection paths follow the ordinary node engine layout.
+                let engine_root = root.join("application-engine");
+                std::fs::DirBuilder::new()
+                    .mode(0o700)
+                    .create(&engine_root)
+                    .unwrap();
+                let directory = engine_root.join("config");
+                std::fs::DirBuilder::new()
+                    .mode(0o700)
+                    .create(&directory)
+                    .unwrap();
+                let engine = directory.join("genesis.json");
+                std::fs::copy(public_root.join("engine-genesis.json"), &engine).unwrap();
+                let rpc = signed_fixture::PublicRpc::new(public_root.join("blocks"));
+                let application_genesis = ApplicationGenesis::load_authority_continuity(
+                    &helper,
+                    &engine,
+                    &rpc.url(),
+                    engine_sha,
+                    unbound.context().config,
+                    artifacts.clone(),
+                    &trust,
+                )
+                .unwrap();
+                assert_eq!(
+                    application_genesis.ledger().state_hash(),
+                    genesis.ledger().state_hash()
+                );
+                Some(CurrentApplication {
+                    genesis: Arc::new(application_genesis),
+                    engine,
+                    rpc,
+                })
+            } else {
+                None
+            };
             (
                 genesis.ledger().clone(),
                 Some(SignedState {
@@ -1264,6 +1358,7 @@ impl Core {
                     helper,
                     public_root,
                     financial_height: 1,
+                    current_application,
                 }),
             )
         } else {
@@ -1287,6 +1382,13 @@ impl Core {
             })
             .collect();
         let pages = PagedLedger::import_genesis(&root.join("pages"), &ledger).unwrap();
+        let writer_initial = signed
+            .as_ref()
+            .and_then(|signed| signed.current_application.as_ref())
+            .map_or_else(
+                || ledger.clone(),
+                |current| current.genesis.ledger().clone(),
+            );
         let writers = identities
             .into_iter()
             .enumerate()
@@ -1294,7 +1396,7 @@ impl Core {
                 DurableWriter::create_nam_with_limits(
                     config(root, i),
                     id,
-                    ledger.clone(),
+                    writer_initial.clone(),
                     WriterResourceLimits {
                         max_journal_bytes: 64 * 1024 * 1024 * 1024,
                         ..Default::default()
@@ -1418,7 +1520,9 @@ impl Core {
         )
         .unwrap();
         assert!(unbound.descriptor().dpos_s07_core());
-        let load = if unbound
+        let load = if unbound.descriptor().dpos_authority_continuity() {
+            ApplicationGenesis::load_authority_continuity_component
+        } else if unbound
             .descriptor()
             .staking_config()
             .is_some_and(|c| c.rotation_removal())
@@ -1553,6 +1657,7 @@ impl Core {
             rotation_successor: None,
             operator_admins: BTreeMap::new(),
             signed: Some(SignedState {
+                current_application: None,
                 driver: None,
                 genesis,
                 replay: Some(replay),
@@ -1991,9 +2096,116 @@ impl Core {
         retained: Option<[u8; 32]>,
         interrupt: bool,
     ) -> serde_json::Value {
+        if self.ledger.descriptor().dpos_authority_continuity() {
+            self.complete_signed_handover();
+        }
         let entries = self.certified_entries(candidate);
         self.apply_signed_entries_at(entries, seconds, nanos, evidence, retained, interrupt)
     }
+    /// FinalizeBlock owns the checked native join, durable Stage and Commit.
+    /// The original financial writer is temporarily shared with the callback;
+    /// no copied private signing history or alternate identity is introduced.
+    fn apply_current_application(
+        &mut self,
+        context: BlockContext,
+        entries: &[Vec<u8>],
+        interrupt: bool,
+    ) {
+        use cec_abci::{NativeApplication, application::CecApplication, native_messages::*};
+        let current = self
+            .signed
+            .as_ref()
+            .unwrap()
+            .current_application
+            .as_ref()
+            .unwrap();
+        let public = &self.signed.as_ref().unwrap().public_root;
+        let height = context.height;
+        let commit = public.join(format!("blocks/commit-{height}.json"));
+        let held = public.join(format!("held-commit-{height}.json"));
+        std::fs::rename(&commit, &held).unwrap();
+        assert!(
+            !public
+                .join(format!("blocks/block-{}.json", height + 1))
+                .exists()
+        );
+        let before = self.ledger.state_hash();
+        let mut writer = Arc::new(self.writers.remove(0));
+        let request = RequestFinalizeBlock {
+            height: height as i64,
+            time: Some(Default::default()),
+            hash: context.engine_hash.unwrap().to_vec().into(),
+            txs: entries.iter().cloned().map(Into::into).collect(),
+            ..Default::default()
+        };
+        let time = context.time.unwrap();
+        let mut request = request;
+        request.time.as_mut().unwrap().seconds = time.seconds;
+        request.time.as_mut().unwrap().nanos = time.nanos as i32;
+        let open = |writer: Arc<DurableWriter>| {
+            CecApplication::new_dpos_authority_continuity(
+                writer,
+                current.genesis.clone(),
+                &current.engine,
+                &current.rpc.url(),
+            )
+            .unwrap()
+        };
+        let mut app = open(writer.clone());
+        let finalized = app.finalize_block(request.clone());
+        assert_eq!(finalized.tx_results.len(), entries.len());
+        assert!(finalized.tx_results.iter().all(|r| r.code == 0));
+        assert_eq!(writer.snapshot().unwrap().state_hash(), before);
+        let staged = writer.checkpoint_record(height).unwrap().unwrap();
+        assert!(!staged.committed);
+        if interrupt {
+            drop(app);
+            drop(
+                Arc::try_unwrap(writer)
+                    .ok()
+                    .expect("application releases original writer"),
+            );
+            writer = Arc::new(
+                DurableWriter::open_nam_with_limits(
+                    config(&self.root, 0),
+                    current.genesis.ledger().clone(),
+                    limits(),
+                )
+                .unwrap(),
+            );
+            assert_eq!(writer.snapshot().unwrap().state_hash(), before);
+            assert_eq!(writer.checkpoint_record(height).unwrap().unwrap(), staged);
+            app = open(writer.clone());
+            let retried = app.finalize_block(request.clone());
+            assert_eq!(retried.app_hash, finalized.app_hash);
+            assert_eq!(writer.checkpoint_record(height).unwrap().unwrap(), staged);
+        }
+        app.commit();
+        let committed = writer.checkpoint_record(height).unwrap().unwrap();
+        assert!(committed.committed);
+        assert_eq!(committed.state_hash.as_slice(), finalized.app_hash.as_ref());
+        if interrupt {
+            let state = writer.snapshot().unwrap().state_hash();
+            // The changed Redeem boundary retries the same callback after Commit.
+            let retried = app.finalize_block(request);
+            assert_eq!(retried.app_hash, finalized.app_hash);
+            app.commit();
+            assert_eq!(writer.snapshot().unwrap().state_hash(), state);
+            assert_eq!(
+                writer.checkpoint_record(height).unwrap().unwrap(),
+                committed
+            );
+        }
+        drop(app);
+        self.writers.insert(
+            0,
+            Arc::try_unwrap(writer)
+                .ok()
+                .expect("application releases writer"),
+        );
+        std::fs::rename(&held, &commit).unwrap();
+    }
+
     pub fn apply_signed_entries_at(
         &mut self,
         entries: Vec<Vec<u8>>,
@@ -2031,7 +2243,8 @@ impl Core {
                 })
                 .collect::<Vec<_>>()
         };
-        let rotation = self.ledger.staking().unwrap().config().rotation_history();
+        let staking_config = self.ledger.staking().unwrap().config();
+        let rotation = staking_config.rotation_history() || staking_config.authority_continuity();
         let current = if rotation { vec![] } else { powers(height) };
         let next = if rotation { vec![] } else { powers(height + 1) };
         let keyed = |at| {
@@ -2080,6 +2293,14 @@ impl Core {
             .as_mut()
             .expect("fixture still live")
             .block(request);
+        if signed.current_application.is_some() {
+            self.apply_current_application(
+                context_from_answer(height, seconds, nanos, &answer),
+                &entries,
+                interrupt,
+            );
+        }
+        let signed = self.signed.as_ref().unwrap();
         let verify_started = Instant::now();
         let verified = extend_signed_history(
             signed.replay.as_ref(),
@@ -2113,7 +2334,7 @@ impl Core {
             .unwrap();
         assert_eq!(paged.state_hash(), target.state_hash());
         let stage_started = Instant::now();
-        if interrupt {
+        if interrupt && self.signed.as_ref().unwrap().current_application.is_none() {
             let staged = self.writers[0]
                 .prepare_checkpoint_with_native_context(context, &entries, engine, &native)
                 .unwrap();
@@ -2323,7 +2544,12 @@ impl Core {
                     (100, 123)
                 } else {
                     let t = self.ledger.block_context().time.unwrap();
-                    ((t.seconds as u64).checked_add(1).unwrap(), t.nanos)
+                    let cadence = if self.ledger.descriptor().dpos_authority_continuity() {
+                        12
+                    } else {
+                        1
+                    };
+                    ((t.seconds as u64).checked_add(cadence).unwrap(), t.nanos)
                 }
             });
             self.apply_signed_at(candidate, time.0, time.1, None, interrupt);
@@ -2642,7 +2868,9 @@ impl Core {
             },
             descriptor: cec_ledger::descriptor_digest(initial.bytes()),
         };
-        let load = if initial
+        let load = if initial.dpos_authority_continuity() {
+            ApplicationGenesis::load_authority_continuity_component
+        } else if initial
             .staking_config()
             .is_some_and(|c| c.rotation_removal())
         {
