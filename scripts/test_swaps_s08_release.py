@@ -1390,6 +1390,30 @@ class FurtherOperationalClockTests(unittest.TestCase):
 
 
 class OperationalTailOnlyTests(unittest.TestCase):
+    def test_sdk_correction_preserves_original_transfer_cutoff_and_refuses_expiry(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory);request=root/'request.json';parent_file=root/'parent.json'
+            request.write_bytes(journey.base.encoded(dict(label='native-onward',owner=1)))
+            folder=root/'capture';folder.mkdir();(folder/'stdout').write_bytes(b'1 passed; 0 failed; 0 ignored SWAPS_S08_PHASE_PASS')
+            now=journey.time.monotonic_ns();parent=now+30*10**9
+            parent_file.write_bytes(journey.base.encoded(dict(deadline_monotonic_ns=parent)))
+            capture=mock.Mock(deadline_ns=now+120*10**9);capture.call.return_value=folder
+            capture.retained_native_ready_parent.return_value=None
+            with mock.patch.multiple(journey,ROOT=root,OPERATIONAL_TAIL_ONLY=True,OPERATIONAL_RUN_ORDINAL=10,_TAIL_SDK_PIN={'selected':True}),\
+                    mock.patch.object(journey,'operational_selected',return_value=False),\
+                    mock.patch.object(journey,'tail_sdk_correction',return_value={'phase_parent':{'path':str(parent_file)}}):
+                journey.phase(capture,{'wallet_test':{'path':'/corrected/sdk'}},'transfer',native_ready=lambda:None,
+                    completed_without_ready=True,CEC_SWAPS_S08_REQUEST=str(request))
+                self.assertEqual(capture.call.call_args.args[0],'s08-transfer-native-onward-tail-r13-sdk-corrected')
+                self.assertEqual(capture.call.call_args.kwargs['native_ready_deadline_ns'],parent)
+                self.assertEqual(int(capture.call.call_args.args[2]['CEC_NAM_PHASE_DEADLINE_NS']),parent)
+                capture.reset_mock()
+                parent_file.write_bytes(journey.base.encoded(dict(deadline_monotonic_ns=now-1)))
+                with self.assertRaisesRegex(RuntimeError,'ORIGINAL_PHASE_PARENT_EXPIRED'):
+                    journey.phase(capture,{'wallet_test':{'path':'/corrected/sdk'}},'transfer',native_ready=lambda:None,
+                        completed_without_ready=True,CEC_SWAPS_S08_REQUEST=str(request))
+                capture.call.assert_not_called()
+
     def test_tail_helper_refuses_old_bounds_or_crossed_immediate_parent(self):
         helper=dict(schema='cec-swaps-s08-operational-extension-verified-v1',
             status='VERIFIED_OPERATIONAL_EXTENSION_DATA',permit_file_sha256=journey.OPERATIONAL_TAIL_PERMIT_SHA,

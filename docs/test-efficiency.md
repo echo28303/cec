@@ -625,3 +625,24 @@ missing or altered records refuse. Later blocks use normal RPC. Original
 genesis and history verification keep the original observer and signing state.
 The focused real Comet handshake test covers this recovery with RPC absent;
 do not repeat a full native launch merely to test the transport correction.
+
+Restored-wallet recovery authenticates the original helper's pathname as well
+as its bytes. Select the captured `runtime.json` artifact pin and mount that
+same path into the Core view; a same-byte `native/bin` copy is not an equivalent
+recovery identity. Before another expensive continuation, construct the actual
+restored owner configuration and exercise the runtime's existing worker-pin
+check offline. A successful SDK/profile check alone does not cover this join.
+
+The ignored S08 `swaps_s08_sdk_restored_config_and_guarded_onward_preflight`
+check additionally uses the existing guarded wallet reader for a single local
+audit and exact original-command observation. It cannot write the selected
+wallet, start providers or issue a command. It reports dispatch, retained
+outputs, pending publication, input locks, amounts and saved policy horizons,
+then verifies the selected head and publication marker stayed unchanged.
+Ordinary Contact's saved creation ID is distinct from its owner workflow ID;
+bind both through the same native command instead of assuming equality.
+These local facts do not establish fresh provider authority or public input
+nonconsumption. Keep normal current checks and the dispatched-without-outbox
+refusal before any financial continuation; the diagnostic grants no recovery
+permission. Reuse its unchanged results rather than launching a network to
+rediscover the same refusal.

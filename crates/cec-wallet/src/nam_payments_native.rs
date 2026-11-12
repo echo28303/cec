@@ -3628,7 +3628,9 @@ fn swaps_s08_operational_selection(
     let Some(permit_path) = std::env::var_os("CEC_SWAPS_S08_OPERATIONAL_EXTENSION") else {
         need(
             std::env::var_os("CEC_SWAPS_S08_OPERATIONAL_EXTENSION_SELECTION").is_none()
-                && std::env::var_os("CEC_SWAPS_S08_OPERATIONAL_EXTENSION_CLOCK").is_none(),
+                && std::env::var_os("CEC_SWAPS_S08_OPERATIONAL_EXTENSION_CLOCK").is_none()
+                && std::env::var_os("CEC_SWAPS_S08_TAIL_SDK_CORRECTION").is_none()
+                && std::env::var_os("CEC_SWAPS_S08_TAIL_SDK_CORRECTION_SHA256").is_none(),
             "S08_EXTENSION_COMPLETE_SELECTION",
         )?;
         return Ok(None);
@@ -3703,7 +3705,11 @@ fn swaps_s08_operational_selection(
     )?;
     Ok(Some((token, selected)))
 }
-fn original_swaps_s08_history_helper(native: &Path, manifest: &Value) -> Check<PinnedFile> {
+fn original_swaps_s08_history_helper(
+    native: &Path,
+    manifest: &Value,
+    original_roles: &Value,
+) -> Check<PinnedFile> {
     let row = &manifest["binaries"]["helper"];
     need(
         row["file"] == "bin/cec-engine-observer",
@@ -3713,11 +3719,133 @@ fn original_swaps_s08_history_helper(native: &Path, manifest: &Value) -> Check<P
         .as_str()
         .ok_or("S08_ORIGINAL_GENESIS_HELPER")?;
     hash(sha)?;
-    Ok(PinnedFile {
-        path: native.join("bin/cec-engine-observer"),
-        sha256_hex: sha.into(),
-    })
+    let helper: PinnedFile = ck(
+        serde_json::from_value(original_roles["helper"].clone()),
+        "S08_ORIGINAL_HISTORY_HELPER",
+    )?;
+    // Recovery authenticates the enrolled pathname as well as its bytes. A
+    // native/bin copy has the same hash but is not that original artifact pin.
+    need(
+        native == Path::new(cec_core::pndr_swaps_s08_extension::RUN_ROOT).join("native")
+            && helper.sha256_hex == sha
+            && helper.path.is_absolute(),
+        "S08_ORIGINAL_HISTORY_HELPER",
+    )?;
+    Ok(helper)
 }
+// SDK helper means the enrolled genesis/history reader in every config,
+// including restored Bob. The qualified replacement is only the Node's live
+// finalized-block reader, never a replacement original-wallet history pin.
+fn sdk_worker_role(
+    root: &Path,
+    native: &Path,
+    manifest: &Value,
+    original_roles: &Value,
+    roles: &Value,
+    name: &str,
+    operational: Option<&cec_core::pndr_swaps_s08_extension::OperationalExecutionPaths>,
+) -> Check<PinnedFile> {
+    if name == "helper"
+        && cec_core::pndr_swaps_s08_binding::is_fixture_root(root)
+        && operational.is_some_and(|paths| paths.ordinal == 10)
+    {
+        original_swaps_s08_history_helper(native, manifest, original_roles)
+    } else {
+        ck(serde_json::from_value(roles[name].clone()), "WORKER_ROLE")
+    }
+}
+
+#[test]
+fn swaps_s08_sdk_helper_keeps_original_pin_for_restored_and_original_configs() {
+    use cec_core::pndr_swaps_s08_extension::{OperationalExecutionPaths, RUN_ROOT};
+    let root = Path::new(RUN_ROOT);
+    let native = root.join("native");
+    let original = "11".repeat(32);
+    let live = "22".repeat(32);
+    let manifest =
+        json!({"binaries":{"helper":{"file":"bin/cec-engine-observer","sha256":original}}});
+    let original_roles =
+        json!({"helper":{"path":"/immutable/enrolled-history-observer","sha256_hex":original}});
+    let roles = json!({"helper":{"path":"/immutable/new-finalized-observer","sha256_hex":live},
+        "archive":{"path":"/immutable/original-archive","sha256_hex":"33".repeat(32)}});
+    let slot10 = OperationalExecutionPaths::for_ordinal(10).unwrap();
+    let helper = sdk_worker_role(
+        root,
+        &native,
+        &manifest,
+        &original_roles,
+        &roles,
+        "helper",
+        Some(&slot10),
+    )
+    .unwrap();
+    assert_eq!(
+        helper.path,
+        Path::new("/immutable/enrolled-history-observer")
+    );
+    assert_ne!(helper.path, native.join("bin/cec-engine-observer"));
+    assert_eq!(helper.sha256_hex, original);
+    // Both ordinary config and restored recovery_config call Run::role, which
+    // uses this same selector. The external execution role remains attributed
+    // to the new finalized reader; no roles or enrollment bytes are rewritten.
+    assert_eq!(roles["helper"]["sha256_hex"], live);
+    let archive = sdk_worker_role(
+        root,
+        &native,
+        &manifest,
+        &original_roles,
+        &roles,
+        "archive",
+        Some(&slot10),
+    )
+    .unwrap();
+    assert_eq!(archive.path, Path::new("/immutable/original-archive"));
+    for slot in [
+        None,
+        Some(OperationalExecutionPaths::for_ordinal(9).unwrap()),
+    ] {
+        let helper = sdk_worker_role(
+            root,
+            &native,
+            &manifest,
+            &original_roles,
+            &roles,
+            "helper",
+            slot.as_ref(),
+        )
+        .unwrap();
+        assert_eq!(helper.path, Path::new("/immutable/new-finalized-observer"));
+    }
+    let mut crossed = manifest.clone();
+    crossed["binaries"]["helper"]["file"] = json!("bin/replacement-observer");
+    assert!(
+        sdk_worker_role(
+            root,
+            &native,
+            &crossed,
+            &original_roles,
+            &roles,
+            "helper",
+            Some(&slot10)
+        )
+        .is_err()
+    );
+    let mut crossed_roles = original_roles.clone();
+    crossed_roles["helper"]["sha256_hex"] = json!(live);
+    assert!(
+        sdk_worker_role(
+            root,
+            &native,
+            &manifest,
+            &crossed_roles,
+            &roles,
+            "helper",
+            Some(&slot10)
+        )
+        .is_err()
+    );
+}
+
 fn check_swaps_s08_operational_retained_roles(
     roles: &Value,
     chosen: &Value,
@@ -3837,6 +3965,708 @@ fn swaps_s08_operational_retained_roles_accepts_actual_runtime_shape() {
     }
 }
 
+const TAIL_SDK_BASE_HEAD: &str = "4323be833f47ed887cdb7b0d1175d8f741285e96";
+const TAIL_SDK_SELECTION_SHA: &str =
+    "567252bbc200ac15e0d70c7a2867a0be19c7ac54bfc66402aac2c96ce4db88a1";
+const TAIL_SDK_CLOCK_SHA: &str = "de272cb55a254a35fa797bcbf4460aeeb2c785473ef903ba6a1a295aa16f427f";
+const TAIL_SDK_PHASE_DEADLINE: u64 = 767230459651599;
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TailSdkSourceChange {
+    previous_sha256: String,
+    current_sha256: String,
+}
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TailSdkCorrection {
+    schema: String,
+    root: PathBuf,
+    run_ordinal: u8,
+    original_selection: PinnedFile,
+    original_clock: PinnedFile,
+    original_roles: PinnedFile,
+    sdk: PinnedFile,
+    source_head: String,
+    source_files: std::collections::BTreeMap<String, TailSdkSourceChange>,
+    sdk_build_id: String,
+    sdk_compiled_source: Value,
+    stopped: PinnedFile,
+    failure_wait: PinnedFile,
+    failure_stderr: PinnedFile,
+    cleanup: PinnedFile,
+    phase_parent: PinnedFile,
+    query_required: bool,
+    new_clock: bool,
+    new_financial_command: bool,
+    new_claim_proof: bool,
+    #[serde(default)]
+    predecessor_correction: Option<PinnedFile>,
+    #[serde(default)]
+    predecessor_used: Option<PinnedFile>,
+    #[serde(default)]
+    retry_failure_wait: Option<PinnedFile>,
+    #[serde(default)]
+    retry_failure_stderr: Option<PinnedFile>,
+    #[serde(default)]
+    retry_cleanup: Option<PinnedFile>,
+}
+fn tail_sdk_predecessor_shape(record: &TailSdkCorrection, root: &Path, second: bool) -> Check {
+    let fields = [
+        (
+            record.predecessor_correction.as_ref(),
+            "s08-tail-sdk-correction-r13.json",
+        ),
+        (
+            record.predecessor_used.as_ref(),
+            "s08-tail-sdk-correction-r13.used",
+        ),
+        (
+            record.retry_failure_wait.as_ref(),
+            "captures/s08-transfer-native-onward-tail-r13-sdk-corrected/wait.json",
+        ),
+        (
+            record.retry_failure_stderr.as_ref(),
+            "captures/s08-transfer-native-onward-tail-r13-sdk-corrected/stderr",
+        ),
+        (
+            record.retry_cleanup.as_ref(),
+            "cleanup-1794472778482148724.json",
+        ),
+    ];
+    need(
+        fields.iter().all(|(pin, path)| match pin {
+            Some(pin) => second && pin.path == root.join(path) && sdk_hex(&pin.sha256_hex, 64),
+            None => !second,
+        }) && (!second
+            || record.predecessor_correction.as_ref().is_some_and(|pin| {
+                pin.sha256_hex == "95c8cc0ce3df616c74738ce6490a348192ba03368b980a413ba90e2e8e693d24"
+            }) && record.predecessor_used.as_ref().is_some_and(|pin| {
+                pin.sha256_hex == "fee870e426bdee8761eed96dc28991f2c3506e1fa3ddb60dff251f7d9d24d3b5"
+            })),
+        "S08_SDK_CORRECTION_EXACT_PREDECESSOR",
+    )
+}
+fn sdk_hex(value: &str, width: usize) -> bool {
+    value.len() == width
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+fn tail_sdk_correction_scope(
+    record: &TailSdkCorrection,
+    root: &Path,
+    chosen: &Value,
+    selected: &Value,
+) -> Check {
+    let own = "crates/cec-wallet/src/nam_payments_native.rs";
+    let source = &record.sdk_compiled_source;
+    need(
+        record.schema == "cec-swaps-s08-tail-sdk-correction-v1"
+            && record.root == root
+            && record.run_ordinal == 10
+            && record.source_head == TAIL_SDK_BASE_HEAD
+            && record.query_required
+            && !record.new_clock
+            && !record.new_financial_command
+            && !record.new_claim_proof
+            && record.original_selection.path
+                == root.join("s08-operational-extension-selection-r13.json")
+            && record.original_selection.sha256_hex == TAIL_SDK_SELECTION_SHA
+            && record.original_clock.path
+                == root.join("s08-operational-extension-started-r13.json")
+            && record.original_clock.sha256_hex == TAIL_SDK_CLOCK_SHA
+            && record.original_roles.path == root.join("s08-operational-extension-roles-r13.json")
+            && ck(
+                serde_json::to_value(&record.original_roles),
+                "S08_SDK_CORRECTION_ROLES",
+            )? == selected["roles"]
+            && selected["source_head"] == record.source_head
+            && sdk_hex(&record.sdk_build_id, 64)
+            && sdk_hex(&record.sdk.sha256_hex, 64)
+            && ck(serde_json::to_value(&record.sdk), "S08_SDK_CORRECTION_SDK")?
+                != chosen["wallet_test"]
+            && record
+                .source_files
+                .keys()
+                .map(String::as_str)
+                .collect::<Vec<_>>()
+                == [own, "scripts/swaps-s08.py"]
+            && record
+                .source_files
+                .values()
+                .all(|row| sdk_hex(&row.previous_sha256, 64) && sdk_hex(&row.current_sha256, 64))
+            && source["source_head"] == record.source_head
+            && source["contents_equal_committed_head"] == false
+            && source["tracked_diff_sha256"]
+                .as_str()
+                .is_some_and(|s| sdk_hex(s, 64)),
+        "S08_SDK_CORRECTION_SCOPE",
+    )?;
+    let own_change = record
+        .source_files
+        .get(own)
+        .ok_or("S08_SDK_CORRECTION_SOURCE")?;
+    need(
+        chosen["_build_metadata"]["sdk_compiled_source"]["source_files"][own]
+            == own_change.previous_sha256
+            && source["source_files"][own] == own_change.current_sha256
+            && own_change.current_sha256
+                == hex::encode(Sha256::digest(include_bytes!("nam_payments_native.rs"))),
+        "S08_SDK_CORRECTION_COMPILED_SOURCE",
+    )
+}
+// Stopped file-image metadata uses exact filesystem nanoseconds above CJ's
+// protocol integer range. Only this pinned diagnostic reader accepts u64; it
+// still rejects floating point, duplicate keys and trailing input.
+fn sdk_stopped_metadata(raw: &[u8], limit: usize) -> Check<Value> {
+    struct Exact(Value);
+    impl<'de> serde::Deserialize<'de> for Exact {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            struct Visitor;
+            impl<'de> serde::de::Visitor<'de> for Visitor {
+                type Value = Exact;
+                fn expecting(&self, out: &mut std::fmt::Formatter) -> std::fmt::Result {
+                    out.write_str("duplicate-free diagnostic JSON with exact integer values")
+                }
+                fn visit_bool<E: serde::de::Error>(self, value: bool) -> Result<Exact, E> {
+                    Ok(Exact(value.into()))
+                }
+                fn visit_i64<E: serde::de::Error>(self, value: i64) -> Result<Exact, E> {
+                    Ok(Exact(value.into()))
+                }
+                fn visit_u64<E: serde::de::Error>(self, value: u64) -> Result<Exact, E> {
+                    Ok(Exact(value.into()))
+                }
+                fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Exact, E> {
+                    Err(E::custom("floating diagnostic number"))
+                }
+                fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Exact, E> {
+                    Ok(Exact(value.into()))
+                }
+                fn visit_string<E: serde::de::Error>(self, value: String) -> Result<Exact, E> {
+                    Ok(Exact(value.into()))
+                }
+                fn visit_unit<E: serde::de::Error>(self) -> Result<Exact, E> {
+                    Ok(Exact(Value::Null))
+                }
+                fn visit_none<E: serde::de::Error>(self) -> Result<Exact, E> {
+                    Ok(Exact(Value::Null))
+                }
+                fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                    self,
+                    mut array: A,
+                ) -> Result<Exact, A::Error> {
+                    let mut result = Vec::new();
+                    while let Some(Exact(value)) = array.next_element::<Exact>()? {
+                        result.push(value);
+                    }
+                    Ok(Exact(Value::Array(result)))
+                }
+                fn visit_map<A: serde::de::MapAccess<'de>>(
+                    self,
+                    mut map: A,
+                ) -> Result<Exact, A::Error> {
+                    let mut result = serde_json::Map::new();
+                    while let Some(key) = map.next_key::<String>()? {
+                        // serde_json's arbitrary_precision feature represents
+                        // fractional/out-of-u64 numbers as this private map.
+                        // Refuse it rather than accepting a number as an object.
+                        if key == "$serde_json::private::Number" {
+                            return Err(serde::de::Error::custom(
+                                "non-integer or out-of-range diagnostic number",
+                            ));
+                        }
+                        if result.contains_key(&key) {
+                            return Err(serde::de::Error::custom("duplicate diagnostic key"));
+                        }
+                        let Exact(value) = map.next_value::<Exact>()?;
+                        result.insert(key, value);
+                    }
+                    Ok(Exact(Value::Object(result)))
+                }
+            }
+            deserializer.deserialize_any(Visitor)
+        }
+    }
+    need(raw.len() <= limit, "S08_SDK_CORRECTION_DIAGNOSTIC_LIMIT")?;
+    ck(
+        serde_json::from_slice::<Exact>(raw),
+        "S08_SDK_CORRECTION_EVIDENCE_JSON",
+    )
+    .map(|Exact(value)| value)
+}
+
+fn check_tail_sdk_used(
+    used: &Value,
+    root: &Path,
+    digest: &str,
+    clock: &Value,
+    now: u64,
+) -> Check<u64> {
+    ck(
+        cec_core::cj::exact_fields(
+            used,
+            &[
+                "schema",
+                "root",
+                "correction_sha256",
+                "clock_sha256",
+                "used_monotonic_ns",
+                "action_deadline_monotonic_ns",
+                "deadline_monotonic_ns",
+            ],
+        ),
+        "S08_SDK_CORRECTION_USED_FIELDS",
+    )?;
+    let consumed = used["used_monotonic_ns"]
+        .as_u64()
+        .ok_or("S08_SDK_CORRECTION_USED")?;
+    need(
+        used["schema"] == "cec-swaps-s08-tail-sdk-correction-used-v1"
+            && used["root"].as_str() == root.to_str()
+            && used["correction_sha256"] == digest
+            && used["clock_sha256"] == TAIL_SDK_CLOCK_SHA
+            && clock["started_monotonic_ns"]
+                .as_u64()
+                .is_some_and(|start| start <= consumed)
+            && consumed <= now
+            && consumed < TAIL_SDK_PHASE_DEADLINE
+            && used["action_deadline_monotonic_ns"] == clock["action_deadline_monotonic_ns"]
+            && used["deadline_monotonic_ns"] == clock["deadline_monotonic_ns"],
+        "S08_SDK_CORRECTION_USED",
+    )?;
+    Ok(consumed)
+}
+
+fn sdk_pinned_json(pin: &PinnedFile, expected: &Path, limit: usize) -> Check<Value> {
+    need(pin.path == expected, "S08_SDK_CORRECTION_EVIDENCE_PATH")?;
+    let bytes = ck(pin.private_bytes(limit), "S08_SDK_CORRECTION_EVIDENCE")?;
+    if matches!(
+        expected.file_name().and_then(|name| name.to_str()),
+        Some(
+            "s08-tail-sdk-correction-stopped-r13.json"
+                | "s08-tail-sdk-correction-stopped-r13-02.json"
+        )
+    ) {
+        sdk_stopped_metadata(&bytes, limit)
+    } else {
+        ck(
+            cec_core::cj::parse_unique(&bytes, limit),
+            "S08_SDK_CORRECTION_EVIDENCE_JSON",
+        )
+    }
+}
+/// An exact SDK implementation repair under the already consumed slot10. It
+/// changes no role enrollment, clock, original command or financial authority.
+fn apply_tail_sdk_correction(
+    root: &Path,
+    extension: &cec_core::pndr_swaps_s08_extension::VerifiedOperationalExtension,
+    selected: &Value,
+    chosen: &mut Value,
+) -> Check {
+    let path = std::env::var_os("CEC_SWAPS_S08_TAIL_SDK_CORRECTION");
+    let digest = std::env::var("CEC_SWAPS_S08_TAIL_SDK_CORRECTION_SHA256").ok();
+    if path.is_none() && digest.is_none() {
+        return Ok(());
+    }
+    let paths = ck(
+        cec_core::pndr_swaps_s08_extension::OperationalExecutionPaths::selected(),
+        "S08_SDK_CORRECTION_SLOT",
+    )?;
+    let digest = digest.ok_or("S08_SDK_CORRECTION_PIN")?;
+    let second =
+        path.as_deref() == Some(root.join("s08-tail-sdk-correction-r13-02.json").as_os_str());
+    let correction_file = if second {
+        "s08-tail-sdk-correction-r13-02.json"
+    } else {
+        "s08-tail-sdk-correction-r13.json"
+    };
+    let stopped_file = if second {
+        "s08-tail-sdk-correction-stopped-r13-02.json"
+    } else {
+        "s08-tail-sdk-correction-stopped-r13.json"
+    };
+    let used_file = if second {
+        "s08-tail-sdk-correction-r13-02.used"
+    } else {
+        "s08-tail-sdk-correction-r13.used"
+    };
+    need(
+        paths.ordinal == 10
+            && extension.is_tail_successor()
+            && cec_core::pndr_swaps_s08_binding::is_fixture_root(root)
+            && sdk_hex(&digest, 64)
+            && path.as_deref() == Some(root.join(correction_file).as_os_str()),
+        "S08_SDK_CORRECTION_EXACT_SELECTION",
+    )?;
+    let pin = PinnedFile {
+        path: PathBuf::from(path.ok_or("S08_SDK_CORRECTION_PIN")?),
+        sha256_hex: digest.clone(),
+    };
+    let raw = ck(pin.private_bytes(4 << 20), "S08_SDK_CORRECTION_PIN")?;
+    let value = ck(
+        cec_core::cj::parse_unique(&raw, 4 << 20),
+        "S08_SDK_CORRECTION_JSON",
+    )?;
+    let record: TailSdkCorrection = ck(serde_json::from_value(value), "S08_SDK_CORRECTION_FIELDS")?;
+    tail_sdk_correction_scope(&record, root, chosen, selected)?;
+    tail_sdk_predecessor_shape(&record, root, second)?;
+    let original = sdk_pinned_json(
+        &record.original_selection,
+        &root.join(&paths.selection),
+        1 << 20,
+    )?;
+    let roles = sdk_pinned_json(&record.original_roles, &root.join(&paths.roles), 1 << 20)?;
+    need(
+        original == *selected && roles == *chosen,
+        "S08_SDK_CORRECTION_ORIGINAL_BYTES",
+    )?;
+    let clock_raw = ck(
+        record.original_clock.private_bytes(16384),
+        "S08_SDK_CORRECTION_CLOCK",
+    )?;
+    let clock = ck(
+        extension.verify_live_clock(&clock_raw, hash(TAIL_SDK_SELECTION_SHA)?),
+        "S08_SDK_CORRECTION_CURRENT_CLOCK",
+    )?;
+    need(
+        clock
+            .effect_lease()
+            .is_some_and(|lease| lease.run_ordinal == 10),
+        "S08_SDK_CORRECTION_CURRENT_SLOT",
+    )?;
+    let clock: Value = ck(
+        cec_core::cj::parse_unique(&clock_raw, 16384),
+        "S08_SDK_CORRECTION_CLOCK_JSON",
+    )?;
+    let wait = sdk_pinned_json(
+        &record.failure_wait,
+        &root.join("captures/s08-transfer-native-onward-tail-r13/wait.json"),
+        16384,
+    )?;
+    need(
+        wait == json!({"actual_exit":101,"completed_without_native_ready":true,"timed_out":false}),
+        "S08_SDK_CORRECTION_FAILURE_WAIT",
+    )?;
+    need(
+        record.failure_stderr.path
+            == root.join("captures/s08-transfer-native-onward-tail-r13/stderr"),
+        "S08_SDK_CORRECTION_FAILURE_PATH",
+    )?;
+    let stderr = ck(
+        record.failure_stderr.private_bytes(4 << 20),
+        "S08_SDK_CORRECTION_FAILURE_STDERR",
+    )?;
+    need(
+        stderr
+            .windows(b"NAM_OWNER_ACTOR stage=START class=PNDR_OWNER_NATIVE_GENESIS".len())
+            .any(|window| window == b"NAM_OWNER_ACTOR stage=START class=PNDR_OWNER_NATIVE_GENESIS"),
+        "S08_SDK_CORRECTION_DIAGNOSIS",
+    )?;
+    let cleanup = sdk_pinned_json(
+        &record.cleanup,
+        &root.join("cleanup-1794471103250359931.json"),
+        1 << 20,
+    )?;
+    let stopped = sdk_pinned_json(&record.stopped, &root.join(stopped_file), 4 << 20)?;
+    need(
+        cleanup["native_stop_complete"] == true
+            && cleanup["cleanup_overrun_seconds"] == 0
+            && cleanup["original_parent_deadline_ns"] == clock["deadline_monotonic_ns"]
+            && stopped["schema"] == "cec-swaps-s08-operational-extension-stopped-state-v1"
+            && stopped["status"] == "PASS"
+            && stopped["scope"] == "STOPPED_INVENTORY_ONLY"
+            && stopped["retained_files_unchanged"] == true
+            && stopped["owner_endpoints_absent"] == true
+            && (second || stopped["cleanup_sha256"] == record.cleanup.sha256_hex),
+        "S08_SDK_CORRECTION_STOPPED",
+    )?;
+    let parent = sdk_pinned_json(
+        &record.phase_parent,
+        &root.join("captures/s08-transfer-native-onward-tail-r13/native-ready-parent.json"),
+        16384,
+    )?;
+    let boot = ck(
+        std::fs::read_to_string("/proc/sys/kernel/random/boot_id"),
+        "S08_SDK_CORRECTION_BOOT",
+    )?;
+    need(
+        parent["schema"] == "cec-nam-native-ready-parent-v1"
+            && parent["label"] == "s08-transfer-native-onward-tail-r13"
+            && parent["capture"] == parent["label"]
+            && parent["captures_directory"].as_str() == root.join("captures").to_str()
+            && parent["boot_id"] == clock["boot_id"]
+            && parent["boot_id"].as_str() == Some(boot.trim())
+            && parent["deadline_monotonic_ns"] == TAIL_SDK_PHASE_DEADLINE
+            && TAIL_SDK_PHASE_DEADLINE
+                <= clock["action_deadline_monotonic_ns"]
+                    .as_u64()
+                    .ok_or("S08_SDK_CORRECTION_CLOCK")?,
+        "S08_SDK_CORRECTION_PHASE_PARENT",
+    )?;
+    let phase = std::env::var("CEC_SWAPS_S08_PHASE").map_err(|_| "S08_SDK_CORRECTION_PHASE")?;
+    need(
+        matches!(
+            phase.as_str(),
+            "validate-profile" | "snapshot" | "transfer" | "command"
+        ),
+        "S08_SDK_CORRECTION_TAIL_ONLY",
+    )?;
+    let mut now: libc::timespec = unsafe { std::mem::zeroed() };
+    need(
+        unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut now) } == 0
+            && now.tv_sec >= 0
+            && now.tv_nsec >= 0,
+        "S08_SDK_CORRECTION_MONOTONIC",
+    )?;
+    let now = u64::try_from(now.tv_sec as u128 * 1_000_000_000 + now.tv_nsec as u128)
+        .map_err(|_| "S08_SDK_CORRECTION_MONOTONIC")?;
+    let prior_consumed = if second {
+        let previous = record
+            .predecessor_correction
+            .as_ref()
+            .ok_or("S08_SDK_CORRECTION_PREDECESSOR")?;
+        need(
+            previous.sha256_hex
+                == "95c8cc0ce3df616c74738ce6490a348192ba03368b980a413ba90e2e8e693d24",
+            "S08_SDK_CORRECTION_PREDECESSOR",
+        )?;
+        let previous = sdk_pinned_json(
+            previous,
+            &root.join("s08-tail-sdk-correction-r13.json"),
+            4 << 20,
+        )?;
+        need(
+            previous["schema"] == "cec-swaps-s08-tail-sdk-correction-v1"
+                && previous["root"].as_str() == root.to_str()
+                && previous["run_ordinal"] == 10
+                && previous["original_selection"]["sha256_hex"] == TAIL_SDK_SELECTION_SHA
+                && previous["original_clock"]["sha256_hex"] == TAIL_SDK_CLOCK_SHA
+                && previous.get("predecessor_correction").is_none()
+                && previous["sdk"]
+                    != ck(
+                        serde_json::to_value(&record.sdk),
+                        "S08_SDK_CORRECTION_PREDECESSOR",
+                    )?,
+            "S08_SDK_CORRECTION_PREDECESSOR",
+        )?;
+        let previous_used = sdk_pinned_json(
+            record
+                .predecessor_used
+                .as_ref()
+                .ok_or("S08_SDK_CORRECTION_PREDECESSOR")?,
+            &root.join("s08-tail-sdk-correction-r13.used"),
+            16384,
+        )?;
+        let consumed = check_tail_sdk_used(
+            &previous_used,
+            root,
+            "95c8cc0ce3df616c74738ce6490a348192ba03368b980a413ba90e2e8e693d24",
+            &clock,
+            now,
+        )?;
+        let wait = sdk_pinned_json(
+            record
+                .retry_failure_wait
+                .as_ref()
+                .ok_or("S08_SDK_CORRECTION_RETRY_FAILURE")?,
+            &root.join("captures/s08-transfer-native-onward-tail-r13-sdk-corrected/wait.json"),
+            16384,
+        )?;
+        need(
+            wait == json!({"actual_exit":101,"completed_without_native_ready":true,"timed_out":false}),
+            "S08_SDK_CORRECTION_RETRY_FAILURE",
+        )?;
+        let stderr = record
+            .retry_failure_stderr
+            .as_ref()
+            .ok_or("S08_SDK_CORRECTION_RETRY_FAILURE")?;
+        need(
+            stderr.path
+                == root.join("captures/s08-transfer-native-onward-tail-r13-sdk-corrected/stderr"),
+            "S08_SDK_CORRECTION_RETRY_FAILURE",
+        )?;
+        let stderr = ck(
+            stderr.private_bytes(4 << 20),
+            "S08_SDK_CORRECTION_RETRY_FAILURE",
+        )?;
+        need(
+            stderr
+                .windows(b"S08_SDK_CORRECTION_EVIDENCE_JSON".len())
+                .any(|bytes| bytes == b"S08_SDK_CORRECTION_EVIDENCE_JSON"),
+            "S08_SDK_CORRECTION_RETRY_DIAGNOSIS",
+        )?;
+        let cleanup_pin = record
+            .retry_cleanup
+            .as_ref()
+            .ok_or("S08_SDK_CORRECTION_RETRY_CLEANUP")?;
+        let cleanup = sdk_pinned_json(
+            cleanup_pin,
+            &root.join("cleanup-1794472778482148724.json"),
+            1 << 20,
+        )?;
+        need(
+            cleanup["native_stop_complete"] == true
+                && cleanup["cleanup_overrun_seconds"] == 0
+                && cleanup["original_parent_deadline_ns"] == clock["deadline_monotonic_ns"]
+                && stopped["cleanup_sha256"] == cleanup_pin.sha256_hex,
+            "S08_SDK_CORRECTION_RETRY_CLEANUP",
+        )?;
+        Some(consumed)
+    } else {
+        None
+    };
+    if phase == "transfer" {
+        let deadline = std::env::var("CEC_NAM_PHASE_DEADLINE_NS")
+            .map_err(|_| "S08_SDK_CORRECTION_PHASE_PARENT")?
+            .parse::<u64>()
+            .map_err(|_| "S08_SDK_CORRECTION_PHASE_PARENT")?;
+        need(
+            now < deadline && deadline <= TAIL_SDK_PHASE_DEADLINE,
+            "S08_SDK_CORRECTION_PHASE_PARENT",
+        )?;
+    }
+    if phase != "validate-profile" {
+        let used = ck(
+            crate::secret_store::read_private(&root.join(used_file), 16384),
+            "S08_SDK_CORRECTION_USED",
+        )?;
+        let used = ck(
+            cec_core::cj::parse_unique(&used, 16384),
+            "S08_SDK_CORRECTION_USED",
+        )?;
+        let consumed = check_tail_sdk_used(&used, root, &digest, &clock, now)?;
+        need(
+            prior_consumed.is_none_or(|prior| prior < consumed),
+            "S08_SDK_CORRECTION_CHILD_ORDER",
+        )?;
+    }
+    // worker() verifies the immutable executable bytes; the existing following
+    // current_exe inode/device check still owns this process's self identity.
+    ck(record.sdk.worker(), "S08_SDK_CORRECTION_EXECUTABLE")?;
+    use std::os::unix::fs::MetadataExt;
+    let executable = ck(
+        std::fs::symlink_metadata(&record.sdk.path),
+        "S08_SDK_CORRECTION_EXECUTABLE",
+    )?;
+    need(
+        executable.is_file()
+            && !executable.file_type().is_symlink()
+            && executable.mode() & 0o222 == 0,
+        "S08_SDK_CORRECTION_EXECUTABLE",
+    )?;
+    chosen["wallet_test"] = ck(
+        serde_json::to_value(&record.sdk),
+        "S08_SDK_CORRECTION_EXECUTABLE",
+    )?;
+    Ok(())
+}
+
+#[test]
+fn swaps_s08_sdk_stopped_diagnostic_preserves_u64_and_rejects_duplicates() {
+    let raw = br#"{"immutable_file_images":{"native/processes.json":{"mtime_ns":1794472778482148724,"ctime_ns":1794472778482148725,"size":18446744073709551615}},"unknown_count":-1}"#;
+    let parsed = sdk_stopped_metadata(raw, 4096).unwrap();
+    assert_eq!(
+        parsed["immutable_file_images"]["native/processes.json"]["mtime_ns"].as_u64(),
+        Some(1794472778482148724)
+    );
+    assert_eq!(
+        parsed["immutable_file_images"]["native/processes.json"]["ctime_ns"].as_u64(),
+        Some(1794472778482148725)
+    );
+    assert_eq!(
+        parsed["immutable_file_images"]["native/processes.json"]["size"].as_u64(),
+        Some(u64::MAX)
+    );
+    assert!(cec_core::cj::parse_unique(raw, 4096).is_err());
+    for bad in [
+        br#"{"a":{"mtime_ns":1,"mtime_ns":2}}"#.as_slice(),
+        br#"{"mtime_ns":1,"\u006dtime_ns":2}"#,
+        br#"{"n":1.0}"#,
+        br#"{"n":18446744073709551616}"#,
+        br#"{"n":-9223372036854775809}"#,
+        br#"{"n":1e3}"#,
+        br#"{"$serde_json::private::Number":"1"}"#,
+        br#"{} null"#,
+    ] {
+        assert!(
+            sdk_stopped_metadata(bad, 4096).is_err(),
+            "accepted invalid diagnostic: {}",
+            String::from_utf8_lossy(bad)
+        );
+    }
+    assert!(sdk_stopped_metadata(raw, 8).is_err());
+}
+
+#[test]
+fn swaps_s08_sdk_correction_scope_binds_original_selection_and_compiled_source() {
+    let root = Path::new(cec_core::pndr_swaps_s08_extension::RUN_ROOT);
+    let own = "crates/cec-wallet/src/nam_payments_native.rs";
+    let old = "11".repeat(32);
+    let current = hex::encode(Sha256::digest(include_bytes!("nam_payments_native.rs")));
+    let roles_pin = json!({"path":root.join("s08-operational-extension-roles-r13.json"),"sha256_hex":"22".repeat(32)});
+    let selected = json!({"roles":roles_pin,"source_head":TAIL_SDK_BASE_HEAD});
+    let chosen = json!({"wallet_test":{"path":"/immutable/original-sdk","sha256_hex":"33".repeat(32)},
+        "_build_metadata":{"sdk_compiled_source":{"source_files":{own:old}}}});
+    let pin = |file: &str| json!({"path":root.join(file),"sha256_hex":"44".repeat(32)});
+    let mut value = json!({"schema":"cec-swaps-s08-tail-sdk-correction-v1","root":root,"run_ordinal":10,
+        "original_selection":{"path":root.join("s08-operational-extension-selection-r13.json"),"sha256_hex":TAIL_SDK_SELECTION_SHA},
+        "original_clock":{"path":root.join("s08-operational-extension-started-r13.json"),"sha256_hex":TAIL_SDK_CLOCK_SHA},
+        "original_roles":roles_pin,"sdk":{"path":"/immutable/corrected-sdk","sha256_hex":"55".repeat(32)},
+        "source_head":TAIL_SDK_BASE_HEAD,"source_files":{own:{"previous_sha256":old,"current_sha256":current},
+            "scripts/swaps-s08.py":{"previous_sha256":"66".repeat(32),"current_sha256":"77".repeat(32)}},
+        "sdk_build_id":"88".repeat(32),"sdk_compiled_source":{"source_head":TAIL_SDK_BASE_HEAD,
+            "contents_equal_committed_head":false,"tracked_diff_sha256":"99".repeat(32),"source_files":{own:current}},
+        "stopped":pin("stopped"),"failure_wait":pin("wait"),"failure_stderr":pin("stderr"),
+        "cleanup":pin("cleanup"),"phase_parent":pin("parent"),"query_required":true,
+        "new_clock":false,"new_financial_command":false,"new_claim_proof":false});
+    let parse = |value: Value| serde_json::from_value::<TailSdkCorrection>(value).unwrap();
+    assert!(tail_sdk_correction_scope(&parse(value.clone()), root, &chosen, &selected).is_ok());
+    for field in ["new_clock", "new_financial_command", "new_claim_proof"] {
+        let mut crossed = value.clone();
+        crossed[field] = true.into();
+        assert!(tail_sdk_correction_scope(&parse(crossed), root, &chosen, &selected).is_err());
+    }
+    for pointer in [
+        "/original_clock/sha256_hex",
+        "/original_selection/sha256_hex",
+        "/source_files/crates~1cec-wallet~1src~1nam_payments_native.rs/current_sha256",
+    ] {
+        let mut crossed = value.clone();
+        *crossed.pointer_mut(pointer).unwrap() = json!("aa".repeat(32));
+        assert!(tail_sdk_correction_scope(&parse(crossed), root, &chosen, &selected).is_err());
+    }
+    let mut crossed = value.clone();
+    crossed["sdk"] = chosen["wallet_test"].clone();
+    assert!(tail_sdk_correction_scope(&parse(crossed), root, &chosen, &selected).is_err());
+    let mut child = value.clone();
+    for (field, path) in [
+        ("predecessor_correction", "s08-tail-sdk-correction-r13.json"),
+        ("predecessor_used", "s08-tail-sdk-correction-r13.used"),
+        (
+            "retry_failure_wait",
+            "captures/s08-transfer-native-onward-tail-r13-sdk-corrected/wait.json",
+        ),
+        (
+            "retry_failure_stderr",
+            "captures/s08-transfer-native-onward-tail-r13-sdk-corrected/stderr",
+        ),
+        ("retry_cleanup", "cleanup-1794472778482148724.json"),
+    ] {
+        child[field] = pin(path);
+    }
+    child["predecessor_correction"]["sha256_hex"] =
+        json!("95c8cc0ce3df616c74738ce6490a348192ba03368b980a413ba90e2e8e693d24");
+    child["predecessor_used"]["sha256_hex"] =
+        json!("fee870e426bdee8761eed96dc28991f2c3506e1fa3ddb60dff251f7d9d24d3b5");
+    assert!(tail_sdk_predecessor_shape(&parse(child.clone()), root, true).is_ok());
+    assert!(tail_sdk_predecessor_shape(&parse(child.clone()), root, false).is_err());
+    child["predecessor_used"] = Value::Null;
+    assert!(tail_sdk_predecessor_shape(&parse(child), root, true).is_err());
+    value["unexpected_role_override"] = json!({"wallet":"changed"});
+    assert!(serde_json::from_value::<TailSdkCorrection>(value).is_err());
+}
+
 fn select_swaps_s08_operational_workers(root: &Path, roles: &mut Value) -> Check<bool> {
     let Some((extension, selected)) = swaps_s08_operational_selection(root)? else {
         return Ok(false);
@@ -3846,7 +4676,7 @@ fn select_swaps_s08_operational_workers(root: &Path, roles: &mut Value) -> Check
         "S08_EXTENSION_ROLES_PIN",
     )?;
     let bytes = ck(file.private_bytes(1 << 20), "S08_EXTENSION_ROLES_BYTES")?;
-    let chosen = ck(
+    let mut chosen = ck(
         cec_core::cj::parse_unique(&bytes, 1 << 20),
         "S08_EXTENSION_ROLES_JSON",
     )?;
@@ -3963,6 +4793,7 @@ fn select_swaps_s08_operational_workers(root: &Path, roles: &mut Value) -> Check
         "S08_READER_ACTUAL_ROLE",
     )?;
     ck(adoption.check_current(), "S08_READER_CURRENT_SELECTION")?;
+    apply_tail_sdk_correction(root, &extension, &selected, &mut chosen)?;
     use std::os::unix::fs::MetadataExt;
     let actual = ck(
         std::fs::metadata(ck(std::env::current_exe(), "S08_EXTENSION_SELF")?),
@@ -4248,6 +5079,158 @@ fn select_archive_verifier(root: &Path, native: &Path, input: &Value, roles: &mu
     )?;
     Ok(())
 }
+#[test]
+#[ignore = "exact S08 metadata plus one guarded read-only wallet audit; no actor, services, network or financial effects"]
+fn swaps_s08_sdk_restored_config_and_guarded_onward_preflight() {
+    let result = (|| -> Check {
+        let root = PathBuf::from(
+            std::env::var_os("CEC_SWAPS_S08_ROOT").ok_or("S08_METADATA_PREFLIGHT_ROOT")?,
+        );
+        need(
+            cec_core::pndr_swaps_s08_binding::is_fixture_root(&root)
+                && std::env::var_os("CEC_SWAPS_S08_TAIL_SDK_CORRECTION").is_none()
+                && std::env::var_os("CEC_SWAPS_S08_TAIL_SDK_CORRECTION_SHA256").is_none(),
+            "S08_METADATA_PREFLIGHT_NO_LIVE_SDK_CORRECTION",
+        )?;
+        let target = std::env::var("CEC_SWAPS_S08_HEIGHT")
+            .map_err(|_| "S08_METADATA_PREFLIGHT_TARGET")?
+            .parse::<u64>()
+            .map_err(|_| "S08_METADATA_PREFLIGHT_TARGET")?;
+        need(target > 0 && target < 6144, "S08_METADATA_PREFLIGHT_TARGET")?;
+        let _root = TestEnvironment::set("CEC_NAM_PAYMENTS_ROOT", &root);
+        let _phase = TestEnvironment::set(
+            "CEC_SWAPS_S08_PHASE",
+            Path::new("restored-config-metadata-preflight"),
+        );
+        // These select immutable DATA only. No clock is created, renewed or
+        // checked as live by this diagnostic entry, and Run::load is not used.
+        let _permit = TestEnvironment::set(
+            "CEC_SWAPS_S08_OPERATIONAL_EXTENSION",
+            &root.join("s08-operational-extension-tail-permit.json"),
+        );
+        let _selection = TestEnvironment::set(
+            "CEC_SWAPS_S08_OPERATIONAL_EXTENSION_SELECTION",
+            &root.join("s08-operational-extension-selection-r13.json"),
+        );
+        let _clock = TestEnvironment::set(
+            "CEC_SWAPS_S08_OPERATIONAL_EXTENSION_CLOCK",
+            &root.join("s08-operational-extension-started-r13.json"),
+        );
+        let deadline = Instant::now() + Duration::from_secs(120);
+        let input: Value = ck(
+            serde_json::from_slice(&read(&root.join("runtime.json"), 65536)?),
+            "S08_METADATA_PREFLIGHT_RUNTIME",
+        )?;
+        let native = root.join("native");
+        need(
+            input["schema"] == "cec-swaps-s08-runtime-v1"
+                && input["native_directory"].as_str() == native.to_str(),
+            "S08_METADATA_PREFLIGHT_RUNTIME",
+        )?;
+        let manifest: Value = ck(
+            serde_json::from_slice(&read(&native.join("manifest.json"), 4 << 20)?),
+            "S08_METADATA_PREFLIGHT_MANIFEST",
+        )?;
+        let (extension, selected) =
+            swaps_s08_operational_selection(&root)?.ok_or("S08_METADATA_PREFLIGHT_SELECTION")?;
+        need(
+            extension.is_tail_successor()
+                && hex::encode(Sha256::digest(read(
+                    &root.join("s08-operational-extension-selection-r13.json"),
+                    1 << 20,
+                )?)) == TAIL_SDK_SELECTION_SHA,
+            "S08_METADATA_PREFLIGHT_SELECTION",
+        )?;
+        let roles_pin: PinnedFile = ck(
+            serde_json::from_value(selected["roles"].clone()),
+            "S08_METADATA_PREFLIGHT_ROLES",
+        )?;
+        let roles = sdk_pinned_json(
+            &roles_pin,
+            &root.join("s08-operational-extension-roles-r13.json"),
+            1 << 20,
+        )?;
+        let mut original_roles = selected_initial_workers(&root, &native, &input)?;
+        select_archive_verifier(&root, &native, &input, &mut original_roles)?;
+        check_swaps_s08_operational_retained_roles(&original_roles, &roles, &selected)?;
+        let adoption: PinnedFile = ck(
+            serde_json::from_value(roles["_build_metadata"]["reader_adoption"].clone()),
+            "S08_METADATA_PREFLIGHT_READER",
+        )?;
+        let adoption = ck(
+            cec_core::pndr_swaps_s08_extension::VerifiedReaderAdoption::verify(
+                &ck(
+                    adoption.private_bytes(16384),
+                    "S08_METADATA_PREFLIGHT_READER",
+                )?,
+                &extension,
+            ),
+            "S08_METADATA_PREFLIGHT_READER",
+        )?;
+        ck(adoption.check_current(), "S08_METADATA_PREFLIGHT_READER")?;
+        let paths = ck(
+            cec_core::pndr_swaps_s08_extension::OperationalExecutionPaths::for_ordinal(10),
+            "S08_METADATA_PREFLIGHT_SLOT",
+        )?;
+        let helper = sdk_worker_role(
+            &root,
+            &native,
+            &manifest,
+            &input["roles"],
+            &roles,
+            "helper",
+            Some(&paths),
+        )?;
+        let profile = ck(
+            cec_abci::cli::NamProfileFiles::load(&native.join("profile")),
+            "S08_METADATA_PREFLIGHT_PROFILE",
+        )?;
+        let engine = native.join("engine-genesis.json");
+        let genesis = ck(
+            ApplicationGenesis::load_swaps_s08_local_with_cancel(
+                &helper.path,
+                &engine,
+                hash(
+                    manifest["engine_genesis_sha256"]
+                        .as_str()
+                        .ok_or("S08_METADATA_PREFLIGHT_ENGINE")?,
+                )?,
+                hash(
+                    manifest["config_hash_hex"]
+                        .as_str()
+                        .ok_or("S08_METADATA_PREFLIGHT_CONFIG")?,
+                )?,
+                profile.artifacts(),
+                profile.trust(),
+                &read(&native.join("pndr-local-authorization.json"), 262144)?,
+                Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                deadline,
+            ),
+            "S08_METADATA_PREFLIGHT_GENESIS",
+        )?;
+        let genesis = ck(
+            genesis.with_operational_extension(extension),
+            "S08_METADATA_PREFLIGHT_EXTENSION",
+        )?;
+        let run = Run {
+            root,
+            genesis: Arc::new(genesis),
+            roles,
+            input,
+            manifest,
+            native,
+            engine,
+        };
+        let config = run.preflight_restored_runtime_artifacts(deadline)?;
+        run.guarded_original_onward_diagnostic(&config)?;
+        eprintln!(
+            "S08_METADATA_AND_GUARDED_PREFLIGHT_PASS target={target} guarded_read_only_wallet=true actor_started=false services_started=false network=false financial_authority=false"
+        );
+        Ok(())
+    })();
+    assert!(result.is_ok(), "{}", result.err().unwrap_or_default());
+}
+
 pub(super) struct Run {
     pub(super) root: PathBuf,
     pub(super) genesis: Arc<ApplicationGenesis>,
@@ -4399,19 +5382,17 @@ impl Run {
             select_swaps_s08_c1_workers(&root, &native, &mut roles)?;
         }
         select_current_discovery_input(&root, &native, &mut input, &roles)?;
-        // The selected new helper is the Node's tail finalized-block reader.
-        // Genesis and wallet historical readers retain original enrollment.
-        let helper: PinnedFile = if cec_core::pndr_swaps_s08_binding::is_fixture_root(&root)
-            && cec_core::pndr_swaps_s08_extension::OperationalExecutionPaths::selected()
-                .is_ok_and(|paths| paths.ordinal == 10)
-        {
-            original_swaps_s08_history_helper(&native, &manifest)?
-        } else {
-            ck(
-                serde_json::from_value(roles["helper"].clone()),
-                "HELPER_ROLE",
-            )?
-        };
+        let operational =
+            cec_core::pndr_swaps_s08_extension::OperationalExecutionPaths::selected().ok();
+        let helper = sdk_worker_role(
+            &root,
+            &native,
+            &manifest,
+            &input["roles"],
+            &roles,
+            "helper",
+            operational.as_ref(),
+        )?;
         let profile = ck(
             cec_abci::cli::NamProfileFiles::load(&native.join("profile")),
             "CURRENT_PROFILE",
@@ -4489,7 +5470,7 @@ impl Run {
                 && genesis.ledger().descriptor().roster().quorum() == 3,
             "SUPPORTED_NATIVE_TOPOLOGY",
         )?;
-        Ok(Self {
+        let run = Self {
             root,
             genesis: Arc::new(genesis),
             roles,
@@ -4497,12 +5478,470 @@ impl Run {
             manifest,
             native,
             engine,
-        })
+        };
+        if run.swaps_s08_journey()
+            && operational
+                .as_ref()
+                .is_some_and(|paths| paths.ordinal == 10)
+            && std::env::var("CEC_SWAPS_S08_PHASE").as_deref() == Ok("validate-profile")
+            && run.root.join("original-owner-offline.json").exists()
+        {
+            run.preflight_restored_runtime_artifacts(fees::phase_deadline()?)?;
+        }
+        Ok(run)
+    }
+    // Exercise the actual restored configuration through the actor's public
+    // genesis and selected-worker checks. This stops before creating services,
+    // opening a wallet, binding an actor socket, or scheduling any work.
+    fn preflight_restored_runtime_artifacts(&self, deadline: Instant) -> Check<OwnerRuntimeConfig> {
+        let target = std::env::var("CEC_SWAPS_S08_HEIGHT")
+            .unwrap_or_else(|_| "1".into())
+            .parse::<u64>()
+            .map_err(|_| "S08_RESTORED_CONFIG_TARGET")?;
+        let raw = self.config(1, target, true)?;
+        let config: OwnerRuntimeConfig = ck(serde_json::from_value(raw), "S08_RESTORED_CONFIG")?;
+        need(
+            config.swap_claim_continuation.is_none() && config.swap_fund_continuation.is_none(),
+            "S08_RESTORED_CONFIG_NO_CLAIM_AUTHORITY",
+        )?;
+        let helper = ck(config.history_helper.worker(), "S08_RESTORED_CONFIG_HELPER")?;
+        let profile = ck(
+            cec_abci::cli::NamProfileFiles::load(&config.profile_directory),
+            "S08_RESTORED_CONFIG_PROFILE",
+        )?;
+        let crate::pndr_owner_runtime::ReleaseSettings::Local { authorization, .. } =
+            &config.release
+        else {
+            return Err("S08_RESTORED_CONFIG_LOCAL_RELEASE".into());
+        };
+        let engine = ck(
+            config.engine_genesis.private_bytes(32 << 20),
+            "S08_RESTORED_CONFIG_ENGINE",
+        )?;
+        need(
+            <Id>::from(Sha256::digest(engine.as_slice()))
+                == hash(&config.engine_genesis.sha256_hex)?,
+            "S08_RESTORED_CONFIG_ENGINE",
+        )?;
+        let genesis = ck(
+            ApplicationGenesis::load_swaps_s08_local_with_cancel(
+                &helper.path,
+                &config.engine_genesis.path,
+                hash(&config.engine_genesis.sha256_hex)?,
+                hash(&config.expected.config_hex)?,
+                profile.artifacts(),
+                profile.trust(),
+                &ck(
+                    authorization.private_bytes(cec_ledger::descriptor::MAX_DESCRIPTOR_BYTES),
+                    "S08_RESTORED_CONFIG_AUTHORIZATION",
+                )?,
+                Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                deadline,
+            ),
+            "S08_RESTORED_CONFIG_NATIVE_GENESIS",
+        )?;
+        let genesis = if let Some(extension) = self.genesis.operational_extension() {
+            ck(
+                genesis.with_operational_extension(extension.clone()),
+                "S08_RESTORED_CONFIG_EXTENSION",
+            )?
+        } else {
+            return Err("S08_RESTORED_CONFIG_EXTENSION".into());
+        };
+        let context = genesis.ledger().context();
+        need(
+            context.network == hash(&config.expected.network_hex)?
+                && context.profile == hash(&config.expected.profile_hex)?
+                && context.config == hash(&config.expected.config_hex)?
+                && genesis.ledger().genesis_hash() == hash(&config.expected.genesis_hex)?,
+            "S08_RESTORED_CONFIG_CONTEXT",
+        )?;
+        crate::pndr_owner_runtime::check_selected_runtime_workers(&genesis, &config)
+            .map_err(|error| format!("S08_RESTORED_CONFIG_WORKER_IDENTITY:{error}"))?;
+        ck(
+            config.contact_history_worker.worker(),
+            "S08_RESTORED_CONFIG_CONTACT",
+        )?;
+        ck(config.seal_worker.worker(), "S08_RESTORED_CONFIG_SEAL")?;
+        ck(
+            config
+                .escrow_worker
+                .as_ref()
+                .ok_or("S08_RESTORED_CONFIG_ESCROW")?
+                .worker(),
+            "S08_RESTORED_CONFIG_ESCROW",
+        )?;
+        eprintln!(
+            "S08_RESTORED_RUNTIME_ARTIFACT_PREFLIGHT {}",
+            json!({"status":"PASS",
+            "history_helper":config.history_helper,"contact_worker":config.contact_history_worker,"seal_worker":config.seal_worker,
+            "wallet_opened":false,"actor_started":false,"services_started":false,"financial_command_issued":false})
+        );
+        Ok(config)
+    }
+    fn guarded_original_onward_diagnostic(&self, config: &OwnerRuntimeConfig) -> Check {
+        let owner = self.root.join("restored/bob");
+        let indexed = owner.join("restored/data");
+        let keyring = owner.join("restored/keyring");
+        need(
+            config.owner_root == owner
+                && config.wallet_directory == indexed
+                && config.restored_indexed_directory.as_ref() == Some(&indexed)
+                && config.keyring_directory == keyring,
+            "S08_OFFLINE_ONWARD_EXACT_STORE",
+        )?;
+        let approval = ck(
+            cec_core::cj::parse_unique(
+                &read(
+                    &self.root.join("requests/native-onward-approval.json"),
+                    16384,
+                )?,
+                16384,
+            ),
+            "S08_OFFLINE_ONWARD_APPROVAL",
+        )?;
+        let command = approval["command"]
+            .as_str()
+            .ok_or("S08_OFFLINE_ONWARD_COMMAND")?;
+        let command_bytes: [u8; 16] = ck(hex::decode(command), "S08_OFFLINE_ONWARD_COMMAND")?
+            .try_into()
+            .map_err(|_| "S08_OFFLINE_ONWARD_COMMAND")?;
+        let request_data = ck(
+            cec_core::cj::parse_unique(
+                &read(&self.root.join("requests/native-onward.json"), 16384)?,
+                16384,
+            ),
+            "S08_OFFLINE_ONWARD_REQUEST",
+        )?;
+        need(
+            request_data["label"] == "native-onward"
+                && request_data["owner"] == 1
+                && request_data["recipient"] == 0
+                && request_data["asset_hex"] == hex::encode(cec_nam::note::NATIVE)
+                && request_data["amount"] == 39
+                && request_data["fee"] == 1,
+            "S08_OFFLINE_ONWARD_TERMS",
+        )?;
+        let required = hash(
+            request_data["required_input"]
+                .as_str()
+                .ok_or("S08_OFFLINE_ONWARD_INPUT")?,
+        )?;
+        let client_directory = owner.join("owner/client");
+        let socket = self.root.join("owner-1.sock");
+        need(
+            read(&client_directory.join("context.json"), 4096)?
+                == ck(
+                    RuntimeClient::encoded_query_context(&socket, &client_directory),
+                    "S08_OFFLINE_ONWARD_CLIENT_CONTEXT",
+                )?,
+            "S08_OFFLINE_ONWARD_CLIENT_CONTEXT",
+        )?;
+        let client = ck(
+            RuntimeClient::open(&socket, &client_directory),
+            "S08_OFFLINE_ONWARD_CLIENT",
+        )?;
+        let retained = ck(
+            client.load(
+                approval["local_request_id"]
+                    .as_str()
+                    .ok_or("S08_OFFLINE_ONWARD_CLIENT_ID")?,
+            ),
+            "S08_OFFLINE_ONWARD_RETAINED",
+        )?;
+        need(
+            retained.command_id() == Some(command)
+                && approval["request_sha256"].as_str() == Some(retained.request_sha256_hex()),
+            "S08_OFFLINE_ONWARD_APPROVAL_BINDING",
+        )?;
+        let original = ck(
+            client.validate_original_contact_attempt(&retained),
+            "S08_OFFLINE_ONWARD_ORIGINAL_ATTEMPT",
+        )?;
+        let Command::Confirm { command_id, quote } = &original else {
+            return Err("S08_OFFLINE_ONWARD_ORIGINAL_CONFIRM".into());
+        };
+        need(
+            command_id == command
+                && quote.payments()
+                    == [api::PaymentLeg {
+                        root_hex: self.card(0, false)?.0,
+                        asset_hex: hex::encode(cec_nam::note::NATIVE),
+                        amount: 39,
+                    }]
+                && quote.fee == 1,
+            "S08_OFFLINE_ONWARD_ORIGINAL_TERMS",
+        )?;
+        // These files must already exist. Guarded open must never initialize or
+        // replace a head/marker, reconcile a publication, or attach authority.
+        let head_path = keyring.join("current-head");
+        let marker_path = keyring.join("pndr-publication-v1");
+        let head_before = read(&head_path, 1 << 20)?;
+        let marker_before = read(&marker_path, 65536)?;
+        let wallet: Id = read(&keyring.join("llwr-wallet-id"), 32)?
+            .try_into()
+            .map_err(|_| "S08_OFFLINE_ONWARD_WALLET_ID")?;
+        let context = self.genesis.ledger().context();
+        let context = cec_abci::joint_head::Context {
+            network: context.network,
+            config: context.config,
+            profile: context.profile,
+            genesis: self.genesis.ledger().genesis_hash(),
+        };
+        let head = ck(
+            cec_abci::joint_head::OpenedJointHead::open_guarded(
+                &keyring,
+                &indexed.join("objects"),
+                context,
+                wallet,
+            ),
+            "S08_OFFLINE_ONWARD_GUARDED_OPEN",
+        )?;
+        need(
+            matches!(
+                head.check_writable(),
+                Err(cec_abci::joint_head::Error::Poisoned)
+            ),
+            "S08_OFFLINE_ONWARD_READ_ONLY",
+        )?;
+        need(
+            ck(head.selected_head_bytes(), "S08_OFFLINE_ONWARD_HEAD")? == head_before,
+            "S08_OFFLINE_ONWARD_HEAD",
+        )?;
+        let selection = ck(head.selection_hash(), "S08_OFFLINE_ONWARD_HEAD")?;
+        let generation = ck(head.generation(), "S08_OFFLINE_ONWARD_GENERATION")?;
+        let lease = ck(head.protected_read_lease(), "S08_OFFLINE_ONWARD_READ_LEASE")?;
+        let pending_absent = match head.check_successor_handoff_source() {
+            Ok(()) => true,
+            Err(cec_abci::joint_head::Error::Poisoned) => false,
+            Err(_) => return Err("S08_OFFLINE_ONWARD_PENDING_PUBLICATION_CHECK".into()),
+        };
+        let mut store = ck(
+            crate::wallet_store::WalletStore::open_joint(&indexed, head),
+            "S08_OFFLINE_ONWARD_AUTHENTICATED_STORE",
+        )?;
+        let audit_started = Instant::now();
+        ck(store.audit(), "S08_OFFLINE_ONWARD_INDEX_AUDIT")?;
+        ck(
+            crate::wallet_store::pndr_recovery::audit_joint_keys(&mut store),
+            "S08_OFFLINE_ONWARD_KEY_AUDIT",
+        )?;
+        ck(store.audit_pndr_send(), "S08_OFFLINE_ONWARD_SEND_AUDIT")?;
+        ck(
+            store.audit_pndr_contacts(),
+            "S08_OFFLINE_ONWARD_CONTACT_AUDIT",
+        )?;
+        ck(
+            store.audit_pndr_workflow(),
+            "S08_OFFLINE_ONWARD_WORKFLOW_AUDIT",
+        )?;
+        ck(store.audit_dpos_owner(), "S08_OFFLINE_ONWARD_DPOS_AUDIT")?;
+        ck(store.audit_swap_owner(), "S08_OFFLINE_ONWARD_SWAP_AUDIT")?;
+        let operation = ck(
+            store.pndr_workflow_operation(&command_bytes),
+            "S08_OFFLINE_ONWARD_OPERATION",
+        )?
+        .ok_or("S08_OFFLINE_ONWARD_ORIGINAL_UNKNOWN")?;
+        need(
+            ck(operation.payment_quote(), "S08_OFFLINE_ONWARD_PAYMENT")? == quote,
+            "S08_OFFLINE_ONWARD_RETAINED_QUOTE",
+        )?;
+        let native = operation.native_command;
+        let request = ck(
+            store.pndr_send_request(&native),
+            "S08_OFFLINE_ONWARD_SEND_REQUEST",
+        )?
+        .ok_or("S08_OFFLINE_ONWARD_SEND_REQUEST")?;
+        let intent = ck(store.intent_data(&native), "S08_OFFLINE_ONWARD_INTENT")?;
+        // Ordinary Contact's saved local command is independently random;
+        // workflow.command is the retained S25 approval. Their equality is
+        // diagnostic DATA only. The native command joins the saved intent.
+        let request_matches_intent = request.matches_intent(&intent).ok();
+        let sole_required_input =
+            intent.inputs.len() == 1 && intent.inputs.first() == Some(&required);
+        let required_input_present = intent.inputs.contains(&required);
+        let predicates = json!({
+            "workflow_command_matches_original":operation.command == command_bytes,
+            "request_native_command_matches_workflow":request.command == native,
+            "intent_native_command_matches_workflow":intent.id == native,
+            "request_native_command_matches_intent":request.command == intent.id,
+            "saved_local_command_equals_workflow_command_descriptive_only":request.local_command == command_bytes,
+            "swap_absent":request.swap.is_none(),"supply_absent":request.supply.is_none(),
+            "contribution_absent":request.contribution.is_none(),"fee_is_one":request.fee == 1,
+            "one_recipient_leg":request.legs.len() == 1,
+            "recipient_leg_native_asset":request.legs.first().is_some_and(|leg| leg.asset == cec_nam::note::NATIVE),
+            "recipient_leg_amount_is_39":request.legs.first().is_some_and(|leg| leg.amount == 39),
+            "request_matches_intent":request_matches_intent,"required_input_present":required_input_present,
+            "sole_required_input":sole_required_input});
+        let mut input_amount_total = 0u128;
+        let mut input_notes_present = 0usize;
+        let mut input_native_only = true;
+        let mut all_input_locks_match = true;
+        for input in &intent.inputs {
+            if let Some(note) = ck(store.nam_note(input), "S08_OFFLINE_ONWARD_INPUT_NOTE")? {
+                let opening = ck(note.opening(), "S08_OFFLINE_ONWARD_INPUT_OPENING")?;
+                input_notes_present += 1;
+                input_amount_total = input_amount_total
+                    .checked_add(u128::from(opening.amount))
+                    .ok_or("S08_OFFLINE_ONWARD_INPUT_ACCOUNTING")?;
+                input_native_only &= opening.asset == cec_nam::note::NATIVE;
+            }
+            all_input_locks_match &= ck(store.lock_data(input), "S08_OFFLINE_ONWARD_INPUT_LOCK")?
+                .is_some_and(|lock| lock.original == native);
+        }
+        let input_amounts_complete = input_notes_present == intent.inputs.len();
+        let native_asset_only = input_amounts_complete.then_some(input_native_only);
+        let mut change_amount_total = 0u128;
+        let mut native_change_amount = 0u128;
+        let mut native_change_only = true;
+        for (asset, amount) in &request.changes {
+            change_amount_total = change_amount_total
+                .checked_add(u128::from(*amount))
+                .ok_or("S08_OFFLINE_ONWARD_CHANGE_ACCOUNTING")?;
+            if *asset == cec_nam::note::NATIVE {
+                native_change_amount += u128::from(*amount);
+            } else {
+                native_change_only = false;
+            }
+        }
+        let financial_scope_match = operation.command == command_bytes
+            && request.command == native
+            && intent.id == native
+            && request.swap.is_none()
+            && request.supply.is_none()
+            && request.contribution.is_none()
+            && request.fee == 1
+            && request.legs.len() == 1
+            && request
+                .legs
+                .first()
+                .is_some_and(|leg| leg.asset == cec_nam::note::NATIVE && leg.amount == 39)
+            && request_matches_intent == Some(true)
+            && sole_required_input
+            && native_asset_only == Some(true)
+            && input_amount_total == 40
+            && change_amount_total == 0;
+        let dispatched = ck(
+            store.pndr_workflow_proof_dispatched(&native),
+            "S08_OFFLINE_ONWARD_PROOF_DISPATCH",
+        )?;
+        let outbox = ck(store.pndr_outbox(&native), "S08_OFFLINE_ONWARD_OUTBOX")?;
+        let outbox_data = outbox.as_ref().map(|row| json!({"transaction_id_hex":hex::encode(row.tx),
+            "candidate_sha256":hex::encode(Sha256::digest(&row.bytes)),"candidate_bytes":row.bytes.len()}));
+        let state = outbox
+            .as_ref()
+            .map(|row| store.state_data(&row.tx))
+            .transpose()
+            .map_err(|_| "S08_OFFLINE_ONWARD_STATE")?
+            .flatten();
+        let intent_state = ck(
+            store.intent_state(&native),
+            "S08_OFFLINE_ONWARD_INTENT_STATE",
+        )?
+        .map(|state| match state {
+            crate::wallet_store::IntentState::Prepared => json!({"state":"Prepared"}),
+            crate::wallet_store::IntentState::Proved { tx } => {
+                json!({"state":"Proved","transaction_id_hex":hex::encode(tx)})
+            }
+        });
+        let locked = ck(store.lock_data(&required), "S08_OFFLINE_ONWARD_INPUT_LOCK")?;
+        let note_present =
+            ck(store.nam_note(&required), "S08_OFFLINE_ONWARD_INPUT_NOTE")?.is_some();
+        let initial_protection = ck(
+            store.pndr_workflow_initial_protection(&native),
+            "S08_OFFLINE_ONWARD_INITIAL_PROTECTION",
+        )?;
+        let mut delivery_frames = 0usize;
+        let mut recovery_frames = 0usize;
+        for output in 0..cec_nam::note::OUTPUTS {
+            for purpose in [
+                cec_crypto::pndr_nd1::Purpose::Delivery,
+                cec_crypto::pndr_nd1::Purpose::Recovery,
+            ] {
+                if ck(
+                    store.pndr_frame(&native, output, purpose),
+                    "S08_OFFLINE_ONWARD_RETAINED_FRAME",
+                )?
+                .is_some()
+                {
+                    match purpose {
+                        cec_crypto::pndr_nd1::Purpose::Delivery => delivery_frames += 1,
+                        cec_crypto::pndr_nd1::Purpose::Recovery => recovery_frames += 1,
+                    }
+                }
+            }
+        }
+        let pending_after = match ck(store.joint_head(), "S08_OFFLINE_ONWARD_HEAD")?
+            .check_successor_handoff_source()
+        {
+            Ok(()) => true,
+            Err(cec_abci::joint_head::Error::Poisoned) => false,
+            Err(_) => return Err("S08_OFFLINE_ONWARD_PENDING_PUBLICATION_CHECK".into()),
+        };
+        need(
+            pending_after == pending_absent
+                && store.generation() == generation
+                && ck(
+                    ck(store.joint_head(), "S08_OFFLINE_ONWARD_HEAD")?.selection_hash(),
+                    "S08_OFFLINE_ONWARD_HEAD",
+                )? == selection
+                && ck(
+                    ck(store.joint_head(), "S08_OFFLINE_ONWARD_HEAD")?.selected_head_bytes(),
+                    "S08_OFFLINE_ONWARD_HEAD",
+                )? == head_before
+                && read(&head_path, 1 << 20)? == head_before
+                && read(&marker_path, 65536)? == marker_before
+                && matches!(
+                    store.check_native_writable(),
+                    Err(crate::WalletError::PersistenceUncertain)
+                ),
+            "S08_OFFLINE_ONWARD_UNCHANGED_READ_ONLY_SELECTION",
+        )?;
+        ck(lease.check_current(), "S08_OFFLINE_ONWARD_READ_LEASE")?;
+        let mut diagnostic = json!({"status":"OBSERVATION_COMPLETE","scope":"AUTHENTICATED_LOCAL_SELECTED_DATA_ONLY",
+            "financial_scope_match":financial_scope_match,"reservation_predicates":predicates,
+            "saved_request_local_command_id_hex":hex::encode(request.local_command),
+            "saved_request_native_command_hex":hex::encode(request.command),"intent_native_command_hex":hex::encode(intent.id),
+            "command_id":command,"native_command_hex":hex::encode(native),"request_sha256":retained.request_sha256_hex(),
+            "proof_dispatched_at_selected_head":dispatched,"outbox_present_at_selected_head":outbox.is_some(),"outbox":outbox_data,
+            "intent_state":intent_state,"state":state.map(|row| row.state),"initial_protection_at_selected_head":initial_protection,
+            "delivery_frames_present":delivery_frames > 0,"delivery_frame_count":delivery_frames,
+            "recovery_frames_present":recovery_frames > 0,"recovery_frame_count":recovery_frames});
+        let reservation = json!({
+            "input_count":intent.inputs.len(),"input_amount_total_atomic":input_amount_total.to_string(),
+            "input_amounts_complete":input_amounts_complete,"input_notes_present":input_notes_present,"native_asset_only":native_asset_only,
+            "required_input_present":required_input_present,"sole_required_input":sole_required_input,
+            "change_output_count":request.changes.len(),"change_amount_total_atomic":change_amount_total.to_string(),
+            "native_change_amount_atomic":native_change_amount.to_string(),"native_change_only":native_change_only,
+            "all_input_locks_match_original":!intent.inputs.is_empty() && all_input_locks_match,
+            "input_locked":locked.is_some(),"input_lock_matches_original":locked.as_ref().is_some_and(|lock| lock.original == native),
+            "input_note_present_at_selected_head":note_present,"current_public_spend_status":"NOT_CHECKED"});
+        let boundaries = json!({
+            "saved_policy_lifetimes":{"sender_until_unix":request.sender_until,"recipient_until_unix_min":request.legs.iter().map(|leg| leg.recipient.until).min(),
+                "creation_checked_at_unix":request.checked_at,"current_signature_and_clock_validation":"NOT_CHECKED"},
+            "pending_publication_absent":pending_absent,"selected_state_complete":pending_absent,
+            "selected_head_sha256":hex::encode(selection),"publication_marker_sha256":hex::encode(Sha256::digest(&marker_before)),"generation":generation,
+            "selection_and_marker_unchanged":true,"audit_elapsed_ms":audit_started.elapsed().as_millis(),
+            "provider_freshness":"NOT_CHECKED","financial_authority":false,"services_started":false,"actor_started":false,"state_writes":false});
+        for section in [reservation, boundaries] {
+            if let (Value::Object(report), Value::Object(section)) = (&mut diagnostic, section) {
+                report.extend(section);
+            }
+        }
+        eprintln!("S08_OFFLINE_ORIGINAL_ONWARD_DIAGNOSTIC {diagnostic}");
+        Ok(())
     }
     pub(super) fn role(&self, name: &str) -> Check<PinnedFile> {
-        ck(
-            serde_json::from_value(self.roles[name].clone()),
-            "WORKER_ROLE",
+        let operational =
+            cec_core::pndr_swaps_s08_extension::OperationalExecutionPaths::selected().ok();
+        sdk_worker_role(
+            &self.root,
+            &self.native,
+            &self.manifest,
+            &self.input["roles"],
+            &self.roles,
+            name,
+            operational.as_ref(),
         )
     }
     fn owner(&self, n: usize) -> PathBuf {
@@ -4537,18 +5976,8 @@ impl Run {
             .and_then(|n| n.checked_sub(1))
             .ok_or("FUNDING_HORIZON".into())
     }
-    fn historical_helper(&self) -> Check<PinnedFile> {
-        if self.swaps_s08_journey()
-            && cec_core::pndr_swaps_s08_extension::OperationalExecutionPaths::selected()
-                .is_ok_and(|paths| paths.ordinal == 10)
-        {
-            original_swaps_s08_history_helper(&self.native, &self.manifest)
-        } else {
-            self.role("helper")
-        }
-    }
     fn input_helper(&self) -> PathBuf {
-        self.historical_helper()
+        self.role("helper")
             .expect("validated historical helper")
             .path
     }
@@ -4953,7 +6382,7 @@ impl Run {
             json!({"schema":crate::pndr_owner_runtime::SCHEMA,"owner_root":self.root,"wallet_directory":owner.join("wallet"),"keyring_directory":owner.join("keyring"),"socket":self.root.join(format!("owner-{n}.sock")),"open_mode":"published",
             "expected":{"network_hex":hex::encode(c.network),"config_hex":hex::encode(c.config),"profile_hex":hex::encode(c.profile),"genesis_hex":hex::encode(self.genesis.ledger().genesis_hash())},
             "own_contact_root_hex":self.card(n,false)?.0,"own_change_root_hex":self.card(n,true)?.0,
-            "engine_genesis":pin(&self.engine)?,"profile_directory":self.native.join("profile"),"history_helper":self.historical_helper()?,"history_blocks":self.root.join("history"),"public_pages":owner.join("public-pages"),"contact_history_worker":self.role("contact")?,"seal_worker":self.role("seal")?,
+            "engine_genesis":pin(&self.engine)?,"profile_directory":self.native.join("profile"),"history_helper":self.role("helper")?,"history_blocks":self.root.join("history"),"public_pages":owner.join("public-pages"),"contact_history_worker":self.role("contact")?,"seal_worker":self.role("seal")?,
             "services":self.settings_value(n,change,false)?,"release":{"mode":"local","authorization":pin(&self.native.join("pndr-local-authorization.json"))?,"api_address":self.manifest["validators"][if self.s06_journey() {1} else {n}]["api_address"],"maximum_response_bytes":65536,"timeout_ms":30000},
             "requests":null,"swap_claim_continuation":swap_claim_continuation,"swap_fund_continuation":swap_fund_continuation,"swap_external":if (self.s05_journey() || self.swaps_s06_journey() || self.swaps_s08_journey() || self.swaps_s07_journey()) && self.owner(n).join("swap-external-selection.json").exists(){Some(pin(&self.owner(n).join("swap-external-selection.json"))?)}else{None},"escrow_worker":if self.swaps_journey(){Some(self.role("escrow")?)}else{None},"startup_timeout_seconds":if self.monetary_journey(){1800}else{180},"proof_timeout_seconds":proof_timeout_seconds,"seal_timeout_ms":30000,"history_target":target}),
         )
@@ -5003,7 +6432,7 @@ impl Run {
                         .map(PinnedFile::worker)
                         .transpose()
                         .map_err(|_| "CURRENT_DISCOVERY_WORKER")?,
-                    history_helper: ck(self.historical_helper()?.worker(), "HELPER_PIN")?,
+                    history_helper: ck(self.role("helper")?.worker(), "HELPER_PIN")?,
                     engine_genesis: self.engine.clone(),
                     history_blocks: PathBuf::from(
                         config["history_blocks"].as_str().ok_or("HISTORY_BLOCKS")?,
