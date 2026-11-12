@@ -400,6 +400,7 @@ pub(crate) enum RecoveryProfile {
     SwapsS04R14,
     SwapsS04R15,
     SwapsS04R16,
+    SwapsS04R17,
 }
 impl RecoveryProfile {
     pub(crate) const WALLET_W03_S07_PROFILES: [Self; 4] = [
@@ -418,7 +419,7 @@ impl RecoveryProfile {
             "bob"
         }
     }
-    pub(crate) const SWAPS_S04_PROFILES: [Self; 17] = [
+    pub(crate) const SWAPS_S04_PROFILES: [Self; 18] = [
         Self::SwapsS04,
         Self::SwapsS04Preflight,
         Self::SwapsS04R2,
@@ -436,6 +437,7 @@ impl RecoveryProfile {
         Self::SwapsS04R14,
         Self::SwapsS04R15,
         Self::SwapsS04R16,
+        Self::SwapsS04R17,
     ];
     pub(crate) fn from_destination(destination: &Path) -> Result<Self> {
         if destination.components().collect::<PathBuf>().as_os_str() != destination.as_os_str()
@@ -515,6 +517,7 @@ impl RecoveryProfile {
                 | Self::SwapsS04R14
                 | Self::SwapsS04R15
                 | Self::SwapsS04R16
+                | Self::SwapsS04R17
         )
     }
     pub(crate) fn is_nam_s12(self) -> bool {
@@ -576,6 +579,7 @@ impl RecoveryProfile {
             Self::SwapsS04R14 => cec_core::pndr_swaps_s04_binding::RUN_R14_ROOT,
             Self::SwapsS04R15 => cec_core::pndr_swaps_s04_binding::RUN_R15_ROOT,
             Self::SwapsS04R16 => cec_core::pndr_swaps_s04_binding::RUN_R16_ROOT,
+            Self::SwapsS04R17 => cec_core::pndr_swaps_s04_binding::RUN_R17_ROOT,
             Self::SwapsS04Preflight => cec_core::pndr_swaps_s04_binding::PREFLIGHT_ROOT,
         })
     }
@@ -617,6 +621,7 @@ impl RecoveryProfile {
             Self::SwapsS04R14 => cec_core::pndr_swaps_s04_binding::RUN_R14_RESTORED_OWNER_ROOT,
             Self::SwapsS04R15 => cec_core::pndr_swaps_s04_binding::RUN_R15_RESTORED_OWNER_ROOT,
             Self::SwapsS04R16 => cec_core::pndr_swaps_s04_binding::RUN_R16_RESTORED_OWNER_ROOT,
+            Self::SwapsS04R17 => cec_core::pndr_swaps_s04_binding::RUN_R17_RESTORED_OWNER_ROOT,
             Self::SwapsS04Preflight => {
                 cec_core::pndr_swaps_s04_binding::PREFLIGHT_RESTORED_OWNER_ROOT
             }
@@ -651,7 +656,8 @@ impl RecoveryProfile {
             | Self::SwapsS04R13
             | Self::SwapsS04R14
             | Self::SwapsS04R15
-            | Self::SwapsS04R16 => cec_core::pndr_swaps_s04_binding::verify(value),
+            | Self::SwapsS04R16
+            | Self::SwapsS04R17 => cec_core::pndr_swaps_s04_binding::verify(value),
             Self::ReserveP10 => cec_core::pndr_p10_binding::verify(value),
             Self::ShareP11 => cec_core::pndr_p11_binding::verify(value),
             Self::NamS12 | Self::NamS12Preflight => cec_core::pndr_nam_s12_binding::verify(value),
@@ -701,7 +707,8 @@ impl RecoveryProfile {
             | Self::SwapsS04R13
             | Self::SwapsS04R14
             | Self::SwapsS04R15
-            | Self::SwapsS04R16 => SWAPS_S04_STALE_WRITER_SCHEMA,
+            | Self::SwapsS04R16
+            | Self::SwapsS04R17 => SWAPS_S04_STALE_WRITER_SCHEMA,
             Self::ReserveP10 => P10_STALE_WRITER_SCHEMA,
             Self::ShareP11 => "cec-pndr-p11-stale-writer-request-v1",
             Self::NamS12 | Self::NamS12Preflight => NAM_STALE_WRITER_SCHEMA,
@@ -744,7 +751,8 @@ impl RecoveryProfile {
             | Self::SwapsS04R13
             | Self::SwapsS04R14
             | Self::SwapsS04R15
-            | Self::SwapsS04R16 => {
+            | Self::SwapsS04R16
+            | Self::SwapsS04R17 => {
                 let value = if self.is_swaps_s08() {
                     SwapsS08HistorySourceV1::decode(raw, original)?.into()
                 } else if self.is_swaps_s07() {

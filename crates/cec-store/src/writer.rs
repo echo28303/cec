@@ -820,6 +820,7 @@ fn operational_effect_lease_key(
         11 => Ok(b"swaps-s08-operational-effect-lease-11"),
         12 => Ok(b"swaps-s08-operational-effect-lease-12"),
         13 => Ok(b"swaps-s08-operational-effect-lease-13"),
+        14 => Ok(b"swaps-s08-operational-effect-lease-14"),
         _ => Err(StoreError::Integrity),
     }
 }
@@ -4734,9 +4735,11 @@ mod operational_effect_lease_tests {
             cec_core::pndr_swaps_s08_extension::VerifiedOperationalClock,
             Id,
         )> = Vec::new();
-        for ordinal in [11u8, 12, 13] {
+        for ordinal in [11u8, 12, 13, 14] {
             let contact_selection = if ordinal == 12 {
                 fixed_id(ext::STORE_CORRECTION_ORIGINAL_SELECTION_SHA256)
+            } else if ordinal == 13 {
+                fixed_id(ext::CONTACT_NS3_FAILED_SELECTION_SHA256)
             } else {
                 [ordinal; 32]
             };
@@ -4792,9 +4795,28 @@ mod operational_effect_lease_tests {
                 wire["checkpoint_height"] = ext::CONTACT_NS2_CHECKPOINT_HEIGHT.into();
                 wire["checkpoint_block_hash_hex"] = ext::CONTACT_NS2_CHECKPOINT_BLOCK_HEX.into();
                 wire["checkpoint_state_hash_hex"] = ext::CONTACT_NS2_CHECKPOINT_STATE_HEX.into();
-                wire["start_unix"] = (ext::CONTACT_NS2_AFTER_UNIX + 1).into();
-                wire["action_deadline_unix"] = (ext::CONTACT_NS2_AFTER_UNIX + 6601).into();
-                wire["deadline_unix"] = (ext::CONTACT_NS2_AFTER_UNIX + 7201).into();
+                wire["boot_id"] = "819bdb0f-a9ea-4c04-996e-e34ec934acdc".into();
+                wire["started_monotonic_ns"] = 792944913584433u64.into();
+                wire["action_deadline_monotonic_ns"] = 799544913584433u64.into();
+                wire["deadline_monotonic_ns"] = 800144913584433u64.into();
+                wire["start_unix"] = 1794503986u64.into();
+                wire["action_deadline_unix"] = 1794510586u64.into();
+                wire["deadline_unix"] = 1794511186u64.into();
+            } else if ordinal == 14 {
+                wire["schema"] = ext::CLOCK_CONTACT_NS3_SCHEMA.into();
+                wire["time_owner_decision_sha256"] = ext::CONTACT_NS3_TIME_OWNER_SHA256.into();
+                wire["predecessor_clock_sha256"] = ext::CONTACT_NS3_FAILED_CLOCK_SHA256.into();
+                wire["failed_clock_sha256"] = ext::CONTACT_NS3_FAILED_CLOCK_SHA256.into();
+                wire["failed_selection_sha256"] = ext::CONTACT_NS3_FAILED_SELECTION_SHA256.into();
+                wire["failed_cleanup_sha256"] = ext::CONTACT_NS3_FAILED_CLEANUP_SHA256.into();
+                wire["original_preparation_receipt_sha256"] =
+                    ext::CONTACT_PREPARATION_RECEIPT_SHA256.into();
+                wire["checkpoint_height"] = ext::CONTACT_NS3_CHECKPOINT_HEIGHT.into();
+                wire["checkpoint_block_hash_hex"] = ext::CONTACT_NS3_CHECKPOINT_BLOCK_HEX.into();
+                wire["checkpoint_state_hash_hex"] = ext::CONTACT_NS3_CHECKPOINT_STATE_HEX.into();
+                wire["start_unix"] = (ext::CONTACT_NS3_AFTER_UNIX + 1).into();
+                wire["action_deadline_unix"] = (ext::CONTACT_NS3_AFTER_UNIX + 6601).into();
+                wire["deadline_unix"] = (ext::CONTACT_NS3_AFTER_UNIX + 7201).into();
             }
             let raw = cj::encode(&wire).unwrap();
             let clock = tail.verify_clock_binding(&raw, contact_selection).unwrap();
@@ -4803,13 +4825,15 @@ mod operational_effect_lease_tests {
                     hex::encode(clock.clock_sha256()),
                     ext::CONTACT_NS2_FAILED_CLOCK_SHA256
                 );
-            } else if ordinal == 13 {
+            } else if ordinal >= 13 {
+                if ordinal == 13 {
+                    assert_eq!(
+                        hex::encode(clock.clock_sha256()),
+                        ext::CONTACT_NS3_FAILED_CLOCK_SHA256
+                    );
+                }
                 let previous = &contacts.last().unwrap().2;
-                let checkpoint = OperationalCheckpoint {
-                    height: ext::CONTACT_NS2_CHECKPOINT_HEIGHT,
-                    block_hash: fixed_id(ext::CONTACT_NS2_CHECKPOINT_BLOCK_HEX),
-                    state_hash: fixed_id(ext::CONTACT_NS2_CHECKPOINT_STATE_HEX),
-                };
+                let checkpoint = clock.effect_lease().unwrap().checkpoint;
                 assert_eq!(
                     checked_operational_effect_lease(
                         &tail,
@@ -4836,7 +4860,7 @@ mod operational_effect_lease_tests {
                 assert!(
                     checked_operational_effect_lease(
                         &tail,
-                        &contacts[0].2,
+                        &contacts[contacts.len() - 2].2,
                         &raw,
                         contact_selection,
                         checkpoint
@@ -4844,10 +4868,10 @@ mod operational_effect_lease_tests {
                     .is_err()
                 );
             }
-            // Ordinal 12 reproduces exact retained bytes and can still be
+            // Ordinals 12/13 reproduce exact retained bytes and can still be
             // wall-clock live when this DATA fixture runs on the same boot.
             // Only synthetic fixture clocks are deliberately expired.
-            if ordinal != 12 {
+            if !matches!(ordinal, 12 | 13) {
                 assert!(clock.check_live(&tail).is_err());
             }
             let key = operational_effect_lease_key(&clock).unwrap();
@@ -4893,7 +4917,7 @@ mod operational_effect_lease_tests {
         drop(guard);
         drop(store);
         let (guard, ()) = Guard::open_checked(&guard_path, |g| {
-            if g.public_key != public || g.committed_seq != 13 || g.committed_hash != current_hash {
+            if g.public_key != public || g.committed_seq != 14 || g.committed_hash != current_hash {
                 return Err(StoreError::Integrity);
             }
             Ok(())
@@ -5001,6 +5025,26 @@ mod operational_effect_lease_tests {
             )
             .is_err()
         );
+        let prior13 = tail.verify_clock_binding(&raw13, selection13).unwrap();
+        let (selection14, raw14) = read_clock(3);
+        let checkpoint14 = contacts[3].2.effect_lease().unwrap().checkpoint;
+        assert_eq!(
+            checked_operational_effect_lease(&tail, &prior13, &raw14, selection14, checkpoint14)
+                .unwrap(),
+            contacts[3].2
+        );
+        for predecessor in [&prior12, &contacts[3].2] {
+            assert!(
+                checked_operational_effect_lease(
+                    &tail,
+                    predecessor,
+                    &raw14,
+                    selection14,
+                    checkpoint14
+                )
+                .is_err()
+            );
+        }
         for (offset, (key, event, clock, selection)) in contacts.into_iter().enumerate() {
             let retained_event = Event::decode(&store.get("meta", key).unwrap().unwrap()).unwrap();
             assert!(retained_event == event);

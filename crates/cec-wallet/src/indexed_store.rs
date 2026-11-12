@@ -5392,7 +5392,7 @@ fn read_bounded_bytes(input: &mut impl Read, bound: usize) -> Result<Vec<u8>> {
 }
 /// DATA decoded only from the actual retained current-head under writer.lock.
 /// This local codec has no public replay/private selection constructor.
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RestoreHead {
     version: u32,
@@ -8554,6 +8554,113 @@ pub(crate) mod pndr_native {
         store.check_current()?;
         Ok(result)
     }
+    /// Scratch DATA successor only. The caller owns a freshly guarded import;
+    /// no original wallet/path, live writer or publication completion is used.
+    #[cfg(all(test, feature = "pndr-send-candidate"))]
+    pub(crate) fn fixture_append_guarded_archive_rows(
+        source: &mut IndexedStore,
+        additions: Vec<(Vec<u8>, Vec<u8>)>,
+        destination: &Path,
+    ) -> Result<(Selection, Vec<u8>)> {
+        let before = capture_joint(source)?;
+        if !matches!(
+            source.check_native_writable(),
+            Err(WalletError::PersistenceUncertain)
+        ) {
+            return Err(WalletError::Permissions);
+        }
+        let head = source.joint_head()?;
+        let context = head.expected_context().clone();
+        let mut metadata_objects = head.selected_backup_objects().map_err(joint_error)?;
+        let mut reader = source.history_comparison_reader(
+            source.anchor.clone(),
+            source.root.clone(),
+            source.metadata.clone(),
+            ExportSelection {
+                capacity: Some(PublicationCapacity::DposI5LocalV1),
+                selected_head: before.head.to_vec(),
+                metadata_objects: metadata_objects.clone(),
+            },
+        );
+        // Only add absent keys; no retained consumption can be replaced, even
+        // in this disposable fixture. Existing ciphertext/ancestry is retained.
+        for (key, value) in additions {
+            if reader.read(&key)?.is_some() {
+                return Err(WalletError::RecoveryGuarded);
+            }
+            let record = reader.write_object(Object::Record {
+                key: key.clone(),
+                value,
+            })?;
+            let row = Row { key, record };
+            let roots = match reader.root.clone() {
+                Some(root) => reader.insert(&root, row, 0)?,
+                None => vec![reader.write_page(Object::Leaf { rows: vec![row] })?],
+            };
+            reader.root = Some(if roots.len() == 1 {
+                roots[0].clone()
+            } else {
+                reader.write_page(Object::Branch { children: roots })?
+            });
+        }
+        let previous = reader.anchor.manifest;
+        reader.anchor.generation = reader
+            .anchor
+            .generation
+            .checked_add(1)
+            .ok_or(WalletError::Limit)?;
+        reader.anchor.manifest = reader.write_object(Object::Manifest {
+            generation: reader.anchor.generation,
+            previous: Some(previous),
+            root: reader.root.clone(),
+            metadata: reader.metadata.to_vec(),
+        })?;
+        let private = serde_json::to_vec(&RootedPrivateSelection {
+            source_selection_sha: digest(&before.head),
+            manifest_cipher_sha: reader.anchor.manifest,
+            manifest_cipher_len: fs::metadata(reader.path(reader.anchor.manifest))
+                .map_err(|_| WalletError::Io)?
+                .len(),
+            generation: reader.anchor.generation,
+            wallet: before.wallet,
+            context,
+            rooted_manifest_commitment: digest(&encode_anchor(&reader.anchor)?),
+        })
+        .map_err(|_| WalletError::Artifact)?;
+        let mut head: RestoreHead = serde_json::from_slice(
+            before
+                .head
+                .strip_prefix(b"CEC-WALLET-JOINT-HEAD-v2\n")
+                .ok_or(WalletError::Artifact)?,
+        )
+        .map_err(|_| WalletError::Artifact)?;
+        head.generation = reader.anchor.generation;
+        head.previous_head = digest(&before.head);
+        head.private_closure = digest(&private);
+        let mut encoded = b"CEC-WALLET-JOINT-HEAD-v2\n".to_vec();
+        encoded.extend(serde_json::to_vec(&head).map_err(|_| WalletError::Artifact)?);
+        metadata_objects[0] = (digest(&private), private.clone());
+        reader.export_snapshot = Some(ExportSelection {
+            capacity: Some(PublicationCapacity::DposI5LocalV1),
+            selected_head: encoded.clone(),
+            metadata_objects,
+        });
+        reader.export(destination)?;
+        if !capture_joint(source)?.same(&before) {
+            return Err(WalletError::JournalRollback);
+        }
+        Ok((
+            Selection {
+                wallet: before.wallet,
+                context: before.context,
+                generation: reader.anchor.generation,
+                head: Zeroizing::new(encoded),
+                identity: before.identity,
+            },
+            private,
+        ))
+    }
+
     /// New lost-device destination only. No original source path or current
     /// keyring is an input. The maintained two-pass joint grammar and durable
     /// restore journal remain responsible for the complete archive closure.

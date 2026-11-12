@@ -162,6 +162,15 @@ pub(crate) fn selected_financial_data(store: &mut WalletStore) -> Result<NativeF
 pub(crate) fn selected_native_data(store: &mut WalletStore) -> Result<Selection> {
     pndr_native::capture_joint(&mut store.engine)
 }
+/// DATA-only copy-on-write successor of a freshly guarded disposable import.
+#[cfg(all(test, feature = "pndr-send-candidate"))]
+pub(crate) fn fixture_append_guarded_archive_rows(
+    store: &mut WalletStore,
+    rows: Vec<(Vec<u8>, Vec<u8>)>,
+    destination: &Path,
+) -> Result<(Selection, Vec<u8>)> {
+    pndr_native::fixture_append_guarded_archive_rows(&mut store.engine, rows, destination)
+}
 #[cfg(test)]
 pub(crate) fn audit_materialized_parent(
     store: &mut WalletStore,

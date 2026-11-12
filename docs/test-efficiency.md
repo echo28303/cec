@@ -901,3 +901,54 @@ single-helper diagnostic (at most 180 seconds) cannot satisfy paired readiness.
 See the matching support S08 SUMMARY for actual artifacts, measurements, refusals
 and remaining live selection requirements. No helper timing is a live-stage or
 proof-generation duration.
+
+### S08-NS3: checked adoption and the original Transfer
+
+The submitted closeout v0.3.0 goal authorizes one closed ordinal-14/r17 successor,
+clock v11, with 7200 total seconds (6600 actions and 600 cleanup). Its installed
+predecessor is ordinal 13/r16. A bounded stopped public-data check independently
+verified committed H5075 on all four validators; this is distinct from the old
+lease's H5012 activation checkpoint and the last-signed metadata. Normal locked
+reopen still authenticates the retained history before effects.
+
+Use `prepare-original-transfer-successor --run-ordinal 14 --roles <checked-roles>`
+and `resume-original-transfer-successor --run-ordinal 14` with the retained root.
+Preparation requires the separate prospective NS3 owner record, exact prior
+clock/selection/cleanup, unchanged original r14 financial master and preparation,
+and current stopped inventory. No previous clock, selection or consumption row
+is overwritten. The 4100-second restart forecast remains 500 startup (including
+300 post-node), 3000 onward/intakes and 600 final accounting/replay; cleanup is
+separate. The 14-handover, 6144/6143-height and signed service/policy limits remain.
+
+Before starting retained services, run the actual selected reader-adoption test
+`s08_reader_adoption_selected_archive_two_invocations` on the pinned authenticated
+DIAG2 kind-1 generation125-to126 request and independent full-audit descriptor.
+It reads the selected paths, roles and adoption, checks the original context,
+pins both immutable helpers in separate scratch roots, calls `Verifier::verify`,
+compares the reference and discards the completion. The shared 60-second bound,
+Rayon4 per helper and both full audits remain. Compile affected successor readers
+beforehand and verify their new clock/grant/paired-consumption DATA through actual
+archive/domain readers in disposable encrypted scratch; the old helper's success
+on pre-successor DATA alone does not establish that compatibility. Keep all
+retained files read-only during these checks, with the explicit
+`CEC_S08_READER_GENUINE_SCRATCH` path beneath the only writable scratch mount.
+The `contact_ns3_disposable_archive_selected_helper_accepts_complete_rows` fixture
+uses the pinned DIAG2 archive as its cryptographic DATA source because the original
+master fixes the real payout nullifier and preparation. It appends only absent
+rows in a fresh guarded copy and invokes the selected helper; no retained writer
+or financial permission is consumed. Reuse unchanged DIAG1/DIAG2 refusal
+and Stop evidence instead of repeating their campaigns.
+
+The running owner must first reconcile the exact original command, shared quota,
+retained results/publication and current public input state. Reuse exact retained
+bytes or inclusion with zero new proofs where possible. Only the same original
+at-most-one reconstruction authority may continue; old local absence, UNKNOWN,
+missing reports and time succession cannot replenish it. Capture the six actual
+durations with nested archive/proof/protection work separated. Use the DIAG1
+authenticated in-namespace Stop and retain the terminal actor report before
+teardown. A conclusive refusal closes this one attempt; there is no automatic
+renewal, replacement payment, main merge or S09.
+
+Simplification: extend the existing finite paths and append/reopen fixtures,
+and reuse the existing selected wrapper and encrypted records. No renewal
+framework, second financial journal or extra proof capability is introduced.

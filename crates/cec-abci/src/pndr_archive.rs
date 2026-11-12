@@ -859,7 +859,7 @@ mod tests {
 mod genuine_reader_adoption_tests {
     use super::*;
     use cec_core::pndr_swaps_s08_extension::{
-        READER_ADOPTION_FILE, RUN_ROOT, VerifiedOperationalExtension, VerifiedReaderAdoption,
+        OperationalExecutionPaths, RUN_ROOT, VerifiedOperationalExtension, VerifiedReaderAdoption,
     };
     use std::os::unix::fs::DirBuilderExt;
 
@@ -1014,11 +1014,11 @@ mod genuine_reader_adoption_tests {
         drop(checked);
     }
 
-    /// Real retained H3505 archive auditing only: two executions of one adopted
-    /// reader implementation, not independent implementations or >4096 native qualification.
+    /// Selected reader-adoption integration over explicitly pinned archive DATA.
+    /// The completion is discarded; this cannot activate a writer or spend.
     #[test]
     #[ignore = "requires explicit genuine retained request/descriptor paths and selected reader-adoption metadata"]
-    fn s08_reader_adoption_real_retained_archive_two_invocations() {
+    fn s08_reader_adoption_selected_archive_two_invocations() {
         let request_path = opted_in_file("CEC_S08_READER_GENUINE_REQUEST");
         let descriptor_path = opted_in_file("CEC_S08_READER_GENUINE_DESCRIPTOR");
         let input = PrivateInput(read_private(&request_path, MAX_ARCHIVE as u64 + 65536));
@@ -1038,7 +1038,9 @@ mod genuine_reader_adoption_tests {
             cec_core::pndr_publication::NATIVE_BINDING_BYTES,
         ))
         .unwrap();
-        assert!(binding.command_kind == 2);
+        // NS3 uses the authenticated DIAG2 private successor (kind 1). Keep
+        // this explicit rather than substituting an easier bootstrap request.
+        assert!(binding.command_kind == 1);
         let head = blob(&input.0, &mut at, 4096);
         let source = blob(&input.0, &mut at, 4096);
         let private = blob(&input.0, &mut at, 4096);
@@ -1054,30 +1056,23 @@ mod genuine_reader_adoption_tests {
         );
 
         let root = Path::new(RUN_ROOT);
-        let permit_raw = read_private(
-            &root.join("s08-operational-extension-run5-permit.json"),
-            16384,
-        );
+        let paths = OperationalExecutionPaths::selected().unwrap();
+        assert_eq!(paths.ordinal, 14);
+        let permit_raw = read_private(&root.join(paths.permit_file()), 16384);
         let permit = VerifiedOperationalExtension::verify(&permit_raw).unwrap();
         let adoption = VerifiedReaderAdoption::verify(
-            &read_private(&root.join(READER_ADOPTION_FILE), 16384),
+            &read_private(&root.join(&paths.reader_adoption), 16384),
             &permit,
         )
         .unwrap();
         adoption.check_current().unwrap();
         adoption.check_original(&original).unwrap();
         let selected = cec_core::cj::parse_unique(
-            &read_private(
-                &root.join("s08-operational-extension-selection-r8.json"),
-                1 << 20,
-            ),
+            &read_private(&root.join(&paths.selection), 1 << 20),
             1 << 20,
         )
         .unwrap();
-        let roles_raw = read_private(
-            &root.join("s08-operational-extension-roles-r8.json"),
-            1 << 20,
-        );
+        let roles_raw = read_private(&root.join(&paths.roles), 1 << 20);
         assert!(selected["roles"]["sha256_hex"] == hex::encode(digest(&roles_raw)));
         let roles = cec_core::cj::parse_unique(&roles_raw, 1 << 20).unwrap();
         let reader_path = PathBuf::from(roles["supplemental_verifier"]["path"].as_str().unwrap());
@@ -1088,16 +1083,10 @@ mod genuine_reader_adoption_tests {
 
         // Keep only owned scratch copies; retained original inputs and ROOT
         // authority files are never written. Preserve helper logs for diagnosis.
-        let parent = request_path.parent().unwrap();
-        assert!(!parent.starts_with(root));
-        let nonce = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let scratch = parent.join(format!(
-            "qualified-reader-check-{}-{nonce}",
-            std::process::id()
-        ));
+        let scratch = opted_in_file("CEC_S08_READER_GENUINE_SCRATCH");
+        assert!(scratch.is_absolute() && !scratch.starts_with(root));
+        let parent = scratch.parent().unwrap();
+        assert!(parent.canonicalize().unwrap() == parent);
         fs::DirBuilder::new().mode(0o700).create(&scratch).unwrap();
         let primary_root = scratch.join("primary");
         let supplemental_root = scratch.join("supplemental");
@@ -1121,6 +1110,7 @@ mod genuine_reader_adoption_tests {
         let verifier = primary
             .with_reader_adoption(supplemental, adoption.clone())
             .unwrap();
+        let started = Instant::now();
         let checked = verifier
             .verify(
                 original,
@@ -1132,6 +1122,14 @@ mod genuine_reader_adoption_tests {
                 archive.to_vec(),
             )
             .unwrap();
+        eprintln!(
+            "PNDR_ARCHIVE_SELECTED_ADOPTION ordinal={} success=true elapsed_us={} margin_us={}",
+            paths.ordinal,
+            started.elapsed().as_micros(),
+            Duration::from_secs(60)
+                .saturating_sub(started.elapsed())
+                .as_micros()
+        );
         assert!(
             checked.descriptor() == expected_descriptor.0.as_slice(),
             "genuine descriptor differs from retained successful descriptor"
@@ -1160,5 +1158,6 @@ mod genuine_reader_adoption_tests {
             assert!(status.starts_with("exit=0 success=true timeout=false "));
         }
         adoption.check_current().unwrap();
+        drop(checked);
     }
 }

@@ -1210,7 +1210,7 @@ impl ContactTransferRecoveryGrant {
             .verify_clock_binding(&self.clock, self.selection_sha256)
             .map_err(|_| WalletError::RecoveryGuarded)?;
         if clock.effect_lease().is_none_or(|lease| {
-            !matches!(lease.run_ordinal, 11 | 12 | 13)
+            !matches!(lease.run_ordinal, 11 | 12 | 13 | 14)
                 || hex::encode(lease.master_authorization_sha256) != CONTACT_TRANSFER_OWNER_DECISION
         }) {
             return Err(WalletError::RecoveryGuarded);
@@ -1236,6 +1236,88 @@ impl ContactTransferRecoveryGrant {
         ))
     }
 }
+/// A complete NS3 DATA grant for disposable archive fixtures only. This never
+/// checks/consumes a live slot or constructs the process-local spending permit.
+#[cfg(test)]
+pub(crate) fn contact_ns3_archive_fixture_rows(
+    store: &mut WalletStore,
+    owner: Vec<u8>,
+) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+    use cec_core::pndr_swaps_s08_extension::*;
+    let target = contact_recovery_target(&owner)?;
+    if store.contact_recovery_pair_data(&target.native)?.is_some() {
+        return Err(WalletError::RecoveryGuarded);
+    }
+    let preparation =
+        store.pndr_contact_recovery_preparation(target.command, target.native, &owner)?;
+    if hex::encode(preparation)
+        != "f595332ee3f8dc5ff218dd20ec46f14e345128bdc0c6317b53bfd64953f7b811"
+    {
+        return Err(WalletError::RecoveryGuarded);
+    }
+    let head = store.joint_head()?;
+    let binding = OwnerRecoveryBinding {
+        command: target.command,
+        native_command: target.native,
+        source_head: head.selection_hash().map_err(|_| WalletError::History)?,
+        preparation,
+    };
+    let selection = [11; 32];
+    let start = CONTACT_NS3_AFTER_UNIX + 1;
+    let wire = serde_json::json!({
+        "schema":CLOCK_CONTACT_NS3_SCHEMA,"root":RUN_ROOT,"owner_decision_sha256":DECISION_SHA256,
+        "time_owner_decision_sha256":CONTACT_NS3_TIME_OWNER_SHA256,"selection_sha256":hex::encode(selection),
+        "permit_sha256":hex::encode(VerifiedOperationalExtension::verify(&approved_tail_successor_permit_bytes()
+            .map_err(|_| WalletError::Artifact)?).map_err(|_| WalletError::Artifact)?.permit_sha256()),
+        "boot_id":"disposable-archive-data-only","started_monotonic_ns":1_000_000_000u64,
+        "action_deadline_monotonic_ns":6_601_000_000_000u64,"deadline_monotonic_ns":7_201_000_000_000u64,
+        "start_unix":start,"action_deadline_unix":start+6600,"deadline_unix":start+7200,
+        "budget_seconds":7200,"cleanup_reserve_seconds":600,"master_authorization_sha256":CONTACT_MASTER_SHA256,
+        "run_ordinal":14,"predecessor_clock_sha256":CONTACT_NS3_FAILED_CLOCK_SHA256,
+        "failed_clock_sha256":CONTACT_NS3_FAILED_CLOCK_SHA256,"failed_selection_sha256":CONTACT_NS3_FAILED_SELECTION_SHA256,
+        "failed_cleanup_sha256":CONTACT_NS3_FAILED_CLEANUP_SHA256,"original_preparation_receipt_sha256":CONTACT_PREPARATION_RECEIPT_SHA256,
+        "checkpoint_height":CONTACT_NS3_CHECKPOINT_HEIGHT,"checkpoint_block_hash_hex":CONTACT_NS3_CHECKPOINT_BLOCK_HEX,
+        "checkpoint_state_hash_hex":CONTACT_NS3_CHECKPOINT_STATE_HEX
+    });
+    let request = ContactTransferRecoveryRequest {
+        owner_amendment: owner,
+        expected_original_preparation_sha256: preparation,
+        native_manifest_sha256: [14; 32],
+        evidence_sha256: [15; 32],
+        failed_actor_sha256: [16; 32],
+        recovery_actor_sha256: [17; 32],
+        clock: cec_core::cj::encode(&wire).map_err(|_| WalletError::Artifact)?,
+        selection_sha256: selection,
+    };
+    let grant = request.bind(
+        binding.clone(),
+        crate::swap_monitor::RecoveredAuthority {
+            wallet: head.wallet_identity().map_err(|_| WalletError::History)?,
+            pair: [21; 32],
+            generation: 2,
+            session: [22; 32],
+        },
+    )?;
+    let consumed = ContactTransferRecoveryConsumed { grant };
+    // Readable consumed DATA can never reconstruct a RAM permit, including a
+    // matching new clock/selection or a historical expired row.
+    if check_contact_recovery_unused(Some(&consumed), &binding, &consumed.grant).is_ok() {
+        return Err(WalletError::RecoveryGuarded);
+    }
+    Ok(vec![
+        (
+            key(CONTACT_TRANSFER_RECOVERY, &target.native),
+            encode(&consumed)?.to_vec(),
+        ),
+        (
+            current_key(CONTACT_TRANSFER_RECOVERY_STATE, &target.native)?
+                .as_bytes()
+                .to_vec(),
+            encode(&consumed)?.to_vec(),
+        ),
+    ])
+}
+
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ContactTransferRecoveryConsumed {
@@ -1943,7 +2025,7 @@ impl WalletStore {
         let active =
             crate::pndr_owner_backend::claim_continuation::load_selected_operational_runtime()?
                 .ok_or(WalletError::RecoveryGuarded)?;
-        if !matches!(active.paths.ordinal, 11 | 12 | 13)
+        if !matches!(active.paths.ordinal, 11 | 12 | 13 | 14)
             || active.clock_selection_digest() != grant.selection_sha256
             || active
                 .clock
@@ -6791,6 +6873,74 @@ pub(crate) mod tests {
         .unwrap();
         for earlier in [&grant, &successor, &ns2] {
             assert!(check_contact_recovery_unused(Some(&ns2_consumed), &binding, earlier).is_err());
+        }
+        let mut ns3_wire = ns2_wire.clone();
+        ns3_wire["schema"] = CLOCK_CONTACT_NS3_SCHEMA.into();
+        ns3_wire["run_ordinal"] = 14.into();
+        ns3_wire["time_owner_decision_sha256"] = CONTACT_NS3_TIME_OWNER_SHA256.into();
+        ns3_wire["predecessor_clock_sha256"] = CONTACT_NS3_FAILED_CLOCK_SHA256.into();
+        ns3_wire["failed_clock_sha256"] = CONTACT_NS3_FAILED_CLOCK_SHA256.into();
+        ns3_wire["failed_selection_sha256"] = CONTACT_NS3_FAILED_SELECTION_SHA256.into();
+        ns3_wire["failed_cleanup_sha256"] = CONTACT_NS3_FAILED_CLEANUP_SHA256.into();
+        ns3_wire["checkpoint_height"] = CONTACT_NS3_CHECKPOINT_HEIGHT.into();
+        ns3_wire["checkpoint_block_hash_hex"] = CONTACT_NS3_CHECKPOINT_BLOCK_HEX.into();
+        ns3_wire["checkpoint_state_hash_hex"] = CONTACT_NS3_CHECKPOINT_STATE_HEX.into();
+        let mut ns3_request = request.clone();
+        ns3_request.clock = cec_core::cj::encode(&ns3_wire).unwrap();
+        let ns3 = ns3_request
+            .bind(binding.clone(), authority.clone())
+            .unwrap();
+        ns3.check_live().unwrap();
+        assert!(ns3.base.binding == grant.base.binding);
+        assert_eq!(
+            ns3.base.owner_decision_sha256,
+            grant.base.owner_decision_sha256
+        );
+        check_contact_recovery_unused(None, &binding, &ns3).unwrap();
+        for previous in [&reopened, &successor_consumed, &ns2_consumed] {
+            assert!(check_contact_recovery_unused(Some(previous), &binding, &ns3).is_err());
+        }
+        let ns3_consumed = ContactTransferRecoveryConsumed { grant: ns3.clone() };
+        for earlier in [&grant, &successor, &ns2, &ns3] {
+            assert!(check_contact_recovery_unused(Some(&ns3_consumed), &binding, earlier).is_err());
+        }
+        // Actual encrypted pair/domain reader, including retained static clock
+        // decoding. Equal rows are readable DATA and never issue a new permit.
+        assert!(
+            contact_pair_encrypted_snapshot(
+                target.native,
+                Some(&ns3_consumed),
+                Some(&ns3_consumed)
+            )
+            .unwrap()
+            .as_ref()
+                == Some(&ns3_consumed)
+        );
+        assert!(contact_pair_encrypted_snapshot(target.native, Some(&ns3_consumed), None).is_err());
+        assert!(contact_pair_encrypted_snapshot(target.native, None, Some(&ns3_consumed)).is_err());
+        assert!(
+            contact_pair_encrypted_snapshot(
+                target.native,
+                Some(&ns3_consumed),
+                Some(&ns2_consumed)
+            )
+            .is_err()
+        );
+        for key in [
+            "predecessor_clock_sha256",
+            "failed_clock_sha256",
+            "failed_selection_sha256",
+            "time_owner_decision_sha256",
+            "checkpoint_state_hash_hex",
+        ] {
+            let mut bad = ns3_consumed.clone();
+            let mut clock = ns3_wire.clone();
+            clock[key] = "00".repeat(32).into();
+            bad.grant.clock = cec_core::cj::encode(&clock).unwrap();
+            assert!(
+                contact_pair_encrypted_snapshot(target.native, Some(&bad), Some(&bad)).is_err(),
+                "crossed NS3 {key}"
+            );
         }
         let mut crossed_successor = successor.clone();
         crossed_successor.selection_sha256[0] ^= 1;

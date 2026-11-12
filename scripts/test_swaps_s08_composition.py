@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Disposable NS2 controller composition; no retained services or wallet data."""
+"""Disposable NS2/NS3 controller composition; no retained services or wallet data."""
 import base64
 import contextlib
 import copy
@@ -69,9 +69,9 @@ class CompositionTests(unittest.TestCase):
         return selection, dict(env=env, timeout=5)
 
     @contextlib.contextmanager
-    def operational(self):
+    def operational(self, ordinal=13):
         s = self.s08
-        s.select_further_operational_run(13)
+        s.select_further_operational_run(ordinal)
         s.select_operational_tail()
         selected = dict(owner_decision_sha256='11'*32, permit=dict(sha256_hex='22'*32))
         self.write(s.OPERATIONAL_SELECTION, selected)
@@ -83,8 +83,8 @@ class CompositionTests(unittest.TestCase):
                      owner_decision_sha256=selected['owner_decision_sha256'],
                      selection_sha256=s.sha(self.root/s.OPERATIONAL_SELECTION),
                      permit_sha256=selected['permit']['sha256_hex'],
-                     time_owner_decision_sha256=s.OPERATIONAL_NS2_OWNER_SHA,
-                     master_authorization_sha256=s.OPERATIONAL_MASTER_SHA, run_ordinal=13,
+                     time_owner_decision_sha256=(s.OPERATIONAL_NS3_OWNER_SHA if ordinal==14 else s.OPERATIONAL_NS2_OWNER_SHA),
+                     master_authorization_sha256=s.OPERATIONAL_MASTER_SHA, run_ordinal=ordinal,
                      predecessor_clock_sha256=s.operational_installed_clock_sha(),
                      boot_id=Path('/proc/sys/kernel/random/boot_id').read_text().strip(),
                      started_monotonic_ns=started, action_deadline_monotonic_ns=started+6600*10**9,
@@ -93,7 +93,7 @@ class CompositionTests(unittest.TestCase):
                      budget_seconds=7200, cleanup_reserve_seconds=600,
                      **checkpoint, **s.operational_successor_clock_fields())
         self.write(s.OPERATIONAL_CLOCK, clock)
-        selection = dict(operational_run_ordinal=13, operational_tail_only=True,
+        selection = dict(operational_run_ordinal=ordinal, operational_tail_only=True,
                          operational_selection_sha256=s.sha(self.root/s.OPERATIONAL_SELECTION),
                          operational_permit_sha256=selected['permit']['sha256_hex'],
                          parent_sha256=s.sha(self.root/s.OPERATIONAL_CLOCK),
@@ -105,7 +105,7 @@ class CompositionTests(unittest.TestCase):
         # Only expensive retained metadata authentication is substituted. The
         # real selected-run router, finite clock and both env consumers execute.
         with mock.patch.object(s, 'operational_selection', return_value=selected), mock.patch.object(
-                s, 'operational_time_owner', return_value=s.OPERATIONAL_NS2_OWNER_SHA), mock.patch.object(
+                s, 'operational_time_owner', return_value=clock['time_owner_decision_sha256']), mock.patch.object(
                 s, 'completed_operational_claim'):
             yield selection, dict(env=env, timeout=5), clock
 
@@ -230,6 +230,201 @@ class CompositionTests(unittest.TestCase):
             self.refuse_at_broker(crossed, request, 'EXACT_CORE_PARENT')
             with self.assertRaisesRegex(RuntimeError, 'EXACT_CORE_PARENT'):
                 self.s08.execute_wallet_request(crossed, request, [])
+
+    def test_actual_ns3_clock_broker_guest_and_current_env_compose(self):
+        with self.operational(14) as (selection, request, clock):
+            s = self.s08
+            self.assertEqual(s.OPERATIONAL_RUN_ORDINAL, 14)
+            self.assertEqual(s.OPERATIONAL_TIME_OWNER, s.OPERATIONAL_NS3_OWNER)
+            self.assertEqual(clock['schema'], 'cec-swaps-s08-operational-extension-clock-v11')
+            self.assertEqual(clock['master_authorization_sha256'], s.OPERATIONAL_TRANSFER_MASTER_SHA)
+            s.validate_operational_clock(clock)
+            self.exchange(selection, request)
+            for field, value in (('schema', 'cec-swaps-s08-operational-extension-clock-v10'),
+                                 ('run_ordinal', 13), ('predecessor_clock_sha256', s.OPERATIONAL_NS2_PREDECESSOR_SHA),
+                                 ('master_authorization_sha256', '00'*32), ('budget_seconds', 10800),
+                                 ('failed_cleanup_sha256', '00'*32)):
+                with self.subTest(field=field), self.assertRaisesRegex(RuntimeError, 'CURRENT_FINITE_CLOCK'):
+                    s.validate_operational_clock(dict(clock, **{field: value}))
+            crossed = copy.deepcopy(request)
+            crossed['env']['CEC_SWAPS_S08_OPERATIONAL_EXTENSION_CLOCK'] = str(self.root/'s08-operational-extension-started-r16.json')
+            self.refuse_at_broker(selection, crossed, 'EXPLICIT_ONLY_CURRENT_ENV')
+            with self.assertRaisesRegex(RuntimeError, 'EXPLICIT_ONLY_CURRENT_ENV'):
+                s.execute_wallet_request(selection, crossed, [])
+
+    def test_real_cli_dispatches_only_closed_ns3_successor_slot(self):
+        s = self.s08
+        old_base_root = s.base.ROOT
+        try:
+            with mock.patch.object(s.sys, 'argv', ['swaps-s08.py', 'resume-original-transfer-successor',
+                                   '--root', str(self.root), '--run-ordinal', '14']), mock.patch.object(s, 'Journey') as launch:
+                s.main()
+            launch.assert_called_once_with(operational=True)
+            launch.return_value.execute_operational.assert_called_once_with(
+                timing_retry=False, store_correction=False, retry_probe=False, retry_sdk=False,
+                resume_transfer_startup=False)
+            self.assertEqual(s.OPERATIONAL_TIME_OWNER, s.OPERATIONAL_NS3_OWNER)
+            self.assertTrue(s.OPERATIONAL_TAIL_ONLY)
+        finally:
+            s.base.ROOT = old_base_root
+        for action, ordinal in (('resume-operational-tail', '14'),
+                                ('resume-original-transfer-store-correction', '14'),
+                                ('resume-original-transfer-successor', '15')):
+            fresh = controller()
+            with self.subTest(action=action, ordinal=ordinal), mock.patch.object(fresh.sys, 'argv',
+                    ['swaps-s08.py', action, '--root', str(self.root), '--run-ordinal', ordinal]), \
+                    mock.patch.object(fresh, 'Journey') as launch, self.assertRaises(RuntimeError):
+                fresh.main()
+            launch.assert_not_called()
+
+    def test_ns3_prospective_authority_binds_original_quota_and_installed_history(self):
+        s = self.s08
+        s.select_further_operational_run(14)
+        s.select_operational_tail()
+        checkpoint = dict(checkpoint_height=5075, checkpoint_block_hash_hex='31'*32,
+                          checkpoint_state_hash_hex='32'*32)
+        clock = self.write('s08-operational-extension-started-r16.json', dict(root=str(self.root),
+            run_ordinal=13, master_authorization_sha256=s.OPERATIONAL_TRANSFER_MASTER_SHA,
+            permit_sha256=s.OPERATIONAL_TAIL_PERMIT_SHA))
+        selection = self.write('s08-operational-extension-selection-r16.json', dict(historical=True))
+        cleanup = self.write(s.OPERATIONAL_NS3_CLEANUP, dict(native_stop_complete=True, cleanup_overrun_seconds=0))
+        amendment = self.write(s.OPERATIONAL_TRANSFER_MASTER, dict(original_financial_authority=True))
+        preparation = self.write('s08-original-transfer-preparation-r14.json', dict(original_preparation=True))
+        performance = self.write('performance.json', dict(status='PASS', scope='startup only'))
+        closeout = self.write('closeout.json', dict(financial_status='UNKNOWN'))
+        stopped = self.write(s.OPERATIONAL_STOPPED, dict(installed_clock_sha256=s.sha(clock), **checkpoint))
+        pin = lambda path: dict(path=str(path), sha256_hex=s.sha(path))
+        value = dict(schema='cec-swaps-s08-original-transfer-time-artifact-successor-v1', root=str(self.root),
+            task='S08-NS3', authorized_run_ordinal=14, maximum_runs=1,
+            budget_seconds=7200, action_seconds=6600, cleanup_reserve_seconds=600, new_financial_permissions=0,
+            goal_sha256=s.OPERATIONAL_NS3_GOAL_SHA, predecessor_clock_sha256=s.sha(clock), checkpoint=checkpoint,
+            financial_master_sha256=s.OPERATIONAL_TRANSFER_MASTER_SHA,
+            original_owner_command='a6a0443b3d4a5619071227d2dd45687e',
+            original_native_command='ec00acd69fd5df4ecb2a19f691da54f41fb418eb946357f68e43323c2fae39ab',
+            original_preparation_sha256='f595332ee3f8dc5ff218dd20ec46f14e345128bdc0c6317b53bfd64953f7b811',
+            restart_forecast_seconds=4100, startup_forecast_seconds=500, onward_and_intakes_forecast_seconds=3000,
+            final_accounting_replay_forecast_seconds=600, maximum_handovers=14, maximum_native_height=6144,
+            maximum_monitor_height=6143, prospective_only=True, preserve_prior_clocks_and_consumed_records=True,
+            failed_clock=pin(clock), failed_selection=pin(selection), failed_cleanup=pin(cleanup),
+            original_amendment=pin(amendment), original_preparation=pin(preparation),
+            failed_performance=pin(performance), prior_closeout=pin(closeout))
+        owner = self.write(s.OPERATIONAL_NS3_OWNER, value)
+        with contextlib.ExitStack() as stack:
+            for name, path in (('OPERATIONAL_NS3_PREDECESSOR_SHA', clock), ('OPERATIONAL_NS3_SELECTION_SHA', selection),
+                               ('OPERATIONAL_NS3_CLEANUP_SHA', cleanup), ('OPERATIONAL_TRANSFER_MASTER_SHA', amendment),
+                               ('OPERATIONAL_TRANSFER_PREPARATION_SHA', preparation)):
+                stack.enter_context(mock.patch.object(s, name, s.sha(path)))
+            # Rebind the original master in both records to the disposable
+            # fixture's authenticated bytes; the tested implementation owns
+            # every pin check and all prospective/financial restrictions.
+            value['financial_master_sha256'] = s.OPERATIONAL_TRANSFER_MASTER_SHA
+            s.replace_view(clock, s.base.encoded(dict(root=str(self.root), run_ordinal=13,
+                master_authorization_sha256=s.OPERATIONAL_TRANSFER_MASTER_SHA, permit_sha256=s.OPERATIONAL_TAIL_PERMIT_SHA)))
+            s.OPERATIONAL_NS3_PREDECESSOR_SHA = s.sha(clock)
+            value['predecessor_clock_sha256'] = s.sha(clock)
+            value['failed_clock'] = pin(clock)
+            s.replace_view(stopped, s.base.encoded(dict(installed_clock_sha256=s.sha(clock), **checkpoint)))
+            stack.enter_context(mock.patch.object(s, 'completed_operational_claim'))
+            def install(record):
+                s.replace_view(owner, s.base.encoded(record))
+                s.OPERATIONAL_NS3_OWNER_SHA = s.sha(owner)
+            install(value)
+            self.assertEqual(s.original_transfer_ns3_authority(), s.sha(owner))
+            for field, bad in (('new_financial_permissions', 1), ('maximum_runs', 2), ('authorized_run_ordinal', 13),
+                               ('goal_sha256', '00'*32), ('financial_master_sha256', '00'*32),
+                               ('restart_forecast_seconds', 3600), ('maximum_native_height', 7000),
+                               ('original_owner_command', 'another-command')):
+                with self.subTest(field=field):
+                    install(dict(value, **{field: bad}))
+                    with self.assertRaisesRegex(RuntimeError, 'NS3_PROSPECTIVE_AUTHORITY'):
+                        s.original_transfer_ns3_authority()
+            install(value)
+            s.replace_view(stopped, s.base.encoded(dict(installed_clock_sha256='00'*32, **checkpoint)))
+            with self.assertRaisesRegex(RuntimeError, 'NS3_ACTUAL_INSTALLED_PREDECESSOR'):
+                s.original_transfer_ns3_authority()
+
+    def test_ns3_terminal_actor_reports_are_collected_before_core_teardown(self):
+        s = self.s08
+        s.select_further_operational_run(14)
+        tree = self.root/'view/root'
+        tree.mkdir(parents=True)
+        (tree/'results').mkdir()
+        report = tree/'s08-native-onward-actor.json'
+        report.write_bytes(s.base.encoded(dict(unfinished_workers=0, proof_jobs_started=0)))
+        service = object.__new__(s.CoreService)
+        service.view = tree.parent
+        service.journey = mock.Mock(c1=True)
+        service.process = mock.Mock()
+        service.process.poll.side_effect = [None, 0]
+        events = []
+        def stopped(*args):
+            self.assertTrue((self.root/report.name).is_file())
+            events.append('core_stop_after_terminal_capture')
+        service.client = mock.Mock()
+        service.client.rpc.side_effect = stopped
+        service.__exit__(None, None, None)
+        self.assertEqual(events, ['core_stop_after_terminal_capture'])
+        self.assertEqual((self.root/report.name).read_bytes(), report.read_bytes())
+        self.assertFalse((self.root/'missing-actor.json').exists())
+
+    def test_ns3_restart_forecast_keeps_completed_work_and_cleanup_separate(self):
+        s = self.s08
+        s.select_further_operational_run(14)
+        s.select_operational_tail()
+        actor = object.__new__(s.Journey)
+        actor.plan = dict(prospective_budget=dict(final_cut_accounting_replay=600,
+            onward_and_intakes=3000, claim_reconciliation_payout=900))
+        for name in ('s08-native-payout-reopened-owner-1-snapshot.json', 'results/state-native-payout-1.json'):
+            self.write(name, dict(completed=True))
+        self.assertEqual(actor.operational_tail_seconds(False), 3600)
+        self.assertEqual(actor.operational_tail_seconds(True), 4100)
+        # Authenticated completed intake observations let the existing planner
+        # reserve only remaining accounting; no fresh restart is launched here.
+        for owner in (1, 0):
+            self.write(f's08-native-onward-received-reopened-owner-{owner}-snapshot.json', dict(completed=True))
+            self.write(f'results/state-native-onward-received-{owner}.json', dict(completed=True))
+        self.assertEqual(actor.operational_tail_seconds(False), 600)
+        self.assertEqual(actor.operational_tail_seconds(True), 1100)
+
+    def test_ns3_native_closed_timings_capture_refusal_without_inventing_missing_work(self):
+        s = self.s08
+        s.select_further_operational_run(14)
+        folder = self.root/'captures/original-onward'
+        folder.mkdir(parents=True)
+        (folder/'stderr').write_text(
+            'S08_TIMING stage=WALLET_ACTOR_OPEN owner=1 elapsed_ms=78479 ok=true scope=runtime_artifacts_services_archive_and_local_audits\n'
+            'S08_TIMING stage=ORIGINAL_COMMAND_RECONCILIATION owner=1 elapsed_ms=13823 ok=false decision=CONTINUE_ORIGINAL_RECOVERY response=REFUSED scope=ready_actor_exact_original_query_through_continue_reply\n'
+            'S08_TIMING stage=PROOF_PROTECTION_PUBLICATION owner=2 elapsed_ms=200 ok=true scope=foreign_owner\n'
+            'S08_TIMING stage=ORIGINAL_COMMAND_RECONCILIATION owner=1 elapsed_ms=1 ok=true decision=UNREVIEWED response=ACCEPTED scope=unsupported\n'
+            'S08_TIMING stage=ORIGINAL_COMMAND_RECONCILIATION owner=1 elapsed_ms=1 ok=true decision=UNRESOLVED response=UNREVIEWED scope=unsupported\n'
+            'S08_TIMING stage=ORIGINAL_COMMAND_RECONCILIATION owner=1 elapsed_ms=1 ok=true scope=missing_outcome\n'
+            'S08_TIMING stage=UNREVIEWED owner=1 elapsed_ms=0 ok=true scope=unsupported\n'
+            'private-unstructured-data is never copied into the timing projection\n')
+        s.record_selected_wallet_timings(folder)
+        rows = s.read(self.root/'s08-six-durations-r17.json')['stages']
+        self.assertEqual([row['stage'] for row in rows], ['restored_wallet_audit', 'original_command_reconciliation'])
+        self.assertEqual([row['status'] for row in rows], ['PASS', 'REFUSED_OR_FAILED'])
+        self.assertEqual([row['seconds'] for row in rows], [78.479, 13.823])
+        self.assertEqual(rows[1]['decision'], 'CONTINUE_ORIGINAL_RECOVERY')
+        self.assertEqual(rows[1]['response'], 'REFUSED')
+        self.assertEqual(rows[1]['scope'], 'ready_actor_exact_original_query_through_continue_reply')
+        self.assertTrue(all(row['source_capture']=='captures/original-onward/stderr' for row in rows))
+        self.assertNotIn('private-unstructured-data', (self.root/'s08-six-durations-r17.json').read_text())
+        self.assertFalse(any(row['stage']=='proof_protection_publication' for row in rows))
+
+    def test_ns3_timing_is_separate_and_never_resets_ns2_history(self):
+        s = self.s08
+        s.select_further_operational_run(14)
+        baseline = self.write('s08-six-durations-r16.json', dict(stages=[dict(status='PARTIAL')]))
+        before = baseline.read_bytes()
+        for stage in ('native_startup', 'provider_initialization', 'restored_wallet_audit',
+                      'original_command_reconciliation', 'proof_protection_publication', 'final_independent_signed_replay'):
+            s.record_successor_timing(stage, time.monotonic(), 'PASS')
+        value = s.read(self.root/'s08-six-durations-r17.json')
+        self.assertEqual(value['run_ordinal'], 14)
+        self.assertEqual(len(value['stages']), 6)
+        self.assertTrue(all(row['attempt']=='r17-ns3' for row in value['stages']))
+        self.assertEqual(baseline.read_bytes(), before)
 
     def test_source_denied_marker_is_hidden_in_real_disposable_namespace(self):
         if not shutil.which('bwrap'):

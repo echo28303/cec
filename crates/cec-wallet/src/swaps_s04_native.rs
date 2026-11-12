@@ -814,6 +814,8 @@ impl Run {
         }];
         let transfer_recovery = self.original_transfer_recovery_selected();
         self.actor_until(sender, target, true, &self.unused_label(&format!("{}-{name}", self.swaps_slice()))?, Some(deadline), Some(hook), |client, actor| {
+            let mut publication_started = None;
+            let action = (|| -> Check {
             let reconciliation_started = Instant::now();
             let mut reconciliation_decision = "UNRESOLVED";
             let mut reconciliation_response = "NONE";
@@ -903,6 +905,7 @@ impl Run {
                         ck(actor.attach_contact_transfer_recovery(request),"S08_TRANSFER_ATTACH_RECOVERY")?;
                         reconciliation_decision = "CONTINUE_ORIGINAL_RECOVERY";
                     }
+                    publication_started = Some(Instant::now());
                     client.continue_original_contact_payment(&retained)
                 }
             } else {client.deliver_once(&retained)};
@@ -927,7 +930,7 @@ impl Run {
             Ok(retained)
             })();
             if transfer_recovery {
-                eprintln!("S08_TIMING stage=ORIGINAL_RECONCILIATION elapsed_ms={} ok={} decision={} response={} scope=ready_actor_exact_original_query_through_continue_reply",
+                eprintln!("S08_TIMING stage=ORIGINAL_COMMAND_RECONCILIATION owner={sender} elapsed_ms={} ok={} decision={} response={} scope=ready_actor_exact_original_query_through_continue_reply",
                     reconciliation_started.elapsed().as_millis(), reconciled.is_ok(), reconciliation_decision, reconciliation_response);
             }
             let retained = reconciled?;
@@ -956,6 +959,14 @@ impl Run {
                 }
                 std::thread::sleep(if transfer_recovery { Duration::from_secs(2) } else { Duration::from_millis(100) });
             }
+            })();
+            if transfer_recovery {
+                if let Some(started) = publication_started {
+                    eprintln!("S08_TIMING stage=PROOF_PROTECTION_PUBLICATION owner={sender} elapsed_ms={} ok={} scope=continue_through_original_confirmation_includes_archive_protection_publication_and_polling",
+                        started.elapsed().as_millis(), action.is_ok());
+                }
+            }
+            action
         })?;
         let saved: Value = ck(
             serde_json::from_slice(&read(&approval, 16384)?),
