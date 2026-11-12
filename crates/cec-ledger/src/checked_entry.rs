@@ -81,6 +81,9 @@ impl Ledger {
         let mut evaluator =
             state_view::Evaluator::new(&mut view, self.descriptor(), self.context())
                 .with_block_context(block);
+        if self.descriptor().dpos_authority_continuity() {
+            return evaluator.validate_continuity_proposal(crypto, block.height, entries);
+        }
         evaluator.preflight(block.height, entries)?;
         let mut staking = self
             .staking()

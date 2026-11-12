@@ -1,4 +1,4 @@
-//! Stable-slot development financial handover with one four-to-three removal.
+//! Stable-slot financial handover: retained fixed-four lanes and bounded B03 enrollment.
 //! Signed safety knowledge is public protocol data; it is never another signer's private signing history.
 use crate::{
     Error, Id, Result,
@@ -16,35 +16,99 @@ pub use crate::pndr_s28_capacity::handover_limits::{
 };
 /// An immutable envelope selected by a trusted descriptor owner. It is never
 /// inferred from a report, its context, or any other untrusted wire bytes.
-/// Changing an envelope changes acceptance bounds, not signed bytes or domains.
+/// Legacy/S06 retain their signed bytes. B03 selects explicit v3 transition,
+/// report and transport domains with bounded append-only financial slots.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Capacity {
     Legacy,
     DposS06Local,
+    DposB03Local,
 }
 impl Capacity {
+    pub const fn max_slots(self) -> usize {
+        match self {
+            Self::DposB03Local => crate::pndr_s28_capacity::handover_limits::B03_MAX_SLOTS,
+            _ => SIGNERS,
+        }
+    }
+    pub const fn max_active(self) -> usize {
+        match self {
+            Self::DposB03Local => crate::pndr_s28_capacity::handover_limits::B03_MAX_ACTIVE,
+            _ => SIGNERS,
+        }
+    }
+    pub const fn max_local_payments(self) -> usize {
+        match self {
+            Self::DposB03Local => crate::pndr_s28_capacity::handover_limits::B03_MAX_LOCAL_PAYMENTS,
+            _ => MAX_LOCAL_PAYMENTS,
+        }
+    }
+    pub const fn max_payments(self) -> usize {
+        match self {
+            Self::DposB03Local => crate::pndr_s28_capacity::handover_limits::B03_MAX_PAYMENTS,
+            _ => MAX_PAYMENTS,
+        }
+    }
+    pub const fn max_transition_bytes(self) -> usize {
+        match self {
+            Self::DposB03Local => {
+                crate::pndr_s28_capacity::handover_limits::B03_MAX_TRANSITION_BYTES
+            }
+            _ => 1024,
+        }
+    }
+    pub const fn max_ack_bytes(self) -> usize {
+        match self {
+            Self::DposB03Local => crate::pndr_s28_capacity::handover_limits::B03_MAX_ACK_BYTES,
+            _ => 2048,
+        }
+    }
+    fn domain(self, legacy: &'static [u8], b03: &'static [u8]) -> &'static [u8] {
+        if self == Self::DposB03Local {
+            b03
+        } else {
+            legacy
+        }
+    }
+
     pub const fn max_transitions(self) -> u8 {
         match self {
+            Self::DposB03Local => crate::pndr_s28_capacity::handover_limits::B03_MAX_TRANSITIONS,
             Self::Legacy => MAX_TRANSITIONS,
             Self::DposS06Local => crate::pndr_s28_capacity::handover_limits::S06_MAX_TRANSITIONS,
         }
     }
     pub const fn max_intents(self) -> usize {
         match self {
+            Self::DposB03Local => crate::pndr_s28_capacity::handover_limits::B03_MAX_INTENTS,
             Self::Legacy => MAX_INTENTS,
             Self::DposS06Local => crate::pndr_s28_capacity::handover_limits::S06_MAX_INTENTS,
         }
     }
     pub const fn max_projection_bytes(self) -> usize {
         match self {
+            Self::DposB03Local => {
+                crate::pndr_s28_capacity::handover_limits::B03_MAX_PROJECTION_BYTES
+            }
             Self::Legacy => MAX_REPORT_BYTES,
             Self::DposS06Local => {
                 crate::pndr_s28_capacity::handover_limits::S06_MAX_PROJECTION_BYTES
             }
         }
     }
+    pub const fn max_origin_dependency_bytes(self) -> usize {
+        match self {
+            Self::DposB03Local => {
+                crate::pndr_s28_capacity::handover_limits::B03_MAX_ORIGIN_DEPENDENCY_BYTES
+            }
+            _ => self.local_dependency_bytes(),
+        }
+    }
     pub const fn local_dependency_bytes(self) -> usize {
         match self {
+            Self::DposB03Local => {
+                crate::pndr_s28_capacity::handover_limits::B03_MAX_DEPENDENCY_UNION_BYTES
+            }
             Self::Legacy => 512 * 1024,
             Self::DposS06Local => {
                 crate::pndr_s28_capacity::handover_limits::S06_LOCAL_DEPENDENCY_BYTES
@@ -52,22 +116,31 @@ impl Capacity {
         }
     }
     pub const fn global_dependency_bytes(self) -> usize {
-        SIGNERS * self.local_dependency_bytes()
+        if matches!(self, Self::DposB03Local) {
+            self.local_dependency_bytes()
+        } else {
+            SIGNERS * self.local_dependency_bytes()
+        }
     }
     pub const fn max_report_bytes(self) -> usize {
         match self {
+            Self::DposB03Local => crate::pndr_s28_capacity::handover_limits::B03_MAX_REPORT_BYTES,
             Self::Legacy => MAX_REPORT_BYTES,
             Self::DposS06Local => crate::pndr_s28_capacity::handover_limits::S06_MAX_REPORT_BYTES,
         }
     }
     pub const fn max_manifest_bytes(self) -> usize {
         match self {
+            Self::DposB03Local => crate::pndr_s28_capacity::handover_limits::B03_MAX_MANIFEST_BYTES,
             Self::Legacy => MAX_MANIFEST_BYTES,
             Self::DposS06Local => crate::pndr_s28_capacity::handover_limits::S06_MAX_MANIFEST_BYTES,
         }
     }
     pub const fn max_completion_bytes(self) -> usize {
         match self {
+            Self::DposB03Local => {
+                crate::pndr_s28_capacity::handover_limits::B03_MAX_COMPLETION_BYTES
+            }
             Self::Legacy => MAX_COMPLETION_BYTES,
             Self::DposS06Local => {
                 crate::pndr_s28_capacity::handover_limits::S06_MAX_COMPLETION_BYTES
@@ -76,7 +149,6 @@ impl Capacity {
     }
 }
 
-const MAX_RESTRICTIONS: usize = MAX_PAYMENTS * 64;
 const MAX_INTENTS: usize = MAX_PAYMENTS * 3 * (MAX_TRANSITIONS as usize + 1);
 
 fn digest(domain: &[u8], raw: &[u8]) -> Id {
@@ -101,8 +173,15 @@ fn context_read(r: &mut Reader<'_>) -> Result<Context> {
 fn tag_read(r: &mut Reader<'_>) -> Result<AuthorityTag> {
     AuthorityTag::decode(r.take(AuthorityTag::SIZE)?)
 }
-fn verify_signature(roster: &Roster, signer: u32, msg: &[u8], signature: &[u8; 64]) -> Result<()> {
-    if roster.len() != SIGNERS || roster.power(signer) == 0 {
+fn verify_signature(
+    roster: &Roster,
+    signer: u32,
+    msg: &[u8],
+    signature: &[u8; 64],
+    capacity: Capacity,
+) -> Result<()> {
+    Snapshot::new(roster)?.check_with_capacity(capacity)?;
+    if roster.power(signer) == 0 {
         return Err(Error::InvalidRoster);
     }
     let key = roster
@@ -132,19 +211,23 @@ impl Snapshot {
         };
         Ok(value)
     }
-    fn check(&self) -> Result<()> {
-        if self.members.len() != SIGNERS
-            || !(3..=SIGNERS).contains(&self.active_signers().count())
+    pub(crate) fn check_with_capacity(&self, capacity: Capacity) -> Result<()> {
+        let slots = self.members.len();
+        if slots > capacity.max_slots()
+            || (capacity != Capacity::DposB03Local && slots != SIGNERS)
+            || !(3..=capacity.max_active()).contains(&self.active_signers().count())
             || self
                 .members
                 .iter()
                 .map(|(k, _)| k)
                 .collect::<BTreeSet<_>>()
                 .len()
-                != SIGNERS
+                != slots
         {
             return Err(Error::InvalidRoster);
         }
+        // Revalidate every key even in dormant slots; no aliases or weak keys.
+        Roster::from_weighted_keys(&self.members, self.tag.effective_height, self.tag.identity)?;
         Ok(())
     }
     /// Original descriptor indices remain key identities after removal. A zero
@@ -163,21 +246,29 @@ impl Snapshot {
     fn matches(&self, r: &Roster) -> bool {
         Self::new(r).is_ok_and(|v| v == *self)
     }
-    fn put(&self, out: &mut Vec<u8>) {
+    fn put(&self, out: &mut Vec<u8>, capacity: Capacity) {
         out.extend(self.tag.encode());
+        if capacity == Capacity::DposB03Local {
+            out.extend((self.members.len() as u32).to_le_bytes());
+        }
         for (k, p) in &self.members {
             out.extend(k);
             out.extend(p.to_le_bytes());
         }
     }
-    fn read(r: &mut Reader<'_>) -> Result<Self> {
+    fn read(r: &mut Reader<'_>, capacity: Capacity) -> Result<Self> {
         let tag = tag_read(r)?;
-        let mut members = Vec::with_capacity(SIGNERS);
-        for _ in 0..SIGNERS {
+        let slots = if capacity == Capacity::DposB03Local {
+            count(r, capacity.max_slots())?
+        } else {
+            SIGNERS
+        };
+        let mut members = Vec::with_capacity(slots);
+        for _ in 0..slots {
             members.push((r.fixed()?, r.u64()?));
         }
         let v = Self { tag, members };
-        v.check()?;
+        v.check_with_capacity(capacity)?;
         Ok(v)
     }
 }
@@ -190,24 +281,51 @@ pub struct Transition {
 }
 impl Transition {
     pub fn new(context: Context, old: &Roster, target: &Roster, reference: Id) -> Result<Self> {
-        let v = Self {
+        Self::new_with_capacity(context, old, target, reference, Capacity::Legacy)
+    }
+    pub fn new_with_capacity(
+        context: Context,
+        old: &Roster,
+        target: &Roster,
+        reference: Id,
+        capacity: Capacity,
+    ) -> Result<Self> {
+        let value = Self {
             context,
             old: Snapshot::new(old)?,
             target: Snapshot::new(target)?,
             reference,
         };
-        v.check()?;
-        Ok(v)
+        value.check_with_capacity(capacity)?;
+        Ok(value)
     }
     pub(crate) fn check(&self) -> Result<()> {
-        self.old.check()?;
-        self.target.check()?;
+        self.check_with_capacity(Capacity::Legacy)
+    }
+    pub(crate) fn check_with_capacity(&self, capacity: Capacity) -> Result<()> {
+        self.old.check_with_capacity(capacity)?;
+        self.target.check_with_capacity(capacity)?;
         if self.reference == [0; 32]
             || self.target.tag.effective_height <= self.old.tag.effective_height
-            || self
-                .target
-                .active_signers()
-                .any(|i| !self.old.contains_signer(i))
+        {
+            return Err(Error::InvalidRoster);
+        }
+        if capacity == Capacity::DposB03Local {
+            // Append-only global slots: retirement changes power, never index meaning.
+            if self.target.members.len() < self.old.members.len()
+                || self
+                    .old
+                    .members
+                    .iter()
+                    .zip(&self.target.members)
+                    .any(|(old, target)| old.0 != target.0)
+            {
+                return Err(Error::InvalidRoster);
+            }
+        } else if self
+            .target
+            .active_signers()
+            .any(|i| !self.old.contains_signer(i))
             || self
                 .old
                 .members
@@ -220,38 +338,67 @@ impl Transition {
         Ok(())
     }
     pub fn verify(&self, old: &Roster, target: &Roster) -> Result<()> {
-        self.check()?;
+        self.verify_with_capacity(old, target, Capacity::Legacy)
+    }
+    pub fn verify_with_capacity(
+        &self,
+        old: &Roster,
+        target: &Roster,
+        capacity: Capacity,
+    ) -> Result<()> {
+        self.check_with_capacity(capacity)?;
         if !self.old.matches(old) || !self.target.matches(target) {
             return Err(Error::InvalidRoster);
         }
         Ok(())
     }
     pub fn encode(&self) -> Result<Vec<u8>> {
-        self.check()?;
-        let mut out = b"CEC-HANDOVER-TRANSITION-v2\0".to_vec();
+        self.encode_with_capacity(Capacity::Legacy)
+    }
+    pub fn encode_with_capacity(&self, capacity: Capacity) -> Result<Vec<u8>> {
+        self.check_with_capacity(capacity)?;
+        let mut out = capacity
+            .domain(
+                b"CEC-HANDOVER-TRANSITION-v2\0",
+                b"CEC-HANDOVER-TRANSITION-v3\0",
+            )
+            .to_vec();
         context_put(&mut out, self.context);
-        self.old.put(&mut out);
-        self.target.put(&mut out);
+        self.old.put(&mut out, capacity);
+        self.target.put(&mut out, capacity);
         out.extend(self.reference);
         Ok(out)
     }
     pub fn decode(raw: &[u8]) -> Result<Self> {
-        let mut r = Reader::new(raw, 1024)?;
-        if r.take(b"CEC-HANDOVER-TRANSITION-v2\0".len())? != b"CEC-HANDOVER-TRANSITION-v2\0" {
+        Self::decode_with_capacity(raw, Capacity::Legacy)
+    }
+    pub fn decode_with_capacity(raw: &[u8], capacity: Capacity) -> Result<Self> {
+        let mut r = Reader::new(raw, capacity.max_transition_bytes())?;
+        let domain = capacity.domain(
+            b"CEC-HANDOVER-TRANSITION-v2\0",
+            b"CEC-HANDOVER-TRANSITION-v3\0",
+        );
+        if r.take(domain.len())? != domain {
             return Err(Error::Malformed);
         }
-        let v = Self {
+        let value = Self {
             context: context_read(&mut r)?,
-            old: Snapshot::read(&mut r)?,
-            target: Snapshot::read(&mut r)?,
+            old: Snapshot::read(&mut r, capacity)?,
+            target: Snapshot::read(&mut r, capacity)?,
             reference: r.fixed()?,
         };
         r.finish()?;
-        v.check()?;
-        Ok(v)
+        value.check_with_capacity(capacity)?;
+        Ok(value)
     }
     pub fn id(&self) -> Result<Id> {
-        Ok(digest(b"CEC-HANDOVER-ID-v2\0", &self.encode()?))
+        self.id_with_capacity(Capacity::Legacy)
+    }
+    pub fn id_with_capacity(&self, capacity: Capacity) -> Result<Id> {
+        Ok(digest(
+            capacity.domain(b"CEC-HANDOVER-ID-v2\0", b"CEC-HANDOVER-ID-v3\0"),
+            &self.encode_with_capacity(capacity)?,
+        ))
     }
 }
 
@@ -372,10 +519,10 @@ impl SafetyProjection {
         self.check_with_capacity(Capacity::Legacy)
     }
     pub fn check_with_capacity(&self, capacity: Capacity) -> Result<()> {
-        if self.facts.len() > MAX_PAYMENTS
-            || self.restrictions.len() > MAX_RESTRICTIONS
+        if self.facts.len() > capacity.max_payments()
+            || self.restrictions.len() > capacity.max_payments() * 64
             || self.intents.len() > capacity.max_intents()
-            || self.conditional.len() > MAX_PAYMENTS
+            || self.conditional.len() > capacity.max_payments()
         {
             return Err(Error::CapacityExhausted);
         }
@@ -504,7 +651,7 @@ impl SafetyProjection {
             _ => return Err(Error::Malformed),
         };
         let mut facts = vec![];
-        for _ in 0..count(&mut r, MAX_PAYMENTS)? {
+        for _ in 0..count(&mut r, capacity.max_payments())? {
             let tx = r.fixed()?;
             let n = r.u8()? as usize;
             if n > crate::protocol::MAX_INPUT_NULLIFIERS {
@@ -527,7 +674,7 @@ impl SafetyProjection {
             });
         }
         let mut restrictions = vec![];
-        for _ in 0..count(&mut r, MAX_RESTRICTIONS)? {
+        for _ in 0..count(&mut r, capacity.max_payments() * 64)? {
             let kind = r.u8()?;
             let scope = match r.u8()? {
                 0 => Scope::Nullifier(r.fixed()?),
@@ -549,7 +696,7 @@ impl SafetyProjection {
             });
         }
         let mut conditional = vec![];
-        for _ in 0..count(&mut r, MAX_PAYMENTS)? {
+        for _ in 0..count(&mut r, capacity.max_payments())? {
             conditional.push(crate::conditional::ConditionalBinding::decode(
                 r.take(crate::conditional::ConditionalBinding::SIZE)?,
             )?);
@@ -623,12 +770,23 @@ impl Report {
     pub fn statement_with_capacity(&self, capacity: Capacity) -> Result<Vec<u8>> {
         if !self.transition.old.contains_signer(self.signer)
             || self.cut == 0
-            || self.dependencies.len() > MAX_PAYMENTS
+            || self.dependencies.len() > capacity.max_payments()
         {
             return Err(Error::LimitExceeded);
         }
-        let mut out = b"CEC-HANDOVER-REPORT-v2\0".to_vec();
-        put_bytes(&mut out, &self.transition.encode()?)?;
+        if capacity == Capacity::DposB03Local
+            && self
+                .dependencies
+                .iter()
+                .try_fold(0usize, |sum, d| sum.checked_add(d.len()))
+                .is_none_or(|sum| sum > capacity.global_dependency_bytes())
+        {
+            return Err(Error::CapacityExhausted);
+        }
+        let mut out = capacity
+            .domain(b"CEC-HANDOVER-REPORT-v2\0", b"CEC-HANDOVER-REPORT-v3\0")
+            .to_vec();
+        put_bytes(&mut out, &self.transition.encode_with_capacity(capacity)?)?;
         out.extend(self.signer.to_le_bytes());
         out.extend(self.cut.to_le_bytes());
         put_bytes(&mut out, &self.projection.encode_with_capacity(capacity)?)?;
@@ -661,10 +819,12 @@ impl Report {
     }
     pub fn decode_with_capacity(raw: &[u8], capacity: Capacity) -> Result<Self> {
         let mut r = Reader::new(raw, capacity.max_report_bytes())?;
-        if r.take(b"CEC-HANDOVER-REPORT-v2\0".len())? != b"CEC-HANDOVER-REPORT-v2\0" {
+        let domain = capacity.domain(b"CEC-HANDOVER-REPORT-v2\0", b"CEC-HANDOVER-REPORT-v3\0");
+        if r.take(domain.len())? != domain {
             return Err(Error::Malformed);
         }
-        let transition = Transition::decode(r.bytes(1024)?)?;
+        let transition =
+            Transition::decode_with_capacity(r.bytes(capacity.max_transition_bytes())?, capacity)?;
         let signer = r.u32()?;
         let cut = r.u64()?;
         let projection = SafetyProjection::decode_with_capacity(
@@ -672,7 +832,7 @@ impl Report {
             capacity,
         )?;
         let mut dependencies = vec![];
-        for _ in 0..count(&mut r, MAX_PAYMENTS)? {
+        for _ in 0..count(&mut r, capacity.max_payments())? {
             dependencies.push(r.bytes(MAX_DEPENDENCY_BYTES)?.to_vec())
         }
         let signature = r.fixed()?;
@@ -698,14 +858,15 @@ impl Report {
         target: &Roster,
         capacity: Capacity,
     ) -> Result<()> {
-        self.transition.verify(old, target)?;
+        self.transition
+            .verify_with_capacity(old, target, capacity)?;
         self.verify_bound_with_capacity(capacity)
     }
     pub(crate) fn verify_bound(&self) -> Result<()> {
         self.verify_bound_with_capacity(Capacity::Legacy)
     }
     pub(crate) fn verify_bound_with_capacity(&self, capacity: Capacity) -> Result<()> {
-        self.transition.check()?;
+        self.transition.check_with_capacity(capacity)?;
         let key = self
             .transition
             .old
@@ -721,6 +882,60 @@ impl Report {
             )
             .map_err(|_| Error::InvalidCertificate)
     }
+}
+// Canonical dictionaries change only manifest transport. Signed Report bytes are
+// reconstructed exactly before verification. Every index is bounded before use.
+fn put_indices<T: Ord>(out: &mut Vec<u8>, values: &[T], dictionary: &[T]) -> Result<()> {
+    out.extend((values.len() as u32).to_le_bytes());
+    for value in values {
+        let index = dictionary
+            .binary_search(value)
+            .map_err(|_| Error::InvalidState)?;
+        out.extend((index as u32).to_le_bytes());
+    }
+    Ok(())
+}
+fn put_bitmap<T: Ord>(out: &mut Vec<u8>, values: &[T], dictionary: &[T]) -> Result<()> {
+    if values.windows(2).any(|w| w[0] >= w[1]) {
+        return Err(Error::Malformed);
+    }
+    let mut bitmap = vec![0u8; dictionary.len().div_ceil(8)];
+    for value in values {
+        let index = dictionary
+            .binary_search(value)
+            .map_err(|_| Error::InvalidState)?;
+        bitmap[index / 8] |= 1 << (index % 8);
+    }
+    out.extend(bitmap);
+    Ok(())
+}
+fn read_bitmap<T: Clone>(r: &mut Reader<'_>, dictionary: &[T]) -> Result<Vec<T>> {
+    let bitmap = r.take(dictionary.len().div_ceil(8))?;
+    if dictionary.len() % 8 != 0
+        && bitmap
+            .last()
+            .is_some_and(|last| *last >> (dictionary.len() % 8) != 0)
+    {
+        return Err(Error::Malformed);
+    }
+    Ok(dictionary
+        .iter()
+        .enumerate()
+        .filter_map(|(i, value)| (bitmap[i / 8] & (1 << (i % 8)) != 0).then(|| value.clone()))
+        .collect())
+}
+fn read_indices<T: Clone>(r: &mut Reader<'_>, dictionary: &[T], maximum: usize) -> Result<Vec<T>> {
+    let n = count(r, maximum)?;
+    let mut result = Vec::with_capacity(n);
+    for _ in 0..n {
+        result.push(
+            dictionary
+                .get(r.u32()? as usize)
+                .ok_or(Error::Malformed)?
+                .clone(),
+        );
+    }
+    Ok(result)
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Manifest {
@@ -766,7 +981,8 @@ impl Manifest {
         target: &Roster,
         capacity: Capacity,
     ) -> Result<()> {
-        self.transition()?.verify(old, target)?;
+        self.transition()?
+            .verify_with_capacity(old, target, capacity)?;
         self.verify_bound_with_capacity(capacity)
     }
     pub(crate) fn verify_bound(&self) -> Result<()> {
@@ -784,6 +1000,20 @@ impl Manifest {
             r.verify_bound_with_capacity(capacity)?;
         }
         self.projection_with_capacity(capacity)?;
+        if capacity == Capacity::DposB03Local {
+            let dependencies = self
+                .reports
+                .iter()
+                .flat_map(|r| r.dependencies.iter().map(Vec::as_slice))
+                .collect::<BTreeSet<_>>();
+            if dependencies
+                .iter()
+                .try_fold(0usize, |sum, bytes| sum.checked_add(bytes.len()))
+                .is_none_or(|sum| sum > capacity.global_dependency_bytes())
+            {
+                return Err(Error::CapacityExhausted);
+            }
+        }
         Ok(())
     }
     pub fn encode(&self) -> Result<Vec<u8>> {
@@ -793,10 +1023,59 @@ impl Manifest {
         if self.reports.len() != self.transition()?.old.active_signers().count() {
             return Err(Error::InvalidCertificate);
         }
-        let mut out = b"CEC-HANDOVER-MANIFEST-v2\0".to_vec();
+        let mut out = capacity
+            .domain(b"CEC-HANDOVER-MANIFEST-v2\0", b"CEC-HANDOVER-MANIFEST-v3\0")
+            .to_vec();
         out.push(self.reports.len() as u8);
-        for r in &self.reports {
-            put_bytes(&mut out, &r.encode_with_capacity(capacity)?)?;
+        if capacity == Capacity::DposB03Local {
+            let projection = self.projection_with_capacity(capacity)?;
+            let dependencies = self
+                .reports
+                .iter()
+                .flat_map(|r| r.dependencies.iter().cloned())
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect::<Vec<_>>();
+            if dependencies.len() > capacity.max_payments()
+                || dependencies
+                    .iter()
+                    .try_fold(0usize, |sum, d| sum.checked_add(d.len()))
+                    .is_none_or(|n| n > capacity.global_dependency_bytes())
+            {
+                return Err(Error::CapacityExhausted);
+            }
+            put_bytes(&mut out, &projection.encode_with_capacity(capacity)?)?;
+            out.extend((dependencies.len() as u32).to_le_bytes());
+            for d in &dependencies {
+                put_bytes(&mut out, d)?;
+            }
+            for report in &self.reports {
+                report.statement_with_capacity(capacity)?;
+                let mut header = report.clone();
+                header.projection = SafetyProjection::default();
+                header.dependencies.clear();
+                put_bytes(&mut out, &header.encode_with_capacity(capacity)?)?;
+                out.extend(report.projection.reserve_count.to_le_bytes());
+                out.extend(report.projection.obligated_leaves.to_le_bytes());
+                out.push(u8::from(report.projection.halted));
+                put_bitmap(&mut out, &report.projection.facts, &projection.facts)?;
+                put_bitmap(
+                    &mut out,
+                    &report.projection.restrictions,
+                    &projection.restrictions,
+                )?;
+                put_bitmap(&mut out, &report.projection.intents, &projection.intents)?;
+                put_bitmap(
+                    &mut out,
+                    &report.projection.conditional,
+                    &projection.conditional,
+                )?;
+                put_indices(&mut out, &report.dependencies, &dependencies)?;
+            }
+        } else {
+            for report in &self.reports {
+                put_bytes(&mut out, &report.encode_with_capacity(capacity)?)?;
+            }
         }
         if out.len() > capacity.max_manifest_bytes() {
             return Err(Error::LimitExceeded);
@@ -808,31 +1087,100 @@ impl Manifest {
     }
     pub fn decode_with_capacity(raw: &[u8], capacity: Capacity) -> Result<Self> {
         let mut r = Reader::new(raw, capacity.max_manifest_bytes())?;
-        if r.take(b"CEC-HANDOVER-MANIFEST-v2\0".len())? != b"CEC-HANDOVER-MANIFEST-v2\0" {
+        let domain = capacity.domain(b"CEC-HANDOVER-MANIFEST-v2\0", b"CEC-HANDOVER-MANIFEST-v3\0");
+        if r.take(domain.len())? != domain {
             return Err(Error::Malformed);
         }
-        let count = r.u8()? as usize;
-        if !(3..=SIGNERS).contains(&count) {
+        let n = r.u8()? as usize;
+        if !(3..=capacity.max_active()).contains(&n) {
             return Err(Error::InvalidCertificate);
         }
-        let mut reports = vec![];
-        for _ in 0..count {
-            reports.push(Report::decode_with_capacity(
-                r.bytes(capacity.max_report_bytes())?,
+        let mut reports = Vec::with_capacity(n);
+        if capacity == Capacity::DposB03Local {
+            let projection = SafetyProjection::decode_with_capacity(
+                r.bytes(capacity.max_projection_bytes())?,
                 capacity,
-            )?)
+            )?;
+            let dcount = count(&mut r, capacity.max_payments())?;
+            let mut dependencies: Vec<Vec<u8>> = Vec::with_capacity(dcount);
+            let mut total = 0usize;
+            for _ in 0..dcount {
+                let raw = r.bytes(MAX_DEPENDENCY_BYTES)?;
+                total = total.checked_add(raw.len()).ok_or(Error::LimitExceeded)?;
+                if total > capacity.global_dependency_bytes()
+                    || dependencies.last().is_some_and(|d| d.as_slice() >= raw)
+                {
+                    return Err(Error::Malformed);
+                }
+                dependencies.push(raw.to_vec());
+            }
+            for _ in 0..n {
+                let mut report =
+                    Report::decode_with_capacity(r.bytes(capacity.max_report_bytes())?, capacity)?;
+                if report.projection != SafetyProjection::default()
+                    || !report.dependencies.is_empty()
+                {
+                    return Err(Error::Malformed);
+                }
+                let reserve_count = r.u64()?;
+                let obligated_leaves = r.u64()?;
+                let halted = match r.u8()? {
+                    0 => false,
+                    1 => true,
+                    _ => return Err(Error::Malformed),
+                };
+                report.projection = SafetyProjection {
+                    facts: read_bitmap(&mut r, &projection.facts)?,
+                    restrictions: read_bitmap(&mut r, &projection.restrictions)?,
+                    intents: read_bitmap(&mut r, &projection.intents)?,
+                    conditional: read_bitmap(&mut r, &projection.conditional)?,
+                    reserve_count,
+                    obligated_leaves,
+                    halted,
+                };
+                report.dependencies = read_indices(&mut r, &dependencies, capacity.max_payments())?;
+                reports.push(report);
+            }
+            let value = Self { reports };
+            // Reject unused dictionary entries, alternative counter fields and any
+            // noncanonical index ordering through exact reconstruction.
+            if value.projection_with_capacity(capacity)? != projection
+                || value
+                    .reports
+                    .iter()
+                    .flat_map(|r| r.dependencies.iter().cloned())
+                    .collect::<BTreeSet<_>>()
+                    .into_iter()
+                    .collect::<Vec<_>>()
+                    != dependencies
+            {
+                return Err(Error::Malformed);
+            }
+            r.finish()?;
+            value.verify_bound_with_capacity(capacity)?;
+            Ok(value)
+        } else {
+            for _ in 0..n {
+                reports.push(Report::decode_with_capacity(
+                    r.bytes(capacity.max_report_bytes())?,
+                    capacity,
+                )?);
+            }
+            r.finish()?;
+            let value = Self { reports };
+            value.verify_bound_with_capacity(capacity)?;
+            Ok(value)
         }
-        r.finish()?;
-        let value = Self { reports };
-        value.verify_bound_with_capacity(capacity)?;
-        Ok(value)
     }
     pub fn root(&self) -> Result<Id> {
         self.root_with_capacity(Capacity::Legacy)
     }
     pub fn root_with_capacity(&self, capacity: Capacity) -> Result<Id> {
         Ok(digest(
-            b"CEC-HANDOVER-MANIFEST-ROOT-v2\0",
+            capacity.domain(
+                b"CEC-HANDOVER-MANIFEST-ROOT-v2\0",
+                b"CEC-HANDOVER-MANIFEST-ROOT-v3\0",
+            ),
             &self.encode_with_capacity(capacity)?,
         ))
     }
@@ -846,33 +1194,48 @@ pub struct InstallAck {
 }
 impl InstallAck {
     pub fn statement(&self) -> Result<Vec<u8>> {
+        self.statement_with_capacity(Capacity::Legacy)
+    }
+    pub fn statement_with_capacity(&self, capacity: Capacity) -> Result<Vec<u8>> {
         if !self.transition.target.contains_signer(self.signer) {
             return Err(Error::InvalidCertificate);
         }
-        let mut out = b"CEC-HANDOVER-INSTALL-v2\0".to_vec();
-        put_bytes(&mut out, &self.transition.encode()?)?;
+        let mut out = capacity
+            .domain(b"CEC-HANDOVER-INSTALL-v2\0", b"CEC-HANDOVER-INSTALL-v3\0")
+            .to_vec();
+        put_bytes(&mut out, &self.transition.encode_with_capacity(capacity)?)?;
         out.extend(self.manifest_root);
         out.extend(self.signer.to_le_bytes());
         Ok(out)
     }
     pub fn encode(&self) -> Result<Vec<u8>> {
-        let mut out = self.statement()?;
+        self.encode_with_capacity(Capacity::Legacy)
+    }
+    pub fn encode_with_capacity(&self, capacity: Capacity) -> Result<Vec<u8>> {
+        let mut out = self.statement_with_capacity(capacity)?;
         out.extend(self.signature);
         Ok(out)
     }
     pub fn decode(raw: &[u8]) -> Result<Self> {
-        let mut r = Reader::new(raw, 2048)?;
-        if r.take(b"CEC-HANDOVER-INSTALL-v2\0".len())? != b"CEC-HANDOVER-INSTALL-v2\0" {
+        Self::decode_with_capacity(raw, Capacity::Legacy)
+    }
+    pub fn decode_with_capacity(raw: &[u8], capacity: Capacity) -> Result<Self> {
+        let mut r = Reader::new(raw, capacity.max_ack_bytes())?;
+        let domain = capacity.domain(b"CEC-HANDOVER-INSTALL-v2\0", b"CEC-HANDOVER-INSTALL-v3\0");
+        if r.take(domain.len())? != domain {
             return Err(Error::Malformed);
         }
         let v = Self {
-            transition: Transition::decode(r.bytes(1024)?)?,
+            transition: Transition::decode_with_capacity(
+                r.bytes(capacity.max_transition_bytes())?,
+                capacity,
+            )?,
             manifest_root: r.fixed()?,
             signer: r.u32()?,
             signature: r.fixed()?,
         };
         r.finish()?;
-        v.statement()?;
+        v.statement_with_capacity(capacity)?;
         Ok(v)
     }
     pub fn verify(&self, manifest: &Manifest, old: &Roster, target: &Roster) -> Result<()> {
@@ -890,8 +1253,15 @@ impl InstallAck {
         {
             return Err(Error::InvalidCertificate);
         }
-        self.transition.verify(old, target)?;
-        verify_signature(target, self.signer, &self.statement()?, &self.signature)
+        self.transition
+            .verify_with_capacity(old, target, capacity)?;
+        verify_signature(
+            target,
+            self.signer,
+            &self.statement_with_capacity(capacity)?,
+            &self.signature,
+            capacity,
+        )
     }
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -905,7 +1275,10 @@ impl Completion {
     }
     pub fn root_with_capacity(&self, capacity: Capacity) -> Result<Id> {
         Ok(digest(
-            b"CEC-HANDOVER-COMPLETION-ROOT-v2\0",
+            capacity.domain(
+                b"CEC-HANDOVER-COMPLETION-ROOT-v2\0",
+                b"CEC-HANDOVER-COMPLETION-ROOT-v3\0",
+            ),
             &self.encode_with_capacity(capacity)?,
         ))
     }
@@ -919,7 +1292,9 @@ impl Completion {
         target: &Roster,
         capacity: Capacity,
     ) -> Result<()> {
-        self.manifest.transition()?.verify(old, target)?;
+        self.manifest
+            .transition()?
+            .verify_with_capacity(old, target, capacity)?;
         self.verify_bound_with_capacity(capacity)
     }
     pub(crate) fn verify_bound(&self) -> Result<()> {
@@ -930,6 +1305,7 @@ impl Completion {
         if self.acks.len() != self.manifest.transition()?.target.active_signers().count() {
             return Err(Error::InvalidCertificate);
         }
+        let manifest_root = self.manifest.root_with_capacity(capacity)?;
         for (signer, a) in self
             .manifest
             .transition()?
@@ -940,15 +1316,16 @@ impl Completion {
             if a.signer != signer {
                 return Err(Error::InvalidCertificate);
             }
-            if a.transition != *self.manifest.transition()?
-                || a.manifest_root != self.manifest.root_with_capacity(capacity)?
-            {
+            if a.transition != *self.manifest.transition()? || a.manifest_root != manifest_root {
                 return Err(Error::InvalidCertificate);
             }
             let key = a.transition.target.members[signer as usize].0;
             VerifyingKey::from_bytes(&key)
                 .map_err(|_| Error::InvalidRoster)?
-                .verify_strict(&a.statement()?, &Signature::from_bytes(&a.signature))
+                .verify_strict(
+                    &a.statement_with_capacity(capacity)?,
+                    &Signature::from_bytes(&a.signature),
+                )
                 .map_err(|_| Error::InvalidCertificate)?;
         }
         Ok(())
@@ -960,11 +1337,13 @@ impl Completion {
         if self.acks.len() != self.manifest.transition()?.target.active_signers().count() {
             return Err(Error::InvalidCertificate);
         }
-        let mut out = b"CEC-HANDOVER-COMPLETE-v2\0".to_vec();
+        let mut out = capacity
+            .domain(b"CEC-HANDOVER-COMPLETE-v2\0", b"CEC-HANDOVER-COMPLETE-v3\0")
+            .to_vec();
         put_bytes(&mut out, &self.manifest.encode_with_capacity(capacity)?)?;
         out.push(self.acks.len() as u8);
         for a in &self.acks {
-            put_bytes(&mut out, &a.encode()?)?;
+            put_bytes(&mut out, &a.encode_with_capacity(capacity)?)?;
         }
         if out.len() > capacity.max_completion_bytes() {
             return Err(Error::LimitExceeded);
@@ -976,18 +1355,22 @@ impl Completion {
     }
     pub fn decode_with_capacity(raw: &[u8], capacity: Capacity) -> Result<Self> {
         let mut r = Reader::new(raw, capacity.max_completion_bytes())?;
-        if r.take(b"CEC-HANDOVER-COMPLETE-v2\0".len())? != b"CEC-HANDOVER-COMPLETE-v2\0" {
+        let domain = capacity.domain(b"CEC-HANDOVER-COMPLETE-v2\0", b"CEC-HANDOVER-COMPLETE-v3\0");
+        if r.take(domain.len())? != domain {
             return Err(Error::Malformed);
         }
         let manifest =
             Manifest::decode_with_capacity(r.bytes(capacity.max_manifest_bytes())?, capacity)?;
         let count = r.u8()? as usize;
-        if !(3..=SIGNERS).contains(&count) {
+        if !(3..=capacity.max_active()).contains(&count) {
             return Err(Error::InvalidCertificate);
         }
         let mut acks = vec![];
         for _ in 0..count {
-            acks.push(InstallAck::decode(r.bytes(2048)?)?)
+            acks.push(InstallAck::decode_with_capacity(
+                r.bytes(capacity.max_ack_bytes())?,
+                capacity,
+            )?)
         }
         r.finish()?;
         let value = Self { manifest, acks };
@@ -999,6 +1382,21 @@ impl Completion {
 #[cfg(test)]
 mod capacity_tests {
     use super::*;
+    #[test]
+    fn b03_projection_bitmaps_are_sorted_exact_and_refuse_unused_bits() {
+        let dictionary = [10u32, 20, 30];
+        let mut out = vec![];
+        put_bitmap(&mut out, &[10, 30], &dictionary).unwrap();
+        assert_eq!(out, vec![5]);
+        let mut reader = Reader::new(&out, 1).unwrap();
+        assert_eq!(read_bitmap(&mut reader, &dictionary).unwrap(), vec![10, 30]);
+        reader.finish().unwrap();
+        let mut reader = Reader::new(&[0x85], 1).unwrap();
+        assert!(read_bitmap(&mut reader, &dictionary).is_err());
+        assert!(put_bitmap(&mut vec![], &[10, 10], &dictionary).is_err());
+        assert!(put_bitmap(&mut vec![], &[30, 10], &dictionary).is_err());
+        assert!(put_bitmap(&mut vec![], &[40], &dictionary).is_err());
+    }
     use crate::protocol::LocalState;
     use ed25519_dalek::{Signer, SigningKey};
 

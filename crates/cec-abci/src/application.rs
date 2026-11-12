@@ -418,6 +418,17 @@ impl CecApplication {
         }
         Self::new_dpos_native(writer, genesis, engine_genesis, engine_rpc)
     }
+    pub fn new_dpos_authority_continuity(
+        writer: Arc<DurableWriter>,
+        genesis: Arc<ApplicationGenesis>,
+        engine_genesis: &Path,
+        engine_rpc: &str,
+    ) -> Result<Self, cec_store::StoreError> {
+        if !genesis.ledger().descriptor().dpos_authority_continuity() {
+            return Err(cec_store::StoreError::Configuration);
+        }
+        Self::new_dpos_native(writer, genesis, engine_genesis, engine_rpc)
+    }
     fn new_dpos_native(
         writer: Arc<DurableWriter>,
         genesis: Arc<ApplicationGenesis>,
@@ -508,7 +519,9 @@ impl CecApplication {
                     ((source.helper.operational_entry()
                         && genesis.ledger().descriptor().dpos_operational_entry())
                         || (source.helper.native_lifecycle()
-                            && genesis.ledger().descriptor().dpos_native_lifecycle()))
+                            && genesis.ledger().descriptor().dpos_native_lifecycle())
+                        || (source.helper.authority_continuity()
+                            && genesis.ledger().descriptor().dpos_authority_continuity()))
                         && genesis.ledger().evidence_rpc_matches(&source.rpc)
                         && !genesis.ledger().descriptor().network_admission_allowed()
                 })
@@ -632,6 +645,12 @@ impl CecApplication {
     /// canonical controls of the independently selected closed capability.
     fn allows_native_entries(&self, ledger: &Ledger, txs: &[prost::bytes::Bytes]) -> bool {
         if self.operational_projection.is_some() {
+            if ledger.descriptor().dpos_authority_continuity() {
+                return txs.len() <= ledger.descriptor().limits().max_checkpoint_transactions
+                    && txs
+                        .iter()
+                        .all(|tx| operational_entry::framed_continuity(tx));
+            }
             let lifecycle = ledger.descriptor().dpos_native_lifecycle();
             return txs.len() <= if lifecycle { 2 } else { 1 }
                 && txs
@@ -705,7 +724,9 @@ impl Application for CecApplication {
             };
         }
         crate::callback_metrics::state_recheck();
-        if snapshot.descriptor().dpos_native_lifecycle() {
+        if snapshot.descriptor().dpos_native_lifecycle()
+            || snapshot.descriptor().dpos_authority_continuity()
+        {
             let Some(height) = snapshot.height().checked_add(1) else {
                 return ResponseCheckTx {
                     code: 1,
@@ -796,6 +817,7 @@ impl Application for CecApplication {
             // Fold the bounded prefix in canonical order. Invalid candidates
             // remain advisory refusals; finalization independently checks it.
             let lifecycle = snapshot.descriptor().dpos_native_lifecycle();
+            let continuity = snapshot.descriptor().dpos_authority_continuity();
             let mut selected: Vec<prost::bytes::Bytes> = Vec::new();
             let mut bytes = 0u128;
             for tx in request
@@ -803,7 +825,15 @@ impl Application for CecApplication {
                 .into_iter()
                 .take(limits.max_checkpoint_transactions.saturating_mul(4))
             {
-                if selected.len() >= if lifecycle { 2 } else { 1 } {
+                if selected.len()
+                    >= if continuity {
+                        limits.max_checkpoint_transactions
+                    } else if lifecycle {
+                        2
+                    } else {
+                        1
+                    }
+                {
                     break;
                 }
                 let Some(size) = native_transaction_size(tx.len()) else {
@@ -811,7 +841,11 @@ impl Application for CecApplication {
                 };
                 if selected.len() >= limits.max_checkpoint_transactions
                     || tx.len() > limits.max_checkpoint_bytes
-                    || !operational_entry::framed_control(&tx, lifecycle)
+                    || !(if continuity {
+                        operational_entry::framed_continuity(&tx)
+                    } else {
+                        operational_entry::framed_control(&tx, lifecycle)
+                    })
                     || bytes + size as u128 > request.max_tx_bytes as u128
                 {
                     continue;

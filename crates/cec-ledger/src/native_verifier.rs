@@ -265,6 +265,7 @@ enum ObserverExecution {
     S08Rotation,
     S08OperationalEntry,
     B01NativeLifecycle,
+    B03AuthorityContinuity,
 }
 pub struct NativeExecutable {
     file: File,
@@ -366,6 +367,22 @@ impl NativeExecutable {
         }
         Ok(executable)
     }
+    pub fn pin_authority_continuity_controlled(
+        binary: &Path,
+        cancel: Arc<AtomicBool>,
+        deadline: Instant,
+    ) -> Result<Self, NativeError> {
+        let executable = Self::pin_evidence_controlled(
+            binary,
+            cancel,
+            deadline,
+            include_bytes!("../../../artifacts/abci-observer-b03-authority-continuity-lock.json"),
+        )?;
+        if !executable.authority_continuity() {
+            return Err(NativeError::BinaryPin);
+        }
+        Ok(executable)
+    }
     fn pin_evidence_controlled(
         binary: &Path,
         cancel: Arc<AtomicBool>,
@@ -385,6 +402,7 @@ impl NativeExecutable {
             "cec-dpos-s08-rotation-v1" => ObserverExecution::S08Rotation,
             "cec-dpos-s08-operational-entry-v1" => ObserverExecution::S08OperationalEntry,
             "cec-dpos-b01-native-lifecycle-v1" => ObserverExecution::B01NativeLifecycle,
+            "cec-dpos-b03-authority-continuity-v1" => ObserverExecution::B03AuthorityContinuity,
             _ => return Err(NativeError::BinaryPin),
         };
         let mut work = VerifierPinWork::default();
@@ -524,8 +542,11 @@ impl NativeExecutable {
     pub fn native_lifecycle(&self) -> bool {
         matches!(self.execution, ObserverExecution::B01NativeLifecycle)
     }
+    pub fn authority_continuity(&self) -> bool {
+        matches!(self.execution, ObserverExecution::B03AuthorityContinuity)
+    }
     pub fn operational_native(&self) -> bool {
-        self.operational_entry() || self.native_lifecycle()
+        self.operational_entry() || self.native_lifecycle() || self.authority_continuity()
     }
     pub fn evidence_history(&self) -> bool {
         self.s07_evidence() || self.rotation() || self.operational_native()
@@ -646,6 +667,9 @@ impl NativeProcess {
             return Err(NativeError::Protocol);
         }
         let mut selected_arguments = arguments.to_vec();
+        if executable.authority_continuity() {
+            selected_arguments.push(std::ffi::OsStr::new("--cec-dpos-b03-authority-continuity"));
+        }
         if executable.native_lifecycle() {
             selected_arguments.push(std::ffi::OsStr::new("--cec-dpos-b01-native-lifecycle"));
         } else if executable.operational_entry() {

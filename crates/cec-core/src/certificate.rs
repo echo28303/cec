@@ -184,6 +184,8 @@ impl Roster {
     pub fn quorum(&self) -> usize {
         self.q
     }
+    /// Count hint inherited from the vector length, not a weighted fault bound.
+    /// Weighted safety always requires `has_quorum` on the exact historical powers.
     pub fn faults(&self) -> usize {
         self.f
     }

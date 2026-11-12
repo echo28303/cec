@@ -10,7 +10,9 @@ use crate::{
     transport::TransportLimits,
 };
 use cec_core::Id;
-use cec_store::{DurableWriter, ProvisionedIdentity, WriterConfig, WriterResourceLimits};
+use cec_store::{
+    DurableWriter, EnrolledWriterAdmission, ProvisionedIdentity, WriterConfig, WriterResourceLimits,
+};
 use std::{collections::BTreeMap, fs, net::SocketAddr, path::Path, sync::Arc};
 
 /// Maintained absolute native startup/replay allowance for public readers.
@@ -235,6 +237,7 @@ pub struct NodeOptions {
     audit_dpos_native_genesis: bool,
     dpos_operational_entry: bool,
     dpos_native_lifecycle: bool,
+    dpos_authority_continuity: bool,
     pub create: bool,
     pub inspect: bool,
     pub replay: bool,
@@ -252,6 +255,7 @@ impl NodeOptions {
             audit_dpos_native_genesis: false,
             dpos_operational_entry: false,
             dpos_native_lifecycle: false,
+            dpos_authority_continuity: false,
             create: false,
             inspect: false,
             replay: false,
@@ -266,6 +270,7 @@ impl NodeOptions {
                 "--audit-dpos-native-genesis" => Some(&mut result.audit_dpos_native_genesis),
                 "--dpos-operational-entry" => Some(&mut result.dpos_operational_entry),
                 "--dpos-native-lifecycle" => Some(&mut result.dpos_native_lifecycle),
+                "--dpos-authority-continuity" => Some(&mut result.dpos_authority_continuity),
                 "--create" => Some(&mut result.create),
                 "--inspect" => Some(&mut result.inspect),
                 "--replay" => Some(&mut result.replay),
@@ -297,6 +302,7 @@ impl NodeOptions {
                 "--dpos-local-authorization",
                 "--engine-rpc",
                 "--reopen-native-history",
+                "--financial-admission",
                 "--trusted-header",
                 "--client-guard",
             ]
@@ -313,9 +319,12 @@ impl NodeOptions {
         Ok(result)
     }
     fn operational_native(&self) -> bool {
-        self.dpos_operational_entry || self.dpos_native_lifecycle
+        self.dpos_operational_entry || self.dpos_native_lifecycle || self.dpos_authority_continuity
     }
     fn validate_modes(&self) -> CliResult<()> {
+        if self.values.contains_key("--financial-admission") && !self.dpos_authority_continuity {
+            return Err("financial admission requires the closed B03 capability".into());
+        }
         if self.operational_native() {
             return self.validate_operational_entry();
         }
@@ -454,8 +463,17 @@ impl NodeOptions {
             "--engine-rpc",
         ];
         let history = self.values.get("--reopen-native-history");
+        let admission = self.values.get("--financial-admission");
         if !self.operational_native()
-            || (self.dpos_operational_entry && self.dpos_native_lifecycle)
+            || [
+                self.dpos_operational_entry,
+                self.dpos_native_lifecycle,
+                self.dpos_authority_continuity,
+            ]
+            .into_iter()
+            .filter(|v| *v)
+            .count()
+                != 1
             || self.audit_dpos_genesis
             || self.audit_dpos_native_genesis
             || self.inspect
@@ -465,11 +483,15 @@ impl NodeOptions {
             || self.create_client_guard
             || self.recover_client_guard
             || (self.create && history.is_some())
-            || self.values.len() != REQUIRED.len() + usize::from(history.is_some())
-            || self
-                .values
-                .keys()
-                .any(|key| !REQUIRED.contains(&key.as_str()) && key != "--reopen-native-history")
+            || self.values.len()
+                != REQUIRED.len()
+                    + usize::from(history.is_some())
+                    + usize::from(admission.is_some())
+            || self.values.keys().any(|key| {
+                !REQUIRED.contains(&key.as_str())
+                    && key != "--reopen-native-history"
+                    && key != "--financial-admission"
+            })
         {
             return Err(
                 "operational entry requires its nine options; history is only allowed for retained opening".into(),
@@ -534,11 +556,14 @@ impl NodeOptions {
     fn require_operational_entry_genesis(&self, genesis: &ApplicationGenesis) -> CliResult<()> {
         let descriptor = genesis.ledger().descriptor();
         if (self.dpos_native_lifecycle != descriptor.dpos_native_lifecycle())
+            || (self.dpos_authority_continuity != descriptor.dpos_authority_continuity())
             || (self.dpos_operational_entry != descriptor.dpos_operational_entry())
             || descriptor.network_admission_allowed()
             || descriptor.staking_config().is_none_or(|config| {
                 config.local_profile
-                    != if self.dpos_native_lifecycle {
+                    != if self.dpos_authority_continuity {
+                        cec_ledger::staking::authority_continuity_profile()
+                    } else if self.dpos_native_lifecycle {
                         cec_ledger::staking::native_lifecycle_profile()
                     } else {
                         cec_ledger::staking::operational_entry_profile()
@@ -575,7 +600,9 @@ impl NodeOptions {
     pub fn load_genesis(&self, profile: &NamProfileFiles) -> CliResult<Arc<ApplicationGenesis>> {
         self.validate_modes()?;
         if self.operational_native() {
-            let loader = if self.dpos_native_lifecycle {
+            let loader = if self.dpos_authority_continuity {
+                ApplicationGenesis::load_authority_continuity
+            } else if self.dpos_native_lifecycle {
                 ApplicationGenesis::load_native_lifecycle
             } else {
                 ApplicationGenesis::load_operational_entry
@@ -643,6 +670,43 @@ impl NodeOptions {
             database: self.path("--store")?.to_path_buf(),
             identity: self.path("--identity")?.to_path_buf(),
         };
+        if let Some(path) = self.values.get("--financial-admission") {
+            use std::io::Read;
+            const MAX_ADMISSION: u64 = 64 * 1024 * 1024;
+            let mut bytes = Vec::new();
+            fs::File::open(path)?
+                .take(MAX_ADMISSION + 1)
+                .read_to_end(&mut bytes)?;
+            if bytes.len() as u64 > MAX_ADMISSION {
+                return Err("financial admission exceeds its authenticated finite domain".into());
+            }
+            let replay = self
+                .values
+                .get("--reopen-native-history")
+                .map(|path| genesis.ledger().replay_history_verifier(Path::new(path)))
+                .transpose()?;
+            let admission = if let Some(replay) = &replay {
+                EnrolledWriterAdmission::decode_public_with_history_verifier(
+                    genesis.ledger().clone(),
+                    &bytes,
+                    replay,
+                )?
+            } else {
+                EnrolledWriterAdmission::decode_public(genesis.ledger().clone(), &bytes)?
+            };
+            let resources = operational_entry_writer_limits();
+            let writer = if self.create {
+                let identity = ProvisionedIdentity::open_unbound(&config.identity)?;
+                DurableWriter::create_nam_enrolled(config, identity, &admission, resources)?
+            } else if let Some(history) = &replay {
+                DurableWriter::open_nam_enrolled_with_history_verifier(
+                    config, &admission, resources, history,
+                )?
+            } else {
+                DurableWriter::open_nam_enrolled(config, &admission, resources)?
+            };
+            return Ok(Arc::new(writer));
+        }
         Ok(Arc::new(if self.create {
             let identity = ProvisionedIdentity::open_unbound(&config.identity)?;
             if self.operational_native() {
@@ -708,7 +772,9 @@ impl NodeOptions {
             ..TransportLimits::default()
         };
         let application = if self.operational_native() {
-            let constructor = if self.dpos_native_lifecycle {
+            let constructor = if self.dpos_authority_continuity {
+                CecApplication::new_dpos_authority_continuity
+            } else if self.dpos_native_lifecycle {
                 CecApplication::new_dpos_native_lifecycle
             } else {
                 CecApplication::new_dpos_operational_entry

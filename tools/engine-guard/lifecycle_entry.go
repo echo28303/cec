@@ -12,8 +12,12 @@ import (
 // Only this authenticated, public classification may cross the provider's
 // diagnostic boundary. Other provider errors can contain private details.
 var errLifecycleExcluded = errors.New("B01_INELIGIBLE_IDENTITY: authenticated effective lifecycle exclusion")
+var errContinuityExcluded = errors.New("B03_INELIGIBLE_IDENTITY: authenticated effective native exclusion")
 
 func nativeProviderFailure(err error) error {
+	if errors.Is(err, errContinuityExcluded) {
+		return errContinuityExcluded
+	}
 	if errors.Is(err, errLifecycleExcluded) {
 		return errLifecycleExcluded
 	}
@@ -144,6 +148,28 @@ func (p operationalProjection) lifecycleKeys(keys operationalKeys) (operationalK
 // scheduled future omission alone does not qualify as actual exclusion.
 func (g *guard) refuseExcludedLifecycleStartup(view *operationalView) error {
 	p := view.projection
+	if p.Schema == continuityProjectionSchema {
+		keys, err := p.keys()
+		if err != nil {
+			return err
+		}
+		if keys.continuity == nil {
+			return errors.New("B03 authority history unavailable")
+		}
+		currentPresent, nextPresent := false, false
+		if view.state.LastValidators != nil {
+			_, current := view.state.LastValidators.GetByAddress(g.publicAddress())
+			currentPresent = current != nil
+		}
+		if view.state.Validators != nil {
+			_, next := view.state.Validators.GetByAddress(g.publicAddress())
+			nextPresent = next != nil
+		}
+		if p.Height > 0 && !currentPresent && !nextPresent && !keys.continuity.eligible(g.id.PublicKey, p.Height+1) {
+			return errContinuityExcluded
+		}
+		return nil
+	}
 	if p.Schema != lifecycleProjectionSchema {
 		return nil
 	}

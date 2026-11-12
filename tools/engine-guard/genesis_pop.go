@@ -31,9 +31,10 @@ type genesisRegistration struct {
 	Retired           bool   `json:"retired"`
 }
 type genesisPopRequest struct {
-	Schema       string              `json:"schema"`
-	Context      string              `json:"context_hex"`
-	Registration genesisRegistration `json:"registration"`
+	ContinuityHex string              `json:"continuity_hex,omitempty"`
+	Schema        string              `json:"schema"`
+	Context       string              `json:"context_hex"`
+	Registration  genesisRegistration `json:"registration"`
 }
 type genesisPopResult struct {
 	Schema        string `json:"schema"`
@@ -45,7 +46,15 @@ type genesisPopResult struct {
 
 func decodeGenesisPop(raw []byte) (genesisPopRequest, error) {
 	var request genesisPopRequest
-	outer, ok := syncExactObject(raw, []string{"schema", "context_hex", "registration"})
+	var selector struct {
+		Schema string `json:"schema"`
+	}
+	_ = json.Unmarshal(raw, &selector)
+	names := []string{"schema", "context_hex", "registration"}
+	if selector.Schema == continuityLivePopSchema {
+		names = append(names, "continuity_hex")
+	}
+	outer, ok := syncExactObject(raw, names)
 	if !ok {
 		return request, errors.New("genesis possession request fields")
 	}
@@ -89,6 +98,12 @@ func namGenesisDigest(domain string, parts ...[]byte) []byte {
 	return h.Sum(nil)
 }
 func genesisPopResultSchema(requestSchema string) string {
+	if requestSchema == continuityLivePopSchema {
+		return "cec-dpos-b03-live-key-possession-result-v1"
+	}
+	if requestSchema == continuityGenesisPopSchema {
+		return "cec-dpos-b03-authority-continuity-genesis-pop-result-v1"
+	}
 	if requestSchema == lifecycleGenesisPopSchema {
 		return "cec-dpos-b01-native-lifecycle-genesis-pop-result-v1"
 	}
@@ -143,6 +158,12 @@ func genesisPopResultSchema(requestSchema string) string {
 }
 
 func genesisPopMessage(request genesisPopRequest, publicKey string) ([]byte, error) {
+	if request.Schema == continuityLivePopSchema {
+		return continuityPossessionMessage(request, publicKey)
+	}
+	if request.ContinuityHex != "" {
+		return nil, errors.New("crossed continuity possession")
+	}
 	r := request.Registration
 	p3 := request.Schema == "cec-dpos-s05-p3-genesis-pop-v1"
 	p5 := request.Schema == "cec-dpos-s05-p5-genesis-pop-v1"

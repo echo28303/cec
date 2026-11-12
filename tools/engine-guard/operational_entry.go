@@ -25,6 +25,7 @@ import (
 	"github.com/cometbft/cometbft/types"
 )
 
+const continuityProjectionSchema = "cec-native-authority-b03-continuity-v1"
 const lifecycleProjectionSchema = "cec-native-authority-b01-lifecycle-v1"
 const operationalProjectionSchema = "cec-native-authority-operational-entry-v1"
 const operationalMaxHeight = 4096
@@ -50,32 +51,48 @@ type operationalRotation struct {
 	EffectiveHeight   *int64 `json:"effective_height"`
 }
 
+type continuityControl struct {
+	CandidateHex      string `json:"candidate_hex"`
+	AcceptedHeight    int64  `json:"accepted_height"`
+	AcceptedOperation uint32 `json:"accepted_operation"`
+}
+type continuityRegistration struct {
+	PoolHex         string `json:"pool_hex"`
+	RegistrationHex string `json:"registration_hex"`
+}
+type continuityFinancial struct {
+	PoolHex string `json:"pool_hex"`
+	KeyHex  string `json:"key_hex"`
+}
 type operationalProjection struct {
-	Schema               string               `json:"schema"`
-	ProfileHex           string               `json:"profile_hex"`
-	ChainID              string               `json:"chain_id"`
-	ConfigHex            string               `json:"config_hex"`
-	EngineGenesisSHA256  string               `json:"engine_genesis_sha256"`
-	NetworkHex           string               `json:"network_hex"`
-	GenesisHex           string               `json:"genesis_hex"`
-	ProofHex             string               `json:"proof_hex"`
-	StateBindingHex      string               `json:"state_binding_hex"`
-	Roster               []operationalMember  `json:"roster"`
-	Height               int64                `json:"height"`
-	BlockHashHex         string               `json:"block_hash_hex"`
-	PreviousAppHashHex   string               `json:"previous_app_hash_hex"`
-	AppHashHex           string               `json:"app_hash_hex"`
-	Seconds              int64                `json:"seconds"`
-	Nanos                int32                `json:"nanos"`
-	Previous             []operationalPower   `json:"previous"`
-	Current              []operationalPower   `json:"current"`
-	Next                 []operationalPower   `json:"next"`
-	NextPlusOne          []operationalPower   `json:"next_plus_one"`
-	Rotation             *operationalRotation `json:"rotation"`
-	Retirement           *operationalRotation `json:"retirement,omitempty"`
-	EmergencyRemoval     *operationalRotation `json:"emergency_removal,omitempty"`
-	RemovalAfterRotation *operationalRotation `json:"removal_after_rotation,omitempty"`
-	Terminal             bool                 `json:"terminal"`
+	LiveCandidates       []continuityRegistration `json:"live_candidates,omitempty"`
+	LiveControls         []continuityControl      `json:"live_controls,omitempty"`
+	FinancialMapping     []continuityFinancial    `json:"financial_mapping,omitempty"`
+	Schema               string                   `json:"schema"`
+	ProfileHex           string                   `json:"profile_hex"`
+	ChainID              string                   `json:"chain_id"`
+	ConfigHex            string                   `json:"config_hex"`
+	EngineGenesisSHA256  string                   `json:"engine_genesis_sha256"`
+	NetworkHex           string                   `json:"network_hex"`
+	GenesisHex           string                   `json:"genesis_hex"`
+	ProofHex             string                   `json:"proof_hex"`
+	StateBindingHex      string                   `json:"state_binding_hex"`
+	Roster               []operationalMember      `json:"roster"`
+	Height               int64                    `json:"height"`
+	BlockHashHex         string                   `json:"block_hash_hex"`
+	PreviousAppHashHex   string                   `json:"previous_app_hash_hex"`
+	AppHashHex           string                   `json:"app_hash_hex"`
+	Seconds              int64                    `json:"seconds"`
+	Nanos                int32                    `json:"nanos"`
+	Previous             []operationalPower       `json:"previous"`
+	Current              []operationalPower       `json:"current"`
+	Next                 []operationalPower       `json:"next"`
+	NextPlusOne          []operationalPower       `json:"next_plus_one"`
+	Rotation             *operationalRotation     `json:"rotation"`
+	Retirement           *operationalRotation     `json:"retirement,omitempty"`
+	EmergencyRemoval     *operationalRotation     `json:"emergency_removal,omitempty"`
+	RemovalAfterRotation *operationalRotation     `json:"removal_after_rotation,omitempty"`
+	Terminal             bool                     `json:"terminal"`
 }
 
 func readOperationalProjection(home string) (operationalProjection, error) {
@@ -84,9 +101,15 @@ func readOperationalProjection(home string) (operationalProjection, error) {
 	if err := privateDir(config); err != nil {
 		return p, err
 	}
-	raw, err := readFile(filepath.Join(config, "cec-native-authority.json"), true, maxPrivateFile)
-	if err != nil || strictJSON(raw, &p) != nil || !((p.Schema == operationalProjectionSchema && p.ProfileHex == operationalProfile) || (p.Schema == lifecycleProjectionSchema && p.ProfileHex == lifecycleProfile)) {
+	raw, err := readFile(filepath.Join(config, "cec-native-authority.json"), true, 9*1024*1024)
+	if err != nil || strictJSON(raw, &p) != nil || !((p.Schema == operationalProjectionSchema && p.ProfileHex == operationalProfile) || (p.Schema == lifecycleProjectionSchema && p.ProfileHex == lifecycleProfile) || (p.Schema == continuityProjectionSchema && p.ProfileHex == continuityProfile)) {
 		return p, errors.New("operational projection unavailable or wrong profile")
+	}
+	if p.Schema != continuityProjectionSchema && len(raw) > maxPrivateFile {
+		return p, errors.New("legacy operational projection bound")
+	}
+	if p.Schema == continuityProjectionSchema && p.Height > 128 {
+		return p, errors.New("B03 native horizon")
 	}
 	// Retain explicit presence of nullable fields. This distinguishes an
 	// incomplete projection from a legitimate pending receipt.
@@ -94,6 +117,11 @@ func readOperationalProjection(home string) (operationalProjection, error) {
 	wantFields, _ := json.Marshal(operationalProjection{})
 	var want map[string]json.RawMessage
 	_ = json.Unmarshal(wantFields, &want)
+	if p.Schema == continuityProjectionSchema {
+		for _, field := range []string{"live_candidates", "live_controls", "financial_mapping"} {
+			want[field] = nil
+		}
+	}
 	if p.Schema == lifecycleProjectionSchema {
 		for _, field := range []string{"retirement", "emergency_removal", "removal_after_rotation"} {
 			want[field] = nil
@@ -129,7 +157,8 @@ func (p operationalProjection) matchContext(gen *types.GenesisDoc, d *dposP3Desc
 		((d.Schema == operationalDescriptorSchema && (p.Schema != operationalProjectionSchema || d.Staking.Profile != operationalProfile)) ||
 			(d.Schema == lifecycleDescriptorSchema && (p.Schema != lifecycleProjectionSchema || d.Staking.Profile != lifecycleProfile))) ||
 		p.ConfigHex != b.CECConfigHash || p.EngineGenesisSHA256 != b.GenesisSHA256 || p.ChainID != b.ChainID ||
-		p.ChainID != gen.ChainID || p.GenesisHex != d.Genesis || p.ProofHex != d.Profile || len(p.Roster) != len(d.Roster) {
+		p.ChainID != gen.ChainID || (d.Schema == continuityDescriptorSchema && (p.Schema != continuityProjectionSchema || d.Staking.Profile != continuityProfile)) ||
+		p.GenesisHex != d.Genesis || p.ProofHex != d.Profile || len(p.Roster) != len(d.Roster) {
 		return errors.New("operational projection differs from frozen context")
 	}
 	pools, operators := map[string]bool{}, map[string]bool{}
@@ -158,9 +187,13 @@ type operationalKeys struct {
 	effective               int64
 	removedOld, removedNext string
 	removalEffective        int64
+	continuity              *continuityKeyHistory
 }
 
 func (p operationalProjection) keys() (operationalKeys, error) {
+	if p.Schema == continuityProjectionSchema {
+		return p.continuityKeys()
+	}
 	keys := operationalKeys{original: make(map[string]bool)}
 	for _, m := range p.Roster {
 		keys.original[m.ConsensusHex] = true
@@ -220,7 +253,11 @@ func (p operationalProjection) keys() (operationalKeys, error) {
 }
 
 func (k operationalKeys) set(rows []operationalPower, height int64) (*types.ValidatorSet, error) {
-	if len(rows) < 1 || len(rows) > 4 {
+	maximum := 4
+	if k.continuity != nil {
+		maximum = 32
+	}
+	if len(rows) < 1 || len(rows) > maximum {
 		return nil, errors.New("operational validator set bound")
 	}
 	vals := make([]*types.Validator, 0, len(rows))
@@ -228,6 +265,9 @@ func (k operationalKeys) set(rows []operationalPower, height int64) (*types.Vali
 	previous := ""
 	for _, row := range rows {
 		eligible := k.original[row.KeyHex]
+		if k.continuity != nil {
+			eligible = k.continuity.eligible(row.KeyHex, height)
+		}
 		if k.effective != 0 && height >= k.effective {
 			eligible = row.KeyHex == k.next || (eligible && row.KeyHex != k.old)
 		}
@@ -607,7 +647,7 @@ func (g *guard) acceptOperationalAuthority(r record) error {
 	}
 	var v operationalAuthorityRecord
 	if strictJSON(r.Data, &v) != nil || !v.Floor.valid() || v.KeyHex != g.id.PublicKey ||
-		v.ValidatorIndex < 0 || v.ValidatorIndex >= 4 || !lowerHex(v.FutureSetHashHex, 32) ||
+		!g.validVoteIndex(v.ValidatorIndex) || !lowerHex(v.FutureSetHashHex, 32) ||
 		(v.Floor.Height != 0 && (!lowerHex(v.PreviousAppHashHex, 32) || !lowerHex(v.ParentSetHashHex, 32))) ||
 		(v.Floor.Height == 0 && (v.PreviousAppHashHex != "" || v.ParentSetHashHex != "" || v.RequestIdentity != "")) ||
 		(v.RequestIdentity != "" && !lowerHex(v.RequestIdentity, 32)) ||
@@ -669,6 +709,13 @@ func (g *guard) operationalRequest(kind, encoded string, request interface{}) ([
 		}
 		return hex.DecodeString(r.response)
 	}
+	if g.bound != nil && g.bound.ValidatorIndex == -1 && g.successor == nil && g.operationalRetry == nil {
+		h := v.floor.Height + 1
+		_, previous := v.state.LastValidators.GetByAddress(g.publicAddress())
+		if previous != nil || g.operational.blocks.Height() != h-1 || g.operational.blocks.LoadSeenCommit(h) != nil || g.operational.blocks.LoadBlockCommit(h) != nil {
+			return nil, errors.New("B03 first signing requires joined E-1 floor and intact unused custody")
+		}
+	}
 	if g.successor != nil && g.operationalRetry == nil {
 		h := v.floor.Height + 1
 		r := v.projection.Rotation
@@ -683,9 +730,14 @@ func (g *guard) operationalRequest(kind, encoded string, request interface{}) ([
 	if v.floor.Height != 0 {
 		record.ParentSetHashHex = hex.EncodeToString(v.state.LastValidators.Hash())
 	}
-	if r := v.projection.Rotation; r != nil {
+	if g.genesisPopIntent != nil && g.genesisPopResult != nil && g.genesisPopIntent.Schema == continuityLivePopSchema {
+		body, _ := hex.DecodeString(g.genesisPopIntent.ContinuityHex)
+		pop, _ := hex.DecodeString(g.genesisPopResult.Signature)
+		record.RequestIdentity = hex.EncodeToString(continuityDigest("CEC/DPoS/live-control-request/v1", append(body, pop...)))
+	} else if r := v.projection.Rotation; r != nil {
 		record.RequestIdentity = r.IDHex
 	}
+
 	if g.authority != nil && *g.authority == record {
 		return nil, nil
 	}

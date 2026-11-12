@@ -50,3 +50,8 @@ mod b01_native_lifecycle_tests;
 pub mod pndr_call_metrics;
 #[cfg(test)]
 mod s08_operational_entry_tests;
+
+#[cfg(test)]
+mod b03_native_tests;
+#[cfg(test)]
+mod b03_proposal_tests;

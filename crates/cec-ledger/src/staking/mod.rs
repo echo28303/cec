@@ -46,7 +46,8 @@ pub use evidence::{
     s07_profile,
 };
 pub use live::{
-    ControlReceipt, LiveCandidate, MAX_CONTROLS, MAX_LIVE_POOLS, live_registry_profile,
+    ControlReceipt, LiveCandidate, MAX_CONTROLS, MAX_LIVE_POOLS, authority_continuity_profile,
+    live_registry_profile,
 };
 pub use monetary_state::MonetaryAssessment;
 pub use native_lifecycle::native_lifecycle_profile;
@@ -93,7 +94,10 @@ pub struct Config {
 impl Config {
     /// Explicit finite allowlist; never infer economics from committee size.
     pub fn live_registry(self) -> bool {
-        self.local_profile == live_registry_profile()
+        self.local_profile == live_registry_profile() || self.authority_continuity()
+    }
+    pub fn authority_continuity(self) -> bool {
+        self.local_profile == authority_continuity_profile()
     }
     pub fn pr01_h(self) -> bool {
         self.live_registry() || pr01_h_profile(self.local_profile)
@@ -114,10 +118,12 @@ impl Config {
         self.local_profile == native_lifecycle_profile()
     }
     pub fn operational_native(self) -> bool {
-        self.operational_entry() || self.native_lifecycle()
+        self.operational_entry() || self.native_lifecycle() || self.authority_continuity()
     }
     pub fn rotation_history(self) -> bool {
-        self.rotation() || self.rotation_removal() || self.operational_native()
+        self.rotation()
+            || self.rotation_removal()
+            || (self.operational_native() && !self.authority_continuity())
     }
     pub(crate) fn removal_history(self) -> bool {
         self.emergency_removal() || self.rotation_removal()
@@ -160,7 +166,8 @@ impl Config {
             || self.local_profile == cec_core::pndr_s28_capacity::NamS10Local::identity()
     }
     pub fn native_financial(self) -> bool {
-        self.local_profile == cec_core::pndr_s28_capacity::SwapsS08Local::identity()
+        self.authority_continuity()
+            || self.local_profile == cec_core::pndr_s28_capacity::SwapsS08Local::identity()
             || self.local_profile == cec_core::pndr_s28_capacity::SwapsS07Local::identity()
             || self.local_profile == cec_core::pndr_s28_capacity::SwapsS06Local::identity()
             || self.local_profile == cec_core::pndr_s28_capacity::SwapsS05Local::identity()
@@ -872,16 +879,34 @@ impl State {
     fn validate_members(&self, powers: &[Power], height: Option<u64>) -> Result<()> {
         registry::validate(powers)?;
         if self.config.live_registry() {
-            if powers.iter().any(|p| {
-                self.live.get(&p.pool).is_none_or(|r| {
-                    r.origin.consensus != p.consensus
-                        || height.is_some_and(|h| {
-                            r.registered_height >= self.config.initial_height
-                                && r.registered_height >= h
-                        })
-                })
-            }) {
-                return Err(Reject::Context);
+            for power in powers {
+                let row = self.live.get(&power.pool).ok_or(Reject::Context)?;
+                let mut expected = row.origin.consensus;
+                if self.config.authority_continuity() {
+                    if let Some(height) = height {
+                        // Validate the supplied historical vector against signed
+                        // administration, never against that vector itself.
+                        for (_, successor, _, _, effective, _) in
+                            self.consensus_history(power.pool)?
+                        {
+                            if effective <= height {
+                                expected = successor;
+                            }
+                        }
+                    } else {
+                        // A prospective selection uses the accepted key; its
+                        // scheduler owns the later H+2 effective coordinate.
+                        expected = row.consensus;
+                    }
+                }
+                if power.consensus != expected
+                    || height.is_some_and(|h| {
+                        row.registered_height >= self.config.initial_height
+                            && row.registered_height >= h
+                    })
+                {
+                    return Err(Reject::Context);
+                }
             }
             return Ok(());
         }

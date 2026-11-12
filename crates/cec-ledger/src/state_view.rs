@@ -5,6 +5,7 @@ use crate::{
     Context, Id, Ledger, LedgerError, NativeCrypto, NetworkDescriptor, Reader, Receipt, Result,
     VerifiedPayment, ensure_capacity, hash,
 };
+use cec_core::certificate::Certificate;
 use cec_crypto::RootMembership;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -228,6 +229,8 @@ pub struct Evaluator<'a, V: StateView> {
     pub(crate) block_context: crate::BlockContext,
     native: Option<crate::NativeBlockInput>,
     checked_evidence: Option<crate::evidence_verifier::CheckedEvidenceBatch>,
+    // Set only inside the non-returning B03 advisory evaluator below.
+    continuity_proposal: bool,
 }
 impl<'a, V: StateView> Evaluator<'a, V> {
     pub fn new(view: &'a mut V, descriptor: &'a NetworkDescriptor, context: Context) -> Self {
@@ -238,7 +241,24 @@ impl<'a, V: StateView> Evaluator<'a, V> {
             block_context: crate::BlockContext::legacy(0),
             native: None,
             checked_evidence: None,
+            continuity_proposal: false,
         }
+    }
+    /// Run the common complete ordered fold, discarding all hypothetical
+    /// effects. Neither a checkpoint nor an evaluation token can escape.
+    pub(crate) fn validate_continuity_proposal(
+        &mut self,
+        crypto: &NativeCrypto,
+        height: u64,
+        entries: &[Vec<u8>],
+    ) -> Result<()> {
+        if !self.descriptor.dpos_authority_continuity() || self.native.is_some() {
+            return Err(LedgerError::UnsupportedKind);
+        }
+        self.continuity_proposal = true;
+        let result = self.evaluate(crypto, height, entries).map(|_| ());
+        self.continuity_proposal = false;
+        result
     }
     pub fn with_block_context(mut self, block: crate::BlockContext) -> Self {
         self.block_context = block;
@@ -266,25 +286,52 @@ impl<'a, V: StateView> Evaluator<'a, V> {
             .height
             .checked_add(1)
             .ok_or(LedgerError::Arithmetic)?;
-        let baseline = crate::cec_roster(self.descriptor, state.as_ref(), height)?;
+        let resolve = |tag: cec_core::certificate::AuthorityTag| {
+            if !self.descriptor.dpos_enabled() || tag.effective_height > height {
+                return Err(cec_core::Error::InvalidCertificate);
+            }
+            let state = state.as_ref().ok_or(cec_core::Error::InvalidCertificate)?;
+            let roster = crate::cec_roster(self.descriptor, Some(state), tag.effective_height)
+                .map_err(|_| cec_core::Error::InvalidCertificate)?;
+            if roster.authority_tag() != Some(tag) {
+                return Err(cec_core::Error::InvalidCertificate);
+            }
+            Ok(roster)
+        };
+        let baseline = match crate::cec_roster(self.descriptor, state.as_ref(), height) {
+            Ok(roster) => roster,
+            Err(LedgerError::FinancialAuthorityUnavailable)
+                if self.descriptor.dpos_authority_continuity() =>
+            {
+                // Parsing uses the larger of the two actual historical rosters;
+                // each certificate still authenticates under its own exact tag.
+                let limits = self.descriptor.limits();
+                let mut reader = Reader::new(framed, limits.max_frame_bytes)?;
+                reader.bytes(limits.max_transaction_bytes)?;
+                let reserve = resolve(
+                    Certificate::authority_tag_from_bytes(reader.bytes(limits.max_frame_bytes)?)?
+                        .ok_or(cec_core::Error::InvalidCertificate)?,
+                )?;
+                let publish = resolve(
+                    Certificate::authority_tag_from_bytes(reader.bytes(limits.max_frame_bytes)?)?
+                        .ok_or(cec_core::Error::InvalidCertificate)?,
+                )?;
+                reader.finish()?;
+                if Certificate::max_size(&reserve)? >= Certificate::max_size(&publish)? {
+                    reserve
+                } else {
+                    publish
+                }
+            }
+            Err(error) => return Err(error),
+        };
         let receipt = Receipt::decode_selected_resolved(
             framed,
             &self.context,
             &baseline,
             self.descriptor.limits().max_transaction_bytes,
             self.descriptor.receipt_profile(),
-            |tag| {
-                if !self.descriptor.dpos_enabled() || tag.effective_height > height {
-                    return Err(cec_core::Error::InvalidCertificate);
-                }
-                let state = state.as_ref().ok_or(cec_core::Error::InvalidCertificate)?;
-                let roster = crate::cec_roster(self.descriptor, Some(state), tag.effective_height)
-                    .map_err(|_| cec_core::Error::InvalidCertificate)?;
-                if roster.authority_tag() != Some(tag) {
-                    return Err(cec_core::Error::InvalidCertificate);
-                }
-                Ok(roster)
-            },
+            resolve,
         )?;
         Ok(receipt)
     }
@@ -615,6 +662,14 @@ impl<'a, V: StateView> Evaluator<'a, V> {
         };
         effects.staking = self.view.staking();
         let native_authenticated = self.native.is_some();
+        if self.continuity_proposal {
+            effects
+                .staking
+                .as_mut()
+                .ok_or(LedgerError::UnsupportedKind)?
+                .begin_commission_proposal(height)
+                .map_err(LedgerError::Staking)?;
+        }
         if self.descriptor.dpos_enabled() != effects.staking.is_some() {
             return Err(LedgerError::PublicStateCorrupt);
         }
@@ -742,7 +797,7 @@ impl<'a, V: StateView> Evaluator<'a, V> {
                     candidate.body.kind,
                     cec_nam::operation::Kind::DposAdmin { .. }
                 ) {
-                    if !native_authenticated {
+                    if !native_authenticated && !self.continuity_proposal {
                         return Err(LedgerError::UnsupportedKind);
                     }
                     let staking = effects

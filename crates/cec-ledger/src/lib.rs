@@ -85,6 +85,10 @@ pub enum LedgerError {
     UnsupportedKind,
     #[error("INVALID_DESCRIPTOR")]
     Descriptor,
+    /// An authenticated B03 native set has no complete supported financial
+    /// authority. This closes financial emission without invalidating its block.
+    #[error("FINANCIAL_AUTHORITY_UNAVAILABLE")]
+    FinancialAuthorityUnavailable,
     #[error("PUBLIC_STATE_IO")]
     PublicStateIo,
     #[error("PUBLIC_STATE_CORRUPT")]
@@ -363,6 +367,52 @@ pub fn cec_roster(
     } else {
         None
     };
+    if descriptor.dpos_authority_continuity() {
+        let origin_slots = descriptor.financial_pool_slots()?;
+        let genesis = origin_slots
+            .into_iter()
+            .zip(descriptor.members().iter().map(|m| m.cec_public_key))
+            .collect::<Vec<_>>();
+        // A promised snapshot freezes its slot inventory at emission H=E-2.
+        // Later enrollment cannot change an old authority tag or vote index.
+        let mapping_height = if snapshot.effective_height <= staking.config().initial_height {
+            staking.config().initial_height - 1
+        } else {
+            snapshot
+                .effective_height
+                .checked_sub(2)
+                .ok_or(LedgerError::Descriptor)?
+        };
+        let mapping = staking
+            .financial_mapping(&genesis, mapping_height)
+            .map_err(LedgerError::Staking)?;
+        let mut matched = std::collections::BTreeSet::new();
+        let keys = mapping
+            .iter()
+            .map(|(pool, key)| {
+                let power = snapshot
+                    .powers
+                    .iter()
+                    .find(|p| p.pool == *pool)
+                    .map(|p| {
+                        matched.insert(*pool);
+                        p.power
+                    })
+                    .unwrap_or(0);
+                (*key, power)
+            })
+            .collect::<Vec<_>>();
+        if matched.len() != snapshot.powers.len()
+            || keys.iter().filter(|(_, power)| *power > 0).count() < 3
+        {
+            return Err(LedgerError::FinancialAuthorityUnavailable);
+        }
+        return Ok(cec_core::certificate::Roster::from_weighted_keys(
+            &keys,
+            snapshot.effective_height,
+            snapshot.identity,
+        )?);
+    }
     let mut matched = std::collections::BTreeSet::new();
     let keys = descriptor
         .members()
@@ -1003,6 +1053,7 @@ fn check_evidence_verifier_binding(
     if !descriptor.dpos_s07_core()
         || descriptor.dpos_operational_entry() != verifier.operational_entry()
         || descriptor.dpos_native_lifecycle() != verifier.native_lifecycle()
+        || descriptor.dpos_authority_continuity() != verifier.authority_continuity()
     {
         return Err(LedgerError::Profile);
     }
@@ -1026,7 +1077,7 @@ fn verify_native_evidence(
     // admitted, and it cannot be selected for network admission.
     if descriptor
         .staking_config()
-        .is_some_and(|c| c.live_registry())
+        .is_some_and(|c| c.live_registry() && !c.authority_continuity())
     {
         if descriptor.network_admission_allowed()
             || descriptor.native_genesis_sha().is_some()
@@ -1329,6 +1380,24 @@ impl Ledger {
     }
     pub fn staking(&self) -> Option<&staking::State> {
         self.state.staking.as_ref()
+    }
+    pub fn financial_mapping_at(&self, height: u64) -> Result<Vec<(Id, Id)>> {
+        let slots = self.descriptor().financial_pool_slots()?;
+        let genesis = slots
+            .into_iter()
+            .zip(self.descriptor().members().iter().map(|m| m.cec_public_key))
+            .collect::<Vec<_>>();
+        self.staking()
+            .ok_or(LedgerError::Descriptor)?
+            .financial_mapping(&genesis, height)
+            .map_err(LedgerError::Staking)
+    }
+    pub fn financial_signer_slot_at(&self, key: Id, height: u64) -> Result<u32> {
+        self.financial_mapping_at(height)?
+            .iter()
+            .position(|(_, k)| *k == key)
+            .map(|n| n as u32)
+            .ok_or(LedgerError::Descriptor)
     }
     pub fn cec_roster_at(&self, height: u64) -> Result<cec_core::certificate::Roster> {
         cec_roster(self.descriptor(), self.staking(), height)

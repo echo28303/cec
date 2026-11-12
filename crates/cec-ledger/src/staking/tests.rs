@@ -2896,3 +2896,6 @@ mod emergency_removal_tests;
 
 #[path = "rotation_removal_tests.rs"]
 mod rotation_removal_tests;
+
+#[path = "b03_tests.rs"]
+mod b03_tests;

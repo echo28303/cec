@@ -9,6 +9,7 @@ use crate::{
 };
 
 const TAG: &[u8; 8] = b"CECLIVE2";
+const CONTINUITY_TAG: &[u8; 8] = b"CECLIVE3";
 /// Header, largest canonical bootstrap registration, and consensus possession.
 /// This is below the common candidate bound and reuses its metadata policy.
 pub const MAX_CONTROL_BYTES: usize =
@@ -20,6 +21,16 @@ pub enum ControlAction {
         registration: Registration,
         consensus_pop: [u8; 64],
     },
+    FinancialEnroll {
+        financial_key: Id,
+        possession: [u8; 64],
+    },
+    RotateConsensus {
+        old_key: Id,
+        new_key: Id,
+        possession: [u8; 64],
+    },
+    Retire,
     Metadata {
         metadata: String,
     },
@@ -76,7 +87,12 @@ impl ControlRequest {
         if ids.contains(&[0; 32]) || self.sequence == 0 {
             return Err(Reject::Shape);
         }
-        let mut bytes = TAG.to_vec();
+        let mut bytes = if self.continuity_action() {
+            CONTINUITY_TAG
+        } else {
+            TAG
+        }
+        .to_vec();
         for id in ids {
             bytes.extend(id);
         }
@@ -103,6 +119,35 @@ impl ControlRequest {
                     bytes.extend(consensus_pop);
                 }
             }
+            ControlAction::FinancialEnroll {
+                financial_key,
+                possession,
+            } => {
+                supply::key(*financial_key)?;
+                bytes.push(7);
+                bytes.extend(financial_key);
+                if include_pop {
+                    bytes.extend(possession);
+                }
+            }
+            ControlAction::RotateConsensus {
+                old_key,
+                new_key,
+                possession,
+            } => {
+                supply::key(*old_key)?;
+                supply::key(*new_key)?;
+                if old_key == new_key {
+                    return Err(Reject::Shape);
+                }
+                bytes.push(8);
+                bytes.extend(old_key);
+                bytes.extend(new_key);
+                if include_pop {
+                    bytes.extend(possession);
+                }
+            }
+            ControlAction::Retire => bytes.push(9),
             ControlAction::Metadata { metadata } => {
                 if metadata.len() > genesis_partition::MAX_METADATA {
                     return Err(Reject::Bounds);
@@ -144,7 +189,8 @@ impl ControlRequest {
             return Err(Reject::Bounds);
         }
         let mut r = Reader::new(bytes);
-        if &r.array::<8>()? != TAG {
+        let tag = r.array::<8>()?;
+        if &tag != TAG && &tag != CONTINUITY_TAG {
             return Err(Reject::Encoding);
         }
         let context = Context {
@@ -174,6 +220,16 @@ impl ControlRequest {
                 current: r.u32()?,
                 maximum: r.u32()?,
             },
+            7 if &tag == CONTINUITY_TAG => ControlAction::FinancialEnroll {
+                financial_key: r.array()?,
+                possession: r.array()?,
+            },
+            8 if &tag == CONTINUITY_TAG => ControlAction::RotateConsensus {
+                old_key: r.array()?,
+                new_key: r.array()?,
+                possession: r.array()?,
+            },
+            9 if &tag == CONTINUITY_TAG => ControlAction::Retire,
             _ => return Err(Reject::Encoding),
         };
         r.end()?;
@@ -207,8 +263,33 @@ impl ControlRequest {
             &[&self.encode()?],
         ))
     }
+    pub fn continuity_action(&self) -> bool {
+        matches!(
+            self.action,
+            ControlAction::FinancialEnroll { .. }
+                | ControlAction::RotateConsensus { .. }
+                | ControlAction::Retire
+        )
+    }
+    pub fn possession_message(&self) -> Result<Id> {
+        let domain: &[u8] = match self.action {
+            ControlAction::FinancialEnroll { .. } => {
+                b"CEC/DPoS/financial-enrollment-possession/NOT-A-VOTE/v1"
+            }
+            ControlAction::RotateConsensus { .. } => {
+                b"CEC/DPoS/continuity-consensus-possession/NOT-A-VOTE/v1"
+            }
+            _ => return Err(Reject::Shape),
+        };
+        Ok(digest(domain, &[&self.body(false)?]))
+    }
     pub fn authorization_signatures(&self) -> u64 {
-        1 + u64::from(matches!(self.action, ControlAction::Register { .. }))
+        1 + u64::from(matches!(
+            self.action,
+            ControlAction::Register { .. }
+                | ControlAction::FinancialEnroll { .. }
+                | ControlAction::RotateConsensus { .. }
+        ))
     }
     /// `original` must be the immutable authenticated origin registration for an
     /// existing pool, not a caller-provided replacement. No current key becomes
@@ -266,6 +347,40 @@ impl ControlRequest {
                 registration.operator
             }
         };
+        match &self.action {
+            ControlAction::FinancialEnroll {
+                financial_key,
+                possession,
+            } => {
+                if *financial_key == operator
+                    || original.is_some_and(|r| r.consensus == *financial_key)
+                {
+                    return Err(Reject::Authorization);
+                }
+                supply::key(*financial_key)?
+                    .verify_strict(
+                        &self.possession_message()?,
+                        &Signature::from_bytes(possession),
+                    )
+                    .map_err(|_| Reject::Authorization)?;
+            }
+            ControlAction::RotateConsensus {
+                new_key,
+                possession,
+                ..
+            } => {
+                if *new_key == operator {
+                    return Err(Reject::Authorization);
+                }
+                supply::key(*new_key)?
+                    .verify_strict(
+                        &self.possession_message()?,
+                        &Signature::from_bytes(possession),
+                    )
+                    .map_err(|_| Reject::Authorization)?;
+            }
+            _ => (),
+        }
         candidate.check_signature(&candidate.body.context, operator)?;
         Ok(CheckedControl {
             request: self.clone(),
@@ -714,6 +829,95 @@ mod tests {
             invalid[PAIR_OFFSET..PAIR_OFFSET + 4].copy_from_slice(&current.to_le_bytes());
             invalid[PAIR_OFFSET + 4..].copy_from_slice(&maximum.to_le_bytes());
             assert!(ControlRequest::decode(&invalid).is_err());
+        }
+    }
+    #[test]
+    fn b03_financial_enrollment_and_repeated_successor_authorizations() {
+        let (registration_request, template, admin, consensus) = fixture();
+        let ControlAction::Register { registration, .. } = registration_request.action.clone()
+        else {
+            unreachable!()
+        };
+        let financial = SigningKey::from_bytes(&[81; 32]);
+        let successor1 = SigningKey::from_bytes(&[82; 32]);
+        let successor2 = SigningKey::from_bytes(&[83; 32]);
+        let mut request = registration_request.clone();
+        for (sequence, action, pop_key) in [
+            (
+                2,
+                ControlAction::FinancialEnroll {
+                    financial_key: financial.verifying_key().to_bytes(),
+                    possession: [0; 64],
+                },
+                &financial,
+            ),
+            (
+                3,
+                ControlAction::RotateConsensus {
+                    old_key: consensus.verifying_key().to_bytes(),
+                    new_key: successor1.verifying_key().to_bytes(),
+                    possession: [0; 64],
+                },
+                &successor1,
+            ),
+            (
+                4,
+                ControlAction::RotateConsensus {
+                    old_key: successor1.verifying_key().to_bytes(),
+                    new_key: successor2.verifying_key().to_bytes(),
+                    possession: [0; 64],
+                },
+                &successor2,
+            ),
+        ] {
+            request.sequence = sequence;
+            request.request_id = [sequence as u8; 32];
+            request.action = action;
+            let signature = pop_key
+                .sign(&request.possession_message().unwrap())
+                .to_bytes();
+            match &mut request.action {
+                ControlAction::FinancialEnroll { possession, .. }
+                | ControlAction::RotateConsensus { possession, .. } => *possession = signature,
+                _ => unreachable!(),
+            }
+            let candidate = signed(&request, &template, &admin);
+            assert!(
+                request
+                    .verify_candidate(&candidate, request.context, Some(&registration), sequence)
+                    .is_ok()
+            );
+            assert_eq!(&request.encode().unwrap()[..8], b"CECLIVE3");
+            assert!(ControlRequest::decode(&request.encode().unwrap()).unwrap() == request);
+            assert_eq!(request.authorization_signatures(), 2);
+            let wrong = signed(&request, &template, pop_key);
+            assert!(
+                request
+                    .verify_candidate(&wrong, request.context, Some(&registration), sequence)
+                    .is_err()
+            );
+            let mut altered = request.clone();
+            match &mut altered.action {
+                ControlAction::FinancialEnroll { possession, .. }
+                | ControlAction::RotateConsensus { possession, .. } => possession[0] ^= 1,
+                _ => unreachable!(),
+            }
+            assert!(
+                altered
+                    .verify_candidate(
+                        &signed(&altered, &template, &admin),
+                        request.context,
+                        Some(&registration),
+                        sequence
+                    )
+                    .is_err()
+            );
+            let mut old_grammar = request.encode().unwrap();
+            old_grammar[..8].copy_from_slice(b"CECLIVE2");
+            assert!(ControlRequest::decode(&old_grammar).is_err());
+            let mut replacement_root = request.encode().unwrap();
+            replacement_root[8 + 8 * 32 + 8] = 10;
+            assert!(ControlRequest::decode(&replacement_root).is_err());
         }
     }
 }

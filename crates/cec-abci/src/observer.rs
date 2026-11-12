@@ -224,8 +224,8 @@ struct KeyedPower {
     consensus_key_hex: String,
     power: u64,
 }
-fn keyed_native(rows: &[KeyedPower]) -> Result<Vec<NativePower>, ReplayError> {
-    if rows.is_empty() || rows.len() > 4 {
+fn keyed_native(rows: &[KeyedPower], maximum: usize) -> Result<Vec<NativePower>, ReplayError> {
+    if rows.is_empty() || rows.len() > maximum {
         return Err(ReplayError::Evidence);
     }
     let mut previous = None;
@@ -311,15 +311,41 @@ impl NativePrefix {
             if !self.current_powers.is_empty() || !self.next_powers.is_empty() {
                 return Err(ReplayError::Evidence);
             }
-            let current = keyed_native(&self.current_validators)?;
-            let next = keyed_native(&self.next_validators)?;
-            let previous = keyed_native(&self.previous_validators)?;
+            let current = keyed_native(
+                &self.current_validators,
+                if genesis.ledger().descriptor().dpos_authority_continuity() {
+                    32
+                } else {
+                    4
+                },
+            )?;
+            let next = keyed_native(
+                &self.next_validators,
+                if genesis.ledger().descriptor().dpos_authority_continuity() {
+                    32
+                } else {
+                    4
+                },
+            )?;
+            let previous = keyed_native(
+                &self.previous_validators,
+                if genesis.ledger().descriptor().dpos_authority_continuity() {
+                    32
+                } else {
+                    4
+                },
+            )?;
             let used = self
                 .rotation_used_keys_hex
                 .iter()
                 .map(|k| id(k))
                 .collect::<Result<Vec<_>, _>>()?;
-            if !(4..=5).contains(&used.len())
+            if !(4..=if genesis.ledger().descriptor().dpos_authority_continuity() {
+                192
+            } else {
+                5
+            })
+                .contains(&used.len())
                 || used.windows(2).any(|w| w[0] >= w[1])
                 || genesis
                     .ledger()
@@ -876,7 +902,8 @@ pub(crate) fn inspect_finalized_native(
     };
     let input = if staking.config().operational_native() {
         if !((helper.operational_entry() && staking.config().operational_entry())
-            || (helper.native_lifecycle() && staking.config().native_lifecycle()))
+            || (helper.native_lifecycle() && staking.config().native_lifecycle())
+            || (helper.authority_continuity() && staking.config().authority_continuity()))
             || genesis.native_power_mode() != NativePowerMode::S08Rotation
         {
             return Err(ReplayError::Evidence);
@@ -1196,7 +1223,14 @@ pub(crate) fn replay_batch_controlled(
             // block's EvidenceHash before emitting this authenticated summary.
             let native = NativeBlockInput {
                 current: if genesis.native_power_mode() == NativePowerMode::S08Rotation {
-                    keyed_native(&block.prefix.current_validators)?
+                    keyed_native(
+                        &block.prefix.current_validators,
+                        if genesis.ledger().descriptor().dpos_authority_continuity() {
+                            32
+                        } else {
+                            4
+                        },
+                    )?
                 } else {
                     native_powers(
                         &wanted,
@@ -1205,7 +1239,14 @@ pub(crate) fn replay_batch_controlled(
                     )?
                 },
                 next: if genesis.native_power_mode() == NativePowerMode::S08Rotation {
-                    keyed_native(&block.prefix.next_validators)?
+                    keyed_native(
+                        &block.prefix.next_validators,
+                        if genesis.ledger().descriptor().dpos_authority_continuity() {
+                            32
+                        } else {
+                            4
+                        },
+                    )?
                 } else {
                     native_powers(
                         &wanted,

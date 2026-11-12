@@ -18,12 +18,25 @@ use std::{
 };
 
 const NAME: &str = "cec-native-authority.json";
-const MAX_BYTES: u64 = 32 * 1024;
+const LEGACY_MAX_BYTES: u64 = 32 * 1024;
+// 64 canonical candidates (67,000 bytes each) hex-encoded once, plus
+// 128 origin registrations/mappings and 32-key native sets, with JSON framing.
+const MAX_BYTES: u64 = 9 * 1024 * 1024;
 static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 /// Framing is only a type gate. The common evaluator checks the signed request.
 pub(super) fn framed_rotation(bytes: &[u8]) -> bool {
     framed_control(bytes, false)
+}
+
+pub(super) fn framed_continuity(bytes: &[u8]) -> bool {
+    let Ok(mut reader) = Reader::new(bytes, crate::genesis::MAX_APPLICATION_FRAME_BYTES) else {
+        return false;
+    };
+    reader
+        .bytes(crate::genesis::MAX_APPLICATION_FRAME_BYTES)
+        .is_ok_and(|body| !body.is_empty())
+        && reader.finish().is_ok()
 }
 
 pub(super) fn framed_control(bytes: &[u8], lifecycle: bool) -> bool {
@@ -135,6 +148,17 @@ fn encode_projection(
         projection["emergency_removal"] = receipt!(&p.emergency_removal);
         projection["removal_after_rotation"] = receipt!(&p.removal_after_rotation);
     }
+    if staking.config().authority_continuity() {
+        projection["schema"] = json!("cec-native-authority-b03-continuity-v1");
+        projection["live_candidates"] = json!(p.live_candidates.iter().map(|(pool,raw)| json!({"pool_hex":hex::encode(pool),"registration_hex":hex::encode(raw)})).collect::<Vec<_>>());
+        projection["live_controls"] = json!(p.live_controls.iter().map(|(raw,h,op)| json!({"candidate_hex":hex::encode(raw),"accepted_height":h,"accepted_operation":op})).collect::<Vec<_>>());
+        projection["financial_mapping"] = json!(
+            p.financial_mapping
+                .iter()
+                .map(|(pool, key)| json!({"pool_hex":hex::encode(pool),"key_hex":hex::encode(key)}))
+                .collect::<Vec<_>>()
+        );
+    }
     serde_json::to_vec(&projection).map_err(|_| StoreError::Integrity)
 }
 
@@ -160,7 +184,7 @@ fn same_inode(a: &Metadata, b: &Metadata) -> bool {
     a.dev() == b.dev() && a.ino() == b.ino()
 }
 
-fn checked_file(metadata: &Metadata) -> Result<(), StoreError> {
+fn checked_file(metadata: &Metadata, maximum: u64) -> Result<(), StoreError> {
     if !metadata.is_file()
         || metadata.nlink() != 1
         || metadata.uid() != owner()
@@ -168,7 +192,7 @@ fn checked_file(metadata: &Metadata) -> Result<(), StoreError> {
     {
         return Err(StoreError::Permissions);
     }
-    if metadata.len() > MAX_BYTES {
+    if metadata.len() > maximum {
         return Err(StoreError::Limit);
     }
     Ok(())
@@ -205,11 +229,21 @@ impl ProjectionFile {
         genesis: &ApplicationGenesis,
         projection: &NativeAuthorityProjection,
     ) -> Result<(), StoreError> {
-        self.replace(&encode_projection(genesis, projection)?)
+        let bytes = encode_projection(genesis, projection)?;
+        let maximum = if genesis.ledger().descriptor().dpos_authority_continuity() {
+            MAX_BYTES
+        } else {
+            LEGACY_MAX_BYTES
+        };
+        self.replace_with_limit(&bytes, maximum)
     }
 
+    #[cfg(test)]
     fn replace(&self, bytes: &[u8]) -> Result<(), StoreError> {
-        if bytes.len() as u64 > MAX_BYTES {
+        self.replace_with_limit(bytes, LEGACY_MAX_BYTES)
+    }
+    fn replace_with_limit(&self, bytes: &[u8], maximum: u64) -> Result<(), StoreError> {
+        if bytes.len() as u64 > maximum {
             return Err(StoreError::Limit);
         }
         if !same_inode(
@@ -223,7 +257,7 @@ impl ProjectionFile {
         let dir = PathBuf::from(format!("/proc/self/fd/{}", self.directory.as_raw_fd()));
         let target = dir.join(NAME);
         match fs::symlink_metadata(&target) {
-            Ok(metadata) => checked_file(&metadata)?,
+            Ok(metadata) => checked_file(&metadata, maximum)?,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => return Err(error.into()),
         }
@@ -236,7 +270,7 @@ impl ProjectionFile {
             .custom_flags(libc::O_NOFOLLOW)
             .open(&pending)?;
         let result = (|| {
-            checked_file(&file.metadata()?)?;
+            checked_file(&file.metadata()?, maximum)?;
             file.write_all(bytes)?;
             file.sync_all()?;
             fs::rename(&pending, &target)?;

@@ -44,6 +44,12 @@ const maxValidators = 1024
 const s08EmergencyRemovalProfile = "5e743d29f53ea1cb7e805221db1cd6ea27c555faefeed9811511b629c74a34ec"
 const s08RotationRemovalProfile = "f9fccc8600a9d6c7cf08527e833b385c4eaaca3e4fcdc178265473cd4ff9c4db"
 const s08OperationalEntrySchema = "cec-network-dpos-s08-operational-entry-local-v1"
+const b03AuthorityContinuitySchema = "cec-network-dpos-b03-authority-continuity-local-v1"
+
+// Filled from the matching implemented staking profile before build selection.
+const b03AuthorityContinuityProfile = "d5c81baca442ab3c7482c81aa3393f4da24a01f81c504180f5341944dccb1207"
+const b03MaxActiveNative = 32
+const b03MaxNativeKeys = 192 // 128 candidates plus 64 accepted control records
 const b01NativeLifecycleSchema = "cec-network-dpos-b01-native-lifecycle-local-v1"
 const b01NativeLifecycleProfile = "91694d0e6b5a4fc1a0d616b36b705376fab7c1b0538ea5a33573bb4af9511a31"
 const s08OperationalEntryProfile = "c2e56a2695836bb25757fbcefd557ee0b62bbad1f32b9e3348054736772a911c"
@@ -63,6 +69,7 @@ const (
 	s08EmergencyRemovalCapability
 	s08OperationalEntryCapability
 	b01NativeLifecycleCapability
+	b03AuthorityContinuityCapability
 )
 
 // The caller can select the closed subset lane, but only the authenticated
@@ -112,7 +119,7 @@ func (d nativeDescriptorSelection) claimsOperationalEntry() bool {
 }
 
 func (d nativeDescriptorSelection) claimsOperationalNative() bool {
-	return d.claimsOperationalEntry() || d.Schema == b01NativeLifecycleSchema || d.Staking.Profile == b01NativeLifecycleProfile
+	return d.Schema == b03AuthorityContinuitySchema || d.Staking.Profile == b03AuthorityContinuityProfile || d.claimsOperationalEntry() || d.Schema == b01NativeLifecycleSchema || d.Staking.Profile == b01NativeLifecycleProfile
 }
 
 func selectNativeCapability(genesis *types.GenesisDoc, keyed knownSubsetCapability) (knownSubsetCapability, error) {
@@ -125,6 +132,8 @@ func selectNativeCapability(genesis *types.GenesisDoc, keyed knownSubsetCapabili
 	}
 	var capability knownSubsetCapability
 	switch {
+	case keyed == b03AuthorityContinuityCapability && descriptor.Schema == b03AuthorityContinuitySchema && descriptor.Staking.Profile == b03AuthorityContinuityProfile:
+		capability = b03AuthorityContinuityCapability
 	case keyed == b01NativeLifecycleCapability && descriptor.Schema == b01NativeLifecycleSchema && descriptor.Staking.Profile == b01NativeLifecycleProfile:
 		capability = b01NativeLifecycleCapability
 	case keyed == s08OperationalEntryCapability && descriptor.Schema == s08OperationalEntrySchema && descriptor.Staking.Profile == s08OperationalEntryProfile:
@@ -177,6 +186,8 @@ func checkKnownSubsetGenesis(genesis *types.GenesisDoc) error {
 
 func (capability knownSubsetCapability) acceptsCount(count int) bool {
 	switch capability {
+	case b03AuthorityContinuityCapability:
+		return count >= 1 && count <= b03MaxActiveNative
 	case s06SubsetCapability:
 		return count >= 3 && count <= 4
 	case s07EvidenceCapability, s08RotationCapability, s08EmergencyRemovalCapability, s08OperationalEntryCapability, b01NativeLifecycleCapability:
@@ -915,8 +926,8 @@ func runFromSelectedHistory(genesisFile, expectedGenesisSHA, blockDirectory stri
 		if err != nil {
 			return err
 		}
-		previousValidators, _ = setForKeyed(prefix.CurrentValidators)
-		nextValidators, _ = setForKeyed(prefix.NextValidators)
+		previousValidators, _ = setForKeyedSelected(prefix.CurrentValidators, keyed)
+		nextValidators, _ = setForKeyedSelected(prefix.NextValidators, keyed)
 		keyHistory, err = rotationHistoryFromPrefix(genesis, *prefix, nextValidators)
 		if err != nil {
 			return err
@@ -1000,7 +1011,7 @@ func runFromSelectedHistory(genesisFile, expectedGenesisSHA, blockDirectory stri
 		if !bytes.Equal(block.NextValidatorsHash, validators.Hash()) {
 			load := func(record func([]byte) error) (*types.ValidatorSet, uint64, error) {
 				if rotation {
-					return loadRotationValidators(blockDirectory, height+1, block.NextValidatorsHash, record)
+					return loadRotationValidatorsSelected(blockDirectory, height+1, block.NextValidatorsHash, record, keyed)
 				}
 				return loadNextValidatorsModeRecorded(blockDirectory, height+1, genesis, block.NextValidatorsHash, subset, record)
 			}
@@ -1402,7 +1413,7 @@ func inspectFinalizedSelected(genesisFile, sha, rpc, expectedHash string, height
 // Live operational capabilities share the exact verifier but retain independent
 // descriptor/profile selectors. Offline lifecycle descriptors never enter here.
 func inspectFinalizedCapability(genesisFile, sha, rpc, expectedHash string, height, seconds int64, nanos int, input io.Reader, out io.Writer, subset, evidenceOnly bool, keyed knownSubsetCapability) error {
-	operational := keyed == s08OperationalEntryCapability || keyed == b01NativeLifecycleCapability
+	operational := keyed == s08OperationalEntryCapability || keyed == b01NativeLifecycleCapability || keyed == b03AuthorityContinuityCapability
 	if keyed != 0 && !operational {
 		return errors.New("unsupported live keyed capability")
 	}
@@ -1511,17 +1522,17 @@ func inspectFinalizedCapability(genesisFile, sha, rpc, expectedHash string, heig
 		if authority.Current != nil || authority.Next != nil || authority.Last != nil || authority.LastValidators == nil {
 			return errors.New("operational entry requires exact keyed authority")
 		}
-		if current, err = setForKeyed(authority.CurrentValidators); err != nil {
+		if current, err = setForKeyedSelected(authority.CurrentValidators, keyed); err != nil {
 			return err
 		}
-		if next, err = setForKeyed(authority.NextValidators); err != nil {
+		if next, err = setForKeyedSelected(authority.NextValidators, keyed); err != nil {
 			return err
 		}
 		if height == 1 {
 			if len(authority.LastValidators) != 0 {
 				return errors.New("initial block has no last-commit authority")
 			}
-		} else if last, err = setForKeyed(authority.LastValidators); err != nil {
+		} else if last, err = setForKeyedSelected(authority.LastValidators, keyed); err != nil {
 			return err
 		}
 		window := []*types.ValidatorSet{current, next}
@@ -1741,6 +1752,7 @@ func observerCommand(arguments []string, input io.Reader, output io.Writer) erro
 	nanos := flags.Int("time-nanos", 0, "ABCI finalized nanos")
 	inspect := flags.Bool("inspect-genesis", false, "emit hash-checked native InitChain protobuf only")
 	rotation := flags.Bool("cec-dpos-s08-rotation", false, "reviewed finite offline S08 key-rotation capability")
+	continuity := flags.Bool("cec-dpos-b03-authority-continuity", false, "closed B03 authenticated dynamic membership and retained replay capability")
 	lifecycle := flags.Bool("cec-dpos-b01-native-lifecycle", false, "reviewed closed B01 native lifecycle live and retained replay capability")
 	operational := flags.Bool("cec-dpos-s08-operational-entry", false, "reviewed keyed S08-P6 live and retained replay capability")
 	subset := flags.Bool("s06-known-subset", false, "reviewed S06 original-key subset verifier capability")
@@ -1750,7 +1762,12 @@ func observerCommand(arguments []string, input io.Reader, output io.Writer) erro
 		return errors.New("invalid observer arguments")
 	}
 	var keyed knownSubsetCapability
-	if *lifecycle {
+	if *continuity {
+		if *lifecycle || *operational || *rotation || *subset {
+			return errors.New("crossed native capabilities")
+		}
+		keyed = b03AuthorityContinuityCapability
+	} else if *lifecycle {
 		if *operational || *rotation || *subset {
 			return errors.New("crossed native capabilities")
 		}
@@ -1766,7 +1783,7 @@ func observerCommand(arguments []string, input io.Reader, output io.Writer) erro
 		}
 		keyed = s08RotationCapability
 	}
-	operationalNative := *operational || *lifecycle
+	operationalNative := *operational || *lifecycle || *continuity
 	if keyed != 0 {
 		raw, err := readBounded(*genesis)
 		if err != nil || digest(raw) != *genesisSHA {
@@ -1880,11 +1897,18 @@ func main() {
 	}
 }
 
-// Keyed authority is confined to the explicitly selected S08 lanes.
+// Keyed authority is confined to explicitly selected closed capabilities.
 // These rows authenticate native signatures and hashes. Rust independently joins
 // them to checked application schedules; an export never authorizes a rotation.
 func setForKeyed(rows []evidenceValidator) (*types.ValidatorSet, error) {
-	if len(rows) < 1 || len(rows) > 4 {
+	return setForKeyedSelected(rows, s08RotationCapability)
+}
+func setForKeyedSelected(rows []evidenceValidator, capability knownSubsetCapability) (*types.ValidatorSet, error) {
+	maximum := 4
+	if capability == b03AuthorityContinuityCapability {
+		maximum = b03MaxActiveNative
+	}
+	if len(rows) < 1 || len(rows) > maximum {
 		return nil, errors.New("rotation authority count")
 	}
 	vals := make([]*types.Validator, len(rows))
@@ -1902,9 +1926,10 @@ func setForKeyed(rows []evidenceValidator) (*types.ValidatorSet, error) {
 	return types.NewValidatorSet(vals), nil
 }
 
-// The complete five-key reservation history is owned by Rust. This helper
-// also checks the locally available window for a second successor, expansion,
-// or return of a removed key. An evidence walk checks the complete history.
+// The matched Rust ledger owns complete authorized key history. Historical
+// lanes retain five-key/no-return bounds; B03 permits bounded enrollment and
+// voluntary return, whose administration and tombstones remain ledger checks.
+// This helper verifies native signatures/sets and the local public history window.
 func checkOperationalEntryWindow(genesis *types.GenesisDoc, sets []*types.ValidatorSet) error {
 	h := newRotationKeyHistory(genesis)
 	initial := make(map[string]bool)
@@ -1919,7 +1944,7 @@ func checkOperationalEntryWindow(genesis *types.GenesisDoc, sets []*types.Valida
 	for key := range initial {
 		h.used[key] = true
 	}
-	if len(h.used) > 5 {
+	if len(h.used) > h.maxKeys() {
 		return errors.New("operational-entry key-history budget exceeded")
 	}
 	for i := 1; i < len(sets); i++ {
@@ -1930,10 +1955,23 @@ func checkOperationalEntryWindow(genesis *types.GenesisDoc, sets []*types.Valida
 	return nil
 }
 
-type rotationKeyHistory struct{ used, removed map[string]bool }
+type rotationKeyHistory struct {
+	used, removed map[string]bool
+	capability    knownSubsetCapability
+}
+
+func (h *rotationKeyHistory) maxKeys() int {
+	if h.capability == b03AuthorityContinuityCapability {
+		return b03MaxNativeKeys
+	}
+	return 5
+}
 
 func newRotationKeyHistory(genesis *types.GenesisDoc) *rotationKeyHistory {
 	h := &rotationKeyHistory{used: make(map[string]bool), removed: make(map[string]bool)}
+	if d, err := readNativeDescriptorSelection(genesis); err == nil && d.Schema == b03AuthorityContinuitySchema && d.Staking.Profile == b03AuthorityContinuityProfile {
+		h.capability = b03AuthorityContinuityCapability
+	}
 	for _, v := range genesis.Validators {
 		h.used[hex.EncodeToString(v.PubKey.Bytes())] = true
 	}
@@ -1952,13 +1990,13 @@ func (h *rotationKeyHistory) transition(old, next *types.ValidatorSet) error {
 		return errors.New("missing rotation authority")
 	}
 	oldRows, nextRows := evidenceSetWire(old), evidenceSetWire(next)
-	if _, err := setForKeyed(oldRows); err != nil {
+	if _, err := setForKeyedSelected(oldRows, h.capability); err != nil {
 		return err
 	}
-	if _, err := setForKeyed(nextRows); err != nil {
+	if _, err := setForKeyedSelected(nextRows, h.capability); err != nil {
 		return err
 	}
-	if len(nextRows) > len(oldRows) {
+	if h.capability != b03AuthorityContinuityCapability && len(nextRows) > len(oldRows) {
 		return errors.New("rotation cannot expand native membership")
 	}
 	oldKeys, nextKeys := make(map[string]bool), make(map[string]bool)
@@ -1973,12 +2011,12 @@ func (h *rotationKeyHistory) transition(old, next *types.ValidatorSet) error {
 		nextKeys[row.ConsensusKey] = true
 		if !oldKeys[row.ConsensusKey] {
 			added++
-			if h.removed[row.ConsensusKey] {
+			if h.capability != b03AuthorityContinuityCapability && h.removed[row.ConsensusKey] {
 				return errors.New("retired native key cannot return")
 			}
 		}
 	}
-	if added > 1 {
+	if h.capability != b03AuthorityContinuityCapability && added > 1 {
 		return errors.New("only one native successor is allowed")
 	}
 	// Validate against a copy before updating retained history on success.
@@ -1989,7 +2027,7 @@ func (h *rotationKeyHistory) transition(old, next *types.ValidatorSet) error {
 	for key := range nextKeys {
 		used[key] = true
 	}
-	if len(used) > 5 {
+	if len(used) > h.maxKeys() {
 		return errors.New("rotation native key-history budget exceeded")
 	}
 	h.used = used
@@ -2002,7 +2040,7 @@ func (h *rotationKeyHistory) transition(old, next *types.ValidatorSet) error {
 }
 func rotationHistoryFromPrefix(genesis *types.GenesisDoc, p nativePrefix, next *types.ValidatorSet) (*rotationKeyHistory, error) {
 	h := newRotationKeyHistory(genesis)
-	if len(p.RotationUsedKeys) < 4 || len(p.RotationUsedKeys) > 5 {
+	if len(p.RotationUsedKeys) < 4 || len(p.RotationUsedKeys) > h.maxKeys() {
 		return nil, errors.New("rotation prefix key-history count")
 	}
 	seen := make(map[string]bool)
@@ -2022,7 +2060,7 @@ func rotationHistoryFromPrefix(genesis *types.GenesisDoc, p nativePrefix, next *
 	}
 	h.used = seen
 	for _, rows := range [][]evidenceValidator{p.CurrentValidators, p.NextValidators, p.PreviousValidators} {
-		if _, err := setForKeyed(rows); err != nil {
+		if _, err := setForKeyedSelected(rows, h.capability); err != nil {
 			return nil, err
 		}
 		for _, row := range rows {
@@ -2049,11 +2087,11 @@ func rotationPrefixState(p nativePrefix, genesis *types.GenesisDoc, initial *typ
 	if _, err := selectNativeCapability(genesis, keyed); err != nil || p.Schema != "cec-native-rotation-prefix-v1" || len(p.CurrentPowers) != 0 || len(p.NextPowers) != 0 {
 		return fail()
 	}
-	current, err := setForKeyed(p.CurrentValidators)
+	current, err := setForKeyedSelected(p.CurrentValidators, keyed)
 	if err != nil || p.ValidatorsHash != hex.EncodeToString(current.Hash()) {
 		return fail()
 	}
-	next, err := setForKeyed(p.NextValidators)
+	next, err := setForKeyedSelected(p.NextValidators, keyed)
 	if err != nil || p.NextValidatorsHash != hex.EncodeToString(next.Hash()) {
 		return fail()
 	}
@@ -2079,12 +2117,19 @@ func rotationPrefixState(p nativePrefix, genesis *types.GenesisDoc, initial *typ
 	return prefixStateMode(p, genesis, initial, sha, false)
 }
 func loadRotationValidators(directory string, height int64, expected []byte, record func([]byte) error) (*types.ValidatorSet, uint64, error) {
+	return loadRotationValidatorsSelected(directory, height, expected, record, s08RotationCapability)
+}
+func loadRotationValidatorsSelected(directory string, height int64, expected []byte, record func([]byte) error, keyed knownSubsetCapability) (*types.ValidatorSet, uint64, error) {
+	maximum := 4
+	if keyed == b03AuthorityContinuityCapability {
+		maximum = b03MaxActiveNative
+	}
 	raw, err := readBounded(filepath.Join(directory, fmt.Sprintf("validators-%d.json", height)))
 	if err != nil {
 		return nil, 0, err
 	}
 	var result rpctypes.ResultValidators
-	if decodeResult(raw, &result) != nil || result.BlockHeight != height || result.Count != len(result.Validators) || result.Total != result.Count || result.Count < 1 || result.Count > 4 {
+	if decodeResult(raw, &result) != nil || result.BlockHeight != height || result.Count != len(result.Validators) || result.Total != result.Count || result.Count < 1 || result.Count > maximum {
 		return nil, 0, errors.New("incomplete exact-height rotation validator export")
 	}
 	rows := make([]evidenceValidator, 0, result.Count)
@@ -2095,7 +2140,7 @@ func loadRotationValidators(directory string, height int64, expected []byte, rec
 		rows = append(rows, evidenceValidator{hex.EncodeToString(v.PubKey.Bytes()), v.VotingPower})
 	}
 	sort.Slice(rows, func(i, j int) bool { return rows[i].ConsensusKey < rows[j].ConsensusKey })
-	set, err := setForKeyed(rows)
+	set, err := setForKeyedSelected(rows, keyed)
 	if err != nil {
 		return nil, 0, err
 	}

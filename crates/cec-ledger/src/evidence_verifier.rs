@@ -146,6 +146,9 @@ impl EvidenceVerifier {
     pub(crate) fn native_lifecycle(&self) -> bool {
         self.executable.native_lifecycle()
     }
+    pub(crate) fn authority_continuity(&self) -> bool {
+        self.executable.authority_continuity()
+    }
     pub(crate) fn operational_native(&self) -> bool {
         self.executable.operational_native()
     }

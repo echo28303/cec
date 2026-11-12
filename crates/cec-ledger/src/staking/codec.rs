@@ -3,6 +3,7 @@ use monetary_state::{EconomicDebit, EconomicDebitKind};
 use scheduler::{
     BlockRecord, ExitResult, ObservedEvidence, PoolAccrual, Request, RequestMode, Scheduled,
 };
+const CONTINUITY_MAGIC: &[u8; 8] = b"CECSTK\x1b\x00";
 const LIVE_REGISTRY_MAGIC: &[u8; 8] = b"CECSTK\x1a\x00";
 const MAGIC: &[u8; 8] = b"CECSTK\x12\x00";
 const NATIVE_LIFECYCLE_MAGIC: &[u8; 8] = b"CECSTK\x18\x00";
@@ -106,7 +107,7 @@ fn bytes(b: &mut Vec<u8>, v: &[u8]) -> Result<()> {
 }
 // B02 owns a distinct current-format body. Full immutable roots and current
 // accepted facts are encoded; receipts independently reconstruct their meaning.
-fn live_candidate(b: &mut Vec<u8>, row: &LiveCandidate) -> Result<()> {
+fn live_candidate(b: &mut Vec<u8>, row: &LiveCandidate, continuity: bool) -> Result<()> {
     let origin = &row.origin;
     for id in [origin.pool, origin.operator, origin.consensus] {
         b.extend(id);
@@ -131,6 +132,15 @@ fn live_candidate(b: &mut Vec<u8>, row: &LiveCandidate) -> Result<()> {
     b.extend(row.accepted_commission.to_le_bytes());
     b.extend(row.accepted_maximum_commission.to_le_bytes());
     u64b(b, row.commission_effective_height);
+    if continuity {
+        b.extend(row.consensus);
+        u64b(b, row.consensus_effective_height);
+        b.push(u8::from(row.financial_key.is_some()));
+        if let Some(key) = row.financial_key {
+            b.extend(key);
+        }
+        b.push(u8::from(row.retired));
+    }
     Ok(())
 }
 fn power(b: &mut Vec<u8>, p: Power) {
@@ -230,7 +240,7 @@ impl State {
         count(&mut encoded, self.live.len())?;
         for (id, row) in &self.live {
             encoded.extend(id);
-            live_candidate(&mut encoded, row)?;
+            live_candidate(&mut encoded, row, self.config.authority_continuity())?;
         }
         count(&mut encoded, self.controls.len())?;
         for (id, receipt) in &self.controls {
@@ -348,7 +358,9 @@ impl State {
             .operational_extension
             .as_ref()
             .filter(|e| self.height > e.anchor().height);
-        let mut b = if self.config.live_registry() {
+        let mut b = if self.config.authority_continuity() {
+            CONTINUITY_MAGIC
+        } else if self.config.live_registry() {
             LIVE_REGISTRY_MAGIC
         } else if active.is_some() {
             EXTENSION_MAGIC
@@ -379,7 +391,7 @@ impl State {
             count(&mut b, self.live.len())?;
             for (id, row) in &self.live {
                 b.extend(id);
-                live_candidate(&mut b, row)?;
+                live_candidate(&mut b, row, self.config.authority_continuity())?;
             }
             count(&mut b, self.controls.len())?;
             for (id, receipt) in &self.controls {
@@ -737,7 +749,14 @@ impl State {
         }
         let mut r = Reader { b, pos: 0 };
         let magic = r.take(8)?;
-        if config.live_registry() && magic != LIVE_REGISTRY_MAGIC {
+        if config.live_registry()
+            && magic
+                != if config.authority_continuity() {
+                    CONTINUITY_MAGIC
+                } else {
+                    LIVE_REGISTRY_MAGIC
+                }
+        {
             return Err(Reject::Encoding);
         }
         let extension = if magic == EXTENSION_MAGIC {
@@ -755,7 +774,9 @@ impl State {
         };
         if extension.is_none()
             && magic
-                != if config.live_registry() {
+                != if config.authority_continuity() {
+                    CONTINUITY_MAGIC
+                } else if config.live_registry() {
                     LIVE_REGISTRY_MAGIC
                 } else if config.native_lifecycle() {
                     NATIVE_LIFECYCLE_MAGIC
@@ -791,7 +812,7 @@ impl State {
             let count = r.count(MAX_LIVE_POOLS)?;
             for _ in 0..count {
                 let id = r.id()?;
-                let row = r.live_candidate()?;
+                let row = r.live_candidate(config.authority_continuity())?;
                 if id != row.origin.pool || s.live.insert(id, row).is_some() {
                     return Err(Reject::Encoding);
                 }
@@ -2757,7 +2778,7 @@ impl<'a> Reader<'a> {
             _ => Err(Reject::Encoding),
         }
     }
-    fn live_candidate(&mut self) -> Result<LiveCandidate> {
+    fn live_candidate(&mut self, continuity: bool) -> Result<LiveCandidate> {
         let pool = self.id()?;
         let operator = self.id()?;
         let consensus = self.id()?;
@@ -2789,7 +2810,11 @@ impl<'a> Reader<'a> {
             paused,
             retired,
         };
-        Ok(LiveCandidate {
+        let mut row = LiveCandidate {
+            consensus: origin.consensus,
+            consensus_effective_height: 0,
+            financial_key: None,
+            retired: origin.retired,
             origin,
             metadata: String::from_utf8(
                 self.blob(cec_nam::genesis_partition::MAX_METADATA)?
@@ -2803,7 +2828,18 @@ impl<'a> Reader<'a> {
             accepted_commission: self.u32()?,
             accepted_maximum_commission: self.u32()?,
             commission_effective_height: self.u64()?,
-        })
+        };
+        if continuity {
+            row.consensus = self.id()?;
+            row.consensus_effective_height = self.u64()?;
+            row.financial_key = if self.boolean()? {
+                Some(self.id()?)
+            } else {
+                None
+            };
+            row.retired = self.boolean()?;
+        }
+        Ok(row)
     }
     fn units(&mut self) -> Result<Units> {
         Units::decode(self.take(8)?)

@@ -98,6 +98,7 @@ enum ObserverProfile {
     S08RotationRemoval,
     S08OperationalEntry,
     B01NativeLifecycle,
+    B03AuthorityContinuity,
     SwapsS04,
     SwapsS08,
     SwapsS07,
@@ -1538,6 +1539,61 @@ impl ApplicationGenesis {
     /// Native helper ownership, cancellation and one startup deadline are the
     /// same as the maintained engine contract. NAM artifacts are compiled trusted
     /// material; no old monetary profile/KAT is consulted to authenticate them.
+    pub fn load_authority_continuity(
+        helper: &Path,
+        engine_genesis: &Path,
+        rpc: &str,
+        expected_engine_sha256: Id,
+        expected_config_hash: Id,
+        artifacts: Arc<Artifacts>,
+        trusted: &InitializationTrust,
+    ) -> Result<Self, BootstrapError> {
+        let mut genesis = Self::load_nam_with_observer(
+            helper,
+            engine_genesis,
+            expected_engine_sha256,
+            expected_config_hash,
+            artifacts,
+            trusted,
+            Arc::new(AtomicBool::new(false)),
+            Instant::now() + crate::native::DEFAULT_NATIVE_WAIT,
+            ObserverProfile::B03AuthorityContinuity,
+        )?;
+        let verifier = cec_ledger::evidence_verifier::EvidenceVerifier::from_pinned_rpc(
+            genesis
+                .native_executable()
+                .ok_or(BootstrapError::Contract)?,
+            engine_genesis,
+            rpc,
+            expected_engine_sha256,
+        )?;
+        genesis.ledger.bind_evidence_verifier(Arc::new(verifier))?;
+        Ok(genesis)
+    }
+
+    /// The B03 public observer accepts history only through its exact keyed pin.
+    /// It cannot construct the live ABCI application.
+    pub fn load_authority_continuity_component(
+        helper: &Path,
+        engine_genesis: &Path,
+        blocks_directory: &Path,
+        expected_engine_sha256: Id,
+        expected_config_hash: Id,
+        artifacts: Arc<Artifacts>,
+        trusted: &InitializationTrust,
+    ) -> Result<Self, BootstrapError> {
+        Self::load_evidence_component(
+            helper,
+            engine_genesis,
+            blocks_directory,
+            expected_engine_sha256,
+            expected_config_hash,
+            artifacts,
+            trusted,
+            ObserverProfile::B03AuthorityContinuity,
+        )
+    }
+
     pub fn load_nam_with_cancel(
         helper: &Path,
         engine_genesis: &Path,
@@ -1618,6 +1674,13 @@ impl ApplicationGenesis {
             ObserverProfile::B01NativeLifecycle => {
                 NativeExecutable::pin_native_lifecycle_controlled(helper, cancel.clone(), deadline)?
             }
+            ObserverProfile::B03AuthorityContinuity => {
+                NativeExecutable::pin_authority_continuity_controlled(
+                    helper,
+                    cancel.clone(),
+                    deadline,
+                )?
+            }
             ObserverProfile::S08EmergencyRemoval => {
                 NativeExecutable::pin_emergency_removal_controlled(
                     helper,
@@ -1679,6 +1742,7 @@ impl ApplicationGenesis {
                     | ObserverProfile::S08RotationRemoval
                     | ObserverProfile::S08OperationalEntry
                     | ObserverProfile::B01NativeLifecycle
+                    | ObserverProfile::B03AuthorityContinuity
             ) != ledger.descriptor().dpos_s07_core()
             || matches!(observer, ObserverProfile::S08)
                 != ledger
@@ -1719,6 +1783,11 @@ impl ApplicationGenesis {
         }
         if matches!(observer, ObserverProfile::B01NativeLifecycle)
             != ledger.descriptor().dpos_native_lifecycle()
+        {
+            return Err(BootstrapError::Contract);
+        }
+        if matches!(observer, ObserverProfile::B03AuthorityContinuity)
+            != ledger.descriptor().dpos_authority_continuity()
         {
             return Err(BootstrapError::Contract);
         }
@@ -1930,12 +1999,14 @@ impl ApplicationGenesis {
                     || (executable.operational_entry()
                         && self.ledger.descriptor().dpos_operational_entry())
                     || (executable.native_lifecycle()
-                        && self.ledger.descriptor().dpos_native_lifecycle()))
+                        && self.ledger.descriptor().dpos_native_lifecycle())
+                    || (executable.authority_continuity()
+                        && self.ledger.descriptor().dpos_authority_continuity()))
                     && self
                         .ledger
                         .descriptor()
                         .staking_config()
-                        .is_some_and(|c| c.rotation_history()) =>
+                        .is_some_and(|c| c.rotation_history() || c.authority_continuity()) =>
             {
                 NativePowerMode::S08Rotation
             }

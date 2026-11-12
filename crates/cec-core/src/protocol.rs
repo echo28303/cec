@@ -63,7 +63,7 @@ impl AuthorityClaim {
 
 /// Public effects extracted from a payment whose native validity the caller
 /// has already established. This type is not a cryptographic verification token.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct PaymentFacts {
     pub tx: Id,
     pub nullifiers: Vec<Id>,
@@ -113,6 +113,7 @@ pub struct LocalState {
     authority_history: OrdSet<AuthorityTag>,
     authority_snapshots: OrdMap<AuthorityTag, crate::handover::Snapshot>,
     financial_authority: Option<AuthorityTag>,
+    financial_suspended: bool,
     handover_capacity: Option<crate::handover::Capacity>,
     handover_originated: OrdSet<Id>,
     handover: Option<SealedHandover>,
@@ -166,6 +167,7 @@ impl LocalState {
                 OrdMap::new()
             },
             financial_authority: roster.authority_tag(),
+            financial_suspended: false,
             handover_capacity: None,
             handover_originated: OrdSet::new(),
             handover: None,
@@ -209,11 +211,19 @@ impl LocalState {
     /// Apply inside the durable authenticated checkpoint activation. Retain all
     /// monetary, uncertainty, intent, capacity and halt history verbatim.
     pub fn transition_authority(&mut self, roster: &Roster) -> Result<()> {
-        if roster.keys().collect::<Vec<_>>() != self.roster_keys {
+        let keys = roster.keys().collect::<Vec<_>>();
+        if self.handover_capacity == Some(crate::handover::Capacity::DposB03Local) {
+            crate::handover::Snapshot::new(roster)?
+                .check_with_capacity(crate::handover::Capacity::DposB03Local)?;
+            if keys.len() < self.roster_keys.len() || !keys.starts_with(&self.roster_keys) {
+                return Err(Error::InvalidRoster);
+            }
+        } else if keys != self.roster_keys {
             return Err(Error::InvalidRoster);
         }
         let next = roster.authority_tag();
         if next == self.authority {
+            self.financial_suspended = false;
             return Ok(());
         }
         let (Some(previous), Some(next)) = (self.authority, next) else {
@@ -226,6 +236,8 @@ impl LocalState {
             .insert(next, crate::handover::Snapshot::new(roster)?);
         self.authority_history.insert(next);
         self.authority = Some(next);
+        self.roster_keys = keys;
+        self.financial_suspended = false;
         Ok(())
     }
     /// Original signing authority never changes on retry or a power transition.
@@ -353,10 +365,19 @@ impl LocalState {
         cert.context() == self.context
             && cert.phase() == phase
             && cert.tx_id() == p.tx
-            && cert.roster_keys() == self.roster_keys
             && match cert.authority_tag() {
-                Some(tag) => self.authority.is_some() && self.authority_history.contains(&tag),
-                None => self.authority.is_none(),
+                Some(tag) => {
+                    self.authority.is_some()
+                        && self.authority_history.contains(&tag)
+                        && self.authority_snapshots.get(&tag).is_some_and(|snapshot| {
+                            snapshot
+                                .members
+                                .iter()
+                                .map(|(key, _)| *key)
+                                .eq(cert.roster_keys().iter().copied())
+                        })
+                }
+                None => self.authority.is_none() && cert.roster_keys() == self.roster_keys,
             }
     }
     /// Historical signatures remain evidence. Settled authority intents and

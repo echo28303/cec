@@ -184,7 +184,8 @@ pub struct Registration {
     pub retired: bool,
 }
 impl Registration {
-    pub(crate) fn encode(&self) -> Result<Vec<u8>> {
+    /// Canonical public origin bytes; encoding alone grants no registration authority.
+    pub fn encode(&self) -> Result<Vec<u8>> {
         supply::key(self.operator)?;
         supply::key(self.consensus)?;
         if self.operator == self.consensus || self.financial_owner.is_zero() {

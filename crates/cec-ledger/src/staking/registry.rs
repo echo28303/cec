@@ -132,12 +132,12 @@ fn select_all_inner(
     let mut candidates = Vec::new();
     for (id, p) in accounts {
         let registration = live.get(id).ok_or(Reject::Context)?;
-        if registration.paused || registration.origin.retired {
+        if registration.paused || registration.retired {
             continue;
         }
         match select_with_operator_assets(
             *id,
-            p.consensus,
+            registration.consensus,
             p.pool,
             p.operator,
             registration.minimum,

@@ -200,7 +200,7 @@ func (g *guard) acceptRecord(r record) error {
 		if err := strictJSON(r.Data, &b); err != nil {
 			return err
 		}
-		if !lowerHex(b.RunID, 16) || !lowerHex(b.CECConfigHash, 32) || !lowerHex(b.GenesisSHA256, 32) || !lowerHex(b.NativeConfigSHA256, 32) || b.ChainID == "" || len(b.ChainID) > 50 || b.ValidatorIndex < 0 || b.ValidatorIndex >= 1024 {
+		if !lowerHex(b.RunID, 16) || !lowerHex(b.CECConfigHash, 32) || !lowerHex(b.GenesisSHA256, 32) || !lowerHex(b.NativeConfigSHA256, 32) || b.ChainID == "" || len(b.ChainID) > 50 || (b.ValidatorIndex < 0 && !(b.ValidatorIndex == -1 && b.Operational && g.genesisPopIntent != nil && g.genesisPopIntent.Schema == continuityLivePopSchema && g.genesisPopResult != nil)) || b.ValidatorIndex >= 1024 {
 			return errors.New("invalid bound context")
 		}
 		if (b.Operational && (b.LeaseInode == 0 || g.genesisPopIntent == nil || !operationalPossession(g.genesisPopIntent.Schema))) ||
@@ -342,7 +342,11 @@ func (g *guard) validVoteIndex(index int32) bool {
 	if g.bound != nil && g.bound.Operational {
 		// Decoding only bounds shape. Fresh signing and replay of PREPARE
 		// each check the exact index from their own height's authority.
-		return index >= 0 && index < 4
+		maximum := int32(4)
+		if g.genesisPopIntent != nil && (g.genesisPopIntent.Schema == continuityLivePopSchema || g.genesisPopIntent.Schema == continuityGenesisPopSchema) {
+			maximum = 32
+		}
+		return index >= 0 && index < maximum
 	}
 	if g.genesisPopIntent != nil && g.genesisPopResult != nil && (g.genesisPopIntent.Schema == "cec-dpos-s05-p3-genesis-pop-v1" || g.genesisPopIntent.Schema == "cec-dpos-s05-p5-genesis-pop-v1" || g.genesisPopIntent.Schema == "cec-nam-s10-genesis-pop-v1" || g.genesisPopIntent.Schema == "cec-nam-s12-genesis-pop-v1" || g.genesisPopIntent.Schema == "cec-dpos-s06-genesis-pop-v1" || g.genesisPopIntent.Schema == "cec-swaps-s04-genesis-pop-v1" || g.genesisPopIntent.Schema == "cec-s07-h01-genesis-pop-v1" || g.genesisPopIntent.Schema == "cec-swaps-s05-genesis-pop-v1" || g.genesisPopIntent.Schema == "cec-swaps-s06-genesis-pop-v1" || g.genesisPopIntent.Schema == "cec-swaps-s08-genesis-pop-v1" || g.genesisPopIntent.Schema == "cec-swaps-s07-genesis-pop-v1") {
 		return index >= 0 && index < 4
@@ -573,7 +577,7 @@ func (g *guard) sign(chain, kind string, raw []byte) (out []byte, err error) {
 		return nil, err
 	}
 	if g.bound.Operational {
-		firstSuccessor := g.successor != nil && g.operationalRetry == nil
+		firstSuccessor := (g.successor != nil || (g.bound != nil && g.bound.Operational && g.bound.ValidatorIndex == -1)) && g.operationalRetry == nil
 		g.rememberOperationalCommit(in, response)
 		if firstSuccessor {
 			f := g.authority.Floor

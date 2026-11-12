@@ -186,7 +186,12 @@ func validatedGenesis(home string, id identity, opts launchOptions) (*types.Gene
 	pub, _ := hex.DecodeString(id.PublicKey)
 	index, val := types.NewValidatorSet(vals).GetByAddress(ed25519.PubKey(pub).Address())
 	if val == nil || !bytes.Equal(val.PubKey.Bytes(), pub) {
-		return nil, b, errors.New("native key absent from genesis")
+		if descriptor == nil || descriptor.Schema != continuityDescriptorSchema {
+			return nil, b, errors.New("native key absent from genesis")
+		}
+		// This is only a context projection. BIND/start still require retained PoP,
+		// authenticated full control history and the joined durable native floor.
+		index = -1
 	}
 	configRaw, err := readFile(filepath.Join(home, "config", "config.toml"), false, 1024*1024)
 	if err != nil {

@@ -34,9 +34,11 @@ impl State {
         self.retirement.as_ref()
     }
     pub fn is_retired(&self, pool: Id) -> bool {
-        self.retirement
-            .as_ref()
-            .is_some_and(|r| r.request.pool == pool)
+        self.live.get(&pool).is_some_and(|r| r.retired)
+            || self
+                .retirement
+                .as_ref()
+                .is_some_and(|r| r.request.pool == pool)
     }
     pub(super) fn routine_snapshot_including(&self, accepted: u64) -> Result<u64> {
         let offset = accepted
