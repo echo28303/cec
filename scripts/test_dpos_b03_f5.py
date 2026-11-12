@@ -204,6 +204,17 @@ class F5Controller(unittest.TestCase):
             for path in output.glob('installed-cut-preparation-01/*/result.json'):
                 result=json.loads(path.read_text());self.assertTrue(result['all_reaped']);self.assertFalse(result['service_spawn'])
 
+    def test_refusal_requires_exact_production_wrapper_and_natural_exit(self):
+        reason = 'B03_INELIGIBLE_IDENTITY: authenticated effective native exclusion'
+        expected = 'native guard failed closed: ' + reason
+        f5.exact_refusal(1, expected + '\n')
+        for code, error in ((0, expected), (2, expected), (1, reason),
+                            (1, expected + ': setup failed'),
+                            (1, expected + '\npermission denied')):
+            with self.subTest(code=code, error=error):
+                with self.assertRaisesRegex(ValueError, 'F1_EXACT_NATURAL_AUTHENTICATED_REFUSAL'):
+                    f5.exact_refusal(code, error)
+
     def test_actual_run_remaining_tail_uses_f2_inspector_dynamic_schedule_and_final_replay(self):
         with tempfile.TemporaryDirectory() as directory:
             checkout=Path(directory);root,output,ready,nodes=self.fixture(checkout)
@@ -213,7 +224,7 @@ class F5Controller(unittest.TestCase):
             jobs=[];height=[8]
             def spawn(label,args):
                 if label=='engine-create-rejected-old-key-start':
-                    (output/(label+'.stderr')).write_text('B03_INELIGIBLE_IDENTITY: authenticated effective native exclusion\n')
+                    (output/(label+'.stderr')).write_text('native guard failed closed: B03_INELIGIBLE_IDENTITY: authenticated effective native exclusion\n')
                     return rejected
                 return actor
             spawn_mock=owned.spawn

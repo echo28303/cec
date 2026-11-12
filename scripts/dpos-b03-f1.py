@@ -682,7 +682,11 @@ def live_rpc(actors, node, request, deadline):
 
 
 def exact_refusal(code, stderr):
-    need(code == 1 and stderr.rstrip('\r\n') == 'B03_INELIGIBLE_IDENTITY: authenticated effective native exclusion',
+    expected = 'B03_INELIGIBLE_IDENTITY: authenticated effective native exclusion'
+    if TASK == 'B03-F5':
+        # The pinned CLI main prints safeError(err), then exits naturally with 1.
+        expected = 'native guard failed closed: ' + expected
+    need(code == 1 and stderr.rstrip('\r\n') == expected,
          'F1_EXACT_NATURAL_AUTHENTICATED_REFUSAL')
 
 

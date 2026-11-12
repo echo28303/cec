@@ -1929,7 +1929,9 @@ fn phase(root: &Path, helper: &Path, name: &str) {
                 .count(),
             1
         );
-        assert_eq!(l.collected_fees(), 7);
+        // Native finalization funds staking and consumes the same block's fee
+        // holding atomically; this balance is not a cumulative fee counter.
+        assert_eq!(l.collected_fees(), 0);
         let original =
             Candidate::decode(&fs::read(root.join("original.candidate")).unwrap()).unwrap();
         assert_eq!(original.body.fee, 7);
@@ -1966,6 +1968,16 @@ fn phase(root: &Path, helper: &Path, name: &str) {
             g.ledger().issued() + state.funded_subsidy_atoms()
         );
         assert_eq!(state.funded_fee_atoms(), 7);
+        for height in 1..=final_h {
+            assert_eq!(
+                state.funding_record(height).unwrap().fee_atoms,
+                if height == final_h { 7 } else { 0 },
+                "the original fee must fund exactly its named inclusion block"
+            );
+        }
+        let block = l.block_context().engine_hash.unwrap();
+        let holding = l.fee_holding(&block).unwrap();
+        assert_eq!((holding.height, holding.amount), (final_h, 0));
         assert_eq!(
             now.funded_deposits,
             u128::from(p["principal"].as_u64().unwrap()) * u128::from(dpos::Q)
