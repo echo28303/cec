@@ -785,3 +785,27 @@ for exact checks, retained accounting, failures and limitations. Full same-block
 timely-owner, mature first-late Redeem and native F/F+1 acceptance are incomplete.
 B05 remains **PARTIAL/BLOCKED; 7 backend + 4 additional testnet outcomes remain**.
 No B04/B06/other outcome, S14, qualification, main merge or activation followed.
+
+
+## 2026-11-12 — B05-F1 component joins pass; original native attempt consumed
+
+B03/F1–F5 and original B05 SUMMARY/coverage remain unchanged. F1's one replacement
+late/mature history passes genuine R11 Redeem/signed R12 with exact payout/carry
+and original E clocks. Independent timely-owner H8/signed H9 and intact terminal
+H+1 refusal pass. Signed scripted time is component evidence. Same-instance
+continuations retain original proofs, private decisions and failed attempts.
+
+The bounded affected review and preparation preceded the single original native
+window. Actual12000ms/five-block profile, weighted300/310 survivor quorum, custody,
+normal handlers and exporter/consumer were checked. Native FAIL after159.255s
+including cleanup: Adopt H1 committed, original Exit Reserve/Publish retained,
+CheckTx refused before inclusion. No rotation/evidence/native owner closeout or
+named F/F+1 was reached. No relaunch/replacement is authorized by unused time.
+
+The stopped original-candidate diagnosis isolated proposal-only branch reservation
+and a narrow accountant correction; actual negative/corrected receipts remain
+separate. No financial action was repeated. Original durable pending duties stay
+held; all owned service groups were reaped. See [B05 notes](dpos-b05-evidence-clocks-terminal.md)
+and [FOLLOWUP-01](https://github.com/echo28303/cec-support/blob/codex/dpos/reports/CEC-DPoS/B05/FOLLOWUP-01.md).
+B05 remains **PARTIAL; 7 backend + 4 testnet**. D02/D03/PR01-H unchanged, D04 OPEN.
+Stop before later outcomes, S14, qualification, activation or exceptional repair.

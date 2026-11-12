@@ -5,7 +5,7 @@ use crate::{
     genesis::{ApplicationGenesis, EngineAppState},
     nam_fixtures::{self as f, financial_handover},
     observer::VerifiedReplay,
-    s07_native_tests::{config, id, limits, read, save, trust},
+    s07_native_tests::{config, id, limits, read, trust},
 };
 use cec_core::{
     certificate::{Certificate, Receipt, ReceiptProfile, Vote},
@@ -32,7 +32,7 @@ use sha2::{Digest, Sha256};
 use std::{
     fs,
     io::{Read, Write},
-    os::unix::fs::OpenOptionsExt,
+    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, Instant},
@@ -48,6 +48,8 @@ fn random() -> Id {
     bytes
 }
 fn put(path: impl AsRef<Path>, bytes: &[u8]) {
+    let path = path.as_ref();
+    private(path.parent().unwrap(), true);
     let mut file = fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -56,15 +58,98 @@ fn put(path: impl AsRef<Path>, bytes: &[u8]) {
         .unwrap();
     file.write_all(bytes).unwrap();
     file.sync_all().unwrap();
+    fs::File::open(path.parent().unwrap())
+        .unwrap()
+        .sync_all()
+        .unwrap();
+    assert!(
+        private_bytes(path) == bytes,
+        "private retained bytes differ"
+    );
+}
+fn private(path: &Path, directory: bool) {
+    assert_eq!(
+        path.canonicalize().unwrap(),
+        path,
+        "no symlink custody path"
+    );
+    let metadata = fs::symlink_metadata(path).unwrap();
+    // SAFETY: geteuid has no arguments and returns this process's effective UID.
+    assert_eq!(metadata.uid(), unsafe { libc::geteuid() });
+    assert_eq!(metadata.is_dir(), directory);
+    assert_eq!(
+        metadata.permissions().mode() & 0o777,
+        if directory { 0o700 } else { 0o600 }
+    );
+    if !directory {
+        assert!(metadata.is_file());
+    }
+}
+fn private_bytes(path: &Path) -> Vec<u8> {
+    private(path, false);
+    fs::read(path).unwrap()
+}
+fn private_seed(path: &Path) -> Id {
+    private_bytes(path)
+        .try_into()
+        .unwrap_or_else(|_| panic!("private input has wrong length"))
+}
+fn directory(path: &Path) {
+    private(path.parent().unwrap(), true);
+    fs::DirBuilder::new().mode(0o700).create(path).unwrap();
+    fs::File::open(path.parent().unwrap())
+        .unwrap()
+        .sync_all()
+        .unwrap();
+    private(path, true);
+}
+fn save(path: impl AsRef<Path>, value: &Value) {
+    let mut bytes = serde_json::to_vec(value).unwrap();
+    bytes.push(b'\n');
+    put(path, &bytes);
+}
+fn saved_key(path: &Path) -> SigningKey {
+    let key = SigningKey::from_bytes(&random());
+    put(path, &key.to_bytes());
+    let saved = SigningKey::from_bytes(&private_seed(path));
+    assert_eq!(saved.verifying_key(), key.verifying_key());
+    saved
+}
+#[test]
+fn private_custody_retains_exact_bytes_without_overwrite_or_symlink() {
+    let root = std::env::temp_dir().join(format!(
+        "cec-b05-custody-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+    let actual = root.join("actual");
+    directory(&actual);
+    let path = actual.join("input");
+    put(&path, b"non-secret-test-input");
+    assert!(private_bytes(&path) == b"non-secret-test-input");
+    assert!(std::panic::catch_unwind(|| put(&path, b"replacement")).is_err());
+    assert!(private_bytes(&path) == b"non-secret-test-input");
+    std::os::unix::fs::symlink(&actual, root.join("alias")).unwrap();
+    assert!(std::panic::catch_unwind(|| put(root.join("alias/second"), b"test")).is_err());
+    assert!(!actual.join("second").exists());
+    fs::remove_dir_all(root).unwrap();
 }
 fn retain(path: impl AsRef<Path>, bytes: &[u8]) {
     if path.as_ref().exists() {
-        assert_eq!(fs::read(path).unwrap(), bytes);
+        assert!(
+            private_bytes(path.as_ref()) == bytes,
+            "retained bytes differ"
+        );
     } else {
         put(path, bytes);
     }
 }
 fn native_key(path: &Path) -> SigningKey {
+    private(path, false);
     let mut value = read(path);
     let text = value["priv_key"]["value"].as_str().unwrap();
     assert_eq!(text.len(), 88);
@@ -153,36 +238,79 @@ fn continuation(
     .unwrap()
 }
 fn initialize(root: &Path) {
+    private(root, true);
     assert!(!root.join("public.json").exists());
+    let network = read(root.join("network.json"));
+    assert_eq!(network["schema"], "cec-b05-native-loopback-v1");
+    assert_eq!(network["nodes"].as_array().unwrap().len(), 5);
     let public: [Id; 4] = std::array::from_fn(|i| {
-        fs::create_dir(root.join(format!("v{i}/writer"))).unwrap();
-        ProvisionedIdentity::provision(&config(root, i).identity)
+        directory(&root.join(format!("v{i}/writer")));
+        let selected = ProvisionedIdentity::provision(&config(root, i).identity)
             .unwrap()
-            .public_key()
+            .public_key();
+        let saved = ProvisionedIdentity::open_unbound(&config(root, i).identity)
+            .unwrap()
+            .public_key();
+        assert_eq!(saved, selected);
+        saved
     });
     let native: [SigningKey; 5] = std::array::from_fn(|i| {
-        native_key(&root.join(format!("v{i}/engine/config/priv_validator_key.json")))
+        let key = native_key(&root.join(format!("v{i}/engine/config/priv_validator_key.json")));
+        assert_eq!(network["nodes"][i]["index"], i);
+        assert_eq!(
+            network["nodes"][i]["public_key_hex"],
+            hex::encode(key.verifying_key().to_bytes())
+        );
+        key
     });
-    let operators: [SigningKey; 4] = std::array::from_fn(|_| SigningKey::from_bytes(&random()));
-    let finalizer = SigningKey::from_bytes(&random());
+    // Complete and read back every input before the fixture helper's first
+    // registration/genesis signature or owner proof. These seeds do not replace
+    // the engine/financial guards' retained private signing history.
+    let operators: [SigningKey; 4] =
+        std::array::from_fn(|i| saved_key(&root.join(format!("operator-{i}.seed"))));
+    let finalizer = saved_key(&root.join("finalizer.seed"));
     let mut bytes = random();
     bytes[30..].fill(0);
     bytes[0] |= 1;
     let secret = FieldBytes::new(bytes).unwrap();
     put(root.join("owner.secret"), &secret.bytes());
+    let saved_secret = FieldBytes::new(private_seed(&root.join("owner.secret"))).unwrap();
+    assert!(
+        saved_secret.bytes() == secret.bytes(),
+        "owner custody readback differs"
+    );
+    let network_id = random();
+    put(root.join("network.context"), &network_id);
+    assert_eq!(private_bytes(&root.join("network.context")), network_id);
+    save(
+        root.join("custody-context.json"),
+        &json!({"root":root,"network_hex":hex::encode(network_id),
+        "financial_public_hex":public.map(hex::encode),
+        "native_public_hex":native.iter().map(|k|hex::encode(k.verifying_key().to_bytes())).collect::<Vec<_>>(),
+        "operator_public_hex":operators.iter().map(|k|hex::encode(k.verifying_key().to_bytes())).collect::<Vec<_>>(),
+        "finalizer_public_hex":hex::encode(finalizer.verifying_key().to_bytes()),
+        "owner_public_hex":hex::encode(cec_nam::note::owner(secret.field()).map(FieldBytes::from_field).unwrap().bytes()),
+        "custody_saved_and_read_back_before_fixture":true}),
+    );
     let artifacts = Arc::new(Artifacts::derive().unwrap());
     let origin: [SigningKey; 4] = std::array::from_fn(|i| native[i].clone());
     let keys = financial_handover::OperationalEntryFixtureKeys {
         operators: &operators,
         finalizer: &finalizer,
         bond_secret: secret,
-        network: random(),
+        network: network_id,
     };
     let (mut fixture, mut plan) = financial_handover::fixture_with_operational_entry_keys(
         &public,
         artifacts.clone(),
         &origin,
         &keys,
+    );
+    put(root.join("initial-partition.plan"), &plan.encode().unwrap());
+    put(root.join("initial-nam-genesis.bin"), &fixture.genesis_bytes);
+    put(
+        root.join("initial-network-descriptor.json"),
+        &fixture.descriptor,
     );
     // Prospectively replace the helper's equal bonds. This changes neither an
     // admitted genesis nor a historical binding; all affected proofs are signed.
@@ -203,6 +331,10 @@ fn initialize(root: &Path) {
             fixture.trust.genesis.policy,
         )
         .unwrap();
+    put(
+        root.join("selected-owner-instruction-message.bin"),
+        &plan.instructions[0].instruction.message(context).unwrap(),
+    );
     plan.instructions[0].evidence = cec_nam::genesis_partition::OwnerArtifacts::derive()
         .unwrap()
         .prove(
@@ -210,6 +342,16 @@ fn initialize(root: &Path) {
             plan.instructions[0].instruction.message(context).unwrap(),
         )
         .unwrap();
+    put(
+        root.join("selected-finalizer-message.bin"),
+        &plan
+            .manifest_message(
+                state,
+                fixture.trust.genesis.proof,
+                fixture.trust.genesis.policy,
+            )
+            .unwrap(),
+    );
     plan.finalizer_signature = finalizer
         .sign(
             &plan
@@ -221,6 +363,10 @@ fn initialize(root: &Path) {
                 .unwrap(),
         )
         .to_bytes();
+    put(
+        root.join("selected-partition.plan"),
+        &plan.encode().unwrap(),
+    );
     let bootstrap = state.bootstrap().encode().unwrap();
     let registry = cec_nam::supply::encode_registry(state.native(), state.tokens()).unwrap();
     let allocations = cec_nam::supply::encode_allocations(state.allocations()).unwrap();
@@ -256,6 +402,28 @@ fn initialize(root: &Path) {
     assert_eq!(staking.config().epoch_blocks(), 5);
     assert!(!ledger.descriptor().network_admission_allowed());
     let reg = &plan.registrations[0].registration;
+    assert_eq!(
+        fixture.genesis.allocations().bootstrap().network,
+        network_id
+    );
+    for (i, key) in native[..4].iter().enumerate() {
+        let selected = plan
+            .registrations
+            .iter()
+            .find(|r| r.registration.consensus == key.verifying_key().to_bytes())
+            .unwrap();
+        assert_eq!(
+            selected.registration.operator,
+            operators[i].verifying_key().to_bytes()
+        );
+        assert_eq!(
+            selected.registration.financial_owner.bytes(),
+            cec_nam::note::owner(secret.field())
+                .map(FieldBytes::from_field)
+                .unwrap()
+                .bytes()
+        );
+    }
     let pool = reg.pool;
     let offender_engine_index = native[..4]
         .iter()
@@ -298,12 +466,22 @@ fn initialize(root: &Path) {
             possession: [0; 64],
         },
     };
+    put(
+        root.join("rotation-possession-message.bin"),
+        &rotate.possession_message().unwrap(),
+    );
+    save(
+        root.join("rotation-intent.json"),
+        &json!({"request_id_hex":hex::encode(rotate.request_id),"pool_hex":hex::encode(pool),
+        "sequence":rotate.sequence,"old_key_hex":hex::encode(reg.consensus),"new_key_hex":hex::encode(native[4].verifying_key().to_bytes())}),
+    );
     let pop = native[4]
         .sign(&rotate.possession_message().unwrap())
         .to_bytes();
     if let ControlAction::RotateConsensus { possession, .. } = &mut rotate.action {
         *possession = pop;
     }
+    put(root.join("rotation-request.bin"), &rotate.encode().unwrap());
     let operator = operators
         .iter()
         .find(|k| k.verifying_key().to_bytes() == reg.operator)
@@ -359,7 +537,13 @@ fn initialize(root: &Path) {
     )
     .unwrap();
     let adopted = adopt.output_claims()[0].clone();
+    put(root.join("adopted.claim"), &adopted.encode().unwrap());
+    put(
+        root.join("adopt.statement"),
+        &adopt.statement.encode().unwrap(),
+    );
     let raw = prove(&ledger, &adopt, artifacts.clone());
+    put(root.join("adopt.candidate"), &raw);
     let verified = Verifier::new(ledger.descriptor().nam_context().clone(), artifacts.clone())
         .unwrap()
         .verify(&raw)
@@ -370,13 +554,21 @@ fn initialize(root: &Path) {
         .unwrap();
     let exit = continuation(&ledger, &claim_fold, secret, &adopted, Action::RequestExit);
     let reserved = exit.output_claims().last().unwrap();
-    put(root.join("adopt.candidate"), &raw);
-    put(root.join("adopted.claim"), &adopted.encode().unwrap());
+    put(root.join("reserved.claim"), &reserved.encode().unwrap());
+    for (i, claim) in exit.output_claims().iter().enumerate() {
+        put(
+            root.join(format!("exit-output-{i}.claim")),
+            &claim.encode().unwrap(),
+        );
+    }
+    put(
+        root.join("exit.statement"),
+        &exit.statement.encode().unwrap(),
+    );
     put(
         root.join("exit.candidate"),
         &prove(&ledger, &exit, artifacts.clone()),
     );
-    put(root.join("reserved.claim"), &reserved.encode().unwrap());
     let powers = staking.authority_at(1).unwrap();
     let total = powers.iter().map(|p| u128::from(p.power)).sum::<u128>();
     let offender_power = powers.iter().find(|p| p.pool == pool).unwrap().power;
@@ -404,7 +596,7 @@ fn initialize(root: &Path) {
         "survivors_strictly_over_two_thirds":true,"epoch_blocks":5,"block_interval_ms":12000,
         "powers":powers.iter().map(|p|json!({"pool_hex":hex::encode(p.pool),"consensus_hex":hex::encode(p.consensus),"power":p.power})).collect::<Vec<_>>()}),
     );
-    fs::create_dir(root.join("profile")).unwrap();
+    directory(&root.join("profile"));
     put(
         root.join("profile/nam-parameters.bin"),
         artifacts.parameter_bytes(),
@@ -665,24 +857,24 @@ fn prepare_realize(root: &Path, ledger: &Ledger) {
         u128::from(owned.get()) < result.metadata.units.get(),
         "Exit lineage must bear its historical liability"
     );
-    let secret = FieldBytes::new(
-        fs::read(root.join("owner.secret"))
-            .unwrap()
-            .try_into()
-            .unwrap(),
-    )
-    .unwrap();
+    let secret = FieldBytes::new(private_seed(&root.join("owner.secret"))).unwrap();
     if !root.join("realize.candidate").exists() {
         let witness = continuation(ledger, state, secret, &reserved, Action::RealizeExit);
-        let bytes = prove(ledger, &witness, Arc::new(Artifacts::derive().unwrap()));
-        ledger
-            .validate_retained_payment(&NativeCrypto::new(), &bytes)
-            .unwrap();
+        // Output rho and exact statement must survive a failed proof command;
+        // a retry may not silently manufacture a replacement owner intent.
         put(
             root.join("realized.claim"),
             &witness.output_claims()[0].encode().unwrap(),
         );
+        put(
+            root.join("realize.statement"),
+            &witness.statement.encode().unwrap(),
+        );
+        let bytes = prove(ledger, &witness, Arc::new(Artifacts::derive().unwrap()));
         put(root.join("realize.candidate"), &bytes);
+        ledger
+            .validate_retained_payment(&NativeCrypto::new(), &bytes)
+            .unwrap();
     }
     let output = Claim::decode(&fs::read(root.join("realized.claim")).unwrap()).unwrap();
     assert!(state.closure_metadata(&output.metadata).is_err());
@@ -841,6 +1033,251 @@ fn handler_preflight(root: &Path, helper: &Path, writer: Arc<DurableWriter>) {
         "entry_sha256":hex::encode(Sha256::digest(entry)),"no_rpc_contact_or_service":true}),
     );
 }
+
+// Stopped observation of the original failed native intent. No reserve,
+// publish, signatures, proofs, FinalizeBlock or Commit are permitted here.
+fn diagnose_exit(root: &Path, helper: &Path, component: &ApplicationGenesis, after_fix: bool) {
+    use crate::{NativeApplication, application::CecApplication, native_messages::*};
+    fn verdict<T>(result: Result<T, cec_ledger::LedgerError>) -> Value {
+        match result {
+            Ok(_) => json!({"status":"PASS"}),
+            Err(error) => json!({"status":"REFUSED","error":format!("{error:?}")}),
+        }
+    }
+    assert!(root.parent().unwrap().join("native-use.json").is_file());
+    assert_eq!(read(root.join("result.json"))["status"], "FAIL");
+    let output = root.join(if after_fix {
+        "exit-diagnosis-after-fix.json"
+    } else {
+        "exit-diagnosis.json"
+    });
+    assert!(!output.exists());
+    if after_fix {
+        assert_eq!(
+            read(root.join("exit-diagnosis.json"))["writers"][0]["ordered_proposal"]["error"],
+            "Staking(Context)"
+        );
+    }
+    let public = read(root.join("public.json"));
+    let network = read(root.join("network.json"));
+    let entry = private_bytes(&root.join("exit.entry"));
+    let candidate = private_bytes(&root.join("exit.candidate"));
+    let exit = Candidate::decode(&candidate).unwrap();
+    let exit_tx = exit.identity().unwrap();
+    let adopt = Candidate::decode(&private_bytes(&root.join("adopt.candidate"))).unwrap();
+    let adopt_tx = adopt.identity().unwrap();
+    let replay = VerifiedReplay::replay_until(
+        component,
+        helper,
+        &root.join("engine-genesis.json"),
+        &history(root),
+        1,
+        Instant::now() + Duration::from_secs(240),
+    )
+    .unwrap();
+    let replayed = replay.ledger();
+    assert_eq!(replayed.height(), 1);
+    assert_eq!(replayed.applied().get(&adopt_tx).unwrap().0, 1);
+    assert_eq!(
+        replayed
+            .committed_payments()
+            .iter()
+            .filter(|p| *p.payment().tx_id() == adopt_tx)
+            .count(),
+        1
+    );
+    assert!(!replayed.applied().contains_key(&exit_tx));
+    assert!(
+        exit.body
+            .nullifiers
+            .iter()
+            .all(|nf| !replayed.spends().contains_key(&nf.bytes()))
+    );
+    let mut observations = Vec::new();
+    for (slot, writer) in open(root, component).into_iter().enumerate() {
+        let writer = Arc::new(writer);
+        let before = writer.status().unwrap();
+        let head = writer.committed_head().unwrap();
+        let snapshot = writer.snapshot().unwrap();
+        assert_eq!(
+            snapshot.height(),
+            1,
+            "only the authenticated original prefix is diagnosed"
+        );
+        assert_eq!(snapshot.state_hash(), replayed.state_hash());
+        let pending_before = writer.pending_votes().unwrap();
+        let pending_exit = pending_before
+            .iter()
+            .filter(|v| v.vote.tx == exit_tx)
+            .collect::<Vec<_>>();
+        assert_eq!(pending_exit.len(), 2);
+        assert_eq!(
+            pending_exit
+                .iter()
+                .filter(|v| v.vote.phase == Phase::Reserve)
+                .count(),
+            1
+        );
+        assert_eq!(
+            pending_exit
+                .iter()
+                .filter(|v| v.vote.phase == Phase::Publish)
+                .count(),
+            1
+        );
+        let engine_index = public["engine_writer_indices"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .position(|v| v.as_u64() == Some(slot as u64))
+            .unwrap();
+        let engine = root.join(format!("v{engine_index}/engine/config/genesis.json"));
+        let rpc = network["nodes"][engine_index]["rpc"].as_str().unwrap();
+        let live = Arc::new(
+            ApplicationGenesis::load_authority_continuity(
+                helper,
+                &engine,
+                rpc,
+                Sha256::digest(fs::read(&engine).unwrap()).into(),
+                id(&public["config_hash_hex"]),
+                Arc::new(Artifacts::derive().unwrap()),
+                &trust(&public),
+            )
+            .unwrap(),
+        );
+        let app = CecApplication::new_dpos_authority_continuity(writer.clone(), live, &engine, rpc)
+            .unwrap();
+        let info = app.info(RequestInfo::default());
+        let query = app.query(RequestQuery {
+            path: "/cec/state".into(),
+            ..Default::default()
+        });
+        assert_eq!(info.last_block_height, 1);
+        assert_eq!(query.code, 0);
+        let time = snapshot.block_context().time.unwrap();
+        let block = cec_ledger::BlockContext {
+            height: 2,
+            engine_hash: None,
+            time: Some(time),
+        };
+        let crypto = NativeCrypto::new();
+        let verify_payment = verdict(snapshot.verify_payment(&crypto, &candidate));
+        let payment_admission = verdict(snapshot.verify_payment_admission(&crypto, &candidate));
+        let checked_entry =
+            verdict(snapshot.validate_checkpoint_entry_with_context(&crypto, block, &entry));
+        let ordered_proposal = verdict(snapshot.validate_operational_native_controls(
+            &crypto,
+            block,
+            &[entry.clone()],
+        ));
+        let unauthenticated_prepare =
+            verdict(snapshot.prepare_with_context(&crypto, block, &[entry.clone()]));
+        assert_eq!(
+            unauthenticated_prepare["status"], "REFUSED",
+            "advisory acceptance must not create a native checkpoint"
+        );
+        let proposed = tendermint_proto::google::protobuf::Timestamp {
+            seconds: time.seconds,
+            nanos: time.nanos as i32,
+        };
+        let check = app.check_tx(RequestCheckTx {
+            tx: entry.clone().into(),
+            ..Default::default()
+        });
+        let prepare = app.prepare_proposal(RequestPrepareProposal {
+            height: 2,
+            time: Some(proposed.clone()),
+            max_tx_bytes: 2_097_152,
+            txs: vec![entry.clone().into()],
+            ..Default::default()
+        });
+        let process = app.process_proposal(RequestProcessProposal {
+            height: 2,
+            time: Some(proposed),
+            hash: Sha256::digest(&entry).to_vec().into(),
+            txs: vec![entry.clone().into()],
+            ..Default::default()
+        });
+        let mut invalid = entry.clone();
+        invalid.push(0);
+        let malformed_check = app.check_tx(RequestCheckTx {
+            tx: invalid.clone().into(),
+            ..Default::default()
+        });
+        let malformed_prepare = app.prepare_proposal(RequestPrepareProposal {
+            height: 2,
+            time: Some(tendermint_proto::google::protobuf::Timestamp {
+                seconds: time.seconds,
+                nanos: time.nanos as i32,
+            }),
+            max_tx_bytes: 2_097_152,
+            txs: vec![invalid.clone().into()],
+            ..Default::default()
+        });
+        let malformed_process = app.process_proposal(RequestProcessProposal {
+            height: 2,
+            time: Some(tendermint_proto::google::protobuf::Timestamp {
+                seconds: time.seconds,
+                nanos: time.nanos as i32,
+            }),
+            hash: Sha256::digest(&invalid).to_vec().into(),
+            txs: vec![invalid.into()],
+            ..Default::default()
+        });
+        assert_ne!(malformed_check.code, 0);
+        assert!(malformed_prepare.txs.is_empty());
+        assert_eq!(
+            malformed_process.status,
+            response_process_proposal::ProposalStatus::Reject as i32
+        );
+        if after_fix {
+            assert_eq!(ordered_proposal["status"], "PASS");
+            assert_eq!(check.code, 0);
+            assert_eq!(
+                prepare.txs.iter().map(|v| v.as_ref()).collect::<Vec<_>>(),
+                vec![entry.as_slice()]
+            );
+            assert_eq!(
+                process.status,
+                response_process_proposal::ProposalStatus::Accept as i32
+            );
+        }
+        assert_eq!(writer.status().unwrap(), before);
+        assert_eq!(writer.committed_head().unwrap(), head);
+        assert_eq!(
+            writer.snapshot().unwrap().state_hash(),
+            snapshot.state_hash()
+        );
+        assert_eq!(writer.pending_votes().unwrap(), pending_before);
+        assert_eq!(app.info(RequestInfo::default()), info);
+        assert_eq!(
+            app.query(RequestQuery {
+                path: "/cec/state".into(),
+                ..Default::default()
+            }),
+            query
+        );
+        observations.push(json!({"financial_slot":slot,"engine_index":engine_index,"height":1,"state_hash_hex":hex::encode(snapshot.state_hash()),
+            "durable_sequence":before.durable_sequence,"reserve_count":before.reserve_count,"reserve_budget":before.reserve_budget,
+            "pending_original_exit_reserve":1,"pending_original_exit_publish":1,"no_exit_effect":true,
+            "verify_payment":verify_payment,"payment_admission":payment_admission,"checked_entry":checked_entry,"ordered_proposal":ordered_proposal,
+            "unauthenticated_prepare":unauthenticated_prepare,
+            "check_tx_code":check.code,"prepare_selected":prepare.txs.len(),"process_status":process.status,
+            "malformed_framing_check_tx_code":malformed_check.code,"malformed_framing_prepare_selected":malformed_prepare.txs.len(),
+            "malformed_framing_process_status":malformed_process.status,
+            "proposed_height":2,"proposed_seconds":time.seconds,"proposed_nanos":time.nanos,
+            "state_head_sequence_counters_and_pending_votes_unchanged":true}));
+    }
+    save(
+        output,
+        &json!({"schema":"cec-b05-stopped-exit-diagnosis-v1","status":if after_fix {"PASS_STOPPED_ORIGINAL_EXIT_ADMISSION_AFTER_FIX"} else {"OBSERVED_ORIGINAL_FAILED_PREFIX"},
+        "original_negative_sha256":if after_fix {Some(hex::encode(Sha256::digest(fs::read(root.join("exit-diagnosis.json")).unwrap())))} else {None},
+        "signed_prefix_height":1,"adopt_once":true,"exit_pending_not_applied":true,"history":history(root),
+        "candidate_sha256":hex::encode(Sha256::digest(candidate)),"entry_sha256":hex::encode(Sha256::digest(entry)),
+        "writers":observations,"no_rpc_contact_services_new_proof_signature_or_financial_action":true,
+        "follow_on_authentication":"NOT_RUN_NO_SIGNED_H2_SELECTED","native_relaunch":"FORBIDDEN_ALLOWANCE_CONSUMED"}),
+    );
+}
 #[test]
 #[ignore = "one authorized fresh B05 native case; exact root/phase; never starts services"]
 fn native_phase() {
@@ -865,6 +1302,10 @@ fn native_phase() {
     let helper = PathBuf::from(std::env::var_os("CEC_B05_HELPER").unwrap());
     let stopped = matches!(phase.as_str(), "anchor" | "replay");
     let genesis = load(&root, &helper, stopped);
+    if phase == "diagnose-exit" || phase == "diagnose-exit-after-fix" {
+        diagnose_exit(&root, &helper, &genesis, phase == "diagnose-exit-after-fix");
+        return;
+    }
     if phase == "anchor" || phase == "replay" {
         let selection = read(root.join(if phase == "anchor" {
             "anchor-request.json"

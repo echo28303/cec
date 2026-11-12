@@ -28,8 +28,8 @@ use prost::Message;
 use serde_json::{Value, json};
 use std::{
     fs,
-    io::Read,
-    os::unix::fs::PermissionsExt,
+    io::{Read, Write},
+    os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::Arc,
@@ -54,17 +54,97 @@ fn key() -> SigningKey {
     seed.fill(0);
     key
 }
-fn private_dir(path: &Path) {
-    fs::create_dir(path).unwrap();
-    fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+pub(super) fn private_dir(path: &Path) {
+    fs::DirBuilder::new().mode(0o700).create(path).unwrap();
+    fs::File::open(path.parent().unwrap())
+        .unwrap()
+        .sync_all()
+        .unwrap();
 }
-fn config(root: &Path) -> WriterConfig {
+fn checked_private_dir(path: &Path) {
+    let metadata = fs::symlink_metadata(path).unwrap();
+    assert!(metadata.is_dir() && !metadata.file_type().is_symlink());
+    assert_eq!(metadata.permissions().mode() & 0o777, 0o700);
+}
+pub(super) fn put_private(path: impl AsRef<Path>, bytes: &[u8]) {
+    let path = path.as_ref();
+    checked_private_dir(path.parent().unwrap());
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+        .unwrap();
+    file.write_all(bytes).unwrap();
+    file.sync_all().unwrap();
+    fs::File::open(path.parent().unwrap())
+        .unwrap()
+        .sync_all()
+        .unwrap();
+    let metadata = fs::symlink_metadata(path).unwrap();
+    assert!(metadata.is_file() && !metadata.file_type().is_symlink());
+    assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
+    assert!(
+        fs::read(path).unwrap() == bytes,
+        "private custody readback mismatch"
+    );
+}
+pub(super) fn save_private_json(path: impl AsRef<Path>, value: &Value) {
+    put_private(path, &serde_json::to_vec(value).unwrap());
+}
+pub(super) fn saved_key(path: &Path) -> SigningKey {
+    let selected = key();
+    put_private(path, &selected.to_bytes());
+    let mut seed: [u8; 32] = fs::read(path)
+        .unwrap()
+        .try_into()
+        .unwrap_or_else(|_| panic!("private signing seed has incorrect length"));
+    let loaded = SigningKey::from_bytes(&seed);
+    seed.fill(0);
+    assert!(
+        loaded.verifying_key() == selected.verifying_key(),
+        "saved signing key public identity mismatch"
+    );
+    loaded
+}
+pub(super) fn saved_field(path: &Path) -> FieldBytes {
+    let mut bytes = random();
+    bytes[30..].fill(0);
+    bytes[0] |= 1;
+    let selected = FieldBytes::new(bytes).unwrap();
+    bytes.fill(0);
+    put_private(path, &selected.bytes());
+    let loaded_bytes = fs::read(path)
+        .unwrap()
+        .try_into()
+        .unwrap_or_else(|_| panic!("private owner secret has incorrect length"));
+    let loaded = FieldBytes::new(loaded_bytes).unwrap();
+    assert!(
+        loaded == selected,
+        "private owner custody readback mismatch"
+    );
+    loaded
+}
+pub(super) fn retain_witness(path: &Path, witness: &Witness) {
+    save_private_json(
+        path,
+        &json!({
+            "statement_hex":hex::encode(witness.statement.encode().unwrap()),
+            "inputs_hex":witness.input_claims().iter().map(|c|hex::encode(c.encode().unwrap())).collect::<Vec<_>>(),
+            "outputs_hex":witness.output_claims().iter().map(|c|hex::encode(c.encode().unwrap())).collect::<Vec<_>>(),
+            "memberships":witness.input_memberships().iter().map(|m|json!({"position":m.position,
+                "siblings_hex":m.siblings.iter().map(|s|hex::encode(s.bytes())).collect::<Vec<_>>()})).collect::<Vec<_>>(),
+            "payout_hex":witness.payout_opening().map(|n|hex::encode(n.encode().unwrap()))
+        }),
+    );
+}
+pub(super) fn config(root: &Path) -> WriterConfig {
     WriterConfig {
         database: root.join("db"),
         identity: root.join("identity"),
     }
 }
-fn powers(ledger: &Ledger, height: u64) -> Vec<NativePower> {
+pub(super) fn powers(ledger: &Ledger, height: u64) -> Vec<NativePower> {
     let mut powers = ledger
         .staking()
         .unwrap()
@@ -79,7 +159,7 @@ fn powers(ledger: &Ledger, height: u64) -> Vec<NativePower> {
     powers.sort_by_key(|p| p.consensus);
     powers
 }
-fn certified(ledger: &Ledger, financial: &[SigningKey; 3], bytes: &[u8]) -> Vec<u8> {
+pub(super) fn certified(ledger: &Ledger, financial: &[SigningKey; 3], bytes: &[u8]) -> Vec<u8> {
     let tx = Candidate::decode(bytes).unwrap().identity().unwrap();
     let roster = ledger.cec_roster_at(ledger.height() + 1).unwrap();
     let certificate = |phase| {
@@ -119,47 +199,126 @@ fn fenced(writer: &DurableWriter, height: u64) {
 #[test]
 #[ignore = "finite fresh B05 signed-offline current terminal callback, retained Stage/reopen/retry"]
 fn signed_offline_terminal_finalize_commit_reopen() {
+    run_terminal(false);
+}
+
+#[test]
+#[ignore = "ONE fresh B05-F1 terminal fixture, protected custody and natural H+1 refusal"]
+fn f1_signed_offline_terminal_finalize_commit_reopen() {
+    run_terminal(true);
+}
+
+fn run_terminal(followup: bool) {
     let started = Instant::now();
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.local/dpos-b05/offline-terminal");
+    let checkout = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .canonicalize()
+        .unwrap();
+    let relative = if followup {
+        ".local/dpos-b05-f1/offline-terminal"
+    } else {
+        ".local/dpos-b05/offline-terminal"
+    };
+    let root = checkout.join(relative);
     assert!(
         !root.exists(),
         "retained terminal fixture must never be overwritten"
     );
-    fs::create_dir_all(root.parent().unwrap()).unwrap();
+    if followup {
+        let local = checkout.join(".local");
+        assert!(
+            !fs::symlink_metadata(&local)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        let parent = root.parent().unwrap();
+        if !parent.exists() {
+            private_dir(parent);
+        }
+        checked_private_dir(parent);
+        save_private_json(
+            parent.join("terminal-selection.json"),
+            &json!({
+                "schema":"cec-dpos-b05-f1-offline-selection-v1",
+                "purpose":"natural post-terminal FinalizeBlock refusal after intact reopen",
+                "root":root,"new_independent_instance":true,
+                "original_terminal_root":".local/dpos-b05/offline-terminal",
+                "original_integrity_halt_preserved":true
+            }),
+        );
+    } else {
+        fs::create_dir_all(root.parent().unwrap()).unwrap();
+    }
     private_dir(&root);
     let root = root.canonicalize().unwrap();
     let helper = PathBuf::from(std::env::var("CEC_B05_HELPER").unwrap());
     let worker = PathBuf::from(std::env::var("CEC_B05_FIXTURE_BIN").unwrap());
     let identity = ProvisionedIdentity::provision(&config(&root).identity).unwrap();
-    let financial = std::array::from_fn(|_| key());
+    let custody = root.join("custody");
+    private_dir(&custody);
+    let selected_identity = identity.public_key();
+    assert_eq!(
+        ProvisionedIdentity::open_unbound(&config(&root).identity)
+            .unwrap()
+            .public_key(),
+        selected_identity
+    );
+    let financial: [SigningKey; 3] =
+        std::array::from_fn(|i| saved_key(&custody.join(format!("financial-{i}.seed"))));
     let public = [
-        identity.public_key(),
+        selected_identity,
         financial[0].verifying_key().to_bytes(),
         financial[1].verifying_key().to_bytes(),
         financial[2].verifying_key().to_bytes(),
     ];
-    let native = std::array::from_fn(|_| key());
-    let operators = std::array::from_fn(|_| key());
-    let finalizer = key();
-    let mut seed = random();
-    seed[30..].fill(0);
-    seed[0] |= 1;
-    let owner = FieldBytes::new(seed).unwrap();
-    seed.fill(0);
+    let native: [SigningKey; 4] =
+        std::array::from_fn(|i| saved_key(&custody.join(format!("native-{i}.seed"))));
+    let operators: [SigningKey; 4] =
+        std::array::from_fn(|i| saved_key(&custody.join(format!("operator-{i}.seed"))));
+    let finalizer = saved_key(&custody.join("finalizer.seed"));
+    let owner = saved_field(&custody.join("owner.secret"));
+    let network = random();
+    put_private(custody.join("network.bin"), &network);
     let operational = financial_handover::OperationalEntryFixtureKeys {
         operators: &operators,
         finalizer: &finalizer,
         bond_secret: owner,
-        network: random(),
+        network: fs::read(custody.join("network.bin"))
+            .unwrap()
+            .try_into()
+            .unwrap(),
     };
+    // All fresh inputs are fsynced and read back before genesis signatures/proof.
     let artifacts = Arc::new(Artifacts::derive().unwrap());
-    let (mut fixture, _) = financial_handover::fixture_with_operational_entry_keys(
+    let (mut fixture, plan) = financial_handover::fixture_with_operational_entry_keys(
         &public,
         artifacts.clone(),
         &native,
         &operational,
     );
+    for i in 0..4 {
+        let registration = plan
+            .registrations
+            .iter()
+            .find(|p| p.registration.operator == operators[i].verifying_key().to_bytes())
+            .unwrap();
+        assert_eq!(
+            registration.registration.consensus,
+            native[i].verifying_key().to_bytes()
+        );
+        assert!(
+            registration.registration.financial_owner
+                == FieldBytes::from_field(cec_nam::note::owner(owner.field()).unwrap())
+        );
+    }
+    assert_eq!(plan.config.finalizer, finalizer.verifying_key().to_bytes());
+    assert_eq!(plan.config.network, network);
+    put_private(custody.join("partition-plan.bin"), &plan.encode().unwrap());
     let mut descriptor: Value = serde_json::from_slice(&fixture.descriptor).unwrap();
+    for (slot, expected) in descriptor["roster"].as_array().unwrap().iter().zip(public) {
+        assert_eq!(id(&slot["cec_public_key_hex"]), expected);
+    }
     descriptor["schema_version"] = json!("cec-network-dpos-b03-authority-continuity-local-v1");
     descriptor["staking"]["local_profile_hex"] = json!(hex::encode(
         cec_ledger::staking::authority_continuity_profile()
@@ -175,7 +334,13 @@ fn signed_offline_terminal_finalize_commit_reopen() {
     assert!(!unbound.descriptor().network_admission_allowed());
     let history = root.join("public");
     private_dir(&history);
-    let mut driver = Driver::with_timeout(&worker, &history, Duration::from_secs(600));
+    put_private(root.join("network-descriptor.json"), &fixture.descriptor);
+    put_private(root.join("nam-genesis.bin"), &fixture.genesis_bytes);
+    let mut driver = if followup {
+        Driver::with_retained_timeout(&worker, &history, Duration::from_secs(600))
+    } else {
+        Driver::with_timeout(&worker, &history, Duration::from_secs(600))
+    };
     let app_state = EngineAppState {
         network_descriptor: fixture.descriptor.clone(),
         nam_genesis: fixture.genesis_bytes.clone(),
@@ -189,10 +354,13 @@ fn signed_offline_terminal_finalize_commit_reopen() {
         "app_state_hex":hex::encode(app_state.encode().unwrap()),
         "app_hash_hex":hex::encode(unbound.state_hash()),"validators":validators}));
     drop(native);
-    fs::create_dir(root.join("engine")).unwrap();
+    private_dir(&root.join("engine"));
     private_dir(&root.join("engine/config"));
     let engine = root.join("engine/config/genesis.json");
-    fs::copy(history.join("engine-genesis.json"), &engine).unwrap();
+    put_private(
+        &engine,
+        &fs::read(history.join("engine-genesis.json")).unwrap(),
+    );
     let rpc = PublicRpc::new(history.join("blocks"));
     let genesis = Arc::new(
         ApplicationGenesis::load_authority_continuity(
@@ -299,6 +467,7 @@ fn signed_offline_terminal_finalize_commit_reopen() {
         };
         let entries = witness
             .map(|witness| {
+                retain_witness(&custody.join(format!("h{height}-witness.json")), &witness);
                 let bytes = fixture
                     .prover
                     .fund_claim(
@@ -312,7 +481,10 @@ fn signed_offline_terminal_finalize_commit_reopen() {
                     .unwrap()
                     .encode()
                     .unwrap();
-                vec![certified(&before, &financial, &bytes)]
+                put_private(custody.join(format!("h{height}-candidate.bin")), &bytes);
+                let entry = certified(&before, &financial, &bytes);
+                put_private(custody.join(format!("h{height}-receipt.bin")), &entry);
+                vec![entry]
             })
             .unwrap_or_default();
         let seconds = 100 + 12 * (height - 1);
@@ -348,12 +520,24 @@ fn signed_offline_terminal_finalize_commit_reopen() {
             txs: entries.iter().cloned().map(Into::into).collect(),
             ..Default::default()
         };
+        put_private(
+            root.join(format!("h{height}-finalize-request.pb")),
+            &finalize_request.encode_to_vec(),
+        );
         let finalized = app.finalize_block(finalize_request.clone());
+        put_private(
+            root.join(format!("h{height}-finalize-response.pb")),
+            &finalized.encode_to_vec(),
+        );
         assert!(finalized.tx_results.iter().all(|r| r.code == 0));
         assert_eq!(finalized.tx_results.len(), entries.len());
         assert_eq!(writer.snapshot().unwrap().height(), height - 1);
         let stage = writer.checkpoint_record(height).unwrap().unwrap();
         assert!(!stage.committed);
+        put_private(
+            root.join(format!("h{height}-stage.txt")),
+            format!("{stage:?}").as_bytes(),
+        );
         if height == 3 {
             assert_eq!(
                 stage.terminal_halt.unwrap().reason,
@@ -409,7 +593,15 @@ fn signed_offline_terminal_finalize_commit_reopen() {
             assert_eq!(writer.checkpoint_record(3).unwrap().unwrap(), stage);
             terminal_record = Some(stage);
         }
-        app.commit();
+        let committed_response = app.commit();
+        put_private(
+            root.join(format!("h{height}-commit-response.pb")),
+            &committed_response.encode_to_vec(),
+        );
+        put_private(
+            root.join(format!("h{height}-committed.txt")),
+            format!("{:?}", writer.checkpoint_record(height).unwrap().unwrap()).as_bytes(),
+        );
         if height != 3 {
             fs::rename(&held, &commit).unwrap();
         }
@@ -570,21 +762,35 @@ fn signed_offline_terminal_finalize_commit_reopen() {
         .status,
         response_process_proposal::ProposalStatus::Reject as i32
     );
-    save(
+    save_private_json(
         root.join("reopen.json"),
         &json!({
             "schema":"cec-dpos-b05-terminal-reopen-v1", "genesis_sha256":initialized["genesis_sha256"],
+            "root":root,"followup":followup,
             "config_hash_hex":hex::encode(initial.context().config),
             "trust":{"artifact":hex::encode(fixture.trust.genesis.artifact),"proof":hex::encode(fixture.trust.genesis.proof),
                 "policy":hex::encode(fixture.trust.genesis.policy),"descriptor":hex::encode(fixture.trust.descriptor)}
         }),
     );
+    let refusal_sequence = writer.status().unwrap().durable_sequence;
     drop(app);
     drop(writer);
     // FinalizeBlock's fatal callback contract is tested in a bounded child. It
     // reopens the SAME original state and must exit78 before touching H+1 input.
+    let refusal_stdout = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(root.join("post-h-refusal.stdout"))
+        .unwrap();
+    let refusal_stderr = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(root.join("post-h-refusal.stderr"))
+        .unwrap();
     let refusal = Command::new("timeout")
-        .args(["45s"])
+        .args(["--kill-after=5s", "40s"])
         .arg(std::env::current_exe().unwrap())
         .args([
             "--ignored",
@@ -593,15 +799,25 @@ fn signed_offline_terminal_finalize_commit_reopen() {
             "--nocapture",
         ])
         .env("CEC_B05_TERMINAL_REFUSAL_ROOT", &root)
-        .stdout(Stdio::from(
-            fs::File::create(root.join("post-h-refusal.stdout")).unwrap(),
-        ))
-        .stderr(Stdio::from(
-            fs::File::create(root.join("post-h-refusal.stderr")).unwrap(),
-        ))
+        .stdout(Stdio::from(refusal_stdout))
+        .stderr(Stdio::from(refusal_stderr))
         .status()
         .unwrap();
+    save_private_json(
+        root.join("post-h-refusal-exit.json"),
+        &json!({
+            "exit_code":refusal.code(),"expected_exit":78,"root":root
+        }),
+    );
     assert_eq!(refusal.code(), Some(78));
+    assert_eq!(
+        fs::read(root.join("post-h-finalize-request.pb")).unwrap(),
+        RequestFinalizeBlock {
+            height: 4,
+            ..Default::default()
+        }
+        .encode_to_vec()
+    );
     assert!(
         fs::read_to_string(root.join("post-h-refusal.stderr"))
             .unwrap()
@@ -616,9 +832,49 @@ fn signed_offline_terminal_finalize_commit_reopen() {
     .unwrap();
     fenced(&reopened, 3);
     assert_eq!(
+        reopened.status().unwrap().durable_sequence,
+        refusal_sequence
+    );
+    assert_eq!(reopened.checkpoint_record(3).unwrap().unwrap(), committed);
+    assert!(reopened.checkpoint_record(4).unwrap().is_none());
+    assert!(!history.join("blocks/block-4.json").exists());
+    assert!(!history.join("blocks/commit-4.json").exists());
+    assert_eq!(
+        reopened
+            .snapshot()
+            .unwrap()
+            .staking()
+            .unwrap()
+            .encode()
+            .unwrap(),
+        state.encode().unwrap()
+    );
+    assert_eq!(
         reopened.snapshot().unwrap().state_hash(),
         durable.state_hash()
     );
+    if followup {
+        // Reuse the original deliberate-corruption evidence; retain this new
+        // writer with its legitimate terminal fence only.
+        save_private_json(
+            root.join("result.json"),
+            &json!({
+                "schema":"cec-dpos-b05-f1-offline-terminal-v1",
+                "terminal_height":3,"last_ordinary_height":2,
+                "terminal_block_hash_hex":hex::encode(terminal.halt().block),
+                "state_hash_hex":hex::encode(durable.state_hash()),
+                "partial_stage_reopen_exact_retry":true,"application_commit":true,
+                "signed_terminal_replay":true,"ordinary_intact_reopen":true,
+                "pending_exit_retained":true,"original_E_unobserved":true,
+                "post_h_finalize_exit":78,"post_h_finalize_marker":"HALTED_NO_ELIGIBLE_VALIDATORS",
+                "no_h4_checkpoint_or_signed_block":true,"durable_sequence_unchanged":true,
+                "durable_sequence":refusal_sequence,
+                "terminal_follow_on_header":false,"destructive_corruption":"NOT_RUN_REUSED_ORIGINAL",
+                "collected_quanta":collected.to_string(),"elapsed_ms":started.elapsed().as_millis()
+            }),
+        );
+        return;
+    }
     // A conflicting body at a retained height deliberately appends the existing
     // durable integrity halt. Exercise ordinary terminal reopen/callbacks FIRST;
     // the conflict is not a harmless parser refusal and cannot be reset later.
@@ -676,8 +932,21 @@ fn signed_offline_terminal_finalize_commit_reopen() {
 #[ignore = "child-only exact original-store post-terminal fatal FinalizeBlock refusal"]
 fn terminal_finalize_after_reopen_must_refuse() {
     let root = PathBuf::from(std::env::var("CEC_B05_TERMINAL_REFUSAL_ROOT").unwrap());
+    let root = root.canonicalize().unwrap();
+    checked_private_dir(&root);
     let metadata: Value =
         serde_json::from_slice(&fs::read(root.join("reopen.json")).unwrap()).unwrap();
+    assert_eq!(metadata["schema"], "cec-dpos-b05-terminal-reopen-v1");
+    assert_eq!(metadata["root"], json!(root));
+    if metadata["followup"] == true {
+        let selection: Value = serde_json::from_slice(
+            &fs::read(root.parent().unwrap().join("terminal-selection.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(selection["root"], json!(root));
+        assert_eq!(root.file_name().unwrap(), "offline-terminal");
+        assert_eq!(root.parent().unwrap().file_name().unwrap(), "dpos-b05-f1");
+    }
     let helper = PathBuf::from(std::env::var("CEC_B05_HELPER").unwrap());
     let engine = root.join("engine/config/genesis.json");
     let rpc = PublicRpc::new(root.join("public/blocks"));
@@ -709,10 +978,15 @@ fn terminal_finalize_after_reopen_must_refuse() {
     fenced(&writer, 3);
     let app = CecApplication::new_dpos_authority_continuity(writer, genesis, &engine, &rpc.url())
         .unwrap();
-    app.finalize_block(RequestFinalizeBlock {
+    let request = RequestFinalizeBlock {
         height: 4,
         ..Default::default()
-    });
+    };
+    put_private(
+        root.join("post-h-finalize-request.pb"),
+        &request.encode_to_vec(),
+    );
+    app.finalize_block(request);
     panic!("post-terminal FinalizeBlock returned instead of refusing");
 }
 

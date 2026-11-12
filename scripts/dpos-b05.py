@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import socket
+import stat
 import time
 
 CHECKOUT = Path(__file__).resolve().parents[1]
@@ -20,6 +21,31 @@ ROOT = CHECKOUT/'.local/dpos-b05/native-01'
 MARKER = ROOT.parent/'native-use.json'
 PROFILE = '144da3014a12d00bd66aca7c57909c9ec0a857a398de04a856da060e2997ff55'
 SELECTOR = 'b05_native_tests::native_phase'
+
+
+def sync_directory(path):
+    fd=os.open(path,os.O_RDONLY|os.O_DIRECTORY)
+    try:os.fsync(fd)
+    finally:os.close(fd)
+
+
+def checked_public(root):
+    public,network,custody=read(root/'public.json'),read(root/'network.json'),read(root/'custody-context.json')
+    need(public['schema']=='cec-b05-native-serious-owner-public-v1' and public['profile']==PROFILE
+         and public['epoch_blocks']==5 and public['block_interval_ms']==12000, 'AUTHENTICATED_B05_PROFILE')
+    need(network['schema']=='cec-b05-native-loopback-v1' and len(network['nodes'])==5
+         and custody['root']==str(root) and custody['custody_saved_and_read_back_before_fixture'] is True, 'B05_EXACT_FRESH_CUSTODY')
+    indices=public['engine_writer_indices']
+    need(len(indices)==4 and sorted(indices)==list(range(4))
+         and public['offender_financial_slot']==public['successor_writer_index']==indices[public['offender_engine_index']], 'B05_ENGINE_FINANCIAL_SLOT_BIJECTION')
+    roster=json.loads(bytes.fromhex(public['app_state']['network_descriptor_hex']))['roster']
+    need(len(roster)==4 and len(custody['financial_public_hex'])==4 and len(custody['native_public_hex'])==5, 'B05_ROSTER_SHAPE')
+    for i,node in enumerate(network['nodes']):
+        need(node['index']==i and node['public_key_hex']==custody['native_public_hex'][i], 'B05_RETAINED_NATIVE_PUBLIC_IDENTITY')
+        if i<4:
+            row=next(r for r in roster if r['comet_public_key_hex']==node['public_key_hex'])
+            need(row['cec_public_key_hex']==custody['financial_public_hex'][indices[i]], 'B05_ACTUAL_ENGINE_WRITER_MAPPING')
+    return public
 
 
 def environment(root):
@@ -65,6 +91,9 @@ def original(root, command, index):
 def prepare(root, store, build_id, build):
     need(root == ROOT and not root.exists() and not MARKER.exists(), 'ONE_FRESH_EXACT_B05_ROOT')
     root.mkdir(mode=0o700)
+    need(root.resolve()==root and stat.S_IMODE(root.stat().st_mode)==0o700
+         and root.stat().st_uid==os.geteuid(), 'B05_PRIVATE_CANONICAL_ROOT')
+    sync_directory(root.parent)
     (root/'bin').mkdir(mode=0o700)
     (root/'history').mkdir(mode=0o700)
     (root/'captures').mkdir(mode=0o700)
@@ -99,8 +128,7 @@ def prepare(root, store, build_id, build):
                           'public_key_hex':identity['public_key_hex'],'pub_key':read(home/'config/genesis.json')['validators'][0]['pub_key']})
         save(root/'network.json',{'schema':'cec-b05-native-loopback-v1','run_id':os.urandom(16).hex(),'nodes':nodes})
         phase(owned,root,'init',600)
-        public=read(root/'public.json')
-        need(public['profile'] == PROFILE, 'AUTHENTICATED_B05_PROFILE')
+        public=checked_public(root)
         powers={p['consensus_hex']:p['power'] for p in public['powers']}
         offender=public['offender_engine_index']
         total=sum(powers.values());bad=powers[nodes[offender]['public_key_hex']]
@@ -119,8 +147,12 @@ def prepare(root, store, build_id, build):
         for n in nodes:
             i=n['index'];directory=root/f'v{i}/engine/config'
             (directory/'genesis.json').write_bytes(encoded(genesis))
+            os.chmod(directory/'genesis.json',0o600)
+            with (directory/'genesis.json').open('rb') as saved:os.fsync(saved.fileno())
             peers=','.join(f'{p["node_id"]}@{p["p2p"]}' for p in nodes if p!=n)
             s08.configure(lab,directory/'config.toml',n,peers)
+            with (directory/'config.toml').open('rb') as saved:os.fsync(saved.fileno())
+            sync_directory(directory)
             if i<4:
                 owned.finite(f'genesis-pop-{i}',[binaries['guard'],'genesis-pop','--home',directory.parent,
                     '--guard-dir',root/f'v{i}/guard','--input',root/f'genesis-pop-request-{i}.json'],60)
@@ -137,6 +169,7 @@ def prepare(root, store, build_id, build):
              'genesis_sha256':digest(root/'engine-genesis.json'),'root':str(root),
              'survivor_power':total-bad,'offender_power':bad,'total_power':total,
              'candidate_sha256':{p.name:digest(p) for p in root.glob('*.candidate')},'services_started':False})
+        sync_directory(root)
     finally:
         save(root/'preparation-cleanup.json',b01.cleanup(owned))
 
@@ -144,6 +177,7 @@ def prepare(root, store, build_id, build):
 def checked_capture(root, output, job):
     captured=read(output/'capture.json')
     need(captured['schema']==job['schema'].replace('-job-v1','-capture-v1') and captured['sources_unchanged'] is True
+         and captured['status']=='VERIFIED_PUBLIC_NATIVE_CLOSURE_NOT_CEC_REPLAY'
          and captured['captured_height']==job['expected_height'] and captured['run_id']==job['run_id']
          and captured['config_hash']==job['config_hash'] and captured['engine_genesis_sha256']==job['engine_genesis_sha256']
          and captured['capture_binary_sha256']==job['capture_binary_sha256'], 'B05_EXPORTER_CONSUMER_CONTEXT')
@@ -197,6 +231,12 @@ def run(root, build_id, build, review_path):
     need(prepared['build_id']==build_id and prepared['profile']==PROFILE
          and review['build_id']==build_id and review['controller_sha256']==digest(Path(__file__))
          and review['independent_review']=='PASS' and review['focused_checks']=='PASS', 'B05_REVIEWED_READY')
+    evidence=review['reached_path_evidence']
+    for boundary in ('first_late_mature_redeem','same_block_timely_owner','natural_terminal_refusal',
+                     'exporter_consumer','affected_implementation_review'):
+        row=evidence[boundary];path=Path(row['path'])
+        need(path.is_absolute() and path.resolve()==path and path.is_file()
+             and digest(path)==row['sha256'], 'B05_REACHED_PATH_'+boundary)
     need(prepared['genesis_sha256']==digest(root/'engine-genesis.json'), 'B05_ORIGINAL_GENESIS')
     for name,expected in prepared['candidate_sha256'].items():
         need(digest(root/name)==expected,'B05_ORIGINAL_CANDIDATE')
@@ -206,7 +246,7 @@ def run(root, build_id, build, review_path):
     # build's input closure; no B03 task/controller entry point is invoked.
     observe=base.module('b05_app_observation',CHECKOUT/'scripts/dpos-b03-f1.py')
     owned=b01.Owned(root,environment(root))
-    nodes,public=read(root/'network.json')['nodes'],read(root/'public.json')
+    nodes,public=read(root/'network.json')['nodes'],checked_public(root)
     offender=int(public['offender_engine_index'])
     survivors=[i for i in range(4) if i!=offender]
     writer_indices=public['engine_writer_indices']
@@ -243,6 +283,19 @@ def run(root, build_id, build, review_path):
             for i in active:
                 observe.checked_application(nodes[i]['abci'],root/f'v{i}/engine/config/cec-native-authority.json',
                     public['config_hash_hex'],expected[i],work_end)
+                projection=read(root/f'v{i}/engine/config/cec-native-authority.json')
+                need(projection['schema']=='cec-native-authority-b03-continuity-v1'
+                     and projection['profile_hex']==PROFILE and projection['config_hex']==public['config_hash_hex']
+                     and projection['engine_genesis_sha256']==prepared['genesis_sha256'], 'B05_ACTUAL_APPLICATION_CONTEXT')
+                live={nodes[j]['public_key_hex'] for j in active}
+                for schedule in ('current','next','next_plus_one'):
+                    powers=projection[schedule]
+                    if schedule=='current' and projection['height']==0:
+                        need(not powers,'B05_GENESIS_HAS_NO_CURRENT_BLOCK')
+                        continue
+                    total=sum(row['power'] for row in powers)
+                    surviving=sum(row['power'] for row in powers if row['key_hex'] in live)
+                    need(total>0 and 3*surviving>2*total, 'B05_SURVIVING_WEIGHTED_'+schedule)
             return True
         s11.wait_until(work_end,[p for _,p in apps],ready,'B05_APPLICATION_ACTUAL_INFO_QUERY_PROJECTION')
         if bind is not None:
@@ -318,7 +371,9 @@ def run(root, build_id, build, review_path):
         launch(survivors+[4],4)
         wait(rotation['follow'])
         job={'schema':'cec-dpos-b05-duplicate-vote-job-v1','offender_consensus_hex':nodes[offender]['public_key_hex'],
-             'successor_consensus_hex':nodes[4]['public_key_hex'],'offense_height':result['adopt_R'],
+             # The exact selected test-only adversary authenticates and signs
+             # historical H1; owner inclusion may legitimately occur later.
+             'successor_consensus_hex':nodes[4]['public_key_hex'],'offense_height':1,
              'observed_rotation_height':rotation['E'],'rpc_node':survivors[0],'offender_node':offender}
         save(root/'duplicate-vote-job.json',job)
         budget(200)

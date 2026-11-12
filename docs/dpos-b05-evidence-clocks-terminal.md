@@ -124,3 +124,99 @@ the owners. P10's runner is parameterized rather than another wallet engine.
 Exporter fixes add exact B05 task/root/schema/node-count cases while preserving
 historical B03 meanings. No production economics, clock, signing or recovery rule
 was removed or relaxed.
+
+## 2026-11-12 — B05-F1 authorized offline replacement and remaining joins
+
+The F1 packet explicitly authorizes one independent replacement late/mature
+component case, one timely-owner case and one natural-terminal-refusal case.
+The original lost-key timing root and completed reconciliations remain unchanged.
+Source5223c3b/support8bd5c46 are compatible descendants after the separately
+requested main sync; this continuation edits only the retained topic pair.
+
+Before any fresh component signing, exact purpose/root selections and protected
+custody/readback bindings precede proofs and worker initialization. The retained
+worker transcript records exact requests before sending and exact responses,
+separately from saved seeds. Reuse the P10 runner, current terminal fixture and
+existing owner/accountant/verifier/writer paths. No general recovery subsystem
+or new clock/recovery policy is selected. One Rust build owner uses Cargo16.
+
+The original native root/marker are absent and the retained execution records
+confirm zero native use. Its single1200s window remains gated on all remaining
+offline checks and the affected independent review. D02/D03/PR01-H are unchanged;
+D04 stays OPEN. Full B05 acceptance and the count remain pending these results.
+
+
+### F1 executed closeout — PARTIAL, original native allowance consumed
+
+The three selected new component boundaries pass. The one replacement timing
+root is `offline-timing/joined-ba559498070f354824a9582ca9c841cf` under the original
+B05 area. Its initial capacity failure and later handover collector failure remain
+retained. Complete protected worker decisions and signed history permit fixed H2
+and H6 continuations of that SAME root; saved seeds alone grant no restart.
+Original Adopt/Exit proofs, misconduct bytes and all emitted prefix bytes are
+reused. The lost-key original is unchanged and is never called this history.
+
+Current first-late evidence passes inspector/verifier, FinalizeBlock, Commit,
+writer, genuine mature Redeem R11 and signed R12. Actual E7=172.000000123 and
+original offense H3=124.000000123 remain bound. R11=604997.000000123 is scripted
+component time. Native age is seven blocks/604861 seconds: duration exceeded,
+blocks not exceeded, so the native AND-expiry rule admits it; the separate CEC
+six-day cutoff is exceeded. Net43357656902 quanta equals payout10585365 atoms
+*4096 + carry1862. Treasury0, fees0 and subsidy44000000 atoms are checked once.
+Stage/reopen/retry, all-old/all-target cuts and independent replay agree.
+
+The separate timely-owner case executes genuine eligible RealizeExit at H8 in
+an evidence-containing block. E7 and the original claim identity survive;
+nominal6144010240 becomes net6144009788 quanta, Treasury2048/debt0. Exact retries,
+writer reopen and signed H9 agree. Reviewed source reduces evidence before the
+owner loop. Realize's immutable metadata makes its final net insensitive to an
+ordering reversal; runtime alone does not distinguish that reversal. The first
+collector failure and subsequent readonly identity-open refusal remain retained;
+the same original H2/proofs/custody continued without financial repetition.
+
+The separate terminal case passes ordinary intact reopen followed by natural
+H+1 callback exit78 with `HALTED_NO_ELIGIBLE_VALIDATORS`, within45 seconds and
+before intentional corruption. No H4 or new effect exists; sequence7 and pending
+Exit survive, Treasury8192/debt0. The old terminal Integrity halt is untouched.
+Signed terminal H3 has no fabricated H4 authentication. All times above remain
+component evidence, independent of the native allowance.
+
+Two demonstrated production joins were corrected. B03 RequestExit no longer
+adds obsolete blanket completion padding on top of its three prepaid successor
+obligations; count/byte limits and all obligations remain. The advisory proposal
+fold now charges partial RequestExit branch capacity in its incomplete ephemeral
+book without inventing a finalized block or EconomicDebit. Finalized debit,
+payout, durability and native-authentication fences remain. This deletes duplicate
+padding and reuses the existing economic book; no recovery framework is added.
+
+The independent affected review and actual root/schema/exporter consumer passed
+before native services. Native preparation authenticated12000ms blocks AND five-
+block epochs, exact financial/native slot mapping, retained custody, ordinary
+Adopt handlers and surviving power300/310. The original `.local/dpos-b05/native-01`
+and exclusive `native-use.json` were used once. Its1200s absolute window with
+180s cleanup reserve finished after159.255s INCLUDING cleanup, FAIL at
+`B05_NATIVE_ADMISSION_exit`: Adopt committed at H1, then genuine financial
+Reserve/Publish completed but the normal node rejected the original Exit in
+CheckTx. No rotation, evidence, native realization/settlement or named F/F+1 was
+reached. Unused seconds are not another allowance; no post-failure relaunch occurs.
+
+Stopped capture confirms all four writers at H1/sequence11, with each original
+Exit Reserve/Publish pending and unspent. The original negative diagnosis proves
+payment/proof/checked-entry validity and isolates `Staking(Context)` in the
+proposal fold. Separate stopped correction checks use the SAME original entry,
+without proofs, signatures, service, Reserve/Publish, Stage or Commit. Actual
+executed native roles and later fixed build identities are reported separately.
+
+Original B05 SUMMARY, old failures/reconciliations, B03, coverage, mains and owner
+files remain preserved. F1 support [FOLLOWUP-01](https://github.com/echo28303/cec-support/blob/codex/dpos/reports/CEC-DPoS/B05/FOLLOWUP-01.md)
+records exact evidence, stopped correction and publication. Full B05 remains
+PARTIAL: **7 backend + 4 testnet**, D04 OPEN. No later outcome, S14, qualification,
+main merge, exceptional repair or activation follows.
+
+The corrected stopped original-entry check passes97.637s/300s, exactly one test:
+all four writers CheckTx0/Prepare1/ProcessAccept; malformed framing refuses;
+unauthenticated checkpoint preparation still refuses Staking(Context). H1,
+sequence11, reserve counters and pending votes remain unchanged. The separate
+negative receipt is retained and linked by the after-fix receipt. The affected
+review continuation checks this concrete correction; the original pre-service
+review remains immutable. Corrected normal node built, never relaunched.

@@ -627,6 +627,8 @@ func s07RunFixture(t *testing.T, root string, input io.Reader, output io.Writer)
 			if err == nil {
 				response.(map[string]interface{})["native_evidence_params"] = s07NativeEvidenceParams(&f)
 			}
+		case "resume_b05_f1_h2", "resume_b05_f1_timing_h6":
+			response, err = b05F1ResumeH2(&f, raw)
 		case "resume_emergency_removal":
 			response, err = s08ResumeEmergencyRemoval(&f, raw)
 		case "materialize_evidence":
