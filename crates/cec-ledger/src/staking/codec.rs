@@ -4,6 +4,7 @@ use scheduler::{
     BlockRecord, ExitResult, ObservedEvidence, PoolAccrual, Request, RequestMode, Scheduled,
 };
 const MAGIC: &[u8; 8] = b"CECSTK\x12\x00";
+const NATIVE_LIFECYCLE_MAGIC: &[u8; 8] = b"CECSTK\x18\x00";
 const ROTATION_REMOVAL_MAGIC: &[u8; 8] = b"CECSTK\x16\x00";
 const EMERGENCY_REMOVAL_MAGIC: &[u8; 8] = b"CECSTK\x15\x00";
 const ROTATION_MAGIC: &[u8; 8] = b"CECSTK\x14\x00";
@@ -287,6 +288,8 @@ impl State {
             .filter(|e| self.height > e.anchor().height);
         let mut b = if active.is_some() {
             EXTENSION_MAGIC
+        } else if self.config.native_lifecycle() {
+            NATIVE_LIFECYCLE_MAGIC
         } else if self.config.rotation_removal() {
             ROTATION_REMOVAL_MAGIC
         } else if self.config.emergency_removal() {
@@ -668,7 +671,9 @@ impl State {
         };
         if extension.is_none()
             && magic
-                != if config.rotation_removal() {
+                != if config.native_lifecycle() {
+                    NATIVE_LIFECYCLE_MAGIC
+                } else if config.rotation_removal() {
                     ROTATION_REMOVAL_MAGIC
                 } else if config.emergency_removal() {
                     EMERGENCY_REMOVAL_MAGIC
@@ -1270,6 +1275,7 @@ impl State {
             }
     }
     pub(super) fn validate_durable(&self) -> Result<()> {
+        self.validate_native_lifecycle()?;
         self.validate_retirement()?;
         self.validate_rotation()?;
         self.validate_emergency_removal()?;

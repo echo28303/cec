@@ -136,6 +136,9 @@ pub struct NativeAuthorityProjection {
     pub next: Vec<cec_ledger::staking::Power>,
     pub next_plus_one: Vec<cec_ledger::staking::Power>,
     pub rotation: Option<cec_ledger::staking::RotationReceipt>,
+    pub retirement: Option<cec_ledger::staking::RetirementReceipt>,
+    pub emergency_removal: Option<cec_ledger::staking::EmergencyRemovalReceipt>,
+    pub removal_after_rotation: Option<cec_ledger::staking::RemovalAfterRotationReceipt>,
     pub terminal: bool,
     pub context: cec_nam::dpos::admin::Context,
     pub members: Vec<NativeAuthorityMember>,
@@ -2516,7 +2519,7 @@ impl DurableWriter {
         let staking = ledger
             .staking()
             .filter(|staking| {
-                descriptor.dpos_operational_entry() && staking.config().operational_entry()
+                descriptor.dpos_operational_native() && staking.config().operational_native()
             })
             .ok_or(StoreError::Configuration)?;
         let height = ledger.height();
@@ -2545,6 +2548,9 @@ impl DurableWriter {
             next,
             next_plus_one,
             rotation: staking.rotation_receipt().cloned(),
+            retirement: staking.retirement_receipt().cloned(),
+            emergency_removal: staking.emergency_removal_receipt().cloned(),
+            removal_after_rotation: staking.removal_after_rotation_receipt().cloned(),
             terminal: terminal.is_some(),
             context: descriptor.retirement_context(staking),
             members: descriptor

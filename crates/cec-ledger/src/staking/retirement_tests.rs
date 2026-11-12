@@ -19,7 +19,7 @@ fn initial() -> (State, Trust) {
         f.trust.clone(),
     )
 }
-fn request(state: &State, pool: Id) -> Retire {
+pub(super) fn request(state: &State, pool: Id) -> Retire {
     let r = &state
         .genesis
         .partition()

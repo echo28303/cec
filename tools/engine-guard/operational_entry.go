@@ -25,6 +25,7 @@ import (
 	"github.com/cometbft/cometbft/types"
 )
 
+const lifecycleProjectionSchema = "cec-native-authority-b01-lifecycle-v1"
 const operationalProjectionSchema = "cec-native-authority-operational-entry-v1"
 const operationalMaxHeight = 4096
 
@@ -50,28 +51,31 @@ type operationalRotation struct {
 }
 
 type operationalProjection struct {
-	Schema              string               `json:"schema"`
-	ProfileHex          string               `json:"profile_hex"`
-	ChainID             string               `json:"chain_id"`
-	ConfigHex           string               `json:"config_hex"`
-	EngineGenesisSHA256 string               `json:"engine_genesis_sha256"`
-	NetworkHex          string               `json:"network_hex"`
-	GenesisHex          string               `json:"genesis_hex"`
-	ProofHex            string               `json:"proof_hex"`
-	StateBindingHex     string               `json:"state_binding_hex"`
-	Roster              []operationalMember  `json:"roster"`
-	Height              int64                `json:"height"`
-	BlockHashHex        string               `json:"block_hash_hex"`
-	PreviousAppHashHex  string               `json:"previous_app_hash_hex"`
-	AppHashHex          string               `json:"app_hash_hex"`
-	Seconds             int64                `json:"seconds"`
-	Nanos               int32                `json:"nanos"`
-	Previous            []operationalPower   `json:"previous"`
-	Current             []operationalPower   `json:"current"`
-	Next                []operationalPower   `json:"next"`
-	NextPlusOne         []operationalPower   `json:"next_plus_one"`
-	Rotation            *operationalRotation `json:"rotation"`
-	Terminal            bool                 `json:"terminal"`
+	Schema               string               `json:"schema"`
+	ProfileHex           string               `json:"profile_hex"`
+	ChainID              string               `json:"chain_id"`
+	ConfigHex            string               `json:"config_hex"`
+	EngineGenesisSHA256  string               `json:"engine_genesis_sha256"`
+	NetworkHex           string               `json:"network_hex"`
+	GenesisHex           string               `json:"genesis_hex"`
+	ProofHex             string               `json:"proof_hex"`
+	StateBindingHex      string               `json:"state_binding_hex"`
+	Roster               []operationalMember  `json:"roster"`
+	Height               int64                `json:"height"`
+	BlockHashHex         string               `json:"block_hash_hex"`
+	PreviousAppHashHex   string               `json:"previous_app_hash_hex"`
+	AppHashHex           string               `json:"app_hash_hex"`
+	Seconds              int64                `json:"seconds"`
+	Nanos                int32                `json:"nanos"`
+	Previous             []operationalPower   `json:"previous"`
+	Current              []operationalPower   `json:"current"`
+	Next                 []operationalPower   `json:"next"`
+	NextPlusOne          []operationalPower   `json:"next_plus_one"`
+	Rotation             *operationalRotation `json:"rotation"`
+	Retirement           *operationalRotation `json:"retirement,omitempty"`
+	EmergencyRemoval     *operationalRotation `json:"emergency_removal,omitempty"`
+	RemovalAfterRotation *operationalRotation `json:"removal_after_rotation,omitempty"`
+	Terminal             bool                 `json:"terminal"`
 }
 
 func readOperationalProjection(home string) (operationalProjection, error) {
@@ -81,7 +85,7 @@ func readOperationalProjection(home string) (operationalProjection, error) {
 		return p, err
 	}
 	raw, err := readFile(filepath.Join(config, "cec-native-authority.json"), true, maxPrivateFile)
-	if err != nil || strictJSON(raw, &p) != nil || p.Schema != operationalProjectionSchema || p.ProfileHex != operationalProfile {
+	if err != nil || strictJSON(raw, &p) != nil || !((p.Schema == operationalProjectionSchema && p.ProfileHex == operationalProfile) || (p.Schema == lifecycleProjectionSchema && p.ProfileHex == lifecycleProfile)) {
 		return p, errors.New("operational projection unavailable or wrong profile")
 	}
 	// Retain explicit presence of nullable fields. This distinguishes an
@@ -90,6 +94,11 @@ func readOperationalProjection(home string) (operationalProjection, error) {
 	wantFields, _ := json.Marshal(operationalProjection{})
 	var want map[string]json.RawMessage
 	_ = json.Unmarshal(wantFields, &want)
+	if p.Schema == lifecycleProjectionSchema {
+		for _, field := range []string{"retirement", "emergency_removal", "removal_after_rotation"} {
+			want[field] = nil
+		}
+	}
 	if json.Unmarshal(raw, &fields) != nil || len(fields) != len(want) {
 		return p, errors.New("operational projection incomplete")
 	}
@@ -106,7 +115,7 @@ func readOperationalProjection(home string) (operationalProjection, error) {
 	}
 	if p.Height == 0 {
 		if p.BlockHashHex != "" || p.PreviousAppHashHex != "" || p.Seconds != 0 || p.Nanos != 0 ||
-			p.Rotation != nil || p.Terminal || len(p.Previous) != 0 || len(p.Current) != 0 {
+			p.Rotation != nil || p.Retirement != nil || p.EmergencyRemoval != nil || p.RemovalAfterRotation != nil || p.Terminal || len(p.Previous) != 0 || len(p.Current) != 0 {
 			return p, errors.New("operational genesis projection shape")
 		}
 	} else if !lowerHex(p.BlockHashHex, 32) || !lowerHex(p.PreviousAppHashHex, 32) || p.Seconds < 0 {
@@ -116,7 +125,9 @@ func readOperationalProjection(home string) (operationalProjection, error) {
 }
 
 func (p operationalProjection) matchContext(gen *types.GenesisDoc, d *dposP3DescriptorData, b binding) error {
-	if d == nil || gen == nil || d.Schema != operationalDescriptorSchema || d.Staking.Profile != operationalProfile ||
+	if d == nil || gen == nil || !operationalDescriptor(d.Schema) ||
+		((d.Schema == operationalDescriptorSchema && (p.Schema != operationalProjectionSchema || d.Staking.Profile != operationalProfile)) ||
+			(d.Schema == lifecycleDescriptorSchema && (p.Schema != lifecycleProjectionSchema || d.Staking.Profile != lifecycleProfile))) ||
 		p.ConfigHex != b.CECConfigHash || p.EngineGenesisSHA256 != b.GenesisSHA256 || p.ChainID != b.ChainID ||
 		p.ChainID != gen.ChainID || p.GenesisHex != d.Genesis || p.ProofHex != d.Profile || len(p.Roster) != len(d.Roster) {
 		return errors.New("operational projection differs from frozen context")
@@ -142,9 +153,11 @@ func (p operationalProjection) matchContext(gen *types.GenesisDoc, d *dposP3Desc
 // admissible non-genesis key. PoP authorization is separately checked in
 // the custody lane and by the Rust application.
 type operationalKeys struct {
-	original  map[string]bool
-	old, next string
-	effective int64
+	original                map[string]bool
+	old, next               string
+	effective               int64
+	removedOld, removedNext string
+	removalEffective        int64
 }
 
 func (p operationalProjection) keys() (operationalKeys, error) {
@@ -154,7 +167,7 @@ func (p operationalProjection) keys() (operationalKeys, error) {
 	}
 	r := p.Rotation
 	if r == nil {
-		return keys, nil
+		return p.lifecycleKeys(keys)
 	}
 	const bodyLen = 8 + 9*32 + 1 + 8
 	if !lowerHex(r.RequestHex, bodyLen+128) || !lowerHex(r.IDHex, 32) ||
@@ -162,6 +175,11 @@ func (p operationalProjection) keys() (operationalKeys, error) {
 		return keys, errors.New("operational rotation receipt shape")
 	}
 	raw, _ := hex.DecodeString(r.RequestHex)
+	for i := 0; i < 9; i++ {
+		if bytes.Equal(raw[8+i*32:8+(i+1)*32], make([]byte, 32)) {
+			return keys, errors.New("operational rotation zero field")
+		}
+	}
 	if string(raw[:8]) != "CECROT01" || raw[bodyLen-9] != 2 ||
 		binary.LittleEndian.Uint64(raw[bodyLen-8:bodyLen]) != 1 ||
 		hex.EncodeToString(namGenesisDigest("CEC/DPoS/rotation-request/v1", raw)) != r.IDHex {
@@ -198,7 +216,7 @@ func (p operationalProjection) keys() (operationalKeys, error) {
 	if r.EffectiveHeight != nil && (keys.effective == 0 || *r.EffectiveHeight != keys.effective || keys.effective > p.Height) {
 		return keys, errors.New("operational rotation effectiveness chronology")
 	}
-	return keys, nil
+	return p.lifecycleKeys(keys)
 }
 
 func (k operationalKeys) set(rows []operationalPower, height int64) (*types.ValidatorSet, error) {
@@ -212,6 +230,9 @@ func (k operationalKeys) set(rows []operationalPower, height int64) (*types.Vali
 		eligible := k.original[row.KeyHex]
 		if k.effective != 0 && height >= k.effective {
 			eligible = row.KeyHex == k.next || (eligible && row.KeyHex != k.old)
+		}
+		if k.removalEffective != 0 && height >= k.removalEffective && (row.KeyHex == k.removedOld || row.KeyHex == k.removedNext) {
+			eligible = false
 		}
 		if !lowerHex(row.KeyHex, 32) || row.KeyHex <= previous || !eligible || row.Power <= 0 ||
 			row.Power > types.MaxTotalVotingPower-total {
@@ -307,6 +328,9 @@ func (g *guard) installOperationalAuthority(n *node.Node, rawFloor string) error
 	a.state, a.blocks = rpc.StateStore, n.BlockStore()
 	view, err := g.readOperationalView()
 	if err != nil {
+		return err
+	}
+	if err = g.refuseExcludedLifecycleStartup(view); err != nil {
 		return err
 	}
 	if g.successor != nil {

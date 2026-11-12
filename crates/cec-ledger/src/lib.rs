@@ -994,6 +994,7 @@ fn check_evidence_verifier_binding(
 ) -> Result<()> {
     if !descriptor.dpos_s07_core()
         || descriptor.dpos_operational_entry() != verifier.operational_entry()
+        || descriptor.dpos_native_lifecycle() != verifier.native_lifecycle()
     {
         return Err(LedgerError::Profile);
     }

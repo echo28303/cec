@@ -89,6 +89,9 @@ func namGenesisDigest(domain string, parts ...[]byte) []byte {
 	return h.Sum(nil)
 }
 func genesisPopResultSchema(requestSchema string) string {
+	if requestSchema == lifecycleGenesisPopSchema {
+		return "cec-dpos-b01-native-lifecycle-genesis-pop-result-v1"
+	}
 	if requestSchema == operationalGenesisPopSchema {
 		return "cec-s08-operational-entry-genesis-pop-result-v1"
 	}
@@ -156,7 +159,7 @@ func genesisPopMessage(request genesisPopRequest, publicKey string) ([]byte, err
 	ss06 := request.Schema == "cec-swaps-s06-genesis-pop-v1"
 	s04 := request.Schema == "cec-swaps-s04-genesis-pop-v1"
 	s06 := request.Schema == "cec-dpos-s06-genesis-pop-v1"
-	s07 := request.Schema == "cec-s07-h01-genesis-pop-v1" || request.Schema == operationalGenesisPopSchema
+	s07 := request.Schema == "cec-s07-h01-genesis-pop-v1" || operationalPossession(request.Schema)
 	profileOK := request.Schema == "cec-dpos-i5-genesis-pop-v1" && r.InitialCommission == 0 && r.Commission == 0 && r.MaximumCommission == 0 && r.SelfBondMinimum <= 3_000_000_000_000 && r.Metadata == "CEC DPoS I5 isolated development"
 	if p3 || p5 || p6 || p7 || p9 || p10 || p11 || s10 || s12 || s06 || s04 || s07 || s05 || ss06 || ss08 || ss07 {
 		metadata := "CEC DPoS S05 P3 isolated development"

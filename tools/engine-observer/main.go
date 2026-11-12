@@ -44,6 +44,8 @@ const maxValidators = 1024
 const s08EmergencyRemovalProfile = "5e743d29f53ea1cb7e805221db1cd6ea27c555faefeed9811511b629c74a34ec"
 const s08RotationRemovalProfile = "f9fccc8600a9d6c7cf08527e833b385c4eaaca3e4fcdc178265473cd4ff9c4db"
 const s08OperationalEntrySchema = "cec-network-dpos-s08-operational-entry-local-v1"
+const b01NativeLifecycleSchema = "cec-network-dpos-b01-native-lifecycle-local-v1"
+const b01NativeLifecycleProfile = "91694d0e6b5a4fc1a0d616b36b705376fab7c1b0538ea5a33573bb4af9511a31"
 const s08OperationalEntryProfile = "c2e56a2695836bb25757fbcefd557ee0b62bbad1f32b9e3348054736772a911c"
 const s08RotationProfile = "3a98cf7febbcd61ba462ccab9a8bb74575dcfc0d00fad63033eca86a6e4316e8"
 const s08RetirementProfile = "0f87207ec325ca4551d2c959aa888e4374e1671ebe331e39f2d78966560a684c"
@@ -60,6 +62,7 @@ const (
 	s08RotationCapability
 	s08EmergencyRemovalCapability
 	s08OperationalEntryCapability
+	b01NativeLifecycleCapability
 )
 
 // The caller can select the closed subset lane, but only the authenticated
@@ -108,6 +111,10 @@ func (d nativeDescriptorSelection) claimsOperationalEntry() bool {
 	return d.Schema == s08OperationalEntrySchema || d.Staking.Profile == s08OperationalEntryProfile
 }
 
+func (d nativeDescriptorSelection) claimsOperationalNative() bool {
+	return d.claimsOperationalEntry() || d.Schema == b01NativeLifecycleSchema || d.Staking.Profile == b01NativeLifecycleProfile
+}
+
 func selectNativeCapability(genesis *types.GenesisDoc, keyed knownSubsetCapability) (knownSubsetCapability, error) {
 	if genesis == nil || len(genesis.Validators) != 4 {
 		return 0, errors.New("known-subset four-key genesis required")
@@ -118,12 +125,14 @@ func selectNativeCapability(genesis *types.GenesisDoc, keyed knownSubsetCapabili
 	}
 	var capability knownSubsetCapability
 	switch {
+	case keyed == b01NativeLifecycleCapability && descriptor.Schema == b01NativeLifecycleSchema && descriptor.Staking.Profile == b01NativeLifecycleProfile:
+		capability = b01NativeLifecycleCapability
 	case keyed == s08OperationalEntryCapability && descriptor.Schema == s08OperationalEntrySchema && descriptor.Staking.Profile == s08OperationalEntryProfile:
 		capability = s08OperationalEntryCapability
 	case keyed == s08RotationCapability && (descriptor.Schema == "cec-network-dpos-s08-rotation-core-v1" && descriptor.Staking.Profile == s08RotationProfile ||
 		descriptor.Schema == "cec-network-dpos-s08-rotation-removal-core-v1" && descriptor.Staking.Profile == s08RotationRemovalProfile):
 		capability = s08RotationCapability
-	case keyed != 0 || descriptor.claimsOperationalEntry():
+	case keyed != 0 || descriptor.claimsOperationalNative():
 		return 0, errors.New("keyed schema/profile mismatch")
 	case descriptor.Schema == "cec-network-dpos-s06-local-v3" && descriptor.Staking.Profile == s06KnownSubsetProfile:
 		capability = s06SubsetCapability
@@ -170,7 +179,7 @@ func (capability knownSubsetCapability) acceptsCount(count int) bool {
 	switch capability {
 	case s06SubsetCapability:
 		return count >= 3 && count <= 4
-	case s07EvidenceCapability, s08RotationCapability, s08EmergencyRemovalCapability, s08OperationalEntryCapability:
+	case s07EvidenceCapability, s08RotationCapability, s08EmergencyRemovalCapability, s08OperationalEntryCapability, b01NativeLifecycleCapability:
 		return count >= 1 && count <= 4
 	default:
 		return false
@@ -880,7 +889,7 @@ func runFromSelectedHistory(genesisFile, expectedGenesisSHA, blockDirectory stri
 		if _, err := selectNativeCapability(genesis, keyed); err != nil {
 			return err
 		}
-	} else if descriptor, err := readNativeDescriptorSelection(genesis); err == nil && descriptor.claimsOperationalEntry() {
+	} else if descriptor, err := readNativeDescriptorSelection(genesis); err == nil && descriptor.claimsOperationalNative() {
 		return errors.New("operational entry requires explicit keyed capability")
 	}
 	var keyHistory *rotationKeyHistory
@@ -1351,7 +1360,7 @@ func inspectPrefix(genesisFile, expectedSHA string, out io.Writer) error {
 	if err != nil {
 		return err
 	}
-	if descriptor, err := readNativeDescriptorSelection(genesis); err == nil && descriptor.claimsOperationalEntry() {
+	if descriptor, err := readNativeDescriptorSelection(genesis); err == nil && descriptor.claimsOperationalNative() {
 		return errors.New("operational entry requires explicit keyed capability")
 	}
 	return json.NewEncoder(out).Encode(struct {
@@ -1383,6 +1392,20 @@ func inspectFinalizedBlockOutput(genesisFile, sha, rpc, expectedHash string, hei
 }
 
 func inspectFinalizedSelected(genesisFile, sha, rpc, expectedHash string, height, seconds int64, nanos int, input io.Reader, out io.Writer, subset, evidenceOnly, operational bool) error {
+	var keyed knownSubsetCapability
+	if operational {
+		keyed = s08OperationalEntryCapability
+	}
+	return inspectFinalizedCapability(genesisFile, sha, rpc, expectedHash, height, seconds, nanos, input, out, subset, evidenceOnly, keyed)
+}
+
+// Live operational capabilities share the exact verifier but retain independent
+// descriptor/profile selectors. Offline lifecycle descriptors never enter here.
+func inspectFinalizedCapability(genesisFile, sha, rpc, expectedHash string, height, seconds int64, nanos int, input io.Reader, out io.Writer, subset, evidenceOnly bool, keyed knownSubsetCapability) error {
+	operational := keyed == s08OperationalEntryCapability || keyed == b01NativeLifecycleCapability
+	if keyed != 0 && !operational {
+		return errors.New("unsupported live keyed capability")
+	}
 	raw, err := readBounded(genesisFile)
 	if err != nil || digest(raw) != sha {
 		return errors.New("engine genesis digest mismatch")
@@ -1401,12 +1424,12 @@ func inspectFinalizedSelected(genesisFile, sha, rpc, expectedHash string, height
 		if subset {
 			return errors.New("crossed live authority modes")
 		}
-		if _, err := selectNativeCapability(genesis, s08OperationalEntryCapability); err != nil {
+		if _, err := selectNativeCapability(genesis, keyed); err != nil {
 			return err
 		}
 	} else if descriptorErr == nil {
 		switch {
-		case descriptor.claimsOperationalEntry():
+		case descriptor.claimsOperationalNative():
 			return errors.New("operational entry requires explicit keyed capability")
 		case descriptor.Schema == "cec-network-dpos-s08-rotation-core-v1" ||
 			descriptor.Schema == "cec-network-dpos-s08-rotation-removal-core-v1":
@@ -1718,6 +1741,7 @@ func observerCommand(arguments []string, input io.Reader, output io.Writer) erro
 	nanos := flags.Int("time-nanos", 0, "ABCI finalized nanos")
 	inspect := flags.Bool("inspect-genesis", false, "emit hash-checked native InitChain protobuf only")
 	rotation := flags.Bool("cec-dpos-s08-rotation", false, "reviewed finite offline S08 key-rotation capability")
+	lifecycle := flags.Bool("cec-dpos-b01-native-lifecycle", false, "reviewed closed B01 native lifecycle live and retained replay capability")
 	operational := flags.Bool("cec-dpos-s08-operational-entry", false, "reviewed keyed S08-P6 live and retained replay capability")
 	subset := flags.Bool("s06-known-subset", false, "reviewed S06 original-key subset verifier capability")
 	verifyEvidence := flags.Bool("verify-evidence", false, "verify complete retained signed public evidence closure from genesis")
@@ -1726,7 +1750,12 @@ func observerCommand(arguments []string, input io.Reader, output io.Writer) erro
 		return errors.New("invalid observer arguments")
 	}
 	var keyed knownSubsetCapability
-	if *operational {
+	if *lifecycle {
+		if *operational || *rotation || *subset {
+			return errors.New("crossed native capabilities")
+		}
+		keyed = b01NativeLifecycleCapability
+	} else if *operational {
 		if *rotation || *subset {
 			return errors.New("crossed native capabilities")
 		}
@@ -1737,6 +1766,7 @@ func observerCommand(arguments []string, input io.Reader, output io.Writer) erro
 		}
 		keyed = s08RotationCapability
 	}
+	operationalNative := *operational || *lifecycle
 	if keyed != 0 {
 		raw, err := readBounded(*genesis)
 		if err != nil || digest(raw) != *genesisSHA {
@@ -1754,7 +1784,7 @@ func observerCommand(arguments []string, input io.Reader, output io.Writer) erro
 		if *verifyEvidence || *inspect || *inspectPrefixOnly || *finalized || *suffix || *streamV2 || *blocks != "" {
 			return errors.New("invalid live evidence verification mode")
 		}
-		return inspectFinalizedSelected(*genesis, *genesisSHA, *rpc, *blockHash, *height, *seconds, *nanos, input, output, !*operational, true, *operational)
+		return inspectFinalizedCapability(*genesis, *genesisSHA, *rpc, *blockHash, *height, *seconds, *nanos, input, output, !operationalNative, true, keyed)
 	}
 	if *verifyEvidence {
 		if *inspect || *inspectPrefixOnly || *finalized || *suffix || *streamV2 || *rpc != "" || *blockHash != "" || *seconds != 0 || *nanos != 0 {
@@ -1797,7 +1827,7 @@ func observerCommand(arguments []string, input io.Reader, output io.Writer) erro
 		if *inspect || *inspectPrefixOnly || *suffix || *streamV2 || *blocks != "" {
 			return errors.New("invalid finalized inspection mode")
 		}
-		return inspectFinalizedSelected(*genesis, *genesisSHA, *rpc, *blockHash, *height, *seconds, *nanos, input, output, *subset, false, *operational)
+		return inspectFinalizedCapability(*genesis, *genesisSHA, *rpc, *blockHash, *height, *seconds, *nanos, input, output, *subset, false, keyed)
 	}
 	suppliedFinalizedArgument := false
 	flags.Visit(func(f *flag.Flag) {

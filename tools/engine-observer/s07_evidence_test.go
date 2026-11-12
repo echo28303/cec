@@ -52,6 +52,18 @@ type s07BlockRequest struct {
 	RetainedEvidence   string              `json:"retained_evidence_hash_hex,omitempty"`
 }
 
+// Test-only generation selects the same exact B01 descriptor/capability as the
+// production observer. Historical rotation keeps its independent selector.
+func s07FixtureKeyedCapability(genesis *types.GenesisDoc) knownSubsetCapability {
+	if _, err := selectNativeCapability(genesis, b01NativeLifecycleCapability); err == nil {
+		return b01NativeLifecycleCapability
+	}
+	if checkRotationGenesis(genesis) == nil {
+		return s08RotationCapability
+	}
+	return 0
+}
+
 func s07RosterAt(f *s03Fixture, height int64) (*types.ValidatorSet, error) {
 	at := height
 	if height == f.height+1 {
@@ -65,7 +77,7 @@ func s07RosterAt(f *s03Fixture, height int64) (*types.ValidatorSet, error) {
 	if at != height {
 		hash = block.Block.NextValidatorsHash
 	}
-	if checkRotationGenesis(f.genesis) == nil {
+	if s07FixtureKeyedCapability(f.genesis) != 0 {
 		set, _, err := loadRotationValidators(filepath.Join(f.root, "blocks"), height, hash, nil)
 		return set, err
 	}
@@ -261,7 +273,7 @@ func s07MaterializeEvidence(f *s03Fixture, raw []byte) (interface{}, error) {
 	}
 	history := newEvidenceHistory(true)
 	subset := checkKnownSubsetGenesis(f.genesis) == nil
-	if err := runFromModeHistory(filepath.Join(f.root, "engine-genesis.json"), f.genesisSHA, filepath.Join(f.root, "blocks"), f.height, nil, io.Discard, subset, history); err != nil {
+	if err := runFromSelectedHistory(filepath.Join(f.root, "engine-genesis.json"), f.genesisSHA, filepath.Join(f.root, "blocks"), f.height, nil, io.Discard, subset, s07FixtureKeyedCapability(f.genesis), history); err != nil {
 		return nil, err
 	}
 	ref, ok := history.entries[request.Reference]
@@ -381,7 +393,8 @@ func s07Block(f *s03Fixture, raw []byte) (interface{}, error) {
 	if err != nil || f.height == 0 && !bytes.Equal(appHash, f.genesis.AppHash) {
 		return nil, errors.New("S07_HEADER_APP_HASH")
 	}
-	rotation := checkRotationGenesis(f.genesis) == nil
+	keyed := s07FixtureKeyedCapability(f.genesis)
+	rotation := keyed != 0
 	current := f.roster
 	if rotation {
 		if request.Current != nil || request.Next != nil || request.CurrentKeyed == nil || request.NextKeyed == nil || request.PreviousKeyed == nil {
@@ -534,7 +547,7 @@ func s07Block(f *s03Fixture, raw []byte) (interface{}, error) {
 	}
 	f.height, f.previousID, f.previousCommit, f.previousResults, f.roster = request.Height, id, commit, types.NewResults(results).Hash(), next
 	history := newEvidenceHistory(true)
-	if err := runFromCapabilityHistory(filepath.Join(f.root, "engine-genesis.json"), f.genesisSHA, filepath.Join(f.root, "blocks"), f.height, nil, io.Discard, checkKnownSubsetGenesis(f.genesis) == nil, rotation, history); err != nil {
+	if err := runFromSelectedHistory(filepath.Join(f.root, "engine-genesis.json"), f.genesisSHA, filepath.Join(f.root, "blocks"), f.height, nil, io.Discard, checkKnownSubsetGenesis(f.genesis) == nil, keyed, history); err != nil {
 		return nil, err
 	}
 	return map[string]interface{}{"op": "block", "height": f.height, "block_hash_hex": hex.EncodeToString(id.Hash), "time_seconds": block.Time.Unix(), "time_nanos": block.Time.Nanosecond(), "evidence_hash_hex": digest(block.EvidenceHash), "native_evidence": history.lastRows, "native_age_context": s07NativeAgeContext(f, history)}, nil
@@ -553,7 +566,7 @@ func s07Finish(t *testing.T, f *s03Fixture, raw []byte) (interface{}, error) {
 	genesis, blocks := filepath.Join(f.root, "engine-genesis.json"), filepath.Join(f.root, "blocks")
 	var full, suffix bytes.Buffer
 	replay := func(prefix *nativePrefix, out io.Writer) error {
-		return runFromCapabilityHistory(genesis, f.genesisSHA, blocks, f.height, prefix, out, subset, checkRotationGenesis(f.genesis) == nil, newEvidenceHistory(prefix == nil))
+		return runFromSelectedHistory(genesis, f.genesisSHA, blocks, f.height, prefix, out, subset, s07FixtureKeyedCapability(f.genesis), newEvidenceHistory(prefix == nil))
 	}
 	if err := replay(nil, &full); err != nil {
 		return nil, fmt.Errorf("S07_NATIVE_FULL_VERIFICATION height=%d subset=%t: %w", f.height, subset, err)
@@ -1870,7 +1883,7 @@ func s08FixtureInit(f *s03Fixture, raw []byte) (interface{}, error) {
 	if err != nil {
 		return nil, err
 	}
-	if checkRotationGenesis(f.genesis) != nil {
+	if s07FixtureKeyedCapability(f.genesis) == 0 {
 		return nil, errors.New("S08_SUCCESSOR_REQUIRES_ROTATION_PROFILE")
 	}
 	address := string(key.PubKey().Address())

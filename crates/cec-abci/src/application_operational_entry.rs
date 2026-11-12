@@ -3,7 +3,7 @@
 use super::ApplicationGenesis;
 use cec_core::wire::Reader;
 use cec_ledger::staking::Power;
-use cec_nam::dpos::admin::{ROTATION_BYTES, Rotate};
+use cec_nam::dpos::admin::{EmergencyRemove, ROTATION_BYTES, RemoveAfterRotation, Retire, Rotate};
 use cec_store::{NativeAuthorityProjection, StoreError};
 use serde_json::{Value, json};
 use std::{
@@ -23,13 +23,25 @@ static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 /// Framing is only a type gate. The common evaluator checks the signed request.
 pub(super) fn framed_rotation(bytes: &[u8]) -> bool {
+    framed_control(bytes, false)
+}
+
+pub(super) fn framed_control(bytes: &[u8], lifecycle: bool) -> bool {
     let Ok(mut reader) = Reader::new(bytes, ROTATION_BYTES + 4) else {
         return false;
     };
-    reader
-        .bytes(ROTATION_BYTES)
-        .is_ok_and(|body| body.len() == ROTATION_BYTES && Rotate::is_request(body))
-        && reader.finish().is_ok()
+    reader.bytes(ROTATION_BYTES).is_ok_and(|body| {
+        if !lifecycle {
+            return body.len() == ROTATION_BYTES && Rotate::is_request(body);
+        }
+        (Rotate::is_request(body) && Rotate::decode(body).is_ok())
+            || (lifecycle
+                && ((Retire::is_request(body) && Retire::decode(body).is_ok())
+                    || (EmergencyRemove::is_request(body)
+                        && EmergencyRemove::decode(body).is_ok())
+                    || (RemoveAfterRotation::is_request(body)
+                        && RemoveAfterRotation::decode(body).is_ok())))
+    }) && reader.finish().is_ok()
 }
 
 fn powers(rows: &[Power]) -> Vec<Value> {
@@ -77,7 +89,7 @@ fn encode_projection(
             })
         })
         .collect::<Vec<_>>();
-    serde_json::to_vec(&json!({
+    let mut projection = json!({
         "schema":"cec-native-authority-operational-entry-v1",
         "profile_hex":hex::encode(staking.config().local_profile),
         "chain_id":genesis.ledger().chain_id(),
@@ -100,8 +112,30 @@ fn encode_projection(
         "next_plus_one":powers(&p.next_plus_one),
         "rotation":rotation,
         "terminal":p.terminal,
-    }))
-    .map_err(|_| StoreError::Integrity)
+    });
+    if staking.config().native_lifecycle() {
+        macro_rules! receipt {
+            ($value:expr) => {
+                if let Some(r) = $value {
+                    json!({
+                        "request_hex": hex::encode(r.request.encode().map_err(|_| StoreError::Integrity)?),
+                        "id_hex": hex::encode(r.request.identity().map_err(|_| StoreError::Integrity)?),
+                        "accepted_height": r.accepted_height,
+                        "accepted_operation": r.accepted_operation,
+                        "emitted_height": r.emitted_height,
+                        "effective_height": r.effective_height,
+                    })
+                } else {
+                    Value::Null
+                }
+            };
+        }
+        projection["schema"] = json!("cec-native-authority-b01-lifecycle-v1");
+        projection["retirement"] = receipt!(&p.retirement);
+        projection["emergency_removal"] = receipt!(&p.emergency_removal);
+        projection["removal_after_rotation"] = receipt!(&p.removal_after_rotation);
+    }
+    serde_json::to_vec(&projection).map_err(|_| StoreError::Integrity)
 }
 
 fn owner() -> u32 {

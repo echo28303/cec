@@ -98,6 +98,8 @@ impl State {
             };
         }
         if self.retirement.is_some()
+            || self.emergency_removal.is_some()
+            || self.removal_after_rotation.is_some()
             || self.current.len() != 4
             || self.pools.len() != 4
             || !self

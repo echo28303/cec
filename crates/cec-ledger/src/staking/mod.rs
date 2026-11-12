@@ -9,6 +9,7 @@ mod horizon;
 mod monetary;
 mod monetary_capacity;
 mod monetary_state;
+mod native_lifecycle;
 mod participation;
 mod pr01;
 mod redelegation;
@@ -40,6 +41,7 @@ pub use evidence::{
     s07_profile,
 };
 pub use monetary_state::MonetaryAssessment;
+pub use native_lifecycle::native_lifecycle_profile;
 pub use participation::{ParticipationSlot, ParticipationWindow};
 pub use redelegation::{MoveActivation, MoveQuote, MoveRefusal, MoveResult};
 pub use registry::{AuthoritySnapshot, Power};
@@ -85,25 +87,31 @@ impl Config {
         pr01_h_profile(self.local_profile)
     }
     pub fn emergency_removal(self) -> bool {
-        self.local_profile == emergency_removal_profile()
+        self.local_profile == emergency_removal_profile() || self.native_lifecycle()
     }
     pub fn rotation(self) -> bool {
         self.local_profile == rotation_profile()
     }
     pub fn rotation_removal(self) -> bool {
-        self.local_profile == rotation_removal_profile()
+        self.local_profile == rotation_removal_profile() || self.native_lifecycle()
     }
     pub fn operational_entry(self) -> bool {
         self.local_profile == operational_entry_profile()
     }
+    pub fn native_lifecycle(self) -> bool {
+        self.local_profile == native_lifecycle_profile()
+    }
+    pub fn operational_native(self) -> bool {
+        self.operational_entry() || self.native_lifecycle()
+    }
     pub fn rotation_history(self) -> bool {
-        self.rotation() || self.rotation_removal() || self.operational_entry()
+        self.rotation() || self.rotation_removal() || self.operational_native()
     }
     pub(crate) fn removal_history(self) -> bool {
         self.emergency_removal() || self.rotation_removal()
     }
     pub fn retirement(self) -> bool {
-        self.local_profile == s08_profile()
+        self.local_profile == s08_profile() || self.native_lifecycle()
     }
     /// Epoch cadence is authenticated by the selected local profile identity.
     /// Selected fast profiles use five blocks; others retain 240 blocks.

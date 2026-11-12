@@ -97,6 +97,7 @@ enum ObserverProfile {
     S08EmergencyRemoval,
     S08RotationRemoval,
     S08OperationalEntry,
+    B01NativeLifecycle,
     SwapsS04,
     SwapsS08,
     SwapsS07,
@@ -1361,6 +1362,61 @@ impl ApplicationGenesis {
         )
     }
 
+    pub fn load_native_lifecycle(
+        helper: &Path,
+        engine_genesis: &Path,
+        rpc: &str,
+        expected_engine_sha256: Id,
+        expected_config_hash: Id,
+        artifacts: Arc<Artifacts>,
+        trusted: &InitializationTrust,
+    ) -> Result<Self, BootstrapError> {
+        let mut genesis = Self::load_nam_with_observer(
+            helper,
+            engine_genesis,
+            expected_engine_sha256,
+            expected_config_hash,
+            artifacts,
+            trusted,
+            Arc::new(AtomicBool::new(false)),
+            Instant::now() + crate::native::DEFAULT_NATIVE_WAIT,
+            ObserverProfile::B01NativeLifecycle,
+        )?;
+        let verifier = cec_ledger::evidence_verifier::EvidenceVerifier::from_pinned_rpc(
+            genesis
+                .native_executable()
+                .ok_or(BootstrapError::Contract)?,
+            engine_genesis,
+            rpc,
+            expected_engine_sha256,
+        )?;
+        genesis.ledger.bind_evidence_verifier(Arc::new(verifier))?;
+        Ok(genesis)
+    }
+
+    /// The B01 public observer accepts history only through its exact keyed pin.
+    /// It cannot construct the live ABCI application.
+    pub fn load_native_lifecycle_component(
+        helper: &Path,
+        engine_genesis: &Path,
+        blocks_directory: &Path,
+        expected_engine_sha256: Id,
+        expected_config_hash: Id,
+        artifacts: Arc<Artifacts>,
+        trusted: &InitializationTrust,
+    ) -> Result<Self, BootstrapError> {
+        Self::load_evidence_component(
+            helper,
+            engine_genesis,
+            blocks_directory,
+            expected_engine_sha256,
+            expected_config_hash,
+            artifacts,
+            trusted,
+            ObserverProfile::B01NativeLifecycle,
+        )
+    }
+
     fn load_evidence_component(
         helper: &Path,
         engine_genesis: &Path,
@@ -1559,6 +1615,9 @@ impl ApplicationGenesis {
                     deadline,
                 )?
             }
+            ObserverProfile::B01NativeLifecycle => {
+                NativeExecutable::pin_native_lifecycle_controlled(helper, cancel.clone(), deadline)?
+            }
             ObserverProfile::S08EmergencyRemoval => {
                 NativeExecutable::pin_emergency_removal_controlled(
                     helper,
@@ -1619,12 +1678,13 @@ impl ApplicationGenesis {
                     | ObserverProfile::S08EmergencyRemoval
                     | ObserverProfile::S08RotationRemoval
                     | ObserverProfile::S08OperationalEntry
+                    | ObserverProfile::B01NativeLifecycle
             ) != ledger.descriptor().dpos_s07_core()
             || matches!(observer, ObserverProfile::S08)
                 != ledger
                     .descriptor()
                     .staking_config()
-                    .is_some_and(|c| c.retirement())
+                    .is_some_and(|c| c.retirement() && !c.native_lifecycle())
         {
             return Err(BootstrapError::Contract);
         }
@@ -1640,7 +1700,7 @@ impl ApplicationGenesis {
             != ledger
                 .descriptor()
                 .staking_config()
-                .is_some_and(|c| c.emergency_removal())
+                .is_some_and(|c| c.emergency_removal() && !c.native_lifecycle())
         {
             return Err(BootstrapError::Contract);
         }
@@ -1648,12 +1708,17 @@ impl ApplicationGenesis {
             != ledger
                 .descriptor()
                 .staking_config()
-                .is_some_and(|c| c.rotation_removal())
+                .is_some_and(|c| c.rotation_removal() && !c.native_lifecycle())
         {
             return Err(BootstrapError::Contract);
         }
         if matches!(observer, ObserverProfile::S08OperationalEntry)
             != ledger.descriptor().dpos_operational_entry()
+        {
+            return Err(BootstrapError::Contract);
+        }
+        if matches!(observer, ObserverProfile::B01NativeLifecycle)
+            != ledger.descriptor().dpos_native_lifecycle()
         {
             return Err(BootstrapError::Contract);
         }
@@ -1791,6 +1856,17 @@ impl ApplicationGenesis {
         }
     }
 
+    /// Pinned genesis time is the advisory lower bound before the first block.
+    pub(crate) fn initial_time(&self) -> Option<cec_core::block_context::ConsensusTime> {
+        let time = self.expected.time.as_ref()?;
+        cec_core::block_context::ConsensusTime {
+            seconds: time.seconds,
+            nanos: u32::try_from(time.nanos).ok()?,
+        }
+        .validate()
+        .ok()
+    }
+
     pub fn validate_request(&self, incoming: &RequestInitChain) -> Result<(), BootstrapError> {
         if incoming.chain_id != self.expected.chain_id
             || incoming.initial_height != 1
@@ -1852,7 +1928,9 @@ impl ApplicationGenesis {
             Some(executable)
                 if (executable.rotation()
                     || (executable.operational_entry()
-                        && self.ledger.descriptor().dpos_operational_entry()))
+                        && self.ledger.descriptor().dpos_operational_entry())
+                    || (executable.native_lifecycle()
+                        && self.ledger.descriptor().dpos_native_lifecycle()))
                     && self
                         .ledger
                         .descriptor()

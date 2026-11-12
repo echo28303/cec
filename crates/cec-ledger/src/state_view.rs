@@ -427,6 +427,14 @@ impl<'a, V: StateView> Evaluator<'a, V> {
         {
             return Err(LedgerError::UnsupportedKind);
         }
+        if self.descriptor.dpos_native_lifecycle()
+            && !(cec_nam::dpos::admin::Retire::is_request(body)
+                || cec_nam::dpos::admin::EmergencyRemove::is_request(body)
+                || cec_nam::dpos::admin::RemoveAfterRotation::is_request(body)
+                || cec_nam::dpos::admin::Rotate::is_request(body))
+        {
+            return Err(LedgerError::UnsupportedKind);
+        }
         if cec_nam::dpos::admin::Retire::is_request(body) {
             let request = cec_nam::dpos::admin::Retire::decode(body).map_err(LedgerError::Nam)?;
             let state = self.view.staking().ok_or(LedgerError::UnsupportedKind)?;
@@ -520,6 +528,7 @@ impl<'a, V: StateView> Evaluator<'a, V> {
     pub(crate) fn preflight(&self, height: u64, entries: &[Vec<u8>]) -> Result<StateSummary> {
         if (self.descriptor.dpos_reward_only() && !entries.is_empty())
             || (self.descriptor.dpos_operational_entry() && entries.len() > 1)
+            || (self.descriptor.dpos_native_lifecycle() && entries.len() > 2)
         {
             return Err(LedgerError::UnsupportedKind);
         }

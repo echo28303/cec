@@ -512,7 +512,7 @@ func runGuardedNativeWithControl(options launchOptions) (result error) {
 	provider := &guardedProvider{options: options}
 	native, err := provider.provide(configuration, logger)
 	if err != nil {
-		return errors.New("guarded native provider failed")
+		return nativeProviderFailure(err)
 	}
 	// Before Start there is no native consensus signer loop. A pending stop
 	// exits the process without trying to reset or Stop an unstarted service.

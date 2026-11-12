@@ -10,7 +10,8 @@ same original-key subset protocol and a fresh matched lock.
 S08 composition uses --isolated --s08-rotation-removal --candidate-lock with
 the existing keyed rotation protocol and a fresh matched lock.
 S08 operational entry uses --isolated --s08-operational-entry --candidate-lock
-for the keyed live and retained replay capability.
+for the keyed live and retained replay capability. B01 uses
+--isolated --b01-native-lifecycle --candidate-lock for its exact closed lifecycle capability.
 These selections leave the original lock and executable untouched for review.
 """
 import argparse
@@ -55,6 +56,8 @@ def main():
                         help='build the closed offline S08 composed rotation/removal verifier')
     parser.add_argument('--s08-operational-entry', action='store_true',
                         help='build the closed S08-P6 keyed live and retained verifier')
+    parser.add_argument('--b01-native-lifecycle', action='store_true',
+                        help='build the closed B01 keyed native lifecycle live and retained verifier')
     parser.add_argument('--candidate-lock', type=Path,
                         help='write a new private candidate lock; never replace the original public lock')
     args = parser.parse_args()
@@ -62,7 +65,7 @@ def main():
     capabilities = (
         args.s06_known_subset, args.swaps_s04_fixed_four, args.s07_evidence,
         args.s08_rotation, args.s08_emergency_removal, args.s08_rotation_removal,
-        args.s08_operational_entry,
+        args.s08_operational_entry, args.b01_native_lifecycle,
     )
     if any(capabilities) or args.candidate_lock is not None:
         if (sum(capabilities) != 1
@@ -90,17 +93,19 @@ def main():
     source = support / 'upstream/cometbft-v0.38.26-cec-reference'
     source_files = [ROOT / 'tools/engine-observer' / name for name in [
         'main.go', 'main_test.go', 'llwr_suffix_test.go', 'llwr_history_fixture_test.go', 'llwr_competing_prefix_test.go', 'consensus_time_test.go']]
-    if args.s07_evidence or args.s08_rotation or args.s08_emergency_removal or args.s08_rotation_removal or args.s08_operational_entry:
+    if args.s07_evidence or args.s08_rotation or args.s08_emergency_removal or args.s08_rotation_removal or args.s08_operational_entry or args.b01_native_lifecycle:
         source_files += [ROOT / 'tools/engine-observer' / name for name in
                          ['swaps_fixture_test.go', 's07_evidence_test.go', 's07_native_test.go', 's07_terminal_native_test.go']]
-    if args.s08_rotation or args.s08_rotation_removal or args.s08_operational_entry:
+    if args.s08_rotation or args.s08_rotation_removal or args.s08_operational_entry or args.b01_native_lifecycle:
         source_files.append(ROOT / 'tools/engine-observer/s08_rotation_test.go')
-    if args.s08_emergency_removal:
+    if args.s08_emergency_removal or args.b01_native_lifecycle:
         source_files.append(ROOT / 'tools/engine-observer/s08_emergency_removal_test.go')
     if args.s08_rotation_removal:
         source_files.append(ROOT / 'tools/engine-observer/s08_rotation_removal_test.go')
-    if args.s08_operational_entry:
+    if args.s08_operational_entry or args.b01_native_lifecycle:
         source_files.append(ROOT / 'tools/engine-observer/s08_operational_entry_test.go')
+    if args.b01_native_lifecycle:
+        source_files.append(ROOT / 'tools/engine-observer/b01_native_lifecycle_test.go')
     source_hashes = {str(path.relative_to(ROOT)): sha(path) for path in source_files}
     # The signed 8192 fixture test explicitly skips without its exact compiled
     # fixture driver. That qualification runs separately with recorded pins.
@@ -156,7 +161,7 @@ def main():
     run('native-tests', [str(go), 'test', '-v', '-p', '2', '-mod=readonly', '-count=1', '-timeout=60s', '-run', args.test_filter,
                          *map(str, source_files)])
     run('native-build', [str(go), 'build', '-p', '2', '-trimpath', '-mod=readonly', '-o', str(output), str(source_files[0])])
-    if args.s07_evidence or args.s08_rotation or args.s08_emergency_removal or args.s08_rotation_removal:
+    if args.s07_evidence or args.s08_rotation or args.s08_emergency_removal or args.s08_rotation_removal or args.b01_native_lifecycle:
         run('fixture-build', [str(go), 'test', '-c', '-p', '2', '-trimpath', '-mod=readonly',
                               '-o', str(evidence / 's07-fixture'), *map(str, source_files)])
     if source_hashes != {str(path.relative_to(ROOT)): sha(path) for path in source_files}:
@@ -172,7 +177,8 @@ def main():
     lock_path = original_lock_path
     if candidate_lock is not None:
         lock.update(original_observer_binary_sha256=original_lock['binary_sha256'],
-                    capability=('cec-dpos-s08-operational-entry-v1' if args.s08_operational_entry else
+                    capability=('cec-dpos-b01-native-lifecycle-v1' if args.b01_native_lifecycle else
+                                'cec-dpos-s08-operational-entry-v1' if args.s08_operational_entry else
                                 'cec-dpos-s08-rotation-v1' if args.s08_rotation or args.s08_rotation_removal else
                                 'cec-dpos-s07-evidence-v1' if args.s07_evidence or args.s08_emergency_removal else
                                 'cec-swaps-s04-fixed-four-v1' if args.swaps_s04_fixed_four else

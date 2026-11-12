@@ -62,23 +62,59 @@ impl Ledger {
         if !self.descriptor().dpos_operational_entry() {
             return Err(LedgerError::UnsupportedKind);
         }
+        self.validate_operational_native_controls(crypto, block, &[raw.to_vec()])
+    }
+
+    /// Advisory closed-control fold. Authentication uses the common entry
+    /// checker; canonical eligibility/order uses the same reducers as finalization.
+    /// It returns no native evidence, checkpoint or signing authority.
+    pub fn validate_operational_native_controls(
+        &self,
+        crypto: &NativeCrypto,
+        block: BlockContext,
+        entries: &[Vec<u8>],
+    ) -> Result<()> {
+        if !self.descriptor().dpos_operational_native() {
+            return Err(LedgerError::UnsupportedKind);
+        }
         let mut view = state_view::MemoryView { ledger: self };
         let mut evaluator =
             state_view::Evaluator::new(&mut view, self.descriptor(), self.context())
                 .with_block_context(block);
-        let checked = evaluator.validate_checkpoint_entry(crypto, raw)?;
-        let Some(state_view::CheckedAdmin::Rotate(rotation)) = checked.admin else {
-            return Err(LedgerError::UnsupportedKind);
-        };
-        evaluator.preflight(block.height, &[raw.to_vec()])?;
+        evaluator.preflight(block.height, entries)?;
         let mut staking = self
             .staking()
             .cloned()
             .ok_or(LedgerError::UnsupportedKind)?;
         staking
             .begin_commission_proposal(block.height)
-            .and_then(|()| staking.accept_rotation(&rotation, 0))
-            .map_err(LedgerError::Staking)
+            .map_err(LedgerError::Staking)?;
+        let mut previous = None;
+        for (operation, raw) in entries.iter().enumerate() {
+            let checked = evaluator.validate_checkpoint_entry(crypto, raw)?;
+            let id = checked.entry_id();
+            if previous.is_some_and(|previous| previous >= id) {
+                return Err(LedgerError::Order);
+            }
+            previous = Some(id);
+            let operation = u32::try_from(operation).map_err(|_| LedgerError::Arithmetic)?;
+            match checked.admin.ok_or(LedgerError::UnsupportedKind)? {
+                state_view::CheckedAdmin::Retire(request) => {
+                    staking.accept_retirement(&request, operation)
+                }
+                state_view::CheckedAdmin::Rotate(request) => {
+                    staking.accept_rotation(&request, operation)
+                }
+                state_view::CheckedAdmin::EmergencyRemove(request) => {
+                    staking.accept_emergency_removal(&request, operation)
+                }
+                state_view::CheckedAdmin::RemoveAfterRotation(request) => {
+                    staking.accept_remove_after_rotation(&request, operation)
+                }
+            }
+            .map_err(LedgerError::Staking)?;
+        }
+        Ok(())
     }
     pub fn validate_checkpoint_candidates_with_context(
         &self,

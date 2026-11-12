@@ -874,8 +874,9 @@ pub(crate) fn inspect_finalized_native(
             context.height.checked_sub(1).ok_or(ReplayError::Evidence)?,
         )?
     };
-    let input = if staking.config().operational_entry() {
-        if !helper.operational_entry()
+    let input = if staking.config().operational_native() {
+        if !((helper.operational_entry() && staking.config().operational_entry())
+            || (helper.native_lifecycle() && staking.config().native_lifecycle()))
             || genesis.native_power_mode() != NativePowerMode::S08Rotation
         {
             return Err(ReplayError::Evidence);

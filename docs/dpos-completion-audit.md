@@ -265,6 +265,11 @@ mapped exactly once in coverage.
 
 ## Dependency-ordered remaining outcomes
 
+2026-11-11 B01 progress: [native lifecycle implementation and partial result](dpos-b01-native-lifecycle.md).
+B01 remains BLOCKED at explicit native excluded-signer refusal observation; the
+original 10 backend + 4 additional testnet outcomes remain outstanding. Original
+A01 coverage, historical findings, decisions and gates below are unchanged.
+
 These are outcomes including implementation, focused checks, documentation and
 scoped publication. Interface owners are code/workstream boundaries; **accountable
 engineers are unassigned**. A01 does not appoint an engineer, spend a campaign

@@ -166,7 +166,7 @@ func validatedGenesis(home string, id identity, opts launchOptions) (*types.Gene
 		return nil, b, p3err
 	}
 	p3 := descriptor != nil
-	operational := p3 && descriptor.Schema == operationalDescriptorSchema
+	operational := p3 && operationalDescriptor(descriptor.Schema)
 	power := gen.Validators[0].Power
 	total := int64(0)
 	if !p3 && (power < 1 || power > types.MaxTotalVotingPower/int64(len(gen.Validators))) {

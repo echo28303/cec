@@ -27,11 +27,11 @@ SUPPORT = _default_support()
 SOURCE_FILES = ["files.go", "journal.go", "guard.go", "provider.go", "main.go", "genesis_pop.go",
                 "sync_protocol.go", "sync_control.go", "sync_socket.go",
                 "sync_lifecycle.go", "sync_native.go", "native_storage.go", "native_storage_protocol.go", "dpos_p3.go", "terminal.go",
-                "operational_entry.go", "rotation_custody.go"]
+                "operational_entry.go", "lifecycle_entry.go", "rotation_custody.go"]
 TEST_FILES = ["guard_test.go", "genesis_pop_test.go", "sync_protocol_test.go", "sync_control_test.go",
               "sync_socket_test.go", "sync_lifecycle_test.go", "sync_native_test.go", "native_storage_test.go",
               "sync_native_logging_test.go", "dpos_p3_test.go", "terminal_test.go",
-              "operational_entry_test.go", "rotation_custody_test.go"]
+              "operational_entry_test.go", "lifecycle_entry_test.go", "rotation_custody_test.go"]
 
 
 def sha(path: Path) -> str:
@@ -57,6 +57,8 @@ def main() -> None:
     parser.add_argument("--isolated", action="store_true",
                         help="retain build evidence locally without support writes")
     parser.add_argument("--test-filter", default=".", help="focused Go test selection")
+    parser.add_argument("--b01-native-lifecycle", action="store_true",
+                        help="include the finite B01 stopped-history test adapter")
     args = parser.parse_args()
     if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,63}", args.name) or not 30 <= args.timeout_seconds <= 600:
         raise ValueError("invalid bounded build name/timeout")
@@ -106,16 +108,27 @@ def main() -> None:
                 "created_utc": datetime.now(timezone.utc).isoformat(), "run": str(run),
                 "upstream_commit": head, "original_engine_lock_sha256": sha(lock_path)}
     write_json(run / "RUN-SENTINEL.json", sentinel)
+    test_files = list(TEST_FILES)
+    test_helpers = {}
+    if args.b01_native_lifecycle:
+        test_files += ["s11_stopped_history_capture_test.go", "b01_stopped_history_capture_test.go"]
+        test_helpers = {"capture_reader_test.go": ROOT / "tools/stopped-native-history/reader.go",
+                        "capture_encoding_test.go": ROOT / "tools/stopped-native-history/encoding.go"}
     hashes = {}
-    for filename in SOURCE_FILES + TEST_FILES:
-        origin = ROOT / "tools/engine-guard" / filename
+    helper_hashes = {}
+    for filename in SOURCE_FILES + test_files + list(test_helpers):
+        origin = test_helpers.get(filename, ROOT / "tools/engine-guard" / filename)
         destination = run / "src" / filename
         shutil.copyfile(origin, destination)
         destination.chmod(0o400)
-        hashes[filename] = sha(destination)
-        if hashes[filename] != sha(origin):
+        actual = sha(destination)
+        if filename in test_helpers:
+            helper_hashes[str(origin.relative_to(ROOT))] = actual
+        else:
+            hashes[filename] = actual
+        if actual != sha(origin):
             raise RuntimeError("guard source changed while freezing")
-    write_json(evidence / "source-freeze.json", {**sentinel, "sources": hashes,
+    write_json(evidence / "source-freeze.json", {**sentinel, "sources": hashes, "test_helpers": helper_hashes,
                "upstream_dirty": status, "go_executable_sha256": sha(go),
                "source_review_boundary": "separate candidate, original native logic unchanged"})
     environment.update(TMPDIR=str(run / "tmp"), CEC_ENGINE_GUARD_TEST_ROOT=str(run / "private-tests"))
@@ -156,7 +169,7 @@ def main() -> None:
 
     command("module-verify", [str(go), "mod", "verify"])
     files = [str(run / "src" / name) for name in SOURCE_FILES]
-    tests = [str(run / "src" / name) for name in TEST_FILES]
+    tests = [str(run / "src" / name) for name in test_files + list(test_helpers)]
     binary, test_binary = run / "bin/cec-engine-guard", run / "bin/engine-guard.test"
     command("build", [str(go), "build", "-mod=readonly", "-p", "2", "-trimpath", "-buildvcs=false", "-o", str(binary), *files])
     binary.chmod(0o500)
@@ -181,6 +194,7 @@ def main() -> None:
                  "upstream_commit": head, "original_engine_lock_sha256": sha(lock_path),
                  "go_mod_sha256": engine["go_mod_sha256"], "go_sum_sha256": engine["go_sum_sha256"],
                  "go_toolchain": lock["go_toolchain"], "source_sha256": hashes,
+                 "test_dependency_sha256": helper_hashes,
                  "binary": str(binary), "binary_sha256": sha(binary), "test_binary_sha256": sha(test_binary),
                  "private_tests": str(run / "private-tests"), "evidence": str(evidence)}
     write_json(evidence / "candidate-lock.json", candidate)

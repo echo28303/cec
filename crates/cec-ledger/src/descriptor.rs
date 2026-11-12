@@ -102,6 +102,8 @@ impl NetworkDescriptor {
         let core_handover = swap_core || v["schema_version"] == "cec-network-dpos-s05-p4-core-v1";
         let core_reserve = v["schema_version"] == "cec-network-dpos-s05-p8-core-v1";
         let core_entry = v["schema_version"] == "cec-network-dpos-s06-entry-core-v1";
+        let native_lifecycle =
+            v["schema_version"] == "cec-network-dpos-b01-native-lifecycle-local-v1";
         let operational_entry =
             v["schema_version"] == "cec-network-dpos-s08-operational-entry-local-v1";
         let rotation_removal_core =
@@ -110,7 +112,8 @@ impl NetworkDescriptor {
             v["schema_version"] == "cec-network-dpos-s08-emergency-removal-core-v1";
         let rotation_core = v["schema_version"] == "cec-network-dpos-s08-rotation-core-v1";
         let s08_core = v["schema_version"] == "cec-network-dpos-s08-retirement-core-v1";
-        let s07_core = operational_entry
+        let operational_native = operational_entry || native_lifecycle;
+        let s07_core = operational_native
             || rotation_removal_core
             || emergency_removal_core
             || rotation_core
@@ -215,6 +218,8 @@ impl NetworkDescriptor {
                         cec_core::pndr_s28_capacity::NamS12Local::identity()
                     } else if nam_s10 {
                         cec_core::pndr_s28_capacity::NamS10Local::identity()
+                    } else if native_lifecycle {
+                        crate::staking::native_lifecycle_profile()
                     } else if operational_entry {
                         crate::staking::operational_entry_profile()
                     } else if rotation_removal_core {
@@ -392,7 +397,7 @@ impl NetworkDescriptor {
                 } else {
                     registered != configured
                 })
-                || ((reward_only || core_handover || native_financial || operational_entry)
+                || ((reward_only || core_handover || native_financial || operational_native)
                     && (members.len() != cec_core::pndr_s28_capacity::DposP3Local::MEMBERS
                         || genesis.partition().pools().iter().any(|p| {
                             !p.selected
@@ -531,6 +536,12 @@ impl NetworkDescriptor {
     pub fn dpos_operational_entry(&self) -> bool {
         self.staking
             .is_some_and(|config| config.operational_entry())
+    }
+    pub fn dpos_native_lifecycle(&self) -> bool {
+        self.staking.is_some_and(|config| config.native_lifecycle())
+    }
+    pub fn dpos_operational_native(&self) -> bool {
+        self.dpos_operational_entry() || self.dpos_native_lifecycle()
     }
     /// Maintained-core evidence policy; this does not grant native admission.
     pub fn dpos_s07_core(&self) -> bool {

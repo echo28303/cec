@@ -203,9 +203,9 @@ func (g *guard) acceptRecord(r record) error {
 		if !lowerHex(b.RunID, 16) || !lowerHex(b.CECConfigHash, 32) || !lowerHex(b.GenesisSHA256, 32) || !lowerHex(b.NativeConfigSHA256, 32) || b.ChainID == "" || len(b.ChainID) > 50 || b.ValidatorIndex < 0 || b.ValidatorIndex >= 1024 {
 			return errors.New("invalid bound context")
 		}
-		if (b.Operational && (b.LeaseInode == 0 || g.genesisPopIntent == nil || g.genesisPopIntent.Schema != operationalGenesisPopSchema)) ||
+		if (b.Operational && (b.LeaseInode == 0 || g.genesisPopIntent == nil || !operationalPossession(g.genesisPopIntent.Schema))) ||
 			(!b.Operational && (b.LeaseDevice != 0 || b.LeaseInode != 0 ||
-				(g.genesisPopIntent != nil && g.genesisPopIntent.Schema == operationalGenesisPopSchema))) {
+				(g.genesisPopIntent != nil && operationalPossession(g.genesisPopIntent.Schema)))) {
 			return errors.New("invalid operational original binding")
 		}
 		g.bound = &b

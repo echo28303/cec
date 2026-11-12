@@ -157,9 +157,7 @@ impl NamProfileFiles {
                     Some(
                         "cec-dpos-s06-local-network-authorization-v3"
                         | cec_core::pndr_wallet_s08_binding::AUTHORIZATION_SCHEMA,
-                    ) => {
-                        ApplicationGenesis::load_dpos_s06_local_with_cancel
-                    }
+                    ) => ApplicationGenesis::load_dpos_s06_local_with_cancel,
                     Some("cec-nam-s12-local-network-authorization-v1") => {
                         ApplicationGenesis::load_nam_s12_local_with_cancel
                     }
@@ -236,6 +234,7 @@ pub struct NodeOptions {
     audit_dpos_genesis: bool,
     audit_dpos_native_genesis: bool,
     dpos_operational_entry: bool,
+    dpos_native_lifecycle: bool,
     pub create: bool,
     pub inspect: bool,
     pub replay: bool,
@@ -252,6 +251,7 @@ impl NodeOptions {
             audit_dpos_genesis: false,
             audit_dpos_native_genesis: false,
             dpos_operational_entry: false,
+            dpos_native_lifecycle: false,
             create: false,
             inspect: false,
             replay: false,
@@ -265,6 +265,7 @@ impl NodeOptions {
                 "--audit-dpos-genesis" => Some(&mut result.audit_dpos_genesis),
                 "--audit-dpos-native-genesis" => Some(&mut result.audit_dpos_native_genesis),
                 "--dpos-operational-entry" => Some(&mut result.dpos_operational_entry),
+                "--dpos-native-lifecycle" => Some(&mut result.dpos_native_lifecycle),
                 "--create" => Some(&mut result.create),
                 "--inspect" => Some(&mut result.inspect),
                 "--replay" => Some(&mut result.replay),
@@ -311,8 +312,11 @@ impl NodeOptions {
         result.validate_modes()?;
         Ok(result)
     }
+    fn operational_native(&self) -> bool {
+        self.dpos_operational_entry || self.dpos_native_lifecycle
+    }
     fn validate_modes(&self) -> CliResult<()> {
-        if self.dpos_operational_entry {
+        if self.operational_native() {
             return self.validate_operational_entry();
         }
         if self.values.contains_key("--reopen-native-history") {
@@ -450,7 +454,8 @@ impl NodeOptions {
             "--engine-rpc",
         ];
         let history = self.values.get("--reopen-native-history");
-        if !self.dpos_operational_entry
+        if !self.operational_native()
+            || (self.dpos_operational_entry && self.dpos_native_lifecycle)
             || self.audit_dpos_genesis
             || self.audit_dpos_native_genesis
             || self.inspect
@@ -528,10 +533,16 @@ impl NodeOptions {
     }
     fn require_operational_entry_genesis(&self, genesis: &ApplicationGenesis) -> CliResult<()> {
         let descriptor = genesis.ledger().descriptor();
-        if !descriptor.dpos_operational_entry()
+        if (self.dpos_native_lifecycle != descriptor.dpos_native_lifecycle())
+            || (self.dpos_operational_entry != descriptor.dpos_operational_entry())
             || descriptor.network_admission_allowed()
             || descriptor.staking_config().is_none_or(|config| {
-                config.local_profile != cec_ledger::staking::operational_entry_profile()
+                config.local_profile
+                    != if self.dpos_native_lifecycle {
+                        cec_ledger::staking::native_lifecycle_profile()
+                    } else {
+                        cec_ledger::staking::operational_entry_profile()
+                    }
             })
             || genesis.engine_sha256() != self.id("--genesis-sha256")?
             || genesis.ledger().context().config != self.id("--config-hash")?
@@ -563,8 +574,13 @@ impl NodeOptions {
     }
     pub fn load_genesis(&self, profile: &NamProfileFiles) -> CliResult<Arc<ApplicationGenesis>> {
         self.validate_modes()?;
-        if self.dpos_operational_entry {
-            let genesis = ApplicationGenesis::load_operational_entry(
+        if self.operational_native() {
+            let loader = if self.dpos_native_lifecycle {
+                ApplicationGenesis::load_native_lifecycle
+            } else {
+                ApplicationGenesis::load_operational_entry
+            };
+            let genesis = loader(
                 &self.path("--native-helper")?.canonicalize()?,
                 self.path("--genesis")?,
                 self.value("--engine-rpc")?,
@@ -612,14 +628,14 @@ impl NodeOptions {
 
     pub fn load_writer(&self, genesis: &ApplicationGenesis) -> CliResult<Arc<DurableWriter>> {
         self.validate_modes()?;
-        if self.dpos_operational_entry {
+        if self.operational_native() {
             self.require_operational_entry_genesis(genesis)?;
-        } else if genesis.ledger().descriptor().dpos_operational_entry() {
+        } else if genesis.ledger().descriptor().dpos_operational_native() {
             return Err("operational entry writer requires --dpos-operational-entry".into());
         }
         if self.s07_client_observe
             || self.s07_development
-            || (!self.dpos_operational_entry && genesis.ledger().descriptor().dpos_s07_core())
+            || (!self.operational_native() && genesis.ledger().descriptor().dpos_s07_core())
         {
             return Err("S07 DEVELOPMENT readers cannot open a writer".into());
         }
@@ -629,7 +645,7 @@ impl NodeOptions {
         };
         Ok(Arc::new(if self.create {
             let identity = ProvisionedIdentity::open_unbound(&config.identity)?;
-            if self.dpos_operational_entry {
+            if self.operational_native() {
                 DurableWriter::create_nam_with_limits(
                     config,
                     identity,
@@ -639,7 +655,7 @@ impl NodeOptions {
             } else {
                 DurableWriter::create_nam(config, identity, genesis.ledger().clone())?
             }
-        } else if self.dpos_operational_entry {
+        } else if self.operational_native() {
             if let Some(history) = self.values.get("--reopen-native-history") {
                 // This derives only a per-opening replay dependency. The live
                 // genesis, writer ledgers and application keep their RPC source.
@@ -675,7 +691,7 @@ impl NodeOptions {
         if self.s07_client_observe || self.s07_development {
             return Err("S07 DEVELOPMENT readers cannot start a service".into());
         }
-        let profile_path = if self.dpos_operational_entry {
+        let profile_path = if self.operational_native() {
             self.path("--profile")?.canonicalize()?
         } else {
             self.path("--profile")?.to_path_buf()
@@ -691,8 +707,13 @@ impl NodeOptions {
             max_frame_bytes: genesis.transport_frame_bytes(),
             ..TransportLimits::default()
         };
-        let application = if self.dpos_operational_entry {
-            CecApplication::new_dpos_operational_entry(
+        let application = if self.operational_native() {
+            let constructor = if self.dpos_native_lifecycle {
+                CecApplication::new_dpos_native_lifecycle
+            } else {
+                CecApplication::new_dpos_operational_entry
+            };
+            constructor(
                 Arc::clone(&writer),
                 genesis,
                 self.path("--genesis")?,

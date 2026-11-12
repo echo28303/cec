@@ -48,7 +48,7 @@ impl EvidenceVerifier {
         self: &Arc<Self>,
         history: &Path,
     ) -> Result<ReplayHistoryVerifier> {
-        if !self.operational_entry() || !matches!(&self.source, EvidenceSource::Rpc(_)) {
+        if !self.operational_native() || !matches!(&self.source, EvidenceSource::Rpc(_)) {
             return Err(LedgerError::Profile);
         }
         if !history.is_absolute() {
@@ -118,7 +118,7 @@ impl EvidenceVerifier {
         rpc: &str,
         genesis_sha: Id,
     ) -> Result<Self> {
-        if !(executable.s07_evidence() || executable.operational_entry())
+        if !(executable.s07_evidence() || executable.operational_native())
             || genesis_sha == [0; 32]
             || !genesis.is_file()
             || rpc.is_empty()
@@ -142,6 +142,12 @@ impl EvidenceVerifier {
     }
     pub(crate) fn operational_entry(&self) -> bool {
         self.executable.operational_entry()
+    }
+    pub(crate) fn native_lifecycle(&self) -> bool {
+        self.executable.native_lifecycle()
+    }
+    pub(crate) fn operational_native(&self) -> bool {
+        self.executable.operational_native()
     }
     pub(crate) fn rpc_matches(&self, rpc: &str) -> bool {
         matches!(&self.source, EvidenceSource::Rpc(endpoint) if endpoint == rpc)
@@ -209,7 +215,7 @@ impl EvidenceVerifier {
                     "next_validators":wire(&native.next),
                     "app_hash_hex":hex::encode(parent),
                 });
-                if self.operational_entry() {
+                if self.operational_native() {
                     let staking = staking.ok_or(LedgerError::PublicStateCorrupt)?;
                     let previous = if block.height == staking.config().initial_height {
                         Vec::new()
