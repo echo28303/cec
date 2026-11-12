@@ -3635,16 +3635,16 @@ fn swaps_s08_operational_selection(
     };
     need(
         cec_core::pndr_swaps_s08_binding::is_fixture_root(root)
-            && Path::new(&permit_path) == root.join("s08-operational-extension-permit.json")
+            && Path::new(&permit_path) == root.join("s08-operational-extension-run5-permit.json")
             && std::env::var_os("CEC_SWAPS_S08_OPERATIONAL_EXTENSION_SELECTION").as_deref()
                 == Some(
-                    root.join("s08-operational-extension-selection-r7.json")
+                    root.join("s08-operational-extension-selection-r8.json")
                         .as_os_str(),
                 ),
         "S08_EXTENSION_EXACT_SELECTION",
     )?;
     let raw = read(
-        &root.join("s08-operational-extension-selection-r7.json"),
+        &root.join("s08-operational-extension-selection-r8.json"),
         1 << 20,
     )?;
     let selected = ck(
@@ -4797,14 +4797,14 @@ impl Run {
                         && std::env::var_os("CEC_SWAPS_S08_OPERATIONAL_EXTENSION_CLOCK").as_deref()
                             == Some(
                                 self.root
-                                    .join("s08-operational-extension-started-r7.json")
+                                    .join("s08-operational-extension-started-r8.json")
                                     .as_os_str(),
                             ),
                     "S08_EXTENSION_CONTINUE_SELECTED",
                 )?;
                 let path = self
                     .root
-                    .join("restored/bob/swap-s08-operational-effect-lease-r7.json");
+                    .join("restored/bob/swap-s08-operational-effect-lease-r8.json");
                 // The metadata-only initial query precedes publication. The
                 // ordinary Continue caller recomputes config after that write.
                 if path.exists() {

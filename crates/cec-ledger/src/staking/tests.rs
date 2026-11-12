@@ -2784,6 +2784,13 @@ fn swaps_s08_fast_epoch_snapshot_and_retained_state() {
     armed.operational_extension = Some(permit);
     assert!(!armed.checked_reward_history_matches(hash));
     assert_eq!(armed.encode_with_hash().unwrap().0, bytes);
+    let successor = cec_core::pndr_swaps_s08_extension::VerifiedOperationalExtension::verify(
+        &cec_core::pndr_swaps_s08_extension::approved_successor_permit_bytes().unwrap(),
+    )
+    .unwrap();
+    armed.operational_extension = Some(successor);
+    assert!(!armed.checked_reward_history_matches(hash));
+    assert_eq!(armed.encode_with_hash().unwrap().0, bytes);
 
     let mut reserve_transient = restored.clone();
     reserve_transient

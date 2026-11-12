@@ -355,7 +355,7 @@ pub(crate) fn attach_selected_extension(
         return Ok(genesis);
     }
     let root = extension_root(config)?;
-    let path = root.join("s08-operational-extension-permit.json");
+    let path = root.join("s08-operational-extension-run5-permit.json");
     selected_path(S08_EXTENSION_ENV, &path)?;
     let raw = super::runtime::private(&path, 131072)?;
     let extension = cec_core::pndr_swaps_s08_extension::VerifiedOperationalExtension::verify(&raw)
@@ -401,8 +401,8 @@ pub(crate) fn operational_launch(
         return Ok(None);
     };
     let root = extension_root(config)?;
-    let selection_path = root.join("s08-operational-extension-selection-r7.json");
-    let clock_path = root.join("s08-operational-extension-started-r7.json");
+    let selection_path = root.join("s08-operational-extension-selection-r8.json");
+    let clock_path = root.join("s08-operational-extension-started-r8.json");
     selected_path(S08_EXTENSION_SELECTION_ENV, &selection_path)?;
     selected_path(S08_EXTENSION_CLOCK_ENV, &clock_path)?;
     let selection_raw = super::runtime::private(&selection_path, 1048576)?;
@@ -412,7 +412,7 @@ pub(crate) fn operational_launch(
     if selected.schema != "cec-swaps-s08-operational-extension-selection-v1"
         || selected.root != root
         || selected.owner_decision_sha256 != S08_EXTENSION_DECISION
-        || selected.permit.path != root.join("s08-operational-extension-permit.json")
+        || selected.permit.path != root.join("s08-operational-extension-run5-permit.json")
         || selected.source_head.len() != 40
         || !selected
             .source_head
@@ -471,8 +471,8 @@ pub(crate) fn operational_launch(
         .verify_clock_binding(&clock, selection_digest)
         .map_err(|_| Code::WrongNetwork)?;
     let lease = checked.effect_lease().ok_or(Code::WrongNetwork)?;
-    let old_clock_sha = cec_core::pndr_swaps_s08_extension::RUN4_PREDECESSOR_CLOCK_SHA256;
-    if lease.run_ordinal != 4 || lease.predecessor_clock_sha256 != cec_api::id(old_clock_sha)? {
+    let old_clock_sha = cec_core::pndr_swaps_s08_extension::RUN5_PREDECESSOR_CLOCK_SHA256;
+    if lease.run_ordinal != 5 || lease.predecessor_clock_sha256 != cec_api::id(old_clock_sha)? {
         return Err(Code::WrongNetwork);
     }
     let clock_value: Value = serde_json::from_slice(&clock).map_err(|_| Code::WrongNetwork)?;
@@ -486,11 +486,11 @@ pub(crate) fn operational_launch(
             sha256_hex: cec_core::pndr_swaps_s08_extension::EFFECT_MASTER_SHA256.to_owned(),
         },
         ExtensionPin {
-            path: root.join("s08-operational-extension-started-r5.json"),
+            path: root.join("s08-operational-extension-started-r7.json"),
             sha256_hex: old_clock_sha.to_owned(),
         },
         ExtensionPin {
-            path: root.join("protected-claim-operational-extension-time-owner-decision-r7.json"),
+            path: root.join("protected-claim-operational-extension-time-owner-decision-r8.json"),
             sha256_hex: time_decision.to_owned(),
         },
     ]);

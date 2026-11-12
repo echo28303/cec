@@ -827,7 +827,10 @@ impl PagedLedger {
                 operational_extension: ledger
                     .staking()
                     .filter(|s| s.height() > cec_core::pndr_swaps_s08_extension::ACTIVATION_HEIGHT)
-                    .and_then(|s| s.operational_extension())
+                    .and_then(|s| {
+                        s.operational_extension()
+                            .map(|extension| extension.for_state_height(s.height()))
+                    })
                     .cloned(),
                 block_context: ledger.block_context(),
                 native_genesis_sha: if ledger.descriptor().swaps_enabled()
@@ -1242,15 +1245,22 @@ impl PagedLedger {
         let effects = evaluation.effects;
         let mut next = self.head.clone();
         let staking = effects.staking.clone().or_else(|| self.staking.clone());
-        next.staking = staking
+        // The prepared state is unchanged between its canonical bytes and hash.
+        // Reuse one checked encoding, as memory materialization does.
+        let checked_staking = staking
             .as_ref()
-            .map(crate::staking::State::encode)
+            .map(crate::staking::State::encode_with_hash)
             .transpose()
             .map_err(LedgerError::Staking)?;
+        let checked_staking_hash = checked_staking.as_ref().map(|(_, hash)| *hash);
+        next.staking = checked_staking.map(|(bytes, _)| bytes);
         next.operational_extension = staking
             .as_ref()
             .filter(|s| s.height() > cec_core::pndr_swaps_s08_extension::ACTIVATION_HEIGHT)
-            .and_then(|s| s.operational_extension())
+            .and_then(|s| {
+                s.operational_extension()
+                    .map(|extension| extension.for_state_height(s.height()))
+            })
             .cloned();
         next.native_context = evaluation.native_context.or(next.native_context);
         if let Some(registry) = &effects.registry {
@@ -1404,9 +1414,9 @@ impl PagedLedger {
             effects.fee_digest,
         )?;
         if evaluation.native_authenticated || staking.is_none() {
-            next.summary.state_hash = crate::staking_hash(
+            next.summary.state_hash = crate::staking_hash_checked(
                 next.summary.state_hash,
-                staking.as_ref(),
+                checked_staking_hash,
                 next.block_context,
                 next.native_context,
             )?;

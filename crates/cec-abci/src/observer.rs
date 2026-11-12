@@ -1243,7 +1243,10 @@ impl VerifiedReplay {
                     // The original signed prefix uses the original encoded
                     // ledger. Only its exact retained anchor can arm successor
                     // operational state; attaching DATA never changes H3826.
-                    if let Some(extension) = genesis.operational_extension() {
+                    if let Some(extension) = genesis
+                        .operational_extension()
+                        .and_then(|e| e.for_activation_height(context.height))
+                    {
                         let anchor = extension.anchor();
                         if context.height == anchor.height
                             && (context.engine_hash != Some(anchor.block_hash)
@@ -1259,8 +1262,9 @@ impl VerifiedReplay {
                         ledger.prepare_with_context(&crypto, context, entries)?
                     };
                     ledger.activate(&prepared)?;
-                    if let Some(extension) = genesis.operational_extension()
-                        && ledger.height() == extension.anchor().height
+                    if let Some(extension) = genesis
+                        .operational_extension()
+                        .and_then(|e| e.for_activation_height(ledger.height()))
                     {
                         ledger.arm_operational_extension(extension)?;
                     }
@@ -1435,7 +1439,7 @@ impl VerifiedReplay {
         let mut ledger = self.ledger.clone();
         if let Some(extension) = genesis.operational_extension() {
             ledger = ledger.with_operational_extension(extension.clone())?;
-            if ledger.height() == extension.anchor().height {
+            if let Some(extension) = extension.for_activation_height(ledger.height()) {
                 let anchor = extension.anchor();
                 if self.prefix.block_hash()? != anchor.block_hash
                     || ledger.state_hash() != anchor.state_hash
@@ -1475,7 +1479,10 @@ impl VerifiedReplay {
                     // The original signed prefix uses the original encoded
                     // ledger. Only its exact retained anchor can arm successor
                     // operational state; attaching DATA never changes H3826.
-                    if let Some(extension) = genesis.operational_extension() {
+                    if let Some(extension) = genesis
+                        .operational_extension()
+                        .and_then(|e| e.for_activation_height(context.height))
+                    {
                         let anchor = extension.anchor();
                         if context.height == anchor.height
                             && (context.engine_hash != Some(anchor.block_hash)
@@ -1491,8 +1498,9 @@ impl VerifiedReplay {
                         ledger.prepare_with_context(&crypto, context, entries)?
                     };
                     ledger.activate(&prepared)?;
-                    if let Some(extension) = genesis.operational_extension()
-                        && ledger.height() == extension.anchor().height
+                    if let Some(extension) = genesis
+                        .operational_extension()
+                        .and_then(|e| e.for_activation_height(ledger.height()))
                     {
                         ledger.arm_operational_extension(extension)?;
                     }

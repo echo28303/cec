@@ -566,7 +566,7 @@ where
             .extension
             .verify_clock_binding(&selected.clock, selected.selection_digest)
             .map_err(error::core)?;
-        if clock.effect_lease().is_some() {
+        if clock.effect_lease().is_some() && !selected.extension.is_successor() {
             writer
                 .renew_operational_effect_lease(
                     &selected.extension,

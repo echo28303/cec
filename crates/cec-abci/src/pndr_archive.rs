@@ -953,7 +953,10 @@ mod genuine_reader_adoption_tests {
         );
 
         let root = Path::new(RUN_ROOT);
-        let permit_raw = read_private(&root.join("s08-operational-extension-permit.json"), 16384);
+        let permit_raw = read_private(
+            &root.join("s08-operational-extension-run5-permit.json"),
+            16384,
+        );
         let permit = VerifiedOperationalExtension::verify(&permit_raw).unwrap();
         let adoption = VerifiedReaderAdoption::verify(
             &read_private(&root.join(READER_ADOPTION_FILE), 16384),
@@ -964,14 +967,14 @@ mod genuine_reader_adoption_tests {
         adoption.check_original(&original).unwrap();
         let selected = cec_core::cj::parse_unique(
             &read_private(
-                &root.join("s08-operational-extension-selection-r7.json"),
+                &root.join("s08-operational-extension-selection-r8.json"),
                 1 << 20,
             ),
             1 << 20,
         )
         .unwrap();
         let roles_raw = read_private(
-            &root.join("s08-operational-extension-roles-r7.json"),
+            &root.join("s08-operational-extension-roles-r8.json"),
             1 << 20,
         );
         assert!(selected["roles"]["sha256_hex"] == hex::encode(digest(&roles_raw)));

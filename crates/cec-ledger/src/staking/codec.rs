@@ -285,6 +285,7 @@ impl State {
         let active = self
             .operational_extension
             .as_ref()
+            .map(|e| e.for_state_height(self.height))
             .filter(|e| self.height > e.anchor().height);
         let mut b = if active.is_some() {
             EXTENSION_MAGIC

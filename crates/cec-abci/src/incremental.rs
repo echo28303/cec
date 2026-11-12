@@ -1000,14 +1000,15 @@ fn complete(
         .is_some_and(|active| {
             genesis
                 .operational_extension()
-                .map(|selected| selected.identity())
+                .map(|selected| selected.for_state_height(start).identity())
                 != Some(active.identity())
         })
     {
         return Err(ReplayError::Evidence);
     }
-    if let Some(extension) = genesis.operational_extension()
-        && start == extension.anchor().height
+    if let Some(extension) = genesis
+        .operational_extension()
+        .and_then(|e| e.for_activation_height(start))
     {
         let anchor = extension.anchor();
         if prefix.block_hash()? != anchor.block_hash
@@ -1061,7 +1062,10 @@ fn complete(
                 if app_hash != ledger.state_hash() {
                     return Err(ReplayError::Evidence);
                 }
-                if let Some(extension) = genesis.operational_extension() {
+                if let Some(extension) = genesis
+                    .operational_extension()
+                    .and_then(|e| e.for_activation_height(context.height))
+                {
                     let anchor = extension.anchor();
                     if context.height == anchor.height
                         && (context.engine_hash != Some(anchor.block_hash)
@@ -1094,8 +1098,9 @@ fn complete(
                         selected_tree_work_unknown_attempts: ledger
                             .selected_tree_work_unknown_attempts(),
                     })?;
-                if let Some(extension) = genesis.operational_extension()
-                    && ledger.height() == extension.anchor().height
+                if let Some(extension) = genesis
+                    .operational_extension()
+                    .and_then(|e| e.for_activation_height(ledger.height()))
                 {
                     ledger.arm_operational_extension(extension)?;
                 }

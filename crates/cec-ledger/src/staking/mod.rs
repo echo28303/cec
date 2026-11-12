@@ -467,6 +467,12 @@ impl State {
         if let Some(old) = &self.operational_extension {
             return if old == extension {
                 Ok(())
+            } else if extension.is_successor_of(old)
+                && self.height == extension.anchor().height
+                && self.in_progress.is_none()
+            {
+                self.operational_extension = Some(extension.clone());
+                Ok(())
             } else {
                 Err(Reject::Authorization)
             };

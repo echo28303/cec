@@ -811,6 +811,7 @@ fn operational_effect_lease_key(
         2 => Ok(b"swaps-s08-operational-effect-lease-2"),
         3 => Ok(b"swaps-s08-operational-effect-lease-3"),
         4 => Ok(b"swaps-s08-operational-effect-lease-4"),
+        5 => Ok(b"swaps-s08-operational-effect-lease-5"),
         _ => Err(StoreError::Integrity),
     }
 }
@@ -966,7 +967,10 @@ impl State {
             .checkpoints
             .get(&self.ledger.height())
             .ok_or(StoreError::Integrity)?;
-        if self.ledger.operational_extension() != Some(extension)
+        if self
+            .ledger
+            .operational_extension()
+            .is_none_or(|selected| !selected.permits_history(extension))
             || !row.committed
             || row.state_hash != self.ledger.state_hash()
             || self.ledger.block_context().engine_hash != Some(row.engine_block_hash)
@@ -988,15 +992,29 @@ impl State {
             .checkpoints
             .get(&anchor.height)
             .ok_or(StoreError::Integrity)?;
-        if self.ledger.operational_extension() != Some(extension)
+        let previous = self.local.operational_extension();
+        let successor = extension.is_successor();
+        if self
+            .ledger
+            .operational_extension()
+            .is_none_or(|selected| !selected.permits_history(extension))
             || self.ledger.height() != anchor.height
             || self.ledger.state_hash() != anchor.state_hash
             || !checkpoint.committed
             || checkpoint.engine_block_hash != anchor.block_hash
             || checkpoint.previous_hash != anchor.header_app_hash
-            || self.local.completed_handovers()
-                != cec_core::pndr_swaps_s08_extension::PRIOR_HANDOVERS
-            || self.local.operational_extension().is_some()
+            || if successor {
+                previous.is_none_or(|old| !extension.is_successor_of(old))
+                    || self.local.completed_handovers() > extension.max_handovers()
+                    || self.operational_clock.as_ref().is_none_or(|old| {
+                        hex::encode(old.clock_sha256())
+                            != cec_core::pndr_swaps_s08_extension::RUN5_PREDECESSOR_CLOCK_SHA256
+                    })
+            } else {
+                self.local.completed_handovers()
+                    != cec_core::pndr_swaps_s08_extension::PRIOR_HANDOVERS
+                    || previous.is_some()
+            }
             || !self.staged.is_empty()
             || self.financial.pending_transition()?.is_some()
         {
@@ -1092,7 +1110,13 @@ impl State {
                         permit,
                     )?;
                 let checked_clock = extension.verify_clock_binding(clock, *selection)?;
-                if checked_clock.effect_lease().is_some() {
+                if extension.is_successor() {
+                    checked_clock.check_successor_of(
+                        self.operational_clock
+                            .as_ref()
+                            .ok_or(StoreError::Integrity)?,
+                    )?;
+                } else if checked_clock.effect_lease().is_some() {
                     return Err(StoreError::Integrity);
                 }
                 let delta = self.operational_extension_delta(&extension)?;
@@ -1110,12 +1134,20 @@ impl State {
                     .ok_or(StoreError::Limit)?;
                 records.push(Record::new(
                     "meta",
-                    b"swaps-s08-operational-extension",
+                    if extension.is_successor() {
+                        b"swaps-s08-operational-extension-run5".as_slice()
+                    } else {
+                        b"swaps-s08-operational-extension".as_slice()
+                    },
                     permit.clone(),
                 ));
                 records.push(Record::new(
                     "meta",
-                    b"swaps-s08-operational-reservation",
+                    if extension.is_successor() {
+                        b"swaps-s08-operational-reservation-run5".as_slice()
+                    } else {
+                        b"swaps-s08-operational-reservation".as_slice()
+                    },
                     delta.to_le_bytes(),
                 ));
             }
@@ -1866,6 +1898,18 @@ impl Inner {
         Ok(())
     }
     fn check_effect_event_clock(&self, event: &Event) -> Result<(), StoreError> {
+        if let Event::OperationalExtension {
+            permit,
+            selection,
+            clock,
+            ..
+        } = event
+        {
+            let extension =
+                cec_core::pndr_swaps_s08_extension::VerifiedOperationalExtension::verify(permit)?;
+            extension.check_live_clock(clock, *selection)?;
+            return Ok(());
+        }
         if let Event::OperationalEffectLease {
             permit_identity,
             selection,
@@ -2300,7 +2344,7 @@ impl DurableWriter {
         selection: Id,
     ) -> Result<(), StoreError> {
         let clock = extension.verify_live_clock(clock, selection)?;
-        if clock.effect_lease().is_some() {
+        if clock.effect_lease().is_some() && !extension.is_successor() {
             return Err(StoreError::Integrity);
         }
         let mut g = self.lock()?;
@@ -2308,13 +2352,21 @@ impl DurableWriter {
             return Err(StoreError::Configuration);
         }
         if let Some(current) = g.state.local.operational_extension() {
-            if current != extension {
+            if current == extension {
+                if g.state.operational_clock.as_ref() != Some(&clock) {
+                    return Err(StoreError::Integrity);
+                }
+                return Ok(());
+            }
+            if !extension.is_successor_of(current) {
                 return Err(StoreError::Integrity);
             }
-            if g.state.operational_clock.as_ref() != Some(&clock) {
-                return Err(StoreError::Integrity);
-            }
-            return Ok(());
+            clock.check_successor_of(
+                g.state
+                    .operational_clock
+                    .as_ref()
+                    .ok_or(StoreError::Integrity)?,
+            )?;
         }
         let delta = g.state.operational_extension_delta(extension)?;
         // Actual batch size plus unchanged credit and its additive extension are
@@ -4500,6 +4552,27 @@ mod operational_effect_lease_tests {
                 .is_err()
         );
 
+        let successor =
+            VerifiedOperationalExtension::verify(&ext::approved_successor_permit_bytes().unwrap())
+                .unwrap();
+        let selection5 = [48; 32];
+        let mut fifth = fourth.clone();
+        fifth["schema"] = ext::CLOCK_RUN5_SCHEMA.into();
+        fifth["selection_sha256"] = hex::encode(selection5).into();
+        fifth["permit_sha256"] = hex::encode(successor.permit_sha256()).into();
+        fifth["run_ordinal"] = 5.into();
+        fifth["predecessor_clock_sha256"] = ext::RUN5_PREDECESSOR_CLOCK_SHA256.into();
+        fifth["checkpoint_height"] = ext::RUN5_CHECKPOINT_HEIGHT.into();
+        fifth["checkpoint_block_hash_hex"] = ext::RUN5_CHECKPOINT_BLOCK_HEX.into();
+        fifth["checkpoint_state_hash_hex"] = ext::RUN5_CHECKPOINT_STATE_HEX.into();
+        let raw5 = cj::encode(&fifth).unwrap();
+        let run5 = successor.verify_clock_binding(&raw5, selection5).unwrap();
+        assert_eq!(
+            operational_effect_lease_key(&run5).unwrap(),
+            b"swaps-s08-operational-effect-lease-5"
+        );
+        assert!(run5.check_live(&successor).is_err());
+        assert!(run5.check_successor_of(&run4).is_err()); // synthetic fourth clock is not installed r2 R4
         let mut random = [0; 16];
         rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut random);
         let root = std::env::temp_dir().join(format!(
@@ -4587,13 +4660,31 @@ mod operational_effect_lease_tests {
             )],
         );
         assert!(fs::read(&guard_path).unwrap().starts_with(&prefix3));
+        let prefix4 = fs::read(&guard_path).unwrap();
+        persist(
+            &mut store,
+            &mut guard,
+            vec![
+                Record::new(
+                    "meta",
+                    operational_effect_lease_key(&run5).unwrap(),
+                    raw5.clone(),
+                ),
+                Record::new(
+                    "meta",
+                    b"swaps-s08-operational-extension-run5",
+                    successor.canonical_bytes().to_vec(),
+                ),
+            ],
+        );
+        assert!(fs::read(&guard_path).unwrap().starts_with(&prefix4));
         let current_hash = guard.committed_hash;
         assert!(fs::read(&guard_path).unwrap().starts_with(&prefix2));
         assert!(prefix2.starts_with(&prefix));
         drop(guard);
         drop(store);
         let (guard, ()) = Guard::open_checked(&guard_path, |g| {
-            if g.public_key != public || g.committed_seq != 4 || g.committed_hash != current_hash {
+            if g.public_key != public || g.committed_seq != 5 || g.committed_hash != current_hash {
                 return Err(StoreError::Integrity);
             }
             Ok(())
@@ -4648,6 +4739,20 @@ mod operational_effect_lease_tests {
         assert!(
             checked_operational_effect_lease(&permit, &next, &retained4, selection4, checkpoint3)
                 .is_err()
+        );
+        assert_eq!(
+            store
+                .get("meta", operational_effect_lease_key(&run5).unwrap())
+                .unwrap()
+                .unwrap(),
+            raw5
+        );
+        assert_eq!(
+            store
+                .get("meta", b"swaps-s08-operational-extension-run5")
+                .unwrap()
+                .unwrap(),
+            successor.canonical_bytes()
         );
         drop(store);
         drop(guard);

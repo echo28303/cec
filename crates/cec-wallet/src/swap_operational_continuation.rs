@@ -9,14 +9,15 @@ use cec_core::pndr_swaps_s08_extension::{
     DECISION_SHA256, RUN_ROOT, VerifiedOperationalClock, VerifiedOperationalExtension,
 };
 
-pub(super) const LEASE_PIN: &str = "swap-s08-operational-effect-lease-r7.json";
-const LEASE_QUERY: &str = "s08-operational-extension-query-r7.json";
-const LEASE_SELECTION: &str = "s08-operational-extension-selection-r7.json";
-const LEASE_CLOCK: &str = "s08-operational-extension-started-r7.json";
-const PRIOR_SELECTION: &str = "s08-operational-extension-selection-r5.json";
-const PRIOR_CLOCK: &str = "s08-operational-extension-started-r5.json";
+pub(super) const LEASE_PIN: &str = "swap-s08-operational-effect-lease-r8.json";
+const LEASE_QUERY: &str = "s08-operational-extension-query-r8.json";
+const LEASE_SELECTION: &str = "s08-operational-extension-selection-r8.json";
+const LEASE_CLOCK: &str = "s08-operational-extension-started-r8.json";
+const PRIOR_SELECTION: &str = "s08-operational-extension-selection-r7.json";
+const PRIOR_CLOCK: &str = "s08-operational-extension-started-r7.json";
 pub(super) const PIN: &str = "swap-s08-operational-extension.json";
 const PERMIT: &str = "s08-operational-extension-permit.json";
+const SUCCESSOR_PERMIT: &str = "s08-operational-extension-run5-permit.json";
 const SELECTION: &str = "s08-operational-extension-selection-r4.json";
 const CLOCK: &str = "s08-operational-extension-started-r4.json";
 const QUERY: &str = "s08-operational-extension-query.json";
@@ -51,7 +52,7 @@ impl SelectedOperationalRuntime {
     }
     pub(crate) fn roles_path(&self) -> PathBuf {
         Path::new(RUN_ROOT).join(if self.is_effect_lease() {
-            "s08-operational-extension-roles-r7.json"
+            "s08-operational-extension-roles-r8.json"
         } else {
             "s08-operational-extension-roles-r4.json"
         })
@@ -97,7 +98,14 @@ pub(crate) fn load_selected_operational_runtime() -> Result<Option<SelectedOpera
     };
     let clock_file = if effect_lease { LEASE_CLOCK } else { CLOCK };
     for (name, file) in [
-        (names[0].0, PERMIT),
+        (
+            names[0].0,
+            if effect_lease {
+                SUCCESSOR_PERMIT
+            } else {
+                PERMIT
+            },
+        ),
         (names[1].0, selection_file),
         (names[2].0, clock_file),
     ] {
@@ -110,7 +118,11 @@ fn load_operational_runtime_files(
     clock_file: &str,
 ) -> Result<SelectedOperationalRuntime> {
     let root = Path::new(RUN_ROOT);
-    let (permit_pin, raw) = private_pin(root.join(PERMIT))?;
+    let (permit_pin, raw) = private_pin(root.join(if selection_file == LEASE_SELECTION {
+        SUCCESSOR_PERMIT
+    } else {
+        PERMIT
+    }))?;
     let permit =
         VerifiedOperationalExtension::verify(&raw).map_err(|_| WalletError::RecoveryGuarded)?;
     let (selection_pin, raw) = private_pin(root.join(selection_file))?;
@@ -141,8 +153,8 @@ fn load_operational_runtime_files(
         )?;
     }
     let roles_file = match selection_file {
-        LEASE_SELECTION => "s08-operational-extension-roles-r7.json",
-        PRIOR_SELECTION => "s08-operational-extension-roles-r5.json",
+        LEASE_SELECTION => "s08-operational-extension-roles-r8.json",
+        PRIOR_SELECTION => "s08-operational-extension-roles-r7.json",
         SELECTION => "s08-operational-extension-roles-r4.json",
         _ => return Err(WalletError::RecoveryGuarded),
     };
@@ -385,15 +397,17 @@ impl OperationalS08 {
                         .is_some_and(|pin| same_pin(&lease.clock, pin))
                     && lease.query.path == root.join(LEASE_QUERY)
                     && active.is_effect_lease()
+                    && active.permit.is_successor_of(&runtime.permit)
                     && self.base_pin.sha256_hex == OPERATIONAL_BASE_PIN_SHA256
                     && s.query.sha256_hex == OPERATIONAL_BASE_QUERY_SHA256,
             )?;
             let clock = active.clock.as_ref().ok_or(WalletError::RecoveryGuarded)?;
             let prior = load_operational_runtime_files(PRIOR_SELECTION, PRIOR_CLOCK)?;
             let prior_clock = prior.clock.as_ref().ok_or(WalletError::RecoveryGuarded)?;
-            prior_clock
-                .check_successor_of(runtime.clock.as_ref().ok_or(WalletError::RecoveryGuarded)?)
-                .map_err(|_| WalletError::RecoveryGuarded)?;
+            require(
+                hex::encode(prior_clock.clock_sha256())
+                    == cec_core::pndr_swaps_s08_extension::RUN5_PREDECESSOR_CLOCK_SHA256,
+            )?;
             clock
                 .check_successor_of(prior_clock)
                 .map_err(|_| WalletError::RecoveryGuarded)?;
@@ -417,14 +431,14 @@ impl OperationalS08 {
                     && next.retained_time_installed
                     && !next.financial_command_issued
                     && next.observation.is_object()
-                    && next.operational_extension_identity == query.operational_extension_identity
+                    && next.operational_extension_identity == hex::encode(active.permit.identity())
                     && next.predecessor_consumed_marker_sha256
                         == query.predecessor_consumed_marker_sha256
                     && next.supplement_sha256 == lease.clock.sha256_hex
                     && next.selection_sha256 == lease.execution_selection.sha256_hex
                     && next.base_pin_sha256.as_deref() == Some(self.base_pin.sha256_hex.as_str())
                     && next.base_query_sha256.as_deref() == Some(s.query.sha256_hex.as_str())
-                    && next.run_ordinal == Some(4)
+                    && next.run_ordinal == Some(5)
                     && next.master_authorization_sha256.as_deref()
                         == Some("6238f3002190fa2006536d3a7564e21f0b50c131b7ea62a70ab1eff5fc9d2da9"),
             )?;
@@ -488,7 +502,12 @@ impl OperationalS08 {
         require(
             Instant::now() < self.deadline
                 && query_completion == *completion
-                && row.operational_extension_identity == runtime.permit.identity()
+                && row.operational_extension_identity
+                    == runtime
+                        .permit
+                        .predecessor()
+                        .unwrap_or(&runtime.permit)
+                        .identity()
                 && row.predecessor_consumed_marker_digest
                     == runtime.permit.original_claim().consumed_marker_sha256
                 && row.native_command == runtime.permit.original_claim().native_command
@@ -538,11 +557,15 @@ impl OperationalS08 {
                 && approval.fee == 1
                 && approval.trade == claim.trade,
         )?;
-        let (row, previous, run3, run4) = wallet
+        let (row, previous, run3, run4, run5) = wallet
             .store
             .pndr_swap_operational_effect_data(&claim.native_command)?;
         let row = row.ok_or(WalletError::RecoveryGuarded)?;
-        let lease = run4.as_ref().or(run3.as_ref()).or(previous.as_ref());
+        let lease = run5
+            .as_ref()
+            .or(run4.as_ref())
+            .or(run3.as_ref())
+            .or(previous.as_ref());
         let grant = lease.map_or(&row.completion, |lease| &lease.completion);
         wallet
             .store
@@ -579,7 +602,7 @@ pub(crate) fn completion_operational_interval_matches(
         return false;
     };
     if !grant.valid()
-        || grant.bounds.max_height != 4607
+        || grant.bounds.max_height != clock.monitor_max_height()
         || grant.supplement != <Id>::from(Sha256::digest(clock.canonical_bytes()))
         || v["boot_id"].as_str() != Some(grant.boot_id.as_str())
     {
@@ -643,7 +666,7 @@ pub(crate) fn stamp_operational_inner_clock(
         .ok_or(WalletError::Artifact)?
         .to_owned();
     grant.supplement = Sha256::digest(outer.canonical_bytes()).into();
-    grant.bounds.max_height = 4607;
+    grant.bounds.max_height = outer.monitor_max_height();
     grant.started_monotonic_ns = now_mono;
     grant.action_deadline_monotonic_ns = now_mono
         .checked_add(seconds * 1_000_000_000)

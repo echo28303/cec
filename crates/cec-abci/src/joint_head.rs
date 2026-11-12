@@ -327,7 +327,7 @@ fn check_record_height_envelope(
         Some(activated)
             if authority
                 .operational_extension()
-                .map(|extension| extension.identity())
+                .map(|extension| extension.for_state_height(record.height).identity())
                 == Some(activated.identity())
                 && activated.engine_genesis_sha256() == record.engine_genesis_sha =>
         {

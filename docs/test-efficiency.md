@@ -490,3 +490,36 @@ the 4607 monitor bound. Do not repeat that known-failing path. The final allowan
 under the existing five-run decision needs a separately recorded, authenticated
 height successor; earlier permits, clocks, hashes and financial uncertainty stay
 unchanged. This preparation does not start that allowance.
+
+The owner's current testing order is **one block, one epoch, two epochs, then
+advanced tests**. For Run5's authenticated five-block profile, the controller
+checks cumulative 1, 5 and 10 consecutive committed blocks, with cumulative
+36-, 90- and 180-second budgets. Each successful stage retains a small receipt;
+the first failed stage stops before history, provider, Core owner or wallet setup.
+The same native processes continue into the next stage and the original payment
+only after all three gates pass. The former background-observer overlap is
+removed. Local RPC commit observations remain distinct from the required final
+independent signed replay. No new chain or duplicate journal scan is introduced.
+
+Paged staking materialization now retains one `encode_with_hash` result for both
+persisted bytes and the state-hash contribution, removing the second full audit
+of the identical state. External decode/open checks and checks after actual
+mutations remain. Runtime savings are not yet measured.
+
+Run5/r8's fixed successor preserves the original permit as its authenticated
+parent and binds the actual installed Run4 clock and stopped H4081 checkpoint.
+It allows native/monitor heights 5120/5119, keeps 14 handovers and the
+10800/10200/600-second allowance, and preserves the original descriptor,
+configuration, genesis, Claim candidate/proof, terms and uncertainty. Earlier
+canonical state bytes stay unchanged through H4081; the successor is encoded
+from H4082. Store and wallet records append distinct Run5 entries, including
+the observed earlier wallet leases or their absence. No generic height increase
+or new financial/proof slot is introduced.
+
+The smoke gate's last committed block also establishes the existing history
+export stability condition. Export through the preceding height, using its
+preceding cut; do not wait for another two blocks to re-establish readiness.
+Current policy, service, source and financial authority checks still apply at
+their effect boundaries. Explicit sandbox metadata copies include the original
+operational selection/clock/roles and the actual Run4 roles, so continuation does
+not depend on leftover files from an earlier service mirror.

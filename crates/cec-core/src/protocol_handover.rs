@@ -69,6 +69,18 @@ impl LocalState {
         if let Some(old) = self.operational_extension.as_ref() {
             return if old == &extension {
                 Ok(())
+            } else if extension.is_successor_of(old)
+                && extension.matches_context(
+                    self.context.network,
+                    self.context.config,
+                    self.context.profile,
+                    genesis,
+                )
+                && !self.halted
+                && self.pending_handover_transition().is_none()
+            {
+                self.operational_extension = Some(extension);
+                Ok(())
             } else {
                 Err(Error::InvalidAuthorization)
             };

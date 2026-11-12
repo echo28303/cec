@@ -1156,7 +1156,7 @@ impl Ledger {
             || self
                 .operational_extension
                 .as_ref()
-                .is_some_and(|old| old != &extension)
+                .is_some_and(|old| old != &extension && !extension.is_successor_of(old))
         {
             return Err(LedgerError::PublicStateCorrupt);
         }
@@ -1173,7 +1173,10 @@ impl Ledger {
         &mut self,
         extension: &cec_core::pndr_swaps_s08_extension::VerifiedOperationalExtension,
     ) -> Result<()> {
-        if self.operational_extension.as_ref() != Some(extension)
+        if self
+            .operational_extension
+            .as_ref()
+            .is_none_or(|selected| !selected.permits_history(extension))
             || self.height() != extension.anchor().height
             || self.state_hash() != extension.anchor().state_hash
         {

@@ -12,6 +12,25 @@ pub const CLOCK_LEASE_SCHEMA: &str = "cec-swaps-s08-operational-extension-clock-
 pub const CLOCK_RUN3_SCHEMA: &str = "cec-swaps-s08-operational-extension-clock-v4";
 pub const CLOCK_RUN4_SCHEMA: &str = "cec-swaps-s08-operational-extension-clock-v5";
 pub const RUN4_PREDECESSOR_CLOCK_SHA256: &str = RUN3_PREDECESSOR_CLOCK_SHA256;
+pub const SUCCESSOR_SCHEMA: &str = "cec-swaps-s08-operational-extension-successor-v1";
+pub const CLOCK_RUN5_SCHEMA: &str = "cec-swaps-s08-operational-extension-clock-v6";
+pub const RUN5_PREDECESSOR_CLOCK_SHA256: &str =
+    "793d256eb431ed389c1d2178579d9a1fb833df4043c6e64718d7cca9db26c62d";
+pub const BASE_PERMIT_SHA256: &str =
+    "2a8a92617a63b14e6e2a06c49b244b5a650ade21f7a624d751b2ec46058e3138";
+pub const BASE_PERMIT_DIGEST_HEX: &str =
+    "4357a8f705d7330ea7a85ceaa8966cd91d0db139ed829b1d4800347248e5735a";
+pub const SUCCESSOR_PERMIT_SHA256: &str =
+    "e7d87834de4a1b612c3c61f4ffec08373f56f780919fde07c1fdf23ca3ac5041";
+pub const SUCCESSOR_PERMIT_DIGEST_HEX: &str =
+    "0db5cbef3bcc0e5d59dfed2985b00a0f9c239d6bfb88f467b5b3c9fe72af1b50";
+pub const RUN5_CHECKPOINT_HEIGHT: u64 = 4081;
+pub const RUN5_CHECKPOINT_BLOCK_HEX: &str =
+    "159604dc0a531ee0545094293e5163bb3a7fc383a0a1f462be0ede174530516e";
+pub const RUN5_CHECKPOINT_HEADER_HEX: &str =
+    "ce27de5a1de2269897aaf96a1660099efe6c9f0a5939688295106c4821fe5078";
+pub const RUN5_CHECKPOINT_STATE_HEX: &str =
+    "79e8c032db91ee741c9316b902da95e228ebb8e90ecf16eb4907f1e5bc7ade14";
 pub const EFFECT_CLOCK_SCHEMA: &str = CLOCK_LEASE_SCHEMA;
 pub const RUN3_PREDECESSOR_CLOCK_SHA256: &str =
     "7f6f237e6e23384d04ef270776868083f6e2d365e985ce10a8f9febbc1f4e6e6";
@@ -188,6 +207,7 @@ pub struct VerifiedOperationalExtension {
     context: OriginalContext,
     anchor: Anchor,
     pair: Id,
+    predecessor: Option<Box<VerifiedOperationalExtension>>,
 }
 fn id(raw: &str) -> Result<Id> {
     if raw.len() != 64
@@ -282,10 +302,45 @@ fn approved() -> Permit {
 pub fn approved_permit_bytes() -> Result<Vec<u8>> {
     cj::encode(&serde_json::to_value(approved()).map_err(|_| Error::Malformed)?)
 }
+/// The last owner-authorized run's fixed limit successor. It is DATA only.
+pub fn approved_successor_permit_bytes() -> Result<Vec<u8>> {
+    cj::encode(&serde_json::json!({
+        "schema":SUCCESSOR_SCHEMA,"root":RUN_ROOT,"base_permit_sha256":BASE_PERMIT_SHA256,
+        "base_permit_digest_hex":BASE_PERMIT_DIGEST_HEX,"master_authorization_sha256":EFFECT_MASTER_SHA256,
+        "run_ordinal":5,"predecessor_clock_sha256":RUN5_PREDECESSOR_CLOCK_SHA256,
+        "checkpoint_height":RUN5_CHECKPOINT_HEIGHT,"checkpoint_block_hash_hex":RUN5_CHECKPOINT_BLOCK_HEX,
+        "checkpoint_state_hash_hex":RUN5_CHECKPOINT_STATE_HEX,"max_handovers":14,
+        "max_native_height":5120,"monitor_max_height":5119,"budget_seconds":10800,"action_seconds":10200,
+        "cleanup_reserve_seconds":600
+    }))
+}
 impl VerifiedOperationalExtension {
     pub fn verify(raw: &[u8]) -> Result<Self> {
         let input_raw = raw;
         let value = cj::parse_unique(raw, MAX_PERMIT_BYTES)?;
+        if value["schema"] == SUCCESSOR_SCHEMA {
+            if raw != approved_successor_permit_bytes()?.as_slice()
+                || hex::encode(Sha256::digest(raw)) != SUCCESSOR_PERMIT_SHA256
+            {
+                return Err(Error::InvalidAuthorization);
+            }
+            let mut base = Self::verify(&approved_permit_bytes()?)?;
+            let predecessor = Box::new(base.clone());
+            base.identity =
+                cec_nam::digest(b"CEC/SWAPS/S08/operational-extension-successor/v1", &[raw]);
+            if hex::encode(base.identity) != SUCCESSOR_PERMIT_DIGEST_HEX {
+                return Err(Error::InvalidAuthorization);
+            }
+            base.raw = raw.to_vec();
+            base.anchor = Anchor {
+                height: RUN5_CHECKPOINT_HEIGHT,
+                block_hash: id(RUN5_CHECKPOINT_BLOCK_HEX)?,
+                header_app_hash: id(RUN5_CHECKPOINT_HEADER_HEX)?,
+                state_hash: id(RUN5_CHECKPOINT_STATE_HEX)?,
+            };
+            base.predecessor = Some(predecessor);
+            return Ok(base);
+        }
         let wire: Permit = serde_json::from_value(value).map_err(|_| Error::Malformed)?;
         if wire != approved() {
             return Err(Error::InvalidAuthorization);
@@ -325,7 +380,34 @@ impl VerifiedOperationalExtension {
             context,
             anchor,
             pair: id(&wire.publication_pair_identity)?,
+            predecessor: None,
         })
+    }
+    pub fn is_successor(&self) -> bool {
+        self.predecessor.is_some()
+    }
+    pub fn predecessor(&self) -> Option<&Self> {
+        self.predecessor.as_deref()
+    }
+    pub fn is_successor_of(&self, previous: &Self) -> bool {
+        self.predecessor() == Some(previous)
+    }
+    pub fn permits_history(&self, active: &Self) -> bool {
+        self == active || self.is_successor_of(active)
+    }
+    pub fn for_activation_height(&self, height: u64) -> Option<&Self> {
+        if self.anchor.height == height {
+            Some(self)
+        } else {
+            self.predecessor().filter(|p| p.anchor.height == height)
+        }
+    }
+    pub fn for_state_height(&self, height: u64) -> &Self {
+        if height <= self.anchor.height {
+            self.predecessor().unwrap_or(self)
+        } else {
+            self
+        }
     }
     pub fn permit_sha256(&self) -> Id {
         Sha256::digest(&self.raw).into()
@@ -361,10 +443,18 @@ impl VerifiedOperationalExtension {
         MAX_HANDOVERS
     }
     pub fn max_native_height(&self) -> u64 {
-        MAX_NATIVE_HEIGHT
+        if self.is_successor() {
+            5120
+        } else {
+            MAX_NATIVE_HEIGHT
+        }
     }
     pub fn monitor_max_height(&self) -> u64 {
-        MONITOR_MAX_HEIGHT
+        if self.is_successor() {
+            5119
+        } else {
+            MONITOR_MAX_HEIGHT
+        }
     }
     pub fn original_claim(&self) -> OriginalClaim {
         let c = approved().original_claim;
@@ -420,7 +510,11 @@ impl VerifiedOperationalExtension {
         let v = cj::parse_unique(raw, MAX_PERMIT_BYTES)?;
         let run3 = v["schema"] == CLOCK_RUN3_SCHEMA;
         let run4 = v["schema"] == CLOCK_RUN4_SCHEMA;
-        let effect = v["schema"] == CLOCK_LEASE_SCHEMA || run3 || run4;
+        let run5 = v["schema"] == CLOCK_RUN5_SCHEMA;
+        if run5 != self.is_successor() {
+            return Err(Error::InvalidAuthorization);
+        }
+        let effect = v["schema"] == CLOCK_LEASE_SCHEMA || run3 || run4 || run5;
         let mut fields = vec![
             "schema",
             "root",
@@ -474,7 +568,14 @@ impl VerifiedOperationalExtension {
         if !effect {
             return Ok(None);
         }
-        let (ordinal, height, block, state) = if run3 || run4 {
+        let (ordinal, height, block, state) = if run5 {
+            (
+                5,
+                RUN5_CHECKPOINT_HEIGHT,
+                RUN5_CHECKPOINT_BLOCK_HEX,
+                RUN5_CHECKPOINT_STATE_HEX,
+            )
+        } else if run3 || run4 {
             (
                 if run4 { 4 } else { 3 },
                 RUN3_CHECKPOINT_HEIGHT,
@@ -494,7 +595,7 @@ impl VerifiedOperationalExtension {
             || v["checkpoint_block_hash_hex"] != block
             || v["checkpoint_state_hash_hex"] != state
             || n("run_ordinal")? != ordinal
-            || !(ACTIVATION_HEIGHT..=MAX_NATIVE_HEIGHT).contains(&n("checkpoint_height")?)
+            || !(ACTIVATION_HEIGHT..=self.max_native_height()).contains(&n("checkpoint_height")?)
         {
             return Err(Error::InvalidAuthorization);
         }
@@ -554,6 +655,11 @@ fn installed_effect_predecessor_matches(
                 && previous.master_authorization_sha256 == binding.master_authorization_sha256
                 && hex::encode(previous_clock_sha256) == RUN4_PREDECESSOR_CLOCK_SHA256
         }
+        (5, Some(previous)) => {
+            previous.run_ordinal == 4
+                && previous.master_authorization_sha256 == binding.master_authorization_sha256
+                && hex::encode(previous_clock_sha256) == RUN5_PREDECESSOR_CLOCK_SHA256
+        }
         _ => false,
     }
 }
@@ -581,7 +687,10 @@ impl VerifiedOperationalClock {
         let allowed =
             installed_effect_predecessor_matches(binding, prior.effect_lease, prior.clock_sha256());
         if !allowed
-            || self.permit != prior.permit
+            || (self.permit != prior.permit
+                && !(binding.run_ordinal == 5
+                    && hex::encode(self.permit) == SUCCESSOR_PERMIT_DIGEST_HEX
+                    && hex::encode(prior.permit) == BASE_PERMIT_DIGEST_HEX))
             || binding.predecessor_clock_sha256 != prior.clock_sha256()
             || self.selection == prior.selection
         {
@@ -597,6 +706,15 @@ impl VerifiedOperationalClock {
             return Err(Error::InvalidAuthorization);
         }
         Ok(())
+    }
+    pub fn monitor_max_height(&self) -> u64 {
+        if hex::encode(self.permit) == SUCCESSOR_PERMIT_DIGEST_HEX
+            && self.effect_lease.is_some_and(|b| b.run_ordinal == 5)
+        {
+            5119
+        } else {
+            4607
+        }
     }
     pub fn selection_digest(&self) -> Id {
         self.selection
@@ -711,7 +829,7 @@ impl VerifiedOperationalTailParticipant {
 }
 
 pub const READER_ADOPTION_SCHEMA: &str = "cec-swaps-s08-operational-reader-adoption-v1";
-pub const READER_ADOPTION_FILE: &str = "s08-operational-extension-reader-adoption-r7.json";
+pub const READER_ADOPTION_FILE: &str = "s08-operational-extension-reader-adoption-r8.json";
 pub const READER_ADOPTION_SCOPE: &str = "READER_IMPLEMENTATION_ONLY_FOR_APPROVED_EXTENSION";
 pub const READER_ADOPTION_BASIS: &str =
     "EXISTING_STANDING_COMPLETION_GRANT_AND_APPROVED_OPERATIONAL_EXTENSION";
@@ -826,8 +944,8 @@ impl VerifiedReaderAdoption {
     pub fn check_current(&self) -> Result<()> {
         use std::path::Path;
         let root = Path::new(RUN_ROOT);
-        let selection_path = root.join("s08-operational-extension-selection-r7.json");
-        let permit_path = root.join("s08-operational-extension-permit.json");
+        let selection_path = root.join("s08-operational-extension-selection-r8.json");
+        let permit_path = root.join("s08-operational-extension-run5-permit.json");
         if std::env::var_os("CEC_SWAPS_S08_OPERATIONAL_EXTENSION_SELECTION").as_deref()
             != Some(selection_path.as_os_str())
             || std::env::var_os("CEC_SWAPS_S08_OPERATIONAL_EXTENSION").as_deref()
@@ -864,7 +982,7 @@ impl VerifiedReaderAdoption {
         let roles = cj::parse_unique(
             &reader_pin(
                 &selection["roles"],
-                &root.join("s08-operational-extension-roles-r7.json"),
+                &root.join("s08-operational-extension-roles-r8.json"),
                 1 << 20,
             )?,
             1 << 20,
@@ -955,6 +1073,94 @@ fn reader_pin(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn run5_successor_preserves_v1_prefix_and_refuses_crossed_limits() {
+        let old_raw = approved_permit_bytes().unwrap();
+        let old = VerifiedOperationalExtension::verify(&old_raw).unwrap();
+        let raw = approved_successor_permit_bytes().unwrap();
+        assert_eq!(hex::encode(Sha256::digest(&old_raw)), BASE_PERMIT_SHA256);
+        assert_eq!(hex::encode(Sha256::digest(&raw)), SUCCESSOR_PERMIT_SHA256);
+        let next = VerifiedOperationalExtension::verify(&raw).unwrap();
+        assert_eq!(hex::encode(next.identity()), SUCCESSOR_PERMIT_DIGEST_HEX);
+        assert!(next.is_successor_of(&old));
+        assert!(!old.permits_history(&next));
+        assert_eq!(next.predecessor().unwrap().canonical_bytes(), old_raw);
+        assert_eq!(next.original_context(), old.original_context());
+        assert_eq!(
+            (
+                next.max_handovers(),
+                next.max_native_height(),
+                next.monitor_max_height()
+            ),
+            (14, 5120, 5119)
+        );
+        assert_eq!(next.anchor().height, 4081);
+        assert_eq!(next.for_activation_height(3826), Some(&old));
+        assert_eq!(next.for_activation_height(4081), Some(&next));
+        for height in [0, 3826, 3827, 4080, 4081] {
+            assert_eq!(next.for_state_height(height), &old);
+        }
+        assert_eq!(next.for_state_height(4082), &next);
+        for (key, value) in [
+            ("max_native_height", serde_json::json!(5121)),
+            ("monitor_max_height", serde_json::json!(5120)),
+            ("max_handovers", serde_json::json!(15)),
+            ("run_ordinal", serde_json::json!(6)),
+            (
+                "base_permit_sha256",
+                serde_json::json!(hex::encode([0; 32])),
+            ),
+            (
+                "predecessor_clock_sha256",
+                serde_json::json!(RUN4_PREDECESSOR_CLOCK_SHA256),
+            ),
+            (
+                "checkpoint_state_hash_hex",
+                serde_json::json!(ANCHOR_STATE_HASH_HEX),
+            ),
+        ] {
+            let mut crossed = cj::parse_unique(&raw, MAX_PERMIT_BYTES).unwrap();
+            crossed[key] = value;
+            assert!(
+                VerifiedOperationalExtension::verify(&cj::encode(&crossed).unwrap()).is_err(),
+                "{key}"
+            );
+        }
+        let (unix, mono, boot) = live_now().unwrap();
+        let selection = [51; 32];
+        let mut wire = serde_json::json!({"schema":CLOCK_RUN5_SCHEMA,"root":RUN_ROOT,"owner_decision_sha256":DECISION_SHA256,
+            "time_owner_decision_sha256":hex::encode([52;32]),"selection_sha256":hex::encode(selection),"permit_sha256":hex::encode(next.permit_sha256()),
+            "boot_id":boot,"started_monotonic_ns":mono,"action_deadline_monotonic_ns":mono+10_200_000_000_000u64,
+            "deadline_monotonic_ns":mono+10_800_000_000_000u64,"start_unix":unix,"action_deadline_unix":unix+10200,"deadline_unix":unix+10800,
+            "budget_seconds":10800,"cleanup_reserve_seconds":600,"master_authorization_sha256":EFFECT_MASTER_SHA256,
+            "run_ordinal":5,"predecessor_clock_sha256":RUN5_PREDECESSOR_CLOCK_SHA256,"checkpoint_height":RUN5_CHECKPOINT_HEIGHT,
+            "checkpoint_block_hash_hex":RUN5_CHECKPOINT_BLOCK_HEX,"checkpoint_state_hash_hex":RUN5_CHECKPOINT_STATE_HEX});
+        let clock = next
+            .verify_live_clock(&cj::encode(&wire).unwrap(), selection)
+            .unwrap();
+        assert_eq!(clock.monitor_max_height(), 5119);
+        let mut installed = clock.effect_lease().unwrap();
+        installed.run_ordinal = 4;
+        assert!(installed_effect_predecessor_matches(
+            clock.effect_lease().unwrap(),
+            Some(installed),
+            id(RUN5_PREDECESSOR_CLOCK_SHA256).unwrap()
+        ));
+        assert!(!installed_effect_predecessor_matches(
+            clock.effect_lease().unwrap(),
+            Some(installed),
+            id(RUN4_PREDECESSOR_CLOCK_SHA256).unwrap()
+        ));
+        assert!(
+            old.verify_clock_binding(&cj::encode(&wire).unwrap(), selection)
+                .is_err()
+        );
+        wire["run_ordinal"] = 6.into();
+        assert!(
+            next.verify_clock_binding(&cj::encode(&wire).unwrap(), selection)
+                .is_err()
+        );
+    }
     #[test]
     fn operational_tail_participants_bind_exact_original_digests_and_pairs() {
         let permit =

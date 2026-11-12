@@ -1394,7 +1394,7 @@ class Run:
                 and self._s04_application_selection is None and self._nam_supply_controller is None,
                 "S08_EXTENSION_SELECTION_SCOPE")
         path = Path(path)
-        require(path == root / "s08-operational-extension-selection-r7.json"
+        require(path == root / "s08-operational-extension-selection-r8.json"
                 and type(expected_sha256) is str and re.fullmatch(r"[0-9a-f]{64}", expected_sha256),
                 "S08_EXTENSION_SELECTION_PATH")
         value = s28_node_selection_json(path, expected_sha256)
@@ -1425,11 +1425,11 @@ class Run:
                     "S08_EXTENSION_PIN_CHANGED")
             return target
         permit = pin(value["permit"], 131072)
-        require(permit == root / "s08-operational-extension-permit.json", "S08_EXTENSION_PERMIT_PATH")
+        require(permit == root / "s08-operational-extension-run5-permit.json", "S08_EXTENSION_PERMIT_PATH")
         roles_path = pin(value["roles"], 1048576)
         roles = read_json(roles_path, 1048576)
         require(type(roles) is dict and all(roles.get(name) == value[name] for name in ("node", "generator"))
-                and roles_path == root / "s08-operational-extension-roles-r7.json",
+                and roles_path == root / "s08-operational-extension-roles-r8.json",
                 "S08_EXTENSION_ROLE_BINDINGS")
         host = s08_operational_host_execution(roles, value, digest(ROOT / "scripts/cec-lab"))
         effective = {"node": value["node"], "generator": value["generator"], "driver": host["driver"]}
@@ -1455,8 +1455,11 @@ class Run:
         require(verified.get("status") == "VERIFIED_OPERATIONAL_EXTENSION_DATA"
                 and verified.get("permit_file_sha256") == value["permit"]["sha256_hex"]
                 and verified.get("native_directory") == str(self.path)
-                and verified.get("max_handovers") == 14 and verified.get("max_native_height") == 4608
-                and verified.get("monitor_max_height") == 4607
+                and verified.get("max_handovers") == 14 and verified.get("max_native_height") == 5120
+                and verified.get("monitor_max_height") == 5119
+                and verified.get("anchor_height") == 4081
+                and verified.get("base_permit_sha256") == "2a8a92617a63b14e6e2a06c49b244b5a650ade21f7a624d751b2ec46058e3138"
+                and verified.get("base_permit_digest_hex") == "4357a8f705d7330ea7a85ceaa8966cd91d0db139ed829b1d4800347248e5735a"
                 and verified.get("clock_started") is False and verified.get("writer_opened") is False
                 and verified.get("financial_authority") is False,
                 "S08_EXTENSION_CHECKED_BOUNDS")
@@ -1470,9 +1473,9 @@ class Run:
             return {}
         root = self.path.parent
         require(digest(selected["path"]) == selected["sha256"], "S08_EXTENSION_SELECTION_CHANGED")
-        return {"CEC_SWAPS_S08_OPERATIONAL_EXTENSION": str(root / "s08-operational-extension-permit.json"),
+        return {"CEC_SWAPS_S08_OPERATIONAL_EXTENSION": str(root / "s08-operational-extension-run5-permit.json"),
                 "CEC_SWAPS_S08_OPERATIONAL_EXTENSION_SELECTION": str(selected["path"]),
-                "CEC_SWAPS_S08_OPERATIONAL_EXTENSION_CLOCK": str(root / "s08-operational-extension-started-r7.json")}
+                "CEC_SWAPS_S08_OPERATIONAL_EXTENSION_CLOCK": str(root / "s08-operational-extension-started-r8.json")}
 
     def _check_nam_supply_controller(self):
         """Bind reviewed current orchestration bytes separately from the original driver."""

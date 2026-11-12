@@ -54,8 +54,8 @@ impl Run {
         )?;
         need(
             data.operational_effect_lease_run3.is_none()
-                && data.operational_effect_lease_run4.is_none(),
-            "S08_OPERATIONAL_RUN4_LEASE_NOT_RESELECTED",
+                && data.operational_effect_lease_run5.is_none(),
+            "S08_OPERATIONAL_RUN5_LEASE_NOT_RESELECTED",
         )?;
         let base_pin_path = self.owner(1).join("swap-s08-operational-extension.json");
         need(
@@ -259,8 +259,8 @@ impl Run {
             let (base_pin, base_query) = base_lineage
                 .as_ref()
                 .ok_or("S08_OPERATIONAL_BASE_LINEAGE")?;
-            let binding = clock.effect_lease().ok_or("S08_OPERATIONAL_RUN4_CLOCK")?;
-            need(binding.run_ordinal == 4, "S08_OPERATIONAL_RUN4_ORDINAL")?;
+            let binding = clock.effect_lease().ok_or("S08_OPERATIONAL_RUN5_CLOCK")?;
+            need(binding.run_ordinal == 5, "S08_OPERATIONAL_RUN5_ORDINAL")?;
             let row = crate::wallet_store::pndr_workflow_store::OperationalEffectLease {
                 native_command: claim.native_command,
                 base_operational_completion_digest: ck(
@@ -287,11 +287,7 @@ impl Run {
                 predecessor_clock_sha256: binding.predecessor_clock_sha256,
                 master_authorization_sha256: binding.master_authorization_sha256,
                 run_ordinal: binding.run_ordinal,
-                predecessor_effect_lease_digest: data
-                    .operational_effect_lease
-                    .as_ref()
-                    .map(|old| ck(old.digest(), "S08_OPERATIONAL_RUN2_DATA_DIGEST"))
-                    .transpose()?,
+                predecessor_effect_lease_digest: Some(ck(crate::wallet_store::pndr_workflow_store::OperationalEffectLease::run5_predecessor_digest(data.operational_effect_lease.as_ref(),data.operational_effect_lease_run4.as_ref()),"S08_OPERATIONAL_RUN5_PREVIOUS_DATA_DIGEST")?),
                 completion: completion.clone(),
             };
             ck(
@@ -301,7 +297,7 @@ impl Run {
                     permit,
                     clock,
                 ),
-                "S08_OPERATIONAL_RETAIN_RUN4_EFFECT_LEASE",
+                "S08_OPERATIONAL_RETAIN_RUN5_EFFECT_LEASE",
             )?;
             Some(row)
         } else {
@@ -352,7 +348,7 @@ impl Run {
                 json!(lease.predecessor_effect_lease_digest.map(hex::encode));
         }
         let query_path = self.root.join(if lease.is_some() {
-            "s08-operational-extension-query-r7.json"
+            "s08-operational-extension-query-r8.json"
         } else {
             "s08-operational-extension-query.json"
         });
@@ -362,13 +358,13 @@ impl Run {
             save(
                 &self
                     .owner(1)
-                    .join("swap-s08-operational-effect-lease-r7.json"),
+                    .join("swap-s08-operational-effect-lease-r8.json"),
                 &json!({
                     "schema":"cec-swaps-s08-operational-effect-lease-pin-v1",
                     "base_pin":base_pin,"base_query":base_query,
-                    "clock":pin(&self.root.join("s08-operational-extension-started-r7.json"))?,
-                    "query":pin(&query_path)?,"permit":pin(&self.root.join("s08-operational-extension-permit.json"))?,
-                    "execution_selection":pin(&self.root.join("s08-operational-extension-selection-r7.json"))?
+                    "clock":pin(&self.root.join("s08-operational-extension-started-r8.json"))?,
+                    "query":pin(&query_path)?,"permit":pin(&self.root.join(if selected.is_effect_lease() {"s08-operational-extension-run5-permit.json"} else {"s08-operational-extension-permit.json"}))?,
+                    "execution_selection":pin(&self.root.join("s08-operational-extension-selection-r8.json"))?
                 }),
             )?;
         } else {
@@ -377,7 +373,7 @@ impl Run {
                 &json!({
                     "schema":"cec-swaps-s08-operational-extension-pin-v1",
                     "clock":pin(&self.root.join("s08-operational-extension-started-r4.json"))?,
-                    "query":pin(&query_path)?,"permit":pin(&self.root.join("s08-operational-extension-permit.json"))?,
+                    "query":pin(&query_path)?,"permit":pin(&self.root.join(if selected.is_effect_lease() {"s08-operational-extension-run5-permit.json"} else {"s08-operational-extension-permit.json"}))?,
                     "execution_selection":pin(&self.root.join("s08-operational-extension-selection-r4.json"))?,
                     "predecessor_used":pin(&before_used)?
                 }),
