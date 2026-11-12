@@ -1,6 +1,6 @@
 # B03 authority and financial-obligation continuity
 
-**PARTIAL: implementation and focused checks; original B03 and B03-F1 native integration failed.**
+**PARTIAL/BLOCKED: retained F3 reached H6; stopped anchor routing corrected offline.**
 D03 is approved. B03 is not closed; **8 backend + 4 testnet** remain. No second
 campaign or later outcome is authorized by this result.
 
@@ -358,3 +358,51 @@ acceptance is established.
 Simplification: reuse the existing controller, phase logic, guarded APIs and
 reaper; separate execution/output identity from retained custody. No new campaign
 controller, storage schema, quorum, migration or recovery authority is added.
+
+### F3 executed boundary and stopped correction
+
+**PARTIAL/BLOCKED; 8 backend + 4 testnet remain.** F3 used the same F2 instance
+and one new marker, not replacement custody. Four complete H1 private journals
+joined the signed H1 certificates, had maximum private decision H1 and no pending
+intent. The original registration, candidates, proofs, fee7 reservation and two
+restrictions were retained. Actual H1 writer readiness and ordinary exact-entry
+CheckTx/PrepareProposal/ProcessProposal passed before services. Existing prepared
+entries reconcile by authenticated receipt and exact candidate bytes, without
+repeating their certificates. Canonical proposal order is checked independently
+of submission order. The 26 controller checks passed; F2 finalization evidence
+was reused, not rerun.
+
+Executed source `7c539365f47a812e96891a07feb46dadf02663ab`, immutable selection
+`9ea0baf99cb37eb739ddf80b696591b93d524efe8d34f3f79825b68621a3ad16`.
+The single window ended after 112.8365 seconds: original enrollment committed H2,
+self-bond committed H3, and all four applications reached H6. Native shutdown was
+ordered: all four engines exited zero in 0.0369 seconds; idle applications then
+received SIGTERM. The corrected inspector successfully captured the four stopped
+H6 homes through the F2 schema into `captures/f3-member-E-minus-one`.
+
+The next `anchor-6` command failed before spawning its replay helper. F3's writer
+loader retained a live RPC verifier where public replay requires the exact
+captured-history verifier. This controller/test routing defect, missed in the
+bounded static review, consumed the allowance; no service relaunch followed.
+The correction keeps history-bound genesis for stopped anchors/replay and live
+RPC genesis plus bounded replay dependencies for writer phases. A separate
+300-second stopped command passed on the same immutable H6 capture in 36.93
+seconds including cleanup; independent replay and all four original writer
+checkpoints agree. It created no signature, financial handover or payment.
+
+Observed H6 state is
+`0bc795efb6f47a60543853a68c86b4d7c33eb650361ff3b1b0f515de91349db4`,
+issued 200000024000000, zero fees, one bond input spent. All four financial
+writers remain unready, unsealed and uninstalled, retaining the original fee7
+candidate and both restrictions. Native private maxima are H6 with no pending
+intent; original private journal prefixes are unchanged. Genuine H2 now exists;
+initial S1 has its real following header in the verified prefix. H6 has no H7
+follow-on, and neither named F nor signed F+1 exists for the original payment.
+
+New-member startup/signing, native progress with a withheld report, all-old/all-
+target completion, pending-install reopen, successor/refusal and once-only fee7
+settlement remain NOT_RUN. No new member writer or transferred native home was
+created. The exact next executable boundary is the original H6 member admission/
+transfer; the consumed F3 allowance grants no further service execution.
+See [FOLLOWUP-03](https://github.com/echo28303/cec-support/blob/codex/dpos/reports/CEC-DPoS/B03/FOLLOWUP-03.md).
+Original reports, coverage, failures, markers and frozen selections remain intact.

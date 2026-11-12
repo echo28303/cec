@@ -680,3 +680,24 @@ NOT_RUN. Original reports/coverage/failures and B02/B02-F1 remain intact.
 B03 stays **PARTIAL/BLOCKED; 8 backend + 4 testnet remain**. See the
 [B03 note](dpos-b03-authority-continuity.md) and support B03/FOLLOWUP-02.md.
 No later backend outcome, S14, qualification, deployment or activation followed.
+
+## 2026-11-12 — B03-F3 retained H1 to H6
+
+The retained F2 instance passed four-writer H1 readiness, complete native private
+history/certificate joins and exact retained enrollment/bond handler admission.
+Its one new F3 window committed enrollment H2 and self-bond H3, reached H6 on all
+four applications and stopped all native engines with exit zero. The corrected
+inspector captured H6 using the original F2 schema. All ten actual process groups
+were reaped. The next stopped anchor rejected an RPC-backed verifier where exact
+history binding was required; no relaunch followed. A narrow stopped correction
+passed independent replay and four-writer H6 checkpoint/candidate agreement on
+that same capture. No original fee7 charge or settlement occurred; all four
+financial writers remain guarded with the original candidate and restrictions.
+
+Membership startup/E7/E8 signing, native withheld-report progress, full report/ACK
+release, pending-ACK reopen, successor/refusal and original once-only settlement/
+signed final replay remain NOT_RUN. F3 is consumed. Original SUMMARY, follow-ups,
+A01 coverage and unrelated retained instances remain unchanged. B03 remains
+**PARTIAL/BLOCKED; 8 backend + 4 testnet**. See [B03 guidance](dpos-b03-authority-continuity.md)
+and support [FOLLOWUP-03](https://github.com/echo28303/cec-support/blob/codex/dpos/reports/CEC-DPoS/B03/FOLLOWUP-03.md).
+No later outcome, S14, qualification, deployment or activation followed.

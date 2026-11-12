@@ -379,7 +379,13 @@ fn history(root: &Path) -> PathBuf {
 fn load(root: &Path, helper: &Path) -> Arc<ApplicationGenesis> {
     let p = read(root.join("public.json"));
     assert_eq!(p["schema"], SCHEMA);
-    if std::env::var_os("CEC_B03_OUTPUT").is_some() {
+    // Writer openings derive a bounded replay dependency from the live context.
+    // Stopped public replay instead retains its exact history-bound verifier.
+    let stopped_replay = matches!(
+        std::env::var("CEC_B03_PHASE").as_deref(),
+        Ok("anchor-6" | "anchor-11" | "replay")
+    );
+    if std::env::var_os("CEC_B03_OUTPUT").is_some() && !stopped_replay {
         let network = read(root.join("network.json"));
         return Arc::new(
             ApplicationGenesis::load_authority_continuity(
@@ -408,8 +414,13 @@ fn load(root: &Path, helper: &Path) -> Arc<ApplicationGenesis> {
     )
 }
 fn open(root: &Path, g: &ApplicationGenesis, count: usize) -> Vec<DurableWriter> {
-    let replay = std::env::var_os("CEC_B03_OUTPUT")
-        .map(|_| g.ledger().replay_history_verifier(&history(root)).unwrap());
+    let replay = if std::env::var_os("CEC_B03_OUTPUT").is_some()
+        && !g.ledger().evidence_history_matches(&history(root))
+    {
+        Some(g.ledger().replay_history_verifier(&history(root)).unwrap())
+    } else {
+        None
+    };
     (0..count)
         .map(|i| {
             if i == 4 {
@@ -910,6 +921,27 @@ fn phase(root: &Path, helper: &Path, name: &str) {
             projection["app_hash_hex"].as_str().unwrap(),
             hex::encode(replay.ledger().state_hash())
         );
+        if std::env::var_os("CEC_B03_OUTPUT").is_some() {
+            let writers = open(root, &g, if height == 6 { 4 } else { 5 });
+            let original_tx = id(&read(root.join("public.json"))["original_tx_hex"]);
+            let observations = writers.iter().enumerate().map(|(i, w)| {
+                let sequence = w.status().unwrap().durable_sequence;
+                let l = w.snapshot().unwrap();
+                let checkpoint = w.checkpoint_record(height).unwrap().unwrap();
+                assert!(checkpoint.committed);
+                assert_eq!(checkpoint.state_hash, replay.ledger().state_hash());
+                assert_eq!(l.height(), height);
+                assert_eq!(l.state_hash(), replay.ledger().state_hash());
+                let financial = w.financial_handover_status().unwrap();
+                let candidate = w.financial_candidate_status(original_tx).unwrap();
+                assert_eq!(w.status().unwrap().durable_sequence, sequence);
+                json!({"index":i,"height":l.height(),"state_hash":hex::encode(l.state_hash()),"issued":l.issued().to_string(),"fees":l.collected_fees(),"spends":l.spends().len(),"original_applied":l.applied().contains_key(&original_tx),"financial_ready":financial.ready,"effective":format!("{:?}",financial.effective),"financial":format!("{:?}",financial.financial),"sealed":financial.sealed,"installed":financial.installed.map(hex::encode),"candidate_payment_known":candidate.payment_known,"candidate_fact_known":candidate.fact_known,"candidate_restrictions":candidate.restriction_count,"nonvoting":true,"durable_sequence":sequence})
+            }).collect::<Vec<_>>();
+            save(
+                phase_output(root, &format!("stopped-anchored-writers-{height}.json")),
+                &json!({"status":"PASS_NONVOTING_STOPPED_CHECKPOINT_AGREEMENT","writers":observations,"tip_post_state_follow_on_authenticated":false}),
+            );
+        }
         save(
             phase_output(root, &format!("anchor-{height}.json")),
             &json!({"status":"PASS_INDEPENDENT_PUBLIC_ANCHOR","height":height,"state_hash_hex":hex::encode(replay.ledger().state_hash())}),
