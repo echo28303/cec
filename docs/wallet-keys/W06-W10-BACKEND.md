@@ -689,3 +689,49 @@ on the typed original Query route. Recovered-operation review intentionally
 requires a fresh observation-only Start; it is not available inside the ordinary
 runtime that admitted Confirm. The exact original request/UNKNOWN receipt remains
 unchanged, and no backend permission was widened.
+
+S06-R5 corrects the finite fixture's submit-to-sign boundary. Fresh CEC financial
+`ProvisionedIdentity`/`DurableWriter` custody supplies the exact descriptor keys,
+retains original Reserve/Publish decisions, and advances through genuine H1/H2
+replay. Consensus signing remains in the separate finite Driver. No financial or
+consensus custody is mounted into recovered wallet children. The issuer retains
+one candidate, both verified weighted certificates, the canonical selected receipt
+and outer checkpoint entry before irreversible use.
+
+`Chain::submit` now uses the production complete ordered checkpoint proposal
+fold before requesting a signature. Its checked handoff binds immutable entry
+bytes, authenticated prestate/tip, height, strictly later block time and selected
+validator powers. It rechecks at signing and uses genuine signed replay before
+checking the empty H4 successor. A proposal creates no finalized authority.
+Identical retries reconcile original certified/signed/replayed/publication stages;
+uncertain signing never authorizes a second signature at that height. Verified
+application/fee facts remain separate from terminal publication, including failure.
+
+Fee evidence comes from the exact committed payment, original nullifier,
+consumed block fee holdings and native fee/reward funding records. Scheduled
+subsidy is accounted separately; a zero terminal `ledger.fees()` balance does not
+mean no fee was charged. The recovered wallet independently checks actual
+eligible outputs 5/994 and total999. R5's selected native outcome is recorded in
+support `reports/CEC-W06-W10/S06/FOLLOWUP-04.md`; component checks alone cannot
+complete S06. Historical w6s3/w6s5 UNKNOWN originals remain unresolved.
+
+R5's genuine finalized ledger may already be H4 while its exact-original review
+reply is UNKNOWN. The measured full recovered review took35.592s; the private IPC
+reply selector now gives recovered Review/Continue and exact-ID Query/CommandStatus
+180s actor/362s client delivery windows. This applies to ordinary and restricted
+ID queries. Status remains30s/62s; grants, admission, proof/service/quote horizons,
+framing, queues and phase clocks are unchanged. A reply timeout is not a financial
+refusal or authority to release locks, repeat a proof, or replace an original.
+
+Status may gate acquisition of a fresh full native review while an approved tail
+finishes; it cannot establish terminality. A fresh native Terminal/VerifiedFinal
+review of an already completed original permits read-only exact-original queries
+and completion-reply loss/recovery checks without recreating an old grant. Owning
+recipient readiness must still establish H4, two eligible notes/999 and empty
+obligations. Each actor's actual report is retained before health assertions.
+
+R5's selected w6s8 case has genuine acceptance evidence for this path: one proof,
+matching CEC certificates, H3/H4 replay, fee1 and actual5/994 outputs; fresh
+normal-library terminal/lost-reply and cold queries recover the same transaction
+without another effect. Whole-wallet recovery stays PARTIAL and historical
+UNKNOWN originals stay unresolved; see support S06/FOLLOWUP-04.md.

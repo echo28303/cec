@@ -27,8 +27,10 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[path = "wallet_w06_w10_s06_certificates.rs"]
+pub(crate) mod certificates;
 #[path = "../../cec-abci/src/nam_fixtures.rs"]
-mod financial_fixture;
+pub(crate) mod financial_fixture;
 #[path = "../../cec-abci/src/s07_fixture.rs"]
 pub(crate) mod signed_fixture;
 
@@ -171,6 +173,8 @@ pub(crate) struct NativeFixture {
     pub history: PathBuf,
     pub roles: BTreeMap<String, Role>,
     pub history_trust: PathBuf,
+    // Fresh R5 financial custody only; never included in environment/exports.
+    pub certificates: std::cell::RefCell<Option<certificates::Custody>>,
 }
 impl NativeFixture {
     /// Open the exact retained runtime without creating or rewriting inputs.
@@ -220,6 +224,7 @@ impl NativeFixture {
             history,
             history_trust: native.join("history-trust"),
             roles: selected_roles,
+            certificates: std::cell::RefCell::new(None),
         }
     }
     /// Continue the original initialized allocation using only its retained
@@ -387,6 +392,7 @@ impl NativeFixture {
             history,
             roles,
             history_trust,
+            certificates: std::cell::RefCell::new(None),
         }
     }
     /// Genuine cryptography and nonzero signed empty history. The existing
@@ -485,12 +491,30 @@ impl NativeFixture {
         directory(&native);
         let public = native.join("public");
         directory(&public);
-        let cec_keys: [SigningKey; 4] = std::array::from_fn(|_| SigningKey::from_bytes(&random()));
+        let r5 = r2.is_some_and(|route| {
+            matches!(
+                route.profile,
+                "wallet-w06-w10-s06-r5-primary-local-v1"
+                    | "wallet-w06-w10-s06-r5-replacement-local-v1"
+                    | "wallet-w06-w10-s06-r5-final-local-v1"
+            )
+        });
+        let mut certificates =
+            r5.then(|| certificates::Custody::provision(&native.join("cec-certificates")));
+        let cec_keys: Option<[SigningKey; 4]> =
+            (!r5).then(|| std::array::from_fn(|_| SigningKey::from_bytes(&random())));
         let native_keys: [SigningKey; 4] =
             std::array::from_fn(|_| SigningKey::from_bytes(&random()));
-        let public_keys = cec_keys
-            .each_ref()
-            .map(|key| key.verifying_key().to_bytes());
+        let public_keys = certificates.as_ref().map_or_else(
+            || {
+                cec_keys
+                    .as_ref()
+                    .unwrap()
+                    .each_ref()
+                    .map(|key| key.verifying_key().to_bytes())
+            },
+            certificates::Custody::public_keys,
+        );
         let artifacts = Arc::new(cec_nam::proof::Artifacts::derive().unwrap());
         let mut fixture = if s02 {
             financial_fixture::financial_handover::fixture_with_native_keys_and_liquid_owner(
@@ -702,6 +726,9 @@ impl NativeFixture {
             .unwrap(),
         );
         let history = public.join("blocks");
+        if let Some(custody) = certificates.as_mut() {
+            custody.initialize(genesis.ledger());
+        }
         let mut replay: Option<VerifiedReplay> = None;
         let mut checkpoints = Vec::new();
         for height in 1..=2 {
@@ -715,6 +742,9 @@ impl NativeFixture {
                 VerifiedReplay::replay(&genesis, &roles["helper"].path, &engine, &history, height)
                     .unwrap();
             let ledger = verified.ledger();
+            if let Some(custody) = certificates.as_mut() {
+                custody.advance(ledger, &[]).unwrap();
+            }
             let mut entry = json!({"height":height,"replay":{"state_hash_hex":hex::encode(ledger.state_hash()),
                 "root_hex":hex::encode(ledger.root()),"tree_size":ledger.tree_size(),"engine_block_hash_hex":hex::encode(verified.native_tip())}});
             for kind in ["block", "commit"] {
@@ -805,6 +835,7 @@ impl NativeFixture {
             history,
             roles,
             history_trust,
+            certificates: std::cell::RefCell::new(certificates),
         }
     }
     pub(crate) fn environment(&self) -> crate::pndr_owner_setup::SetupEnvironment<'_> {

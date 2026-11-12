@@ -896,7 +896,8 @@ fn initial_catalog_provider_export_selects_exact_protected_routes() {
         pndr_mailbox::pndr_s28_grant::WALLET_W06_W10_S06_R2_ROOTS[0],
         pndr_mailbox::pndr_s28_grant::WALLET_W06_W10_S06_R2_ROOTS[1],
         pndr_mailbox::pndr_s28_grant::WALLET_W06_W10_S06_R3_ROOT,
-    ].into_iter().chain(pndr_mailbox::pndr_s28_grant::WALLET_W06_W10_S06_R4_ROUTES.map(|r| r.root)) {
+    ].into_iter().chain(pndr_mailbox::pndr_s28_grant::WALLET_W06_W10_S06_R4_ROUTES.map(|r| r.root))
+    .chain(pndr_mailbox::pndr_s28_grant::WALLET_W06_W10_S06_R5_ROUTES.map(|r| r.root)) {
         let root = Path::new(root);
         assert!(exports_initial_catalog_providers(root, 1));
         for mode in [0, 2, 3, 4] {

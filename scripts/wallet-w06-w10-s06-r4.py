@@ -41,15 +41,47 @@ ABSENCE_FIELDS = ('payment_path_entered', 'original_confirm_retained',
 BOOTSTRAP_STAGES = ('source-fresh', 'provider-and-history-services', 'original-financial-protection')
 
 
+# R5 reuses this finite launcher and its guarded exact-original decisions. Only
+# these two closed selections exist; historical R4 remains the default.
+REVISION = 'r4'
+
+def revision(value):
+    return value.replace('r4', REVISION).replace('R4', REVISION.upper())
+
+
+def configure_r5():
+    global REVISION, ROOTS, PARENT, CLOCK, JOURNEY, STAGE_LIMITS, ENTRY_HEADROOM, MINIMUM_LAUNCH_SECONDS
+    base.need(REVISION == 'r4', 'finite launcher can select R5 only once')
+    REVISION = 'r5'
+    ROOTS = {f'r5-{name}': base.EXPECTED_C / f'.local/w6s{index}'
+             for name, index in (('primary', 8), ('replacement', 9), ('final', 10))}
+    PARENT = C / '.local/s06-r5-build'
+    CLOCK = PARENT / 'runtime-clock.json'
+    JOURNEY = 'wallet_w06_w10_s06_native::supported_recovered_original_r5'
+    base.SCHEMA = 'cec-wallet-w06-w10-s06-r5-artifacts-v1'
+    base.REQUIRED_SOURCES |= {
+        'scripts/wallet-w06-w10-s06-r5.py',
+        'crates/cec-wallet/src/wallet_w06_w10_s06_certificates.rs',
+        'crates/cec-wallet/src/wallet_w06_w10_s06_checkpoint.rs',
+        'crates/cec-wallet/src/wallet_w06_w10_s06_checkpoint_tests.rs',
+        'crates/cec-wallet/src/wallet_w06_w10_s06_fee.rs',
+    }
+    STAGE_LIMITS = dict(STAGE_LIMITS, receipt_certification_proposal_replay=300)
+    ENTRY_HEADROOM = dict(fresh_launch=4800, before_original_confirm=3000,
+                          before_explicit_hold=3000, before_fresh_observation=2700,
+                          before_approved_completion=2400, before_terminal_child=600)
+    MINIMUM_LAUNCH_SECONDS = ENTRY_HEADROOM['fresh_launch']
+
+
 def validate_clock(value, boot, now):
     base.need(set(value) == {'schema', 'boot_id', 'started_monotonic_ns',
                             'action_deadline_monotonic_ns', 'cleanup_deadline_monotonic_ns'}
-              and value['schema'] == 'cec-wallet-s06-r4-runtime-clock-v1'
+              and value['schema'] == revision('cec-wallet-s06-r4-runtime-clock-v1')
               and value['boot_id'] == boot
               and value['action_deadline_monotonic_ns'] - value['started_monotonic_ns'] == 7200 * 10**9
               and value['cleanup_deadline_monotonic_ns'] - value['action_deadline_monotonic_ns'] == 600 * 10**9
               and value['started_monotonic_ns'] <= now < value['action_deadline_monotonic_ns'],
-              'R4 shared original action clock expired or changed; no renewal')
+              revision('R4 shared original action clock expired or changed; no renewal'))
     return value
 
 
@@ -58,36 +90,40 @@ def parent_clock(*, create=False):
     boot = Path('/proc/sys/kernel/random/boot_id').read_text().strip()
     if not CLOCK.exists():
         base.need(create and all(not os.path.lexists(root) for root in ROOTS.values()),
-                  'R4 first fresh root and original clock required; no renewal')
-        value = dict(schema='cec-wallet-s06-r4-runtime-clock-v1', boot_id=boot,
+                  revision('R4 first fresh root and original clock required; no renewal'))
+        value = dict(schema=revision('cec-wallet-s06-r4-runtime-clock-v1'), boot_id=boot,
                      started_monotonic_ns=now, action_deadline_monotonic_ns=now + 7200 * 10**9,
                      cleanup_deadline_monotonic_ns=now + 7800 * 10**9)
         base.write(CLOCK, json.dumps(value, sort_keys=True).encode())
         base.write(PARENT / 'tail-plan.json', json.dumps(dict(
-            schema='cec-wallet-s06-r4-prospective-tail-v1', clock_sha256=base.sha(CLOCK),
+            schema=revision('cec-wallet-s06-r4-prospective-tail-v1'), clock_sha256=base.sha(CLOCK),
             stage_limits_seconds=STAGE_LIMITS,
             entry_headroom_seconds=ENTRY_HEADROOM, minimum_launch_seconds=MINIMUM_LAUNCH_SECONDS,
             launch_plan_seconds=dict(bootstrap_setup=600, original_restore=900, pre_original_cold=300,
                                      approved_hold=300, fresh_observation=300, monetary_to_cold=1500,
-                                     postcompletion_private_accounting=300, margin=300),
+                                     postcompletion_private_accounting=300, margin=300,
+                                     **({'receipt_certification_proposal_replay': 300} if REVISION == 'r5' else {})),
             measured_compatible_stages=dict(r3_source_and_services_seconds=23.467,
-                                           r3_failure_before_protection_seconds=26.671374898),
+                                           r3_failure_before_protection_seconds=26.671374898,
+                                           r4_source_services_seconds=15.233,
+                                           r4_protection_readback_seconds=19.021,
+                                           r4_payment_proof_seconds=2.835),
             minimum_unchanged_monetary_tail_seconds=1500, cleanup_reserved_seconds=600,
             overall_action_seconds=7200, limits_are_not_measured_durations=True,
             completed_restore_reuses_original_selection_and_fence=True), sort_keys=True).encode())
     base.need(json.loads((PARENT / 'tail-plan.json').read_bytes()).get('clock_sha256') == base.sha(CLOCK),
-              'R4 original clock differs from its prospective launch plan; no renewal')
+              revision('R4 original clock differs from its prospective launch plan; no renewal'))
     return validate_clock(json.loads(CLOCK.read_bytes()), boot, now)
 
 
 def validate_absence(value, prior):
     # Structural owning callsite evidence is affirmative. Empty UI counters,
     # missing files or a dead child cannot satisfy this record.
-    base.need(value.get('schema') == 'cec-wallet-s06-r4-bootstrap-failure-v1'
+    base.need(value.get('schema') == revision('cec-wallet-s06-r4-bootstrap-failure-v1')
               and value.get('root') == str(prior) and value.get('stage') in BOOTSTRAP_STAGES
               and value.get('callsite') == 'supported_derived_recovery/bootstrap-before-any-source-denied-peer'
               and all(value.get(field) is False for field in ABSENCE_FIELDS),
-              'R4 affirmative owning pre-payment absence required; ambiguous state forbids replacement')
+              revision('R4 affirmative owning pre-payment absence required; ambiguous state forbids replacement'))
 
 
 def predates_allowance(stat, started_ns, ticks_per_second):
@@ -112,7 +148,7 @@ def no_selected_processes(roles, started_ns):
             # same-user process still makes shutdown evidence incomplete.
             if proc.stat().st_uid == os.getuid():
                 base.need(predates_allowance((proc / 'stat').read_text(), started_ns, os.sysconf('SC_CLK_TCK')),
-                          'R4 new same-user process inventory is unreadable')
+                          revision('R4 new same-user process inventory is unreadable'))
             continue
         if executable in executables:
             alive.append(int(proc.name))
@@ -122,92 +158,92 @@ def no_selected_processes(roles, started_ns):
 def replacement_evidence(path, attempt):
     names = tuple(ROOTS)
     base.need(attempt in names[1:] and path is not None,
-              'R4 conditional replacement requires diagnosed owning-absence evidence')
+              revision('R4 conditional replacement requires diagnosed owning-absence evidence'))
     clock = parent_clock()
     prior_name = names[names.index(attempt) - 1]
     prior, replacement = ROOTS[prior_name], ROOTS[attempt]
     value = json.loads(path.read_bytes())
-    base.need(value.get('schema') == 'cec-wallet-s06-r4-prepayment-replacement-v1'
+    base.need(value.get('schema') == revision('cec-wallet-s06-r4-prepayment-replacement-v1')
               and value.get('prior_root') == str(prior) and value.get('replacement_root') == str(replacement)
               and bool(value.get('root_cause')) and bool(value.get('corrected_check'))
               and value.get('all_owned_workers_stopped') is True,
-              'R4 diagnosed correction and completed preceding fixture required')
-    expected = {'control/bootstrap-failure.json', 'public-retained/s06-r4-final-native-counts', 'stop.json'}
+              revision('R4 diagnosed correction and completed preceding fixture required'))
+    expected = {'control/bootstrap-failure.json', revision('public-retained/s06-r4-final-native-counts'), 'stop.json'}
     evidence = value.get('owning_evidence_sha256')
     base.need(type(evidence) is dict and set(evidence) == expected,
-              'R4 complete bootstrap, owning-native and shutdown evidence required')
+              revision('R4 complete bootstrap, owning-native and shutdown evidence required'))
     for relative, digest in evidence.items():
         candidate = prior / relative
         base.need(candidate.resolve(strict=True) == candidate and candidate.is_file()
                   and hashlib.sha256(candidate.read_bytes()).hexdigest() == digest,
-                  'R4 owning replacement evidence changed or crossed roots')
+                  revision('R4 owning replacement evidence changed or crossed roots'))
     validate_absence(json.loads((prior / 'control/bootstrap-failure.json').read_bytes()), prior)
-    counts = json.loads((prior / 'public-retained/s06-r4-final-native-counts').read_bytes())
+    counts = json.loads((prior / revision('public-retained/s06-r4-final-native-counts')).read_bytes())
     base.need(counts.get('submission_calls') == 0 and counts.get('committed_transactions') == 0
               and counts.get('candidate_selected') is False and counts.get('charged_fee') == 0,
-              'R4 monetary native effects forbid replacement')
+              revision('R4 monetary native effects forbid replacement'))
     stop = json.loads((prior / 'stop.json').read_bytes())
     base.need(stop.get('status') == 'STOPPED' and stop.get('result') == 'FAIL'
               and isinstance(stop.get('test_process_returncode'), int)
               and stop.get('cleanup_overrun_ns') == 0,
-              'R4 preceding fixture has not completely stopped safely')
+              revision('R4 preceding fixture has not completely stopped safely'))
     for name in names[:names.index(attempt)]:
         root = ROOTS[name]
-        base.need(root.is_dir() and (root / 'stop.json').is_file(), 'R4 attempts must be sequential')
+        base.need(root.is_dir() and (root / 'stop.json').is_file(), revision('R4 attempts must be sequential'))
         validate_absence(json.loads((root / 'control/bootstrap-failure.json').read_bytes()), root)
         launch = json.loads((root / 'launch.json').read_bytes())
         base.need(launch.get('attempt') == name
                   and launch.get('deadline_monotonic_ns') == clock['action_deadline_monotonic_ns']
                   and launch.get('cleanup_deadline_monotonic_ns') == clock['cleanup_deadline_monotonic_ns'],
-                  'R4 preceding fixture and shared original clock disagree; no renewal')
+                  revision('R4 preceding fixture and shared original clock disagree; no renewal'))
         base.need(launch.get('roles_sha256') == base.sha(root / 'roles.json'),
-                  'R4 original selected role inventory changed before shutdown check')
+                  revision('R4 original selected role inventory changed before shutdown check'))
         no_selected_processes(json.loads((root / 'roles.json').read_bytes())['roles'], clock['started_monotonic_ns'])
         base.need(not (root / 'c/original-creation-boundary.json').exists(),
-                  'R4 retained original closes replacement permanently')
+                  revision('R4 retained original closes replacement permanently'))
     return value
 
 
 def validate_child_retry(phase, action):
     base.need(action != 'retry' or phase in ('observe', 'continue', 'terminal', 'inspect-original'),
-              'R4 only exact-original observation/completion may retry; technical RECOVER/FENCE/hold replay forbidden')
+              revision('R4 only exact-original observation/completion may retry; technical RECOVER/FENCE/hold replay forbidden'))
 
 
 def decision(args):
     root = ROOTS[args.attempt]
     parent_clock()
-    base.need(bool(args.diagnosis), 'R4 diagnosed exact failure decision required')
+    base.need(bool(args.diagnosis), revision('R4 diagnosed exact failure decision required'))
     if args.bootstrap_stop:
         event = root / 'control/bootstrap-failure.json'
         value = json.loads(event.read_bytes())
         validate_absence(value, root)
         output = root / 'control/bootstrap-decision.json'
-        decision_value = dict(schema='cec-wallet-s06-r4-bootstrap-decision-v1',
+        decision_value = dict(schema=revision('cec-wallet-s06-r4-bootstrap-decision-v1'),
                               event_sha256=base.sha(event), action='stop', diagnosis=args.diagnosis)
     else:
         base.need(args.phase and args.child_attempt and args.child_attempt > 0 and args.action,
-                  'R4 exact diagnosed wallet-child decision required')
+                  revision('R4 exact diagnosed wallet-child decision required'))
         validate_child_retry(args.phase, args.action)
         event = root / 'control' / f'failed-{args.phase}-{args.child_attempt}.json'
         value = json.loads(event.read_bytes())
         base.need(value.get('schema') == 'cec-wallet-s06-r2-child-failure-v1'
                   and value.get('phase') == args.phase and value.get('attempt') == args.child_attempt
-                  and value.get('signer_retained') is True, 'R4 exact retained child failure required')
+                  and value.get('signer_retained') is True, revision('R4 exact retained child failure required'))
         output = event.with_name(f'decision-{args.phase}-{args.child_attempt}.json')
         decision_value = dict(schema='cec-wallet-s06-r2-child-decision-v1', event_sha256=base.sha(event),
                               phase=args.phase, attempt=args.child_attempt, action=args.action, diagnosis=args.diagnosis)
     base.write(output, json.dumps(decision_value, sort_keys=True).encode())
-    print('R4 bound diagnosed decision recorded; original signer and clock unchanged')
+    print(revision('R4 bound diagnosed decision recorded; original signer and clock unchanged'))
 
 
 def verify_stage_plan():
     import re
     source = (C / 'crates/cec-wallet/src/wallet_w06_w10_s06_native.rs').read_text()
-    match = re.search(r'const R4_STAGE_HEADROOM:.*?=\s*\[(.*?)\];', source, re.S)
-    base.need(match is not None, 'R4 native remaining-stage plan required')
+    match = re.search(revision(r'const R4_STAGE_HEADROOM:.*?=\s*\[(.*?)\];'), source, re.S)
+    base.need(match is not None, revision('R4 native remaining-stage plan required'))
     native = dict((name, int(seconds)) for name, seconds in
                   re.findall(r'\("([^"\n]+)",\s*(\d+)\s*\)', match.group(1)))
-    base.need(native == ENTRY_HEADROOM, 'R4 caller/native prospective stage plans disagree')
+    base.need(native == ENTRY_HEADROOM, revision('R4 caller/native prospective stage plans disagree'))
 
 
 def self_test():
@@ -219,7 +255,7 @@ def self_test():
         except (SystemExit, RuntimeError, ValueError):
             return
         raise AssertionError('expected refusal')
-    clock = dict(schema='cec-wallet-s06-r4-runtime-clock-v1', boot_id='component',
+    clock = dict(schema=revision('cec-wallet-s06-r4-runtime-clock-v1'), boot_id='component',
                  started_monotonic_ns=100, action_deadline_monotonic_ns=100 + 7200 * 10**9,
                  cleanup_deadline_monotonic_ns=100 + 7800 * 10**9)
     # Scope unreadable /proc entries by actual process birth, never UI state.
@@ -232,22 +268,22 @@ def self_test():
     changed = dict(clock, cleanup_deadline_monotonic_ns=clock['cleanup_deadline_monotonic_ns'] + 1)
     refused(lambda: validate_clock(changed, 'component', 101))
     refused(lambda: validate_clock(clock, 'foreign-boot', 101))
-    prior = ROOTS['r4-primary']
-    absence = dict(schema='cec-wallet-s06-r4-bootstrap-failure-v1', root=str(prior), stage='source-fresh',
+    prior = ROOTS[revision('r4-primary')]
+    absence = dict(schema=revision('cec-wallet-s06-r4-bootstrap-failure-v1'), root=str(prior), stage='source-fresh',
                    callsite='supported_derived_recovery/bootstrap-before-any-source-denied-peer',
                    **dict.fromkeys(ABSENCE_FIELDS, False))
     validate_absence(absence, prior)
-    refused(lambda: validate_absence(absence, ROOTS['r4-replacement']))
+    refused(lambda: validate_absence(absence, ROOTS[revision('r4-replacement')]))
     for field in ABSENCE_FIELDS:
         changed = copy.deepcopy(absence)
         changed[field] = True
         refused(lambda: validate_absence(changed, prior))
         del changed[field]
         refused(lambda: validate_absence(changed, prior))
-    refused(lambda: replacement_evidence(None, 'r4-primary'))
-    refused(lambda: replacement_evidence(None, 'r4-replacement'))
-    refused(lambda: replacement_evidence(None, 'r4-final'))
-    refused(lambda: replacement_evidence(None, 'r4-fourth'))
+    refused(lambda: replacement_evidence(None, revision('r4-primary')))
+    refused(lambda: replacement_evidence(None, revision('r4-replacement')))
+    refused(lambda: replacement_evidence(None, revision('r4-final')))
+    refused(lambda: replacement_evidence(None, revision('r4-fourth')))
     for phase in ('outage', 'recover', 'cold', 'hold-original'):
         refused(lambda: validate_child_retry(phase, 'retry'))
         validate_child_retry(phase, 'stop')
@@ -255,13 +291,13 @@ def self_test():
         validate_child_retry(phase, 'retry')
     assert len(ROOTS) == 3 and len(set(ROOTS.values())) == 3
     verify_stage_plan()
-    print('R4 clock/root/affirmative-absence/replacement refusal checks PASS; native execution NOT_RUN')
+    print(revision('R4 clock/root/affirmative-absence/replacement refusal checks PASS; native execution NOT_RUN'))
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--roles', type=Path)
-    parser.add_argument('--attempt', choices=ROOTS, default='r4-primary')
+    parser.add_argument('--attempt', choices=ROOTS, default=revision('r4-primary'))
     parser.add_argument('--check-only', action='store_true')
     parser.add_argument('--self-test', action='store_true')
     checks = parser.add_mutually_exclusive_group()
@@ -281,31 +317,31 @@ def main():
         return self_test()
     if args.decision or args.bootstrap_stop:
         return decision(args)
-    base.need(args.roles is not None, 'R4 selected roles required')
+    base.need(args.roles is not None, revision('R4 selected roles required'))
     base.ROOT = ROOTS[args.attempt]
     preflight = args.worker_preflight or args.signer_preflight
     base.SELECTORS = {'journey': previous.PRE if args.worker_preflight else SIGNER_PRE if args.signer_preflight else JOURNEY}
     selected = base.selection(args.roles)
     verify_stage_plan()
     if args.check_only:
-        print('R4 exact current source/role consistency PASS; funded execution NOT_RUN')
+        print(revision('R4 exact current source/role consistency PASS; funded execution NOT_RUN'))
         return
     args.case, args.resume_capture, args.seconds = 'journey', False, 7800
     base.private_dir(PARENT)
     if preflight:
         base.need(args.preflight_output is not None and args.preflight_output.parent.resolve() == PARENT
-                  and not os.path.lexists(args.preflight_output), 'R4 absent no-funded preflight output required')
+                  and not os.path.lexists(args.preflight_output), revision('R4 absent no-funded preflight output required'))
         args.r2_action_deadline_ns = time.monotonic_ns() + 600 * 10**9
         args.r2_cleanup_deadline_ns = args.r2_action_deadline_ns
     else:
-        base.need(not os.path.lexists(ROOTS[args.attempt]), 'existing R4 root refuses; never reset or alias')
-        if args.attempt != 'r4-primary':
+        base.need(not os.path.lexists(ROOTS[args.attempt]), revision('existing R4 root refuses; never reset or alias'))
+        if args.attempt != revision('r4-primary'):
             replacement_evidence(args.replacement_evidence, args.attempt)
-        clock = parent_clock(create=args.attempt == 'r4-primary')
+        clock = parent_clock(create=args.attempt == revision('r4-primary'))
         args.r2_action_deadline_ns = clock['action_deadline_monotonic_ns']
         args.r2_cleanup_deadline_ns = clock['cleanup_deadline_monotonic_ns']
         base.need(args.r2_action_deadline_ns - time.monotonic_ns() >= MINIMUM_LAUNCH_SECONDS * 10**9,
-                  'R4 shared clock cannot fit the complete remaining setup/recovery/payment tail')
+                  revision('R4 shared clock cannot fit the complete remaining setup/recovery/payment tail'))
     base.run(args, selected, s06=True, r2=True, worker_preflight=preflight)
 
 

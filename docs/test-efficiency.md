@@ -881,3 +881,62 @@ be rewritten, skipped or repaired by signing H4. This is the exact remaining
 qualification blocker. Do not retry proof, replace the fixture after Confirm,
 restore signing keys, lower guards or run another campaign under R4. The failed
 carrier/continuation and reserved UNKNOWN remain retained; no S07 work follows.
+
+### W06–W10 S06-R5 certified checkpoint follow-up
+
+`scripts/wallet-w06-w10-s06-r5.py` configures the existing finite carrier for
+exact fresh w6s8, then conditional pre-payment replacements w6s9/w6s10. The one
+7200-action/600-cleanup clock starts only at the first funded setup. Retained
+Confirm/attempt/intent/reservation or possible dispatch closes replacement
+permanently. Historical w6s3/w6s5 are never execution inputs or resolved by R5.
+
+Before funding, run the independent genuine proof/certificate/pre-sign/fee-flow
+component and selected worker transport checks with matching immutable objects.
+The component uses fresh disposable ledger identities and real signatures/proofs;
+it is separate from the one selected wallet payment. The signing boundary uses
+the production ordered proposal evaluator without a manufactured NativeBlockInput,
+then genuine signed replay. CEC certificate custody uses original DurableWriter
+vote history, separate from the finite consensus Driver and absent from recovered
+children. Preserve exact candidate/receipt/entry and signed bytes on retry.
+
+R5 retains the unchanged1500-second monetary-to-cold floor and prices an
+additional300 seconds for certification/proposal/replay: phase entry requires
+launch4800, Confirm3000, hold3000, observation2700, completion2400 and terminal600
+seconds. These guards are prospective headroom, not measured stage durations;
+startup/proof300, restore900 and service/quote/native horizons remain independent.
+Before Confirm, recover the actual self-recipient/capacity route, effective history
+target and replayed H2 financial roster/certificate custody/checkpoint readiness.
+Fees are measured from owning finalized funding/consumption records, excluding
+subsidy, rather than a growing fee holding or archived height. Full signed
+application, recipient eligibility, original spent input, outputs5/994, fee1 and
+cold terminal recognition remain acceptance requirements. Record the actual
+outcome only in support `reports/CEC-W06-W10/S06/FOLLOWUP-04.md`; stop before S07.
+
+The selected R5 original genuinely reached certified H3 and authenticated empty
+H4; finalized records prove one applied payment, one original spend and fee1
+with subsidy accounted separately. Fresh destination output accounting reads
+5/994, total999. These facts do not replace terminal-operation/cold acceptance.
+A completed-history full recovered review measured35.592s, exceeding its prior
+30s actor reply. Query's UNKNOWN was mapped to a guarded review by the facade.
+The corrected private reply selector allows180s actor/362s client delivery for
+recovered Review/Continue and exact-ID Query/CommandStatus only. All approval,
+service, quote, proof and phase horizons and full fresh audits remain unchanged.
+
+Caller-only continuation uses an exact old/new source-hash compatibility gate for
+that reviewed private selector. The verifier consumed runtime_ipc.rs but only
+links unchanged DTO codecs; immutable selected workers have no runtime transport
+entrypoints. Keep their original objects/compilation origins and the live signer
+carrier; do not treat this exact exception as a general source-change waiver.
+Use Status as a hint before full review, and retain every failed child honestly.
+The final result and shared-clock cleanup belong in FOLLOWUP-04, not a rewritten
+historical report. The existing one-second/five-block S07 evidence fixture was
+used only for the disposable pre-sign/fee component, not S07 slice execution.
+
+Selected w6s8 completed genuine S06 acceptance: certified H3/H4, one applied
+transaction/one original spend/fee1, actual outputs5/994, terminal reply loss and
+three same-original queries, then a separate healthy cold terminal process with
+zero extra proof/network jobs. Shared elapsed4086.967s, no cleanup-reserve use or
+overrun; all selected processes stopped. The interrupted original outer selector
+remains FAIL; successful same-original supplements do not rewrite it. Only w6s8
+was funded. Whole-wallet recovery remains PARTIAL, old w6s3/w6s5 unresolved, S07
+not started. Full owning evidence is in support FOLLOWUP-04.

@@ -213,7 +213,7 @@ def run(args, selected, *, s06=False, r2=False, worker_preflight=False):
         # scratch/storage tree at this path; it never mounts retained w6s4.
         # Funded launches and all historical launch meanings still refuse an
         # existing root. This is not a restart or a second recovery fixture.
-        need((worker_preflight and r2 and args.attempt in ('r3', 'r4-primary', 'r4-replacement', 'r4-final')) or not os.path.lexists(ROOT),
+        need((worker_preflight and r2 and args.attempt in ('r3', 'r4-primary', 'r4-replacement', 'r4-final', 'r5-primary', 'r5-replacement', 'r5-final')) or not os.path.lexists(ROOT),
              'fresh absent S05B run root required; no reset or retry root')
         private_dir(record_root, create=True)
         scratch = Path(tempfile.mkdtemp(prefix='cec-w6s-' if s06 else 'cec-w5b-', dir='/dev/shm'))
@@ -279,6 +279,8 @@ def run(args, selected, *, s06=False, r2=False, worker_preflight=False):
             environment['CEC_W06_W10_S06_R3'] = '1'
         if args.attempt in ('r4-primary', 'r4-replacement', 'r4-final'):
             environment['CEC_W06_W10_S06_R4'] = '1'
+        if args.attempt in ('r5-primary', 'r5-replacement', 'r5-final'):
+            environment['CEC_W06_W10_S06_R5'] = '1'
         if worker_preflight: environment['CEC_W06_W10_S06_R2_PREFLIGHT']='1'
     if args.resume_capture:
         environment['CEC_W06_W10_S05B_RESUME_CAPTURE']='1'

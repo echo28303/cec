@@ -16,7 +16,9 @@ fn selected_route() -> binding::Route {
     crate::wallet_w06_w10_s06_native::r2_route().expect("exact closed S06 preflight route")
 }
 fn selected_schema(route: binding::Route) -> &'static str {
-    if binding::R4_ROUTES.iter().any(|r| r.root == route.root) {
+    if binding::R5_ROUTES.iter().any(|r| r.root == route.root) {
+        "cec-wallet-w06-w10-s06-r5-artifacts-v1"
+    } else if binding::R4_ROUTES.iter().any(|r| r.root == route.root) {
         "cec-wallet-w06-w10-s06-r4-artifacts-v1"
     } else if route.profile == binding::R3_PROFILE {
         "cec-wallet-w06-w10-s06-r3-artifacts-v1"

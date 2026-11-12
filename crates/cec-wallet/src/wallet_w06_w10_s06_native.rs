@@ -99,6 +99,7 @@ impl SignedCorpus {
     }
 }
 
+pub(crate) const R5_ROLES_SCHEMA: &str = "cec-wallet-w06-w10-s06-r5-artifacts-v1";
 pub(crate) const R4_ROLES_SCHEMA: &str = "cec-wallet-w06-w10-s06-r4-artifacts-v1";
 pub(crate) const R3_ROLES_SCHEMA: &str = "cec-wallet-w06-w10-s06-r3-artifacts-v1";
 pub(crate) const R2_ROLES_SCHEMA: &str = "cec-wallet-w06-w10-s06-r2-artifacts-v1";
@@ -109,8 +110,11 @@ pub(crate) fn is_r3() -> bool {
 pub(crate) fn is_r4() -> bool {
     std::env::var("CEC_W06_W10_S06_R4").as_deref() == Ok("1")
 }
+pub(crate) fn is_r5() -> bool {
+    std::env::var("CEC_W06_W10_S06_R5").as_deref() == Ok("1")
+}
 pub(crate) fn is_review_followup() -> bool {
-    is_r3() || is_r4()
+    is_r3() || is_r4() || is_r5()
 }
 pub(crate) const R4_STAGE_HEADROOM: [(&str, u64); 6] = [
     ("fresh_launch", 4500),
@@ -120,13 +124,25 @@ pub(crate) const R4_STAGE_HEADROOM: [(&str, u64); 6] = [
     ("before_approved_completion", 2100),
     ("before_terminal_child", 600),
 ];
+pub(crate) const R5_STAGE_HEADROOM: [(&str, u64); 6] = [
+    ("fresh_launch", 4800),
+    ("before_original_confirm", 3000),
+    ("before_explicit_hold", 3000),
+    ("before_fresh_observation", 2700),
+    ("before_approved_completion", 2400),
+    ("before_terminal_child", 600),
+];
 pub(crate) fn r4_required_remaining(stage: &str) -> Duration {
     Duration::from_secs(
-        R4_STAGE_HEADROOM
-            .iter()
-            .find(|(name, _)| *name == stage)
-            .expect("closed R4 stage")
-            .1,
+        (if is_r5() {
+            &R5_STAGE_HEADROOM
+        } else {
+            &R4_STAGE_HEADROOM
+        })
+        .iter()
+        .find(|(name, _)| *name == stage)
+        .expect("closed R4 stage")
+        .1,
     )
 }
 
@@ -173,7 +189,7 @@ impl BootstrapCarrier {
                 // provenance is affirmative; absent files/counters are not it.
                 base::save(
                     &event,
-                    &json!({"schema":"cec-wallet-s06-r4-bootstrap-failure-v1",
+                    &json!({"schema":if is_r5() {"cec-wallet-s06-r5-bootstrap-failure-v1"} else {"cec-wallet-s06-r4-bootstrap-failure-v1"},
                     "root":root,"stage":stage,"callsite":"supported_derived_recovery/bootstrap-before-any-source-denied-peer",
                     "payment_path_entered":false,"original_confirm_retained":false,
                     "payment_attempt_retained":false,"payment_intent_retained":false,
@@ -189,7 +205,14 @@ impl BootstrapCarrier {
                 if decision.exists() {
                     let raw = crate::secret_store::read_private(&decision, 4096).unwrap();
                     let value: Value = serde_json::from_slice(&raw).unwrap();
-                    assert_eq!(value["schema"], "cec-wallet-s06-r4-bootstrap-decision-v1");
+                    assert_eq!(
+                        value["schema"],
+                        if is_r5() {
+                            "cec-wallet-s06-r5-bootstrap-decision-v1"
+                        } else {
+                            "cec-wallet-s06-r4-bootstrap-decision-v1"
+                        }
+                    );
                     assert_eq!(value["event_sha256"], event_hash);
                     assert_eq!(
                         value["action"], "stop",
@@ -209,8 +232,11 @@ impl Drop for BootstrapCarrier {
         } else if self.funded {
             // No native submission server was constructed on this path.
             base::save(
-                &crate::wallet_w06_w10_s05b_native::root()
-                    .join("public-retained/s06-r4-final-native-counts"),
+                &crate::wallet_w06_w10_s05b_native::root().join(if is_r5() {
+                    "public-retained/s06-r5-final-native-counts"
+                } else {
+                    "public-retained/s06-r4-final-native-counts"
+                }),
                 &json!({"submission_calls":0,"committed_transactions":0,"candidate_selected":false,"charged_fee":0,"basis":"bootstrap-before-native-server"}),
             );
         }
@@ -227,6 +253,22 @@ impl Drop for BootstrapCarrier {
 // Reuse the finite carrier implementation, preserving every historical selector.
 // R3 requires both explicit selections; neither can reinterpret an R2 attempt.
 pub(crate) fn r2_route() -> Option<cec_core::pndr_wallet_w06_s06_r2_binding::Route> {
+    if is_r5() {
+        assert!(
+            std::env::var_os("CEC_W06_W10_S06_R3").is_none()
+                && std::env::var_os("CEC_W06_W10_S06_R4").is_none()
+        );
+        use cec_core::pndr_wallet_w06_s06_r2_binding::{R5_FINAL, R5_PRIMARY, R5_REPLACEMENT};
+        return Some(
+            match std::env::var("CEC_W06_W10_S06_R2_ATTEMPT").as_deref() {
+                Ok("r5-primary") => R5_PRIMARY,
+                Ok("r5-replacement") => R5_REPLACEMENT,
+                Ok("r5-final") => R5_FINAL,
+                _ => panic!("exact uncrossed R5 route required"),
+            },
+        );
+    }
+    assert!(std::env::var_os("CEC_W06_W10_S06_R5").is_none());
     use cec_core::pndr_wallet_w06_s06_r2_binding::{
         PRIMARY, R3, R4_FINAL, R4_PRIMARY, R4_REPLACEMENT, REPLACEMENT,
     };
@@ -315,8 +357,73 @@ struct Chain {
     candidate: Option<Vec<u8>>,
     transaction: Option<[u8; 32]>,
     submission_calls: u64,
+    certificates: Option<base::certificates::Custody>,
+    certified: Option<base::certificates::CertifiedEntry>,
+    signing_attempted: std::collections::BTreeSet<u64>,
+    signed_verified: std::collections::BTreeSet<u64>,
+    checkpoint_sign_calls: u64,
+    accounting: Option<Value>,
+    applied_transactions: u64,
+    charged_fee: u64,
+    verified_cut: u64,
+    fail_publication_once: bool,
+}
+fn retain_exact(path: &Path, bytes: &[u8]) -> cec_api::Result<()> {
+    if path.exists() {
+        if crate::secret_store::read_private(path, 2 * 1024 * 1024)
+            .map_err(|_| Code::Unavailable)?
+            != bytes
+        {
+            return Err(Code::RecoveryGuarded);
+        }
+    } else {
+        base::write(path, bytes);
+        fs::File::open(path.parent().ok_or(Code::Malformed)?)
+            .and_then(|f| f.sync_all())
+            .map_err(|_| Code::Unavailable)?;
+    }
+    Ok(())
 }
 impl Chain {
+    fn replay(&self, height: u64) -> cec_api::Result<VerifiedReplay> {
+        VerifiedReplay::replay(
+            &self.genesis,
+            &self.helper,
+            &self.engine,
+            &self.history,
+            height,
+        )
+        .map_err(|_| Code::InvalidProof)
+    }
+    fn checkpoint_ready(&self) -> cec_api::Result<Value> {
+        if !action_is_open() || self.candidate.is_some() || !self.signing_attempted.is_empty() {
+            return Err(Code::RecoveryGuarded);
+        }
+        let replay = self.replay(2)?;
+        self.certificates
+            .as_ref()
+            .ok_or(Code::RecoveryGuarded)?
+            .check_prestate(replay.ledger())?;
+        crate::wallet_w06_w10_s06_checkpoint::CheckedProposal::validate(
+            replay.ledger(),
+            replay.native_tip(),
+            3,
+            (124, 123),
+            vec![],
+        )
+        .map_err(|_| Code::InvalidProof)?;
+        let roster = replay
+            .ledger()
+            .cec_roster_at(3)
+            .map_err(|_| Code::InvalidAuthorization)?;
+        let tag = roster.authority_tag().ok_or(Code::InvalidAuthorization)?;
+        Ok(
+            json!({"checkpoint_path":"production-ordered-proposal-before-sign", "height":2,
+            "next_height":3,"certificate_custody":true,"cec_keys":roster.keys().map(hex::encode).collect::<Vec<_>>(),
+            "cec_roster_authority":tag,
+            "state_hash":hex::encode(replay.ledger().state_hash()),"block_interval_ms":12000,"epoch_blocks":5}),
+        )
+    }
     fn submit(&mut self, raw: Vec<u8>) -> cec_api::Result<Value> {
         if !action_is_open() {
             return Err(Code::Unavailable);
@@ -332,111 +439,238 @@ impl Chain {
         {
             return Err(Code::RecoveryGuarded);
         }
-        if let Some(original) = &self.candidate {
-            if original != &raw {
-                return Err(Code::RecoveryGuarded);
+        if self
+            .candidate
+            .as_ref()
+            .is_some_and(|original| original != &raw)
+        {
+            return Err(Code::RecoveryGuarded);
+        }
+        if self.accounting.is_some() {
+            return Ok(json!({"tx_id_hex":hex::encode(id),"status":"CHECKPOINTED"}));
+        }
+        let mut replay = self.replay(2)?;
+        let before = replay.ledger().clone();
+        if self.candidate.is_none() {
+            before
+                .verify_payment_admission(&cec_crypto::NativeCrypto::new(), &raw)
+                .map_err(|_| Code::InvalidProof)?;
+            retain_exact(&self.run.join("native/original-candidate"), &raw)?;
+            self.candidate = Some(raw.clone());
+            self.transaction = Some(id);
+        }
+        if self.certified.is_none() {
+            let certification_started = Instant::now();
+            let certified = self
+                .certificates
+                .as_mut()
+                .ok_or(Code::RecoveryGuarded)?
+                .certify(&before, &raw)?;
+            for (name, bytes) in [
+                ("reserve-certificate", &certified.reserve),
+                ("publish-certificate", &certified.publish),
+                ("certified-receipt", &certified.receipt),
+                ("certified-entry", &certified.entry),
+            ] {
+                retain_exact(&self.run.join("native").join(name), bytes)?;
             }
-            return Ok(json!({"tx_id_hex":hex::encode(id),"status":"PENDING_UNKNOWN"}));
+            eprintln!(
+                "S06_NATIVE_STAGE receipt_certification seconds={:.6}",
+                certification_started.elapsed().as_secs_f64()
+            );
+            self.certified = Some(certified);
         }
-        let mut replay =
-            VerifiedReplay::replay(&self.genesis, &self.helper, &self.engine, &self.history, 2)
-                .map_err(|_| Code::Unavailable)?;
-        let prior_fees = replay.ledger().fees();
-        let prior_spends = replay.ledger().spends().len();
-        replay
-            .ledger()
-            .verify_payment_admission(&cec_crypto::NativeCrypto::new(), &raw)
-            .map_err(|_| Code::Malformed)?;
-        // Retain exact original bytes before the first signing effect. A failed
-        // later stage remains guarded and cannot select another transaction.
-        if !action_is_open() {
-            return Err(Code::Unavailable);
-        }
-        base::write(&self.run.join("native/original-candidate"), &raw);
-        self.candidate = Some(raw.clone());
-        self.transaction = Some(id);
-        let mut manifest: Value =
-            serde_json::from_slice(&fs::read(self.history.join("manifest.json")).unwrap()).unwrap();
+        let certified = self.certified.as_ref().unwrap().clone();
+        let mut manifest: Value = serde_json::from_slice(
+            &fs::read(self.history.join("manifest.json")).map_err(|_| Code::Unavailable)?,
+        )
+        .map_err(|_| Code::Malformed)?;
         for height in 3..=4 {
             let entries = if height == 3 {
-                vec![raw.clone()]
+                vec![certified.entry.clone()]
             } else {
                 vec![]
             };
-            let mut request = base::signed_fixture::BlockRequest::new(
-                height,
-                replay.ledger().state_hash(),
-                &entries,
+            let time = (100 + (height - 1) * 12, 123);
+            if !self.signing_attempted.contains(&height) {
+                if !action_is_open() {
+                    return Err(Code::Unavailable);
+                }
+                // A public file without the original private signing attempt is
+                // uncertain, never permission to recreate or sign this height.
+                if ["block", "commit"]
+                    .iter()
+                    .any(|kind| self.history.join(format!("{kind}-{height}.json")).exists())
+                {
+                    return Err(Code::RecoveryGuarded);
+                }
+                let checked = crate::wallet_w06_w10_s06_checkpoint::CheckedProposal::validate(
+                    replay.ledger(),
+                    replay.native_tip(),
+                    height,
+                    time,
+                    entries.clone(),
+                )
+                .map_err(|_| Code::InvalidProof)?;
+                // H4 uses the genuine replayed H3, never a hypothetical state.
+                let prior = &manifest["checkpoints"][height as usize - 2];
+                if prior["replay"]["engine_block_hash_hex"] != hex::encode(replay.native_tip())
+                    || prior["replay"]["state_hash_hex"]
+                        != hex::encode(replay.ledger().state_hash())
+                {
+                    return Err(Code::InvalidProof);
+                }
+                for kind in ["block", "commit"] {
+                    let bytes = fs::read(self.history.join(format!("{kind}-{}.json", height - 1)))
+                        .map_err(|_| Code::Unavailable)?;
+                    if prior[format!("{kind}_sha256")] != hex::encode(Sha256::digest(bytes)) {
+                        return Err(Code::InvalidProof);
+                    }
+                }
+                let marker = json!({"height":height,"prestate":hex::encode(replay.ledger().state_hash()),
+                    "predecessor":hex::encode(replay.native_tip()),"time":time,
+                    "entries_sha256":entries.iter().map(|b|hex::encode(Sha256::digest(b))).collect::<Vec<_>>()});
+                let signed = checked
+                    .sign(replay.ledger(), replay.native_tip(), |request| {
+                        if !action_is_open() {
+                            return Err(Code::Unavailable);
+                        }
+                        retain_exact(
+                            &self.run.join(format!("native/signing-attempt-{height}")),
+                            &serde_json::to_vec(&marker).unwrap(),
+                        )?;
+                        self.signing_attempted.insert(height);
+                        self.checkpoint_sign_calls += 1;
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            self.driver.block(request)
+                        }))
+                        .map_err(|_| Code::Unavailable)
+                    })
+                    .map_err(|_| Code::InvalidProof)??;
+                if signed["height"] != height {
+                    return Err(Code::InvalidProof);
+                }
+            }
+            // Retry the retained signed bytes, never the checkpoint signature.
+            let replay_started = Instant::now();
+            replay = self.replay(height)?;
+            eprintln!(
+                "S06_NATIVE_STAGE signed_replay height={height} seconds={:.6}",
+                replay_started.elapsed().as_secs_f64()
             );
-            request.time = Some((100 + (height - 1) * 12, 123));
-            self.driver.block(request);
-            replay = VerifiedReplay::replay(
-                &self.genesis,
-                &self.helper,
-                &self.engine,
-                &self.history,
-                height,
-            )
-            .map_err(|_| Code::Unavailable)?;
             let ledger = replay.ledger();
-            let mut entry = json!({"height":height,"replay":{"state_hash_hex":hex::encode(ledger.state_hash()),"root_hex":hex::encode(ledger.root()),"tree_size":ledger.tree_size(),"engine_block_hash_hex":hex::encode(replay.native_tip())}});
+            self.signed_verified.insert(height);
+            self.verified_cut = height;
+            if ledger.applied().get(&id) == Some(&(3, 0)) {
+                let funding = ledger
+                    .staking()
+                    .ok_or(Code::InvalidProof)?
+                    .funding_record(3)
+                    .map_err(|_| Code::InvalidProof)?;
+                if ledger.applied().len().checked_sub(before.applied().len()) != Some(1)
+                    || ledger.spends().len().checked_sub(before.spends().len()) != Some(1)
+                    || ledger.spends().get(&candidate.body.nullifiers[0].bytes()) != Some(&id)
+                    || funding.fee_atoms != 1
+                {
+                    return Err(Code::InvalidProof);
+                }
+                self.applied_transactions = 1;
+                self.charged_fee = funding.fee_atoms;
+            }
+            let mut row = json!({"height":height,"replay":{"state_hash_hex":hex::encode(ledger.state_hash()),
+                "root_hex":hex::encode(ledger.root()),"tree_size":ledger.tree_size(),"engine_block_hash_hex":hex::encode(replay.native_tip())}});
             for kind in ["block", "commit"] {
                 let path = self.history.join(format!("{kind}-{height}.json"));
-                let bytes = fs::read(&path).unwrap();
-                entry[format!("{kind}_sha256")] = json!(hex::encode(Sha256::digest(&bytes)));
-                entry[format!("{kind}_bytes")] = json!(bytes.len());
+                let bytes = fs::read(&path).map_err(|_| Code::Unavailable)?;
+                row[format!("{kind}_sha256")] = json!(hex::encode(Sha256::digest(&bytes)));
+                row[format!("{kind}_bytes")] = json!(bytes.len());
+                retain_exact(
+                    &self
+                        .run
+                        .join("public-retained/history")
+                        .join(format!("{kind}-{height}.json")),
+                    &bytes,
+                )?;
                 use std::os::unix::fs::PermissionsExt;
-                fs::set_permissions(&path, fs::Permissions::from_mode(0o400)).unwrap();
+                fs::set_permissions(path, fs::Permissions::from_mode(0o400))
+                    .map_err(|_| Code::Unavailable)?;
             }
-            manifest["checkpoints"].as_array_mut().unwrap().push(entry);
+            manifest["checkpoints"]
+                .as_array_mut()
+                .ok_or(Code::Malformed)?
+                .push(row);
         }
-        assert_eq!(replay.ledger().applied().get(&id).map(|v| v.0), Some(3));
-        assert_eq!(replay.ledger().fees() - prior_fees, 1);
-        assert_eq!(replay.ledger().spends().len() - prior_spends, 1);
+        let accounting = crate::wallet_w06_w10_s06_fee::finalized_payment_evidence(
+            &before,
+            replay.ledger(),
+            &candidate,
+        )?;
         manifest["archived_height"] = json!(4);
         let terminal = self.history.join("manifest-s06-terminal.json");
-        base::save(&terminal, &manifest);
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&terminal, fs::Permissions::from_mode(0o400)).unwrap();
-        self.corpus = SignedCorpus::load(&terminal)?;
-        // The fixture's trusted logical clock follows the authenticated signed
-        // successor. This advances the original clock; it never renews a quote,
-        // provider horizon or the independent monotonic parent allowance.
+        let manifest_bytes = serde_json::to_vec(&manifest).map_err(|_| Code::Malformed)?;
+        retain_exact(&terminal, &manifest_bytes)?;
+        retain_exact(
+            &self
+                .run
+                .join("public-retained/history/manifest-s06-terminal.json"),
+            &manifest_bytes,
+        )?;
         let clock = self.run.join("clock");
-        assert_eq!(fs::read(&clock).unwrap(), 112u64.to_be_bytes());
+        let old = fs::read(&clock).map_err(|_| Code::Unavailable)?;
+        let prior_clock = u64::try_from(
+            before
+                .block_context()
+                .time
+                .ok_or(Code::InvalidProof)?
+                .seconds,
+        )
+        .map_err(|_| Code::InvalidProof)?;
+        let successor_clock = u64::try_from(
+            replay
+                .ledger()
+                .block_context()
+                .time
+                .ok_or(Code::InvalidProof)?
+                .seconds,
+        )
+        .map_err(|_| Code::InvalidProof)?;
+        if old != prior_clock.to_be_bytes() && old != successor_clock.to_be_bytes() {
+            return Err(Code::InvalidProof);
+        }
         use std::os::unix::fs::{FileExt, OpenOptionsExt};
-        let clock = fs::OpenOptions::new()
+        let file = fs::OpenOptions::new()
             .write(true)
             .custom_flags(libc::O_NOFOLLOW)
             .open(clock)
-            .unwrap();
-        clock.write_all_at(&136u64.to_be_bytes(), 0).unwrap();
-        clock.sync_all().unwrap();
-        base::save(
-            &self.run.join("native/monetary-inclusion"),
-            &json!({"transaction":hex::encode(id),"candidate_sha256":hex::encode(Sha256::digest(&raw)),"inclusion_height":3,"authenticated_successor":4,"transactions":1,"submission_calls":self.submission_calls,"state_hash":hex::encode(replay.ledger().state_hash()),"tree_size":replay.ledger().tree_size(),"spent_count":replay.ledger().spends().len(),"fee":candidate.body.fee,"fee_delta":(replay.ledger().fees()-prior_fees).to_string(),"nullifiers":candidate.body.nullifiers.iter().map(|n|hex::encode(n.bytes())).collect::<Vec<_>>(),"output_commitments":candidate.body.outputs.iter().map(|n|hex::encode(n.bytes())).collect::<Vec<_>>()}),
-        );
-        // Preserve signed public terminal history beyond the private tmpfs
-        // service lifetime, retaining the original height-two manifest as well.
-        let retained = self.run.join("public-retained/history");
-        for name in [
-            "block-3.json",
-            "commit-3.json",
-            "block-4.json",
-            "commit-4.json",
-            "manifest-s06-terminal.json",
-        ] {
-            let destination = retained.join(name);
-            base::write(&destination, &fs::read(self.history.join(name)).unwrap());
-            fs::set_permissions(destination, fs::Permissions::from_mode(0o400)).unwrap();
+            .map_err(|_| Code::Unavailable)?;
+        file.write_all_at(&successor_clock.to_be_bytes(), 0)
+            .and_then(|_| file.sync_all())
+            .map_err(|_| Code::Unavailable)?;
+        let evidence = json!({"transaction":hex::encode(id),"candidate_sha256":hex::encode(Sha256::digest(&raw)),
+            "reserve_sha256":hex::encode(Sha256::digest(&certified.reserve)),"publish_sha256":hex::encode(Sha256::digest(&certified.publish)),
+            "receipt_sha256":hex::encode(Sha256::digest(&certified.receipt)),"entry_sha256":hex::encode(Sha256::digest(&certified.entry)),
+            "inclusion_height":3,"authenticated_successor":4,"transactions":1,
+            "checkpoint_sign_calls":self.checkpoint_sign_calls,"signed_verified_heights":self.signed_verified,
+            "state_hash":hex::encode(replay.ledger().state_hash()),"tree_size":replay.ledger().tree_size(),
+            "spent_count":replay.ledger().spends().len(),"fee":candidate.body.fee,"accounting":accounting,
+            "nullifiers":candidate.body.nullifiers.iter().map(|n|hex::encode(n.bytes())).collect::<Vec<_>>(),
+            "output_commitments":candidate.body.outputs.iter().map(|n|hex::encode(n.bytes())).collect::<Vec<_>>()});
+        let evidence_bytes = serde_json::to_vec(&evidence).unwrap();
+        retain_exact(&self.run.join("native/monetary-inclusion"), &evidence_bytes)?;
+        if self.fail_publication_once {
+            self.fail_publication_once = false;
+            return Err(Code::Unavailable);
         }
-        base::write(
+        retain_exact(
             &self.run.join("public-retained/s06-monetary-inclusion"),
-            &fs::read(self.run.join("native/monetary-inclusion")).unwrap(),
-        );
+            &evidence_bytes,
+        )?;
+        self.corpus = SignedCorpus::load(&terminal)?;
+        self.accounting = Some(accounting);
         Ok(json!({"tx_id_hex":hex::encode(id),"status":"PENDING_UNKNOWN"}))
     }
 }
+
 pub(crate) struct SignedChain {
     native: Option<cec_api::http::LocalFaultServer>,
     history_server: Option<cec_api::http::LocalFaultServer>,
@@ -466,6 +700,16 @@ impl SignedChain {
             candidate: None,
             transaction: None,
             submission_calls: 0,
+            certificates: fixture.certificates.borrow_mut().take(),
+            certified: None,
+            signing_attempted: Default::default(),
+            signed_verified: Default::default(),
+            checkpoint_sign_calls: 0,
+            accounting: None,
+            applied_transactions: 0,
+            charged_fee: 0,
+            verified_cut: 2,
+            fail_publication_once: false,
         }));
         Self {
             native: None,
@@ -486,9 +730,12 @@ impl SignedChain {
                         cec_api::decode(&payment_b64, cec_nam::operation::MAX_CANDIDATE)
                             .and_then(|raw| chain.submit(raw))
                     }
+                    Request::GetHealth if is_r5() => chain.checkpoint_ready(),
                     Request::GetPaymentStatus { tx_id_hex } => {
                         cec_api::id(&tx_id_hex).and_then(|id| {
-                            if chain.transaction == Some(id) && chain.corpus.archived_height() == 4
+                            if chain.transaction == Some(id)
+                                && chain.accounting.is_some()
+                                && chain.corpus.archived_height() == 4
                             {
                                 Ok(json!({"tx_id_hex":tx_id_hex,"status":"CHECKPOINTED"}))
                             } else {
@@ -529,14 +776,16 @@ impl Drop for SignedChain {
         if let Ok(mut state) = self.state.lock() {
             if r2_route().is_some() {
                 base::save(
-                    &state.run.join(if is_r4() {
+                    &state.run.join(if is_r5() {
+                        "public-retained/s06-r5-final-native-counts"
+                    } else if is_r4() {
                         "public-retained/s06-r4-final-native-counts"
                     } else if is_r3() {
                         "public-retained/s06-r3-final-native-counts"
                     } else {
                         "public-retained/s06-r2-final-native-counts"
                     }),
-                    &json!({"submission_calls":state.submission_calls,"committed_transactions":u64::from(state.corpus.archived_height()==4),"candidate_selected":state.candidate.is_some(),"charged_fee":u64::from(state.corpus.archived_height()==4)}),
+                    &json!({"submission_calls":state.submission_calls,"committed_transactions":state.applied_transactions,"candidate_selected":state.candidate.is_some(),"charged_fee":state.charged_fee,"receipt_retained":state.certified.is_some(),"checkpoint_sign_calls":state.checkpoint_sign_calls,"signing_attempted_heights":state.signing_attempted,"verified_heights":state.signed_verified,"authenticated_cut":state.verified_cut,"terminal_published":state.accounting.is_some(),"certificate_decision_calls":state.certificates.as_ref().map(|c|c.decision_calls())}),
                 );
                 let finished = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     state.driver.finish()
@@ -589,6 +838,19 @@ fn supported_recovered_original_r4() {
     crate::wallet_w06_w10_s05b_native::journey::supported_derived_recovery();
 }
 
+#[test]
+#[ignore = "exact fresh S06-R5 fixture under the shared finite clock"]
+fn supported_recovered_original_r5() {
+    assert!(is_r5() && !is_r3() && !is_r4());
+    let route = r2_route().unwrap();
+    assert!(
+        cec_core::pndr_wallet_w06_s06_r2_binding::R5_ROUTES
+            .iter()
+            .any(|r| r.root == route.root)
+    );
+    crate::wallet_w06_w10_s05b_native::journey::supported_derived_recovery();
+}
+
 /// Execute one corrected caller against the already-held replacement fixture.
 /// The original parent outcome stays FAIL; this selector reports only the real
 /// delegated child result and never initializes custody, services or a signer.
@@ -598,7 +860,14 @@ fn supplementary_original_child() {
     let route = r2_route().expect("exact retained finite route required");
     assert_eq!(
         route.root,
-        if is_r4() {
+        if is_r5() {
+            assert!(
+                cec_core::pndr_wallet_w06_s06_r2_binding::R5_ROUTES
+                    .iter()
+                    .any(|r| r.root == route.root)
+            );
+            route.root
+        } else if is_r4() {
             assert!(
                 cec_core::pndr_wallet_w06_s06_r2_binding::R4_ROUTES
                     .iter()
@@ -688,7 +957,9 @@ fn supplementary_original_child() {
     if phase == "hold-original" {
         assert!(
             remaining()
-                >= Duration::from_secs(if is_r4() {
+                >= Duration::from_secs(if is_r5() {
+                    3000
+                } else if is_r4() {
                     2700
                 } else if is_review_followup() {
                     5100
@@ -698,7 +969,16 @@ fn supplementary_original_child() {
         );
     }
     if is_review_followup() && phase == "observe" {
-        assert!(remaining() >= Duration::from_secs(if is_r4() { 2400 } else { 4800 }));
+        assert!(
+            remaining()
+                >= Duration::from_secs(if is_r5() {
+                    2700
+                } else if is_r4() {
+                    2400
+                } else {
+                    4800
+                })
+        );
     }
     if phase == "continue" {
         // The retained runtime config caps proof at 300 seconds. Price the
@@ -707,7 +987,9 @@ fn supplementary_original_child() {
         // original separate 600-second cleanup reserve is untouched.
         assert!(
             remaining()
-                >= Duration::from_secs(if is_r4() {
+                >= Duration::from_secs(if is_r5() {
+                    2400
+                } else if is_r4() {
                     2100
                 } else if is_review_followup() {
                     4200
@@ -717,12 +999,14 @@ fn supplementary_original_child() {
         );
     }
     if phase == "accounting" {
-        assert!(is_r4() && remaining() >= r4_required_remaining("before_terminal_child"));
+        assert!(
+            (is_r4() || is_r5()) && remaining() >= r4_required_remaining("before_terminal_child")
+        );
     }
     if phase == "terminal" {
         assert!(
             remaining()
-                >= Duration::from_secs(if is_r4() {
+                >= Duration::from_secs(if is_r4() || is_r5() {
                     600
                 } else if is_review_followup() {
                     900
@@ -748,4 +1032,111 @@ fn supplementary_original_child() {
         "CEC_S06_R2_SUPPLEMENT_CHILD_PASS"
     };
     eprintln!("{marker} phase={phase} attempt={attempt} no_new_fixture=true");
+}
+
+/// Reuse the independent component's one proof and exact signed H3/H4. Exercise
+/// real submit-stage reconciliation without a wallet, service or new signature.
+pub(crate) fn component_stage_reconciliation(
+    genesis: Arc<cec_abci::genesis::ApplicationGenesis>,
+    helper: std::path::PathBuf,
+    engine: std::path::PathBuf,
+    history: std::path::PathBuf,
+    run: std::path::PathBuf,
+    driver: base::signed_fixture::Driver,
+    raw: Vec<u8>,
+    certified: base::certificates::CertifiedEntry,
+) {
+    assert!(action_is_open());
+    base::directory(&run);
+    base::directory(&run.join("native"));
+    base::directory(&run.join("public-retained"));
+    base::directory(&run.join("public-retained/history"));
+    base::write(&run.join("native/original-candidate"), &raw);
+    let mut rows = Vec::new();
+    for height in 1..=2 {
+        let replay = VerifiedReplay::replay(&genesis, &helper, &engine, &history, height).unwrap();
+        let ledger = replay.ledger();
+        let mut row = json!({"height":height,"replay":{"state_hash_hex":hex::encode(ledger.state_hash()),
+            "root_hex":hex::encode(ledger.root()),"tree_size":ledger.tree_size(),"engine_block_hash_hex":hex::encode(replay.native_tip())}});
+        for kind in ["block", "commit"] {
+            let bytes = fs::read(history.join(format!("{kind}-{height}.json"))).unwrap();
+            row[format!("{kind}_sha256")] = json!(hex::encode(Sha256::digest(&bytes)));
+            row[format!("{kind}_bytes")] = json!(bytes.len());
+        }
+        rows.push(row);
+    }
+    let h2 = VerifiedReplay::replay(&genesis, &helper, &engine, &history, 2).unwrap();
+    let clock = u64::try_from(h2.ledger().block_context().time.unwrap().seconds).unwrap();
+    base::write(&run.join("clock"), &clock.to_be_bytes());
+    let manifest = history.join("manifest.json");
+    base::save(
+        &manifest,
+        &json!({"schema":"cec-retained-checkpoint-history-v3","archived_height":2,"checkpoints":rows}),
+    );
+    let corpus = SignedCorpus::load(&manifest).unwrap();
+    let id = cec_nam::operation::Candidate::decode(&raw)
+        .unwrap()
+        .identity()
+        .unwrap();
+    let signed_before = (3..=4)
+        .flat_map(|h| [format!("block-{h}.json"), format!("commit-{h}.json")])
+        .map(|name| {
+            let bytes = fs::read(history.join(&name)).unwrap();
+            (name, bytes)
+        })
+        .collect::<Vec<_>>();
+    let mut chain = Chain {
+        driver,
+        genesis,
+        helper,
+        engine,
+        history,
+        run,
+        corpus,
+        candidate: Some(raw.clone()),
+        transaction: Some(id),
+        submission_calls: 0,
+        certificates: None,
+        certified: Some(certified),
+        signing_attempted: [3, 4].into_iter().collect(),
+        signed_verified: Default::default(),
+        checkpoint_sign_calls: 2,
+        accounting: None,
+        applied_transactions: 0,
+        charged_fee: 0,
+        verified_cut: 2,
+        fail_publication_once: true,
+    };
+    assert_eq!(chain.submit(raw.clone()), Err(Code::Unavailable));
+    assert!(chain.accounting.is_none());
+    assert_eq!(
+        (
+            chain.applied_transactions,
+            chain.charged_fee,
+            chain.verified_cut
+        ),
+        (1, 1, 4)
+    );
+    assert_eq!(chain.corpus.archived_height(), 2);
+    let original_evidence = fs::read(chain.run.join("native/monetary-inclusion")).unwrap();
+    chain.submit(raw.clone()).unwrap();
+    assert_eq!(chain.corpus.archived_height(), 4);
+    assert_eq!(chain.submit(raw).unwrap()["status"], "CHECKPOINTED");
+    assert_eq!(chain.submission_calls, 3);
+    assert_eq!(chain.checkpoint_sign_calls, 2);
+    assert_eq!(
+        fs::read(chain.run.join("native/monetary-inclusion")).unwrap(),
+        original_evidence
+    );
+    assert_eq!(
+        fs::read(chain.run.join("public-retained/s06-monetary-inclusion")).unwrap(),
+        original_evidence
+    );
+    for (name, bytes) in signed_before {
+        assert_eq!(fs::read(chain.history.join(name)).unwrap(), bytes);
+    }
+    chain.driver.finish();
+    eprintln!(
+        "S06_R5_COMPONENT stage_reconciliation PASS submission_calls=3 additional_checkpoint_sign_calls=0 additional_proofs=0 exact_inclusion_bytes=true"
+    );
 }

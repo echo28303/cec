@@ -40,7 +40,9 @@ pub(crate) fn is_s06() -> bool {
     crate::wallet_w06_w10_s06_native::selected()
 }
 pub(crate) fn selected_roles_schema() -> &'static str {
-    if crate::wallet_w06_w10_s06_native::is_r4() {
+    if crate::wallet_w06_w10_s06_native::is_r5() {
+        crate::wallet_w06_w10_s06_native::R5_ROLES_SCHEMA
+    } else if crate::wallet_w06_w10_s06_native::is_r4() {
         crate::wallet_w06_w10_s06_native::R4_ROLES_SCHEMA
     } else if crate::wallet_w06_w10_s06_native::is_r3() {
         crate::wallet_w06_w10_s06_native::R3_ROLES_SCHEMA
@@ -400,6 +402,7 @@ pub(crate) fn recovered_fixture() -> NativeFixture {
         5
     );
     NativeFixture {
+        certificates: std::cell::RefCell::new(None),
         run: root().to_owned(),
         genesis: std::sync::Arc::new(genesis),
         engine,
@@ -515,7 +518,7 @@ pub(crate) fn source_denied_peer(fixture: &NativeFixture, phase: &str) -> u32 {
         assert!(parsed["diagnosis"].as_str().is_some_and(|s| !s.is_empty()));
         match parsed["action"].as_str() {
             Some("retry") => {
-                if crate::wallet_w06_w10_s06_native::is_r4() {
+                if crate::wallet_w06_w10_s06_native::is_r4() || crate::wallet_w06_w10_s06_native::is_r5() {
                     assert!(
                         matches!(
                             phase,
@@ -746,7 +749,9 @@ pub(crate) fn source_denied_peer_attempt(
             &std::env::var("CEC_W06_W10_S06_DEADLINE_NS").unwrap(),
         ]);
     }
-    if crate::wallet_w06_w10_s06_native::is_r4() {
+    if crate::wallet_w06_w10_s06_native::is_r5() {
+        command.args(["--setenv", "CEC_W06_W10_S06_R5", "1"]);
+    } else if crate::wallet_w06_w10_s06_native::is_r4() {
         command.args(["--setenv", "CEC_W06_W10_S06_R4", "1"]);
     }
     if std::env::var("CEC_W06_W10_S06_R3").as_deref() == Ok("1") {

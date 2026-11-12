@@ -1,4 +1,4 @@
-//! Closed S06-R2, S06-R3 and S06-R4 fixture routes. Each attempt authenticates a distinct purpose;
+//! Closed S06-R2, S06-R3 and S06-R4 and S06-R5 fixture routes. Each attempt authenticates a distinct purpose;
 //! path selection alone never supplies current writer or monetary authority.
 use crate::{Error, Result, pndr_p6_binding};
 pub use pndr_p6_binding::{Binding, ROLES, abi};
@@ -33,6 +33,20 @@ pub const R4_PRIMARY_SCHEMA: &str = R4_PRIMARY.schema;
 pub const R4_REPLACEMENT_SCHEMA: &str = R4_REPLACEMENT.schema;
 pub const R4_FINAL_SCHEMA: &str = R4_FINAL.schema;
 pub const R4_HISTORY_SCHEMA: &str = R4_PRIMARY.history_schema;
+pub const R5_ROUTES: [Route; 3] = crate::pndr_s28_grant::WALLET_W06_W10_S06_R5_ROUTES;
+pub const R5_PRIMARY: Route = R5_ROUTES[0];
+pub const R5_REPLACEMENT: Route = R5_ROUTES[1];
+pub const R5_FINAL: Route = R5_ROUTES[2];
+pub const R5_PRIMARY_PROFILE: &str = R5_PRIMARY.profile;
+pub const R5_REPLACEMENT_PROFILE: &str = R5_REPLACEMENT.profile;
+pub const R5_FINAL_PROFILE: &str = R5_FINAL.profile;
+pub const R5_PRIMARY_AUTHORIZATION_SCHEMA: &str = R5_PRIMARY.authorization;
+pub const R5_REPLACEMENT_AUTHORIZATION_SCHEMA: &str = R5_REPLACEMENT.authorization;
+pub const R5_FINAL_AUTHORIZATION_SCHEMA: &str = R5_FINAL.authorization;
+pub const R5_PRIMARY_SCHEMA: &str = R5_PRIMARY.schema;
+pub const R5_REPLACEMENT_SCHEMA: &str = R5_REPLACEMENT.schema;
+pub const R5_FINAL_SCHEMA: &str = R5_FINAL.schema;
+pub const R5_HISTORY_SCHEMA: &str = R5_PRIMARY.history_schema;
 pub const PRIMARY: Route = Route {
     root: crate::pndr_s28_grant::WALLET_W06_W10_S06_R2_ROOTS[0],
     owner: "/media/echo/WD4TB1/privacy_coin/cec_subagents/w06-w10/cec/.local/w6s2/a/vault/account",
@@ -66,7 +80,7 @@ pub const R3: Route = Route {
     protected_root: "/media/echo/WD4TB1/privacy_coin/cec_subagents/w06-w10/cec/.local/w6s4/protected-worker",
     stale_schema: "cec-pndr-wallet-w06-s06-r3-stale-writer-request-v1",
 };
-pub const ROUTES: [Route; 6] = [PRIMARY, REPLACEMENT, R3, R4_PRIMARY, R4_REPLACEMENT, R4_FINAL];
+pub const ROUTES: [Route; 9] = [PRIMARY, REPLACEMENT, R3, R4_PRIMARY, R4_REPLACEMENT, R4_FINAL, R5_PRIMARY, R5_REPLACEMENT, R5_FINAL];
 pub fn for_root(root: &Path) -> Option<Route> {
     ROUTES.into_iter().find(|r| root.as_os_str() == Path::new(r.root).as_os_str())
 }
@@ -139,7 +153,7 @@ mod tests {
     }
     #[test]
     fn r4_shared_routes_preserve_closed_native_and_translated_geometry() {
-        for route in R4_ROUTES {
+        for route in R4_ROUTES.into_iter().chain(R5_ROUTES) {
             let root = Path::new(route.root);
             assert_eq!(root.join("a/vault/account"), Path::new(route.owner));
             assert_eq!(root.join("c/recovered"), Path::new(route.restored));
@@ -168,7 +182,7 @@ mod tests {
                 assert!(verify_manifest(&crossed).is_err());
             }
         }
-        assert!(for_root(&Path::new(R4_PRIMARY.root).parent().unwrap().join("w6s8")).is_none());
+        assert!(for_root(&Path::new(R4_PRIMARY.root).parent().unwrap().join("w6s11")).is_none());
     }
     #[test]
     fn separate_attempts_refuse_mixed_and_neighbor_paths() {

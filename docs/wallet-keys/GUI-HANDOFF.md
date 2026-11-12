@@ -757,3 +757,27 @@ Trying that recovered-only review in the ordinary runtime is a guarded refusal,
 not permission to re-Confirm. R4 demonstrated this distinction on one retained
 original; its later signed-checkpoint fixture defect leaves monetary acceptance
 BLOCKED (FOLLOWUP-03), despite genuine proof and zero-effect observation.
+
+S06-R5 preserves the same review/Continue API and source-denied observation flow.
+The finite native fixture now certifies the exact candidate and validates its
+complete ordered checkpoint proposal before signing. Candidate admission,
+certification, signature, authenticated replay and terminal publication are
+separate facts. A timeout preserves the same original and locks; an identical
+retry reconciles retained stages without another proof or signed height. Native
+fee evidence uses finalized payment/fee-consumption/reward records, with subsidy
+separate. The wallet still independently owns output eligibility and terminal
+locks. See support `reports/CEC-W06-W10/S06/FOLLOWUP-04.md` for actual acceptance;
+whole-wallet coverage stays PARTIAL and S07 is outside this selection.
+
+For R5, avoid serially polling both original Query and full review: both acquire
+a complete recovered checkpoint audit. Use ordinary Status only as a readiness
+hint during an already approved tail, then acquire the owning native review.
+Keep UNKNOWN/request bytes and locks intact. A fresh Terminal review requires
+no new approval or Continue; exact-original queries recover the completed
+transaction. Response-delivery waits for recovered Review/Continue and ID Query/
+CommandStatus are180s/362s; these do not renew any approval or financial horizon.
+
+The selected R5 normal-library consumer demonstrated the completed-original
+query/reply-loss/repeated-query path and a separate healthy cold terminal opening,
+with zero additional effect jobs. This qualifies the bounded self-payment path;
+whole-wallet recovery and unsupported families remain incomplete.

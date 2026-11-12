@@ -92,6 +92,7 @@ pub struct Driver {
     child: Child,
     input: ChildStdin,
     output: BufReader<ChildStdout>,
+    diagnostics: fs::File,
 }
 impl Driver {
     pub fn new(binary: &Path, root: &Path) -> Self {
@@ -132,6 +133,17 @@ impl Driver {
         Self {
             input: child.stdin.take().unwrap(),
             output: BufReader::new(child.stdout.take().unwrap()),
+            // Keep bounded non-protocol fixture errors in the private component
+            // directory. Requests (including initialization keys) are never logged.
+            diagnostics: {
+                use std::os::unix::fs::OpenOptionsExt;
+                fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .mode(0o600)
+                    .open(root.parent().unwrap().join("fixture-stdout.log"))
+                    .unwrap()
+            },
             child,
         }
     }
@@ -149,6 +161,8 @@ impl Driver {
             if let Some(raw) = line.strip_prefix("S07:") {
                 return serde_json::from_str(raw).unwrap();
             }
+            self.diagnostics.write_all(line.as_bytes()).unwrap();
+            self.diagnostics.flush().unwrap();
         }
     }
     pub fn block(&mut self, request: BlockRequest<'_>) -> Value {

@@ -96,6 +96,7 @@ pub fn is_wallet_w06_s06_root(path: &Path) -> bool {
                 &crate::pndr_s28_grant::WALLET_W06_W10_S06_R3_ROOT,
             ))
             .chain(crate::pndr_s28_grant::WALLET_W06_W10_S06_R4_ROUTES.iter().map(|r| &r.root))
+            .chain(crate::pndr_s28_grant::WALLET_W06_W10_S06_R5_ROUTES.iter().map(|r| &r.root))
             .any(|r| path.as_os_str() == Path::new(r).as_os_str())
 }
 pub fn is_wallet_s05b_root(path: &Path) -> bool {
@@ -154,7 +155,8 @@ fn wallet_local_root(path: &Path) -> Option<&'static Path> {
         crate::pndr_s28_grant::WALLET_W06_W10_S06_R2_ROOTS[0],
         crate::pndr_s28_grant::WALLET_W06_W10_S06_R2_ROOTS[1],
         crate::pndr_s28_grant::WALLET_W06_W10_S06_R3_ROOT,
-    ].into_iter().chain(crate::pndr_s28_grant::WALLET_W06_W10_S06_R4_ROUTES.map(|r| r.root)) {
+    ].into_iter().chain(crate::pndr_s28_grant::WALLET_W06_W10_S06_R4_ROUTES.map(|r| r.root))
+    .chain(crate::pndr_s28_grant::WALLET_W06_W10_S06_R5_ROUTES.map(|r| r.root)) {
         let root = Path::new(base);
         let local_scope = if is_wallet_s01b_root(root) {
             ["retained/v/account", "restored/p", "protected-worker"]
@@ -589,6 +591,7 @@ fn is_wallet_s01b_channel(path: &Path) -> bool {
     ]
     .into_iter()
     .chain(crate::pndr_s28_grant::WALLET_W06_W10_S06_R4_ROUTES.map(|r| r.root))
+    .chain(crate::pndr_s28_grant::WALLET_W06_W10_S06_R5_ROUTES.map(|r| r.root))
     .map(Path::new)
     .find(|root| root.exists());
     let Some(fixture) = fixture else {
@@ -2153,7 +2156,8 @@ mod current_local_policy_tests {
     }
     #[test]
     fn w06_r4_routes_select_exact_native_protected_and_recovered_scopes() {
-        for route in crate::pndr_s28_grant::WALLET_W06_W10_S06_R4_ROUTES {
+        for route in crate::pndr_s28_grant::WALLET_W06_W10_S06_R4_ROUTES.into_iter()
+            .chain(crate::pndr_s28_grant::WALLET_W06_W10_S06_R5_ROUTES) {
             let root = Path::new(route.root);
             assert!(is_wallet_w06_s06_root(root));
             assert!(uses_dpos_local_capacity(root));
@@ -2172,7 +2176,7 @@ mod current_local_policy_tests {
                 assert!(!is_s28_capacity_path(&path));
             }
             for wrong in [root.join("child"), PathBuf::from(format!("{}-other", route.root)),
-                root.parent().unwrap().join("w6s8")] {
+                root.parent().unwrap().join("w6s11")] {
                 assert!(!is_wallet_w06_s06_root(&wrong));
                 assert!(current_local_root(&wrong.join("p/send")).is_none());
             }

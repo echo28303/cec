@@ -61,25 +61,30 @@ pub struct WalletW06Route {
     pub history_schema: &'static str,
     pub stale_schema: &'static str,
 }
-macro_rules! w06_r4_route {
-    ($root:literal, $purpose:literal) => {
+macro_rules! w06_route {
+    ($revision:literal, $root:literal, $purpose:literal) => {
         WalletW06Route {
             root: $root,
             owner: concat!($root, "/a/vault/account"),
             restored: concat!($root, "/c/recovered"),
             protected_root: concat!($root, "/protected-worker"),
-            profile: concat!("wallet-w06-w10-s06-r4-", $purpose, "-local-v1"),
-            authorization: concat!("cec-wallet-w06-w10-s06-r4-", $purpose, "-local-network-authorization-v1"),
-            schema: concat!("cec-wallet-w06-w10-s06-r4-", $purpose, "-binding-v1"),
-            history_schema: "cec-wallet-w06-w10-s06-r4-history-source-v1",
-            stale_schema: concat!("cec-pndr-wallet-w06-s06-r4-", $purpose, "-stale-writer-request-v1"),
+            profile: concat!("wallet-w06-w10-s06-", $revision, "-", $purpose, "-local-v1"),
+            authorization: concat!("cec-wallet-w06-w10-s06-", $revision, "-", $purpose, "-local-network-authorization-v1"),
+            schema: concat!("cec-wallet-w06-w10-s06-", $revision, "-", $purpose, "-binding-v1"),
+            history_schema: concat!("cec-wallet-w06-w10-s06-", $revision, "-history-source-v1"),
+            stale_schema: concat!("cec-pndr-wallet-w06-s06-", $revision, "-", $purpose, "-stale-writer-request-v1"),
         }
     };
 }
 pub const WALLET_W06_W10_S06_R4_ROUTES: [WalletW06Route; 3] = [
-    w06_r4_route!("/media/echo/WD4TB1/privacy_coin/cec_subagents/w06-w10/cec/.local/w6s5", "primary"),
-    w06_r4_route!("/media/echo/WD4TB1/privacy_coin/cec_subagents/w06-w10/cec/.local/w6s6", "replacement"),
-    w06_r4_route!("/media/echo/WD4TB1/privacy_coin/cec_subagents/w06-w10/cec/.local/w6s7", "final"),
+    w06_route!("r4", "/media/echo/WD4TB1/privacy_coin/cec_subagents/w06-w10/cec/.local/w6s5", "primary"),
+    w06_route!("r4", "/media/echo/WD4TB1/privacy_coin/cec_subagents/w06-w10/cec/.local/w6s6", "replacement"),
+    w06_route!("r4", "/media/echo/WD4TB1/privacy_coin/cec_subagents/w06-w10/cec/.local/w6s7", "final"),
+];
+pub const WALLET_W06_W10_S06_R5_ROUTES: [WalletW06Route; 3] = [
+    w06_route!("r5", "/media/echo/WD4TB1/privacy_coin/cec_subagents/w06-w10/cec/.local/w6s8", "primary"),
+    w06_route!("r5", "/media/echo/WD4TB1/privacy_coin/cec_subagents/w06-w10/cec/.local/w6s9", "replacement"),
+    w06_route!("r5", "/media/echo/WD4TB1/privacy_coin/cec_subagents/w06-w10/cec/.local/w6s10", "final"),
 ];
 pub const WALLET_W04_W05_S09_ROOT: &str =
     "/media/echo/WD4TB1/privacy_coin/cec_subagents/wallet-w04-w05/cec/.local/w09r3";
@@ -916,6 +921,7 @@ pub fn verify_local_endpoint_files(
             .iter()
             .chain(std::iter::once(&WALLET_W06_W10_S06_R3_ROOT))
             .chain(WALLET_W06_W10_S06_R4_ROUTES.iter().map(|r| &r.root))
+            .chain(WALLET_W06_W10_S06_R5_ROUTES.iter().map(|r| &r.root))
             .any(|r| parent == std::path::Path::new(r))
     });
     let wallet_s06 = root
@@ -978,6 +984,7 @@ fn s28_endpoint_root(endpoint: &std::path::Path) -> Result<std::path::PathBuf> {
         .into_iter()
         .chain([WALLET_W06_W10_S06_R3_ROOT])
         .chain(WALLET_W06_W10_S06_R4_ROUTES.map(|r| r.root))
+        .chain(WALLET_W06_W10_S06_R5_ROUTES.map(|r| r.root))
     {
         let p = std::path::Path::new(root).join("p");
         if endpoint.as_os_str() == p.join("c.sock").as_os_str() {
@@ -1164,7 +1171,7 @@ mod tests {
     use super::*;
     #[test]
     fn w06_r4_original_endpoints_are_exact_and_distinct() {
-        for route in WALLET_W06_W10_S06_R4_ROUTES {
+        for route in WALLET_W06_W10_S06_R4_ROUTES.into_iter().chain(WALLET_W06_W10_S06_R5_ROUTES) {
             let root = std::path::Path::new(route.root);
             assert_eq!(s28_endpoint_root(&root.join("p/c.sock")).unwrap(), root.join("p"));
             for suffix in ["q/c.sock", "r/c.sock", "w/p/c.sock", "c/recovered/c.sock",
@@ -1174,7 +1181,7 @@ mod tests {
             assert!(s28_endpoint_root(&std::path::PathBuf::from(format!("{}-other/p/c.sock", route.root))).is_err());
         }
         let root = std::path::Path::new(WALLET_W06_W10_S06_R4_ROUTES[0].root);
-        assert!(s28_endpoint_root(&root.parent().unwrap().join("w6s8/p/c.sock")).is_err());
+        assert!(s28_endpoint_root(&root.parent().unwrap().join("w6s11/p/c.sock")).is_err());
     }
     #[test]
     fn wallet_s01b_routes_only_the_original_owner_endpoint() {
