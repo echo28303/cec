@@ -2115,12 +2115,52 @@ impl IndexedStore {
         }
         self.check_current()
     }
-    fn job_directories(&mut self, create: bool) -> Result<Option<(PathBuf, PathBuf)>> {
+    fn check_job_current(&mut self, retained: bool) -> Result<()> {
+        if !retained {
+            return self.check_current();
+        }
+        // Only the live sole local writer can retain unselected result DATA.
+        // Export readers, staging writers and publication-budget adapters must
+        // use their own ordinary contracts; this is not an authority fallback.
+        if self.poisoned
+            || self.export_snapshot.is_some()
+            || self.history_overlay.is_some()
+            || self.export_control.is_some()
+            || self.staging_source.is_some()
+            || self.initializing
+            || self.native_publication_budget.is_some()
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        let selected = self
+            .joint
+            .as_ref()
+            .ok_or(WalletError::Permissions)?
+            .retained_private_selection()
+            .map_err(joint_error)?;
+        if selected.manifest_cipher_sha != self.anchor.manifest
+            || selected.generation != self.anchor.generation
+            || selected.wallet != self.anchor.wallet
+            || context_digest(&selected.context)? != self.anchor.context
+            || selected.rooted_manifest_commitment != digest(&encode_anchor(&self.anchor)?)
+        {
+            return Err(WalletError::JournalRollback);
+        }
+        self.read_cipher(self.anchor.manifest)?;
+        Ok(())
+    }
+    fn job_directories(
+        &mut self,
+        create: bool,
+        retained: bool,
+    ) -> Result<Option<(PathBuf, PathBuf)>> {
         if self.export_snapshot.is_some() || self.joint.is_none() {
             return Err(WalletError::Permissions);
         }
-        self.check_current()?;
-        self.joint_head()?.generation().map_err(joint_error)?;
+        self.check_job_current(retained)?;
+        if !retained {
+            self.joint_head()?.generation().map_err(joint_error)?;
+        }
         let budget = self.maintenance_budget()?;
         let base = self.keyring.join("export-jobs-v1");
         match fs::symlink_metadata(&base) {
@@ -2144,7 +2184,7 @@ impl IndexedStore {
                 Err(_) => return Err(WalletError::Artifact),
             }
         }
-        self.check_current()?;
+        self.check_job_current(retained)?;
         Ok(Some((records, active)))
     }
     fn job_active_ids(&mut self, active: &Path) -> Result<Vec<Hash>> {
@@ -2190,7 +2230,16 @@ impl IndexedStore {
         Ok(ids)
     }
     pub(crate) fn runtime_job_record(&mut self, id: Hash) -> Result<Option<Zeroizing<Vec<u8>>>> {
-        let Some((records, _)) = self.job_directories(false)? else {
+        self.job_record(id, false)
+    }
+    pub(crate) fn runtime_retained_job_record(
+        &mut self,
+        id: Hash,
+    ) -> Result<Option<Zeroizing<Vec<u8>>>> {
+        self.job_record(id, true)
+    }
+    fn job_record(&mut self, id: Hash, retained: bool) -> Result<Option<Zeroizing<Vec<u8>>>> {
+        let Some((records, _)) = self.job_directories(false, retained)? else {
             return Ok(None);
         };
         let path = records.join(hex::encode(id));
@@ -2232,10 +2281,16 @@ impl IndexedStore {
         {
             return Err(WalletError::Artifact);
         }
-        self.check_current()?;
+        self.check_job_current(retained)?;
         Ok(Some(Zeroizing::new(std::mem::take(&mut envelope.payload))))
     }
-    fn job_atomic(&mut self, directory: &Path, name: &str, bytes: &[u8]) -> Result<()> {
+    fn job_atomic(
+        &mut self,
+        directory: &Path,
+        name: &str,
+        bytes: &[u8],
+        retained: bool,
+    ) -> Result<()> {
         // Retained incomplete writes never enter the finite active directory.
         let staging = directory.parent().ok_or(WalletError::Io)?;
         private_dir(staging)?;
@@ -2330,7 +2385,7 @@ impl IndexedStore {
             .checked_add(1)
             .ok_or(WalletError::Limit)?;
         sync_dir(staging)?;
-        self.check_current()?;
+        self.check_job_current(retained)?;
         {
             let _guard = budget.metadata_guard(directory)?;
             if permit.is_some() {
@@ -2359,14 +2414,47 @@ impl IndexedStore {
         if let Some(p) = permit {
             p.published().map_err(|_| WalletError::Limit)?;
         }
-        self.check_current()
+        self.check_job_current(retained)
+    }
+    /// Encrypted inactive auxiliary DATA only. The caller supplies an exact
+    /// authenticated operation/ticket envelope; neither this record nor its
+    /// existence may select a financial head or authorize another proof.
+    pub(crate) fn runtime_retained_job_write(&mut self, id: Hash, bytes: &[u8]) -> Result<()> {
+        if id == [0; 32] || bytes.len() > MAX_JOB_BYTES - 1024 {
+            return Err(WalletError::Limit);
+        }
+        let (records, active) = self
+            .job_directories(true, true)?
+            .ok_or(WalletError::Artifact)?;
+        let name = hex::encode(id);
+        match fs::symlink_metadata(active.join(&name)) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+            _ => return Err(WalletError::RecoveryGuarded),
+        }
+        let raw = Zeroizing::new(
+            serde_json::to_vec(&JobEnvelope {
+                schema: JOB_SCHEMA.into(),
+                wallet: self.anchor.wallet,
+                context: self.anchor.context,
+                id,
+                payload: bytes.to_vec(),
+            })
+            .map_err(|_| WalletError::Artifact)?,
+        );
+        if raw.len() > MAX_JOB_BYTES {
+            return Err(WalletError::Limit);
+        }
+        let ciphertext =
+            age::encrypt(&self.identity.to_public(), &raw).map_err(|_| WalletError::Encryption)?;
+        self.job_atomic(&records, &name, &ciphertext, true)
     }
     pub(crate) fn runtime_job_write(&mut self, id: Hash, bytes: &[u8], active: bool) -> Result<()> {
         if bytes.len() > MAX_JOB_BYTES - 1024 {
             return Err(WalletError::Limit);
         }
-        let (records, active_directory) =
-            self.job_directories(true)?.ok_or(WalletError::Artifact)?;
+        let (records, active_directory) = self
+            .job_directories(true, false)?
+            .ok_or(WalletError::Artifact)?;
         let ids = self.job_active_ids(&active_directory)?;
         let already_active = ids.binary_search(&id).is_ok();
         if active && !already_active && ids.len() == MAX_ACTIVE_JOBS {
@@ -2390,9 +2478,9 @@ impl IndexedStore {
             age::encrypt(&self.identity.to_public(), &raw).map_err(|_| WalletError::Encryption)?;
         // Selection is deliberately unchanged; durable active admission is ACKed
         // only after both record and bounded marker have reached their directories.
-        self.job_atomic(&records, &name, &ciphertext)?;
+        self.job_atomic(&records, &name, &ciphertext, false)?;
         if active && !already_active {
-            self.job_atomic(&active_directory, &name, &[1])?;
+            self.job_atomic(&active_directory, &name, &[1], false)?;
         } else if !active && already_active {
             let permit = self
                 .native_publication_budget
@@ -2440,7 +2528,7 @@ impl IndexedStore {
         if limit == 0 || limit > 32 {
             return Err(WalletError::Limit);
         }
-        let Some((_, active)) = self.job_directories(false)? else {
+        let Some((_, active)) = self.job_directories(false, false)? else {
             return Ok(Vec::new());
         };
         let ids = self.job_active_ids(&active)?;
@@ -6490,6 +6578,207 @@ pub(crate) mod tests {
             component_data: None,
         };
         (directory, store)
+    }
+    #[test]
+    fn retained_job_data_roundtrip_after_cutoff_keeps_head_and_refuses_crossed_local_context() {
+        // Existing typed public DATA plus genuine age-encrypted private
+        // objects. This exercises the actual local writer lock and auxiliary
+        // persistence; it grants no native history or financial authority.
+        let (public_fixture, original_head, metadata) = large_metadata_fixture();
+        let context = JointContext {
+            network: [1; 32],
+            config: [2; 32],
+            genesis: [3; 32],
+            profile: [4; 32],
+        };
+        let wallet = [5; 32];
+        let (detached_directory, mut store) =
+            ciphertext_snapshot_fixture(Vec::new(), wallet, context_digest(&context).unwrap());
+        // Normal reopen requires a private parent for restore-stage checks,
+        // and the keyring is separate from the indexed object directory.
+        let private_root = fixture();
+        let directory = private_root.join("store");
+        fs::rename(&detached_directory, &directory).unwrap();
+        store.directory = directory.clone();
+        store.keyring = directory.clone();
+        let prior = store
+            .write_object(Object::Manifest {
+                generation: 0,
+                previous: None,
+                root: None,
+                metadata: Vec::new(),
+            })
+            .unwrap();
+        store.anchor.generation = 1;
+        store.anchor.manifest = store
+            .write_object(Object::Manifest {
+                generation: 1,
+                previous: Some(prior),
+                root: None,
+                metadata: Vec::new(),
+            })
+            .unwrap();
+        // Detached encrypted DATA uses0600 files; actual JointHead objects are
+        // immutable0400. Enroll the fresh fixture in that real storage contract.
+        for manifest in [prior, store.anchor.manifest] {
+            fs::set_permissions(store.path(manifest), fs::Permissions::from_mode(0o400)).unwrap();
+        }
+        let private = serde_json::to_vec(&RootedPrivateSelection {
+            source_selection_sha: [21; 32],
+            manifest_cipher_sha: store.anchor.manifest,
+            manifest_cipher_len: fs::metadata(store.path(store.anchor.manifest))
+                .unwrap()
+                .len(),
+            generation: 1,
+            wallet,
+            context: context.clone(),
+            rooted_manifest_commitment: digest(&encode_anchor(&store.anchor).unwrap()),
+        })
+        .unwrap();
+        let old_private = serde_json::to_string(&metadata[0].0).unwrap();
+        let new_private = serde_json::to_string(&digest(&private)).unwrap();
+        let head = String::from_utf8(original_head)
+            .unwrap()
+            .replacen(&old_private, &new_private, 1)
+            .into_bytes();
+        assert!(
+            head.windows(new_private.len())
+                .any(|bytes| bytes == new_private.as_bytes())
+        );
+        for (id, bytes) in metadata
+            .into_iter()
+            .skip(1)
+            .chain(std::iter::once((digest(&private), private)))
+        {
+            let mut file = new_file(&store.path(id)).unwrap();
+            file.write_all(&bytes).unwrap();
+            file.sync_all().unwrap();
+            fs::set_permissions(store.path(id), fs::Permissions::from_mode(0o400)).unwrap();
+        }
+        let keyring = private_root.join("keyring");
+        make_dir(&keyring).unwrap();
+        let identity = store.identity.to_string();
+        for (name, bytes) in [
+            ("identity.txt", identity.expose_secret().as_bytes()),
+            ("writer.lock", &[]),
+            ("current-head", head.as_slice()),
+        ] {
+            let mut file = new_file(&keyring.join(name)).unwrap();
+            file.write_all(bytes).unwrap();
+            file.sync_all().unwrap();
+        }
+        let mut joint = OpenedJointHead::open(
+            &keyring,
+            &directory.join("objects"),
+            context.clone(),
+            wallet,
+        )
+        .unwrap();
+        joint.mark_recovery_guarded().unwrap();
+        store.keyring = keyring.clone();
+        store.joint = Some(joint);
+        let detached = store.export_snapshot.take();
+        let record = [91; 32];
+        let payload = b"completed exact selected result: encrypted DATA only";
+        {
+            let _expired = cec_abci::pndr_transport::request_deadline_scope(
+                Instant::now() - std::time::Duration::from_secs(1),
+            );
+            assert!(store.check_native_writable().is_err());
+            store.runtime_retained_job_write(record, payload).unwrap();
+            assert_eq!(
+                store
+                    .runtime_retained_job_record(record)
+                    .unwrap()
+                    .unwrap()
+                    .as_slice(),
+                payload
+            );
+        }
+        assert_eq!(
+            read_private(&keyring.join("current-head"), 4096).unwrap(),
+            head
+        );
+        assert!(
+            store
+                .job_active_ids(&keyring.join("export-jobs-v1/active"))
+                .unwrap()
+                .is_empty()
+        );
+        let ciphertext = read_private(
+            &keyring
+                .join("export-jobs-v1/records")
+                .join(hex::encode(record)),
+            MAX_JOB_BYTES,
+        )
+        .unwrap();
+        assert!(ciphertext.starts_with(b"age-encryption.org/v1\n"));
+        assert!(
+            !ciphertext
+                .windows(payload.len())
+                .any(|bytes| bytes == payload)
+        );
+        drop(store);
+        let joint = OpenedJointHead::open_guarded(
+            &keyring,
+            &directory.join("objects"),
+            context.clone(),
+            wallet,
+        )
+        .unwrap();
+        let mut reopened = IndexedStore::open_joint(&directory, joint).unwrap();
+        assert_eq!(
+            reopened
+                .runtime_retained_job_record(record)
+                .unwrap()
+                .unwrap()
+                .as_slice(),
+            payload
+        );
+        let original_context = reopened.anchor.context;
+        reopened.anchor.context[0] ^= 1;
+        assert!(
+            reopened
+                .runtime_retained_job_write([92; 32], payload)
+                .is_err()
+        );
+        reopened.anchor.context = original_context;
+        reopened.export_snapshot = detached;
+        assert!(
+            reopened
+                .runtime_retained_job_write([92; 32], payload)
+                .is_err()
+        );
+        reopened.export_snapshot = None;
+        reopened.export_control = Some((
+            Arc::new(AtomicBool::new(false)),
+            Instant::now() + std::time::Duration::from_secs(1),
+        ));
+        assert!(
+            reopened
+                .runtime_retained_job_write([92; 32], payload)
+                .is_err()
+        );
+        reopened.export_control = None;
+        let mut crossed = head.clone();
+        crossed[0] ^= 1;
+        fs::write(keyring.join("current-head"), crossed).unwrap();
+        assert!(
+            reopened
+                .runtime_retained_job_write([92; 32], payload)
+                .is_err()
+        );
+        assert!(
+            !keyring
+                .join("export-jobs-v1/records")
+                .join(hex::encode([92; 32]))
+                .exists()
+        );
+        fs::write(keyring.join("current-head"), &head).unwrap();
+        assert_eq!(reopened.work().job_files_written, 0);
+        drop(reopened);
+        fs::remove_dir_all(private_root).unwrap();
+        fs::remove_dir_all(public_fixture).unwrap();
     }
     #[test]
     fn typed_public_source_stream_round_trip_and_incomplete_frames_refuse() {

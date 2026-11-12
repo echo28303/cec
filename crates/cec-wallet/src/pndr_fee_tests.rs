@@ -620,3 +620,220 @@ fn administrative_advice_binds_exact_request_without_authorizing_a_fee() {
     let decoded: crate::pndr_api::Command = serde_json::from_slice(&encoded).unwrap();
     assert!(decoded == command && decoded.valid());
 }
+
+// This is an opaque-result DATA fixture, not a monetary proof acceptance test.
+// The production result constructor remains private to the real prover, and
+// adoption always invokes the existing genuine monetary verifier again.
+fn contact_result_fixture() -> (ContactProofResultTicket, PndrProofResult) {
+    let context = Context {
+        bootstrap: [21; 32],
+        genesis: [22; 32],
+        proof: [23; 32],
+        policy: [24; 32],
+    };
+    let native = [25; 32];
+    let output = opening(note::NATIVE, 39, 91);
+    let input = field(37).bytes();
+    let anchor = field(38).bytes();
+    let candidate = cec_nam::operation::Candidate {
+        body: cec_nam::operation::Body {
+            context: context.clone(),
+            root: FieldBytes::new(anchor).unwrap(),
+            nullifiers: vec![FieldBytes::new(input).unwrap()],
+            outputs: vec![output.commitment().unwrap()],
+            fee: 1,
+            kind: cec_nam::operation::Kind::Transfer,
+        },
+        proof: vec![7; cec_nam::operation::MAX_PROOF],
+        signature: None,
+    };
+    let tx = candidate.identity().unwrap();
+    let payload = cec_nam::private::Payload {
+        context: context.identity(),
+        transaction: tx,
+        output_index: 0,
+        opening: output,
+        association: cec_nam::private::Association {
+            recipient: [26; 32],
+            delivery_key: [27; 32],
+            recovery_key: [28; 32],
+            generation: 1,
+            purpose: cec_nam::private::KeyPurpose::Delivery,
+        },
+    };
+    let snapshot = CursorData {
+        height: 5,
+        state_hash: [29; 32],
+    };
+    let selected = ContactResultSelection {
+        version: 1,
+        command: [30; 16],
+        native,
+        local: [31; 16],
+        preparation: [32; 32],
+        generation: 7,
+        context: contact_result_context(&context),
+        genesis: [33; 32],
+        inputs: vec![input],
+        snapshot: snapshot.clone(),
+        anchor,
+        fee: 1,
+        outputs: vec![contact_result_output(&payload, 1, Some(0)).unwrap()],
+        owner_amendment_sha256: hex::decode(
+            crate::wallet_store::pndr_workflow_store::CONTACT_TRANSFER_OWNER_DECISION,
+        )
+        .unwrap()
+        .try_into()
+        .unwrap(),
+    };
+    let result = PndrProofResult {
+        row: SignedOutboxData {
+            command: native,
+            tx,
+            bytes: candidate.encode().unwrap(),
+            outputs: vec![RetainedOutput {
+                payload: payload.encode().unwrap().to_vec(),
+                role: 1,
+                leg: Some(0),
+            }],
+            exposure:
+                crate::wallet_store::pndr_send_store::ExposurePresumption::PotentialExternalExposure,
+        },
+        context,
+        genesis: [33; 32],
+        inputs: vec![input],
+        snapshot,
+    };
+    (ContactProofResultTicket { selected }, result)
+}
+#[test]
+fn contact_result_codec_binds_original_outputs_and_bounds_encrypted_chunks() {
+    let (ticket, result) = contact_result_fixture();
+    check_contact_result(&ticket.selected, &result).unwrap();
+    let raw = contact_result_encode(&result).unwrap();
+    assert!(raw.len() > CONTACT_RESULT_CHUNK);
+    check_contact_result(&ticket.selected, &contact_result_decode(&raw).unwrap()).unwrap();
+    for chunk in raw.chunks(CONTACT_RESULT_CHUNK) {
+        // Worst-case byte-array JSON expansion remains below the existing
+        // encrypted JobEnvelope plaintext bound (128 KiB, including framing).
+        let envelope = serde_json::json!({"schema":"cec-wallet-runtime-job-v1","wallet":([255u8;32].to_vec()),
+            "context":([255u8;32].to_vec()),"id":([255u8;32].to_vec()),"payload":chunk.to_vec()});
+        assert!(serde_json::to_vec(&envelope).unwrap().len() < 128 * 1024);
+    }
+    for fault in 0..8 {
+        let mut bad = contact_result_decode(&raw).unwrap();
+        match fault {
+            0 => bad.row.command[0] ^= 1,
+            1 => bad.row.tx[0] ^= 1,
+            2 => bad.context.policy[0] ^= 1,
+            3 => bad.inputs[0][0] ^= 1,
+            4 => bad.snapshot.height += 1,
+            5 => bad.genesis[0] ^= 1,
+            6 => bad.row.outputs[0].role = 2,
+            7 => bad.row.outputs[0].payload[0] ^= 1,
+            _ => unreachable!(),
+        }
+        assert!(
+            check_contact_result(&ticket.selected, &bad).is_err(),
+            "crossed result {fault}"
+        );
+    }
+    let mut another = ticket.selected.clone();
+    another.generation += 1;
+    assert_ne!(ticket.selected.digest().unwrap(), another.digest().unwrap());
+    another = ticket.selected.clone();
+    another.local[0] ^= 1;
+    assert_ne!(ticket.selected.digest().unwrap(), another.digest().unwrap());
+    assert!(
+        contact_result_decode(&vec![0; CONTACT_RESULT_CHUNK * CONTACT_RESULT_PARTS + 1]).is_err()
+    );
+}
+
+#[test]
+fn contact_result_manifest_requires_every_exact_chunk_and_selected_ticket() {
+    let (ticket, result) = contact_result_fixture();
+    let raw = contact_result_encode(&result).unwrap();
+    let parts = raw
+        .chunks(CONTACT_RESULT_CHUNK)
+        .map(|part| part.to_vec())
+        .collect::<Vec<_>>();
+    let mut manifest = ContactResultManifest {
+        version: 1,
+        selection: ticket.selected.digest().unwrap(),
+        bytes: raw.len() as u64,
+        sha256: Sha256::digest(&raw).into(),
+        chunks: parts
+            .iter()
+            .map(|part| Sha256::digest(part).into())
+            .collect(),
+    };
+    let complete = decode_contact_result_parts(&ticket.selected, &manifest, |i| {
+        Ok(Some(Zeroizing::new(parts[i].clone())))
+    })
+    .unwrap();
+    assert!(matches!(complete, ContactRetainedProof::Complete(_)));
+    for missing in 0..parts.len() {
+        assert!(matches!(
+            decode_contact_result_parts(&ticket.selected, &manifest, |i| {
+                Ok((i != missing).then(|| Zeroizing::new(parts[i].clone())))
+            })
+            .unwrap(),
+            ContactRetainedProof::Incomplete
+        ));
+    }
+    assert!(
+        decode_contact_result_parts(&ticket.selected, &manifest, |i| {
+            let mut part = parts[i].clone();
+            if i == 0 {
+                part[0] ^= 1;
+            }
+            Ok(Some(Zeroizing::new(part)))
+        })
+        .is_err()
+    );
+    let mut crossed = ticket.selected.clone();
+    crossed.generation += 1;
+    assert!(
+        decode_contact_result_parts(&crossed, &manifest, |i| Ok(Some(Zeroizing::new(
+            parts[i].clone()
+        ))))
+        .is_err()
+    );
+    manifest.sha256[0] ^= 1;
+    assert!(
+        decode_contact_result_parts(&ticket.selected, &manifest, |i| Ok(Some(Zeroizing::new(
+            parts[i].clone()
+        ))))
+        .is_err()
+    );
+    manifest.bytes = (CONTACT_RESULT_CHUNK * CONTACT_RESULT_PARTS + 1) as u64;
+    assert!(
+        decode_contact_result_parts(&ticket.selected, &manifest, |_| panic!(
+            "oversize must refuse before read"
+        ))
+        .is_err()
+    );
+}
+
+#[test]
+fn contact_result_selected_ticket_refuses_late_original_generation_and_output() {
+    // Exercise the exact retained-selector boundary used before any result
+    // chunk write. This is DATA generation/association, not an actor or proof.
+    let (old_ticket, old_result) = contact_result_fixture();
+    let old_bytes = serde_json::to_vec(&old_ticket.selected).unwrap();
+    check_contact_result_selected_ticket(&old_ticket.selected, &old_bytes).unwrap();
+    let mut newly_selected = old_ticket.selected.clone();
+    newly_selected.generation += 1;
+    let selected_bytes = serde_json::to_vec(&newly_selected).unwrap();
+    assert!(check_contact_result_selected_ticket(&old_ticket.selected, &selected_bytes).is_err());
+    check_contact_result_selected_ticket(&newly_selected, &selected_bytes).unwrap();
+    assert!(check_contact_result_selected_ticket(&newly_selected, &old_bytes).is_err());
+    // Even with the native operation unchanged, a valid old output opening
+    // cannot replace the independently selected reconstruction's opening.
+    let mut other_payload =
+        cec_nam::private::Payload::decode(&old_result.row.outputs[0].payload).unwrap();
+    other_payload.opening = opening(note::NATIVE, 39, 92);
+    newly_selected.outputs[0] = contact_result_output(&other_payload, 1, Some(0)).unwrap();
+    assert!(check_contact_result(&newly_selected, &old_result).is_err());
+    assert_eq!(old_bytes, serde_json::to_vec(&old_ticket.selected).unwrap());
+}

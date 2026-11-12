@@ -310,7 +310,7 @@ fn check_operational_effect_clock(
     };
     let clock = clock.ok_or(Error::Guarded)?;
     let lease = clock.effect_lease().ok_or(Error::Guarded)?;
-    if !(5..=10).contains(&lease.run_ordinal)
+    if !(5..=11).contains(&lease.run_ordinal)
         || (lease.run_ordinal == 5
             && hex::encode(lease.predecessor_clock_sha256)
                 != cec_core::pndr_swaps_s08_extension::RUN5_PREDECESSOR_CLOCK_SHA256)
@@ -325,6 +325,17 @@ fn check_operational_effect_clock(
     let permit = read_operational_effect_file(&root.join(extension.permit_filename()), 16384)?;
     let selection = read_operational_effect_file(&root.join(&paths.selection), 1 << 20)?;
     let selected_clock = read_operational_effect_file(&root.join(&paths.clock), 16384)?;
+    if lease.run_ordinal == 11 {
+        let amendment = read_operational_effect_file(
+            &root.join(cec_core::pndr_swaps_s08_extension::CONTACT_MASTER_FILE),
+            131072,
+        )?;
+        if hex::encode(Sha256::digest(&amendment))
+            != cec_core::pndr_swaps_s08_extension::CONTACT_MASTER_SHA256
+        {
+            return Err(Error::Guarded);
+        }
+    }
     if permit != extension.canonical_bytes()
         || <Id>::from(Sha256::digest(&selection)) != clock.selection_digest()
         || selected_clock != clock.canonical_bytes()

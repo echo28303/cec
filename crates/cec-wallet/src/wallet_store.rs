@@ -1312,6 +1312,18 @@ impl WalletStore {
     pub(crate) fn runtime_job_record(&mut self, id: Id) -> Result<Option<Zeroizing<Vec<u8>>>> {
         self.engine.runtime_job_record(id)
     }
+    pub(crate) fn runtime_retained_job_record(
+        &mut self,
+        id: Id,
+    ) -> Result<Option<Zeroizing<Vec<u8>>>> {
+        self.engine.runtime_retained_job_record(id)
+    }
+    pub(crate) fn runtime_retained_job_write(&mut self, id: Id, bytes: &[u8]) -> Result<()> {
+        // Physically separate inactive auxiliary records cannot select or
+        // overwrite financial rows. Their operation/ticket codec is checked by
+        // the dedicated completed-proof adapter, before future fresh adoption.
+        self.engine.runtime_retained_job_write(id, bytes)
+    }
     pub(crate) fn runtime_job_write(&mut self, id: Id, bytes: &[u8], active: bool) -> Result<()> {
         // Retained financial identities cannot change during coherent staging.
         if self.engine.read(&key(b"p/intent/", &id))?.is_some() {

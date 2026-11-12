@@ -365,7 +365,7 @@ pub(crate) fn attach_selected_extension(
     let genesis = genesis
         .with_operational_extension(extension.clone())
         .map_err(|_| Code::WrongNetwork)?;
-    if paths.ordinal != 10 {
+    if !matches!(paths.ordinal, 10 | 11) {
         return Ok(genesis);
     }
     if !extension.is_tail_successor() {
@@ -455,7 +455,7 @@ pub(crate) fn operational_launch(
     let root = extension_root(config)?;
     let paths = cec_core::pndr_swaps_s08_extension::OperationalExecutionPaths::selected()
         .map_err(|_| Code::WrongNetwork)?;
-    if !(5..=10).contains(&paths.ordinal) {
+    if !(5..=11).contains(&paths.ordinal) {
         return Err(Code::WrongNetwork);
     }
     let selection_path = root.join(&paths.selection);
@@ -523,7 +523,13 @@ pub(crate) fn operational_launch(
             sha256_hex: hex::encode(original.consumed_pin_sha256),
         },
     ];
-    if paths.ordinal == 10 {
+    if paths.ordinal == 11 {
+        evidence.push(ExtensionPin {
+            path: root.join(cec_core::pndr_swaps_s08_extension::CONTACT_MASTER_FILE),
+            sha256_hex: cec_core::pndr_swaps_s08_extension::CONTACT_MASTER_SHA256.to_owned(),
+        });
+    }
+    if matches!(paths.ordinal, 10 | 11) {
         let build: ExtensionPin =
             serde_json::from_value(roles["_build_metadata"]["native_observer_build"].clone())
                 .map_err(|_| Code::WrongNetwork)?;

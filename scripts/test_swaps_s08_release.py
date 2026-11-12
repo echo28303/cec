@@ -1535,5 +1535,41 @@ class OperationalTailOnlyTests(unittest.TestCase):
                     journey.Journey.snapshot(runner,'native-payout',(1,),height=4511)
 
 
+class OriginalTransferClockTests(unittest.TestCase):
+    def test_separate_transfer_slot_keeps_exact_budget_and_predecessor(self):
+        saved={name:value for name,value in vars(journey).items() if name.startswith('OPERATIONAL_')}
+        try:
+            with tempfile.TemporaryDirectory() as directory,mock.patch.object(journey,'ROOT',Path(directory)):
+                root=Path(directory);journey.select_further_operational_run(11);journey.select_operational_tail()
+                self.assertEqual(journey.OPERATIONAL_TIME_OWNER,journey.OPERATIONAL_TRANSFER_MASTER)
+                self.assertEqual(journey.operational_selected_bounds(),(6144,6143))
+                selected=dict(owner_decision_sha256=journey.OPERATIONAL_OWNER_SHA,
+                    permit=dict(sha256_hex=journey.OPERATIONAL_TAIL_PERMIT_SHA))
+                (root/journey.OPERATIONAL_SELECTION).write_text(json.dumps(selected))
+                checkpoint=dict(checkpoint_height=5000,checkpoint_block_hash_hex='ab'*32,checkpoint_state_hash_hex='cd'*32)
+                (root/journey.OPERATIONAL_STOPPED).write_text(json.dumps(checkpoint))
+                clock=dict(schema=journey.operational_clock_schema(),root=str(root),
+                    owner_decision_sha256=journey.OPERATIONAL_OWNER_SHA,
+                    time_owner_decision_sha256=journey.OPERATIONAL_TRANSFER_MASTER_SHA,
+                    selection_sha256=journey.sha(root/journey.OPERATIONAL_SELECTION),
+                    permit_sha256=journey.OPERATIONAL_TAIL_PERMIT_SHA,boot_id='test-boot',
+                    started_monotonic_ns=10**9,action_deadline_monotonic_ns=6601*10**9,deadline_monotonic_ns=7201*10**9,
+                    start_unix=1,action_deadline_unix=6601,deadline_unix=7201,budget_seconds=7200,cleanup_reserve_seconds=600,
+                    master_authorization_sha256=journey.OPERATIONAL_TRANSFER_MASTER_SHA,run_ordinal=11,
+                    predecessor_clock_sha256=journey.OPERATIONAL_TRANSFER_PREDECESSOR_SHA,**checkpoint)
+                with mock.patch.object(journey,'operational_selection',return_value=selected),mock.patch.object(
+                        journey,'operational_time_owner',return_value=journey.OPERATIONAL_TRANSFER_MASTER_SHA):
+                    self.assertEqual(journey.validate_operational_clock(clock,now=2*10**9,unix=2,boot='test-boot'),
+                        (7201*10**9,6601*10**9))
+                    for key,value in [('schema','cec-swaps-s08-operational-extension-clock-v7'),('run_ordinal',10),
+                            ('master_authorization_sha256',journey.OPERATIONAL_FURTHER_MASTER_SHA),
+                            ('predecessor_clock_sha256','00'*32),('budget_seconds',10800),('cleanup_reserve_seconds',0)]:
+                        with self.subTest(key=key),self.assertRaisesRegex(RuntimeError,'CURRENT_FINITE_CLOCK'):
+                            journey.validate_operational_clock(dict(clock,**{key:value}),now=2*10**9,unix=2,boot='test-boot')
+                self.assertFalse((root/journey.OPERATIONAL_CLOCK).exists())
+        finally:
+            for name,value in saved.items():setattr(journey,name,value)
+
+
 if __name__ == '__main__':
     unittest.main()

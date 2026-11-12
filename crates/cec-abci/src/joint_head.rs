@@ -1618,6 +1618,26 @@ impl OpenedJointHead {
         }
     }
 
+    /// Retained DATA for an already-held local writer, including after an
+    /// execution cutoff. This deliberately grants no current publication or
+    /// financial authority. Only selection-neutral encrypted result retention
+    /// may use it; adopting that result still requires ordinary fresh checks.
+    pub fn retained_private_selection(&self) -> Result<RootedPrivateSelection> {
+        self.check_local_current()?;
+        self.with_retained_identity_reader(|_| Ok(()))?;
+        let selected = match &self.selected {
+            Selected::Joint(head, _) if head.private_kind == 2 => {
+                self.read_rooted_private(head.private_closure)?
+            }
+            _ => return Err(Error::InitializationRequired),
+        };
+        if selected.wallet != self.expected_wallet || selected.context != self.expected_context {
+            return Err(Error::Foreign);
+        }
+        self.check_local_current()?;
+        Ok(selected)
+    }
+
     /// Exact independently protected anchor, binding each initial or current transition.
     /// The returned digest alone cannot create a replay or lock capability.
     pub fn selection_hash(&self) -> Result<Hash> {
@@ -3578,6 +3598,40 @@ mod tests {
         let reopened = fixture.open().unwrap();
         assert_eq!(reopened.private_manifest_hash(), Ok(id));
         assert_eq!(reopened.public_record_hash(), Ok(public));
+    }
+    #[test]
+    fn retained_private_data_never_supplies_publication_authority_and_refuses_changed_selector() {
+        let fixture = Fixture::new();
+        let mut opened = fixture.initialized();
+        let next = rooted(&mut opened, b"retained-result-data", 1);
+        opened.commit_private(next.clone()).unwrap();
+        let selected = fs::read(fixture.keyring.join("current-head")).unwrap();
+        // Missing current publication authority blocks ordinary access and all
+        // financial selection. The already-owned local DATA remains readable.
+        opened.publication = PublicationMode::Guarded;
+        assert!(opened.private_selection().is_err());
+        assert_eq!(opened.retained_private_selection(), Ok(next.clone()));
+        assert!(opened.commit_private(next).is_err());
+        assert_eq!(
+            fs::read(fixture.keyring.join("current-head")).unwrap(),
+            selected
+        );
+        let mut crossed = selected.clone();
+        crossed[0] ^= 1;
+        fs::write(fixture.keyring.join("current-head"), crossed).unwrap();
+        assert_eq!(opened.retained_private_selection(), Err(Error::Stale));
+        fs::write(fixture.keyring.join("current-head"), selected).unwrap();
+        let identity = fs::read(fixture.keyring.join("identity.txt")).unwrap();
+        fs::remove_file(fixture.keyring.join("identity.txt")).unwrap();
+        let mut changed = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(fixture.keyring.join("identity.txt"))
+            .unwrap();
+        changed.write_all(&identity).unwrap();
+        changed.sync_all().unwrap();
+        assert_eq!(opened.retained_private_selection(), Err(Error::Stale));
     }
     #[test]
     fn rooted_private_wrong_generation_and_length_refuse_without_selection() {

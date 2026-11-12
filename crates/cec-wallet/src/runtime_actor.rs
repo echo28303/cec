@@ -16,7 +16,7 @@ use std::{
         mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError},
     },
     thread::{self, JoinHandle},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 const POOL_THREADS: usize = 2;
@@ -24,6 +24,10 @@ const WORK_QUEUE: usize = 2;
 const COMPLETION_CAPACITY: usize = 16;
 const PER_POOL_OUTSTANDING: usize = POOL_THREADS + WORK_QUEUE;
 const POLL: Duration = Duration::from_millis(5);
+// Stop never waits out a proof's (potentially 1800-second) execution allowance.
+// This is only a grace period for workers to deliver already completed work;
+// retaining an available result is not timed out by this grace period.
+const STOP_WORKER_GRACE: Duration = Duration::from_millis(100);
 
 #[cfg(test)]
 fn contact_trace_kind(command: &TypedRuntimeCommand) -> Option<&'static str> {
@@ -170,6 +174,15 @@ pub(crate) trait Backend: Send + 'static {
         ticket: JobTicket,
         result: WorkerResult<Self::ProofResult, Self::NetworkResult>,
     ) -> std::result::Result<Apply, ActorError>;
+    /// Retain authenticated completed DATA only. Called before Stop invalidates
+    /// the exact selected ticket; it must never adopt, sign, publish or send.
+    fn retain_stopped_result(
+        &mut self,
+        _ticket: JobTicket,
+        _result: WorkerResult<Self::ProofResult, Self::NetworkResult>,
+    ) -> std::result::Result<Apply, ActorError> {
+        Ok(Apply::DeferredRetained)
+    }
     fn defer(
         &mut self,
         ticket: JobTicket,
@@ -193,6 +206,7 @@ pub(crate) struct ActorStats {
     pub worker_failures: u64,
     pub queue_deferrals: u64,
     pub completion_delivery_failures: u64,
+    pub unfinished_workers: u64,
     pub proof_jobs_started: u64,
     pub network_jobs_started: u64,
     pub proof_max_concurrency: usize,
@@ -246,6 +260,7 @@ struct Workers<B: Backend> {
     proof_stats: Arc<PoolStats>,
     network_stats: Arc<PoolStats>,
     delivery_failures: Arc<AtomicU64>,
+    unfinished: u64,
 }
 impl<B: Backend> Workers<B> {
     fn spawn(
@@ -263,6 +278,7 @@ impl<B: Backend> Workers<B> {
             proof_stats: Arc::new(PoolStats::default()),
             network_stats: Arc::new(PoolStats::default()),
             delivery_failures: Arc::new(AtomicU64::new(0)),
+            unfinished: 0,
         };
         let proof_rx = Arc::new(Mutex::new(proof_rx));
         let network_rx = Arc::new(Mutex::new(network_rx));
@@ -424,9 +440,19 @@ impl<B: Backend> Workers<B> {
         self.stopping.store(true, Ordering::Release);
         self.proof.take();
         self.network.take();
+        let until = Instant::now() + STOP_WORKER_GRACE;
+        while self.threads.iter().any(|thread| !thread.is_finished()) && Instant::now() < until {
+            thread::sleep(POLL);
+        }
         let mut result = Ok(());
         for thread in self.threads.drain(..) {
-            if thread.join().is_err() {
+            if !thread.is_finished() {
+                // Workers have no wallet writer. Dropping this handle cannot
+                // authorize another job or recover an uncertain result. The
+                // service owner still owns process cleanup; report the work
+                // left running rather than delaying that cleanup indefinitely.
+                self.unfinished += 1;
+            } else if thread.join().is_err() {
                 result = Err(ActorError::Panic);
             }
         }
@@ -438,6 +464,7 @@ impl<B: Backend> Workers<B> {
         out.proof_max_concurrency = self.proof_stats.maximum.load(Ordering::Acquire);
         out.network_max_concurrency = self.network_stats.maximum.load(Ordering::Acquire);
         out.completion_delivery_failures = self.delivery_failures.load(Ordering::Acquire);
+        out.unfinished_workers = self.unfinished;
     }
 }
 impl<B: Backend> Drop for Workers<B> {
@@ -458,8 +485,9 @@ impl<B: Backend> Drop for StartupBackend<B> {
 }
 
 /// Crate-private owner; no public API can attach an arbitrary authority backend.
-/// Drop requests orderly durable cancellation and joins all owned threads. A
-/// caller that needs the final fixed result and counters uses shutdown/join.
+/// Drop stops dispatch and retains available results before durable cancellation.
+/// Finished workers are joined; unfinished detached workers remain uncertain
+/// and are reported for the service owner's bounded process cleanup.
 pub(crate) struct RuntimeActor {
     channels: RuntimeChannels,
     stopping: Arc<AtomicBool>,
@@ -846,7 +874,7 @@ fn run<B: Backend>(
     let mut proof_outstanding = 0usize;
     let mut network_outstanding = 0usize;
     let mut turn = Pool::Proof;
-    let mut cancellation_done = false;
+    let mut stop_reply = None;
     let mut late_observation: Option<LateObservation> = None;
     let result = catch_unwind(AssertUnwindSafe(
         || -> std::result::Result<(), ActorError> {
@@ -893,22 +921,11 @@ fn run<B: Backend>(
                         }
                         if matches!(&command, TypedRuntimeCommand::Stop) {
                             drop(late_observation.take());
-                            // A stopped acknowledgment is emitted only after the
-                            // real backend has durably deferred its pending work.
-                            match backend.cancel_all_durable(DeferReason::Stopping) {
-                                Ok(()) => {
-                                    cancellation_done = true;
-                                    reply(message, RuntimeResponse::new(ResponseStatus::Stopped));
-                                    stopping.store(true, Ordering::Release);
-                                }
-                                Err(error) => {
-                                    reply(
-                                        message,
-                                        RuntimeResponse::refused(ResponseCode::RuntimeRefused),
-                                    );
-                                    return Err(error);
-                                }
-                            }
+                            // Preserve the ticket until the completed-result
+                            // drain below has run. Acknowledgment follows DATA
+                            // retention and durable deferral, never adoption.
+                            stop_reply = Some(message);
+                            stopping.store(true, Ordering::Release);
                             break;
                         }
                         let pause = matches!(&command, TypedRuntimeCommand::Pause);
@@ -1005,6 +1022,9 @@ fn run<B: Backend>(
                         &workers,
                     )?;
                 }
+                if stopping.load(Ordering::Acquire) {
+                    break 'actor;
+                }
                 match completion_rx.try_recv() {
                     Ok(completion) => {
                         late_observation = None;
@@ -1028,7 +1048,12 @@ fn run<B: Backend>(
                         if failed {
                             increment(&mut stats.worker_failures)?;
                         }
-                        match backend.apply_result(completion.ticket, completion.result)? {
+                        let applied = if stopping.load(Ordering::Acquire) {
+                            backend.retain_stopped_result(completion.ticket, completion.result)?
+                        } else {
+                            backend.apply_result(completion.ticket, completion.result)?
+                        };
+                        match applied {
                             Apply::Applied => increment(&mut stats.results_applied)?,
                             Apply::StaleRetained => increment(&mut stats.stale_results_retained)?,
                             Apply::DeferredRetained => {
@@ -1067,6 +1092,13 @@ fn run<B: Backend>(
                                     true,
                                     &workers,
                                 )?;
+                            }
+                            // Selection may already have durably marked proof
+                            // dispatch or consumed a recovery grant. Stop keeps
+                            // that uncertainty; it never restores permission or
+                            // hands a newly selected job to a worker afterward.
+                            if stopping.load(Ordering::Acquire) {
+                                break 'actor;
                             }
                             progressed = true;
                             let (ticket, accepted) = match job {
@@ -1150,22 +1182,44 @@ fn run<B: Backend>(
         },
     ))
     .unwrap_or(Err(ActorError::Panic));
-    // Completion sends never block. At most eight selected jobs can exist, so
-    // the separately reserved 16-slot queue cannot deadlock worker joining when
-    // the actor stops consuming results. Unapplied work stays durably deferred.
+    // Completion sends never block. Stop dispatch, allow only a bounded worker
+    // grace, then retain every available completion before invalidating tickets.
+    // This is DATA preservation only: normal apply_result is never called here.
     stopping.store(true, Ordering::Release);
-    let cancelled = if cancellation_done {
-        Ok(())
-    } else {
-        catch_unwind(AssertUnwindSafe(|| {
-            backend.cancel_all_durable(DeferReason::Stopping)
-        }))
-        .unwrap_or(Err(ActorError::Panic))
-    };
+    let joined = workers.stop_join();
+    let retained = catch_unwind(AssertUnwindSafe(|| {
+        let mut retained = Ok(());
+        while let Ok(completion) = completion_rx.try_recv() {
+            increment(&mut stats.completions)?;
+            let applied = backend.retain_stopped_result(completion.ticket, completion.result);
+            match applied {
+                Ok(Apply::StaleRetained) => increment(&mut stats.stale_results_retained)?,
+                Ok(Apply::DeferredRetained) => increment(&mut stats.deferred_results_retained)?,
+                // Stop retention cannot select financial state.
+                Ok(Apply::Applied) => retained = Err(ActorError::Backend),
+                Err(error) => retained = Err(error),
+            }
+        }
+        retained
+    }))
+    .unwrap_or(Err(ActorError::Panic));
+    let cancelled = catch_unwind(AssertUnwindSafe(|| {
+        backend.cancel_all_durable(DeferReason::Stopping)
+    }))
+    .unwrap_or(Err(ActorError::Panic));
+    if let Some(message) = stop_reply {
+        reply(
+            message,
+            if retained.is_ok() && cancelled.is_ok() {
+                RuntimeResponse::new(ResponseStatus::Stopped)
+            } else {
+                RuntimeResponse::refused(ResponseCode::RuntimeRefused)
+            },
+        );
+    }
     refuse_queue(&normal);
     refuse_queue(&control);
     refuse_queue(&emergency);
-    let joined = workers.stop_join();
     workers.stats(&mut stats);
     #[cfg(test)]
     if std::env::var_os("CEC_NAM_PAYMENTS_CONTACT_TRACE").as_deref()
@@ -1177,15 +1231,13 @@ fn run<B: Backend>(
         );
     }
     drop(server);
-    let result =
-        result
-            .and(cancelled)
-            .and(joined)
-            .and(if stats.completion_delivery_failures == 0 {
-                Ok(())
-            } else {
-                Err(ActorError::Worker)
-            });
+    let result = result.and(retained).and(cancelled).and(joined).and(
+        if stats.completion_delivery_failures == 0 {
+            Ok(())
+        } else {
+            Err(ActorError::Worker)
+        },
+    );
     ActorReport { stats, result }
 }
 
@@ -1305,6 +1357,7 @@ mod shutdown_race_tests {
     struct JobSignals {
         state: Mutex<JobState>,
         changed: Condvar,
+        delivered: Arc<AtomicBool>,
     }
     impl JobSignals {
         fn wait_entered(&self) {
@@ -1389,6 +1442,9 @@ mod shutdown_race_tests {
         type NetworkJob = Arc<JobSignals>;
         type ProofResult = u8;
         type NetworkResult = u8;
+        fn proof_delivery_observer(job: &Self::ProofJob) -> Option<Arc<AtomicBool>> {
+            Some(job.delivered.clone())
+        }
         fn execute(&mut self, _: RuntimeRequest) -> Result<RuntimeResponse, ActorError> {
             Ok(RuntimeResponse::new(ResponseStatus::Observed))
         }
@@ -1428,6 +1484,34 @@ mod shutdown_race_tests {
             _: JobTicket,
             _: WorkerResult<u8, u8>,
         ) -> Result<Apply, ActorError> {
+            Ok(Apply::DeferredRetained)
+        }
+        fn retain_stopped_result(
+            &mut self,
+            ticket: JobTicket,
+            result: WorkerResult<u8, u8>,
+        ) -> Result<Apply, ActorError> {
+            if !self.selected
+                || self.cancelled != 0
+                || ticket.scope != TicketScope::Durable
+                || ticket.id != [7; 32]
+                || ticket.generation != 1
+            {
+                return Ok(Apply::StaleRetained);
+            }
+            if matches!(
+                result,
+                WorkerResult::Proof(Ok(1)) | WorkerResult::Network(Ok(1))
+            ) {
+                let mut retained = OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .open(self.record.with_extension("completed"))
+                    .map_err(|_| ActorError::Backend)?;
+                retained.write_all(&[1]).map_err(|_| ActorError::Backend)?;
+                retained.sync_all().map_err(|_| ActorError::Backend)?;
+            }
             Ok(Apply::DeferredRetained)
         }
         fn defer(&mut self, _: JobTicket, _: DeferReason) -> Result<(), ActorError> {
@@ -1631,6 +1715,74 @@ mod shutdown_race_tests {
             owner_stop(ShutdownWindow::Health, ShutdownFault::None, false, None, 0).result,
             Ok(())
         );
+    }
+    #[test]
+    fn shutdown_retains_available_selected_result_before_cancelling_ticket() {
+        let (d, actor, _, entered, cleanup) = start(
+            ShutdownWindow::Completion,
+            ShutdownFault::None,
+            true,
+            Some(Pool::Proof),
+            0,
+        );
+        entered.recv_timeout(SHUTDOWN_TEST_WAIT).unwrap();
+        cleanup.jobs.wait_entered();
+        cleanup.jobs.release();
+        let until = Instant::now() + SHUTDOWN_TEST_WAIT;
+        while !cleanup.jobs.delivered.load(Ordering::Acquire) {
+            assert!(Instant::now() < until);
+            thread::yield_now();
+        }
+        // The actual completion is already in the reserved queue. Shutdown
+        // must preserve it before cancellation removes the selected ticket.
+        actor.stopping.store(true, Ordering::Release);
+        cleanup.release.try_send(()).unwrap();
+        let report = actor.join().unwrap();
+        assert_eq!(report.result, Ok(()));
+        assert_eq!(report.stats.results_applied, 0);
+        assert_eq!(report.stats.deferred_results_retained, 1);
+        assert_eq!(
+            fs::read(d.record().with_extension("completed")).unwrap(),
+            vec![1]
+        );
+        assert_eq!(fs::read(d.record()).unwrap(), vec![1, 1]);
+        d.check_closed();
+    }
+    #[test]
+    fn shutdown_after_durable_selection_before_handoff_never_starts_the_worker() {
+        for (window, pool) in [
+            (ShutdownWindow::ProofSend, Pool::Proof),
+            (ShutdownWindow::NetworkSend, Pool::Network),
+        ] {
+            // owner_stop also asserts the actual durable selected/intent byte
+            // remains set and cancellation occurs exactly once.
+            let report = owner_stop(window, ShutdownFault::None, false, Some(pool), 0);
+            assert_eq!(report.result, Ok(()));
+            assert_eq!(report.stats.proof_jobs_dispatched, 0);
+            assert_eq!(report.stats.network_jobs_dispatched, 0);
+            assert_eq!(report.stats.proof_jobs_started, 0);
+            assert_eq!(report.stats.network_jobs_started, 0);
+        }
+    }
+    #[test]
+    fn shutdown_does_not_wait_for_an_unfinished_proof_or_release_its_intent() {
+        let d = Directory::fresh();
+        let jobs = Arc::new(JobSignals::default());
+        let mut model = unprepared_model(&d);
+        model.pool = Some(Pool::Proof);
+        model.jobs = jobs.clone();
+        let actor = RuntimeActor::start(&d.socket(), model).unwrap();
+        jobs.wait_entered();
+        let started = Instant::now();
+        let report = actor.shutdown().unwrap();
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert_eq!(report.result, Ok(()));
+        assert_eq!(report.stats.unfinished_workers, 1);
+        assert_eq!(report.stats.results_applied, 0);
+        assert_eq!(fs::read(d.record()).unwrap(), vec![1, 1]);
+        assert!(!d.record().with_extension("completed").exists());
+        jobs.release();
+        d.check_closed();
     }
     #[test]
     fn shutdown_between_false_sample_and_completion_disconnect_is_orderly() {

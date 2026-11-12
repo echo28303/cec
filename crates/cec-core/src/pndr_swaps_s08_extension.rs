@@ -31,6 +31,14 @@ pub const TAIL_MAX_NATIVE_HEIGHT: u64 = 6144;
 pub const TAIL_MONITOR_MAX_HEIGHT: u64 = 6143;
 pub const CLOCK_RUN5_SCHEMA: &str = "cec-swaps-s08-operational-extension-clock-v6";
 pub const CLOCK_FURTHER_SCHEMA: &str = "cec-swaps-s08-operational-extension-clock-v7";
+/// The separately approved single original-Contact continuation, never a sixth
+/// allocation from either historical five-run master.
+pub const CLOCK_CONTACT_SCHEMA: &str = "cec-swaps-s08-operational-extension-clock-v8";
+pub const CONTACT_MASTER_FILE: &str = "s08-original-transfer-owner-amendment-r14.json";
+pub const CONTACT_MASTER_SHA256: &str =
+    "4c78f2ae6261755bf5618cf68955eeeebc6d25646bdb218de227d863169c813b";
+pub const CONTACT_PREDECESSOR_CLOCK_SHA256: &str =
+    "de272cb55a254a35fa797bcbf4460aeeb2c785473ef903ba6a1a295aa16f427f";
 pub const FURTHER_MASTER_SHA256: &str =
     "a40996ad287164b2f6ba3d31119457e6dfea7fecb79b9cdc538ca42d63ab831c";
 pub const FURTHER_PREDECESSOR_CLOCK_SHA256: &str =
@@ -61,7 +69,7 @@ impl OperationalExecutionPaths {
         }
     }
     pub fn for_ordinal(ordinal: u8) -> Result<Self> {
-        if !(1..=10).contains(&ordinal) {
+        if !(1..=11).contains(&ordinal) {
             return Err(Error::InvalidAuthorization);
         }
         let revision = ordinal + 3;
@@ -73,13 +81,17 @@ impl OperationalExecutionPaths {
             reader_adoption: format!("s08-operational-extension-reader-adoption-r{revision}.json"),
             query: format!("s08-operational-extension-query-r{revision}.json"),
             pin: format!("swap-s08-operational-effect-lease-r{revision}.json"),
-            time_owner: format!(
-                "protected-claim-operational-extension-time-owner-decision-r{revision}.json"
-            ),
+            time_owner: if ordinal == 11 {
+                CONTACT_MASTER_FILE.to_owned()
+            } else {
+                format!(
+                    "protected-claim-operational-extension-time-owner-decision-r{revision}.json"
+                )
+            },
         })
     }
     pub fn from_selection(path: &std::path::Path) -> Result<Self> {
-        (1..=10)
+        (1..=11)
             .find_map(|n| {
                 let p = Self::for_ordinal(n).ok()?;
                 (path == std::path::Path::new(RUN_ROOT).join(&p.selection)).then_some(p)
@@ -655,10 +667,15 @@ impl VerifiedOperationalExtension {
         let run4 = v["schema"] == CLOCK_RUN4_SCHEMA;
         let run5 = v["schema"] == CLOCK_RUN5_SCHEMA;
         let further = v["schema"] == CLOCK_FURTHER_SCHEMA;
-        if (run5 || further) != self.is_successor() || (self.is_tail_successor() && !further) {
+        let contact = v["schema"] == CLOCK_CONTACT_SCHEMA;
+        if (run5 || further || contact) != self.is_successor()
+            || (self.is_tail_successor() && !(further || contact))
+            || (contact && !self.is_tail_successor())
+        {
             return Err(Error::InvalidAuthorization);
         }
-        let effect = v["schema"] == CLOCK_LEASE_SCHEMA || run3 || run4 || run5 || further;
+        let effect =
+            v["schema"] == CLOCK_LEASE_SCHEMA || run3 || run4 || run5 || further || contact;
         let mut fields = vec![
             "schema",
             "root",
@@ -690,7 +707,13 @@ impl VerifiedOperationalExtension {
         let n = |k: &str| v[k].as_u64().ok_or(Error::InvalidAuthorization);
         let i = |k: &str| id(v[k].as_str().ok_or(Error::InvalidAuthorization)?);
         i("time_owner_decision_sha256")?;
-        let (budget, action) = if effect { (10800, 10200) } else { (9000, 8400) };
+        let (budget, action) = if contact {
+            (7200, 6600)
+        } else if effect {
+            (10800, 10200)
+        } else {
+            (9000, 8400)
+        };
         if selection == [0; 32]
             || (!effect && v["schema"] != CLOCK_SCHEMA)
             || v["root"] != RUN_ROOT
@@ -712,7 +735,27 @@ impl VerifiedOperationalExtension {
         if !effect {
             return Ok(None);
         }
-        let (ordinal, height, block, state) = if further {
+        let (ordinal, height, block, state) = if contact {
+            if n("run_ordinal")? != 11
+                || v["time_owner_decision_sha256"] != CONTACT_MASTER_SHA256
+                || v["predecessor_clock_sha256"] != CONTACT_PREDECESSOR_CLOCK_SHA256
+                || n("checkpoint_height")? < TAIL_CHECKPOINT_HEIGHT
+                || i("checkpoint_block_hash_hex")? == [0; 32]
+                || i("checkpoint_state_hash_hex")? == [0; 32]
+            {
+                return Err(Error::InvalidAuthorization);
+            }
+            (
+                11,
+                n("checkpoint_height")?,
+                v["checkpoint_block_hash_hex"]
+                    .as_str()
+                    .ok_or(Error::InvalidAuthorization)?,
+                v["checkpoint_state_hash_hex"]
+                    .as_str()
+                    .ok_or(Error::InvalidAuthorization)?,
+            )
+        } else if further {
             let ordinal = n("run_ordinal")?;
             if !(6..=10).contains(&ordinal)
                 || (self.is_tail_successor()
@@ -767,7 +810,9 @@ impl VerifiedOperationalExtension {
             )
         };
         if v["master_authorization_sha256"]
-            != if further {
+            != if contact {
+                CONTACT_MASTER_SHA256
+            } else if further {
                 FURTHER_MASTER_SHA256
             } else {
                 EFFECT_MASTER_SHA256
@@ -850,6 +895,12 @@ fn installed_effect_predecessor_matches(
                         && previous.master_authorization_sha256
                             == binding.master_authorization_sha256))
         }
+        (11, Some(previous)) => {
+            previous.run_ordinal == 10
+                && hex::encode(previous.master_authorization_sha256) == FURTHER_MASTER_SHA256
+                && hex::encode(binding.master_authorization_sha256) == CONTACT_MASTER_SHA256
+                && hex::encode(previous_clock_sha256) == CONTACT_PREDECESSOR_CLOCK_SHA256
+        }
         _ => false,
     }
 }
@@ -925,7 +976,7 @@ impl VerifiedOperationalClock {
         if hex::encode(self.permit) == TAIL_SUCCESSOR_PERMIT_DIGEST_HEX
             && self
                 .effect_lease
-                .is_some_and(|b| (9..=10).contains(&b.run_ordinal))
+                .is_some_and(|b| (9..=11).contains(&b.run_ordinal))
         {
             TAIL_MONITOR_MAX_HEIGHT
         } else if hex::encode(self.permit) == SUCCESSOR_PERMIT_DIGEST_HEX
@@ -1167,7 +1218,7 @@ impl VerifiedReaderAdoption {
         use std::path::Path;
         let root = Path::new(RUN_ROOT);
         let paths = OperationalExecutionPaths::selected()?;
-        if !(5..=10).contains(&paths.ordinal) {
+        if !(5..=11).contains(&paths.ordinal) {
             return Err(Error::InvalidAuthorization);
         }
         let selection_path = root.join(&paths.selection);
@@ -1299,6 +1350,91 @@ fn reader_pin(
 mod tests {
     use super::*;
     #[test]
+    fn original_contact_clock_is_one_separate_bounded_successor() {
+        let tail =
+            VerifiedOperationalExtension::verify(&approved_tail_successor_permit_bytes().unwrap())
+                .unwrap();
+        let (unix, mono, boot) = live_now().unwrap();
+        let selection = [111; 32];
+        let wire = serde_json::json!({"schema":CLOCK_CONTACT_SCHEMA,"root":RUN_ROOT,
+            "owner_decision_sha256":DECISION_SHA256,"time_owner_decision_sha256":CONTACT_MASTER_SHA256,
+            "selection_sha256":hex::encode(selection),"permit_sha256":hex::encode(tail.permit_sha256()),
+            "boot_id":boot,"started_monotonic_ns":mono,"action_deadline_monotonic_ns":mono+6_600_000_000_000u64,
+            "deadline_monotonic_ns":mono+7_200_000_000_000u64,"start_unix":unix,
+            "action_deadline_unix":unix+6600,"deadline_unix":unix+7200,"budget_seconds":7200,
+            "cleanup_reserve_seconds":600,"master_authorization_sha256":CONTACT_MASTER_SHA256,"run_ordinal":11,
+            "predecessor_clock_sha256":CONTACT_PREDECESSOR_CLOCK_SHA256,"checkpoint_height":5000,
+            "checkpoint_block_hash_hex":hex::encode([112;32]),"checkpoint_state_hash_hex":hex::encode([113;32])});
+        let raw = cj::encode(&wire).unwrap();
+        let clock = tail.verify_live_clock(&raw, selection).unwrap();
+        assert_eq!(clock.canonical_bytes(), raw);
+        assert_eq!(clock.monitor_max_height(), TAIL_MONITOR_MAX_HEIGHT);
+        let binding = clock.effect_lease().unwrap();
+        let mut previous = binding;
+        previous.run_ordinal = 10;
+        previous.master_authorization_sha256 = id(FURTHER_MASTER_SHA256).unwrap();
+        let prior_sha = id(CONTACT_PREDECESSOR_CLOCK_SHA256).unwrap();
+        assert!(installed_effect_predecessor_matches(
+            binding,
+            Some(previous),
+            prior_sha
+        ));
+        previous.run_ordinal = 9;
+        assert!(!installed_effect_predecessor_matches(
+            binding,
+            Some(previous),
+            prior_sha
+        ));
+        previous.run_ordinal = 10;
+        previous.master_authorization_sha256 = id(CONTACT_MASTER_SHA256).unwrap();
+        assert!(!installed_effect_predecessor_matches(
+            binding,
+            Some(previous),
+            prior_sha
+        ));
+        assert!(!installed_effect_predecessor_matches(
+            binding, None, prior_sha
+        ));
+        for (field, value) in [
+            ("schema", serde_json::json!(CLOCK_FURTHER_SCHEMA)),
+            ("run_ordinal", serde_json::json!(10)),
+            ("run_ordinal", serde_json::json!(12)),
+            (
+                "master_authorization_sha256",
+                serde_json::json!(FURTHER_MASTER_SHA256),
+            ),
+            (
+                "time_owner_decision_sha256",
+                serde_json::json!(FURTHER_MASTER_SHA256),
+            ),
+            (
+                "predecessor_clock_sha256",
+                serde_json::json!(TAIL_PREDECESSOR_CLOCK_SHA256),
+            ),
+            ("budget_seconds", serde_json::json!(10800)),
+            ("checkpoint_height", serde_json::json!(6145)),
+        ] {
+            let mut changed = wire.clone();
+            changed[field] = value;
+            assert!(
+                tail.verify_clock_binding(&cj::encode(&changed).unwrap(), selection)
+                    .is_err(),
+                "{field}"
+            );
+        }
+        let run5 =
+            VerifiedOperationalExtension::verify(&approved_successor_permit_bytes().unwrap())
+                .unwrap();
+        assert!(run5.verify_clock_binding(&raw, selection).is_err());
+        let paths = OperationalExecutionPaths::for_ordinal(11).unwrap();
+        assert_eq!(
+            paths.selection,
+            "s08-operational-extension-selection-r14.json"
+        );
+        assert_eq!(paths.time_owner, CONTACT_MASTER_FILE);
+        assert_eq!(paths.permit_file(), tail.permit_filename());
+    }
+    #[test]
     fn five_further_clocks_are_bounded_and_keep_installed_predecessor_separate() {
         let permit =
             VerifiedOperationalExtension::verify(&approved_successor_permit_bytes().unwrap())
@@ -1385,7 +1521,7 @@ mod tests {
             );
             prior = next;
         }
-        assert!(OperationalExecutionPaths::for_ordinal(11).is_err());
+        assert!(OperationalExecutionPaths::for_ordinal(12).is_err());
         assert!(
             OperationalExecutionPaths::from_selection(std::path::Path::new(
                 "/tmp/s08-operational-extension-selection-r9.json"

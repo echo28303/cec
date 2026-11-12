@@ -5,7 +5,9 @@ use crate::{
     Id, Result, WalletError,
     pndr_api::{self as api, *},
     pndr_send_contact::{CheckedReceivingPolicy, PinnedContactWorker},
-    wallet_store::pndr_workflow_store::{RequestDisposition, WorkflowOperation, WorkflowRequest},
+    wallet_store::pndr_workflow_store::{
+        OwnerRecoveryPermit, RequestDisposition, WorkflowOperation, WorkflowRequest,
+    },
     wallet_v2::{WalletV2, pndr_send::PndrBegin},
 };
 use cec_abci::incremental::VerifiedIncremental;
@@ -677,6 +679,29 @@ impl ContactRuntime {
         operation: &WorkflowOperation,
         now: u64,
     ) -> Result<PndrBegin> {
+        self.begin_confirmed_inner(wallet, view, operation, now, None)
+    }
+    pub(crate) fn resume_owner_authorized_contact(
+        &self,
+        wallet: &mut WalletV2,
+        view: &mut VerifiedIncremental,
+        operation: &WorkflowOperation,
+        now: u64,
+        permit: OwnerRecoveryPermit,
+    ) -> Result<PndrBegin> {
+        if !permit.is_contact_transfer() || !permit.matches(operation) {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        self.begin_confirmed_inner(wallet, view, operation, now, Some(permit))
+    }
+    fn begin_confirmed_inner(
+        &self,
+        wallet: &mut WalletV2,
+        view: &mut VerifiedIncremental,
+        operation: &WorkflowOperation,
+        now: u64,
+        permit: Option<OwnerRecoveryPermit>,
+    ) -> Result<PndrBegin> {
         self.check_accepted_operation(wallet, operation)
             .inspect_err(|_error| {
                 #[cfg(test)]
@@ -691,6 +716,9 @@ impl ContactRuntime {
             })?
             .is_some()
         {
+            if permit.is_some() {
+                return Err(WalletError::RecoveryGuarded);
+            }
             return Ok(PndrBegin::Retained);
         }
         // The quote's initial-admission expiry was checked before this exact
@@ -732,6 +760,20 @@ impl ContactRuntime {
             })?
             .is_some()
         {
+            if let Some(permit) = permit {
+                return wallet
+                    .pndr_resume_owner_authorized_contact_send(
+                        view,
+                        operation,
+                        &request,
+                        &recipients,
+                        &sender,
+                        now,
+                        &payment_memo(operation.payment_quote()?)?,
+                        permit,
+                    )
+                    .map(PndrBegin::Proof);
+            }
             return wallet
                 .pndr_resume_owner_contact_send(
                     view,
@@ -743,6 +785,9 @@ impl ContactRuntime {
                     &payment_memo(operation.payment_quote()?)?,
                 )
                 .map(PndrBegin::Proof);
+        }
+        if permit.is_some() {
+            return Err(WalletError::RecoveryGuarded);
         }
         wallet.pndr_begin_contact_send(
             view,

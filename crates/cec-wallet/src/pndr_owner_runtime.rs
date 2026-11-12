@@ -16,7 +16,9 @@ use crate::{
     pndr_seal::PinnedSealWorker,
     pndr_send_contact::PinnedContactWorker,
     runtime_actor::{ActorError, ActorReport, RuntimeActor},
-    wallet_store::pndr_workflow_store::OwnerProofRecoveryRequest,
+    wallet_store::pndr_workflow_store::{
+        ContactTransferRecoveryRequest, OwnerProofRecoveryRequest,
+    },
 };
 use cec_abci::genesis::ApplicationGenesis;
 use cec_core::Id;
@@ -28,7 +30,7 @@ use std::{
     fs,
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
-    sync::{Arc, atomic::AtomicBool},
+    sync::{Arc, atomic::AtomicBool, mpsc::SyncSender},
     time::{Duration, Instant},
 };
 use zeroize::Zeroizing;
@@ -877,12 +879,14 @@ pub struct OwnerRuntimeReport {
     pub deferred_results_retained: u64,
     pub worker_failures: u64,
     pub queue_deferrals: u64,
+    pub unfinished_workers: u64,
 }
 
 /// Dropping the handle uses the common actor's orderly worker cleanup. Explicit
 /// stop/join also returns the actual final counters and terminal actor outcome.
 pub struct OwnerRuntimeHandle {
     actor: Option<RuntimeActor>,
+    contact_recovery: SyncSender<ContactTransferRecoveryRequest>,
 }
 
 fn id(raw: &str) -> Result<Id> {
@@ -1753,7 +1757,7 @@ impl OwnerRuntimeHandle {
             .requests
             .map(|request| request.checked(context.network))
             .transpose()?;
-        let backend = PndrOwnerBackend::new(
+        let mut backend = PndrOwnerBackend::new(
             wallet,
             view,
             contact,
@@ -1787,6 +1791,9 @@ impl OwnerRuntimeHandle {
             eprintln!("PNDR_OWNER_STARTUP stage=BACKEND_NEW class={_error}");
             Error::Wallet
         })?;
+        let contact_recovery = backend
+            .contact_recovery_channel()
+            .map_err(|_| Error::Wallet)?;
         let actor = if let Some(recovery) = recovery {
             // Keep the owner error classification while the actor owns both
             // bound endpoints and the backend's startup-cancellation guard.
@@ -1817,7 +1824,26 @@ impl OwnerRuntimeHandle {
             }
             RuntimeActor::start(&config.socket, backend).map_err(|_| Error::Actor)?
         };
-        Ok(Self { actor: Some(actor) })
+        Ok(Self {
+            actor: Some(actor),
+            contact_recovery,
+        })
+    }
+
+    /// Private owner DATA, never an IPC grant or startup side effect. The caller
+    /// first queries the original operation through the running actor, attaches
+    /// this disposition, then sends that operation's exact Continue. Only that
+    /// Continue may derive the current binding and consume the one-use grant.
+    pub(crate) fn attach_contact_transfer_recovery(
+        &self,
+        request: ContactTransferRecoveryRequest,
+    ) -> Result<()> {
+        if self.is_finished() {
+            return Err(Error::Actor);
+        }
+        self.contact_recovery
+            .try_send(request)
+            .map_err(|_| Error::Configuration)
     }
 
     /// Nonblocking actor liveness observation. It creates no work or authority.
@@ -1875,6 +1901,7 @@ fn finish(report: ActorReport) -> OwnerRuntimeReport {
         deferred_results_retained: report.stats.deferred_results_retained,
         worker_failures: report.stats.worker_failures,
         queue_deferrals: report.stats.queue_deferrals,
+        unfinished_workers: report.stats.unfinished_workers,
     }
 }
 

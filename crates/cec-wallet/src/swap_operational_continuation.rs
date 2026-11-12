@@ -114,7 +114,7 @@ pub(crate) fn load_selected_operational_runtime() -> Result<Option<SelectedOpera
         return Ok(None);
     }
     let paths = OperationalExecutionPaths::selected().map_err(|_| WalletError::RecoveryGuarded)?;
-    require(paths.ordinal == 1 || (5..=10).contains(&paths.ordinal))?;
+    require(paths.ordinal == 1 || (5..=11).contains(&paths.ordinal))?;
     for (name, file) in [
         (names[0].0, paths.permit_file().to_owned()),
         (names[1].0, paths.selection.clone()),
@@ -131,6 +131,11 @@ fn load_operational_runtime_files(
     let root = Path::new(RUN_ROOT);
     let paths = OperationalExecutionPaths::from_selection(&root.join(selection_file))
         .map_err(|_| WalletError::RecoveryGuarded)?;
+    if paths.ordinal == 11 {
+        let (_, amendment) =
+            private_pin(root.join(cec_core::pndr_swaps_s08_extension::CONTACT_MASTER_FILE))?;
+        require(digest(&amendment) == cec_core::pndr_swaps_s08_extension::CONTACT_MASTER_SHA256)?;
+    }
     require(clock_file == paths.clock)?;
     let (permit_pin, raw) = private_pin(root.join(paths.permit_file()))?;
     let permit =

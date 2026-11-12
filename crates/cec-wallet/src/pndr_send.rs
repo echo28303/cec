@@ -7,6 +7,8 @@ use crate::wallet_store::pndr_send_store::{
 };
 use cec_crypto::pndr_nd1 as nd1;
 use rand_core::{OsRng, RngCore};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::time::Duration;
 use zeroize::Zeroizing;
 
@@ -180,6 +182,372 @@ pub(crate) struct PndrProofResult {
     inputs: Vec<Id>,
     snapshot: CursorData,
 }
+// These inactive encrypted DATA records never select a financial head. A
+// selector is durable before worker handoff; a manifest is written last. A
+// partial set is uncertainty, never permission for another reconstruction.
+const CONTACT_RESULT_CHUNK: usize = 24 * 1024;
+const CONTACT_RESULT_PARTS: usize = 16;
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ContactResultSelection {
+    version: u8,
+    command: [u8; 16],
+    native: Id,
+    local: [u8; 16],
+    preparation: Id,
+    generation: u64,
+    context: [Id; 4],
+    genesis: Id,
+    inputs: Vec<Id>,
+    snapshot: CursorData,
+    anchor: Id,
+    fee: u64,
+    outputs: Vec<Id>,
+    owner_amendment_sha256: Id,
+}
+impl ContactResultSelection {
+    fn digest(&self) -> Result<Id> {
+        Ok(cec_nam::digest(
+            b"CEC/Contact/result-selection/v1",
+            &[&serde_json::to_vec(self).map_err(|_| WalletError::Artifact)?],
+        ))
+    }
+    fn check(&self) -> Result<()> {
+        if self.version != 1
+            || self.generation == 0
+            || self.command == [0; 16]
+            || self.local == [0; 16]
+            || self.native == [0; 32]
+            || self.preparation == [0; 32]
+            || self.inputs.len() != 1
+            || self.outputs.len() != 1
+            || self.fee != 1
+            || hex::encode(self.owner_amendment_sha256)
+                != crate::wallet_store::pndr_workflow_store::CONTACT_TRANSFER_OWNER_DECISION
+        {
+            return Err(WalletError::Artifact);
+        }
+        Ok(())
+    }
+}
+/// Non-clone RAM association selected before this exact worker handoff.
+pub(crate) struct ContactProofResultTicket {
+    selected: ContactResultSelection,
+}
+pub(crate) enum ContactRetainedProof {
+    Absent,
+    Incomplete,
+    Complete(PndrProofResult),
+}
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ContactResultData {
+    row: SignedOutboxData,
+    context: [Id; 4],
+    genesis: Id,
+    inputs: Vec<Id>,
+    snapshot: CursorData,
+}
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ContactResultManifest {
+    version: u8,
+    selection: Id,
+    bytes: u64,
+    sha256: Id,
+    chunks: Vec<Id>,
+}
+fn contact_result_key(native: Id, selected: Id, part: u64) -> Id {
+    cec_nam::digest(
+        b"CEC/Contact/retained-result-key/v1",
+        &[&native, &selected, &part.to_le_bytes()],
+    )
+}
+fn contact_result_context(context: &cec_nam::operation::Context) -> [Id; 4] {
+    [
+        context.bootstrap,
+        context.genesis,
+        context.proof,
+        context.policy,
+    ]
+}
+fn contact_result_output(
+    payload: &cec_nam::private::Payload,
+    role: u8,
+    leg: Option<usize>,
+) -> Result<Id> {
+    let mut payload = payload.clone();
+    payload.transaction = [0; 32];
+    Ok(cec_nam::digest(
+        b"CEC/Contact/retained-output/v1",
+        &[
+            &payload.encode().map_err(|_| WalletError::Artifact)?,
+            &[role],
+            &(leg.map(|v| v as u64).unwrap_or(u64::MAX)).to_le_bytes(),
+        ],
+    ))
+}
+fn check_contact_result(selected: &ContactResultSelection, result: &PndrProofResult) -> Result<()> {
+    selected.check()?;
+    let candidate = cec_nam::operation::Candidate::decode(&result.row.bytes)
+        .map_err(|_| WalletError::Artifact)?;
+    if result.row.command != selected.native
+        || result.row.tx != candidate.identity().map_err(|_| WalletError::Artifact)?
+        || contact_result_context(&result.context) != selected.context
+        || candidate.body.context != result.context
+        || result.genesis != selected.genesis
+        || result.inputs != selected.inputs
+        || result.snapshot != selected.snapshot
+        || candidate.body.kind != cec_nam::operation::Kind::Transfer
+        || candidate.body.fee != selected.fee
+        || candidate.body.root.bytes() != selected.anchor
+        || candidate
+            .body
+            .nullifiers
+            .iter()
+            .map(|n| n.bytes())
+            .collect::<Vec<_>>()
+            != selected.inputs
+        || result.row.outputs.len() != selected.outputs.len()
+        || candidate.body.outputs.len() != selected.outputs.len()
+        || result.row.exposure
+            != crate::wallet_store::pndr_send_store::ExposurePresumption::PotentialExternalExposure
+    {
+        return Err(WalletError::Artifact);
+    }
+    for (index, (output, expected)) in result.row.outputs.iter().zip(&selected.outputs).enumerate()
+    {
+        let payload = cec_nam::private::Payload::decode(&output.payload)
+            .map_err(|_| WalletError::Artifact)?;
+        if payload.context != result.context.identity()
+            || payload.transaction != result.row.tx
+            || usize::from(payload.output_index) != index
+            || payload
+                .opening
+                .commitment()
+                .map_err(|_| WalletError::Artifact)?
+                != candidate.body.outputs[index]
+            || contact_result_output(&payload, output.role, output.leg)? != *expected
+        {
+            return Err(WalletError::Artifact);
+        }
+    }
+    Ok(())
+}
+fn contact_result_encode(result: &PndrProofResult) -> Result<Zeroizing<Vec<u8>>> {
+    let raw = Zeroizing::new(
+        serde_json::to_vec(&ContactResultData {
+            row: result.row.clone(),
+            context: contact_result_context(&result.context),
+            genesis: result.genesis,
+            inputs: result.inputs.clone(),
+            snapshot: result.snapshot.clone(),
+        })
+        .map_err(|_| WalletError::Artifact)?,
+    );
+    if raw.is_empty() || raw.len() > CONTACT_RESULT_CHUNK * CONTACT_RESULT_PARTS {
+        return Err(WalletError::Limit);
+    }
+    Ok(raw)
+}
+fn contact_result_decode(raw: &[u8]) -> Result<PndrProofResult> {
+    if raw.is_empty() || raw.len() > CONTACT_RESULT_CHUNK * CONTACT_RESULT_PARTS {
+        return Err(WalletError::Limit);
+    }
+    let data: ContactResultData = serde_json::from_slice(raw).map_err(|_| WalletError::Artifact)?;
+    Ok(PndrProofResult {
+        row: data.row,
+        context: cec_nam::operation::Context {
+            bootstrap: data.context[0],
+            genesis: data.context[1],
+            proof: data.context[2],
+            policy: data.context[3],
+        },
+        genesis: data.genesis,
+        inputs: data.inputs,
+        snapshot: data.snapshot,
+    })
+}
+fn retained_write_exact(store: &mut WalletStore, id: Id, raw: &[u8]) -> Result<()> {
+    if let Some(prior) = store.runtime_retained_job_record(id)? {
+        if prior.as_slice() != raw {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        return Ok(());
+    }
+    store.runtime_retained_job_write(id, raw)?;
+    if store
+        .runtime_retained_job_record(id)?
+        .is_none_or(|saved| saved.as_slice() != raw)
+    {
+        return Err(WalletError::PersistenceUncertain);
+    }
+    Ok(())
+}
+
+/// Sanitized local DATA only: no current provider freshness or spend authority.
+#[derive(Serialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub(crate) enum ContactRetainedProofStatus {
+    Absent,
+    Incomplete,
+    Complete {
+        transaction: Id,
+        candidate_sha256: Id,
+    },
+}
+impl WalletStore {
+    pub(crate) fn pndr_retained_contact_proof_status(
+        &mut self,
+        operation: &crate::wallet_store::pndr_workflow_store::WorkflowOperation,
+        owner_amendment: &[u8],
+    ) -> Result<ContactRetainedProofStatus> {
+        Ok(
+            match read_contact_result(self, operation, owner_amendment)? {
+                ContactRetainedProof::Absent => ContactRetainedProofStatus::Absent,
+                ContactRetainedProof::Incomplete => ContactRetainedProofStatus::Incomplete,
+                ContactRetainedProof::Complete(result) => ContactRetainedProofStatus::Complete {
+                    transaction: result.row.tx,
+                    candidate_sha256: Sha256::digest(&result.row.bytes).into(),
+                },
+            },
+        )
+    }
+}
+fn check_contact_result_selected_ticket(
+    selected: &ContactResultSelection,
+    retained: &[u8],
+) -> Result<()> {
+    if retained != serde_json::to_vec(selected).map_err(|_| WalletError::Artifact)? {
+        return Err(WalletError::RecoveryGuarded);
+    }
+    Ok(())
+}
+fn retain_contact_result(
+    store: &mut WalletStore,
+    ticket: &ContactProofResultTicket,
+    result: &PndrProofResult,
+) -> Result<()> {
+    // Only DATA-local APIs below: no current provider authority, ordinary
+    // wallet lookup, signing, selection or financial adoption after cutoff.
+    let selected = &ticket.selected;
+    check_contact_result(selected, result)?;
+    let prior = store
+        .runtime_retained_job_record(contact_result_key(selected.native, [0; 32], 0))?
+        .ok_or(WalletError::RecoveryGuarded)?;
+    check_contact_result_selected_ticket(selected, &prior)?;
+    let digest = selected.digest()?;
+    let raw = contact_result_encode(result)?;
+    let mut chunks = Vec::new();
+    for (index, part) in raw.chunks(CONTACT_RESULT_CHUNK).enumerate() {
+        retained_write_exact(
+            store,
+            contact_result_key(selected.native, digest, index as u64 + 2),
+            part,
+        )?;
+        chunks.push(Sha256::digest(part).into());
+    }
+    let manifest = ContactResultManifest {
+        version: 1,
+        selection: digest,
+        bytes: raw.len() as u64,
+        sha256: Sha256::digest(&raw).into(),
+        chunks,
+    };
+    retained_write_exact(
+        store,
+        contact_result_key(selected.native, [0; 32], 1),
+        &serde_json::to_vec(&manifest).map_err(|_| WalletError::Artifact)?,
+    )
+}
+fn read_contact_result(
+    store: &mut WalletStore,
+    operation: &crate::wallet_store::pndr_workflow_store::WorkflowOperation,
+    owner_amendment: &[u8],
+) -> Result<ContactRetainedProof> {
+    let target =
+        crate::wallet_store::pndr_workflow_store::contact_recovery_target(owner_amendment)?;
+    if target.command != operation.command || target.native != operation.native_command {
+        return Err(WalletError::RecoveryGuarded);
+    }
+    let Some(raw) =
+        store.runtime_retained_job_record(contact_result_key(target.native, [0; 32], 0))?
+    else {
+        if store
+            .runtime_retained_job_record(contact_result_key(target.native, [0; 32], 1))?
+            .is_some()
+        {
+            return Err(WalletError::Artifact);
+        }
+        return Ok(ContactRetainedProof::Absent);
+    };
+    let selected: ContactResultSelection =
+        serde_json::from_slice(&raw).map_err(|_| WalletError::Artifact)?;
+    selected.check()?;
+    if selected.command != operation.command
+        || selected.native != target.native
+        || selected.local != target.local
+        || (selected.inputs.len() != 1 || selected.inputs.first() != Some(&target.input))
+        || selected.preparation
+            != store.pndr_contact_recovery_preparation(
+                operation.command,
+                target.native,
+                owner_amendment,
+            )?
+    {
+        return Err(WalletError::RecoveryGuarded);
+    }
+    let digest = selected.digest()?;
+    let Some(raw) =
+        store.runtime_retained_job_record(contact_result_key(target.native, [0; 32], 1))?
+    else {
+        return Ok(ContactRetainedProof::Incomplete);
+    };
+    let manifest: ContactResultManifest =
+        serde_json::from_slice(&raw).map_err(|_| WalletError::Artifact)?;
+    decode_contact_result_parts(&selected, &manifest, |index| {
+        store.runtime_retained_job_record(contact_result_key(
+            target.native,
+            digest,
+            index as u64 + 2,
+        ))
+    })
+}
+fn decode_contact_result_parts(
+    selected: &ContactResultSelection,
+    manifest: &ContactResultManifest,
+    mut read_part: impl FnMut(usize) -> Result<Option<Zeroizing<Vec<u8>>>>,
+) -> Result<ContactRetainedProof> {
+    let digest = selected.digest()?;
+    let bytes = usize::try_from(manifest.bytes).map_err(|_| WalletError::Limit)?;
+    if manifest.version != 1
+        || manifest.selection != digest
+        || bytes == 0
+        || bytes > CONTACT_RESULT_CHUNK * CONTACT_RESULT_PARTS
+        || manifest.chunks.len() != bytes.div_ceil(CONTACT_RESULT_CHUNK)
+    {
+        return Err(WalletError::Artifact);
+    }
+    let mut assembled = Zeroizing::new(Vec::with_capacity(bytes));
+    for (index, hash) in manifest.chunks.iter().enumerate() {
+        let Some(part) = read_part(index)? else {
+            return Ok(ContactRetainedProof::Incomplete);
+        };
+        if part.len() != CONTACT_RESULT_CHUNK.min(bytes - index * CONTACT_RESULT_CHUNK)
+            || <Id>::from(Sha256::digest(&part)) != *hash
+        {
+            return Err(WalletError::Artifact);
+        }
+        assembled.extend_from_slice(&part);
+    }
+    if <Id>::from(Sha256::digest(&assembled)) != manifest.sha256 {
+        return Err(WalletError::Artifact);
+    }
+    let result = contact_result_decode(&assembled)?;
+    check_contact_result(selected, &result)?;
+    Ok(ContactRetainedProof::Complete(result))
+}
+
 /// An ephemeral result of the complete common release gate. It cannot be
 /// constructed or serialized by a caller, and never supplies a reusable allow
 /// flag: the private HTTP path rechecks its exact ESCAPE at every socket write.
@@ -235,9 +603,9 @@ impl PndrProofIntent {
         &self,
         operation: &crate::wallet_store::pndr_workflow_store::WorkflowOperation,
     ) -> bool {
-        self.swap_recovery
-            .as_ref()
-            .is_some_and(|permit| permit.is_swap_claim() && permit.matches(operation))
+        self.swap_recovery.as_ref().is_some_and(|permit| {
+            (permit.is_swap_claim() || permit.is_contact_transfer()) && permit.matches(operation)
+        })
     }
     #[cfg(test)]
     pub(crate) fn component_from_request_with_swap_recovery(
@@ -258,6 +626,13 @@ impl PndrProofIntent {
     }
 
     fn prove(self, _crypto: &NativeCrypto) -> Result<PndrProofResult> {
+        let retain_completed_contact = self
+            .swap_recovery
+            .as_ref()
+            .is_some_and(|permit| permit.is_contact_transfer())
+            && self.swap.is_none()
+            && self.supply.is_none()
+            && self.contribution.is_none();
         if (self.outputs.is_empty() && self.supply.is_none() && self.contribution.is_none())
             || self.outputs.len() > cec_nam::note::OUTPUTS
             || self.inputs.len() != self.request.inputs.len()
@@ -389,6 +764,7 @@ impl PndrProofIntent {
         if self
             .signing_deadline
             .is_some_and(|deadline| std::time::Instant::now() >= deadline)
+            && !retain_completed_contact
         {
             return Err(WalletError::RecoveryGuarded);
         }
@@ -481,6 +857,142 @@ fn choose_asset_funding(
 }
 
 impl WalletV2 {
+    /// Derive the immutable disposition only after fresh policies, accepted
+    /// root, witness, input/unspent and original reservation checks. No proof is
+    /// constructed here and the original dispatch history remains untouched.
+    pub(crate) fn pndr_prepare_contact_recovery(
+        &mut self,
+        view: &mut VerifiedIncremental,
+        operation: &crate::wallet_store::pndr_workflow_store::WorkflowOperation,
+        request: &crate::wallet_store::pndr_workflow_store::ContactTransferRecoveryRequest,
+        now: u64,
+    ) -> Result<crate::wallet_store::pndr_workflow_store::ContactTransferRecoveryGrant> {
+        if !request.matches(operation)? {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        if !matches!(
+            self.pndr_retained_contact_proof(operation, &request.owner_amendment)?,
+            ContactRetainedProof::Absent
+        ) {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        let saved = self
+            .store
+            .pndr_send_request(&operation.native_command)?
+            .ok_or(WalletError::Artifact)?;
+        self.pndr_validate_saved_creation(&saved, now)?;
+        self.refresh_view(view)?;
+        self.pndr_context(view)?;
+        let intent = self.store.intent_data(&operation.native_command)?;
+        self.pndr_rebuild_nam_inputs(view, &intent)?;
+        let authority = self.store.pndr_contact_recovered_authority()?;
+        let binding = self.store.pndr_contact_recovery_binding(
+            operation.command,
+            operation.native_command,
+            &request.owner_amendment,
+        )?;
+        let grant = request.bind(binding, authority)?;
+        grant.check_live()?;
+        Ok(grant)
+    }
+    pub(crate) fn pndr_select_contact_result_ticket(
+        &mut self,
+        operation: &crate::wallet_store::pndr_workflow_store::WorkflowOperation,
+        owner_amendment: &[u8],
+        intent: &PndrProofIntent,
+        job: crate::runtime_actor::JobTicket,
+    ) -> Result<ContactProofResultTicket> {
+        let target =
+            crate::wallet_store::pndr_workflow_store::contact_recovery_target(owner_amendment)?;
+        let permit = intent
+            .swap_recovery
+            .as_ref()
+            .filter(|p| p.is_contact_transfer())
+            .ok_or(WalletError::RecoveryGuarded)?;
+        self.store
+            .pndr_check_owner_recovery_permit(permit, operation)?;
+        if job.scope != crate::runtime_actor::TicketScope::Durable
+            || job.id != operation.native_command
+            || job.generation == 0
+            || target.command != operation.command
+            || target.native != job.id
+            || intent.request.id != job.id
+            || intent.swap.is_some()
+            || intent.supply.is_some()
+            || intent.contribution.is_some()
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        let outputs = intent
+            .outputs
+            .iter()
+            .enumerate()
+            .map(|(i, output)| {
+                let PlannedOpening::Ordinary(opening) = &output.opening else {
+                    return Err(WalletError::RecoveryGuarded);
+                };
+                contact_result_output(
+                    &cec_nam::private::Payload {
+                        context: intent.context.identity(),
+                        transaction: [0; 32],
+                        output_index: i as u16,
+                        opening: opening.clone(),
+                        association: output.association.clone(),
+                    },
+                    output.role,
+                    output.leg,
+                )
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let selected = ContactResultSelection {
+            version: 1,
+            command: operation.command,
+            native: job.id,
+            local: target.local,
+            preparation: self.store.pndr_contact_recovery_preparation(
+                operation.command,
+                job.id,
+                owner_amendment,
+            )?,
+            generation: job.generation,
+            context: contact_result_context(&intent.context),
+            genesis: intent.genesis,
+            inputs: intent.request.inputs.clone(),
+            snapshot: intent.request.snapshot.clone(),
+            anchor: intent.request.anchor,
+            fee: intent.fee,
+            outputs,
+            owner_amendment_sha256: Sha256::digest(owner_amendment).into(),
+        };
+        selected.check()?;
+        let key = contact_result_key(job.id, [0; 32], 0);
+        // A selected ticket is one-use. Even an identical second invocation
+        // cannot authorize another handoff after an uncertain first attempt.
+        if self.store.runtime_retained_job_record(key)?.is_some() {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        retained_write_exact(
+            &mut self.store,
+            key,
+            &serde_json::to_vec(&selected).map_err(|_| WalletError::Artifact)?,
+        )?;
+        Ok(ContactProofResultTicket { selected })
+    }
+    pub(crate) fn pndr_retain_contact_proof_result(
+        &mut self,
+        ticket: &ContactProofResultTicket,
+        result: &PndrProofResult,
+    ) -> Result<()> {
+        retain_contact_result(&mut self.store, ticket, result)
+    }
+    pub(crate) fn pndr_retained_contact_proof(
+        &mut self,
+        operation: &crate::wallet_store::pndr_workflow_store::WorkflowOperation,
+        owner_amendment: &[u8],
+    ) -> Result<ContactRetainedProof> {
+        read_contact_result(&mut self.store, operation, owner_amendment)
+    }
+
     /// A durable owner-runtime dispatch record is conservative: even a crash
     /// between this record and worker delivery forbids reconstruction/reproof.
     /// This history is selected and retained in the encrypted financial archive.
@@ -529,13 +1041,62 @@ impl WalletV2 {
         trusted_now: u64,
         memo: &[u8],
     ) -> Result<PndrProofIntent> {
+        self.pndr_resume_owner_contact_send_inner(
+            view,
+            operation,
+            request,
+            recipients,
+            sender,
+            trusted_now,
+            memo,
+            None,
+        )
+    }
+    pub(crate) fn pndr_resume_owner_authorized_contact_send(
+        &mut self,
+        view: &mut VerifiedIncremental,
+        operation: &crate::wallet_store::pndr_workflow_store::WorkflowOperation,
+        request: &crate::NamPaymentRequest,
+        recipients: &[CheckedReceivingPolicy],
+        sender: &CheckedReceivingPolicy,
+        trusted_now: u64,
+        memo: &[u8],
+        permit: crate::wallet_store::pndr_workflow_store::OwnerRecoveryPermit,
+    ) -> Result<PndrProofIntent> {
+        if !permit.is_contact_transfer() {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        self.store
+            .pndr_check_owner_recovery_permit(&permit, operation)?;
+        self.pndr_resume_owner_contact_send_inner(
+            view,
+            operation,
+            request,
+            recipients,
+            sender,
+            trusted_now,
+            memo,
+            Some(permit),
+        )
+    }
+    fn pndr_resume_owner_contact_send_inner(
+        &mut self,
+        view: &mut VerifiedIncremental,
+        operation: &crate::wallet_store::pndr_workflow_store::WorkflowOperation,
+        request: &crate::NamPaymentRequest,
+        recipients: &[CheckedReceivingPolicy],
+        sender: &CheckedReceivingPolicy,
+        trusted_now: u64,
+        memo: &[u8],
+        recovery: Option<crate::wallet_store::pndr_workflow_store::OwnerRecoveryPermit>,
+    ) -> Result<PndrProofIntent> {
         let command = operation.native_command;
         if self
             .store
             .pndr_workflow_operation(&operation.command)?
             .as_ref()
             != Some(operation)
-            || self.pndr_owner_proof_dispatched(command)?
+            || (self.pndr_owner_proof_dispatched(command)? && recovery.is_none())
             || self.store.pndr_send_request(&command)?.is_none()
             || self.store.pndr_outbox(&command)?.is_some()
             || !matches!(
@@ -570,7 +1131,10 @@ impl WalletV2 {
         self.pndr_context(view)?;
         let intent = self.store.intent_data(&command)?;
         let inputs = self.pndr_rebuild_nam_inputs(view, &intent)?;
-        self.pndr_nam_proof_intent(view, intent, inputs, &saved, recipients, sender)
+        let mut intent =
+            self.pndr_nam_proof_intent(view, intent, inputs, &saved, recipients, sender)?;
+        intent.swap_recovery = recovery;
+        Ok(intent)
     }
 
     /// The local IPC identifier is independently generated and durably joined
@@ -1632,6 +2196,53 @@ impl WalletV2 {
                     .ok_or(WalletError::Limit)?,
             );
         }
+        if let Some(grant) = intent
+            .swap_recovery
+            .as_ref()
+            .and_then(|p| p.contact_grant())
+        {
+            grant.check_live()?;
+            let clock = cec_core::cj::parse_unique(&grant.clock, 65536)
+                .map_err(|_| WalletError::RecoveryGuarded)?;
+            let until = clock["action_deadline_unix"]
+                .as_u64()
+                .ok_or(WalletError::RecoveryGuarded)?;
+            let left = until
+                .checked_sub(trusted_now)
+                .filter(|n| *n > 0)
+                .ok_or(WalletError::RecoveryGuarded)?;
+            policy_deadline = policy_deadline.min(
+                checked_at
+                    .checked_add(Duration::from_secs(left))
+                    .ok_or(WalletError::Limit)?,
+            );
+            // Sample Instant first, so monotonic conversion cannot extend the
+            // action cutoff through unix rounding or time spent checking it.
+            let sampled_at = std::time::Instant::now();
+            let mut mono: libc::timespec = unsafe { std::mem::zeroed() };
+            if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut mono) } != 0 {
+                return Err(WalletError::RecoveryGuarded);
+            }
+            let now_ns = u64::try_from(mono.tv_sec)
+                .ok()
+                .and_then(|s| s.checked_mul(1_000_000_000))
+                .and_then(|s| {
+                    u64::try_from(mono.tv_nsec)
+                        .ok()
+                        .and_then(|ns| s.checked_add(ns))
+                })
+                .ok_or(WalletError::RecoveryGuarded)?;
+            let left_ns = clock["action_deadline_monotonic_ns"]
+                .as_u64()
+                .and_then(|end| end.checked_sub(now_ns))
+                .filter(|ns| *ns > 0)
+                .ok_or(WalletError::RecoveryGuarded)?;
+            policy_deadline = policy_deadline.min(
+                sampled_at
+                    .checked_add(Duration::from_nanos(left_ns))
+                    .ok_or(WalletError::Limit)?,
+            );
+        }
         if let Some(supply) = &intent.supply {
             let signer: Id = hex::decode(&supply.signer_hex)
                 .map_err(|_| WalletError::Request)?
@@ -1704,7 +2315,26 @@ impl WalletV2 {
         }
         // Protective knowledge never supplies reproof authority. A dispatched
         // Claim without its result keeps the existing uncertainty/refusal path.
-        if request.swap.as_ref().is_some_and(|plan| plan.branch == 2)
+        if intent
+            .swap_recovery
+            .as_ref()
+            .is_some_and(|permit| permit.is_contact_transfer())
+        {
+            let permit = intent
+                .swap_recovery
+                .as_ref()
+                .ok_or(WalletError::RecoveryGuarded)?;
+            let operation = self
+                .store
+                .pndr_workflow_operation(&permit.owner_command())?
+                .ok_or(WalletError::RecoveryGuarded)?;
+            if request.kind()? != cec_nam::operation::Kind::Transfer || request.swap.is_some() {
+                return Err(WalletError::RecoveryGuarded);
+            }
+            self.store
+                .pndr_check_owner_recovery_permit(permit, &operation)?;
+            self.pndr_rebuild_nam_inputs(view, &intent.request)?;
+        } else if request.swap.as_ref().is_some_and(|plan| plan.branch == 2)
             && self.pndr_owner_proof_dispatched(intent.request.id)?
         {
             let permit = intent
@@ -1764,8 +2394,26 @@ impl WalletV2 {
     pub(crate) fn pndr_commit_signed(
         &mut self,
         view: &mut VerifiedIncremental,
+        crypto: &NativeCrypto,
+        result: PndrProofResult,
+    ) -> Result<Id> {
+        self.pndr_commit_signed_inner(view, crypto, result, None)
+    }
+    pub(crate) fn pndr_commit_signed_until(
+        &mut self,
+        view: &mut VerifiedIncremental,
+        crypto: &NativeCrypto,
+        result: PndrProofResult,
+        deadline: std::time::Instant,
+    ) -> Result<Id> {
+        self.pndr_commit_signed_inner(view, crypto, result, Some(deadline))
+    }
+    fn pndr_commit_signed_inner(
+        &mut self,
+        view: &mut VerifiedIncremental,
         _crypto: &NativeCrypto,
         result: PndrProofResult,
+        deadline: Option<std::time::Instant>,
     ) -> Result<Id> {
         self.pndr_context(view)?;
         if self
@@ -1819,6 +2467,9 @@ impl WalletV2 {
             }
         }
         self.store.check_joint_selection(view.selection_hash())?;
+        if deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline) {
+            return Err(WalletError::RecoveryGuarded);
+        }
         self.store.pndr_finish_send(
             &result.row,
             checked

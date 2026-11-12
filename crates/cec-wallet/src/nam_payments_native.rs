@@ -3640,7 +3640,7 @@ fn swaps_s08_operational_selection(
         "S08_EXTENSION_FINITE_SELECTION",
     )?;
     need(
-        (5..=10).contains(&paths.ordinal),
+        (5..=11).contains(&paths.ordinal),
         "S08_EXTENSION_FINITE_SLOT",
     )?;
     need(
@@ -3747,7 +3747,7 @@ fn sdk_worker_role(
 ) -> Check<PinnedFile> {
     if name == "helper"
         && cec_core::pndr_swaps_s08_binding::is_fixture_root(root)
-        && operational.is_some_and(|paths| paths.ordinal == 10)
+        && operational.is_some_and(|paths| matches!(paths.ordinal, 10 | 11))
     {
         original_swaps_s08_history_helper(native, manifest, original_roles)
     } else {
@@ -3859,14 +3859,15 @@ fn check_swaps_s08_operational_retained_roles(
         serde_json::from_slice(tail_observer_lock),
         "S08_TAIL_OBSERVER_LOCK",
     )?;
-    let tail_helper = selected["roles"]["path"].as_str()
-        == root
-            .join("s08-operational-extension-roles-r13.json")
-            .to_str()
-        && selected["permit"]["path"].as_str()
+    let tail_helper = [13, 14].iter().any(|revision| {
+        selected["roles"]["path"].as_str()
             == root
-                .join("s08-operational-extension-tail-permit.json")
+                .join(format!("s08-operational-extension-roles-r{revision}.json"))
                 .to_str()
+    }) && selected["permit"]["path"].as_str()
+        == root
+            .join("s08-operational-extension-tail-permit.json")
+            .to_str()
         && chosen["_build_metadata"]["native_observer_build"]["path"].as_str()
             == root.join("s08-native-observer-tail-build.json").to_str()
         && chosen["_build_metadata"]["native_observer_build"]["sha256_hex"]
@@ -5263,6 +5264,121 @@ fn s08_bob_stays_original_after_kit_save_until_actual_loss() {
 }
 
 impl Run {
+    fn original_transfer_recovery_selected(&self) -> bool {
+        self.swaps_s08_journey()
+            && cec_core::pndr_swaps_s08_extension::OperationalExecutionPaths::selected()
+                .is_ok_and(|paths| paths.ordinal == 11)
+    }
+    fn original_transfer_recovery_request(
+        &self,
+        retained: &crate::runtime_client::RetainedCommand,
+    ) -> Check<crate::wallet_store::pndr_workflow_store::ContactTransferRecoveryRequest> {
+        use cec_core::pndr_swaps_s08_extension::{CONTACT_MASTER_FILE, CONTACT_MASTER_SHA256};
+        need(
+            self.original_transfer_recovery_selected(),
+            "S08_TRANSFER_EXPLICIT_SELECTED_SCOPE",
+        )?;
+        let owner_amendment = read(&self.root.join(CONTACT_MASTER_FILE), 131072)?;
+        need(
+            hex::encode(Sha256::digest(&owner_amendment)) == CONTACT_MASTER_SHA256,
+            "S08_TRANSFER_OWNER_AMENDMENT",
+        )?;
+        let decision: Value = ck(
+            serde_json::from_slice(&owner_amendment),
+            "S08_TRANSFER_OWNER_AMENDMENT",
+        )?;
+        need(
+            decision["original_owner_command"].as_str() == retained.command_id()
+                && decision["original_confirmation_sha256"].as_str()
+                    == Some(retained.request_sha256_hex()),
+            "S08_TRANSFER_ORIGINAL_CONFIRMATION",
+        )?;
+        let evidence_pin: PinnedFile = ck(
+            serde_json::from_value(
+                self.roles["_build_metadata"]["original_transfer_recovery_evidence"].clone(),
+            ),
+            "S08_TRANSFER_EVIDENCE_PIN",
+        )?;
+        let evidence = sdk_pinned_json(
+            &evidence_pin,
+            &self
+                .root
+                .join("s08-original-transfer-recovery-evidence-r14.json"),
+            65536,
+        )?;
+        need(
+            evidence["schema"] == "cec-swaps-s08-original-transfer-recovery-evidence-v1"
+                && evidence["owner_amendment_sha256"] == CONTACT_MASTER_SHA256
+                && evidence["original_worker_outcome"] == "UNKNOWN",
+            "S08_TRANSFER_ORIGINAL_UNKNOWN_EVIDENCE",
+        )?;
+        let preparation_pin: PinnedFile = ck(
+            serde_json::from_value(
+                self.roles["_build_metadata"]["original_transfer_preparation"].clone(),
+            ),
+            "S08_TRANSFER_ORIGINAL_PREPARATION_PIN",
+        )?;
+        let preparation = sdk_pinned_json(
+            &preparation_pin,
+            &self.root.join("s08-original-transfer-preparation-r14.json"),
+            65536,
+        )?;
+        need(
+            preparation["schema"] == "cec-swaps-s08-original-transfer-preparation-v1"
+                && preparation["owner_amendment_sha256"] == CONTACT_MASTER_SHA256
+                && preparation["original_owner_command"].as_str() == retained.command_id(),
+            "S08_TRANSFER_ORIGINAL_PREPARATION_RECEIPT",
+        )?;
+        let paths = ck(
+            cec_core::pndr_swaps_s08_extension::OperationalExecutionPaths::selected(),
+            "S08_TRANSFER_SELECTED_PATHS",
+        )?;
+        let clock = read(&self.root.join(paths.clock), 16384)?;
+        let selection_sha256 =
+            Sha256::digest(read(&self.root.join(paths.selection), 1 << 20)?).into();
+        let failed_selection: Value = ck(
+            serde_json::from_slice(&read(
+                &self
+                    .root
+                    .join("s08-operational-extension-selection-r11.json"),
+                1 << 20,
+            )?),
+            "S08_TRANSFER_ORIGINAL_FAILED_SELECTION",
+        )?;
+        let failed_roles_pin: PinnedFile = ck(
+            serde_json::from_value(failed_selection["roles"].clone()),
+            "S08_TRANSFER_ORIGINAL_FAILED_ROLES",
+        )?;
+        let failed_roles = sdk_pinned_json(
+            &failed_roles_pin,
+            &self.root.join("s08-operational-extension-roles-r11.json"),
+            1 << 20,
+        )?;
+        let failed_actor: PinnedFile = ck(
+            serde_json::from_value(failed_roles["wallet_test"].clone()),
+            "S08_TRANSFER_ORIGINAL_FAILED_EXECUTABLE",
+        )?;
+        Ok(
+            crate::wallet_store::pndr_workflow_store::ContactTransferRecoveryRequest {
+                owner_amendment,
+                native_manifest_sha256: Sha256::digest(read(
+                    &self.native.join("manifest.json"),
+                    4 << 20,
+                )?)
+                .into(),
+                evidence_sha256: hash(&evidence_pin.sha256_hex)?,
+                failed_actor_sha256: hash(&failed_actor.sha256_hex)?,
+                recovery_actor_sha256: hash(&self.role("wallet_test")?.sha256_hex)?,
+                clock,
+                selection_sha256,
+                expected_original_preparation_sha256: hash(
+                    preparation["original_preparation_sha256"]
+                        .as_str()
+                        .ok_or("S08_TRANSFER_ORIGINAL_PREPARATION_RECEIPT")?,
+                )?,
+            },
+        )
+    }
     pub(super) fn s04_journey(&self) -> bool {
         cec_core::pndr_swaps_s04_binding::is_fixture_root(&self.root)
     }
@@ -5482,7 +5598,7 @@ impl Run {
         if run.swaps_s08_journey()
             && operational
                 .as_ref()
-                .is_some_and(|paths| paths.ordinal == 10)
+                .is_some_and(|paths| matches!(paths.ordinal, 10 | 11))
             && std::env::var("CEC_SWAPS_S08_PHASE").as_deref() == Ok("validate-profile")
             && run.root.join("original-owner-offline.json").exists()
         {
@@ -5747,6 +5863,35 @@ impl Run {
             "S08_OFFLINE_ONWARD_RETAINED_QUOTE",
         )?;
         let native = operation.native_command;
+        let recovery_metadata = if self
+            .root
+            .join(cec_core::pndr_swaps_s08_extension::CONTACT_MASTER_FILE)
+            .exists()
+        {
+            let amendment = read(
+                &self
+                    .root
+                    .join(cec_core::pndr_swaps_s08_extension::CONTACT_MASTER_FILE),
+                131072,
+            )?;
+            need(
+                hex::encode(Sha256::digest(&amendment))
+                    == cec_core::pndr_swaps_s08_extension::CONTACT_MASTER_SHA256,
+                "S08_OFFLINE_TRANSFER_OWNER_AMENDMENT",
+            )?;
+            let preparation = ck(
+                store.pndr_contact_recovery_preparation(command_bytes, native, &amendment),
+                "S08_OFFLINE_TRANSFER_PREPARATION",
+            )?;
+            let retained = ck(
+                store.pndr_retained_contact_proof_status(&operation, &amendment),
+                "S08_OFFLINE_TRANSFER_RETAINED_RESULT",
+            )?;
+            json!({"immutable_preparation_sha256":hex::encode(preparation),"retained_result":retained,
+                "recipient_roots":ck(operation.payment_quote(),"S08_OFFLINE_ONWARD_PAYMENT")?.payments()})
+        } else {
+            Value::Null
+        };
         let request = ck(
             store.pndr_send_request(&native),
             "S08_OFFLINE_ONWARD_SEND_REQUEST",
@@ -5907,7 +6052,7 @@ impl Run {
             "intent_state":intent_state,"state":state.map(|row| row.state),"initial_protection_at_selected_head":initial_protection,
             "delivery_frames_present":delivery_frames > 0,"delivery_frame_count":delivery_frames,
             "recovery_frames_present":recovery_frames > 0,"recovery_frame_count":recovery_frames});
-        let reservation = json!({
+        let reservation = json!({"transfer_recovery_metadata":recovery_metadata,
             "input_count":intent.inputs.len(),"input_amount_total_atomic":input_amount_total.to_string(),
             "input_amounts_complete":input_amounts_complete,"input_notes_present":input_notes_present,"native_asset_only":native_asset_only,
             "required_input_present":required_input_present,"sole_required_input":sole_required_input,

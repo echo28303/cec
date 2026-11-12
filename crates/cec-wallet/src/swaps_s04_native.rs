@@ -812,6 +812,7 @@ impl Run {
             asset_hex: asset.into(),
             amount,
         }];
+        let transfer_recovery = self.original_transfer_recovery_selected();
         self.actor_until(sender, target, true, &self.unused_label(&format!("{}-{name}", self.swaps_slice()))?, Some(deadline), Some(hook), |client, actor| {
             let retained = if approval.exists() {
                 let saved: Value = ck(serde_json::from_slice(&read(&approval, 16384)?), "S04_TRANSFER_APPROVAL")?;
@@ -852,7 +853,14 @@ impl Run {
                     "S04_TRANSFER_ORIGINAL_TERMS")?;
                 let observed = loop {
                     need(!actor.is_finished() && Instant::now()<deadline,"S04_TRANSFER_QUERY_PARENT")?;
-                    let response=ck(client.query_original(&retained),"S04_TRANSFER_QUERY_BEFORE_CONTINUE")?;
+                    let response=match client.query_original(&retained) {
+                        Ok(response)=>response,
+                        Err(ClientError::UnknownQueryOriginal) if transfer_recovery=>{
+                            std::thread::sleep(Duration::from_millis(200));
+                            continue;
+                        }
+                        Err(_)=>return Err("S04_TRANSFER_QUERY_BEFORE_CONTINUE".into()),
+                    };
                     if matches!(response.status,ResponseStatus::Refused|ResponseStatus::Stopped) {
                         return Err("S04_TRANSFER_ORIGINAL_REFUSED".into());
                     }
@@ -860,7 +868,7 @@ impl Run {
                         if let Some(Response::Operation{operation})=&response.contact_payment {
                             need(operation.command_id.as_deref()==retained.command_id()
                                 && operation.legs==legs && operation.fee==Some(fee)
-                                && operation.freshness!=api::Freshness::Guarded,
+                                && (operation.freshness!=api::Freshness::Guarded || transfer_recovery),
                                 "S04_TRANSFER_QUERY_EXACT_CURRENT_ORIGINAL")?;
                             break response;
                         }
@@ -876,7 +884,18 @@ impl Run {
                         }
                     } else {false}
                 } else {false};
-                if already_checkpointed {Ok(observed)} else {client.continue_original_contact_payment(&retained)}
+                if already_checkpointed {Ok(observed)} else {
+                    let candidate_known=matches!(&observed.contact_payment,
+                        Some(Response::Operation{operation}) if operation.transaction_id_hex.is_some());
+                    if transfer_recovery && !candidate_known {
+                        // The actor is serving this exact original query. The
+                        // backend binds fresh authority/head and consumes only
+                        // inside its immediately following matching Continue.
+                        let request=self.original_transfer_recovery_request(&retained)?;
+                        ck(actor.attach_contact_transfer_recovery(request),"S08_TRANSFER_ATTACH_RECOVERY")?;
+                    }
+                    client.continue_original_contact_payment(&retained)
+                }
             } else {client.deliver_once(&retained)};
             match reply {
                 Ok(reply) => need(!matches!(reply.status, ResponseStatus::Refused | ResponseStatus::Stopped), "S04_TRANSFER_ADMISSION")?,
@@ -885,7 +904,14 @@ impl Run {
             }
             loop {
                 need(!actor.is_finished() && Instant::now() < deadline, "S04_TRANSFER_ORIGINAL_PARENT")?;
-                let reply = ck(client.query_original(&retained), "S04_TRANSFER_QUERY_ORIGINAL")?;
+                let reply = match client.query_original(&retained) {
+                    Ok(reply)=>reply,
+                    Err(ClientError::UnknownQueryOriginal) if transfer_recovery=>{
+                        std::thread::sleep(Duration::from_secs(2));
+                        continue;
+                    }
+                    Err(_)=>return Err("S04_TRANSFER_QUERY_ORIGINAL".into()),
+                };
                 if let Some(Response::Operation { operation }) = reply.contact_payment {
                     need(operation.legs == legs && operation.fee == Some(fee), "S04_TRANSFER_EXACT_TERMS")?;
                     if let Some(tx) = operation.transaction_id_hex {
@@ -899,7 +925,7 @@ impl Run {
                         }
                     }
                 }
-                std::thread::sleep(Duration::from_millis(100));
+                std::thread::sleep(if transfer_recovery { Duration::from_secs(2) } else { Duration::from_millis(100) });
             }
         })?;
         let saved: Value = ck(

@@ -811,7 +811,9 @@ impl Node {
                         "max_native_height":extension.max_native_height(),
                         "monitor_max_height":extension.monitor_max_height(),"effect_lease":effect_lease}));
                     let mut financial = json!({"ready":status.ready,"sealed":status.sealed,
-                        "installed_root_hex":status.installed.map(hex::encode)});
+                        "installed_root_hex":status.installed.map(hex::encode),
+                        "completed_handovers":status.completed_handovers,"remaining_handovers":status.remaining_handovers,
+                        "reserved_journal_bytes":status.reserved_journal_bytes,"max_journal_bytes":status.max_journal_bytes});
                     if let Some(extension) = extension { financial["operational_extension"] = extension; }
                     financial
                 } else { Value::Null };

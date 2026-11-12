@@ -988,9 +988,292 @@ impl SwapClaimRecoveryState {
         Ok(())
     }
 }
+const CONTACT_TRANSFER_RECOVERY: &[u8] = b"p/contact-transfer-proof-recovery/";
+const CONTACT_TRANSFER_RECOVERY_STATE: &[u8] = b"contact-transfer-proof-recovery-state/";
+pub(crate) const CONTACT_TRANSFER_OWNER_DECISION: &str =
+    "4c78f2ae6261755bf5618cf68955eeeebc6d25646bdb218de227d863169c813b";
+pub(crate) struct ContactRecoveryTarget {
+    pub command: [u8; 16],
+    pub native: Id,
+    pub local: [u8; 16],
+    pub input: Id,
+    pub request_sha: Id,
+}
+pub(crate) fn contact_recovery_target(raw: &[u8]) -> Result<ContactRecoveryTarget> {
+    if raw.len() > 65536 || hex::encode(Sha256::digest(raw)) != CONTACT_TRANSFER_OWNER_DECISION {
+        return Err(WalletError::Request);
+    }
+    let value = cec_core::cj::parse_unique(raw, 65536).map_err(|_| WalletError::Request)?;
+    if value["schema"] != "cec-swaps-s08-original-transfer-owner-amendment-v1"
+        || value["root"] != cec_core::pndr_swaps_s08_extension::RUN_ROOT
+        || value["authorized_run_ordinal"] != 11
+        || value["maximum_reconstructions"] != 1
+        || value["no_automatic_reissue"] != true
+        || value["sole_input_atomic"] != 40
+        || value["amount_atomic"] != 39
+        || value["fee_atomic"] != 1
+        || value["change_atomic"] != 0
+        || value["recipient_owner_index"] != 0
+    {
+        return Err(WalletError::Request);
+    }
+    fn id<const N: usize>(value: &serde_json::Value) -> Result<[u8; N]> {
+        let raw = hex::decode(value.as_str().ok_or(WalletError::Request)?)
+            .map_err(|_| WalletError::Request)?;
+        let id: [u8; N] = raw.try_into().map_err(|_| WalletError::Request)?;
+        if id == [0; N] {
+            return Err(WalletError::Request);
+        }
+        Ok(id)
+    }
+    Ok(ContactRecoveryTarget {
+        command: id(&value["original_owner_command"])?,
+        native: id(&value["original_native_command"])?,
+        local: id(&value["original_creation_local_command"])?,
+        input: id(&value["payout_nullifier"])?,
+        request_sha: id(&value["original_confirmation_sha256"])?,
+    })
+}
+fn check_contact_recovery_lookup(
+    command: [u8; 16],
+    native: Id,
+    operation: &WorkflowOperation,
+) -> Result<()> {
+    if operation.command != command || operation.native_command != native {
+        return Err(WalletError::RecoveryGuarded);
+    }
+    Ok(())
+}
+// Shared immutable preparation eligibility. Success is DATA only; current
+// authority, native unspent/witness/locks and atomic consumption remain separate.
+fn check_contact_recovery_scope(
+    target: &ContactRecoveryTarget,
+    operation: &WorkflowOperation,
+    saved: &super::pndr_send_store::SendRequestData,
+    intent: &IntentData,
+    opening: &cec_nam::note::Opening,
+    dispatched: bool,
+) -> Result<()> {
+    let command = operation.command;
+    let native = operation.native_command;
+    let confirm = crate::runtime_ipc::RuntimeRequest {
+        schema: crate::runtime_ipc::SCHEMA.into(),
+        command: crate::runtime_ipc::TypedRuntimeCommand::ContactPayment {
+            operation: crate::pndr_api::Command::Confirm {
+                command_id: hex::encode(operation.command),
+                quote: operation.payment_quote()?.clone(),
+            },
+        },
+    };
+    let confirm_sha: Id =
+        Sha256::digest(serde_json::to_vec(&confirm).map_err(|_| WalletError::Artifact)?).into();
+    if command != target.command
+        || native != target.native
+        || saved.local_command != target.local
+        || confirm_sha != target.request_sha
+        || saved.command != native
+        || intent.id != native
+        || !matches!(&operation.intent, WorkflowIntent::Payment(_))
+        || operation.reserve_only()
+        || saved.kind()? != cec_nam::operation::Kind::Transfer
+        || saved.swap.is_some()
+        || saved.supply.is_some()
+        || saved.contribution.is_some()
+        || saved.reserve_only
+        || !saved.changes.is_empty()
+        || saved.fee != 1
+        || saved.legs.len() != 1
+        || saved.legs[0].asset != cec_nam::note::NATIVE
+        || saved.legs[0].amount != 39
+        || (intent.inputs.len() != 1 || intent.inputs.first() != Some(&target.input))
+        || !saved.matches_intent(&intent)?
+        || opening.asset != cec_nam::note::NATIVE
+        || opening.amount != 40
+        || !dispatched
+    {
+        return Err(WalletError::RecoveryGuarded);
+    }
+    Ok(())
+}
+fn check_contact_recovery_authority(
+    expected: &crate::swap_monitor::RecoveredAuthority,
+    actual: &crate::swap_monitor::RecoveredAuthority,
+) -> Result<()> {
+    if expected != actual
+        || actual.generation != 2
+        || [actual.wallet, actual.pair, actual.session].contains(&[0; 32])
+    {
+        return Err(WalletError::RecoveryGuarded);
+    }
+    Ok(())
+}
+/// Unconsumed owner DATA. Fresh preparation/head are derived inside the actor,
+/// after readiness and current checks; an offline selected head is not reused.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ContactTransferRecoveryRequest {
+    pub owner_amendment: Vec<u8>,
+    pub expected_original_preparation_sha256: Id,
+    pub native_manifest_sha256: Id,
+    pub evidence_sha256: Id,
+    pub failed_actor_sha256: Id,
+    pub recovery_actor_sha256: Id,
+    pub clock: Vec<u8>,
+    pub selection_sha256: Id,
+}
+impl ContactTransferRecoveryRequest {
+    pub(crate) fn matches(&self, operation: &WorkflowOperation) -> Result<bool> {
+        let target = contact_recovery_target(&self.owner_amendment)?;
+        Ok(operation.command == target.command && operation.native_command == target.native)
+    }
+    pub(crate) fn owner_command(&self) -> Result<[u8; 16]> {
+        Ok(contact_recovery_target(&self.owner_amendment)?.command)
+    }
+    pub(crate) fn native_command(&self) -> Result<Id> {
+        Ok(contact_recovery_target(&self.owner_amendment)?.native)
+    }
+    pub(crate) fn bind(
+        &self,
+        binding: OwnerRecoveryBinding,
+        authority: crate::swap_monitor::RecoveredAuthority,
+    ) -> Result<ContactTransferRecoveryGrant> {
+        if self.expected_original_preparation_sha256 == [0; 32]
+            || binding.preparation != self.expected_original_preparation_sha256
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        let target = contact_recovery_target(&self.owner_amendment)?;
+        let grant = ContactTransferRecoveryGrant {
+            base: OwnerAuthorizedProofRecovery {
+                binding,
+                request_sha256: target.request_sha,
+                native_manifest_sha256: self.native_manifest_sha256,
+                owner_decision_sha256: Sha256::digest(&self.owner_amendment).into(),
+                evidence_sha256: self.evidence_sha256,
+                failed_actor_sha256: self.failed_actor_sha256,
+                recovery_actor_sha256: self.recovery_actor_sha256,
+            },
+            local_command: target.local,
+            owner_amendment: self.owner_amendment.clone(),
+            authority,
+            clock: self.clock.clone(),
+            selection_sha256: self.selection_sha256,
+        };
+        grant.validate()?;
+        Ok(grant)
+    }
+}
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ContactTransferRecoveryGrant {
+    pub base: OwnerAuthorizedProofRecovery,
+    pub local_command: [u8; 16],
+    pub owner_amendment: Vec<u8>,
+    pub authority: crate::swap_monitor::RecoveredAuthority,
+    pub clock: Vec<u8>,
+    pub selection_sha256: Id,
+}
+impl ContactTransferRecoveryGrant {
+    fn validate(&self) -> Result<()> {
+        self.base.validate()?;
+        let target = contact_recovery_target(&self.owner_amendment)?;
+        if self.base.binding.command != target.command
+            || self.base.binding.native_command != target.native
+            || self.local_command != target.local
+            || self.base.request_sha256 != target.request_sha
+            || hex::encode(self.base.owner_decision_sha256) != CONTACT_TRANSFER_OWNER_DECISION
+            || self.authority.generation != 2
+            || [
+                self.authority.wallet,
+                self.authority.pair,
+                self.authority.session,
+                self.selection_sha256,
+            ]
+            .contains(&[0; 32])
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        self.checked_clock()?;
+        Ok(())
+    }
+    pub(crate) fn checked_clock(
+        &self,
+    ) -> Result<cec_core::pndr_swaps_s08_extension::VerifiedOperationalClock> {
+        use cec_core::pndr_swaps_s08_extension::{
+            VerifiedOperationalExtension, approved_tail_successor_permit_bytes,
+        };
+        let permit = VerifiedOperationalExtension::verify(
+            &approved_tail_successor_permit_bytes().map_err(|_| WalletError::Artifact)?,
+        )
+        .map_err(|_| WalletError::Artifact)?;
+        let clock = permit
+            .verify_clock_binding(&self.clock, self.selection_sha256)
+            .map_err(|_| WalletError::RecoveryGuarded)?;
+        if clock.effect_lease().is_none_or(|lease| {
+            lease.run_ordinal != 11
+                || hex::encode(lease.master_authorization_sha256) != CONTACT_TRANSFER_OWNER_DECISION
+        }) {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        Ok(clock)
+    }
+    pub(crate) fn check_live(&self) -> Result<()> {
+        use cec_core::pndr_swaps_s08_extension::{
+            VerifiedOperationalExtension, approved_tail_successor_permit_bytes,
+        };
+        let permit = VerifiedOperationalExtension::verify(
+            &approved_tail_successor_permit_bytes().map_err(|_| WalletError::Artifact)?,
+        )
+        .map_err(|_| WalletError::Artifact)?;
+        self.checked_clock()?
+            .check_live(&permit)
+            .map_err(|_| WalletError::RecoveryGuarded)
+    }
+    pub(crate) fn digest(&self) -> Result<Id> {
+        Ok(cec_nam::digest(
+            b"CEC/S08/explicit-contact-transfer-recovery/v1",
+            &[&serde_json::to_vec(self).map_err(|_| WalletError::Artifact)?],
+        ))
+    }
+}
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ContactTransferRecoveryConsumed {
+    pub grant: ContactTransferRecoveryGrant,
+}
+
+fn contact_recovery_join(
+    retained: Option<ContactTransferRecoveryConsumed>,
+    selected: Option<ContactTransferRecoveryConsumed>,
+    native: &Id,
+) -> Result<Option<ContactTransferRecoveryConsumed>> {
+    match (retained, selected) {
+        (None, None) => Ok(None),
+        (Some(row), Some(current)) if row == current => {
+            row.grant.validate()?;
+            if row.grant.base.binding.native_command != *native {
+                return Err(WalletError::History);
+            }
+            Ok(Some(row))
+        }
+        _ => Err(WalletError::History),
+    }
+}
+fn check_contact_recovery_unused(
+    existing: Option<&ContactTransferRecoveryConsumed>,
+    current: &OwnerRecoveryBinding,
+    grant: &ContactTransferRecoveryGrant,
+) -> Result<()> {
+    if existing.is_some() || current != &grant.base.binding {
+        return Err(WalletError::RecoveryGuarded);
+    }
+    Ok(())
+}
+
 enum RecoveryConsumed {
     Administrative(OwnerRecoveryConsumed),
     SwapClaim(SwapClaimRecoveryConsumed),
+    ContactTransfer(ContactTransferRecoveryConsumed),
 }
 /// One selected consumption returns one process-local permit. Neither the
 /// retained row, an ordinary reopen, nor a report can reconstruct this value.
@@ -1002,6 +1285,7 @@ impl OwnerRecoveryPermit {
         match &self.consumed {
             RecoveryConsumed::Administrative(row) => &row.grant.binding,
             RecoveryConsumed::SwapClaim(row) => &row.grant.base.binding,
+            RecoveryConsumed::ContactTransfer(row) => &row.grant.base.binding,
         }
     }
     pub(crate) fn owner_command(&self) -> [u8; 16] {
@@ -1010,6 +1294,15 @@ impl OwnerRecoveryPermit {
     pub(crate) fn matches(&self, operation: &WorkflowOperation) -> bool {
         self.binding().command == operation.command
             && self.binding().native_command == operation.native_command
+    }
+    pub(crate) fn is_contact_transfer(&self) -> bool {
+        matches!(self.consumed, RecoveryConsumed::ContactTransfer(_))
+    }
+    pub(crate) fn contact_grant(&self) -> Option<&ContactTransferRecoveryGrant> {
+        match &self.consumed {
+            RecoveryConsumed::ContactTransfer(row) => Some(&row.grant),
+            _ => None,
+        }
     }
     pub(crate) fn is_swap_claim(&self) -> bool {
         matches!(self.consumed, RecoveryConsumed::SwapClaim(_))
@@ -1490,6 +1783,208 @@ impl WalletStore {
         }
         Ok(())
     }
+    pub(crate) fn pndr_contact_recovery_preparation(
+        &mut self,
+        command: [u8; 16],
+        native: Id,
+        owner_amendment: &[u8],
+    ) -> Result<Id> {
+        let head = self.joint_head()?;
+        let wallet = head.wallet_identity().map_err(|_| WalletError::History)?;
+        let context = head.expected_context().clone();
+        self.contact_recovery_preparation_data(command, native, owner_amendment, &context, wallet)
+    }
+    fn contact_recovery_preparation_data(
+        &mut self,
+        command: [u8; 16],
+        native: Id,
+        owner_amendment: &[u8],
+        expected: &cec_abci::joint_head::Context,
+        wallet: Id,
+    ) -> Result<Id> {
+        self.ensure_committed()?;
+        self.check_workflow_audit_context(expected)?;
+        let target = contact_recovery_target(owner_amendment)?;
+        let operation = self
+            .pndr_workflow_operation(&command)?
+            .ok_or(WalletError::Artifact)?;
+        let saved = self
+            .pndr_send_request(&native)?
+            .ok_or(WalletError::Artifact)?;
+        let intent = self.intent_data(&native)?;
+        let note = self.nam_note(&target.input)?.ok_or(WalletError::Artifact)?;
+        let opening = note.opening()?;
+        check_contact_recovery_lookup(command, native, &operation)?;
+        check_contact_recovery_scope(
+            &target,
+            &operation,
+            &saved,
+            &intent,
+            &opening,
+            self.pndr_workflow_proof_dispatched(&native)?,
+        )?;
+        let dispatch: ProofDispatch =
+            self.required(current_key(PROOF_DISPATCH, &native)?.as_bytes())?;
+        let raw = encode(&(wallet, expected, operation, saved, intent, dispatch))?;
+        Ok(cec_nam::digest(
+            b"CEC/S08/ContactTransfer/immutable-preparation/v1",
+            &[&raw],
+        ))
+    }
+    pub(crate) fn pndr_contact_recovery_binding(
+        &mut self,
+        command: [u8; 16],
+        native_command: Id,
+        owner_amendment: &[u8],
+    ) -> Result<OwnerRecoveryBinding> {
+        let preparation =
+            self.pndr_contact_recovery_preparation(command, native_command, owner_amendment)?;
+        self.owner_recovery_unsigned(&native_command)?;
+        Ok(OwnerRecoveryBinding {
+            command,
+            native_command,
+            preparation,
+            source_head: self
+                .joint_head()?
+                .selection_hash()
+                .map_err(|_| WalletError::History)?,
+        })
+    }
+    fn contact_recovery_data(
+        &mut self,
+        native: &Id,
+        context: &cec_abci::joint_head::Context,
+        wallet: Id,
+    ) -> Result<Option<ContactTransferRecoveryConsumed>> {
+        let retained: Option<ContactTransferRecoveryConsumed> =
+            self.optional(&key(CONTACT_TRANSFER_RECOVERY, native))?;
+        let selected: Option<ContactTransferRecoveryConsumed> =
+            self.optional(current_key(CONTACT_TRANSFER_RECOVERY_STATE, native)?.as_bytes())?;
+        let Some(row) = contact_recovery_join(retained, selected, native)? else {
+            return Ok(None);
+        };
+        if row.grant.authority.wallet != wallet
+            || self.contact_recovery_preparation_data(
+                row.grant.base.binding.command,
+                *native,
+                &row.grant.owner_amendment,
+                context,
+                wallet,
+            )? != row.grant.base.binding.preparation
+        {
+            return Err(WalletError::History);
+        }
+        Ok(Some(row))
+    }
+    pub(crate) fn pndr_contact_recovery(
+        &mut self,
+        native: &Id,
+    ) -> Result<Option<ContactTransferRecoveryConsumed>> {
+        let head = self.joint_head()?;
+        let wallet = head.wallet_identity().map_err(|_| WalletError::History)?;
+        let context = head.expected_context().clone();
+        self.contact_recovery_data(native, &context, wallet)
+    }
+    pub(crate) fn pndr_contact_recovered_authority(
+        &mut self,
+    ) -> Result<crate::swap_monitor::RecoveredAuthority> {
+        self.check_native_writable()?;
+        let head = self.joint_head()?;
+        let authority = head
+            .publication_authority()
+            .ok_or(WalletError::RecoveryGuarded)?;
+        authority
+            .check_retained_epoch(head.keyring_directory())
+            .map_err(|_| WalletError::RecoveryGuarded)?;
+        let tuple = crate::swap_monitor::RecoveredAuthority {
+            wallet: head.wallet_identity().map_err(|_| WalletError::History)?,
+            pair: authority
+                .pair_identity()
+                .map_err(|_| WalletError::History)?,
+            generation: authority.generation(),
+            session: authority.session(),
+        };
+        if tuple.generation != 2 || [tuple.wallet, tuple.pair, tuple.session].contains(&[0; 32]) {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        Ok(tuple)
+    }
+    fn check_contact_recovery_current(
+        &mut self,
+        grant: &ContactTransferRecoveryGrant,
+    ) -> Result<()> {
+        grant.validate()?;
+        grant.check_live()?;
+        self.check_native_writable()?;
+        let head = self.joint_head()?;
+        let authority = head
+            .publication_authority()
+            .ok_or(WalletError::RecoveryGuarded)?;
+        authority
+            .check_retained_epoch(head.keyring_directory())
+            .map_err(|_| WalletError::RecoveryGuarded)?;
+        let actual = crate::swap_monitor::RecoveredAuthority {
+            wallet: head.wallet_identity().map_err(|_| WalletError::History)?,
+            pair: authority
+                .pair_identity()
+                .map_err(|_| WalletError::History)?,
+            generation: authority.generation(),
+            session: authority.session(),
+        };
+        check_contact_recovery_authority(&grant.authority, &actual)?;
+        let active =
+            crate::pndr_owner_backend::claim_continuation::load_selected_operational_runtime()?
+                .ok_or(WalletError::RecoveryGuarded)?;
+        if active.paths.ordinal != 11
+            || active.selection_digest()? != grant.selection_sha256
+            || active
+                .clock
+                .as_ref()
+                .is_none_or(|clock| clock.canonical_bytes() != grant.clock.as_slice())
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        Ok(())
+    }
+    pub(crate) fn pndr_consume_contact_recovery(
+        &mut self,
+        grant: ContactTransferRecoveryGrant,
+    ) -> Result<OwnerRecoveryPermit> {
+        self.check_contact_recovery_current(&grant)?;
+        let native = grant.base.binding.native_command;
+        let existing = self.pndr_contact_recovery(&native)?;
+        let current = self.pndr_contact_recovery_binding(
+            grant.base.binding.command,
+            native,
+            &grant.owner_amendment,
+        )?;
+        check_contact_recovery_unused(existing.as_ref(), &current, &grant)?;
+        let operation = self
+            .pndr_workflow_operation(&grant.base.binding.command)?
+            .ok_or(WalletError::RecoveryGuarded)?;
+        if !matches!(
+            self.pndr_retained_contact_proof_status(&operation, &grant.owner_amendment)?,
+            crate::wallet_v2::pndr_send::ContactRetainedProofStatus::Absent
+        ) {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        self.check_contact_recovery_current(&grant)?;
+        let consumed = ContactTransferRecoveryConsumed { grant };
+        let mut batch = self.batch();
+        batch.retained(key(CONTACT_TRANSFER_RECOVERY, &native), &consumed)?;
+        batch.current(
+            current_key(CONTACT_TRANSFER_RECOVERY_STATE, &native)?,
+            &consumed,
+        )?;
+        self.commit(batch)?;
+        if self.pndr_contact_recovery(&native)?.as_ref() != Some(&consumed) {
+            return Err(WalletError::PersistenceUncertain);
+        }
+        Ok(OwnerRecoveryPermit {
+            consumed: RecoveryConsumed::ContactTransfer(consumed),
+        })
+    }
+
     pub(crate) fn pndr_owner_recovery_binding(
         &mut self,
         command: [u8; 16],
@@ -1647,6 +2142,16 @@ impl WalletStore {
             RecoveryConsumed::Administrative(consumed) => {
                 if self
                     .owner_recovery_consumed(&operation.native_command)?
+                    .as_ref()
+                    != Some(consumed)
+                {
+                    return Err(WalletError::RecoveryGuarded);
+                }
+            }
+            RecoveryConsumed::ContactTransfer(consumed) => {
+                self.check_contact_recovery_current(&consumed.grant)?;
+                if self
+                    .pndr_contact_recovery(&operation.native_command)?
                     .as_ref()
                     != Some(consumed)
                 {
@@ -5051,6 +5556,27 @@ impl WalletStore {
     ) -> Result<()> {
         self.ensure_committed()?;
         self.check_workflow_audit_context(expected)?;
+        let page = self.engine.prefix(
+            CONTACT_TRANSFER_RECOVERY,
+            None,
+            2,
+            indexed_store::MAX_PAGE_BYTES,
+        )?;
+        if page.next.is_some() || page.rows.len() > 1 {
+            return Err(WalletError::Limit);
+        }
+        for (key_bytes, raw) in page.rows {
+            let value: ContactTransferRecoveryConsumed = decode(&raw)?;
+            let native = value.grant.base.binding.native_command;
+            if key_bytes != key(CONTACT_TRANSFER_RECOVERY, &native)
+                || self
+                    .contact_recovery_data(&native, expected, wallet)?
+                    .as_ref()
+                    != Some(&value)
+            {
+                return Err(WalletError::History);
+            }
+        }
         for kind in [
             CONTACT,
             OPERATION,
@@ -5065,6 +5591,7 @@ impl WalletStore {
             DISCOVERY,
             PROOF_DISPATCH,
             OWNER_RECOVERY,
+            CONTACT_TRANSFER_RECOVERY_STATE,
         ] {
             let prefix = CurrentIndexKey::new(kind)?;
             let mut cursor = None;
@@ -5177,6 +5704,17 @@ impl WalletStore {
                             || !self.pndr_workflow_proof_dispatched(&value.native_command)?
                         {
                             return Err(WalletError::Artifact);
+                        }
+                    } else if kind == CONTACT_TRANSFER_RECOVERY_STATE {
+                        let value: ContactTransferRecoveryConsumed = decode(&raw)?;
+                        let native = value.grant.base.binding.native_command;
+                        if k != current_key(CONTACT_TRANSFER_RECOVERY_STATE, &native)?.as_bytes()
+                            || self
+                                .contact_recovery_data(&native, expected, wallet)?
+                                .as_ref()
+                                != Some(&value)
+                        {
+                            return Err(WalletError::History);
                         }
                     } else if kind == OWNER_RECOVERY {
                         let value: OwnerRecoveryConsumed = decode(&raw)?;
@@ -5698,6 +6236,375 @@ fn check_unused_handover_marker(view: &cec_abci::incremental::VerifiedIncrementa
 pub(crate) mod tests {
     use super::*;
 
+    #[test]
+    fn contact_transfer_recovery_requires_the_pinned_owner_record() {
+        for raw in [
+            b"{}".as_slice(),
+            b"null".as_slice(),
+            b"{\"maximum_reconstructions\":2}".as_slice(),
+        ] {
+            assert!(contact_recovery_target(raw).is_err());
+        }
+    }
+    // This is immutable Transfer preparation DATA only. No signed policy,
+    // current unspent view, publication authority or consumable permit is made.
+    fn contact_scope_fixture() -> (
+        ContactRecoveryTarget,
+        WorkflowOperation,
+        super::super::pndr_send_store::SendRequestData,
+        IntentData,
+        cec_nam::note::Opening,
+    ) {
+        use super::super::pndr_send_store::{RecipientData, SendLegData, SendRequestData};
+        let command = [51; 16];
+        let native = [52; 32];
+        let local = [53; 16];
+        let input = [54; 32];
+        let quote = Quote {
+            quote_id: "55".repeat(32),
+            legs: vec![crate::pndr_api::QuoteLeg {
+                payment: crate::pndr_api::PaymentLeg {
+                    root_hex: "56".repeat(32),
+                    asset_hex: hex::encode(cec_nam::note::NATIVE),
+                    amount: 39,
+                },
+                bundle_id_hex: "57".repeat(32),
+                policy_commitment_hex: "58".repeat(32),
+                bundle_generation: 1,
+            }],
+            sender_bundle_id_hex: "59".repeat(32),
+            sender_policy_commitment_hex: "5a".repeat(32),
+            sender_bundle_generation: 1,
+            network_hex: "5b".repeat(32),
+            config_hex: "5c".repeat(32),
+            profile_hex: "5d".repeat(32),
+            genesis_hex: "5e".repeat(32),
+            fee: 1,
+            memo: String::new(),
+            request_id: None,
+            valid_until: 1000,
+            service_allowance: crate::pndr_api::ServiceAllowance::Covered,
+        };
+        let operation = WorkflowOperation {
+            command,
+            native_command: native,
+            intent: WorkflowIntent::Payment(quote.clone()),
+        };
+        let recipient = RecipientData {
+            policy: vec![0; cec_crypto::pndr_contacts::BUNDLE_BODY_LEN + 64],
+            context: vec![0; cec_crypto::pndr_nd1::INFO_LEN],
+            key: vec![0; 1216],
+            recovery_key: vec![0; 1216],
+            until: 1000,
+            directory: [60; 32],
+            arrangement: [61; 32],
+            receiving_policy: [62; 32],
+            recovery_locator: [63; 32],
+        };
+        let saved = SendRequestData {
+            command: native,
+            local_command: local,
+            legs: vec![SendLegData {
+                asset: cec_nam::note::NATIVE,
+                amount: 39,
+                recipient: recipient.clone(),
+            }],
+            supply: None,
+            contribution: None,
+            swap: None,
+            reserve_only: false,
+            sender_policy: recipient.policy.clone(),
+            change_context: recipient.context.clone(),
+            sender_key: recipient.key.clone(),
+            sender_recovery_key: recipient.recovery_key.clone(),
+            changes: Vec::new(),
+            memo: Vec::new(),
+            fee: 1,
+            checked_at: 100,
+            sender_until: 1000,
+            sender_directory: recipient.directory,
+            sender_arrangement: recipient.arrangement,
+            sender_receiving_policy: recipient.receiving_policy,
+            sender_recovery_locator: recipient.recovery_locator,
+            completion_reserve: 32768,
+        };
+        let intent = IntentData {
+            id: native,
+            snapshot: CursorData {
+                height: 1,
+                state_hash: [64; 32],
+            },
+            anchor: [65; 32],
+            inputs: vec![input],
+            receiver: saved.intent_commitment().unwrap().to_vec(),
+            sequence: 1,
+            witnesses: Vec::new(),
+            selection_hash: [66; 32],
+        };
+        let confirm = crate::runtime_ipc::RuntimeRequest {
+            schema: crate::runtime_ipc::SCHEMA.into(),
+            command: crate::runtime_ipc::TypedRuntimeCommand::ContactPayment {
+                operation: crate::pndr_api::Command::Confirm {
+                    command_id: hex::encode(command),
+                    quote,
+                },
+            },
+        };
+        let target = ContactRecoveryTarget {
+            command,
+            native,
+            local,
+            input,
+            request_sha: Sha256::digest(serde_json::to_vec(&confirm).unwrap()).into(),
+        };
+        let opening = cec_nam::note::Opening::new(
+            cec_nam::note::NATIVE,
+            40,
+            cec_nam::note::FieldBytes::new([1; 32]).unwrap(),
+        )
+        .unwrap();
+        (target, operation, saved, intent, opening)
+    }
+    #[test]
+    fn contact_transfer_preparation_rejects_changed_money_recipient_ids_and_dispatch() {
+        let (target, operation, saved, intent, opening) = contact_scope_fixture();
+        check_contact_recovery_scope(&target, &operation, &saved, &intent, &opening, true).unwrap();
+        check_contact_recovery_lookup(operation.command, operation.native_command, &operation)
+            .unwrap();
+        let mut crossed_command = operation.command;
+        crossed_command[0] ^= 1;
+        let mut crossed_native = operation.native_command;
+        crossed_native[0] ^= 1;
+        assert!(
+            check_contact_recovery_lookup(crossed_command, operation.native_command, &operation)
+                .is_err()
+        );
+        assert!(
+            check_contact_recovery_lookup(operation.command, crossed_native, &operation).is_err()
+        );
+        let original = serde_json::to_vec(&(&operation, &saved, &intent)).unwrap();
+        for fault in 0..11 {
+            let mut operation = operation.clone();
+            let mut saved = saved.clone();
+            let mut intent = intent.clone();
+            let mut opening = opening.clone();
+            let mut dispatched = true;
+            match fault {
+                0 => intent.inputs[0][0] ^= 1,
+                1 => intent.inputs.push([67; 32]),
+                2 => saved.fee = 2,
+                3 => saved.legs[0].amount = 38,
+                4 => saved.changes.push((cec_nam::note::NATIVE, 1)),
+                5 => {
+                    let end = cec_crypto::pndr_contacts::BUNDLE_DELIVERY_GENERATION_OFFSET;
+                    saved.legs[0].recipient.policy[end - 1] ^= 1;
+                }
+                6 => {
+                    let WorkflowIntent::Payment(quote) = &mut operation.intent else {
+                        unreachable!()
+                    };
+                    quote.legs[0].payment.root_hex = "68".repeat(32);
+                }
+                7 => saved.local_command = operation.command,
+                8 => saved.command[0] ^= 1,
+                9 => opening.amount = 41,
+                10 => dispatched = false,
+                _ => unreachable!(),
+            }
+            assert!(
+                check_contact_recovery_scope(
+                    &target, &operation, &saved, &intent, &opening, dispatched
+                )
+                .is_err(),
+                "changed preparation {fault}"
+            );
+        }
+        assert_eq!(
+            original,
+            serde_json::to_vec(&(&operation, &saved, &intent)).unwrap()
+        );
+        let actual = crate::swap_monitor::RecoveredAuthority {
+            wallet: [69; 32],
+            pair: [70; 32],
+            generation: 2,
+            session: [71; 32],
+        };
+        check_contact_recovery_authority(&actual, &actual).unwrap();
+        for fault in 0..4 {
+            let mut stale = actual.clone();
+            match fault {
+                0 => stale.wallet[0] ^= 1,
+                1 => stale.pair[0] ^= 1,
+                2 => stale.generation += 1,
+                3 => stale.session[0] ^= 1,
+                _ => unreachable!(),
+            }
+            assert!(
+                check_contact_recovery_authority(&stale, &actual).is_err(),
+                "stale authority tuple {fault}"
+            );
+        }
+    }
+
+    /// Static owner DATA only. No original wallet, signing material, provider,
+    /// selected-state mutation or real clock record is opened/created here.
+    #[test]
+    #[ignore = "explicit immutable private owner-record metadata path only"]
+    fn contact_transfer_owner_record_binds_distinct_ids_and_clock() {
+        use cec_core::pndr_swaps_s08_extension::*;
+        let path = std::path::PathBuf::from(
+            std::env::var("CEC_SWAPS_S08_CONTACT_OWNER_RECORD").expect("explicit owner metadata"),
+        );
+        assert_eq!(
+            path,
+            std::path::Path::new(RUN_ROOT).join(CONTACT_MASTER_FILE)
+        );
+        let owner = std::fs::read(path).unwrap();
+        let target = contact_recovery_target(&owner).unwrap();
+        assert_ne!(target.command, target.local);
+        let mut mono: libc::timespec = unsafe { std::mem::zeroed() };
+        assert_eq!(
+            unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut mono) },
+            0
+        );
+        let mono = (mono.tv_sec as u64) * 1_000_000_000 + mono.tv_nsec as u64;
+        let unix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let boot = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap();
+        let permit =
+            VerifiedOperationalExtension::verify(&approved_tail_successor_permit_bytes().unwrap())
+                .unwrap();
+        let selection = [11; 32];
+        let wire = serde_json::json!({"schema":CLOCK_CONTACT_SCHEMA,"root":RUN_ROOT,"owner_decision_sha256":DECISION_SHA256,
+            "time_owner_decision_sha256":CONTACT_MASTER_SHA256,"selection_sha256":hex::encode(selection),
+            "permit_sha256":hex::encode(permit.permit_sha256()),"boot_id":boot.trim(),"started_monotonic_ns":mono,
+            "action_deadline_monotonic_ns":mono+6_600_000_000_000u64,"deadline_monotonic_ns":mono+7_200_000_000_000u64,
+            "start_unix":unix,"action_deadline_unix":unix+6600,"deadline_unix":unix+7200,"budget_seconds":7200,"cleanup_reserve_seconds":600,
+            "master_authorization_sha256":CONTACT_MASTER_SHA256,"run_ordinal":11,"predecessor_clock_sha256":CONTACT_PREDECESSOR_CLOCK_SHA256,
+            "checkpoint_height":5000,"checkpoint_block_hash_hex":hex::encode([12;32]),"checkpoint_state_hash_hex":hex::encode([13;32])});
+        let request = ContactTransferRecoveryRequest {
+            owner_amendment: owner.clone(),
+            expected_original_preparation_sha256: [19; 32],
+            native_manifest_sha256: [14; 32],
+            evidence_sha256: [15; 32],
+            failed_actor_sha256: [16; 32],
+            recovery_actor_sha256: [17; 32],
+            clock: cec_core::cj::encode(&wire).unwrap(),
+            selection_sha256: selection,
+        };
+        let binding = OwnerRecoveryBinding {
+            command: target.command,
+            native_command: target.native,
+            source_head: [18; 32],
+            preparation: [19; 32],
+        };
+        let authority = crate::swap_monitor::RecoveredAuthority {
+            wallet: [20; 32],
+            pair: [21; 32],
+            generation: 2,
+            session: [22; 32],
+        };
+        let grant = request.bind(binding.clone(), authority.clone()).unwrap();
+        // Only the mutable selected head may advance; original preparation
+        // remains pinned independently of the current writer's binding.
+        let mut advanced = binding.clone();
+        advanced.source_head[0] ^= 1;
+        let advanced_grant = request.bind(advanced.clone(), authority.clone()).unwrap();
+        assert_eq!(advanced_grant.base.binding.preparation, binding.preparation);
+        assert_eq!(
+            advanced_grant.base.binding.source_head,
+            advanced.source_head
+        );
+        let mut crossed = binding.clone();
+        crossed.preparation[0] ^= 1;
+        assert!(request.bind(crossed, authority.clone()).is_err());
+        let mut missing = request.clone();
+        missing.expected_original_preparation_sha256 = [0; 32];
+        assert!(missing.bind(binding.clone(), authority.clone()).is_err());
+        let mut crossed = request.clone();
+        crossed.expected_original_preparation_sha256[0] ^= 1;
+        assert!(crossed.bind(binding.clone(), authority.clone()).is_err());
+        let mut old_wire = serde_json::to_value(&request).unwrap();
+        old_wire
+            .as_object_mut()
+            .unwrap()
+            .remove("expected_original_preparation_sha256");
+        assert!(serde_json::from_value::<ContactTransferRecoveryRequest>(old_wire).is_err());
+        grant.check_live().unwrap();
+        let encoded = serde_json::to_vec(&grant).unwrap();
+        let restored: ContactTransferRecoveryGrant = serde_json::from_slice(&encoded).unwrap();
+        restored.validate().unwrap();
+        for fault in 0..8 {
+            let mut bad = restored.clone();
+            match fault {
+                0 => bad.base.binding.command[0] ^= 1,
+                1 => bad.base.binding.native_command[0] ^= 1,
+                2 => bad.local_command[0] ^= 1,
+                3 => bad.owner_amendment.push(b' '),
+                4 => bad.authority.generation = 3,
+                5 => bad.selection_sha256[0] ^= 1,
+                6 => bad.base.evidence_sha256 = [0; 32],
+                7 => bad.base.request_sha256[0] ^= 1,
+                _ => unreachable!(),
+            }
+            assert!(bad.validate().is_err(), "crossed owner grant {fault}");
+        }
+        // Paired selected/retained DATA survives reopen; neither readable
+        // history nor an identical grant issues another RAM permit.
+        let consumed = ContactTransferRecoveryConsumed {
+            grant: grant.clone(),
+        };
+        let retained: ContactTransferRecoveryConsumed =
+            serde_json::from_slice(&serde_json::to_vec(&consumed).unwrap()).unwrap();
+        assert!(
+            contact_recovery_join(
+                Some(retained.clone()),
+                Some(consumed.clone()),
+                &target.native
+            )
+            .unwrap()
+            .is_some()
+        );
+        assert!(contact_recovery_join(Some(retained.clone()), None, &target.native).is_err());
+        assert!(contact_recovery_join(None, Some(consumed.clone()), &target.native).is_err());
+        let mut crossed = consumed.clone();
+        crossed.grant.base.binding.preparation[0] ^= 1;
+        assert!(contact_recovery_join(Some(retained), Some(crossed), &target.native).is_err());
+        let (_, _, _, original_intent, _) = contact_scope_fixture();
+        let original_dispatch = ProofDispatch {
+            domain: PROOF_DISPATCH_DOMAIN.into(),
+            command: target.command,
+            native_command: target.native,
+        };
+        let unchanged = serde_json::to_vec(&(&original_intent, &original_dispatch)).unwrap();
+        check_contact_recovery_unused(None, &binding, &grant).unwrap();
+        for repeated in [
+            &grant,
+            &serde_json::from_slice::<ContactTransferRecoveryGrant>(&encoded).unwrap(),
+        ] {
+            assert!(check_contact_recovery_unused(Some(&consumed), &binding, repeated).is_err());
+        }
+        let mut stale_head = binding.clone();
+        stale_head.source_head[0] ^= 1;
+        assert!(check_contact_recovery_unused(None, &stale_head, &grant).is_err());
+        assert_eq!(
+            unchanged,
+            serde_json::to_vec(&(&original_intent, &original_dispatch)).unwrap()
+        );
+
+        // An expired grant stays static history, never live permission.
+        let mut expired = wire.clone();
+        for key in ["start_unix", "action_deadline_unix", "deadline_unix"] {
+            expired[key] = (wire[key].as_u64().unwrap() - 6601).into();
+        }
+        let mut old = grant;
+        old.clock = cec_core::cj::encode(&expired).unwrap();
+        old.validate().unwrap();
+        assert!(old.check_live().is_err());
+    }
+
     pub(crate) fn reconciliation_operation_rows(
         request: &crate::wallet_store::pndr_send_store::SendRequestData,
     ) -> Vec<(Vec<u8>, Vec<u8>)> {
@@ -6211,7 +7118,11 @@ pub(crate) mod tests {
                 for key in ["start_unix", "action_deadline_unix", "deadline_unix"] {
                     wire[key] = (wire[key].as_u64().unwrap() + delta).into();
                 }
-                for key in ["started_monotonic_ns", "action_deadline_monotonic_ns", "deadline_monotonic_ns"] {
+                for key in [
+                    "started_monotonic_ns",
+                    "action_deadline_monotonic_ns",
+                    "deadline_monotonic_ns",
+                ] {
                     wire[key] = (wire[key].as_u64().unwrap() + delta * 1_000_000_000).into();
                 }
                 let clock = permit

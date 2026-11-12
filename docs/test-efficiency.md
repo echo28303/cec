@@ -646,3 +646,30 @@ nonconsumption. Keep normal current checks and the dispatched-without-outbox
 refusal before any financial continuation; the diagnostic grants no recovery
 permission. Reuse its unchanged results rather than launching a network to
 rediscover the same refusal.
+
+The separately approved original-Transfer continuation uses typed slot 11/r14,
+clock v8, and exactly 7200 seconds (6600 actions plus 600 cleanup). Its owner
+amendment and original preparation receipt are pinned independently. Preserve
+the historical clocks, 14-handover ceiling and 6144/6143 heights. Finish offline
+profile/configuration work before the first selected live service launch starts
+this one clock; live provider/public reconciliation belongs inside it.
+
+Recovery keeps the original Contact owner command, native command and distinct
+creation ID. Compare the immutable preparation digest with the original guarded
+receipt, while deriving the current head and ownership immediately before
+atomic one-use consumption. The serving actor answers the exact original query,
+receives typed recovery DATA through its private handle, then processes the same
+Continue. It first reuses an exact retained candidate with zero new proofs.
+Missing output after dispatch remains guarded for ordinary callers; partial or
+crossed retained results and consumed grants never authorize another proof.
+
+Completed selected-job results are retained in the existing encrypted auxiliary
+records before adoption checks or orderly cancellation. This inactive DATA uses
+the held writer lock and authenticated local identity/selector, changes no
+financial head, and grants no publication authority. Exact ticket and output
+bindings reject a late original result after another generation is selected.
+Stop prevents further handoff, drains available results, and gives unfinished
+workers only a bounded grace; unfinished work remains UNKNOWN. An unobserved
+hard crash is never proof of nonexecution. Later adoption/protection/publication
+still requires current authority, policies and unspent inputs; each seal exchange
+is clipped to the original absolute parent deadline.

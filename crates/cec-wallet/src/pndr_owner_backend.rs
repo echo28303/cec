@@ -29,11 +29,15 @@ use crate::{
         StatusPayload, SyncPhase, TypedRuntimeCommand,
     },
     wallet_store::pndr_workflow_store::{
-        OwnerProofRecoveryRequest, OwnerRecoveryPermit, WorkflowOperation,
+        ContactTransferRecoveryRequest, OwnerProofRecoveryRequest, OwnerRecoveryPermit,
+        WorkflowOperation,
     },
     wallet_v2::{
         WalletV2,
-        pndr_send::{PndrBegin, PndrProofIntent, PndrProofResult},
+        pndr_send::{
+            ContactProofResultTicket, ContactRetainedProof, PndrBegin, PndrProofIntent,
+            PndrProofResult,
+        },
     },
 };
 use cec_abci::incremental::VerifiedIncremental;
@@ -50,7 +54,10 @@ use std::{
     fs::OpenOptions,
     os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::PathBuf,
-    sync::Arc,
+    sync::{
+        Arc,
+        mpsc::{Receiver, SyncSender, sync_channel},
+    },
     time::{Duration, Instant},
 };
 use zeroize::Zeroize;
@@ -83,6 +90,104 @@ fn checked_proof_deadline(
         return Err(WalletError::RecoveryGuarded);
     }
     Ok(deadline)
+}
+
+fn seal_part_timeout(
+    timeout: Duration,
+    parent: Option<Instant>,
+    now: Instant,
+) -> std::result::Result<Duration, WorkerError> {
+    if timeout.is_zero() || timeout > Duration::from_secs(120) {
+        return Err(WorkerError::Failed);
+    }
+    match parent {
+        Some(end) => end
+            .checked_duration_since(now)
+            .filter(|left| !left.is_zero())
+            .map(|left| left.min(timeout))
+            .ok_or(WorkerError::Failed),
+        None => Ok(timeout),
+    }
+}
+
+fn selected_result_ticket(
+    inflight: Option<(JobTicket, Pool)>,
+    ticket: JobTicket,
+    pool: Pool,
+) -> std::result::Result<(), Apply> {
+    if inflight == Some((ticket, pool)) {
+        Ok(())
+    } else {
+        Err(Apply::StaleRetained)
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn late_original_result_cannot_cross_the_selected_backend_ticket() {
+    let original = JobTicket {
+        scope: TicketScope::Durable,
+        id: [7; 32],
+        generation: 1,
+    };
+    let selected = JobTicket {
+        generation: 2,
+        ..original
+    };
+    let inflight = Some((selected, Pool::Proof));
+    assert_eq!(
+        selected_result_ticket(inflight, selected, Pool::Proof),
+        Ok(())
+    );
+
+    // The shared entry guard runs before retention or adoption in both normal
+    // completion and Stop. These sentinels cover only that backend boundary;
+    // the encrypted result selector has its own persisted binding checks.
+    let candidate = [9; 32];
+    let mut current_candidate = candidate;
+    let mut authority_consumed = true;
+    let mut retained = false;
+    let mut applied = false;
+    let mut published = false;
+    let refused = selected_result_ticket(inflight, original, Pool::Proof).map(|()| {
+        retained = true;
+        applied = true;
+        published = true;
+        authority_consumed = false;
+        current_candidate = [8; 32];
+    });
+    assert_eq!(refused, Err(Apply::StaleRetained));
+    assert!(!retained && !applied && !published);
+    assert!(authority_consumed);
+    assert_eq!(current_candidate, candidate);
+    assert!(inflight == Some((selected, Pool::Proof)));
+}
+
+#[cfg(test)]
+#[test]
+fn seal_parts_keep_the_same_absolute_parent_and_refuse_at_cutoff() {
+    let start = Instant::now();
+    let parent = start + Duration::from_secs(5);
+    assert_eq!(
+        seal_part_timeout(Duration::from_secs(60), Some(parent), start),
+        Ok(Duration::from_secs(5))
+    );
+    assert_eq!(
+        seal_part_timeout(
+            Duration::from_secs(60),
+            Some(parent),
+            start + Duration::from_secs(4)
+        ),
+        Ok(Duration::from_secs(1))
+    );
+    assert_eq!(
+        seal_part_timeout(Duration::from_secs(60), Some(parent), parent),
+        Err(WorkerError::Failed)
+    );
+    assert_eq!(
+        seal_part_timeout(Duration::from_secs(60), None, parent),
+        Ok(Duration::from_secs(60))
+    );
 }
 
 #[cfg(test)]
@@ -344,6 +449,7 @@ pub(crate) enum OwnerNetworkJob {
     Seal {
         worker: Arc<PinnedSealWorker>,
         timeout: Duration,
+        deadline: Option<Instant>,
         parts: Vec<SealPart>,
     },
     Discover {
@@ -383,6 +489,10 @@ pub(crate) struct PndrOwnerBackend {
     staking_submit: Option<(Id, crate::dpos_owner::DposSubmitJob)>,
     inflight: Option<(JobTicket, Pool)>,
     owner_recovery: Option<OwnerRecoveryPermit>,
+    contact_recovery: Option<Receiver<ContactTransferRecoveryRequest>>,
+    queried_contact: Option<[u8; 16]>,
+    contact_result_owner: Option<Vec<u8>>,
+    contact_result_ticket: Option<(JobTicket, ContactProofResultTicket, Instant)>,
     pending_request: Option<[u8; 16]>,
     request_deferred: bool,
     request_work: Option<RequestWork>,
@@ -1447,6 +1557,10 @@ impl PndrOwnerBackend {
             staking_submit: None,
             inflight: None,
             owner_recovery: None,
+            contact_recovery: None,
+            queried_contact: None,
+            contact_result_owner: None,
+            contact_result_ticket: None,
             pending_request: None,
             request_deferred: false,
             request_work: None,
@@ -1460,6 +1574,109 @@ impl PndrOwnerBackend {
             control_jobs: ControlJobs::default(),
             snapshot_jobs: SnapshotJobs::default(),
         })
+    }
+    /// The new Contact disposition is unconsumed DATA until an exact Continue
+    /// follows the owner's successful original Query on the running actor.
+    pub(crate) fn contact_recovery_channel(
+        &mut self,
+    ) -> Result<SyncSender<ContactTransferRecoveryRequest>> {
+        if self.contact_recovery.is_some() {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        let (sender, receiver) = sync_channel(1);
+        self.contact_recovery = Some(receiver);
+        Ok(sender)
+    }
+    fn consume_contact_transfer_recovery(
+        &mut self,
+        request: ContactTransferRecoveryRequest,
+        operation: &WorkflowOperation,
+        now: u64,
+    ) -> Result<()> {
+        let deadline = self
+            .config
+            .observation_deadline
+            .ok_or(WalletError::RecoveryGuarded)?;
+        let remaining = deadline
+            .checked_duration_since(Instant::now())
+            .ok_or(WalletError::RecoveryGuarded)?;
+        if remaining.is_zero()
+            || remaining > Duration::from_secs(7200)
+            || self.policy.paused
+            || self.pending.is_some()
+            || self.inflight.is_some()
+            || self.owner_recovery.is_some()
+            || self.staking_busy()
+            || self.pending_request.is_some()
+            || self.request_work.is_some()
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        if !request.matches(operation)? {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        // A late result is DATA, not permission to rebuild. Prefer the exact
+        // retained candidate and re-run its current adoption checks; partial or
+        // crossed records remain UNKNOWN and cannot consume a new proof grant.
+        match self
+            .wallet
+            .pndr_retained_contact_proof(operation, &request.owner_amendment)?
+        {
+            ContactRetainedProof::Complete(result) => {
+                self.contact.revalidate_current_policy(
+                    &mut self.wallet,
+                    &self.view,
+                    operation.payment_quote()?,
+                    now,
+                )?;
+                self.wallet.refresh_view(&mut self.view)?;
+                self.wallet.pndr_commit_signed_until(
+                    &mut self.view,
+                    &self.config.crypto,
+                    result,
+                    deadline,
+                )?;
+                return Ok(());
+            }
+            ContactRetainedProof::Incomplete => return Err(WalletError::RecoveryGuarded),
+            ContactRetainedProof::Absent => (),
+        }
+        // This method owns the already-open actor writer. Recheck current
+        // original inputs and derive the exact selected head after policy
+        // updates; no offline binding or second wallet open can substitute.
+        let grant =
+            self.wallet
+                .pndr_prepare_contact_recovery(&mut self.view, operation, &request, now)?;
+        checked_proof_deadline(deadline, None, Instant::now())?;
+        let permit = self.wallet.store.pndr_consume_contact_recovery(grant)?;
+        if !permit.is_contact_transfer() || !permit.matches(operation) {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        self.wallet.refresh_view(&mut self.view)?;
+        checked_proof_deadline(deadline, None, Instant::now())?;
+        self.contact_result_owner = Some(request.owner_amendment);
+        self.owner_recovery = Some(permit);
+        Ok(())
+    }
+    fn retain_selected_contact_result(
+        &mut self,
+        ticket: JobTicket,
+        result: &PndrProofResult,
+    ) -> Result<bool> {
+        let Some((selected, retained, _)) = &self.contact_result_ticket else {
+            return Ok(false);
+        };
+        if *selected != ticket
+            || self.inflight != Some((ticket, Pool::Proof))
+            || self.pending.as_ref().is_none_or(|pending| {
+                pending.phase != Phase::ProofFlight || pending.operation.native_command != ticket.id
+            })
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        self.wallet
+            .pndr_retain_contact_proof_result(retained, result)?;
+        Ok(true)
     }
     /// Only explicit fixture startup supplies this reviewed owner disposition.
     /// Consumption does not queue work; the same authenticated Continue is still
@@ -2447,6 +2664,14 @@ impl PndrOwnerBackend {
         Ok(secrets)
     }
     fn commands(&mut self, command: TypedRuntimeCommand) -> Result<RuntimeResponse> {
+        if !matches!(
+            &command,
+            TypedRuntimeCommand::ContactPayment {
+                operation: Command::Query { .. } | Command::Continue { .. }
+            } | TypedRuntimeCommand::CommandStatus { .. }
+        ) {
+            self.queried_contact = None;
+        }
         if matches!(
             &command,
             TypedRuntimeCommand::SnapshotPreview { .. }
@@ -2929,6 +3154,16 @@ impl PndrOwnerBackend {
                         if operation.swap().is_some() {
                             return Err(WalletError::Request);
                         }
+                        if let Some(request) = self
+                            .contact_recovery
+                            .as_ref()
+                            .and_then(|rx| rx.try_recv().ok())
+                        {
+                            if self.queried_contact.take() != Some(operation.command) {
+                                return Err(WalletError::RecoveryGuarded);
+                            }
+                            self.consume_contact_transfer_recovery(request, &operation, now)?;
+                        }
                         let status = self.queue_accepted_operation(&operation)?;
                         let item = self.activity(&operation)?;
                         self.response(
@@ -2938,17 +3173,20 @@ impl PndrOwnerBackend {
                         )
                     }
                     Command::Query { command_id } => {
+                        self.queried_contact = None;
                         if let Some(operation) = self
                             .wallet
                             .store
                             .pndr_workflow_operation(&local(&command_id)?)?
                         {
                             let item = self.activity(&operation)?;
-                            self.response(
+                            let response = self.response(
                                 ResponseStatus::Observed,
                                 Response::Operation { operation: item },
                                 Some(command_id),
-                            )
+                            )?;
+                            self.queried_contact = Some(operation.command);
+                            Ok(response)
                         } else {
                             let request = self
                                 .config
@@ -5953,12 +6191,22 @@ impl Backend for PndrOwnerBackend {
                         )?
                     } else {
                         proof_stage("BEGIN_CONFIRMED", || {
-                            self.contact.begin_confirmed(
-                                &mut self.wallet,
-                                &mut self.view,
-                                &pending.operation,
-                                now,
-                            )
+                            if let Some(permit) = owner_recovery.take() {
+                                self.contact.resume_owner_authorized_contact(
+                                    &mut self.wallet,
+                                    &mut self.view,
+                                    &pending.operation,
+                                    now,
+                                    permit,
+                                )
+                            } else {
+                                self.contact.begin_confirmed(
+                                    &mut self.wallet,
+                                    &mut self.view,
+                                    &pending.operation,
+                                    now,
+                                )
+                            }
                         })?
                     };
                     match begun {
@@ -6114,6 +6362,19 @@ impl Backend for PndrOwnerBackend {
                         self.defer_pending(&error);
                         return Ok(None);
                     }
+                    if let Some(owner) = self.contact_result_owner.as_ref() {
+                        let retained = self
+                            .wallet
+                            .pndr_select_contact_result_ticket(&operation, owner, &intent, ticket)
+                            .map_err(|error| {
+                                terminal_backend_error("proof_result_ticket", &error)
+                            })?;
+                        self.contact_result_ticket = Some((ticket, retained, deadline));
+                        self.contact_result_owner = None;
+                        checked_proof_deadline(deadline, None, Instant::now()).map_err(
+                            |error| terminal_backend_error("proof_handoff_deadline", &error),
+                        )?;
+                    }
                     Ok(Some(WorkJob::Proof {
                         ticket,
                         job: OwnerProofJob::Payment {
@@ -6239,15 +6500,30 @@ impl Backend for PndrOwnerBackend {
                 return Ok(None);
             }
             let id = pending.operation.native_command;
+            let deadline = match (
+                self.config.observation_deadline,
+                cec_abci::pndr_transport::current_request_deadline(),
+            ) {
+                (Some(owner), Some(parent)) => Some(owner.min(parent)),
+                (owner, parent) => owner.or(parent),
+            };
             match self.seal_parts(&id) {
                 Ok(parts) => {
                     let ticket = self.ticket(id, pool).map_err(|_| ActorError::Backend)?;
+                    if seal_part_timeout(self.config.seal_timeout, deadline, Instant::now())
+                        .is_err()
+                    {
+                        self.inflight = None;
+                        self.defer_pending(&WalletError::RecoveryGuarded);
+                        return Ok(None);
+                    }
                     self.pending.as_mut().ok_or(ActorError::Backend)?.phase = Phase::SealFlight;
                     Ok(Some(WorkJob::Network {
                         ticket,
                         job: OwnerNetworkJob::Seal {
                             worker: self.config.seal_worker.clone(),
                             timeout: self.config.seal_timeout,
+                            deadline,
                             parts,
                         },
                     }))
@@ -6376,10 +6652,16 @@ impl Backend for PndrOwnerBackend {
             OwnerNetworkJob::Seal {
                 worker,
                 timeout,
+                deadline,
                 parts,
             } => {
+                // Thread-local parent scopes do not cross worker handoff. Own
+                // the captured absolute parent on the actual worker thread;
+                // both plain and escrow exchanges share its final spawn gate.
+                let _parent = deadline.map(cec_abci::pndr_transport::request_deadline_scope);
                 let mut frames = Vec::with_capacity(parts.len());
                 for part in parts {
+                    let timeout = seal_part_timeout(timeout, deadline, Instant::now())?;
                     if let Some(escrow) = &part.escrow {
                         let package =
                             cec_crypto::pndr_escrow::ParticipantPackage::decode(&part.payload)
@@ -6481,8 +6763,29 @@ impl Backend for PndrOwnerBackend {
             WorkerResult::Proof(_) => Pool::Proof,
             WorkerResult::Network(_) => Pool::Network,
         };
-        if self.inflight != Some((ticket, expected_pool)) {
-            return Ok(Apply::StaleRetained);
+        if let Err(refused) = selected_result_ticket(self.inflight, ticket, expected_pool) {
+            return Ok(refused);
+        }
+        let contact_deadline =
+            if let WorkerResult::Proof(Ok(OwnerProofResult::Payment(proof))) = &result {
+                if self
+                    .retain_selected_contact_result(ticket, proof)
+                    .map_err(|error| terminal_backend_error("proof_result_retention", &error))?
+                {
+                    self.contact_result_ticket
+                        .as_ref()
+                        .map(|(_, _, deadline)| *deadline)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+        if contact_deadline.is_some() {
+            // The completed immutable bytes now survive independently. This
+            // RAM ticket must not apply to a later operation in the same actor.
+            self.contact_result_ticket = None;
+            self.contact_result_owner = None;
         }
         self.inflight = None;
         if matches!(
@@ -6606,14 +6909,31 @@ impl Backend for PndrOwnerBackend {
                     .ok_or(ActorError::Backend)?
                     .operation
                     .clone();
+                if contact_deadline.is_some_and(|deadline| Instant::now() >= deadline)
+                    || self
+                        .config
+                        .observation_deadline
+                        .is_some_and(|deadline| Instant::now() >= deadline)
+                {
+                    self.defer_pending(&WalletError::RecoveryGuarded);
+                    return Ok(Apply::DeferredRetained);
+                }
                 if let Err(error) = self.monitor_operation_deadline(&operation) {
                     self.defer_pending(&error);
                     return Ok(Apply::DeferredRetained);
                 }
-                match self
-                    .wallet
-                    .pndr_commit_signed(&mut self.view, &self.config.crypto, result)
-                {
+                let committed = if let Some(deadline) = contact_deadline {
+                    self.wallet.pndr_commit_signed_until(
+                        &mut self.view,
+                        &self.config.crypto,
+                        result,
+                        deadline,
+                    )
+                } else {
+                    self.wallet
+                        .pndr_commit_signed(&mut self.view, &self.config.crypto, result)
+                };
+                match committed {
                     Ok(_) => {
                         self.pending.as_mut().ok_or(ActorError::Backend)?.phase = Phase::SealReady;
                         Ok(())
@@ -6797,6 +7117,30 @@ impl Backend for PndrOwnerBackend {
             }
         }
     }
+    fn retain_stopped_result(
+        &mut self,
+        ticket: JobTicket,
+        result: WorkerResult<Self::ProofResult, Self::NetworkResult>,
+    ) -> std::result::Result<Apply, ActorError> {
+        if let Err(refused) = selected_result_ticket(self.inflight, ticket, Pool::Proof) {
+            return Ok(refused);
+        }
+        match result {
+            WorkerResult::Proof(Ok(OwnerProofResult::Payment(result))) => {
+                if self
+                    .retain_selected_contact_result(ticket, &result)
+                    .map_err(|error| {
+                        terminal_backend_error("stop_proof_result_retention", &error)
+                    })?
+                {
+                    Ok(Apply::DeferredRetained)
+                } else {
+                    Ok(Apply::StaleRetained)
+                }
+            }
+            _ => Ok(Apply::DeferredRetained),
+        }
+    }
     fn defer(
         &mut self,
         ticket: JobTicket,
@@ -6844,6 +7188,10 @@ impl Backend for PndrOwnerBackend {
         // actor. Stop invalidates tickets, preserving all durable locks/bytes.
         if reason == DeferReason::Stopping {
             self.owner_recovery = None;
+            self.contact_recovery = None;
+            self.contact_result_ticket = None;
+            self.contact_result_owner = None;
+            self.queried_contact = None;
             self.inflight = None;
             #[cfg(feature = "pndr-local-network-candidate")]
             {
