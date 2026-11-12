@@ -596,14 +596,12 @@ impl State {
     }
     pub fn root(&self) -> Result<FieldBytes> {
         // The authenticated initial state has no adopted private claims. NAM's
-        // membership-tree constructor requires at least one leaf; derive its
-        // canonical empty root without inventing a claim or consuming a slot.
+        // membership-tree constructor requires at least one leaf. Reuse the
+        // common tree's immutable empty root instead of hashing all 32 levels
+        // again at each validation; this neither adopts a claim nor uses a slot.
         if self.commitments.is_empty() {
-            let mut empty = FieldBytes::new([0; 32]).map_err(|_| Reject::State)?.field();
-            for level in 0..cec_nam::note::DEPTH {
-                empty = cec_nam::note::tree_hash(level, empty, empty);
-            }
-            return Ok(FieldBytes::from_field(empty));
+            return FieldBytes::new(cec_crypto::CommitmentTree::default().root().to_bytes())
+                .map_err(|_| Reject::State);
         }
         cec_nam::proof::NoteTree::new(&self.commitments)
             .map(|t| t.root())

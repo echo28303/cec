@@ -10,6 +10,8 @@ pub const SCHEMA: &str = "cec-swaps-s08-operational-extension-permit-v1";
 pub const CLOCK_SCHEMA: &str = "cec-swaps-s08-operational-extension-clock-v2";
 pub const CLOCK_LEASE_SCHEMA: &str = "cec-swaps-s08-operational-extension-clock-v3";
 pub const CLOCK_RUN3_SCHEMA: &str = "cec-swaps-s08-operational-extension-clock-v4";
+pub const CLOCK_RUN4_SCHEMA: &str = "cec-swaps-s08-operational-extension-clock-v5";
+pub const RUN4_PREDECESSOR_CLOCK_SHA256: &str = RUN3_PREDECESSOR_CLOCK_SHA256;
 pub const EFFECT_CLOCK_SCHEMA: &str = CLOCK_LEASE_SCHEMA;
 pub const RUN3_PREDECESSOR_CLOCK_SHA256: &str =
     "7f6f237e6e23384d04ef270776868083f6e2d365e985ce10a8f9febbc1f4e6e6";
@@ -417,7 +419,8 @@ impl VerifiedOperationalExtension {
     ) -> Result<Option<OperationalEffectLeaseBinding>> {
         let v = cj::parse_unique(raw, MAX_PERMIT_BYTES)?;
         let run3 = v["schema"] == CLOCK_RUN3_SCHEMA;
-        let effect = v["schema"] == CLOCK_LEASE_SCHEMA || run3;
+        let run4 = v["schema"] == CLOCK_RUN4_SCHEMA;
+        let effect = v["schema"] == CLOCK_LEASE_SCHEMA || run3 || run4;
         let mut fields = vec![
             "schema",
             "root",
@@ -471,9 +474,9 @@ impl VerifiedOperationalExtension {
         if !effect {
             return Ok(None);
         }
-        let (ordinal, height, block, state) = if run3 {
+        let (ordinal, height, block, state) = if run3 || run4 {
             (
-                3,
+                if run4 { 4 } else { 3 },
                 RUN3_CHECKPOINT_HEIGHT,
                 RUN3_CHECKPOINT_BLOCK_HEX,
                 RUN3_CHECKPOINT_STATE_HEX,
@@ -535,6 +538,25 @@ pub struct VerifiedOperationalClock {
     permit: Id,
     effect_lease: Option<OperationalEffectLeaseBinding>,
 }
+fn installed_effect_predecessor_matches(
+    binding: OperationalEffectLeaseBinding,
+    previous_binding: Option<OperationalEffectLeaseBinding>,
+    previous_clock_sha256: Id,
+) -> bool {
+    match (binding.run_ordinal, previous_binding) {
+        (2, None) => true,
+        (3, Some(previous)) => {
+            previous.run_ordinal == 2
+                && previous.master_authorization_sha256 == binding.master_authorization_sha256
+        }
+        (4, Some(previous)) => {
+            previous.run_ordinal == 2
+                && previous.master_authorization_sha256 == binding.master_authorization_sha256
+                && hex::encode(previous_clock_sha256) == RUN4_PREDECESSOR_CLOCK_SHA256
+        }
+        _ => false,
+    }
+}
 impl VerifiedOperationalClock {
     pub fn check_live(&self, permit: &VerifiedOperationalExtension) -> Result<()> {
         if self.permit != permit.identity {
@@ -554,15 +576,10 @@ impl VerifiedOperationalClock {
     /// No temporal check of the retained predecessor is made here.
     pub fn check_successor_of(&self, prior: &Self) -> Result<()> {
         let binding = self.effect_lease.ok_or(Error::InvalidAuthorization)?;
-        // Exactly two reviewed renewals, not an open-ended ordinal chain.
-        let allowed = match (binding.run_ordinal, prior.effect_lease) {
-            (2, None) => true,
-            (3, Some(previous)) => {
-                previous.run_ordinal == 2
-                    && previous.master_authorization_sha256 == binding.master_authorization_sha256
-            }
-            _ => false,
-        };
+        // Exact reviewed installed-lease transitions, never an ordinal loop.
+        // Run 3 consumed its allowance without installing a native lease.
+        let allowed =
+            installed_effect_predecessor_matches(binding, prior.effect_lease, prior.clock_sha256());
         if !allowed
             || self.permit != prior.permit
             || binding.predecessor_clock_sha256 != prior.clock_sha256()
@@ -694,7 +711,7 @@ impl VerifiedOperationalTailParticipant {
 }
 
 pub const READER_ADOPTION_SCHEMA: &str = "cec-swaps-s08-operational-reader-adoption-v1";
-pub const READER_ADOPTION_FILE: &str = "s08-operational-extension-reader-adoption-r6.json";
+pub const READER_ADOPTION_FILE: &str = "s08-operational-extension-reader-adoption-r7.json";
 pub const READER_ADOPTION_SCOPE: &str = "READER_IMPLEMENTATION_ONLY_FOR_APPROVED_EXTENSION";
 pub const READER_ADOPTION_BASIS: &str =
     "EXISTING_STANDING_COMPLETION_GRANT_AND_APPROVED_OPERATIONAL_EXTENSION";
@@ -809,7 +826,7 @@ impl VerifiedReaderAdoption {
     pub fn check_current(&self) -> Result<()> {
         use std::path::Path;
         let root = Path::new(RUN_ROOT);
-        let selection_path = root.join("s08-operational-extension-selection-r6.json");
+        let selection_path = root.join("s08-operational-extension-selection-r7.json");
         let permit_path = root.join("s08-operational-extension-permit.json");
         if std::env::var_os("CEC_SWAPS_S08_OPERATIONAL_EXTENSION_SELECTION").as_deref()
             != Some(selection_path.as_os_str())
@@ -847,7 +864,7 @@ impl VerifiedReaderAdoption {
         let roles = cj::parse_unique(
             &reader_pin(
                 &selection["roles"],
-                &root.join("s08-operational-extension-roles-r6.json"),
+                &root.join("s08-operational-extension-roles-r7.json"),
                 1 << 20,
             )?,
             1 << 20,
@@ -1170,6 +1187,67 @@ mod tests {
         assert_eq!(run3.effect_lease().unwrap().run_ordinal, 3);
         assert!(run3.check_successor_of(&old).is_err());
         assert!(run3.check_successor_of(&run3).is_err());
+        // The fourth allowance succeeds the actually installed fixed R5 lease;
+        // the uninstalled third allowance is not substituted as native history.
+        let fourth_selection = [47; 32];
+        let mut fourth = third.clone();
+        fourth["schema"] = CLOCK_RUN4_SCHEMA.into();
+        fourth["selection_sha256"] = hex::encode(fourth_selection).into();
+        fourth["run_ordinal"] = 4.into();
+        fourth["predecessor_clock_sha256"] = RUN4_PREDECESSOR_CLOCK_SHA256.into();
+        let run4 = permit
+            .verify_live_clock(&cj::encode(&fourth).unwrap(), fourth_selection)
+            .unwrap();
+        let binding4 = run4.effect_lease().unwrap();
+        assert!(installed_effect_predecessor_matches(
+            binding4,
+            expired.effect_lease(),
+            id(RUN4_PREDECESSOR_CLOCK_SHA256).unwrap()
+        ));
+        assert!(!installed_effect_predecessor_matches(
+            binding4,
+            expired.effect_lease(),
+            expired.clock_sha256()
+        ));
+        assert!(!installed_effect_predecessor_matches(
+            binding4,
+            run3.effect_lease(),
+            id(RUN4_PREDECESSOR_CLOCK_SHA256).unwrap()
+        ));
+        assert!(run4.check_successor_of(&run3).is_err());
+        assert!(run4.check_successor_of(&expired).is_err()); // synthetic second clock is not retained R5
+        for (key, value) in [
+            ("schema", serde_json::json!(CLOCK_RUN3_SCHEMA)),
+            ("run_ordinal", serde_json::json!(5)),
+            (
+                "master_authorization_sha256",
+                serde_json::json!(hex::encode([0; 32])),
+            ),
+            (
+                "checkpoint_height",
+                serde_json::json!(EFFECT_CHECKPOINT_HEIGHT),
+            ),
+        ] {
+            let mut wrong = fourth.clone();
+            wrong[key] = value;
+            assert!(
+                permit
+                    .verify_clock_binding(&cj::encode(&wrong).unwrap(), fourth_selection)
+                    .is_err(),
+                "{key}"
+            );
+        }
+        fourth["started_monotonic_ns"] = 4.into();
+        fourth["action_deadline_monotonic_ns"] = 10_200_000_000_004u64.into();
+        fourth["deadline_monotonic_ns"] = 10_800_000_000_004u64.into();
+        fourth["start_unix"] = (unix - 10801).into();
+        fourth["action_deadline_unix"] = (unix - 601).into();
+        fourth["deadline_unix"] = (unix - 1).into();
+        let expired4 = permit
+            .verify_clock_binding(&cj::encode(&fourth).unwrap(), fourth_selection)
+            .unwrap();
+        assert_eq!(expired4.effect_lease().unwrap().run_ordinal, 4);
+        assert!(expired4.check_live(&permit).is_err());
         for (key, value) in [
             ("schema", serde_json::json!(CLOCK_LEASE_SCHEMA)),
             ("run_ordinal", serde_json::json!(4)),

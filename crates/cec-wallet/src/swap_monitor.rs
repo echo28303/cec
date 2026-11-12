@@ -351,6 +351,9 @@ pub(crate) struct MonitorData {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub operational_effect_lease_run3:
         Option<crate::wallet_store::pndr_workflow_store::OperationalEffectLease>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operational_effect_lease_run4:
+        Option<crate::wallet_store::pndr_workflow_store::OperationalEffectLease>,
     pub mode: Mode,
     pub ticks: u32,
     pub next_due_unix: u64,
@@ -383,6 +386,7 @@ impl MonitorData {
             operational_completion: None,
             operational_effect_lease: None,
             operational_effect_lease_run3: None,
+            operational_effect_lease_run4: None,
             mode: Mode::Enabled,
             ticks: 0,
             last_check_unix: None,
@@ -473,12 +477,31 @@ impl MonitorData {
             )?;
         }
         if let Some(lease) = &self.operational_effect_lease_run3 {
+            if lease.run_ordinal != 3 {
+                return Err(WalletError::History);
+            }
             lease.check_previous(
                 self.operational_completion
                     .as_ref()
                     .ok_or(WalletError::History)?,
                 self.operational_effect_lease.as_ref(),
             )?;
+        }
+        if let Some(lease) = &self.operational_effect_lease_run4 {
+            if lease.run_ordinal != 4 {
+                return Err(WalletError::History);
+            }
+            lease.check_previous(
+                self.operational_completion
+                    .as_ref()
+                    .ok_or(WalletError::History)?,
+                self.operational_effect_lease.as_ref(),
+            )?;
+        }
+        if self.operational_effect_lease_run4.is_some()
+            && self.operational_effect_lease_run3.is_some()
+        {
+            return Err(WalletError::History);
         }
         let bounds = self.action_bounds();
         // A time-only overlay preserves the actual prior recovery progress;
@@ -488,8 +511,9 @@ impl MonitorData {
             .and(self.operational_completion.as_ref())
             .map(|row| &row.completion);
         let prior_lease = self
-            .operational_effect_lease_run3
+            .operational_effect_lease_run4
             .as_ref()
+            .or(self.operational_effect_lease_run3.as_ref())
             .and(self.operational_effect_lease.as_ref())
             .map(|row| &row.completion);
         let prior_recovery = self
@@ -554,6 +578,7 @@ impl MonitorData {
             && self.operational_completion == other.operational_completion
             && self.operational_effect_lease == other.operational_effect_lease
             && self.operational_effect_lease_run3 == other.operational_effect_lease_run3
+            && self.operational_effect_lease_run4 == other.operational_effect_lease_run4
     }
     pub(crate) fn check_original_operation(
         &self,
@@ -591,8 +616,9 @@ impl MonitorData {
     pub(crate) fn effect_lease(
         &self,
     ) -> Option<&crate::wallet_store::pndr_workflow_store::OperationalEffectLease> {
-        self.operational_effect_lease_run3
+        self.operational_effect_lease_run4
             .as_ref()
+            .or(self.operational_effect_lease_run3.as_ref())
             .or(self.operational_effect_lease.as_ref())
     }
     pub(crate) fn action_bounds(&self) -> &Bounds {
@@ -740,6 +766,13 @@ mod tests {
     #[test]
     fn restart_keeps_exact_command_and_due_budget() {
         let mut row = MonitorData::new(policy(), [19; 32]).unwrap();
+        assert!(
+            !serde_json::to_value(&row)
+                .unwrap()
+                .as_object()
+                .unwrap()
+                .contains_key("operational_effect_lease_run4")
+        );
         row.begin_tick(100, 40).unwrap();
         row.issued = true;
         let restored: MonitorData =

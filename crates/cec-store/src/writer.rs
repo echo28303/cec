@@ -810,6 +810,7 @@ fn operational_effect_lease_key(
     {
         2 => Ok(b"swaps-s08-operational-effect-lease-2"),
         3 => Ok(b"swaps-s08-operational-effect-lease-3"),
+        4 => Ok(b"swaps-s08-operational-effect-lease-4"),
         _ => Err(StoreError::Integrity),
     }
 }
@@ -4467,6 +4468,38 @@ mod operational_effect_lease_tests {
             operational_effect_lease_key(&run3).unwrap()
         );
 
+        let selection4 = [47; 32];
+        let mut fourth = third.clone();
+        fourth["schema"] = ext::CLOCK_RUN4_SCHEMA.into();
+        fourth["selection_sha256"] = hex::encode(selection4).into();
+        fourth["run_ordinal"] = 4.into();
+        fourth["predecessor_clock_sha256"] = ext::RUN4_PREDECESSOR_CLOCK_SHA256.into();
+        let raw4 = cj::encode(&fourth).unwrap();
+        let run4 = permit.verify_clock_binding(&raw4, selection4).unwrap();
+        assert_eq!(
+            operational_effect_lease_key(&run4).unwrap(),
+            b"swaps-s08-operational-effect-lease-4"
+        );
+        assert_ne!(
+            operational_effect_lease_key(&next).unwrap(),
+            operational_effect_lease_key(&run4).unwrap()
+        );
+        assert_ne!(
+            operational_effect_lease_key(&run3).unwrap(),
+            operational_effect_lease_key(&run4).unwrap()
+        );
+        assert!(run4.check_live(&permit).is_err());
+        // The actual R5 installed hash is mandatory. These synthetic second
+        // and third clocks cannot stand in for that native predecessor.
+        assert!(
+            checked_operational_effect_lease(&permit, &next, &raw4, selection4, checkpoint3)
+                .is_err()
+        );
+        assert!(
+            checked_operational_effect_lease(&permit, &run3, &raw4, selection4, checkpoint3)
+                .is_err()
+        );
+
         let mut random = [0; 16];
         rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut random);
         let root = std::env::temp_dir().join(format!(
@@ -4541,13 +4574,26 @@ mod operational_effect_lease_tests {
                 ),
             ],
         );
+        // Persist the verified fourth-clock DATA in its distinct namespace.
+        // This is not a fourth native transition from the synthetic Run3 row.
+        let prefix3 = fs::read(&guard_path).unwrap();
+        persist(
+            &mut store,
+            &mut guard,
+            vec![Record::new(
+                "meta",
+                operational_effect_lease_key(&run4).unwrap(),
+                raw4.clone(),
+            )],
+        );
+        assert!(fs::read(&guard_path).unwrap().starts_with(&prefix3));
         let current_hash = guard.committed_hash;
         assert!(fs::read(&guard_path).unwrap().starts_with(&prefix2));
         assert!(prefix2.starts_with(&prefix));
         drop(guard);
         drop(store);
         let (guard, ()) = Guard::open_checked(&guard_path, |g| {
-            if g.public_key != public || g.committed_seq != 3 || g.committed_hash != current_hash {
+            if g.public_key != public || g.committed_seq != 4 || g.committed_hash != current_hash {
                 return Err(StoreError::Integrity);
             }
             Ok(())
@@ -4555,7 +4601,7 @@ mod operational_effect_lease_tests {
         .unwrap();
         let store = Store::open_existing(&root.join("database")).unwrap();
         assert!(batch_event(&guard.batches[1]).unwrap() == event);
-        assert!(batch_event(guard.batches.last().unwrap()).unwrap() == event3);
+        assert!(batch_event(&guard.batches[2]).unwrap() == event3);
         assert_eq!(store.get("meta", b"base-clock").unwrap().unwrap(), old_raw);
         assert_eq!(
             store.get("meta", b"ledger").unwrap().unwrap(),
@@ -4590,6 +4636,19 @@ mod operational_effect_lease_tests {
             run3
         );
         assert!(run3.check_live(&permit).is_err());
+        let retained4 = store
+            .get("meta", operational_effect_lease_key(&run4).unwrap())
+            .unwrap()
+            .unwrap();
+        assert_eq!(retained4, raw4);
+        assert_eq!(
+            permit.verify_clock_binding(&retained4, selection4).unwrap(),
+            run4
+        );
+        assert!(
+            checked_operational_effect_lease(&permit, &next, &retained4, selection4, checkpoint3)
+                .is_err()
+        );
         drop(store);
         drop(guard);
         drop(identity);

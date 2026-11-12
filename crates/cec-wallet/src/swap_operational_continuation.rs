@@ -9,10 +9,10 @@ use cec_core::pndr_swaps_s08_extension::{
     DECISION_SHA256, RUN_ROOT, VerifiedOperationalClock, VerifiedOperationalExtension,
 };
 
-pub(super) const LEASE_PIN: &str = "swap-s08-operational-effect-lease-r6.json";
-const LEASE_QUERY: &str = "s08-operational-extension-query-r6.json";
-const LEASE_SELECTION: &str = "s08-operational-extension-selection-r6.json";
-const LEASE_CLOCK: &str = "s08-operational-extension-started-r6.json";
+pub(super) const LEASE_PIN: &str = "swap-s08-operational-effect-lease-r7.json";
+const LEASE_QUERY: &str = "s08-operational-extension-query-r7.json";
+const LEASE_SELECTION: &str = "s08-operational-extension-selection-r7.json";
+const LEASE_CLOCK: &str = "s08-operational-extension-started-r7.json";
 const PRIOR_SELECTION: &str = "s08-operational-extension-selection-r5.json";
 const PRIOR_CLOCK: &str = "s08-operational-extension-started-r5.json";
 pub(super) const PIN: &str = "swap-s08-operational-extension.json";
@@ -51,7 +51,7 @@ impl SelectedOperationalRuntime {
     }
     pub(crate) fn roles_path(&self) -> PathBuf {
         Path::new(RUN_ROOT).join(if self.is_effect_lease() {
-            "s08-operational-extension-roles-r6.json"
+            "s08-operational-extension-roles-r7.json"
         } else {
             "s08-operational-extension-roles-r4.json"
         })
@@ -141,7 +141,7 @@ fn load_operational_runtime_files(
         )?;
     }
     let roles_file = match selection_file {
-        LEASE_SELECTION => "s08-operational-extension-roles-r6.json",
+        LEASE_SELECTION => "s08-operational-extension-roles-r7.json",
         PRIOR_SELECTION => "s08-operational-extension-roles-r5.json",
         SELECTION => "s08-operational-extension-roles-r4.json",
         _ => return Err(WalletError::RecoveryGuarded),
@@ -424,7 +424,7 @@ impl OperationalS08 {
                     && next.selection_sha256 == lease.execution_selection.sha256_hex
                     && next.base_pin_sha256.as_deref() == Some(self.base_pin.sha256_hex.as_str())
                     && next.base_query_sha256.as_deref() == Some(s.query.sha256_hex.as_str())
-                    && next.run_ordinal == Some(3)
+                    && next.run_ordinal == Some(4)
                     && next.master_authorization_sha256.as_deref()
                         == Some("6238f3002190fa2006536d3a7564e21f0b50c131b7ea62a70ab1eff5fc9d2da9"),
             )?;
@@ -538,11 +538,11 @@ impl OperationalS08 {
                 && approval.fee == 1
                 && approval.trade == claim.trade,
         )?;
-        let (row, previous, run3) = wallet
+        let (row, previous, run3, run4) = wallet
             .store
             .pndr_swap_operational_effect_data(&claim.native_command)?;
         let row = row.ok_or(WalletError::RecoveryGuarded)?;
-        let lease = run3.as_ref().or(previous.as_ref());
+        let lease = run4.as_ref().or(run3.as_ref()).or(previous.as_ref());
         let grant = lease.map_or(&row.completion, |lease| &lease.completion);
         wallet
             .store

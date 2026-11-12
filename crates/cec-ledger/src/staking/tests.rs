@@ -2688,6 +2688,16 @@ fn swaps_s08_fast_epoch_snapshot_and_retained_state() {
     let mut config = f.state.config;
     config.local_profile = cec_core::pndr_s28_capacity::SwapsS08Local::identity();
     let mut swaps = State::initialize(&f.state.genesis, &f.trust, config).unwrap();
+    // The shared empty-tree root must retain the staking codec's exact relation.
+    let mut empty = FieldBytes::new([0; 32]).unwrap().field();
+    for level in 0..cec_nam::note::DEPTH {
+        empty = cec_nam::note::tree_hash(level, empty, empty);
+    }
+    assert!(swaps.commitments().is_empty());
+    assert_eq!(
+        swaps.root().unwrap().bytes(),
+        FieldBytes::from_field(empty).bytes()
+    );
     assert_eq!(swaps.config().epoch_blocks(), 5);
     assert!(swaps.is_snapshot(5));
     assert!(swaps.is_snapshot(10));

@@ -17,36 +17,7 @@ journey=importlib.util.module_from_spec(spec)
 spec.loader.exec_module(journey)
 
 class S08ControllerTests(unittest.TestCase):
-    def test_operational_execution_retry_keeps_clock_and_consumes_only_once(self):
-        with tempfile.TemporaryDirectory() as directory:
-            root=Path(directory)
-            clock=dict(started_monotonic_ns=100,action_deadline_monotonic_ns=200,deadline_monotonic_ns=300)
-            for name,value in ((journey.OPERATIONAL_CLOCK,clock),(journey.OPERATIONAL_SELECTION,{'old':'selection'}),
-                               (journey.OPERATIONAL_EXECUTION_ADOPTION,{'corrected':'execution'})):
-                (root/name).write_bytes(journey.base.encoded(value))
-            before=(root/journey.OPERATIONAL_CLOCK).read_bytes()
-            with mock.patch.object(journey,'ROOT',root),mock.patch.object(journey,'operational_execution_adoption',return_value={'checked':True}),\
-                 mock.patch.object(journey,'validate_operational_clock',return_value=(300,200)) as live,\
-                 mock.patch.object(journey,'operational_execution_stopped',return_value={'native_records':344}),\
-                 mock.patch.object(journey,'start_operational_clock',side_effect=AssertionError('must not reset clock')):
-                actual,stopped=journey.start_operational_execution_retry()
-                self.assertEqual(actual,clock);self.assertEqual(stopped,{'native_records':344})
-                live.assert_called_once_with(clock)
-                used=journey.read(root/journey.OPERATIONAL_EXECUTION_USED)
-                self.assertEqual(used['original_started_monotonic_ns'],100)
-                self.assertEqual(used['action_deadline_monotonic_ns'],200)
-                self.assertEqual(used['deadline_monotonic_ns'],300)
-                with self.assertRaisesRegex(RuntimeError,'ONE_CORRECTED_START'):
-                    journey.start_operational_execution_retry()
-            self.assertEqual((root/journey.OPERATIONAL_CLOCK).read_bytes(),before)
 
-    def test_operational_execution_retry_expiry_consumes_nothing(self):
-        with tempfile.TemporaryDirectory() as directory:
-            root=Path(directory);(root/journey.OPERATIONAL_CLOCK).write_text('{}')
-            with mock.patch.object(journey,'ROOT',root),mock.patch.object(journey,'operational_execution_adoption',return_value={'checked':True}),\
-                 mock.patch.object(journey,'validate_operational_clock',side_effect=RuntimeError('EXPIRED')):
-                with self.assertRaisesRegex(RuntimeError,'EXPIRED'):journey.start_operational_execution_retry()
-            self.assertFalse((root/journey.OPERATIONAL_EXECUTION_USED).exists())
 
     def test_operational_executable_reuses_checked_image_and_rechecks_replacement(self):
         with tempfile.TemporaryDirectory() as directory, mock.patch.dict(journey._OPERATIONAL_EXECUTABLE_IMAGES, clear=True):
@@ -57,6 +28,9 @@ class S08ControllerTests(unittest.TestCase):
                 for _ in range(20):
                     self.assertEqual(journey._operational_executable_pin(row),path)
                 self.assertEqual(digest.call_count,1)
+                lab=journey.module('s08_reused_image_lab',SCRIPTS/'cec-lab')
+                with mock.patch.object(lab,'digest',side_effect=AssertionError('duplicate executable read')):
+                    self.assertEqual(lab.s08_verify_execution_image(path,row['sha256_hex']),journey.observer_file_image(path))
                 replacement=path.with_name('replacement')
                 replacement.write_bytes(path.read_bytes());replacement.chmod(0o555);replacement.replace(path)
                 self.assertEqual(journey._operational_executable_pin(row),path)

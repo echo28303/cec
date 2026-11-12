@@ -512,6 +512,7 @@ impl FrozenExport {
         Option<crate::wallet_store::pndr_workflow_store::OperationalClaimCompletion>,
         Option<crate::wallet_store::pndr_workflow_store::OperationalEffectLease>,
         Option<crate::wallet_store::pndr_workflow_store::OperationalEffectLease>,
+        Option<crate::wallet_store::pndr_workflow_store::OperationalEffectLease>,
     )> {
         if self.reader.anchor.wallet != wallet
             || self.reader.anchor.context != context_digest(context)?

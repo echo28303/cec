@@ -449,3 +449,26 @@ shares its checked executable images across preparation, profile and launch
 calls. Each node verifies its own actual executable once and owns its locked
 native history audit. Record the corrected runtime measurement separately before
 claiming a performance improvement.
+
+Both Run3 startups stopped before engines or Claim work, with all four journal
+file images unchanged. The next authorized allowance is Run4/r7. Its v5 clock
+retains the v4 fields and 10800/10200/600-second budget. The prior spent allowance
+is Run3/r6, while the last installed native effect lease is Run2/r5; keep those
+distinct. Core accepts only the exact Run4-to-installed-Run2 transition. Wallet
+and Store append separate Run4 records, preserve the original records and
+uncertainty, and refuse a conflicting Run3 selection. The old one-use Run3
+execution API is removed from current code; its immutable artifacts remain.
+
+Replay now reuses the existing cached empty NAM tree root instead of deriving
+the identical 32-level root during every staking validation. Read-only epoch
+projections borrow state, and an absent deferred commission does not trigger an
+unused full-state clone/checkpoint. Required canonical checks at real mutation
+boundaries remain. The host shares checked immutable executable images between
+artifact preparation, profile and launch checks within the same startup.
+
+The 60-second cold-start target is recorded separately from startup authority.
+A progressing startup may finish within the existing preopen/adoption deadlines
+and reserved 6300-second tail; it is not killed merely to turn a missed target
+into another full reopen. Record a missed target honestly, keep the two-epoch
+observation bounded, and continue with those same services when current checks
+permit. No speedup is inferred from source changes alone.

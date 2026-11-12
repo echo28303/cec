@@ -1,4 +1,5 @@
 use super::*;
+use std::borrow::Cow;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EvidenceStatus {
@@ -794,8 +795,9 @@ impl State {
                 .collect::<Vec<_>>();
             let entries =
                 entry::projection(&next, &next.pools, &next.current, &entry_ids, &ids, height)?;
-            let mut projected = next.clone();
+            let mut projected = Cow::Borrowed(&next);
             if entries.monetary.is_some() {
+                let projected = projected.to_mut();
                 projected.monetary = entries.monetary.clone();
                 projected.pools = entries.accounts.clone();
             }

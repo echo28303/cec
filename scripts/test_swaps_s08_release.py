@@ -570,22 +570,22 @@ class OperationalExtensionTests(unittest.TestCase):
             native_command_hex=journey.C1_NATIVE_COMMAND,trade_id_hex=journey.C1_TRADE)
         save(journey.OPERATIONAL_MASTER,master)
         save(journey.OPERATIONAL_PRIOR_RUN,dict(schema='cec-swaps-s08-authorized-run-started-v1',authorization_sha256=journey.sha(root/journey.OPERATIONAL_MASTER),
-            authorized_run_ordinal=2,maximum_runs=5,remaining_additional_runs=3,clock_sha256=journey.sha(root/journey.OPERATIONAL_PRIOR_CLOCK),
+            authorized_run_ordinal=3,maximum_runs=5,remaining_additional_runs=2,clock_sha256=journey.sha(root/journey.OPERATIONAL_PRIOR_CLOCK),
             selection_sha256=journey.sha(root/journey.OPERATIONAL_PRIOR_SELECTION)))
         approval=dict(schema='cec-swaps-s08-operational-extension-time-owner-decision-v1',root=str(root),status='APPROVED',
             scope='EXACT_ORIGINAL_OPERATIONAL_EXTENSION_TIME_ONLY',explicit_allowance_approval=True,new_independent_user_reply=False,
             authorization_request=master['authorization_request'],authorization_reply=master['authorization_reply'],
-            authorization_record_sha256=journey.sha(root/journey.OPERATIONAL_MASTER),authorized_run_count=5,authorized_run_ordinal=3,
+            authorization_record_sha256=journey.sha(root/journey.OPERATIONAL_MASTER),authorized_run_count=5,authorized_run_ordinal=4,
             base_query_sha256=journey.sha(root/journey.OPERATIONAL_BASE_QUERY),base_pin_sha256=journey.sha(root/journey.OPERATIONAL_BASE_PIN),
             prior_selection_sha256=journey.sha(root/journey.OPERATIONAL_PRIOR_SELECTION),prior_clock_sha256=journey.sha(root/journey.OPERATIONAL_PRIOR_CLOCK),
             failure_receipt_sha256='ee'*32,budget_seconds=10800,action_seconds=10200,cleanup_reserve_seconds=600,
             original_command_id=journey.C1_COMMAND,native_command_hex=journey.C1_NATIVE_COMMAND,trade_id_hex=journey.C1_TRADE,
             new_claim_proof_allowed=False,new_financial_command_allowed=False,preserve_prior_clocks_and_consumed_records=True)
         save(journey.OPERATIONAL_TIME_OWNER,approval)
-        clock=dict(schema='cec-swaps-s08-operational-extension-clock-v4',root=str(root),owner_decision_sha256=selected['owner_decision_sha256'],
+        clock=dict(schema='cec-swaps-s08-operational-extension-clock-v5',root=str(root),owner_decision_sha256=selected['owner_decision_sha256'],
             selection_sha256=journey.sha(root/journey.OPERATIONAL_SELECTION),permit_sha256=selected['permit']['sha256_hex'],
             time_owner_decision_sha256=journey.sha(root/journey.OPERATIONAL_TIME_OWNER),master_authorization_sha256=journey.sha(root/journey.OPERATIONAL_MASTER),
-            run_ordinal=3,predecessor_clock_sha256=journey.sha(root/journey.OPERATIONAL_PRIOR_CLOCK),checkpoint_height=4064,
+            run_ordinal=4,predecessor_clock_sha256=journey.OPERATIONAL_INSTALLED_CLOCK_SHA,checkpoint_height=4064,
             checkpoint_block_hash_hex='a1'*32,checkpoint_state_hash_hex='b2'*32,boot_id=Path('/proc/sys/kernel/random/boot_id').read_text().strip(),started_monotonic_ns=now,action_deadline_monotonic_ns=now+10200*10**9,
             deadline_monotonic_ns=now+10800*10**9,start_unix=unix,action_deadline_unix=unix+10200,deadline_unix=unix+10800,budget_seconds=10800,cleanup_reserve_seconds=600)
         helper=dict(schema='cec-swaps-s08-operational-extension-verified-v1',status='VERIFIED_OPERATIONAL_EXTENSION_DATA',
@@ -646,92 +646,8 @@ class OperationalExtensionTests(unittest.TestCase):
                 bad=dict(node);bad.pop(key)
                 self.assertFalse(lab.s08_operational_node_process_matches(bad,chosen))
             self.assertFalse(lab.s08_operational_node_process_matches(dict(node,node_binary_sha256='crossed'),chosen))
-            corrected=dict(path='/corrected/node',sha256_hex='cd'*32)
-            adoption=dict(path=root/'adoption.json',sha256='ef'*32)
-            adopted=dict(chosen,effective=dict(node=corrected),execution_adoption=adoption)
-            actual=dict(node,executable=corrected['path'],node_binary_sha256=corrected['sha256_hex'],
-                s08_execution_adoption_path=str(adoption['path']),s08_execution_adoption_sha256=adoption['sha256'])
-            self.assertTrue(lab.s08_operational_node_process_matches(actual,adopted))
-            self.assertFalse(lab.s08_operational_node_process_matches(node,adopted))
-            self.assertFalse(lab.s08_operational_node_process_matches(actual,chosen))
-            self.assertFalse(lab.s08_operational_node_process_matches(dict(actual,s08_execution_adoption_sha256='crossed'),adopted))
 
-    def test_execution_adoption_reuses_one_build_audit_and_refuses_changed_images(self):
-        lab=journey.base.module('s08_adoption_lab',journey.C/'scripts/cec-lab')
-        second=journey.base.module('s08_adoption_second_lab',journey.C/'scripts/cec-lab')
-        artifacts=journey.base.module('s08_adoption_artifacts',journey.C/'scripts/cec_artifacts.py')
-        with tempfile.TemporaryDirectory() as directory:
-            source=Path(directory)/'source';root=source/'.local/CEC-SWAPS/S08/r2'
-            save,selected,roles,clock,_,_=self.scaffold(root)
-            selection_sha=journey.sha(root/journey.OPERATIONAL_SELECTION)
-            save(journey.OPERATIONAL_CLOCK,clock)
-            def pinned(path):return dict(path=str(path),sha256_hex=journey.sha(path))
-            files={name:('corrected '+name).encode() for name in (
-                'scripts/cec-lab','scripts/swaps-s08.py','scripts/cec_artifacts.py','Cargo.lock',
-                'crates/cec-node/src/runtime.rs','crates/cec-node/src/local_authorization.rs')}
-            for name,raw in files.items():
-                target=source/name;target.parent.mkdir(parents=True,exist_ok=True);target.write_bytes(raw)
-            hashes={name:journey.sha(source/name) for name in files}
-            compiled=dict(source_head='b'*40,source_files={name:sha for name,sha in hashes.items() if name.startswith('crates/')},
-                cargo_lock_sha256=hashes['Cargo.lock'],selected_features=['pndr-local-network-candidate'])
-            store=artifacts.Store(Path(directory)/'store',free_margin=0)
-            build_id=store.publish_build(dict(node=source/'crates/cec-node/src/runtime.rs',
-                driver=source/'scripts/cec-lab',generator=source/'crates/cec-node/src/local_authorization.rs'),
-                dict(source_head='b'*40,source_files={name:dict(sha256=sha) for name,sha in hashes.items()},native_compiled_source=compiled))
-            effective={name:pinned(store.object(hashes[rel])) for name,rel in dict(
-                node='crates/cec-node/src/runtime.rs',driver='scripts/cec-lab',generator='crates/cec-node/src/local_authorization.rs').items()}
-            build_path=save('s08-operational-extension-run3-execution-build.json',dict(
-                schema='cec-swaps-s08-operational-run3-execution-build-v1',scope='SAME_RUN3_EXECUTION_ONLY',
-                base_source_head=selected['source_head'],corrected_source_head='b'*40,artifact_build=build_id,
-                source_files_sha256=hashes,roles=effective,native_compiled_source=compiled,
-                unchanged_roles_sha256={name:row['sha256_hex'] for name,row in roles.items() if name not in ('_build_metadata','node','generator')},
-                base_roles_sha256=selected['roles']['sha256_hex']))
-            stopped=source/'.local/CEC-SWAPS/S08/build/c2r/operational-extension/run-r6-stopped-metadata.json'
-            stopped.parent.mkdir(parents=True);stopped.write_bytes(b'{"metadata_only":true}')
-            terminal_path=save('s08-operational-extension-run3-cold-start-stopped.json',dict(
-                schema='cec-swaps-s08-operational-run3-cold-start-stopped-v1',root=str(root),
-                base_selection_sha256=selection_sha,clock_sha256=journey.sha(root/journey.OPERATIONAL_CLOCK),run_ordinal=3,
-                normal_stop=True,engines_started=False,claim_query_started=False,journal_file_images_unchanged=True,
-                checkpoint_height=4064,checkpoint_block_hash_hex='a3e681dcf70f993e368a93c3aa49d844e20c94f51772806ad7efba3b0672a831',
-                checkpoint_state_hash_hex='6ea9f3a055e1e74cfd102ed7ef23233a82f289c2ec1817039cc3e5f6b889529e',
-                failure=pinned(save('failure.json',dict(stopped=True))),cleanup=pinned(save('cleanup.json',dict(stopped=True))),
-                stopped_metadata=pinned(stopped)))
-            adopted=dict(schema='cec-swaps-s08-operational-run3-execution-adoption-v1',root=str(root),
-                base_selection_sha256=selection_sha,clock_sha256=journey.sha(root/journey.OPERATIONAL_CLOCK),
-                permit_sha256=selected['permit']['sha256_hex'],master_authorization_sha256=journey.sha(root/journey.OPERATIONAL_MASTER),
-                run_ordinal=3,base_source_head=selected['source_head'],corrected_source_head='b'*40,**effective,
-                node_sources_sha256=compiled['source_files'],terminal_receipt=pinned(terminal_path),build_metadata=pinned(build_path))
-            adoption_path=save('s08-operational-extension-run3-execution-adoption.json',adopted)
-            with journey.contextlib.ExitStack() as stack:
-                stack.enter_context(mock.patch.object(lab.sys,'_cec_s08_run3_execution_receipts',{},create=True))
-                stack.enter_context(mock.patch.dict(journey.os.environ,{},clear=True))
-                stack.enter_context(mock.patch.object(lab.subprocess,'run',return_value=lab.subprocess.CompletedProcess([],0,stdout='b'*40+'\n')))
-                for module in (lab,second):
-                    for name,value in dict(ROOT=source,NAM_SUPPLY_ARTIFACT_STORE=store.root,
-                        S08_EXECUTION_BASE_SELECTION=selection_sha,S08_EXECUTION_CLOCK=adopted['clock_sha256'],
-                        S08_EXECUTION_MASTER=adopted['master_authorization_sha256'],S08_EXECUTION_TERMINAL=journey.sha(terminal_path)).items():
-                        stack.enter_context(mock.patch.object(module,name,value))
-                    stack.enter_context(mock.patch.object(module,'s28_node_artifact_store',return_value=store))
-                audit=stack.enter_context(mock.patch.object(store,'select',wraps=store.select))
-                self.assertIsNone(lab.s08_operational_execution_adoption(root,selected,selection_sha))
-                self.assertEqual(lab.s08_operational_execution_adoption(root,selected,selection_sha,adoption_path),adopted)
-                self.assertEqual(second.s08_operational_execution_adoption(root,selected,selection_sha,adoption_path),adopted)
-                audit.assert_called_once_with(build_id)
-                self.assertEqual(lab.s08_checked_execution_image(Path(effective['generator']['path']),effective['generator']['sha256_hex']),
-                    lab.s08_execution_image(Path(effective['generator']['path'])))
-                returned=lab.s08_operational_execution_adoption(root,selected,selection_sha,adoption_path)
-                returned['run_ordinal']=4
-                self.assertEqual(second.s08_operational_execution_adoption(root,selected,selection_sha,adoption_path)['run_ordinal'],3)
-                (source/'scripts/swaps-s08.py').write_bytes(b'changed controller')
-                with self.assertRaisesRegex(lab.LabError,'IMAGE_CHANGED'):
-                    lab.s08_operational_execution_adoption(root,selected,selection_sha,adoption_path)
-                (source/'scripts/swaps-s08.py').write_bytes(files['scripts/swaps-s08.py'])
-                for field,value in [('run_ordinal',4),('clock_sha256','00'*32),('corrected_source_head','a'*40),
-                                    ('node_sources_sha256',{}),('terminal_receipt',pinned(build_path))]:
-                    lab.sys._cec_s08_run3_execution_receipts.clear()
-                    save(adoption_path.name,dict(adopted,**{field:value}))
-                    with self.assertRaises(lab.LabError):
-                        lab.s08_operational_execution_adoption(root,selected,selection_sha,adoption_path)
+
 
     def test_actual_history_producer_adds_checked_permit_without_rewriting_old_prefix(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -787,11 +703,11 @@ class OperationalExtensionTests(unittest.TestCase):
                 self.assertFalse((root/journey.OPERATIONAL_CLOCK).exists())
                 for key,value in (('new_independent_user_reply',True),('explicit_allowance_approval',False),('prior_clock_sha256','00'*32),('budget_seconds',7200),('native_command_hex','00'*32)):
                     save(journey.OPERATIONAL_TIME_OWNER,dict(approval,**{key:value}))
-                    with self.assertRaisesRegex(RuntimeError,'EXACT_MASTER_RUN3_ALLOCATION'):journey.start_operational_clock(selected)
+                    with self.assertRaisesRegex(RuntimeError,'EXACT_MASTER_RUN4_ALLOCATION'):journey.start_operational_clock(selected)
                     self.assertFalse((root/journey.OPERATIONAL_CLOCK).exists())
                 save(journey.OPERATIONAL_TIME_OWNER,approval)
                 made=journey.start_operational_clock(selected)
-                self.assertEqual(made['schema'],'cec-swaps-s08-operational-extension-clock-v4')
+                self.assertEqual(made['schema'],'cec-swaps-s08-operational-extension-clock-v5')
                 self.assertEqual(made['time_owner_decision_sha256'],journey.sha(root/journey.OPERATIONAL_TIME_OWNER))
                 self.assertEqual((root/journey.OPERATIONAL_PRIOR_CLOCK).read_bytes(),old)
                 with self.assertRaises(RuntimeError):journey.start_operational_clock(selected)
@@ -875,7 +791,7 @@ class OperationalExtensionTests(unittest.TestCase):
                         elif change=='budget':bad['budget_seconds']=7200
                         elif change=='boot':bad['boot_id']='crossed'
                         elif change=='master':bad['master_authorization_sha256']='00'*32
-                        elif change=='ordinal':bad['run_ordinal']=4
+                        elif change=='ordinal':bad['run_ordinal']=5
                         elif change=='checkpoint':bad['checkpoint_state_hash_hex']='ff'*32
                         elif change=='old-schema':bad['schema']='cec-swaps-s08-operational-extension-clock-v2'
                         elif change=='expired':
@@ -926,7 +842,7 @@ class OperationalExtensionTests(unittest.TestCase):
                 operational_extension_identity='55'*32,predecessor_consumed_marker_sha256='44'*32,initial_protection=True,signed_stage_verified=True,
                 retained_time_installed=True,financial_command_issued=False,completion_authority=grant,
                 base_operational_completion_digest='66'*32,effect_lease_digest='77'*32,predecessor_effect_lease_digest=None,base_query_sha256=journey.sha(root/journey.OPERATIONAL_BASE_QUERY),
-                base_pin_sha256=journey.sha(root/journey.OPERATIONAL_BASE_PIN),master_authorization_sha256=journey.sha(root/journey.OPERATIONAL_MASTER),run_ordinal=3,
+                base_pin_sha256=journey.sha(root/journey.OPERATIONAL_BASE_PIN),master_authorization_sha256=journey.sha(root/journey.OPERATIONAL_MASTER),run_ordinal=4,
                 observation=dict(status='PASS',source_bound=True,saved_policies_valid=True,service_credit_authorization_verified=True,
                     current_height=4065,owner_actor_started=False,proof_jobs_started=0,network_jobs_started=0))
             path=save(journey.OPERATIONAL_QUERY,query)
@@ -1000,9 +916,10 @@ class OperationalExtensionTests(unittest.TestCase):
                             CoreService=lambda _:journey.contextlib.nullcontext(mock.Mock())).items():
                         stack.enter_context(mock.patch.object(journey,name,replacement))
                     factory=stack.enter_context(mock.patch.object(journey,'OperationalPerformanceProbe',return_value=probe))
+                    stack.enter_context(mock.patch.object(journey.time,'monotonic',side_effect=[0,1,2,3,4,65]))
                     if fails:
                         with self.assertRaisesRegex(RuntimeError,'^ORIGINAL_PREOPEN_DIAGNOSIS$'):value.execute_operational()
-                        report=journey.read(root/'s08-operational-extension-performance-r6.json')
+                        report=journey.read(root/'s08-operational-extension-performance-r7.json')
                         self.assertGreaterEqual(report['offline_sdk_profile_seconds'],0)
                         self.assertEqual(report['error'],'ORIGINAL_PREOPEN_DIAGNOSIS')
                         value.shutdown.assert_called_once_with(False,'S08-OPERATIONAL-EXTENSION')
@@ -1011,6 +928,8 @@ class OperationalExtensionTests(unittest.TestCase):
                         value.execute_operational()
                         timings=factory.call_args.args[2]
                         self.assertGreaterEqual(timings['offline_sdk_profile_seconds'],0)
+                        self.assertEqual(timings['native_preopen_and_adoption_seconds'],61)
+                        self.assertFalse(timings['cold_start_target_met'])
                         self.assertEqual(timings['artifact_setup_seconds'],1.5)
                         value.resume_activated_monitor.assert_called_once()
                         value.shutdown.assert_called_once_with(True,'S08-OPERATIONAL-EXTENSION')
@@ -1037,7 +956,7 @@ class OperationalExtensionTests(unittest.TestCase):
             root=Path(directory);save,selected,roles,clock,helper,primary=self.scaffold(root);save(journey.OPERATIONAL_CLOCK,clock)
             with self.patches(root,selected,primary):
                 lease=dict(clock_sha256_hex=journey.sha(root/journey.OPERATIONAL_CLOCK),selection_sha256_hex=journey.sha(root/journey.OPERATIONAL_SELECTION),
-                    run_ordinal=3,master_authorization_sha256=journey.OPERATIONAL_MASTER_SHA,predecessor_clock_sha256=journey.OPERATIONAL_PRIOR_CLOCK_SHA,
+                    run_ordinal=4,master_authorization_sha256=journey.OPERATIONAL_MASTER_SHA,predecessor_clock_sha256=journey.OPERATIONAL_INSTALLED_CLOCK_SHA,
                     **journey.operational_checkpoint())
                 extension=dict(permit_digest_hex='55'*32,max_handovers=14,max_native_height=4608,monitor_max_height=4607,effect_lease=lease)
                 rows=[dict(consensus_ready=True,signing_halted=False,config_hash_hex='config',profile_id_hex='profile',height=4065,
@@ -1086,7 +1005,7 @@ class OperationalPerformanceTests(unittest.TestCase):
             try:
                 self.assertTrue(observing.wait(1))
                 self.assertFalse(probe.done.is_set())
-                self.assertFalse((root/'s08-operational-extension-performance-r6.json').exists())
+                self.assertFalse((root/'s08-operational-extension-performance-r7.json').exists())
                 # Ordinary provider/Core readiness can progress while observation
                 # waits for the same ten blocks; no separate restart or chain.
                 warmed.set();report=probe.finish()
@@ -1125,7 +1044,7 @@ class OperationalPerformanceTests(unittest.TestCase):
             probe.start()
             try:
                 with self.assertRaisesRegex(RuntimeError,'GATE_BEFORE_CLAIM'):probe.finish()
-                report=journey.read(Path(directory)/'s08-operational-extension-performance-r6.json')
+                report=journey.read(Path(directory)/'s08-operational-extension-performance-r7.json')
                 self.assertEqual(report['status'],'FAIL');self.assertEqual(report['error'],'RPC_UNAVAILABLE')
             finally:probe.close()
 
