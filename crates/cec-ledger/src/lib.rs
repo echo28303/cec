@@ -1476,6 +1476,17 @@ impl Ledger {
     pub fn verify_payment(&self, crypto: &NativeCrypto, bytes: &[u8]) -> Result<VerifiedPayment> {
         let candidate = cec_nam::operation::Candidate::decode(bytes).map_err(LedgerError::Nam)?;
         self.descriptor.check_payment_kind(&candidate)?;
+        if self.descriptor.dpos_authority_continuity()
+            && matches!(
+                candidate.body.kind,
+                cec_nam::operation::Kind::DposAdmin { .. }
+            )
+        {
+            let staking = self.staking().ok_or(LedgerError::UnsupportedKind)?;
+            staking
+                .check_live_control(&candidate, self.descriptor.retirement_context(staking))
+                .map_err(LedgerError::Staking)?;
+        }
         if matches!(
             candidate.body.kind,
             cec_nam::operation::Kind::FeeContribution { .. }
@@ -1516,6 +1527,17 @@ impl Ledger {
     ) -> Result<VerifiedPayment> {
         let candidate = cec_nam::operation::Candidate::decode(bytes).map_err(LedgerError::Nam)?;
         self.descriptor.check_payment_kind(&candidate)?;
+        if self.descriptor.dpos_authority_continuity()
+            && matches!(
+                candidate.body.kind,
+                cec_nam::operation::Kind::DposAdmin { .. }
+            )
+        {
+            let staking = self.staking().ok_or(LedgerError::UnsupportedKind)?;
+            staking
+                .check_live_control(&candidate, self.descriptor.retirement_context(staking))
+                .map_err(LedgerError::Staking)?;
+        }
         if matches!(
             candidate.body.kind,
             cec_nam::operation::Kind::FeeContribution { .. }
