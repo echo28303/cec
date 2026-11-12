@@ -416,18 +416,30 @@ fn cert(writers: &[DurableWriter], bytes: &[u8]) -> Vec<u8> {
 }
 fn phase(root: &Path, helper: &Path, name: &str) {
     let g = load(root, helper);
-    if name == "preflight" {
-        let writers = (0..4)
-            .map(|i| {
-                DurableWriter::create_nam_with_limits(
-                    config(root, i),
-                    ProvisionedIdentity::open_unbound(&config(root, i).identity).unwrap(),
-                    g.ledger().clone(),
-                    limits(),
-                )
-                .unwrap()
-            })
-            .collect::<Vec<_>>();
+    if name == "preflight" || name == "preflight-resume" {
+        assert!(
+            !root.join("native-deadline.json").exists(),
+            "offline correction cannot renew a live window"
+        );
+        let writers = if name == "preflight-resume" {
+            let writers = open(root, &g, 4);
+            assert!(writers.iter().all(|w| w.snapshot().unwrap().height() == 0));
+            assert!(root.join("original.reserve").exists());
+            assert!(!root.join("register.entry").exists());
+            writers
+        } else {
+            (0..4)
+                .map(|i| {
+                    DurableWriter::create_nam_with_limits(
+                        config(root, i),
+                        ProvisionedIdentity::open_unbound(&config(root, i).identity).unwrap(),
+                        g.ledger().clone(),
+                        limits(),
+                    )
+                    .unwrap()
+                })
+                .collect::<Vec<_>>()
+        };
         let bytes = fs::read(root.join("original.candidate")).unwrap();
         let l = writers[0].snapshot().unwrap();
         let tx = Candidate::decode(&bytes).unwrap().identity().unwrap();
@@ -443,7 +455,14 @@ fn phase(root: &Path, helper: &Path, name: &str) {
             &votes,
         )
         .unwrap();
-        put(root.join("original.reserve"), &rc.encode().unwrap());
+        if name == "preflight-resume" {
+            assert_eq!(
+                fs::read(root.join("original.reserve")).unwrap(),
+                rc.encode().unwrap()
+            );
+        } else {
+            put(root.join("original.reserve"), &rc.encode().unwrap());
+        }
         put(
             root.join("register.entry"),
             &cert(

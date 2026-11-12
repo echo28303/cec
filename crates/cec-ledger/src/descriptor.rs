@@ -896,6 +896,16 @@ impl NetworkDescriptor {
                         | cec_nam::operation::Kind::Burn { .. }
                         | cec_nam::operation::Kind::Swap { .. }
                 )
+            } else if self.dpos_authority_continuity() {
+                // B03 carries the B02 live registry and existing owner-claim
+                // reducer through the native writer. Earlier per-claim profile,
+                // owner, proof and resource checks above remain mandatory.
+                matches!(
+                    candidate.body.kind,
+                    cec_nam::operation::Kind::Transfer
+                        | cec_nam::operation::Kind::DposAdmin { .. }
+                        | cec_nam::operation::Kind::DposClaim { .. }
+                )
             } else if self.dpos_s06_local() {
                 match &candidate.body.kind {
                     cec_nam::operation::Kind::Transfer
