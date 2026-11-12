@@ -46,6 +46,8 @@ pub mod native_restore_staging;
 pub mod native_session;
 #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
 pub(crate) mod native_session_recovered_master;
+#[cfg(feature = "pndr-send-candidate")]
+pub mod native_session_operation_review;
 #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
 pub mod paired_exchange;
 #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
@@ -203,6 +205,13 @@ mod wallet_w04_w05_s10_native;
     target_os = "linux"
 ))]
 mod wallet_w06_w10_s05b_native;
+#[cfg(all(
+    test,
+    feature = "wallet-accounts-candidate",
+    feature = "pndr-local-network-candidate",
+    target_os = "linux"
+))]
+mod wallet_w06_w10_s06_native;
 
 pub mod current_wallet;
 pub use current_wallet::CurrentWallet;

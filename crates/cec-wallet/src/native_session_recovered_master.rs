@@ -22,10 +22,14 @@ use std::{path::Path, sync::Arc, time::Instant};
 
 pub(crate) struct StartAdmission {
     checkpoint: Id,
+    pub(crate) observation_only: bool,
 }
 impl StartAdmission {
     pub(crate) fn checkpoint(&self) -> Id {
         self.checkpoint
+    }
+    pub(crate) fn observation_only(&self) -> bool {
+        self.observation_only
     }
 }
 pub(crate) struct RecoveredStart {
@@ -36,6 +40,7 @@ pub(crate) struct RecoveredStart {
     generation: u64,
     pause_first: bool,
     checkpoint: Id,
+    observation_only: bool,
 }
 impl RecoveredStart {
     pub(crate) fn paused(&self) -> bool {
@@ -48,11 +53,22 @@ impl RecoveredStart {
         true
     }
 }
+/// Exact native review. Private owning evidence and session/client handles never
+/// cross the renderer boundary and have no serialization or caller constructor.
+pub struct RecoveredOperationReview {
+    evidence: crate::native_session_operation_review::RecoveredOperationEvidence,
+    approval: Option<ActionPreview>,
+    session: Session,
+    client: Id,
+}
 pub(crate) struct NativeRecoveredWallet {
     owner: Option<RecoveredOwner>,
     authority: Arc<InteractiveAuthority>,
     runtime: Option<OwnerRuntimeHandle>,
     protected: bool,
+    last_operation_acquisition: std::sync::Mutex<
+        Option<crate::native_session_operation_review::RecoveredOperationAcquisition>,
+    >,
 }
 fn refused<T>(_: T) -> WalletError {
     WalletError::RecoveryGuarded
@@ -121,6 +137,10 @@ impl NativeOwnerRestore {
             || request.kit.trust != summary.trust
             || !matches!(request.kit.factor, RecoveryFactor::SoftwareRecoveryKitV1)
             || ![
+                (
+                    cec_core::pndr_wallet_w06_s06_binding::RESTORED_OWNER_ROOT,
+                    cec_core::pndr_wallet_w06_s06_binding::RUN_ROOT,
+                ),
                 (
                     cec_core::pndr_wallet_s05b_binding::RESTORED_OWNER_ROOT,
                     cec_core::pndr_wallet_s05b_binding::RUN_ROOT,
@@ -338,6 +358,51 @@ impl Drop for NativeOwnerRestore {
     }
 }
 
+fn recovered_checkpoint(
+    store: &mut crate::wallet_store::WalletStore,
+    view: &mut cec_abci::incremental::VerifiedIncremental,
+    contact: Id,
+    observation_only: bool,
+) -> Result<Id> {
+    if observation_only {
+        crate::pndr_owner_backend::recovered_observation_checkpoint(store, view, contact)
+    } else {
+        crate::pndr_owner_backend::recovered_start_checkpoint(store, view, contact)
+    }
+}
+
+// Keep acquisition outcome separate from the retained review facts. A failed
+// current observation never substitutes empty or fresh facts for the old cut.
+fn record_review_acquisition(
+    latest: &std::sync::Mutex<
+        Option<crate::native_session_operation_review::RecoveredOperationAcquisition>,
+    >,
+    result: Result<crate::native_session_operation_review::RecoveredOperationEvidence>,
+) -> Result<crate::native_session_operation_review::RecoveredOperationEvidence> {
+    use crate::native_session_operation_review::RecoveredOperationAcquisition as Acquisition;
+    *latest.lock().map_err(refused)? = Some(if result.is_ok() {
+        Acquisition::Authenticated
+    } else {
+        Acquisition::UnavailableOrGuarded
+    });
+    result
+}
+fn publish_operation_review(
+    authority: &InteractiveAuthority,
+    session: &Session,
+    review: &RecoveredOperationReview,
+    latest: Option<crate::native_session_operation_review::RecoveredOperationAcquisition>,
+) -> Result<crate::native_session_operation_review::RecoveredOperationView> {
+    authority.check_session(&review.session).map_err(refused)?;
+    authority
+        .publish_session(session, || {
+            let mut view = review.evidence.view()?;
+            view.latest_acquisition = latest;
+            Ok(view)
+        })
+        .map_err(refused)?
+}
+
 impl NativeRecoveredWallet {
     pub(crate) fn publish_start_policy(
         &self,
@@ -399,6 +464,7 @@ impl NativeRecoveredWallet {
                 authority,
                 runtime: None,
                 protected,
+                last_operation_acquisition: std::sync::Mutex::new(None),
             },
             session,
         ))
@@ -415,28 +481,83 @@ impl NativeRecoveredWallet {
         pause_first: bool,
         deadline: Instant,
     ) -> Result<RecoveredStart> {
+        self.recovered_opening_preview(session, config, genesis, pause_first, false, deadline)
+    }
+    /// Explicit Start for a sole owner whose scheduler stays restricted before
+    /// it can inspect pending originals. This grants no original continuation.
+    pub(crate) fn recovered_observation_preview(
+        &self,
+        session: &Session,
+        config: &OwnerRuntimeConfig,
+        genesis: Arc<cec_abci::genesis::ApplicationGenesis>,
+        pause_first: bool,
+        deadline: Instant,
+    ) -> Result<RecoveredStart> {
+        self.recovered_opening_preview(session, config, genesis, pause_first, true, deadline)
+    }
+    fn recovered_opening_preview(
+        &self,
+        session: &Session,
+        config: &OwnerRuntimeConfig,
+        genesis: Arc<cec_abci::genesis::ApplicationGenesis>,
+        pause_first: bool,
+        observation_only: bool,
+        deadline: Instant,
+    ) -> Result<RecoveredStart> {
         if self.runtime.is_some() {
             return Err(WalletError::RecoveryGuarded);
         }
         let selected = self.selected(session)?;
-        let mut current = selected.open_current(config, genesis.clone(), deadline)?;
-        let checkpoint = crate::pndr_owner_backend::recovered_start_checkpoint(
+        use crate::native_session_operation_review::RecoveredOperationAcquisition as Acquisition;
+        let mut current = match selected.open_current(config, genesis.clone(), deadline) {
+            Ok(current) => current,
+            Err(error) => {
+                *self.last_operation_acquisition.lock().map_err(refused)? =
+                    Some(Acquisition::UnavailableOrGuarded);
+                return Err(error);
+            }
+        };
+        let checkpoint = match recovered_checkpoint(
             &mut current.wallet.store,
-            &current.view,
+            &mut current.view,
             selected.contact_root(),
-        )?;
+            observation_only,
+        ) {
+            Ok(checkpoint) => checkpoint,
+            Err(error) => {
+                *self.last_operation_acquisition.lock().map_err(refused)? =
+                    Some(if observation_only {
+                        Acquisition::InventoryUnavailableOrIncomplete
+                    } else {
+                        Acquisition::UnavailableOrGuarded
+                    });
+                return Err(error);
+            }
+        };
         let (paused, generation) = crate::pndr_owner_backend::read_owner_policy(
             &mut current.wallet.store,
             genesis.ledger().context().network,
             genesis.ledger().genesis_hash(),
             selected.contact_root(),
-        )?;
+        )
+        .map_err(|error| {
+            if let Ok(mut latest) = self.last_operation_acquisition.lock() {
+                *latest = Some(Acquisition::UnavailableOrGuarded);
+            }
+            error
+        })?;
+        *self.last_operation_acquisition.lock().map_err(refused)? =
+            Some(Acquisition::Authenticated);
         let mut h = Sha256::new();
         h.update(b"CEC-S09-RECOVERED-START-v1\0");
         h.update(selected.binding());
         h.update(checkpoint);
         h.update(generation.to_le_bytes());
-        h.update([u8::from(paused), u8::from(pause_first)]);
+        h.update([
+            u8::from(paused),
+            u8::from(pause_first),
+            u8::from(observation_only),
+        ]);
         let binding: Id = h.finalize().into();
         let approval = self
             .authority
@@ -451,6 +572,7 @@ impl NativeRecoveredWallet {
                 generation,
                 pause_first,
                 checkpoint,
+                observation_only,
             })
             .map_err(refused)
     }
@@ -528,10 +650,11 @@ impl NativeRecoveredWallet {
         {
             return Err(WalletError::JournalRollback);
         }
-        if crate::pndr_owner_backend::recovered_start_checkpoint(
+        if recovered_checkpoint(
             &mut current.wallet.store,
-            &current.view,
+            &mut current.view,
             contact,
+            action.observation_only,
         )? != action.checkpoint
         {
             return Err(WalletError::JournalRollback);
@@ -553,17 +676,21 @@ impl NativeRecoveredWallet {
             )?;
         }
         let checkpoint = if action.pause_first {
-            crate::pndr_owner_backend::recovered_start_checkpoint(
+            recovered_checkpoint(
                 &mut current.wallet.store,
-                &current.view,
+                &mut current.view,
                 contact,
+                action.observation_only,
             )?
         } else {
             action.checkpoint
         };
         drop(current);
         let selected = self.owner.as_mut().ok_or(WalletError::RecoveryGuarded)?;
-        selected.admit_recovered_start(StartAdmission { checkpoint });
+        selected.admit_recovered_start(StartAdmission {
+            checkpoint,
+            observation_only: action.observation_only,
+        });
         let handle =
             OwnerRuntimeHandle::start_protected(config, selected, deadline, self.authority.clone());
         // Permission is consumed for this single opening, never retained on the
@@ -597,6 +724,7 @@ impl NativeRecoveredWallet {
         let selected = self.owner.as_mut().ok_or(WalletError::RecoveryGuarded)?;
         selected.admit_recovered_start(StartAdmission {
             checkpoint: [0; 32],
+            observation_only: false,
         });
         let attempted =
             OwnerRuntimeHandle::start_protected(config, selected, deadline, self.authority.clone());
@@ -618,7 +746,13 @@ impl NativeRecoveredWallet {
         command: &TypedRuntimeCommand,
     ) -> Result<ActionPreview> {
         self.selected(session)?;
-        if self.runtime.is_none() || classify(command) != ActionClass::Ordinary {
+        if self.runtime.is_none()
+            || classify(command) != ActionClass::Ordinary
+            || matches!(
+                command,
+                TypedRuntimeCommand::RecoveredOperationContinue { .. }
+            )
+        {
             return Err(WalletError::RecoveryGuarded);
         }
         self.authority
@@ -658,6 +792,153 @@ impl NativeRecoveredWallet {
         )
         .map_err(refused)
     }
+    pub(crate) fn review_original_contact_payment(
+        &self,
+        session: &Session,
+        client: &RuntimeClient,
+        retained: &crate::runtime_client::RetainedCommand,
+    ) -> Result<RecoveredOperationReview> {
+        self.selected(session)?;
+        if self.runtime.is_none() {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        client
+            .check_managed_session(&self.authority, session)
+            .map_err(refused)?;
+        use crate::native_session_operation_review::RecoveredOperationAcquisition as Acquisition;
+        if client.validate_original_contact_attempt(retained).is_err() {
+            *self.last_operation_acquisition.lock().map_err(refused)? =
+                Some(Acquisition::OriginalDependencyUnavailable);
+            return Err(WalletError::RecoveryGuarded);
+        }
+        let evidence = record_review_acquisition(
+            &self.last_operation_acquisition,
+            client
+                .review_original_contact_payment(retained)
+                .map_err(refused),
+        )?;
+        let command = TypedRuntimeCommand::RecoveredOperationContinue {
+            selection: evidence.selection.clone(),
+        };
+        let approval = if evidence.next_effect
+            == crate::native_session_operation_review::RecoveredOperationEffect::Terminal
+        {
+            None
+        } else {
+            Some(
+                self.authority
+                    .preview_runtime(session, &command)
+                    .map_err(refused)?,
+            )
+        };
+        let identity = client.managed_identity().map_err(refused)?;
+        self.authority
+            .publish_session(session, || RecoveredOperationReview {
+                evidence,
+                approval,
+                session: session.clone(),
+                client: identity,
+            })
+            .map_err(refused)
+    }
+    pub(crate) fn recovered_operation_view(
+        &self,
+        session: &Session,
+        review: &RecoveredOperationReview,
+    ) -> Result<crate::native_session_operation_review::RecoveredOperationView> {
+        self.selected(session)?;
+        let latest = *self.last_operation_acquisition.lock().map_err(refused)?;
+        publish_operation_review(&self.authority, session, review, latest)
+    }
+    pub(crate) fn recovered_operation_capabilities(
+        &self,
+        session: &Session,
+    ) -> Result<crate::native_session_operation_review::RecoveredOperationCapabilities> {
+        self.selected(session)?;
+        self.authority
+            .publish_session(
+                session,
+                crate::native_session_operation_review::RecoveredOperationCapabilities::current,
+            )
+            .map_err(refused)
+    }
+    pub(crate) fn recovered_operation_acquisition(
+        &self,
+        session: &Session,
+    ) -> Result<Option<crate::native_session_operation_review::RecoveredOperationAcquisition>> {
+        self.selected(session)?;
+        let latest = *self.last_operation_acquisition.lock().map_err(refused)?;
+        self.authority
+            .publish_session(session, || latest)
+            .map_err(refused)
+    }
+    pub(crate) fn approve_recovered_operation(
+        &self,
+        session: &Session,
+        review: &RecoveredOperationReview,
+    ) -> Result<WireAuthorization> {
+        self.selected(session)?;
+        self.authority
+            .check_session(&review.session)
+            .map_err(refused)?;
+        if self.runtime.is_none()
+            || review.evidence.paused
+            || review.evidence.next_effect
+                == crate::native_session_operation_review::RecoveredOperationEffect::Terminal
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        self.authority
+            .approve_ordinary(
+                session,
+                review
+                    .approval
+                    .as_ref()
+                    .ok_or(WalletError::RecoveryGuarded)?,
+            )
+            .map_err(refused)
+    }
+    pub(crate) fn continue_recovered_operation(
+        &self,
+        session: &Session,
+        client: &RuntimeClient,
+        retained: &crate::runtime_client::RetainedCommand,
+        review: RecoveredOperationReview,
+        authorization: &WireAuthorization,
+    ) -> Result<crate::runtime_ipc::RuntimeResponse> {
+        self.selected(session)?;
+        self.authority
+            .check_session(&review.session)
+            .map_err(refused)?;
+        client
+            .check_managed_session(&self.authority, session)
+            .map_err(refused)?;
+        if self.runtime.is_none()
+            || client.managed_identity().map_err(refused)? != review.client
+            || retained.command_id() != Some(review.evidence.selection.command_id.as_str())
+            || hex::encode(review.evidence.selection.request_sha256)
+                != retained.request_sha256_hex()
+            || client
+                .validate_original_contact_attempt(retained)
+                .map_err(refused)?
+                != review.evidence.original
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        if review.evidence.next_effect
+            == crate::native_session_operation_review::RecoveredOperationEffect::Terminal
+        {
+            return client.query_original(retained).map_err(refused);
+        }
+        client
+            .continue_original_contact_payment_authorized(
+                retained,
+                &review.evidence.selection,
+                authorization,
+            )
+            .map_err(refused)
+    }
+
     pub(crate) fn lock(&mut self) -> Result<Option<OwnerRuntimeReport>> {
         self.authority.revoke();
         let result = self
@@ -675,5 +956,190 @@ impl NativeRecoveredWallet {
 impl Drop for NativeRecoveredWallet {
     fn drop(&mut self) {
         let _ = self.lock();
+    }
+}
+
+#[cfg(test)]
+mod operation_review_tests {
+    use super::*;
+    use crate::native_session_operation_review::{
+        RecoveredOperationAcquisition as Acquisition, RecoveredOperationEffect,
+        RecoveredOperationEvidence, RecoveredOperationSelection, original_request_sha256,
+    };
+    use crate::pndr_api::*;
+
+    // Synthetic DTOs exercise only native retained-view/session behavior. The
+    // owning census and genuine monetary fixture establish authentication.
+    fn evidence() -> RecoveredOperationEvidence {
+        let command_id = "ab".repeat(16);
+        let payment = PaymentLeg {
+            root_hex: "22".repeat(32),
+            asset_hex: "aa".repeat(32),
+            amount: 200,
+        };
+        let original = Command::Confirm {
+            command_id: command_id.clone(),
+            quote: Quote {
+                quote_id: "11".repeat(32),
+                legs: vec![QuoteLeg {
+                    payment: payment.clone(),
+                    bundle_id_hex: "33".repeat(32),
+                    policy_commitment_hex: "44".repeat(32),
+                    bundle_generation: 1,
+                }],
+                sender_bundle_id_hex: "33".repeat(32),
+                sender_policy_commitment_hex: "44".repeat(32),
+                sender_bundle_generation: 1,
+                network_hex: "55".repeat(32),
+                config_hex: "66".repeat(32),
+                profile_hex: "77".repeat(32),
+                genesis_hex: "88".repeat(32),
+                fee: 7,
+                memo: "synthetic native publication test".into(),
+                request_id: None,
+                valid_until: 1,
+                service_allowance: ServiceAllowance::Covered,
+            },
+        };
+        let evidence = RecoveredOperationEvidence {
+            selection: RecoveredOperationSelection {
+                command_id: command_id.clone(),
+                evidence: [91; 32],
+                request_sha256: original_request_sha256(&original).unwrap(),
+            },
+            original,
+            observation: ActivityItem {
+                activity_id: format!("outgoing:{command_id}"),
+                direction: ActivityDirection::Outgoing,
+                command_id: Some(command_id),
+                sender_identity: SenderIdentity::Unverified,
+                transaction_id_hex: None,
+                legs: vec![payment],
+                supply: None,
+                contribution: None,
+                reserve_only: false,
+                fee: Some(7),
+                request_id: None,
+                financial: FinancialState::IntentRetained,
+                delivery: DeliveryState::NotDispatched,
+                protection: ProtectionState::NotEstablished,
+                initial_protection: InitialProtection::NotEstablished,
+                display: DisplayState::WaitingToConnect,
+                freshness: Freshness::Current,
+                verified_height: 7,
+            },
+            next_effect: RecoveredOperationEffect::FirstProof,
+            pending_siblings: 1,
+            paused: false,
+        };
+        assert!(evidence.valid());
+        evidence
+    }
+    #[test]
+    fn native_review_current_substitution_permanently_revokes_prior_publication() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let authority = InteractiveAuthority::new([31; 32], true, [32; 32]).unwrap();
+        let current = Arc::new(AtomicBool::new(true));
+        let checked = current.clone();
+        authority
+            .bind_configuration_check(Arc::new(move || checked.load(Ordering::Acquire)))
+            .unwrap();
+        let session = authority
+            .open_session_if(&authority.authentication_stamp().unwrap())
+            .unwrap();
+        let evidence = evidence();
+        let command = TypedRuntimeCommand::RecoveredOperationContinue {
+            selection: evidence.selection.clone(),
+        };
+        let review = RecoveredOperationReview {
+            evidence,
+            approval: Some(authority.preview_runtime(&session, &command).unwrap()),
+            session: session.clone(),
+            client: [33; 32],
+        };
+        assert!(
+            publish_operation_review(
+                &authority,
+                &session,
+                &review,
+                Some(Acquisition::Authenticated)
+            )
+            .is_ok()
+        );
+        current.store(false, Ordering::Release);
+        assert!(publish_operation_review(&authority, &session, &review, None).is_err());
+        assert!(
+            authority
+                .approve_ordinary(&session, review.approval.as_ref().unwrap())
+                .is_err()
+        );
+        current.store(true, Ordering::Release);
+        assert!(
+            publish_operation_review(&authority, &session, &review, None).is_err(),
+            "restoring a prior CURRENT does not resurrect its review"
+        );
+    }
+    #[test]
+    fn native_review_failed_acquisition_retains_cut_and_revocation_blocks_late_output() {
+        let authority = InteractiveAuthority::new([11; 32], true, [12; 32]).unwrap();
+        let session = authority
+            .open_session_if(&authority.authentication_stamp().unwrap())
+            .unwrap();
+        let latest = std::sync::Mutex::new(None);
+        let evidence = record_review_acquisition(&latest, Ok(evidence())).unwrap();
+        let command = TypedRuntimeCommand::RecoveredOperationContinue {
+            selection: evidence.selection.clone(),
+        };
+        let review = RecoveredOperationReview {
+            evidence,
+            approval: Some(authority.preview_runtime(&session, &command).unwrap()),
+            session: session.clone(),
+            client: [13; 32],
+        };
+        let before = serde_json::to_value(
+            publish_operation_review(&authority, &session, &review, *latest.lock().unwrap())
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(record_review_acquisition(&latest, Err(WalletError::Io)).is_err());
+        let after = serde_json::to_value(
+            publish_operation_review(&authority, &session, &review, *latest.lock().unwrap())
+                .unwrap(),
+        )
+        .unwrap();
+        let mut expected = before;
+        expected["latest_acquisition"] =
+            serde_json::to_value(Acquisition::UnavailableOrGuarded).unwrap();
+        assert_eq!(
+            after, expected,
+            "failed acquisition changes only the separate failure status"
+        );
+        let foreign = InteractiveAuthority::new([21; 32], true, [22; 32]).unwrap();
+        let foreign_session = foreign
+            .open_session_if(&foreign.authentication_stamp().unwrap())
+            .unwrap();
+        assert!(publish_operation_review(&authority, &foreign_session, &review, None).is_err());
+        assert!(publish_operation_review(&foreign, &foreign_session, &review, None).is_err());
+        assert!(
+            foreign
+                .approve_ordinary(&foreign_session, review.approval.as_ref().unwrap())
+                .is_err()
+        );
+        authority.revoke();
+        assert!(publish_operation_review(&authority, &session, &review, None).is_err());
+        assert!(
+            authority
+                .approve_ordinary(&session, review.approval.as_ref().unwrap())
+                .is_err()
+        );
+        let reopened = authority
+            .open_session_if(&authority.authentication_stamp().unwrap())
+            .unwrap();
+        assert!(publish_operation_review(&authority, &reopened, &review, None).is_err());
+        assert!(
+            authority
+                .approve_ordinary(&reopened, review.approval.as_ref().unwrap())
+                .is_err()
+        );
     }
 }

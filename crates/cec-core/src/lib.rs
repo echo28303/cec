@@ -32,6 +32,7 @@ pub mod pndr_swaps_s08_extension;
 pub mod pndr_wallet_s01b_binding;
 pub mod pndr_wallet_s02_binding;
 pub mod pndr_wallet_s05b_binding;
+pub mod pndr_wallet_w06_s06_binding;
 pub mod pndr_wallet_s08_binding;
 pub mod pndr_wallet_s09_binding;
 pub mod pndr_wallet_s10_binding;

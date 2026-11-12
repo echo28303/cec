@@ -192,10 +192,10 @@ fn phase(name: &str, started: Instant) {
 }
 #[test]
 #[ignore = "one exact fresh S05B launcher and immutable current role selection"]
-fn supported_derived_recovery() {
+pub(crate) fn supported_derived_recovery() {
     let started = Instant::now();
     let resume = std::env::var("CEC_W06_W10_S05B_RESUME_CAPTURE").as_deref() == Ok("1");
-    let source = if resume {
+    let mut source = if resume {
         Source::resume_capture()
     } else {
         Source::fresh()
@@ -215,6 +215,7 @@ fn supported_derived_recovery() {
         account,
         request,
         selected,
+        driver: _,
     } = source;
     let id = cec_abci::local_custody::read_marker(&root().join("a/vault"))
         .unwrap()
@@ -499,6 +500,24 @@ fn supported_derived_recovery() {
     let recovered = source_denied_peer(&fixture, "recover");
     let cold = source_denied_peer(&fixture, "cold");
     assert!(lost != recovered && recovered != cold && lost != cold);
+    if is_s06() {
+        source_denied_peer(&fixture, "observe");
+        assert!(
+            deadline().saturating_duration_since(Instant::now()) >= Duration::from_secs(3000),
+            "S06 full monetary/protection/cold tail does not fit original parent"
+        );
+        source_denied_peer(&fixture, "continue");
+        assert!(
+            deadline().saturating_duration_since(Instant::now()) >= Duration::from_secs(600),
+            "S06 terminal cold tail does not fit original parent"
+        );
+        source_denied_peer(&fixture, "terminal");
+        assert!(root().join("native/monetary-inclusion").exists());
+        drop(proxy);
+        drop(services);
+        phase("s06-complete-healthy-closed", started);
+        return;
+    }
     let pending = source_denied_peer(&fixture, "pending");
     assert_ne!(cold, pending);
     assert!(root().join("c/pending-refused").exists());
@@ -714,7 +733,7 @@ fn source_denied_recovered_owner() {
             worker: fixture.roles["archive"].archive(),
             workspace: root().join("check"),
         },
-        destination: PathBuf::from(binding::RESTORED_OWNER_ROOT),
+        destination: PathBuf::from(restored_owner_root()),
         coordinator: root().join("p/c.sock"),
         archive_verifier: fixture.roles["verifier"].archive(),
         envelope_worker: fixture.roles["envelope"].archive(),
@@ -757,7 +776,7 @@ fn source_denied_recovered_owner() {
                 )
                 .is_err()
         );
-        assert!(!Path::new(binding::RESTORED_OWNER_ROOT).exists());
+        assert!(!Path::new(restored_owner_root()).exists());
         let (mut fresh, fresh_session) = NativeCatalog::begin_opening()
             .open_staged_catalog(&staged, credential(&secret), endpoints())
             .unwrap();
@@ -783,26 +802,25 @@ fn source_denied_recovered_owner() {
                 restore_request(),
             )
             .unwrap();
-        let prior_fence =
-            fs::read(Path::new(binding::RESTORED_OWNER_ROOT).join("same-pair-fence")).ok();
+        let prior_fence = fs::read(Path::new(restored_owner_root()).join("same-pair-fence")).ok();
         assert!(
             admission
                 .restore(credential(b"wrong recovery factor"))
                 .is_err()
         );
         assert_eq!(
-            fs::read(Path::new(binding::RESTORED_OWNER_ROOT).join("same-pair-fence")).ok(),
+            fs::read(Path::new(restored_owner_root()).join("same-pair-fence")).ok(),
             prior_fence
         );
         let owner = admission.restore(credential(&secret)).unwrap();
         let admitted_fence =
-            fs::read(Path::new(binding::RESTORED_OWNER_ROOT).join("same-pair-fence")).unwrap();
+            fs::read(Path::new(restored_owner_root()).join("same-pair-fence")).unwrap();
         if reopen {
             assert_eq!(prior_fence.as_ref(), Some(&admitted_fence));
         }
         assert!(admission.restore(credential(&secret)).is_err());
         assert_eq!(
-            fs::read(Path::new(binding::RESTORED_OWNER_ROOT).join("same-pair-fence")).unwrap(),
+            fs::read(Path::new(restored_owner_root()).join("same-pair-fence")).unwrap(),
             admitted_fence
         );
         drop(admission);
@@ -817,8 +835,7 @@ fn source_denied_recovered_owner() {
         } else {
             writer_generation = Some(owner.recovery_report().unwrap().writer_generation);
         }
-        let fence =
-            fs::read(Path::new(binding::RESTORED_OWNER_ROOT).join("same-pair-fence")).unwrap();
+        let fence = fs::read(Path::new(restored_owner_root()).join("same-pair-fence")).unwrap();
         if reopen {
             let first: serde_json::Value = read(&root().join("c/s05b-opening-0"));
             assert_eq!(first["fence_sha256"], hex::encode(Sha256::digest(&fence)));
@@ -841,6 +858,8 @@ fn source_denied_recovered_owner() {
                 &socket,
             ))
             .unwrap();
+        let external_runtime =
+            restored_config_value(&fixture, &owner, &intended.accounts[0].trust, &socket);
         let socket = config.socket.clone();
         let readiness = owner.recovery_readiness(&config, fixture.genesis.clone(), deadline());
         if phase == "pending" {
@@ -868,7 +887,7 @@ fn source_denied_recovered_owner() {
                 .test_backend_start_refused(config, deadline())
                 .unwrap();
             assert_eq!(
-                fs::read(Path::new(binding::RESTORED_OWNER_ROOT).join("same-pair-fence")).unwrap(),
+                fs::read(Path::new(restored_owner_root()).join("same-pair-fence")).unwrap(),
                 admitted_fence
             );
             assert!(wallet.close().unwrap().is_none());
@@ -896,7 +915,7 @@ fn source_denied_recovered_owner() {
         wallet
             .start_recovered(action, &grant, config, fixture.genesis.clone(), deadline())
             .unwrap();
-        let client_path = Path::new(binding::RESTORED_OWNER_ROOT).join(format!("client-{opening}"));
+        let client_path = Path::new(restored_owner_root()).join(format!("client-{opening}"));
         base::directory(&client_path);
         let client = wallet.client(&socket, &client_path).unwrap();
         let status = client.status().unwrap().payload.unwrap();
@@ -957,6 +976,13 @@ fn source_denied_recovered_owner() {
             // dispatching any proof. Preserve it for A4; do not Continue it.
             let command: [u8; 16] = [0xbc; 16];
             let reserved = crate::pndr_owner_backend::test_hold_confirmed(command);
+            if is_s06() {
+                crate::runtime_client::test_drop_contact_reply_after_reservation(
+                    hex::encode(command),
+                    reserved.clone(),
+                )
+                .unwrap();
+            }
             let retained = client
                 .retain_contact_confirmation(hex::encode(command), quote.clone())
                 .unwrap();
@@ -965,10 +991,15 @@ fn source_denied_recovered_owner() {
             let preview = wallet.preview_command(retained.command()).unwrap();
             let grant = wallet.approve(&preview).unwrap();
             let response = client.deliver_once_authorized(&retained, &grant).unwrap();
-            assert!(matches!(
-                response.status,
-                ResponseStatus::Accepted | ResponseStatus::Deferred | ResponseStatus::Unknown
-            ));
+            if is_s06() {
+                assert!(matches!(response.status, ResponseStatus::Unknown));
+                assert!(client.test_original_receipt_is_unknown(&retained).unwrap());
+            } else {
+                assert!(matches!(
+                    response.status,
+                    ResponseStatus::Accepted | ResponseStatus::Deferred | ResponseStatus::Unknown
+                ));
+            }
             let reservation_deadline = deadline().min(Instant::now() + Duration::from_secs(120));
             while !reserved.load(Ordering::Acquire) {
                 assert!(
@@ -976,6 +1007,29 @@ fn source_denied_recovered_owner() {
                     "real durable reservation did not reach held preproof boundary"
                 );
                 thread::sleep(Duration::from_millis(20));
+            }
+            if is_s06() {
+                save(
+                    &root().join("c/external-input.json"),
+                    &json!({
+                        "master_id":master_id,"stage_operation":STAGE_OPERATION,"owner_operation":OWNER_OPERATION,
+                        "command_id":hex::encode(command),"socket":socket,"client_state":client_path,
+                        "derivation_path":{
+                            "version":intended.accounts[0].allocation.path.version.as_u16(),
+                            "network_namespace":hex::encode(intended.accounts[0].allocation.path.network_namespace),
+                            "account_index":intended.accounts[0].allocation.path.account_index,
+                            "purpose":intended.accounts[0].allocation.path.purpose.as_u16()
+                        },
+                        "trust":{
+                            "original":hex::encode(intended.accounts[0].trust.original),
+                            "receive_root":hex::encode(intended.accounts[0].trust.receive_root),
+                            "change_root":hex::encode(intended.accounts[0].trust.change_root),
+                            "required_until":intended.accounts[0].trust.required_until,
+                            "transport":intended.accounts[0].trust.transport
+                        },
+                        "runtime":external_runtime
+                    }),
+                );
             }
             let original_request = fs::read(&request_path).unwrap();
             let original_receipt = fs::read(&receipt_path).unwrap();

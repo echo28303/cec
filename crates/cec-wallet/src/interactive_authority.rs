@@ -911,6 +911,10 @@ pub(crate) fn classify(command: &TypedRuntimeCommand) -> ActionClass {
         T::Status | T::ReceivedSpendability { .. } | T::CommandStatus { .. } => Read,
         T::Sync | T::Pause | T::Resume => Ordinary,
         #[cfg(feature = "pndr-send-candidate")]
+        T::RecoveredOperationReview { .. } => Read,
+        #[cfg(feature = "pndr-send-candidate")]
+        T::RecoveredOperationContinue { .. } => Ordinary,
+        #[cfg(feature = "pndr-send-candidate")]
         T::ContactPayment { operation } => {
             use crate::pndr_api::Command as C;
             match operation {

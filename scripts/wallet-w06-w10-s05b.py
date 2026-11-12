@@ -185,7 +185,9 @@ def resume_capture_inputs(selected):
     return scratch,ORIGINAL_CAPTURE_DEADLINE,checkpoint
 
 
-def run(args, selected):
+def run(args, selected, *, s06=False):
+    cleanup_seconds = 600 if s06 else 90
+    need(not s06 or (not args.resume_capture and args.seconds == 7800), "exact fresh S06 finite parent required")
     need(ROOT.parent.resolve(strict=True) == ROOT.parent, 'canonical S05B parent required')
     for leaf in ('p/c.sock', 'p/sa/m.sock', 'p/sb/m.sock', 'c/recovered/runtime.control'):
         need(len(os.fsencode(ROOT / leaf)) <= 107, 'S05B Unix socket path exceeds kernel bound')
@@ -206,7 +208,7 @@ def run(args, selected):
     else:
         need(not os.path.lexists(ROOT), 'fresh absent S05B run root required; no reset or retry root')
         private_dir(ROOT, create=True)
-        scratch = Path(tempfile.mkdtemp(prefix='cec-w5b-', dir='/dev/shm'))
+        scratch = Path(tempfile.mkdtemp(prefix='cec-w6s-' if s06 else 'cec-w5b-', dir='/dev/shm'))
         private_dir(scratch)
         for leaf in ('inputs', 'run'):
             private_dir(scratch / leaf, create=True)
@@ -214,11 +216,11 @@ def run(args, selected):
             private_dir(ROOT / leaf, create=True)
         for device in ('a', 'b', 'c', 'package'):
             write(scratch / 'inputs' / device, secrets.token_bytes(32))
-        deadline = time.monotonic_ns() + (args.seconds - 90) * 10**9
-        launch = dict(schema='cec-wallet-w06-w10-s05b-launch-v1', roles_sha256=sha(args.roles),
-                      deadline_monotonic_ns=deadline, cleanup_seconds=90,
+        deadline = time.monotonic_ns() + (args.seconds - cleanup_seconds) * 10**9
+        launch = dict(schema='cec-wallet-w06-w10-s06-launch-v1' if s06 else 'cec-wallet-w06-w10-s05b-launch-v1', roles_sha256=sha(args.roles),
+                      deadline_monotonic_ns=deadline, cleanup_seconds=cleanup_seconds,
                       block_interval_ms=12000, epoch_blocks=5, selector=SELECTORS[args.case],
-                      scratch=str(scratch), new_payments=0)
+                      scratch=str(scratch), new_payments=1 if s06 else 0)
         write(ROOT / 'launch.json', json.dumps(launch, sort_keys=True).encode())
         write(ROOT / 'roles.json', args.roles.read_bytes())
         suffix=''
@@ -258,6 +260,8 @@ def run(args, selected):
                        'CEC_S01B_ROLES':'/inputs/s05b-roles.json','CEC_W06_W10_S05B':'1',
                        'CEC_W06_W10_S05B_DEADLINE_NS':str(deadline),
                        'RAYON_NUM_THREADS':'4','RUST_TEST_THREADS':'1'}
+    if s06:
+        environment.update(CEC_W06_W10_S06='1', CEC_W06_W10_S06_DEADLINE_NS=str(deadline))
     if args.resume_capture:
         environment['CEC_W06_W10_S05B_RESUME_CAPTURE']='1'
     for key,value in environment.items():

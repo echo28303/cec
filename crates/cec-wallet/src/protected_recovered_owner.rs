@@ -34,6 +34,7 @@ fn recovery_profile(directory: &Path) -> Result<crate::pndr_owner_restore::Recov
         RecoveryProfile::WalletW04W05S09
             | RecoveryProfile::WalletW04W05S10
             | RecoveryProfile::WalletW06W10S05b
+            | RecoveryProfile::WalletW06W10S06
     ) {
         Ok(profile)
     } else {
@@ -898,18 +899,27 @@ impl ProtectedRuntimeCustody for RecoveredOwner {
     fn recovered_start_admitted(&self) -> bool {
         self.start_admitted.is_some()
     }
+    fn recovered_observation_only(&self) -> bool {
+        self.start_admitted
+            .as_ref()
+            .is_some_and(|admission| admission.observation_only())
+    }
 
     fn check_effect_capable_start(
         &self,
         store: &mut WalletStore,
-        view: &cec_abci::incremental::VerifiedIncremental,
+        view: &mut cec_abci::incremental::VerifiedIncremental,
         contact: Id,
     ) -> Result<()> {
         if self.start_admitted.is_none() || contact != self.contact_root() {
             return Err(WalletError::RecoveryGuarded);
         }
         check_store(store, &self.selected)?;
-        let current = crate::pndr_owner_backend::recovered_start_checkpoint(store, view, contact)?;
+        let current = if self.recovered_observation_only() {
+            crate::pndr_owner_backend::recovered_observation_checkpoint(store, view, contact)?
+        } else {
+            crate::pndr_owner_backend::recovered_start_checkpoint(store, view, contact)?
+        };
         if self
             .start_admitted
             .as_ref()

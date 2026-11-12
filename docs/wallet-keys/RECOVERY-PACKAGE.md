@@ -613,3 +613,12 @@ display uses cached evidence. Retained FENCE/history selection is historical
 progress; the financial readiness/Start surface reacquires current evidence.
 Restore-job pause and suspected exposure retain their parent owner and independent
 meaning. See [caller contract](GUI-HANDOFF.md#s05b-supported-account-recovery).
+
+W06–W10 S06 separately supports restricted observation and explicitly reviewed
+continuation of an original ordinary contact payment. The positive route depends
+on authentic destination-local client request/attempt records surviving at their
+original location and socket. FullWallet does not reconstruct those approvals;
+missing originals remain a guarded dependency. Its owning census distinguishes
+completed supported history from unfinished obligations without deleting either.
+No portable format, captured policy, factor coverage or restore-job exposure
+semantics change. See [S06 caller contract](GUI-HANDOFF.md#s06-recovered-original-review-caller).

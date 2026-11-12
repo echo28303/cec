@@ -19,31 +19,11 @@ impl WalletStore {
         {
             return Err(WalletError::RecoveryGuarded);
         }
-        let mut digest = Sha256::new();
-        digest.update(b"CEC-RECOVERED-START-INVENTORY-v1\0");
-        digest.update(self.generation().to_le_bytes());
-        digest.update(encode(self.metadata()?)?.as_slice());
-        let mut cursor = None;
-        loop {
-            let page = self.engine.page(cursor.as_ref(), 32)?;
-            for (key, raw) in page.rows {
-                if !self.receive_only_row(&key, &raw)? {
-                    // Includes all reservation, workflow, outgoing, DPoS and
-                    // swap domains, orphan rows and unsupported future kinds.
-                    // Refusal is read-only: UNKNOWN and locks are not changed.
-                    return Err(WalletError::RecoveryGuarded);
-                }
-                digest.update((key.len() as u64).to_le_bytes());
-                digest.update(&key);
-                digest.update((raw.len() as u64).to_le_bytes());
-                digest.update(raw.as_slice());
-            }
-            cursor = page.next;
-            if cursor.is_none() {
-                break;
-            }
+        let census = self.recovered_operation_inventory()?;
+        if !census.operations.is_empty() {
+            return Err(WalletError::RecoveryGuarded);
         }
-        Ok(digest.finalize().into())
+        Ok(census.digest)
     }
 }
 
@@ -128,6 +108,316 @@ impl WalletStore {
     }
 }
 
+/// Complete bounded inventory, shared by restricted observation and terminal
+/// startup. Financial meaning still belongs to the existing owning readers.
+pub(crate) struct RecoveredInventory {
+    pub(crate) digest: Id,
+    pub(crate) operations: Vec<pndr_workflow_store::WorkflowOperation>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RecoveredReviewAdmission {
+    command: [u8; 16],
+    native: Id,
+    request_sha256: Id,
+    evidence: Id,
+}
+
+impl WalletStore {
+    /// Backend comparison/persistence seam. `current` is freshly authenticated
+    /// by recovered_review under the same sole writer; a native grant for stale
+    /// DATA cannot reach any durable admission or financial queue.
+    pub(crate) fn admit_recovered_review(
+        &mut self,
+        operation: &pndr_workflow_store::WorkflowOperation,
+        current: &crate::native_session_operation_review::RecoveredOperationSelection,
+        attempted: &crate::native_session_operation_review::RecoveredOperationSelection,
+    ) -> Result<()> {
+        if current != attempted || current.command_id != hex::encode(operation.command) {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        self.retain_recovered_review(operation, attempted)
+    }
+    /// A small immutable attempt marker, not a second financial journal. Cold
+    /// history never grants authority; the original engine owns every effect.
+    pub(crate) fn retain_recovered_review(
+        &mut self,
+        operation: &pndr_workflow_store::WorkflowOperation,
+        selection: &crate::native_session_operation_review::RecoveredOperationSelection,
+    ) -> Result<()> {
+        let mut k = key(b"p/recovered-operation-review/", &operation.native_command);
+        k.extend(selection.evidence);
+        if let Some(old) = self.optional::<RecoveredReviewAdmission>(&k)? {
+            if old.command != operation.command
+                || old.native != operation.native_command
+                || old.request_sha256 != selection.request_sha256
+                || old.evidence != selection.evidence
+            {
+                return Err(WalletError::RecoveryGuarded);
+            }
+            return Ok(());
+        }
+        let mut batch = self.batch();
+        batch.retained(
+            k,
+            &RecoveredReviewAdmission {
+                command: operation.command,
+                native: operation.native_command,
+                request_sha256: selection.request_sha256,
+                evidence: selection.evidence,
+            },
+        )?;
+        self.commit(batch)
+    }
+    pub(crate) fn recovered_original_finalized(&mut self, original: Id) -> Result<bool> {
+        if self
+            .engine
+            .read(current_key(b"active-intent/", &original)?.as_bytes())?
+            .is_some()
+            || self
+                .engine
+                .read(current_key(b"completion/", &original)?.as_bytes())?
+                .is_some()
+        {
+            return Ok(false);
+        }
+        Ok(self
+            .optional::<CompletionCredit>(&key(b"p/credit-final/", &original))?
+            .is_some_and(|credit| credit.id == original && credit.done == 15))
+    }
+    pub(crate) fn recovered_operation_inventory(&mut self) -> Result<RecoveredInventory> {
+        self.recovered_operation_inventory_bounded(65536, 64 * 1024 * 1024)
+    }
+    fn recovered_operation_inventory_bounded(
+        &mut self,
+        max_rows: usize,
+        max_bytes: usize,
+    ) -> Result<RecoveredInventory> {
+        use std::collections::{BTreeMap, BTreeSet};
+        self.ensure_committed()?;
+        let metadata = self.metadata()?.clone();
+        metadata.validate()?;
+        if metadata.seed_only_guard || metadata.contradiction_guard {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        // Both work and pages are bounded. Exhaustion is incomplete, never an
+        // eligibility decision based on a displayed prefix of the inventory.
+        let mut rows = Vec::new();
+        let mut total = 0usize;
+        let mut cursor = None;
+        loop {
+            let page = self.engine.page(cursor.as_ref(), 32)?;
+            for row in page.rows {
+                total = total
+                    .checked_add(row.0.len() + row.1.len())
+                    .ok_or(WalletError::Limit)?;
+                if rows.len() >= max_rows || total > max_bytes {
+                    return Err(WalletError::Limit);
+                }
+                rows.push(row);
+            }
+            cursor = page.next;
+            if cursor.is_none() {
+                break;
+            }
+        }
+        let mut operations = BTreeMap::new();
+        let workflow_prefix = b"p/index/s25-operation/";
+        for (k, raw) in &rows {
+            if k.starts_with(workflow_prefix) {
+                let op: pndr_workflow_store::WorkflowOperation = decode(raw)?;
+                if k.as_slice()
+                    != [workflow_prefix.as_slice(), &op.command]
+                        .concat()
+                        .as_slice()
+                    || !matches!(op.intent, pndr_workflow_store::WorkflowIntent::Payment(_))
+                    || op.delivery().request_id.is_some()
+                    || self.pndr_workflow_operation(&op.command)?.as_ref() != Some(&op)
+                    || operations.insert(op.native_command, op).is_some()
+                {
+                    return Err(WalletError::RecoveryGuarded);
+                }
+            }
+        }
+        let mut intents = BTreeMap::new();
+        let mut transactions = BTreeMap::new();
+        let mut blobs = BTreeMap::new();
+        let mut allowed = BTreeSet::new();
+        for op in operations.values() {
+            let command_key = [b"p/index/s25-operation/".as_slice(), &op.command].concat();
+            allowed.insert(command_key);
+            allowed.insert(
+                current_key(b"s25-native/", &op.native_command)?
+                    .as_bytes()
+                    .to_vec(),
+            );
+            for kind in [
+                b"s25-proof-dispatch/".as_slice(),
+                b"s25-initial-protection/",
+            ] {
+                allowed.insert(current_key(kind, &op.native_command)?.as_bytes().to_vec());
+            }
+            if self.pndr_send_request(&op.native_command)?.is_some() {
+                let intent = self.intent_data(&op.native_command)?;
+                if self.required::<Id>(&sequence_key(b"p/intent-seq/", intent.sequence))?
+                    != intent.id
+                {
+                    return Err(WalletError::Artifact);
+                }
+                let active: Option<Id> =
+                    self.optional(current_key(b"active-intent/", &intent.id)?.as_bytes())?;
+                match self.intent_state(&intent.id)? {
+                    Some(IntentState::Prepared)
+                        if active == Some(intent.id) && self.pndr_outbox(&intent.id)?.is_none() =>
+                    {
+                        ()
+                    }
+                    Some(IntentState::Proved { tx })
+                        if active.is_none()
+                            && self
+                                .pndr_outbox(&intent.id)?
+                                .is_some_and(|outbox| outbox.tx == tx) =>
+                    {
+                        ()
+                    }
+                    _ => return Err(WalletError::RecoveryGuarded),
+                }
+                allowed.insert(key(b"p/intent/", &intent.id));
+                allowed.insert(sequence_key(b"p/intent-seq/", intent.sequence));
+                allowed.insert(key(b"p/nam-send-request/", &intent.id));
+                allowed.insert(
+                    current_key(b"proof-intent/", &intent.id)?
+                        .as_bytes()
+                        .to_vec(),
+                );
+                allowed.insert(
+                    current_key(b"active-intent/", &intent.id)?
+                        .as_bytes()
+                        .to_vec(),
+                );
+                for prefix in [b"p/credit-assignment/".as_slice(), b"p/credit-final/"] {
+                    allowed.insert(key(prefix, &intent.id));
+                }
+                allowed.insert(current_key(b"completion/", &intent.id)?.as_bytes().to_vec());
+                intents.insert(intent.id, intent);
+            }
+            if let Some(outbox) = self.pndr_outbox(&op.native_command)? {
+                let retained = self.operation(&outbox.tx)?.ok_or(WalletError::Artifact)?;
+                blobs.insert(retained.bytes.id, retained.bytes.clone());
+                allowed.insert(key(b"p/nam-send-outbox/", &op.native_command));
+                allowed.insert(key(b"p/op/", &outbox.tx));
+                allowed.insert(sequence_key(OP_SEQUENCE, retained.sequence));
+                if self.required::<Id>(&key(b"p/credit-owner/", &outbox.tx))? != op.native_command {
+                    return Err(WalletError::RecoveryGuarded);
+                }
+                allowed.insert(key(b"p/credit-owner/", &outbox.tx));
+                allowed.insert(current_key(b"state/", &outbox.tx)?.as_bytes().to_vec());
+                if let Some(receipt) = self.receipt(&outbox.tx)? {
+                    blobs.insert(receipt.bytes.id, receipt.bytes.clone());
+                    allowed.insert(key(b"p/receipt/", &outbox.tx));
+                    allowed.insert(sequence_key(RECEIPT_SEQUENCE, receipt.sequence));
+                    for nf in &retained.candidate_scope {
+                        let mut scope = key(b"p/receipt-scope/", nf);
+                        scope.extend(outbox.tx);
+                        if self.required::<Id>(&scope)? != outbox.tx
+                            || self.receipt_for_input(nf)? != Some(outbox.tx)
+                        {
+                            return Err(WalletError::RecoveryGuarded);
+                        }
+                        allowed.insert(scope);
+                        allowed.insert(current_key(b"receipt-final/", nf)?.as_bytes().to_vec());
+                    }
+                }
+                for index in 0..outbox.outputs.len() {
+                    allowed.insert(pndr_send_store::frame_key(
+                        &op.native_command,
+                        index,
+                        cec_crypto::pndr_nd1::Purpose::Delivery,
+                    )?);
+                }
+                transactions.insert(outbox.tx, (op.native_command, retained));
+            }
+        }
+        for (id, blob) in &blobs {
+            allowed.insert(key(b"p/blob/", id));
+            for chunk in 0..blob.chunks {
+                allowed.insert(chunk_key(id, chunk));
+            }
+        }
+        // Count actual primary rows as well as indexes; extra/orphan originals
+        // cannot hide behind internally consistent lifetime counters.
+        let count =
+            |prefix: &[u8]| rows.iter().filter(|(k, _)| k.starts_with(prefix)).count() as u64;
+        if count(b"p/intent/") != metadata.intent_count
+            || count(b"p/op/") != metadata.operation_count
+            || count(b"p/receipt/") != metadata.receipt_count
+            || intents.len() as u64 != metadata.intent_count
+            || transactions.len() as u64 != metadata.operation_count
+        {
+            return Err(WalletError::Artifact);
+        }
+        for (nf, lock) in self.inspection_locks()? {
+            let inputs = if let Some(intent) = intents.get(&lock.original) {
+                &intent.inputs
+            } else if let Some((_, op)) = transactions.get(&lock.original) {
+                &op.owned_real_inputs
+            } else {
+                return Err(WalletError::RecoveryGuarded);
+            };
+            if !inputs.contains(&nf) {
+                return Err(WalletError::RecoveryGuarded);
+            }
+            allowed.insert(lock_key(&nf)?.as_bytes().to_vec());
+        }
+        let mut digest = Sha256::new();
+        digest.update(b"CEC-RECOVERED-OPERATIONS-INVENTORY-v1\0");
+        digest.update(self.generation().to_le_bytes());
+        digest.update(encode(&metadata)?.as_slice());
+        for (k, raw) in rows {
+            let supported = if k.starts_with(b"p/s25-workflow/") {
+                self.recovered_payment_workflow_row(&k, &raw)?
+            } else if k.starts_with(b"p/recovered-operation-review/") {
+                let admission: RecoveredReviewAdmission = decode(&raw)?;
+                let op = operations
+                    .get(&admission.native)
+                    .ok_or(WalletError::RecoveryGuarded)?;
+                k == [
+                    key(b"p/recovered-operation-review/", &admission.native),
+                    admission.evidence.to_vec(),
+                ]
+                .concat()
+                    && admission.command == op.command
+                    && admission.evidence != [0; 32]
+                    && admission.request_sha256
+                        == crate::native_session_operation_review::original_request_sha256(
+                            &crate::pndr_api::Command::Confirm {
+                                command_id: hex::encode(op.command),
+                                quote: op.delivery().clone(),
+                            },
+                        )?
+            } else if allowed.contains(&k) {
+                true
+            } else {
+                self.receive_only_row(&k, &raw)?
+            };
+            if !supported {
+                return Err(WalletError::RecoveryGuarded);
+            }
+            digest.update((k.len() as u64).to_le_bytes());
+            digest.update(&k);
+            digest.update((raw.len() as u64).to_le_bytes());
+            digest.update(raw.as_slice());
+        }
+        let mut operations: Vec<_> = operations.into_values().collect();
+        operations.sort_by_key(|operation| operation.command);
+        Ok(RecoveredInventory {
+            digest: digest.finalize().into(),
+            operations,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -136,7 +426,10 @@ mod tests {
         rows: Vec<(Vec<u8>, Vec<u8>)>,
         pending: bool,
     ) -> (std::path::PathBuf, WalletStore) {
-        let metadata = Metadata {
+        encrypted_store_metadata(rows, test_metadata(pending))
+    }
+    fn test_metadata(pending: bool) -> Metadata {
+        Metadata {
             schema: DOMAIN.into(),
             seed: [0; 32],
             network: [1; 32],
@@ -158,7 +451,12 @@ mod tests {
             active_ordinary: u16::from(pending),
             admission: Admission { ordinary_active: 4 },
             completion: CompletionBudget::default(),
-        };
+        }
+    }
+    fn encrypted_store_metadata(
+        rows: Vec<(Vec<u8>, Vec<u8>)>,
+        metadata: Metadata,
+    ) -> (std::path::PathBuf, WalletStore) {
         let (directory, engine) = indexed_store::tests::workflow_audit_snapshot(
             encode(&metadata).unwrap().to_vec(),
             [12; 32],
@@ -176,6 +474,284 @@ mod tests {
                 intent_reservation_failure: None,
             },
         )
+    }
+
+    fn payment_rows(count: u8) -> Vec<(Vec<u8>, Vec<u8>)> {
+        use crate::pndr_api::{PaymentLeg, Quote, QuoteLeg, ServiceAllowance};
+        let quote = Quote {
+            quote_id: hex::encode([8; 32]),
+            legs: vec![QuoteLeg {
+                payment: PaymentLeg {
+                    root_hex: hex::encode([11; 32]),
+                    asset_hex: hex::encode([0; 32]),
+                    amount: 10,
+                },
+                bundle_id_hex: hex::encode([12; 32]),
+                policy_commitment_hex: hex::encode([13; 32]),
+                bundle_generation: 1,
+            }],
+            sender_bundle_id_hex: hex::encode([14; 32]),
+            sender_policy_commitment_hex: hex::encode([15; 32]),
+            sender_bundle_generation: 1,
+            network_hex: hex::encode([1; 32]),
+            config_hex: hex::encode([3; 32]),
+            profile_hex: hex::encode([2; 32]),
+            genesis_hex: hex::encode([4; 32]),
+            fee: 1,
+            memo: String::new(),
+            request_id: None,
+            valid_until: 1000,
+            service_allowance: ServiceAllowance::Covered,
+        };
+        assert!(quote.valid());
+        fn retained<T: Serialize>(value: &T) -> (Vec<u8>, Vec<u8>) {
+            let raw = encode(value).unwrap();
+            let mut hash = Sha256::new();
+            hash.update(b"CEC-PNDR-S25-WORKFLOW-OBSERVATION\x01");
+            hash.update(raw.as_slice());
+            (
+                key(b"p/s25-workflow/", &hash.finalize().into()),
+                raw.to_vec(),
+            )
+        }
+        let mut rows = Vec::new();
+        for id in 1..=count {
+            // Reverse native identities catch command/native paging confusion.
+            let operation = pndr_workflow_store::WorkflowOperation {
+                command: [id; 16],
+                native_command: [255 - id; 32],
+                intent: pndr_workflow_store::WorkflowIntent::Payment(quote.clone()),
+            };
+            rows.push((
+                [b"p/index/s25-operation/".as_slice(), &operation.command].concat(),
+                encode(&operation).unwrap().to_vec(),
+            ));
+            rows.push(retained(&operation));
+            rows.push((
+                current_key(b"s25-native/", &operation.native_command)
+                    .unwrap()
+                    .as_bytes()
+                    .to_vec(),
+                encode(&operation.command).unwrap().to_vec(),
+            ));
+            rows.push(retained(&operation.command));
+        }
+        rows
+    }
+
+    #[test]
+    fn recovered_census_exhaustion_and_persisted_counter_mismatch_preserve_rows() {
+        let (directory, mut store) = encrypted_store(payment_rows(2), false);
+        let before = store.engine.page(None, 32).unwrap().rows;
+        for (rows, bytes) in [(1, usize::MAX), (usize::MAX, 1)] {
+            assert!(matches!(
+                store.recovered_operation_inventory_bounded(rows, bytes),
+                Err(WalletError::Limit)
+            ));
+            assert_eq!(before, store.engine.page(None, 32).unwrap().rows);
+        }
+        assert_eq!(
+            store
+                .recovered_operation_inventory()
+                .unwrap()
+                .operations
+                .len(),
+            2
+        );
+        drop(store);
+        std::fs::remove_dir_all(directory).unwrap();
+        for counter in 0..3 {
+            let mut metadata = test_metadata(false);
+            match counter {
+                0 => metadata.operation_count = 1,
+                1 => metadata.receipt_count = 1,
+                _ => metadata.intent_count = 1,
+            }
+            metadata.validate().unwrap();
+            let (directory, mut store) = encrypted_store_metadata(payment_rows(1), metadata);
+            let before = store.engine.page(None, 32).unwrap().rows;
+            assert!(matches!(
+                store.recovered_operation_inventory(),
+                Err(WalletError::Artifact)
+            ));
+            assert_eq!(before, store.engine.page(None, 32).unwrap().rows);
+            drop(store);
+            std::fs::remove_dir_all(directory).unwrap();
+        }
+    }
+
+    #[test]
+    fn recovered_stale_selection_with_fresh_exact_grant_reaches_backend_persistence_refusal() {
+        use crate::interactive_authority::InteractiveAuthority;
+        use crate::native_session_operation_review::RecoveredOperationSelection;
+        use crate::runtime_ipc::TypedRuntimeCommand;
+        let (prior_directory, mut prior) = encrypted_store(payment_rows(1), false);
+        let prior_cut = prior.recovered_operation_inventory().unwrap().digest;
+        drop(prior);
+        std::fs::remove_dir_all(prior_directory).unwrap();
+        let (directory, mut store) = encrypted_store(payment_rows(2), false);
+        let operation = store.pndr_workflow_operation(&[1; 16]).unwrap().unwrap();
+        let current = RecoveredOperationSelection {
+            command_id: hex::encode(operation.command),
+            evidence: store.recovered_operation_inventory().unwrap().digest,
+            request_sha256: crate::native_session_operation_review::original_request_sha256(
+                &crate::pndr_api::Command::Confirm {
+                    command_id: hex::encode(operation.command),
+                    quote: operation.delivery().clone(),
+                },
+            )
+            .unwrap(),
+        };
+        let mut stale = current.clone();
+        stale.evidence = prior_cut;
+        assert_ne!(stale.evidence, current.evidence);
+        let gate = InteractiveAuthority::new([12; 32], false, [13; 32]).unwrap();
+        let session = gate
+            .open_session_if(&gate.authentication_stamp().unwrap())
+            .unwrap();
+        let command = TypedRuntimeCommand::RecoveredOperationContinue {
+            selection: stale.clone(),
+        };
+        // A separate fresh exact grant passes native authority; refusal below
+        // therefore exercises the real backend comparison/persistence seam.
+        let preview = gate.preview_runtime(&session, &command).unwrap();
+        let grant = gate.approve_ordinary(&session, &preview).unwrap();
+        gate.admit_runtime(Some(&grant), &command).unwrap();
+        let before = store.engine.page(None, 32).unwrap().rows;
+        assert!(matches!(
+            store.admit_recovered_review(&operation, &current, &stale),
+            Err(WalletError::RecoveryGuarded)
+        ));
+        assert_eq!(before, store.engine.page(None, 32).unwrap().rows);
+        assert_eq!(
+            store
+                .recovered_operation_inventory()
+                .unwrap()
+                .operations
+                .len(),
+            2
+        );
+        assert!(
+            !store
+                .pndr_workflow_proof_dispatched(&operation.native_command)
+                .unwrap()
+        );
+        assert!(store.inspection_locks().unwrap().is_empty());
+        assert!(gate.admit_runtime(Some(&grant), &command).is_err());
+        drop(store);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn recovered_pending_census_joins_all_encrypted_pages_without_start_authority() {
+        let (directory, mut store) = encrypted_store(payment_rows(35), false);
+        let before = store.engine.generation();
+        let first = store.recovered_operation_inventory().unwrap();
+        assert_eq!(first.operations.len(), 35);
+        assert!(
+            first
+                .operations
+                .windows(2)
+                .all(|pair| pair[0].command < pair[1].command)
+        );
+        assert_eq!(
+            first.digest,
+            store.recovered_operation_inventory().unwrap().digest
+        );
+        assert_eq!(before, store.engine.generation());
+        assert!(matches!(
+            store.recovered_start_inventory(),
+            Err(WalletError::RecoveryGuarded)
+        ));
+        drop(store);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn recovered_history_finalizer_selects_only_exact_encrypted_original() {
+        // Real encrypted owning indexes, with two valid accepted obligations.
+        // This exercises the same selector used before owning lock finalization;
+        // no synthetic Completed flag or monetary outcome is supplied.
+        let (directory, mut store) = encrypted_store(payment_rows(2), false);
+        let before = store.engine.generation();
+        let selected = crate::pndr_owner_services::history_reconciliation_operations(
+            &mut store,
+            Some([254; 32]),
+            None,
+        )
+        .unwrap();
+        assert_eq!(selected.len(), 1);
+        assert_eq!(selected[0].command, [1; 16]);
+        assert!(
+            crate::pndr_owner_services::history_reconciliation_operations(
+                &mut store,
+                Some([254; 32]),
+                Some([1; 16])
+            )
+            .unwrap()
+            .is_empty()
+        );
+        assert!(
+            crate::pndr_owner_services::history_reconciliation_operations(
+                &mut store,
+                Some([253; 32]),
+                None
+            )
+            .unwrap()[0]
+                .command
+                == [2; 16]
+        );
+        assert!(
+            crate::pndr_owner_services::history_reconciliation_operations(
+                &mut store,
+                Some([252; 32]),
+                None
+            )
+            .is_err()
+        );
+        assert_eq!(
+            store
+                .recovered_operation_inventory()
+                .unwrap()
+                .operations
+                .len(),
+            2
+        );
+        assert_eq!(before, store.engine.generation());
+        drop(store);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn recovered_pending_census_refuses_missing_indexes_or_unknown_sibling() {
+        for missing in [b"p/index/s25-native/".as_slice(), b"p/s25-workflow/"] {
+            let mut rows = payment_rows(2);
+            let index = rows
+                .iter()
+                .position(|(k, _)| k.starts_with(missing))
+                .unwrap();
+            rows.remove(index);
+            let (directory, mut store) = encrypted_store(rows, false);
+            assert!(store.recovered_operation_inventory().is_err());
+            drop(store);
+            std::fs::remove_dir_all(directory).unwrap();
+        }
+        let mut rows = payment_rows(2);
+        rows.push((
+            key(b"p/future-funded-work/", &[41; 32]),
+            encode(&[42; 32]).unwrap().to_vec(),
+        ));
+        let (directory, mut store) = encrypted_store(rows, false);
+        assert!(matches!(
+            store.recovered_operation_inventory(),
+            Err(WalletError::RecoveryGuarded)
+        ));
+        drop(store);
+        std::fs::remove_dir_all(directory).unwrap();
+        let (directory, mut store) = encrypted_store(payment_rows(1), true);
+        assert!(store.recovered_operation_inventory().is_err());
+        drop(store);
+        std::fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]
@@ -274,6 +850,7 @@ mod tests {
                 store.recovered_start_inventory(),
                 Err(WalletError::RecoveryGuarded)
             ));
+            assert!(store.recovered_operation_inventory().is_err());
             assert_eq!(before, store.engine.page(None, 32).unwrap().rows);
             drop(store);
             std::fs::remove_dir_all(directory).unwrap();

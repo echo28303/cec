@@ -459,6 +459,7 @@ fn is_recovered_master(restored: &Path) -> bool {
     restored == Path::new(cec_core::pndr_wallet_s09_binding::RESTORED_OWNER_ROOT)
         || restored == Path::new(cec_core::pndr_wallet_s10_binding::RESTORED_OWNER_ROOT)
         || restored == Path::new(cec_core::pndr_wallet_s05b_binding::RESTORED_OWNER_ROOT)
+        || restored == Path::new(cec_core::pndr_wallet_w06_s06_binding::RESTORED_OWNER_ROOT)
 }
 
 fn restored_service_inputs(restored: &Path) -> PathBuf {
@@ -1413,6 +1414,19 @@ mod protection_snapshot_tests {
     }
 }
 
+/// Select owning finalization records before effects. Restricted review uses an
+/// exact native lookup and never visits a sibling's financial finalizer.
+pub(crate) fn history_reconciliation_operations(
+    store: &mut crate::wallet_store::WalletStore, original: Option<Id>, after: Option<[u8; 16]>,
+) -> Result<Vec<crate::wallet_store::pndr_workflow_store::WorkflowOperation>> {
+    if let Some(original) = original {
+        if after.is_some() { return Ok(Vec::new()); }
+        return Ok(vec![store.pndr_workflow_native_operation(original)?
+            .ok_or(WalletError::RecoveryGuarded)?]);
+    }
+    store.pndr_workflow_operations(after, 32)
+}
+
 /// Authenticated discovery DATA, still requiring native financial validation.
 /// No public constructor or financial-status field is exposed.
 pub(crate) struct DiscoveredDeliveries {
@@ -1420,6 +1434,11 @@ pub(crate) struct DiscoveredDeliveries {
     recovered_key: Option<pndr_recovery::RecoveredDeliveryKey>,
 }
 impl DiscoveredDeliveries {
+    /// Intake for one reviewed original cannot import sibling candidates.
+    pub(crate) fn retain_original(mut self, transaction: Id) -> Self {
+        self.frames.retain(|(id, _)| *id == transaction);
+        self
+    }
     pub(crate) fn len(&self) -> usize {
         self.frames.len()
     }
@@ -1971,6 +1990,7 @@ impl PndrOwnerServices {
                                     | cec_core::pndr_wallet_s09_binding::SCHEMA
                                     | cec_core::pndr_wallet_s10_binding::SCHEMA
                                     | cec_core::pndr_wallet_s05b_binding::SCHEMA
+                                    | cec_core::pndr_wallet_w06_s06_binding::SCHEMA
                             )
                         )
                     })
@@ -2750,6 +2770,7 @@ impl PndrOwnerServices {
             || cec_core::pndr_wallet_s09_binding::is_fixture_root(Path::new(run_root))
             || cec_core::pndr_wallet_s10_binding::is_fixture_root(Path::new(run_root))
             || cec_core::pndr_wallet_s05b_binding::is_fixture_root(Path::new(run_root))
+            || cec_core::pndr_wallet_w06_s06_binding::is_fixture_root(Path::new(run_root))
             || cec_core::pndr_wallet_s01b_binding::is_fixture_root(Path::new(run_root))
         {
             Path::new(run_root).join("provider-setup-plan-p")
@@ -5284,7 +5305,7 @@ impl PndrOwnerServices {
         height: u64,
         deadline: Instant,
     ) -> Result<()> {
-        self.advance_history_input(wallet, view, height, deadline, true)
+        self.advance_history_input(wallet, view, height, deadline, true, None)
     }
 
     /// Use the independent native history endpoint authenticated by the live
@@ -5296,12 +5317,32 @@ impl PndrOwnerServices {
         view: &mut VerifiedIncremental,
         deadline: Instant,
     ) -> Result<()> {
+        self.refresh_shared_account_history_scoped(wallet, view, deadline, None)
+    }
+    /// Authenticated replay is shared DATA; original financial finalization is
+    /// restricted before any sibling owning record or lock can be advanced.
+    pub(crate) fn refresh_recovered_original_history(
+        &self, wallet: &mut WalletV2, view: &mut VerifiedIncremental,
+        deadline: Instant, original: Id,
+    ) -> Result<()> {
+        let operation = wallet.store.pndr_workflow_native_operation(original)?
+            .ok_or(WalletError::RecoveryGuarded)?;
+        if !matches!(operation.intent, crate::wallet_store::pndr_workflow_store::WorkflowIntent::Payment(_)) {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        self.refresh_shared_account_history_scoped(wallet, view, deadline, Some(original))
+    }
+    fn refresh_shared_account_history_scoped(
+        &self, wallet: &mut WalletV2, view: &mut VerifiedIncremental,
+        deadline: Instant, original: Option<Id>,
+    ) -> Result<()> {
         let descriptor = self.genesis.ledger().descriptor();
         let permit = descriptor
             .local_pndr_authorization()
             .ok_or(WalletError::Network)?;
         let manifest = permit.manifest();
-        if manifest["schema_version"] != cec_core::pndr_wallet_s08_binding::AUTHORIZATION_SCHEMA {
+        if manifest["schema_version"] != cec_core::pndr_wallet_s08_binding::AUTHORIZATION_SCHEMA
+            && manifest["schema_version"] != cec_core::pndr_wallet_w06_s06_binding::AUTHORIZATION_SCHEMA {
             return Err(WalletError::Network);
         }
         if self.protected.is_none()
@@ -5331,7 +5372,11 @@ impl PndrOwnerServices {
             deadline,
         )
         .map_err(|_| WalletError::History)?;
-        if tip > view.height() {
+        if original.is_some() {
+            // Reconcile the selected original even when this verified prefix
+            // was already present at cold open and the native tip is unchanged.
+            self.advance_history_input(wallet, view, tip, deadline, false, original)?;
+        } else if tip > view.height() {
             self.advance_downloaded_history(wallet, view, tip, deadline)?;
         }
         Ok(())
@@ -5419,7 +5464,19 @@ impl PndrOwnerServices {
         height: u64,
         deadline: Instant,
     ) -> Result<()> {
-        self.advance_history_input(wallet, view, height, deadline, false)
+        self.advance_history_input(wallet, view, height, deadline, false, None)
+    }
+
+    pub(crate) fn advance_recovered_original_history(
+        &self, wallet: &mut WalletV2, view: &mut VerifiedIncremental,
+        height: u64, deadline: Instant, original: Id,
+    ) -> Result<()> {
+        let operation = wallet.store.pndr_workflow_native_operation(original)?
+            .ok_or(WalletError::RecoveryGuarded)?;
+        if !matches!(operation.intent, crate::wallet_store::pndr_workflow_store::WorkflowIntent::Payment(_)) {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        self.advance_history_input(wallet, view, height, deadline, true, Some(original))
     }
 
     fn advance_history_input(
@@ -5429,6 +5486,7 @@ impl PndrOwnerServices {
         height: u64,
         deadline: Instant,
         fetch_original: bool,
+        original: Option<Id>,
     ) -> Result<()> {
         if height < view.height() {
             return Err(WalletError::History);
@@ -5571,7 +5629,7 @@ impl PndrOwnerServices {
             // One bounded page may establish that the selected history needs
             // no sender work. A completed empty/terminal page is not a new
             // operation whose admission depends on leftover replay time.
-            let operations = wallet.store.pndr_workflow_operations(after, 32)?;
+            let operations = history_reconciliation_operations(&mut wallet.store, original, after)?;
             let complete = operations.len() < 32;
             for operation in operations {
                 after = Some(operation.command);

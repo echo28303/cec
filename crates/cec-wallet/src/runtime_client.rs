@@ -27,6 +27,68 @@ const REQUEST_SCHEMA: &str = "cec-wallet-runtime-client-request-v1";
 const RECEIPT_SCHEMA: &str = "cec-wallet-runtime-client-receipt-v1";
 const CONTEXT_SCHEMA: &str = "cec-wallet-runtime-client-context-v1";
 
+#[cfg(all(test, feature = "pndr-send-candidate"))]
+thread_local! {
+    static DROP_CONTACT_REPLY_AFTER_RESERVATION: std::cell::RefCell<Option<(String, Arc<std::sync::atomic::AtomicBool>)>> = const { std::cell::RefCell::new(None) };
+}
+/// Deterministic reply loss at a real boundary: retain the original unknown
+/// receipt after actual owner admission and durable input reservation. This
+/// never supplies admission, changes the original, or manufactures success.
+#[cfg(all(test, feature = "pndr-send-candidate"))]
+pub(crate) fn test_drop_contact_reply_after_reservation(
+    command_id: String,
+    ready: Arc<std::sync::atomic::AtomicBool>,
+) -> Result<()> {
+    if !crate::pndr_api::hex_id(&command_id, 32) {
+        return Err(ClientError::Invalid);
+    }
+    DROP_CONTACT_REPLY_AFTER_RESERVATION.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        if slot.is_some() {
+            return Err(ClientError::Busy);
+        }
+        *slot = Some((command_id, ready));
+        Ok(())
+    })
+}
+#[cfg(all(test, feature = "pndr-send-candidate"))]
+fn test_discard_contact_reply(
+    retained: &RetainedCommand,
+    response: &RuntimeResponse,
+) -> Result<bool> {
+    let TypedRuntimeCommand::ContactPayment {
+        operation: crate::pndr_api::Command::Confirm { command_id, .. },
+    } = retained.command()
+    else {
+        return Ok(false);
+    };
+    let ready = DROP_CONTACT_REPLY_AFTER_RESERVATION.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        if slot
+            .as_ref()
+            .is_some_and(|(expected, _)| expected == command_id)
+        {
+            slot.take().map(|(_, ready)| ready)
+        } else {
+            None
+        }
+    });
+    let Some(ready) = ready else {
+        return Ok(false);
+    };
+    if response.status != ResponseStatus::Accepted {
+        return Err(ClientError::RuntimeRefused);
+    }
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !ready.load(std::sync::atomic::Ordering::Acquire) {
+        if Instant::now() >= deadline {
+            return Err(ClientError::UnknownQueryOriginal);
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    Ok(true)
+}
+
 #[derive(Clone, Copy)]
 pub enum ClientError {
     PrivatePath,
@@ -1402,6 +1464,22 @@ impl RuntimeClient {
             .ok_or(ClientError::Authorization)
     }
 
+    pub(crate) fn check_managed_session(
+        &self,
+        authority: &Arc<InteractiveAuthority>,
+        session: &Session,
+    ) -> Result<()> {
+        self.check_live()?;
+        let managed = self.managed.as_ref().ok_or(ClientError::Authorization)?;
+        if !Arc::ptr_eq(&managed.authority, authority) {
+            return Err(ClientError::Authorization);
+        }
+        managed
+            .authority
+            .check_session(session)
+            .map_err(|_| ClientError::Authorization)
+    }
+
     pub(crate) fn check_live(&self) -> Result<()> {
         if let Some(managed) = &self.managed {
             managed.check()?;
@@ -2071,6 +2149,13 @@ impl RuntimeClient {
         let response = self
             .managed_call(current.record.request.command, authorization)
             .unwrap_or_else(|_| unknown(retained.command_id()));
+        #[cfg(all(test, feature = "pndr-send-candidate"))]
+        if test_discard_contact_reply(retained, &response)? {
+            // The synchronized DeliveryAttemptedUnknown receipt deliberately
+            // remains byte-for-byte unchanged; no observed reply is persisted.
+            self.check_live()?;
+            return Ok(unknown(retained.command_id()));
+        }
         #[cfg(feature = "pndr-local-network-candidate")]
         if let Some(plan) = confirmation_lookup {
             validate_confirmation_observation_response(&plan, &response)?;
@@ -2089,6 +2174,23 @@ impl RuntimeClient {
                 .map_err(|_| ClientError::Authorization),
             None => Ok(response),
         }
+    }
+
+    #[cfg(all(test, feature = "pndr-send-candidate"))]
+    pub(crate) fn test_original_receipt_is_unknown(
+        &self,
+        retained: &RetainedCommand,
+    ) -> Result<bool> {
+        self.validate_original_contact_attempt(retained)?;
+        let receipt: ReceiptRecord = serde_json::from_slice(&self.read_record(
+            &self.receipt_path(retained.local_request_id())?,
+            RECORD_BYTES,
+        )?)
+        .map_err(|_| ClientError::Invalid)?;
+        Ok(
+            matches!(receipt.phase, ReceiptPhase::DeliveryAttemptedUnknown)
+                && receipt.response.status == ResponseStatus::Unknown,
+        )
     }
 
     pub fn query_original(&self, retained: &RetainedCommand) -> Result<RuntimeResponse> {
@@ -2641,6 +2743,20 @@ impl RuntimeClient {
         if receipt.schema != RECEIPT_SCHEMA
             || receipt.local_request_id != current.local_request_id()
             || receipt.request_sha256_hex != current.request_sha256_hex()
+            || receipt
+                .response
+                .command_id
+                .as_deref()
+                .is_some_and(|seen| seen != command_id)
+            || receipt
+                .response
+                .contact_payment
+                .as_ref()
+                .is_some_and(|response| !response.valid_for(original))
+            || matches!(
+                receipt.response.status,
+                ResponseStatus::Accepted | ResponseStatus::Observed
+            ) && receipt.response.contact_payment.is_none()
         {
             return Err(ClientError::Context);
         }
@@ -2655,15 +2771,87 @@ impl RuntimeClient {
         &self,
         retained: &RetainedCommand,
     ) -> Result<RuntimeResponse> {
+        self.continue_original_contact_payment_inner(retained, None)
+    }
+
+    /// Narrow managed join: the native review's exact owning evidence is part
+    /// of the one-use runtime grant. No new Confirm or replacement quote exists.
+    #[cfg(feature = "pndr-send-candidate")]
+    pub fn continue_original_contact_payment_authorized(
+        &self,
+        retained: &RetainedCommand,
+        selection: &crate::native_session_operation_review::RecoveredOperationSelection,
+        authorization: &WireAuthorization,
+    ) -> Result<RuntimeResponse> {
+        self.managed_identity()?;
+        self.continue_original_contact_payment_inner(retained, Some((selection, authorization)))
+    }
+
+    /// Obtain typed private owning evidence without changing the original or
+    /// authorizing its continuation. Only the native facade publishes a view.
+    #[cfg(feature = "pndr-send-candidate")]
+    pub(crate) fn review_original_contact_payment(
+        &self,
+        retained: &RetainedCommand,
+    ) -> Result<crate::native_session_operation_review::RecoveredOperationEvidence> {
+        self.managed_identity()?;
+        let original = self.validate_original_contact_attempt(retained)?;
+        if !matches!(&original, crate::pndr_api::Command::Confirm { .. }) {
+            return Err(ClientError::Invalid);
+        }
+        let response = self.call_runtime(TypedRuntimeCommand::RecoveredOperationReview {
+            command_id: original.command_id().ok_or(ClientError::Invalid)?.into(),
+        })?;
+        if response.status != ResponseStatus::Observed || response.error_code.is_some() {
+            return Err(ClientError::RuntimeRefused);
+        }
+        let evidence = response.recovered_operation.ok_or(ClientError::Context)?;
+        if !evidence.valid()
+            || evidence.original != original
+            || hex::encode(evidence.selection.request_sha256) != retained.request_sha256_hex()
+        {
+            return Err(ClientError::Context);
+        }
+        Ok(evidence)
+    }
+
+    #[cfg(feature = "pndr-send-candidate")]
+    fn continue_original_contact_payment_inner(
+        &self,
+        retained: &RetainedCommand,
+        approved: Option<(
+            &crate::native_session_operation_review::RecoveredOperationSelection,
+            &WireAuthorization,
+        )>,
+    ) -> Result<RuntimeResponse> {
         let original = self.validate_original_contact_attempt(retained)?;
         let command_id = original.command_id().ok_or(ClientError::Invalid)?;
-        let response = self
-            .call_runtime(TypedRuntimeCommand::ContactPayment {
-                operation: crate::pndr_api::Command::Continue {
-                    command_id: command_id.into(),
+        let (command, authorization) = match approved {
+            Some((selection, wire)) => {
+                if !selection.valid()
+                    || selection.command_id != command_id
+                    || hex::encode(selection.request_sha256) != retained.request_sha256_hex()
+                    || !matches!(&original, crate::pndr_api::Command::Confirm { .. })
+                {
+                    return Err(ClientError::Context);
+                }
+                (
+                    TypedRuntimeCommand::RecoveredOperationContinue {
+                        selection: selection.clone(),
+                    },
+                    Some(wire),
+                )
+            }
+            None => (
+                TypedRuntimeCommand::ContactPayment {
+                    operation: crate::pndr_api::Command::Continue {
+                        command_id: command_id.into(),
+                    },
                 },
-            })
-            .map_err(|_| ClientError::UnknownQueryOriginal)?;
+                None,
+            ),
+        };
+        let response = self.managed_call(command, authorization)?;
         if response
             .contact_payment
             .as_ref()
@@ -3584,6 +3772,14 @@ mod tests {
             Err(ClientError::Context)
         ));
         fs::write(&receipt_path, &receipt_before).unwrap();
+        changed_receipt.request_sha256_hex = same.request_sha256_hex().into();
+        changed_receipt.response.command_id = Some("cd".repeat(16));
+        fs::write(&receipt_path, encode(&changed_receipt).unwrap()).unwrap();
+        assert!(matches!(
+            reopened.validate_original_contact_attempt(&same),
+            Err(ClientError::Context)
+        ));
+        fs::write(&receipt_path, &receipt_before).unwrap();
         let unrelated = reopened.retain(command()).unwrap();
         assert!(matches!(
             reopened.continue_original_contact_payment(&unrelated),
@@ -3595,6 +3791,227 @@ mod tests {
             reopened.continue_original_contact_payment(&changed),
             Err(ClientError::Context)
         ));
+    }
+
+    #[cfg(feature = "pndr-send-candidate")]
+    #[test]
+    fn recovered_authorized_contact_join_binds_attempt_selection_and_live_session() {
+        use crate::native_session_operation_review::{
+            RecoveredOperationSelection, original_request_sha256,
+        };
+        use crate::pndr_api::{PaymentLeg, Quote, QuoteLeg, ServiceAllowance};
+        let fixture = Fixture::new();
+        let authority = InteractiveAuthority::new([81; 32], true, [82; 32]).unwrap();
+        let session = authority
+            .open_session_if(&authority.authentication_stamp().unwrap())
+            .unwrap();
+        let key = protected_key(&fixture);
+        let client = RuntimeClient::open_protected_managed(
+            &fixture.socket(),
+            &fixture.directory.join("state"),
+            key.clone(),
+            authority.clone(),
+            session.clone(),
+        )
+        .unwrap();
+        let id = "ab".repeat(16);
+        let retained = client
+            .retain_contact_confirmation(
+                id.clone(),
+                Quote {
+                    quote_id: "11".repeat(32),
+                    legs: vec![QuoteLeg {
+                        payment: PaymentLeg {
+                            root_hex: "22".repeat(32),
+                            asset_hex: "aa".repeat(32),
+                            amount: 200,
+                        },
+                        bundle_id_hex: "33".repeat(32),
+                        policy_commitment_hex: "44".repeat(32),
+                        bundle_generation: 1,
+                    }],
+                    sender_bundle_id_hex: "33".repeat(32),
+                    sender_policy_commitment_hex: "44".repeat(32),
+                    sender_bundle_generation: 1,
+                    network_hex: "55".repeat(32),
+                    config_hex: "66".repeat(32),
+                    profile_hex: "77".repeat(32),
+                    genesis_hex: "88".repeat(32),
+                    fee: 7,
+                    memo: "retained original".into(),
+                    request_id: None,
+                    valid_until: 1,
+                    service_allowance: ServiceAllowance::Covered,
+                },
+            )
+            .unwrap();
+        let TypedRuntimeCommand::ContactPayment {
+            operation: original,
+        } = retained.command()
+        else {
+            panic!("contact original");
+        };
+        let selection = RecoveredOperationSelection {
+            command_id: id.clone(),
+            evidence: [91; 32],
+            request_sha256: original_request_sha256(original).unwrap(),
+        };
+        let continuation = TypedRuntimeCommand::RecoveredOperationContinue {
+            selection: selection.clone(),
+        };
+        let wire = authority
+            .approve_ordinary(
+                &session,
+                &authority.preview_runtime(&session, &continuation).unwrap(),
+            )
+            .unwrap();
+        assert!(
+            client
+                .continue_original_contact_payment_authorized(&retained, &selection, &wire)
+                .is_err(),
+            "unattempted original cannot continue"
+        );
+        let initial = authority
+            .approve_ordinary(
+                &session,
+                &authority
+                    .preview_runtime(&session, retained.command())
+                    .unwrap(),
+            )
+            .unwrap();
+        assert!(
+            client
+                .deliver_once_authorized(&retained, &initial)
+                .unwrap()
+                .status
+                == ResponseStatus::Unknown
+        );
+        let original_bytes = fs::read(client.request_file(&retained).unwrap()).unwrap();
+        let receipt_bytes = fs::read(client.receipt_file(&retained).unwrap()).unwrap();
+        assert!(
+            !receipt_bytes
+                .windows(17)
+                .any(|bytes| bytes == b"retained original")
+        );
+        drop(client);
+        let client = RuntimeClient::open_protected_managed(
+            &fixture.socket(),
+            &fixture.directory.join("state"),
+            key,
+            authority.clone(),
+            session.clone(),
+        )
+        .unwrap();
+        let retained = client.load(&id).unwrap();
+        assert!(matches!(
+            client.continue_original_contact_payment(&retained),
+            Err(ClientError::Authorization)
+        ));
+        let mut wrong = selection.clone();
+        wrong.request_sha256 = [92; 32];
+        assert!(matches!(
+            client.continue_original_contact_payment_authorized(&retained, &wrong, &wire),
+            Err(ClientError::Context)
+        ));
+        let foreign = InteractiveAuthority::new([83; 32], true, [84; 32]).unwrap();
+        let foreign_session = foreign
+            .open_session_if(&foreign.authentication_stamp().unwrap())
+            .unwrap();
+        assert!(
+            client
+                .check_managed_session(&foreign, &foreign_session)
+                .is_err()
+        );
+        assert!(
+            client
+                .check_managed_session(&authority, &foreign_session)
+                .is_err()
+        );
+        let wrong_action = authority
+            .approve_ordinary(
+                &session,
+                &authority
+                    .preview_runtime(&session, &TypedRuntimeCommand::Pause)
+                    .unwrap(),
+            )
+            .unwrap();
+        assert!(matches!(
+            client.continue_original_contact_payment_authorized(
+                &retained,
+                &selection,
+                &wrong_action
+            ),
+            Err(ClientError::Authorization)
+        ));
+        let receipt_path = client.receipt_file(&retained).unwrap();
+        let held_receipt = receipt_path.with_extension("held");
+        fs::rename(&receipt_path, &held_receipt).unwrap();
+        assert!(matches!(
+            client.continue_original_contact_payment_authorized(&retained, &selection, &wire),
+            Err(ClientError::PrivateFile)
+        ));
+        assert_eq!(
+            fs::read(client.request_file(&retained).unwrap()).unwrap(),
+            original_bytes
+        );
+        assert!(
+            !fixture.socket().exists(),
+            "missing-record refusal occurs before any transport exists"
+        );
+        fs::rename(&held_receipt, &receipt_path).unwrap();
+        let request_path = client.request_file(&retained).unwrap();
+        let held_request = request_path.with_extension("held");
+        fs::rename(&request_path, &held_request).unwrap();
+        assert!(matches!(
+            client.continue_original_contact_payment_authorized(&retained, &selection, &wire),
+            Err(ClientError::PrivateFile)
+        ));
+        assert_eq!(fs::read(&receipt_path).unwrap(), receipt_bytes);
+        fs::rename(&held_request, &request_path).unwrap();
+        let mut changed_cut = selection.clone();
+        changed_cut.evidence = [93; 32];
+        assert!(matches!(
+            client.continue_original_contact_payment_authorized(&retained, &changed_cut, &wire),
+            Err(ClientError::Authorization)
+        ));
+        let (channels, inbox) = runtime_ipc::bounded_actor_channels();
+        let _server = UnixServer::bind(&fixture.socket(), channels).unwrap();
+        let actor_authority = authority.clone();
+        let expected_selection = selection.clone();
+        let actor = std::thread::spawn(move || {
+            let message = inbox.normal.recv_timeout(Duration::from_secs(2)).unwrap();
+            assert!(
+                matches!(&message.command, TypedRuntimeCommand::RecoveredOperationContinue { selection: seen } if seen == &expected_selection)
+            );
+            actor_authority
+                .admit_runtime(message.authorization.as_ref(), &message.command)
+                .unwrap();
+            let mut response = RuntimeResponse::new(ResponseStatus::Unknown);
+            response.command_id = Some(id);
+            message.reply.send(response).unwrap();
+        });
+        assert!(
+            client
+                .continue_original_contact_payment_authorized(&retained, &selection, &wire)
+                .unwrap()
+                .status
+                == ResponseStatus::Unknown
+        );
+        actor.join().unwrap();
+        assert!(matches!(
+            client.continue_original_contact_payment_authorized(&retained, &selection, &wire),
+            Err(ClientError::Authorization)
+        ));
+        assert_eq!(
+            fs::read(client.request_file(&retained).unwrap()).unwrap(),
+            original_bytes
+        );
+        assert_eq!(
+            fs::read(client.receipt_file(&retained).unwrap()).unwrap(),
+            receipt_bytes
+        );
+        authority.revoke();
+        assert!(client.validate_original_contact_attempt(&retained).is_err());
     }
 
     #[cfg(feature = "pndr-send-candidate")]

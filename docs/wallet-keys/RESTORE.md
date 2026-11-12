@@ -10,6 +10,15 @@ current-format package to independently retained Catalog continuity. The
 historical selection adapter described below keeps its original inactive/local
 semantics.
 
+W06–W10 S06 adds a distinct restricted observation opening for supported original
+contact payments at the recovered destination. It reuses this original recovery
+engine and writer lease; it does not copy source-client approvals into a new
+location. Existing destination-local attempted request/receipt and owning records
+must survive. Missing client records remain a dependency gap even when financial
+history is recovered. Separate exact native review can continue only that original;
+unknown/unsupported families and unreviewed siblings remain guarded. See the
+[S06 caller contract](GUI-HANDOFF.md#s06-recovered-original-review-caller).
+
 ## Selection, recovery and ordinary startup
 
 [`ValidatedRecoveryPackage::select_account`](../../crates/cec-wallet/src/wallet_recovery_package/restore.rs)

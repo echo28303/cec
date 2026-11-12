@@ -695,3 +695,22 @@ process-local and single opening; they bind actual current history, context,
 encrypted obligation/reservation/runtime census and policy generation. They are
 never serialized as live authority. Unreviewed obligations remain for S06, and
 unanchored complete custody/history rollback remains a limitation.
+
+## W06–W10 S06 local reviewed attempts
+
+The encrypted owning wallet index retains
+`p/recovered-operation-review/<native-command32><evidence-cut32>` with closed fields `command`
+(original client command16), `native` (owning command32), `request_sha256` and
+`evidence` (reviewed cut32). The key and every original association are validated
+against the authenticated workflow. The owner commits this small admission
+record for each exact approved cut before queueing the existing Continue workflow. It records consent and
+dispatch continuity only: financial terms, inputs, proofs, candidate, locks and
+completion remain in their existing owning records. It is never a live grant.
+
+Recovered Start mode and review capabilities remain nonportable, native session
+authority. Reopening retains the admission history and original client records
+but requires fresh consent before any new effect admission. Missing, contradictory,
+unknown or incomplete rows refuse; no migration, reset or approval reconstruction
+exists. FullWallet v3, schema-3 and CECW07F2 remain unchanged, including their
+whole-custody rollback limitation. See the
+[S06 caller contract](wallet-keys/GUI-HANDOFF.md#s06-recovered-original-review-caller).

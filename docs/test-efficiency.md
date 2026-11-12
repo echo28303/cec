@@ -109,6 +109,47 @@ Updating this repository does not update ChatGPT project settings.
 
 ## Protected owner fixture (W04/W05 S01B)
 
+### W06–W10 S06 original payment selection
+
+`scripts/wallet-w06-w10-s06.py` selects only the fresh `.local/w6s1` fixture in
+the W06–W10 checkout, with its own exact purpose/permit and one original payment.
+It reuses the S05B fixture builders, never S05B custody or its allowance. The
+distinct route authenticates 12000-ms blocks and five-block epochs. The existing
+test signer and production native replay advance genuine funded history from
+height 2 through the one real payment at 3 and signed successor at 4. This is
+signed local test history, not a live consensus or chain-restart qualification.
+
+One prospective parent allowance covers 7200 seconds of setup, recovery, held
+reservation/reply loss, source-denied observation, explicit reviewed proof,
+protection/submission, finality/intake and cold terminal recognition, followed by
+600 seconds reserved for cleanup. Original protocol/service restrictions remain
+independent. A failed stage retains the original clock, command, keys, candidate
+and diagnostics; there is no automatic renewal or second fresh fixture. The
+controller checks 3000 seconds of remaining monetary tail before Continue and
+600 seconds before final cold observation.
+
+The 17 frozen roles include a normal-library external consumer and omit S05B's
+unused read-only history executable. Only the unit fixture needs local-fault-tests;
+the external consumer uses the normal candidate features. Record actual source
+closures and root/private/mailbox locks, reuse compatible Go helpers honestly,
+and rebuild changed Rust/source-including roles with one 16-job build owner.
+The real initial reply-loss hook waits for the original durable reservation and
+preserves its encrypted attempted-UNKNOWN receipt. Automatic review must report
+zero proof/network work. The chain signer remains live across separate wallet
+processes; recovered children cannot access source private custody or credentials.
+Proof, authenticated inclusion, private delivery, exact fees, resolved original
+locks and healthy close are separate acceptance facts, not implied by an ACK.
+
+The first S06 attempt stopped after 15.30 seconds during protected source
+enrollment: the exact S06 authority path was missing from the protected-worker
+allowlist. That omission is corrected with an exact-path regression. The stopped
+fixture retains signed height 2 and encrypted source setup, but its ephemeral
+signer has exited and no supported private signing history remains for height 3.
+Do not reset `.local/w6s1`, regenerate signing identities, or relaunch it as fresh.
+The reviewed monetary continuation and cold terminal acceptance are **BLOCKED**;
+the source correction alone does not qualify them. A later fresh campaign needs
+separate owner authority. The original deadline and failed diagnostics remain.
+
 ### W06–W10 S05B selection
 
 The separate `scripts/wallet-w06-w10-s05b.py` selects only the fresh

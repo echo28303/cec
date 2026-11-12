@@ -441,6 +441,10 @@ enum RequestWork {
 }
 pub(crate) struct PndrOwnerBackend {
     authority: Option<Arc<crate::interactive_authority::InteractiveAuthority>>,
+    // Selected before actor construction; cannot be cleared by IPC or Resume.
+    recovered_observation: bool,
+    recovered_original: Option<[u8; 16]>,
+    recovered_tail: Option<(Instant, Instant)>,
     authorization: Option<crate::interactive_authority::WireAuthorization>,
     wallet: WalletV2,
     view: VerifiedIncremental,
@@ -1394,10 +1398,11 @@ mod protection_responsiveness_tests {
 /// Current recovered Start admission. The result is opaque native evidence,
 /// derived from the actual selected encrypted store and authenticated history;
 /// no renderer flag or pause policy can supply it.
-pub(crate) fn recovered_start_checkpoint(
+fn recovered_checkpoint(
     store: &mut crate::wallet_store::WalletStore,
-    view: &VerifiedIncremental,
+    view: &mut VerifiedIncremental,
     contact: Id,
+    observation_only: bool,
 ) -> Result<Id> {
     store.check_joint_selection(view.selection_hash())?;
     let head = store.joint_head()?;
@@ -1414,7 +1419,7 @@ pub(crate) fn recovered_start_checkpoint(
     read_owner_policy(store, view.context().network, view.genesis_hash(), contact)?;
     // Enumerate before auditing: unknown/nonempty domains are guarded, never
     // interpreted by a fallback or allowed to enqueue during startup.
-    let census = store.recovered_start_inventory()?;
+    let census = store.recovered_operation_inventory()?;
     let runtime = store.recovered_start_runtime_inventory(policy)?;
     store.audit()?;
     crate::wallet_store::pndr_recovery::audit_joint_keys(store)?;
@@ -1425,18 +1430,81 @@ pub(crate) fn recovered_start_checkpoint(
     store.audit_dpos_owner()?;
     store.audit_swap_owner()?;
     store.check_joint_selection(view.selection_hash())?;
-    if store.recovered_start_inventory()? != census
+    if store.recovered_operation_inventory()?.digest != census.digest
         || store.recovered_start_runtime_inventory(policy)? != runtime
     {
         return Err(WalletError::JournalRollback);
     }
+    if !observation_only {
+        for operation in &census.operations {
+            if !recovered_operation_terminal(store, view, operation)? {
+                return Err(WalletError::RecoveryGuarded);
+            }
+        }
+        let metadata = store.metadata()?;
+        if metadata.active_ordinary != 0
+            || metadata.completion.ordinary_open != 0
+            || metadata.completion.object_remaining != 0
+            || metadata.completion.head_remaining != 0
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+    }
     let mut digest = Sha256::new();
     digest.update(b"CEC-RECOVERED-START-CHECKPOINT-v1\0");
+    digest.update([u8::from(observation_only)]);
     digest.update(view.selection_hash());
     digest.update(view.height().to_le_bytes());
-    digest.update(census);
+    digest.update(census.digest);
     digest.update(runtime);
     Ok(digest.finalize().into())
+}
+
+pub(crate) fn recovered_start_checkpoint(
+    store: &mut crate::wallet_store::WalletStore,
+    view: &mut VerifiedIncremental,
+    contact: Id,
+) -> Result<Id> {
+    recovered_checkpoint(store, view, contact, false)
+}
+
+pub(crate) fn recovered_observation_checkpoint(
+    store: &mut crate::wallet_store::WalletStore,
+    view: &mut VerifiedIncremental,
+    contact: Id,
+) -> Result<Id> {
+    recovered_checkpoint(store, view, contact, true)
+}
+
+fn recovered_operation_terminal(
+    store: &mut crate::wallet_store::WalletStore,
+    view: &mut VerifiedIncremental,
+    operation: &WorkflowOperation,
+) -> Result<bool> {
+    let Some(outbox) = store.pndr_outbox(&operation.native_command)? else {
+        return Ok(false);
+    };
+    if view
+        .applied(&outbox.tx)
+        .map_err(|_| WalletError::History)?
+        .is_none()
+        || !store.pndr_workflow_initial_protection(&operation.native_command)?
+        || !store.recovered_original_finalized(operation.native_command)?
+        || store
+            .state_data(&outbox.tx)?
+            .is_none_or(|state| state.state != crate::wallet_store::CurrentState::Checkpointed)
+    {
+        return Ok(false);
+    }
+    let retained = store.operation(&outbox.tx)?.ok_or(WalletError::Artifact)?;
+    for input in &retained.owned_real_inputs {
+        if view.spend(input).map_err(|_| WalletError::History)? != Some(outbox.tx)
+            || store.lock_data(input)?.is_some()
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 impl PndrOwnerBackend {
@@ -1444,16 +1512,20 @@ impl PndrOwnerBackend {
     /// checks again while holding this exact wallet, before scheduler startup.
     pub(crate) fn new_protected(
         mut wallet: WalletV2,
-        view: VerifiedIncremental,
+        mut view: VerifiedIncremental,
         contact: ContactRuntime,
         services: Arc<PndrOwnerServices>,
         config: PndrOwnerBackendConfig,
         custody: Option<&dyn crate::pndr_owner_runtime::ProtectedRuntimeCustody>,
     ) -> Result<Self> {
         if let Some(custody) = custody {
-            custody.check_effect_capable_start(&mut wallet.store, &view, contact.own_root)?;
+            custody.check_effect_capable_start(&mut wallet.store, &mut view, contact.own_root)?;
         }
-        Self::new(wallet, view, contact, services, config)
+        let observation_only =
+            custody.is_some_and(|selected| selected.recovered_observation_only());
+        let mut backend = Self::new(wallet, view, contact, services, config)?;
+        backend.recovered_observation = observation_only;
+        Ok(backend)
     }
 
     pub(crate) fn require_authority(
@@ -1574,6 +1646,9 @@ impl PndrOwnerBackend {
         // Reopen never infers permission to sign or release from a retained row.
         Ok(Self {
             authority: None,
+            recovered_observation: false,
+            recovered_original: None,
+            recovered_tail: None,
             authorization: None,
             wallet,
             view,
@@ -1951,6 +2026,52 @@ impl PndrOwnerBackend {
     /// cursor domains. Each call examines at most `limit` indexed rows, so a
     /// page of internal change notes may be empty with a continuation.
     fn activity_page(&mut self, after: Option<&str>, limit: u16) -> Result<Response> {
+        if self.recovered_observation {
+            if limit == 0 || limit > api::MAX_ACTIVITY {
+                return Err(WalletError::Limit);
+            }
+            // One complete audit owns this fresh locked display request. Each
+            // admitted row is an ordinary Payment, whose activity reader only
+            // authenticates inclusion and projects retained facts.
+            recovered_observation_checkpoint(
+                &mut self.wallet.store,
+                &mut self.view,
+                self.contact.own_root,
+            )?;
+            let census = self.wallet.store.recovered_operation_inventory()?;
+            let lower = after
+                .map(|value| match api::activity_cursor(value) {
+                    Some(api::ActivityCursor::Outgoing(id)) => Ok(id),
+                    _ => Err(WalletError::Request),
+                })
+                .transpose()?;
+            let mut items = Vec::new();
+            let mut next_after = None;
+            for operation in census
+                .operations
+                .into_iter()
+                .filter(|op| lower.is_none_or(|id| op.command > id))
+            {
+                if items.len() >= usize::from(limit) {
+                    next_after = items
+                        .last()
+                        .map(|item: &api::ActivityItem| item.activity_id.clone());
+                    break;
+                }
+                items.push(self.contact.activity(
+                    &mut self.wallet,
+                    &mut self.view,
+                    &self.config.crypto,
+                    &operation,
+                )?);
+            }
+            // Current authority remains a separate publication boundary; no
+            // cached display or completed page supplies later dispatch consent.
+            self.wallet
+                .store
+                .check_joint_selection(self.view.selection_hash())?;
+            return Ok(Response::Activity { items, next_after });
+        }
         if limit == 0 || limit > api::MAX_ACTIVITY {
             return Err(WalletError::Limit);
         }
@@ -2589,6 +2710,166 @@ impl PndrOwnerBackend {
         }
         Ok(secrets)
     }
+    fn queue_recovered_tail(&mut self) -> Result<()> {
+        let now = Instant::now();
+        let end = now
+            .checked_add(Duration::from_secs(120))
+            .ok_or(WalletError::Limit)?;
+        let end = self
+            .config
+            .observation_deadline
+            .map_or(end, |parent| parent.min(end));
+        if end <= now {
+            return Err(WalletError::History);
+        }
+        self.recovered_tail = Some((now, end));
+        self.queue_discovery();
+        self.request_discover_requested = false;
+        Ok(())
+    }
+    fn recovered_review(
+        &mut self,
+        command_id: &str,
+    ) -> Result<crate::native_session_operation_review::RecoveredOperationEvidence> {
+        use crate::native_session_operation_review::{
+            RecoveredOperationEffect as Effect, RecoveredOperationEvidence,
+            RecoveredOperationSelection, original_request_sha256,
+        };
+        if !self.recovered_observation {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        let checkpoint = recovered_observation_checkpoint(
+            &mut self.wallet.store,
+            &mut self.view,
+            self.contact.own_root,
+        )?;
+        let census = self.wallet.store.recovered_operation_inventory()?;
+        let command = local(command_id)?;
+        let operation = census
+            .operations
+            .iter()
+            .find(|op| op.command == command)
+            .ok_or(WalletError::UnknownOperation)?;
+        if !matches!(
+            operation.intent,
+            crate::wallet_store::pndr_workflow_store::WorkflowIntent::Payment(_)
+        ) {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        let original = Command::Confirm {
+            command_id: command_id.into(),
+            quote: operation.delivery().clone(),
+        };
+        // Payment activity's inclusion path is read-only. Other families' activity
+        // can reconcile/confirm, so they are refused before reaching this reader.
+        let observation = self.contact.activity(
+            &mut self.wallet,
+            &mut self.view,
+            &self.config.crypto,
+            operation,
+        )?;
+        let outbox = self.wallet.store.pndr_outbox(&operation.native_command)?;
+        let terminal =
+            recovered_operation_terminal(&mut self.wallet.store, &mut self.view, operation)?;
+        if observation.financial == api::FinancialState::VerifiedFinal
+            && !self
+                .wallet
+                .store
+                .pndr_workflow_initial_protection(&operation.native_command)?
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        let next_effect = if terminal {
+            Effect::Terminal
+        } else if outbox.is_some() && observation.financial == api::FinancialState::VerifiedFinal {
+            Effect::FinishOriginal
+        } else if outbox.is_some() {
+            Effect::SubmitCandidate
+        } else if self
+            .wallet
+            .pndr_owner_proof_dispatched(operation.native_command)?
+        {
+            // Lost proof ownership is not authority to recreate a proof.
+            return Err(WalletError::RecoveryGuarded);
+        } else {
+            Effect::FirstProof
+        };
+        let mut pending_siblings = 0u32;
+        for sibling in &census.operations {
+            if sibling.command != command
+                && !recovered_operation_terminal(&mut self.wallet.store, &mut self.view, sibling)?
+            {
+                pending_siblings = pending_siblings.checked_add(1).ok_or(WalletError::Limit)?;
+            }
+        }
+        let request_sha256 = original_request_sha256(&original)?;
+        let mut h = Sha256::new();
+        h.update(b"CEC-RECOVERED-OPERATION-REVIEW-v1\0");
+        h.update(checkpoint);
+        h.update(request_sha256);
+        h.update(pending_siblings.to_le_bytes());
+        h.update(serde_json::to_vec(&original).map_err(|_| WalletError::Artifact)?);
+        h.update(serde_json::to_vec(&observation).map_err(|_| WalletError::Artifact)?);
+        h.update(serde_json::to_vec(&next_effect).map_err(|_| WalletError::Artifact)?);
+        let evidence = RecoveredOperationEvidence {
+            selection: RecoveredOperationSelection {
+                command_id: command_id.into(),
+                evidence: h.finalize().into(),
+                request_sha256,
+            },
+            original,
+            observation,
+            next_effect,
+            pending_siblings,
+            paused: self.policy.paused,
+        };
+        if !evidence.valid() {
+            return Err(WalletError::Artifact);
+        }
+        Ok(evidence)
+    }
+    fn recovered_observation_command(&mut self, command: &TypedRuntimeCommand) -> Result<bool> {
+        use TypedRuntimeCommand as T;
+        Ok(match command {
+            T::Stop
+            | T::Status
+            | T::RecoveredOperationReview { .. }
+            | T::RecoveredOperationContinue { .. } => true,
+            T::CommandStatus { command_id }
+            | T::ContactPayment {
+                operation: Command::Query { command_id },
+            } => self
+                .wallet
+                .store
+                .pndr_workflow_operation(&local(command_id)?)?
+                .is_some_and(|op| {
+                    matches!(
+                        op.intent,
+                        crate::wallet_store::pndr_workflow_store::WorkflowIntent::Payment(_)
+                    )
+                }),
+            T::ContactPayment {
+                operation: Command::Activity { .. },
+            } => true,
+            T::Sync => false,
+            T::ReceivedSpendability { tx_id_hex } => {
+                if let Some(command) = self.recovered_original {
+                    let op = self
+                        .wallet
+                        .store
+                        .pndr_workflow_operation(&command)?
+                        .ok_or(WalletError::Artifact)?;
+                    self.wallet
+                        .store
+                        .pndr_outbox(&op.native_command)?
+                        .is_some_and(|outbox| hex::encode(outbox.tx) == *tx_id_hex)
+                } else {
+                    false
+                }
+            }
+            _ => false,
+        })
+    }
     fn commands(&mut self, command: TypedRuntimeCommand) -> Result<RuntimeResponse> {
         if matches!(
             &command,
@@ -2603,6 +2884,62 @@ impl PndrOwnerBackend {
             return response;
         }
         match command {
+            TypedRuntimeCommand::RecoveredOperationReview { command_id } => {
+                let evidence = self.recovered_review(&command_id)?;
+                let mut response = RuntimeResponse::new(ResponseStatus::Observed);
+                response.command_id = Some(command_id);
+                response.recovered_operation = Some(evidence);
+                Ok(response)
+            }
+            TypedRuntimeCommand::RecoveredOperationContinue { selection } => {
+                if self.authority.is_none() || !self.recovered_observation || !selection.valid() {
+                    return Err(WalletError::RecoveryGuarded);
+                }
+                let evidence = self.recovered_review(&selection.command_id)?;
+                // A newer authenticated terminal outcome is a read, not a replay.
+                if evidence.next_effect
+                    == crate::native_session_operation_review::RecoveredOperationEffect::Terminal
+                {
+                    let mut response = RuntimeResponse::new(ResponseStatus::Observed);
+                    response.command_id = Some(selection.command_id);
+                    response.contact_payment = Some(Response::Operation {
+                        operation: evidence.observation,
+                    });
+                    return Ok(response);
+                }
+                if self.policy.paused
+                    || self
+                        .recovered_original
+                        .is_some_and(|id| local(&selection.command_id).ok() != Some(id))
+                {
+                    return Err(WalletError::RecoveryGuarded);
+                }
+                let command = local(&selection.command_id)?;
+                self.check_payment_lane(command)?;
+                let operation = self.contact.continue_operation(
+                    &mut self.wallet,
+                    &self.view,
+                    &selection.command_id,
+                )?;
+                // Persist admission before queueing any proof or network effect.
+                self.wallet.store.admit_recovered_review(
+                    &operation,
+                    &evidence.selection,
+                    &selection,
+                )?;
+                self.wallet.refresh_view(&mut self.view)?;
+                self.recovered_original = Some(command);
+                let status = self.queue_accepted_operation(&operation)?;
+                if status == ResponseStatus::Observed {
+                    self.queue_recovered_tail()?;
+                }
+                let item = self.activity(&operation)?;
+                self.response(
+                    status,
+                    Response::Operation { operation: item },
+                    Some(selection.command_id),
+                )
+            }
             TypedRuntimeCommand::ControlPreview { request } => {
                 let plan = self.prepare_control(request)?;
                 let mut response = RuntimeResponse::new(ResponseStatus::Observed);
@@ -2723,6 +3060,9 @@ impl PndrOwnerBackend {
             }
             TypedRuntimeCommand::Sync => {
                 self.queue_discovery();
+                if self.recovered_observation {
+                    self.request_discover_requested = false;
+                }
                 Ok(RuntimeResponse::new(ResponseStatus::Accepted))
             }
             #[cfg(feature = "pndr-local-network-candidate")]
@@ -3081,6 +3421,16 @@ impl PndrOwnerBackend {
                         )
                     }
                     Command::Query { command_id } => {
+                        if self.recovered_observation {
+                            let evidence = self.recovered_review(&command_id)?;
+                            return self.response(
+                                ResponseStatus::Observed,
+                                Response::Operation {
+                                    operation: evidence.observation,
+                                },
+                                Some(command_id),
+                            );
+                        }
                         if let Some(operation) = self
                             .wallet
                             .store
@@ -5746,6 +6096,13 @@ impl Backend for PndrOwnerBackend {
         &mut self,
         request: RuntimeRequest,
     ) -> std::result::Result<RuntimeResponse, ActorError> {
+        if self.recovered_observation
+            && !self
+                .recovered_observation_command(&request.command)
+                .map_err(|error| terminal_backend_error("recovered_command_gate", &error))?
+        {
+            return Ok(RuntimeResponse::refused(ResponseCode::AuthorityGuarded));
+        }
         if self
             .config
             .swap_original_continuation
@@ -5923,6 +6280,35 @@ impl Backend for PndrOwnerBackend {
     ) -> std::result::Result<Option<WorkJob<Self::ProofJob, Self::NetworkJob>>, ActorError> {
         if self.authority.as_ref().is_some_and(|gate| !gate.active()) {
             return Ok(None);
+        }
+        if self.recovered_observation {
+            let Some(original) = self.recovered_original else {
+                return Ok(None);
+            };
+            if self
+                .pending
+                .as_ref()
+                .is_some_and(|pending| pending.operation.command != original)
+                || self.staking_busy()
+                || self.pending_request.is_some()
+                || self.request_work.is_some()
+                || self.request_discover_requested
+            {
+                return Err(ActorError::Backend);
+            }
+            if self.pending.is_none() && !self.discover_requested {
+                match self.recovered_tail {
+                    Some((next, end))
+                        if Instant::now() >= next
+                            && Instant::now() < end
+                            && !self.payment_discover_deferred =>
+                    {
+                        self.queue_discovery();
+                        self.request_discover_requested = false;
+                    }
+                    _ => return Ok(None),
+                }
+            }
         }
         // Expiry clears queued witnesses even while ordinary proof work is paused.
         self.control_jobs.expire();
@@ -6828,6 +7214,11 @@ impl Backend for PndrOwnerBackend {
                     } else if release {
                         self.finish_release(result)?;
                         self.pending = None;
+                        if self.recovered_observation {
+                            // The single approved scope includes exact-original
+                            // history/finalization and private output intake.
+                            self.queue_recovered_tail()?;
+                        }
                     } else {
                         let next = self.services.observe_protection(
                             &mut self.wallet,
@@ -6852,6 +7243,24 @@ impl Backend for PndrOwnerBackend {
                     return Ok(Apply::StaleRetained);
                 }
                 (|| -> Result<()> {
+                    let deliveries = if self.recovered_observation {
+                        let command = self
+                            .recovered_original
+                            .ok_or(WalletError::RecoveryGuarded)?;
+                        let operation = self
+                            .wallet
+                            .store
+                            .pndr_workflow_operation(&command)?
+                            .ok_or(WalletError::Artifact)?;
+                        let outbox = self
+                            .wallet
+                            .store
+                            .pndr_outbox(&operation.native_command)?
+                            .ok_or(WalletError::Artifact)?;
+                        deliveries.retain_original(outbox.tx)
+                    } else {
+                        deliveries
+                    };
                     let requests = self
                         .discovery_counts
                         .as_ref()
@@ -6874,28 +7283,68 @@ impl Backend for PndrOwnerBackend {
                         .descriptor()
                         .local_pndr_authorization()
                         .is_some_and(|permit| {
-                            permit.manifest()["schema_version"]
-                                == cec_core::pndr_wallet_s08_binding::AUTHORIZATION_SCHEMA
+                            matches!(permit.manifest()["schema_version"].as_str(), Some(
+                                cec_core::pndr_wallet_s08_binding::AUTHORIZATION_SCHEMA
+                                | cec_core::pndr_wallet_w06_s06_binding::AUTHORIZATION_SCHEMA))
                         });
                     if shared_history {
-                        self.services.refresh_shared_account_history(
-                            &mut self.wallet,
-                            &mut self.view,
-                            history_observation_deadline(
-                                self.config.observation_deadline,
-                                Instant::now(),
-                            )?,
+                        let deadline = history_observation_deadline(
+                            self.config.observation_deadline,
+                            Instant::now(),
                         )?;
+                        if self.recovered_observation {
+                            let command = self
+                                .recovered_original
+                                .ok_or(WalletError::RecoveryGuarded)?;
+                            let original = self
+                                .wallet
+                                .store
+                                .pndr_workflow_operation(&command)?
+                                .ok_or(WalletError::RecoveryGuarded)?
+                                .native_command;
+                            self.services.refresh_recovered_original_history(
+                                &mut self.wallet,
+                                &mut self.view,
+                                deadline,
+                                original,
+                            )?;
+                        } else {
+                            self.services.refresh_shared_account_history(
+                                &mut self.wallet,
+                                &mut self.view,
+                                deadline,
+                            )?;
+                        }
                     } else if let Some(height) = self.config.history_target {
-                        self.services.advance_history(
-                            &mut self.wallet,
-                            &mut self.view,
-                            height,
-                            history_observation_deadline(
-                                self.config.observation_deadline,
-                                Instant::now(),
-                            )?,
+                        let deadline = history_observation_deadline(
+                            self.config.observation_deadline,
+                            Instant::now(),
                         )?;
+                        if self.recovered_observation {
+                            let command = self
+                                .recovered_original
+                                .ok_or(WalletError::RecoveryGuarded)?;
+                            let original = self
+                                .wallet
+                                .store
+                                .pndr_workflow_operation(&command)?
+                                .ok_or(WalletError::RecoveryGuarded)?
+                                .native_command;
+                            self.services.advance_recovered_original_history(
+                                &mut self.wallet,
+                                &mut self.view,
+                                height,
+                                deadline,
+                                original,
+                            )?;
+                        } else {
+                            self.services.advance_history(
+                                &mut self.wallet,
+                                &mut self.view,
+                                height,
+                                deadline,
+                            )?;
+                        }
                     }
                     // A completed history turn may have no sender work left.
                     // Its local replay allowance does not renew or supersede
@@ -6928,6 +7377,26 @@ impl Backend for PndrOwnerBackend {
                         return Err(WalletError::Limit);
                     }
                     self.payment_discover_deferred = false;
+                    if self.recovered_observation {
+                        let command = self
+                            .recovered_original
+                            .ok_or(WalletError::RecoveryGuarded)?;
+                        let original = self
+                            .wallet
+                            .store
+                            .pndr_workflow_operation(&command)?
+                            .ok_or(WalletError::Artifact)?;
+                        if recovered_operation_terminal(
+                            &mut self.wallet.store,
+                            &mut self.view,
+                            &original,
+                        )? {
+                            self.recovered_tail = None;
+                        } else if let Some((_, end)) = self.recovered_tail {
+                            self.recovered_tail =
+                                Some((Instant::now() + Duration::from_secs(2), end));
+                        }
+                    }
                     self.finish_discovery();
                     Ok(())
                 })()
@@ -7094,6 +7563,8 @@ impl Backend for PndrOwnerBackend {
             self.discovery_counts = None;
             self.last_discovery = None;
             self.owner_recovery = None;
+            self.recovered_tail = None;
+            self.recovered_original = None;
             self.inflight = None;
             #[cfg(feature = "pndr-local-network-candidate")]
             {

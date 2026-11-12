@@ -281,7 +281,7 @@ impl RecoveredMasterOwner {
         let mut observed = self.owner.open_current(config, genesis, deadline)?;
         crate::pndr_owner_backend::recovered_start_checkpoint(
             &mut observed.wallet.store,
-            &observed.view,
+            &mut observed.view,
             self.owner.contact_root(),
         )?;
         let mut after = None;
@@ -384,6 +384,10 @@ impl RecoveredMasterOwner {
 /// Exact actual local policy/Start selection. Values are projected only through
 /// the live wallet, rather than by serializing or inspecting this capability.
 pub struct MasterStart(recovered::RecoveredStart);
+pub use crate::native_session_operation_review::{
+    RecoveredOperationEffect, RecoveredOperationView,
+};
+pub use recovered::RecoveredOperationReview;
 pub struct RecoveredMasterWallet {
     master: ProtectedMasterRecovery,
     wallet: recovered::NativeRecoveredWallet,
@@ -422,6 +426,20 @@ impl RecoveredMasterWallet {
         self.lifecycle.check_pending()?;
         self.wallet
             .recovered_start_preview(&self.session, config, genesis, pause_first, deadline)
+            .map(MasterStart)
+    }
+    /// Open the sole recovered owner with an observation-only scheduler. The
+    /// separate Start grant authorizes opening, never an original's continuation.
+    pub fn recovered_observation_preview(
+        &self,
+        config: &OwnerRuntimeConfig,
+        genesis: Arc<cec_abci::genesis::ApplicationGenesis>,
+        pause_first: bool,
+        deadline: Instant,
+    ) -> Result<MasterStart> {
+        self.lifecycle.check_pending()?;
+        self.wallet
+            .recovered_observation_preview(&self.session, config, genesis, pause_first, deadline)
             .map(MasterStart)
     }
     pub fn recovered_start_policy(&self, action: &MasterStart) -> Result<RecoveredPolicy> {
@@ -492,6 +510,62 @@ impl RecoveredMasterWallet {
     pub fn client(&self, socket: &Path, state: &Path) -> Result<RuntimeClient> {
         self.lifecycle.check_pending()?;
         self.wallet.client(&self.session, socket, state)
+    }
+    pub fn review_original_contact_payment(
+        &self,
+        client: &RuntimeClient,
+        retained: &crate::runtime_client::RetainedCommand,
+    ) -> Result<RecoveredOperationReview> {
+        self.lifecycle.check_pending()?;
+        self.wallet
+            .review_original_contact_payment(&self.session, client, retained)
+    }
+    pub fn recovered_operation_view(
+        &self,
+        review: &RecoveredOperationReview,
+    ) -> Result<RecoveredOperationView> {
+        self.lifecycle.check_pending()?;
+        self.wallet.recovered_operation_view(&self.session, review)
+    }
+    /// Pure support description, available before actor startup. This is not
+    /// an inventory result and never implies absence of an unsupported family.
+    pub fn recovered_operation_capabilities(
+        &self,
+    ) -> Result<crate::native_session_operation_review::RecoveredOperationCapabilities> {
+        self.lifecycle.check_pending()?;
+        self.wallet.recovered_operation_capabilities(&self.session)
+    }
+    pub fn recovered_operation_acquisition(
+        &self,
+    ) -> Result<Option<crate::native_session_operation_review::RecoveredOperationAcquisition>> {
+        self.lifecycle.check_pending()?;
+        self.wallet.recovered_operation_acquisition(&self.session)
+    }
+    /// An explicit native click approves this exact original and evidence cut.
+    /// Unlock and the ordinary recovered Start grant cannot substitute for it.
+    pub fn approve_recovered_operation(
+        &self,
+        review: &RecoveredOperationReview,
+    ) -> Result<crate::interactive_authority::WireAuthorization> {
+        self.lifecycle.check_pending()?;
+        self.wallet
+            .approve_recovered_operation(&self.session, review)
+    }
+    pub fn continue_recovered_operation(
+        &self,
+        client: &RuntimeClient,
+        retained: &crate::runtime_client::RetainedCommand,
+        review: RecoveredOperationReview,
+        authorization: &crate::interactive_authority::WireAuthorization,
+    ) -> Result<crate::runtime_ipc::RuntimeResponse> {
+        self.lifecycle.check_pending()?;
+        self.wallet.continue_recovered_operation(
+            &self.session,
+            client,
+            retained,
+            review,
+            authorization,
+        )
     }
     /// Revoke before joining. The host conceals projections immediately and
     /// retains this cleanup owner until stop/join returns.

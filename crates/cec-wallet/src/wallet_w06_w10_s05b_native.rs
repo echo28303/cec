@@ -26,7 +26,49 @@ use zeroize::Zeroizing;
 pub(crate) const ROLES_SCHEMA: &str = "cec-wallet-w06-w10-s05b-artifacts-v1";
 pub(crate) const SLOT: [u8; 16] = [0x5b; 16];
 pub(crate) fn root() -> &'static Path {
-    Path::new(binding::RUN_ROOT)
+    Path::new(if is_s06() {
+        cec_core::pndr_wallet_w06_s06_binding::RUN_ROOT
+    } else {
+        binding::RUN_ROOT
+    })
+}
+pub(crate) fn is_s06() -> bool {
+    crate::wallet_w06_w10_s06_native::selected()
+}
+pub(crate) fn selected_roles_schema() -> &'static str {
+    if is_s06() {
+        crate::wallet_w06_w10_s06_native::ROLES_SCHEMA
+    } else {
+        ROLES_SCHEMA
+    }
+}
+pub(crate) fn restored_owner_root() -> &'static str {
+    if is_s06() {
+        cec_core::pndr_wallet_w06_s06_binding::RESTORED_OWNER_ROOT
+    } else {
+        binding::RESTORED_OWNER_ROOT
+    }
+}
+fn owner_root() -> &'static str {
+    if is_s06() {
+        cec_core::pndr_wallet_w06_s06_binding::OWNER_ROOT
+    } else {
+        binding::OWNER_ROOT
+    }
+}
+fn authorization_schema() -> &'static str {
+    if is_s06() {
+        cec_core::pndr_wallet_w06_s06_binding::AUTHORIZATION_SCHEMA
+    } else {
+        binding::AUTHORIZATION_SCHEMA
+    }
+}
+fn verify_binding(value: &serde_json::Value) -> cec_core::Result<binding::Binding> {
+    if is_s06() {
+        cec_core::pndr_wallet_w06_s06_binding::verify(value)
+    } else {
+        binding::verify(value)
+    }
 }
 pub(crate) fn credential(password: &[u8]) -> Credential<'_> {
     Credential::Password {
@@ -43,6 +85,9 @@ pub(crate) fn password(device: &str) -> Zeroizing<Vec<u8>> {
     bytes
 }
 pub(crate) fn deadline() -> Instant {
+    if is_s06() {
+        return Instant::now() + crate::wallet_w06_w10_s06_native::remaining();
+    }
     let raw: u64 = std::env::var("CEC_W06_W10_S05B_DEADLINE_NS")
         .unwrap()
         .parse()
@@ -66,17 +111,23 @@ fn pin(path: PathBuf) -> PinnedFile {
     }
 }
 
+pub(crate) struct SourceServices {
+    _coordinator: ServiceProcess,
+    _history: Option<ServiceProcess>,
+    _signed: Option<crate::wallet_w06_w10_s06_native::SignedChain>,
+}
 pub(crate) struct Source {
     pub fixture: NativeFixture,
     pub vault: ProtectedSetup,
     pub account: AccountBinding,
     pub request: CreateWallet,
     pub selected: SelectedOwner,
+    pub driver: Option<base::signed_fixture::Driver>,
 }
 impl Source {
     pub(crate) fn fresh() -> Self {
         assert!(std::env::var_os("CEC_W06_W10_S05B_RESUME_INITIALIZED").is_none());
-        assert_eq!(std::env::var("CEC_W06_W10_S05B").as_deref(), Ok("1"));
+        assert!(is_s06() || std::env::var("CEC_W06_W10_S05B").as_deref() == Ok("1"));
         assert!(unsafe { libc::getpid() } <= 2);
         crate::protected_worker::require_tmpfs(Path::new("/")).unwrap();
         crate::protected_worker::require_tmpfs(root()).unwrap();
@@ -94,10 +145,21 @@ impl Source {
             "S05B original master",
         )
         .unwrap();
-        let fixture = NativeFixture::build_s05b(
-            base::selected_roles(ROLES_SCHEMA),
-            vault.public_owner().unwrap(),
-        );
+        let (fixture, driver) = if is_s06() {
+            let (fixture, driver) = NativeFixture::build_w06_s06(
+                base::selected_roles(selected_roles_schema()),
+                vault.public_owner().unwrap(),
+            );
+            (fixture, Some(driver))
+        } else {
+            (
+                NativeFixture::build_s05b(
+                    base::selected_roles(selected_roles_schema()),
+                    vault.public_owner().unwrap(),
+                ),
+                None,
+            )
+        };
         assert_eq!(
             fixture
                 .genesis
@@ -126,7 +188,7 @@ impl Source {
         };
         let request = CreateWallet {
             command_id: [0x5b; 16],
-            directory: PathBuf::from(binding::OWNER_ROOT),
+            directory: PathBuf::from(owner_root()),
             transport: TransportMode::Off,
         };
         vault
@@ -141,6 +203,7 @@ impl Source {
             account,
             request,
             selected,
+            driver,
         }
     }
     /// Reopen exactly the stopped pre-capture source; no setup/protect/enroll
@@ -150,7 +213,7 @@ impl Source {
             std::env::var("CEC_W06_W10_S05B_RESUME_CAPTURE").as_deref(),
             Ok("1")
         );
-        assert_eq!(std::env::var("CEC_W06_W10_S05B").as_deref(), Ok("1"));
+        assert!(is_s06() || std::env::var("CEC_W06_W10_S05B").as_deref() == Ok("1"));
         assert!(unsafe { libc::getpid() } <= 2);
         crate::protected_worker::require_tmpfs(Path::new("/")).unwrap();
         crate::protected_worker::require_tmpfs(root()).unwrap();
@@ -166,7 +229,7 @@ impl Source {
         let vault = ProtectedSetup::open(&directory, id, credential(&secret)).unwrap();
         let request = CreateWallet {
             command_id: [0x5b; 16],
-            directory: PathBuf::from(binding::OWNER_ROOT),
+            directory: PathBuf::from(owner_root()),
             transport: TransportMode::Off,
         };
         let account = vault
@@ -186,9 +249,10 @@ impl Source {
             account,
             request,
             selected,
+            driver: None,
         }
     }
-    pub(crate) fn services(&self) -> (ServiceProcess, ServiceProcess) {
+    pub(crate) fn services(&mut self) -> SourceServices {
         if std::env::var("CEC_W06_W10_S05B_RESUME_CAPTURE").as_deref() == Ok("1") {
             use std::os::unix::fs::{FileTypeExt, MetadataExt};
             let socket = root().join("p/c.sock");
@@ -204,10 +268,23 @@ impl Source {
                 fs::remove_file(&socket).unwrap();
             }
         }
-        (
-            self.fixture.services(&self.selected),
-            self.fixture.history_service(&self.selected),
-        )
+        let coordinator = self.fixture.services(&self.selected);
+        let (history, signed) = if is_s06() {
+            (
+                None,
+                Some(crate::wallet_w06_w10_s06_native::SignedChain::start(
+                    &self.fixture,
+                    self.driver.take().unwrap(),
+                )),
+            )
+        } else {
+            (Some(self.fixture.history_service(&self.selected)), None)
+        };
+        SourceServices {
+            _coordinator: coordinator,
+            _history: history,
+            _signed: signed,
+        }
     }
     /// Save the real independent original kit before any source-denied phase.
     pub(crate) fn protect(&self) -> KitTrust {
@@ -238,9 +315,9 @@ pub(crate) fn recovered_fixture() -> NativeFixture {
     let native = root().join("native");
     let authorization = fs::read(native.join("pndr-local-authorization.json")).unwrap();
     let permit = cj::parse(&authorization, 262144).unwrap();
-    assert_eq!(permit["schema_version"], binding::AUTHORIZATION_SCHEMA);
-    let selected = binding::verify(&permit["pndr_binding"]).unwrap();
-    let roles = base::selected_roles(ROLES_SCHEMA);
+    assert_eq!(permit["schema_version"], authorization_schema());
+    let selected = verify_binding(&permit["pndr_binding"]).unwrap();
+    let roles = base::selected_roles(selected_roles_schema());
     for (name, worker) in &selected.workers {
         assert_eq!(worker.path, roles[name].path);
         assert_eq!(hex::encode(worker.sha256), roles[name].sha256_hex);
@@ -290,6 +367,15 @@ pub(crate) fn restored_config(
     card: &KitTrust,
     socket: &Path,
 ) -> OwnerRuntimeConfig {
+    serde_json::from_value(restored_config_value(fixture, owner, card, socket)).unwrap()
+}
+
+pub(crate) fn restored_config_value(
+    fixture: &NativeFixture,
+    owner: &crate::native_catalog::RecoveredMasterOwner,
+    card: &KitTrust,
+    socket: &Path,
+) -> serde_json::Value {
     let report = owner.recovery_report().unwrap();
     let inputs = &report.original_inputs;
     let endpoint = root().join("p");
@@ -311,7 +397,7 @@ pub(crate) fn restored_config(
         "envelope_worker":fixture.roles["envelope"].pin(),"provider_worker":fixture.roles["provider"].pin(),
         "current_discovery_worker":fixture.roles["current_discovery"].pin(),"required_until":card.required_until});
     let c = fixture.genesis.ledger().context();
-    serde_json::from_value(json!({"schema":crate::pndr_owner_runtime::SCHEMA,"owner_root":report.destination,
+    json!({"schema":crate::pndr_owner_runtime::SCHEMA,"owner_root":report.destination,
         "wallet_directory":report.indexed_wallet.parent().unwrap(),"keyring_directory":report.keyring,"socket":socket,
         "open_mode":"published","restored_indexed_directory":report.indexed_wallet,
         "expected":{"network_hex":hex::encode(c.network),"config_hex":hex::encode(c.config),"profile_hex":hex::encode(c.profile),
@@ -322,7 +408,7 @@ pub(crate) fn restored_config(
         "contact_history_worker":fixture.roles["contact"].pin(),"seal_worker":fixture.roles["seal"].pin(),"escrow_worker":null,
         "services":services,"release":{"mode":"local","authorization":pin(root().join("native/pndr-local-authorization.json")),
         "api_address":"127.0.0.1:29300","maximum_response_bytes":65536,"timeout_ms":30000},"requests":null,
-        "startup_timeout_seconds":300,"proof_timeout_seconds":300,"seal_timeout_ms":30000,"history_target":2})).unwrap()
+        "startup_timeout_seconds":300,"proof_timeout_seconds":300,"seal_timeout_ms":30000,"history_target":2})
 }
 
 pub(crate) fn usable_quote(client: &RuntimeClient, recipient: Id) -> Quote {
@@ -349,8 +435,17 @@ pub(crate) fn usable_quote(client: &RuntimeClient, recipient: Id) -> Quote {
 /// remain alive. Every readable file is selected explicitly; A/B, source
 /// credentials, source Catalogs, aliases and inherited descriptors are absent.
 pub(crate) fn source_denied_peer(fixture: &NativeFixture, phase: &str) -> u32 {
-    assert!(matches!(phase, "outage" | "recover" | "cold" | "pending"));
-    let executable = std::env::current_exe().unwrap();
+    assert!(matches!(
+        phase,
+        "outage" | "recover" | "cold" | "pending" | "observe" | "continue" | "terminal"
+    ));
+    let external = matches!(phase, "observe" | "continue" | "terminal");
+    assert!(!external || is_s06());
+    let executable = if external {
+        fixture.roles["external_test"].path.clone()
+    } else {
+        std::env::current_exe().unwrap()
+    };
     let roles_path = PathBuf::from(std::env::var_os("CEC_S01B_ROLES").unwrap());
     let mut files: BTreeMap<PathBuf, PathBuf> = BTreeMap::new();
     for role in fixture.roles.values() {
@@ -403,8 +498,8 @@ pub(crate) fn source_denied_peer(fixture: &NativeFixture, phase: &str) -> u32 {
         262144,
     )
     .unwrap();
-    assert_eq!(permit["schema_version"], binding::AUTHORIZATION_SCHEMA);
-    binding::verify(&permit["pndr_binding"]).unwrap();
+    assert_eq!(permit["schema_version"], authorization_schema());
+    verify_binding(&permit["pndr_binding"]).unwrap();
     for node in permit["nodes"].as_array().unwrap() {
         let path = PathBuf::from(node["engine_config_path"].as_str().unwrap());
         assert!(path.starts_with(root().join("native/validators")));
@@ -514,10 +609,28 @@ pub(crate) fn source_denied_peer(fixture: &NativeFixture, phase: &str) -> u32 {
         ("CEC_W06_W10_S05B_RECOVERY_PEER", "1".to_owned()),
         (
             "CEC_W06_W10_S05B_DEADLINE_NS",
-            std::env::var("CEC_W06_W10_S05B_DEADLINE_NS").unwrap(),
+            std::env::var(if is_s06() {
+                "CEC_W06_W10_S06_DEADLINE_NS"
+            } else {
+                "CEC_W06_W10_S05B_DEADLINE_NS"
+            })
+            .unwrap(),
         ),
     ] {
         command.args(["--setenv", name, &value]);
+    }
+    if is_s06() {
+        command.args([
+            "--setenv",
+            "CEC_W06_W10_S06",
+            "1",
+            "--setenv",
+            "CEC_W06_W10_S06_PHASE",
+            phase,
+            "--setenv",
+            "CEC_W06_W10_S06_DEADLINE_NS",
+            &std::env::var("CEC_W06_W10_S06_DEADLINE_NS").unwrap(),
+        ]);
     }
     command.args(["--setenv", "CEC_W06_W10_S05B_PHASE", phase]);
     command
@@ -527,7 +640,11 @@ pub(crate) fn source_denied_peer(fixture: &NativeFixture, phase: &str) -> u32 {
         .arg(executable)
         .args([
             "--exact",
-            "wallet_w06_w10_s05b_native::journey::source_denied_recovered_owner",
+            if external {
+                "recovered_original_review_native"
+            } else {
+                "wallet_w06_w10_s05b_native::journey::source_denied_recovered_owner"
+            },
             "--ignored",
             "--nocapture",
             "--test-threads=1",
@@ -609,4 +726,4 @@ pub(crate) fn require_source_denied() {
 }
 
 #[path = "wallet_w06_w10_s05b_journey.rs"]
-mod journey;
+pub(crate) mod journey;

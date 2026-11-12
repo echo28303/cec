@@ -666,3 +666,49 @@ last authenticated/attempted cuts, restore-job pause and suspected exposure.
 `recovery_readiness` and exact Start before use. Whole-wallet coverage can remain
 partial while the separately supported account is ready. ImportedViewing remains
 viewing-only and unsupported complete-set/imported-spending routes stay guarded.
+
+## S06 recovered original review caller
+
+For supported pending contact payments, use
+`RecoveredMasterWallet::recovered_observation_preview`, approve the distinct Start
+action, then `start_recovered`. This opens the sole owner with observation-only
+admission enforced before scheduler work. Ordinary `recovered_start_preview`
+still requires an empty or authenticated completed supported inventory.
+
+Load the same location-bound `RuntimeClient` and `RetainedCommand` created at the
+destination. `query_original` observes the exact command.
+`review_original_contact_payment` acquires fresh owning evidence; display only
+`recovered_operation_view` and `recovered_operation_acquisition`. Keep the evidence
+cut, verified height, pending siblings, restrictions and last acquisition failure
+visible in Simple mode. Failed refresh does not turn last authenticated facts
+into fresh facts. Unsupported/missing records and incomplete inventory stay
+guarded; UNKNOWN never means absent, failed or safe to resend.
+
+After an explicit native choice, call `approve_recovered_operation` and
+`continue_recovered_operation` with that opaque review and the same client/original.
+Generic `preview_command` cannot approve the specialized continuation. The
+managed join revalidates the attempted original and the backend revalidates the
+exact selected cut under its writer lease. One approval covers only the selected
+existing workflow and its required finalization. Poll/query the same original
+after reply loss. Do not repeat Confirm, refresh its quote, move retained client
+files or infer permission from a persisted review record. A terminal original
+returns observation without another effect.
+
+The view exposes exact integer strings, intended recipient/asset/context,
+observed financial state, eligible effect and opaque evidence cut. It excludes
+paths, private inputs/witnesses, proof bytes, grants and master identifiers.
+Lock/revocation denies new admission and late private output; the host conceals
+copied views. It does not undo durable effects, release reservations, clear
+exposure, unpause the parent restore job or restore S04 policy. Selected support
+is request-unlinked ordinary contact Payment; staking/swaps and other unsupported
+families remain guarded rather than silently omitted.
+
+The restricted command-to-effect map is:
+
+| Command | Recovered observation admission |
+| --- | --- |
+| Status, exact supported CommandStatus / contact Query, contact Activity, RecoveredOperationReview | Read-only owning observations; unknown families remain guarded |
+| RecoveredOperationContinue | Ordinary effect, requiring fresh exact native consent and backend revalidation; authenticated terminal original returns observation |
+| ReceivedSpendability | Read-only, restricted to the original selected by the live approved workflow; cold review uses terminal evidence and recovery readiness |
+| Quote, Confirm, generic contact Continue, Sync and unrelated controls | Denied in observation mode |
+| Staking and swap commands, including generic queries | Unsupported here; no verified side-effect-safe adapter is selected |

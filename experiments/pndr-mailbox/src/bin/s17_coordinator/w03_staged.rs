@@ -7,7 +7,9 @@ const ROUTE: &[u8] = b"PNDRW03ROUTE\x01";
 pub(super) fn is_root(root: &Path) -> bool {
     if l::is_wallet_s01b_root(root)
         || l::is_wallet_s08_root(root)
-        || ((l::is_wallet_s09_root(root) || l::is_wallet_s05b_root(root))
+        || ((l::is_wallet_s09_root(root)
+            || l::is_wallet_s05b_root(root)
+            || l::is_wallet_w06_s06_root(root))
             || l::is_wallet_s10_root(root))
     {
         return true;
@@ -50,7 +52,9 @@ impl Selection {
                 && (1..=2).contains(&count),
         )?;
         let protected = l::is_wallet_s01b_root(&root)
-            || ((l::is_wallet_s09_root(&root) || l::is_wallet_s05b_root(&root))
+            || ((l::is_wallet_s09_root(&root)
+                || l::is_wallet_s05b_root(&root)
+                || l::is_wallet_w06_s06_root(&root))
                 || l::is_wallet_s10_root(&root))
             || s08;
         if protected {

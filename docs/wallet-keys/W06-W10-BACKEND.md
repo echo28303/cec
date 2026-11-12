@@ -536,3 +536,59 @@ owning startup census. No new actor, continuation engine, portable format or
 general migration framework. S05B's exact Linux/password/Derived fixture does not
 qualify hardware complete-set, imported-spending, shared-host or platform paths.
 Executed acceptance and remaining gaps belong in the retained S05B support report.
+
+## S06 original-operation review
+
+The ordinary-library `RecoveredMasterWallet` adds restricted
+`recovered_observation_preview`, followed by the existing separate Start consent.
+The sole owner checks the native checkpoint under its actual writer lease before
+actor startup. Its observation mode denies effectful commands and scheduler jobs;
+neither Pause nor an untrusted checkpoint supplies that restriction.
+
+`review_original_contact_payment` joins the original `RuntimeClient` attempted
+request to the authenticated encrypted workflow, input reservations, candidate
+when present, selected history and complete wallet/runtime census.
+`recovered_operation_view` is a pure, live-gated allowlisted projection;
+`recovered_operation_acquisition` keeps a failed refresh separate from the last
+authenticated facts. A view is not current dispatch authority. Missing original
+client files remain a dependency gap: they are location/socket-bound and are not
+reconstructed, copied or rehashed from the financial journal.
+
+`approve_recovered_operation` issues fresh exact native consent;
+`continue_recovered_operation` uses the managed client's authorized original join.
+The backend rechecks the evidence selection, original terms, current writer and
+history, then durably retains the reviewed attempt before queueing the existing
+contact Continue engine. No Confirm is redelivered and no quote/payment ID is
+replaced. Lost replies query that same original. Persisted review DATA never
+restores live consent; a consumed grant cannot admit another effect.
+
+The selected family is ordinary contact `Payment` without an attached payment
+request. Staking, swaps, request-linked payments, unknown domains, orphan locks
+and incomplete enumeration remain guarded. They cannot be hidden as an empty
+account. Only the explicitly selected original may advance; required original
+delivery intake is filtered to its transaction. Other schedulers and monitors
+remain gated. Initial quote expiry is checked at original admission. Already
+accepted continuation preserves that quote while existing current receiving
+policy, service, proof, native-permit and recovery checks retain their own rules;
+review neither renews those rules nor adds a blanket quote expiry.
+
+Terminal recognition requires owning authenticated inclusion, initial protection,
+checkpoint state and original input-spend/lock resolution. Nonzero completed
+history remains retained and can pass the shared clean-start census, while an
+unfinished sibling still prevents unrestricted startup. Whole-wallet restoration,
+uncovered factors, hardware/platform, imported spending, external swaps and
+private signing-history recovery remain partial or separately unqualified.
+
+Simplification: clean startup, restricted observation and completed-history
+recognition share the owning census and audits. The owner stores only a bounded
+review-admission association, not a second financial journal. Execution evidence
+and limitations belong in the single S06 support summary; these APIs alone do
+not establish monetary acceptance.
+
+S06 execution status: **BLOCKED** for genuine continuation acceptance. The first
+new fixture stopped at protected source enrollment before creating the attempted
+contact payment. The exact-path omission is corrected; the stopped ephemeral
+chain signer cannot be reconstructed from public history. Component evidence and
+the normal consumer build do not establish payment, delivery or cold terminal
+acceptance. See the retained S06 support summary; no replacement run is authorized
+by this implementation or its tests.

@@ -496,7 +496,12 @@ impl NativeWallet {
         command: &TypedRuntimeCommand,
     ) -> Result<ActionPreview> {
         self.runtime_records(session)?;
-        if classify(command) != ActionClass::Ordinary {
+        if classify(command) != ActionClass::Ordinary
+            || matches!(
+                command,
+                TypedRuntimeCommand::RecoveredOperationContinue { .. }
+            )
+        {
             return Err(WalletError::RecoveryGuarded);
         }
         self.authority

@@ -14,6 +14,8 @@ use std::{
     },
 };
 
+const W06_S06_WORKSPACE: &str =
+    "/media/echo/WD4TB1/privacy_coin/cec_subagents/w06-w10/cec/.local/w6s1/protected-worker";
 const S05B_WORKSPACE: &str =
     "/media/echo/WD4TB1/privacy_coin/cec_subagents/w06-w10/cec/.local/w5b1/protected-worker";
 const S10_WORKSPACE: &str = "/media/echo/WD4TB1/privacy_coin/cec_subagents/wallet-w04-w05/cec/.local/w10r1/protected-worker";
@@ -34,7 +36,9 @@ pub(super) fn admission(root: &Path) -> Result<()> {
     l::need(
         l::is_wallet_s01b_root(root)
             || l::is_wallet_s08_root(root)
-            || (l::is_wallet_s09_root(root) || l::is_wallet_s05b_root(root))
+            || (l::is_wallet_s09_root(root)
+                || l::is_wallet_s05b_root(root)
+                || l::is_wallet_w06_s06_root(root))
             || l::is_wallet_s10_root(root),
     )?;
     tmpfs(Path::new("/"))?;
@@ -73,7 +77,9 @@ impl WorkerCall {
 pub(super) fn worker(driver: &Driver, role: u8, paths: &[&Path]) -> Result<WorkerCall> {
     let root = l::current_local_root(&driver.sender.work).ok_or(Error::Denied)?;
     admission(&root)?;
-    let workspace = if l::is_wallet_s05b_root(&root) {
+    let workspace = if l::is_wallet_w06_s06_root(&root) {
+        W06_S06_WORKSPACE
+    } else if l::is_wallet_s05b_root(&root) {
         S05B_WORKSPACE
     } else if l::is_wallet_s10_root(&root) {
         S10_WORKSPACE
@@ -229,7 +235,9 @@ pub(super) fn rebind_inputs(driver: &Driver, body: &[u8]) -> Result<Vec<u8>> {
     let root = l::current_local_root(&driver.sender.work).ok_or(Error::Denied)?;
     admission(&root)?;
     let mut r = l::Cursor::new(body);
-    if (l::is_wallet_s09_root(&root) || l::is_wallet_s05b_root(&root))
+    if (l::is_wallet_s09_root(&root)
+        || l::is_wallet_s05b_root(&root)
+        || l::is_wallet_w06_s06_root(&root))
         || l::is_wallet_s10_root(&root)
     {
         // The source-denied destination has its own tmpfs namespace. Carry only
