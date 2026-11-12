@@ -8,6 +8,8 @@ mod evidence;
 mod horizon;
 mod live;
 #[cfg(test)]
+mod live_commission_tests;
+#[cfg(test)]
 mod live_tests;
 mod monetary;
 mod monetary_capacity;
@@ -54,7 +56,8 @@ pub use registry::{AuthoritySnapshot, Power};
 pub use reserve::{ReserveResult, reserve_core_profile};
 pub use retirement::{RetirementReceipt, pr01_h_profile, s08_profile};
 pub use rewards::{
-    CommissionCredit, CommissionKind, commission_core_profile, financial_handover_core_profile,
+    CommissionChange, CommissionCredit, CommissionKind, CommissionTerms, commission_core_profile,
+    financial_handover_core_profile,
 };
 pub use rotation::{
     OPERATIONAL_ENTRY_BLOCK_INTERVAL_MS, RotationReceipt, operational_entry_profile,

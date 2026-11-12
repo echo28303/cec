@@ -47,6 +47,7 @@ fn fixture_with_commission(
         None,
         None,
         None,
+        None,
     )
     .0
 }
@@ -58,6 +59,7 @@ pub(crate) fn fixture_with_shared(public: &[Id; 4], artifacts: Arc<Artifacts>) -
         false,
         None,
         Fixture::new_with_artifacts(public[0], artifacts),
+        None,
         None,
         None,
         None,
@@ -87,6 +89,7 @@ pub(crate) fn fixture_with_native_keys_and_plan(
         Some(native),
         None,
         None,
+        None,
     )
 }
 /// Fresh identities and one genuine genesis owner proof for the maintained
@@ -114,6 +117,7 @@ pub(crate) fn fixture_with_operational_entry_keys(
         Some(native),
         None,
         Some(keys),
+        None,
     )
 }
 /// Assign the existing 1000-atomic liquid allocation prospectively, before
@@ -134,6 +138,30 @@ pub(crate) fn fixture_with_native_keys_and_liquid_owner(
         Some(native),
         Some(FieldBytes::new(liquid_owner).unwrap()),
         None,
+        None,
+    )
+    .0
+}
+/// F1-only rates and fresh owners selected before all registration signatures,
+/// partition authorization and genesis proofs. Existing fixtures are unchanged.
+pub(crate) fn fixture_with_live_commission_keys(
+    public: &[Id; 4],
+    artifacts: Arc<Artifacts>,
+    native: &[SigningKey; 4],
+    keys: &OperationalEntryFixtureKeys<'_>,
+    liquid_owner: FieldBytes,
+) -> Fixture {
+    fixture_from_base(
+        public,
+        false,
+        1,
+        false,
+        None,
+        Fixture::new_with_artifacts(public[0], artifacts),
+        Some(native),
+        Some(liquid_owner),
+        Some(keys),
+        Some((50_000, 50_000)),
     )
     .0
 }
@@ -147,6 +175,7 @@ fn fixture_from_base(
     native_keys: Option<&[SigningKey; 4]>,
     liquid_owner: Option<FieldBytes>,
     operational: Option<&OperationalEntryFixtureKeys<'_>>,
+    initial_rates: Option<(u32, u32)>,
 ) -> (Fixture, gp::Plan) {
     // Reuse proof material, but construct the required 150T public / 50T
     // PeerLync allocation classes before applying the staking partition.
@@ -266,6 +295,16 @@ fn fixture_from_base(
         let consensus = native_keys
             .map(|keys| keys[i as usize].clone())
             .unwrap_or_else(|| SigningKey::from_bytes(&[121 + i; 32]));
+        let rate = initial_rates.map_or_else(
+            || {
+                if commissioned {
+                    [0, 250_000, 500_000, 1_000_000][i as usize]
+                } else {
+                    0
+                }
+            },
+            |rates| rates.0,
+        );
         let registration = gp::Registration {
             pool: gp::stable_pool_id(
                 state.bootstrap().network,
@@ -274,21 +313,9 @@ fn fixture_from_base(
             operator: operator.verifying_key().to_bytes(),
             consensus: consensus.verifying_key().to_bytes(),
             financial_owner,
-            initial_commission: if commissioned {
-                [0, 250_000, 500_000, 1_000_000][i as usize]
-            } else {
-                0
-            },
-            commission: if commissioned {
-                [0, 250_000, 500_000, 1_000_000][i as usize]
-            } else {
-                0
-            },
-            maximum_commission: if commissioned {
-                [0, 250_000, 500_000, 1_000_000][i as usize]
-            } else {
-                0
-            },
+            initial_commission: rate,
+            commission: rate,
+            maximum_commission: initial_rates.map_or(rate, |rates| rates.1),
             self_bond_minimum: 1,
             metadata: "S05-P4 synthetic pool".to_owned(),
             sequence: 0,

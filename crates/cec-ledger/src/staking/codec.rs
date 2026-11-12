@@ -3,7 +3,7 @@ use monetary_state::{EconomicDebit, EconomicDebitKind};
 use scheduler::{
     BlockRecord, ExitResult, ObservedEvidence, PoolAccrual, Request, RequestMode, Scheduled,
 };
-const LIVE_REGISTRY_MAGIC: &[u8; 8] = b"CECSTK\x19\x00";
+const LIVE_REGISTRY_MAGIC: &[u8; 8] = b"CECSTK\x1a\x00";
 const MAGIC: &[u8; 8] = b"CECSTK\x12\x00";
 const NATIVE_LIFECYCLE_MAGIC: &[u8; 8] = b"CECSTK\x18\x00";
 const ROTATION_REMOVAL_MAGIC: &[u8; 8] = b"CECSTK\x16\x00";
@@ -128,6 +128,9 @@ fn live_candidate(b: &mut Vec<u8>, row: &LiveCandidate) -> Result<()> {
     for value in [row.minimum, row.sequence, row.registered_height] {
         u64b(b, value);
     }
+    b.extend(row.accepted_commission.to_le_bytes());
+    b.extend(row.accepted_maximum_commission.to_le_bytes());
+    u64b(b, row.commission_effective_height);
     Ok(())
 }
 fn power(b: &mut Vec<u8>, p: Power) {
@@ -2162,7 +2165,7 @@ impl State {
                         b.block,
                         p.commission.reserve,
                         Units::from_atoms(atoms)?,
-                        self.commission_rate(id)?,
+                        self.commission_rate_at(id, *h)?,
                         p.commission.rate_carry,
                     )?
                 } else if atoms == 0 {
@@ -2179,7 +2182,7 @@ impl State {
                         p.pool,
                         p.commission.reserve,
                         Units::from_atoms(atoms)?,
-                        self.commission_rate(id)?,
+                        self.commission_rate_at(id, *h)?,
                         p.commission.rate_carry,
                     )?
                 };
@@ -2797,6 +2800,9 @@ impl<'a> Reader<'a> {
             minimum: self.u64()?,
             sequence: self.u64()?,
             registered_height: self.u64()?,
+            accepted_commission: self.u32()?,
+            accepted_maximum_commission: self.u32()?,
+            commission_effective_height: self.u64()?,
         })
     }
     fn units(&mut self) -> Result<Units> {

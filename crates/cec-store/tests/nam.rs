@@ -2197,6 +2197,9 @@ mod dpos_reserve;
 #[path = "nam/dpos_b02.rs"]
 mod dpos_b02;
 
+#[path = "nam/dpos_b02_commission.rs"]
+mod dpos_b02_commission;
+
 #[path = "nam/conditional.rs"]
 mod conditional;
 

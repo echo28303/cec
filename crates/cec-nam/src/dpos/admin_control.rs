@@ -8,7 +8,7 @@ use crate::{
     put_bytes, supply,
 };
 
-const TAG: &[u8; 8] = b"CECLIVE1";
+const TAG: &[u8; 8] = b"CECLIVE2";
 /// Header, largest canonical bootstrap registration, and consensus possession.
 /// This is below the common candidate bound and reuses its metadata policy.
 pub const MAX_CONTROL_BYTES: usize =
@@ -28,6 +28,12 @@ pub enum ControlAction {
     HigherMinimum {
         minimum: u64,
     },
+    /// Complete resulting pair. The staking fold owns origin/current ceilings,
+    /// monotonic decreases, pending commitments and prospective effect timing.
+    Commission {
+        current: u32,
+        maximum: u32,
+    },
 }
 #[derive(Clone, PartialEq, Eq)]
 pub struct ControlRequest {
@@ -39,8 +45,9 @@ pub struct ControlRequest {
     pub action: ControlAction,
 }
 /// Signature/context/sequence evidence only. Current registry uniqueness, role
-/// history, protocol minimum, monotonic minimum and eligibility remain owned by
-/// the authenticated staking fold. Fee ownership remains owned by NAM's proof.
+/// history, protocol minimum, monotonic minimum, commission policy and eligibility
+/// remain owned by the authenticated staking fold. Fee ownership remains owned
+/// by NAM's proof.
 #[derive(Clone)]
 pub struct CheckedControl {
     request: ControlRequest,
@@ -112,6 +119,17 @@ impl ControlRequest {
                 bytes.push(5);
                 bytes.extend(minimum.to_le_bytes());
             }
+            ControlAction::Commission { current, maximum } => {
+                if *current > genesis_partition::COMMISSION_SCALE
+                    || *maximum > genesis_partition::COMMISSION_SCALE
+                    || current > maximum
+                {
+                    return Err(Reject::Bounds);
+                }
+                bytes.push(6);
+                bytes.extend(current.to_le_bytes());
+                bytes.extend(maximum.to_le_bytes());
+            }
         }
         if bytes.len() > MAX_CONTROL_BYTES {
             return Err(Reject::Bounds);
@@ -152,7 +170,10 @@ impl ControlRequest {
             3 => ControlAction::Pause,
             4 => ControlAction::Return,
             5 => ControlAction::HigherMinimum { minimum: r.u64()? },
-            // Commission edits have no grammar until an explicit D02 decision.
+            6 => ControlAction::Commission {
+                current: r.u32()?,
+                maximum: r.u32()?,
+            },
             _ => return Err(Reject::Encoding),
         };
         r.end()?;
@@ -450,7 +471,7 @@ mod tests {
         appended.push(0);
         assert!(ControlRequest::decode(&appended).is_err());
         let mut unknown = bytes;
-        unknown[8 + 8 * 32 + 8] = 6;
+        unknown[8 + 8 * 32 + 8] = 7;
         assert!(ControlRequest::decode(&unknown).is_err());
         let ControlAction::Register { registration, .. } = &request.action else {
             unreachable!()
@@ -462,6 +483,10 @@ mod tests {
             ControlAction::Pause,
             ControlAction::Return,
             ControlAction::HigherMinimum { minimum: 2 },
+            ControlAction::Commission {
+                current: 50,
+                maximum: 100,
+            },
         ] {
             let mut edit = request.clone();
             edit.action = action;
@@ -509,5 +534,186 @@ mod tests {
         };
         registration.commission -= 1;
         assert!(invalid.encode().is_err());
+    }
+
+    #[test]
+    fn live_commission_real_admin_binds_complete_pair_and_context() {
+        let (mut request, template, admin, consensus) = fixture();
+        let ControlAction::Register { registration, .. } = request.action.clone() else {
+            unreachable!()
+        };
+        request.sequence = 2;
+        request.action = ControlAction::Commission {
+            current: 50,
+            maximum: 100,
+        };
+        let candidate = signed(&request, &template, &admin);
+        let checked = request
+            .verify_candidate(&candidate, request.context, Some(&registration), 2)
+            .unwrap();
+        assert!(checked.request() == &request);
+        assert_eq!(checked.candidate_identity(), candidate.identity().unwrap());
+        assert_eq!(
+            request
+                .verify_candidate(&candidate, request.context, Some(&registration), 2)
+                .unwrap()
+                .candidate_identity(),
+            checked.candidate_identity()
+        );
+        assert_eq!(request.authorization_signatures(), 1);
+        assert_eq!(
+            crate::fees::candidate_resources(&candidate)
+                .unwrap()
+                .auth_signatures,
+            1
+        );
+        for key in [&consensus, &SigningKey::from_bytes(&[73; 32])] {
+            assert!(
+                request
+                    .verify_candidate(
+                        &signed(&request, &template, key),
+                        request.context,
+                        Some(&registration),
+                        2,
+                    )
+                    .is_err()
+            );
+        }
+        assert!(
+            request
+                .verify_candidate(&candidate, request.context, None, 2)
+                .is_err()
+        );
+        assert!(
+            request
+                .verify_candidate(&candidate, request.context, Some(&registration), 3)
+                .is_err()
+        );
+        for index in 0..5 {
+            let mut wrong = request.context;
+            let field = match index {
+                0 => &mut wrong.network,
+                1 => &mut wrong.genesis,
+                2 => &mut wrong.configuration,
+                3 => &mut wrong.profile,
+                _ => &mut wrong.state_binding,
+            };
+            field[0] ^= 1;
+            assert!(
+                request
+                    .verify_candidate(&candidate, wrong, Some(&registration), 2)
+                    .is_err()
+            );
+        }
+        for index in 0..6 {
+            let mut altered = request.clone();
+            match index {
+                0 => altered.nam_context[0] ^= 1,
+                1 => altered.pool[0] ^= 1,
+                2 => altered.request_id[0] ^= 1,
+                3 => altered.sequence += 1,
+                4 => {
+                    altered.action = ControlAction::Commission {
+                        current: 49,
+                        maximum: 100,
+                    };
+                }
+                _ => {
+                    altered.action = ControlAction::Commission {
+                        current: 50,
+                        maximum: 99,
+                    };
+                }
+            }
+            // Match the altered intent, but retain the old signature. Neither
+            // member of the pair nor another signed field is mutable afterward.
+            let mut changed = candidate.clone();
+            changed.body.kind = Kind::DposAdmin {
+                statement: altered.encode().unwrap(),
+            };
+            assert!(
+                altered
+                    .verify_candidate(&changed, request.context, Some(&registration), 2)
+                    .is_err()
+            );
+        }
+        let mut wrong_signature = candidate.clone();
+        wrong_signature.signature.as_mut().unwrap()[0] ^= 1;
+        assert!(
+            request
+                .verify_candidate(&wrong_signature, request.context, Some(&registration), 2)
+                .is_err()
+        );
+        // Funding cryptography remains the monetary verifier's responsibility;
+        // administrator authorization still binds the complete proof and fee.
+        let mut funded = candidate.clone();
+        funded.body.root = FieldBytes::from_field(Fp::from(12));
+        funded.body.nullifiers = vec![FieldBytes::from_field(Fp::from(13))];
+        funded.body.fee = 1;
+        funded.proof = vec![1];
+        funded = signed(&request, &funded, &admin);
+        assert!(
+            request
+                .verify_candidate(&funded, request.context, Some(&registration), 2)
+                .is_ok()
+        );
+        for change_proof in [false, true] {
+            let mut changed = funded.clone();
+            if change_proof {
+                changed.proof[0] ^= 1;
+            } else {
+                changed.body.fee += 1;
+            }
+            assert!(
+                request
+                    .verify_candidate(&changed, request.context, Some(&registration), 2)
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn live_commission_closed_exact_integer_bounds_and_canonical_encoding() {
+        let (mut request, _, _, _) = fixture();
+        request.sequence = 2;
+        let scale = genesis_partition::COMMISSION_SCALE;
+        const PAIR_OFFSET: usize = 8 + 8 * 32 + 8 + 1;
+        for (current, maximum) in [(0, 0), (0, scale), (1, 1), (20_000, 50_000), (scale, scale)] {
+            request.action = ControlAction::Commission { current, maximum };
+            let bytes = request.encode().unwrap();
+            assert_eq!(bytes.len(), PAIR_OFFSET + 8);
+            assert_eq!(&bytes[..8], b"CECLIVE2");
+            assert_eq!(bytes[PAIR_OFFSET - 1], 6);
+            assert_eq!(&bytes[PAIR_OFFSET..PAIR_OFFSET + 4], &current.to_le_bytes());
+            assert_eq!(&bytes[PAIR_OFFSET + 4..], &maximum.to_le_bytes());
+            assert!(ControlRequest::decode(&bytes).unwrap() == request);
+        }
+        let bytes = request.encode().unwrap();
+        for end in 0..bytes.len() {
+            assert!(ControlRequest::decode(&bytes[..end]).is_err());
+        }
+        let mut appended = bytes.clone();
+        appended.push(0);
+        assert!(ControlRequest::decode(&appended).is_err());
+        let mut obsolete = bytes.clone();
+        obsolete[..8].copy_from_slice(b"CECLIVE1");
+        assert!(ControlRequest::decode(&obsolete).is_err());
+        let mut unknown = bytes.clone();
+        unknown[PAIR_OFFSET - 1] = 7;
+        assert!(ControlRequest::decode(&unknown).is_err());
+        assert!(ControlRequest::decode(&vec![0; MAX_CONTROL_BYTES + 1]).is_err());
+        for (current, maximum) in [
+            (scale + 1, scale),
+            (0, scale + 1),
+            (1, 0),
+            (u32::MAX, u32::MAX),
+        ] {
+            request.action = ControlAction::Commission { current, maximum };
+            assert!(request.encode().is_err());
+            let mut invalid = bytes.clone();
+            invalid[PAIR_OFFSET..PAIR_OFFSET + 4].copy_from_slice(&current.to_le_bytes());
+            invalid[PAIR_OFFSET + 4..].copy_from_slice(&maximum.to_le_bytes());
+            assert!(ControlRequest::decode(&invalid).is_err());
+        }
     }
 }

@@ -275,6 +275,11 @@ gates below are unchanged.
 D02 commission policy remains BLOCKED; fifth-member guarded financial activation
 remains the explicit B03 boundary. B02 stays open: **9 backend + 4 testnet** remain.
 
+2026-11-11 B02-F1 progress: [PASS across original B02 + approved D02 follow-up](dpos-b02-live-registry.md#b02-f1-evidence).
+Todd's separate D02 approval is implemented/tested; current remaining work is
+**8 backend + 4 additional testnet**. Original H10/Stage11 remains unchanged;
+fifth-member financial activation stays B03. Historical A01/B02 records remain intact.
+
 These are outcomes including implementation, focused checks, documentation and
 scoped publication. Interface owners are code/workstream boundaries; **accountable
 engineers are unassigned**. A01 does not appoint an engineer, spend a campaign

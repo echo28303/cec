@@ -13,11 +13,11 @@ pub const LIVE_MAX_HEIGHT: u64 = 128;
 /// Closed offline application capability. No native membership/financial grant.
 pub fn live_registry_profile() -> Id {
     static PROFILE: std::sync::OnceLock<Id> = std::sync::OnceLock::new();
-    *PROFILE.get_or_init(|| digest(b"CEC/DPoS/B02/live-registry-core/v1", &[
-        &s07_profile(), b"five-block-epochs;128-block-offline-domain;128-rows;64-controls;fixed-commission-D02-unresolved;H+2;no-native-admission",
+    *PROFILE.get_or_init(|| digest(b"CEC/DPoS/B02-F1/live-registry-commission-core/v1", &[
+        &s07_profile(), b"five-block-epochs;128-block-offline-domain;128-rows;64-controls;D02-owner-approved-permanent-decrease-only;atomic-current-maximum;one-pending;inclusive-routine-H+2;old-through-E-1;no-extra-notice;no-native-admission",
         include_bytes!("live.rs"), include_bytes!("registry.rs"),
         include_bytes!("codec.rs"), include_bytes!("scheduler.rs"),
-        include_bytes!("entry.rs"), include_bytes!("mod.rs"),
+        include_bytes!("entry.rs"), include_bytes!("mod.rs"), include_bytes!("rewards.rs"),
     ]))
 }
 
@@ -30,6 +30,11 @@ pub struct LiveCandidate {
     pub minimum: u64,
     pub sequence: u64,
     pub registered_height: u64,
+    /// Latest accepted commitment, including a pending prospective reduction.
+    pub accepted_commission: u32,
+    pub accepted_maximum_commission: u32,
+    /// Last pricing edit's E; zero means immutable registration terms only.
+    pub commission_effective_height: u64,
 }
 impl LiveCandidate {
     pub(super) fn from_origin(origin: Registration, registered_height: u64) -> Self {
@@ -39,8 +44,35 @@ impl LiveCandidate {
             minimum: origin.self_bond_minimum,
             sequence: 0,
             registered_height,
+            accepted_commission: origin.commission,
+            accepted_maximum_commission: origin.maximum_commission,
+            commission_effective_height: 0,
             origin,
         }
+    }
+    pub(super) fn accept_commission(
+        &mut self,
+        current: u32,
+        maximum: u32,
+        accepted: u64,
+        effective: u64,
+    ) -> Result<()> {
+        if accepted < self.commission_effective_height {
+            return Err(Reject::Conflict);
+        }
+        if current > self.accepted_commission
+            || maximum > self.accepted_maximum_commission
+            || current > self.origin.initial_commission
+            || current > maximum
+            || maximum > cec_nam::genesis_partition::COMMISSION_SCALE
+            || effective <= accepted
+        {
+            return Err(Reject::Authorization);
+        }
+        self.accepted_commission = current;
+        self.accepted_maximum_commission = maximum;
+        self.commission_effective_height = effective;
+        Ok(())
     }
 }
 #[derive(Clone, PartialEq, Eq)]
@@ -167,6 +199,23 @@ impl State {
                         }
                         row.minimum = *minimum;
                     }
+                    ControlAction::Commission { current, maximum } => {
+                        let effective = self
+                            .routine_snapshot_including(height)?
+                            .checked_add(2)
+                            .ok_or(Reject::Bounds)?;
+                        // Reserve a prospective coordinate inside this closed domain.
+                        if effective
+                            > self
+                                .config
+                                .initial_height
+                                .checked_add(self.max_native_height() - 1)
+                                .ok_or(Reject::Bounds)?
+                        {
+                            return Err(Reject::Bounds);
+                        }
+                        row.accept_commission(*current, *maximum, height, effective)?;
+                    }
                     ControlAction::Register { .. } => unreachable!(),
                 }
                 row.sequence = request.sequence;
@@ -268,7 +317,11 @@ impl State {
             .verify_candidate(candidate, expected, original.map(|r| &r.origin), sequence)
             .map_err(|_| Reject::Authorization)?;
         let mut rows = self.live.clone();
-        self.apply_control_row(&mut rows, &request, self.height)?;
+        let accepted_height = self
+            .height
+            .checked_add(u64::from(self.in_progress.is_none()))
+            .ok_or(Reject::Bounds)?;
+        self.apply_control_row(&mut rows, &request, accepted_height)?;
         Ok(checked)
     }
     pub(crate) fn accept_live_control(

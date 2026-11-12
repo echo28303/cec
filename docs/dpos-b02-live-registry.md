@@ -1,14 +1,57 @@
 # B02 live candidate registry
 
-B02 implements the independent A01 registry/administration work. **D02 remains
-UNRESOLVED**: commission and declared-maximum edits have no accepted grammar.
-Initial/current/maximum bounds remain in each immutable origin registration.
-Full B02 is open; remaining work stays **9 backend + 4 testnet**.
+**PASS across original B02 + B02-F1 at offline application scope.** D02 was
+explicitly approved by Todd in this same session after the returned-ownership
+BLOCKED stop. Commission edits now implement that approval. Current remaining
+work is **8 backend + 4 additional testnet** outcomes. Fifth-member financial
+activation remains the separate B03 boundary; no native qualification or public
+activation follows from this result.
+
+## D02 owner approval and implementation
+
+The authority is Todd's separate user message beginning **“I explicitly approve
+D02 for B02-F1”**, supplied after the F1 packet's conditional start instruction.
+The packet proposal itself supplied no consent. Todd approved these exact rules:
+
+1. “Current commission is permanently decrease-only for the same stable
+   validator identity. It cannot increase again. Pause/return or key
+   rotation cannot reset its commission history.”
+2. “The declared maximum may remain unchanged or decrease, never increase.
+   Current commission must respect both the initial-rate ceiling and
+   the applicable declared maximum. Lowering the maximum below the
+   current rate requires an atomic accompanying current-rate reduction.”
+3. “An edit accepted at R becomes effective at E=H+2, where H is the first
+   routine snapshot at or after R. The old rate applies through E−1;
+   the new rate applies to E’s rewards. No additional notice delay
+   is required.”
+4. “Conflicting requests cannot overwrite or raise an accepted pending
+   reduction. Exact retries preserve the original request and timing.”
+
+`Commission { current: u32, maximum: u32 }` carries one complete atomic fixed-point
+pair, bounded by the existing scale1,000,000. The accepted current rate cannot
+exceed the prior accepted rate or immutable initial rate; maximum cannot exceed
+its prior accepted value; current cannot exceed the resulting maximum. Zero is
+valid and cannot later be restored upward. The stable pool's original pricing
+origin and every exact signed receipt survive pause, return and varying consensus
+key data. No metadata, ownership or consensus-key field supplies pricing rights.
+
+A row stores the accepted pair and its last effective coordinate separately from
+its immutable registration. `commission_terms_at(pool, height)` derives effective
+current/maximum terms from the retained chronological receipts. The reward
+consumer and durable reward replay query the actual reward block height, so
+accepted pending terms never reprice H/H+1 or earlier rewards/carries. R/H/E come
+from original accepted coordinates and the existing routine scheduler; retries do
+not restamp them. The one-pending-edit-per-identity bound lasts until E, including
+permission for a fresh edit accepted exactly at the prior E. This is a finite
+supported-input restriction, not an additional lifetime pricing rule or notice.
+No second commission calculator, mutable pricing sidecar or separate fee account
+was introduced. Original nominal/owned quantities, rounding and reserve rules
+remain with the existing accountant.
 
 ## Selected interface and format
 
 `cec-network-dpos-b02-live-registry-core-v1` selects the source-bound
-`staking::live_registry_profile()` offline application capability. It retains
+`staking::live_registry_profile()` matched B02-F1 offline application capability. It retains
 PR01-H economics, five-block routine snapshots and H+2 authority interpretation.
 The compact supported domain is 128 blocks, 128 retained candidates and 64
 accepted controls, within the existing 16 MiB staking ceiling. These finite
@@ -21,12 +64,12 @@ The sole live registry is authenticated staking state. Genesis seeds it once.
 Each row retains its complete immutable registration (original administrator,
 consensus key, financial owner and commission ceilings), accepted metadata,
 voluntary-pause predicate, minimum, u64 sequence and registration coordinate.
-The distinct CECSTK 0x19 codec includes full rows and exact control receipts.
+The distinct CECSTK 0x1a codec includes full rows, accepted pricing/E and exact control receipts.
 Missing/crossed records refuse; reopen does not reconstruct authority from absence.
-Historical rewards use immutable commission rates; selection and funded entry use
+Historical rewards use their effective pricing at the historical block; selection and funded entry use
 chronologically reconstructed live records. Original genesis remains immutable.
 
-NAM `DposAdmin` (tag 10) carries the closed `CECLIVE1` control grammar. Register
+NAM `DposAdmin` (tag 10) carries the closed `CECLIVE2` control grammar. Register
 requires stable network/original-admin identity, distinct valid keys and genuine
 consensus possession. The original administrator signs the completed canonical
 candidate, including its funding proof. The immutable financial-owner association
@@ -34,8 +77,8 @@ is signed at registration; owner knowledge and actual value are established by
 the separate genuine self-bond ownership/funding path. Registration creates zero
 value and zero voting power. Asset issuance/rotation has no staking authority.
 
-Allowed later actions are bounded metadata, Pause, Return and nondecreasing
-positive HigherMinimum. Metadata cannot carry keys, owner, pricing or economics.
+Allowed later actions are bounded metadata, Pause, Return, nondecreasing
+positive HigherMinimum and the approved complete Commission pair. Metadata cannot carry keys, owner, pricing or economics.
 Return changes only voluntary pause; security/retirement predicates, shortfall,
 owner rights, liabilities and historical obligations continue to apply. Accepted
 facts are queryable immediately; current power and already emitted snapshots stay
@@ -52,9 +95,9 @@ includes canonical bytes, actual admin/PoP verification and monetary proof work.
 Common evaluator staging commits registry, notes, nullifiers and fees atomically.
 No sidecar registry, fee balance, fallback codec or new sponsorship target exists.
 
-## Verification and scope
+## Original B02 evidence (historical, reused)
 
-**PARTIAL: independent implementation demonstrated; D02 BLOCKED.** Seven final
+Original B02 was **PARTIAL: independent implementation demonstrated; D02 BLOCKED**. Seven final
 focused checks passed: genuine admin/PoP/context/closed grammar (2), staking
 sequence/exclusion and retained sharing (2), 32/33 exact DATA ranking (1), net
 operator ownership after debit (1), and common resource envelope (1).
@@ -121,6 +164,61 @@ entry is `dpos_b02::genuine_live_registry_fee_selfbond_and_durable_replay` in
 A broad exploratory build also exposed pre-existing Units/Shares errors in three
 unselected NAM integration test targets; these were left unchanged. Selected
 library and joined writer targets compile and pass at their stated scopes.
+
+## B02-F1 evidence
+
+Six focused checks and one fresh compact genuine four-slot writer case passed.
+The two new NAM commission tests plus existing control tests use genuine original
+administrator signatures and refuse wrong signer/context, changed signed fields,
+malformed/old/unknown grammar and exact integer bound violations. DATA policy
+checks cover permanent current/maximum ceilings, zero, atomicity and conflicting
+pending requests. The common-State check loads only the new F1 public snapshots:
+future/crossed receipts, malformed accepted tuple/E, sequence/height overflow,
+out-of-domain E and old codec refuse. Synthetic consensus substitution leaves the
+stable pool's historical/effective pricing intact and cannot encode as a lawful
+B03 key transition. At an actual retained H6 snapshot, fresh command admission for
+R7=prior E succeeds without an extra-block delay.
+
+The genuine case used fresh operator, consensus, financial, finalizer, network,
+bond-owner and liquid-owner identities. It prospectively signed/proved a four-pool
+genesis at5%; no original B02 private state or old proof was reused under another
+intent. A liquid-funded rate2%/maximum3% edit accepted R2 promised H5/E7, retained
+its selected Stage/reopen/exact retry and collected fee7 once with change993.
+Changing the rate and re-signing while retaining the funding proof refused. Pause
+R3/Return R4 retained the lower pending commitment and original identity. A second
+atomic rate1%/maximum1% edit accepted exactly at H10 applied at E12. Restoration,
+maximum increase, inconsistent pair, bad authorization and pending overwrite
+refused without partial effects. Positive actual subsidy/fee allocations supplied
+old rate through E−1 and new rate at E; integer commission/carry and backing/net/
+reserve conservation matched the existing accountant. Memory, pages, codec,
+checkpoints, full replay and guarded-writer reopening matched through H12, with
+all four original financial slots still supported. Synthetic native coordinates
+remain DATA throughout.
+
+The case passed on its first execution in18.28s whole-case time (not proving time),
+generating one fresh joined fee proof plus necessary genuine genesis ownership
+proofs. One bounded independent Sol/High static review found no implementation
+defect and identified the missing refusal/overflow evidence; the new read-only
+common-State check closed that gap without another financial run. A compile-only
+FieldBytes Debug assertion error was corrected; original diagnostics remain.
+
+Exact selectors are `dpos_b02_commission::genuine_decrease_only_commission_fee_and_durable_replay`
+in `cec-store --test nam`, and `staking::live_commission_tests::b02_f1_common_state_history_refusals_and_identity_seam`
+in the ledger library (both ignored/explicit). They require the new
+`CEC_B02_F1_PRIVATE_DIR`; the latter reads the former's public snapshots only.
+The ordinary policy/grammar selectors are recorded in private logs. One build
+owner used Cargo16 release/locked/offline, the retained dpos-s02-target/Clang18 and
+compatible RocksDB archive; actual lock/source/feature/executable provenance is
+in `.local/dpos-b02-f1/execution-provenance.json`. Writer features were store
+`default,pndr-ledger-candidate` plus ledger `local-fault-tests`; ledger focused
+features were `pndr-ledger-candidate,local-fault-tests`; NAM had no features.
+
+The current grammar/codec/profile reject CECLIVE1/CECSTK0x19 and crossed state;
+there is no compatibility conversion or reset. Original B02 objects and its
+executed binary remain retained under their original bindings. The original H10
+writer and pending Stage11 were never opened and their complete312-file byte/
+mode/owner/mtime inventory remains unchanged. Original support SUMMARY and A01
+coverage remain byte-identical. Only dated audit progress is appended.
 
 ## B03 boundary
 
