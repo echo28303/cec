@@ -20,8 +20,11 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
+#[path = "native_known_access.rs"]
+mod known_access;
 #[path = "native_exchange_records.rs"]
 mod records;
+pub use known_access::*;
 use records::{BoundPath, ExchangeRecords, ExportRecord, LiveReceive, ReceiveRecord};
 
 pub enum ExchangeSource<'a> {
@@ -303,6 +306,7 @@ impl NativeWallet {
     fn exchange_records(&self, custody: &ProtectedSetup) -> Result<ExchangeRecords<'_>> {
         Ok(ExchangeRecords {
             directory: &self.directory,
+            read_budget: Default::default(),
             key: custody.exchange_record_key()?,
         })
     }
@@ -804,6 +808,7 @@ impl NativeWallet {
             ProtectedSetup::open_import_payload_resume(directory, vault_id, &current)?;
         let records = ExchangeRecords {
             directory,
+            read_budget: Default::default(),
             key: custody.exchange_record_key()?,
         };
         let (record, confirmation, original) = records.admission(request_id)?;
@@ -1082,12 +1087,7 @@ impl NativeWallet {
         if LOCK_AFTER_IMPORT.with(|flag| flag.replace(false)) {
             self.lifecycle_handle().notify(LifecycleEvent::ManualLock)?;
         }
-        let mut hash = Sha256::new();
-        hash.update(b"CEC-S07-LOCAL-INACTIVE-RESULT-v1");
-        hash.update(action.confirmation.to_qr().as_bytes());
-        hash.update(record.destination);
-        hash.update(result_id);
-        let receipt_id = hash.finalize().into();
+        let receipt_id = inactive_receipt_id(&action.confirmation, record.destination, result_id);
         records.complete(action.request_id, receipt_id)?;
         Ok(ExchangeResult {
             session: action.session.clone(),
@@ -1101,6 +1101,15 @@ impl NativeWallet {
             payload,
         })
     }
+}
+
+fn inactive_receipt_id(confirmation: &PairingConfirmation, destination: Id, result_id: Id) -> Id {
+    let mut hash = Sha256::new();
+    hash.update(b"CEC-S07-LOCAL-INACTIVE-RESULT-v1");
+    hash.update(confirmation.to_qr().as_bytes());
+    hash.update(destination);
+    hash.update(result_id);
+    hash.finalize().into()
 }
 
 fn imported_result_id(receipt: &cec_wallet_catalog::ImportReceipt) -> Result<Id> {

@@ -131,6 +131,7 @@ impl ExportRecord {
 pub(super) struct ExchangeRecords<'a> {
     pub(super) directory: &'a Path,
     pub(super) key: SelectedRecordKey,
+    pub(super) read_budget: std::cell::Cell<Option<usize>>,
 }
 impl ExchangeRecords<'_> {
     fn path(&self, id: Id, part: &str) -> PathBuf {
@@ -145,8 +146,33 @@ impl ExchangeRecords<'_> {
         files::publish_new(path, &protected)?;
         require(self.read(path, cap)?.as_slice() == bytes)
     }
+    pub(super) fn limit_reads(&self, bytes: usize) {
+        self.read_budget.set(Some(bytes));
+    }
     fn read(&self, path: &Path, cap: usize) -> Result<Zeroizing<Vec<u8>>> {
-        let saved = files::read(path, cap + OVERHEAD)?;
+        // Reserve before I/O, including the owning reader's cap+1 sentinel.
+        // A failed read keeps its reservation, so hostile failures cannot
+        // repeatedly consume an uncharged large read within one acquisition.
+        let reservation = self
+            .read_budget
+            .get()
+            .map(|remaining| (cap + OVERHEAD + 1).min(remaining));
+        let maximum = if let Some(reserved) = reservation {
+            if reserved <= 1 {
+                return Err(WalletError::Limit);
+            }
+            self.read_budget
+                .set(Some(self.read_budget.get().unwrap() - reserved));
+            reserved - 1
+        } else {
+            cap + OVERHEAD
+        };
+        let saved = files::read(path, maximum)?;
+        if let Some(reserved) = reservation {
+            self.read_budget.set(Some(
+                self.read_budget.get().unwrap() + reserved - saved.len(),
+            ));
+        }
         self.key
             .open(path, RecordPurpose::PairedExchange, &saved, cap)
             .map_err(refused)
@@ -156,6 +182,7 @@ impl ExchangeRecords<'_> {
         let scratch = files::Scratch::new(self.directory)?;
         let records = ExchangeRecords {
             directory: &scratch.path,
+            read_budget: Default::default(),
             key: SelectedRecordKey::from_persisted(
                 random()?,
                 self.key.vault_id(),

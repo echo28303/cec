@@ -781,3 +781,49 @@ The selected R5 normal-library consumer demonstrated the completed-original
 query/reply-loss/repeated-query path and a separate healthy cold terminal opening,
 with zero additional effect jobs. This qualifies the bounded self-payment path;
 whole-wallet recovery and unsupported families remain incomplete.
+
+
+## Known Access local evidence
+
+Use the ordinary `cec_wallet::native_session` APIs, with normal
+`wallet-accounts-candidate,pndr-local-network-candidate` features. The executable
+caller is [native_known_access](../../crates/cec-wallet/tests/native_known_access.rs).
+
+1. Under an authenticated `Session`, call `acquire_known_access` with CURRENT,
+   pinned `ExchangeCheckers` and optionally the prior opaque observation from
+   this same session. This is the explicit bounded filesystem/KDF/offline-helper
+   boundary. Existing owning crypto validators may use temporary private validation
+   scratch; no retained wallet/exchange state is changed. It performs no import,
+   reconciliation, resend, Catalog inventory,
+   cleanup, provider request or financial work.
+2. Call `authorize_known_access_publication` immediately before publishing the
+   acquired/cached frontend facts. This explicitly samples CURRENT and lifecycle.
+   A stale CURRENT refuses and invalidates cached publication. Hosts must notify
+   the existing lifecycle endpoint on Lock/configuration changes and conceal any
+   previously returned frontend data. Pure rendering cannot detect an unobserved
+   external filesystem change: sample this gate again before publishing cached
+   facts after such a change. No new host watcher is supplied.
+3. `known_access_view` and `known_access_detail` perform only in-memory
+   lifecycle/session checks under the authority mutex. Repeated rendering does
+   no I/O, helper launch, KDF, clock-source sampling or mutation. Detail returns
+   original request/capture/generation references and bounded actual account
+   owner/context, never native record structs.
+   Do not treat returned references as grants or stable peer identities.
+
+The safe view carries fixed role, direction, bounded account origin/context,
+installation-scoped opaque references, evidence stage and coverage flags.
+Raw QR/carriers, opening identities, destination tokens, credentials, native
+paths, trust objects, personal contents and public root identifiers are absent.
+Keep `limitations`, completeness, failed-refresh, limit and omitted/uncovered
+scope fields visible even in Simple mode. There are no role or device controls.
+`observed` is an acquisition cut, not a guessed historical sharing timestamp.
+Serialization omits monotonic clock values; the host must retain/display cut
+freshness explicitly rather than labeling cached data current.
+
+A missing result without a prior fact remains pending: material may already
+have been installed. A refresh that loses a known original preserves its last
+authenticated facts at their original cut and marks coverage unavailable. That
+retention is authorized only inside the same live session, never across Lock.
+Cold open requires fresh authorization and acquisition. Standalone backups and
+imports have no inferred pairing attribution. Sender and receiver observations
+remain independent even if a test can inspect both.

@@ -24,7 +24,7 @@ the named boundary only when its missing behavior is selected.
 | S03 saved copies; S04 revisions | [NativeWallet::{prepare_composed_recovery,resume_composed_recovery,export_composed_recovery}](../../crates/cec-wallet/src/native_session_portable.rs), [recovery package](RECOVERY-PACKAGE.md) | [S05][w04-s05]/[S06][w04-s06] demonstrate protected saved-file opening and inactive imports within their method/input scope. S03 implements explicit per-location saved/opened observations and private durable copy records; financial restoration remains separate; S05A adds inactive v3 destination custody below. S04 implements the narrow [standing revision policy](#s04-authorized-automatic-revisions) and lineage. One-use export approval is not standing policy. |
 | S05 original-master/per-account restore | [CatalogOpening::preview_owner_restore, MasterOwnerSelection and recovered stages](../../crates/cec-wallet/src/native_catalog_owner.rs), [restore](RESTORE.md), [Catalog continuity](CATALOG-CONTINUITY.md) | [S09][w04-s09] executed original-master recovery, allocation 7, covered Derived-owner Restore/FENCE, explicit Start, quote and cold reopen. S05 owns resumable job/per-account progress, uncovered dependencies and deliberate pause; imported-account financial activation is not established by that result. |
 | S06 original pending operations | [RuntimeClient / RetainedCommand](../../crates/cec-wallet/src/runtime_client.rs), [original-operation semantics](GUI-HANDOFF.md#actionable-failures-and-original-operation-ownership) | Existing retain/load/query_original and specific continue_original_contact_payment/continue_original_swap/staking continuations own request identity and effects. S06 owns a scoped review/eligible-action projection, using original journals rather than a new financial journal. Historical S08 lost-reply evidence retains its original scope. |
-| S07 fixed-role exchange / Known Access | [native_session_exchange](../../crates/cec-wallet/src/native_session_exchange.rs), [paired_exchange](../../crates/cec-wallet/src/paired_exchange.rs), [protected exchange records](../../crates/cec-wallet/src/native_exchange_records.rs) | [S07][w04-s07] executed all three inactive exchange kinds and interrupted reconciliation. Adopt the protocol; S07 owns the missing bounded authenticated Known Access projection described below. |
+| S07 fixed-role exchange / Known Access | [native_session_exchange](../../crates/cec-wallet/src/native_session_exchange.rs), [paired_exchange](../../crates/cec-wallet/src/paired_exchange.rs), [protected exchange records](../../crates/cec-wallet/src/native_exchange_records.rs) | [S07][w04-s07] executed all three inactive exchange kinds and interrupted reconciliation. Adopt the protocol; S07 adds the bounded authenticated Known Access projection described below. |
 | S09 writer/recovery composition | [SharedWriterCoordinator and opaque host adapters](../../crates/cec-wallet/src/native_shared_host.rs), [native_shared_writer](../../crates/cec-wallet/src/native_shared_writer.rs), [protected_shared_owner](../../crates/cec-wallet/src/protected_shared_owner.rs) | [S08][w04-s08] executed A→B→A and two genuine self-payments; S11 exposes normal-library construction. Adopt existing writer exclusion and exact FENCE; S09 owns only the missing recovered-account/host-prompt composition and its focused evidence. |
 | S10 Create/Restore/Add; S11 network routing | [AccountBinding/AccountContext and AllocatedAccount](../../crates/cec-wallet/src/wallet_accounts.rs), [accounts](ACCOUNTS.md), [NativeWallet opening](../../crates/cec-wallet/src/native_session_open.rs) | Existing setup/restore and the S11 caller pattern are foundations, not complete W06–W10 orchestration. S10 owns stable setup progress and postponed portable-copy verification; S11 owns immediate visible switching among independently configured networks while retained operations keep their original routes. |
 | Conditional S12–S14 receiving/enrollment/launch; final S15 handoff | [DevV1 derivation](DERIVATION.md), [P8 trust](../dpos-s07-p8-client-trust.md), [P9 continuity](../dpos-s07-p9-client-continuity.md), [normal-library example](../../crates/cec-wallet/examples/native_backend_handoff.rs) | Development derivation and verification primitives may be reused within their actual scope. S12–S14 need reviewed permanent namespace, destination-control, trust and delivery/recovery contracts. S15 consumes the ordinary-host pattern after the selected joins exist; constructing the example is not executing those joins. |
@@ -94,19 +94,23 @@ finality, delivery, protection, eligibility, spendability and freshness.
 
 ## S07 and S09 adoption decisions
 
-**S07 — ADOPT_WITH_GAP.** Adopt `ExchangeKind::{FullWallet,SelectedSpending,
-SelectedViewing}`, intended-peer QR1/QR2 checks and protected exact
-`ExchangeRecords`. Native scans must come from the intended peer displays;
-the session/file alone does not authenticate a peer. Reuse exact resend,
-reconciliation and read-only completed-result reopening. Destination receipts prove
-exact local inactive acceptance; source publication records leave delivery unknown.
-Neither establishes current writability. No Known Access projection exists in
-the inspected wallet/Catalog contract; S07
-should add only the consumed bounded authenticated view/reference, separating
-requested, imported inactive and separately established relationship/current
-authority. It cannot enumerate every copy, infer online status or retire/revoke
-another device. Historical independent-process PNG QR evidence does not qualify
-physical camera/mobile behavior.
+**S07 — existing exchange adopted; bounded Known Access implemented.**
+`NativeWallet::{acquire_known_access,authorize_known_access_publication,
+known_access_view,known_access_detail}` expose the normal-library read-only
+caller over the owning protected exchange originals. See the
+[caller contract](GUI-HANDOFF.md#known-access-local-evidence) and
+[custody limits](LOCAL-CUSTODY.md#known-access-observation).
+The three fixed roles retain direction, original request, capture, local
+observation cut, actual account origin and full native context. A row is an
+exchange, not a device; labels do not establish identity. Source publication
+remains delivery-unknown; destination completion establishes exact local inactive
+acceptance only. Original-root capability in a FullWallet capture is separate
+from its included/uncovered operational coverage and receiver root adoption.
+No synchronization, writer activation, retirement or revocation is provided.
+Historical W04/W05 FullWallet evidence is v2, not current-v3 qualification.
+S07 acceptance and its remaining fixture limits are recorded separately in the
+support S07 report; implementation availability does not imply every acceptance
+requirement passed.
 
 **S09 — ADOPT the writer protocol; NEEDS_LATER_JOIN for recovered-account and
 normal-host composition.** The `snapshot_handoff_lane` closure in

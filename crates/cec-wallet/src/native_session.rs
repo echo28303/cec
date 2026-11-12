@@ -61,7 +61,10 @@ mod exchange;
 pub(crate) mod exchange_selected;
 pub use exchange::{
     ExchangeCheckers, ExchangeExportAction, ExchangeImportAction, ExchangePayload, ExchangePreview,
-    ExchangeReceipt, ExchangeResult, ExchangeSource,
+    ExchangeReceipt, ExchangeResult, ExchangeSource, KNOWN_ACCESS_BYTE_LIMIT,
+    KNOWN_ACCESS_ROW_LIMIT, KNOWN_ACCESS_SCAN_LIMIT, KNOWN_ACCESS_SCOPE_LIMIT, KnownAccessAccount,
+    KnownAccessAccountDetail, KnownAccessDetail, KnownAccessDirection, KnownAccessObservation,
+    KnownAccessOrigin, KnownAccessRole, KnownAccessRow, KnownAccessStage, KnownAccessView,
 };
 #[path = "native_session_repair.rs"]
 mod repair;

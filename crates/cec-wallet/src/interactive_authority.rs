@@ -392,6 +392,21 @@ impl InteractiveAuthority {
         }
         Ok(publish())
     }
+    /// Pure publication of already acquired facts. The caller must explicitly
+    /// sample CURRENT with `check_session` before handing these facts to a host.
+    /// Lifecycle notifications still invalidate publication under this lock.
+    /// This deliberately does not poll external custody or refresh authority.
+    pub(crate) fn publish_session_cached<T>(
+        &self,
+        session: &Session,
+        publish: impl FnOnce() -> T,
+    ) -> Result<T> {
+        let s = self.state.lock().map_err(|_| AuthorityError::Unavailable)?;
+        if !s.configuration_valid || !self.session_valid(&s, session) {
+            return Err(AuthorityError::Refused);
+        }
+        Ok(publish())
+    }
     pub(crate) fn publish_wire<T>(
         &self,
         wire: &WireAuthorization,
@@ -1262,6 +1277,34 @@ mod tests {
             gate.consume_local(&grant, LocalAction::MethodChange, b"staged")
                 .is_err()
         );
+    }
+    #[test]
+    fn cached_fact_publication_is_pure_and_lifecycle_bound() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        let (gate, session) = opened(true);
+        let reads = Arc::new(AtomicUsize::new(0));
+        let current = Arc::new(AtomicBool::new(true));
+        let counter = reads.clone();
+        let selected = current.clone();
+        gate.bind_configuration_check(Arc::new(move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+            selected.load(Ordering::SeqCst)
+        }))
+        .unwrap();
+        gate.check_session(&session).unwrap();
+        let cut = reads.load(Ordering::SeqCst);
+        for _ in 0..3 {
+            assert_eq!(gate.publish_session_cached(&session, || 42).unwrap(), 42);
+        }
+        assert_eq!(reads.load(Ordering::SeqCst), cut);
+        current.store(false, Ordering::SeqCst);
+        assert!(gate.check_session(&session).is_err());
+        assert!(gate.publish_session_cached(&session, || 42).is_err());
+        let (other, _) = opened(true);
+        assert!(other.publish_session_cached(&session, || 42).is_err());
+        let (gate, session) = opened(true);
+        gate.revoke();
+        assert!(gate.publish_session_cached(&session, || 42).is_err());
     }
     #[test]
     fn unprotected_requires_explicit_exact_sensitive_confirmation_and_revoke_conceals() {

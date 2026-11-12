@@ -923,3 +923,31 @@ signed operation and current providers are checked again. Financial keyring or
 other unexpected partial state follows its guarded continuation rules.
 Later handoffs retain separate operation-bound destination directories and
 record keys, preserving previous operational state and Catalog allocations.
+
+
+## Known Access observation
+
+S07 adds no persistent index, database, label store or record format. Exact
+`.exchange-*` names discover candidates; only the existing purpose/custody-bound
+protected readers and typed transcript/import validators authenticate them.
+Seen markers are replay bookkeeping and cannot establish completed sharing.
+Observation never calls `limit_seen_window` or mutating Catalog inventory.
+
+An explicit acquisition scans at most 512 directory entries per census, returns
+at most 32 exchange rows, and limits protected original reads to 256 MiB and
+64 account summaries per row (extra accounts are counted). Each owning parser
+retains its own format cap. A second bounded metadata census detects concurrent
+changes; it does not reread/decrypt originals. Unknown exchange families,
+corrupt/foreign/missing records, exhausted work or failed validation expose
+incomplete coverage; unrelated valid rows do not hide that gap. There is no
+pagination claim: a reached limit is explicit and larger history requires a
+future bounded traversal extension. Original records remain authority, not the
+in-memory projection. Prior facts retain their original cut on unavailable
+refresh only while the same session remains authorized.
+
+Full local rollback or deletion cannot be detected without an independent
+anchor. An empty retained domain is not proof no copies were made, nor does a
+restore promise complete exchange history. A transient receive key is never
+persisted solely for this overview. No old wallet, signer or campaign is opened
+by observation. Known Access does not change current v3/CECW07F2 carriers or
+historical v2 handling.
