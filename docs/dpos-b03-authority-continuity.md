@@ -1,8 +1,9 @@
 # B03 authority and financial-obligation continuity
 
-**PARTIAL/BLOCKED: F4 established E7/H8 membership; financial ACK/release remains incomplete.**
-D03 is approved. B03 is not closed; **8 backend + 4 testnet** remain. No second
-campaign or later outcome is authorized by this result.
+**PASS: B03 closes through the original evidence plus F1–F5 continuation.**
+D02/D03 remain approved and unchanged; **7 backend + 4 testnet** remain. F5's
+single service allowance is consumed. Later outcomes, S14, qualification and
+activation remain outside this result.
 
 ## D03 owner decision
 
@@ -491,3 +492,61 @@ the remaining target installs/ACKs, selected pending-v4 reopen and full release.
 Those actions, successor/refusal and named original-payment F/F+1 remain NOT_RUN.
 F4 is consumed. Source correction, compilation and member replay do not renew it.
 See [FOLLOWUP-04](https://github.com/echo28303/cec-support/blob/codex/dpos/reports/CEC-DPoS/B03/FOLLOWUP-04.md).
+
+
+## B03-F5 retained H8 recovery and closeout (2026-11-12)
+
+F5 resumed the SAME F2 instance at H8, with its original profile, custody,
+complete histories, candidate and Reserve. No registration, enrollment, bond,
+member entry, proof, reservation or identity was recreated. F4 E7/H8 signing,
+missing-report progress, signed member replay and exact old reports were reused
+at their original bindings.
+
+Before services, the corrected ordinary writer APIs resumed writer0's IDENTICAL
+installed E1→E7 manifest, imported original reservation knowledge and issued its
+ACK. All five targets installed that manifest. Completion omitting v4's durable
+ACK refused with every writer unready and restrictions intact. SAME USED v4
+reopened and returned byte-identical ACK without a sequence change. All writers
+released the complete four-old/five-target result, preserving H8 monetary state.
+The original rotation was then certified; actual non-serving CheckTx,
+PrepareProposal and ProcessProposal passed without changing committed state or
+financial signing counts. The selected inspector executed with F5 task/F2 schemas.
+
+The thin retained route skips completed member/join-finish work and explicitly
+shares F4's later-cut, history-anchor and final-replay paths. Its new marker binds
+the original instance, consumed prior markers, current private histories, completed
+first cut and reviewed immutable roles. The corrected node and updated financial
+test execute the import repair; compatible guard/helper/engine/inspector are reused.
+No profile, codec, quorum or custody migration was introduced.
+
+The only F5 service window lasted352.7503s, including cleanup, under900s with
+780s work/120s cleanup limits. Original v0-v4 reopened at H8 without --create;
+actual Info/query preceded engines. Exact rotation inclusionR9 selectedH10/E12,
+with independently authenticated parentH11. The genuine successor E12 signature
+was necessary at113333327 of140000039 weighted power; signedH13 and complete
+private-intent/certificate joins passed. Only checked stopped PUBLIC native stores
+moved to the prepared successor; its application exclusively reused financial
+writer4. The E7→E12 cut used every old report and target ACK; no additional
+intervening cut was necessary. SAME original fee7 payment included once atF14,
+with real signedF15. The old native identity naturally exited1 with typed
+production exclusion, before any new old-key signing; its private maximum isH11.
+
+Two collector defects were corrected on stopped evidence, with original failures
+retained and no service/monetary retry. F5 now expects the production CLI's exact
+`native guard failed closed:` prefix. The native fee accountant now checks the
+consumed holding balance0, funded fee7 exactly at namedF and0 at every prior
+block, plus existing once-only payment and full conservation checks. A separate
+immutable corrected stopped test passed signed F14/F15 replay and all five named-F
+writer checkpoint comparisons. Latest H15 readiness is separately true on all
+five writers, effective=financialE12, unsealed, with original restrictions retained.
+
+One bounded independent review and its affected collector checks completed.
+Focused controller checks passed41 cases; only affected Rust test builds ran with
+Cargo16 and the compatible release/locked/offline cache. All15 normal native
+incarnations exited0, idle applications exited SIGTERM separately, and all46
+actual runtime/preparation/verification groups were reaped without force. All1808
+protected historical files, original private-history prefixes, mains, B02 H10/
+Stage11, B02-F1 and original reports/coverage remained unchanged. No later outcome
+or public activation followed. See
+[FOLLOWUP-05](https://github.com/echo28303/cec-support/blob/codex/dpos/reports/CEC-DPoS/B03/FOLLOWUP-05.md)
+for accounting, exact origins and the preserved collector failure boundary.

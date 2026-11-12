@@ -727,3 +727,34 @@ consumed; B03 remains **PARTIAL/BLOCKED, 8 backend + 4 testnet**. Original repor
 coverage, B02/B02-F1, mains and concurrent work remain intact. See [B03 guidance](dpos-b03-authority-continuity.md)
 and support [FOLLOWUP-04](https://github.com/echo28303/cec-support/blob/codex/dpos/reports/CEC-DPoS/B03/FOLLOWUP-04.md).
 No later outcome, S14, qualification, deployment or activation followed.
+
+
+## 2026-11-12 — B03-F5 closes retained authority and obligation continuity
+
+**B03 PASS; 7 backend + 4 additional testnet outcomes remain.** Original audit
+coverage and prior FAIL/BLOCKED reports remain unchanged. This dated progress
+combines original B03/F1 component evidence, F2/F3 retained funding, F4 genuine
+E7/H8 membership/missing-report progress and F5 closeout of the SAME F2 instance.
+D02/D03 and the unsupported original-admin replacement limitation are unchanged.
+
+Before services F5 resumed the exact H8 installed manifest/import/ACK, proved
+missing-v4 ACK refusal, reopened SAME USED v4/exact ACK and released all four-old/
+five-target completion. The original rotation's nonmutating handlers passed.
+The single352.7503s service window authenticated R9/H10/E12, parentH11, necessary
+successor E12 signing and real H13, then settled the SAME original fee7 candidate
+once atF14 with signedF15 and natural typed old-key exclusion before fresh signing.
+Shared financial custody stayed exclusive; no identities, proofs or reserves were
+replaced. No second service campaign or monetary retry occurred.
+
+Original controller FAIL (production error-prefix mismatch) and first stopped
+replay FAIL (fee holding mistaken for cumulative funding) remain retained. Narrow
+collector corrections and affected independent review used saved evidence only.
+Corrected strict F14/F15 replay passed all five named checkpoints, exact original
+nullifiers/outputs, self-bond100000000, fee7 funded once, subsidy and full accounting.
+All five latest H15 writers are financially ready atE12. Forty-one focused Python
+checks passed; all46 actual groups/helpers were reaped. All1808 protected historical
+files, B02/B02-F1, mains and original coverage/reports remained intact.
+
+See [maintained B03 notes](dpos-b03-authority-continuity.md) and
+[FOLLOWUP-05](https://github.com/echo28303/cec-support/blob/codex/dpos/reports/CEC-DPoS/B03/FOLLOWUP-05.md).
+Stop before later backend outcomes, S14, qualification, deployment or activation.
