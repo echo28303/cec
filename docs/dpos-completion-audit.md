@@ -649,3 +649,18 @@ D03 closure ambiguity; the named B03 prerequisite/deliverable and count caveat a
 corrected. Root separately reconstructed all 30 invariant statements and added
 the signed-admission-deadline finding to existing B10/X01. No second review or CEC
 test was run. These are audit checks, not backend or testnet qualification.
+
+
+## 2026-11-12 — B03-F1 bounded continuation
+
+D02/D03 remain approved with unchanged semantics. B03-F1's one separately
+authorized fresh case passed offline exact-entry handler preflight, but failed
+first native FinalizeBlock after registration CheckTx zero. The observer profile
+gate omission is corrected and checked offline; no second launch occurred.
+Native member/key integration, actual financial handover and pending-ACK reopen,
+once-only settlement and signed named-final replay remain NOT_RUN. Eight groups
+were reaped without force; native shutdown was nonzero and remains FAIL. Original
+B03/B02/B02-F1 evidence and A01 coverage remain unchanged. B03 stays
+**PARTIAL/BLOCKED; 8 backend + 4 testnet remain**. See the maintained
+[B03 note](dpos-b03-authority-continuity.md) and support B03/FOLLOWUP-01.md.
+No later backend outcome, S14, qualification, deployment or activation is selected.

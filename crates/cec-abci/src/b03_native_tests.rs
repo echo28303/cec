@@ -343,6 +343,19 @@ fn initialize(root: &Path) {
         &json!({"schema":"cec-nam-initialization-trust-v1","genesis_artifact":hex::encode(fixture.trust.genesis.artifact),"proof":hex::encode(fixture.trust.genesis.proof),"policy":hex::encode(fixture.trust.genesis.policy),"descriptor":hex::encode(fixture.trust.descriptor)}),
     );
 }
+fn history(root: &Path) -> PathBuf {
+    if let Some(selected) = std::env::var_os("CEC_B03_HISTORY") {
+        assert!(root.ends_with(".local/dpos-b03-f1/native-01"));
+        let selected = PathBuf::from(selected);
+        let canonical = selected.canonicalize().unwrap();
+        assert_eq!(selected, canonical, "history path must be canonical");
+        assert!(canonical == root.join("history") || canonical.starts_with(root.join("captures")));
+        assert!(canonical.is_dir());
+        canonical
+    } else {
+        root.join("history")
+    }
+}
 fn load(root: &Path, helper: &Path) -> Arc<ApplicationGenesis> {
     let p = read(root.join("public.json"));
     assert_eq!(p["schema"], SCHEMA);
@@ -350,7 +363,7 @@ fn load(root: &Path, helper: &Path) -> Arc<ApplicationGenesis> {
         ApplicationGenesis::load_authority_continuity_component(
             helper,
             &root.join("engine-genesis.json"),
-            &root.join("history"),
+            &history(root),
             Sha256::digest(fs::read(root.join("engine-genesis.json")).unwrap()).into(),
             id(&p["config_hash_hex"]),
             Arc::new(Artifacts::derive().unwrap()),
@@ -414,8 +427,139 @@ fn cert(writers: &[DurableWriter], bytes: &[u8]) -> Vec<u8> {
     put_bytes(&mut out, &receipt).unwrap();
     out
 }
+fn handler_preflight(root: &Path, helper: &Path, writer: Arc<DurableWriter>) {
+    use crate::native_messages::*;
+    use crate::{NativeApplication, application::CecApplication};
+    let public = read(root.join("public.json"));
+    let network = read(root.join("network.json"));
+    let engine = root.join("v0/engine/config/genesis.json");
+    let rpc = network["nodes"][0]["rpc"].as_str().unwrap();
+    // The ordinary live loader pins the real source but never contacts RPC in
+    // these read-only callbacks. No native process or listener is constructed.
+    let genesis = Arc::new(
+        ApplicationGenesis::load_authority_continuity(
+            helper,
+            &engine,
+            rpc,
+            Sha256::digest(fs::read(&engine).unwrap()).into(),
+            id(&public["config_hash_hex"]),
+            Arc::new(Artifacts::derive().unwrap()),
+            &trust(&public),
+        )
+        .unwrap(),
+    );
+    assert!(crate::observer::supported_native_staking(
+        genesis.ledger().staking().unwrap()
+    ));
+    let before = writer.committed_head().unwrap();
+    let sequence = writer.status().unwrap().durable_sequence;
+    let reserve_count = writer.status().unwrap().reserve_count;
+    let app = CecApplication::new_dpos_authority_continuity(
+        writer.clone(),
+        genesis.clone(),
+        &engine,
+        rpc,
+    )
+    .unwrap();
+    let query = || {
+        app.query(RequestQuery {
+            path: "/cec/state".into(),
+            ..Default::default()
+        })
+    };
+    let old_query = query();
+    assert_eq!(old_query.code, 0);
+    let old_info = app.info(RequestInfo::default());
+    assert_eq!(old_info.last_block_height, 0);
+    let entry = fs::read(root.join("register.entry")).unwrap();
+    assert_eq!(
+        app.check_tx(RequestCheckTx {
+            tx: entry.clone().into(),
+            ..Default::default()
+        })
+        .code,
+        0
+    );
+    let time = genesis.initial_time().unwrap();
+    let time = tendermint_proto::google::protobuf::Timestamp {
+        seconds: time.seconds,
+        nanos: time.nanos as i32,
+    };
+    let prepared = app.prepare_proposal(RequestPrepareProposal {
+        height: 1,
+        time: Some(time.clone()),
+        max_tx_bytes: 2_097_152,
+        txs: vec![entry.clone().into()],
+        ..Default::default()
+    });
+    assert_eq!(
+        prepared.txs.iter().map(|x| x.to_vec()).collect::<Vec<_>>(),
+        vec![entry.clone()]
+    );
+    let hash = Sha256::digest(&entry).to_vec(); // Uncommitted supplied proposal coordinate, not native evidence.
+    assert_eq!(
+        app.process_proposal(RequestProcessProposal {
+            height: 1,
+            time: Some(time.clone()),
+            hash: hash.clone().into(),
+            txs: prepared.txs,
+            ..Default::default()
+        })
+        .status,
+        response_process_proposal::ProposalStatus::Accept as i32
+    );
+    let mut bad = entry.clone();
+    bad.push(0);
+    assert_ne!(
+        app.check_tx(RequestCheckTx {
+            tx: bad.clone().into(),
+            ..Default::default()
+        })
+        .code,
+        0
+    );
+    assert_eq!(
+        app.process_proposal(RequestProcessProposal {
+            height: 1,
+            time: Some(time),
+            hash: hash.into(),
+            txs: vec![bad.into()],
+            ..Default::default()
+        })
+        .status,
+        response_process_proposal::ProposalStatus::Reject as i32
+    );
+    assert_eq!(query(), old_query);
+    assert_eq!(app.info(RequestInfo::default()), old_info);
+    assert_eq!(writer.committed_head().unwrap(), before);
+    assert_eq!(writer.status().unwrap().durable_sequence, sequence);
+    assert_eq!(writer.status().unwrap().reserve_count, reserve_count);
+    save(
+        root.join("handler-preflight.json"),
+        &json!({"status":"PASS","handler_check_tx":"PASS","handler_prepare_proposal":"PASS","handler_process_proposal":"PASS","handler_state_unchanged":true,"handler_entry_sha256":hex::encode(Sha256::digest(&entry)),"height":0,"durable_sequence":sequence,"invalid_framing_refused":true}),
+    );
+}
+
 fn phase(root: &Path, helper: &Path, name: &str) {
     let g = load(root, helper);
+    if name == "observer-preflight" {
+        // Public genesis only. No writer/native store open or signing operation.
+        assert!(root.ends_with(".local/dpos-b03-f1/native-01"));
+        let staking = g.ledger().staking().unwrap();
+        assert_eq!(
+            staking.config().local_profile,
+            cec_ledger::staking::authority_continuity_profile()
+        );
+        assert!(crate::observer::supported_native_staking(staking));
+        assert_eq!(staking.authority_at(1).unwrap().len(), 4);
+        save(
+            root.parent()
+                .unwrap()
+                .join("observer-correction-check.json"),
+            &json!({"status":"PASS_PUBLIC_GENESIS_OBSERVER_PROFILE_GATE","profile":hex::encode(staking.config().local_profile),"genesis_members":4,"native_services":false,"writer_open":false}),
+        );
+        return;
+    }
     if name == "diagnose-refusal" {
         let ledger = g.ledger();
         let entry = fs::read(root.join("register.entry")).unwrap();
@@ -441,6 +585,12 @@ fn phase(root: &Path, helper: &Path, name: &str) {
         return;
     }
     if name == "preflight" || name == "preflight-resume" {
+        if root.ends_with(".local/dpos-b03-f1/native-01") {
+            assert!(
+                !root.parent().unwrap().join("native-use.json").exists(),
+                "F1 allowance is consumed"
+            );
+        }
         assert!(
             !root.join("native-deadline.json").exists(),
             "offline correction cannot renew a live window"
@@ -507,10 +657,26 @@ fn phase(root: &Path, helper: &Path, name: &str) {
                 &[fs::read(root.join("register.entry")).unwrap()],
             )
             .unwrap();
-        save(
-            root.join("preflight.json"),
-            &json!({"status":"PASS","epoch_blocks":5,"block_interval_ms":12000,"original_reserve_votes":votes.len()}),
-        );
+        let count = votes.len();
+        let f1 = root.ends_with(".local/dpos-b03-f1/native-01");
+        if f1 {
+            let mut writers = writers;
+            handler_preflight(root, helper, Arc::new(writers.remove(0)));
+        }
+        let mut result = json!({"status":"PASS","epoch_blocks":5,"block_interval_ms":12000,"original_reserve_votes":count});
+        if f1 {
+            let handler = read(root.join("handler-preflight.json"));
+            for key in [
+                "handler_check_tx",
+                "handler_prepare_proposal",
+                "handler_process_proposal",
+                "handler_state_unchanged",
+                "handler_entry_sha256",
+            ] {
+                result[key] = handler[key].clone();
+            }
+        }
+        save(root.join("preflight.json"), &result);
         return;
     }
     if name == "anchor-6" || name == "anchor-11" {
@@ -524,7 +690,7 @@ fn phase(root: &Path, helper: &Path, name: &str) {
             &g,
             helper,
             &root.join("engine-genesis.json"),
-            &root.join("history"),
+            &history(root),
             height,
             Instant::now() + Duration::from_secs(240),
         )
@@ -722,7 +888,7 @@ fn phase(root: &Path, helper: &Path, name: &str) {
             &g,
             helper,
             &root.join("engine-genesis.json"),
-            &root.join("history"),
+            &history(root),
             final_h,
             deadline,
         )
@@ -732,7 +898,7 @@ fn phase(root: &Path, helper: &Path, name: &str) {
                 &g,
                 helper,
                 &root.join("engine-genesis.json"),
-                &root.join("history"),
+                &history(root),
                 deadline,
             )
             .unwrap();
@@ -809,6 +975,31 @@ fn phase(root: &Path, helper: &Path, name: &str) {
                 .len(),
             1
         );
+        if root.ends_with(".local/dpos-b03-f1/native-01") {
+            // Stopped, nonvoting observation only: no reserve/publish/install/release.
+            let writers = open(root, &g, 5);
+            let observations = writers.iter().enumerate().map(|(i,w)| {
+                let sequence = w.status().unwrap().durable_sequence;
+                let checkpoint = w.checkpoint_record(final_h).unwrap().unwrap();
+                assert!(checkpoint.committed);
+                assert_eq!(checkpoint.state_hash, l.state_hash());
+                let snapshot = w.snapshot().unwrap();
+                let financial = w.financial_handover_status().unwrap();
+                let candidate = w.financial_candidate_status(tx).unwrap();
+                assert_eq!(w.status().unwrap().durable_sequence, sequence);
+                json!({"index":i,"named_height":final_h,"named_state_hash":hex::encode(checkpoint.state_hash),
+                    "actual_height":snapshot.height(),"actual_state_hash":hex::encode(snapshot.state_hash()),
+                    "financial_ready":financial.ready,"effective":format!("{:?}",financial.effective),
+                    "financial":format!("{:?}",financial.financial),"sealed":financial.sealed,
+                    "installed":financial.installed.map(hex::encode),"candidate_payment_known":candidate.payment_known,
+                    "candidate_fact_known":candidate.fact_known,"candidate_restrictions":candidate.restriction_count,
+                    "nonvoting":true,"durable_sequence":sequence})
+            }).collect::<Vec<_>>();
+            save(
+                root.join("stopped-writer-observation.json"),
+                &json!({"status":"PASS_NONVOTING_NAMED_CHECKPOINT_AGREEMENT","writers":observations}),
+            );
+        }
         save(
             root.join("replay.json"),
             &json!({"status":"PASS_SIGNED_NAMED_FINAL_REPLAY","height":final_h,"follow_height":follow.height,"state_hash_hex":hex::encode(l.state_hash()),"issued":l.issued().to_string(),"fees":l.collected_fees(),"spends":l.spends().len(),"original_once":true}),
@@ -832,4 +1023,41 @@ fn fixture_phase() {
             &phase_name,
         );
     }
+}
+
+#[test]
+#[ignore = "one explicitly authorized independent B03-F1 case; no service spawn"]
+fn followup_phase() {
+    let checkout = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap();
+    let root = PathBuf::from(std::env::var("CEC_B03_ROOT").unwrap());
+    assert_eq!(
+        root,
+        checkout
+            .join(".local/dpos-b03-f1/native-01")
+            .canonicalize()
+            .unwrap()
+    );
+    let name = std::env::var("CEC_B03_PHASE").unwrap();
+    if name == "init" {
+        initialize(&root);
+    } else {
+        phase(
+            &root,
+            &PathBuf::from(std::env::var("CEC_B03_HELPER").unwrap()),
+            &name,
+        );
+    }
+}
+
+#[test]
+#[ignore = "finite offline F1 source profile derivation"]
+fn followup_profile() {
+    println!(
+        "B03_F1_PROFILE={}",
+        hex::encode(cec_ledger::staking::authority_continuity_profile())
+    );
 }

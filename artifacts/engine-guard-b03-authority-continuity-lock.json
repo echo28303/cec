@@ -38,7 +38,7 @@
     "sync_control.go": "dc56917395f83bd4ad6fb2711f86fa86506dec2a5818ffc9a4dc2d36b335d504",
     "sync_socket.go": "e1819fc3aa7d4d3795c4427e8500923be49a273b1c0d831e10a4226281ac53c5",
     "sync_lifecycle.go": "17f2605059267ba161aa046d9229dcc3c7607ccae52688586c68e946eb1532fd",
-    "sync_native.go": "b490f7050b6b898356fcb4968dccff2a346031c8758913ca9c242e08d5e73727",
+    "sync_native.go": "9e694cd914755cfef8f19088fc880f2f2cc1ff58f39f93f0b1fb5c25dbb228d5",
     "native_storage.go": "9584a8106117b665259dd2f84d240604ceb88c897f6e63e47c9d65bddaeec82c",
     "native_storage_protocol.go": "25984e6695041d97e502511e2d84f04fc8b14569bb79b127b16182751f51e29a",
     "dpos_p3.go": "c09bedcbdb13c592c713caf3c680a89cb8e03547a587b455a34131b853ada6db",
@@ -53,7 +53,7 @@
     "sync_control_test.go": "8c0cb41610270a843e11dc69345a097570f5fc4fd7d7a1d081f194a810255e40",
     "sync_socket_test.go": "5045b895077ee2c1d3958d7d8b6b9fb726383bb4e5d8d55dffcc06b6459451f6",
     "sync_lifecycle_test.go": "3d02163ffa5b6dd6d0e72ef8f63bf75d8b1264448cbc72fbb28415e3872604cc",
-    "sync_native_test.go": "4be75dd3ab5c891ee1693adaacb1bbf7cca67fe90f83c57c38e523183fe7eba4",
+    "sync_native_test.go": "7b208d1aa42aff8be945655855e0949d1e21f2f8fa8075b6de60562d7badbe18",
     "native_storage_test.go": "96de6c5d5d1438c058d28c85d8ca174fcdef84371cfde686e775b70f926092b9",
     "sync_native_logging_test.go": "171b8c0ae9ef968aa8a88f308a42dfb27d5213307020890ef8f325b7c4e2b9dd",
     "dpos_p3_test.go": "fefe0790fa437c51edece3f175009abe289b514ad45056d8dfa04bcee83d8336",
@@ -61,11 +61,15 @@
     "operational_entry_test.go": "b8d8011616c31f28ae823afc33b4ef7ea51d4a966c1741e36a4a3899b956d0e0",
     "lifecycle_entry_test.go": "9908bd67cba0bb4a7a6fa929f1efb0526907106c7c7c4a316fd20e7d61894017",
     "rotation_custody_test.go": "c59652c7acfb121a6b33443f5af0ea87c6493ad790792c56695e8059ce7a1361",
-    "authority_continuity_test.go": "2aa4033e877fce8d0d8b9f2dbeec87b95f7f72defc82f0ac436eac633538f7a3"
+    "authority_continuity_test.go": "2aa4033e877fce8d0d8b9f2dbeec87b95f7f72defc82f0ac436eac633538f7a3",
+    "b03_f1_stopped_history_capture_test.go": "e26f081c70339e49920431bd7cbfec2ea087c94bd4e4619fad96f85e49e7a1db"
   },
-  "test_dependency_sha256": {},
-  "binary_sha256": "081bf01e7c279c5b9c2f64663afc19b472aefbd65d2ac7845df8d500c17c020b",
-  "test_binary_sha256": "619b4bd4f6e9021a0a7f0db21d4d4357337d189a3229dfe86aa7c9b34a0131a9",
+  "test_dependency_sha256": {
+    "tools/stopped-native-history/reader.go": "f7170681745fe15c66fdcb3f7b8a6022549235e7898e226538e841766e1a6629",
+    "tools/stopped-native-history/encoding.go": "a35a013435ca12a1abe7c8714664a627fa6d4f6eeb43f626aca4d9f4aec8175d"
+  },
+  "binary_sha256": "17107d18b61ba87c96e05f244c18fa521e1f98f516c855f1414d390f3ec26a50",
+  "test_binary_sha256": "37fe9a1a23d923708d431882ddc8930b4cce4d9924ab58bb12a43ee59c15666e",
   "capability": "cec-dpos-b03-authority-continuity-v1",
   "build_flags": [
     "-p",

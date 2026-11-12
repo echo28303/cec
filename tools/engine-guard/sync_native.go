@@ -20,6 +20,7 @@ import (
 	"time"
 
 	cfg "github.com/cometbft/cometbft/config"
+	"github.com/cometbft/cometbft/consensus"
 	cmtflags "github.com/cometbft/cometbft/libs/cli/flags"
 	"github.com/cometbft/cometbft/libs/log"
 	"github.com/cometbft/cometbft/libs/service"
@@ -35,6 +36,11 @@ type syncNativeCloseErrors struct {
 	armed        atomic.Bool
 	nodeStopping atomic.Bool
 	failed       atomic.Bool
+	// Bound once from the owned node before native.Start; never from a request
+	// or a log field. The native State can remain unstarted during block sync.
+	consensusState      *consensus.State
+	consensusReactor    *consensus.Reactor
+	unstartedDiagnostic atomic.Bool
 }
 
 type syncNativeLogger struct {
@@ -119,6 +125,14 @@ func (logger syncNativeLogger) expectedShutdown(message string, fields []interfa
 		return value
 	}
 	switch {
+	case logger.module == "consensus" && message == "Not stopping State service -- has not been started yet" && shape("impl"):
+		state, ok := fields[1].(*consensus.State)
+		if ok && state != nil && state == logger.close.consensusState && logger.close.unstartedConsensus() {
+			return logger.close.unstartedDiagnostic.CompareAndSwap(false, true)
+		}
+		return false
+	case logger.module == "consensus" && message == "Error stopping consensus state" && shape("err"):
+		return errorAt(1) == service.ErrNotStarted && logger.close.unstartedConsensus() && logger.close.unstartedDiagnostic.CompareAndSwap(true, false)
 	case logger.module == "blocksync" && message == "Error stopping pool" && shape("err"):
 		return errorAt(1) == service.ErrAlreadyStopped
 	case logger.module == "p2p" && message == "error while stopping peer" && shape("error"):
@@ -136,6 +150,27 @@ func (logger syncNativeLogger) expectedShutdown(message string, fields []interfa
 	default:
 		return false
 	}
+}
+
+// The pinned Reactor starts State only after WaitSync becomes false. Require
+// both that real owned lifecycle fact and the still-unstarted State, then match
+// the exact BaseService diagnostic with its immediately following typed error.
+// A failed/previously-started consensus state or an unmatched log stays fatal.
+func (observation *syncNativeCloseErrors) unstartedConsensus() bool {
+	return observation.consensusState != nil && observation.consensusReactor != nil &&
+		observation.consensusReactor.WaitSync() && !observation.consensusState.IsRunning()
+}
+func bindSyncConsensusOwner(native *node.Node, observation *syncNativeCloseErrors) error {
+	environment, err := native.ConfigureRPC()
+	if err != nil || environment == nil {
+		return errors.New("native sync consensus owner unavailable")
+	}
+	state, ok := environment.ConsensusState.(*consensus.State)
+	if !ok || state == nil || native.ConsensusReactor() == nil {
+		return errors.New("native sync consensus owner unavailable")
+	}
+	observation.consensusState, observation.consensusReactor = state, native.ConsensusReactor()
+	return nil
 }
 
 func expectedNativeClosedTCP(err error, operation string) bool {
@@ -395,7 +430,11 @@ func (steps *syncNativeSteps) stopNode() error {
 	return steps.phase(func() error {
 		if steps.node.IsRunning() {
 			steps.errors.nodeStopping.Store(true)
-			return steps.node.Stop()
+			err := steps.node.Stop()
+			if steps.errors.unstartedDiagnostic.Load() {
+				return errors.New("native sync unpaired consensus stop diagnostic")
+			}
+			return err
 		}
 		return nil
 	})
@@ -520,6 +559,9 @@ func runGuardedNativeWithControl(options launchOptions) (result error) {
 	if signals.pending() {
 		return nil
 	}
+	if err = bindSyncConsensusOwner(native, closeErrors); err != nil {
+		return err
+	}
 	if err = native.Start(); err != nil {
 		// A partially started native object is never reused. Do not defer a
 		// guard Close while an uncertain native signing loop may still run.
@@ -535,7 +577,8 @@ func runGuardedNativeWithControl(options launchOptions) (result error) {
 		steps.deadline = watchdog.deadline()
 		result := finishSyncLifecycle(steps, &signals.latch, steps.deadline, time.Now)
 		if result.Failure != "" || !result.Terminated {
-			return errors.New("native sync shutdown failed")
+			// Failure is a closed lifecycle phase label, never native error text.
+			return errors.New("native sync shutdown failed: " + result.Failure)
 		}
 		if reason != "" {
 			return errors.New(reason)

@@ -1,6 +1,6 @@
 # B03 authority and financial-obligation continuity
 
-**PARTIAL: implementation and focused checks; selected native integration failed.**
+**PARTIAL: implementation and focused checks; original B03 and B03-F1 native integration failed.**
 D03 is approved. B03 is not closed; **8 backend + 4 testnet** remain. No second
 campaign or later outcome is authorized by this result.
 
@@ -184,3 +184,71 @@ original executable/state remains retained; no private store is converted.
 A focused codec regression checks all three distinct encodings and refusal of
 truncated/trailing bytes. Main adoption does not close B03 or renew its native
 window.
+
+## B03-F1 authorized continuation (2026-11-12)
+
+The separately approved `CEC-DPoS-B03-F1-v0.1.0` continuation permits one
+independent fresh case at `.local/dpos-b03-f1/native-01`. It preserves the failed
+original B03 instance and its obligations; no old instance is reopened or repinned.
+The external exclusive `.local/dpos-b03-f1/native-use.json` consumes only the new
+900-second window, with its final 120 seconds reserved for cleanup. D02/D03 and
+the all-old-report/all-target-ACK financial barriers remain unchanged.
+
+Offline corrections add actual CheckTx/PrepareProposal/ProcessProposal checks
+using the exact fresh certified registration and the real durable writer, plus
+actual application readiness and stopped public-store history capture. Preview
+routing must leave durable state and financial vote counts unchanged. Stopped
+named-checkpoint observation is nonvoting and records current financial readiness
+separately from native progress. Original SUMMARY and audit coverage are retained.
+
+The original shutdown failure arose when the pinned consensus reactor attempted
+`State.Stop` before that state had started while still waiting for sync. The
+correction requires the owned reactor/state, unchanged waiting/not-started state,
+and the paired exact diagnostic plus typed `ErrNotStarted`; unrelated errors
+remain fatal and upstream diagnostics remain visible. The old nonzero exits
+remain failures. The F1 follow-up report records the selected runtime outcome.
+
+### F1 executed result and stopped correction
+
+**FAIL, 26.803 seconds; B03 remains PARTIAL/BLOCKED, 8 backend + 4 testnet.**
+Executed source `015503f84bf3456d8b2098b7212454598c74d668`, profile
+`144da3014a12d00bd66aca7c57909c9ec0a857a398de04a856da060e2997ff55`, build
+`5a0bb8bd2e469221c106fcdedf3abfcde3b520f67d2717d939216988154d2f4c`.
+The exact fresh handler preflight passed with the real writer unchanged. Live
+registration CheckTx returned zero, but every application exited 78 during first
+FinalizeBlock with `SIGNED_CHECKPOINT_EVIDENCE_MISMATCH`; CEC projections stayed
+at height zero. No native member/key transition, financial handover, pending ACK
+reopen, obligation settlement or signed named-final replay was established.
+
+The observer's initial `supported_native_staking` allowlist omitted the B03
+profile. `inspect_finalized_native` therefore refused before spawning the signed
+block inspector. The stopped correction admits only the exact existing B03
+profile into that authenticated path and checks the gate in handler preflight.
+A separate 13.06-second public-genesis-only check passed; it opened no writer or
+native database and made no signatures. Matched corrected node/test builds passed
+with Cargo16, release/locked/offline and the original feature selections. Those
+outputs were never substituted into the failed case or launched as services.
+The profile remains unchanged. This check does not prove full FinalizeBlock or
+any missing native outcome.
+
+The controller's secondary refused RPC connection initially masked the exited
+applications. Offline correction now checks owned actor exits around observation
+and records their codes without retrying RPC or signed operations; 13 focused
+controller tests pass. One bounded independent review and its correction follow-up
+found no remaining material issue in those inspected changes; the original review
+missed the observer gate. It was not independent runtime reproduction.
+
+All eight owned groups were reaped without force, within the 900-second allowance.
+Native exits were all nonzero: one `CONTROL_QUIESCE_FAILED`, three
+`PROXY_APP_STOP_FAILED`, following actual ABCI crashes and consensus failure.
+They remain FAIL and are not whitelisted as orderly cleanup. The earlier
+unstarted-state diagnostic pair did not occur in F1. Its correction is still
+component evidence only. The fresh fee7 reservation, proofs, controls, private
+history, native decisions, artifacts and consumed external marker remain intact;
+no input release, replacement identity, repin or service restart occurred.
+
+The sole F1 allowance is consumed. Full details and per-role provenance are in
+[the F1 follow-up](https://github.com/echo28303/cec-support/blob/codex/dpos/reports/CEC-DPoS/B03/FOLLOWUP-01.md).
+Original SUMMARY, A01 coverage, B02/B02-F1 and both mains are preserved. No later
+outcome, S14, qualification, deployment or activation was attempted. Scoped
+ownership returns with no owned service active.

@@ -1,0 +1,466 @@
+package main
+
+// One authorized F1 public-native closure reader. This file is test-role only;
+// it never opens an identity, FilePV, signing journal, wallet, or CEC writer.
+import (
+	"bytes"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"reflect"
+	"testing"
+	"time"
+
+	dbm "github.com/cometbft/cometbft-db"
+	abci "github.com/cometbft/cometbft/abci/types"
+	"github.com/cometbft/cometbft/crypto/ed25519"
+	cmtjson "github.com/cometbft/cometbft/libs/json"
+	cmtproto "github.com/cometbft/cometbft/proto/tendermint/types"
+	coretypes "github.com/cometbft/cometbft/rpc/core/types"
+	sm "github.com/cometbft/cometbft/state"
+	"github.com/cometbft/cometbft/store"
+	"github.com/cometbft/cometbft/types"
+)
+
+const b03F1NativeRoot = "/media/echo/WD4TB1/privacy_coin/cec_subagents/nam-dpos-main-integration-source/.local/dpos-b03-f1/native-01"
+const b03F1Height = int64(128)
+
+type b03F1CaptureSlot struct {
+	Index           int    `json:"index"`
+	PublicKey       string `json:"public_key_hex"`
+	NativeConfig    string `json:"native_config_sha256"`
+	ExpectedHeight  int64  `json:"expected_height"`
+	ExpectedAppHash string `json:"expected_app_hash"`
+}
+type b03F1CaptureJob struct {
+	Schema         string             `json:"schema"`
+	Run            string             `json:"run"`
+	RunID          string             `json:"run_id"`
+	ConfigHash     string             `json:"config_hash"`
+	Genesis        string             `json:"engine_genesis_sha256"`
+	Image          string             `json:"capture_binary_sha256"`
+	ExpectedHeight int64              `json:"expected_height"`
+	Output         string             `json:"output_directory"`
+	Slots          []b03F1CaptureSlot `json:"slots"`
+}
+type b03F1CapturedSlot struct {
+	Index                     int               `json:"index"`
+	Height                    int64             `json:"height"`
+	AppHash                   string            `json:"app_hash_hex"`
+	TipCanonical              bool              `json:"tip_commit_canonical"`
+	TipPostStateAuthenticated bool              `json:"tip_post_state_authenticated"`
+	Files                     []nsrCapturedFile `json:"files"`
+}
+type b03F1CaptureResult struct {
+	Schema      string              `json:"schema"`
+	Status      string              `json:"status"`
+	RunID       string              `json:"run_id"`
+	ConfigHash  string              `json:"config_hash"`
+	Genesis     string              `json:"engine_genesis_sha256"`
+	Image       string              `json:"capture_binary_sha256"`
+	Height      int64               `json:"captured_height"`
+	Slots       []b03F1CapturedSlot `json:"slots"`
+	Unchanged   bool                `json:"sources_unchanged"`
+	OutputBytes int64               `json:"output_bytes"`
+	Scope       string              `json:"scope"`
+}
+
+func b03F1CaptureJobShape(j b03F1CaptureJob) error {
+	if j.Schema != "cec-b03-f1-stopped-public-history-job-v1" || j.Run != b03F1NativeRoot || !lowerHex(j.RunID, 16) || !lowerHex(j.ConfigHash, 32) || !lowerHex(j.Genesis, 32) || !lowerHex(j.Image, 32) || j.ExpectedHeight < 1 || j.ExpectedHeight > b03F1Height || len(j.Slots) < 1 || len(j.Slots) > 5 || filepath.Dir(j.Output) != filepath.Join(j.Run, "captures") || filepath.Base(j.Output) == "." {
+		return errors.New("B03_F1_CAPTURE_JOB_BINDING")
+	}
+	seen := map[int]bool{}
+	for _, s := range j.Slots {
+		if s.Index < 0 || s.Index > 5 || seen[s.Index] || !lowerHex(s.PublicKey, 32) || !lowerHex(s.NativeConfig, 32) || !lowerHex(s.ExpectedAppHash, 32) || s.ExpectedHeight != j.ExpectedHeight {
+			return errors.New("B03_F1_CAPTURE_SLOT_BINDING")
+		}
+		seen[s.Index] = true
+	}
+	if seen[4] && seen[5] {
+		return errors.New("B03_F1_CAPTURE_CROSSED_NATIVE_INCARNATIONS")
+	}
+	return nil
+}
+func b03F1Set(vals *types.ValidatorSet) error {
+	if vals == nil || len(vals.Validators) < 1 || len(vals.Validators) > 32 || vals.ValidateBasic() != nil {
+		return errors.New("B03_F1_CAPTURE_VALIDATORS")
+	}
+	var total int64
+	seen := map[string]bool{}
+	for _, v := range vals.Validators {
+		if v == nil || v.PubKey == nil || v.PubKey.Type() != "ed25519" || len(v.PubKey.Bytes()) != 32 || !bytes.Equal(v.Address, v.PubKey.Address()) || seen[string(v.PubKey.Bytes())] || v.VotingPower < 1 || v.VotingPower > types.MaxTotalVotingPower-total {
+			return errors.New("B03_F1_CAPTURE_VALIDATORS")
+		}
+		total += v.VotingPower
+		seen[string(v.PubKey.Bytes())] = true
+	}
+	return nil
+}
+
+// Anchored at the original genesis set; each signed header's NextValidatorsHash
+// authenticates the following set. No current set reinterprets an old commit.
+func b03F1CapturePair(c *s12CaptureStore, gen *types.GenesisDoc, height int64) ([]byte, []byte, error) {
+	vals, e := c.state.LoadValidators(height)
+	if e != nil || b03F1Set(vals) != nil {
+		return nil, nil, errors.New("B03_F1_CAPTURE_VALIDATORS")
+	}
+	b, commitRaw, e := capturePair(c.blocks, height, gen.ChainID, types.MaxDataBytes(gen.ConsensusParams.Block.MaxBytes, gen.ConsensusParams.Evidence.MaxBytes, len(vals.Validators)), b03F1Height, s12RecordLimit)
+	if e != nil {
+		return nil, nil, e
+	}
+	block, meta := c.blocks.LoadBlock(height), c.blocks.LoadBlockMeta(height)
+	parts, e := block.MakePartSet(types.BlockPartSizeBytes)
+	if e != nil || parts == nil || !parts.Header().Equals(meta.BlockID.PartSetHeader) || !bytes.Equal(block.ValidatorsHash, vals.Hash()) {
+		return nil, nil, errors.New("B03_F1_CAPTURE_BLOCK_AUTHORITY")
+	}
+	commit := c.blocks.LoadSeenCommit(height)
+	if height < c.blocks.Height() {
+		commit = c.blocks.LoadBlockCommit(height)
+		following := c.blocks.LoadBlock(height + 1)
+		if following == nil || following.LastCommit == nil || commit == nil {
+			return nil, nil, errors.New("B03_F1_CAPTURE_CANONICAL_COMMIT")
+		}
+		a, ae := commit.ToProto().Marshal()
+		b, be := following.LastCommit.ToProto().Marshal()
+		if ae != nil || be != nil || !bytes.Equal(a, b) {
+			return nil, nil, errors.New("B03_F1_CAPTURE_CANONICAL_COMMIT")
+		}
+	}
+	if operationalVerifyCommit(block, vals, meta.BlockID, commit) != nil {
+		return nil, nil, errors.New("B03_F1_CAPTURE_WEIGHTED_COMMIT")
+	}
+	next, e := c.state.LoadValidators(height + 1)
+	params, pe := c.state.LoadConsensusParams(height)
+	if e != nil || b03F1Set(next) != nil || pe != nil || !reflect.DeepEqual(params, *gen.ConsensusParams) || !bytes.Equal(block.ConsensusHash, params.Hash()) || !bytes.Equal(block.NextValidatorsHash, next.Hash()) {
+		return nil, nil, errors.New("B03_F1_CAPTURE_NEXT_PARAMETERS")
+	}
+	response, e := c.state.LoadFinalizeBlockResponse(height)
+	if e != nil || response == nil {
+		return nil, nil, errors.New("B03_F1_CAPTURE_RESPONSE")
+	}
+	if height < c.blocks.Height() {
+		following := c.blocks.LoadBlock(height + 1)
+		if following == nil || !bytes.Equal(following.AppHash, response.AppHash) || !bytes.Equal(following.LastResultsHash, sm.TxResultsHash(response.TxResults)) {
+			return nil, nil, errors.New("B03_F1_CAPTURE_SIGNED_RESULTS")
+		}
+	}
+	if height == 1 {
+		original := make([]*types.Validator, 0, len(gen.Validators))
+		for _, v := range gen.Validators {
+			original = append(original, types.NewValidator(v.PubKey, v.Power))
+		}
+		if !operationalEqualSet(vals, types.NewValidatorSet(original)) || !block.LastBlockID.IsZero() || !bytes.Equal(block.AppHash, gen.AppHash) || !block.Time.Equal(gen.GenesisTime) || block.LastCommit == nil || len(block.LastCommit.Signatures) != 0 {
+			return nil, nil, errors.New("B03_F1_CAPTURE_GENESIS_LINK")
+		}
+	} else {
+		prior := c.blocks.LoadBlockMeta(height - 1)
+		priorVals, ve := c.state.LoadValidators(height - 1)
+		priorResponse, re := c.state.LoadFinalizeBlockResponse(height - 1)
+		if prior == nil || ve != nil || b03F1Set(priorVals) != nil || re != nil || priorResponse == nil || !prior.BlockID.Equals(block.LastBlockID) || !bytes.Equal(prior.Header.NextValidatorsHash, vals.Hash()) || !block.Time.After(prior.Header.Time) || !bytes.Equal(block.AppHash, priorResponse.AppHash) || !bytes.Equal(block.LastResultsHash, sm.TxResultsHash(priorResponse.TxResults)) || block.LastCommit == nil || priorVals.VerifyCommit(gen.ChainID, block.LastBlockID, height-1, block.LastCommit) != nil {
+			return nil, nil, errors.New("B03_F1_CAPTURE_PARENT_LINK")
+		}
+	}
+	return b, commitRaw, nil
+}
+func b03F1Capture(j b03F1CaptureJob) (result *b03F1CaptureResult, err error) {
+	if e := b03F1CaptureJobShape(j); e != nil {
+		return nil, e
+	}
+	started := time.Now()
+	work, final := started.Add(270*time.Second), started.Add(300*time.Second)
+	for _, p := range []string{j.Run, filepath.Join(j.Run, "captures"), j.Output} {
+		if privateDir(p) != nil {
+			return nil, errors.New("B03_F1_CAPTURE_DIRECTORY")
+		}
+	}
+	items, e := os.ReadDir(j.Output)
+	if e != nil || len(items) != 0 {
+		return nil, errors.New("B03_F1_CAPTURE_FRESH_OUTPUT")
+	}
+	self, e := os.Open("/proc/self/exe")
+	if e != nil {
+		return nil, errors.New("B03_F1_CAPTURE_IMAGE")
+	}
+	h := newNSRCaptureHash()
+	n, e := captureCopy(h, io.LimitReader(self, nsrCaptureDBFileBytes+1), work)
+	ce := self.Close()
+	if e != nil || ce != nil || n > nsrCaptureDBFileBytes || hex.EncodeToString(h.Sum(nil)) != j.Image {
+		return nil, errors.New("B03_F1_CAPTURE_IMAGE_PIN")
+	}
+	networkRaw, e := readFile(filepath.Join(j.Run, "network.json"), false, 1024*1024)
+	var network struct {
+		RunID string `json:"run_id"`
+		Nodes []struct {
+			Index     int    `json:"index"`
+			PublicKey string `json:"public_key_hex"`
+		} `json:"nodes"`
+	}
+	if e != nil || json.Unmarshal(networkRaw, &network) != nil || network.RunID != j.RunID || len(network.Nodes) != 6 {
+		return nil, errors.New("B03_F1_CAPTURE_NETWORK_METADATA")
+	}
+	opened := []*s12CaptureStore{}
+	var sourceTotal int64
+	defer func() {
+		if recover() != nil {
+			result = nil
+			err = errors.New("B03_F1_CAPTURE_DECODE")
+		}
+		for _, c := range opened {
+			if e := c.Close(nil); e != nil {
+				result = nil
+				err = errors.Join(err, e)
+			}
+		}
+	}()
+	result = &b03F1CaptureResult{Schema: "cec-b03-f1-stopped-public-history-capture-v1", Status: "VERIFIED_PUBLIC_NATIVE_CLOSURE_NOT_CEC_REPLAY", RunID: j.RunID, ConfigHash: j.ConfigHash, Genesis: j.Genesis, Image: j.Image, Height: j.ExpectedHeight, Unchanged: true, Scope: "Stopped public native history, weighted signatures and exact local heads. Tip commit is seen, not canonical; tip post-state and CEC authority require independent replay. No signing identity or private journal inspected."}
+	for _, slot := range j.Slots {
+		if network.Nodes[slot.Index].Index != slot.Index || network.Nodes[slot.Index].PublicKey != slot.PublicKey {
+			return nil, errors.New("B03_F1_CAPTURE_PUBLIC_SLOT_METADATA")
+		}
+		home, guard := filepath.Join(j.Run, fmt.Sprintf("v%d/engine", slot.Index)), filepath.Join(j.Run, fmt.Sprintf("v%d/guard", slot.Index))
+		genRaw, e := readFile(filepath.Join(home, "config/genesis.json"), false, 64*1024*1024)
+		configRaw, confErr := readFile(filepath.Join(home, "config/config.toml"), false, 1024*1024)
+		var gen types.GenesisDoc
+		if e != nil || confErr != nil || sha(genRaw) != j.Genesis || sha(configRaw) != slot.NativeConfig || cmtjson.Unmarshal(genRaw, &gen) != nil || gen.ValidateAndComplete() != nil || gen.InitialHeight != 1 || gen.ConsensusParams.Block.MaxBytes > s12RecordLimit {
+			return nil, errors.New("B03_F1_CAPTURE_GENESIS_CONFIG")
+		}
+		descriptor, e := readDposP3Descriptor(&gen, j.ConfigHash)
+		if e != nil || descriptor == nil || descriptor.Schema != continuityDescriptorSchema {
+			return nil, errors.New("B03_F1_CAPTURE_CAPABILITY")
+		}
+		originalGen, originalConfig := sha(genRaw), sha(configRaw)
+		snapshot := func(c *s12CaptureStore) (func() error, error) {
+			return func() error {
+				g, e := readFile(filepath.Join(home, "config/genesis.json"), false, 64*1024*1024)
+				cfg, ce := readFile(filepath.Join(home, "config/config.toml"), false, 1024*1024)
+				net, ne := readFile(filepath.Join(j.Run, "network.json"), false, 1024*1024)
+				if e != nil || ce != nil || ne != nil || sha(g) != originalGen || sha(cfg) != originalConfig || !bytes.Equal(net, networkRaw) {
+					return errors.New("B03_F1_CAPTURE_CONTEXT_CHANGED")
+				}
+				return nil
+			}, nil
+		}
+		c, e := captureOpen(home, guard, j.ExpectedHeight, work, final, s12ReadCalls, s12ReadBytes, snapshot, &sourceTotal, false)
+		if e != nil {
+			return nil, e
+		}
+		opened = append(opened, c)
+		st, e := c.state.Load()
+		if e != nil || st.LastBlockHeight != j.ExpectedHeight || c.blocks.Height() != j.ExpectedHeight || c.blocks.Base() != 1 || b03F1Set(st.Validators) != nil || b03F1Set(st.NextValidators) != nil || b03F1Set(st.LastValidators) != nil || st.InitialHeight != 1 || st.ChainID != gen.ChainID || hex.EncodeToString(st.AppHash) != slot.ExpectedAppHash || !reflect.DeepEqual(st.ConsensusParams, *gen.ConsensusParams) || s12ScheduledSets(c, st) != nil {
+			return nil, errors.New("B03_F1_CAPTURE_ACTUAL_HEAD")
+		}
+		dir := filepath.Join(j.Output, fmt.Sprintf("v%d", slot.Index))
+		if os.Mkdir(dir, 0700) != nil {
+			return nil, errors.New("B03_F1_CAPTURE_OUTPUT_SLOT")
+		}
+		row := b03F1CapturedSlot{Index: slot.Index, Height: st.LastBlockHeight, AppHash: hex.EncodeToString(st.AppHash)}
+		for height := int64(1); height <= j.ExpectedHeight; height++ {
+			if e := s12Deadline(work); e != nil {
+				return nil, e
+			}
+			b, commit, e := b03F1CapturePair(c, &gen, height)
+			if e != nil {
+				return nil, e
+			}
+			for _, part := range []struct {
+				name string
+				raw  []byte
+			}{{fmt.Sprintf("block-%d.json", height), b}, {fmt.Sprintf("commit-%d.json", height), commit}} {
+				file, e := captureWrite(dir, part.name, part.raw, &result.OutputBytes, nsrCaptureTotal, false)
+				if e != nil {
+					return nil, e
+				}
+				row.Files = append(row.Files, file)
+			}
+		}
+		usedNative := map[string]bool{}
+		for height := int64(1); height <= j.ExpectedHeight+2; height++ {
+			vals, e := c.state.LoadValidators(height)
+			if e != nil || b03F1Set(vals) != nil {
+				return nil, errors.New("B03_F1_CAPTURE_VALIDATORS")
+			}
+			for _, v := range vals.Validators {
+				usedNative[string(v.PubKey.Bytes())] = true
+			}
+			if len(usedNative) > 192 {
+				return nil, errors.New("B03_F1_CAPTURE_NATIVE_HISTORY_BOUND")
+			}
+			if height == j.ExpectedHeight+2 {
+				continue
+			}
+			raw, e := nsrCaptureRPC(&coretypes.ResultValidators{BlockHeight: height, Validators: vals.Validators, Count: len(vals.Validators), Total: len(vals.Validators)}, s12RecordLimit)
+			if e != nil {
+				return nil, e
+			}
+			file, e := captureWrite(dir, fmt.Sprintf("validators-%d.json", height), raw, &result.OutputBytes, nsrCaptureTotal, false)
+			if e != nil {
+				return nil, e
+			}
+			row.Files = append(row.Files, file)
+		}
+		response, e := c.state.LoadFinalizeBlockResponse(j.ExpectedHeight)
+		if e != nil || response == nil || !bytes.Equal(response.AppHash, st.AppHash) {
+			return nil, errors.New("B03_F1_CAPTURE_LOCAL_POST_STATE")
+		}
+		if syncDirectory(dir, osDisk{}, "b03_f1_capture_slot") != nil {
+			return nil, errors.New("B03_F1_CAPTURE_OUTPUT_SYNC")
+		}
+		result.Slots = append(result.Slots, row)
+	}
+	return result, nil
+}
+func TestB03F1StoppedPublicCaptureFromJob(t *testing.T) {
+	path := os.Getenv("CEC_B03_F1_CAPTURE_JOB")
+	if path == "" {
+		t.Skip("no authorized F1 stopped capture job")
+	}
+	raw, e := readFile(path, true, maxPrivateFile)
+	var job b03F1CaptureJob
+	if e != nil || strictJSON(raw, &job) != nil {
+		t.Fatal("B03_F1_CAPTURE_JOB_ENCODING")
+	}
+	result, e := b03F1Capture(job)
+	if e != nil {
+		t.Fatalf("B03_F1_CAPTURE_REFUSED: %v", e)
+	}
+	raw, e = json.MarshalIndent(result, "", "  ")
+	if e != nil {
+		t.Fatal("B03_F1_CAPTURE_RESULT")
+	}
+	total := result.OutputBytes
+	if _, e = captureWrite(job.Output, "capture.json", append(raw, '\n'), &total, nsrCaptureTotal, true); e != nil || syncDirectory(job.Output, osDisk{}, "b03_f1_capture_complete") != nil {
+		t.Fatal("B03_F1_CAPTURE_RESULT_SYNC")
+	}
+}
+func TestB03F1CaptureRejectsOtherRootsBeforeOpening(t *testing.T) {
+	for _, root := range []string{"/tmp/other", filepath.Dir(b03F1NativeRoot) + "/native-02", filepath.Clean(filepath.Join(b03F1NativeRoot, "../../dpos-b03/native-01"))} {
+		if b03F1CaptureJobShape(b03F1CaptureJob{Schema: "cec-b03-f1-stopped-public-history-job-v1", Run: root}) == nil {
+			t.Fatal("unapproved root accepted")
+		}
+	}
+}
+
+// Disposable public DATA only: genuine Ed25519 commits over three in-memory
+// native blocks, no CEC money, native daemon, FilePV, or private journal.
+func TestB03F1CaptureDynamicSignedPublicHistory(t *testing.T) {
+	keys := map[string]ed25519.PrivKey{}
+	originalRows := []*types.Validator{}
+	var fifth []byte
+	for i := 0; i < 5; i++ {
+		key := ed25519.GenPrivKeyFromSecret([]byte(fmt.Sprintf("b03-f1-public-DATA-%d", i)))
+		keys[string(key.PubKey().Address())] = key
+		if i < 4 {
+			originalRows = append(originalRows, types.NewValidator(key.PubKey(), 1))
+		} else {
+			fifth = key.PubKey().Bytes()
+		}
+	}
+	original := types.NewValidatorSet(originalRows)
+	targetRows := append([]*types.Validator{}, originalRows...)
+	targetRows = append(targetRows, types.NewValidator(ed25519.PubKey(fifth), 3))
+	target := types.NewValidatorSet(targetRows)
+	params := types.DefaultConsensusParams()
+	params.Block.MaxBytes = s12RecordLimit
+	gen := &types.GenesisDoc{GenesisTime: time.Unix(1700000000, 0).UTC(), ChainID: "b03-f1-public-DATA", InitialHeight: 1, ConsensusParams: params, AppHash: bytes.Repeat([]byte{1}, 32)}
+	for _, v := range original.Validators {
+		gen.Validators = append(gen.Validators, types.GenesisValidator{Address: v.Address, PubKey: v.PubKey, Power: v.VotingPower})
+	}
+	if gen.ValidateAndComplete() != nil {
+		t.Fatal("DATA genesis")
+	}
+	stateDB, blockDB := dbm.NewMemDB(), dbm.NewMemDB()
+	defer stateDB.Close()
+	defer blockDB.Close()
+	states := sm.NewStore(stateDB, sm.StoreOptions{DiscardABCIResponses: false})
+	blocks := store.NewBlockStore(blockDB)
+	st, e := sm.MakeGenesisState(gen)
+	if e != nil || states.Save(st) != nil {
+		t.Fatal("DATA initial native state")
+	}
+	currentSet := func(h int64) *types.ValidatorSet {
+		if h >= 3 {
+			return target
+		}
+		return original
+	}
+	last := &types.Commit{}
+	var previous types.BlockID
+	var finalCommit *types.Commit
+	for h := int64(1); h <= 3; h++ {
+		vals, next := currentSet(h), currentSet(h+1)
+		block := types.MakeBlock(h, nil, last, nil)
+		block.ChainID = gen.ChainID
+		block.Time = gen.GenesisTime.Add(time.Duration(h-1) * 12 * time.Second)
+		block.LastBlockID = previous
+		block.ValidatorsHash = vals.Hash()
+		block.NextValidatorsHash = next.Hash()
+		block.ConsensusHash = params.Hash()
+		block.ProposerAddress = vals.Validators[0].Address
+		block.AppHash = bytes.Repeat([]byte{byte(h)}, 32)
+		block.LastResultsHash = types.NewResults(nil).Hash()
+		parts, e := block.MakePartSet(types.BlockPartSizeBytes)
+		if e != nil {
+			t.Fatal(e)
+		}
+		id := types.BlockID{Hash: block.Hash(), PartSetHeader: parts.Header()}
+		commit := &types.Commit{Height: h, Round: 0, BlockID: id}
+		for i, v := range vals.Validators {
+			vote := &types.Vote{Type: cmtproto.PrecommitType, Height: h, Round: 0, BlockID: id, Timestamp: block.Time, ValidatorAddress: v.Address, ValidatorIndex: int32(i)}
+			signature, e := keys[string(v.Address)].Sign(types.VoteSignBytes(gen.ChainID, vote.ToProto()))
+			if e != nil {
+				t.Fatal(e)
+			}
+			commit.Signatures = append(commit.Signatures, types.CommitSig{BlockIDFlag: types.BlockIDFlagCommit, ValidatorAddress: v.Address, Timestamp: vote.Timestamp, Signature: signature})
+		}
+		blocks.SaveBlock(block, parts, commit)
+		st.LastBlockHeight = h
+		st.LastBlockID = id
+		st.LastBlockTime = block.Time
+		st.LastValidators = vals
+		st.Validators = currentSet(h + 1)
+		st.NextValidators = currentSet(h + 2)
+		st.LastHeightValidatorsChanged = 3
+		st.AppHash = bytes.Repeat([]byte{byte(h + 1)}, 32)
+		st.LastResultsHash = types.NewResults(nil).Hash()
+		if states.Save(st) != nil || states.SaveFinalizeBlockResponse(h, &abci.ResponseFinalizeBlock{AppHash: st.AppHash}) != nil {
+			t.Fatal("DATA state response")
+		}
+		previous, last, finalCommit = id, commit, commit
+	}
+	c := &s12CaptureStore{state: states, blocks: blocks}
+	for h := int64(1); h <= 3; h++ {
+		_, raw, e := b03F1CapturePair(c, gen, h)
+		if e != nil {
+			t.Fatal("dynamic signed closure refused", h, e)
+		}
+		var envelope struct {
+			Result struct {
+				Canonical bool `json:"canonical"`
+			} `json:"result"`
+		}
+		if json.Unmarshal(raw, &envelope) != nil || envelope.Result.Canonical != (h < 3) {
+			t.Fatal("seen tip relabeled canonical")
+		}
+	}
+	// Four ordinary unit-power signatures cannot replace the fifth's power3.
+	altered := *finalCommit
+	altered.Signatures = append([]types.CommitSig{}, finalCommit.Signatures...)
+	for i, v := range target.Validators {
+		if bytes.Equal(v.PubKey.Bytes(), fifth) {
+			altered.Signatures[i] = types.NewCommitSigAbsent()
+		}
+	}
+	if blocks.SaveSeenCommit(3, &altered) != nil {
+		t.Fatal("DATA commit update")
+	}
+	// A stopped capture constructs a fresh store; discard the fixture's earlier
+	// seen-commit cache after deliberately changing the DATA database.
+	c.blocks = store.NewBlockStore(blockDB)
+	if _, _, e := b03F1CapturePair(c, gen, 3); e == nil {
+		t.Fatal("insufficient weighted tip quorum accepted")
+	}
+}
