@@ -273,9 +273,18 @@ fn genuine_saved_v3_source_denied_destination_and_cold_reopen() {
             "private saved copy label",
         )
         .unwrap();
+    // Random per fixture: the destination-only executable has no embedded
+    // package-opening credential and receives neither this file nor its bytes.
+    let package_password = Zeroizing::new(portable::random_package_id().unwrap().to_vec());
+    fs::write(root.0.join("package-credential"), &*package_password).unwrap();
+    fs::set_permissions(
+        root.0.join("package-credential"),
+        fs::Permissions::from_mode(0o600),
+    )
+    .unwrap();
     let material = || MethodMaterial::Password {
         slot: [3; 16],
-        password: Zeroizing::new(b"independent portable package password".to_vec()),
+        password: package_password.clone(),
     };
     wallet
         .export_saved_copy_composed(
@@ -398,6 +407,10 @@ fn sandbox(root: &Path, saved: &Path, trust: &Path, destination: &Path, cold: bo
             .args(["--perms", "0700", "--dir", "/input", "--ro-bind"])
             .arg(saved)
             .arg("/input/package");
+        command
+            .arg("--ro-bind")
+            .arg(root.join("package-credential"))
+            .arg("/input/credential");
         command.args(["--ro-bind"]).arg(trust).arg("/trust");
     }
     command.args([
@@ -499,7 +512,7 @@ fn source_denied_restore_child() {
     let expected = || RestoreExpectations::decode(&expected_raw).unwrap();
     let package = || MethodMaterial::Password {
         slot: [3; 16],
-        password: Zeroizing::new(b"independent portable package password".to_vec()),
+        password: Zeroizing::new(fs::read("/input/credential").unwrap()),
     };
     let target = Path::new("/destination/custody");
     let opening = || RestoreOpening::begin(target, [70; 32], [71; 32]).unwrap();

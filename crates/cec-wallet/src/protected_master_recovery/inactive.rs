@@ -549,7 +549,59 @@ pub(crate) fn exercise_original_candidate(
         )
         .is_err()
     );
+    let mut changed_source = binding();
+    changed_source.ciphertext_digest[0] ^= 1;
+    assert!(
+        InactiveMasterRecovery::resume(
+            &destination,
+            [82; 32],
+            [83; 32],
+            &changed_source,
+            material(),
+            intended,
+            credential(),
+            &|| Ok(())
+        )
+        .is_err()
+    );
+    let changed_destination = parent.join("different-candidate-destination");
+    assert!(
+        InactiveMasterRecovery::resume(
+            &changed_destination,
+            [82; 32],
+            [83; 32],
+            &binding(),
+            material(),
+            intended,
+            credential(),
+            &|| Ok(())
+        )
+        .is_err()
+    );
+    assert!(!changed_destination.exists());
     assert_eq!(std::fs::read(&candidate).unwrap(), original);
+    let resumed = InactiveMasterRecovery::resume(
+        &destination,
+        [82; 32],
+        [83; 32],
+        &binding(),
+        material(),
+        intended,
+        credential(),
+        &|| Ok(()),
+    )
+    .unwrap();
+    assert_eq!(
+        std::fs::read(destination.join(VAULT_DIRECTORY).join("CURRENT")).unwrap(),
+        original
+    );
+    assert_eq!(
+        std::fs::read(destination.join(BODY)).unwrap(),
+        original_body
+    );
+    // A lost reply after selection reconciles this same original generation,
+    // without changing its root, body, DEK, salts or nonce history.
+    drop(resumed);
     let mut resumed = InactiveMasterRecovery::resume(
         &destination,
         [82; 32],
