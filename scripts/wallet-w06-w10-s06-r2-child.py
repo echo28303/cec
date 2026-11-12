@@ -39,6 +39,8 @@ R3_CALLER_ONLY_SOURCES = {
     'crates/cec-wallet/tests/native_operation_review.rs',
 }
 
+R4_CALLER_ONLY_SOURCES = R3_CALLER_ONLY_SOURCES | {'scripts/wallet-w06-w10-s06-r4.py'}
+
 
 def load(path):
     base.need(path.stat().st_size <= 262144, 'bounded exact R2 record required')
@@ -77,15 +79,29 @@ def main():
     parser.add_argument('--roles', type=Path, required=True)
     parser.add_argument('--carrier-pid', type=int, required=True)
     parser.add_argument('--carrier-start-ticks', type=int, required=True)
-    parser.add_argument('--phase', choices=('recover', 'cold', 'inspect-original', 'hold-original', 'observe', 'continue', 'terminal'), required=True)
+    parser.add_argument('--phase', choices=('recover', 'cold', 'inspect-original', 'hold-original', 'observe', 'continue', 'terminal', 'accounting'), required=True)
     parser.add_argument('--child-attempt', type=int, required=True)
     parser.add_argument('--check-only', action='store_true')
-    parser.add_argument('--r3', action='store_true', help='select only the independently authorized w6s4 carrier')
+    followup = parser.add_mutually_exclusive_group()
+    followup.add_argument('--r3', action='store_true', help='select only the independently authorized w6s4 carrier')
+    followup.add_argument('--r4', action='store_true', help='select one authorized exact R4 carrier')
+    parser.add_argument('--attempt', choices=('r4-primary', 'r4-replacement', 'r4-final'))
     parser.add_argument('--failed-phase', choices=('outage', 'recover', 'cold', 'hold-original', 'inspect-original', 'observe', 'continue', 'terminal'), default='recover')
     parser.add_argument('--failed-attempt', type=int, default=1)
     args = parser.parse_args()
     global r2, base, ROOT, EVENT
-    if args.r3:
+    if args.r4:
+        base.need(args.attempt is not None, 'R4 exact owning carrier attempt required')
+        selected_spec = importlib.util.spec_from_file_location('s06_r4_child_primitives', C / 'scripts/wallet-w06-w10-s06-r4.py')
+        r2 = importlib.util.module_from_spec(selected_spec)
+        selected_spec.loader.exec_module(r2)
+        base = r2.base
+        ROOT = r2.ROOTS[args.attempt]
+        EVENT = ROOT / 'control' / f'failed-{args.failed_phase}-{args.failed_attempt}.json'
+        base.need(args.phase not in ('recover', 'cold')
+                  and (ROOT / 'c/original-creation-boundary.json').is_file(),
+                  'R4 supplements continue the retained original only; no RECOVER/FENCE/Confirm replay')
+    elif args.r3:
         selected_spec = importlib.util.spec_from_file_location('s06_r3_child_primitives', C / 'scripts/wallet-w06-w10-s06-r3.py')
         r2 = importlib.util.module_from_spec(selected_spec)
         selected_spec.loader.exec_module(r2)
@@ -95,7 +111,8 @@ def main():
     else:
         base.need(args.failed_phase == 'recover' and args.failed_attempt == 1, 'historical R2 event selection unchanged')
     base.need(args.failed_attempt > 0, 'positive original failed-child attempt required')
-    owning_attempt = 'r3' if args.r3 else 'replacement'
+    base.need(args.r4 or args.attempt is None, 'R4 attempt cannot cross historical carrier selection')
+    owning_attempt = args.attempt if args.r4 else 'r3' if args.r3 else 'replacement'
     decision = EVENT.with_name(f'decision-{args.failed_phase}-{args.failed_attempt}.json')
     base.need(args.child_attempt >= (2 if args.phase == 'recover' else 1), 'exact positive child attempt required')
     clock = r2.parent_clock()
@@ -115,12 +132,13 @@ def main():
     base.need(base.sha(ROOT / 'roles.json') == launch['roles_sha256'], 'original role selection changed')
     for name in set(original['roles']) - CALLERS:
         base.need(selected['roles'][name] == original['roles'][name], 'original enrolled worker/helper/service pin changed')
-    if args.r3:
+    if args.r3 or args.r4:
         old_sources = original['source_files_sha256']
         new_sources = selected['source_files_sha256']
-        shared = (set(old_sources) | set(new_sources)) - R3_CALLER_ONLY_SOURCES
+        allowed = R4_CALLER_ONLY_SOURCES if args.r4 else R3_CALLER_ONLY_SOURCES
+        shared = (set(old_sources) | set(new_sources)) - allowed
         changed = sorted(name for name in shared if old_sources.get(name) != new_sources.get(name))
-        base.need(not changed, 'R3 supplement changes enrolled-worker consumed source without reviewed compatibility: ' + ', '.join(changed))
+        base.need(not changed, 'follow-up supplement changes enrolled-worker consumed source without reviewed compatibility: ' + ', '.join(changed))
     event = load(EVENT)
     base.need(event['schema'] == 'cec-wallet-s06-r2-child-failure-v1'
               and event['phase'] == args.failed_phase and event['attempt'] == args.failed_attempt
@@ -163,7 +181,10 @@ def main():
     if args.phase == 'recover':
         relatives.append('recovery/catalog-continuity.cec')
     permit = load(source(scratch, 'native/pndr-local-authorization.json'))
-    base.need(permit['schema_version'] == ('cec-wallet-w06-w10-s06-r3-local-network-authorization-v1' if args.r3 else 'cec-wallet-w06-w10-s06-r2-replacement-local-network-authorization-v1'),
+    permit_schema = (f'cec-wallet-w06-w10-s06-{owning_attempt}-local-network-authorization-v1' if args.r4 else
+                     'cec-wallet-w06-w10-s06-r3-local-network-authorization-v1' if args.r3 else
+                     'cec-wallet-w06-w10-s06-r2-replacement-local-network-authorization-v1')
+    base.need(permit['schema_version'] == permit_schema,
               'replacement permit required')
     for node in permit['nodes']:
         path = Path(node['engine_config_path'])
@@ -211,9 +232,9 @@ def main():
            'CEC_W06_W10_S06_R2_SUPPLEMENT_PHASE': args.phase,
            'CEC_W06_W10_S06_R2_SUPPLEMENT_ATTEMPT': str(args.child_attempt),
            'CEC_W06_W10_S06_R2_SUPPLEMENT_EVENT_SHA256': base.sha(EVENT)}
-    if args.r3:
-        env.update(CEC_W06_W10_S06_R3='1',
-                   CEC_W06_W10_S06_R2_SUPPLEMENT_FAILED_PHASE=args.failed_phase,
+    if args.r3 or args.r4:
+        env.update({'CEC_W06_W10_S06_R4' if args.r4 else 'CEC_W06_W10_S06_R3': '1'})
+        env.update(CEC_W06_W10_S06_R2_SUPPLEMENT_FAILED_PHASE=args.failed_phase,
                    CEC_W06_W10_S06_R2_SUPPLEMENT_FAILED_ATTEMPT=str(args.failed_attempt))
     for key, value in env.items():
         command += ['--setenv', key, value]

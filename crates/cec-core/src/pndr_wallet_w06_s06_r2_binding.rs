@@ -1,4 +1,4 @@
-//! Closed S06-R2 and S06-R3 fixture routes. Each attempt authenticates a distinct purpose;
+//! Closed S06-R2, S06-R3 and S06-R4 fixture routes. Each attempt authenticates a distinct purpose;
 //! path selection alone never supplies current writer or monetary authority.
 use crate::{Error, Result, pndr_p6_binding};
 pub use pndr_p6_binding::{Binding, ROLES, abi};
@@ -18,16 +18,21 @@ pub const R3_AUTHORIZATION_SCHEMA: &str =
 pub const R3_SCHEMA: &str = "cec-wallet-w06-w10-s06-r3-binding-v1";
 pub const R2_HISTORY_SCHEMA: &str = "cec-wallet-w06-w10-s06-r2-history-source-v1";
 pub const R3_HISTORY_SCHEMA: &str = "cec-wallet-w06-w10-s06-r3-history-source-v1";
-#[derive(Clone, Copy)]
-pub struct Route {
-    pub root: &'static str,
-    pub owner: &'static str,
-    pub restored: &'static str,
-    pub profile: &'static str,
-    pub authorization: &'static str,
-    pub schema: &'static str,
-    pub history_schema: &'static str,
-}
+pub use crate::pndr_s28_grant::WalletW06Route as Route;
+pub const R4_ROUTES: [Route; 3] = crate::pndr_s28_grant::WALLET_W06_W10_S06_R4_ROUTES;
+pub const R4_PRIMARY: Route = R4_ROUTES[0];
+pub const R4_REPLACEMENT: Route = R4_ROUTES[1];
+pub const R4_FINAL: Route = R4_ROUTES[2];
+pub const R4_PRIMARY_PROFILE: &str = R4_PRIMARY.profile;
+pub const R4_REPLACEMENT_PROFILE: &str = R4_REPLACEMENT.profile;
+pub const R4_FINAL_PROFILE: &str = R4_FINAL.profile;
+pub const R4_PRIMARY_AUTHORIZATION_SCHEMA: &str = R4_PRIMARY.authorization;
+pub const R4_REPLACEMENT_AUTHORIZATION_SCHEMA: &str = R4_REPLACEMENT.authorization;
+pub const R4_FINAL_AUTHORIZATION_SCHEMA: &str = R4_FINAL.authorization;
+pub const R4_PRIMARY_SCHEMA: &str = R4_PRIMARY.schema;
+pub const R4_REPLACEMENT_SCHEMA: &str = R4_REPLACEMENT.schema;
+pub const R4_FINAL_SCHEMA: &str = R4_FINAL.schema;
+pub const R4_HISTORY_SCHEMA: &str = R4_PRIMARY.history_schema;
 pub const PRIMARY: Route = Route {
     root: crate::pndr_s28_grant::WALLET_W06_W10_S06_R2_ROOTS[0],
     owner: "/media/echo/WD4TB1/privacy_coin/cec_subagents/w06-w10/cec/.local/w6s2/a/vault/account",
@@ -36,6 +41,8 @@ pub const PRIMARY: Route = Route {
     authorization: PRIMARY_AUTHORIZATION_SCHEMA,
     schema: PRIMARY_SCHEMA,
     history_schema: R2_HISTORY_SCHEMA,
+    protected_root: "/media/echo/WD4TB1/privacy_coin/cec_subagents/w06-w10/cec/.local/w6s2/protected-worker",
+    stale_schema: "cec-pndr-wallet-w06-s06-r2-primary-stale-writer-request-v1",
 };
 pub const REPLACEMENT: Route = Route {
     root: crate::pndr_s28_grant::WALLET_W06_W10_S06_R2_ROOTS[1],
@@ -45,6 +52,8 @@ pub const REPLACEMENT: Route = Route {
     authorization: REPLACEMENT_AUTHORIZATION_SCHEMA,
     schema: REPLACEMENT_SCHEMA,
     history_schema: R2_HISTORY_SCHEMA,
+    protected_root: "/media/echo/WD4TB1/privacy_coin/cec_subagents/w06-w10/cec/.local/w6s3/protected-worker",
+    stale_schema: "cec-pndr-wallet-w06-s06-r2-replacement-stale-writer-request-v1",
 };
 pub const R3: Route = Route {
     root: crate::pndr_s28_grant::WALLET_W06_W10_S06_R3_ROOT,
@@ -54,13 +63,15 @@ pub const R3: Route = Route {
     authorization: R3_AUTHORIZATION_SCHEMA,
     schema: R3_SCHEMA,
     history_schema: R3_HISTORY_SCHEMA,
+    protected_root: "/media/echo/WD4TB1/privacy_coin/cec_subagents/w06-w10/cec/.local/w6s4/protected-worker",
+    stale_schema: "cec-pndr-wallet-w06-s06-r3-stale-writer-request-v1",
 };
-pub const ROUTES: [Route; 3] = [PRIMARY, REPLACEMENT, R3];
+pub const ROUTES: [Route; 6] = [PRIMARY, REPLACEMENT, R3, R4_PRIMARY, R4_REPLACEMENT, R4_FINAL];
 pub fn for_root(root: &Path) -> Option<Route> {
-    ROUTES.into_iter().find(|r| root == Path::new(r.root))
+    ROUTES.into_iter().find(|r| root.as_os_str() == Path::new(r.root).as_os_str())
 }
 pub fn for_destination(root: &Path) -> Option<Route> {
-    ROUTES.into_iter().find(|r| root == Path::new(r.restored))
+    ROUTES.into_iter().find(|r| root.as_os_str() == Path::new(r.restored).as_os_str())
 }
 pub fn for_profile(profile: &str) -> Option<Route> {
     ROUTES.into_iter().find(|r| profile == r.profile)
@@ -73,9 +84,9 @@ pub fn is_fixture_root(root: &Path) -> bool {
 }
 pub fn is_authority_root(path: &Path) -> bool {
     ROUTES.into_iter().any(|r| {
-        path == Path::new(r.owner)
-            || path == Path::new(r.restored)
-            || path == Path::new(r.root).join("p")
+        path.as_os_str() == Path::new(r.owner).as_os_str()
+            || path.as_os_str() == Path::new(r.restored).as_os_str()
+            || path.as_os_str() == Path::new(r.root).join("p").as_os_str()
     })
 }
 pub fn restored_owner_root(root: &Path) -> Option<PathBuf> {
@@ -125,6 +136,39 @@ mod tests {
     use serde_json::json;
     fn data(r: Route) -> Value {
         json!({"schema_version":r.schema,"restored_owner_root":r.restored,"capacity_id_hex":hex::encode(crate::pndr_publication::Capacity::DposI5LocalV1.identity()),"owners":[{"owner":"alice","owner_key_hex":hex::encode([1;32]),"owner_root":r.owner,"endpoint_root":format!("{}/p",r.root)}],"workers":ROLES.into_iter().enumerate().map(|(i,n)|(n.to_owned(),json!({"path":format!("/immutable/{n}"),"sha256_hex":hex::encode([i as u8+10;32]),"abi":abi(n)}))).collect::<serde_json::Map<_,_>>()})
+    }
+    #[test]
+    fn r4_shared_routes_preserve_closed_native_and_translated_geometry() {
+        for route in R4_ROUTES {
+            let root = Path::new(route.root);
+            assert_eq!(root.join("a/vault/account"), Path::new(route.owner));
+            assert_eq!(root.join("c/recovered"), Path::new(route.restored));
+            assert_eq!(root.join("protected-worker"), Path::new(route.protected_root));
+            assert_eq!(for_profile(route.profile).unwrap().root, route.root);
+            assert_eq!(for_authorization(route.authorization).unwrap().root, route.root);
+            assert_eq!(for_destination(Path::new(route.restored)).unwrap().root, route.root);
+            assert!(is_authority_root(Path::new(route.owner)));
+            assert!(is_authority_root(Path::new(route.restored)));
+            assert!(is_authority_root(&root.join("p")));
+            assert!(!is_authority_root(Path::new(route.protected_root)));
+            assert!(!is_fixture_root(&root.join(".")));
+            let manifest = json!({"schema_version": route.authorization, "pndr_binding": data(route)});
+            assert!(verify_manifest(&manifest).is_ok());
+            for (field, wrong) in [
+                ("abi", json!("wrong-role-abi")),
+                ("sha256_hex", json!(hex::encode([0; 32]))),
+            ] {
+                let mut changed = manifest.clone();
+                changed["pndr_binding"]["workers"][ROLES[0]][field] = wrong;
+                assert!(verify_manifest(&changed).is_err());
+            }
+            for other in ROUTES.into_iter().filter(|other| other.root != route.root) {
+                let mut crossed = manifest.clone();
+                crossed["schema_version"] = other.authorization.into();
+                assert!(verify_manifest(&crossed).is_err());
+            }
+        }
+        assert!(for_root(&Path::new(R4_PRIMARY.root).parent().unwrap().join("w6s8")).is_none());
     }
     #[test]
     fn separate_attempts_refuse_mixed_and_neighbor_paths() {

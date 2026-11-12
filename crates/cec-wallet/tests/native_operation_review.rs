@@ -31,16 +31,39 @@ use std::{
 use zeroize::Zeroizing;
 
 const ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec_subagents/w06-w10/cec/.local/w6s1";
+fn is_r4() -> bool {
+    std::env::var("CEC_W06_W10_S06_R4").as_deref() == Ok("1")
+}
 fn r2_route() -> Option<cec_core::pndr_wallet_w06_s06_r2_binding::Route> {
-    use cec_core::pndr_wallet_w06_s06_r2_binding::{PRIMARY, R3, REPLACEMENT};
+    use cec_core::pndr_wallet_w06_s06_r2_binding::{
+        PRIMARY, R3, R4_FINAL, R4_PRIMARY, R4_REPLACEMENT, REPLACEMENT,
+    };
     match (
         std::env::var("CEC_W06_W10_S06_R2_ATTEMPT").as_deref(),
         std::env::var("CEC_W06_W10_S06_R3").as_deref(),
+        std::env::var("CEC_W06_W10_S06_R4").as_deref(),
     ) {
-        (Ok("primary"), Err(std::env::VarError::NotPresent)) => Some(PRIMARY),
-        (Ok("replacement"), Err(std::env::VarError::NotPresent)) => Some(REPLACEMENT),
-        (Ok("r3"), Ok("1")) => Some(R3),
-        (Err(std::env::VarError::NotPresent), Err(std::env::VarError::NotPresent)) => None,
+        (
+            Ok("primary"),
+            Err(std::env::VarError::NotPresent),
+            Err(std::env::VarError::NotPresent),
+        ) => Some(PRIMARY),
+        (
+            Ok("replacement"),
+            Err(std::env::VarError::NotPresent),
+            Err(std::env::VarError::NotPresent),
+        ) => Some(REPLACEMENT),
+        (Ok("r3"), Ok("1"), Err(std::env::VarError::NotPresent)) => Some(R3),
+        (Ok("r4-primary"), Err(std::env::VarError::NotPresent), Ok("1")) => Some(R4_PRIMARY),
+        (Ok("r4-replacement"), Err(std::env::VarError::NotPresent), Ok("1")) => {
+            Some(R4_REPLACEMENT)
+        }
+        (Ok("r4-final"), Err(std::env::VarError::NotPresent), Ok("1")) => Some(R4_FINAL),
+        (
+            Err(std::env::VarError::NotPresent),
+            Err(std::env::VarError::NotPresent),
+            Err(std::env::VarError::NotPresent),
+        ) => None,
         _ => panic!("exact uncrossed S06 route selection required"),
     }
 }
@@ -118,6 +141,9 @@ fn recovered_original_review_native() {
     let roles: Value =
         serde_json::from_slice(&fs::read(std::env::var_os("CEC_S01B_ROLES").unwrap()).unwrap())
             .unwrap();
+    if is_r4() {
+        assert_eq!(roles["schema"], "cec-wallet-w06-w10-s06-r4-artifacts-v1");
+    }
     let pin = |name: &str| ArchiveWorkerPin {
         path: PathBuf::from(roles["roles"][name]["path"].as_str().unwrap()),
         sha256: id(&roles["roles"][name]["sha256_hex"]),
@@ -290,7 +316,11 @@ fn recovered_original_review_native() {
     let socket = config.socket.clone();
     let state = PathBuf::from(input["client_state"].as_str().unwrap());
     let command = input["command_id"].as_str().unwrap();
-    if std::env::var("CEC_W06_W10_S06_R3").as_deref() == Ok("1") {
+    if is_r4() {
+        assert_eq!(command, hex::encode([0xbe; 16]));
+        assert_ne!(command, hex::encode([0xbd; 16]));
+        assert_ne!(command, hex::encode([0xbc; 16]));
+    } else if std::env::var("CEC_W06_W10_S06_R3").as_deref() == Ok("1") {
         assert_eq!(command, hex::encode([0xbd; 16]));
         assert_ne!(command, hex::encode([0xbc; 16]));
     }

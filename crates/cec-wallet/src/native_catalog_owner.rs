@@ -269,6 +269,58 @@ pub struct RecoveryReadiness {
 }
 
 impl RecoveredMasterOwner {
+    /// Test-only private accounting assertion; never exported by the normal
+    /// library consumer or a UI projection. Uses the same current authenticated
+    /// note/eligibility boundary as recovery_readiness.
+    #[cfg(test)]
+    pub(crate) fn test_native_output_amounts(
+        &self,
+        config: &OwnerRuntimeConfig,
+        genesis: Arc<cec_abci::genesis::ApplicationGenesis>,
+        deadline: Instant,
+    ) -> Result<Vec<u64>> {
+        self.lifecycle.check_pending()?;
+        let mut observed = self.owner.open_current(config, genesis, deadline)?;
+        crate::pndr_owner_backend::recovered_start_checkpoint(
+            &mut observed.wallet.store,
+            &mut observed.view,
+            self.owner.contact_root(),
+        )?;
+        let mut after = None;
+        let mut amounts = Vec::new();
+        loop {
+            if Instant::now() >= deadline {
+                return Err(WalletError::RecoveryGuarded);
+            }
+            let notes = observed.wallet.store.nam_notes(after, 32)?;
+            if notes.is_empty() {
+                break;
+            }
+            after = notes.last().map(|n| n.nullifier);
+            for note in notes {
+                let opening = note.opening()?;
+                if opening.asset == cec_nam::note::NATIVE
+                    && observed
+                        .view
+                        .spend(&note.nullifier)
+                        .map_err(|_| WalletError::History)?
+                        .is_none()
+                {
+                    observed
+                        .wallet
+                        .pndr_eligible(&mut observed.view, note.nullifier)?;
+                    amounts.push(opening.amount);
+                }
+            }
+        }
+        amounts.sort_unstable();
+        self.lifecycle.publish_pending(|| {
+            if !(self.master.configuration_check()?)() {
+                return Err(WalletError::RecoveryGuarded);
+            }
+            Ok(amounts)
+        })
+    }
     /// Acquire actual current writer/history, eligible inputs and complete
     /// supported owning inventory. This starts no actor and grants no Start.
     pub fn recovery_readiness(

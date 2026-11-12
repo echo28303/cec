@@ -451,6 +451,24 @@ impl NativeFixture {
         );
         (fixture, driver.unwrap())
     }
+    /// Install signing ownership in the finite caller before any fallible
+    /// initialization, enrollment or publication can unwind.
+    pub(crate) fn build_w06_s06_carried(
+        roles: BTreeMap<String, Role>,
+        owner: Id,
+        driver: &mut Option<signed_fixture::Driver>,
+    ) -> Self {
+        assert!(driver.is_none());
+        Self::build_kind(
+            roles,
+            owner,
+            true,
+            crate::wallet_w06_w10_s05b_native::root(),
+            false,
+            false,
+            Some(driver),
+        )
+    }
     fn build_kind(
         roles: BTreeMap<String, Role>,
         owner: Id,
@@ -545,7 +563,10 @@ impl NativeFixture {
         let powers = initial.staking().unwrap().authority_at(1).unwrap();
         let validators = native_keys.iter().map(|key| json!({"seed_hex":hex::encode(key.to_bytes()),
             "power":powers.iter().find(|power| power.consensus == key.verifying_key().to_bytes()).unwrap().power})).collect::<Vec<_>>();
-        let mut driver = if r2.is_some() {
+        let retain_driver = retained_driver.is_some();
+        let mut local_driver = None;
+        let driver_slot = retained_driver.unwrap_or(&mut local_driver);
+        *driver_slot = Some(if r2.is_some() {
             signed_fixture::Driver::with_owned_lifetime(&roles["signed_fixture"].path, &public)
         } else {
             signed_fixture::Driver::with_timeout(
@@ -557,7 +578,8 @@ impl NativeFixture {
                     Duration::from_secs(600)
                 },
             )
-        };
+        });
+        let driver = driver_slot.as_mut().unwrap();
         let initialized = driver.call(json!({"op":"init","chain_id":initial.chain_id(),"app_state_hex":hex::encode(state.encode().unwrap()),
             "app_hash_hex":hex::encode(initial.state_hash()),"validators":validators}));
         drop(native_keys);
@@ -705,9 +727,7 @@ impl NativeFixture {
             checkpoints.push(entry);
             replay = Some(verified);
         }
-        if let Some(retained) = retained_driver {
-            *retained = Some(driver);
-        } else {
+        if !retain_driver {
             driver.finish();
         }
         save(

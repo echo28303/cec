@@ -2019,6 +2019,9 @@ impl PndrOwnerServices {
                                     | cec_core::pndr_wallet_w06_s06_r2_binding::PRIMARY_SCHEMA
                                     | cec_core::pndr_wallet_w06_s06_r2_binding::REPLACEMENT_SCHEMA
                                     | cec_core::pndr_wallet_w06_s06_r2_binding::R3_SCHEMA
+                                    | cec_core::pndr_wallet_w06_s06_r2_binding::R4_PRIMARY_SCHEMA
+                                    | cec_core::pndr_wallet_w06_s06_r2_binding::R4_REPLACEMENT_SCHEMA
+                                    | cec_core::pndr_wallet_w06_s06_r2_binding::R4_FINAL_SCHEMA
                             )
                         )
                     })
@@ -7809,6 +7812,9 @@ pub(crate) fn recovery_same_pair_restore_layout(
         crate::pndr_owner_restore::RecoveryProfile::WalletW06W10S06R2Primary,
         crate::pndr_owner_restore::RecoveryProfile::WalletW06W10S06R2Replacement,
         crate::pndr_owner_restore::RecoveryProfile::WalletW06W10S06R3,
+        crate::pndr_owner_restore::RecoveryProfile::WalletW06W10S06R4Primary,
+        crate::pndr_owner_restore::RecoveryProfile::WalletW06W10S06R4Replacement,
+        crate::pndr_owner_restore::RecoveryProfile::WalletW06W10S06R4Final,
     ] {
         if let Some(restored) =
             selected_recovery_layout(profile, original, endpoint, writer, owner_root)
@@ -8977,6 +8983,9 @@ mod selected_service_custody_tests {
             (r2::PRIMARY.root, r2::PRIMARY.restored),
             (r2::REPLACEMENT.root, r2::REPLACEMENT.restored),
             (r2::R3.root, r2::R3.restored),
+            (r2::R4_PRIMARY.root, r2::R4_PRIMARY.restored),
+            (r2::R4_REPLACEMENT.root, r2::R4_REPLACEMENT.restored),
+            (r2::R4_FINAL.root, r2::R4_FINAL.restored),
         ];
         for (run, destination) in routes {
             let restored = Path::new(destination);

@@ -80,6 +80,9 @@ fn recovery_profile(directory: &Path) -> Result<crate::pndr_owner_restore::Recov
             | RecoveryProfile::WalletW06W10S06R2Primary
             | RecoveryProfile::WalletW06W10S06R2Replacement
             | RecoveryProfile::WalletW06W10S06R3
+            | RecoveryProfile::WalletW06W10S06R4Primary
+            | RecoveryProfile::WalletW06W10S06R4Replacement
+            | RecoveryProfile::WalletW06W10S06R4Final
             | RecoveryProfile::WalletW06W10S06
     ) {
         Ok(profile)

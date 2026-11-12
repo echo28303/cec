@@ -40,7 +40,9 @@ pub(crate) fn is_s06() -> bool {
     crate::wallet_w06_w10_s06_native::selected()
 }
 pub(crate) fn selected_roles_schema() -> &'static str {
-    if crate::wallet_w06_w10_s06_native::is_r3() {
+    if crate::wallet_w06_w10_s06_native::is_r4() {
+        crate::wallet_w06_w10_s06_native::R4_ROLES_SCHEMA
+    } else if crate::wallet_w06_w10_s06_native::is_r3() {
         crate::wallet_w06_w10_s06_native::R3_ROLES_SCHEMA
     } else if crate::wallet_w06_w10_s06_native::r2_route().is_some() {
         crate::wallet_w06_w10_s06_native::R2_ROLES_SCHEMA
@@ -142,12 +144,20 @@ pub(crate) struct Source {
 }
 impl Source {
     pub(crate) fn fresh() -> Self {
+        Self::fresh_carried(None)
+    }
+    pub(crate) fn fresh_carried(
+        mut carrier: Option<&mut crate::wallet_w06_w10_s06_native::BootstrapCarrier>,
+    ) -> Self {
         assert!(std::env::var_os("CEC_W06_W10_S05B_RESUME_INITIALIZED").is_none());
         assert!(is_s06() || std::env::var("CEC_W06_W10_S05B").as_deref() == Ok("1"));
         assert!(unsafe { libc::getpid() } <= 2);
         crate::protected_worker::require_tmpfs(Path::new("/")).unwrap();
         crate::protected_worker::require_tmpfs(root()).unwrap();
         assert!(!Path::new("/home").exists() && !Path::new("/run").exists());
+        if let Some(owner) = carrier.as_mut() {
+            owner.funded = true;
+        }
         let secret = password("a");
         let mut vault = ProtectedSetup::create(
             &root().join("a/vault"),
@@ -161,7 +171,16 @@ impl Source {
             "S05B original master",
         )
         .unwrap();
-        let (fixture, driver) = if is_s06() {
+        let (fixture, driver) = if let Some(carrier) = carrier.as_mut() {
+            (
+                NativeFixture::build_w06_s06_carried(
+                    base::selected_roles(selected_roles_schema()),
+                    vault.public_owner().unwrap(),
+                    &mut carrier.driver,
+                ),
+                None,
+            )
+        } else if is_s06() {
             let (fixture, driver) = NativeFixture::build_w06_s06(
                 base::selected_roles(selected_roles_schema()),
                 vault.public_owner().unwrap(),
@@ -269,6 +288,17 @@ impl Source {
         }
     }
     pub(crate) fn services(&mut self) -> SourceServices {
+        self.services_carried(None)
+    }
+    pub(crate) fn services_carried(
+        &mut self,
+        carrier: Option<&mut crate::wallet_w06_w10_s06_native::BootstrapCarrier>,
+    ) -> SourceServices {
+        // The carrier already owns the driver before starting any fallible service.
+        let carried = carrier.is_some();
+        if let Some(carrier) = carrier {
+            carrier.start_services(&self.fixture);
+        }
         if std::env::var("CEC_W06_W10_S05B_RESUME_CAPTURE").as_deref() == Ok("1") {
             use std::os::unix::fs::{FileTypeExt, MetadataExt};
             let socket = root().join("p/c.sock");
@@ -285,7 +315,9 @@ impl Source {
             }
         }
         let coordinator = self.fixture.services(&self.selected);
-        let (history, signed) = if is_s06() {
+        let (history, signed) = if carried {
+            (None, None)
+        } else if is_s06() {
             (
                 None,
                 Some(crate::wallet_w06_w10_s06_native::SignedChain::start(
@@ -483,6 +515,19 @@ pub(crate) fn source_denied_peer(fixture: &NativeFixture, phase: &str) -> u32 {
         assert!(parsed["diagnosis"].as_str().is_some_and(|s| !s.is_empty()));
         match parsed["action"].as_str() {
             Some("retry") => {
+                if crate::wallet_w06_w10_s06_native::is_r4() {
+                    assert!(
+                        matches!(
+                            phase,
+                            "observe" | "continue" | "terminal" | "inspect-original"
+                        ),
+                        "uncertain technical/Confirm/hold stage cannot blindly replay"
+                    );
+                    assert!(
+                        root().join("c/original-creation-boundary.json").is_file(),
+                        "exact original required"
+                    );
+                }
                 attempt = attempt.checked_add(1).unwrap();
             }
             Some("stop") => panic!("R2 controller stopped after diagnosed child failure"),
@@ -506,6 +551,7 @@ pub(crate) fn source_denied_peer_attempt(
             | "terminal"
             | "inspect-original"
             | "hold-original"
+            | "accounting"
     ));
     let external = matches!(phase, "observe" | "continue" | "terminal");
     assert!(!external || is_s06());
@@ -699,6 +745,9 @@ pub(crate) fn source_denied_peer_attempt(
             "CEC_W06_W10_S06_DEADLINE_NS",
             &std::env::var("CEC_W06_W10_S06_DEADLINE_NS").unwrap(),
         ]);
+    }
+    if crate::wallet_w06_w10_s06_native::is_r4() {
+        command.args(["--setenv", "CEC_W06_W10_S06_R4", "1"]);
     }
     if std::env::var("CEC_W06_W10_S06_R3").as_deref() == Ok("1") {
         command.args(["--setenv", "CEC_W06_W10_S06_R3", "1"]);

@@ -648,3 +648,44 @@ seal/open round trip with refusal checks passes. Corrected coordinator bootstrap
 actual recovered recipient availability, full protected `configure_runtime`,
 payment and cold-terminal integration remain NOT_RUN. The stopped signer cannot
 resume H3/H4; the fixture is retained without replacement or signing reset.
+
+S06-R4 repairs the bootstrap ownership boundary rather than adding a signer
+service. Its finite `BootstrapCarrier` owns the existing Driver before init and
+keeps SignedChain outside fallible source/service/protection stages and wallet
+children. An injected protection-stage failure exercises that same carrier catch,
+then same-signer progress and finish/join. An uncertain bootstrap retains its
+exact state for diagnosis and stop; it cannot automatically repeat enrollment,
+seal or publication. Direct retry of technical recovery/cold/Confirm/hold phases
+refuses. Exact-original observation/completion remains separately reviewed.
+
+The three independent R4 routes (`w6s5`, conditional `w6s6`, conditional `w6s7`)
+share one closed description across native authority, translated archive scope,
+I5 codec/isolation, Catalog export, restored services and signed history. Their
+purpose/permit/profile remain distinct. Only one monetary original (`be` ×16)
+is permitted across them. Source-denied recovered-recipient/capacity preflight
+precedes its one retained Confirm. A bound pre-payment bootstrap failure plus
+owning zero-effect records, tested diagnosis, complete shutdown and adequate
+shared tail are required for replacement; missing files or UI counters do not
+prove absence. One 7200-action/600-cleanup clock begins at first funding and
+never renews. Historical w6s3 reserved/UNKNOWN and stopped w6s4 remain unchanged.
+R4 native results are recorded separately in support
+`reports/CEC-W06-W10/S06/FOLLOWUP-03.md`; components do not establish payment PASS.
+
+R4's actual coordinator bootstrap and fresh source-denied normal-library
+observation passed. Its genuine payment acceptance is **BLOCKED**: one approved
+proof produced a valid candidate, but the fixture's `Chain::submit` put that raw
+`NAM2` candidate into signed H3. The ledger checkpoint interface requires a framed
+certified receipt, including its genuine reserve/publication certificates. H3 is
+immutable and fails replay before payment evaluation. No valid successor,
+recipient eligibility, fee settlement or terminal original was established.
+Replacement is closed after the retained original/reservation; w6s5 is stopped
+with its original UNKNOWN and candidate retained. No historical original changed.
+A future native qualification must first correct and meaningfully test this
+candidate-to-certified-checkpoint boundary under separately authorized fresh-run
+scope; padding the frame or re-signing H3 cannot repair this run.
+
+The R4 caller correction also keeps initial same-runtime Confirm reconciliation
+on the typed original Query route. Recovered-operation review intentionally
+requires a fresh observation-only Start; it is not available inside the ordinary
+runtime that admitted Confirm. The exact original request/UNKNOWN receipt remains
+unchanged, and no backend permission was widened.

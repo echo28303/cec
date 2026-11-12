@@ -735,3 +735,25 @@ derives its one self-route from authenticated destination enrollment and receive
 ciphertext. The original payment's locator must match; a different or missing
 recipient dependency remains guarded. This does not qualify arbitrary recipient,
 staking, swap or request-linked continuation.
+
+S06-R4 retains this same review/approval/Continue contract and one stable original;
+it adds no automatic monetary admission. Its recovered self-recipient enrollment,
+ciphertext/locator, endpoints and capacity are validated before Confirm, and the
+effectful owner freshly revalidates them on Continue. An explicitly approved
+preparatory hold is counted separately. UNKNOWN preserves the exact protected
+request/receipt/terms and encrypted reservation; failed cold or Confirm phases
+cannot be replayed to create or refresh an original. Only the exact owning
+original can be queried or freshly approved for continuation. Completion-reply
+loss follows durable completion; repeated taps and destination-only cold opening
+must recognize the same terminal transaction without another proof or fee.
+The finite bootstrap signer carrier and three conditional pre-payment roots are
+harness authority, not caller capabilities. See the separate S06 FOLLOWUP-03
+result; earlier failed/UNKNOWN history and unsupported siblings remain visible.
+
+The original Confirm runtime reconciles UNKNOWN through typed `query_original`,
+validating that operation against the protected original attempt. It must close
+before opening a fresh observation-only runtime for recovered-operation review.
+Trying that recovered-only review in the ordinary runtime is a guarded refusal,
+not permission to re-Confirm. R4 demonstrated this distinction on one retained
+original; its later signed-checkpoint fixture defect leaves monetary acceptance
+BLOCKED (FOLLOWUP-03), despite genuine proof and zero-effect observation.
