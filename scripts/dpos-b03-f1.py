@@ -99,8 +99,22 @@ def select_f4():
                           'support': '3456040e1c9b0bbb88de331e0ce54a7cb3bf2f62'}
 
 
+def select_f5():
+    """Resume the exact installed F2 H8 cut under its distinct one-use permit."""
+    global TASK, DRIVER, SELECTOR, ROOT, MARKER, OUTPUT, ACCEPTED_BASELINES
+    need(TASK == 'B03-F1' and CHECKOUT == EXPECTED_CHECKOUT, 'F5_SINGLE_EXACT_TASK_SELECTION')
+    TASK = 'B03-F5'
+    DRIVER = CHECKOUT / 'scripts/dpos-b03-f5.py'
+    SELECTOR = 'b03_native_tests::retained_f5_phase'
+    ROOT = CHECKOUT / '.local/dpos-b03-f2/native-01'
+    OUTPUT = CHECKOUT / '.local/dpos-b03-f5/continuation-01'
+    MARKER = OUTPUT.parent / 'native-use.json'
+    ACCEPTED_BASELINES = {'source':'f75910af7148229d38fd31f3055945c6bb8ecaed',
+                          'support':'b69587f507b19b6ac8460ceea7183d834d7970cc'}
+
+
 def evidence(root):
-    return OUTPUT if TASK in ('B03-F3', 'B03-F4') else root
+    return OUTPUT if TASK in ('B03-F3', 'B03-F4', 'B03-F5') else root
 
 
 def executable(root, role):
@@ -349,8 +363,159 @@ def prepare_member(root, build_id, build):
     need(result['all_reaped'], 'F4_PREPARATION_GROUP_CLEANUP')
 
 
+F5_MANIFEST_SHA256 = '33e8b03e1f8d39efb0fffe30b0c8b0518b3cb26cd112258bc61376af3e36f196'
+F5_MANIFEST_ROOT = '51f21d5807e1316922c46bb5d1b5b9dd236f5f22e6ba85a012db3d6ac27482e4'
+F5_PREFIX_TEST = 'a3bc13cc2b35e1992de3b751e5c4ed2d257f9e8f1ee1b9b131bae4f9dfb9b427'
+
+
+def f5_role_binding(root, build, review=None):
+    """Repaired roles have explicit compiled inputs; unchanged helpers stay pinned."""
+    need(build['provenance']['profile'] == F3_PROFILE, 'F5_UNCHANGED_ROLE_PROFILE')
+    origins = build['provenance']['role_origins']
+    for role in ('node', 'test'):
+        origin = origins[role]
+        need(origin['sha256'] == build['roles'][role]['sha256']
+             and origin['profile'] == F3_PROFILE, 'F5_REVIEWED_CORRECTED_ROLE_'+role)
+        inputs = ['crates/cec-store/src/validation.rs']
+        if role == 'test':
+            inputs.append('crates/cec-abci/src/b03_native_tests.rs')
+        for path in inputs:
+            need(origin['input_source_sha256'].get(path) == digest(CHECKOUT/path),
+                 'F5_COMPILED_CORRECTED_INPUT_'+role+'_'+path)
+    need(build['roles']['test']['sha256'] != F5_PREFIX_TEST, 'F5_REFUSE_PREFIX_FINANCIAL_TEST')
+    need(build['roles']['inspector']['sha256'] == F3_INSPECTOR, 'F5_CORRECTED_F2_INSPECTOR')
+    original_roles = read(root/'artifact-build.json')['build']['roles']
+    for role in ('guard', 'helper', 'engine'):
+        need(build['roles'][role] == original_roles[role], 'F5_REUSED_COMPATIBLE_ROLE_'+role)
+    if review is not None:
+        need(review['roles'] == build['roles'] and review['role_origins'] == origins,
+             'F5_REVIEWED_ACTUAL_ROLES_AND_ORIGINS')
+
+
+def installed_ready(root, build_id, review_path, build):
+    """Validate the completed stopped duty before consuming the live allowance."""
+    need(TASK == 'B03-F5' and CHECKOUT == EXPECTED_CHECKOUT
+         and root == ROOT == CHECKOUT/'.local/dpos-b03-f2/native-01'
+         and OUTPUT == CHECKOUT/'.local/dpos-b03-f5/continuation-01', 'F5_EXACT_RETAINED_INSTANCE_AND_OUTPUT')
+    need(not MARKER.exists(), 'F5_SINGLE_USE_NO_RESUME')
+    ready, prepared, review = read(OUTPUT/'ready.json'), read(OUTPUT/'prepared.json'), read(review_path)
+    need(ready['schema'] == 'cec-b03-f5-retained-ready-v1'
+         and ready['status'] == 'PASS_RETAINED_H8_RELEASED_READY'
+         and ready['root_identity'] == root_identity(root), 'F5_RETAINED_H8_READY_SCHEMA_IDENTITY')
+    need(ready['profile'] == prepared['profile'] == read(root/'prepared.json')['profile'] == F3_PROFILE,
+         'F5_UNCHANGED_AUTHENTICATED_PROFILE')
+    f3 = CHECKOUT/'.local/dpos-b03-f3/continuation-01'
+    f4 = CHECKOUT/'.local/dpos-b03-f4/continuation-01'
+    bindings = {'prepared_sha256':root/'prepared.json', 'f2_result_sha256':root/'result.json',
+                'f2_marker_sha256':root.parent/'native-use.json', 'f3_result_sha256':f3/'result.json',
+                'f3_marker_sha256':f3.parent/'native-use.json', 'f4_result_sha256':f4/'result.json',
+                'f4_marker_sha256':f4.parent/'native-use.json', 'genesis_sha256':root/'engine-genesis.json',
+                'public_sha256':root/'public.json', 'network_sha256':root/'network.json',
+                'reservation_sha256':root/'original.reserve', 'admission_sha256':root/'admission.public',
+                'manifest_sha256':f4/'observed-all-old.manifest', 'first_cut_sha256':OUTPUT/'first-cut.json',
+                'rotation_certification_sha256':OUTPUT/'rotation-certification.json',
+                'handler_preflight_sha256':OUTPUT/'handler-preflight.json'}
+    for key,path in bindings.items():
+        need(ready[key] == digest(path), 'F5_EXACT_RETAINED_BINDING_'+key)
+    identity = root_identity(root)
+    need(read(root.parent/'native-use.json')['new_root'] == identity
+         and all(read(prior.parent/'native-use.json')['instance'] == identity for prior in (f3,f4)),
+         'F5_ALL_CONSUMED_PERMITS_SAME_INSTANCE')
+    for prior in (root,f3,f4):
+        result = read(prior/'result.json')
+        need(result['status'] == 'FAIL' and result['all_reaped'] and result['within_900s'], 'F5_PRIOR_WINDOWS_STOPPED')
+    need(read(root/'network.json')['run_id'] == ready['run_id'], 'F5_EXACT_RETAINED_RUN')
+    candidates = read(root/'prepared.json')['candidate_sha256']
+    need(ready['candidate_sha256'] == prepared['candidate_sha256'] == candidates
+         and all(digest(root/f'{stem}.candidate') == value for stem,value in candidates.items()), 'F5_ORIGINAL_CANDIDATES')
+    need(set(ready['completed_entry_sha256']) == {'register','enroll','bond','rotate'}
+         and all(digest(root/f'{stem}.entry') == value for stem,value in ready['completed_entry_sha256'].items()),
+         'F5_COMPLETED_AND_CERTIFIED_ENTRIES')
+    capture = root/'captures/f4-rotate-under-effective-member'
+    need(ready['history'] == str(capture/'v0')
+         and ready['histories'] == {str(i):str(capture/f'v{i}') for i in range(5)}
+         and ready['capture_sha256'] == digest(capture/'capture.json'), 'F5_EXACT_F4_H8_HISTORY')
+    manifest = read(capture/'capture.json')
+    need(manifest['schema'] == 'cec-b03-f2-stopped-public-history-capture-v1'
+         and manifest['sources_unchanged'] is True and manifest['captured_height'] == 8
+         and manifest['capture_binary_sha256'] == F3_INSPECTOR
+         and {slot['index'] for slot in manifest['slots']} == set(range(5))
+         and len(manifest['slots']) == 5, 'F5_EXACT_F2_CAPTURE_SCHEMA_AND_FIVE_HEADS')
+    need(set(ready['heads']) == {str(i) for i in range(5)}, 'F5_COMPLETE_H8_HEADS')
+    for slot in manifest['slots']:
+        need(slot['height'] == 8 and ready['heads'][str(slot['index'])] == {'height':8,'state_hash':slot['app_hash_hex']},
+             'F5_RETAINED_H8_CAPTURE_HEAD')
+        for row in slot['files']:
+            path = capture/row['path']
+            need(path.resolve().is_relative_to(capture) and path.stat().st_size == row['bytes']
+                 and digest(path) == row['sha256'], 'F5_UNCHANGED_REUSED_CAPTURE_FILE')
+    # These are reviewed *current* complete custody files, after lawful offline
+    # journal advancement, not the obsolete F4 sequence numbers.
+    private = ready['private_history_sha256']
+    required = {f'v{i}/{suffix}' for i in range(6) for suffix in
+                ('guard/journal.bin','engine/config/priv_validator_key.json','engine/data/priv_validator_state.json')}
+    need(required <= set(private), 'F5_ALL_ORIGINAL_PRIVATE_HISTORIES')
+    for relative,value in private.items():
+        path = root/relative
+        need(path.resolve().is_relative_to(root) and not path.is_symlink() and digest(path) == value,
+             'F5_CURRENT_PRIVATE_HISTORY_FLOOR')
+    first = read(OUTPUT/'first-cut.json')
+    need(first['status'] == 'PASS_EXACT_INSTALLED_CUT_RELEASED' and first['height'] == 8
+         and first['manifest_sha256'] == ready['manifest_sha256'] == F5_MANIFEST_SHA256
+         and first['manifest_root'] == F5_MANIFEST_ROOT
+         and first['all_old_reports'] == 4 and first['all_target_acks'] == 5
+         and all(first[key] is True for key in ('missing_v4_ack_refused','same_used_v4_reopened',
+                  'exact_retry_no_duplicate_effects','all_financial_ready')), 'F5_REAL_INSTALLED_CUT_REOPEN_RELEASE')
+    need({'first-cut.json','rotation-certification.json','handler-preflight.json','source-routing.json'} <= set(ready['phase_receipts']),
+         'F5_COMPLETE_OFFLINE_RECEIPTS')
+    for name,value in ready['phase_receipts'].items():
+        path = OUTPUT/name
+        need(path.resolve().is_relative_to(OUTPUT) and digest(path) == value, 'F5_EXACT_OFFLINE_RECEIPT')
+    need(review['build_id'] == prepared['build_id'] == build_id and review['schedule'] == SCHEDULE
+         and prepared['ready_sha256'] == digest(OUTPUT/'ready.json')
+         and prepared['review_sha256'] == digest(review_path), 'F5_REVIEWED_READY_SELECTION')
+    f5_role_binding(root, build, review)
+    return ready
+
+
+def prepare_installed_cut(root, build_id, build):
+    """Finite stopped recovery; a failed durable duty is never silently retried."""
+    need(TASK == 'B03-F5' and root == ROOT == CHECKOUT/'.local/dpos-b03-f2/native-01'
+         and OUTPUT == CHECKOUT/'.local/dpos-b03-f5/continuation-01' and not MARKER.exists(), 'F5_EXACT_STOPPED_PREPARATION')
+    verify_materialized(OUTPUT, build_id, build)
+    f5_role_binding(root, build)
+    history = root/'captures/f4-rotate-under-effective-member/v0'
+    attempt = 1
+    while (OUTPUT/f'installed-cut-preparation-{attempt:02d}').exists():
+        attempt += 1
+    logs = OUTPUT/f'installed-cut-preparation-{attempt:02d}'
+    logs.mkdir(mode=0o700)
+    for name in ('verify-routing','prepare-installed-cut','rotate','rotation-application'):
+        phase_logs = logs/name
+        phase_logs.mkdir(mode=0o700)
+        owned = b01.Owned(phase_logs, environment(root))
+        result = {'status':'FAIL','root':root_identity(root),'history':str(history), 'service_spawn':False, 'phase':name}
+        track_failed_spawns(owned, result)
+        deadline = time.monotonic()+300
+        try:
+            phase(owned, root, name, 255, history)
+            result['status'] = 'PASS_STOPPED_PHASE'
+        except BaseException as error:
+            result['error'] = f'{type(error).__name__}: {error}'
+            raise
+        finally:
+            result['cleanup'] = b01.cleanup(owned, deadline)
+            result['all_reaped'] = all(row['group_empty'] and not row['forced'] for row in result['cleanup'])
+            result['within_300s'] = time.monotonic() <= deadline
+            result['commands'] = owned.records
+            if not result['all_reaped'] or not result['within_300s']:
+                result['status'] = 'FAIL_CLEANUP'
+            save(phase_logs/'result.json', result)
+        need(result['status'] == 'PASS_STOPPED_PHASE', 'F5_STOPPED_PHASE_FINITE_CLEANUP')
+
+
 def consume_retained_allowance(root, prepared, build_id, started, materialized, ready, review_path):
-    need(TASK in ('B03-F3', 'B03-F4') and CHECKOUT == EXPECTED_CHECKOUT
+    need(TASK in ('B03-F3', 'B03-F4', 'B03-F5') and CHECKOUT == EXPECTED_CHECKOUT
          and root == ROOT == CHECKOUT/'.local/dpos-b03-f2/native-01'
          and MARKER == CHECKOUT/f'.local/dpos-{TASK.lower()}/native-use.json', 'F3_EXCLUSIVE_PERMIT_TARGET')
     binding = {'schema':'cec-dpos-'+TASK.lower()+'-native-use-v1', 'task':TASK,
@@ -360,7 +525,7 @@ def consume_retained_allowance(root, prepared, build_id, started, materialized, 
                'f2_marker_sha256':digest(root.parent/'native-use.json'), 'f2_result_sha256':digest(root/'result.json'),
                'profile':ready['profile'], 'genesis_sha256':ready['genesis_sha256'],
                'candidate_sha256':ready['candidate_sha256'],
-               'entry_sha256':ready['completed_entry_sha256'] if TASK == 'B03-F4' else ready['entry_sha256'],
+               'entry_sha256':ready['completed_entry_sha256'] if TASK in ('B03-F4', 'B03-F5') else ready['entry_sha256'],
                'materialized_roles':materialized, 'artifact_build_sha256':digest(OUTPUT/'artifact-build.json'),
                'started_monotonic':started, 'deadline_monotonic':started+900,
                'work_end_monotonic':started+780, 'partial_or_spawn_failure_consumes':True}
@@ -368,6 +533,8 @@ def consume_retained_allowance(root, prepared, build_id, started, materialized, 
         binding.update(f3_marker_sha256=ready['f3_marker_sha256'], f3_result_sha256=ready['f3_result_sha256'],
                        capture_sha256=ready['capture_sha256'], member_capture_sha256=ready['member_capture_sha256'],
                        phase_receipts=ready['phase_receipts'])
+    if TASK == 'B03-F5':
+        binding.update(f5_ready=ready, schedule=SCHEDULE)
     exclusive_record(MARKER, binding)
     return binding
 
@@ -619,7 +786,7 @@ def checked_application(address, projection, config_hash, expected, deadline):
 
 def environment(root):
     return {**os.environ, 'CEC_B03_ROOT': str(root), 'CEC_B03_TASK': TASK, 'CEC_B03_HELPER': str(executable(root, 'helper')),
-            **({'CEC_B03_OUTPUT': str(OUTPUT)} if TASK in ('B03-F3', 'B03-F4') else {}),
+            **({'CEC_B03_OUTPUT': str(OUTPUT)} if TASK in ('B03-F3', 'B03-F4', 'B03-F5') else {}),
             'GOMAXPROCS': '2', 'RAYON_NUM_THREADS': '2'}
 
 
@@ -630,6 +797,10 @@ def phase(owned, root, name, seconds=300, history=None):
     if TASK == 'B03-F4':
         need(name in ('verify-routing', 'prepare-member', 'member-application', 'rotate', 'anchor-key',
                       'key-transfer', 'complete', 'replay'), 'F4_FORBIDS_COMPLETED_OR_FRESH_PHASE')
+    if TASK == 'B03-F5':
+        need(root == ROOT == CHECKOUT/'.local/dpos-b03-f2/native-01', 'F5_EXACT_PHASE_ROOT')
+        need(name in ('verify-routing', 'prepare-installed-cut', 'rotate', 'rotation-application',
+                      'anchor-key', 'key-transfer', 'complete', 'replay'), 'F5_FORBIDS_COMPLETED_OR_FRESH_PHASE')
     extra = {'CEC_B03_PHASE': name}
     if history is not None:
         need(history.resolve() == history and (history == root / 'history' or history.is_relative_to(root / 'captures')), 'F1_EXACT_CLOSED_HISTORY')
@@ -647,7 +818,7 @@ def preflight(selection):
     need(build['roles']['driver']['sha256'] == digest(DRIVER), 'REVIEWED_DRIVER')
     provenance = build['provenance']
     need(provenance['boundary'] == TASK, 'B03_SELECTION')
-    if TASK in ('B03-F2', 'B03-F3', 'B03-F4'):
+    if TASK in ('B03-F2', 'B03-F3', 'B03-F4', 'B03-F5'):
         need(build['roles'].get('shared_driver', {}).get('sha256') == digest(Path(__file__)), 'F2_REVIEWED_SHARED_DRIVER')
         s08.git('merge-base', '--is-ancestor', ACCEPTED_BASELINES['source'], 'HEAD')
         s08.git('-C', str(CHECKOUT.parent / 'dpos-support'), 'merge-base', '--is-ancestor', ACCEPTED_BASELINES['support'], 'HEAD')
@@ -657,7 +828,7 @@ def preflight(selection):
             path = Path(module.__file__).resolve().relative_to(CHECKOUT)
             need(provenance['input_source_sha256'].get(str(path)) == digest(CHECKOUT / path),
                  'F2_EXACT_IMPORTED_CONTROLLER_SOURCE_'+str(path))
-        need(build['roles']['inspector']['sha256'] == (F3_INSPECTOR if TASK in ('B03-F3', 'B03-F4') else read(CHECKOUT / 'artifacts/engine-guard-b03-authority-continuity-lock.json')['test_binary_sha256']),
+        need(build['roles']['inspector']['sha256'] == (F3_INSPECTOR if TASK in ('B03-F3', 'B03-F4', 'B03-F5') else read(CHECKOUT / 'artifacts/engine-guard-b03-authority-continuity-lock.json')['test_binary_sha256']),
              'F2_PINNED_STOPPED_PUBLIC_INSPECTOR')
     need(provenance['source_revision'] == s08.git('rev-parse', 'HEAD'), 'CURRENT_SOURCE_REVISION')
     for path, expected in provenance['input_source_sha256'].items():
@@ -690,7 +861,7 @@ def ports(count):
 
 
 def prepare(root, store, build_id, build, review_path=None):
-    need(TASK not in ('B03-F3', 'B03-F4'), 'F3_FORBIDS_FRESH_PREPARATION')
+    need(TASK not in ('B03-F3', 'B03-F4', 'B03-F5'), 'F3_FORBIDS_FRESH_PREPARATION')
     need(root == ROOT and root.is_absolute() and root.parent.resolve() == root.parent and not root.exists() and not MARKER.exists(), 'ONE_FRESH_EXACT_F1_ROOT_AND_UNUSED_ALLOWANCE')
     need(digest(CHECKOUT / 'scripts/dpos-b03-authority-continuity.py') == OLD_DRIVER_SHA256, 'ORIGINAL_DRIVER_UNCHANGED')
     if TASK == 'B03-F2':
@@ -771,7 +942,7 @@ def prepare(root, store, build_id, build, review_path=None):
 
 
 def stopped_capture_schema(root):
-    if TASK in ('B03-F3', 'B03-F4'):
+    if TASK in ('B03-F3', 'B03-F4', 'B03-F5'):
         need(root == ROOT == CHECKOUT / '.local/dpos-b03-f2/native-01', 'EXACT_TASK_STOPPED_CAPTURE_PAIR')
         return 'cec-b03-f2-stopped-public-history-job-v1'
     schemas = {'B03-F1': 'cec-b03-f1-stopped-public-history-job-v1',
@@ -785,7 +956,7 @@ def capture_paths(root, label):
     # Task identity chooses new names; the inspector's storage identity stays F2.
     stopped_capture_schema(root)
     need(re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9-]*', label) is not None, 'EXACT_STOPPED_CAPTURE_LABEL')
-    prefix = TASK.lower().split('-')[-1]+'-' if TASK in ('B03-F3', 'B03-F4') else ''
+    prefix = TASK.lower().split('-')[-1]+'-' if TASK in ('B03-F3', 'B03-F4', 'B03-F5') else ''
     return root/'captures'/(prefix+label), evidence(root)/f'capture-job-{label}.json'
 
 
@@ -869,7 +1040,7 @@ def transfer_native(root, source, target, height, archive_old=False, reconcile=F
     need('blockstore.db' in rows and 'state.db' in rows, 'COMPLETE_PUBLIC_NATIVE_CONTEXT')
     need(custody == [digest(p) for p in own], 'NO_PRIVATE_CUSTODY_TRANSFER')
     name = f'public-transfer-{target}-exclusion.json' if archive_old else f'public-transfer-{target}.json'
-    record = evidence(root) / name if TASK == 'B03-F4' else root / name
+    record = evidence(root) / name if TASK in ('B03-F4', 'B03-F5') else root / name
     value = {'source': source, 'target': target, 'height': height,
              'public_databases': rows, 'private_custody_unchanged': True}
     if record.exists():
@@ -902,9 +1073,9 @@ def committed_registration(root, nodes, indices, public, height, deadline):
 
 def run(root, build_id, review_path, selected_build):
     output = evidence(root)
-    if TASK in ('B03-F3', 'B03-F4'):
+    if TASK in ('B03-F3', 'B03-F4', 'B03-F5'):
         prepared = read(output / 'prepared.json')
-        continuation = (member_ready if TASK == 'B03-F4' else retained_ready)(root, build_id, review_path, selected_build)
+        continuation = (installed_ready if TASK == 'B03-F5' else member_ready if TASK == 'B03-F4' else retained_ready)(root, build_id, review_path, selected_build)
     else:
         prepared = read(root / 'prepared.json')
         continuation = None
@@ -915,22 +1086,22 @@ def run(root, build_id, review_path, selected_build):
     if TASK == 'B03-F2':
         review_selection(review, build_id, selected_build)
         need(prepared['schedule'] == SCHEDULE and prepared['review_sha256'] == digest(review_path), 'F2_PREPARED_REVIEW_AND_SCHEDULE')
-    if TASK in ('B03-F3', 'B03-F4'):
+    if TASK in ('B03-F3', 'B03-F4', 'B03-F5'):
         need(not MARKER.exists(), 'F3_SINGLE_USE_NO_RESUME')
     else:
         need(not MARKER.exists() and not (root / 'native-deadline.json').exists() and not (root / 'result.json').exists(), 'F1_SINGLE_USE_NO_RESUME')
-    if TASK not in ('B03-F3', 'B03-F4'):
+    if TASK not in ('B03-F3', 'B03-F4', 'B03-F5'):
         need(prepared['handler_preflight_sha256'] == digest(root / 'preflight.json'), 'F1_RETAINED_HANDLER_PREFLIGHT')
     need(all(digest(root / f'{s}.candidate') == h for s, h in prepared['candidate_sha256'].items()), 'ORIGINAL_CANDIDATES_RETAINED')
     actual_roles = verify_materialized(output, build_id, selected_build)
     owned = b01.Owned(output, environment(root))
     nodes, public = read(root / 'network.json')['nodes'], read(root / 'public.json')
     result = {'status': 'FAIL', 'native_budget_seconds': 900, 'work_seconds': 780, 'cleanup_reserve_seconds': 120, 'cuts': []}
-    if TASK in ('B03-F3', 'B03-F4'):
+    if TASK in ('B03-F3', 'B03-F4', 'B03-F5'):
         track_failed_spawns(owned, result)
     started = time.monotonic()
     deadline, work_end = started + 900, started + 780
-    if TASK in ('B03-F3', 'B03-F4'):
+    if TASK in ('B03-F3', 'B03-F4', 'B03-F5'):
         consume_retained_allowance(root, prepared, build_id, started, actual_roles, continuation, review_path)
     else:
         consume_allowance(root, prepared, build_id, started, actual_roles)
@@ -939,15 +1110,15 @@ def run(root, build_id, review_path, selected_build):
     apps, engines, active, generation = [], [], [], 0
     expected_heads = {i: {'height': 0, 'state_hash': public['app_hash_hex']} for i in range(6)}
     current_history = Path(continuation['history']) if continuation else root / 'history'
-    history_slots = {int(i): Path(path) for i,path in continuation['histories'].items()} if TASK == 'B03-F4' else (
+    history_slots = {int(i): Path(path) for i,path in continuation['histories'].items()} if TASK in ('B03-F4', 'B03-F5') else (
         {i: current_history.parent / f'v{i}' for i in range(4)} if continuation else {})
-    contributions = [(7, 4, 6)] if TASK == 'B03-F4' else [(7, 4, 6), (12, 5, 11)]
+    contributions = [] if TASK == 'B03-F5' else [(7, 4, 6)] if TASK == 'B03-F4' else [(7, 4, 6), (12, 5, 11)]
     key_schedule = None
     if continuation:
         expected_heads.update({int(i): value for i,value in continuation['heads'].items()})
     def budget(seconds):
         now = time.monotonic()
-        if TASK in ('B03-F2', 'B03-F3', 'B03-F4'):
+        if TASK in ('B03-F2', 'B03-F3', 'B03-F4', 'B03-F5'):
             # Operation floors are observations, not a claim that a full tail
             # was measured. Reviewed tail pricing is retained before launch.
             result.setdefault('budget_observations', []).append({
@@ -1048,7 +1219,7 @@ def run(root, build_id, review_path, selected_build):
         budget(minimum)
         phase(owned, root, name, min(300, work_end-time.monotonic()), current_history)
     def submit(stems):
-        if TASK == 'B03-F4':
+        if TASK in ('B03-F4', 'B03-F5'):
             need(stems in (['rotate'], ['original']), 'F4_FORBIDS_COMPLETED_SUBMISSION')
         budget(40)
         for stem in stems:
@@ -1135,7 +1306,7 @@ def run(root, build_id, review_path, selected_build):
             first_stop = stop('registered-before-funding')
             need(first_stop <= 3, 'PRE_H5_FUNDING_HEADROOM')
             finite_phase('enroll')
-        if TASK == 'B03-F4':
+        if TASK in ('B03-F4', 'B03-F5'):
             launch(range(5))
         else:
             launch(range(4))
@@ -1150,15 +1321,16 @@ def run(root, build_id, review_path, selected_build):
             expected_heads[4] = expected_heads[3].copy()
             history_slots[4] = history_slots.get(3, current_history)
             launch(range(5), 4)
-        wait(8)
-        authenticate_contribution(7, 4, 6)
-        rotation_floor = stop('rotate-under-effective-member')
-        if TASK != 'B03-F4':
-            need(rotation_floor <= 9, 'SECOND_H10_ROTATION_HEADROOM')
-        finite_phase('rotate')
-        launch(range(5))
+        if TASK != 'B03-F5':
+            wait(8)
+            authenticate_contribution(7, 4, 6)
+            rotation_floor = stop('rotate-under-effective-member')
+            if TASK != 'B03-F4':
+                need(rotation_floor <= 9, 'SECOND_H10_ROTATION_HEADROOM')
+            finite_phase('rotate')
+            launch(range(5))
         inclusion = submit(['rotate'])
-        if TASK == 'B03-F4':
+        if TASK in ('B03-F4', 'B03-F5'):
             key_schedule = routine_key_schedule(inclusion['rotate'])
             save(output / 'key-schedule.json', key_schedule)
             contributions.append((key_schedule['E'], 5, key_schedule['parent']))
@@ -1167,7 +1339,7 @@ def run(root, build_id, review_path, selected_build):
             key_schedule = {'request_height': inclusion['rotate'], 'selection': 10, 'parent': 11, 'E': 12, 'follow': 13}
         wait(key_schedule['parent'])
         need(stop('successor-E-minus-one') == key_schedule['parent'], 'EXACT_SUCCESSOR_JOIN_FLOOR')
-        if TASK == 'B03-F4':
+        if TASK in ('B03-F4', 'B03-F5'):
             save(output / 'anchor-request-key.json', {'height': key_schedule['parent']})
             finite_phase('anchor-key')
         else:
@@ -1225,17 +1397,19 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--artifact-build', required=True)
     parser.add_argument('--root', required=True, type=Path)
-    parser.add_argument('--phase', choices=(('prepare-member', 'continue-member', 'collect') if TASK == 'B03-F4' else
-                                           (('continue-registered', 'collect') if TASK == 'B03-F3' else ('prepare', 'run', 'collect'))), required=True)
+    parser.add_argument('--phase', choices=(('prepare-installed-cut', 'continue-after-member-release', 'collect') if TASK == 'B03-F5' else (('prepare-member', 'continue-member', 'collect') if TASK == 'B03-F4' else
+                                           (('continue-registered', 'collect') if TASK == 'B03-F3' else ('prepare', 'run', 'collect')))), required=True)
     parser.add_argument('--review', type=Path)
     args = parser.parse_args()
     store, build_id, build = preflight(args.artifact_build)
     need(args.root == ROOT, 'EXACT_AUTHORIZED_ROOT')
-    if args.phase == 'prepare-member':
+    if args.phase == 'prepare-installed-cut':
+        prepare_installed_cut(args.root, build_id, build)
+    elif args.phase == 'prepare-member':
         prepare_member(args.root, build_id, build)
     elif args.phase == 'prepare':
         prepare(args.root, store, build_id, build, args.review)
-    elif args.phase in ('run', 'continue-registered', 'continue-member'):
+    elif args.phase in ('run', 'continue-registered', 'continue-member', 'continue-after-member-release'):
         need(args.review is not None, 'REVIEWED_SELECTION_REQUIRED')
         run(args.root, build_id, args.review, build)
     else:
