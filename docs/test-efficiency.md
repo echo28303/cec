@@ -788,3 +788,55 @@ from the missing report. The onward receipt, final accounting and independent
 signed replay remain incomplete. See the current S08 support report for the
 measured scopes; do not restart or recheck the closed window without new authority
 or materially changed evidence.
+
+
+### S08-DIAG1 offline diagnosis and orderly Stop
+
+DIAG1 supplies no retained service restart, clock, effect lease, reconstruction,
+Continue or payment authority. NS2's original financial scope and UNKNOWN evidence
+remain retained. Its archive-helper receipts identify the immediate refusal:
+both pinned helpers were killed at their shared 60-second verification deadline
+(`Verifier::verify_before` timed-out completion guard). That maps through
+`Poisoned` and `PersistenceUncertain` to public `AUTHORITY_GUARDED`; it does not
+establish expired financial time or missing approval. The verification deadline
+and all financial checks remain unchanged. The retained receipts do not identify
+why helper work exceeded that budget, or distinguish the failed policy-floor
+selection from an attempted consumption selection.
+
+The existing `swaps_s08_sdk_restored_config_and_guarded_onward_preflight` diagnostic
+uses a guarded exclusive local head and protected read lease, with complete
+index/domain checks and unchanged head/marker checks. It now classifies the
+original-native-keyed retained/selected consumption pair and the retained
+result/outbox independently, including on a broader projection failure. Expired
+consumption records are authenticated historical DATA, never a recreated permit.
+The supplied metadata target is not a claimed tip: `selected_replay_height` comes
+from the authenticated selected head. Current provider authority, public inclusion
+and spending permission are not checked. Keep the private report local.
+
+Closed internal `PNDR_CONTACT_RECOVERY` stages distinguish original lookup/Query
+association, request/preparation checks, paired consumption commit/readback,
+post-consumption refresh/deadline, queue and response. They preserve errors and
+check order, carry no private payloads, and are not evidence of durable consumption.
+
+Orderly Stop follows the active authenticated supervisor/guest request connection
+into the serving PID namespace. Only the closed `owner_stop` control is accepted;
+the guest invokes the exact owner's existing authenticated IPC Stop. Long logical
+paths still use pinned path/inode checks, and `SO_PEERCRED` still refuses foreign
+or PID-zero peers. Stop gets one finite 15-second cleanup grace independent of the
+financial action cutoff; duplicate Stop cannot reset it. The controller waits for
+the terminal executor response before tearing down services. A missing terminal
+response remains a failed shutdown, even if process cleanup succeeds. Existing
+completed-result retention is reused; no replacement retention mechanism is added.
+Retained-wallet continuation, full financial integration and final S08 replay
+remain outside DIAG1 authority.
+
+The completed DIAG1 guarded audit authenticated local wallet H4695/generation125:
+`ABSENT_PAIR_VERIFIED_AT_LOCAL_HEAD`, separately result `ABSENT`, with original
+40-CEC reservation/scope intact and no outbox, protection, frames or pending
+publication. Head and marker stayed unchanged. These are local DATA facts; old
+worker UNKNOWN and NS2 new proof count UNESTABLISHED remain. Public inclusion,
+provider freshness and current spending authority were not checked. A later
+exact-original continuation requires separate explicit authority, fresh current
+checks and resolution of the archive-workload timeout; no replacement grant or
+live window was created. Focused component checks and the disposable long-path
+Stop rehearsal passed; full retained financial continuation/replay was not run.

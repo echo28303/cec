@@ -1138,6 +1138,22 @@ fn native_swaps_s08_phase() {
         )?;
         let _selected = TestEnvironment::set("CEC_NAM_PAYMENTS_ROOT", &root);
         let phase = std::env::var("CEC_SWAPS_S08_PHASE").map_err(|_| "S08_PHASE")?;
+        if phase == "owner-stop" {
+            // Called only by the selected guest executor. Keep the exact root,
+            // pinned socket/path and SO_PEERCRED checks; no wallet is opened
+            // and expired financial authority is neither refreshed nor used.
+            let reply = ck(
+                crate::runtime_ipc::call(
+                    &root.join("owner-1.sock"),
+                    crate::runtime_ipc::TypedRuntimeCommand::Stop,
+                ),
+                "S08_OWNER_STOP_IPC",
+            )?;
+            return need(
+                reply.status == ResponseStatus::Stopped,
+                "S08_OWNER_STOP_NOT_TERMINAL",
+            );
+        }
         if phase == "identity" {
             return identity(&root);
         }

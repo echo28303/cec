@@ -540,6 +540,52 @@ fn terminal_backend_error(stage: &'static str, error: &WalletError) -> ActorErro
         class: backend_error_class(error),
     }
 }
+// Fixed internal labels only. These diagnostics never establish durable
+// consumption and never change the public refusal or retry semantics.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum ContactRecoveryStage {
+    Lookup,
+    QueryAssociation,
+    Admission,
+    RequestBinding,
+    RetainedResult,
+    SavedPolicy,
+    PreparationRefresh,
+    Context,
+    Inputs,
+    RecoveredAuthority,
+    PreparationBinding,
+    GrantBinding,
+    GrantLive,
+    BeforeConsumeDeadline,
+    ConsumptionCurrentPrecheck,
+    ConsumptionOriginalPair,
+    ConsumptionImmutableBinding,
+    ConsumptionUnused,
+    ConsumptionResult,
+    ConsumptionCurrentPrecommit,
+    ConsumptionAtomicCommit,
+    ConsumptionPersistedReadback,
+    Consume,
+    PermitBinding,
+    AfterConsumeRefresh,
+    AfterConsumeDeadline,
+    Queue,
+    Activity,
+    Response,
+}
+pub(crate) fn contact_recovery_stage<T>(
+    stage: ContactRecoveryStage,
+    action: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    let result = action();
+    let (status, class) = match &result {
+        Ok(_) => ("PASS", "none"),
+        Err(error) => ("FAIL", backend_error_class(error)),
+    };
+    eprintln!("PNDR_CONTACT_RECOVERY stage={stage:?} status={status} class={class}");
+    result
+}
 fn proof_stage<T>(stage: &'static str, action: impl FnOnce() -> Result<T>) -> Result<T> {
     let started = Instant::now();
     eprintln!("PNDR_OWNER_PROOF stage={stage} event=START");
@@ -1593,35 +1639,42 @@ impl PndrOwnerBackend {
         operation: &WorkflowOperation,
         now: u64,
     ) -> Result<()> {
-        let deadline = self
-            .config
-            .observation_deadline
-            .ok_or(WalletError::RecoveryGuarded)?;
-        let remaining = deadline
-            .checked_duration_since(Instant::now())
-            .ok_or(WalletError::RecoveryGuarded)?;
-        if remaining.is_zero()
-            || remaining > Duration::from_secs(7200)
-            || self.policy.paused
-            || self.pending.is_some()
-            || self.inflight.is_some()
-            || self.owner_recovery.is_some()
-            || self.staking_busy()
-            || self.pending_request.is_some()
-            || self.request_work.is_some()
-        {
-            return Err(WalletError::RecoveryGuarded);
-        }
-        if !request.matches(operation)? {
-            return Err(WalletError::RecoveryGuarded);
-        }
+        use ContactRecoveryStage as Stage;
+        let deadline = contact_recovery_stage(Stage::Admission, || {
+            let deadline = self
+                .config
+                .observation_deadline
+                .ok_or(WalletError::RecoveryGuarded)?;
+            let remaining = deadline
+                .checked_duration_since(Instant::now())
+                .ok_or(WalletError::RecoveryGuarded)?;
+            if remaining.is_zero()
+                || remaining > Duration::from_secs(7200)
+                || self.policy.paused
+                || self.pending.is_some()
+                || self.inflight.is_some()
+                || self.owner_recovery.is_some()
+                || self.staking_busy()
+                || self.pending_request.is_some()
+                || self.request_work.is_some()
+            {
+                return Err(WalletError::RecoveryGuarded);
+            }
+            Ok(deadline)
+        })?;
+        contact_recovery_stage(Stage::RequestBinding, || {
+            if !request.matches(operation)? {
+                return Err(WalletError::RecoveryGuarded);
+            }
+            Ok(())
+        })?;
         // A late result is DATA, not permission to rebuild. Prefer the exact
         // retained candidate and re-run its current adoption checks; partial or
         // crossed records remain UNKNOWN and cannot consume a new proof grant.
-        match self
-            .wallet
-            .pndr_retained_contact_proof(operation, &request.owner_amendment)?
-        {
+        match contact_recovery_stage(Stage::RetainedResult, || {
+            self.wallet
+                .pndr_retained_contact_proof(operation, &request.owner_amendment)
+        })? {
             ContactRetainedProof::Complete(result) => {
                 self.contact.revalidate_current_policy(
                     &mut self.wallet,
@@ -1647,13 +1700,24 @@ impl PndrOwnerBackend {
         let grant =
             self.wallet
                 .pndr_prepare_contact_recovery(&mut self.view, operation, &request, now)?;
-        checked_proof_deadline(deadline, None, Instant::now())?;
-        let permit = self.wallet.store.pndr_consume_contact_recovery(grant)?;
-        if !permit.is_contact_transfer() || !permit.matches(operation) {
-            return Err(WalletError::RecoveryGuarded);
-        }
-        self.wallet.refresh_view(&mut self.view)?;
-        checked_proof_deadline(deadline, None, Instant::now())?;
+        contact_recovery_stage(Stage::BeforeConsumeDeadline, || {
+            checked_proof_deadline(deadline, None, Instant::now())
+        })?;
+        let permit = contact_recovery_stage(Stage::Consume, || {
+            self.wallet.store.pndr_consume_contact_recovery(grant)
+        })?;
+        contact_recovery_stage(Stage::PermitBinding, || {
+            if !permit.is_contact_transfer() || !permit.matches(operation) {
+                return Err(WalletError::RecoveryGuarded);
+            }
+            Ok(())
+        })?;
+        contact_recovery_stage(Stage::AfterConsumeRefresh, || {
+            self.wallet.refresh_view(&mut self.view)
+        })?;
+        contact_recovery_stage(Stage::AfterConsumeDeadline, || {
+            checked_proof_deadline(deadline, None, Instant::now())
+        })?;
         self.contact_result_owner = Some(request.owner_amendment);
         self.owner_recovery = Some(permit);
         Ok(())
@@ -3146,11 +3210,14 @@ impl PndrOwnerBackend {
                             return Err(WalletError::Busy);
                         }
                         self.check_payment_lane(local(&command_id)?)?;
-                        let operation = self.contact.continue_operation(
-                            &mut self.wallet,
-                            &self.view,
-                            &command_id,
-                        )?;
+                        use ContactRecoveryStage as Stage;
+                        let operation = contact_recovery_stage(Stage::Lookup, || {
+                            self.contact.continue_operation(
+                                &mut self.wallet,
+                                &self.view,
+                                &command_id,
+                            )
+                        })?;
                         if operation.swap().is_some() {
                             return Err(WalletError::Request);
                         }
@@ -3159,18 +3226,26 @@ impl PndrOwnerBackend {
                             .as_ref()
                             .and_then(|rx| rx.try_recv().ok())
                         {
-                            if self.queried_contact.take() != Some(operation.command) {
-                                return Err(WalletError::RecoveryGuarded);
-                            }
+                            contact_recovery_stage(Stage::QueryAssociation, || {
+                                if self.queried_contact.take() != Some(operation.command) {
+                                    return Err(WalletError::RecoveryGuarded);
+                                }
+                                Ok(())
+                            })?;
                             self.consume_contact_transfer_recovery(request, &operation, now)?;
                         }
-                        let status = self.queue_accepted_operation(&operation)?;
-                        let item = self.activity(&operation)?;
-                        self.response(
-                            status,
-                            Response::Operation { operation: item },
-                            Some(command_id),
-                        )
+                        let status = contact_recovery_stage(Stage::Queue, || {
+                            self.queue_accepted_operation(&operation)
+                        })?;
+                        let item =
+                            contact_recovery_stage(Stage::Activity, || self.activity(&operation))?;
+                        contact_recovery_stage(Stage::Response, || {
+                            self.response(
+                                status,
+                                Response::Operation { operation: item },
+                                Some(command_id),
+                            )
+                        })
                     }
                     Command::Query { command_id } => {
                         self.queried_contact = None;

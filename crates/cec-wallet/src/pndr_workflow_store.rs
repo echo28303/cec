@@ -1856,11 +1856,7 @@ impl WalletStore {
         context: &cec_abci::joint_head::Context,
         wallet: Id,
     ) -> Result<Option<ContactTransferRecoveryConsumed>> {
-        let retained: Option<ContactTransferRecoveryConsumed> =
-            self.optional(&key(CONTACT_TRANSFER_RECOVERY, native))?;
-        let selected: Option<ContactTransferRecoveryConsumed> =
-            self.optional(current_key(CONTACT_TRANSFER_RECOVERY_STATE, native)?.as_bytes())?;
-        let Some(row) = contact_recovery_join(retained, selected, native)? else {
+        let Some(row) = self.contact_recovery_pair_data(native)? else {
             return Ok(None);
         };
         if row.grant.authority.wallet != wallet
@@ -1875,6 +1871,18 @@ impl WalletStore {
             return Err(WalletError::History);
         }
         Ok(Some(row))
+    }
+    /// The original native-command-keyed retained and selected rows are one
+    /// historical fact. This validates DATA, including the clock's binding,
+    /// without checking elapsed time or constructing a runtime permit.
+    fn contact_recovery_pair_data(
+        &mut self,
+        native: &Id,
+    ) -> Result<Option<ContactTransferRecoveryConsumed>> {
+        let retained = self.optional(&key(CONTACT_TRANSFER_RECOVERY, native))?;
+        let selected =
+            self.optional(current_key(CONTACT_TRANSFER_RECOVERY_STATE, native)?.as_bytes())?;
+        contact_recovery_join(retained, selected, native)
     }
     pub(crate) fn pndr_contact_recovery(
         &mut self,
@@ -1950,25 +1958,40 @@ impl WalletStore {
         &mut self,
         grant: ContactTransferRecoveryGrant,
     ) -> Result<OwnerRecoveryPermit> {
-        self.check_contact_recovery_current(&grant)?;
+        use crate::pndr_owner_backend::{ContactRecoveryStage as Stage, contact_recovery_stage};
+        contact_recovery_stage(Stage::ConsumptionCurrentPrecheck, || {
+            self.check_contact_recovery_current(&grant)
+        })?;
         let native = grant.base.binding.native_command;
-        let existing = self.pndr_contact_recovery(&native)?;
-        let current = self.pndr_contact_recovery_binding(
-            grant.base.binding.command,
-            native,
-            &grant.owner_amendment,
-        )?;
-        check_contact_recovery_unused(existing.as_ref(), &current, &grant)?;
-        let operation = self
-            .pndr_workflow_operation(&grant.base.binding.command)?
-            .ok_or(WalletError::RecoveryGuarded)?;
-        if !matches!(
-            self.pndr_retained_contact_proof_status(&operation, &grant.owner_amendment)?,
-            crate::wallet_v2::pndr_send::ContactRetainedProofStatus::Absent
-        ) {
-            return Err(WalletError::RecoveryGuarded);
-        }
-        self.check_contact_recovery_current(&grant)?;
+        let existing = contact_recovery_stage(Stage::ConsumptionOriginalPair, || {
+            self.pndr_contact_recovery(&native)
+        })?;
+        let current = contact_recovery_stage(Stage::ConsumptionImmutableBinding, || {
+            self.pndr_contact_recovery_binding(
+                grant.base.binding.command,
+                native,
+                &grant.owner_amendment,
+            )
+        })?;
+        contact_recovery_stage(Stage::ConsumptionUnused, || {
+            check_contact_recovery_unused(existing.as_ref(), &current, &grant)
+        })?;
+        let result_absent = (|| {
+            let operation = self
+                .pndr_workflow_operation(&grant.base.binding.command)?
+                .ok_or(WalletError::RecoveryGuarded)?;
+            if !matches!(
+                self.pndr_retained_contact_proof_status(&operation, &grant.owner_amendment)?,
+                crate::wallet_v2::pndr_send::ContactRetainedProofStatus::Absent
+            ) {
+                return Err(WalletError::RecoveryGuarded);
+            }
+            Ok(())
+        })();
+        contact_recovery_stage(Stage::ConsumptionResult, || result_absent)?;
+        contact_recovery_stage(Stage::ConsumptionCurrentPrecommit, || {
+            self.check_contact_recovery_current(&grant)
+        })?;
         let consumed = ContactTransferRecoveryConsumed { grant };
         let mut batch = self.batch();
         batch.retained(key(CONTACT_TRANSFER_RECOVERY, &native), &consumed)?;
@@ -1976,10 +1999,14 @@ impl WalletStore {
             current_key(CONTACT_TRANSFER_RECOVERY_STATE, &native)?,
             &consumed,
         )?;
-        self.commit(batch)?;
-        if self.pndr_contact_recovery(&native)?.as_ref() != Some(&consumed) {
-            return Err(WalletError::PersistenceUncertain);
-        }
+        contact_recovery_stage(Stage::ConsumptionAtomicCommit, || self.commit(batch))?;
+        let readback = self.pndr_contact_recovery(&native).and_then(|row| {
+            if row.as_ref() != Some(&consumed) {
+                return Err(WalletError::PersistenceUncertain);
+            }
+            Ok(())
+        });
+        contact_recovery_stage(Stage::ConsumptionPersistedReadback, || readback)?;
         Ok(OwnerRecoveryPermit {
             consumed: RecoveryConsumed::ContactTransfer(consumed),
         })
@@ -6446,6 +6473,113 @@ pub(crate) mod tests {
         }
     }
 
+    /// Every corruption is written only into a NEW disposable encrypted tree.
+    /// The production paired reader has no writer/head/actor capability here.
+    fn contact_pair_encrypted_snapshot(
+        native: Id,
+        retained: Option<&ContactTransferRecoveryConsumed>,
+        selected: Option<&ContactTransferRecoveryConsumed>,
+    ) -> Result<Option<ContactTransferRecoveryConsumed>> {
+        let context = cec_abci::joint_head::Context {
+            network: [1; 32],
+            config: [2; 32],
+            profile: [3; 32],
+            genesis: [4; 32],
+        };
+        let metadata = Metadata {
+            schema: DOMAIN.into(),
+            seed: [0; 32],
+            network: context.network,
+            profile: context.profile,
+            binding: Some(BindingData {
+                config: context.config,
+                genesis: context.genesis,
+            }),
+            seed_only_guard: true,
+            contradiction_guard: false,
+            contradiction: None,
+            observed_floor: None,
+            private_floor: None,
+            operation_count: 0,
+            receipt_count: 0,
+            event_count: 0,
+            intent_count: 0,
+            public_scan_count: 0,
+            active_ordinary: 0,
+            admission: Admission { ordinary_active: 4 },
+            completion: CompletionBudget::default(),
+        };
+        let mut rows = vec![(
+            b"p/contact-diagnostic-fixture".to_vec(),
+            encode(&true)?.to_vec(),
+        )];
+        if let Some(row) = retained {
+            rows.push((
+                key(CONTACT_TRANSFER_RECOVERY, &native),
+                encode(row)?.to_vec(),
+            ));
+        }
+        if let Some(row) = selected {
+            rows.push((
+                current_key(CONTACT_TRANSFER_RECOVERY_STATE, &native)?
+                    .as_bytes()
+                    .to_vec(),
+                encode(row)?.to_vec(),
+            ));
+        }
+        let (directory, reader) = indexed_store::tests::workflow_audit_snapshot(
+            encode(&metadata)?.to_vec(),
+            [5; 32],
+            Sha256::digest(serde_json::to_vec(&context).unwrap()).into(),
+            rows,
+        );
+        let mut data = super::super::pndr_recovery::retained_projection_store(reader)?;
+        assert!(matches!(
+            data.check_native_writable(),
+            Err(WalletError::Permissions)
+        ));
+        assert!(data.joint_head().is_err());
+        let before = data.engine.count();
+        let result = data.contact_recovery_pair_data(&native);
+        assert_eq!(data.engine.count(), before);
+        drop(data);
+        std::fs::remove_dir_all(directory).unwrap();
+        result
+    }
+
+    #[test]
+    fn contact_transfer_encrypted_pair_reader_refuses_missing_crossed_and_invalid_rows() {
+        let native = [52; 32];
+        assert!(
+            contact_pair_encrypted_snapshot(native, None, None)
+                .unwrap()
+                .is_none()
+        );
+        // Structurally decoded but unapproved owner DATA must never become a
+        // consumed grant, including when both ciphertext records agree.
+        let invalid = ContactTransferRecoveryConsumed {
+            grant: ContactTransferRecoveryGrant {
+                base: recovery_record().grant,
+                local_command: [53; 16],
+                owner_amendment: b"unapproved fixture DATA".to_vec(),
+                authority: crate::swap_monitor::RecoveredAuthority {
+                    wallet: [54; 32],
+                    pair: [55; 32],
+                    generation: 2,
+                    session: [56; 32],
+                },
+                clock: Vec::new(),
+                selection_sha256: [57; 32],
+            },
+        };
+        assert!(contact_pair_encrypted_snapshot(native, Some(&invalid), None).is_err());
+        assert!(contact_pair_encrypted_snapshot(native, None, Some(&invalid)).is_err());
+        let mut crossed = invalid.clone();
+        crossed.grant.base.binding.preparation[0] ^= 1;
+        assert!(contact_pair_encrypted_snapshot(native, Some(&invalid), Some(&crossed)).is_err());
+        assert!(contact_pair_encrypted_snapshot(native, Some(&invalid), Some(&invalid)).is_err());
+    }
+
     /// Static owner DATA only. No original wallet, signing material, provider,
     /// selected-state mutation or real clock record is opened/created here.
     #[test]
@@ -6679,6 +6813,28 @@ pub(crate) mod tests {
         old.clock = cec_core::cj::encode(&expired).unwrap();
         old.validate().unwrap();
         assert!(old.check_live().is_err());
+        let expired = ContactTransferRecoveryConsumed { grant: old };
+        assert!(
+            contact_pair_encrypted_snapshot(target.native, Some(&expired), Some(&expired))
+                .unwrap()
+                .as_ref()
+                == Some(&expired)
+        );
+        assert!(check_contact_recovery_unused(Some(&expired), &binding, &ns2).is_err());
+        assert!(contact_pair_encrypted_snapshot(target.native, Some(&expired), None).is_err());
+        assert!(contact_pair_encrypted_snapshot(target.native, None, Some(&expired)).is_err());
+        let mut crossed = expired.clone();
+        crossed.grant.base.binding.preparation[0] ^= 1;
+        assert!(
+            contact_pair_encrypted_snapshot(target.native, Some(&expired), Some(&crossed)).is_err()
+        );
+        // Equal rows with a crossed clock selection still fail the genuine
+        // grant's retained clock-binding check; expiry itself is accepted DATA.
+        crossed = expired.clone();
+        crossed.grant.selection_sha256[0] ^= 1;
+        assert!(
+            contact_pair_encrypted_snapshot(target.native, Some(&crossed), Some(&crossed)).is_err()
+        );
     }
 
     pub(crate) fn reconciliation_operation_rows(

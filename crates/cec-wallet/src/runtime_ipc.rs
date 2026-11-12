@@ -29,6 +29,11 @@ pub const EMERGENCY_CAPACITY: usize = 8;
 const FRAME_WAIT: Duration = Duration::from_millis(800);
 const ACTOR_WAIT: Duration = Duration::from_millis(800);
 const RESPONSE_WAIT: Duration = Duration::from_millis(200);
+// Test-only observation after real peer/frame/lane admission; it supplies no
+// dispatch, wallet or shutdown authority and is absent from production builds.
+#[cfg(test)]
+pub(crate) static TEST_STOP_ADMISSIONS: (Mutex<u64>, std::sync::Condvar) =
+    (Mutex::new(0), std::sync::Condvar::new());
 
 fn command_reply_waits(command: &TypedRuntimeCommand) -> (Duration, Duration) {
     #[cfg(feature = "pndr-send-candidate")]
@@ -1182,14 +1187,24 @@ fn serve_connection(mut stream: UnixStream, control: bool, channels: &RuntimeCha
     };
     let (reply, response) = mpsc::sync_channel(1);
     let (actor_wait, _) = command_reply_waits(&request.command);
+    #[cfg(test)]
+    let is_stop = matches!(request.command, TypedRuntimeCommand::Stop);
     let message = ActorMessage {
         command: request.command,
         reply,
     };
     let result = match sender.try_send(message) {
-        Ok(()) => response
-            .recv_timeout(actor_wait)
-            .unwrap_or_else(|_| RuntimeResponse::unknown(id.clone())),
+        Ok(()) => {
+            #[cfg(test)]
+            if is_stop {
+                let (admitted, changed) = &TEST_STOP_ADMISSIONS;
+                *admitted.lock().unwrap() += 1;
+                changed.notify_all();
+            }
+            response
+                .recv_timeout(actor_wait)
+                .unwrap_or_else(|_| RuntimeResponse::unknown(id.clone()))
+        }
         Err(TrySendError::Full(_)) => {
             let mut response = RuntimeResponse::new(ResponseStatus::Deferred);
             response.error_code = Some(ResponseCode::TransportBusy);

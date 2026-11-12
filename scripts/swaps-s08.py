@@ -2047,7 +2047,41 @@ def send_executor_request(connection,request,fds):
     connection.sendmsg([b'E'],ancillary);send_message(connection,request)
 
 
-def execute_bounded_wallet(wallet,env,fds,timeout):
+OWNER_STOP_GRACE_SECONDS = 15
+OWNER_STOP_REQUEST = {'operation':'owner_stop'}
+
+
+def receive_owner_stop(channel):
+    """Read one exact closed frame within a whole-frame transport deadline."""
+    encoded=base.encoded(OWNER_STOP_REQUEST)
+    expected=len(encoded).to_bytes(8,'big')+encoded
+    pending=bytearray();deadline=time.monotonic()+1
+    previous=channel.gettimeout()
+    try:
+        while len(pending)<len(expected):
+            remaining=deadline-time.monotonic()
+            need(remaining>0,'S08_CLOSED_OWNER_STOP_FRAME_TIMEOUT')
+            channel.settimeout(remaining)
+            part=channel.recv(len(expected)-len(pending))
+            need(part,'S08_CLOSED_OWNER_STOP_FRAME_EOF');pending.extend(part)
+            need(expected.startswith(pending),'S08_CLOSED_OWNER_STOP_FRAME')
+    finally:channel.settimeout(previous)
+
+
+def stop_serving_owner(wallet):
+    """Use the selected SDK's unchanged IPC guards from inside its PID namespace.
+
+    This closed phase can only Stop owner 1. It opens no wallet, consumes no
+    financial capability and accepts neither a command nor a pathname.
+    """
+    result=subprocess.run([wallet['path'],SELECTOR,'--ignored','--exact','--nocapture','--test-threads=1'],
+        env={'PATH':'/usr/bin:/bin','RAYON_NUM_THREADS':'2','RUST_TEST_THREADS':'1',
+             'CEC_SWAPS_S08_ROOT':str(ROOT),'CEC_SWAPS_S08_PHASE':'owner-stop'},
+        stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.PIPE,close_fds=True,timeout=3)
+    need(result.returncode==0 and b'SWAPS_S08_PHASE_PASS' in result.stdout,'S08_OWNER_STOP_REFUSED_OR_UNKNOWN')
+
+
+def execute_bounded_wallet(wallet,env,fds,timeout,control=None):
     """One direct child in Core's user/PID namespace, with bounded pipes."""
     import selectors
     need(len(fds) <= 1,'S08_EXECUTOR_ONE_READY_FD')
@@ -2074,10 +2108,37 @@ def execute_bounded_wallet(wallet,env,fds,timeout):
     buffers={'stdout':bytearray(),'stderr':bytearray()}
     selector=selectors.DefaultSelector()
     selector.register(process.stdout,selectors.EVENT_READ,'stdout');selector.register(process.stderr,selectors.EVENT_READ,'stderr')
+    if control is not None:selector.register(control,selectors.EVENT_READ,'control')
+    stop_requested=False
+    def request_owner_stop():
+        if process.poll() is not None:return
+        try:stop_serving_owner(wallet)
+        except (RuntimeError,subprocess.TimeoutExpired):
+            # Natural terminal completion can remove IPC while Stop races it.
+            # Preserve that actual exit/report; an active child still fails.
+            if process.poll() is None:raise
     try:
-        while selector.get_map():
-            remaining=deadline-time.monotonic();need(remaining > 0,'S08_EXECUTOR_ORIGINAL_COMMAND_DEADLINE')
+        while any(key.data!='control' for key in selector.get_map().values()):
+            remaining=deadline-time.monotonic()
+            if remaining<=0 and not stop_requested:
+                need(control is not None,'S08_EXECUTOR_ORIGINAL_COMMAND_DEADLINE')
+                stop_requested=True
+                # Cleanup is finite and grants no further action time. Stop
+                # still works when the original action clock has expired.
+                deadline=time.monotonic()+OWNER_STOP_GRACE_SECONDS
+                request_owner_stop()
+                remaining=deadline-time.monotonic()
+            need(remaining > 0,'S08_EXECUTOR_OWNER_STOP_TERMINAL_TIMEOUT')
             for key,_ in selector.select(min(1,remaining)):
+                if key.data=='control':
+                    receive_owner_stop(control)
+                    # The broker and guest may observe the same deadline in
+                    # either order. A duplicate Stop does not restart grace.
+                    if not stop_requested:
+                        stop_requested=True
+                        deadline=time.monotonic()+OWNER_STOP_GRACE_SECONDS
+                        request_owner_stop()
+                    continue
                 part=os.read(key.fileobj.fileno(),65536)
                 if not part:selector.unregister(key.fileobj);continue
                 buffers[key.data].extend(part)
@@ -2095,7 +2156,7 @@ def execute_bounded_wallet(wallet,env,fds,timeout):
         process.stdout.close();process.stderr.close();os.close(spool)
 
 
-def execute_wallet_request(selection,request,fds):
+def execute_wallet_request(selection,request,fds,control=None):
     """Guest receiver validation and bounded execution, shared by offline composition."""
     timeout=min(float(request['timeout']),(selection['deadline_monotonic_ns']-time.monotonic_ns())/10**9)
     need(0 < timeout <= 7200,'S08_EXECUTOR_FINITE_COMMAND')
@@ -2108,7 +2169,7 @@ def execute_wallet_request(selection,request,fds):
              and request['env']['CEC_SWAPS_S08_PHASE']=='c2r-consumption-reconcile','S08_C2R_QUERY_EXECUTOR_ONLY')
     env={'PATH':'/usr/bin:/bin','RAYON_NUM_THREADS':'2','RUST_TEST_THREADS':'1',**request['env']}
     if fds:env.update(CEC_NAM_NATIVE_READY_FD='3',CEC_NAM_NATIVE_READY_LAUNCHER='bwrap-private-pid')
-    return execute_bounded_wallet(selection['wallet'],env,fds,timeout)
+    return execute_bounded_wallet(selection['wallet'],env,fds,timeout,control)
 
 
 def core_executor():
@@ -2131,7 +2192,7 @@ def core_executor():
             request,fds=receive_executor_request(channel)
             if request is None:break
             try:
-                send_message(channel,execute_wallet_request(selection,request,fds))
+                send_message(channel,execute_wallet_request(selection,request,fds,channel))
             finally:
                 for fd in fds:os.close(fd)
     channel.close()
@@ -2182,6 +2243,24 @@ def broker_executor_request(selection,connection,parent,remaining):
         need(0 < timeout <= 7200,'S08_SUPERVISOR_FINITE_COMMAND')
         parent.settimeout(timeout)
         send_executor_request(parent,dict(env=env,timeout=timeout),fds)
+        # The command's existing private connection owns its cancellation. A
+        # second owner, arbitrary socket or host PID-zero peer is never admitted.
+        end=time.monotonic()+timeout
+        stopping=False
+        while True:
+            wait=end-time.monotonic()
+            if wait<=0 and not stopping:
+                send_message(parent,OWNER_STOP_REQUEST)
+                stopping=True;end=time.monotonic()+OWNER_STOP_GRACE_SECONDS
+                wait=end-time.monotonic()
+            need(wait>0,'S08_SUPERVISOR_OWNER_STOP_TERMINAL_TIMEOUT')
+            ready,_,_=select.select([parent] if stopping else [parent,connection],[],[],wait)
+            if parent in ready:break
+            if connection in ready:
+                receive_owner_stop(connection)
+                send_message(parent,OWNER_STOP_REQUEST)
+                stopping=True;end=time.monotonic()+OWNER_STOP_GRACE_SECONDS
+        parent.settimeout(max(.001,end-time.monotonic()))
         send_message(connection,read_message(parent,12*1024*1024))
     finally:
         for fd in fds:os.close(fd)
@@ -2247,12 +2326,20 @@ def supervised_exec():
     deadline = int(env['CEC_NAM_PHASE_DEADLINE_NS'])
     fd = os.environ.get('CEC_NAM_NATIVE_READY_FD')
     with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as channel:
-        channel.settimeout(max(.001,(deadline-time.monotonic_ns())/10**9))
+        channel.settimeout(max(.001,(deadline-time.monotonic_ns())/10**9)+OWNER_STOP_GRACE_SECONDS)
         connect_control_socket(channel,endpoint.parent)
         ancillary = [] if fd is None else [(socket.SOL_SOCKET,socket.SCM_RIGHTS,array.array('i',[int(fd)]))]
         channel.sendmsg([b'E'],ancillary)
         send_message(channel,dict(env=env,timeout=max(.001,(deadline-time.monotonic_ns())/10**9)))
-        result = read_message(channel,12*1024*1024)
+        requested=False
+        def request_stop(_signal,_frame):
+            nonlocal requested
+            if not requested:
+                requested=True
+                send_message(channel,OWNER_STOP_REQUEST)
+        previous=signal.signal(signal.SIGTERM,request_stop)
+        try:result = read_message(channel,12*1024*1024)
+        finally:signal.signal(signal.SIGTERM,previous)
     sys.stdout.buffer.write(base64.b64decode(result['stdout'],validate=True))
     sys.stderr.buffer.write(base64.b64decode(result['stderr'],validate=True))
     raise SystemExit(result['code'])

@@ -867,6 +867,9 @@ impl WalletV2 {
         request: &crate::wallet_store::pndr_workflow_store::ContactTransferRecoveryRequest,
         now: u64,
     ) -> Result<crate::wallet_store::pndr_workflow_store::ContactTransferRecoveryGrant> {
+        use crate::pndr_owner_backend::{
+            ContactRecoveryStage as Stage, contact_recovery_stage as stage,
+        };
         if !request.matches(operation)? {
             return Err(WalletError::RecoveryGuarded);
         }
@@ -880,19 +883,27 @@ impl WalletV2 {
             .store
             .pndr_send_request(&operation.native_command)?
             .ok_or(WalletError::Artifact)?;
-        self.pndr_validate_saved_creation(&saved, now)?;
-        self.refresh_view(view)?;
-        self.pndr_context(view)?;
+        stage(Stage::SavedPolicy, || {
+            self.pndr_validate_saved_creation(&saved, now)
+        })?;
+        stage(Stage::PreparationRefresh, || self.refresh_view(view))?;
+        stage(Stage::Context, || self.pndr_context(view))?;
         let intent = self.store.intent_data(&operation.native_command)?;
-        self.pndr_rebuild_nam_inputs(view, &intent)?;
-        let authority = self.store.pndr_contact_recovered_authority()?;
-        let binding = self.store.pndr_contact_recovery_binding(
-            operation.command,
-            operation.native_command,
-            &request.owner_amendment,
-        )?;
-        let grant = request.bind(binding, authority)?;
-        grant.check_live()?;
+        stage(Stage::Inputs, || {
+            self.pndr_rebuild_nam_inputs(view, &intent)
+        })?;
+        let authority = stage(Stage::RecoveredAuthority, || {
+            self.store.pndr_contact_recovered_authority()
+        })?;
+        let binding = stage(Stage::PreparationBinding, || {
+            self.store.pndr_contact_recovery_binding(
+                operation.command,
+                operation.native_command,
+                &request.owner_amendment,
+            )
+        })?;
+        let grant = stage(Stage::GrantBinding, || request.bind(binding, authority))?;
+        stage(Stage::GrantLive, || grant.check_live())?;
         Ok(grant)
     }
     pub(crate) fn pndr_select_contact_result_ticket(

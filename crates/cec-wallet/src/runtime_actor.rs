@@ -883,7 +883,10 @@ fn run<B: Backend>(
                 backend.before_actor_turn()?;
                 #[cfg(test)]
                 if let Some(probe) = &probe {
-                    probe.checkpoint(ShutdownWindow::Health, false, &workers)?;
+                    probe.checkpoint(ShutdownWindow::Health,
+                        proof_outstanding + network_outstanding > 0, &workers)?;
+                    probe.checkpoint(ShutdownWindow::Emergency,
+                        proof_outstanding + network_outstanding > 0, &workers)?;
                 }
                 if workers.threads.iter().any(JoinHandle::is_finished) {
                     if stopping.load(Ordering::Acquire) {
@@ -1247,6 +1250,7 @@ fn run<B: Backend>(
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ShutdownWindow {
     Health,
+    Emergency,
     Completion,
     ProofSend,
     NetworkSend,
@@ -1291,6 +1295,9 @@ impl ShutdownProbe {
             .map_err(|_| ActorError::Backend)?
             .recv_timeout(SHUTDOWN_TEST_WAIT)
             .map_err(|_| ActorError::Backend)?;
+        if self.window == ShutdownWindow::Emergency {
+            return Ok(());
+        }
         // Predicate-based finite waiting, not a probability/stress retry loop.
         // The observation itself always occurs AFTER every real worker handle
         // reports finished, not merely after a pre-return notification.
@@ -1708,6 +1715,100 @@ mod shutdown_race_tests {
             u64::from(need_job)
         );
         report
+    }
+
+    #[test]
+    #[ignore = "disposable S08 supervisor/PID namespace rehearsal only; no wallet or chain"]
+    fn namespace_stop_rehearsal() {
+        let root = std::path::PathBuf::from(std::env::var_os("CEC_SWAPS_S08_ROOT").unwrap());
+        assert!(root.starts_with(std::env::temp_dir()));
+        assert_eq!(fs::canonicalize(&root).unwrap(), root);
+        assert_eq!(
+            fs::read(root.join("nonfinancial-fixture")).unwrap(),
+            b"S08_STOP_DISPOSABLE"
+        );
+        let socket = root.join("owner-1.sock");
+        if std::env::var("CEC_SWAPS_S08_PHASE").unwrap() == "owner-stop" {
+            let reply = runtime_ipc::call(&socket, TypedRuntimeCommand::Stop).unwrap();
+            assert!(reply.status == ResponseStatus::Stopped);
+        } else {
+            let record = root.join("synthetic.state");
+            let jobs = Arc::new(JobSignals::default());
+            let (entered, entered_rx) = mpsc::sync_channel(1);
+            let (release, release_rx) = mpsc::sync_channel(1);
+            let probe = Arc::new(ShutdownProbe {
+                window: ShutdownWindow::Emergency,
+                need_job: true,
+                fault: ShutdownFault::None,
+                armed: AtomicBool::new(true),
+                idle_panic: AtomicBool::new(false),
+                entered,
+                release: Mutex::new(release_rx),
+            });
+            let model = Model {
+                record: record.clone(),
+                pool: Some(Pool::Proof),
+                selected: false,
+                cancelled: 0,
+                cancel_failure: 0,
+                jobs: jobs.clone(),
+                writer: None,
+            };
+            let actor = RuntimeActor::start_inner(&socket, model, |_| Ok(()), Some(probe)).unwrap();
+            entered_rx.recv_timeout(SHUTDOWN_TEST_WAIT).unwrap();
+            jobs.wait_entered();
+            jobs.release();
+            // The actor is held before its next emergency-lane poll. Complete
+            // the synthetic result before Stop, then release that rendezvous
+            // only after the unchanged IPC server has admitted the real Stop.
+            let until = Instant::now() + SHUTDOWN_TEST_WAIT;
+            while !jobs.delivered.load(Ordering::Acquire) {
+                assert!(Instant::now() < until);
+                thread::yield_now();
+            }
+            let mut ready = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(root.join("actor-ready"))
+                .unwrap();
+            ready.write_all(b"READY").unwrap();
+            ready.sync_all().unwrap();
+            let (admitted, changed) = &runtime_ipc::TEST_STOP_ADMISSIONS;
+            let (admitted, timeout) = changed
+                .wait_timeout_while(admitted.lock().unwrap(), SHUTDOWN_TEST_WAIT, |count| {
+                    *count == 0
+                })
+                .unwrap();
+            assert!(*admitted == 1 && !timeout.timed_out());
+            drop(admitted);
+            release.send(()).unwrap();
+            let report = actor.join().unwrap();
+            let value = serde_json::json!({"schema":"cec-s08-nonfinancial-stop-rehearsal-v1",
+                "healthy":report.result.is_ok(),"proof_jobs_started":report.stats.proof_jobs_started,
+                "network_jobs_started":report.stats.network_jobs_started,"unfinished_workers":report.stats.unfinished_workers,
+                "worker_failures":report.stats.worker_failures,"emergency_commands":report.stats.emergency_commands,
+                "deferred_results_retained":report.stats.deferred_results_retained});
+            let mut output = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(root.join("actor-report.json"))
+                .unwrap();
+            output
+                .write_all(&serde_json::to_vec(&value).unwrap())
+                .unwrap();
+            output.sync_all().unwrap();
+            assert!(report.result.is_ok());
+            assert_eq!(
+                fs::read(record.with_extension("completed")).unwrap(),
+                vec![1]
+            );
+            assert_eq!(fs::read(record).unwrap(), vec![1, 1]);
+            assert_eq!(report.stats.deferred_results_retained, 1);
+            assert!(!socket.exists());
+        }
+        println!("SWAPS_S08_PHASE_PASS");
     }
     #[test]
     fn shutdown_between_false_sample_and_real_worker_health_is_orderly() {

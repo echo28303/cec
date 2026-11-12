@@ -5908,6 +5908,7 @@ impl Run {
         )?;
         let selection = ck(head.selection_hash(), "S08_OFFLINE_ONWARD_HEAD")?;
         let generation = ck(head.generation(), "S08_OFFLINE_ONWARD_GENERATION")?;
+        let selected_replay_height = ck(head.replay_height(), "S08_OFFLINE_ONWARD_REPLAY_HEIGHT")?;
         let lease = ck(head.protected_read_lease(), "S08_OFFLINE_ONWARD_READ_LEASE")?;
         let pending_absent = match head.check_successor_handoff_source() {
             Ok(()) => true,
@@ -5919,75 +5920,116 @@ impl Run {
             "S08_OFFLINE_ONWARD_AUTHENTICATED_STORE",
         )?;
         let audit_started = Instant::now();
-        ck(store.audit(), "S08_OFFLINE_ONWARD_INDEX_AUDIT")?;
-        ck(
-            crate::wallet_store::pndr_recovery::audit_joint_keys(&mut store),
-            "S08_OFFLINE_ONWARD_KEY_AUDIT",
-        )?;
-        ck(store.audit_pndr_send(), "S08_OFFLINE_ONWARD_SEND_AUDIT")?;
-        ck(
-            store.audit_pndr_contacts(),
-            "S08_OFFLINE_ONWARD_CONTACT_AUDIT",
-        )?;
-        ck(
-            store.audit_pndr_workflow(),
-            "S08_OFFLINE_ONWARD_WORKFLOW_AUDIT",
-        )?;
-        ck(store.audit_dpos_owner(), "S08_OFFLINE_ONWARD_DPOS_AUDIT")?;
-        ck(store.audit_swap_owner(), "S08_OFFLINE_ONWARD_SWAP_AUDIT")?;
-        let operation = ck(
-            store.pndr_workflow_operation(&command_bytes),
-            "S08_OFFLINE_ONWARD_OPERATION",
-        )?
-        .ok_or("S08_OFFLINE_ONWARD_ORIGINAL_UNKNOWN")?;
-        need(
-            ck(operation.payment_quote(), "S08_OFFLINE_ONWARD_PAYMENT")? == quote,
-            "S08_OFFLINE_ONWARD_RETAINED_QUOTE",
-        )?;
-        let native = operation.native_command;
-        let recovery_metadata = if self
-            .root
-            .join(cec_core::pndr_swaps_s08_extension::CONTACT_MASTER_FILE)
-            .exists()
-        {
-            let amendment = read(
-                &self
-                    .root
-                    .join(cec_core::pndr_swaps_s08_extension::CONTACT_MASTER_FILE),
-                131072,
-            )?;
-            need(
-                hex::encode(Sha256::digest(&amendment))
-                    == cec_core::pndr_swaps_s08_extension::CONTACT_MASTER_SHA256,
-                "S08_OFFLINE_TRANSFER_OWNER_AMENDMENT",
-            )?;
-            let preparation = ck(
-                store.pndr_contact_recovery_preparation(command_bytes, native, &amendment),
-                "S08_OFFLINE_TRANSFER_PREPARATION",
-            )?;
-            let retained = ck(
-                store.pndr_retained_contact_proof_status(&operation, &amendment),
-                "S08_OFFLINE_TRANSFER_RETAINED_RESULT",
-            )?;
-            json!({"immutable_preparation_sha256":hex::encode(preparation),"retained_result":retained,
-                "recipient_roots":ck(operation.payment_quote(),"S08_OFFLINE_ONWARD_PAYMENT")?.payments()})
+        let index_audit = store.audit();
+        let amendment = read(
+            &self
+                .root
+                .join(cec_core::pndr_swaps_s08_extension::CONTACT_MASTER_FILE),
+            131072,
+        )
+        .ok();
+        let target = amendment
+            .as_ref()
+            .and_then(|raw| {
+                crate::wallet_store::pndr_workflow_store::contact_recovery_target(raw).ok()
+            })
+            .filter(|target| target.command == command_bytes && target.input == required);
+        let consumption_classification = if index_audit.is_ok() {
+            match target
+                .as_ref()
+                .map(|target| store.pndr_contact_recovery(&target.native))
+            {
+                Some(Ok(None)) => "ABSENT_PAIR_VERIFIED_AT_LOCAL_HEAD",
+                Some(Ok(Some(_))) => "CONSUMED_MATCHING_PAIR",
+                _ => "INCONSISTENT_OR_UNREADABLE",
+            }
         } else {
-            Value::Null
+            "INCONSISTENT_OR_UNREADABLE"
         };
-        let request = ck(
-            store.pndr_send_request(&native),
-            "S08_OFFLINE_ONWARD_SEND_REQUEST",
-        )?
-        .ok_or("S08_OFFLINE_ONWARD_SEND_REQUEST")?;
-        let intent = ck(store.intent_data(&native), "S08_OFFLINE_ONWARD_INTENT")?;
-        // Ordinary Contact's saved local command is independently random;
-        // workflow.command is the retained S25 approval. Their equality is
-        // diagnostic DATA only. The native command joins the saved intent.
-        let request_matches_intent = request.matches_intent(&intent).ok();
-        let sole_required_input =
-            intent.inputs.len() == 1 && intent.inputs.first() == Some(&required);
-        let required_input_present = intent.inputs.contains(&required);
-        let predicates = json!({
+        let operation_read = store.pndr_workflow_operation(&command_bytes);
+        let operation_for_result = operation_read
+            .as_ref()
+            .ok()
+            .and_then(|row| row.as_ref())
+            .filter(|operation| {
+                target
+                    .as_ref()
+                    .is_some_and(|target| operation.native_command == target.native)
+            });
+        let retained_result = match (operation_for_result, amendment.as_ref()) {
+            (Some(operation), Some(raw)) if index_audit.is_ok() => {
+                store.pndr_retained_contact_proof_status(operation, raw)
+            }
+            _ => Err(crate::WalletError::Artifact),
+        };
+        let outbox_read = match target.as_ref() {
+            Some(target) if index_audit.is_ok() => store.pndr_outbox(&target.native),
+            _ => Err(crate::WalletError::Artifact),
+        };
+        let mut result_classification = match (&retained_result, &outbox_read) {
+            (Err(_), _) | (_, Err(_)) => "UNREADABLE",
+            (Ok(_), Ok(Some(_))) => "OUTBOX_PRESENT",
+            (Ok(crate::wallet_v2::pndr_send::ContactRetainedProofStatus::Absent), _) => "ABSENT",
+            (Ok(crate::wallet_v2::pndr_send::ContactRetainedProofStatus::Incomplete), _) => {
+                "INCOMPLETE"
+            }
+            (Ok(crate::wallet_v2::pndr_send::ContactRetainedProofStatus::Complete { .. }), _) => {
+                "COMPLETE_UNADOPTED"
+            }
+        };
+        let preparation = match (target.as_ref(), amendment.as_ref()) {
+            (Some(target), Some(raw)) if index_audit.is_ok() => store
+                .pndr_contact_recovery_preparation(command_bytes, target.native, raw)
+                .ok(),
+            _ => None,
+        };
+        let recovery_metadata = json!({
+            "immutable_preparation_sha256":preparation.map(hex::encode),
+            "retained_result":retained_result.ok(),
+            "recipient_roots":operation_for_result.and_then(|operation|
+                operation.payment_quote().ok().map(|quote| quote.payments())),
+        });
+        // Broad domain failures do not erase an independently authenticated
+        // paired-row/result observation. Mandatory selection checks below run
+        // for both complete and incomplete reports before anything is emitted.
+        let projection = (|| -> Check<Value> {
+            ck(index_audit, "S08_OFFLINE_ONWARD_INDEX_AUDIT")?;
+            ck(
+                crate::wallet_store::pndr_recovery::audit_joint_keys(&mut store),
+                "S08_OFFLINE_ONWARD_KEY_AUDIT",
+            )?;
+            ck(store.audit_pndr_send(), "S08_OFFLINE_ONWARD_SEND_AUDIT")?;
+            ck(
+                store.audit_pndr_contacts(),
+                "S08_OFFLINE_ONWARD_CONTACT_AUDIT",
+            )?;
+            ck(
+                store.audit_pndr_workflow(),
+                "S08_OFFLINE_ONWARD_WORKFLOW_AUDIT",
+            )?;
+            ck(store.audit_dpos_owner(), "S08_OFFLINE_ONWARD_DPOS_AUDIT")?;
+            ck(store.audit_swap_owner(), "S08_OFFLINE_ONWARD_SWAP_AUDIT")?;
+            let operation = ck(operation_read, "S08_OFFLINE_ONWARD_OPERATION")?
+                .ok_or("S08_OFFLINE_ONWARD_ORIGINAL_UNKNOWN")?;
+            need(
+                ck(operation.payment_quote(), "S08_OFFLINE_ONWARD_PAYMENT")? == quote,
+                "S08_OFFLINE_ONWARD_RETAINED_QUOTE",
+            )?;
+            let native = operation.native_command;
+            let request = ck(
+                store.pndr_send_request(&native),
+                "S08_OFFLINE_ONWARD_SEND_REQUEST",
+            )?
+            .ok_or("S08_OFFLINE_ONWARD_SEND_REQUEST")?;
+            let intent = ck(store.intent_data(&native), "S08_OFFLINE_ONWARD_INTENT")?;
+            // Ordinary Contact's saved local command is independently random;
+            // workflow.command is the retained S25 approval. Their equality is
+            // diagnostic DATA only. The native command joins the saved intent.
+            let request_matches_intent = request.matches_intent(&intent).ok();
+            let sole_required_input =
+                intent.inputs.len() == 1 && intent.inputs.first() == Some(&required);
+            let required_input_present = intent.inputs.contains(&required);
+            let predicates = json!({
             "workflow_command_matches_original":operation.command == command_bytes,
             "request_native_command_matches_workflow":request.command == native,
             "intent_native_command_matches_workflow":intent.id == native,
@@ -6000,104 +6042,145 @@ impl Run {
             "recipient_leg_amount_is_39":request.legs.first().is_some_and(|leg| leg.amount == 39),
             "request_matches_intent":request_matches_intent,"required_input_present":required_input_present,
             "sole_required_input":sole_required_input});
-        let mut input_amount_total = 0u128;
-        let mut input_notes_present = 0usize;
-        let mut input_native_only = true;
-        let mut all_input_locks_match = true;
-        for input in &intent.inputs {
-            if let Some(note) = ck(store.nam_note(input), "S08_OFFLINE_ONWARD_INPUT_NOTE")? {
-                let opening = ck(note.opening(), "S08_OFFLINE_ONWARD_INPUT_OPENING")?;
-                input_notes_present += 1;
-                input_amount_total = input_amount_total
-                    .checked_add(u128::from(opening.amount))
-                    .ok_or("S08_OFFLINE_ONWARD_INPUT_ACCOUNTING")?;
-                input_native_only &= opening.asset == cec_nam::note::NATIVE;
+            let mut input_amount_total = 0u128;
+            let mut input_notes_present = 0usize;
+            let mut input_native_only = true;
+            let mut all_input_locks_match = true;
+            for input in &intent.inputs {
+                if let Some(note) = ck(store.nam_note(input), "S08_OFFLINE_ONWARD_INPUT_NOTE")? {
+                    let opening = ck(note.opening(), "S08_OFFLINE_ONWARD_INPUT_OPENING")?;
+                    input_notes_present += 1;
+                    input_amount_total = input_amount_total
+                        .checked_add(u128::from(opening.amount))
+                        .ok_or("S08_OFFLINE_ONWARD_INPUT_ACCOUNTING")?;
+                    input_native_only &= opening.asset == cec_nam::note::NATIVE;
+                }
+                all_input_locks_match &=
+                    ck(store.lock_data(input), "S08_OFFLINE_ONWARD_INPUT_LOCK")?
+                        .is_some_and(|lock| lock.original == native);
             }
-            all_input_locks_match &= ck(store.lock_data(input), "S08_OFFLINE_ONWARD_INPUT_LOCK")?
-                .is_some_and(|lock| lock.original == native);
-        }
-        let input_amounts_complete = input_notes_present == intent.inputs.len();
-        let native_asset_only = input_amounts_complete.then_some(input_native_only);
-        let mut change_amount_total = 0u128;
-        let mut native_change_amount = 0u128;
-        let mut native_change_only = true;
-        for (asset, amount) in &request.changes {
-            change_amount_total = change_amount_total
-                .checked_add(u128::from(*amount))
-                .ok_or("S08_OFFLINE_ONWARD_CHANGE_ACCOUNTING")?;
-            if *asset == cec_nam::note::NATIVE {
-                native_change_amount += u128::from(*amount);
-            } else {
-                native_change_only = false;
+            let input_amounts_complete = input_notes_present == intent.inputs.len();
+            let native_asset_only = input_amounts_complete.then_some(input_native_only);
+            let mut change_amount_total = 0u128;
+            let mut native_change_amount = 0u128;
+            let mut native_change_only = true;
+            for (asset, amount) in &request.changes {
+                change_amount_total = change_amount_total
+                    .checked_add(u128::from(*amount))
+                    .ok_or("S08_OFFLINE_ONWARD_CHANGE_ACCOUNTING")?;
+                if *asset == cec_nam::note::NATIVE {
+                    native_change_amount += u128::from(*amount);
+                } else {
+                    native_change_only = false;
+                }
             }
-        }
-        let financial_scope_match = operation.command == command_bytes
-            && request.command == native
-            && intent.id == native
-            && request.swap.is_none()
-            && request.supply.is_none()
-            && request.contribution.is_none()
-            && request.fee == 1
-            && request.legs.len() == 1
-            && request
-                .legs
-                .first()
-                .is_some_and(|leg| leg.asset == cec_nam::note::NATIVE && leg.amount == 39)
-            && request_matches_intent == Some(true)
-            && sole_required_input
-            && native_asset_only == Some(true)
-            && input_amount_total == 40
-            && change_amount_total == 0;
-        let dispatched = ck(
-            store.pndr_workflow_proof_dispatched(&native),
-            "S08_OFFLINE_ONWARD_PROOF_DISPATCH",
-        )?;
-        let outbox = ck(store.pndr_outbox(&native), "S08_OFFLINE_ONWARD_OUTBOX")?;
-        let outbox_data = outbox.as_ref().map(|row| json!({"transaction_id_hex":hex::encode(row.tx),
+            let financial_scope_match = operation.command == command_bytes
+                && request.command == native
+                && intent.id == native
+                && request.swap.is_none()
+                && request.supply.is_none()
+                && request.contribution.is_none()
+                && request.fee == 1
+                && request.legs.len() == 1
+                && request
+                    .legs
+                    .first()
+                    .is_some_and(|leg| leg.asset == cec_nam::note::NATIVE && leg.amount == 39)
+                && request_matches_intent == Some(true)
+                && sole_required_input
+                && native_asset_only == Some(true)
+                && input_amount_total == 40
+                && change_amount_total == 0;
+            let dispatched = ck(
+                store.pndr_workflow_proof_dispatched(&native),
+                "S08_OFFLINE_ONWARD_PROOF_DISPATCH",
+            )?;
+            let outbox = ck(outbox_read, "S08_OFFLINE_ONWARD_OUTBOX")?;
+            if outbox.is_some() && result_classification != "UNREADABLE" {
+                result_classification = "OUTBOX_PRESENT";
+            }
+            let outbox_data = outbox.as_ref().map(|row| json!({"transaction_id_hex":hex::encode(row.tx),
             "candidate_sha256":hex::encode(Sha256::digest(&row.bytes)),"candidate_bytes":row.bytes.len()}));
-        let state = outbox
-            .as_ref()
-            .map(|row| store.state_data(&row.tx))
-            .transpose()
-            .map_err(|_| "S08_OFFLINE_ONWARD_STATE")?
-            .flatten();
-        let intent_state = ck(
-            store.intent_state(&native),
-            "S08_OFFLINE_ONWARD_INTENT_STATE",
-        )?
-        .map(|state| match state {
-            crate::wallet_store::IntentState::Prepared => json!({"state":"Prepared"}),
-            crate::wallet_store::IntentState::Proved { tx } => {
-                json!({"state":"Proved","transaction_id_hex":hex::encode(tx)})
-            }
-        });
-        let locked = ck(store.lock_data(&required), "S08_OFFLINE_ONWARD_INPUT_LOCK")?;
-        let note_present =
-            ck(store.nam_note(&required), "S08_OFFLINE_ONWARD_INPUT_NOTE")?.is_some();
-        let initial_protection = ck(
-            store.pndr_workflow_initial_protection(&native),
-            "S08_OFFLINE_ONWARD_INITIAL_PROTECTION",
-        )?;
-        let mut delivery_frames = 0usize;
-        let mut recovery_frames = 0usize;
-        for output in 0..cec_nam::note::OUTPUTS {
-            for purpose in [
-                cec_crypto::pndr_nd1::Purpose::Delivery,
-                cec_crypto::pndr_nd1::Purpose::Recovery,
-            ] {
-                if ck(
-                    store.pndr_frame(&native, output, purpose),
-                    "S08_OFFLINE_ONWARD_RETAINED_FRAME",
-                )?
-                .is_some()
-                {
-                    match purpose {
-                        cec_crypto::pndr_nd1::Purpose::Delivery => delivery_frames += 1,
-                        cec_crypto::pndr_nd1::Purpose::Recovery => recovery_frames += 1,
+            let state = outbox
+                .as_ref()
+                .map(|row| store.state_data(&row.tx))
+                .transpose()
+                .map_err(|_| "S08_OFFLINE_ONWARD_STATE")?
+                .flatten();
+            let intent_state = ck(
+                store.intent_state(&native),
+                "S08_OFFLINE_ONWARD_INTENT_STATE",
+            )?
+            .map(|state| match state {
+                crate::wallet_store::IntentState::Prepared => json!({"state":"Prepared"}),
+                crate::wallet_store::IntentState::Proved { tx } => {
+                    json!({"state":"Proved","transaction_id_hex":hex::encode(tx)})
+                }
+            });
+            let locked = ck(store.lock_data(&required), "S08_OFFLINE_ONWARD_INPUT_LOCK")?;
+            let note_present =
+                ck(store.nam_note(&required), "S08_OFFLINE_ONWARD_INPUT_NOTE")?.is_some();
+            let initial_protection = ck(
+                store.pndr_workflow_initial_protection(&native),
+                "S08_OFFLINE_ONWARD_INITIAL_PROTECTION",
+            )?;
+            let mut delivery_frames = 0usize;
+            let mut recovery_frames = 0usize;
+            for output in 0..cec_nam::note::OUTPUTS {
+                for purpose in [
+                    cec_crypto::pndr_nd1::Purpose::Delivery,
+                    cec_crypto::pndr_nd1::Purpose::Recovery,
+                ] {
+                    if ck(
+                        store.pndr_frame(&native, output, purpose),
+                        "S08_OFFLINE_ONWARD_RETAINED_FRAME",
+                    )?
+                    .is_some()
+                    {
+                        match purpose {
+                            cec_crypto::pndr_nd1::Purpose::Delivery => delivery_frames += 1,
+                            cec_crypto::pndr_nd1::Purpose::Recovery => recovery_frames += 1,
+                        }
                     }
                 }
             }
-        }
+            let mut diagnostic = json!({"status":"OBSERVATION_COMPLETE","scope":"AUTHENTICATED_LOCAL_SELECTED_DATA_ONLY",
+            "consumption_classification":consumption_classification,"result_classification":result_classification,
+            "consumption_rows_checked":"ORIGINAL_NATIVE_KEYED_RETAINED_AND_SELECTED_PAIR",
+            "historical_consumption_confers_financial_authority":false,"public_inclusion":"NOT_CHECKED",
+            "financial_scope_match":financial_scope_match,"reservation_predicates":predicates,
+            "saved_request_local_command_id_hex":hex::encode(request.local_command),
+            "saved_request_native_command_hex":hex::encode(request.command),"intent_native_command_hex":hex::encode(intent.id),
+            "command_id":command,"native_command_hex":hex::encode(native),"request_sha256":retained.request_sha256_hex(),
+            "proof_dispatched_at_selected_head":dispatched,"outbox_present_at_selected_head":outbox.is_some(),"outbox":outbox_data,
+            "intent_state":intent_state,"state":state.map(|row| row.state),"initial_protection_at_selected_head":initial_protection,
+            "delivery_frames_present":delivery_frames > 0,"delivery_frame_count":delivery_frames,
+            "recovery_frames_present":recovery_frames > 0,"recovery_frame_count":recovery_frames});
+            let reservation = json!({"transfer_recovery_metadata":recovery_metadata,
+            "input_count":intent.inputs.len(),"input_amount_total_atomic":input_amount_total.to_string(),
+            "input_amounts_complete":input_amounts_complete,"input_notes_present":input_notes_present,"native_asset_only":native_asset_only,
+            "required_input_present":required_input_present,"sole_required_input":sole_required_input,
+            "change_output_count":request.changes.len(),"change_amount_total_atomic":change_amount_total.to_string(),
+            "native_change_amount_atomic":native_change_amount.to_string(),"native_change_only":native_change_only,
+            "all_input_locks_match_original":!intent.inputs.is_empty() && all_input_locks_match,
+            "input_locked":locked.is_some(),"input_lock_matches_original":locked.as_ref().is_some_and(|lock| lock.original == native),
+            "input_note_present_at_selected_head":note_present,"current_public_spend_status":"NOT_CHECKED"});
+            let boundaries = json!({
+            "saved_policy_lifetimes":{"sender_until_unix":request.sender_until,"recipient_until_unix_min":request.legs.iter().map(|leg| leg.recipient.until).min(),
+                "creation_checked_at_unix":request.checked_at,"current_signature_and_clock_validation":"NOT_CHECKED"},
+            "pending_publication_absent":pending_absent,"selected_state_complete":pending_absent,
+            "selected_head_sha256":hex::encode(selection),"publication_marker_sha256":hex::encode(Sha256::digest(&marker_before)),"generation":generation,
+            "selected_replay_height":selected_replay_height,
+            "selection_and_marker_unchanged":true,"audit_elapsed_ms":audit_started.elapsed().as_millis(),
+            "provider_freshness":"NOT_CHECKED","financial_authority":false,"services_started":false,"actor_started":false,"state_writes":false});
+            for section in [reservation, boundaries] {
+                if let (Value::Object(report), Value::Object(section)) = (&mut diagnostic, section)
+                {
+                    report.extend(section);
+                }
+            }
+            Ok(diagnostic)
+        })();
         let pending_after = match ck(store.joint_head(), "S08_OFFLINE_ONWARD_HEAD")?
             .check_successor_handoff_source()
         {
@@ -6125,38 +6208,29 @@ impl Run {
             "S08_OFFLINE_ONWARD_UNCHANGED_READ_ONLY_SELECTION",
         )?;
         ck(lease.check_current(), "S08_OFFLINE_ONWARD_READ_LEASE")?;
-        let mut diagnostic = json!({"status":"OBSERVATION_COMPLETE","scope":"AUTHENTICATED_LOCAL_SELECTED_DATA_ONLY",
-            "financial_scope_match":financial_scope_match,"reservation_predicates":predicates,
-            "saved_request_local_command_id_hex":hex::encode(request.local_command),
-            "saved_request_native_command_hex":hex::encode(request.command),"intent_native_command_hex":hex::encode(intent.id),
-            "command_id":command,"native_command_hex":hex::encode(native),"request_sha256":retained.request_sha256_hex(),
-            "proof_dispatched_at_selected_head":dispatched,"outbox_present_at_selected_head":outbox.is_some(),"outbox":outbox_data,
-            "intent_state":intent_state,"state":state.map(|row| row.state),"initial_protection_at_selected_head":initial_protection,
-            "delivery_frames_present":delivery_frames > 0,"delivery_frame_count":delivery_frames,
-            "recovery_frames_present":recovery_frames > 0,"recovery_frame_count":recovery_frames});
-        let reservation = json!({"transfer_recovery_metadata":recovery_metadata,
-            "input_count":intent.inputs.len(),"input_amount_total_atomic":input_amount_total.to_string(),
-            "input_amounts_complete":input_amounts_complete,"input_notes_present":input_notes_present,"native_asset_only":native_asset_only,
-            "required_input_present":required_input_present,"sole_required_input":sole_required_input,
-            "change_output_count":request.changes.len(),"change_amount_total_atomic":change_amount_total.to_string(),
-            "native_change_amount_atomic":native_change_amount.to_string(),"native_change_only":native_change_only,
-            "all_input_locks_match_original":!intent.inputs.is_empty() && all_input_locks_match,
-            "input_locked":locked.is_some(),"input_lock_matches_original":locked.as_ref().is_some_and(|lock| lock.original == native),
-            "input_note_present_at_selected_head":note_present,"current_public_spend_status":"NOT_CHECKED"});
-        let boundaries = json!({
-            "saved_policy_lifetimes":{"sender_until_unix":request.sender_until,"recipient_until_unix_min":request.legs.iter().map(|leg| leg.recipient.until).min(),
-                "creation_checked_at_unix":request.checked_at,"current_signature_and_clock_validation":"NOT_CHECKED"},
-            "pending_publication_absent":pending_absent,"selected_state_complete":pending_absent,
-            "selected_head_sha256":hex::encode(selection),"publication_marker_sha256":hex::encode(Sha256::digest(&marker_before)),"generation":generation,
-            "selection_and_marker_unchanged":true,"audit_elapsed_ms":audit_started.elapsed().as_millis(),
-            "provider_freshness":"NOT_CHECKED","financial_authority":false,"services_started":false,"actor_started":false,"state_writes":false});
-        for section in [reservation, boundaries] {
-            if let (Value::Object(report), Value::Object(section)) = (&mut diagnostic, section) {
-                report.extend(section);
-            }
-        }
+        let projection_complete = projection.is_ok();
+        let mut diagnostic = match projection {
+            Ok(diagnostic) => diagnostic,
+            Err(class) => json!({"status":"OBSERVATION_INCOMPLETE",
+                "scope":"AUTHENTICATED_LOCAL_SELECTED_DATA_ONLY","projection_failure":class,
+                "financial_authority":false,"services_started":false,"actor_started":false,"state_writes":false}),
+        };
+        diagnostic["consumption_classification"] = consumption_classification.into();
+        diagnostic["result_classification"] = result_classification.into();
+        diagnostic["consumption_rows_checked"] =
+            "ORIGINAL_NATIVE_KEYED_RETAINED_AND_SELECTED_PAIR".into();
+        diagnostic["selected_head_sha256"] = hex::encode(selection).into();
+        diagnostic["selected_replay_height"] = selected_replay_height.into();
+        diagnostic["generation"] = generation.into();
+        diagnostic["selection_and_marker_unchanged"] = true.into();
+        diagnostic["public_inclusion"] = "NOT_CHECKED".into();
+        diagnostic["provider_freshness"] = "NOT_CHECKED".into();
+        diagnostic["historical_consumption_confers_financial_authority"] = false.into();
         eprintln!("S08_OFFLINE_ORIGINAL_ONWARD_DIAGNOSTIC {diagnostic}");
-        Ok(())
+        need(
+            projection_complete,
+            "S08_OFFLINE_ONWARD_PROJECTION_INCOMPLETE",
+        )
     }
     pub(super) fn role(&self, name: &str) -> Check<PinnedFile> {
         let operational =
@@ -6914,6 +6988,14 @@ impl Run {
         save(&self.root.join(format!("{label}-actor.json")), &report).inspect_err(|_| {
             eprintln!("NAM_OWNER_ACTOR stage=REPORT_SAVE class=PRIVATE_CAPTURE_FAILED");
         })?;
+        if self.swaps_s08_journey() {
+            // Preserve the terminal DATA before refusing an unhealthy Stop.
+            // Process cleanup or an IPC ACK alone cannot establish shutdown.
+            need(
+                report.terminal_error.is_none() && report.unfinished_workers == 0,
+                "S08_ACTOR_STOP_UNHEALTHY",
+            )?;
+        }
         result
     }
     fn unused_label(&self, base: &str) -> Check<String> {
