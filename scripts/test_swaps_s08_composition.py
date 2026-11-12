@@ -317,6 +317,9 @@ class CompositionTests(unittest.TestCase):
                 self.assertEqual(len(report['validators']), 4)
                 self.assertEqual(report['clock_sha256'], lease['clock_sha256_hex'])
                 self.assertFalse(report['financial_authority'])
+            with mock.patch.object(s, 'persist_c1_record', side_effect=OSError('fixture telemetry unavailable')), mock.patch.object(s.sys, 'stderr') as diagnostic:
+                actor.require_operational_node_activation()
+                self.assertTrue(diagnostic.write.called)
             bad_health = copy.deepcopy(health)
             bad_health['financial']['operational_extension']['effect_lease']['predecessor_clock_sha256'] = '00'*32
             actor.api.return_value = bad_health

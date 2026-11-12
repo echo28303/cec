@@ -8180,10 +8180,17 @@ class Journey(native.Journey):
                  and type(row['remaining_handovers']) is int and 0<=row['remaining_handovers']<=14
                  and 0<=row['reserved_journal_bytes']<=row['max_journal_bytes'] for row in capacity),
                  'S08_TRANSFER_CURRENT_NATIVE_CAPACITY')
-            persist_c1_record(operational_capacity_path(),dict(
+            report=dict(
                 schema='cec-swaps-s08-original-transfer-native-capacity-v1',clock_sha256=sha(ROOT/OPERATIONAL_CLOCK),
                 maximum_handovers=14,maximum_native_height=6144,monitor_maximum_height=6143,validators=capacity,
-                scope='CURRENT_WRITER_STATUS_BEFORE_PROVIDERS_AND_ORIGINAL_COMMAND',financial_authority=False))
+                scope='CURRENT_WRITER_STATUS_BEFORE_PROVIDERS_AND_ORIGINAL_COMMAND',financial_authority=False)
+            try:
+                persist_c1_record(operational_capacity_path(),report)
+            except Exception as error:
+                # The current capacity checks above remain mandatory. This
+                # diagnostic projection grants no authority and must not stop
+                # an otherwise valid original financial operation.
+                print(json.dumps(dict(event='S08_CAPACITY_RECORD_FAILED',error=str(error))),file=sys.stderr,flush=True)
 
     def execute_operational(self,retry_probe=False,retry_sdk=False,resume_transfer_startup=False,store_correction=False,timing_retry=False):
         need(getattr(self,'operational_extension',None) is not None
