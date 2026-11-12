@@ -202,28 +202,83 @@ fn accrue_inner(
         rate_carry,
     })
 }
+/// Effective or prospectively committed exact fixed-point pricing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CommissionTerms {
+    pub current: u32,
+    pub maximum: u32,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CommissionChange {
+    pub request: Id,
+    pub accepted_height: u64,
+    pub snapshot_height: u64,
+    pub effective_height: u64,
+    pub terms: CommissionTerms,
+}
 impl State {
+    /// Bound to stable identity and immutable original ownership, never today's
+    /// consensus key. Historical rewards query their own block coordinate.
+    pub fn commission_terms_at(&self, pool: Id, height: u64) -> Result<CommissionTerms> {
+        let row = self.live.get(&pool).ok_or(Reject::Context)?;
+        if height < row.registered_height {
+            return Err(Reject::Context);
+        }
+        let mut terms = CommissionTerms {
+            current: row.origin.commission,
+            maximum: row.origin.maximum_commission,
+        };
+        for change in self.commission_changes(pool)? {
+            if change.effective_height <= height {
+                terms = change.terms;
+            }
+        }
+        Ok(terms)
+    }
+    pub fn commission_rate_at(&self, pool: Id, height: u64) -> Result<u32> {
+        Ok(self.commission_terms_at(pool, height)?.current)
+    }
     pub fn commission_rate(&self, pool: Id) -> Result<u32> {
-        Ok(self
-            .genesis
-            .partition()
-            .pools()
-            .iter()
-            .find(|p| p.registration.pool == pool)
-            .ok_or(Reject::Authorization)?
-            .registration
-            .commission)
+        self.commission_rate_at(pool, self.height)
+    }
+    fn commission_changes(&self, pool: Id) -> Result<Vec<CommissionChange>> {
+        let mut changes = Vec::new();
+        for (id, receipt) in &self.controls {
+            let request = receipt.request()?;
+            if request.pool != pool {
+                continue;
+            }
+            if let cec_nam::dpos::admin::ControlAction::Commission { current, maximum } =
+                request.action
+            {
+                let snapshot = self.routine_snapshot_including(receipt.accepted_height)?;
+                changes.push(CommissionChange {
+                    request: *id,
+                    accepted_height: receipt.accepted_height,
+                    snapshot_height: snapshot,
+                    effective_height: snapshot.checked_add(2).ok_or(Reject::Bounds)?,
+                    terms: CommissionTerms { current, maximum },
+                });
+            }
+        }
+        changes.sort_by_key(|c| (c.accepted_height, c.request));
+        Ok(changes)
+    }
+    /// Accepted pending commitment is distinct from E's effective pricing.
+    pub fn pending_commission(&self, pool: Id) -> Result<Option<CommissionChange>> {
+        self.registration(pool)?;
+        let mut pending = self
+            .commission_changes(pool)?
+            .into_iter()
+            .filter(|c| c.effective_height > self.height);
+        let result = pending.next();
+        if pending.next().is_some() {
+            return Err(Reject::State);
+        }
+        Ok(result)
     }
     pub fn financial_owner(&self, pool: Id) -> Result<FieldBytes> {
-        Ok(self
-            .genesis
-            .partition()
-            .pools()
-            .iter()
-            .find(|p| p.registration.pool == pool)
-            .ok_or(Reject::Authorization)?
-            .registration
-            .financial_owner)
+        Ok(self.registration(pool)?.financial_owner)
     }
     pub fn commission_credits(&self, pool: Id) -> Result<&BTreeMap<Id, CommissionCredit>> {
         Ok(&self.account(pool)?.commission.credits)

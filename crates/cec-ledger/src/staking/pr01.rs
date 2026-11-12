@@ -107,7 +107,7 @@ pub(super) fn candidate(
     // nor a block identity. All finalized candidates and other profiles still
     // require their retained block context.
     if !state.blocks.contains_key(&height)
-        && !(state.config.operational_entry()
+        && !(state.config.operational_native()
             && state.in_progress.is_some()
             && state.height == height
             && entry_ids.is_empty()
@@ -253,7 +253,7 @@ pub(super) fn candidate(
     let mut powers = registry::select_all_with_operator_assets(
         &projected_accounts,
         &current.iter().map(|p| p.pool).collect(),
-        &state.genesis,
+        &state.live,
         &net_operator,
         state.security_transition_at(height),
     )?;

@@ -242,3 +242,7 @@ impl Retire {
         Ok(CheckedRetire(self.clone()))
     }
 }
+
+#[path = "admin_control.rs"]
+mod control;
+pub use control::{CheckedControl, ControlAction, ControlRequest, MAX_CONTROL_BYTES};

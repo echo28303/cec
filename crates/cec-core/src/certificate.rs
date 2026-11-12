@@ -184,6 +184,8 @@ impl Roster {
     pub fn quorum(&self) -> usize {
         self.q
     }
+    /// Count hint inherited from the vector length, not a weighted fault bound.
+    /// Weighted safety always requires `has_quorum` on the exact historical powers.
     pub fn faults(&self) -> usize {
         self.f
     }
@@ -580,6 +582,7 @@ impl<'a> Receipt<'a> {
                     candidate.body.kind,
                     cec_nam::operation::Kind::Transfer
                         | cec_nam::operation::Kind::DposClaim { .. }
+                        | cec_nam::operation::Kind::DposAdmin { .. }
                         | cec_nam::operation::Kind::Swap { .. }
                         | cec_nam::operation::Kind::Register { .. }
                         | cec_nam::operation::Kind::Mint { .. }
@@ -630,6 +633,7 @@ impl<'a> Receipt<'a> {
                 candidate.body.kind,
                 cec_nam::operation::Kind::Transfer
                     | cec_nam::operation::Kind::DposClaim { .. }
+                    | cec_nam::operation::Kind::DposAdmin { .. }
                     | cec_nam::operation::Kind::Swap { .. }
                     | cec_nam::operation::Kind::Register { .. }
                     | cec_nam::operation::Kind::Mint { .. }

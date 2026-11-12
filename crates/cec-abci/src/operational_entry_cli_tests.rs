@@ -407,4 +407,39 @@ mod candidate {
         assert!(!data.root.join("missing-identity").exists());
         assert!(!data.root.join("missing-writer").exists());
     }
+    #[test]
+    fn b03_mode_and_financial_admission_are_exact_and_closed() {
+        let data = Data::new();
+        let mut args = data.args();
+        args[0] = "--dpos-authority-continuity".into();
+        args.extend([
+            "--financial-admission".into(),
+            data.root.join("public-admission.bin").display().to_string(),
+        ]);
+        let mode = NodeOptions::parse(args.clone().into_iter()).unwrap();
+        assert!(mode.dpos_authority_continuity && mode.operational_native());
+        assert!(!mode.dpos_native_lifecycle && !mode.dpos_operational_entry);
+        let mut create = args.clone();
+        create.push("--create".into());
+        assert!(NodeOptions::parse(create.into_iter()).is_ok());
+        for other in ["--dpos-native-lifecycle", "--dpos-operational-entry"] {
+            let mut crossed = args.clone();
+            crossed.push(other.into());
+            assert!(NodeOptions::parse(crossed.into_iter()).is_err());
+            let mut old = args.clone();
+            old[0] = other.into();
+            assert!(NodeOptions::parse(old.into_iter()).is_err());
+        }
+        for unsupported in [
+            "--replace-admin-root",
+            "--recover-admin",
+            "--reset-signing-history",
+        ] {
+            let mut invalid = args.clone();
+            invalid.push(unsupported.into());
+            assert!(NodeOptions::parse(invalid.into_iter()).is_err());
+        }
+        assert!(!data.root.join("missing-identity").exists());
+        assert!(!data.root.join("missing-writer").exists());
+    }
 }

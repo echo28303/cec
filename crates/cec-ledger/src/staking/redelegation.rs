@@ -605,7 +605,7 @@ pub(super) fn projection(
     out.powers = registry::select_all(
         &out.accounts,
         &current.iter().map(|p| p.pool).collect(),
-        &state.genesis,
+        &state.live,
     )?;
     state.exclude_tombstones(&mut out.powers, height);
     if !out.powers.is_empty() || !state.security_transition_at(height) {

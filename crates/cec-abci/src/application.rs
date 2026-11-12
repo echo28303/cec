@@ -405,6 +405,30 @@ impl CecApplication {
         }
         Self::new_dpos_native(writer, genesis, engine_genesis, engine_rpc)
     }
+    /// B01 is a separate closed capability; old operational-entry profiles
+    /// keep their single rotation meaning.
+    pub fn new_dpos_native_lifecycle(
+        writer: Arc<DurableWriter>,
+        genesis: Arc<ApplicationGenesis>,
+        engine_genesis: &Path,
+        engine_rpc: &str,
+    ) -> Result<Self, cec_store::StoreError> {
+        if !genesis.ledger().descriptor().dpos_native_lifecycle() {
+            return Err(cec_store::StoreError::Configuration);
+        }
+        Self::new_dpos_native(writer, genesis, engine_genesis, engine_rpc)
+    }
+    pub fn new_dpos_authority_continuity(
+        writer: Arc<DurableWriter>,
+        genesis: Arc<ApplicationGenesis>,
+        engine_genesis: &Path,
+        engine_rpc: &str,
+    ) -> Result<Self, cec_store::StoreError> {
+        if !genesis.ledger().descriptor().dpos_authority_continuity() {
+            return Err(cec_store::StoreError::Configuration);
+        }
+        Self::new_dpos_native(writer, genesis, engine_genesis, engine_rpc)
+    }
     fn new_dpos_native(
         writer: Arc<DurableWriter>,
         genesis: Arc<ApplicationGenesis>,
@@ -488,11 +512,16 @@ impl CecApplication {
     ) -> Result<Self, cec_store::StoreError> {
         let s07_evidence_only =
             cfg!(test) && s07_evidence_only && genesis.ledger().descriptor().dpos_s07_core();
-        let operational_projection = if genesis.ledger().descriptor().dpos_operational_entry() {
+        let operational_projection = if genesis.ledger().descriptor().dpos_operational_native() {
             let source = native_source
                 .as_ref()
                 .filter(|source| {
-                    source.helper.operational_entry()
+                    ((source.helper.operational_entry()
+                        && genesis.ledger().descriptor().dpos_operational_entry())
+                        || (source.helper.native_lifecycle()
+                            && genesis.ledger().descriptor().dpos_native_lifecycle())
+                        || (source.helper.authority_continuity()
+                            && genesis.ledger().descriptor().dpos_authority_continuity()))
                         && genesis.ledger().evidence_rpc_matches(&source.rpc)
                         && !genesis.ledger().descriptor().network_admission_allowed()
                 })
@@ -613,10 +642,20 @@ impl CecApplication {
     }
 
     /// Keep the historical component profiles closed and admit only the
-    /// canonical framed rotation type on the separately selected P6 profile.
+    /// canonical controls of the independently selected closed capability.
     fn allows_native_entries(&self, ledger: &Ledger, txs: &[prost::bytes::Bytes]) -> bool {
         if self.operational_projection.is_some() {
-            return txs.len() <= 1 && txs.iter().all(|tx| operational_entry::framed_rotation(tx));
+            if ledger.descriptor().dpos_authority_continuity() {
+                return txs.len() <= ledger.descriptor().limits().max_checkpoint_transactions
+                    && txs
+                        .iter()
+                        .all(|tx| operational_entry::framed_continuity(tx));
+            }
+            let lifecycle = ledger.descriptor().dpos_native_lifecycle();
+            return txs.len() <= if lifecycle { 2 } else { 1 }
+                && txs
+                    .iter()
+                    .all(|tx| operational_entry::framed_control(tx, lifecycle));
         }
         txs.is_empty()
             || (!ledger.descriptor().dpos_reward_only() && !ledger.descriptor().dpos_s07_core())
@@ -629,9 +668,10 @@ impl CecApplication {
     ) -> bool {
         self.operational_projection.is_some()
             && !misbehavior.is_empty()
-            && ledger
-                .staking()
-                .is_none_or(|state| state.rotation_receipt().is_none())
+            && (ledger.descriptor().dpos_native_lifecycle()
+                || ledger
+                    .staking()
+                    .is_none_or(|state| state.rotation_receipt().is_none()))
     }
 
     fn snapshot(&self) -> Ledger {
@@ -684,6 +724,36 @@ impl Application for CecApplication {
             };
         }
         crate::callback_metrics::state_recheck();
+        if snapshot.descriptor().dpos_native_lifecycle()
+            || snapshot.descriptor().dpos_authority_continuity()
+        {
+            let Some(height) = snapshot.height().checked_add(1) else {
+                return ResponseCheckTx {
+                    code: 1,
+                    ..Default::default()
+                };
+            };
+            let context = BlockContext {
+                height,
+                engine_hash: None,
+                time: snapshot
+                    .block_context()
+                    .time
+                    .or_else(|| self.genesis.initial_time()),
+            };
+            let result = snapshot.validate_operational_native_controls(
+                &self.crypto,
+                context,
+                &[request.tx.to_vec()],
+            );
+            if let Err(error) = &result {
+                reject_or_stop(error);
+            }
+            return ResponseCheckTx {
+                code: u32::from(result.is_err()),
+                ..Default::default()
+            };
+        }
         // Mempool admission uses the last authenticated committed timestamp.
         // Proposal/finalize independently re-evaluate at their own exact time.
         let result = snapshot.validate_checkpoint_entry_with_context(
@@ -744,27 +814,57 @@ impl Application for CecApplication {
             if self.rotation_conflicts_with_proposed_evidence(&snapshot, &request.misbehavior) {
                 return ResponsePrepareProposal::default();
             }
-            // One bounded admin action. If a valid signature no longer has
-            // state eligibility, propose empty instead of aborting consensus.
+            // Fold the bounded prefix in canonical order. Invalid candidates
+            // remain advisory refusals; finalization independently checks it.
+            let lifecycle = snapshot.descriptor().dpos_native_lifecycle();
+            let continuity = snapshot.descriptor().dpos_authority_continuity();
+            let mut selected: Vec<prost::bytes::Bytes> = Vec::new();
+            let mut bytes = 0u128;
             for tx in request
                 .txs
                 .into_iter()
                 .take(limits.max_checkpoint_transactions.saturating_mul(4))
             {
-                if limits.max_checkpoint_transactions == 0
+                if selected.len()
+                    >= if continuity {
+                        limits.max_checkpoint_transactions
+                    } else if lifecycle {
+                        2
+                    } else {
+                        1
+                    }
+                {
+                    break;
+                }
+                let Some(size) = native_transaction_size(tx.len()) else {
+                    continue;
+                };
+                if selected.len() >= limits.max_checkpoint_transactions
                     || tx.len() > limits.max_checkpoint_bytes
-                    || !operational_entry::framed_rotation(&tx)
-                    || native_transaction_size(tx.len())
-                        .is_none_or(|size| size as u128 > request.max_tx_bytes as u128)
+                    || !(if continuity {
+                        operational_entry::framed_continuity(&tx)
+                    } else {
+                        operational_entry::framed_control(&tx, lifecycle)
+                    })
+                    || bytes + size as u128 > request.max_tx_bytes as u128
                 {
                     continue;
                 }
-                match snapshot.validate_operational_entry_rotation(&self.crypto, context, &tx) {
-                    Ok(()) => return ResponsePrepareProposal { txs: vec![tx] },
+                let mut entries = selected
+                    .iter()
+                    .map(|entry| entry.to_vec())
+                    .collect::<Vec<_>>();
+                entries.push(tx.to_vec());
+                match snapshot.validate_operational_native_controls(&self.crypto, context, &entries)
+                {
+                    Ok(()) => {
+                        selected.push(tx);
+                        bytes += size as u128;
+                    }
                     Err(error) => reject_or_stop(&error),
                 }
             }
-            return ResponsePrepareProposal::default();
+            return ResponsePrepareProposal { txs: selected };
         }
         let crypto = self.crypto.clone();
         let mut offered =
@@ -999,10 +1099,11 @@ impl Application for CecApplication {
                     };
                 };
                 if self.operational_projection.is_some() && !request.txs.is_empty() {
-                    let result = snapshot.validate_operational_entry_rotation(
+                    let entries = request.txs.iter().map(|tx| tx.to_vec()).collect::<Vec<_>>();
+                    let result = snapshot.validate_operational_native_controls(
                         &self.crypto,
                         context,
-                        &request.txs[0],
+                        &entries,
                     );
                     if let Err(error) = &result {
                         reject_or_stop(error);

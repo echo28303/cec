@@ -94,7 +94,7 @@ impl State {
         self.serious_events.values().any(|event| {
             event.finalized_height <= height
                 && (event.historical_consensus == consensus
-                    || self.config.rotation_history()
+                    || (self.config.rotation_history() || self.config.authority_continuity())
                         && self.used_consensus_keys().get(&consensus) == Some(&event.validator))
         })
     }

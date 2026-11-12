@@ -37,6 +37,23 @@ impl State {
             .iter()
             .map(|p| (p.registration.consensus, p.registration.pool))
             .collect::<BTreeMap<_, _>>();
+        if self.config.authority_continuity() {
+            for receipt in self.controls.values() {
+                if let Ok(c) = receipt.request() {
+                    match c.action {
+                        cec_nam::dpos::admin::ControlAction::Register { registration, .. } => {
+                            keys.insert(registration.consensus, c.pool);
+                        }
+                        cec_nam::dpos::admin::ControlAction::RotateConsensus {
+                            new_key, ..
+                        } => {
+                            keys.insert(new_key, c.pool);
+                        }
+                        _ => (),
+                    }
+                }
+            }
+        }
         if let Some(r) = &self.rotation {
             keys.insert(r.request.new_key, r.request.pool);
         }
@@ -98,6 +115,8 @@ impl State {
             };
         }
         if self.retirement.is_some()
+            || self.emergency_removal.is_some()
+            || self.removal_after_rotation.is_some()
             || self.current.len() != 4
             || self.pools.len() != 4
             || !self

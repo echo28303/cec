@@ -41,6 +41,8 @@ mod s07_native_tests;
 #[cfg(test)]
 mod s07_terminal_tests;
 
+#[cfg(test)]
+mod b01_native_lifecycle_tests;
 #[cfg(any(
     feature = "local-fault-tests",
     feature = "pndr-local-network-candidate"
@@ -48,3 +50,8 @@ mod s07_terminal_tests;
 pub mod pndr_call_metrics;
 #[cfg(test)]
 mod s08_operational_entry_tests;
+
+#[cfg(test)]
+mod b03_native_tests;
+#[cfg(test)]
+mod b03_proposal_tests;

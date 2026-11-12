@@ -58,7 +58,7 @@ func run(args []string) error {
 	if command == "successor-provision" || command == "rotation-pop" || command == "successor-bind" {
 		return runRotationCustody(command, args[1:])
 	}
-	if command == "genesis-pop" {
+	if command == "genesis-pop" || command == "continuity-pop" {
 		return runGenesisPop(args[1:])
 	}
 	if command != "provision" && command != "bind" && command != "start" {

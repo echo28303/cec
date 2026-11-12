@@ -44,7 +44,7 @@ fn rotate(s: &mut State, pool: Id, op: u32) -> Rotate {
     s.accept_rotation(&c, op).unwrap();
     r
 }
-fn request(s: &State, pool: Id, consensus: Id) -> RemoveAfterRotation {
+pub(super) fn request(s: &State, pool: Id, consensus: Id) -> RemoveAfterRotation {
     let registration = &s
         .genesis
         .partition()

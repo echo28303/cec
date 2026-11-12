@@ -4,12 +4,10 @@ package main
 // exclude this file. It opens no key, private signing journal, node or signer.
 import (
 	"bytes"
-	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"hash"
 	"io"
 	"os"
 	"path/filepath"
@@ -28,16 +26,6 @@ import (
 	"github.com/syndtr/goleveldb/leveldb/opt"
 )
 
-const (
-	nsrCaptureHeight      = 4096
-	nsrCaptureTotal       = int64(1024 * 1024 * 1024)
-	nsrCaptureBlockJSON   = 48 * 1024 * 1024
-	nsrCaptureCommitJSON  = 4 * 1024 * 1024
-	nsrCaptureNativeBlock = 32 * 1024 * 1024
-	nsrCaptureDBFiles     = 128
-	nsrCaptureDBFileBytes = 256 * 1024 * 1024
-)
-
 type nsrCaptureJob struct {
 	Schema              string `json:"schema"`
 	Run                 string `json:"run"`
@@ -49,24 +37,6 @@ type nsrCaptureJob struct {
 	OutputDirectory     string `json:"output_directory"`
 }
 
-func newNSRCaptureHash() hash.Hash { return sha256.New() }
-
-type nsrCaptureFile struct {
-	SHA256  string `json:"sha256"`
-	Bytes   int64  `json:"bytes"`
-	Mode    uint32 `json:"mode"`
-	UID     uint32 `json:"uid"`
-	Device  uint64 `json:"device"`
-	Inode   uint64 `json:"inode"`
-	MTimeNS int64  `json:"mtime_ns"`
-	CTimeNS int64  `json:"ctime_ns"`
-	Links   uint64 `json:"links"`
-}
-type nsrCapturedFile struct {
-	Path   string `json:"path"`
-	SHA256 string `json:"sha256"`
-	Bytes  int    `json:"bytes"`
-}
 type nsrCapturedOperator struct {
 	OperatorID      string                    `json:"operator_id"`
 	NativeHeight    int64                     `json:"native_height"`
@@ -86,71 +56,6 @@ type nsrCaptureResult struct {
 	OutputBytes                 int64                 `json:"output_bytes"`
 	BlockstoreReadOnlyUnchanged bool                  `json:"blockstore_read_only_unchanged"`
 	Scope                       string                `json:"scope"`
-}
-
-func nsrCaptureFingerprint(directory string, total *int64) (map[string]nsrCaptureFile, error) {
-	if privateDir(directory) != nil {
-		return nil, errors.New("CAPTURE_DB_DIRECTORY")
-	}
-	items, err := os.ReadDir(directory)
-	if err != nil || len(items) == 0 || len(items) > nsrCaptureDBFiles {
-		return nil, errors.New("CAPTURE_DB_FILE_COUNT")
-	}
-	files := make(map[string]nsrCaptureFile, len(items)+1)
-	dirStat, err := os.Lstat(directory)
-	if err != nil {
-		return nil, errors.New("CAPTURE_DB_DIRECTORY_STAT")
-	}
-	dirNative, ok := dirStat.Sys().(*syscall.Stat_t)
-	if !ok {
-		return nil, errors.New("CAPTURE_DB_DIRECTORY_STAT")
-	}
-	files["."] = nsrCaptureFile{SHA256: sha(nil), Mode: uint32(dirStat.Mode()), UID: dirNative.Uid, Device: uint64(dirNative.Dev), Inode: dirNative.Ino, MTimeNS: dirStat.ModTime().UnixNano(), CTimeNS: dirNative.Ctim.Sec*1_000_000_000 + dirNative.Ctim.Nsec, Links: uint64(dirNative.Nlink)}
-	for _, item := range items {
-		path := filepath.Join(directory, item.Name())
-		f, e := openRegular(path, syscall.O_RDONLY, false, nsrCaptureDBFileBytes)
-		if e != nil {
-			return nil, errors.New("CAPTURE_DB_FILE_METADATA")
-		}
-		before, e := f.Stat()
-		if e != nil {
-			f.Close()
-			return nil, errors.New("CAPTURE_DB_FILE_STAT")
-		}
-		beforeNative, ok := before.Sys().(*syscall.Stat_t)
-		if !ok {
-			f.Close()
-			return nil, errors.New("CAPTURE_DB_FILE_STAT")
-		}
-		if before.Size() > nsrCaptureTotal-*total {
-			f.Close()
-			return nil, errors.New("CAPTURE_DB_AGGREGATE_BOUND")
-		}
-		// Read in bounded chunks, avoiding retention of private/raw DB content.
-		h := newNSRCaptureHash()
-		n, readErr := io.Copy(h, io.LimitReader(f, before.Size()+1))
-		after, statErr := f.Stat()
-		closeErr := f.Close()
-		named, nameErr := os.Lstat(path)
-		if readErr != nil || statErr != nil || closeErr != nil || nameErr != nil || n != before.Size() ||
-			!os.SameFile(before, after) || !os.SameFile(after, named) ||
-			after.Size() != before.Size() || after.Mode() != before.Mode() || !after.ModTime().Equal(before.ModTime()) || named.Mode()&os.ModeSymlink != 0 {
-			return nil, errors.New("CAPTURE_DB_CHANGED_DURING_READ")
-		}
-		st, ok := after.Sys().(*syscall.Stat_t)
-		namedNative, namedOK := named.Sys().(*syscall.Stat_t)
-		if !ok || !namedOK || st.Uid != uint32(os.Geteuid()) || st.Nlink != 1 || st.Uid != beforeNative.Uid || st.Nlink != beforeNative.Nlink || st.Ctim != beforeNative.Ctim ||
-			namedNative.Uid != st.Uid || namedNative.Nlink != st.Nlink || namedNative.Ctim != st.Ctim || named.Size() != after.Size() || named.Mode() != after.Mode() || !named.ModTime().Equal(after.ModTime()) {
-			return nil, errors.New("CAPTURE_DB_FILE_OWNER")
-		}
-		*total += n
-		files[item.Name()] = nsrCaptureFile{hex.EncodeToString(h.Sum(nil)), n, uint32(after.Mode()), st.Uid, uint64(st.Dev), st.Ino, after.ModTime().UnixNano(), st.Ctim.Sec*1_000_000_000 + st.Ctim.Nsec, uint64(st.Nlink)}
-	}
-	lock, ok := files["LOCK"]
-	if !ok || lock.Bytes != 0 {
-		return nil, errors.New("CAPTURE_EXISTING_LOCK_REQUIRED")
-	}
-	return files, nil
 }
 
 type nsrCaptureStore struct {
@@ -243,76 +148,6 @@ func nsrCaptureCommonHead(stores []*nsrCaptureStore, minimum int64) (int64, erro
 
 // Exactly pinned rpc/core/blocks.go semantics: latest uses seen commit and
 // canonical=false; earlier heights use the subsequent block's canonical commit.
-func nsrCapturePair(bs *store.BlockStore, height int64, chain string, maxData int64) (blockJSON, commitJSON []byte, err error) {
-	defer func() {
-		if recover() != nil {
-			blockJSON = nil
-			commitJSON = nil
-			err = errors.New("CAPTURE_NATIVE_BLOCK_OR_COMMIT_DECODE")
-		}
-	}()
-	if height < 1 || height > bs.Height() || height > nsrCaptureHeight {
-		return nil, nil, errors.New("CAPTURE_HEIGHT_BOUND")
-	}
-	meta := bs.LoadBlockMeta(height)
-	if meta == nil || meta.ValidateBasic() != nil || meta.BlockSize < 1 || meta.BlockSize > nsrCaptureNativeBlock ||
-		meta.Header.Height != height || meta.Header.ChainID != chain || meta.BlockID.PartSetHeader.Total < 1 ||
-		uint64(meta.BlockID.PartSetHeader.Total) > uint64(nsrCaptureNativeBlock/types.BlockPartSizeBytes) {
-		return nil, nil, errors.New("CAPTURE_BLOCK_META_MISSING_OR_BOUND_OR_BINDING")
-	}
-	block := bs.LoadBlock(height)
-	if block == nil || meta == nil || block.ValidateBasic() != nil || block.Height != height || block.ChainID != chain ||
-		block.Size() > nsrCaptureNativeBlock || block.Size() != meta.BlockSize || len(block.Txs) != meta.NumTxs || block.Data.Txs.Validate(maxData) != nil || !bytes.Equal(block.Hash(), meta.BlockID.Hash) || !bytes.Equal(block.Hash(), meta.Header.Hash()) {
-		return nil, nil, errors.New("CAPTURE_BLOCK_MISSING_OR_BOUND_OR_BINDING")
-	}
-	canonical := height < bs.Height()
-	var commit *types.Commit
-	if canonical {
-		commit = bs.LoadBlockCommit(height)
-	} else {
-		commit = bs.LoadSeenCommit(height)
-	}
-	if commit == nil || commit.ValidateBasic() != nil || commit.Height != height || !commit.BlockID.Equals(meta.BlockID) {
-		return nil, nil, errors.New("CAPTURE_COMMIT_MISSING_OR_BINDING")
-	}
-	blockJSON, err = nsrCaptureRPC(coretypes.ResultBlock{BlockID: meta.BlockID, Block: block}, nsrCaptureBlockJSON)
-	if err != nil {
-		return nil, nil, err
-	}
-	commitJSON, err = nsrCaptureRPC(coretypes.NewResultCommit(&meta.Header, commit, canonical), nsrCaptureCommitJSON)
-	return
-}
-
-func nsrCaptureRPC(value interface{}, limit int) ([]byte, error) {
-	result, e := cmtjson.Marshal(value)
-	if e != nil {
-		return nil, errors.New("CAPTURE_RPC_ENCODING")
-	}
-	raw, e := json.Marshal(map[string]interface{}{"jsonrpc": "2.0", "id": -1, "result": json.RawMessage(result)})
-	if e != nil || len(raw)+1 > limit {
-		return nil, errors.New("CAPTURE_RPC_BYTE_BOUND")
-	}
-	return append(raw, '\n'), nil
-}
-
-func nsrCaptureWrite(directory, name string, raw []byte, total *int64) (nsrCapturedFile, error) {
-	if int64(len(raw)) > nsrCaptureTotal-*total {
-		return nsrCapturedFile{}, errors.New("CAPTURE_HISTORY_AGGREGATE_BOUND")
-	}
-	f, err := createPrivate(filepath.Join(directory, name))
-	if err != nil {
-		return nsrCapturedFile{}, errors.New("CAPTURE_OUTPUT_EXISTS_OR_INVALID")
-	}
-	n, e := f.Write(raw)
-	syncErr := f.Sync()
-	closeErr := f.Close()
-	if e != nil || n != len(raw) || syncErr != nil || closeErr != nil {
-		return nsrCapturedFile{}, errors.New("CAPTURE_OUTPUT_WRITE")
-	}
-	*total += int64(n)
-	return nsrCapturedFile{Path: filepath.Join(filepath.Base(directory), name), SHA256: sha(raw), Bytes: n}, nil
-}
-
 func nsrCapture(job nsrCaptureJob) (result *nsrCaptureResult, err error) {
 	if job.Schema != "cec-nsr-stopped-history-job-v1" || !lowerHex(job.RunID, 16) || !lowerHex(job.ManifestSHA256, 32) ||
 		!lowerHex(job.CaptureBinarySHA256, 32) || !lowerHex(job.EngineGenesisSHA256, 32) || job.MinimumHead < 1 || job.MinimumHead > nsrCaptureHeight || privateDir(job.Run) != nil {

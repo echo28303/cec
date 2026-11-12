@@ -1382,13 +1382,21 @@ impl State {
     pub(super) fn monetary_limits(&self) -> Result<monetary::Limits> {
         // A removal must not shrink the retained book's immutable decode limits.
         // The original selected population bounds every lifetime reward row.
-        let selected = self
-            .genesis
-            .partition()
-            .pools()
-            .iter()
-            .filter(|pool| pool.selected)
-            .count();
+        let selected = if self.config.live_registry() {
+            32
+        } else {
+            self.genesis
+                .partition()
+                .pools()
+                .iter()
+                .filter(|pool| pool.selected)
+                .count()
+        };
+        let pool_bound = if self.config.live_registry() {
+            MAX_LIVE_POOLS
+        } else {
+            self.pools.len()
+        };
         let accruals = (self.max_native_height() as usize)
             .checked_mul(selected)
             .ok_or(Reject::Bounds)?;
@@ -1397,10 +1405,10 @@ impl State {
             .and_then(|n| n.checked_add(self.genesis.partition().entitlements().len()))
             .ok_or(Reject::Bounds)?;
         Ok(monetary::Limits {
-            pools: self.pools.len(),
+            pools: pool_bound,
             origins,
             branches: MAX_STATE_BYTES / 162,
-            events: self.pools.len(),
+            events: pool_bound,
             liabilities: MAX_STATE_BYTES / 92,
         })
     }

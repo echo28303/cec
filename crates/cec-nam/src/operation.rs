@@ -46,6 +46,10 @@ pub enum Kind {
     DposClaim {
         statement: Vec<u8>,
     },
+    /// Live staking administration, distinct from token issuer controls.
+    DposAdmin {
+        statement: Vec<u8>,
+    },
     FeeContribution {
         target: Id,
         exclusion: Id,
@@ -89,12 +93,17 @@ impl Kind {
             Self::Rotate { .. } => 6,
             Self::NativeReward { .. } => 7,
             Self::DposClaim { .. } => 8,
+            Self::DposAdmin { .. } => 10,
         }
     }
     pub fn needs_signature(&self) -> bool {
         matches!(
             self,
-            Self::Register { .. } | Self::Mint { .. } | Self::Burn { .. } | Self::Rotate { .. }
+            Self::Register { .. }
+                | Self::Mint { .. }
+                | Self::Burn { .. }
+                | Self::Rotate { .. }
+                | Self::DposAdmin { .. }
         )
     }
 }
@@ -112,7 +121,10 @@ pub struct Body {
 impl Body {
     /// The sole current grammar: fee-free controls have no fictitious note proof.
     pub fn needs_proof(&self) -> bool {
-        !matches!(self.kind, Kind::Register { .. } | Kind::Rotate { .. }) || self.fee != 0
+        !matches!(
+            self.kind,
+            Kind::Register { .. } | Kind::Rotate { .. } | Kind::DposAdmin { .. }
+        ) || self.fee != 0
     }
     pub fn validate(&self) -> Result<()> {
         if self.nullifiers.len() > MAX_INPUTS || self.outputs.len() > MAX_OUTPUTS {
@@ -139,6 +151,13 @@ impl Body {
             return Err(Reject::Shape);
         }
         match &self.kind {
+            Kind::DposAdmin { statement } => {
+                let control = crate::dpos::admin::ControlRequest::decode(statement)?;
+                if control.nam_context != self.context.identity() {
+                    return Err(Reject::Context);
+                }
+                self.control_shape()?;
+            }
             Kind::Swap { statement } => {
                 let s = crate::swap::Statement::decode(statement)?;
                 s.check_body(self)?;
@@ -305,9 +324,9 @@ impl Body {
         out.extend(self.fee.to_le_bytes());
         match &self.kind {
             Kind::Transfer => {}
-            Kind::DposClaim { statement } | Kind::Swap { statement } => {
-                put_bytes(&mut out, statement)?
-            }
+            Kind::DposClaim { statement }
+            | Kind::Swap { statement }
+            | Kind::DposAdmin { statement } => put_bytes(&mut out, statement)?,
             Kind::FeeContribution { target, exclusion } => {
                 out.extend(target);
                 out.extend(exclusion);
@@ -367,7 +386,7 @@ impl Body {
             return Err(Reject::Encoding);
         }
         let tag = r.byte()?;
-        if !(1..=9).contains(&tag) {
+        if !(1..=10).contains(&tag) {
             return Err(Reject::Encoding);
         }
         let context = Context::read(r)?;
@@ -426,6 +445,9 @@ impl Body {
             },
             9 => Kind::Swap {
                 statement: r.bytes(crate::swap::MAX_STATEMENT)?,
+            },
+            10 => Kind::DposAdmin {
+                statement: r.bytes(crate::dpos::admin::MAX_CONTROL_BYTES)?,
             },
             _ => unreachable!(),
         };

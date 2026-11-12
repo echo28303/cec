@@ -6,9 +6,15 @@ mod emergency_removal;
 mod entry;
 mod evidence;
 mod horizon;
+mod live;
+#[cfg(test)]
+mod live_commission_tests;
+#[cfg(test)]
+mod live_tests;
 mod monetary;
 mod monetary_capacity;
 mod monetary_state;
+mod native_lifecycle;
 mod participation;
 mod pr01;
 mod redelegation;
@@ -39,14 +45,20 @@ pub use evidence::{
     FinalizedEvidenceVerdict, MAX_EVIDENCE_OFFENDERS, SeriousAssessment, SeriousEventReference,
     s07_profile,
 };
+pub use live::{
+    ControlReceipt, LiveCandidate, MAX_CONTROLS, MAX_LIVE_POOLS, authority_continuity_profile,
+    live_registry_profile,
+};
 pub use monetary_state::MonetaryAssessment;
+pub use native_lifecycle::native_lifecycle_profile;
 pub use participation::{ParticipationSlot, ParticipationWindow};
 pub use redelegation::{MoveActivation, MoveQuote, MoveRefusal, MoveResult};
 pub use registry::{AuthoritySnapshot, Power};
 pub use reserve::{ReserveResult, reserve_core_profile};
 pub use retirement::{RetirementReceipt, pr01_h_profile, s08_profile};
 pub use rewards::{
-    CommissionCredit, CommissionKind, commission_core_profile, financial_handover_core_profile,
+    CommissionChange, CommissionCredit, CommissionKind, CommissionTerms, commission_core_profile,
+    financial_handover_core_profile,
 };
 pub use rotation::{
     OPERATIONAL_ENTRY_BLOCK_INTERVAL_MS, RotationReceipt, operational_entry_profile,
@@ -81,29 +93,43 @@ pub struct Config {
 }
 impl Config {
     /// Explicit finite allowlist; never infer economics from committee size.
+    pub fn live_registry(self) -> bool {
+        self.local_profile == live_registry_profile() || self.authority_continuity()
+    }
+    pub fn authority_continuity(self) -> bool {
+        self.local_profile == authority_continuity_profile()
+    }
     pub fn pr01_h(self) -> bool {
-        pr01_h_profile(self.local_profile)
+        self.live_registry() || pr01_h_profile(self.local_profile)
     }
     pub fn emergency_removal(self) -> bool {
-        self.local_profile == emergency_removal_profile()
+        self.local_profile == emergency_removal_profile() || self.native_lifecycle()
     }
     pub fn rotation(self) -> bool {
         self.local_profile == rotation_profile()
     }
     pub fn rotation_removal(self) -> bool {
-        self.local_profile == rotation_removal_profile()
+        self.local_profile == rotation_removal_profile() || self.native_lifecycle()
     }
     pub fn operational_entry(self) -> bool {
         self.local_profile == operational_entry_profile()
     }
+    pub fn native_lifecycle(self) -> bool {
+        self.local_profile == native_lifecycle_profile()
+    }
+    pub fn operational_native(self) -> bool {
+        self.operational_entry() || self.native_lifecycle() || self.authority_continuity()
+    }
     pub fn rotation_history(self) -> bool {
-        self.rotation() || self.rotation_removal() || self.operational_entry()
+        self.rotation()
+            || self.rotation_removal()
+            || (self.operational_native() && !self.authority_continuity())
     }
     pub(crate) fn removal_history(self) -> bool {
         self.emergency_removal() || self.rotation_removal()
     }
     pub fn retirement(self) -> bool {
-        self.local_profile == s08_profile()
+        self.local_profile == s08_profile() || self.native_lifecycle()
     }
     /// Epoch cadence is authenticated by the selected local profile identity.
     /// Selected fast profiles use five blocks; others retain 240 blocks.
@@ -140,7 +166,8 @@ impl Config {
             || self.local_profile == cec_core::pndr_s28_capacity::NamS10Local::identity()
     }
     pub fn native_financial(self) -> bool {
-        self.local_profile == cec_core::pndr_s28_capacity::SwapsS08Local::identity()
+        self.authority_continuity()
+            || self.local_profile == cec_core::pndr_s28_capacity::SwapsS08Local::identity()
             || self.local_profile == cec_core::pndr_s28_capacity::SwapsS07Local::identity()
             || self.local_profile == cec_core::pndr_s28_capacity::SwapsS06Local::identity()
             || self.local_profile == cec_core::pndr_s28_capacity::SwapsS05Local::identity()
@@ -225,6 +252,8 @@ pub struct State {
     operational_extension: Option<cec_core::pndr_swaps_s08_extension::VerifiedOperationalExtension>,
     binding: Id,
     pools: BTreeMap<Id, PoolAccount>,
+    live: BTreeMap<Id, LiveCandidate>,
+    controls: BTreeMap<Id, ControlReceipt>,
     commitments: Vec<FieldBytes>,
     spent: BTreeSet<Id>,
     consumed: BTreeSet<Id>,
@@ -347,6 +376,7 @@ impl State {
         let pools = genesis.partition().pools();
         if pools.is_empty()
             || pools.len() > MAX_CLAIMS
+            || (config.live_registry() && pools.len() > MAX_LIVE_POOLS)
             || genesis
                 .partition()
                 .entitlements()
@@ -383,16 +413,18 @@ impl State {
                 &codec::config_bytes(config),
             ],
         );
-        codec::capacity_bytes(
-            pools.len(),
-            genesis.partition().entitlements().len(),
-            if config.reserve_withdrawal() {
-                cec_core::pndr_s28_capacity::DposP3Local::MEMBERS
-            } else {
-                pools.len().min(32)
-            },
-            config.epoch_blocks(),
-        )?;
+        if !config.live_registry() {
+            codec::capacity_bytes(
+                pools.len(),
+                genesis.partition().entitlements().len(),
+                if config.reserve_withdrawal() {
+                    cec_core::pndr_s28_capacity::DposP3Local::MEMBERS
+                } else {
+                    pools.len().min(32)
+                },
+                config.epoch_blocks(),
+            )?;
+        }
         let mut accounts = BTreeMap::new();
         for p in pools {
             let r = &p.registration;
@@ -437,7 +469,16 @@ impl State {
                 },
             );
         }
-        let current = registry::select_all(&accounts, &BTreeSet::new(), genesis)?;
+        let live = pools
+            .iter()
+            .map(|p| {
+                let mut row =
+                    LiveCandidate::from_origin(p.registration.clone(), config.initial_height - 1);
+                row.minimum = row.minimum.max(config.protocol_minimum);
+                (p.registration.pool, row)
+            })
+            .collect();
+        let current = registry::select_all(&accounts, &BTreeSet::new(), &live)?;
         for p in pools {
             if p.selected != current.iter().any(|v| v.pool == p.registration.pool)
                 || (p.selected
@@ -456,6 +497,8 @@ impl State {
             config,
             binding,
             pools: accounts,
+            live,
+            controls: BTreeMap::new(),
             commitments: vec![],
             spent: BTreeSet::new(),
             consumed: BTreeSet::new(),
@@ -505,6 +548,9 @@ impl State {
         self.operational_extension.as_ref()
     }
     pub fn max_native_height(&self) -> u64 {
+        if self.config.live_registry() {
+            return live::LIVE_MAX_HEIGHT;
+        }
         self.operational_extension
             .as_ref()
             .map_or(MAX_BLOCKS as u64, |e| e.max_native_height())
@@ -576,6 +622,7 @@ impl State {
             .and_then(|n| n.checked_add(self.spent.len()))
             .and_then(|n| n.checked_add(self.consumed.len()))
             .and_then(|n| n.checked_add(self.blocks.len()))
+            .and_then(|n| n.checked_add(self.controls.len()))
             .and_then(|n| n.checked_add(self.schedules.len()))
             .and_then(|n| n.checked_add(self.history.len()))
             .and_then(|n| n.checked_add(self.evidence.len()))
@@ -596,7 +643,10 @@ impl State {
             u64::try_from(self.requests.len() + self.entries.len()).map_err(|_| Reject::Bounds)?;
         let records = u64::try_from(records).map_err(|_| Reject::Bounds)?;
         Ok(cec_nam::fees::ResourceUsage {
-            auth_signatures: u64::from(self.retirement.is_some())
+            auth_signatures: self.controls.values().try_fold(0u64, |n, r| {
+                n.checked_add(r.request()?.authorization_signatures())
+                    .ok_or(Reject::Bounds)
+            })? + u64::from(self.retirement.is_some())
                 + 2 * u64::from(self.rotation.is_some())
                 + u64::from(self.removal_after_rotation.is_some()),
             // Fixed checkpoint framing is added by the common caller. These
@@ -828,6 +878,38 @@ impl State {
     }
     fn validate_members(&self, powers: &[Power], height: Option<u64>) -> Result<()> {
         registry::validate(powers)?;
+        if self.config.live_registry() {
+            for power in powers {
+                let row = self.live.get(&power.pool).ok_or(Reject::Context)?;
+                let mut expected = row.origin.consensus;
+                if self.config.authority_continuity() {
+                    if let Some(height) = height {
+                        // Validate the supplied historical vector against signed
+                        // administration, never against that vector itself.
+                        for (_, successor, _, _, effective, _) in
+                            self.consensus_history(power.pool)?
+                        {
+                            if effective <= height {
+                                expected = successor;
+                            }
+                        }
+                    } else {
+                        // A prospective selection uses the accepted key; its
+                        // scheduler owns the later H+2 effective coordinate.
+                        expected = row.consensus;
+                    }
+                }
+                if power.consensus != expected
+                    || height.is_some_and(|h| {
+                        row.registered_height >= self.config.initial_height
+                            && row.registered_height >= h
+                    })
+                {
+                    return Err(Reject::Context);
+                }
+            }
+            return Ok(());
+        }
         let pools = self.genesis.partition().pools();
         if (!self.config.funded_entry()
             && powers.len() != cec_core::pndr_s28_capacity::DposP3Local::MEMBERS)
@@ -886,6 +968,7 @@ impl State {
     }
     fn validate(&self) -> Result<()> {
         self.config.validate()?;
+        self.validate_live_registry()?;
         self.validate_completion_counters()?;
         if self.in_progress.is_none() && !self.halted_no_eligible {
             self.check_completion_horizon(0)?;
@@ -1011,8 +1094,7 @@ impl State {
                 .pools()
                 .iter()
                 .find(|g| g.registration.pool == *id)
-                .ok_or(Reject::State)?
-                .self_bond;
+                .map_or(0, |g| g.self_bond);
             let entered = self.effective_entry_units(*id, Role::SelfBond)?;
             let exited = self.effective_operator_exits(*id)?;
             if initial_operator

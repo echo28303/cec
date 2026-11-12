@@ -156,3 +156,82 @@ impl Drop for Driver {
         let _ = self.child.wait();
     }
 }
+
+/// Test-only loopback transport over the fixture's genuine signed public files.
+/// It never synthesizes a header, validator or signature.
+pub struct PublicRpc {
+    address: std::net::SocketAddr,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+impl PublicRpc {
+    pub fn new(history: std::path::PathBuf) -> Self {
+        use std::{
+            io::Read,
+            net::TcpListener,
+            sync::{
+                Arc,
+                atomic::{AtomicBool, Ordering},
+            },
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let address = listener.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let done = stop.clone();
+        let thread = std::thread::spawn(move || {
+            while !done.load(Ordering::Acquire) {
+                let (mut socket, _) = match listener.accept() {
+                    Ok(pair) => pair,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                        continue;
+                    }
+                    Err(e) => panic!("fixture HTTP accept: {e}"),
+                };
+                socket
+                    .set_read_timeout(Some(Duration::from_secs(2)))
+                    .unwrap();
+                let mut request = [0; 8192];
+                let n = socket.read(&mut request).unwrap();
+                let line = std::str::from_utf8(&request[..n])
+                    .unwrap()
+                    .lines()
+                    .next()
+                    .unwrap();
+                let path = line.split_whitespace().nth(1).unwrap();
+                let (kind, query) = path.trim_start_matches('/').split_once('?').unwrap();
+                assert!(matches!(kind, "block" | "commit" | "validators"));
+                let height: u64 = query
+                    .split('&')
+                    .find_map(|p| p.strip_prefix("height="))
+                    .unwrap()
+                    .parse()
+                    .unwrap();
+                assert!((1..=65).contains(&height));
+                let raw: Value = serde_json::from_slice(
+                    &fs::read(history.join(format!("{kind}-{height}.json"))).unwrap(),
+                )
+                .unwrap();
+                let body =
+                    serde_json::to_vec(&json!({"jsonrpc":"2.0","id":-1,"result":raw})).unwrap();
+                write!(socket,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",body.len()).unwrap();
+                socket.write_all(&body).unwrap();
+            }
+        });
+        Self {
+            address,
+            stop,
+            thread: Some(thread),
+        }
+    }
+    pub fn url(&self) -> String {
+        format!("http://{}", self.address)
+    }
+}
+impl Drop for PublicRpc {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Release);
+        self.thread.take().unwrap().join().unwrap();
+    }
+}

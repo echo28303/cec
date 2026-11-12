@@ -49,6 +49,8 @@ pub(crate) enum Event {
     FinancialInstall(Vec<u8>),
     FinancialAck(Vec<u8>),
     FinancialRelease(Vec<u8>),
+    FinancialObserveCompletion(Vec<u8>),
+    FinancialJoin(Vec<u8>),
     Continue {
         authority: AuthorityTag,
         phase: Phase,
@@ -159,13 +161,17 @@ impl Event {
             | Self::FinancialReport(raw)
             | Self::FinancialInstall(raw)
             | Self::FinancialAck(raw)
-            | Self::FinancialRelease(raw) => {
+            | Self::FinancialRelease(raw)
+            | Self::FinancialObserveCompletion(raw)
+            | Self::FinancialJoin(raw) => {
                 b.push(match self {
                     Self::FinancialSeal(_) => 16,
                     Self::FinancialReport(_) => 17,
                     Self::FinancialInstall(_) => 18,
                     Self::FinancialAck(_) => 19,
                     Self::FinancialRelease(_) => 20,
+                    Self::FinancialObserveCompletion(_) => 29,
+                    Self::FinancialJoin(_) => 28,
                     _ => unreachable!(),
                 });
                 codec::bytes(&mut b, raw)?;
@@ -392,6 +398,8 @@ impl Event {
             18 => Self::FinancialInstall(r.bytes(MAX_RECORD_BYTES)?.to_vec()),
             19 => Self::FinancialAck(r.bytes(MAX_RECORD_BYTES)?.to_vec()),
             20 => Self::FinancialRelease(r.bytes(MAX_RECORD_BYTES)?.to_vec()),
+            29 => Self::FinancialObserveCompletion(r.bytes(MAX_RECORD_BYTES)?.to_vec()),
+            28 => Self::FinancialJoin(r.bytes(MAX_RECORD_BYTES)?.to_vec()),
             21 => Self::Continue {
                 authority: AuthorityTag::decode(r.take(AuthorityTag::SIZE)?)?,
                 phase: Phase::try_from(r.u8()?)?,
@@ -606,7 +614,13 @@ mod operational_extension_tests {
             selection: [3; 32],
             clock: b"lease-data".to_vec(),
         };
-        for event in [event, lease] {
+        // These domains must remain distinct across the main/DPoS merge.
+        let observe = Event::FinancialObserveCompletion(b"observation-data".to_vec());
+        let join = Event::FinancialJoin(b"join-data".to_vec());
+        assert_eq!(lease.encode().unwrap()[1], 27);
+        assert_eq!(join.encode().unwrap()[1], 28);
+        assert_eq!(observe.encode().unwrap()[1], 29);
+        for event in [event, lease, observe, join] {
             let raw = event.encode().unwrap();
             assert!(Event::decode(&raw).unwrap() == event);
             let mut truncated = raw.clone();

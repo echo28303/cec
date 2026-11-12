@@ -7,7 +7,7 @@ construction-only NOT_RUN scope. This command grants no public-network or signer
 activation. A later owner instruction selected the separate
 [S11-P2 native-genesis consumer](#s11-p2-closed-native-genesis-audit) below.
 
-Current map (2026-11-11, P5 reconciliation): **bounded closed ordinary-service
+Current map (2026-11-11, S12-P2 reconciliation): **bounded closed ordinary-service
 P4 acceptance is PASS across the original P4 startup prefix, F1 replay repair/
 stopped evidence and F2 completion**. The owning reports retain each attempt's
 actual scope and failures; the detailed contracts below remain dated history.
@@ -20,7 +20,9 @@ actual scope and failures; the detailed contracts below remain dated history.
 | [P4 original](https://github.com/echo28303/cec-support/blob/b38e933f8e20c5c3fd6ba72faf3ab288806e38ad/reports/CEC-DPoS/S11-P4/SUMMARY.md) | Implemented route, focused checks and actual startup to F2; retained reopening originally BLOCKED by live RPC. Umask/collector-horizon failures and reconstructed slot-3 arithmetic remain. |
 | [P4-F1](https://github.com/echo28303/cec-support/blob/b38e933f8e20c5c3fd6ba72faf3ab288806e38ad/reports/CEC-DPoS/S11-P4/FOLLOWUP-01.md) | Replay-only history repair, genuine stopped F2 stores/certificates and writer opens with live RPC retained. Allowance expired before actual services: original BLOCKED, corrected test mistakes and 300.003468-second cleanup overrun remain. |
 | [P4-F2](https://github.com/echo28303/cec-support/blob/b38e933f8e20c5c3fd6ba72faf3ab288806e38ad/reports/CEC-DPoS/S11-P4/FOLLOWUP-02.md) | Completes selected P4 acceptance across those prefixes: actual retained services, before-engine join, fresh C3/signed H4, orderly shutdown, strict S2/S3 and named-checkpoint comparisons. |
-| [P5](https://github.com/echo28303/cec-support/blob/codex/dpos/reports/CEC-DPoS/S11-P5/SUMMARY.md) | Documentation/source inventory and one prospective [S12-P1 stopped-history exporter contract](dpos-s12-entry.md); successor implementation and executable checks are NOT_RUN. S12 requires a new Codex session and subsequent instruction. |
+| [P5](https://github.com/echo28303/cec-support/blob/1353100cb000c54b7365fd10280ddde3fc3c4590/reports/CEC-DPoS/S11-P5/SUMMARY.md) | Dated documentation/source inventory and construction of the [S12-P1 contract](dpos-s12-entry.md). Its original S12 NOT_RUN/new-session boundary is historical. |
+| [S12-P1](https://github.com/echo28303/cec-support/blob/1353100cb000c54b7365fd10280ddde3fc3c4590/reports/CEC-DPoS/S12-P1/SUMMARY.md) | Implemented separate original-home exporter and genuine stopped F4 native-history verification PASS; complete inventory/manifest checked separately from unchanged observer consumption. No changed-authority export, private S(F), signing recovery or fresh consensus claim. |
+| S12-P2 | Current guidance reconciliation and exactly one prospective [S13-P1 effective-rotation exporter mode](dpos-s13-entry.md). Documentation/source-inventory construction only; all S13 executable checks NOT_RUN, requiring a new session and subsequent instruction. |
 
 The [current service interface and source map](dpos-s11-local-service-entry.md#current-interface-and-source-map)
 describes the implemented route. F2's service phase took **38.691187 seconds**;
@@ -38,8 +40,9 @@ F1 node with matching production inputs and rebuilt the fixture/changed the
 controller. The common-floor inspector sufficed; no unequal-floor adapter was
 implemented or demonstrated. OPEN-10/20/21 remain open, L01 observation-only,
 Z1/Z2 UNRESOLVED; jail/unjail and Treasury payout disabled; OPEN-22 partial and
-OPEN-23 real distribution policy separate. Whole S07–S11/testnet remain
-unqualified. P5 stops before S11-P6/S12 execution.
+OPEN-23 real distribution policy separate. Whole S07–S12/testnet remain
+unqualified. P5's stop before S11-P6/S12 execution is dated history; current
+S12-P2 stops before S12-P3/S13 execution.
 
 ## Outcome, source and ownership
 
@@ -462,5 +465,8 @@ See the [F2 phase amendment/result](dpos-s11-local-service-entry.md#p4-f2-readin
 and support `reports/CEC-DPoS/S11-P4/FOLLOWUP-02.md`. Historical P4/F1 failures
 remain intact; this closes P4's selected acceptance, not broader gates or whole
 S07–S11/testnet qualification. Its dated stop was before S11-P5/S12. The subsequent
-P5 instruction selects documentation and the prospective [S12-P1 contract](dpos-s12-entry.md)
-only; S12 execution remains NOT_RUN pending a new session and next instruction.
+P5 instruction selected documentation and the prospective [S12-P1 contract](dpos-s12-entry.md)
+only; its S12 NOT_RUN/new-session boundary is historical. The later S12-P1 report
+and current map above record the implemented bounded F4 exporter result.
+S12-P2 constructs only the [S13-P1 contract](dpos-s13-entry.md); S13 remains
+NOT_RUN pending a new session and subsequent instruction.

@@ -13,10 +13,28 @@ const GLOBAL_DEPENDENCY_BYTES: usize = 4 * LOCAL_DEPENDENCY_BYTES;
 
 /// Capacity belongs to the admitted descriptor, never a claimed peer context.
 pub(super) fn handover_capacity(ledger: &Ledger) -> Capacity {
-    if ledger.descriptor().dpos_s06_local() {
+    if ledger.descriptor().dpos_authority_continuity() {
+        Capacity::DposB03Local
+    } else if ledger.descriptor().dpos_s06_local() {
         Capacity::DposS06Local
     } else {
         Capacity::Legacy
+    }
+}
+/// Reserve future certificate growth when an optional obligation is admitted.
+/// Current membership is not a bound on later authenticated slot inventories.
+fn capacity_certificate_bytes(ledger: &Ledger, capacity: Capacity) -> Result<usize, StoreError> {
+    if capacity == Capacity::DposB03Local {
+        let slots = capacity.max_slots();
+        41usize
+            .checked_add(AuthorityTag::SIZE)
+            .and_then(|n| n.checked_add(slots.div_ceil(8)))
+            .and_then(|n| n.checked_add(slots.checked_mul(64)?))
+            .ok_or(StoreError::Limit)
+    } else {
+        Ok(Certificate::max_size(&ledger.cec_roster_at(
+            ledger.height().checked_add(1).ok_or(StoreError::Limit)?,
+        )?)?)
     }
 }
 /// Creation, replay and optional admission reserve against the same finite
@@ -691,6 +709,9 @@ impl State {
         })
     }
     fn vote_emission_permitted(&self, vote: &Vote, id: Option<u64>) -> bool {
+        if self.local.financial_authority_suspended() {
+            return false;
+        }
         let matches = |retained: &PendingVote| {
             id.is_none_or(|id| retained.id == id) && retained.vote == *vote
         };
@@ -710,6 +731,9 @@ impl State {
                 })
     }
     pub(super) fn financial_pending_votes(&self) -> Vec<PendingVote> {
+        if self.local.financial_authority_suspended() {
+            return Vec::new();
+        }
         self.financial
             .votes
             .iter()
@@ -731,7 +755,12 @@ impl State {
     pub(super) fn financial_transition(&self) -> Result<Transition, StoreError> {
         self.require_handover()?;
         // A newer native target cannot overwrite an unfinished financial cut.
-        if let Some(pending) = self.financial.pending_transition()? {
+        let stored = self.financial.pending_transition()?;
+        let local = self.local.pending_handover_transition();
+        if stored.zip(local).is_some_and(|(a, b)| a != b) {
+            return Err(StoreError::Integrity);
+        }
+        if let Some(pending) = stored.or(local) {
             return Ok(pending.clone());
         }
         let old = historical_roster(&self.ledger, self.local.financial_authority_tag())?;
@@ -743,11 +772,12 @@ impl State {
         )?;
         let reference =
             self.financial_reference(target.authority_tag().ok_or(StoreError::Configuration)?)?;
-        Ok(Transition::new(
+        Ok(Transition::new_with_capacity(
             self.ledger.context(),
             &old,
             &target,
             reference,
+            handover_capacity(&self.ledger),
         )?)
     }
     fn financial_reference(&self, target: AuthorityTag) -> Result<Id, StoreError> {
@@ -785,7 +815,7 @@ impl State {
         }
         let old = historical_roster(&self.ledger, Some(transition.old.tag))?;
         let target = historical_roster(&self.ledger, Some(transition.target.tag))?;
-        transition.verify(&old, &target)?;
+        transition.verify_with_capacity(&old, &target, handover_capacity(&self.ledger))?;
         Ok((old, target))
     }
     fn merge_dependency(&mut self, tx: Id, dependency: Dependency) -> Result<(), StoreError> {
@@ -823,6 +853,8 @@ impl State {
                 | Event::FinancialInstall(_)
                 | Event::FinancialAck(_)
                 | Event::FinancialRelease(_)
+                | Event::FinancialObserveCompletion(_)
+                | Event::FinancialJoin(_)
                 | Event::Continue { .. }
                 | Event::ConditionalPublish {
                     authority: Some(_),
@@ -1232,9 +1264,79 @@ impl State {
         self.require_handover()?;
         let capacity = handover_capacity(&self.ledger);
         match event {
+            Event::FinancialJoin(raw) => {
+                if capacity != Capacity::DposB03Local {
+                    return Err(StoreError::Configuration);
+                }
+                let transition = Transition::decode_with_capacity(raw, capacity)?;
+                self.transition_rosters(&transition)?;
+                if transition.old.contains_signer(self.signer)
+                    || !transition.target.contains_signer(self.signer)
+                    || self.local.financial_authority_tag() != Some(transition.old.tag)
+                {
+                    return Err(StoreError::HistoryUnavailable);
+                }
+                self.local.admit_handover_target_with_capacity(
+                    &transition,
+                    self.signer,
+                    capacity,
+                )?;
+                records.push(Record::new(
+                    "meta",
+                    financial_key(b"join", transition.id_with_capacity(capacity)?),
+                    raw.clone(),
+                ));
+            }
+            Event::FinancialObserveCompletion(raw) => {
+                if capacity != Capacity::DposB03Local {
+                    return Err(StoreError::Configuration);
+                }
+                let completion = Completion::decode_with_capacity(raw, capacity)?;
+                let transition = completion.manifest.transition()?;
+                let id = transition.id_with_capacity(capacity)?;
+                let (old, target) = self.transition_rosters(transition)?;
+                completion.verify_with_capacity(&old, &target, capacity)?;
+                if transition.target.contains_signer(self.signer)
+                    || self.financial.releases.contains_key(&id)
+                {
+                    return Err(StoreError::HistoryUnavailable);
+                }
+                if transition.old.contains_signer(self.signer)
+                    && (self.financial.reports.get(&id)
+                        != completion
+                            .manifest
+                            .reports
+                            .iter()
+                            .find(|r| r.signer == self.signer)
+                        || !self.financial.reports.contains_key(&id))
+                {
+                    return Err(StoreError::HistoryUnavailable);
+                }
+                // If oldinactive too, the core verifier requires the exact
+                // intact completed excluded predecessor; no own report exists.
+
+                for report in &completion.manifest.reports {
+                    for (tx, dependency) in self.check_report_dependencies(crypto, report)? {
+                        self.merge_dependency(tx, dependency)?;
+                    }
+                }
+                self.local
+                    .observe_excluded_handover_completion_with_capacity(
+                        &completion,
+                        self.signer,
+                        capacity,
+                    )?;
+                self.financial.releases.insert(id, completion);
+                records.push(Record::new(
+                    "meta",
+                    financial_key(b"observe", id),
+                    raw.clone(),
+                ));
+                self.retire_obsolete_pending();
+            }
             Event::FinancialSeal(raw) => {
                 let report = FinancialReport::decode_with_capacity(raw, capacity)?;
-                let id = report.transition.id()?;
+                let id = report.transition.id_with_capacity(capacity)?;
                 if report.signature != [0; 64]
                     || report.signer != self.signer
                     || report.cut != seq
@@ -1261,7 +1363,7 @@ impl State {
             }
             Event::FinancialReport(raw) => {
                 let report = FinancialReport::decode_with_capacity(raw, capacity)?;
-                let id = report.transition.id()?;
+                let id = report.transition.id_with_capacity(capacity)?;
                 let seal = self
                     .financial
                     .seals
@@ -1285,19 +1387,27 @@ impl State {
             Event::FinancialInstall(raw) => {
                 let manifest = Manifest::decode_with_capacity(raw, capacity)?;
                 let transition = manifest.transition()?;
-                let id = transition.id()?;
+                let id = transition.id_with_capacity(capacity)?;
                 let (old, target) = self.transition_rosters(transition)?;
                 manifest.verify_with_capacity(&old, &target, capacity)?;
-                let own = self
-                    .financial
-                    .reports
-                    .get(&id)
-                    .ok_or(StoreError::HistoryUnavailable)?;
                 if !transition.target.contains_signer(self.signer)
-                    || manifest.reports.iter().find(|r| r.signer == self.signer) != Some(own)
                     || self.financial.installs.contains_key(&id)
                 {
                     return Err(StoreError::Integrity);
+                }
+                if transition.old.contains_signer(self.signer) {
+                    let own = self
+                        .financial
+                        .reports
+                        .get(&id)
+                        .ok_or(StoreError::HistoryUnavailable)?;
+                    if manifest.reports.iter().find(|r| r.signer == self.signer) != Some(own) {
+                        return Err(StoreError::Integrity);
+                    }
+                } else if capacity != Capacity::DposB03Local
+                    || self.local.pending_handover_transition() != Some(transition)
+                {
+                    return Err(StoreError::HistoryUnavailable);
                 }
                 for report in &manifest.reports {
                     for (tx, dependency) in self.check_report_dependencies(crypto, report)? {
@@ -1315,8 +1425,8 @@ impl State {
                 self.retire_obsolete_pending();
             }
             Event::FinancialAck(raw) => {
-                let ack = InstallAck::decode(raw)?;
-                let id = ack.transition.id()?;
+                let ack = InstallAck::decode_with_capacity(raw, capacity)?;
+                let id = ack.transition.id_with_capacity(capacity)?;
                 let manifest = self
                     .financial
                     .installs
@@ -1332,7 +1442,10 @@ impl State {
             }
             Event::FinancialRelease(raw) => {
                 let completion = Completion::decode_with_capacity(raw, capacity)?;
-                let id = completion.manifest.transition()?.id()?;
+                let id = completion
+                    .manifest
+                    .transition()?
+                    .id_with_capacity(capacity)?;
                 let (old, target) = self.transition_rosters(completion.manifest.transition()?)?;
                 completion.verify_with_capacity(&old, &target, capacity)?;
                 if self.financial.installs.get(&id) != Some(&completion.manifest)
@@ -1431,6 +1544,38 @@ impl State {
         Ok(None)
     }
 }
+/// The old blanket padding predates typed prospective owner obligations. In
+/// B03 ordinary payments/administration create no future owner claim; Deposit's
+/// exact active/residual/exit branches are already prepaid by exit_completion_room.
+/// Other optional shapes retain their older conservative padding.
+fn optional_completion_padding(
+    state: &State,
+    event: &Event,
+    capacity: Capacity,
+) -> Result<bool, StoreError> {
+    if !state.financial.new_optional {
+        return Ok(false);
+    }
+    if capacity != Capacity::DposB03Local {
+        return Ok(true);
+    }
+    let payment = match event {
+        Event::Reserve(payment) | Event::Publish { payment, .. } => payment,
+        _ => return Ok(true),
+    };
+    let candidate =
+        cec_nam::operation::Candidate::decode(payment).map_err(|_| StoreError::Integrity)?;
+    Ok(match candidate.body.kind {
+        cec_nam::operation::Kind::Transfer | cec_nam::operation::Kind::DposAdmin { .. } => false,
+        cec_nam::operation::Kind::DposClaim { statement } => {
+            cec_nam::dpos::Statement::decode(&statement)
+                .map_err(|_| StoreError::Integrity)?
+                .action
+                != cec_nam::dpos::Action::Deposit
+        }
+        _ => true,
+    })
+}
 impl Inner {
     pub(super) fn check_financial_capacity(
         &self,
@@ -1449,17 +1594,7 @@ impl Inner {
             let len = dependency
                 .payment
                 .len()
-                .checked_add(
-                    Certificate::max_size(
-                        &next.ledger.cec_roster_at(
-                            next.ledger
-                                .height()
-                                .checked_add(1)
-                                .ok_or(StoreError::Limit)?,
-                        )?,
-                    )? * 3
-                        + 128,
-                )
+                .checked_add(capacity_certificate_bytes(&next.ledger, capacity)? * 3 + 128)
                 .ok_or(StoreError::Limit)?;
             global = global.checked_add(len).ok_or(StoreError::Limit)?;
             if next.financial.authored.contains(tx) {
@@ -1467,9 +1602,9 @@ impl Inner {
             }
         }
         if global > capacity.global_dependency_bytes()
-            || local > capacity.local_dependency_bytes()
-            || next.financial.authored.len() > cec_core::handover::MAX_LOCAL_PAYMENTS
-            || next.financial.dependencies.len() > cec_core::handover::MAX_PAYMENTS
+            || local > capacity.max_origin_dependency_bytes()
+            || next.financial.authored.len() > capacity.max_local_payments()
+            || next.financial.dependencies.len() > capacity.max_payments()
         {
             return Err(StoreError::Busy);
         }
@@ -1479,31 +1614,20 @@ impl Inner {
             .is_some_and(|s| s.config().reserve_capture())
         {
             let exit_remaining = next.exit_completion_room()?;
+            let padding = optional_completion_padding(next, event, capacity)?;
             next.check_exit_note_headroom()?;
             if next.financial.new_optional || exit_remaining > 0 {
                 next.local.check_financial_completion_headroom(
                     exit_remaining
-                        .checked_add(if next.financial.new_optional {
-                            P8_LOCAL_COMPLETIONS
-                        } else {
-                            0
-                        })
+                        .checked_add(if padding { P8_LOCAL_COMPLETIONS } else { 0 })
                         .ok_or(StoreError::Limit)?,
                     exit_remaining
-                        .checked_add(if next.financial.new_optional {
-                            P8_GLOBAL_COMPLETIONS
-                        } else {
-                            0
-                        })
+                        .checked_add(if padding { P8_GLOBAL_COMPLETIONS } else { 0 })
                         .ok_or(StoreError::Limit)?,
                 )?;
             }
             let dependency = cec_ledger::descriptor::P8_OWNER_CANDIDATE_BYTES
-                .checked_add(
-                    Certificate::max_size(&next.ledger.cec_roster_at(next.ledger.height() + 1)?)?
-                        * 3
-                        + 128,
-                )
+                .checked_add(capacity_certificate_bytes(&next.ledger, capacity)? * 3 + 128)
                 .ok_or(StoreError::Limit)?;
             check_p8_dependency_capacity_with_capacity(
                 next.financial.authored.len(),
@@ -1511,7 +1635,7 @@ impl Inner {
                 local,
                 global,
                 dependency,
-                next.financial.new_optional,
+                padding,
                 exit_remaining,
                 capacity,
             )?;
@@ -1649,10 +1773,8 @@ pub(super) fn financial_headroom(ledger: &Ledger, transitions: usize) -> Result<
         .and_then(|n| n.checked_add(completion.checked_mul(2)?))
         .and_then(|n| n.checked_add(64 * 1024))
         .ok_or(StoreError::Limit)?;
-    let cert = h(Certificate::max_size(&ledger.cec_roster_at(
-        ledger.height().checked_add(1).ok_or(StoreError::Limit)?,
-    )?)?)?;
-    let candidates = h(cec_core::handover::MAX_PAYMENTS)?;
+    let cert = h(capacity_certificate_bytes(ledger, capacity)?)?;
+    let candidates = h(capacity.max_payments())?;
     let phase_work = h(capacity.global_dependency_bytes())?
         .checked_mul(16)
         .and_then(|n| {
@@ -1760,7 +1882,11 @@ impl DurableWriter {
             .financial
             .installed_root(handover_capacity(&g.state.ledger))?;
         Ok(FinancialHandoverStatus {
-            effective: g.state.local.authority_tag(),
+            effective: if g.state.local.financial_authority_suspended() {
+                None
+            } else {
+                g.state.local.authority_tag()
+            },
             financial: g.state.local.financial_authority_tag(),
             ready: g.state.local.financial_ready()
                 && !g.failed
@@ -1780,6 +1906,54 @@ impl DurableWriter {
     pub fn handover_transition(&self) -> Result<Transition, StoreError> {
         self.lock()?.state.financial_transition()
     }
+    /// Rejoin a later authenticated target with the SAME retained private
+    /// identity/history after voluntary inactivity. This never creates custody.
+    pub fn join_financial_target(&self, transition: &Transition) -> Result<(), StoreError> {
+        let mut g = self.lock()?;
+        g.check_operational_clock()?;
+        let capacity = handover_capacity(&g.state.ledger);
+        g.state.require_handover()?;
+        if capacity != Capacity::DposB03Local || g.failed || g.state.terminal_fenced() {
+            return Err(StoreError::SigningHalted);
+        }
+        if g.state.local.pending_handover_transition() == Some(transition) {
+            return Ok(());
+        }
+        g.persist(
+            &self.crypto,
+            Event::FinancialJoin(transition.encode_with_capacity(capacity)?),
+            None,
+        )?;
+        g.check_operational_clock()
+    }
+    /// Retain a completed cut as an excluded old signer, without fabricating
+    /// a target installation ACK or granting fresh target signing authority.
+    pub fn observe_financial_completion(&self, completion: &Completion) -> Result<(), StoreError> {
+        let mut g = self.lock()?;
+        g.check_operational_clock()?;
+        let capacity = handover_capacity(&g.state.ledger);
+        g.state.require_handover()?;
+        if capacity != Capacity::DposB03Local || g.failed || g.state.terminal_fenced() {
+            return Err(StoreError::SigningHalted);
+        }
+        let id = completion
+            .manifest
+            .transition()?
+            .id_with_capacity(capacity)?;
+        if let Some(prior) = g.state.financial.releases.get(&id) {
+            return if prior == completion {
+                Ok(())
+            } else {
+                Err(StoreError::Integrity)
+            };
+        }
+        g.persist(
+            &self.crypto,
+            Event::FinancialObserveCompletion(completion.encode_with_capacity(capacity)?),
+            None,
+        )?;
+        g.check_operational_clock()
+    }
     pub fn seal_financial(&self, transition: &Transition) -> Result<FinancialReport, StoreError> {
         let mut g = self.lock()?;
         g.check_operational_clock()?;
@@ -1789,7 +1963,7 @@ impl DurableWriter {
             return Err(StoreError::SigningHalted);
         }
         let pending = g.state.financial.pending_transition()?;
-        if capacity == Capacity::DposS06Local
+        if matches!(capacity, Capacity::DposS06Local | Capacity::DposB03Local)
             && [pending, g.state.local.pending_handover_transition()]
                 .into_iter()
                 .flatten()
@@ -1799,7 +1973,7 @@ impl DurableWriter {
             // different cut while the original transition is unfinished.
             return Err(StoreError::Integrity);
         }
-        let id = transition.id()?;
+        let id = transition.id_with_capacity(capacity)?;
         if let Some(report) = g.state.financial.reports.get(&id) {
             let report = report.clone();
             g.check_operational_clock()?;
@@ -1867,7 +2041,7 @@ impl DurableWriter {
         if !transition.target.contains_signer(g.state.signer) {
             return Err(StoreError::Configuration);
         }
-        let id = transition.id()?;
+        let id = transition.id_with_capacity(capacity)?;
         if let Some(prior) = g.state.financial.installs.get(&id) {
             if prior != manifest {
                 return Err(StoreError::Integrity);
@@ -1880,6 +2054,7 @@ impl DurableWriter {
             )?;
         }
         if g.state.ledger.descriptor().dpos_s06_local()
+            || g.state.ledger.descriptor().dpos_authority_continuity()
             || g.state.ledger.descriptor().swaps_enabled()
         {
             // Append new typed knowledge events instead of changing the bytes
@@ -1941,10 +2116,14 @@ impl DurableWriter {
             signer: g.state.signer,
             signature: [0; 64],
         };
-        let statement = ack.statement()?;
+        let statement = ack.statement_with_capacity(capacity)?;
         g.check_operational_clock()?;
         ack.signature = g.key.sign(&statement).to_bytes();
-        g.persist(&self.crypto, Event::FinancialAck(ack.encode()?), None)?;
+        g.persist(
+            &self.crypto,
+            Event::FinancialAck(ack.encode_with_capacity(capacity)?),
+            None,
+        )?;
         #[cfg(test)]
         g.hit(crate::tests::Point::BeforeReturn)?;
         g.check_operational_clock()?;
@@ -1958,7 +2137,10 @@ impl DurableWriter {
         if g.failed || g.state.terminal_fenced() {
             return Err(StoreError::SigningHalted);
         }
-        let id = completion.manifest.transition()?.id()?;
+        let id = completion
+            .manifest
+            .transition()?
+            .id_with_capacity(capacity)?;
         if let Some(prior) = g.state.financial.releases.get(&id) {
             let matches = prior == completion;
             g.check_operational_clock()?;
@@ -2917,14 +3099,14 @@ fn check_p8_dependency_capacity_with_capacity(
         .ok_or(StoreError::Busy)?;
     if authored
         .checked_add(local_slots)
-        .is_none_or(|n| n > cec_core::handover::MAX_LOCAL_PAYMENTS)
+        .is_none_or(|n| n > capacity.max_local_payments())
         || dependencies
             .checked_add(global_slots)
-            .is_none_or(|n| n > cec_core::handover::MAX_PAYMENTS)
+            .is_none_or(|n| n > capacity.max_payments())
         || local_slots
             .checked_mul(per)
             .and_then(|n| local.checked_add(n))
-            .is_none_or(|n| n > capacity.local_dependency_bytes())
+            .is_none_or(|n| n > capacity.max_origin_dependency_bytes())
         || global_slots
             .checked_mul(per)
             .and_then(|n| global.checked_add(n))
@@ -2937,6 +3119,61 @@ fn check_p8_dependency_capacity_with_capacity(
 #[cfg(test)]
 mod p8_capacity_tests {
     use super::*;
+    #[test]
+    fn b03_prepaid_deposit_completion_fits_selected_origin_and_refuses_exhaustion() {
+        let capacity = Capacity::DposB03Local;
+        let slots = capacity.max_slots();
+        let cert = 41 + AuthorityTag::SIZE + slots.div_ceil(8) + slots * 64;
+        let per = cec_ledger::descriptor::P8_OWNER_CANDIDATE_BYTES + 3 * cert + 128;
+        let original = cec_nam::operation::MAX_CANDIDATE + 3 * cert + 128;
+        // One exact old payment plus the funded entry's full eleven future
+        // branches are prepaid before admission. No generic twelve is added.
+        assert!(
+            check_p8_dependency_capacity_with_capacity(
+                1, 1, original, original, per, false, 11, capacity,
+            )
+            .is_ok()
+        );
+        assert!(
+            check_p8_dependency_capacity_with_capacity(
+                1, 1, original, original, per, true, 11, capacity,
+            )
+            .is_err()
+        );
+        let exact = capacity.max_origin_dependency_bytes() - 11 * per;
+        assert!(
+            check_p8_dependency_capacity_with_capacity(
+                1, 1, exact, exact, per, false, 11, capacity,
+            )
+            .is_ok()
+        );
+        assert!(
+            check_p8_dependency_capacity_with_capacity(
+                1,
+                1,
+                exact + 1,
+                exact + 1,
+                per,
+                false,
+                11,
+                capacity,
+            )
+            .is_err()
+        );
+        assert!(
+            check_p8_dependency_capacity_with_capacity(
+                1,
+                1,
+                original,
+                original,
+                per,
+                false,
+                capacity.max_local_payments(),
+                capacity,
+            )
+            .is_err()
+        );
+    }
     #[test]
     fn s06_pending_transition_refuses_conflicting_unreleased_seals() {
         use cec_core::certificate::Roster;

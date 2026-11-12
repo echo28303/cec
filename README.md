@@ -66,9 +66,15 @@ whole-S07 qualification and public activation stay closed.
 
 On `codex/dpos`, the [S11 audit/service map](docs/dpos-s11-entry.md) records both
 implemented audits and the bounded [ordinary-service startup/reopen result](docs/dpos-s11-local-service-entry.md#current-interface-and-source-map)
-across P4/F1/F2. The [S12-P1 stopped-history exporter contract](docs/dpos-s12-entry.md)
-is prospective only: implementation and executable checks are NOT_RUN and require
-a new session and subsequent instruction. Whole S07–S11/testnet remain unqualified.
+across P4/F1/F2. The [S12-P1 stopped-history exporter](docs/dpos-s12-entry.md)
+passed bounded single-home implementation and genuine stopped F4 native-history
+verification ([owning report](https://github.com/echo28303/cec-support/blob/1353100cb000c54b7365fd10280ddde3fc3c4590/reports/CEC-DPoS/S12-P1/SUMMARY.md)).
+[S13-P1](docs/dpos-s13-entry.md) subsequently demonstrated one effective-rotation
+native closure at F10, including required transition-response refusals. The
+[A01 completion audit](docs/dpos-completion-audit.md) reconciles the complete
+original baseline, current implementation/evidence and finite remaining outcomes.
+Native closure does not establish private S(F), signing recovery or financial
+completion; backend/testnet remain incomplete and public activation closed.
 
 The selected NAM development plan is complete through its documentation handoff.
 Start with the [NAM contract and source map](docs/nam-contract.md),

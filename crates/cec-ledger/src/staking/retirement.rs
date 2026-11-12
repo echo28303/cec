@@ -18,6 +18,7 @@ pub fn pr01_h_profile(profile: Id) -> bool {
         || profile == emergency_removal_profile()
         || profile == rotation_removal_profile()
         || profile == operational_entry_profile()
+        || profile == native_lifecycle_profile()
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -33,9 +34,11 @@ impl State {
         self.retirement.as_ref()
     }
     pub fn is_retired(&self, pool: Id) -> bool {
-        self.retirement
-            .as_ref()
-            .is_some_and(|r| r.request.pool == pool)
+        self.live.get(&pool).is_some_and(|r| r.retired)
+            || self
+                .retirement
+                .as_ref()
+                .is_some_and(|r| r.request.pool == pool)
     }
     pub(super) fn routine_snapshot_including(&self, accepted: u64) -> Result<u64> {
         let offset = accepted
@@ -104,7 +107,10 @@ impl State {
                 Err(Reject::Conflict)
             };
         }
-        if self.current.len() != 4
+        if self.rotation.is_some()
+            || self.emergency_removal.is_some()
+            || self.removal_after_rotation.is_some()
+            || self.current.len() != 4
             || !self.current.iter().any(|p| p.pool == request.pool)
             || self.is_tombstoned(request.pool)
             || self.consensus_key_tombstoned(request.consensus)

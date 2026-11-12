@@ -101,7 +101,13 @@ impl NetworkDescriptor {
             swap_core || swaps_s04 || swaps_s05 || swaps_s06 || swaps_s08 || swaps_s07;
         let core_handover = swap_core || v["schema_version"] == "cec-network-dpos-s05-p4-core-v1";
         let core_reserve = v["schema_version"] == "cec-network-dpos-s05-p8-core-v1";
+        let authority_continuity =
+            v["schema_version"] == "cec-network-dpos-b03-authority-continuity-local-v1";
+        let live_registry = authority_continuity
+            || v["schema_version"] == "cec-network-dpos-b02-live-registry-core-v1";
         let core_entry = v["schema_version"] == "cec-network-dpos-s06-entry-core-v1";
+        let native_lifecycle =
+            v["schema_version"] == "cec-network-dpos-b01-native-lifecycle-local-v1";
         let operational_entry =
             v["schema_version"] == "cec-network-dpos-s08-operational-entry-local-v1";
         let rotation_removal_core =
@@ -110,7 +116,9 @@ impl NetworkDescriptor {
             v["schema_version"] == "cec-network-dpos-s08-emergency-removal-core-v1";
         let rotation_core = v["schema_version"] == "cec-network-dpos-s08-rotation-core-v1";
         let s08_core = v["schema_version"] == "cec-network-dpos-s08-retirement-core-v1";
-        let s07_core = operational_entry
+        let operational_native = operational_entry || native_lifecycle || authority_continuity;
+        let s07_core = live_registry
+            || operational_native
             || rotation_removal_core
             || emergency_removal_core
             || rotation_core
@@ -215,6 +223,12 @@ impl NetworkDescriptor {
                         cec_core::pndr_s28_capacity::NamS12Local::identity()
                     } else if nam_s10 {
                         cec_core::pndr_s28_capacity::NamS10Local::identity()
+                    } else if authority_continuity {
+                        crate::staking::authority_continuity_profile()
+                    } else if live_registry {
+                        crate::staking::live_registry_profile()
+                    } else if native_lifecycle {
+                        crate::staking::native_lifecycle_profile()
                     } else if operational_entry {
                         crate::staking::operational_entry_profile()
                     } else if rotation_removal_core {
@@ -392,7 +406,7 @@ impl NetworkDescriptor {
                 } else {
                     registered != configured
                 })
-                || ((reward_only || core_handover || native_financial || operational_entry)
+                || ((reward_only || core_handover || native_financial || operational_native)
                     && (members.len() != cec_core::pndr_s28_capacity::DposP3Local::MEMBERS
                         || genesis.partition().pools().iter().any(|p| {
                             !p.selected
@@ -532,9 +546,21 @@ impl NetworkDescriptor {
         self.staking
             .is_some_and(|config| config.operational_entry())
     }
+    pub fn dpos_native_lifecycle(&self) -> bool {
+        self.staking.is_some_and(|config| config.native_lifecycle())
+    }
+    pub fn dpos_authority_continuity(&self) -> bool {
+        self.staking.is_some_and(|c| c.authority_continuity())
+    }
+    pub fn dpos_operational_native(&self) -> bool {
+        self.dpos_operational_entry()
+            || self.dpos_native_lifecycle()
+            || self.dpos_authority_continuity()
+    }
     /// Maintained-core evidence policy; this does not grant native admission.
     pub fn dpos_s07_core(&self) -> bool {
-        self.staking.is_some_and(|c| c.pr01_h())
+        self.staking
+            .is_some_and(|c| c.pr01_h() && (!c.live_registry() || c.authority_continuity()))
     }
     pub fn retirement_context(
         &self,
@@ -581,10 +607,9 @@ impl NetworkDescriptor {
     /// Immutable stable-pool -> original financial slot, derived only from the
     /// authenticated original descriptor and bootstrap registrations.
     pub fn financial_pool_slots(&self) -> Result<Vec<Id>> {
-        if !self
-            .staking
-            .is_some_and(|c| c.rotation_history() || c.emergency_removal())
-            || self.members.len() != 4
+        if !self.staking.is_some_and(|c| {
+            c.rotation_history() || c.emergency_removal() || c.authority_continuity()
+        }) || self.members.len() != 4
             || self.genesis.partition().pools().len() != 4
         {
             return Err(LedgerError::Descriptor);
@@ -612,6 +637,13 @@ impl NetworkDescriptor {
             .collect()
     }
     pub fn check_rotation_state(&self, state: &crate::staking::State) -> Result<()> {
+        for (_, receipt) in state.control_receipts() {
+            if receipt.request().map_err(LedgerError::Staking)?.context
+                != self.retirement_context(state)
+            {
+                return Err(LedgerError::Descriptor);
+            }
+        }
         if let Some(r) = state.rotation_receipt() {
             if r.request.context != self.retirement_context(state)
                 || self
@@ -724,6 +756,47 @@ impl NetworkDescriptor {
         if self.dpos_reward_only() {
             return Err(LedgerError::UnsupportedKind);
         }
+        if matches!(
+            candidate.body.kind,
+            cec_nam::operation::Kind::DposAdmin { .. }
+        ) && !self.staking.is_some_and(|c| c.live_registry())
+        {
+            return Err(LedgerError::UnsupportedKind);
+        }
+        if let cec_nam::operation::Kind::DposAdmin { statement } = &candidate.body.kind {
+            let request = cec_nam::dpos::admin::ControlRequest::decode(statement)
+                .map_err(LedgerError::Nam)?;
+            if request.continuity_action() && !self.dpos_authority_continuity() {
+                return Err(LedgerError::UnsupportedKind);
+            }
+            let new_key = match &request.action {
+                cec_nam::dpos::admin::ControlAction::FinancialEnroll { financial_key, .. } => {
+                    Some(*financial_key)
+                }
+                cec_nam::dpos::admin::ControlAction::RotateConsensus { new_key, .. } => {
+                    Some(*new_key)
+                }
+                _ => None,
+            };
+            if new_key.is_some_and(|key| {
+                self.members
+                    .iter()
+                    .any(|m| m.cec_public_key == key || m.comet_public_key == key)
+            }) {
+                return Err(LedgerError::UnsupportedKind);
+            }
+            if let cec_nam::dpos::admin::ControlAction::Register { registration, .. } =
+                request.action
+            {
+                if self
+                    .members
+                    .iter()
+                    .any(|member| member.cec_public_key == registration.consensus)
+                {
+                    return Err(LedgerError::UnsupportedKind);
+                }
+            }
+        }
         if let cec_nam::operation::Kind::Swap { statement } = &candidate.body.kind {
             let s = cec_nam::swap::Statement::decode(statement).map_err(LedgerError::Nam)?;
             if s.native_bindings != self.swap_native_bindings()? {
@@ -822,6 +895,16 @@ impl NetworkDescriptor {
                         | cec_nam::operation::Kind::Mint { .. }
                         | cec_nam::operation::Kind::Burn { .. }
                         | cec_nam::operation::Kind::Swap { .. }
+                )
+            } else if self.dpos_authority_continuity() {
+                // B03 carries the B02 live registry and existing owner-claim
+                // reducer through the native writer. Earlier per-claim profile,
+                // owner, proof and resource checks above remain mandatory.
+                matches!(
+                    candidate.body.kind,
+                    cec_nam::operation::Kind::Transfer
+                        | cec_nam::operation::Kind::DposAdmin { .. }
+                        | cec_nam::operation::Kind::DposClaim { .. }
                 )
             } else if self.dpos_s06_local() {
                 match &candidate.body.kind {
@@ -980,7 +1063,9 @@ impl NetworkDescriptor {
         self.policy
     }
     pub fn network_admission_allowed(&self) -> bool {
-        if self.dpos_s07_core() {
+        if (self.dpos_s07_core() || self.staking.is_some_and(|c| c.live_registry()))
+            && !self.dpos_authority_continuity()
+        {
             return false;
         }
         if self.swap_settlement && !self.swaps_local() {
@@ -1028,6 +1113,7 @@ impl NetworkDescriptor {
                     | cec_nam::operation::Kind::Burn { .. }
                     | cec_nam::operation::Kind::Rotate { .. }
                     | cec_nam::operation::Kind::DposClaim { .. }
+                    | cec_nam::operation::Kind::DposAdmin { .. }
                     | cec_nam::operation::Kind::Swap { .. }
             )
         {

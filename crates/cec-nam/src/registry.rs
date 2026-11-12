@@ -119,6 +119,7 @@ impl Registry {
             Kind::Transfer
             | Kind::FeeContribution { .. }
             | Kind::DposClaim { .. }
+            | Kind::DposAdmin { .. }
             | Kind::Swap { .. } => {}
             _ => return Err(Reject::Authorization),
         }
@@ -184,6 +185,7 @@ impl Registry {
             Kind::Transfer
             | Kind::FeeContribution { .. }
             | Kind::DposClaim { .. }
+            | Kind::DposAdmin { .. }
             | Kind::Swap { .. } => Ok(id),
             _ => Err(Reject::Authorization),
         }

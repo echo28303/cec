@@ -145,13 +145,25 @@ impl State {
         // future commission origin or final capture is promised for that pool.
         // Count all positive-rate registrations, including currently ineligible
         // candidates, and only then apply the existing concurrent member bound.
-        let (commission_pools, selected_commission) = commission_population(
-            self.genesis
-                .partition()
-                .pools()
-                .iter()
-                .map(|pool| pool.registration.commission),
-        );
+        let (commission_pools, selected_commission) = if self.config.live_registry() {
+            // Admission must prepay every possible selected reward recipient,
+            // including candidates registered after this reservation.
+            (
+                self.live
+                    .values()
+                    .filter(|row| row.origin.commission != 0)
+                    .count(),
+                32,
+            )
+        } else {
+            commission_population(
+                self.genesis
+                    .partition()
+                    .pools()
+                    .iter()
+                    .map(|pool| pool.registration.commission),
+            )
+        };
         let future_commission = product(
             product(future_rows, selected_commission)?,
             FUTURE_COMMISSION,
@@ -235,19 +247,35 @@ impl State {
     }
 
     pub(super) fn check_monetary_capacity(&self, book: &MonetaryBook) -> Result<()> {
-        let base = codec::capacity_bytes(
-            self.pools.len(),
+        let base = codec::capacity_bytes_with_max(
+            if self.config.live_registry() {
+                self.pools.len().max(32)
+            } else {
+                self.pools.len()
+            },
             self.genesis.partition().entitlements().len(),
-            if self.config.reserve_withdrawal() {
+            if self.config.live_registry() {
+                32
+            } else if self.config.reserve_withdrawal() {
                 cec_core::pndr_s28_capacity::DposP3Local::MEMBERS
             } else {
                 self.pools.len().min(32)
             },
             self.config.epoch_blocks(),
+            if self.config.live_registry() {
+                self.max_native_height() as usize
+            } else {
+                MAX_BLOCKS
+            },
         )?;
         bounded_sum(
             [
                 base,
+                if self.config.live_registry() {
+                    self.live_registry_capacity_bytes()?
+                } else {
+                    0
+                },
                 s07_evidence_capacity_bytes(self.pools.len())?,
                 self.monetary_reserved_bytes(book)?,
                 // Every journalled owner operation appends at least one claim

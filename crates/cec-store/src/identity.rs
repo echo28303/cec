@@ -83,6 +83,34 @@ impl ProvisionedIdentity {
             cec_core::certificate::Roster::possession_statement(challenge, self.public_key)?;
         Ok(key.sign(&message).to_bytes())
     }
+    /// Prove the distinct financial key for one complete B03 enrollment.
+    /// This domain cannot sign a financial vote or appoint an administrator.
+    pub fn prove_financial_enrollment(
+        &self,
+        request: &cec_nam::dpos::admin::ControlRequest,
+    ) -> Result<[u8; 64], StoreError> {
+        if !matches!(request.action,
+            cec_nam::dpos::admin::ControlAction::FinancialEnroll { financial_key, .. }
+                if financial_key == self.public_key)
+        {
+            return Err(StoreError::Configuration);
+        }
+        let message = request
+            .possession_message()
+            .map_err(|_| StoreError::Configuration)?;
+        let key = load_key(&self.directory)?;
+        let (_guard, ()) =
+            Guard::open_checked(&self.directory.join("cec-continuity.bin"), |guard| {
+                guard.require_pristine()?;
+                if key.verifying_key().to_bytes() != self.public_key
+                    || guard.public_key != self.public_key
+                {
+                    return Err(StoreError::Integrity);
+                }
+                Ok(())
+            })?;
+        Ok(key.sign(&message).to_bytes())
+    }
     pub fn public_key(&self) -> Id {
         self.public_key
     }
@@ -103,4 +131,104 @@ pub(crate) fn load_key(directory: &Path) -> Result<SigningKey, StoreError> {
     let key = SigningKey::from_bytes(&seed);
     seed.fill(0);
     Ok(key)
+}
+
+#[cfg(test)]
+mod enrollment_tests {
+    use super::*;
+    use cec_nam::dpos::admin::{Context, ControlAction, ControlRequest};
+    use ed25519_dalek::{Signature, VerifyingKey};
+
+    #[test]
+    fn b03_financial_possession_binds_request_and_requires_pristine_custody() {
+        let root = std::env::temp_dir().join(format!(
+            "cec-b03-enrollment-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+        let identity = ProvisionedIdentity::provision(&root.join("identity")).unwrap();
+        let mut request = ControlRequest {
+            context: Context {
+                network: [1; 32],
+                genesis: [2; 32],
+                configuration: [3; 32],
+                profile: [4; 32],
+                state_binding: [5; 32],
+            },
+            nam_context: [6; 32],
+            pool: [7; 32],
+            request_id: [8; 32],
+            sequence: 2,
+            action: ControlAction::FinancialEnroll {
+                financial_key: identity.public_key(),
+                possession: [0; 64],
+            },
+        };
+        let signature = identity.prove_financial_enrollment(&request).unwrap();
+        let public = VerifyingKey::from_bytes(&identity.public_key()).unwrap();
+        public
+            .verify_strict(
+                &request.possession_message().unwrap(),
+                &Signature::from_bytes(&signature),
+            )
+            .unwrap();
+        request.request_id = [9; 32];
+        assert!(
+            public
+                .verify_strict(
+                    &request.possession_message().unwrap(),
+                    &Signature::from_bytes(&signature)
+                )
+                .is_err()
+        );
+        request.action = ControlAction::RotateConsensus {
+            old_key: [11; 32],
+            new_key: identity.public_key(),
+            possession: [0; 64],
+        };
+        assert!(matches!(
+            identity.prove_financial_enrollment(&request),
+            Err(StoreError::Configuration)
+        ));
+        request.action = ControlAction::FinancialEnroll {
+            financial_key: [12; 32],
+            possession: [0; 64],
+        };
+        assert!(matches!(
+            identity.prove_financial_enrollment(&request),
+            Err(StoreError::Configuration)
+        ));
+        request.action = ControlAction::FinancialEnroll {
+            financial_key: identity.public_key(),
+            possession: [0; 64],
+        };
+        // A genuine retained committed journal forbids reusing a key as pristine.
+        // This test record grants no financial, consensus or administrator authority.
+        let path = identity.directory().join("cec-continuity.bin");
+        let (mut guard, ()) = Guard::open_checked(&path, |guard| guard.require_pristine()).unwrap();
+        guard
+            .prepare(
+                &crate::codec::CheckedRecords::new(vec![crate::codec::Record::new(
+                    "meta",
+                    b"test-used-custody",
+                    b"used",
+                )])
+                .unwrap(),
+            )
+            .unwrap();
+        guard.commit().unwrap();
+        drop(guard);
+        let before = fs::read(&path).unwrap();
+        assert!(matches!(
+            identity.prove_financial_enrollment(&request),
+            Err(StoreError::HistoryUnavailable)
+        ));
+        assert_eq!(fs::read(&path).unwrap(), before);
+        drop(identity);
+        fs::remove_dir_all(root).unwrap();
+    }
 }

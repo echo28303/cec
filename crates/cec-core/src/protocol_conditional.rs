@@ -90,7 +90,8 @@ impl LocalState {
         }
         if let Some(claim) = target.authority {
             self.authority_certified_owner.insert(claim, target.tx);
-            self.authority_pending.insert(claim.asset(), target.tx);
+            self.authority_pending
+                .insert(claim.pending_identity(), target.tx);
         }
         self.facts.insert(target.tx, target.clone());
         Ok(if known {

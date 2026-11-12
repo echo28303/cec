@@ -10,6 +10,7 @@ pub(super) struct SealedHandover {
     transition: Transition,
     signer: u32,
     cut: u64,
+    joined: bool,
     projection: SafetyProjection,
     installed: Option<Id>,
     released: Option<Id>,
@@ -38,8 +39,9 @@ impl LocalState {
             .authority
             .and_then(|tag| self.authority_snapshots.get(&tag))
             .ok_or(Error::InvalidRoster)?;
-        if snapshot.members.len() != handover::SIGNERS
-            || snapshot.members.iter().any(|(_, power)| *power == 0)
+        snapshot.check_with_capacity(selected)?;
+        if selected != Capacity::DposB03Local
+            && snapshot.members.iter().any(|(_, power)| *power == 0)
         {
             return Err(Error::InvalidRoster);
         }
@@ -108,10 +110,29 @@ impl LocalState {
             .filter(|handover| handover.released.is_none())
             .map(|handover| &handover.transition)
     }
+    /// Only the authenticated B03 checkpoint owner may select this refusal
+    /// state when native authority has no usable financial mapping/quorum.
+    /// Replay of that same checkpoint reconstructs it; no history is reset.
+    pub fn suspend_financial_authority_with_capacity(&mut self, capacity: Capacity) -> Result<()> {
+        self.require_handover_capacity(capacity)?;
+        if capacity != Capacity::DposB03Local {
+            return Err(Error::InvalidAuthorization);
+        }
+        self.financial_suspended = true;
+        Ok(())
+    }
+    pub fn financial_authority_suspended(&self) -> bool {
+        self.financial_suspended
+    }
     pub fn financial_ready(&self) -> bool {
+        if self.financial_suspended {
+            return false;
+        }
         self.handover_capacity.is_none()
             || (self.financial_authority == self.authority
-                && self.handover.as_ref().is_none_or(|h| h.released.is_some()))
+                && self.handover.as_ref().is_none_or(|h| {
+                    h.released.is_some() && h.transition.target.contains_signer(h.signer)
+                }))
     }
     pub(super) fn financial_request(
         &self,
@@ -133,7 +154,8 @@ impl LocalState {
             let carried = self.learned.facts.iter().any(|old| old == payment);
             if !carried
                 && !self.handover_originated.contains(&payment.tx)
-                && (self.handover_originated.len() >= handover::MAX_LOCAL_PAYMENTS
+                && (self.handover_originated.len()
+                    >= self.handover_capacity.unwrap().max_local_payments()
                     || (!prepaid_completion
                         && self.handover_count >= self.installed_transition_allowance()))
             {
@@ -146,7 +168,7 @@ impl LocalState {
                 .map(|p| p.tx)
                 .collect::<BTreeSet<_>>();
             all.insert(payment.tx);
-            if all.len() > handover::MAX_PAYMENTS {
+            if all.len() > self.handover_capacity.unwrap().max_payments() {
                 return Err(Error::CapacityExhausted);
             }
         }
@@ -175,7 +197,9 @@ impl LocalState {
             .len()
             .checked_add(global_remaining)
             .ok_or(Error::CapacityExhausted)?;
-        if local > handover::MAX_LOCAL_PAYMENTS || carried > handover::MAX_PAYMENTS {
+        if local > self.handover_capacity.unwrap().max_local_payments()
+            || carried > self.handover_capacity.unwrap().max_payments()
+        {
             return Err(Error::CapacityExhausted);
         }
         Ok(())
@@ -330,11 +354,10 @@ impl LocalState {
             || t.context != self.context
             || self.authority_snapshots.get(&t.old.tag) != Some(&t.old)
             || self.authority_snapshots.get(&t.target.tag) != Some(&t.target)
-            || t.old.members.len() != handover::SIGNERS
         {
             return Err(Error::InvalidRoster);
         }
-        t.check()?;
+        t.check_with_capacity(self.handover_capacity.ok_or(Error::InvalidState)?)?;
         Ok(())
     }
     pub fn seal_handover(
@@ -377,11 +400,64 @@ impl LocalState {
             transition: t.clone(),
             signer,
             cut,
+            joined: false,
             projection: projection.clone(),
             installed: None,
             released: None,
         });
         Ok(projection)
+    }
+    /// Admit an authenticated target-only signer without inventing an old seal.
+    /// The durable writer must verify enrollment, custody and complete public
+    /// history before journaling this call. This creates no signature or readiness.
+    pub fn admit_handover_target_with_capacity(
+        &mut self,
+        t: &Transition,
+        own_signer: u32,
+        capacity: Capacity,
+    ) -> Result<()> {
+        self.require_handover_capacity(capacity)?;
+        if capacity != Capacity::DposB03Local {
+            return Err(Error::InvalidAuthorization);
+        }
+        self.check_transition(t)?;
+        if t.old.contains_signer(own_signer)
+            || !t.target.contains_signer(own_signer)
+            || self.handover_count >= self.installed_transition_allowance()
+        {
+            return Err(Error::InvalidState);
+        }
+        if let Some(h) = &self.handover {
+            if h.transition == *t && h.signer == own_signer && h.joined {
+                return Ok(());
+            }
+            if h.released.is_none() {
+                return Err(Error::RecoveryGuarded);
+            }
+        }
+        // Only an unused signer may adopt the checked public old authority.
+        // Existing private history may never be erased or reconstructed here.
+        if self.financial_authority != Some(t.old.tag) {
+            if !self.signing_authorities.is_empty()
+                || !self.continuations.is_empty()
+                || !self.handover_originated.is_empty()
+                || self.handover.is_some()
+            {
+                return Err(Error::InvalidState);
+            }
+        }
+        let projection = self.handover_projection()?;
+        self.financial_authority = Some(t.old.tag);
+        self.handover = Some(SealedHandover {
+            transition: t.clone(),
+            signer: own_signer,
+            cut: 0,
+            joined: true,
+            projection,
+            installed: None,
+            released: None,
+        });
+        Ok(())
     }
     pub fn install_handover(&mut self, manifest: &Manifest, own_signer: u32) -> Result<()> {
         self.install_handover_with_capacity(manifest, own_signer, Capacity::Legacy)
@@ -400,11 +476,15 @@ impl LocalState {
         if h.transition != *t
             || h.signer != own_signer
             || !t.target.contains_signer(own_signer)
-            || manifest
-                .reports
-                .iter()
-                .find(|r| r.signer == own_signer)
-                .is_none_or(|r| r.cut != h.cut || r.projection != h.projection)
+            || if h.joined {
+                capacity != Capacity::DposB03Local || t.old.contains_signer(own_signer)
+            } else {
+                manifest
+                    .reports
+                    .iter()
+                    .find(|r| r.signer == own_signer)
+                    .is_none_or(|r| r.cut != h.cut || r.projection != h.projection)
+            }
         {
             return Err(Error::InvalidState);
         }
@@ -416,6 +496,15 @@ impl LocalState {
                 Err(Error::InvalidState)
             };
         }
+        self.import_handover_projection(manifest, capacity)?;
+        self.handover.as_mut().unwrap().installed = Some(root);
+        Ok(())
+    }
+    fn import_handover_projection(
+        &mut self,
+        manifest: &Manifest,
+        capacity: Capacity,
+    ) -> Result<()> {
         let merged = SafetyProjection::merge_with_capacity(
             [
                 self.learned.clone(),
@@ -429,17 +518,20 @@ impl LocalState {
             }
         }
         for p in &merged.facts {
-            if self
-                .facts
-                .insert(p.tx, p.clone())
-                .is_some_and(|old| old != *p)
-            {
+            if self.facts.get(&p.tx).is_some_and(|old| old != p) {
                 return Err(Error::InvalidState);
             }
         }
-        for binding in &merged.conditional {
-            let statement = binding.statement_id()?;
-            self.conditional.insert(statement, *binding);
+        let conditional = merged
+            .conditional
+            .iter()
+            .map(|binding| Ok((binding.statement_id()?, *binding)))
+            .collect::<Result<Vec<_>>>()?;
+        for p in &merged.facts {
+            self.facts.insert(p.tx, p.clone());
+        }
+        for (statement, binding) in conditional {
+            self.conditional.insert(statement, binding);
             self.conditional_slots
                 .entry((binding.target, binding.slot))
                 .or_insert(statement);
@@ -448,7 +540,99 @@ impl LocalState {
                 .or_insert(statement);
         }
         self.learned = merged;
-        self.handover.as_mut().unwrap().installed = Some(root);
+        Ok(())
+    }
+    /// Non-signing catch-up for a retained signer excluded from the target.
+    /// Every target ACK remains mandatory. Old active membership requires the
+    /// exact own seal; dormant catch-up requires its prior completed excluded cut.
+    /// Observation
+    /// preserves custody and obligations but cannot authorize target signing.
+    pub fn observe_excluded_handover_completion_with_capacity(
+        &mut self,
+        completion: &Completion,
+        own_signer: u32,
+        capacity: Capacity,
+    ) -> Result<()> {
+        self.require_handover_capacity(capacity)?;
+        if capacity != Capacity::DposB03Local {
+            return Err(Error::InvalidAuthorization);
+        }
+        completion.verify_bound_with_capacity(capacity)?;
+        let t = completion.manifest.transition()?;
+        self.check_transition(t)?;
+        let h = self.handover.as_ref().ok_or(Error::RecoveryGuarded)?;
+        if h.signer != own_signer || t.target.contains_signer(own_signer) {
+            return Err(Error::InvalidState);
+        }
+        let root = completion.manifest.root_with_capacity(capacity)?;
+        let done = completion.root_with_capacity(capacity)?;
+        if h.transition == *t && h.released.is_some() {
+            return if h.released == Some(done) && h.installed == Some(root) {
+                Ok(())
+            } else {
+                Err(Error::InvalidState)
+            };
+        }
+        let old_member = t.old.contains_signer(own_signer);
+        if old_member {
+            if h.transition != *t
+                || h.joined
+                || completion
+                    .manifest
+                    .reports
+                    .iter()
+                    .find(|r| r.signer == own_signer)
+                    .is_none_or(|r| r.cut != h.cut || r.projection != h.projection)
+            {
+                return Err(Error::InvalidState);
+            }
+        } else {
+            // A continuously dormant signer has no report in this cut. Its
+            // intact previous completed excluded cut is required instead; no
+            // public replay or unsealed new store can manufacture that history.
+            if h.released.is_none()
+                || h.transition.target.tag != t.old.tag
+                || h.transition.target.contains_signer(own_signer)
+                || t.old.members.get(own_signer as usize).map(|m| m.0)
+                    != h.transition
+                        .target
+                        .members
+                        .get(own_signer as usize)
+                        .map(|m| m.0)
+                || t.old.members.get(own_signer as usize).is_none()
+            {
+                return Err(Error::RecoveryGuarded);
+            }
+        }
+        if self.financial_authority != Some(t.old.tag) {
+            return Err(Error::InvalidState);
+        }
+        if self.handover_count >= self.installed_transition_allowance() {
+            return Err(Error::CapacityExhausted);
+        }
+        let count = self
+            .handover_count
+            .checked_add(1)
+            .ok_or(Error::CapacityExhausted)?;
+        let projection = self.handover_projection()?;
+        self.import_handover_projection(&completion.manifest, capacity)?;
+        self.financial_authority = Some(t.target.tag);
+        self.handover_count = count;
+        if old_member {
+            let h = self.handover.as_mut().unwrap();
+            h.installed = Some(root);
+            h.released = Some(done);
+        } else {
+            self.handover = Some(SealedHandover {
+                transition: t.clone(),
+                signer: own_signer,
+                cut: 0,
+                joined: true,
+                projection,
+                installed: Some(root),
+                released: Some(done),
+            });
+        }
         Ok(())
     }
     pub fn release_handover(&mut self, completion: &Completion) -> Result<()> {
@@ -509,7 +693,7 @@ impl LocalState {
                 Scope::Nullifier(n) => p.nullifiers.contains(&n),
                 Scope::Authority(a) if r.kind == handover::PENDING_AUTHORITY => p
                     .authority
-                    .is_some_and(|new| new.asset() == a.asset() && new != a),
+                    .is_some_and(|new| new.pending_identity() == a.pending_identity() && new != a),
                 Scope::Authority(a) => p.authority == Some(a),
             };
             if !scope_matches {
