@@ -1,0 +1,696 @@
+#!/usr/bin/env python3
+"""The one authorized B03-F1 case; external single-use allowance and closed captures."""
+from __future__ import annotations
+import argparse
+import base64
+import hashlib
+import calendar
+import datetime
+import re
+import importlib.util
+import json
+import os
+from pathlib import Path
+import shutil
+import stat
+import socket
+import time
+
+CHECKOUT = Path(__file__).resolve().parents[1]
+EXPECTED_CHECKOUT = Path('/media/echo/WD4TB1/privacy_coin/cec_subagents/nam-dpos-main-integration-source')
+_spec = importlib.util.spec_from_file_location('b03_b01', CHECKOUT / 'scripts/dpos-b01-native-lifecycle.py')
+b01 = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(b01)
+s11, s08, base = b01.s11, b01.s08, b01.base
+need, read, save, put, digest, encoded = base.need, base.read, base.save, base.put, base.digest, base.encoded
+SELECTOR = 'b03_native_tests::followup_phase'
+ROOT = CHECKOUT / '.local/dpos-b03-f1/native-01'
+MARKER = CHECKOUT / '.local/dpos-b03-f1/native-use.json'
+OLD_ROOT = CHECKOUT / '.local/dpos-b03/native-01'
+OLD_DRIVER_SHA256 = 'd4e7afd9d3e29e9bfd644725b75a35b862bf0520fcc7b8394e3a629ea93d1e69'
+OLD_FAILURE = {
+    'executed_source': '9ab432b1093fb9d77679beea8a677fb4b507f687',
+    'profile': 'd5c81baca442ab3c7482c81aa3393f4da24a01f81c504180f5341944dccb1207',
+    'build': 'c926c7d9b8243230f16e174ad8f5e391805dd9c3cf7891884af2f41ac048340e',
+    'status': 'FAIL_REGISTRATION_CHECKTX_AND_NONZERO_NATIVE_SHUTDOWN',
+}
+_probe_spec = importlib.util.spec_from_file_location('b03_f1_existing_probe', CHECKOUT / 'scripts/dpos_b01_f1.py')
+probe = importlib.util.module_from_spec(_probe_spec)
+_probe_spec.loader.exec_module(probe)
+
+
+def root_identity(path):
+    need(path.is_absolute() and path.resolve() == path and not path.is_symlink(), 'F1_CANONICAL_CASE_IDENTITY')
+    stat = path.stat()
+    need(path.is_dir() and stat.st_uid == os.geteuid(), 'F1_OWNED_CASE_DIRECTORY')
+    return {'path': str(path), 'device': stat.st_dev, 'inode': stat.st_ino}
+
+
+def exclusive_record(path, value):
+    # O_EXCL happens before serialization. Even a partial write consumes F1.
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    try:
+        raw = encoded(value)
+        with os.fdopen(fd, 'wb', closefd=False) as stream:
+            stream.write(raw)
+            stream.flush()
+            os.fsync(stream.fileno())
+    finally:
+        os.close(fd)
+    parent = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        os.fsync(parent)
+    finally:
+        os.close(parent)
+
+
+def verify_materialized(root, build_id, selected):
+    retained = read(root / 'artifact-build.json')
+    need(retained['build_id'] == build_id and retained['build'] == selected
+         and hashlib.sha256(encoded(selected)).hexdigest() == build_id, 'F1_REVIEWED_MATERIALIZATION_MANIFEST')
+    rows = {}
+    for role, expected in selected['roles'].items():
+        path = root / 'bin' / role
+        info = path.lstat()
+        need(stat.S_ISREG(info.st_mode) and info.st_uid == os.geteuid() and stat.S_IMODE(info.st_mode) == 0o500
+             and info.st_size == expected['bytes'] and digest(path) == expected['sha256'], 'F1_ACTUAL_ROLE_BYTES_MODES_'+role)
+        rows[role] = {'sha256': expected['sha256'], 'bytes': info.st_size, 'mode': stat.S_IMODE(info.st_mode)}
+    return rows
+
+
+def consume_allowance(root, prepared, build_id, started, materialized=None):
+    need(CHECKOUT == EXPECTED_CHECKOUT, 'F1_SINGLE_WORKTREE_ALLOWANCE')
+    need(root == ROOT and MARKER.parent == root.parent and root != OLD_ROOT, 'EXACT_F1_ALLOWANCE_TARGET')
+    need(digest(CHECKOUT / 'scripts/dpos-b03-authority-continuity.py') == OLD_DRIVER_SHA256, 'ORIGINAL_DRIVER_UNCHANGED')
+    binding = {'schema': 'cec-dpos-b03-f1-native-use-v1', 'old_root': root_identity(OLD_ROOT),
+               'new_root': root_identity(root), 'source_worktree': str(CHECKOUT),
+               'source_revision': prepared['source_revision'], 'profile': prepared['profile'],
+               'build_id': build_id, 'prepared_sha256': digest(root / 'prepared.json'),
+               'candidate_sha256': prepared['candidate_sha256'], 'old_failure': OLD_FAILURE,
+               'materialized_roles': materialized, 'artifact_build_sha256': digest(root / 'artifact-build.json') if materialized is not None else None,
+               'started_monotonic': started, 'deadline_monotonic': started+900,
+               'work_end_monotonic': started+780, 'partial_or_spawn_failure_consumes': True}
+    exclusive_record(MARKER, binding)
+    return binding
+
+
+def app_state(address, deadline):
+    # Reuse the existing bounded v0.38 protobuf decoder. Info/query are actual
+    # application responses; neither TCP accept nor a stale file is readiness.
+    def exchange(sock, request, response_tag):
+        sock.settimeout(min(2, max(.01, deadline-time.monotonic())))
+        sock.sendall(bytes([len(request)]) + request)
+        size, shift = 0, 0
+        while True:
+            part = sock.recv(1)
+            need(bool(part) and shift < 28, 'F1_ABCI_FRAME')
+            size |= (part[0] & 127) << shift
+            shift += 7
+            if part[0] < 128:
+                break
+        need(0 < size <= 65536, 'F1_ABCI_RESPONSE_SIZE')
+        raw = b''
+        while len(raw) < size:
+            part = sock.recv(size-len(raw))
+            need(bool(part), 'F1_ABCI_RESPONSE_EOF')
+            raw += part
+        envelope = probe.pb_fields(raw)
+        need(set(envelope) == {response_tag}, 'F1_ABCI_RESPONSE_TYPE')
+        return probe.pb_fields(envelope[response_tag])
+    host, port = address.rsplit(':', 1)
+    with socket.create_connection((host, int(port)), timeout=min(2, max(.01, deadline-time.monotonic()))) as sock:
+        info = exchange(sock, b'\x1a\x00', 4)
+        query = exchange(sock, b'\x32\x0c\x12\x0a/cec/state', 7)
+    need(query.get(1, 0) == 0 and isinstance(query.get(7), bytes), 'F1_APPLICATION_QUERY_SUCCESS')
+    state = json.loads(query[7])
+    need(len(info.get(5, b'')) == 32 and info.get(4, 0) == query.get(9, 0) == state['height'] and info.get(5, b'').hex() == state['state_hash'], 'F1_ACTUAL_INFO_QUERY_HEAD')
+    need(time.monotonic() < deadline, 'F1_APPLICATION_QUERY_DEADLINE')
+    return state
+
+
+def exact_refusal(code, stderr):
+    need(code == 1 and stderr.rstrip('\r\n') == 'B03_INELIGIBLE_IDENTITY: authenticated effective native exclusion',
+         'F1_EXACT_NATURAL_AUTHENTICATED_REFUSAL')
+
+
+def _varint(value):
+    need(isinstance(value, int) and value >= 0, 'F1_CANONICAL_UNSIGNED_VALUE')
+    raw = bytearray()
+    while value >= 128:
+        raw.append((value & 127) | 128)
+        value >>= 7
+    raw.append(value)
+    return bytes(raw)
+
+
+def _bytes_field(field, raw):
+    return _varint((field << 3) | 2)+_varint(len(raw))+raw
+
+
+def canonical_precommit(certificate, signature, chain_id):
+    # Exact pinned Comet canonical.proto/VoteSignBytes grammar: length-delimited
+    # CanonicalVote with sfixed64 height/round and nanosecond Timestamp.
+    need(certificate['signed_header']['header']['chain_id'] == chain_id, 'F1_CERTIFICATE_CHAIN')
+    commit = certificate['signed_header']['commit']
+    height, round_number = int(commit['height']), int(commit['round'])
+    need(height > 0 and round_number >= 0 and int(signature['block_id_flag']) == 2, 'F1_REAL_PRECOMMIT')
+    block = commit['block_id']
+    block_hash, parts_hash = bytes.fromhex(block['hash']), bytes.fromhex(block['parts']['hash'])
+    total = int(block['parts']['total'])
+    need(len(block_hash) == len(parts_hash) == 32 and total > 0, 'F1_COMPLETE_NATIVE_BLOCK_ID')
+    stamp = re.fullmatch(r'(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d{1,9}))?Z', signature['timestamp'])
+    need(stamp is not None, 'F1_COMMIT_TIMESTAMP')
+    seconds = calendar.timegm(datetime.datetime.strptime(stamp[1], '%Y-%m-%dT%H:%M:%S').timetuple())
+    nanos = int((stamp[2] or '').ljust(9, '0') or '0')
+    timestamp = (b'\x08'+_varint(seconds) if seconds else b'')+(b'\x10'+_varint(nanos) if nanos else b'')
+    part_set = b'\x08'+_varint(total)+_bytes_field(2,parts_hash)
+    block_id = _bytes_field(1,block_hash)+_bytes_field(2,part_set)
+    raw = b'\x08\x02\x11'+height.to_bytes(8,'little',signed=True)
+    if round_number:
+        raw += b'\x19'+round_number.to_bytes(8,'little',signed=True)
+    raw += _bytes_field(4,block_id)+_bytes_field(5,timestamp)+_bytes_field(6,chain_id.encode())
+    return _varint(len(raw))+raw
+
+
+def retained_precommit(rows, certificate, public_key, parent_height, chain_id):
+    need(rows and rows[0]['kind'] == 'CREATE' and rows[0]['data']['public_key'] == public_key, 'F1_OWN_NATIVE_CUSTODY')
+    commit = certificate['signed_header']['commit']
+    address = hashlib.sha256(bytes.fromhex(public_key)).digest()[:20].hex()
+    signatures = [s for s in commit['signatures'] if s['validator_address'].lower() == address and int(s['block_id_flag']) == 2]
+    need(len(signatures) == 1, 'F1_EXACT_NATIVE_CONTRIBUTOR')
+    signature = base64.b64decode(signatures[0]['signature'], validate=True)
+    need(len(signature) == 64, 'F1_NATIVE_SIGNATURE_SIZE')
+    sign_bytes = canonical_precommit(certificate, signatures[0], chain_id)
+    indexed = {r['sequence']: r for r in rows}
+    matches, heights = [], []
+    for row in rows:
+        if row['kind'] != 'COMMIT':
+            continue
+        state = json.loads(bytes.fromhex(row['data']['native_state_hex']))
+        heights.append(int(state['height']))
+        if int(state['height']) != int(commit['height']) or state['step'] != 3:
+            continue
+        if base64.b64decode(state['signature'], validate=True) != signature:
+            continue
+        need(state['round'] == int(commit['round']) and bytes.fromhex(state['signbytes']) == sign_bytes, 'F1_RETAINED_CANONICAL_VOTE_BYTES')
+        prepare = indexed.get(row['data']['intent_sequence'])
+        need(prepare is not None and prepare['kind'] == 'PREPARE' and prepare['sequence'] < row['sequence'], 'F1_DURABLE_NATIVE_INTENT')
+        intent = prepare['data']
+        need(intent['kind'] == 'vote', 'F1_PRECOMMIT_INTENT_KIND')
+        request = probe.pb_fields(bytes.fromhex(intent['request_hex']))
+        response = probe.pb_fields(bytes.fromhex(row['data']['response_hex']))
+        for vote in (request,response):
+            need(vote.get(1) == 2 and vote.get(2) == int(commit['height']) and vote.get(3,0) == int(commit['round'])
+                 and vote.get(6) == bytes.fromhex(address), 'F1_RETAINED_VOTE_REQUEST_CONTEXT')
+            block = probe.pb_fields(vote[4])
+            parts = probe.pb_fields(block[2])
+            need(block[1].hex() == commit['block_id']['hash'].lower() and parts[1] == int(commit['block_id']['parts']['total'])
+                 and parts[2].hex() == commit['block_id']['parts']['hash'].lower(), 'F1_RETAINED_VOTE_BLOCK')
+        need(response.get(8) == signature, 'F1_RETAINED_RESPONSE_SIGNATURE')
+        authority = indexed.get(intent.get('authority_sequence'))
+        need(authority is not None and authority['kind'] == 'OPERATIONAL_AUTHORITY' and authority['sequence'] < prepare['sequence']
+             and authority['data']['key_hex'] == public_key and authority['data']['floor']['height'] == parent_height,
+             'F1_RETAINED_JOINED_E_MINUS_ONE_AUTHORITY')
+        matches.append({'intent_sequence': prepare['sequence'], 'commit_sequence': row['sequence'],
+                        'authority_sequence': authority['sequence'], 'authority_request_identity': authority['data']['rotation_id_hex'],
+                        'sign_bytes_sha256': hashlib.sha256(sign_bytes).hexdigest(), 'signature_sha256': hashlib.sha256(signature).hexdigest()})
+    need(len(matches) == 1 and heights and min(heights) == parent_height+1, 'F1_FRESH_EXACT_RETAINED_PRECOMMIT')
+    return {**matches[0], 'height': int(commit['height']), 'round': int(commit['round']), 'block_hash': commit['block_id']['hash'].lower(),
+            'parent_height': parent_height, 'public_key_hex': public_key}
+
+
+def checked_application(address, projection, config_hash, expected, deadline):
+    state = app_state(address, deadline)
+    if isinstance(projection, Path):
+        projection = read(projection)  # after the actual response; stale pre-listen files grant nothing
+    need(state['config_hash'] == config_hash, 'F1_APPLICATION_CONTEXT')
+    need(projection['height'] == state['height'] and projection['app_hash_hex'] == state['state_hash'], 'F1_ACTUAL_APPLICATION_PROJECTION_JOIN')
+    if expected is not None:
+        need(state['height'] == expected['height'] and state['state_hash'] == expected['state_hash'], 'F1_EXPECTED_APPLICATION_FLOOR')
+    return state
+
+
+
+def environment(root):
+    return {**os.environ, 'CEC_B03_ROOT': str(root), 'CEC_B03_HELPER': str(root / 'bin/helper'),
+            'GOMAXPROCS': '2', 'RAYON_NUM_THREADS': '2'}
+
+
+def phase(owned, root, name, seconds=300, history=None):
+    extra = {'CEC_B03_PHASE': name}
+    if history is not None:
+        need(history.resolve() == history and (history == root / 'history' or history.is_relative_to(root / 'captures')), 'F1_EXACT_CLOSED_HISTORY')
+        extra['CEC_B03_HISTORY'] = str(history)
+    owned.finite(name, [root / 'bin/test', '--exact', SELECTOR, '--ignored', '--nocapture', '--test-threads=1'],
+                 seconds, extra)
+
+
+def preflight(selection):
+    need(CHECKOUT == EXPECTED_CHECKOUT, 'F1_SINGLE_AUTHORIZED_WORKTREE')
+    artifacts = base.module('b03_artifacts', CHECKOUT / 'scripts/cec_artifacts.py')
+    store = artifacts.Store(create=False)
+    build_id, build = store.select(selection)
+    need({'node', 'test', 'engine', 'guard', 'helper', 'driver', 'inspector'} <= set(build['roles']), 'B03_ROLES')
+    need(build['roles']['driver']['sha256'] == digest(Path(__file__)), 'REVIEWED_DRIVER')
+    provenance = build['provenance']
+    need(provenance['boundary'] == 'B03-F1', 'B03_SELECTION')
+    need(provenance['source_revision'] == s08.git('rev-parse', 'HEAD'), 'CURRENT_SOURCE_REVISION')
+    for path, expected in provenance['input_source_sha256'].items():
+        need(digest(CHECKOUT / path) == expected, 'EXACT_REVIEWED_SOURCE_' + path)
+    for role, filename in [('guard', 'engine-guard-b03-authority-continuity-lock.json'),
+                           ('helper', 'abci-observer-b03-authority-continuity-lock.json')]:
+        need(build['roles'][role]['sha256'] == read(CHECKOUT / 'artifacts' / filename)['binary_sha256'], 'PINNED_' + role)
+    need(build['roles']['engine']['sha256'] == read(CHECKOUT / 'artifacts/abci-engine-lock.json')['engine']['binary_sha256'], 'PINNED_ENGINE')
+    return store, build_id, build
+
+
+def original(root, command, index):
+    network, public = read(root / 'network.json'), read(root / 'public.json')
+    return [root / 'bin/guard', command, '--home', root / f'v{index}/engine',
+            '--guard-dir', root / f'v{index}/guard', '--run-id', network['run_id'],
+            '--cec-config-hash', public['config_hash_hex'], '--genesis-sha256', digest(root / 'engine-genesis.json')]
+
+
+def ports(count):
+    held = []
+    try:
+        for _ in range(count):
+            s = socket.socket()
+            s.bind(('127.0.0.1', 0))
+            held.append(s)
+        return [s.getsockname()[1] for s in held]
+    finally:
+        for s in held:
+            s.close()
+
+
+def prepare(root, store, build_id, build):
+    need(root == ROOT and root.is_absolute() and root.parent.resolve() == root.parent and not root.exists() and not MARKER.exists(), 'ONE_FRESH_EXACT_F1_ROOT_AND_UNUSED_ALLOWANCE')
+    need(digest(CHECKOUT / 'scripts/dpos-b03-authority-continuity.py') == OLD_DRIVER_SHA256, 'ORIGINAL_DRIVER_UNCHANGED')
+    root.mkdir(mode=0o700, parents=True)
+    (root / 'bin').mkdir(mode=0o700)
+    (root / 'history').mkdir(mode=0o700)
+    (root / 'captures').mkdir(mode=0o700)
+    binaries = {role: store.materialize(row['sha256'], root / 'bin' / role, row['bytes'])
+                for role, row in build['roles'].items()}
+    save(root / 'artifact-build.json', {'build_id': build_id, 'build': build})
+    owned = b01.Owned(root, environment(root))
+    try:
+        numbers, nodes = ports(18), []
+        for i in range(6):
+            directory = root / f'v{i}'
+            directory.mkdir(mode=0o700)
+            home, guard = directory / 'engine', directory / 'guard'
+            owned.finite(f'provision-{i}', [binaries['guard'], 'provision', '--home', home, '--guard-dir', guard], 60)
+            identity = read(root / f'provision-{i}.stdout')
+            protected = [home / 'config/priv_validator_key.json', home / 'data/priv_validator_state.json',
+                         home / 'config/node_key.json', guard / 'journal.bin']
+            before = [digest(p) for p in protected]
+            owned.finite(f'engine-init-{i}', [binaries['engine'], 'init', '--home', home], 60)
+            need(before == [digest(p) for p in protected], 'PRESERVE_FRESH_CUSTODY')
+            key = read(home / 'config/genesis.json')['validators'][0]['pub_key']
+            nodes.append({'index': i, 'rpc': f'http://127.0.0.1:{numbers[3*i+1]}', 'abci': f'127.0.0.1:{numbers[3*i]}',
+                          'p2p': f'127.0.0.1:{numbers[3*i+2]}', 'node_id': identity['node_id'],
+                          'public_key_hex': identity['public_key_hex'], 'pub_key': key})
+        save(root / 'network.json', {'schema': 'cec-b03-f1-native-loopback-v1', 'run_id': os.urandom(16).hex(), 'nodes': nodes})
+        phase(owned, root, 'init', 900)
+        public = read(root / 'public.json')
+        need(public['profile'] == build['provenance']['profile'], 'ACTUAL_CURRENT_PROFILE')
+        powers = {p['consensus_hex']: p['power'] for p in public['powers']}
+        need(len(powers) == 4 and all(p > 0 for p in powers.values()), 'GENUINE_FOUR_ORIGINS')
+        genesis = read(root / 'v0/engine/config/genesis.json')
+        genesis.update(chain_id=public['chain_id'], initial_height='1', app_hash=public['app_hash_hex'].upper(),
+                       app_state=public['app_state'], genesis_time=time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()))
+        genesis['validators'] = [{'address': hashlib.sha256(bytes.fromhex(n['public_key_hex'])).digest()[:20].hex().upper(),
+                                  'pub_key': n['pub_key'], 'power': str(powers[n['public_key_hex']]), 'name': f"v{n['index']}"} for n in nodes[:4]]
+        genesis['consensus_params']['block'].update(max_bytes='2097152', max_gas='-1')
+        genesis['consensus_params']['evidence'].update(max_age_duration=str(6 * 86400 * 10**9), max_age_num_blocks='4096', max_bytes='8192')
+        genesis['consensus_params'].setdefault('version', {})['app'] = '0'
+        genesis['consensus_params'].setdefault('abci', {})['vote_extensions_enable_height'] = '0'
+        save(root / 'engine-genesis.json', genesis)
+        lab = base.module('b03_lab', CHECKOUT / 'scripts/cec-lab')
+        for n in nodes:
+            i = n['index']
+            directory = root / f'v{i}/engine/config'
+            (directory / 'genesis.json').write_bytes(encoded(genesis))
+            peers = ','.join(f"{p['node_id']}@{p['p2p']}" for p in nodes if p != n)
+            s08.configure(lab, directory / 'config.toml', n, peers)
+            if i < 4:
+                owned.finite(f'genesis-pop-{i}', [binaries['guard'], 'genesis-pop', '--home', directory.parent,
+                                                '--guard-dir', root / f'v{i}/guard', '--input', root / f'genesis-pop-request-{i}.json'], 60)
+                want, got = read(root / f'genesis-pop-expected-{i}.json'), read(root / f'genesis-pop-{i}.stdout')
+                need(all(got[k] == want[k] for k in ('public_key_hex', 'signature_hex')), 'ORIGINAL_NATIVE_POP')
+                owned.finite(f'bind-{i}', original(root, 'bind', i), 60)
+            else:
+                stem = 'join' if i == 4 else 'successor'
+                owned.finite(stem + '-pop', [binaries['guard'], 'continuity-pop', '--home', directory.parent,
+                                           '--guard-dir', root / f'v{i}/guard', '--input', root / f'{stem}-pop-request.json'], 60)
+                want, got = read(root / f'{stem}-pop-expected.json'), read(root / f'{stem}-pop.stdout')
+                need(all(got[k] == want[k] for k in ('public_key_hex', 'signature_hex')), 'RETAINED_NATIVE_LIVE_POP')
+        phase(owned, root, 'preflight')
+        handler = read(root / 'preflight.json')
+        need(handler['status'] == 'PASS' and handler['handler_check_tx'] == handler['handler_prepare_proposal'] == handler['handler_process_proposal'] == 'PASS'
+             and handler['handler_state_unchanged'] is True and handler['handler_entry_sha256'] == digest(root / 'register.entry'), 'ACTUAL_PREPARED_HANDLER_PREFLIGHT')
+        need(handler['epoch_blocks'] == 5 and handler['block_interval_ms'] == 12000, 'F1_AUTHENTICATED_TIMING')
+        save(root / 'prepared.json', {'build_id': build_id, 'profile': public['profile'], 'controller_sha256': digest(Path(__file__)),
+                                      'handler_preflight_sha256': digest(root / 'preflight.json'),
+                                      'source_revision': build['provenance']['source_revision'],
+                                      'candidate_sha256': {s: digest(root / f'{s}.candidate') for s in ('original', 'register', 'enroll', 'bond', 'rotate')}})
+    finally:
+        save(root / 'preparation-cleanup.json', b01.cleanup(owned))
+
+
+def public_tree(directory):
+    result = {}
+    for p in sorted(directory.rglob('*')):
+        need(not p.is_symlink(), 'PUBLIC_NATIVE_TREE_NO_SYMLINK')
+        if p.is_file():
+            result[str(p.relative_to(directory))] = {'sha256': digest(p), 'mode': p.stat().st_mode & 0o777}
+    return result
+
+
+def transfer_native(root, source, target, height, archive_old=False):
+    """Only stopped public native databases cross homes. Own custody is retained."""
+    own = [root / f'v{target}/engine/config/priv_validator_key.json', root / f'v{target}/engine/data/priv_validator_state.json',
+           root / f'v{target}/engine/config/node_key.json', root / f'v{target}/guard/journal.bin']
+    custody = [digest(p) for p in own]
+    rows = {}
+    archive = root / f'v{target}/native-public-before-exclusion'
+    if archive_old:
+        archive.mkdir(mode=0o700)
+    for name in ('blockstore.db', 'state.db', 'evidence.db'):
+        src, dst = root / f'v{source}/engine/data' / name, root / f'v{target}/engine/data' / name
+        if not src.exists():
+            continue
+        if archive_old and dst.exists():
+            need(dst.is_dir() and not dst.is_symlink(), 'OWNED_ORIGINAL_PUBLIC_NATIVE_DATABASE')
+            prior = public_tree(dst)
+            dst.rename(archive / name)
+            need(prior == public_tree(archive / name), 'ORIGINAL_PUBLIC_PREFIX_RETAINED')
+        need(src.is_dir() and not dst.exists(), 'PRISTINE_PUBLIC_NATIVE_DESTINATION')
+        before = public_tree(src)
+        shutil.copytree(src, dst, symlinks=False)
+        need(before == public_tree(src) == public_tree(dst), 'EXACT_STOPPED_PUBLIC_NATIVE_BYTES_MODES')
+        rows[name] = before
+    need('blockstore.db' in rows and 'state.db' in rows, 'COMPLETE_PUBLIC_NATIVE_CONTEXT')
+    need(custody == [digest(p) for p in own], 'NO_PRIVATE_CUSTODY_TRANSFER')
+    name = f'public-transfer-{target}-exclusion.json' if archive_old else f'public-transfer-{target}.json'
+    save(root / name, {'source': source, 'target': target, 'height': height,
+                                                 'public_databases': rows, 'private_custody_unchanged': True})
+
+
+def run(root, build_id, review_path, selected_build):
+    prepared, review = read(root / 'prepared.json'), read(review_path)
+    need(all(review.get(k) == prepared[k] for k in ('build_id', 'profile', 'controller_sha256', 'source_revision')), 'EXACT_REVIEWED_SELECTION')
+    need(review.get('focused_checks') == review.get('independent_review') == 'PASS', 'OFFLINE_CHECKS_REVIEW_FIRST')
+    need(build_id == prepared['build_id'] and root == ROOT, 'EXACT_ROOT_SELECTION')
+    need(not MARKER.exists() and not (root / 'native-deadline.json').exists() and not (root / 'result.json').exists(), 'F1_SINGLE_USE_NO_RESUME')
+    need(prepared['handler_preflight_sha256'] == digest(root / 'preflight.json'), 'F1_RETAINED_HANDLER_PREFLIGHT')
+    need(all(digest(root / f'{s}.candidate') == h for s, h in prepared['candidate_sha256'].items()), 'ORIGINAL_CANDIDATES_RETAINED')
+    actual_roles = verify_materialized(root, build_id, selected_build)
+    owned = b01.Owned(root, environment(root))
+    nodes, public = read(root / 'network.json')['nodes'], read(root / 'public.json')
+    result = {'status': 'FAIL', 'native_budget_seconds': 900, 'work_seconds': 780, 'cleanup_reserve_seconds': 120, 'cuts': []}
+    started = time.monotonic()
+    deadline, work_end = started + 900, started + 780
+    consume_allowance(root, prepared, build_id, started, actual_roles)
+    save(root / 'native-deadline.json', {'root': str(root), 'build_id': build_id, 'started_monotonic': started,
+                                       'deadline_monotonic': deadline, 'work_end_monotonic': work_end})
+    apps, engines, active, generation = [], [], [], 0
+    expected_heads = {i: {'height': 0, 'state_hash': public['app_hash_hex']} for i in range(6)}
+    current_history = root / 'history'
+    def budget(seconds):
+        need(work_end - time.monotonic() >= seconds, 'REMAINING_COMPLETION_AND_CLEANUP_BUDGET')
+    def command(i):
+        writer = min(i, 4)
+        args = [root / 'bin/node', '--dpos-authority-continuity', '--genesis', root / f'v{i}/engine/config/genesis.json',
+                '--genesis-sha256', digest(root / 'engine-genesis.json'), '--config-hash', public['config_hash_hex'],
+                '--native-helper', root / 'bin/helper', '--profile', root / 'profile', '--store', root / f'v{writer}/writer/db',
+                '--identity', root / f'v{writer}/writer/identity', '--listen', nodes[i]['abci'], '--engine-rpc', nodes[i]['rpc'],
+                '--reopen-native-history', current_history]
+        if i >= 4:
+            args += ['--financial-admission', root / 'admission.public']
+        return args
+    def launch(indices, bind=None):
+        nonlocal apps, engines, active, generation
+        budget(80)
+        generation += 1
+        active = list(indices)
+        apps = [(f'app-{generation}-{i}', owned.spawn(f'app-{generation}-{i}', command(i))) for i in active]
+        def application_ready():
+            for i in active:
+                path = root / f'v{i}/engine/config/cec-native-authority.json'
+                if not path.exists():
+                    return False
+                checked_application(nodes[i]['abci'], path, public['config_hash_hex'], expected_heads[i], work_end)
+            return True
+        s11.wait_until(work_end, [p for _, p in apps], application_ready, 'F1_ACTUAL_APPLICATION_READINESS')
+        if bind is not None:
+            owned.finite(f'bind-new-{bind}', original(root, 'bind', bind), min(45, work_end-time.monotonic()))
+        engines = [(f'engine-create-{generation}-{i}', owned.spawn(f'engine-create-{generation}-{i}', original(root, 'start', i))) for i in active]
+        def native_rpc_ready():
+            return all('sync_info' in s11.bounded_rpc(nodes[i], '/status', work_end)[1] for i in active)
+        s11.wait_until(work_end, [p for _,p in apps+engines], native_rpc_ready, 'ALL_NATIVE_RPC_READY')
+    def tip():
+        return min(int(s11.bounded_rpc(nodes[i], '/status', work_end)[1]['sync_info']['latest_block_height']) for i in active)
+    def wait(height):
+        s11.wait_until(work_end, [p for _, p in apps + engines], lambda: tip() >= height, f'NATIVE_HEIGHT_{height}')
+    def capture(height):
+        for h in range(1, height+1):
+            for kind in ('block', 'commit', 'validators'):
+                path = root / f'history/{kind}-{h}.json'
+                if not path.exists():
+                    raw, _ = s11.bounded_rpc(nodes[active[0]], f'/{kind}?height={h}&per_page=100', work_end)
+                    put(path, raw)
+        path = root / f'history/validators-{height+1}.json'
+        if not path.exists():
+            raw, _ = s11.bounded_rpc(nodes[active[0]], f'/validators?height={height+1}&per_page=100', work_end)
+            put(path, raw)
+    def stop(label):
+        nonlocal apps, engines, current_history
+        budget(90)
+        stop_started = time.monotonic()
+        stop_deadline = min(work_end, stop_started+45)
+        # A live sample is diagnostic only. Native Stop may finish another block.
+        before = {i: read(root / f'v{i}/engine/config/cec-native-authority.json') for i in active}
+        native = s11.stop_native(engines, apps, stop_deadline)
+        actual = {i: checked_application(nodes[i]['abci'], root / f'v{i}/engine/config/cec-native-authority.json',
+                                         public['config_hash_hex'], None, stop_deadline) for i in active}
+        need(len({(v['height'],v['state_hash']) for v in actual.values()}) == 1, 'F1_ACTUAL_STOPPED_HEADS_MUST_AGREE')
+        height = next(iter(actual.values()))['height']
+        app_stops = s11.stop_apps(apps, stop_deadline)
+        need(time.monotonic() <= stop_deadline, 'F1_ORDERED_NATIVE_APPLICATION_STOP_45_SECONDS')
+        for i,value in actual.items():
+            expected_heads[i] = {'height': value['height'], 'state_hash': value['state_hash']}
+        row = {'label': label, 'height': height, 'before_stop': before, 'actual_stopped_heads': actual,
+               'native': native, 'applications': app_stops, 'elapsed_seconds': time.monotonic()-stop_started}
+        save(root / f'stopped-{label}.json', row)
+        result['cuts'].append(row)
+        apps, engines = [], []
+        # The separate bounded exporter reads stopped public native DBs only.
+        # No vanished live RPC endpoint is used for retained replay.
+        output = root / 'captures' / label
+        job = {'schema': 'cec-b03-f1-stopped-public-history-job-v1', 'run': str(root),
+               'run_id': read(root / 'network.json')['run_id'], 'config_hash': public['config_hash_hex'],
+               'engine_genesis_sha256': digest(root / 'engine-genesis.json'),
+               'capture_binary_sha256': digest(root / 'bin/inspector'),
+               'expected_height': height, 'output_directory': str(output), 'slots': [
+                   {'index': i, 'public_key_hex': nodes[i]['public_key_hex'],
+                    'native_config_sha256': digest(root / f'v{i}/engine/config/config.toml'),
+                    'expected_height': height, 'expected_app_hash': actual[i]['state_hash']} for i in active]}
+        output.mkdir(mode=0o700)
+        save(root / f'capture-job-{label}.json', job)
+        owned.finite('capture-'+label, [root / 'bin/inspector', '-test.v',
+                     '-test.run=^TestB03F1StoppedPublicCaptureFromJob$', '-test.timeout=290s'],
+                     min(300,work_end-time.monotonic()), {'CEC_B03_F1_CAPTURE_JOB': str(root / f'capture-job-{label}.json')})
+        captured = read(output / 'capture.json')
+        need(captured['sources_unchanged'] is True and captured['captured_height'] == height, 'F1_EXACT_UNCHANGED_STOPPED_PUBLIC_CAPTURE')
+        current_history = output / 'v0'
+        need(current_history.is_dir() and current_history.resolve() == current_history, 'F1_CAPTURE_SOURCE_HISTORY')
+        for key_height, index, parent in ((7,4,6),(12,5,11)):
+            destination = root / f'retained-contribution-{key_height}.json'
+            if index in active and height >= key_height and not destination.exists():
+                journal = root / f'v{index}/guard/journal.bin'
+                before_journal = digest(journal)
+                rows, raw = s11.journal(journal)
+                certificate = read(current_history / f'commit-{key_height}.json')['result']
+                bound = retained_precommit(rows, certificate, nodes[index]['public_key_hex'], parent, public['chain_id'])
+                need(before_journal == digest(journal) == hashlib.sha256(raw).hexdigest(), 'F1_STOPPED_NATIVE_JOURNAL_UNCHANGED')
+                save(destination, {**bound, 'status': 'PASS_RETAINED_SIGNATURE_CERTIFICATE_JOIN',
+                                   'journal_sha256': before_journal, 'capture_sha256': digest(output / 'capture.json')})
+        save(root / f'history-selection-{label}.json', {'history': str(current_history), 'capture_sha256': digest(output / 'capture.json'),
+                                                       'selected_slot': 0, 'actual_height': height})
+        # This pointer selects an immutable capture; it grants no signing/restart.
+        (root / 'current-history.json').write_bytes(encoded({'history': str(current_history), 'actual_height': height}))
+        return height
+    def finite_phase(name, minimum=80):
+        budget(minimum)
+        phase(owned, root, name, min(300, work_end-time.monotonic()), current_history)
+    def submit(stems):
+        budget(40)
+        for stem in stems:
+            raw, response = s11.bounded_rpc(nodes[active[0]], '/broadcast_tx_sync?tx=0x'+(root/f'{stem}.entry').read_bytes().hex(), work_end)
+            put(root / f'{stem}-submission.json', raw)
+            need(int(response['code']) == 0, 'EXACT_GUARDED_ENTRY_ADMISSION_'+stem)
+        pending = {stem: (root/f'{stem}.entry').read_bytes() for stem in stems}
+        seen, scanned = {}, 0
+        while pending:
+            current = tip()
+            for h in range(scanned+1,current+1):
+                _, block = s11.bounded_rpc(nodes[active[0]], f'/block?height={h}', work_end)
+                entries = [base64.b64decode(tx,validate=True) for tx in block['block']['data'].get('txs') or []]
+                for stem, entry in list(pending.items()):
+                    if entry in entries:
+                        need(entries.count(entry) == 1, 'EXACTLY_ONE_'+stem)
+                        seen[stem] = h
+                        del pending[stem]
+                scanned = h
+            need(time.monotonic() < work_end, 'EXACT_ENTRY_INCLUSION_BUDGET')
+            if pending:
+                time.sleep(.1)
+        save(root / ('inclusion-'+'-'.join(stems)+'.json'), seen)
+        return seen
+    def old_key_refusal(height):
+        budget(60)
+        refusal_started = time.monotonic()
+        refusal_end = min(work_end, refusal_started+45)
+        protected = [root / 'v4/engine/config/priv_validator_key.json', root / 'v4/engine/data/priv_validator_state.json',
+                     root / 'v4/engine/config/node_key.json', root / 'v4/guard/journal.bin', root / 'v4/engine/config/config.toml']
+        before = [digest(p) for p in protected]
+        transfer_native(root, 5, 4, height, archive_old=True)
+        expected_heads[4] = expected_heads[5].copy()
+        app = owned.spawn('app-old-key-refusal', command(4))
+        rejected = None
+        try:
+            def ready():
+                path = root / 'v4/engine/config/cec-native-authority.json'
+                if not path.exists():
+                    return False
+                checked_application(nodes[4]['abci'], path, public['config_hash_hex'], expected_heads[4], refusal_end)
+                return True
+            s11.wait_until(refusal_end, [app], ready, 'F1_CURRENT_AUTHENTICATED_OLD_KEY_APPLICATION')
+            rejected = owned.spawn('engine-create-rejected-old-key-start', original(root, 'start', 4))
+            code = rejected.wait(timeout=max(.01, refusal_end-time.monotonic()))
+            error = (root / 'engine-create-rejected-old-key-start.stderr').read_text()
+            exact_refusal(code, error)
+            need(before == [digest(p) for p in protected], 'NO_OLD_KEY_PRIVATE_PREPARE_COMMIT_OR_RESET')
+            save(root / 'old-key-refusal.json', {'status': 'PASS_AUTHENTICATED_EFFECTIVE_EXCLUSION', 'height': height,
+                                               'exit_code': code, 'private_bytes_unchanged': True,
+                                               'elapsed_seconds': time.monotonic()-refusal_started, 'budget_seconds': 45})
+        finally:
+            # A timed-out guard remains a native group. Outer cleanup reaps it
+            # with its app alive, then stops apps; timeout can never pass refusal.
+            if app.poll() is None and (rejected is None or rejected.poll() is not None):
+                s11.stop_apps([('app-old-key-refusal', app)], refusal_end)
+        need(time.monotonic() <= refusal_end, 'OLD_KEY_REFUSAL_TOTAL_45_SECONDS')
+    def authenticate_contribution(height, index, parent):
+        budget(15)
+        _, response = s11.bounded_rpc(nodes[active[0]], f'/commit?height={height}', work_end)
+        _, authority = s11.bounded_rpc(nodes[active[0]], f'/validators?height={height}&per_page=100', work_end)
+        rows = authority['validators']
+        need(int(authority['total']) == len(rows), 'COMPLETE_EFFECTIVE_NATIVE_SET')
+        powers = {v['address'].lower(): int(v['voting_power']) for v in rows}
+        address = hashlib.sha256(bytes.fromhex(nodes[index]['public_key_hex'])).digest()[:20].hex()
+        signed = [v['validator_address'].lower() for v in response['signed_header']['commit']['signatures'] if int(v['block_id_flag']) == 2]
+        need(address in signed and len(set(signed)) == len(signed), 'ACTUAL_ENROLLED_OR_SUCCESSOR_COMMIT_CONTRIBUTION')
+        need(set(signed) <= set(powers) and 3*sum(powers[v] for v in signed) > 2*sum(powers.values()), 'EXACT_WEIGHTED_NATIVE_QUORUM')
+        need(3*(sum(powers.values())-powers[address]) <= 2*sum(powers.values()), 'SELECTED_NEW_KEY_NECESSARY')
+        label = dict((i, row[0]) for i,row in zip(active,engines))[index]
+        records = s08.trace_records(root, label, 'CEC_OPERATIONAL_ENTRY_FIRST_SIGN')
+        need(len(records) == 1 and int(records[0]['sign_height']) == height and int(records[0]['parent_height']) == parent, 'EXACT_FIRST_ELIGIBLE_SIGNATURE_FLOOR')
+        save(root / f'contribution-{height}.json', {'height': height, 'public_key_hex': nodes[index]['public_key_hex'],
+                                                  'power': powers[address], 'total': sum(powers.values()),
+                                                  'necessary': True, 'first_sign': records[0], 'signed_addresses': signed})
+    try:
+        launch(range(4))
+        registered = submit(['register'])['register']
+        wait(registered)
+        first_stop = stop('registered-before-funding')
+        need(first_stop <= 3, 'PRE_H5_FUNDING_HEADROOM')
+        finite_phase('enroll')
+        launch(range(4))
+        inclusion = submit(['enroll', 'bond'])
+        need(max(inclusion.values()) <= 5, 'FIRST_H5_FUNDED_SELECTION')
+        wait(6)
+        need(stop('member-E-minus-one') == 6, 'EXACT_FIRST_JOIN_FLOOR')
+        save(root / 'anchor-request-6.json', {'height': 6})
+        finite_phase('anchor-6')
+        finite_phase('join-transfer')
+        transfer_native(root, 3, 4, 6)
+        expected_heads[4] = expected_heads[3].copy()
+        launch(range(5), 4)
+        wait(8)
+        authenticate_contribution(7, 4, 6)
+        need(stop('rotate-under-effective-member') <= 9, 'SECOND_H10_ROTATION_HEADROOM')
+        finite_phase('rotate')
+        launch(range(5))
+        inclusion = submit(['rotate'])
+        need(inclusion['rotate'] <= 10, 'SECOND_H10_KEY_SELECTION')
+        wait(11)
+        need(stop('successor-E-minus-one') == 11, 'EXACT_SUCCESSOR_JOIN_FLOOR')
+        save(root / 'anchor-request-11.json', {'height': 11})
+        finite_phase('anchor-11')
+        finite_phase('key-transfer')
+        transfer_native(root, 4, 5, 11)
+        expected_heads[5] = expected_heads[4].copy()
+        launch([0, 1, 2, 3, 5], 5)
+        wait(13)
+        authenticate_contribution(12, 5, 11)
+        stop('successor-authenticated-before-original-completion')
+        finite_phase('complete')
+        launch([0, 1, 2, 3, 5])
+        included = submit(['original'])['original']
+        wait(included+1)
+        final_height = included
+        stopped_height = stop('final-named-checkpoint')
+        old_key_refusal(stopped_height)
+        save(root / 'selection.json', {'member_E': 7, 'key_E': 12, 'final_height': final_height,
+                                       'original_inclusion': included, 'signed_follow': included+1})
+        result.update(status='PASS_NATIVE_ACTIONS_PENDING_STOPPED_REPLAY', final_height=final_height,
+                      first_member_key=nodes[4]['public_key_hex'], successor_key=nodes[5]['public_key_hex'])
+    except BaseException as error:
+        result['error'] = f'{type(error).__name__}: {error}'
+        raise
+    finally:
+        result['cleanup'] = b01.cleanup(owned, deadline)
+        result['all_reaped'] = all(r['group_empty'] for r in result['cleanup'])
+        result['elapsed_seconds'] = time.monotonic()-started
+        result['within_900s'] = result['elapsed_seconds'] <= 900
+        if not result['all_reaped'] or not result['within_900s'] or any(r['forced'] for r in result['cleanup']):
+            result['status'] = 'FAIL_CLEANUP'
+        result['commands'] = owned.records
+        save(root / 'result.json', result)
+
+
+def collect(root):
+    result = read(root / 'result.json')
+    need(result['all_reaped'] and result['within_900s'], 'ORIGINAL_CASE_STOPPED')
+    owned = b01.Owned(root, environment(root))
+    try:
+        history = Path(read(root / 'current-history.json')['history'])
+        phase(owned, root, 'replay', 300, history)
+    finally:
+        save(root / 'collection-cleanup.json', b01.cleanup(owned))
+
+
+def main():
+    os.umask(0o077)
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--artifact-build', required=True)
+    parser.add_argument('--root', required=True, type=Path)
+    parser.add_argument('--phase', choices=('prepare', 'run', 'collect'), required=True)
+    parser.add_argument('--review', type=Path)
+    args = parser.parse_args()
+    store, build_id, build = preflight(args.artifact_build)
+    need(args.root == ROOT, 'EXACT_AUTHORIZED_ROOT')
+    if args.phase == 'prepare':
+        prepare(args.root, store, build_id, build)
+    elif args.phase == 'run':
+        need(args.review is not None, 'REVIEWED_SELECTION_REQUIRED')
+        run(args.root, build_id, args.review, build)
+    else:
+        collect(args.root)
+
+
+if __name__ == '__main__':
+    main()

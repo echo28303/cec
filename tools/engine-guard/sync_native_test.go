@@ -19,6 +19,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cometbft/cometbft/consensus"
 	"github.com/cometbft/cometbft/libs/log"
 	"github.com/cometbft/cometbft/libs/service"
 )
@@ -435,5 +436,71 @@ func TestSyncNativeKnownPartialHistoryAndWrongImageRefuse(t *testing.T) {
 	steps.image = nil // cancellation must precede even an image lookup
 	if !errors.Is(steps.execSameImage(), errSyncExecCanceled) {
 		t.Fatal("pending termination did not prevent exec")
+	}
+}
+
+// No native daemon or consensus service starts: real BaseService.Stop on an
+// unstarted State emits the exact upstream diagnostic, then the reactor reports
+// its typed error. Ownership and WaitSync are bound independently of the log.
+func unstartedConsensusStopFixture(waitSync bool) (*syncNativeCloseErrors, log.Logger, *consensus.State, *[]syncLogEntry) {
+	entries := []syncLogEntry{}
+	observation := &syncNativeCloseErrors{}
+	observation.armed.Store(true)
+	observation.nodeStopping.Store(true)
+	root := syncNativeLogger{inner: syncRecordingLogger{entries: &entries}, close: observation}
+	logger := root.With("module", "consensus")
+	state := &consensus.State{}
+	state.BaseService = *service.NewBaseService(logger, "State", state)
+	observation.consensusState = state
+	observation.consensusReactor = consensus.NewReactor(state, waitSync)
+	return observation, logger, state, &entries
+}
+func TestSyncNativeUnstartedConsensusStopMatchesOwnedPair(t *testing.T) {
+	observation, logger, state, entries := unstartedConsensusStopFixture(true)
+	err := state.Stop()
+	if err != service.ErrNotStarted {
+		t.Fatal("pinned unstarted State stop changed")
+	}
+	logger.Error("Error stopping consensus state", "err", err)
+	if observation.failed.Load() || observation.unstartedDiagnostic.Load() || len(*entries) != 2 {
+		t.Fatal("owned wait-sync State stop pair was not accounted exactly")
+	}
+	if (*entries)[0].message != "Not stopping State service -- has not been started yet" || (*entries)[1].message != "Error stopping consensus state" || (*entries)[0].level != "error" || (*entries)[1].level != "error" {
+		t.Fatal("native diagnostics were suppressed or rewritten")
+	}
+	logger.Error("Error stopping consensus state", "err", err)
+	if !observation.failed.Load() {
+		t.Fatal("a matched pair exempted a later unmatched failure")
+	}
+}
+func TestSyncNativeUnstartedConsensusStopRefusalsRemainFatal(t *testing.T) {
+	for _, which := range []string{"not-waiting", "unpaired", "different-state", "string-impl", "typed-lookalike", "extra-field", "wrong-module", "before-stop"} {
+		t.Run(which, func(t *testing.T) {
+			observation, logger, state, _ := unstartedConsensusStopFixture(which != "not-waiting")
+			switch which {
+			case "unpaired":
+				logger.Error("Error stopping consensus state", "err", service.ErrNotStarted)
+			case "different-state":
+				logger.Error("Not stopping State service -- has not been started yet", "impl", &consensus.State{})
+			case "string-impl":
+				logger.Error("Not stopping State service -- has not been started yet", "impl", "ConsensusState")
+			case "extra-field":
+				logger.Error("Not stopping State service -- has not been started yet", "impl", state, "extra", true)
+			case "wrong-module":
+				logger.With("module", "other").Error("Not stopping State service -- has not been started yet", "impl", state)
+			case "before-stop":
+				observation.nodeStopping.Store(false)
+				state.Stop()
+			case "typed-lookalike":
+				state.Stop()
+				logger.Error("Error stopping consensus state", "err", errors.New("not started"))
+			default:
+				err := state.Stop()
+				logger.Error("Error stopping consensus state", "err", err)
+			}
+			if !observation.failed.Load() {
+				t.Fatal("unproven consensus stop error was ignored")
+			}
+		})
 	}
 }

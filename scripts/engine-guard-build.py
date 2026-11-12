@@ -57,6 +57,7 @@ def main() -> None:
     parser.add_argument("--isolated", action="store_true",
                         help="retain build evidence locally without support writes")
     parser.add_argument("--test-filter", default=".", help="focused Go test selection")
+    parser.add_argument("--b03-f1-stopped-history", action="store_true", help="include only the F1 public stopped-history capture adapter")
     parser.add_argument("--b01-native-lifecycle", action="store_true",
                         help="include the finite B01 stopped-history test adapter")
     args = parser.parse_args()
@@ -110,6 +111,12 @@ def main() -> None:
     write_json(run / "RUN-SENTINEL.json", sentinel)
     test_files = list(TEST_FILES)
     test_helpers = {}
+    if args.b03_f1_stopped_history and args.b01_native_lifecycle:
+        raise ValueError("select one scoped stopped-history adapter")
+    if args.b03_f1_stopped_history:
+        test_files += ["b03_f1_stopped_history_capture_test.go"]
+        test_helpers = {"capture_reader_test.go": ROOT / "tools/stopped-native-history/reader.go",
+                        "capture_encoding_test.go": ROOT / "tools/stopped-native-history/encoding.go"}
     if args.b01_native_lifecycle:
         test_files += ["s11_stopped_history_capture_test.go", "b01_stopped_history_capture_test.go"]
         test_helpers = {"capture_reader_test.go": ROOT / "tools/stopped-native-history/reader.go",

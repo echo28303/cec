@@ -184,3 +184,26 @@ original executable/state remains retained; no private store is converted.
 A focused codec regression checks all three distinct encodings and refusal of
 truncated/trailing bytes. Main adoption does not close B03 or renew its native
 window.
+
+## B03-F1 authorized continuation (2026-11-12)
+
+The separately approved `CEC-DPoS-B03-F1-v0.1.0` continuation permits one
+independent fresh case at `.local/dpos-b03-f1/native-01`. It preserves the failed
+original B03 instance and its obligations; no old instance is reopened or repinned.
+The external exclusive `.local/dpos-b03-f1/native-use.json` consumes only the new
+900-second window, with its final 120 seconds reserved for cleanup. D02/D03 and
+the all-old-report/all-target-ACK financial barriers remain unchanged.
+
+Offline corrections add actual CheckTx/PrepareProposal/ProcessProposal checks
+using the exact fresh certified registration and the real durable writer, plus
+actual application readiness and stopped public-store history capture. Preview
+routing must leave durable state and financial vote counts unchanged. Stopped
+named-checkpoint observation is nonvoting and records current financial readiness
+separately from native progress. Original SUMMARY and audit coverage are retained.
+
+The original shutdown failure arose when the pinned consensus reactor attempted
+`State.Stop` before that state had started while still waiting for sync. The
+correction requires the owned reactor/state, unchanged waiting/not-started state,
+and the paired exact diagnostic plus typed `ErrNotStarted`; unrelated errors
+remain fatal and upstream diagnostics remain visible. The old nonzero exits
+remain failures. The F1 follow-up report records the selected runtime outcome.
