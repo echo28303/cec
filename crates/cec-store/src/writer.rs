@@ -819,6 +819,7 @@ fn operational_effect_lease_key(
         10 => Ok(b"swaps-s08-operational-effect-lease-10"),
         11 => Ok(b"swaps-s08-operational-effect-lease-11"),
         12 => Ok(b"swaps-s08-operational-effect-lease-12"),
+        13 => Ok(b"swaps-s08-operational-effect-lease-13"),
         _ => Err(StoreError::Integrity),
     }
 }
@@ -4719,7 +4720,7 @@ mod operational_effect_lease_tests {
             further.push((key, raw));
         }
         assert!(fs::read(&guard_path).unwrap().starts_with(&prefix5));
-        // Exercise the exact production key selector for both original
+        // Exercise the exact production key selector for all original
         // Transfer clocks. Keep the failed allowance separate from installed
         // predecessor history; these are checked DATA rows, not a fabricated
         // native transition or a live lease on the original r2 writer.
@@ -4727,9 +4728,18 @@ mod operational_effect_lease_tests {
             &ext::approved_tail_successor_permit_bytes().unwrap(),
         )
         .unwrap();
-        let mut contacts = Vec::new();
-        for ordinal in [11u8, 12] {
-            let contact_selection = [ordinal; 32];
+        let mut contacts: Vec<(
+            &'static [u8],
+            Event,
+            cec_core::pndr_swaps_s08_extension::VerifiedOperationalClock,
+            Id,
+        )> = Vec::new();
+        for ordinal in [11u8, 12, 13] {
+            let contact_selection = if ordinal == 12 {
+                fixed_id(ext::STORE_CORRECTION_ORIGINAL_SELECTION_SHA256)
+            } else {
+                [ordinal; 32]
+            };
             let mut wire = serde_json::json!({
                 "schema":ext::CLOCK_CONTACT_SCHEMA,"root":ext::RUN_ROOT,
                 "owner_decision_sha256":ext::DECISION_SHA256,
@@ -4759,8 +4769,81 @@ mod operational_effect_lease_tests {
                 wire["original_preparation_receipt_sha256"] =
                     ext::CONTACT_PREPARATION_RECEIPT_SHA256.into();
             }
+            if ordinal == 12 {
+                // Exact historical public clock bytes bind the actual installed
+                // lease digest; no original wallet, journal or clock is opened.
+                wire["selection_sha256"] = ext::STORE_CORRECTION_ORIGINAL_SELECTION_SHA256.into();
+                wire["boot_id"] = "819bdb0f-a9ea-4c04-996e-e34ec934acdc".into();
+                wire["started_monotonic_ns"] = 787807046530194u64.into();
+                wire["action_deadline_monotonic_ns"] = 794407046530194u64.into();
+                wire["deadline_monotonic_ns"] = 795007046530194u64.into();
+                wire["start_unix"] = 1794498848u64.into();
+                wire["action_deadline_unix"] = 1794505448u64.into();
+                wire["deadline_unix"] = 1794506048u64.into();
+            } else if ordinal == 13 {
+                wire["schema"] = ext::CLOCK_CONTACT_NS2_SCHEMA.into();
+                wire["time_owner_decision_sha256"] = ext::CONTACT_NS2_TIME_OWNER_SHA256.into();
+                wire["predecessor_clock_sha256"] = ext::CONTACT_NS2_FAILED_CLOCK_SHA256.into();
+                wire["failed_clock_sha256"] = ext::CONTACT_NS2_FAILED_CLOCK_SHA256.into();
+                wire["failed_selection_sha256"] = ext::CONTACT_NS2_FAILED_SELECTION_SHA256.into();
+                wire["failed_cleanup_sha256"] = ext::CONTACT_NS2_FAILED_CLEANUP_SHA256.into();
+                wire["original_preparation_receipt_sha256"] =
+                    ext::CONTACT_PREPARATION_RECEIPT_SHA256.into();
+                wire["checkpoint_height"] = ext::CONTACT_NS2_CHECKPOINT_HEIGHT.into();
+                wire["checkpoint_block_hash_hex"] = ext::CONTACT_NS2_CHECKPOINT_BLOCK_HEX.into();
+                wire["checkpoint_state_hash_hex"] = ext::CONTACT_NS2_CHECKPOINT_STATE_HEX.into();
+                wire["start_unix"] = (ext::CONTACT_NS2_AFTER_UNIX + 1).into();
+                wire["action_deadline_unix"] = (ext::CONTACT_NS2_AFTER_UNIX + 6601).into();
+                wire["deadline_unix"] = (ext::CONTACT_NS2_AFTER_UNIX + 7201).into();
+            }
             let raw = cj::encode(&wire).unwrap();
             let clock = tail.verify_clock_binding(&raw, contact_selection).unwrap();
+            if ordinal == 12 {
+                assert_eq!(
+                    hex::encode(clock.clock_sha256()),
+                    ext::CONTACT_NS2_FAILED_CLOCK_SHA256
+                );
+            } else if ordinal == 13 {
+                let previous = &contacts.last().unwrap().2;
+                let checkpoint = OperationalCheckpoint {
+                    height: ext::CONTACT_NS2_CHECKPOINT_HEIGHT,
+                    block_hash: fixed_id(ext::CONTACT_NS2_CHECKPOINT_BLOCK_HEX),
+                    state_hash: fixed_id(ext::CONTACT_NS2_CHECKPOINT_STATE_HEX),
+                };
+                assert_eq!(
+                    checked_operational_effect_lease(
+                        &tail,
+                        previous,
+                        &raw,
+                        contact_selection,
+                        checkpoint
+                    )
+                    .unwrap(),
+                    clock
+                );
+                let mut crossed = checkpoint;
+                crossed.state_hash[0] ^= 1;
+                assert!(
+                    checked_operational_effect_lease(
+                        &tail,
+                        previous,
+                        &raw,
+                        contact_selection,
+                        crossed
+                    )
+                    .is_err()
+                );
+                assert!(
+                    checked_operational_effect_lease(
+                        &tail,
+                        &contacts[0].2,
+                        &raw,
+                        contact_selection,
+                        checkpoint
+                    )
+                    .is_err()
+                );
+            }
             assert!(clock.check_live(&tail).is_err());
             let key = operational_effect_lease_key(&clock).unwrap();
             assert_eq!(
@@ -4805,7 +4888,7 @@ mod operational_effect_lease_tests {
         drop(guard);
         drop(store);
         let (guard, ()) = Guard::open_checked(&guard_path, |g| {
-            if g.public_key != public || g.committed_seq != 12 || g.committed_hash != current_hash {
+            if g.public_key != public || g.committed_seq != 13 || g.committed_hash != current_hash {
                 return Err(StoreError::Integrity);
             }
             Ok(())
@@ -4878,6 +4961,41 @@ mod operational_effect_lease_tests {
         for (key, raw) in further {
             assert_eq!(store.get("meta", key).unwrap().unwrap(), raw);
         }
+        // Reopen both stored event payloads through the same decoder and
+        // checked transition used by State::apply, with unchanged accounting.
+        let read_clock = |index: usize| {
+            let row = store.get("meta", contacts[index].0).unwrap().unwrap();
+            let Event::OperationalEffectLease {
+                selection, clock, ..
+            } = Event::decode(&row).unwrap()
+            else {
+                panic!("wrong event")
+            };
+            (selection, clock)
+        };
+        let (selection12, raw12) = read_clock(1);
+        let prior12 = tail.verify_clock_binding(&raw12, selection12).unwrap();
+        let (selection13, raw13) = read_clock(2);
+        let checkpoint13 = OperationalCheckpoint {
+            height: ext::CONTACT_NS2_CHECKPOINT_HEIGHT,
+            block_hash: fixed_id(ext::CONTACT_NS2_CHECKPOINT_BLOCK_HEX),
+            state_hash: fixed_id(ext::CONTACT_NS2_CHECKPOINT_STATE_HEX),
+        };
+        assert_eq!(
+            checked_operational_effect_lease(&tail, &prior12, &raw13, selection13, checkpoint13)
+                .unwrap(),
+            contacts[2].2
+        );
+        assert!(
+            checked_operational_effect_lease(
+                &tail,
+                &contacts[2].2,
+                &raw13,
+                selection13,
+                checkpoint13
+            )
+            .is_err()
+        );
         for (offset, (key, event, clock, selection)) in contacts.into_iter().enumerate() {
             let retained_event = Event::decode(&store.get("meta", key).unwrap().unwrap()).unwrap();
             assert!(retained_event == event);

@@ -1407,7 +1407,7 @@ class Run:
                 and self._s04_application_selection is None and self._nam_supply_controller is None,
                 "S08_EXTENSION_SELECTION_SCOPE")
         path = Path(path)
-        revision = re.fullmatch(r"s08-operational-extension-selection-r(8|9|1[0-5])(-store-corrected)?\.json", path.name)
+        revision = re.fullmatch(r"s08-operational-extension-selection-r(8|9|1[0-6])(-store-corrected)?\.json", path.name)
         require(path.parent == root and revision is not None
                 and (revision[2] is None or revision[1] == "15")
                 and type(expected_sha256) is str and re.fullmatch(r"[0-9a-f]{64}", expected_sha256),
@@ -1450,7 +1450,7 @@ class Run:
                 "S08_EXTENSION_ROLE_BINDINGS")
         host = s08_operational_host_execution(roles, value, digest(ROOT / "scripts/cec-lab"))
         effective = {"node": value["node"], "generator": value["generator"], "driver": host["driver"]}
-        if int(revision[1]) in (14, 15):
+        if int(revision[1]) in (14, 15, 16):
             pin({"path": str(root / "s08-original-transfer-owner-amendment-r14.json"),
                  "sha256_hex": "4c78f2ae6261755bf5618cf68955eeeebc6d25646bdb218de227d863169c813b"}, 131072)
         if int(revision[1]) == 15:
@@ -1462,6 +1462,18 @@ class Run:
                     and value["node"]["sha256_hex"] != "7b4defd87896cc569b8e7066111670617129c5b24616c9082a0c5ff09488411e",
                     "S08_TRANSFER_SUCCESSOR_EXECUTION")
             for name in ("failed_clock", "failed_selection", "failed_cleanup", "failed_performance", "original_amendment", "original_preparation"):
+                pin(authority[name], 1048576)
+        if int(revision[1]) == 16:
+            authority_path = pin({"path": str(root / "s08-original-transfer-time-artifact-successor-r16.json"),
+                                  "sha256_hex": "aaaff14f2045bba5eba52dbbcc5cb5da360a9ec595a84e1819474fe82d6d7bd6"}, 131072)
+            authority = read_json(authority_path, 131072)
+            require(authority.get("task") == "S08-NS2" and authority.get("authorized_run_ordinal") == 13
+                    and authority.get("maximum_runs") == 1 and authority.get("new_financial_permissions") == 0
+                    and authority.get("predecessor_clock_sha256") == "f04e7721aa9264642e66de17402701aa0a57c9c5d5adf4d958d77674fdc3f5e5"
+                    and authority.get("checkpoint", {}).get("checkpoint_height") == 5012,
+                    "S08_NS2_EXACT_EXECUTION_SUCCESSOR")
+            for name in ("failed_clock", "failed_selection", "failed_cleanup", "failed_performance",
+                         "original_amendment", "original_preparation", "prior_closeout"):
                 pin(authority[name], 1048576)
         if revision[2] is not None:
             correction_path = pin({"path": str(root / "s08-r15-store-artifact-correction-authority.json"),
@@ -1475,7 +1487,7 @@ class Run:
                     "S08_STORE_CORRECTED_ARTIFACT_SELECTION")
             for name in ("prospective_authority", "original_clock", "original_selection", "failed_cleanup", "original_amendment", "original_preparation"):
                 pin(correction[name], 1048576)
-        if int(revision[1]) in (13, 14, 15):
+        if int(revision[1]) in (13, 14, 15, 16):
             build = roles.get("_build_metadata", {}).get("native_observer_build")
             build_path = pin(build, 262144)
             require(build_path == root / "s08-native-observer-tail-build.json"

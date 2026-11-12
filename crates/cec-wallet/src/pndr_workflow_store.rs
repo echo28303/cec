@@ -1210,7 +1210,7 @@ impl ContactTransferRecoveryGrant {
             .verify_clock_binding(&self.clock, self.selection_sha256)
             .map_err(|_| WalletError::RecoveryGuarded)?;
         if clock.effect_lease().is_none_or(|lease| {
-            !matches!(lease.run_ordinal, 11 | 12)
+            !matches!(lease.run_ordinal, 11 | 12 | 13)
                 || hex::encode(lease.master_authorization_sha256) != CONTACT_TRANSFER_OWNER_DECISION
         }) {
             return Err(WalletError::RecoveryGuarded);
@@ -1935,7 +1935,7 @@ impl WalletStore {
         let active =
             crate::pndr_owner_backend::claim_continuation::load_selected_operational_runtime()?
                 .ok_or(WalletError::RecoveryGuarded)?;
-        if !matches!(active.paths.ordinal, 11 | 12)
+        if !matches!(active.paths.ordinal, 11 | 12 | 13)
             || active.clock_selection_digest() != grant.selection_sha256
             || active
                 .clock
@@ -6624,6 +6624,40 @@ pub(crate) mod tests {
         assert!(
             check_contact_recovery_unused(Some(&successor_consumed), &binding, &grant).is_err()
         );
+        let mut ns2_wire = successor_wire.clone();
+        ns2_wire["schema"] = CLOCK_CONTACT_NS2_SCHEMA.into();
+        ns2_wire["run_ordinal"] = 13.into();
+        ns2_wire["time_owner_decision_sha256"] = CONTACT_NS2_TIME_OWNER_SHA256.into();
+        ns2_wire["predecessor_clock_sha256"] = CONTACT_NS2_FAILED_CLOCK_SHA256.into();
+        ns2_wire["failed_clock_sha256"] = CONTACT_NS2_FAILED_CLOCK_SHA256.into();
+        ns2_wire["failed_selection_sha256"] = CONTACT_NS2_FAILED_SELECTION_SHA256.into();
+        ns2_wire["failed_cleanup_sha256"] = CONTACT_NS2_FAILED_CLEANUP_SHA256.into();
+        ns2_wire["checkpoint_height"] = CONTACT_NS2_CHECKPOINT_HEIGHT.into();
+        ns2_wire["checkpoint_block_hash_hex"] = CONTACT_NS2_CHECKPOINT_BLOCK_HEX.into();
+        ns2_wire["checkpoint_state_hash_hex"] = CONTACT_NS2_CHECKPOINT_STATE_HEX.into();
+        let mut ns2_request = request.clone();
+        ns2_request.clock = cec_core::cj::encode(&ns2_wire).unwrap();
+        let ns2 = ns2_request
+            .bind(binding.clone(), authority.clone())
+            .unwrap();
+        ns2.check_live().unwrap();
+        assert!(ns2.base.binding == grant.base.binding);
+        assert_eq!(
+            ns2.base.owner_decision_sha256,
+            grant.base.owner_decision_sha256
+        );
+        check_contact_recovery_unused(None, &binding, &ns2).unwrap();
+        // Original native-command key owns the one financial quota across all
+        // execution selections, including durable consumptions from either run.
+        assert!(check_contact_recovery_unused(Some(&reopened), &binding, &ns2).is_err());
+        assert!(check_contact_recovery_unused(Some(&successor_consumed), &binding, &ns2).is_err());
+        let ns2_consumed: ContactTransferRecoveryConsumed = serde_json::from_slice(
+            &serde_json::to_vec(&ContactTransferRecoveryConsumed { grant: ns2.clone() }).unwrap(),
+        )
+        .unwrap();
+        for earlier in [&grant, &successor, &ns2] {
+            assert!(check_contact_recovery_unused(Some(&ns2_consumed), &binding, earlier).is_err());
+        }
         let mut crossed_successor = successor.clone();
         crossed_successor.selection_sha256[0] ^= 1;
         assert!(crossed_successor.validate().is_err());

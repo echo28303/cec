@@ -1718,7 +1718,7 @@ class OriginalTransferSuccessorClockTests(unittest.TestCase):
 
     def test_successor_has_one_closed_slot(self):
         with mock.patch.object(journey,'OPERATIONAL_RUN_ORDINAL',5):
-            with self.assertRaisesRegex(RuntimeError,'EXACT_SLOT'):journey.select_further_operational_run(13)
+            with self.assertRaisesRegex(RuntimeError,'EXACT_SLOT'):journey.select_further_operational_run(14)
 
 
 class SuccessorTimingHostTests(unittest.TestCase):

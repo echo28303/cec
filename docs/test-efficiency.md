@@ -751,3 +751,27 @@ cleanup; no subsequent live financial execution was selected. Original onward
 reconciliation, proof/protection/publication and final accounting/replay remain
 incomplete. Another allowance or reconstructed payment is not implied by the
 published fixes; retain the original unused financial permission and UNKNOWN.
+
+S08-NS2 is one separately authorized closed ordinal-13/r16 time/artifact
+successor, clock v10, with 7200 total seconds (6600 action and 600 cleanup).
+Its predecessor is the actually installed ordinal-12 clock, not the earlier
+ordinal-10 setup. The current stopped signed checkpoint is H5012; the older
+H5001 receipt remains historical. Preserve both original and corrected r15
+selections. The financial master and native-command keyed reconstruction quota
+remain the original r14 records; this successor grants no additional proof.
+
+Use `prepare-original-transfer-successor --run-ordinal 13 --roles <checked-roles>`
+and `resume-original-transfer-successor --run-ordinal 13` through the retained
+S08 controller. Finish the real Store append/reopen, CLI/broker/guest envelope,
+restored helper, repeated telemetry/capacity, selected-artifact and stopped
+inventory checks before the first live launch starts the single new clock.
+The broker and guest rehearsal uses the same receiver functions as production
+with a bounded no-wallet executor; its disposable namespace fixture does not
+establish retained financial acceptance. Repeated capacity captures append
+distinct attempt files, and financial capacity checks still fail closed.
+Keep the measured 500-second startup and 3600-second remaining tail forecasts,
+with the 300-second post-node reserve within startup and 600 cleanup separate.
+The original onward operation must reconcile first; exact retained results or
+inclusion require zero new proofs. Collect the six stage durations only during
+necessary execution. Simplification: extend existing finite paths and fixtures,
+without a renewal framework, second financial journal or replacement payment.
