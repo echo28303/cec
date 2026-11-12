@@ -96,6 +96,13 @@ OPERATIONAL_FURTHER_MASTER_SHA = 'a40996ad287164b2f6ba3d31119457e6dfea7fecb79b9c
 OPERATIONAL_TRANSFER_MASTER = 's08-original-transfer-owner-amendment-r14.json'
 OPERATIONAL_TRANSFER_MASTER_SHA = '4c78f2ae6261755bf5618cf68955eeeebc6d25646bdb218de227d863169c813b'
 OPERATIONAL_TRANSFER_SUCCESSOR = 's08-original-transfer-time-artifact-successor-r15.json'
+OPERATIONAL_STORE_CORRECTED = False
+OPERATIONAL_STORE_CORRECTION = 's08-r15-store-artifact-correction-authority.json'
+OPERATIONAL_STORE_CORRECTION_USED = 's08-r15-store-artifact-correction.used'
+OPERATIONAL_STORE_CORRECTION_SHA = '02bb43a4ccbca3bb7987eefb7c7b742ec7b1d9c85c509a89644dde6c8f10a375'
+OPERATIONAL_STORE_ORIGINAL_CLOCK_SHA = 'f04e7721aa9264642e66de17402701aa0a57c9c5d5adf4d958d77674fdc3f5e5'
+OPERATIONAL_STORE_ORIGINAL_SELECTION_SHA = '736277ae927f8e463ef0b75ee41580f3bb7c0fe79290bed34295f91afb51a7db'
+OPERATIONAL_STORE_CORRECTION_CLEANUP_SHA = 'c9a691ac51af057e89eaee68c5d8df86ff8aaf8a84b9a881d8be848396a1f16c'
 OPERATIONAL_TRANSFER_SUCCESSOR_SHA = 'fc89ff44922db85185ea8ce5e242f218f7c8301266f53ab47966fbb7ceb07d7c'
 OPERATIONAL_TRANSFER_FAILED_SELECTION_SHA = '42309e730ca4e470ff1ef2e9578539028e16f1675f2d2fa1fffca66073a0a318'
 OPERATIONAL_TRANSFER_FAILED_CLEANUP_SHA = '0121fc48b911c89cd4292b6b609c30f5a2fd4ea01c966a772a9edfe1357c52b9'
@@ -132,6 +139,70 @@ def select_further_operational_run(ordinal):
         OPERATIONAL_MASTER=OPERATIONAL_TRANSFER_MASTER;OPERATIONAL_MASTER_SHA=OPERATIONAL_TRANSFER_MASTER_SHA
         OPERATIONAL_TIME_OWNER=OPERATIONAL_TRANSFER_MASTER
         if ordinal==12:OPERATIONAL_TIME_OWNER=OPERATIONAL_TRANSFER_SUCCESSOR;OPERATIONAL_READER_ADOPTION='s08-operational-extension-reader-adoption-r15-checked.json'
+
+
+def select_operational_store_correction():
+    global OPERATIONAL_STORE_CORRECTED,OPERATIONAL_SELECTION,OPERATIONAL_ROLES,OPERATIONAL_STOPPED,OPERATIONAL_READER_ADOPTION
+    need(OPERATIONAL_RUN_ORDINAL==12,'S08_STORE_CORRECTION_EXACT_SLOT')
+    OPERATIONAL_STORE_CORRECTED=True
+    OPERATIONAL_SELECTION='s08-operational-extension-selection-r15-store-corrected.json'
+    OPERATIONAL_ROLES='s08-operational-extension-roles-r15-store-corrected.json'
+    OPERATIONAL_STOPPED='s08-operational-extension-stopped-state-r15-store-corrected.json'
+    OPERATIONAL_READER_ADOPTION='s08-operational-extension-reader-adoption-r15-store-corrected.json'
+
+
+def operational_store_correction(selected=None,require_unused=False,require_used=False):
+    need(OPERATIONAL_STORE_CORRECTED and OPERATIONAL_RUN_ORDINAL==12 and OPERATIONAL_TAIL_ONLY,
+         'S08_STORE_CORRECTION_CLOSED_ROUTE')
+    path=_operational_pin(dict(path=str(ROOT/OPERATIONAL_STORE_CORRECTION),sha256_hex=OPERATIONAL_STORE_CORRECTION_SHA))
+    value=read(path)
+    need(value['schema']=='cec-swaps-s08-r15-store-artifact-correction-authority-v1' and value['root']==str(ROOT)
+         and value['authorized_run_ordinal']==12 and value['correction_count']==1
+         and value['no_additional_time'] is True and value['no_additional_reconstruction'] is True
+         and value['clock_must_remain_byte_identical'] is True and value['r15_financial_work_started'] is False
+         and value['installed_predecessor_clock_sha256']==OPERATIONAL_TRANSFER_PREDECESSOR_SHA
+         and all(value[name]==data for name,data in operational_checkpoint().items())
+         and value['corrected_selection']==str(ROOT/OPERATIONAL_SELECTION)
+         and value['corrected_roles']==str(ROOT/OPERATIONAL_ROLES)
+         and value['corrected_reader_adoption']==str(ROOT/OPERATIONAL_READER_ADOPTION),
+         'S08_STORE_CORRECTION_EXACT_AUTHORITY')
+    for key,name,digest in (
+            ('original_clock',OPERATIONAL_CLOCK,OPERATIONAL_STORE_ORIGINAL_CLOCK_SHA),
+            ('original_selection','s08-operational-extension-selection-r15.json',OPERATIONAL_STORE_ORIGINAL_SELECTION_SHA),
+            ('failed_cleanup','cleanup-1794498986803438756.json',OPERATIONAL_STORE_CORRECTION_CLEANUP_SHA),
+            ('original_amendment',OPERATIONAL_TRANSFER_MASTER,OPERATIONAL_TRANSFER_MASTER_SHA),
+            ('original_preparation','s08-original-transfer-preparation-r14.json',OPERATIONAL_TRANSFER_PREPARATION_SHA),
+            ('prospective_authority',OPERATIONAL_TRANSFER_SUCCESSOR,OPERATIONAL_TRANSFER_SUCCESSOR_SHA)):
+        need(value[key]==dict(path=str(ROOT/name),sha256_hex=digest),'S08_STORE_CORRECTION_FIXED_HISTORY')
+        _operational_pin(value[key],ROOT/name)
+    clock=read(ROOT/OPERATIONAL_CLOCK);old=read(ROOT/'s08-operational-extension-selection-r15.json')
+    cleanup=read(ROOT/'cleanup-1794498986803438756.json')
+    need(clock['selection_sha256']==OPERATIONAL_STORE_ORIGINAL_SELECTION_SHA
+         and cleanup['native_stop_complete'] is True and cleanup['cleanup_overrun_seconds']==0,
+         'S08_STORE_CORRECTION_CLEANUP_AND_ORIGINAL_CLOCK')
+    if selected is not None:
+        need(selected['node']!=old['node'] and selected['roles']!=old['roles'] and selected['source_head']!=old['source_head'],
+             'S08_STORE_CORRECTION_COMPILED_SUCCESSOR')
+    used=ROOT/OPERATIONAL_STORE_CORRECTION_USED
+    need(not require_unused or not os.path.lexists(used),'S08_STORE_CORRECTION_ONCE')
+    need(not require_used or used.exists(),'S08_STORE_CORRECTION_EXPLICIT_USED_RECORD')
+    if used.exists():
+        row=read(used)
+        need(row['schema']=='cec-swaps-s08-r15-store-artifact-correction-used-v1'
+             and row['authority_sha256']==OPERATIONAL_STORE_CORRECTION_SHA
+             and row['clock_sha256']==OPERATIONAL_STORE_ORIGINAL_CLOCK_SHA
+             and row['original_selection_sha256']==OPERATIONAL_STORE_ORIGINAL_SELECTION_SHA
+             and row['corrected_selection_sha256']==sha(ROOT/OPERATIONAL_SELECTION)
+             and row['action_deadline_monotonic_ns']==clock['action_deadline_monotonic_ns']
+             and row['deadline_monotonic_ns']==clock['deadline_monotonic_ns'],'S08_STORE_CORRECTION_USED_BINDING')
+    return value
+
+
+def operational_clock_selection_sha():
+    if OPERATIONAL_STORE_CORRECTED:
+        operational_store_correction()
+        return OPERATIONAL_STORE_ORIGINAL_SELECTION_SHA
+    return sha(ROOT/OPERATIONAL_SELECTION)
 
 
 def select_operational_tail():
@@ -220,6 +291,8 @@ _selected_environment=os.environ.get('CEC_SWAPS_S08_OPERATIONAL_EXTENSION_SELECT
 if _selected_environment:
     _selection_match=re.fullmatch(re.escape(str(ROOT))+r'/s08-operational-extension-selection-r(9|1[0-5])\.json',_selected_environment)
     if _selection_match:select_further_operational_run(int(_selection_match[1])-3)
+    if _selected_environment==str(ROOT/'s08-operational-extension-selection-r15-store-corrected.json'):
+        select_further_operational_run(12);select_operational_store_correction()
     if os.environ.get('CEC_SWAPS_S08_OPERATIONAL_EXTENSION')==str(ROOT/'s08-operational-extension-tail-permit.json'):
         select_operational_tail()
 
@@ -522,6 +595,7 @@ def operational_performance_path(suffix=''):
     correction='-probe-corrected' if _OPERATIONAL_PROBE_PIN is not None else ''
     if _TAIL_SDK_PIN is not None:correction='-sdk-corrected'+('-02' if _TAIL_SDK_REVISION==2 else '')
     if _TRANSFER_STARTUP_PIN is not None:correction='-preopen-corrected'
+    if OPERATIONAL_STORE_CORRECTED:correction='-store-corrected'
     return ROOT/f's08-operational-extension-performance-r{OPERATIONAL_RUN_ORDINAL+3}{correction}{suffix}.json'
 
 
@@ -753,6 +827,7 @@ def operational_selection(value=None,check_builds=False):
          and selected['source_head'] == _operational_source_head()
          and selected['stopped_reconciliation_sha256'] == sha(ROOT/OPERATIONAL_STOPPED),
          'S08_OPERATIONAL_FROZEN_SELECTION')
+    if OPERATIONAL_STORE_CORRECTED:operational_store_correction(selected)
     _operational_pin(selected['permit'],ROOT/OPERATIONAL_PERMIT)
     _operational_pin(dict(path=str(ROOT/OPERATIONAL_BASE_PERMIT),sha256_hex=OPERATIONAL_BASE_PERMIT_SHA),ROOT/OPERATIONAL_BASE_PERMIT)
     roles=read(_operational_pin(selected['roles'],ROOT/OPERATIONAL_ROLES))
@@ -943,7 +1018,7 @@ def record_successor_timing(stage,started,status,**details):
     path=ROOT/'s08-six-durations-r15.json'
     value=read(path) if path.exists() else dict(schema='cec-swaps-s08-six-durations-v1',run_ordinal=12,
         monotonic_clock=True,overlap='onward workflow includes wallet audits/reconciliation; categories are not additive',stages=[])
-    value['stages'].append(dict(stage=stage,seconds=time.monotonic()-started,status=status,**details))
+    value['stages'].append(dict(stage=stage,attempt='r15-store-corrected' if OPERATIONAL_STORE_CORRECTED else 'r15',seconds=time.monotonic()-started,status=status,**details))
     save(path,value)
 
 
@@ -1193,7 +1268,7 @@ def validate_operational_clock(value,now=None,unix=None,boot=None):
          and value['schema']==operational_clock_schema() and value['root']==str(ROOT)
          and value['owner_decision_sha256']==selected['owner_decision_sha256']
          and value['time_owner_decision_sha256']==operational_time_owner()
-         and value['selection_sha256']==sha(ROOT/OPERATIONAL_SELECTION) and value['permit_sha256']==selected['permit']['sha256_hex']
+         and value['selection_sha256']==operational_clock_selection_sha() and value['permit_sha256']==selected['permit']['sha256_hex']
          and value['boot_id']==boot and value['budget_seconds']==budget and value['cleanup_reserve_seconds']==600
          and value['master_authorization_sha256']==OPERATIONAL_MASTER_SHA and value['run_ordinal']==OPERATIONAL_RUN_ORDINAL
          and value['predecessor_clock_sha256']==operational_installed_clock_sha()
@@ -1243,8 +1318,10 @@ def start_operational_clock(selected):
 
 
 def prepare_operational_extension(roles_path):
-    need(not os.path.lexists(ROOT/OPERATIONAL_SELECTION) and not os.path.lexists(ROOT/OPERATIONAL_CLOCK)
+    need(not os.path.lexists(ROOT/OPERATIONAL_SELECTION)
+         and (OPERATIONAL_STORE_CORRECTED or not os.path.lexists(ROOT/OPERATIONAL_CLOCK))
          and not os.path.lexists(ROOT/OPERATIONAL_ROLES),'S08_OPERATIONAL_PREPARE_ONCE')
+    if OPERATIONAL_STORE_CORRECTED:operational_store_correction(require_unused=True)
     roles=read(roles_path);operational_roles(roles,check_builds=True)
     stopped=operational_stopped()
     _operational_pin(dict(path=str(ROOT/OPERATIONAL_PERMIT),sha256_hex=sha(ROOT/OPERATIONAL_PERMIT)))
@@ -1470,6 +1547,10 @@ def service_mounts(roles,query_only=False):
     for name in ('root','control'):
         private_dir(view/name)
     tree = view/'root'
+    if OPERATIONAL_STORE_CORRECTED:
+        for name in (OPERATIONAL_STORE_CORRECTION,OPERATIONAL_STORE_CORRECTION_USED,'s08-operational-extension-selection-r15.json','cleanup-1794498986803438756.json'):
+            source=ROOT/name
+            if source.exists():replace_view(tree/name,source.read_bytes())
     if OPERATIONAL_RUN_ORDINAL==12:
         successor=read(ROOT/OPERATIONAL_TRANSFER_SUCCESSOR)
         for key in ('failed_clock','failed_selection','failed_cleanup','failed_performance','original_amendment','original_preparation'):
@@ -1633,6 +1714,7 @@ def service_mounts(roles,query_only=False):
     if operational_selected():
         selected=operational_selection();manifest['operational_selection_sha256']=sha(ROOT/OPERATIONAL_SELECTION);manifest['operational_permit_sha256']=selected['permit']['sha256_hex']
         if OPERATIONAL_RUN_ORDINAL>=6:manifest['operational_run_ordinal']=OPERATIONAL_RUN_ORDINAL
+        if OPERATIONAL_STORE_CORRECTED:manifest['operational_store_correction']=True
         if OPERATIONAL_TAIL_ONLY:manifest['operational_tail_only']=True
         if _OPERATIONAL_PROBE_PIN is not None:manifest['operational_probe_correction']=_OPERATIONAL_PROBE_PIN
         if _TAIL_SDK_PIN is not None:manifest['tail_sdk_correction']=_TAIL_SDK_PIN
@@ -7023,7 +7105,9 @@ def require_protected_tail_request(name, request, query_file=None):
 
 def require_service_selection(selection):
     if 'operational_run_ordinal' in selection:select_further_operational_run(selection['operational_run_ordinal'])
+    if selection.get('operational_store_correction') is True:select_operational_store_correction()
     if selection.get('operational_tail_only') is True:select_operational_tail();completed_operational_claim()
+    if OPERATIONAL_STORE_CORRECTED:operational_store_correction(require_used=True)
     sdk=selection.get('tail_sdk_correction')
     if sdk is not None:tail_sdk_correction(sdk,require_used=True)
     pin=selection.get('operational_probe_correction')
@@ -7896,7 +7980,7 @@ class Journey(native.Journey):
         # health above comes from each retained writer, not environment flags.
         need(self.run.s08_operational_environment()==operational_environment(),'S08_OPERATIONAL_NODE_EXECUTION_CONTEXT')
         clock=read(ROOT/OPERATIONAL_CLOCK);validate_operational_clock(clock)
-        lease=dict(clock_sha256_hex=sha(ROOT/OPERATIONAL_CLOCK),selection_sha256_hex=sha(ROOT/OPERATIONAL_SELECTION),
+        lease=dict(clock_sha256_hex=sha(ROOT/OPERATIONAL_CLOCK),selection_sha256_hex=operational_clock_selection_sha(),
             run_ordinal=OPERATIONAL_RUN_ORDINAL,master_authorization_sha256=OPERATIONAL_MASTER_SHA,predecessor_clock_sha256=operational_installed_clock_sha(),
             **operational_checkpoint())
         need(all(row['height']>=clock['checkpoint_height']
@@ -7915,13 +7999,15 @@ class Journey(native.Journey):
                 maximum_handovers=14,maximum_native_height=6144,monitor_maximum_height=6143,validators=capacity,
                 scope='CURRENT_WRITER_STATUS_BEFORE_PROVIDERS_AND_ORIGINAL_COMMAND',financial_authority=False))
 
-    def execute_operational(self,retry_probe=False,retry_sdk=False,resume_transfer_startup=False):
+    def execute_operational(self,retry_probe=False,retry_sdk=False,resume_transfer_startup=False,store_correction=False):
         need(getattr(self,'operational_extension',None) is not None
-             and sum((retry_sdk,retry_probe,resume_transfer_startup))<=1
-             and ((resume_transfer_startup and _TRANSFER_STARTUP_PIN is not None and not os.path.lexists(ROOT/TRANSFER_STARTUP_USED))
+             and sum((retry_sdk,retry_probe,resume_transfer_startup,store_correction))<=1
+             and ((store_correction and OPERATIONAL_STORE_CORRECTED and not os.path.lexists(ROOT/OPERATIONAL_STORE_CORRECTION_USED))
+                  or (resume_transfer_startup and _TRANSFER_STARTUP_PIN is not None and not os.path.lexists(ROOT/TRANSFER_STARTUP_USED))
                   or (retry_sdk and _TAIL_SDK_PIN is not None and not os.path.lexists(ROOT/TAIL_SDK_USED))
                   or (retry_probe is True if _OPERATIONAL_PROBE_PIN is not None else not retry_probe and not retry_sdk and not os.path.lexists(ROOT/OPERATIONAL_CLOCK))),
              'S08_OPERATIONAL_ONE_EXPLICIT_EXECUTION')
+        if store_correction:operational_store_correction(require_unused=True)
         if resume_transfer_startup:original_transfer_startup_correction(_TRANSFER_STARTUP_PIN)
         receipt_name=TAIL_SDK_STOPPED if retry_sdk else (OPERATIONAL_PROBE_STOPPED if retry_probe else OPERATIONAL_STOPPED)
         stopped=operational_stopped(receipt_name)
@@ -7945,14 +8031,20 @@ class Journey(native.Journey):
             with operational_environment_scope():
                 prepared_profile=fresh_s08_profile_handoff(self.run,self.lab)
             prepared_profile_seconds=time.monotonic()-handoff_started
-            exact(ROOT/f's08-original-transfer-offline-profile-r{OPERATIONAL_RUN_ORDINAL+3}.json',base.encoded(prepared_profile))
+            exact(ROOT/f's08-original-transfer-offline-profile-r{OPERATIONAL_RUN_ORDINAL+3}{"-store-corrected" if OPERATIONAL_STORE_CORRECTED else ""}.json',base.encoded(prepared_profile))
         offline=read(ROOT/'offline-validation.json')
         need(offline['status']=='PASS' and offline['clocks_started'] is False and offline['native_services_started'] is False
              and offline['actual_epoch_blocks']==5,'S08_OPERATIONAL_OFFLINE_PROFILE_BEFORE_CLOCK')
-        clock=read(ROOT/OPERATIONAL_CLOCK) if retry_probe or retry_sdk or resume_transfer_startup else start_operational_clock(self.operational_selection)
+        clock=read(ROOT/OPERATIONAL_CLOCK) if retry_probe or retry_sdk or resume_transfer_startup or store_correction else start_operational_clock(self.operational_selection)
         self.total_deadline_ns,self.capture.deadline_ns=validate_operational_clock(clock)
         self.recovery_deadline_ns=self.capture.deadline_ns
         self.require_operational_headroom(startup=True)
+        if store_correction:
+            persist_c1_record(ROOT/OPERATIONAL_STORE_CORRECTION_USED,dict(
+                schema='cec-swaps-s08-r15-store-artifact-correction-used-v1',authority_sha256=OPERATIONAL_STORE_CORRECTION_SHA,
+                clock_sha256=sha(ROOT/OPERATIONAL_CLOCK),original_selection_sha256=OPERATIONAL_STORE_ORIGINAL_SELECTION_SHA,
+                corrected_selection_sha256=sha(ROOT/OPERATIONAL_SELECTION),action_deadline_monotonic_ns=clock['action_deadline_monotonic_ns'],
+                deadline_monotonic_ns=clock['deadline_monotonic_ns']))
         if resume_transfer_startup:
             persist_c1_record(ROOT/TRANSFER_STARTUP_USED,dict(schema='cec-swaps-s08-original-transfer-startup-correction-used-v1',
                 correction_sha256=_TRANSFER_STARTUP_PIN['sha256_hex'],clock_sha256=sha(ROOT/OPERATIONAL_CLOCK),
@@ -8589,7 +8681,7 @@ class Journey(native.Journey):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('action',choices=('prepare-original-transfer-successor','resume-original-transfer-successor','retry-original-transfer-preopen','retry-operational-tail','prepare-operational-tail','resume-operational-tail','prepare-further-operational-extension','resume-further-operational-extension','retry-operational-probe','prepare-operational-extension','resume-operational-extension','prepare-protected-claim-handover-time-startup','resume-protected-claim-handover-time-startup','prepare-protected-claim-handover-time','resume-protected-claim-handover-time','prepare-protected-claim-handover','resume-protected-claim-handover','prepare-protected-claim-release-execution','resume-protected-claim-release-execution','prepare-protected-claim-release','resume-protected-claim-release','retry-protected-readiness-startup','prepare-protected-claim-readiness','resume-protected-claim-readiness','prepare-protected-claim','resume-protected-claim','prepare-retained-completion-execution-correction','retry-retained-completion','prepare-retained-completion','resume-retained-completion','prepare-unit4-postproof','resume-unit4-postproof','prepare-unit4-completion-allowance','resume-unit4-completion-allowance','prepare-unit4-execution-correction','retry-unit4-continuation','prepare-unit4-continuation','resume-unit4-continuation','prepare-unit3-amendment','correct-unit3-amendment','resume-unit3-amendment','retry-unit3-amendment','prepare-unit2-query','reconcile-unit2-query','prepare-startup-reissue-execution-correction','prepare-startup-reissue','resume-startup-reissue','retry-startup-reissue','prepare-c2r-query','reconcile-c2r','prepare-c2r-execution-correction','prepare-c2r','resume-c2r','retry-c2r','prepare-c2-execution-correction','prepare-c2','resume-c2','retry-c2','prepare-c1-preproof-correction','prepare-c1-authority-correction','prepare-c1-execution-correction','prepare-c1','resume-c1','retry-c1','plan','core-preflight','prepare','correct-preterms','resume-preterms','correct-bob-route','resume-bob-route','correct-core-launch','resume-core-launch','correct-core-executor','resume-core-executor','correct-funded-monitor','resume-funded-monitor','correct-funded-profile','resume-funded-profile','correct-postimport','resume-postimport','correct-postactivation','resume-postactivation','correct-postactivation-startup','resume-postactivation-startup','run'))
+    parser.add_argument('action',choices=('prepare-original-transfer-store-correction','resume-original-transfer-store-correction','prepare-original-transfer-successor','resume-original-transfer-successor','retry-original-transfer-preopen','retry-operational-tail','prepare-operational-tail','resume-operational-tail','prepare-further-operational-extension','resume-further-operational-extension','retry-operational-probe','prepare-operational-extension','resume-operational-extension','prepare-protected-claim-handover-time-startup','resume-protected-claim-handover-time-startup','prepare-protected-claim-handover-time','resume-protected-claim-handover-time','prepare-protected-claim-handover','resume-protected-claim-handover','prepare-protected-claim-release-execution','resume-protected-claim-release-execution','prepare-protected-claim-release','resume-protected-claim-release','retry-protected-readiness-startup','prepare-protected-claim-readiness','resume-protected-claim-readiness','prepare-protected-claim','resume-protected-claim','prepare-retained-completion-execution-correction','retry-retained-completion','prepare-retained-completion','resume-retained-completion','prepare-unit4-postproof','resume-unit4-postproof','prepare-unit4-completion-allowance','resume-unit4-completion-allowance','prepare-unit4-execution-correction','retry-unit4-continuation','prepare-unit4-continuation','resume-unit4-continuation','prepare-unit3-amendment','correct-unit3-amendment','resume-unit3-amendment','retry-unit3-amendment','prepare-unit2-query','reconcile-unit2-query','prepare-startup-reissue-execution-correction','prepare-startup-reissue','resume-startup-reissue','retry-startup-reissue','prepare-c2r-query','reconcile-c2r','prepare-c2r-execution-correction','prepare-c2r','resume-c2r','retry-c2r','prepare-c2-execution-correction','prepare-c2','resume-c2','retry-c2','prepare-c1-preproof-correction','prepare-c1-authority-correction','prepare-c1-execution-correction','prepare-c1','resume-c1','retry-c1','plan','core-preflight','prepare','correct-preterms','resume-preterms','correct-bob-route','resume-bob-route','correct-core-launch','resume-core-launch','correct-core-executor','resume-core-executor','correct-funded-monitor','resume-funded-monitor','correct-funded-profile','resume-funded-profile','correct-postimport','resume-postimport','correct-postactivation','resume-postactivation','correct-postactivation-startup','resume-postactivation-startup','run'))
     parser.add_argument('--root',type=Path,required=True)
     parser.add_argument('--roles',type=Path)
     parser.add_argument('--plan',type=Path)
@@ -8604,10 +8696,11 @@ def main():
     need((args.controller_sha256 is not None) == (args.action == 'retry-protected-readiness-startup'), 'S08_READINESS_STARTUP_EXPLICIT_CONTROLLER_SHA')
     need(args.root == ROOT and not ROOT.is_symlink(),'S08_EXACT_ROOT')
     base.ROOT = ROOT
-    need((args.run_ordinal is not None)==(args.action in ('prepare-original-transfer-successor','resume-original-transfer-successor','retry-original-transfer-preopen','retry-operational-tail','prepare-operational-tail','resume-operational-tail','prepare-further-operational-extension','resume-further-operational-extension')),'S08_FURTHER_EXPLICIT_SLOT_ARGUMENT')
+    need((args.run_ordinal is not None)==(args.action in ('prepare-original-transfer-store-correction','resume-original-transfer-store-correction','prepare-original-transfer-successor','resume-original-transfer-successor','retry-original-transfer-preopen','retry-operational-tail','prepare-operational-tail','resume-operational-tail','prepare-further-operational-extension','resume-further-operational-extension')),'S08_FURTHER_EXPLICIT_SLOT_ARGUMENT')
     if args.run_ordinal is not None:select_further_operational_run(args.run_ordinal)
-    if args.action in ('prepare-original-transfer-successor','resume-original-transfer-successor','retry-original-transfer-preopen','retry-operational-tail','prepare-operational-tail','resume-operational-tail'):select_operational_tail()
-    need((args.run_ordinal==12)==(args.action in ('prepare-original-transfer-successor','resume-original-transfer-successor')),'S08_TRANSFER_SUCCESSOR_CLOSED_CLI_ROUTE')
+    if args.action in ('prepare-original-transfer-store-correction','resume-original-transfer-store-correction'):select_operational_store_correction()
+    if args.action in ('prepare-original-transfer-store-correction','resume-original-transfer-store-correction','prepare-original-transfer-successor','resume-original-transfer-successor','retry-original-transfer-preopen','retry-operational-tail','prepare-operational-tail','resume-operational-tail'):select_operational_tail()
+    need((args.run_ordinal==12)==(args.action in ('prepare-original-transfer-store-correction','resume-original-transfer-store-correction','prepare-original-transfer-successor','resume-original-transfer-successor')),'S08_TRANSFER_SUCCESSOR_CLOSED_CLI_ROUTE')
     need((args.startup_correction_sha256 is not None)==(args.action=='retry-original-transfer-preopen'),'S08_TRANSFER_STARTUP_EXPLICIT_CORRECTION_PIN')
     if args.action=='retry-original-transfer-preopen':
         original_transfer_startup_correction(dict(path=str(ROOT/TRANSFER_STARTUP_CORRECTION),sha256_hex=args.startup_correction_sha256))
@@ -8631,14 +8724,14 @@ def main():
         need(all(path is not None and path.is_file() and not path.is_symlink()
                  for path in (args.roles,args.plan,args.engine_guard_candidate)),'S08_REQUIRED_PREPARE_INPUTS')
         prepare(args)
-    elif args.action in ('prepare-original-transfer-successor','prepare-operational-tail','prepare-operational-extension','prepare-further-operational-extension'):
+    elif args.action in ('prepare-original-transfer-store-correction','prepare-original-transfer-successor','prepare-operational-tail','prepare-operational-extension','prepare-further-operational-extension'):
         need(args.roles is not None and args.roles.is_file() and args.plan is None and args.engine_guard_candidate is None,'S08_OPERATIONAL_OFFLINE_INPUTS')
         prepare_operational_extension(args.roles)
-    elif args.action in ('resume-original-transfer-successor','retry-original-transfer-preopen','retry-operational-tail','resume-operational-tail','resume-operational-extension','resume-further-operational-extension','retry-operational-probe'):
+    elif args.action in ('resume-original-transfer-store-correction','resume-original-transfer-successor','retry-original-transfer-preopen','retry-operational-tail','resume-operational-tail','resume-operational-extension','resume-further-operational-extension','retry-operational-probe'):
         need(args.roles is None and args.plan is None and args.engine_guard_candidate is None,'S08_OPERATIONAL_FROZEN_EXECUTION')
         setup_started=time.monotonic();value=Journey(operational=True)
         value.operational_artifact_setup_seconds=time.monotonic()-setup_started
-        value.execute_operational(retry_probe=args.action=='retry-operational-probe',retry_sdk=args.action=='retry-operational-tail',resume_transfer_startup=args.action=='retry-original-transfer-preopen')
+        value.execute_operational(store_correction=args.action=='resume-original-transfer-store-correction',retry_probe=args.action=='retry-operational-probe',retry_sdk=args.action=='retry-operational-tail',resume_transfer_startup=args.action=='retry-original-transfer-preopen')
     elif args.action == 'prepare-protected-claim-handover-time-startup':
         need(args.roles is not None and args.roles.is_file() and args.plan is None and args.engine_guard_candidate is None,'S08_HANDOVER_TIME_STARTUP_OFFLINE_ROLES')
         publish_protected_claim(args.roles,handover=True,handover_time=True,handover_time_startup=True)

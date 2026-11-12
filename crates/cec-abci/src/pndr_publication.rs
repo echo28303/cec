@@ -317,10 +317,19 @@ fn check_operational_effect_clock(
     {
         return Err(Error::Guarded);
     }
-    let paths = cec_core::pndr_swaps_s08_extension::OperationalExecutionPaths::for_ordinal(
-        lease.run_ordinal,
-    )
+    let paths = if lease.run_ordinal == 12 {
+        // The closed software correction shares the original ordinal/clock;
+        // its selected artifact files must still be checked at this boundary.
+        cec_core::pndr_swaps_s08_extension::OperationalExecutionPaths::selected()
+    } else {
+        cec_core::pndr_swaps_s08_extension::OperationalExecutionPaths::for_ordinal(
+            lease.run_ordinal,
+        )
+    }
     .map_err(|_| Error::Guarded)?;
+    if paths.ordinal != lease.run_ordinal {
+        return Err(Error::Guarded);
+    }
     clock.check_live(extension).map_err(|_| Error::Guarded)?;
     let permit = read_operational_effect_file(&root.join(extension.permit_filename()), 16384)?;
     let selection = read_operational_effect_file(&root.join(&paths.selection), 1 << 20)?;
@@ -345,7 +354,10 @@ fn check_operational_effect_clock(
         }
     }
     if permit != extension.canonical_bytes()
-        || <Id>::from(Sha256::digest(&selection)) != clock.selection_digest()
+        || paths
+            .clock_selection_digest(&selection)
+            .map_err(|_| Error::Guarded)?
+            != clock.selection_digest()
         || selected_clock != clock.canonical_bytes()
     {
         return Err(Error::Guarded);

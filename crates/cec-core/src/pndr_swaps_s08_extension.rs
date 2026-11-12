@@ -62,6 +62,100 @@ pub const FURTHER_CHECKPOINT_BLOCK_HEX: &str =
     "37990b65490315c0b8638646b82f87251ec44b910b5a02c60f55cf1858c9f935";
 pub const FURTHER_CHECKPOINT_STATE_HEX: &str =
     "972534af0a290f4dc398dc133098faf4bf3e7dac8a8c1f6dbf5a5d7c05b3ccc7";
+/// A single diagnosed artifact correction within the unchanged r15 clock.
+/// These records never extend time or create a financial reconstruction grant.
+pub const STORE_CORRECTION_AUTHORITY_FILE: &str =
+    "s08-r15-store-artifact-correction-authority.json";
+pub const STORE_CORRECTION_AUTHORITY_SHA256: &str =
+    "02bb43a4ccbca3bb7987eefb7c7b742ec7b1d9c85c509a89644dde6c8f10a375";
+pub const STORE_CORRECTION_CLOCK_SHA256: &str =
+    "f04e7721aa9264642e66de17402701aa0a57c9c5d5adf4d958d77674fdc3f5e5";
+pub const STORE_CORRECTION_ORIGINAL_SELECTION_SHA256: &str =
+    "736277ae927f8e463ef0b75ee41580f3bb7c0fe79290bed34295f91afb51a7db";
+pub const STORE_CORRECTION_CLEANUP_FILE: &str = "cleanup-1794498986803438756.json";
+pub const STORE_CORRECTION_CLEANUP_SHA256: &str =
+    "c9a691ac51af057e89eaee68c5d8df86ff8aaf8a84b9a881d8be848396a1f16c";
+pub const STORE_CORRECTION_FAILED_NODE_SHA256: &str =
+    "62719af91d6f0307b09c9acd67664cf1c7f3f4857f9219bda658994ded4d1fbc";
+
+/// Pure correction DATA validation. The returned identity belongs to the
+/// unchanged financial clock; callers separately pin the corrected artifacts.
+pub fn store_corrected_clock_selection(
+    selection_raw: &[u8],
+    authority_raw: &[u8],
+    clock_raw: &[u8],
+    original_selection_raw: &[u8],
+    cleanup_raw: &[u8],
+    roles_raw: &[u8],
+) -> Result<Id> {
+    for (raw, expected) in [
+        (authority_raw, STORE_CORRECTION_AUTHORITY_SHA256),
+        (clock_raw, STORE_CORRECTION_CLOCK_SHA256),
+        (
+            original_selection_raw,
+            STORE_CORRECTION_ORIGINAL_SELECTION_SHA256,
+        ),
+        (cleanup_raw, STORE_CORRECTION_CLEANUP_SHA256),
+    ] {
+        if <Id>::from(Sha256::digest(raw)) != id(expected)? {
+            return Err(Error::InvalidAuthorization);
+        }
+    }
+    let selected = cj::parse_unique(selection_raw, 1 << 20)?;
+    let original = cj::parse_unique(original_selection_raw, 1 << 20)?;
+    let roles = cj::parse_unique(roles_raw, 1 << 20)?;
+    let paths = OperationalExecutionPaths::store_corrected();
+    let exact = |name: &str| {
+        std::path::Path::new(RUN_ROOT)
+            .join(name)
+            .to_string_lossy()
+            .into_owned()
+    };
+    if selected["schema"] != "cec-swaps-s08-operational-extension-selection-v1"
+        || selected["root"] != RUN_ROOT
+        || selected["owner_decision_sha256"] != DECISION_SHA256
+        || selected["permit"] != original["permit"]
+        || selected["roles"]["path"] != exact(&paths.roles)
+        || selected["roles"]["sha256_hex"] != hex::encode(Sha256::digest(roles_raw))
+        || selected["source_head"] == original["source_head"]
+        || selected["source_head"].as_str().is_none_or(|s| {
+            s.len() != 40
+                || !s
+                    .bytes()
+                    .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+        })
+        || selected["node"] != roles["node"]
+        || selected["generator"] != roles["generator"]
+        || selected["node"]["sha256_hex"] == STORE_CORRECTION_FAILED_NODE_SHA256
+        || selected["node"]["sha256_hex"]
+            == "7b4defd87896cc569b8e7066111670617129c5b24616c9082a0c5ff09488411e"
+        || selected["node"] == original["node"]
+    {
+        return Err(Error::InvalidAuthorization);
+    }
+    id(STORE_CORRECTION_ORIGINAL_SELECTION_SHA256)
+}
+
+/// Bounded metadata loading for the explicit correction route. Historical
+/// clock parsing and stored grant replay remain pure and never call this.
+fn store_correction_file(name: &str, maximum: u64) -> Result<Vec<u8>> {
+    use std::os::unix::fs::MetadataExt;
+    let path = std::path::Path::new(RUN_ROOT).join(name);
+    let fail = |_| Error::InvalidAuthorization;
+    if path.canonicalize().map_err(fail)? != path {
+        return Err(Error::InvalidAuthorization);
+    }
+    let metadata = std::fs::symlink_metadata(&path).map_err(fail)?;
+    if !metadata.is_file()
+        || metadata.file_type().is_symlink()
+        || metadata.len() > maximum
+        || metadata.mode() & 0o022 != 0
+        || metadata.uid() != std::fs::metadata(RUN_ROOT).map_err(fail)?.uid()
+    {
+        return Err(Error::InvalidAuthorization);
+    }
+    std::fs::read(path).map_err(fail)
+}
 /// Finite exact-r2 file selection; no mutable active pointer or open-ended run.
 #[derive(Clone, Debug)]
 pub struct OperationalExecutionPaths {
@@ -110,7 +204,38 @@ impl OperationalExecutionPaths {
             },
         })
     }
+    pub fn store_corrected() -> Self {
+        let mut paths = Self::for_ordinal(12).expect("fixed ordinal");
+        paths.selection = "s08-operational-extension-selection-r15-store-corrected.json".into();
+        paths.roles = "s08-operational-extension-roles-r15-store-corrected.json".into();
+        paths.reader_adoption =
+            "s08-operational-extension-reader-adoption-r15-store-corrected.json".into();
+        paths
+    }
+    pub fn is_store_corrected(&self) -> bool {
+        self.ordinal == 12 && self.selection == Self::store_corrected().selection
+    }
+    pub fn clock_selection_digest(&self, selection_raw: &[u8]) -> Result<Id> {
+        if !self.is_store_corrected() {
+            return Ok(Sha256::digest(selection_raw).into());
+        }
+        if store_correction_file(&self.selection, 1 << 20)? != selection_raw {
+            return Err(Error::InvalidAuthorization);
+        }
+        store_corrected_clock_selection(
+            selection_raw,
+            &store_correction_file(STORE_CORRECTION_AUTHORITY_FILE, 131072)?,
+            &store_correction_file("s08-operational-extension-started-r15.json", 16384)?,
+            &store_correction_file("s08-operational-extension-selection-r15.json", 1 << 20)?,
+            &store_correction_file(STORE_CORRECTION_CLEANUP_FILE, 131072)?,
+            &store_correction_file(&self.roles, 1 << 20)?,
+        )
+    }
     pub fn from_selection(path: &std::path::Path) -> Result<Self> {
+        let corrected = Self::store_corrected();
+        if path == std::path::Path::new(RUN_ROOT).join(&corrected.selection) {
+            return Ok(corrected);
+        }
         (1..=12)
             .find_map(|n| {
                 let p = Self::for_ordinal(n).ok()?;
@@ -1395,6 +1520,37 @@ fn reader_pin(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn store_artifact_correction_has_one_closed_path_and_preserves_clock_paths() {
+        let corrected = OperationalExecutionPaths::store_corrected();
+        let original = OperationalExecutionPaths::for_ordinal(12).unwrap();
+        assert_eq!(corrected.ordinal, 12);
+        assert_eq!(corrected.clock, original.clock);
+        assert_eq!(corrected.pin, original.pin);
+        assert_eq!(corrected.query, original.query);
+        assert_eq!(corrected.time_owner, original.time_owner);
+        assert!(corrected.is_store_corrected());
+        assert!(!original.is_store_corrected());
+        let root = std::path::Path::new(RUN_ROOT);
+        assert!(
+            OperationalExecutionPaths::from_selection(&root.join(&corrected.selection))
+                .unwrap()
+                .is_store_corrected()
+        );
+        for bad in [
+            "s08-operational-extension-selection-r15-store-corrected-2.json",
+            "s08-operational-extension-selection-r16-store-corrected.json",
+        ] {
+            assert!(OperationalExecutionPaths::from_selection(&root.join(bad)).is_err());
+        }
+        assert_eq!(
+            original
+                .clock_selection_digest(b"unchanged selection")
+                .unwrap(),
+            <Id>::from(Sha256::digest(b"unchanged selection"))
+        );
+    }
+
     #[test]
     fn contact_time_artifact_successor_keeps_failed_and_installed_clocks_distinct() {
         let tail =

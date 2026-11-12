@@ -715,3 +715,18 @@ necessary execution, with pure proof time separate and overlaps explicit.
 This successor removes no financial guard. It reuses existing immutable selection,
 clock, effect-lease and recovery records rather than adding another journal or a
 renewal service. Historical r14 records remain immutable.
+
+
+The first r15 node reopen exposed a separate durable-store omission: effect-lease
+keys existed only for ordinals 2 through 10. The explicit 11/12 keys and focused
+persistence/reopen regression preserve the existing key prefix. Its failed
+135.609-second startup and zero-overrun cleanup remain retained.
+
+The one closed `prepare-original-transfer-store-correction` /
+`resume-original-transfer-store-correction` route uses `--run-ordinal 12 --root`
+with the exact retained root (and `--roles` for preparation). It selects separate
+`r15-store-corrected` artifact/reader records, pins the failed clock, selection and
+cleanup, and uses the same original r15 absolute clock. Corrected execution
+identity is checked separately from the original financial clock-selection digest.
+The v9 parser, installed predecessor, recovery-grant schema and original one-use
+consumption remain unchanged; this route grants neither time nor reconstruction.

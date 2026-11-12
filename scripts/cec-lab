@@ -1407,8 +1407,9 @@ class Run:
                 and self._s04_application_selection is None and self._nam_supply_controller is None,
                 "S08_EXTENSION_SELECTION_SCOPE")
         path = Path(path)
-        revision = re.fullmatch(r"s08-operational-extension-selection-r(8|9|1[0-5])\.json", path.name)
+        revision = re.fullmatch(r"s08-operational-extension-selection-r(8|9|1[0-5])(-store-corrected)?\.json", path.name)
         require(path.parent == root and revision is not None
+                and (revision[2] is None or revision[1] == "15")
                 and type(expected_sha256) is str and re.fullmatch(r"[0-9a-f]{64}", expected_sha256),
                 "S08_EXTENSION_SELECTION_PATH")
         value = s28_node_selection_json(path, expected_sha256)
@@ -1445,7 +1446,7 @@ class Run:
         roles_path = pin(value["roles"], 1048576)
         roles = read_json(roles_path, 1048576)
         require(type(roles) is dict and all(roles.get(name) == value[name] for name in ("node", "generator"))
-                and roles_path == root / f"s08-operational-extension-roles-r{revision[1]}.json",
+                and roles_path == root / f"s08-operational-extension-roles-r{revision[1]}{revision[2] or ''}.json",
                 "S08_EXTENSION_ROLE_BINDINGS")
         host = s08_operational_host_execution(roles, value, digest(ROOT / "scripts/cec-lab"))
         effective = {"node": value["node"], "generator": value["generator"], "driver": host["driver"]}
@@ -1462,6 +1463,18 @@ class Run:
                     "S08_TRANSFER_SUCCESSOR_EXECUTION")
             for name in ("failed_clock", "failed_selection", "failed_cleanup", "failed_performance", "original_amendment", "original_preparation"):
                 pin(authority[name], 1048576)
+        if revision[2] is not None:
+            correction_path = pin({"path": str(root / "s08-r15-store-artifact-correction-authority.json"),
+                "sha256_hex": "02bb43a4ccbca3bb7987eefb7c7b742ec7b1d9c85c509a89644dde6c8f10a375"}, 131072)
+            correction = read_json(correction_path, 131072)
+            require(correction.get("corrected_selection") == str(path)
+                    and correction.get("corrected_roles") == str(roles_path)
+                    and correction.get("no_additional_time") is True
+                    and correction.get("no_additional_reconstruction") is True
+                    and value["node"]["sha256_hex"] != "62719af91d6f0307b09c9acd67664cf1c7f3f4857f9219bda658994ded4d1fbc",
+                    "S08_STORE_CORRECTED_ARTIFACT_SELECTION")
+            for name in ("prospective_authority", "original_clock", "original_selection", "failed_cleanup", "original_amendment", "original_preparation"):
+                pin(correction[name], 1048576)
         if int(revision[1]) in (13, 14, 15):
             build = roles.get("_build_metadata", {}).get("native_observer_build")
             build_path = pin(build, 262144)
@@ -1534,7 +1547,7 @@ class Run:
         require(digest(selected["path"]) == selected["sha256"], "S08_EXTENSION_SELECTION_CHANGED")
         return {"CEC_SWAPS_S08_OPERATIONAL_EXTENSION": selected["value"]["permit"]["path"],
                 "CEC_SWAPS_S08_OPERATIONAL_EXTENSION_SELECTION": str(selected["path"]),
-                "CEC_SWAPS_S08_OPERATIONAL_EXTENSION_CLOCK": str(selected["path"].with_name(selected["path"].name.replace("-selection-", "-started-")))}
+                "CEC_SWAPS_S08_OPERATIONAL_EXTENSION_CLOCK": str(root / "s08-operational-extension-started-r15.json") if selected["path"].name == "s08-operational-extension-selection-r15-store-corrected.json" else str(selected["path"].with_name(selected["path"].name.replace("-selection-", "-started-")))}
 
     def _check_nam_supply_controller(self):
         """Bind reviewed current orchestration bytes separately from the original driver."""

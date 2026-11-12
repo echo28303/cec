@@ -1936,7 +1936,7 @@ impl WalletStore {
             crate::pndr_owner_backend::claim_continuation::load_selected_operational_runtime()?
                 .ok_or(WalletError::RecoveryGuarded)?;
         if !matches!(active.paths.ordinal, 11 | 12)
-            || active.selection_digest()? != grant.selection_sha256
+            || active.clock_selection_digest() != grant.selection_sha256
             || active
                 .clock
                 .as_ref()

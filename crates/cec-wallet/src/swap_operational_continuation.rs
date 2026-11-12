@@ -37,6 +37,7 @@ pub(crate) struct SelectedOperationalRuntime {
     selection_pin: PinnedFile,
     clock_pin: Option<PinnedFile>,
     pub(crate) paths: OperationalExecutionPaths,
+    clock_selection_sha256: Id,
 }
 impl SelectedOperationalRuntime {
     pub(crate) fn is_effect_lease(&self) -> bool {
@@ -50,6 +51,11 @@ impl SelectedOperationalRuntime {
     }
     pub(crate) fn selection_digest(&self) -> Result<Id> {
         full_id(&self.selection_pin.sha256_hex)
+    }
+    /// Financial clock lineage stays immutable when a checked software-only
+    /// correction selects different execution artifacts under the same clock.
+    pub(crate) fn clock_selection_digest(&self) -> Id {
+        self.clock_selection_sha256
     }
 }
 
@@ -148,6 +154,9 @@ fn load_operational_runtime_files(
     let permit =
         VerifiedOperationalExtension::verify(&raw).map_err(|_| WalletError::RecoveryGuarded)?;
     let (selection_pin, raw) = private_pin(root.join(selection_file))?;
+    let clock_selection_sha256 = paths
+        .clock_selection_digest(&raw)
+        .map_err(|_| WalletError::RecoveryGuarded)?;
     let selection: ExecutionSelection =
         serde_json::from_slice(&raw).map_err(|_| WalletError::Artifact)?;
     require(
@@ -185,7 +194,7 @@ fn load_operational_runtime_files(
         Ok(_) => {
             let (pin, raw) = private_pin(root.join(clock_file))?;
             let clock = permit
-                .verify_clock_binding(&raw, full_id(&selection_pin.sha256_hex)?)
+                .verify_clock_binding(&raw, clock_selection_sha256)
                 .map_err(|_| WalletError::RecoveryGuarded)?;
             require(clock.effect_lease().map_or(1, |b| b.run_ordinal) == paths.ordinal)?;
             (Some(pin), Some(clock))
@@ -198,6 +207,7 @@ fn load_operational_runtime_files(
         selection_pin,
         clock_pin,
         paths,
+        clock_selection_sha256,
     })
 }
 

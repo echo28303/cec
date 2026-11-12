@@ -3651,6 +3651,10 @@ fn swaps_s08_operational_selection(
         "S08_EXTENSION_EXACT_SELECTION",
     )?;
     let raw = read(&root.join(&paths.selection), 1 << 20)?;
+    ck(
+        paths.clock_selection_digest(&raw),
+        "S08_EXTENSION_CLOCK_SELECTION",
+    )?;
     let selected = ck(
         cec_core::cj::parse_unique(&raw, 1 << 20),
         "S08_EXTENSION_SELECTION_JSON",
@@ -3891,15 +3895,22 @@ fn check_swaps_s08_operational_retained_roles(
         serde_json::from_slice(tail_observer_lock),
         "S08_TAIL_OBSERVER_LOCK",
     )?;
-    let tail_helper = [13, 14, 15].iter().any(|revision| {
+    let tail_helper = ([13, 14, 15].iter().any(|revision| {
         selected["roles"]["path"].as_str()
             == root
                 .join(format!("s08-operational-extension-roles-r{revision}.json"))
                 .to_str()
-    }) && selected["permit"]["path"].as_str()
+    }) || selected["roles"]["path"].as_str()
         == root
-            .join("s08-operational-extension-tail-permit.json")
-            .to_str()
+            .join(
+                cec_core::pndr_swaps_s08_extension::OperationalExecutionPaths::store_corrected()
+                    .roles,
+            )
+            .to_str())
+        && selected["permit"]["path"].as_str()
+            == root
+                .join("s08-operational-extension-tail-permit.json")
+                .to_str()
         && chosen["_build_metadata"]["native_observer_build"]["path"].as_str()
             == root.join("s08-native-observer-tail-build.json").to_str()
         && chosen["_build_metadata"]["native_observer_build"]["sha256_hex"]
@@ -4001,6 +4012,11 @@ fn swaps_s08_operational_retained_roles_accepts_actual_runtime_shape() {
     assert!(
         check_swaps_s08_operational_retained_roles(&original, &crossed, &r15_selection).is_err()
     );
+    let mut corrected = r15_selection.clone();
+    corrected["roles"]["path"] = json!(root.join(
+        cec_core::pndr_swaps_s08_extension::OperationalExecutionPaths::store_corrected().roles
+    ));
+    assert!(check_swaps_s08_operational_retained_roles(&original, &r15, &corrected).is_ok());
     let mut unsupported = r15_selection.clone();
     unsupported["roles"]["path"] = json!(root.join("s08-operational-extension-roles-r16.json"));
     assert!(check_swaps_s08_operational_retained_roles(&original, &r15, &unsupported).is_err());
@@ -5391,9 +5407,13 @@ impl Run {
             cec_core::pndr_swaps_s08_extension::OperationalExecutionPaths::selected(),
             "S08_TRANSFER_SELECTED_PATHS",
         )?;
-        let clock = read(&self.root.join(paths.clock), 16384)?;
-        let selection_sha256 =
-            Sha256::digest(read(&self.root.join(paths.selection), 1 << 20)?).into();
+        let clock = read(&self.root.join(&paths.clock), 16384)?;
+        // The execution selection is checked separately. Recovery retains the
+        // original financial selection and the unchanged absolute clock.
+        let selection_sha256 = ck(
+            paths.clock_selection_digest(&read(&self.root.join(&paths.selection), 1 << 20)?),
+            "S08_TRANSFER_CHECKED_CLOCK_SELECTION",
+        )?;
         let failed_selection: Value = ck(
             serde_json::from_slice(&read(
                 &self

@@ -1675,6 +1675,47 @@ class OriginalTransferSuccessorClockTests(unittest.TestCase):
         finally:
             for name,value in saved.items():setattr(journey,name,value)
 
+    def test_store_correction_keeps_original_clock_and_has_closed_artifact_paths(self):
+        saved={name:value for name,value in vars(journey).items() if name.startswith('OPERATIONAL_')}
+        try:
+            journey.select_further_operational_run(12);journey.select_operational_tail()
+            clock_path=journey.OPERATIONAL_CLOCK;time_owner=journey.OPERATIONAL_TIME_OWNER
+            master=journey.OPERATIONAL_MASTER_SHA;predecessor=journey.operational_installed_clock_sha()
+            journey.select_operational_store_correction()
+            self.assertEqual(journey.OPERATIONAL_CLOCK,clock_path)
+            self.assertEqual(journey.OPERATIONAL_TIME_OWNER,time_owner)
+            self.assertEqual(journey.OPERATIONAL_MASTER_SHA,master)
+            self.assertEqual(journey.operational_installed_clock_sha(),predecessor)
+            for name in (journey.OPERATIONAL_SELECTION,journey.OPERATIONAL_ROLES,journey.OPERATIONAL_STOPPED,journey.OPERATIONAL_READER_ADOPTION):
+                self.assertTrue(name.endswith('-r15-store-corrected.json'))
+            with mock.patch.object(journey,'operational_store_correction') as checked:
+                self.assertEqual(journey.operational_clock_selection_sha(),journey.OPERATIONAL_STORE_ORIGINAL_SELECTION_SHA)
+                checked.assert_called_once_with()
+            with mock.patch.object(journey,'OPERATIONAL_RUN_ORDINAL',11):
+                with self.assertRaisesRegex(RuntimeError,'EXACT_SLOT'):journey.select_operational_store_correction()
+        finally:
+            for name,value in saved.items():setattr(journey,name,value)
+
+    def test_corrected_service_manifest_selects_tail_before_authority_validation(self):
+        saved={name:value for name,value in vars(journey).items() if name.startswith('OPERATIONAL_')}
+        try:
+            with tempfile.TemporaryDirectory() as directory,mock.patch.object(journey,'ROOT',Path(directory)):
+                root=Path(directory)
+                (root/'s08-operational-extension-started-r15.json').write_text('{}')
+                path=root/'s08-operational-extension-selection-r15-store-corrected.json';path.write_text('{}')
+                manifest=dict(operational_run_ordinal=12,operational_store_correction=True,operational_tail_only=True,
+                    operational_selection_sha256=journey.sha(path),operational_permit_sha256='11'*32,
+                    parent_sha256=journey.sha(root/'s08-operational-extension-started-r15.json'),deadline_monotonic_ns=100)
+                def authority(**kwargs):
+                    self.assertTrue(journey.OPERATIONAL_TAIL_ONLY)
+                    self.assertEqual(kwargs,dict(require_used=True))
+                with mock.patch.object(journey,'completed_operational_claim'),mock.patch.object(journey,'operational_store_correction',side_effect=authority),mock.patch.object(
+                        journey,'operational_selected',return_value=True),mock.patch.object(journey,'operational_selection',return_value=dict(permit=dict(sha256_hex='11'*32))),mock.patch.object(
+                        journey,'validate_operational_clock',return_value=(200,100)):
+                    journey.require_service_selection(manifest)
+        finally:
+            for name,value in saved.items():setattr(journey,name,value)
+
     def test_successor_has_one_closed_slot(self):
         with mock.patch.object(journey,'OPERATIONAL_RUN_ORDINAL',5):
             with self.assertRaisesRegex(RuntimeError,'EXACT_SLOT'):journey.select_further_operational_run(13)

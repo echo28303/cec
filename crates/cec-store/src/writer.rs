@@ -817,6 +817,8 @@ fn operational_effect_lease_key(
         8 => Ok(b"swaps-s08-operational-effect-lease-8"),
         9 => Ok(b"swaps-s08-operational-effect-lease-9"),
         10 => Ok(b"swaps-s08-operational-effect-lease-10"),
+        11 => Ok(b"swaps-s08-operational-effect-lease-11"),
+        12 => Ok(b"swaps-s08-operational-effect-lease-12"),
         _ => Err(StoreError::Integrity),
     }
 }
@@ -4717,13 +4719,93 @@ mod operational_effect_lease_tests {
             further.push((key, raw));
         }
         assert!(fs::read(&guard_path).unwrap().starts_with(&prefix5));
+        // Exercise the exact production key selector for both original
+        // Transfer clocks. Keep the failed allowance separate from installed
+        // predecessor history; these are checked DATA rows, not a fabricated
+        // native transition or a live lease on the original r2 writer.
+        let tail = VerifiedOperationalExtension::verify(
+            &ext::approved_tail_successor_permit_bytes().unwrap(),
+        )
+        .unwrap();
+        let mut contacts = Vec::new();
+        for ordinal in [11u8, 12] {
+            let contact_selection = [ordinal; 32];
+            let mut wire = serde_json::json!({
+                "schema":ext::CLOCK_CONTACT_SCHEMA,"root":ext::RUN_ROOT,
+                "owner_decision_sha256":ext::DECISION_SHA256,
+                "time_owner_decision_sha256":ext::CONTACT_MASTER_SHA256,
+                "selection_sha256":hex::encode(contact_selection),
+                "permit_sha256":hex::encode(tail.permit_sha256()),
+                "boot_id":"component-expired-boot","started_monotonic_ns":1,
+                "action_deadline_monotonic_ns":6_600_000_000_001u64,
+                "deadline_monotonic_ns":7_200_000_000_001u64,
+                "start_unix":1794497000u64,"action_deadline_unix":1794503600u64,
+                "deadline_unix":1794504200u64,"budget_seconds":7200,
+                "cleanup_reserve_seconds":600,
+                "master_authorization_sha256":ext::CONTACT_MASTER_SHA256,
+                "run_ordinal":ordinal,
+                "predecessor_clock_sha256":ext::CONTACT_PREDECESSOR_CLOCK_SHA256,
+                "checkpoint_height":5001,
+                "checkpoint_block_hash_hex":"b081a6c4b1fd44c37d64a815df4962f0ea0a25778b7bcebe48ad8440f902361d",
+                "checkpoint_state_hash_hex":"6b4f98aeacc10bd79fbd3d7f01336da01b5cec1edbd4d09d467b4b805f5d25af",
+            });
+            if ordinal == 12 {
+                wire["schema"] = ext::CLOCK_CONTACT_SUCCESSOR_SCHEMA.into();
+                wire["time_owner_decision_sha256"] =
+                    ext::CONTACT_SUCCESSOR_TIME_OWNER_SHA256.into();
+                wire["failed_clock_sha256"] = ext::CONTACT_FAILED_CLOCK_SHA256.into();
+                wire["failed_selection_sha256"] = ext::CONTACT_FAILED_SELECTION_SHA256.into();
+                wire["failed_cleanup_sha256"] = ext::CONTACT_FAILED_CLEANUP_SHA256.into();
+                wire["original_preparation_receipt_sha256"] =
+                    ext::CONTACT_PREPARATION_RECEIPT_SHA256.into();
+            }
+            let raw = cj::encode(&wire).unwrap();
+            let clock = tail.verify_clock_binding(&raw, contact_selection).unwrap();
+            assert!(clock.check_live(&tail).is_err());
+            let key = operational_effect_lease_key(&clock).unwrap();
+            assert_eq!(
+                key,
+                format!("swaps-s08-operational-effect-lease-{ordinal}").as_bytes()
+            );
+            for (previous_key, _) in &further {
+                assert_ne!(key, *previous_key);
+            }
+            for (previous_key, _, _, _) in &contacts {
+                assert_ne!(key, *previous_key);
+            }
+            let event = Event::OperationalEffectLease {
+                permit_identity: tail.identity(),
+                selection: contact_selection,
+                clock: raw.clone(),
+            };
+            let seq = guard.committed_seq + 1;
+            let prefix = fs::read(&guard_path).unwrap();
+            // Match State::apply's event bytes in the selected fixed key.
+            persist(
+                &mut store,
+                &mut guard,
+                vec![
+                    Record::new("meta", codec::event_key(seq), event.encode().unwrap()),
+                    Record::new("meta", key, event.encode().unwrap()),
+                ],
+            );
+            assert!(fs::read(&guard_path).unwrap().starts_with(&prefix));
+            assert!(tail.verify_clock_binding(&raw, [99; 32]).is_err());
+            let mut crossed = wire;
+            crossed["predecessor_clock_sha256"] = ext::CONTACT_FAILED_CLOCK_SHA256.into();
+            assert!(
+                tail.verify_clock_binding(&cj::encode(&crossed).unwrap(), contact_selection)
+                    .is_err()
+            );
+            contacts.push((key, event, clock, contact_selection));
+        }
         let current_hash = guard.committed_hash;
         assert!(fs::read(&guard_path).unwrap().starts_with(&prefix2));
         assert!(prefix2.starts_with(&prefix));
         drop(guard);
         drop(store);
         let (guard, ()) = Guard::open_checked(&guard_path, |g| {
-            if g.public_key != public || g.committed_seq != 10 || g.committed_hash != current_hash {
+            if g.public_key != public || g.committed_seq != 12 || g.committed_hash != current_hash {
                 return Err(StoreError::Integrity);
             }
             Ok(())
@@ -4795,6 +4877,24 @@ mod operational_effect_lease_tests {
         );
         for (key, raw) in further {
             assert_eq!(store.get("meta", key).unwrap().unwrap(), raw);
+        }
+        for (offset, (key, event, clock, selection)) in contacts.into_iter().enumerate() {
+            let retained_event = Event::decode(&store.get("meta", key).unwrap().unwrap()).unwrap();
+            assert!(retained_event == event);
+            assert!(batch_event(&guard.batches[10 + offset]).unwrap() == event);
+            let Event::OperationalEffectLease {
+                permit_identity,
+                selection: retained_selection,
+                clock: raw,
+            } = retained_event
+            else {
+                panic!("wrong retained event");
+            };
+            assert_eq!(permit_identity, tail.identity());
+            assert_eq!(retained_selection, selection);
+            assert_eq!(tail.verify_clock_binding(&raw, selection).unwrap(), clock);
+            assert_eq!(operational_effect_lease_key(&clock).unwrap(), key);
+            assert!(tail.verify_clock_binding(&raw, [99; 32]).is_err());
         }
         drop(store);
         drop(guard);

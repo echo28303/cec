@@ -389,7 +389,7 @@ fn operational_successor_evidence(
             return Err(Code::WrongNetwork);
         }
     }
-    let pins = [
+    let mut pins = [
         (
             "s08-operational-extension-started-r14.json",
             extension::CONTACT_FAILED_CLOCK_SHA256,
@@ -421,6 +421,36 @@ fn operational_successor_evidence(
         sha256_hex: digest.to_owned(),
     })
     .collect::<Vec<_>>();
+    if paths.is_store_corrected() {
+        if selected.node.sha256_hex == extension::STORE_CORRECTION_FAILED_NODE_SHA256 {
+            return Err(Code::WrongNetwork);
+        }
+        pins.extend(
+            [
+                (
+                    extension::STORE_CORRECTION_AUTHORITY_FILE,
+                    extension::STORE_CORRECTION_AUTHORITY_SHA256,
+                ),
+                (
+                    "s08-operational-extension-started-r15.json",
+                    extension::STORE_CORRECTION_CLOCK_SHA256,
+                ),
+                (
+                    "s08-operational-extension-selection-r15.json",
+                    extension::STORE_CORRECTION_ORIGINAL_SELECTION_SHA256,
+                ),
+                (
+                    extension::STORE_CORRECTION_CLEANUP_FILE,
+                    extension::STORE_CORRECTION_CLEANUP_SHA256,
+                ),
+            ]
+            .into_iter()
+            .map(|(name, digest)| ExtensionPin {
+                path: root.join(name),
+                sha256_hex: digest.to_owned(),
+            }),
+        );
+    }
     for pin in &pins {
         check_pin(pin, 131072)?;
     }
@@ -551,7 +581,10 @@ pub(crate) fn operational_launch(
     selected_path(S08_EXTENSION_SELECTION_ENV, &selection_path)?;
     selected_path(S08_EXTENSION_CLOCK_ENV, &clock_path)?;
     let selection_raw = super::runtime::private(&selection_path, 1048576)?;
-    let selection_digest: cec_core::Id = Sha256::digest(&selection_raw).into();
+    let actual_selection_digest: cec_core::Id = Sha256::digest(&selection_raw).into();
+    let selection_digest = paths
+        .clock_selection_digest(&selection_raw)
+        .map_err(|_| Code::WrongNetwork)?;
     let selected: ExtensionSelection =
         serde_json::from_slice(&selection_raw).map_err(|_| Code::WrongNetwork)?;
     if selected.schema != "cec-swaps-s08-operational-extension-selection-v1"
@@ -681,7 +714,7 @@ pub(crate) fn operational_launch(
         provenance,
         selection: ExtensionPin {
             path: selection_path,
-            sha256_hex: hex::encode(selection_digest),
+            sha256_hex: hex::encode(actual_selection_digest),
         },
         permit: selected.permit,
         roles: selected.roles,
@@ -757,15 +790,79 @@ mod tests {
     fn operational_successor_actual_selected_metadata_preflight() {
         use cec_core::pndr_swaps_s08_extension as extension;
         let root = Path::new(extension::RUN_ROOT);
-        let paths = extension::OperationalExecutionPaths::for_ordinal(12).unwrap();
+        let paths = if std::env::var_os("CEC_SWAPS_S08_STORE_CORRECTION_PREFLIGHT").is_some() {
+            extension::OperationalExecutionPaths::store_corrected()
+        } else {
+            extension::OperationalExecutionPaths::for_ordinal(12).unwrap()
+        };
+        let selected_raw =
+            super::super::runtime::private(&root.join(&paths.selection), 1048576).unwrap();
+        let financial_selection = paths.clock_selection_digest(&selected_raw).unwrap();
+        if paths.is_store_corrected() {
+            assert_eq!(
+                hex::encode(financial_selection),
+                extension::STORE_CORRECTION_ORIGINAL_SELECTION_SHA256
+            );
+        }
         let selected: ExtensionSelection = serde_json::from_slice(
             &super::super::runtime::private(&root.join(&paths.selection), 1048576).unwrap(),
         )
         .unwrap();
-        let roles: Value =
-            serde_json::from_slice(&check_pin(&selected.roles, 1048576).unwrap()).unwrap();
+        let roles_raw = check_pin(&selected.roles, 1048576).unwrap();
+        let roles: Value = serde_json::from_slice(&roles_raw).unwrap();
+        if paths.is_store_corrected() {
+            let authority =
+                fs::read(root.join(extension::STORE_CORRECTION_AUTHORITY_FILE)).unwrap();
+            let clock = fs::read(root.join(&paths.clock)).unwrap();
+            let previous =
+                fs::read(root.join("s08-operational-extension-selection-r15.json")).unwrap();
+            let cleanup = fs::read(root.join(extension::STORE_CORRECTION_CLEANUP_FILE)).unwrap();
+            let validate = |a: &[u8], c: &[u8], old: &[u8], end: &[u8], roles: &[u8]| {
+                extension::store_corrected_clock_selection(&selected_raw, a, c, old, end, roles)
+            };
+            assert_eq!(
+                validate(&authority, &clock, &previous, &cleanup, &roles_raw).unwrap(),
+                financial_selection
+            );
+            for invalid in [
+                validate(
+                    b"changed authority",
+                    &clock,
+                    &previous,
+                    &cleanup,
+                    &roles_raw,
+                ),
+                validate(
+                    &authority,
+                    b"renewed clock",
+                    &previous,
+                    &cleanup,
+                    &roles_raw,
+                ),
+                validate(
+                    &authority,
+                    &clock,
+                    b"crossed selection",
+                    &cleanup,
+                    &roles_raw,
+                ),
+                validate(
+                    &authority,
+                    &clock,
+                    &previous,
+                    b"crossed cleanup",
+                    &roles_raw,
+                ),
+                validate(&authority, &clock, &previous, &cleanup, b"{}"),
+            ] {
+                assert!(invalid.is_err());
+            }
+        }
         let evidence = operational_successor_evidence(root, &paths, &selected, &roles).unwrap();
-        assert_eq!(evidence.len(), 6);
+        assert_eq!(
+            evidence.len(),
+            if paths.is_store_corrected() { 10 } else { 6 }
+        );
         let master = operational_master_evidence(
             root,
             paths.ordinal,
