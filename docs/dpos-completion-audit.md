@@ -664,3 +664,19 @@ B03/B02/B02-F1 evidence and A01 coverage remain unchanged. B03 stays
 **PARTIAL/BLOCKED; 8 backend + 4 testnet remain**. See the maintained
 [B03 note](dpos-b03-authority-continuity.md) and support B03/FOLLOWUP-01.md.
 No later backend outcome, S14, qualification, deployment or activation is selected.
+
+
+## 2026-11-12 — B03-F2 finalization and retained native boundary
+
+Signed-offline B03 H1/H2 inspector/FinalizeBlock/Commit, durable reopen and signed
+H2 authentication of S1 passed, including four altered-binding refusals. The one
+fresh F2 native case committed registration H1 on all four ordinary nodes, then
+stopped native engines orderly with exit zero. Its stopped exporter rejected the
+F2 root under its remaining F1-only test-worker binding; all nine groups were
+reaped. The exact source/test-controller correction and bounded stopped public
+observation do not renew the consumed case. Native member/successor, financial
+handover/reopen, once-only settlement and signed named-final replay remain
+NOT_RUN. Original reports/coverage/failures and B02/B02-F1 remain intact.
+B03 stays **PARTIAL/BLOCKED; 8 backend + 4 testnet remain**. See the
+[B03 note](dpos-b03-authority-continuity.md) and support B03/FOLLOWUP-02.md.
+No later backend outcome, S14, qualification, deployment or activation followed.

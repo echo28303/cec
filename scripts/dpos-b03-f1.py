@@ -459,6 +459,14 @@ def prepare(root, store, build_id, build, review_path=None):
         save(root / 'preparation-cleanup.json', b01.cleanup(owned))
 
 
+def stopped_capture_schema(root):
+    schemas = {'B03-F1': 'cec-b03-f1-stopped-public-history-job-v1',
+               'B03-F2': 'cec-b03-f2-stopped-public-history-job-v1'}
+    need(TASK in schemas and root == ROOT == CHECKOUT / f'.local/dpos-{TASK.lower()}/native-01',
+         'EXACT_TASK_STOPPED_CAPTURE_PAIR')
+    return schemas[TASK]
+
+
 def public_tree(directory):
     result = {}
     for p in sorted(directory.rglob('*')):
@@ -622,7 +630,7 @@ def run(root, build_id, review_path, selected_build):
         # The separate bounded exporter reads stopped public native DBs only.
         # No vanished live RPC endpoint is used for retained replay.
         output = root / 'captures' / label
-        job = {'schema': 'cec-b03-f1-stopped-public-history-job-v1', 'run': str(root),
+        job = {'schema': stopped_capture_schema(root), 'run': str(root),
                'run_id': read(root / 'network.json')['run_id'], 'config_hash': public['config_hash_hex'],
                'engine_genesis_sha256': digest(root / 'engine-genesis.json'),
                'capture_binary_sha256': digest(root / 'bin/inspector'),

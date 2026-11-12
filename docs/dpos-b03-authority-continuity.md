@@ -286,3 +286,36 @@ Results, remaining A-F obligations, per-role provenance and publication are in
 [the F2 follow-up](https://github.com/echo28303/cec-support/blob/codex/dpos/reports/CEC-DPoS/B03/FOLLOWUP-02.md).
 B03 remains PARTIAL/BLOCKED until all original deliverables pass; no later
 backend outcome, S14, qualification or activation is selected.
+
+### F2 executed boundary
+
+**PARTIAL/BLOCKED; 8 backend + 4 testnet remain.** The single F2 case
+consumed 26.627142 seconds at source 15c59453c6d93635676886ec9d88039374676253,
+build 757cfa8bf47b006bd3324f05ed29ac00bd54e008966aa457684b6a8f87ad2f99.
+The signed-offline regression passed 1/1 in 6.28 seconds with four real-helper
+refusals; exact live-case proposal preflight passed without mutation.
+
+All four ordinary applications committed registration at native H1 and actual
+Info/query agreed. All four native engines then stopped orderly with exit 0;
+idle applications exited by SIGTERM. The stopped capture test executable rejected
+the F2 root with `B03_F1_CAPTURE_JOB_BINDING`: its exact-root/schema dispatch
+still selected F1 only. This test-role applicability gap was missed by readiness
+review despite correct binary provenance. All nine actual groups were reaped
+without force or timeout. Native shutdown passed at this reached boundary; the
+exporter failed. Neither result rewrites F1's application-crash shutdown failures.
+
+The case ended before enrollment/funding, 4-to-5 activation, missing-report native
+progress, same-writer pending-ACK reopen, consensus successor/old-key refusal,
+carried-candidate settlement or signed named-F replay. These remain NOT_RUN.
+The original F2 fee7 candidate, reservation, keys and private histories remain
+under their exact bindings; no cancellation, release, replacement or relaunch
+follows. H1 has no H2 follow-on, so its local post-state is not claimed as signed
+S1 authentication. The separately corrected stopped exporter can only improve
+observation of the retained public H1 bytes; it cannot complete missing actions.
+
+The stopped observation correction now pairs exact F1/F2 roots and schemas,
+with crossed/unknown/neighboring-root refusals. Python 20 and affected Go DATA
+checks pass. A separate corrected test inspector captured all four retained H1
+public prefixes with source bytes unchanged; no live binding was repinned. Its
+seen tip does not authenticate S1 without H2. Original failed output/result and
+consumed marker remain unchanged. No live service or financial action followed.

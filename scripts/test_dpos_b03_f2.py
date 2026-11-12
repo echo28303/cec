@@ -30,6 +30,19 @@ class F2Controller(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'F2_SINGLE_EXACT_TASK_SELECTION'):
             f2.select_f2()
 
+    def test_stopped_capture_schema_requires_exact_task_root_pair(self):
+        self.assertEqual(f2.stopped_capture_schema(f2.ROOT), 'cec-b03-f2-stopped-public-history-job-v1')
+        first = f2.CHECKOUT / '.local/dpos-b03-f1/native-01'
+        with self.assertRaisesRegex(ValueError, 'EXACT_TASK_STOPPED_CAPTURE_PAIR'):
+            f2.stopped_capture_schema(first)
+        with patch.multiple(f2, TASK='B03-F1', ROOT=first):
+            self.assertEqual(f2.stopped_capture_schema(first), 'cec-b03-f1-stopped-public-history-job-v1')
+            with self.assertRaisesRegex(ValueError, 'EXACT_TASK_STOPPED_CAPTURE_PAIR'):
+                f2.stopped_capture_schema(first.parent / 'replacement')
+        with patch.object(f2, 'ROOT', first):
+            with self.assertRaisesRegex(ValueError, 'EXACT_TASK_STOPPED_CAPTURE_PAIR'):
+                f2.stopped_capture_schema(first)
+
     def test_review_requires_finalization_and_exact_selected_source_schedule(self):
         review, build = self.review()
         f2.review_selection(review, '3'*64, build)
