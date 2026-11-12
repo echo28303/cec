@@ -116,6 +116,7 @@ pub struct RecoveryInventory {
     pub rows: Vec<RecoveryRow>,
     pub catalog_generation: Option<u64>,
     pub saved_copies: Option<super::saved_copies::CopyRecordsView>,
+    pub backup_policy: Option<super::BackupPolicyView>,
     #[serde(skip)]
     pub catalog_observed: Instant,
     #[serde(skip)]
@@ -173,6 +174,7 @@ pub struct RecoveryObservation {
     exposure_observed: Option<Instant>,
     applied_personal: Option<crate::personal_records::PersonalSummary>,
     saved_copies: Option<super::saved_copies::CopyRecordsView>,
+    backup_policy: Option<super::BackupPolicyView>,
 }
 impl RecoveryEvidence<'_> {
     fn acquire(self) -> Result<CapturedFacts> {
@@ -285,6 +287,7 @@ impl NativeWallet {
             exposure_observed: None,
             applied_personal: None,
             saved_copies: None,
+            backup_policy: None,
         };
         drop(custody);
         self.authority
@@ -363,6 +366,20 @@ impl NativeWallet {
                     observation.capture_observed = Some(Instant::now());
                 }
             })
+            .map_err(refused)
+    }
+    /// Attach only the session's owning native policy view; pure display does
+    /// not acquire source or copy facts, and imports cannot enable consent.
+    pub fn record_backup_policy_observation(
+        &self,
+        session: &Session,
+        observation: &mut RecoveryObservation,
+        policy: &super::BackupPolicy,
+    ) -> Result<()> {
+        self.check_recovery_observation(session, observation)?;
+        let view = self.backup_policy_view(session, policy)?;
+        self.authority
+            .publish_session(session, || observation.backup_policy = Some(view))
             .map_err(refused)
     }
     /// Retain an explicitly labeled user declaration, never a safety assessment.
@@ -564,6 +581,7 @@ fn project(observation: &RecoveryObservation) -> RecoveryInventory {
     RecoveryInventory {
         rows,
         saved_copies: observation.saved_copies.clone(),
+        backup_policy: observation.backup_policy.clone(),
         catalog_generation: local.identity.as_ref().map(|e| e.generation),
         catalog_observed: observation.catalog_observed,
         refresh_attempted: observation.attempted,

@@ -23,6 +23,8 @@ use std::{
     path::{Path, PathBuf},
 };
 use zeroize::{Zeroize, Zeroizing};
+#[path = "protected_backup_policy.rs"]
+pub(crate) mod backup_policy;
 #[path = "protected_catalog_source.rs"]
 mod catalog_continuity;
 #[path = "protected_copy_records.rs"]
@@ -39,7 +41,9 @@ pub(crate) use owner::{
 pub use owner::{SelectedAnnotations, SelectedOwner};
 #[path = "protected_capture.rs"]
 mod capture;
-pub(crate) use capture::{ProtectedCapture, ProtectedComposedCapture};
+pub(crate) use capture::{
+    BackupSourceCut, BackupSourceWatch, ProtectedCapture, ProtectedComposedCapture,
+};
 #[path = "protected_imports.rs"]
 pub(crate) mod imports;
 pub use imports::{ImportedAccountApproval, ImportedSpending, ImportedViewing};
@@ -294,6 +298,8 @@ struct Payload {
     personal_records_initialized: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     copy_records_initialized: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    backup_policy_initialized: bool,
 }
 impl Drop for Payload {
     fn drop(&mut self) {
@@ -397,6 +403,7 @@ fn validate_payload_transition(old: &Payload, new: &Payload, phase: &[u8]) -> Re
         || old.catalog_continuity != new.catalog_continuity
         || old.personal_records_initialized != new.personal_records_initialized
         || old.copy_records_initialized != new.copy_records_initialized
+        || old.backup_policy_initialized != new.backup_policy_initialized
     {
         return Err(WalletError::RecoveryGuarded);
     }
@@ -1114,6 +1121,7 @@ impl ProtectedSetup {
             catalog_continuity: None,
             personal_records_initialized: false,
             copy_records_initialized: false,
+            backup_policy_initialized: false,
         };
         let protection = match protection {
             Protection::Unprotected => vault::Protection::Unprotected,

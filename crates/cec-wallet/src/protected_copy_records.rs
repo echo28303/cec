@@ -230,6 +230,99 @@ impl CopySnapshot {
     pub(crate) fn copy(&self, id: Id) -> Result<&CopyRecord> {
         self.copies.iter().find(|c| c.id == id).ok_or_else(refused)
     }
+    /// Reserve the finite saved/verification/failure bookkeeping tail for every
+    /// outstanding original. This changes admission only, never v1 AAD or bytes.
+    fn ensure_pending_tails(&self) -> Result<()> {
+        let mut projected = self.clone();
+        let pending: Vec<usize> = projected
+            .copies
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.last_success.is_none())
+            .map(|(i, _)| i)
+            .collect();
+        if projected.operations.len().saturating_add(3 * pending.len()) > MAX_OPERATIONS {
+            return Err(WalletError::Limit);
+        }
+        for i in pending {
+            let mut last = [0; 32];
+            for stage in 0..3 {
+                let mut id = [255u8; 32];
+                id[..8].copy_from_slice(&(projected.operations.len() as u64).to_le_bytes());
+                if projected.operations.iter().any(|o| o.id == id) {
+                    return Err(WalletError::Limit);
+                }
+                let parent = [255; 32];
+                projected.operations.push(Operation {
+                    id,
+                    request: [255; 32],
+                    parent,
+                });
+                last = id;
+                if stage == 0 {
+                    projected.copies[i].revision = id;
+                }
+            }
+            projected.copies[i].revision = last;
+            projected.copies[i].ciphertext = Some((
+                [255; 32],
+                crate::wallet_recovery_package::MAX_CIPHERTEXT as u64,
+            ));
+            projected.copies[i].latest = CopyObservation::Verified {
+                observed_at_unix_ms: u64::MAX,
+            };
+            projected.copies[i].last_success = Some(CopyVerification {
+                operation: last,
+                verified_at_unix_ms: u64::MAX,
+                method: CopyMethod::Password,
+                slot: [255; 16],
+                digest: [255; 32],
+                len: crate::wallet_recovery_package::MAX_CIPHERTEXT as u64,
+            });
+        }
+        projected.generation = projected.operations.len() as u64;
+        projected.parent = projected.operations.last().map(|o| o.parent);
+        projected.bytes()?;
+        Ok(())
+    }
+    pub(crate) fn ensure_backup_tail(
+        &self,
+        capture: &CopyCapture,
+        copy: Id,
+        path: &Path,
+        label: &str,
+    ) -> Result<()> {
+        let mut projected = self.clone();
+        if projected.captures.len() >= MAX_CAPTURES
+            || projected.copies.len() >= MAX_COPIES
+            || projected.operations.len() >= MAX_OPERATIONS
+        {
+            return Err(WalletError::Limit);
+        }
+        projected.captures.push(capture.clone());
+        let operation = copy;
+        projected.operations.push(Operation {
+            id: operation,
+            request: [255; 32],
+            parent: self.digest(),
+        });
+        projected.copies.push(CopyRecord {
+            id: copy,
+            capture: capture.id(),
+            path: path.to_owned(),
+            label: label.to_owned(),
+            revision: operation,
+            original_operation: operation,
+            ciphertext: None,
+            latest: CopyObservation::Prepared {
+                observed_at_unix_ms: u64::MAX,
+            },
+            last_success: None,
+        });
+        projected.generation += 1;
+        projected.parent = Some(self.digest());
+        projected.ensure_pending_tails()
+    }
     fn validate(&self, scope: Scope) -> Result<()> {
         if self.version != 1
             || self.scope != scope
@@ -852,6 +945,7 @@ impl CopyStore {
                 parent: expected_parent,
             });
             next.bytes()?;
+            next.ensure_pending_tails()?;
             next
         };
         self.publish(&candidate, admit, before_select)?;
@@ -1122,6 +1216,129 @@ mod tests {
             Err(WalletError::Limit)
         ));
         assert_eq!(fs::read(&path).unwrap(), before);
+        assert!(!store.key.root().join(CANDIDATE).exists());
+        drop(store);
+        drop(custody);
+        fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod backup_capacity_tests {
+    use super::*;
+    fn credential() -> Credential<'static> {
+        Credential::Password {
+            slot: [1; 16],
+            password: b"s04-capacity-disposable",
+        }
+    }
+    fn custody() -> (PathBuf, ProtectedSetup) {
+        let root = std::env::temp_dir().join(format!(
+            "cec-s04-copy-capacity-{}-{}",
+            std::process::id(),
+            hex::encode(random().unwrap())
+        ));
+        crate::secret_store::create_private_dir(&root).unwrap();
+        let mut custody = ProtectedSetup::create(
+            &root.join("custody"),
+            [8; 32],
+            Protection::Password {
+                slot: [1; 16],
+                password: b"s04-capacity-disposable",
+            },
+            [9; 32],
+            [3; 32],
+            "initial",
+        )
+        .unwrap();
+        custody.allocate_initial_catalog(credential()).unwrap();
+        (root, custody)
+    }
+    #[test]
+    fn backup_operation_tail_exhaustion_preserves_selected_history() {
+        let (root, mut custody) = custody();
+        let store = custody.open_copy_records(credential()).unwrap();
+        let mut selected = store.snapshot(|| Ok(())).unwrap();
+        selected.operations = (0..MAX_OPERATIONS - 2)
+            .map(|n| {
+                let mut id = [1; 32];
+                id[..8].copy_from_slice(&(n as u64).to_le_bytes());
+                Operation {
+                    id,
+                    request: [2; 32],
+                    parent: [3; 32],
+                }
+            })
+            .collect();
+        selected.generation = selected.operations.len() as u64;
+        selected.parent = Some([3; 32]);
+        store.publish(&selected, &|| Ok(()), &|| Ok(())).unwrap();
+        let path = store.key.root().join(SELECTED);
+        let before = fs::read(&path).unwrap();
+        // Count admission precedes owning capture validation. This deliberately
+        // opaque bounded probe cannot become an admitted cryptographic capture.
+        let capture = CopyCapture::new([71; 32], 3, b"capacity probe".to_vec()).unwrap();
+        assert!(matches!(
+            selected.ensure_backup_tail(&capture, [72; 32], &root.join("backup.cecrp"), "backup"),
+            Err(WalletError::Limit)
+        ));
+        // The actual store's Prepare guard must also refuse before a candidate
+        // can consume the remaining receipt/reconciliation operation budget.
+        let mutation = CopyMutation {
+            operation: [73; 32],
+            expected_parent: selected.digest(),
+            change: CopyChange::Prepare {
+                capture,
+                copy_id: [72; 32],
+                path: root.join("backup.cecrp"),
+                label: "backup".into(),
+            },
+        };
+        assert!(matches!(
+            store.mutate(&mutation, || Ok(())),
+            Err(WalletError::Limit)
+        ));
+        assert_eq!(fs::read(&path).unwrap(), before);
+        assert_eq!(store.snapshot(|| Ok(())).unwrap(), selected);
+        assert!(!store.key.root().join(CANDIDATE).exists());
+        drop(store);
+        drop(custody);
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn backup_expectation_byte_exhaustion_preserves_selected_history() {
+        let (root, mut custody) = custody();
+        let store = custody.open_copy_records(credential()).unwrap();
+        let selected = store.snapshot(|| Ok(())).unwrap();
+        let path = store.key.root().join(SELECTED);
+        let before = fs::read(&path).unwrap();
+        // Exercise the actual per-capture byte gate; no 64-MiB full-store
+        // fixture or mock valid expectation is needed for this refusal.
+        let capture = CopyCapture {
+            package_id: [81; 32],
+            body_version: 3,
+            expectations: vec![0; MAX_EXPECTATIONS + 1],
+        };
+        assert!(matches!(
+            selected.ensure_backup_tail(&capture, [82; 32], &root.join("backup.cecrp"), "backup"),
+            Err(WalletError::Limit)
+        ));
+        let mutation = CopyMutation {
+            operation: [83; 32],
+            expected_parent: selected.digest(),
+            change: CopyChange::Prepare {
+                capture,
+                copy_id: [82; 32],
+                path: root.join("backup.cecrp"),
+                label: "backup".into(),
+            },
+        };
+        assert!(matches!(
+            store.mutate(&mutation, || Ok(())),
+            Err(WalletError::Limit)
+        ));
+        assert_eq!(fs::read(&path).unwrap(), before);
+        assert_eq!(store.snapshot(|| Ok(())).unwrap(), selected);
         assert!(!store.key.root().join(CANDIDATE).exists());
         drop(store);
         drop(custody);

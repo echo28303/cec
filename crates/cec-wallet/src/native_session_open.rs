@@ -301,6 +301,19 @@ impl NativeOpening {
             NativeWallet::resume_copy_initialization(&self.directory, self.vault_id, current);
         self.complete_finished(result)
     }
+    /// Resume only retained original policy-store initialization, with normal authentication.
+    pub fn resume_backup_policy(self, current: Credential<'_>) -> Result<(NativeWallet, Session)> {
+        if matches!(
+            current,
+            Credential::Hardware { .. } | Credential::Passkey { .. }
+        ) {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        self.ensure_pending()?;
+        let result =
+            NativeWallet::resume_backup_initialization(&self.directory, self.vault_id, current);
+        self.complete_finished(result)
+    }
     pub fn open_recovered(
         self,
         current: Credential<'_>,

@@ -105,6 +105,7 @@ pub(crate) enum LocalAction {
     SharedWriterEnrollment,
     CatalogEnrollment,
     CatalogRecovery,
+    BackupPolicy,
 }
 #[derive(Clone)]
 pub(crate) struct AuthenticationStamp {

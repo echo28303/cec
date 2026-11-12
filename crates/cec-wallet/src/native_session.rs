@@ -41,6 +41,12 @@ pub use recovery::{RecoveryAction, RecoveryExportAction};
 mod portable;
 pub use portable::PortableRecoveryAction;
 pub(crate) use portable::validate_copy_capture;
+#[path = "native_backup_policy.rs"]
+mod backup_policy;
+pub use backup_policy::{
+    BackupPasswords, BackupPolicy, BackupPolicyConsent, BackupPolicyEnrollment, BackupPolicyView,
+    BackupTurnState,
+};
 #[path = "native_saved_copies.rs"]
 mod saved_copies;
 pub use saved_copies::{

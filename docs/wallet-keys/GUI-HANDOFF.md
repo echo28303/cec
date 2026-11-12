@@ -311,6 +311,82 @@ other gaps in Simple mode. Conceal/discard copied private views on revocation.
 No path, opening material, root, raw package or trust object belongs in renderer
 serialization. See the [backend contract](W06-W10-BACKEND.md#s03-explicit-saved-copies).
 
+## S04 bounded backup-policy caller
+
+Use [native_backup_policy](../../crates/cec-wallet/src/native_backup_policy.rs)
+with an actual live `Session`. Initialize/open `CopyRecords` and personal records
+before policy use. `open_backup_policy` takes native CURRENT custody and returns
+an opaque session-bound `BackupPolicy`. First initialization adopts only its own
+authenticated CURRENT successor. Reacquire previously issued copy/personal handles
+before effectful use after that generation change; their owning guards remain
+strict. Reopening an initialized policy does not repeat initialization. An interrupted first
+initialization uses `NativeOpening::resume_backup_policy`, registered through the
+normal opening lifecycle before acquiring credentials. Missing/corrupt initialized
+policy data never becomes an empty enabled policy.
+
+1. Prepare, save and genuinely verify an S03 base with the supported single
+   Password method. Its current full-root Catalog/personal cut and independent
+   expectations must match policy enrollment. The bounded source path supports
+   imported factors and explicit uncovered derived material; own-original factors
+   require review. Wallet-wide notes are the only admitted personal class.
+2. Call `preview_backup_policy` with original request/policy IDs, that base copy,
+   native-selected destination directory, password and pinned checker/helpers.
+   Read `BackupPolicyEnrollment::native_consent() -> &BackupPolicyConsent` to
+   show the full derived rows/backend contexts, imported origins/full contexts,
+   destination and finite limits from that same exact source cut, alongside its
+   sensitive authorization preview, root-bearing nature, uncovered dependencies,
+   Password relation and disable action. The consent description is deliberately
+   non-serialized with redacted Debug and stays in trusted native UI; ordinary
+   safe DTOs still exclude paths and private context fingerprints.
+   Obtain fresh CURRENT approval for that preview, then pass its grant to
+   `enroll_backup_policy`. Changed authority/reenable uses a new exact approval;
+   old manual `RecoveryExport` approval does not enroll this policy. Terms bind
+   the original custody generation: method/CURRENT changes across reopen require
+   review and fresh sensitive approval rather than adopting the new method.
+3. Schedule one `backup_host_turn` on the host's existing worker. Missing inputs
+   yield `AwaitingFactor`; unchanged source needs no factor, root capture,
+   credential KDF, crypto helper or new package. `backup_host_turn_with` offers a
+   checked, deadline-bounded package-password acquisition closure. Supply native
+   CURRENT and `BackupPasswords { sealing, opening }` only for the bounded call;
+   both package passwords must match the approved relation. Check lifecycle
+   before and after acquisition. Do not infer unattended or hardware support.
+4. A changed admitted cut retains a unique immutable original, plan and child
+   file under the approved directory identity. A successful saved-only opening
+   returns `VerifiedPendingSelection`. Invoke a later turn, or explicitly call
+   `reconcile_backup_policy` with that original, to select the matching durable
+   S03 receipt. Preserve `pending_original`, `pending_write`,
+   `newer_source_pending: Option<bool>`, `source_refresh: ObservationState`,
+   `latest` and the verified predecessor separately. Unknown source refresh does
+   not mean no newer content or an empty/current source. Receipt reconciliation
+   rechecks original ciphertext identity and keeps the original verification
+   time; it does not recapture current source or reseal. For an exact pending
+   protected non-selection bookkeeping operation, use
+   `reconcile_backup_policy_operation`. It refuses arbitrary incoming policy
+   bytes; selection candidates must use the saved-file checks in
+   `reconcile_backup_policy`.
+5. `disable_backup_policy` uses the live session without requesting a factor.
+   Disable ordered before the consumed-seal marker denies new work. A marker
+   already committed permits bounded ciphertext finishing only. Lock/revocation
+   denies late private results; retained effects need explicit current-session
+   reconciliation and never reactivate policy. Disabled historical receipt
+   bookkeeping is distinct from authorizing further output or factor acquisition.
+6. `backup_policy_view` is a safe cached projection. Explicitly use
+   `record_backup_policy_observation` to attach owning facts to S01; pure
+   `recovery_inventory` must not start a host turn, unlock, refresh providers or
+   acquire files. Retain Unsupported financial adoption/complete-set, Unknown
+   services and other gaps in Simple mode. Do not send native paths, private
+   scopes/context fingerprints, credentials or package bytes to a renderer.
+
+Scope/factor changes require `NeedsReview`; observation uncertainty is
+`SourceUnavailable`, not Unchanged. Capacity returns `CapacityDeferred`. Policy
+limits are four originals, 16 revisions, 64 operations and 16 MiB; unchanged S03
+limits are four captures/32 locations/256 operations/64 MiB with 8 MiB expectations.
+Both stores reserve outstanding bookkeeping tails. One required base in an empty
+copy store leaves at most three new automatic captures, fewer with pending/manual
+copies or other exhausted bounds. No pruning, calendar retention, sync/cloud
+upload, financial Restore/FENCE or current v3 financial adoption is added. See the
+[backend scope](W06-W10-BACKEND.md#s04-authorized-automatic-revisions).
+
 ## S02 personal-record caller
 
 The ordinary-library native APIs are

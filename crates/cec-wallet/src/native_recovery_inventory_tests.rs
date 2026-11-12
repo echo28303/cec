@@ -222,6 +222,7 @@ fn observation(local: LocalRecoveryFacts, captured: CapturedFacts) -> RecoveryOb
         exposure_observed: Some(now),
         applied_personal: None,
         saved_copies: None,
+        backup_policy: None,
     }
 }
 #[test]
@@ -273,6 +274,7 @@ fn s01_component_mixed_scope_unavailable_and_safe_output() {
         keys,
         vec![
             "actions",
+            "backup_policy",
             "catalog_generation",
             "exposure",
             "external_swap_closure",

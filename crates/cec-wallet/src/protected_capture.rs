@@ -13,6 +13,10 @@ use crate::{
 use cec_wallet_catalog::Account;
 use std::os::unix::ffi::OsStrExt;
 
+#[path = "protected_backup_source.rs"]
+mod backup_source;
+pub(crate) use backup_source::{BackupSourceCut, BackupSourceWatch};
+
 struct SourceRequest {
     binding: AccountBinding,
     archive: ArchiveWorkerPin,
@@ -679,6 +683,12 @@ impl ProtectedSetup {
     }
 }
 impl ProtectedComposedCapture<'_> {
+    pub(crate) fn matches_backup_cut(&self, cut: &BackupSourceCut) -> bool {
+        self.intended.catalog == cut.catalog
+            && self.import_binding == cut.imports
+            && self.intended.personal.as_ref() == Some(&cut.personal)
+    }
+
     pub(crate) fn recheck(&self) -> Result<()> {
         if !(self.configuration)()
             || self.custody.generation() != self.generation

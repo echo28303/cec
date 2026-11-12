@@ -12,8 +12,8 @@ use portable::SavedCopyExpectation;
 
 /// Session-owned protected bookkeeping, never a file-opening or spending grant.
 pub struct CopyRecords {
-    store: CopyStore,
-    snapshot: CopySnapshot,
+    pub(super) store: CopyStore,
+    pub(super) snapshot: CopySnapshot,
     authority: Arc<InteractiveAuthority>,
     session: Session,
     refresh: ObservationState,
@@ -104,7 +104,7 @@ impl NativeWallet {
             directory, vault_id, generation, protected, None, false, check,
         )
     }
-    fn check_copies(&self, session: &Session, records: &CopyRecords) -> Result<()> {
+    pub(super) fn check_copies(&self, session: &Session, records: &CopyRecords) -> Result<()> {
         self.authority.check_session(session).map_err(refused)?;
         if !Arc::ptr_eq(&self.authority, &records.authority) {
             return Err(WalletError::RecoveryGuarded);
@@ -165,7 +165,7 @@ impl NativeWallet {
             })
             .map_err(refused)
     }
-    fn mutate_copies(
+    pub(super) fn mutate_copies(
         &self,
         session: &Session,
         records: &mut CopyRecords,

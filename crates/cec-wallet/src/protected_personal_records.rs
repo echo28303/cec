@@ -230,7 +230,7 @@ impl ProtectedSetup {
         handle.pending()?;
         Ok(handle)
     }
-    fn personal_handle(&self, data: &Payload) -> Result<PersonalStore> {
+    pub(super) fn personal_handle(&self, data: &Payload) -> Result<PersonalStore> {
         if !data.personal_records_initialized {
             return Err(refused());
         }

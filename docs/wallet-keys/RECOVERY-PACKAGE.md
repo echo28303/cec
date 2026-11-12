@@ -494,3 +494,62 @@ remain in force. A supported complete-set route still requires its exact
 opener, scope/root/enrollment and independent component identities. S03 neither
 omits personal records nor downgrades to obtain a financial pass. Provider/history
 retention, trust and opening dependencies remain separate; rehearsal is NOT_RUN.
+
+## W06–W10 S04 authorized revisions
+
+S04 reuses FullWallet v3, schema-3 independent expectations, `CECW07F2`,
+`CECW05RP` protection and S03 owning saved-file opening without changing their
+formats or validators. The separate local `backup-policy-v1` record supplies
+standing consent and exact revision lineage; it is not a portable recovery field,
+credential or old one-use `RecoveryExport` grant. Package import cannot enable it.
+
+The [native caller](GUI-HANDOFF.md#s04-bounded-backup-policy-caller) enrolls from a
+verified current S03 base using a separate exact sensitive CURRENT preview and
+approval. `BackupPolicyEnrollment::native_consent()` supplies a non-serialized,
+Debug-redacted `BackupPolicyConsent` with full derived rows/backend contexts,
+imported origins/full contexts, destination and finite limits from that exact
+cut. These private native consent facts stay out of ordinary safe display DTOs.
+Terms bind original custody generation; method/CURRENT changes across reopen
+require review and fresh sensitive policy approval. Initialization adopts only
+its own authenticated CURRENT successor under normal owning capability guards.
+The bounded path supports imported-factor FullWallet capture, explicit
+uncovered derived rows and wallet-wide personal notes only. Its scope includes
+the actual root-bearing Catalog and every current origin/context; a restrictive
+manifest cannot attenuate that root. Own-original factors, expanded scope or
+changed included factors require review. One approved directory identity and one
+Password credential relation govern immutable `backup-<package-id>.cecrp`
+revisions. Invocation credentials are not retained for unattended operation;
+hardware/passkey automation is not established.
+
+An unchanged authenticated source observation performs no root capture,
+credential KDF or helper work. New work retains its original source cut, plan,
+package, destination and consumed-seal history before effects. A saved-only
+opening creates its S03 receipt; `VerifiedPendingSelection` is an explicit boundary
+before a later exact policy selection. Already saved historical revisions retain
+their independent expectations and original verification time while a newer cut
+remains pending. `newer_source_pending: Option<bool>` with
+`source_refresh: ObservationState` distinguishes known later content from an
+unknown source observation; unavailable does not become empty/current coverage.
+Missing replies do not authorize a new package or reseal. Exact pending protected
+non-selection bookkeeping uses `reconcile_backup_policy_operation`, never
+arbitrary incoming policy bytes; receipt-selection candidates retain
+`reconcile_backup_policy` and its actual saved-file checks.
+Disable serializes against the consumed-seal admission marker: after admission,
+only bounded existing ciphertext finishing may continue, and lifecycle checks
+still deny late private results/live selection. Explicit historical reconciliation
+never reenables consent.
+
+The policy has four originals/16 policy revisions/64 operations/16 MiB plaintext;
+S03 retains four captures/32 locations/256 operations/8 MiB expectations/64 MiB
+plaintext. Both stores reserve remaining bookkeeping tails. One required base
+capture in an empty copy store leaves at most three new automatic captures,
+possibly fewer with pending/manual work or other limits. No deletion or pruning
+is implemented. The later retention intent is latest three verified revisions,
+daily points for 30 days and monthly points for 12 months, preserving pinned and
+only-required copies; these finite bounds do not supply that horizon.
+
+The existing Unsupported current-v3 financial adoption/complete-set paths,
+Unknown services, independent opening/trust/history dependencies and unestablished
+restoration/rehearsal remain unchanged. A verified revision is a saved local
+opening observation, not financial recovery, independent survival or live service
+completeness. See the [backend contract](W06-W10-BACKEND.md#s04-authorized-automatic-revisions).

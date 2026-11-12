@@ -29,6 +29,7 @@ pub enum RecordPurpose {
     CatalogContinuity,
     PersonalRecords,
     CopyRecords,
+    BackupPolicy,
 }
 impl RecordPurpose {
     fn label(self) -> &'static str {
@@ -45,6 +46,7 @@ impl RecordPurpose {
             Self::CatalogContinuity => "catalog-continuity-v1",
             Self::PersonalRecords => "personal-records-v1",
             Self::CopyRecords => "saved-copy-records-v1",
+            Self::BackupPolicy => "backup-policy-v1",
         }
     }
 }

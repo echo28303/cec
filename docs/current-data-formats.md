@@ -79,6 +79,67 @@ stale parents and wrong-purpose ciphertext refuse. Full copied-history rollback
 is not independently detectable. No pruning, synchronization or portable receipt
 format is introduced.
 
+## W06–W10 S04 local backup policy and lineage
+
+Local `backup-policy-v1` and `backup-policy-v1-candidate` use the existing
+`CECREC01` envelope under the distinct `backup-policy-v1` purpose. The
+HKDF-SHA256 key derives inside original master custody from its private root,
+vault-ID salt and `CEC-S04-MASTER-BACKUP-POLICY-v1` domain. Path/directory,
+original wallet scope and the 16 MiB plaintext bound remain authenticated.
+The `backup_policy_initialized` custody fact distinguishes never-created from
+initialized missing/corrupt state. Exact first-initialization continuation accepts
+only its original empty record/custody transition; it cannot select an unrelated
+candidate. Selected/candidate local policy bytes are not portable recovery DATA.
+
+Canonical closed JSON version 1 binds scope, generation/parent, exact approval
+and policy revisions, terms, frozen originals, verified receipt joins,
+per-destination selections and operation identities. Bounds are four originals,
+16 policy revisions, 64 operations, 128 KiB terms per revision, 1 MiB frozen
+association per original and 16 MiB snapshot plaintext. Terms retain the exact
+full-root scope, baseline copy/expectations, origins/uncovered coverage,
+original `custody_generation`, destination directory identity and approved
+Password slot/relation. Method/CURRENT changes across reopen require review and
+fresh sensitive policy approval; no silent custody-method adoption is permitted.
+First initialization adopts only its own authenticated CURRENT successor under
+the existing owning capability guards. The
+master-private salted credential verifier is not a general password or portable
+opening secret. The record cannot itself unlock custody, resurrect a session
+or authorize imported auto-enablement. Whole copied-history rollback has no
+independent anchor.
+
+Admission projects encoded bytes and remaining operations for pending
+verification/selection and disable. The unchanged S03 copy-v1 store separately
+reserves its saved/verification/failure tails without changing its codec, AAD,
+counts or byte bounds. Exhaustion refuses rather than evicting history. With an
+empty S03 store and one required base capture, at most three automatic new
+captures fit; pending/manual records and other limits can lower that count.
+Receipt selection and policy selection are distinct durable writes. A retained
+original reconciles the exact bytes and original saved-opening time, never a new
+capture, package, nonce/key use or approval. Disable serializes with the final
+consumed-seal marker; subsequent bounded ciphertext finishing is distinct from
+new admission or live result publication. Exact pending non-selection protected
+bookkeeping reconciles through `reconcile_backup_policy_operation`, never by
+accepting arbitrary incoming policy bytes; selection candidates require
+`reconcile_backup_policy` and its actual original file checks.
+
+`BackupPolicyEnrollment::native_consent()` exposes a non-serialized,
+Debug-redacted native `BackupPolicyConsent` with full rows/contexts, imported
+origins/full contexts, destination and finite limits from the exact approved cut.
+It adds no renderer/portable codec. Safe views exclude those native paths/context
+fingerprints. Their `newer_source_pending: Option<bool>` and
+`source_refresh: ObservationState` retain unknown source freshness distinctly
+from a known later change; unavailable is not empty/current source evidence.
+
+No portable format changes: FullWallet remains `CECW05RB` v3, intended/approval
+records schema 3, expectations `CECW07F2`, and the outer protector `CECW05RP`.
+Copy-v1 remains purpose `saved-copy-records-v1` with its original 64 MiB AAD
+bound. The bounded native policy supports imported factors and wallet-wide notes;
+own-original factors require review. Financial adoption/complete-set refusals and
+independent trust/opening/history requirements are unchanged. No pruning, calendar
+retention, synchronization or cloud format is introduced. See the
+[policy contract](wallet-keys/W06-W10-BACKEND.md#s04-authorized-automatic-revisions)
+and [native caller](wallet-keys/GUI-HANDOFF.md#s04-bounded-backup-policy-caller).
+
 ## S10 companion opening record
 
 S11 adds [native caller composition](wallet-keys/GUI-HANDOFF.md) without changing
