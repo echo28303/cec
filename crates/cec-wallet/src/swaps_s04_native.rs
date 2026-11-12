@@ -814,6 +814,10 @@ impl Run {
         }];
         let transfer_recovery = self.original_transfer_recovery_selected();
         self.actor_until(sender, target, true, &self.unused_label(&format!("{}-{name}", self.swaps_slice()))?, Some(deadline), Some(hook), |client, actor| {
+            let reconciliation_started = Instant::now();
+            let mut reconciliation_decision = "UNRESOLVED";
+            let mut reconciliation_response = "NONE";
+            let reconciled = (|| -> Check<_> {
             let retained = if approval.exists() {
                 let saved: Value = ck(serde_json::from_slice(&read(&approval, 16384)?), "S04_TRANSFER_APPROVAL")?;
                 let retained = ck(client.load(saved["local_request_id"].as_str().ok_or("S04_TRANSFER_RETAINED")?), "S04_TRANSFER_LOAD")?;
@@ -884,7 +888,11 @@ impl Run {
                         }
                     } else {false}
                 } else {false};
-                if already_checkpointed {Ok(observed)} else {
+                if already_checkpointed {
+                    reconciliation_decision = "REUSE_CHECKPOINT";
+                    Ok(observed)
+                } else {
+                    reconciliation_decision = "CONTINUE_RETAINED";
                     let candidate_known=matches!(&observed.contact_payment,
                         Some(Response::Operation{operation}) if operation.transaction_id_hex.is_some());
                     if transfer_recovery && !candidate_known {
@@ -893,15 +901,36 @@ impl Run {
                         // inside its immediately following matching Continue.
                         let request=self.original_transfer_recovery_request(&retained)?;
                         ck(actor.attach_contact_transfer_recovery(request),"S08_TRANSFER_ATTACH_RECOVERY")?;
+                        reconciliation_decision = "CONTINUE_ORIGINAL_RECOVERY";
                     }
                     client.continue_original_contact_payment(&retained)
                 }
             } else {client.deliver_once(&retained)};
+            reconciliation_response = match &reply {
+                Ok(reply) => match reply.status {
+                    ResponseStatus::Accepted => "ACCEPTED",
+                    ResponseStatus::Observed => "OBSERVED",
+                    ResponseStatus::Refused => "REFUSED",
+                    ResponseStatus::Stopped => "STOPPED",
+                    _ => "OTHER_RESPONSE",
+                },
+                Err(ClientError::UnknownQueryOriginal) => "UNKNOWN",
+                Err(ClientError::Deferred) => "DEFERRED",
+                Err(ClientError::RuntimeRefused) => "RUNTIME_REFUSED",
+                Err(_) => "CLIENT_ERROR",
+            };
             match reply {
                 Ok(reply) => need(!matches!(reply.status, ResponseStatus::Refused | ResponseStatus::Stopped), "S04_TRANSFER_ADMISSION")?,
                 Err(ClientError::UnknownQueryOriginal | ClientError::Deferred | ClientError::RuntimeRefused) => (),
                 Err(_) => return Err("S04_TRANSFER_ADMISSION".into()),
             }
+            Ok(retained)
+            })();
+            if transfer_recovery {
+                eprintln!("S08_TIMING stage=ORIGINAL_RECONCILIATION elapsed_ms={} ok={} decision={} response={} scope=ready_actor_exact_original_query_through_continue_reply",
+                    reconciliation_started.elapsed().as_millis(), reconciled.is_ok(), reconciliation_decision, reconciliation_response);
+            }
+            let retained = reconciled?;
             loop {
                 need(!actor.is_finished() && Instant::now() < deadline, "S04_TRANSFER_ORIGINAL_PARENT")?;
                 let reply = match client.query_original(&retained) {

@@ -3891,7 +3891,7 @@ fn check_swaps_s08_operational_retained_roles(
         serde_json::from_slice(tail_observer_lock),
         "S08_TAIL_OBSERVER_LOCK",
     )?;
-    let tail_helper = [13, 14].iter().any(|revision| {
+    let tail_helper = [13, 14, 15].iter().any(|revision| {
         selected["roles"]["path"].as_str()
             == root
                 .join(format!("s08-operational-extension-roles-r{revision}.json"))
@@ -3980,6 +3980,31 @@ fn swaps_s08_operational_retained_roles_accepts_actual_runtime_shape() {
             check_swaps_s08_operational_retained_roles(&original, &changed, &selected).is_err()
         );
     }
+    // r15 keeps the already qualified finalized reader while restoring the
+    // original enrolled history helper separately in the SDK configuration.
+    let root = Path::new(cec_core::pndr_swaps_s08_extension::RUN_ROOT);
+    let lock = cec_ledger::native_verifier::swaps_s08_tail_build_lock();
+    let observer: Value = serde_json::from_slice(lock).unwrap();
+    let mut r15_selection = selected.clone();
+    r15_selection["roles"] = json!({"path":root.join("s08-operational-extension-roles-r15.json")});
+    r15_selection["permit"] =
+        json!({"path":root.join("s08-operational-extension-tail-permit.json")});
+    let mut r15 = chosen.clone();
+    r15["helper"] = json!({"sha256_hex":observer["binary_sha256"]});
+    r15["_build_metadata"] = json!({
+        "native_observer_build":{"path":root.join("s08-native-observer-tail-build.json"),
+            "sha256_hex":hex::encode(Sha256::digest(lock))},
+        "selected_role_sha256":{"helper":observer["binary_sha256"]}});
+    assert!(check_swaps_s08_operational_retained_roles(&original, &r15, &r15_selection).is_ok());
+    let mut crossed = r15.clone();
+    crossed["_build_metadata"]["native_observer_build"]["sha256_hex"] = json!("00".repeat(32));
+    assert!(
+        check_swaps_s08_operational_retained_roles(&original, &crossed, &r15_selection).is_err()
+    );
+    let mut unsupported = r15_selection.clone();
+    unsupported["roles"]["path"] = json!(root.join("s08-operational-extension-roles-r16.json"));
+    assert!(check_swaps_s08_operational_retained_roles(&original, &r15, &unsupported).is_err());
+
     let mut foreign = chosen.clone();
     foreign["unqualified_extra"] = json!("extra");
     assert!(check_swaps_s08_operational_retained_roles(&original, &foreign, &selected).is_err());
@@ -4718,13 +4743,14 @@ fn select_swaps_s08_operational_workers(root: &Path, roles: &mut Value) -> Check
         .get("_build_metadata")
         .and_then(Value::as_object)
         .ok_or("S08_EXTENSION_BUILD_METADATA")?;
-    if ck(
-        cec_core::pndr_swaps_s08_extension::OperationalExecutionPaths::selected(),
-        "S08_TAIL_OBSERVER_SLOT",
-    )?
-    .ordinal
-        == 10
-    {
+    if matches!(
+        ck(
+            cec_core::pndr_swaps_s08_extension::OperationalExecutionPaths::selected(),
+            "S08_TAIL_OBSERVER_SLOT",
+        )?
+        .ordinal,
+        10 | 11 | 12
+    ) {
         need(extension.is_tail_successor(), "S08_TAIL_OBSERVER_PERMIT")?;
         let build: PinnedFile = ck(
             serde_json::from_value(
@@ -6675,10 +6701,16 @@ impl Run {
         } else {
             root.join("wallet/indexed-objects-v2")
         };
-        let (mut wallet, view) = ck(
-            services.reopen_published(&indexed, &keyring, identity, parent),
-            "PUBLISHED_HEAD",
-        )?;
+        let reopen_started = Instant::now();
+        let opened = services.reopen_published(&indexed, &keyring, identity, parent);
+        if self.swaps_s08_journey() {
+            eprintln!(
+                "S08_TIMING stage=WALLET_REOPEN owner={n} elapsed_ms={} ok={} scope=publication_archive_and_local_reopen",
+                reopen_started.elapsed().as_millis(),
+                opened.is_ok()
+            );
+        }
+        let (mut wallet, view) = ck(opened, "PUBLISHED_HEAD")?;
         #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
         if self.w03_s07_restored_selected(n) {
             self.w03_s07_check_store(n, &mut wallet.store)?;
@@ -6752,6 +6784,7 @@ impl Run {
             serde_json::from_value::<OwnerRuntimeConfig>(config),
             "ACTOR_CONFIG",
         )?;
+        let actor_open_started = Instant::now();
         let actor = ck(
             if self.restored_layout(n) && self.w03_journey() {
                 #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
@@ -6802,7 +6835,15 @@ impl Run {
             }
             .inspect_err(|error| eprintln!("NAM_OWNER_ACTOR stage=START class={error}")),
             "ACTOR_START",
-        )?;
+        );
+        if self.swaps_s08_journey() {
+            eprintln!(
+                "S08_TIMING stage=WALLET_ACTOR_OPEN owner={n} elapsed_ms={} ok={} scope=runtime_artifacts_services_archive_and_local_audits",
+                actor_open_started.elapsed().as_millis(),
+                actor.is_ok()
+            );
+        }
+        let actor = actor?;
         let clients = if self.restored_layout(n) {
             self.owner(n).join("owner/client")
         } else {
