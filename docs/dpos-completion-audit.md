@@ -265,10 +265,11 @@ mapped exactly once in coverage.
 
 ## Dependency-ordered remaining outcomes
 
-2026-11-11 B01 progress: [native lifecycle implementation and partial result](dpos-b01-native-lifecycle.md).
-B01 remains BLOCKED at explicit native excluded-signer refusal observation; the
-original 10 backend + 4 additional testnet outcomes remain outstanding. Original
-A01 coverage, historical findings, decisions and gates below are unchanged.
+2026-11-11 B01 progress: [PASS across original B01 + B01-F1](dpos-b01-native-lifecycle.md#b01-f1-retained-production-refusal).
+The original failed invocation is preserved; F1 supplies the corrected production
+excluded-signer refusal. Current remaining work is 9 backend + 4 additional
+testnet outcomes. Original A01 10+4 inventory, coverage, findings, decisions and
+gates below are unchanged.
 
 These are outcomes including implementation, focused checks, documentation and
 scoped publication. Interface owners are code/workstream boundaries; **accountable

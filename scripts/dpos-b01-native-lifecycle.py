@@ -352,9 +352,19 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--artifact-build", required=True)
     parser.add_argument("--root", type=Path, required=True)
-    parser.add_argument("--phase", choices=("prepare", "run", "collect"), required=True)
+    parser.add_argument("--phase", choices=("prepare", "run", "collect", "verify-excluded-restart"), required=True)
     parser.add_argument("--review", type=Path)
+    parser.add_argument("--readiness", type=Path)
+    parser.add_argument("--output", type=Path)
     args = parser.parse_args()
+    if args.phase == "verify-excluded-restart":
+        import sys
+        sys.path.insert(0, str(CHECKOUT / "scripts"))
+        import dpos_b01_f1 as f1
+        need(args.review is not None and args.readiness is not None and args.output is not None, "F1_EXPLICIT_INPUTS")
+        store, build_id, build = f1.preflight(sys.modules[__name__], args.artifact_build)
+        f1.execute(sys.modules[__name__], args.root, args.output, store, build_id, build, args.readiness, args.review)
+        return
     store, build_id, build = preflight(args.artifact_build)
     if args.phase == "prepare":
         prepare(args.root, store, build_id, build)

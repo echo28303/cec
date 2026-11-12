@@ -1,9 +1,10 @@
 # B01 closed native lifecycle
 
 2026-11-11 (America/Chicago; native execution 2026-11-12 UTC).
-**Implementation demonstrated; B01 completion BLOCKED at the explicit native
-excluded-signer refusal observation.** The one native campaign and one restart
-attempt are consumed. There is no authority to run another case from this document.
+**B01 PASS across original B01 + B01-F1.** F1 observed the corrected production
+excluded-signer refusal on the original slot-3 state. Both original allowances and
+the separate F1 window/start allowance are consumed. The original failed invocation
+remains FAIL. See the [F1 follow-up](https://github.com/echo28303/cec-support/blob/codex/dpos/reports/CEC-DPoS/B01/FOLLOWUP-01.md).
 See the [B01 result](https://github.com/echo28303/cec-support/blob/codex/dpos/reports/CEC-DPoS/B01/SUMMARY.md)
 and the unchanged [A01 outcome inventory](dpos-completion-audit.md#b01).
 
@@ -80,9 +81,9 @@ discarded the provider's specific error. The corrected wrapper passes only the
 typed `errLifecycleExcluded` classification, rendered as
 `B01_INELIGIBLE_IDENTITY: authenticated effective lifecycle exclusion`.
 Other errors remain sanitized, including a different error with identical text.
-This correction has focused tests; native execution of the corrected wrapper is
-**NOT_RUN**. The retained attempt must not be relabeled as an observed explicit
-refusal merely because a later stopped diagnostic passes.
+This correction had focused tests at the original handoff, when corrected native
+execution was **NOT_RUN**. F1 below now supplies the actual production observation.
+The original failed attempt and its offline diagnosis keep their original scopes.
 
 ## Financial and timing boundaries
 
@@ -151,8 +152,8 @@ matching H6 AppHash and every original writer's committed E checkpoint.
 The removed engine stopped at application/native floor 6 with highest private
 decision 4. Its one same-home/history start exited 1 with
 `native guard failed closed: guarded native provider failed`. The outer controller
-therefore retained **FAIL / EXACT_AUTHENTICATED_EXCLUSION_REFUSAL**. No subsequent
-native start occurred. A stopped reconstruction through the shared join verifies
+therefore retained **FAIL / EXACT_AUTHENTICATED_EXCLUSION_REFUSAL**. No further
+native start occurred under that original allowance; F1 is recorded separately below. A stopped reconstruction through the shared join verifies
 the exclusion classification and unchanged pre-restart projection, journal,
 FilePV, custody and config, but is separately labeled offline diagnosis.
 
@@ -170,11 +171,104 @@ tag height=7 and financial tag height=1. Each retained 48,292,240,605 bytes of
 credit under the unchanged 68,719,476,736-byte ceiling. The later effective tag
 reflects the existing routine H5/E7 reward reweighting, not completed finance.
 
-B01 stays open because the actual restart did not expose the required explicit
-authenticated reason. A further native confirmation would require separate exact
-follow-up authority; no new fixture, restart, campaign or deadline is implied.
-A01's original **10 backend + 4 additional testnet** inventory remains unchanged.
+The original handoff left B01 open because its restart did not expose the explicit
+authenticated reason. The separately authorized F1 below closes that one missing
+boundary. A01's original **10 backend + 4 additional testnet** inventory remains
+unchanged; current remaining work is **9 backend + 4 additional testnet** outcomes.
 S08-P1/P3/P4 owner-rights/financial evidence and S08/S11 service/journal evidence
 are reused only at their unchanged historical scopes. Whole S07–S13, AT-09/AT-29,
 OPEN-07/OPEN-21, DPoS and testnet remain unqualified; B02, S14 and activation are
 not started.
+
+
+## B01-F1 retained production refusal
+
+F1 continued the same session and original `.local/dpos-b01/run-01`. It added
+only the retained `verify-excluded-restart` phase, its narrow independent
+supervisor and five disposable controller checks. No Rust/Go rebuild was needed.
+The phase shares the existing process owner, subreaper and group reaper, original
+argument constructor, exact source/role checks and maintained native verifier.
+The simplification is reuse of the already corrected guard and complete original
+closure; no new signer mode, tracing framework or financial observer was added.
+
+New immutable selection:
+`299dc6cc716f3b55a9bed0503d66c495171023fa47e86bc86dd267f0dc29c337`.
+Corrected guard/inspector retain correction build
+`3c9cd746d5bec6b8a86f4943e450a3ef0fa4b042cebd84919a6504ac0687d085`;
+node/observer retain original build
+`5a76cecec6c82a6c3fcb450749acd3d1f9e861f01cfb626b4af4adf0ad9d09ae`.
+The current Python sources have their own exact pins. No compilation from the
+final publication HEAD is inferred, and original `run-01/bin` is unchanged.
+
+The executed invocation, from the source worktree with the original artifact
+store selected, was:
+
+```sh
+python3 scripts/dpos-b01-f1-supervise.py \
+  --phase verify-excluded-restart \
+  --artifact-build 299dc6cc716f3b55a9bed0503d66c495171023fa47e86bc86dd267f0dc29c337 \
+  --root "$PWD/.local/dpos-b01/run-01" \
+  --output "$PWD/.local/dpos-b01-f1/attempt-01" \
+  --readiness "$PWD/.local/dpos-b01-f1/attempt-01/readiness.json" \
+  --review "$PWD/.local/dpos-b01-f1/attempt-01/review.json"
+```
+
+This is a consumed invocation. Fixed exclusive `b01-f1-window.json` and
+`b01-f1-start-use.json` markers live under the original root, independently of the
+output path. Partial/existing markers and failed spawns consume authority; they
+cannot be deleted or renewed. Original prepare/run/collect were never invoked.
+
+One original slot-3 `cec-abci-node --dpos-native-lifecycle` reopened without
+`--create`, using original store/identity, profile, all nine required values and
+`--reopen-native-history .../stopped-history/slot-3`. History supplied only retained
+Stage replay; production live-RPC verification remained configured. Survivors
+stayed stopped. Actual Info and `/cec/state` served F6 after 13.239s, with S(6)
+`82c2428a5a72864795d909d20d780169fdef9a5113ee49e76b0e4dce67731766`.
+This is retained private S6, distinct from the original H6 authentication of S5.
+
+The sole corrected ordinary guard start used original home/guard/run/config/
+genesis, with 286.218s remaining, and naturally exited **1** with exactly:
+
+```text
+native guard failed closed: B01_INELIGIBLE_IDENTITY: authenticated effective lifecycle exclusion
+```
+
+Its real height-6 ABCI handshake, exact compiled provenance and typed production
+path establish authenticated refusal before `native.Start`. The guard/proxy group
+was reaped while the app remained available; then the idle app exited SIGTERM and
+its helper group was reaped. Both service groups were empty without force. The
+300s window including cleanup/final comparison took **15.028111s**, preserving the
+90s reserve; the independent supervisor completed in **16.883112s**, without
+intervention or residue. The guard's invocation had an absolute 45s cap. No
+successful native startup, fresh signature or new consensus progress occurred.
+
+Before readiness, after app readiness, after refusal and after cleanup, F6/L4,
+sequence **26**, **25,404** journal bytes, complete native private history,
+FilePV/custody/binding/config and all original protected bytes matched. All
+**369** historical/protected files, original failed result, diagnosis, closure,
+selection and old clocks remain unchanged. The complete original writer continuity
+journal/key bytes and lease identities also match; production retained opening
+replays and checks the full DB image against those batches. Thus the original
+financial sequence 13/authority/reservations remain unchanged; the all-four
+financial results are reused, not freshly rerun.
+
+The normal projection publication replaced inode 50606860 with 50606717 while
+preserving exact bytes and authenticated meaning. Ordinary writable database
+opening changed 38 raw paths across native LevelDB and writer RocksDB, including
+WAL/log/manifest/options files and a native state SST. These are recorded privately;
+logical state and signing history remain unchanged. A separately bounded stopped
+command (0.034s) reverified the original full private journal and authenticated
+native F6 join with the corrected inspector. Its full stopped comparison took
+0.602s, including source comparisons and released lease/port probes.
+
+One bounded independent review identified and resolved interruption cleanup,
+post-shutdown comparison and guard-launch timing gaps before the clock. Five
+disposable tests passed for consumed/partial markers, failed spawn, exact natural
+exit/budget, malformed transport, interrupted owner/orphan cleanup and timeout
+cleanup. Existing sanitizer evidence was reused with unchanged exact inputs.
+
+B01 is now complete at its selected boundary across the original implementation,
+R3/E5/H6/replay/financial evidence and this F1 runtime result. Original SUMMARY and
+runtime FAIL remain historical. No B02, S14, public qualification or activation
+follows; other decisions, gates, whole-program limitations and original coverage
+are unchanged.
