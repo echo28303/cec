@@ -476,6 +476,7 @@ fn open_body(
 /// Deliberately omits W03's select_account/restore and any writable Catalog API.
 pub struct InactiveImport {
     plan: PortablePlan,
+    intended_digest: [u8; 32],
     saved_file: Option<SavedFileVerification>,
     verified_at: std::time::Instant,
     exercised_method: crate::native_session::OpeningMethod,
@@ -533,6 +534,13 @@ impl SavedFileVerification {
     }
 }
 impl InactiveImport {
+    pub(crate) fn matches_intended(&self, intended: &IntendedCapture) -> Result<bool> {
+        Ok(self.intended_digest
+            == digest(
+                &serde_json::to_vec(&super::records::IntendedRecord::new(intended))
+                    .map_err(|_| WalletError::Artifact)?,
+            ))
+    }
     /// Only native lifecycle/application code receives authenticated contents.
     pub(crate) fn verified_personal_snapshot(
         &self,
@@ -706,6 +714,10 @@ pub(crate) fn import_bytes(
     require(package.summary() == approval)?;
     Ok(InactiveImport {
         plan: plan.clone(),
+        intended_digest: digest(
+            &serde_json::to_vec(&super::records::IntendedRecord::new(intended))
+                .map_err(|_| WalletError::Artifact)?,
+        ),
         saved_file: None,
         verified_at: std::time::Instant::now(),
         exercised_method,

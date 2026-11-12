@@ -1204,3 +1204,5 @@ fn prepare_prefix(directory: &Path, id: Id) -> Result<()> {
     }
     Ok(())
 }
+
+pub(crate) mod inactive;

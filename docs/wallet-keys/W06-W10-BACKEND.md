@@ -21,7 +21,7 @@ the named boundary only when its missing behavior is selected.
 | --- | --- | --- |
 | S01 recovery coverage | [NativeCatalog::inventory](../../crates/cec-wallet/src/native_catalog.rs), [complete recovery-set adapters](../../crates/cec-wallet/src/native_catalog_recovery_set.rs), [wallet_recovery_package](../../crates/cec-wallet/src/wallet_recovery_package.rs), [wallet_replacement::InventoryEntry/InventoryProvenance](../../crates/cec-wallet/src/wallet_replacement.rs) | S01 implements [NativeWallet recovery inventory](../../crates/cec-wallet/src/native_recovery_inventory.rs) over authenticated local custody/Catalog and opaque capture/package results. [W04/W05 S06][w04-s06] and [S09][w04-s09] retain their original financial/Catalog scopes. Replacement caller declarations are not authenticated coverage; service/financial readiness remains unestablished without its owner. |
 | S02 personal records; S08 synchronization | [personal records](../../crates/cec-wallet/src/personal_records.rs), [native adapter](../../crates/cec-wallet/src/native_personal_records.rs), [master custody](../../crates/cec-wallet/src/protected_personal_records.rs) | S02 implements bounded protected local records, exact revisions/tombstones, default FullWallet composition, inactive saved-file opening and deliberate same-original-wallet metadata application. Account labels remain Catalog-owned. S08 transport, membership and distributed conflict handling remain later work. |
-| S03 saved copies; S04 revisions | [NativeWallet::{prepare_composed_recovery,resume_composed_recovery,export_composed_recovery}](../../crates/cec-wallet/src/native_session_portable.rs), [recovery package](RECOVERY-PACKAGE.md) | [S05][w04-s05]/[S06][w04-s06] demonstrate protected saved-file opening and inactive imports within their method/input scope. S03 implements explicit per-location saved/opened observations and private durable copy records; restoration remains separate and unsupported for current v3. S04 implements the narrow [standing revision policy](#s04-authorized-automatic-revisions) and lineage. One-use export approval is not standing policy. |
+| S03 saved copies; S04 revisions | [NativeWallet::{prepare_composed_recovery,resume_composed_recovery,export_composed_recovery}](../../crates/cec-wallet/src/native_session_portable.rs), [recovery package](RECOVERY-PACKAGE.md) | [S05][w04-s05]/[S06][w04-s06] demonstrate protected saved-file opening and inactive imports within their method/input scope. S03 implements explicit per-location saved/opened observations and private durable copy records; financial restoration remains separate; S05A adds inactive v3 destination custody below. S04 implements the narrow [standing revision policy](#s04-authorized-automatic-revisions) and lineage. One-use export approval is not standing policy. |
 | S05 original-master/per-account restore | [CatalogOpening::preview_owner_restore, MasterOwnerSelection and recovered stages](../../crates/cec-wallet/src/native_catalog_owner.rs), [restore](RESTORE.md), [Catalog continuity](CATALOG-CONTINUITY.md) | [S09][w04-s09] executed original-master recovery, allocation 7, covered Derived-owner Restore/FENCE, explicit Start, quote and cold reopen. S05 owns resumable job/per-account progress, uncovered dependencies and deliberate pause; imported-account financial activation is not established by that result. |
 | S06 original pending operations | [RuntimeClient / RetainedCommand](../../crates/cec-wallet/src/runtime_client.rs), [original-operation semantics](GUI-HANDOFF.md#actionable-failures-and-original-operation-ownership) | Existing retain/load/query_original and specific continue_original_contact_payment/continue_original_swap/staking continuations own request identity and effects. S06 owns a scoped review/eligible-action projection, using original journals rather than a new financial journal. Historical S08 lost-reply evidence retains its original scope. |
 | S07 fixed-role exchange / Known Access | [native_session_exchange](../../crates/cec-wallet/src/native_session_exchange.rs), [paired_exchange](../../crates/cec-wallet/src/paired_exchange.rs), [protected exchange records](../../crates/cec-wallet/src/native_exchange_records.rs) | [S07][w04-s07] executed all three inactive exchange kinds and interrupted reconciliation. Adopt the protocol; S07 owns the missing bounded authenticated Known Access projection described below. |
@@ -450,3 +450,51 @@ does not implement that horizon.
 [dpos-wide]: https://github.com/echo28303/cec-support/blob/b38e933f8e20c5c3fd6ba72faf3ab288806e38ad/reports/CEC-DPoS/S10-P2/SUMMARY.md
 [dpos-p4]: https://github.com/echo28303/cec-support/blob/b38e933f8e20c5c3fd6ba72faf3ab288806e38ad/reports/CEC-DPoS/S11-P4/FOLLOWUP-02.md
 [swaps-s08]: https://github.com/echo28303/cec-support/blob/249c12c472073b8939a6e436953eab38f5cf6f59/reports/CEC-SWAPS/S08/SUMMARY.md
+
+## S05A inactive v3 destination custody
+
+The normal-library [restore staging API](../../crates/cec-wallet/src/native_restore_staging.rs)
+provides `RestoreOpening::begin` before prompts, `prepare_saved`, native consent,
+`RestorePreview::{confirm_password,resume_password}` and destination-only
+`RestoreOpening::open_password`. `RestoreExpectations` carries independently
+retained plan, schema-3 intended capture/approval and exact ciphertext identity;
+its codec is private native transport, never proof of provenance by itself.
+The owning saved-file validator authenticates the selected file, original root,
+Catalog key/snapshot, complete captured roster, original receipts, imports/full
+contexts and mandatory personal history before destination effects. Destination
+protection is independently selected; the demonstrated route uses distinct package
+and destination passwords. Physical methods remain unqualified.
+
+One inactive custody owner reuses recovered Vault creation/original-candidate
+resume and one location-bound protected captured record. No replacement root,
+Allocate/setup receipt, source-file copy, second financial engine or job scheduler
+is introduced. The full v3 body is retained once for owning semantic revalidation;
+small progress mutations only replace the protected Vault payload. See the
+[local staging format and ordering](../current-data-formats.md#s05a-inactive-v3-restore-staging).
+Initialized missing/corrupt data refuses. A prefix lacking a durable original
+Vault candidate stays guarded; it cannot regenerate record-key/nonce history.
+
+`StagedRestore::{progress,personal_records}` are lifecycle-checked pure projections.
+Progress covers every captured derived/imported row separately, included/missing
+material, unknown shared current dependencies, captured Catalog/personal cuts,
+unknown later inventory and unestablished pending obligations. Original references
+remain in protected material; absence proves no absence of obligations. Explicit
+personal reads share the S02 allowlist. Paths, roots/fingerprints, full trust,
+receipts and bearer grants stay native. Lock denies late output; admitted durable
+originals remain for fresh authenticated reconciliation, without rollback claims.
+
+`set_paused` is local restore-job policy. `declare_possible_exposure` persists a
+one-way user declaration distinct from recovery progress. `recheck_saved` is a
+single caller-driven acquisition of unchanged authorized inputs; pause suppresses
+it, previous authenticated facts survive failure and only definite unavailability
+is retry eligible. Authentication/conflict errors remain coarse refusals. Display
+runs no acquisition, KDF, helper, provider or file write. Exact retained policy
+mutations use the original mutation/generation reconciliation API.
+
+The result remains **activation pending**, never financially usable. Captured
+Catalog access supplies no current allocator; viewing material stays viewing-only.
+No policy is restored/enabled, copied receipt verifies a new location, financial
+monitor starts, or replacement/sweep occurs. S05B retains genuine covered-account
+restoration, current continuity, actual operational factors, pending-operation
+startup gating and Restore/FENCE acceptance. S06 owns explicit continuation review.
+S05 overall remains incomplete until that financial acceptance is demonstrated.

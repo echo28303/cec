@@ -41,6 +41,8 @@ pub mod native_hardware;
 #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
 pub mod native_passkey;
 #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
+pub mod native_restore_staging;
+#[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
 pub mod native_session;
 #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
 pub(crate) mod native_session_recovered_master;

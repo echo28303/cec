@@ -29,6 +29,7 @@ mod restore;
 pub use restore::{
     OriginalMaterialization, RestoredAccount, SelectedRecoveryAccount, TrustedRestoreExecution,
 };
+pub(crate) mod inactive_v3;
 #[cfg(test)]
 mod tests;
 pub(crate) mod wire;

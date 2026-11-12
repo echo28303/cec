@@ -704,6 +704,12 @@ fn genuine_saved_viewing_package_projects_owning_validation() {
             &helpers,
         )
         .unwrap();
+    crate::protected_master_recovery::inactive::exercise_original_candidate(
+        &package, &saved, &intended, &checker, &helpers, &root.0,
+    );
+    crate::native_restore_staging::exercise_durable_lock(
+        &package, &saved, &intended, &checker, &helpers, &root.0,
+    );
     let receipt = package.saved_file_verification().unwrap();
     receipt.verify_location(&saved).unwrap();
     assert_eq!(receipt.body_version(), 3);

@@ -603,3 +603,29 @@ safeguards and verify matching immutable worker/source provenance. A source comm
 does not update a frozen executable or historical proof binding. No production
 activation, public validator operation, real-fund use or arbitrary new run is
 authorized by this handoff.
+
+## S05A Restore wallet caller
+
+Use [RestoreOpening](../../crates/cec-wallet/src/native_restore_staging.rs) before
+prompts and register its lifecycle endpoint. Supply independently retained
+`RestoreExpectations` and the package credential to `prepare_saved`. Show the
+native-only exact capture/destination/password-slot consent, then explicitly
+confirm new destination protection with `confirm_password`. The host must conceal
+previously copied personal DTOs when revoked. Never serialize native consent or
+expectation bytes as ordinary progress or infer trust from an adjacent file.
+
+Cold reopen uses `open_password` with only destination protection and selected
+compatible installed validators. Exact candidate resume reacquires only the
+original saved input and expectations via `prepare_saved`/`resume_password`.
+Retain original operation and destination IDs; do not invent replacements after
+missing replies. `StagedRestore` has no financial owner/allocator conversion.
+`progress` is pure; `personal_records` is an intentional S02 allowlisted view.
+`set_paused` and `declare_possible_exposure` persist local job facts;
+`recheck_saved` performs one explicit unchanged local acquisition while unpaused.
+The latest acquisition result never erases already authenticated capture facts.
+
+Show captured metadata/material separately from unknown current dependencies,
+later inventory, obligations and exposure. Every row remains financially unusable
+and activation pending. No recovered S04 policy, monitoring, sweep or implicit
+continuation is enabled. See the [backend boundary](W06-W10-BACKEND.md#s05a-inactive-v3-destination-custody).
+S05B and S06 remain separately selected work; S05A is not S05 financial completion.

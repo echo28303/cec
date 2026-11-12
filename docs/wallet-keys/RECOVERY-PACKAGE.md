@@ -553,3 +553,27 @@ Unknown services, independent opening/trust/history dependencies and unestablish
 restoration/rehearsal remain unchanged. A verified revision is a saved local
 opening observation, not financial recovery, independent survival or live service
 completeness. See the [backend contract](W06-W10-BACKEND.md#s04-authorized-automatic-revisions).
+
+## W06–W10 S05A destination custody
+
+FullWallet v3, mandatory personal snapshot, schema-3 approvals and CECW07F2 are
+unchanged. The [inactive restore path](../../crates/cec-wallet/src/native_restore_staging.rs)
+consumes actual saved-file validation against independently retained capture,
+plan, approval and ciphertext identity. A native trust codec only transports that
+independent expectation; it does not authenticate its origin.
+
+The existing recovery boundary now has a narrowly typed inactive v3 owner that
+places the original root/Catalog key and complete captured body under fresh
+explicit password protection. Destination-only reopen revalidates the captured
+Catalog with the original key, root binding, imported rights/full contexts and
+personal revision/tombstone data. There is no source installation or package
+credential dependency after local selection. Metadata access remains captured and
+read-only; known uncovered siblings and unknown later scope remain explicit.
+
+This path cannot enter financial master adoption. `ValidatedMasterMaterial`'s
+personal guard and `ProtectedMasterRecovery::stage_adoption`'s Current requirements
+remain. S05B must join current continuity, full factors/history and actual pending
+obligations before financial restoration; S06 separately reviews continuation.
+No local verification receipts or enabled policies are installed. Exposure is
+unassessed or persistent user-declared possible exposure; recovery clears neither
+copied keys nor obligations. See [local schema](../current-data-formats.md#s05a-inactive-v3-restore-staging).

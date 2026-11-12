@@ -98,6 +98,7 @@ pub use recovery_inventory::{
 };
 #[path = "native_personal_records.rs"]
 mod personal_records;
+pub(crate) use personal_records::view as restored_personal_view;
 pub use personal_records::{
     AppliedPersonalRecords, PersonalAccountView, PersonalApplication, PersonalContextView,
     PersonalOrigin, PersonalRecordView, PersonalRecords, PersonalRecordsView, PersonalValueView,

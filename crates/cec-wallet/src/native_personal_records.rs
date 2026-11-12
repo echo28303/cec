@@ -149,7 +149,7 @@ fn account(account: &PersonalAccount) -> PersonalAccountView {
         ),
     }
 }
-fn view(snapshot: &PersonalSnapshot) -> PersonalRecordsView {
+pub(crate) fn view(snapshot: &PersonalSnapshot) -> PersonalRecordsView {
     PersonalRecordsView {
         summary: snapshot.summary(),
         records: snapshot

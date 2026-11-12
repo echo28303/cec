@@ -87,6 +87,15 @@ refuses metadata-bearing input pending its separate composition. The historical
 S09/S10 results below retain their pinned formats and scope. No metadata is
 silently dropped or converted, and opening grants no Catalog or financial writer.
 
+S05A additionally stages the original v3 master and captured snapshot into a fresh
+protected destination through the [inactive API](../../crates/cec-wallet/src/native_restore_staging.rs).
+It reuses original-master Vault custody without a Current decision, because that
+new type exposes no writer/allocator or financial conversion. The captured
+snapshot stays read-only, and every row remains activation pending. The existing
+writer-capable Current/companion/adoption guards are unchanged. S05B retains the
+current-continuity and genuine financial restoration acceptance; S06 retains
+continuation review. No historical evidence is reinterpreted.
+
 An S09 recovery set comprises an actual saved protected FullWallet package,
 independently protected continuity companion, enrolled recovery authorization
 and available current providers. Save it after genuine lineage enrollment.

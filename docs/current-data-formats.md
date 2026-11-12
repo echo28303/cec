@@ -593,3 +593,67 @@ keep their base bindings. Later generations use a canonical operation-specific
 sibling directory. Each directory retains its own protected state, writer epoch
 and completion receipt. The native runtime client selects that admitted record
 root automatically.
+
+## S05A inactive v3 restore staging
+
+Producer/consumer: the Linux candidate normal-library
+[`native_restore_staging`](../crates/cec-wallet/src/native_restore_staging.rs) facade
+and the purpose-separated
+[`protected_master_recovery::inactive`](../crates/cec-wallet/src/protected_master_recovery/inactive.rs)
+owner. FullWallet v3/schema-3/CECW07F2 and historical financial adoption formats
+are unchanged. There is no fallback conversion or historical reinterpretation.
+Unsupported local schemas/purposes refuse.
+
+The explicit local schema is version 1, purpose `inactive-fullwallet-v3`:
+
+- `restore-v3-intent`: strict native-only JSON, at most 16 KiB. Binds original
+  restore operation, package ID, expected ciphertext digest/length, destination
+  vault ID/path digest/device/inode, password slot, original canonical body digest
+  and independent intended-record digest. These private associations are not UI
+  identifiers or public fingerprints. The authenticated Vault payload commits
+  its exact bytes; a loose intent file grants no capability.
+- `restore-v3-captured`: one CECREC01 `RecoveryArtifact` encrypted record holding
+  the exact canonical v3 body and its independent schema-3 intended record.
+  Key selection binds destination path, vault ID, original lineage and intent
+  digest; no plaintext body is written. Its plaintext cap is
+  `5 * MAX_PLAINTEXT + 8 MiB` (323 MiB), accommodating bounded JSON byte encoding
+  of the existing at-most-63-MiB body, not a larger portable package. Native
+  FullWallet validation retains its own factor/roster/personal bounds.
+- `vault-v1`: existing recovered Vault/CURRENT protection. Its strict schema-1
+  small payload contains original root/Catalog key/lineage, captured-record key,
+  exact intent digest, pause, persistent possible-exposure declaration and local
+  acquisition state (`0` not attempted, `1` authenticated, `2` unavailable,
+  `3` coarse refusal). Policy/acquisition mutations reuse Vault generation,
+  original mutation ID, durable candidate and atomic selection.
+
+Ordering is private destination/marker → exact intent → original encrypted
+captured record → recovered Vault ciphertext candidate/readback/selection.
+There is no cross-file atomic transaction. Failure before durable Vault ciphertext
+leaves a guarded prefix; missing key history cannot be regenerated. Initial
+resume requires the same source identity, independent expectations, original
+operation and destination protection, authenticates the exact captured record
+and admits only the original generation-1 candidate (or its selected reply-lost
+result). Wrong operation/credentials, foreign candidate, moved/replaced destination,
+missing/corrupt selected data and conflicting initialization refuse without reset.
+
+Later local mutations require exact original mutation/base generation, pause,
+exposure and acquisition result when reconciling a candidate. Exposure cannot be
+cleared. Stale competing mutation parents refuse via Vault selection. Fresh
+reopen needs destination protection and installed owning validators, not the
+source package or its opening credential; it revalidates the original Catalog
+key/root association, receipts, full imported contexts/material and personal
+history from destination encryption. The native-only expectation transport has
+separate purpose `cec-inactive-v3-restore-expectations`, version 1, 8 MiB cap;
+decoding transports trusted input but does not establish independent provenance.
+
+Pure progress reads use only authenticated memory and lifecycle checks. Captured
+Catalog and personal displays are explicit private projections. Acquisition is
+bounded caller work, suppressed by job pause, with previous authenticated facts
+retained. Only definite local unavailability is retry eligible; coarse errors are
+not reclassified as a precise authentication or corruption diagnosis.
+
+This is captured read-only custody, never current Catalog, financial Restore/FENCE,
+owner start, enabled backup policy or continuation authority. Missing pending
+inventory remains unestablished. Whole-root exposure remains independent. Complete
+rollback of all local custody/history lacks an independent anchor. S05B retains
+financial restoration/startup acceptance; S06 retains continuation review.
