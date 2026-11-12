@@ -319,3 +319,42 @@ checks pass. A separate corrected test inspector captured all four retained H1
 public prefixes with source bytes unchanged; no live binding was repinned. Its
 seen tip does not authenticate S1 without H2. Original failed output/result and
 consumed marker remain unchanged. No live service or financial action followed.
+
+## B03-F3 retained H1 continuation (2026-11-12)
+
+The F3 entry `scripts/dpos-b03-f3.py --phase continue-registered` resumes only
+`.local/dpos-b03-f2/native-01`. It cannot prepare/init a replacement case or
+submit registration again. Its separate `.local/dpos-b03-f3/continuation-01`
+contains the reviewed selection, executable roles and receipts; the exclusive
+`.local/dpos-b03-f3/native-use.json` binds that selection to the original F2
+root/device/inode, consumed marker, candidates and readiness. F2's bin, manifests,
+failed/successful captures and result remain historical objects.
+
+Before the one new 900-second absolute window, the bounded retained Rust phase
+opens the four original H1 writers with complete authenticated history, confirms
+registration once and the original fee7 restriction, and creates only missing
+certificates for the retained enrollment/bond candidates. Existing entries are
+verified against their exact candidate bytes. Ordinary CheckTx, PrepareProposal
+and ProcessProposal check canonical ordered admission without durable mutation.
+There is no new proof, reservation or registration for the original payment.
+
+The unchanged node/guard/helper/engine retain their actual F2 build origins.
+Only the affected test/controller roles change. The selected corrected inspector
+is `921abe903f79346b93ddc1716d3843e5fe3137f91f42c6cbfeed735687379390`;
+F3 capture jobs retain the F2 root/schema pair and write `captures/f3-*` children
+of the original instance. Initial H1 capture is local post-state plus authentic
+native closure; only a subsequently observed genuine H2 authenticates S1.
+
+Actual application Info/query at H1 precedes engine startup. Planned stops,
+new-member/successor starts, same pending-install writer reopen and one typed
+old-key refusal share the absolute window, ending useful work at +780 seconds
+and reserving 120 seconds for cleanup. The unchanged all-old/all-target barriers
+control financial readiness; native progress never releases an obligation.
+Final stopped replay uses separate 300-second commands. A live failure consumes
+F3 and permits no automatic service relaunch. The execution disposition belongs
+in support `reports/CEC-DPoS/B03/FOLLOWUP-03.md`; counts remain 8+4 until full B03
+acceptance is established.
+
+Simplification: reuse the existing controller, phase logic, guarded APIs and
+reaper; separate execution/output identity from retained custody. No new campaign
+controller, storage schema, quorum, migration or recovery authority is added.

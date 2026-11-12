@@ -40,6 +40,23 @@ const SCHEMA: &str = "cec-b03-native-authority-continuity-public-v1";
 fn followup_root(root: &Path) -> bool {
     root.ends_with(".local/dpos-b03-f1/native-01") || root.ends_with(".local/dpos-b03-f2/native-01")
 }
+fn phase_output(root: &Path, name: &str) -> PathBuf {
+    if let Some(output) = std::env::var_os("CEC_B03_OUTPUT") {
+        let output = PathBuf::from(output);
+        assert_eq!(
+            output,
+            root.parent()
+                .unwrap()
+                .parent()
+                .unwrap()
+                .join("dpos-b03-f3/continuation-01")
+        );
+        assert_eq!(output.canonicalize().unwrap(), output);
+        output.join(name)
+    } else {
+        root.join(name)
+    }
+}
 fn random() -> Id {
     let mut b = [0; 32];
     fs::File::open("/dev/urandom")
@@ -362,6 +379,21 @@ fn history(root: &Path) -> PathBuf {
 fn load(root: &Path, helper: &Path) -> Arc<ApplicationGenesis> {
     let p = read(root.join("public.json"));
     assert_eq!(p["schema"], SCHEMA);
+    if std::env::var_os("CEC_B03_OUTPUT").is_some() {
+        let network = read(root.join("network.json"));
+        return Arc::new(
+            ApplicationGenesis::load_authority_continuity(
+                helper,
+                &root.join("engine-genesis.json"),
+                network["nodes"][0]["rpc"].as_str().unwrap(),
+                Sha256::digest(fs::read(root.join("engine-genesis.json")).unwrap()).into(),
+                id(&p["config_hash_hex"]),
+                Arc::new(Artifacts::derive().unwrap()),
+                &trust(&p),
+            )
+            .unwrap(),
+        );
+    }
     Arc::new(
         ApplicationGenesis::load_authority_continuity_component(
             helper,
@@ -376,15 +408,39 @@ fn load(root: &Path, helper: &Path) -> Arc<ApplicationGenesis> {
     )
 }
 fn open(root: &Path, g: &ApplicationGenesis, count: usize) -> Vec<DurableWriter> {
+    let replay = std::env::var_os("CEC_B03_OUTPUT")
+        .map(|_| g.ledger().replay_history_verifier(&history(root)).unwrap());
     (0..count)
         .map(|i| {
             if i == 4 {
-                let a = EnrolledWriterAdmission::decode_public(
+                let bytes = fs::read(root.join("admission.public")).unwrap();
+                if let Some(replay) = &replay {
+                    let a = EnrolledWriterAdmission::decode_public_with_history_verifier(
+                        g.ledger().clone(),
+                        &bytes,
+                        replay,
+                    )
+                    .unwrap();
+                    DurableWriter::open_nam_enrolled_with_history_verifier(
+                        config(root, i),
+                        &a,
+                        limits(),
+                        replay,
+                    )
+                    .unwrap()
+                } else {
+                    let a =
+                        EnrolledWriterAdmission::decode_public(g.ledger().clone(), &bytes).unwrap();
+                    DurableWriter::open_nam_enrolled(config(root, i), &a, limits()).unwrap()
+                }
+            } else if let Some(replay) = &replay {
+                DurableWriter::open_nam_with_limits_and_replay_history(
+                    config(root, i),
                     g.ledger().clone(),
-                    &fs::read(root.join("admission.public")).unwrap(),
+                    limits(),
+                    replay,
                 )
-                .unwrap();
-                DurableWriter::open_nam_enrolled(config(root, i), &a, limits()).unwrap()
+                .unwrap()
             } else {
                 DurableWriter::open_nam_with_limits(config(root, i), g.ledger().clone(), limits())
                     .unwrap()
@@ -430,7 +486,12 @@ fn cert(writers: &[DurableWriter], bytes: &[u8]) -> Vec<u8> {
     put_bytes(&mut out, &receipt).unwrap();
     out
 }
-fn handler_preflight(root: &Path, helper: &Path, writer: Arc<DurableWriter>) {
+fn handler_preflight(
+    root: &Path,
+    helper: &Path,
+    writer: Arc<DurableWriter>,
+    entries: Vec<Vec<u8>>,
+) {
     use crate::native_messages::*;
     use crate::{NativeApplication, application::CecApplication};
     let public = read(root.join("public.json"));
@@ -473,36 +534,48 @@ fn handler_preflight(root: &Path, helper: &Path, writer: Arc<DurableWriter>) {
     let old_query = query();
     assert_eq!(old_query.code, 0);
     let old_info = app.info(RequestInfo::default());
-    assert_eq!(old_info.last_block_height, 0);
-    let entry = fs::read(root.join("register.entry")).unwrap();
-    assert_eq!(
-        app.check_tx(RequestCheckTx {
-            tx: entry.clone().into(),
-            ..Default::default()
-        })
-        .code,
-        0
-    );
-    let time = genesis.initial_time().unwrap();
+    let height = writer.snapshot().unwrap().height();
+    assert_eq!(old_info.last_block_height, height as i64);
+    for entry in &entries {
+        assert_eq!(
+            app.check_tx(RequestCheckTx {
+                tx: entry.clone().into(),
+                ..Default::default()
+            })
+            .code,
+            0
+        );
+    }
+    let mut time = writer
+        .snapshot()
+        .unwrap()
+        .block_context()
+        .time
+        .or_else(|| genesis.initial_time())
+        .unwrap();
+    if height > 0 {
+        time.seconds += 12;
+    }
     let time = tendermint_proto::google::protobuf::Timestamp {
         seconds: time.seconds,
         nanos: time.nanos as i32,
     };
     let prepared = app.prepare_proposal(RequestPrepareProposal {
-        height: 1,
+        height: (height + 1) as i64,
         time: Some(time.clone()),
         max_tx_bytes: 2_097_152,
-        txs: vec![entry.clone().into()],
+        txs: entries.iter().cloned().map(Into::into).collect(),
         ..Default::default()
     });
     assert_eq!(
         prepared.txs.iter().map(|x| x.to_vec()).collect::<Vec<_>>(),
-        vec![entry.clone()]
+        entries
     );
-    let hash = Sha256::digest(&entry).to_vec(); // Uncommitted supplied proposal coordinate, not native evidence.
+    let entry = entries[0].clone();
+    let hash = Sha256::digest(entries.concat()).to_vec(); // Uncommitted supplied proposal coordinate, not native evidence.
     assert_eq!(
         app.process_proposal(RequestProcessProposal {
-            height: 1,
+            height: (height + 1) as i64,
             time: Some(time.clone()),
             hash: hash.clone().into(),
             txs: prepared.txs,
@@ -523,7 +596,7 @@ fn handler_preflight(root: &Path, helper: &Path, writer: Arc<DurableWriter>) {
     );
     assert_eq!(
         app.process_proposal(RequestProcessProposal {
-            height: 1,
+            height: (height + 1) as i64,
             time: Some(time),
             hash: hash.into(),
             txs: vec![bad.into()],
@@ -538,8 +611,8 @@ fn handler_preflight(root: &Path, helper: &Path, writer: Arc<DurableWriter>) {
     assert_eq!(writer.status().unwrap().durable_sequence, sequence);
     assert_eq!(writer.status().unwrap().reserve_count, reserve_count);
     save(
-        root.join("handler-preflight.json"),
-        &json!({"status":"PASS","handler_check_tx":"PASS","handler_prepare_proposal":"PASS","handler_process_proposal":"PASS","handler_state_unchanged":true,"handler_entry_sha256":hex::encode(Sha256::digest(&entry)),"height":0,"durable_sequence":sequence,"invalid_framing_refused":true}),
+        phase_output(root, "handler-preflight.json"),
+        &json!({"status":"PASS","handler_check_tx":"PASS","handler_prepare_proposal":"PASS","handler_process_proposal":"PASS","handler_state_unchanged":true,"handler_entry_sha256":hex::encode(Sha256::digest(&entry)),"height":height,"durable_sequence":sequence,"invalid_framing_refused":true}),
     );
 }
 
@@ -584,6 +657,129 @@ fn phase(root: &Path, helper: &Path, name: &str) {
                 "ordered_proposal":format!("{:?}",batch),
                 "seconds":block.time.map(|t|t.seconds),
             }),
+        );
+        return;
+    }
+    if name == "continue-registered" {
+        assert!(std::env::var_os("CEC_B03_OUTPUT").is_some());
+        assert!(root.parent().unwrap().join("native-use.json").is_file());
+        assert!(!phase_output(root, "../native-use.json").exists());
+        let prepared = read(root.join("prepared.json"));
+        let public = read(root.join("public.json"));
+        assert_eq!(prepared["profile"], public["profile"]);
+        assert_eq!(
+            public["profile"],
+            hex::encode(cec_ledger::staking::authority_continuity_profile())
+        );
+        for stem in ["register", "enroll", "bond", "rotate", "original"] {
+            assert_eq!(
+                hex::encode(Sha256::digest(
+                    fs::read(root.join(format!("{stem}.candidate"))).unwrap()
+                )),
+                prepared["candidate_sha256"][stem]
+            );
+        }
+        let writers = open(root, &g, 4);
+        let original = fs::read(root.join("original.candidate")).unwrap();
+        let tx = Candidate::decode(&original).unwrap().identity().unwrap();
+        let reserve_bytes = fs::read(root.join("original.reserve")).unwrap();
+        let ledger = writers[0].snapshot().unwrap();
+        let reserve =
+            Certificate::decode(&reserve_bytes, &ledger.cec_roster_at(1).unwrap()).unwrap();
+        assert_eq!(reserve.tx_id(), tx);
+        assert_eq!(reserve.phase(), Phase::Reserve);
+        reserve
+            .verify(&ledger.context(), &ledger.cec_roster_at(1).unwrap())
+            .unwrap();
+        let registration = Candidate::decode(&fs::read(root.join("register.candidate")).unwrap())
+            .unwrap()
+            .identity()
+            .unwrap();
+        let expected = id(
+            &read(root.join("first-committed-registration.json"))["application_states"]["0"]["state_hash"],
+        );
+        let mut heads = Vec::new();
+        for (i, w) in writers.iter().enumerate() {
+            let l = w.snapshot().unwrap();
+            assert_eq!(l.height(), 1);
+            assert_eq!(l.state_hash(), expected);
+            assert_eq!(l.applied().get(&registration).unwrap().0, 1);
+            assert_eq!(l.applied().len(), 1);
+            assert!(!l.applied().contains_key(&tx));
+            assert_eq!(l.collected_fees(), 0);
+            assert_eq!(l.spends().len(), 0);
+            assert_eq!(l.issued(), 200000004000000);
+            let checkpoint = w.checkpoint_record(1).unwrap().unwrap();
+            assert!(checkpoint.committed);
+            assert_eq!(checkpoint.state_hash, l.state_hash());
+            let status = w.financial_candidate_status(tx).unwrap();
+            assert!(status.payment_known && status.fact_known);
+            assert!(
+                status.restriction_count > 0,
+                "original reservation restrictions retained"
+            );
+            heads.push(json!({"index":i,"height":l.height(),"state_hash":hex::encode(l.state_hash()),"durable_sequence":w.status().unwrap().durable_sequence,"reserve_count":w.status().unwrap().reserve_count,"original_payment_known":status.payment_known,"original_fact_known":status.fact_known,"original_restrictions":status.restriction_count}));
+        }
+        // Opening replays intact private history; no new original reservation is requested.
+        assert_eq!(
+            fs::read(root.join("original.reserve")).unwrap(),
+            reserve_bytes
+        );
+        let mut entries = Vec::new();
+        for stem in ["enroll", "bond"] {
+            let raw = fs::read(root.join(format!("{stem}.candidate"))).unwrap();
+            let path = root.join(format!("{stem}.entry"));
+            let entry = if path.exists() {
+                let entry = fs::read(&path).unwrap();
+                let mut frame = cec_core::wire::Reader::new(&entry, 64 * 1024 * 1024).unwrap();
+                let receipt = Receipt::decode_selected(
+                    frame.bytes(64 * 1024 * 1024).unwrap(),
+                    &ledger.context(),
+                    &ledger.cec_roster_at(2).unwrap(),
+                    64 * 1024 * 1024,
+                    ReceiptProfile::Nam,
+                )
+                .unwrap();
+                frame.finish().unwrap();
+                assert_eq!(receipt.payment, raw);
+                entry
+            } else {
+                let entry = cert(&writers, &raw);
+                put(&path, &entry);
+                entry
+            };
+            save(
+                phase_output(root, &format!("offline-duty-{stem}.json")),
+                &json!({"candidate_sha256":hex::encode(Sha256::digest(&raw)),"entry_sha256":hex::encode(Sha256::digest(&entry)),"same_retained_candidate":true,"reserve_publish_retained":true}),
+            );
+            entries.push(entry);
+        }
+        let before = writers[0].status().unwrap().durable_sequence;
+        let block = cec_ledger::BlockContext {
+            height: 2,
+            engine_hash: None,
+            time: ledger.block_context().time,
+        };
+        let mut ordered = entries.clone();
+        ordered.sort_by_key(|entry| {
+            ledger
+                .validate_checkpoint_entry_with_context(&NativeCrypto::new(), block, entry)
+                .unwrap()
+                .entry_id()
+        });
+        ledger
+            .validate_operational_native_controls(&NativeCrypto::new(), block, &ordered)
+            .unwrap();
+        assert_eq!(writers[0].status().unwrap().durable_sequence, before);
+        assert_eq!(
+            writers[0].snapshot().unwrap().state_hash(),
+            ledger.state_hash()
+        );
+        let mut writers = writers;
+        handler_preflight(root, helper, Arc::new(writers.remove(0)), ordered);
+        save(
+            phase_output(root, "retained-readiness.json"),
+            &json!({"status":"PASS_RETAINED_H1_READY","heads":heads,"registration_once":true,"original_reserve_unchanged":true,"ordered_enrollment_funding":"PASS_NONMUTATING","initial_S1_follow_on_authenticated":false,"entry_sha256":{"enroll":hex::encode(Sha256::digest(&entries[0])),"bond":hex::encode(Sha256::digest(&entries[1]))}}),
         );
         return;
     }
@@ -664,7 +860,12 @@ fn phase(root: &Path, helper: &Path, name: &str) {
         let f1 = followup_root(root);
         if f1 {
             let mut writers = writers;
-            handler_preflight(root, helper, Arc::new(writers.remove(0)));
+            handler_preflight(
+                root,
+                helper,
+                Arc::new(writers.remove(0)),
+                vec![fs::read(root.join("register.entry")).unwrap()],
+            );
         }
         let mut result = json!({"status":"PASS","epoch_blocks":5,"block_interval_ms":12000,"original_reserve_votes":count});
         if f1 {
@@ -683,10 +884,13 @@ fn phase(root: &Path, helper: &Path, name: &str) {
         return;
     }
     if name == "anchor-6" || name == "anchor-11" {
-        let height = read(root.join(format!(
-            "anchor-request-{}.json",
-            if name == "anchor-6" { 6 } else { 11 }
-        )))["height"]
+        let height = read(phase_output(
+            root,
+            &format!(
+                "anchor-request-{}.json",
+                if name == "anchor-6" { 6 } else { 11 }
+            ),
+        ))["height"]
             .as_u64()
             .unwrap();
         let replay = VerifiedReplay::replay_until(
@@ -707,7 +911,7 @@ fn phase(root: &Path, helper: &Path, name: &str) {
             hex::encode(replay.ledger().state_hash())
         );
         save(
-            root.join(format!("anchor-{height}.json")),
+            phase_output(root, &format!("anchor-{height}.json")),
             &json!({"status":"PASS_INDEPENDENT_PUBLIC_ANCHOR","height":height,"state_hash_hex":hex::encode(replay.ledger().state_hash())}),
         );
         return;
@@ -747,26 +951,43 @@ fn phase(root: &Path, helper: &Path, name: &str) {
                 .map(|h| writers[0].checkpoint_record(h).unwrap().unwrap())
                 .collect();
             let identity = ProvisionedIdentity::open_unbound(&config(root, 4).identity).unwrap();
-            let a = EnrolledWriterAdmission::verify(
-                g.ledger().clone(),
-                checkpoints,
-                transition.clone(),
-                identity.public_key(),
-            )
-            .unwrap();
+            let a = if std::env::var_os("CEC_B03_OUTPUT").is_some() {
+                let replay = g.ledger().replay_history_verifier(&history(root)).unwrap();
+                EnrolledWriterAdmission::verify_with_history_verifier(
+                    g.ledger().clone(),
+                    checkpoints,
+                    transition.clone(),
+                    identity.public_key(),
+                    &replay,
+                )
+                .unwrap()
+            } else {
+                EnrolledWriterAdmission::verify(
+                    g.ledger().clone(),
+                    checkpoints,
+                    transition.clone(),
+                    identity.public_key(),
+                )
+                .unwrap()
+            };
             put(root.join("admission.public"), &a.encode_public().unwrap());
             let join = DurableWriter::create_nam_enrolled(config(root, 4), identity, &a, limits())
                 .unwrap();
             writers.push(join);
             Some(a)
         } else if name == "join-finish" {
-            Some(
-                EnrolledWriterAdmission::decode_public(
+            let bytes = fs::read(root.join("admission.public")).unwrap();
+            Some(if std::env::var_os("CEC_B03_OUTPUT").is_some() {
+                let replay = g.ledger().replay_history_verifier(&history(root)).unwrap();
+                EnrolledWriterAdmission::decode_public_with_history_verifier(
                     g.ledger().clone(),
-                    &fs::read(root.join("admission.public")).unwrap(),
+                    &bytes,
+                    &replay,
                 )
-                .unwrap(),
-            )
+                .unwrap()
+            } else {
+                EnrolledWriterAdmission::decode_public(g.ledger().clone(), &bytes).unwrap()
+            })
         } else {
             None
         };
@@ -793,18 +1014,18 @@ fn phase(root: &Path, helper: &Path, name: &str) {
         if name == "join-transfer" {
             assert_eq!(l.height(), 6);
             save(
-                root.join("join-pending.json"),
+                phase_output(root, "join-pending.json"),
                 &json!({"status":"MISSING_OLD_REPORT_FINANCIALLY_CLOSED","height":l.height(),"old_effective":transition.old.tag.effective_height,"target_effective":transition.target.tag.effective_height,"report_hashes":hashes,"reports":3,"target_acks":0}),
             );
             return;
         }
         if name == "join-finish" {
-            let before = read(root.join("join-pending.json"));
+            let before = read(phase_output(root, "join-pending.json"));
             assert_eq!(before["report_hashes"], json!(hashes));
             assert!(l.height() >= 8);
             assert_eq!(l.staking().unwrap().authority_at(7).unwrap().len(), 5);
             save(
-                root.join("native-advanced-financial-closed.json"),
+                phase_output(root, "native-advanced-financial-closed.json"),
                 &json!({"status":"PASS_NATIVE_ADVANCED_WITH_MISSING_OLD_REPORT","native_height":l.height(),"effective_members":5,"all_financial_writers_closed":true,"old_effective":transition.old.tag.effective_height,"target_effective":transition.target.tag.effective_height,"original_report_bytes_preserved":true}),
             );
         }
@@ -827,7 +1048,18 @@ fn phase(root: &Path, helper: &Path, name: &str) {
         assert!(writers[0].release_financial(&incomplete).is_err());
         if let Some(a) = admission {
             drop(writers.pop().unwrap());
-            let join = DurableWriter::open_nam_enrolled(config(root, 4), &a, limits()).unwrap();
+            let join = if std::env::var_os("CEC_B03_OUTPUT").is_some() {
+                let replay = g.ledger().replay_history_verifier(&history(root)).unwrap();
+                DurableWriter::open_nam_enrolled_with_history_verifier(
+                    config(root, 4),
+                    &a,
+                    limits(),
+                    &replay,
+                )
+                .unwrap()
+            } else {
+                DurableWriter::open_nam_enrolled(config(root, 4), &a, limits()).unwrap()
+            };
             assert_eq!(join.install_financial(&manifest).unwrap(), withheld);
             writers.push(join);
         }
@@ -840,7 +1072,7 @@ fn phase(root: &Path, helper: &Path, name: &str) {
             w.release_financial(&completion).unwrap();
         }
         save(
-            root.join(format!("{name}.json")),
+            phase_output(root, &format!("{name}.json")),
             &json!({"status":"PASS_GUARDED_TRANSFER","height":l.height(),"old_effective":transition.old.tag.effective_height,"target_effective":transition.target.tag.effective_height,"all_old_reports":old_count,"all_target_acks":5,"withheld_report_refused":true,"withheld_ack_refused":true,"same_join_pending_reopen":name=="join-finish"}),
         );
         return;
@@ -878,13 +1110,13 @@ fn phase(root: &Path, helper: &Path, name: &str) {
         put_bytes(&mut entry, &raw).unwrap();
         put(root.join("original.entry"), &entry);
         save(
-            root.join("completion.json"),
+            phase_output(root, "completion.json"),
             &json!({"status":"PASS_ORIGINAL_CONTINUATION","height":l.height(),"tx_hex":hex::encode(tx),"fee":7}),
         );
         return;
     }
     if name == "replay" {
-        let selection = read(root.join("selection.json"));
+        let selection = read(phase_output(root, "selection.json"));
         let final_h = selection["final_height"].as_u64().unwrap();
         let deadline = Instant::now() + Duration::from_secs(240);
         let replay = VerifiedReplay::replay_until(
@@ -999,12 +1231,12 @@ fn phase(root: &Path, helper: &Path, name: &str) {
                     "nonvoting":true,"durable_sequence":sequence})
             }).collect::<Vec<_>>();
             save(
-                root.join("stopped-writer-observation.json"),
+                phase_output(root, "stopped-writer-observation.json"),
                 &json!({"status":"PASS_NONVOTING_NAMED_CHECKPOINT_AGREEMENT","writers":observations}),
             );
         }
         save(
-            root.join("replay.json"),
+            phase_output(root, "replay.json"),
             &json!({"status":"PASS_SIGNED_NAMED_FINAL_REPLAY","height":final_h,"follow_height":follow.height,"state_hash_hex":hex::encode(l.state_hash()),"issued":l.issued().to_string(),"fees":l.collected_fees(),"spends":l.spends().len(),"original_once":true}),
         );
         return;
@@ -1090,5 +1322,44 @@ fn followup_profile() {
     println!(
         "B03_F1_PROFILE={}",
         hex::encode(cec_ledger::staking::authority_continuity_profile())
+    );
+}
+
+#[test]
+#[ignore = "bounded retained F2 continuation; no fresh initialization or services"]
+fn retained_f3_phase() {
+    let checkout = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap();
+    let root = PathBuf::from(std::env::var("CEC_B03_ROOT").unwrap());
+    assert_eq!(
+        root,
+        checkout
+            .join(".local/dpos-b03-f2/native-01")
+            .canonicalize()
+            .unwrap()
+    );
+    let name = std::env::var("CEC_B03_PHASE").unwrap();
+    assert!(
+        [
+            "continue-registered",
+            "anchor-6",
+            "join-transfer",
+            "rotate",
+            "anchor-11",
+            "key-transfer",
+            "complete",
+            "replay"
+        ]
+        .contains(&name.as_str()),
+        "no fresh or registration dispatch"
+    );
+    assert!(std::env::var_os("CEC_B03_OUTPUT").is_some());
+    phase(
+        &root,
+        &PathBuf::from(std::env::var("CEC_B03_HELPER").unwrap()),
+        &name,
     );
 }
