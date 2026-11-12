@@ -965,3 +965,8 @@ adoption digest check: use compact sorted JSON without a newline, as the existin
 producer and Rust reader do. Its fixed `r17-final` selection retains both earlier
 selections and correction records, and still uses the same single NS3 clock and
 financial master. No retained service or clock preceded these DATA refusals.
+The later fresh-handoff check exposed an added duplicate profile query in the
+lab selector. Remove that duplicate; retain the original bounded fresh handoff
+and its full checks. `r17-ready` binds this pre-clock refusal and preserves all
+earlier selections, with the same original NS3 clock. The real preflight now
+exercises selection, SDK profile validation **and** fresh handoff together.

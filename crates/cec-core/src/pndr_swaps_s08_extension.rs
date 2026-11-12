@@ -227,18 +227,18 @@ impl OperationalExecutionPaths {
             // refusal. This sole corrected route keeps those records intact;
             // no operational clock or retained writer had started.
             selection: if ordinal == 14 {
-                "s08-operational-extension-selection-r17-final.json".into()
+                "s08-operational-extension-selection-r17-ready.json".into()
             } else {
                 format!("s08-operational-extension-selection-r{revision}.json")
             },
             roles: if ordinal == 14 {
-                "s08-operational-extension-roles-r17-final.json".into()
+                "s08-operational-extension-roles-r17-ready.json".into()
             } else {
                 format!("s08-operational-extension-roles-r{revision}.json")
             },
             clock: format!("s08-operational-extension-started-r{revision}.json"),
             reader_adoption: if ordinal == 14 {
-                "s08-operational-extension-reader-adoption-r17-final.json".to_owned()
+                "s08-operational-extension-reader-adoption-r17-ready.json".to_owned()
             } else if ordinal == 12 {
                 "s08-operational-extension-reader-adoption-r15-checked.json".to_owned()
             } else {
@@ -2055,15 +2055,15 @@ mod tests {
         let paths = OperationalExecutionPaths::for_ordinal(14).unwrap();
         assert_eq!(
             paths.selection,
-            "s08-operational-extension-selection-r17-final.json"
+            "s08-operational-extension-selection-r17-ready.json"
         );
         assert_eq!(
             paths.roles,
-            "s08-operational-extension-roles-r17-final.json"
+            "s08-operational-extension-roles-r17-ready.json"
         );
         assert_eq!(
             paths.reader_adoption,
-            "s08-operational-extension-reader-adoption-r17-final.json"
+            "s08-operational-extension-reader-adoption-r17-ready.json"
         );
         assert_eq!(paths.clock, "s08-operational-extension-started-r17.json");
         assert_eq!(paths.query, "s08-operational-extension-query-r17.json");
@@ -2078,7 +2078,8 @@ mod tests {
         for refused in [
             "s08-operational-extension-selection-r17.json",
             "s08-operational-extension-selection-r17-checked.json",
-            "s08-operational-extension-selection-r17-final-copy.json",
+            "s08-operational-extension-selection-r17-final.json",
+            "s08-operational-extension-selection-r17-ready-copy.json",
             "s08-operational-extension-selection-r18-checked.json",
         ] {
             assert!(OperationalExecutionPaths::from_selection(&root.join(refused)).is_err());

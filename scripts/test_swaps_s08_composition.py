@@ -552,7 +552,7 @@ class CheckedNs3LabTests(unittest.TestCase):
                      '_s04_application_selection', '_nam_supply_controller'):
             setattr(run, name, None)
         for name in ('s08-operational-extension-selection-r17.json',
-                     's08-operational-extension-selection-r17-checked.json',
+                     's08-operational-extension-selection-r17-final.json',
                      's08-operational-extension-selection-r17-store-corrected.json',
                      's08-operational-extension-selection-r16-checked.json',
                      's08-operational-extension-selection-r18-checked.json'):
@@ -562,14 +562,14 @@ class CheckedNs3LabTests(unittest.TestCase):
                 loading.assert_not_called()
         with mock.patch.object(lab, 's28_node_selection_json', side_effect=RuntimeError('CHECKED_SELECTION_REACHED')) as loading:
             with self.assertRaisesRegex(RuntimeError, 'CHECKED_SELECTION_REACHED'):
-                run.select_s08_operational_extension(s.ROOT/'s08-operational-extension-selection-r17-final.json', 'ab'*32)
+                run.select_s08_operational_extension(s.ROOT/'s08-operational-extension-selection-r17-ready.json', 'ab'*32)
             loading.assert_called_once()
 
     def test_actual_lab_checked_environment_keeps_original_single_clock_name(self):
         s, lab = self.lab()
         run = object.__new__(lab.Run)
         run.path = s.ROOT/'native'
-        path = s.ROOT/'s08-operational-extension-selection-r17-final.json'
+        path = s.ROOT/'s08-operational-extension-selection-r17-ready.json'
         run._s08_operational_selection = dict(path=path, sha256='ab'*32,
             value=dict(permit=dict(path=str(s.ROOT/'s08-operational-extension-tail-permit.json'))))
         with mock.patch.object(lab, 'digest', return_value='ab'*32):
@@ -598,8 +598,12 @@ class CheckedNs3LabTests(unittest.TestCase):
         self.assertIsInstance(actor.run, actor.lab.Run)
         self.assertEqual(actor.run._s08_operational_selection['path'], s.ROOT/s.OPERATIONAL_SELECTION)
         self.assertEqual(actor.run.s08_operational_environment(), s.operational_environment())
+        self.assertIsNone(actor.run._compiled_profile_identity)
         with s.operational_environment_scope():
             s.phase(actor.capture, actor.roles, 'validate-profile')
+            profile = s.fresh_s08_profile_handoff(actor.run, actor.lab)
+        self.assertEqual(profile['status'], 'PASS')
+        self.assertTrue(profile['full_unchanged_active_profile_check'])
         offline = s.read(s.ROOT/'offline-validation.json')
         self.assertEqual(offline['status'], 'PASS')
         self.assertFalse(offline['clocks_started'])

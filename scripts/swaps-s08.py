@@ -114,8 +114,8 @@ OPERATIONAL_NS3_PREDECESSOR_SHA = 'cc19937ca28bccb929447117a5bb67f13295181db3f56
 OPERATIONAL_NS3_SELECTION_SHA = '3fa5aa2e4e43814c33954fd8871402f184f9732745ad71ce745f0ed91cfa8035'
 OPERATIONAL_NS3_CLEANUP = 'cleanup-1794504905032195056.json'
 OPERATIONAL_NS3_CLEANUP_SHA = '9356995a98665df857124ddce40412780082c2b4cc65bf9f559f20d082cf7621'
-OPERATIONAL_NS3_PRESTART_CORRECTION = 's08-ns3-final-prestart-artifact-correction.json'
-OPERATIONAL_NS3_PRESTART_CORRECTION_SHA = 'fa5db9f5ec38db2ae07839b7a17923755988b18181471e05e2f304ed7800fafb'
+OPERATIONAL_NS3_PRESTART_CORRECTION = 's08-ns3-ready-prestart-artifact-correction.json'
+OPERATIONAL_NS3_PRESTART_CORRECTION_SHA = '5139f1be231209b4262f791c79e75fec2b24330b2d8ca2647ba17633f81f7d0a'
 OPERATIONAL_STORE_CORRECTED = False
 OPERATIONAL_STORE_CORRECTION = 's08-r15-store-artifact-correction-authority.json'
 OPERATIONAL_STORE_CORRECTION_USED = 's08-r15-store-artifact-correction.used'
@@ -162,10 +162,10 @@ def select_further_operational_run(ordinal):
         if ordinal==13:OPERATIONAL_TIME_OWNER=OPERATIONAL_NS2_OWNER
         if ordinal==14:
             OPERATIONAL_TIME_OWNER=OPERATIONAL_NS3_OWNER
-            OPERATIONAL_SELECTION='s08-operational-extension-selection-r17-final.json'
-            OPERATIONAL_ROLES='s08-operational-extension-roles-r17-final.json'
-            OPERATIONAL_READER_ADOPTION='s08-operational-extension-reader-adoption-r17-final.json'
-            OPERATIONAL_STOPPED='s08-operational-extension-stopped-state-r17-final.json'
+            OPERATIONAL_SELECTION='s08-operational-extension-selection-r17-ready.json'
+            OPERATIONAL_ROLES='s08-operational-extension-roles-r17-ready.json'
+            OPERATIONAL_READER_ADOPTION='s08-operational-extension-reader-adoption-r17-ready.json'
+            OPERATIONAL_STOPPED='s08-operational-extension-stopped-state-r17-ready.json'
 
 
 def select_operational_store_correction():
@@ -322,7 +322,7 @@ _selected_environment=os.environ.get('CEC_SWAPS_S08_OPERATIONAL_EXTENSION_SELECT
 if _selected_environment:
     _selection_match=re.fullmatch(re.escape(str(ROOT))+r'/s08-operational-extension-selection-r(9|1[0-6])\.json',_selected_environment)
     if _selection_match:select_further_operational_run(int(_selection_match[1])-3)
-    if _selected_environment==str(ROOT/'s08-operational-extension-selection-r17-final.json'):select_further_operational_run(14)
+    if _selected_environment==str(ROOT/'s08-operational-extension-selection-r17-ready.json'):select_further_operational_run(14)
     if _selected_environment==str(ROOT/'s08-operational-extension-selection-r15-store-corrected.json'):
         select_further_operational_run(12);select_operational_store_correction()
     if os.environ.get('CEC_SWAPS_S08_OPERATIONAL_EXTENSION')==str(ROOT/'s08-operational-extension-tail-permit.json'):
@@ -1292,20 +1292,20 @@ def ns3_prestart_artifact_correction(require_unstarted=False):
          and value['clock_started'] is False and value['retained_services_started'] is False
          and value['no_additional_time'] is True and value['no_additional_reconstruction'] is True
          and value['preserve_all_prior_records'] is True
-         and value['failure_stage']=='LAB_READER_ADOPTION_CANONICAL_JSON_BEFORE_CLOCK'
+         and value['failure_stage']=='DUPLICATE_PROFILE_QUERY_BEFORE_CLOCK'
          and value['corrected_selection']==str(ROOT/OPERATIONAL_SELECTION)
          and value['corrected_roles']==str(ROOT/OPERATIONAL_ROLES)
          and value['corrected_reader_adoption']==str(ROOT/OPERATIONAL_READER_ADOPTION)
          and value['corrected_stopped']==str(ROOT/OPERATIONAL_STOPPED),
          'S08_NS3_EXACT_PRESTART_CORRECTION')
-    for key,name in (('failed_selection','s08-operational-extension-selection-r17-checked.json'),
-                     ('failed_roles','s08-operational-extension-roles-r17-checked.json'),
-                     ('failed_reader_adoption','s08-operational-extension-reader-adoption-r17-checked.json'),
+    for key,name in (('failed_selection','s08-operational-extension-selection-r17-final.json'),
+                     ('failed_roles','s08-operational-extension-roles-r17-final.json'),
+                     ('failed_reader_adoption','s08-operational-extension-reader-adoption-r17-final.json'),
                      ('prospective_authority',OPERATIONAL_NS3_OWNER),
                      ('original_financial_master',OPERATIONAL_TRANSFER_MASTER)):
         _operational_pin(value[key],ROOT/name)
-    need(value['initial_correction']==dict(path=str(ROOT/'s08-ns3-prestart-artifact-correction.json'),
-         sha256_hex='aed7b807738fcad102288d429a47736b92c214ea3573a954a64b0351ca8ad078'),'S08_NS3_INITIAL_PRESTART_HISTORY')
+    need(value['initial_correction']==dict(path=str(ROOT/'s08-ns3-final-prestart-artifact-correction.json'),
+         sha256_hex='fa5db9f5ec38db2ae07839b7a17923755988b18181471e05e2f304ed7800fafb'),'S08_NS3_INITIAL_PRESTART_HISTORY')
     for key in ('failed_stderr','original_preflight','initial_correction'):_operational_pin(value[key])
     need(value['prospective_authority']['sha256_hex']==OPERATIONAL_NS3_OWNER_SHA
          and value['original_financial_master']['sha256_hex']==OPERATIONAL_TRANSFER_MASTER_SHA,
