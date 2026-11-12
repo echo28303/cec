@@ -8,7 +8,7 @@ use crate::{
 };
 use cec_core::{
     certificate::{Certificate, Receipt, ReceiptProfile, Vote},
-    handover::{Capacity, Completion, Manifest},
+    handover::{Capacity, Completion, Manifest, Report as FinancialReport},
     wire::{Phase, put_bytes},
 };
 use cec_crypto::NativeCrypto;
@@ -376,7 +376,10 @@ fn history(root: &Path) -> PathBuf {
     }
 }
 fn stopped_replay_phase(name: &str) -> bool {
-    matches!(name, "anchor-6" | "anchor-11" | "anchor-key" | "replay")
+    matches!(
+        name,
+        "anchor-6" | "anchor-11" | "anchor-key" | "member-replay" | "replay"
+    )
 }
 fn load(root: &Path, helper: &Path) -> Arc<ApplicationGenesis> {
     load_for_phase(root, helper, &std::env::var("CEC_B03_PHASE").unwrap())
@@ -699,6 +702,151 @@ fn phase(root: &Path, helper: &Path, name: &str) {
         return;
     }
     let g = load(root, helper);
+    if name == "member-replay" {
+        let deadline = Instant::now() + Duration::from_secs(240);
+        let replay = VerifiedReplay::replay_until(
+            &g,
+            helper,
+            &root.join("engine-genesis.json"),
+            &history(root),
+            7,
+            deadline,
+        )
+        .unwrap();
+        let follow = replay
+            .verify_follow_on_until(
+                &g,
+                helper,
+                &root.join("engine-genesis.json"),
+                &history(root),
+                deadline,
+            )
+            .unwrap();
+        assert_eq!(follow.height, 8);
+        let prior = read(
+            root.parent()
+                .unwrap()
+                .parent()
+                .unwrap()
+                .join("dpos-b03-f3/continuation-01/anchor-6.json"),
+        );
+        assert_eq!(
+            read(history(root).join("block-7.json"))["result"]["block"]["header"]["app_hash"]
+                .as_str()
+                .unwrap()
+                .to_lowercase(),
+            prior["state_hash_hex"]
+        );
+        let writers = open(root, &g, 5);
+        let mut rows = Vec::new();
+        for (i, w) in writers.iter().enumerate() {
+            let sequence = w.status().unwrap().durable_sequence;
+            let checkpoint = w.checkpoint_record(7).unwrap().unwrap();
+            assert!(checkpoint.committed);
+            assert_eq!(checkpoint.state_hash, replay.ledger().state_hash());
+            let head = w.snapshot().unwrap();
+            assert_eq!(head.height(), 8);
+            assert!(!w.financial_handover_status().unwrap().ready);
+            assert_eq!(w.status().unwrap().durable_sequence, sequence);
+            rows.push(json!({"index":i,"named_height":7,"named_state_hash":hex::encode(checkpoint.state_hash),"actual_height":head.height(),"actual_state_hash":hex::encode(head.state_hash()),"durable_sequence":sequence,"nonvoting":true}));
+        }
+        let transition = writers[0].handover_transition().unwrap();
+        let mut key = b"dpos/p4/install/".to_vec();
+        key.extend(transition.id_with_capacity(Capacity::DposB03Local).unwrap());
+        let forensic = cec_store::ForensicStore::open_existing(
+            &config(root, 0).database,
+            &phase_output(root, "stopped-manifest-join-v0"),
+        )
+        .unwrap();
+        let installed = forensic.get("meta", &key).unwrap().unwrap();
+        assert_eq!(
+            installed,
+            fs::read(phase_output(root, "observed-all-old.manifest")).unwrap()
+        );
+        save(
+            phase_output(root, "member-replay.json"),
+            &json!({"status":"PASS_SIGNED_MEMBER_CHECKPOINT_REPLAY","member_E":7,"signed_follow":8,"state_hash":hex::encode(replay.ledger().state_hash()),"real_H7_authenticates_S6":true,"real_H8_authenticates_S7":true,"original_installed_manifest_exact":true,"writers":rows}),
+        );
+        return;
+    }
+    if name == "observe-stopped" {
+        let writers = open(root, &g, 5);
+        let l = writers[0].snapshot().unwrap();
+        let transition = writers[0].handover_transition().unwrap();
+        let capacity = Capacity::DposB03Local;
+        let cut = transition.id_with_capacity(capacity).unwrap();
+        let old = l
+            .cec_roster_at(transition.old.tag.effective_height)
+            .unwrap();
+        let target = l
+            .cec_roster_at(transition.target.tag.effective_height)
+            .unwrap();
+        let original_tx = id(&read(root.join("public.json"))["original_tx_hex"]);
+        let mut reports = Vec::new();
+        let mut observations = Vec::new();
+        let crypto = NativeCrypto::new();
+        for (i, w) in writers.iter().enumerate() {
+            let sequence = w.status().unwrap().durable_sequence;
+            let snapshot = w.snapshot().unwrap();
+            let status = w.financial_handover_status().unwrap();
+            let candidate = w.financial_candidate_status(original_tx).unwrap();
+            let key = |kind: &[u8]| {
+                let mut key = b"dpos/p4/".to_vec();
+                key.extend(kind);
+                key.push(b'/');
+                key.extend(cut);
+                key
+            };
+            // Ordinary opening above reconciles complete private history. Read
+            // exact retained metadata without learning/installing/signing again.
+            let forensic = cec_store::ForensicStore::open_existing(
+                &config(root, i).database,
+                &phase_output(root, &format!("stopped-forensic-{i}")),
+            )
+            .unwrap();
+            let raw_report = forensic.get("meta", &key(b"report")).unwrap();
+            let installed = forensic.get("meta", &key(b"install")).unwrap();
+            let ack = forensic.get("meta", &key(b"ack")).unwrap();
+            let mut dependencies = Vec::new();
+            if let Some(raw) = raw_report {
+                let report = FinancialReport::decode_with_capacity(&raw, capacity).unwrap();
+                report
+                    .verify_with_capacity(&old, &target, capacity)
+                    .unwrap();
+                for raw in &report.dependencies {
+                    let mut reader = cec_core::wire::Reader::new(raw, 64 * 1024 * 1024).unwrap();
+                    assert_eq!(
+                        reader.take(b"CEC-P4-DEPENDENCY-1\0".len()).unwrap(),
+                        b"CEC-P4-DEPENDENCY-1\0"
+                    );
+                    let payment_raw = reader.bytes(64 * 1024 * 1024).unwrap();
+                    let payment = l.verify_payment(&crypto, payment_raw).unwrap();
+                    let count = reader.u8().unwrap();
+                    let mut certificates = Vec::new();
+                    for _ in 0..count {
+                        let phase = reader.u8().unwrap();
+                        let raw = reader.bytes(64 * 1024 * 1024).unwrap();
+                        let tag = Certificate::authority_tag_from_bytes(raw).unwrap().unwrap();
+                        let roster = l.cec_roster_at(tag.effective_height).unwrap();
+                        certificates.push(json!({"phase":phase,"tag_effective":tag.effective_height,"tag_matches_historical_roster":roster.authority_tag()==Some(tag)}));
+                    }
+                    reader.finish().unwrap();
+                    dependencies.push(json!({"tx":hex::encode(payment.tx_id()),"anchor":hex::encode(payment.anchor()),"anchor_currently_accepted":l.accepted_roots().contains(payment.anchor()),"applied":l.applied().contains_key(payment.tx_id()),"certificates":certificates}));
+                }
+                reports.push(report);
+            }
+            assert_eq!(w.status().unwrap().durable_sequence, sequence);
+            observations.push(json!({"index":i,"height":snapshot.height(),"state_hash":hex::encode(snapshot.state_hash()),"issued":snapshot.issued().to_string(),"fees":snapshot.collected_fees(),"spends":snapshot.spends().len(),"original_applied":snapshot.applied().contains_key(&original_tx),"financial_ready":status.ready,"sealed":status.sealed,"installed":status.installed.map(hex::encode),"install_record_present":installed.is_some(),"ack_record_present":ack.is_some(),"target_contains_signer":transition.target.contains_signer(i as u32),"target_key_matches":target.keys().nth(i)==Some(w.public_key().unwrap()),"original_payment_known":candidate.payment_known,"original_fact_known":candidate.fact_known,"original_restrictions":candidate.restriction_count,"durable_sequence":sequence,"dependencies":dependencies}));
+        }
+        let manifest = Manifest::new_with_capacity(reports, &old, &target, capacity).unwrap();
+        let bytes = manifest.encode_with_capacity(capacity).unwrap();
+        put(phase_output(root, "observed-all-old.manifest"), &bytes);
+        save(
+            phase_output(root, "stopped-observation.json"),
+            &json!({"status":"PASS_NONMUTATING_RETAINED_H8_OBSERVATION","height":l.height(),"manifest_sha256":hex::encode(Sha256::digest(&bytes)),"old_effective":transition.old.tag.effective_height,"target_effective":transition.target.tag.effective_height,"writers":observations}),
+        );
+        return;
+    }
     if name == "member-application" {
         let writers = open(root, &g, 5);
         let expected = read(
@@ -1677,6 +1825,8 @@ fn retained_f4_phase() {
         [
             "prepare-member",
             "member-application",
+            "observe-stopped",
+            "member-replay",
             "verify-routing",
             "anchor-key",
             "rotate",

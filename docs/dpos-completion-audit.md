@@ -701,3 +701,29 @@ A01 coverage and unrelated retained instances remain unchanged. B03 remains
 **PARTIAL/BLOCKED; 8 backend + 4 testnet**. See [B03 guidance](dpos-b03-authority-continuity.md)
 and support [FOLLOWUP-03](https://github.com/echo28303/cec-support/blob/codex/dpos/reports/CEC-DPoS/B03/FOLLOWUP-03.md).
 No later outcome, S14, qualification, deployment or activation followed.
+
+## 2026-11-12 — B03-F4 genuine E7/H8 member, financial closeout blocked
+
+The same F2 instance completed real stopped H6 admission of the original unused
+v4 financial identity, three-report sealing with the fourth withheld, checked
+public-only native transfer and ordinary non-serving construction/binding. Its
+one F4 window began with five applications at H6. Necessary weighted E7 signing,
+exact private-intent/certificate join, signed H8 and native progress with the
+missing old report passed. All five native engines exited zero; all twelve
+live-attempt groups were reaped. Signed member replay agrees with all five named
+H7 checkpoints, separately from actual H8 and unfinished financial work.
+
+All four old reports were obtained. Writer0 durably installed the manifest but
+its reservation import refused before ACK because the existing S06/Swaps
+LearnReservation gate omitted B03. The narrow capability correction passed a
+real retained proof/certificate validation and refusal check without new financial
+effects; the affected normal node was rebuilt but not launched. The exact partial
+installation, all reports, original duty and private histories remain retained.
+No post-failure service or financial resumption occurred.
+
+Missing target ACK refusal/pending-writer reopen/full release, successor/refusal
+and once-only original fee7 settlement with named F/F+1 remain NOT_RUN. F4 is
+consumed; B03 remains **PARTIAL/BLOCKED, 8 backend + 4 testnet**. Original reports,
+coverage, B02/B02-F1, mains and concurrent work remain intact. See [B03 guidance](dpos-b03-authority-continuity.md)
+and support [FOLLOWUP-04](https://github.com/echo28303/cec-support/blob/codex/dpos/reports/CEC-DPoS/B03/FOLLOWUP-04.md).
+No later outcome, S14, qualification, deployment or activation followed.

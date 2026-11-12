@@ -175,6 +175,7 @@ impl Validated {
             Event::Publish { payment, rc } | Event::LearnReservation { payment, rc } => {
                 if matches!(event, Event::LearnReservation { .. })
                     && !ledger.descriptor().dpos_s06_local()
+                    && !ledger.descriptor().dpos_authority_continuity()
                     && !ledger.descriptor().swaps_enabled()
                 {
                     return Err(StoreError::Configuration);
@@ -418,3 +419,109 @@ impl Drop for Permit<'_> {
 #[cfg(test)]
 #[path = "validation_tests.rs"]
 mod tests;
+
+#[test]
+#[ignore = "bounded retained B03 public proof/certificate validation only; no writer or signing"]
+fn b03_retained_learn_reservation_gate() {
+    use std::{fs, path::PathBuf, sync::Arc};
+    let checkout = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap();
+    let root = PathBuf::from(std::env::var("CEC_B03_ROOT").unwrap());
+    assert_eq!(
+        root,
+        checkout
+            .join(".local/dpos-b03-f2/native-01")
+            .canonicalize()
+            .unwrap()
+    );
+    let public: serde_json::Value =
+        serde_json::from_slice(&fs::read(root.join("public.json")).unwrap()).unwrap();
+    let bytes = |value: &serde_json::Value| hex::decode(value.as_str().unwrap()).unwrap();
+    let id = |value: &serde_json::Value| -> cec_core::Id { bytes(value).try_into().unwrap() };
+    let trust = cec_ledger::InitializationTrust {
+        genesis: cec_nam::genesis::Trust {
+            artifact: id(&public["trust"]["artifact"]),
+            proof: id(&public["trust"]["proof"]),
+            policy: id(&public["trust"]["policy"]),
+        },
+        descriptor: id(&public["trust"]["descriptor"]),
+    };
+    let crypto = NativeCrypto::new();
+    let ledger = Ledger::initialize_nam(
+        &crypto,
+        Arc::new(cec_nam::proof::Artifacts::derive().unwrap()),
+        &bytes(&public["app_state"]["network_descriptor_hex"]),
+        &bytes(&public["app_state"]["nam_genesis_hex"]),
+        &trust,
+    )
+    .unwrap();
+    assert!(ledger.descriptor().dpos_authority_continuity());
+    assert_eq!(
+        cec_ledger::staking::authority_continuity_profile(),
+        id(&public["profile"])
+    );
+    let payment = fs::read(root.join("original.candidate")).unwrap();
+    let rc = fs::read(root.join("original.reserve")).unwrap();
+    let event = Event::LearnReservation {
+        payment: payment.clone(),
+        rc: rc.clone(),
+    };
+    let before = ledger.state_hash();
+    let checked = Validated::new(&ledger, &crypto, &event).unwrap();
+    checked.check_current(&ledger, &event).unwrap();
+    assert_eq!(checked.reserve.as_ref().unwrap().phase(), Phase::Reserve);
+    assert_eq!(
+        *checked.payment.as_ref().unwrap().tx_id(),
+        id(&public["original_tx_hex"])
+    );
+    let mut corrupted = rc.clone();
+    *corrupted.last_mut().unwrap() ^= 1;
+    assert!(matches!(
+        Validated::new(
+            &ledger,
+            &crypto,
+            &Event::LearnReservation {
+                payment: payment.clone(),
+                rc: corrupted
+            }
+        ),
+        Err(StoreError::Core(cec_core::Error::InvalidCertificate))
+    ));
+    let framed = fs::read(root.join("register.entry")).unwrap();
+    let mut frame = cec_core::wire::Reader::new(&framed, 64 * 1024 * 1024).unwrap();
+    let receipt = cec_core::certificate::Receipt::decode(
+        frame.bytes(64 * 1024 * 1024).unwrap(),
+        &ledger.context(),
+        &ledger.cec_roster_at(1).unwrap(),
+        64 * 1024 * 1024,
+    )
+    .unwrap();
+    frame.finish().unwrap();
+    let other_rc = receipt.reserve.certificate().encode().unwrap();
+    assert!(matches!(
+        Validated::new(
+            &ledger,
+            &crypto,
+            &Event::LearnReservation {
+                payment,
+                rc: other_rc.clone()
+            }
+        ),
+        Err(StoreError::Core(cec_core::Error::InvalidCertificate))
+    ));
+    assert!(matches!(
+        Validated::new(
+            &ledger,
+            &crypto,
+            &Event::LearnReservation {
+                payment: receipt.payment.to_vec(),
+                rc: other_rc
+            }
+        ),
+        Err(StoreError::Configuration)
+    ));
+    assert_eq!(ledger.state_hash(), before);
+}

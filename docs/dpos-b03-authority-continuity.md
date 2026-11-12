@@ -1,6 +1,6 @@
 # B03 authority and financial-obligation continuity
 
-**PARTIAL/BLOCKED: retained F3 reached H6; stopped anchor routing corrected offline.**
+**PARTIAL/BLOCKED: F4 established E7/H8 membership; financial ACK/release remains incomplete.**
 D03 is approved. B03 is not closed; **8 backend + 4 testnet** remain. No second
 campaign or later outcome is authorized by this result.
 
@@ -442,3 +442,52 @@ transfer checks and reaper own the remaining path. No new chain, proof, storage
 schema, quorum, profile, recovery root or broad qualification is introduced.
 Actual disposition is recorded in support B03/FOLLOWUP-04.md; counts stay 8+4
 until every original B03 acceptance boundary is established.
+
+### F4 executed member result and retained financial boundary
+
+**PARTIAL/BLOCKED; 8 backend + 4 testnet remain.** F4 performed the real H6
+admission once, sealed three old reports, transferred v3's checked public stores
+to v4, constructed its ordinary application without serving and bound its guard.
+The selected inspector captured the new v4 home with the original F2 schema.
+Five H6 writer heads matched; all remained financially unready. Preparation
+completed before any service; v4 is now USED and must only be reopened.
+
+Executed source `0a11679185788d03557e83d5f9fa83a4cab7b5ea`; immutable selection
+`53724ffb9ca24461205f9105b33c58210298ec6f7d4e762127704913a66599d7`.
+The single F4 window ended after 111.8553 seconds. All five ordinary applications
+opened at H6 before engines. Genuine E7 new-member precommit, necessary weighted
+contribution (100000000 of 120000040), exact durable authority/intent/response/
+signature join and signed H8 passed. Native progress with the same three old
+reports and missing fourth report passed, with every financial writer closed.
+All five native engines exited zero in 0.0318 seconds with applications available;
+all twelve actual live-attempt groups were reaped without force or timeout.
+
+The fourth report was then obtained and the all-old manifest verified. The first
+installation became durable on writer0, but its following reservation import
+returned `Configuration` before ACK. The cause was the `LearnReservation`
+capability check admitting S06/Swaps but omitting B03, despite B03 installation
+already requiring that import. The one-line correction includes B03 while
+preserving payment-kind, proof, accepted-root, historical-certificate, transaction,
+conflict and all-old/all-target checks. A genuine retained-public-input regression
+passed (valid original proof/Reserve; corrupted/crossed certificates and unsupported
+admin kind refused), with unchanged profile and no writer/signing effects.
+The affected ordinary node was rebuilt and frozen separately; it was not launched
+or substituted into the executed selection. No service or financial resumption
+followed the terminal failure.
+
+Stopped observation and signed member replay used the same immutable five-home H8
+capture. All five named H7 writer checkpoints agree with independent replay and
+real signed H8; real H7 authenticates S6. Actual H8 is
+`2cac04040e4750b86ad7aeca599dde6dc66ae4d224a2ac8582a54e3737be1056`,
+issued 200000032000000, fees0, one bond input spent. H8 has no H9 follow-on.
+All old reports are retained; writer0's exact manifest is installed without ACK
+(sequence34), writers1-3 are sealed but not installed (sequence33), and v4 remains
+uninstalled (sequence5). Every writer remains unready. The old four retain the
+original fee7 candidate and two restrictions; v4 has not yet imported that duty.
+No original fee7 publication, inclusion, settlement, refund or input release exists.
+
+The next exact boundary is resuming that SAME partial installation and completing
+the remaining target installs/ACKs, selected pending-v4 reopen and full release.
+Those actions, successor/refusal and named original-payment F/F+1 remain NOT_RUN.
+F4 is consumed. Source correction, compilation and member replay do not renew it.
+See [FOLLOWUP-04](https://github.com/echo28303/cec-support/blob/codex/dpos/reports/CEC-DPoS/B03/FOLLOWUP-04.md).
