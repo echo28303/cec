@@ -3643,7 +3643,7 @@ fn swaps_s08_operational_selection(
     )?;
     need(
         cec_core::pndr_swaps_s08_binding::is_fixture_root(root)
-            && Path::new(&permit_path) == root.join("s08-operational-extension-run5-permit.json")
+            && Path::new(&permit_path) == root.join(paths.permit_file())
             && std::env::var_os("CEC_SWAPS_S08_OPERATIONAL_EXTENSION_SELECTION").as_deref()
                 == Some(root.join(&paths.selection).as_os_str()),
         "S08_EXTENSION_EXACT_SELECTION",
@@ -4806,7 +4806,10 @@ impl Run {
                 )?;
                 need(
                     swaps_s08_operational_selection(&self.root)?.is_some()
-                        && self.genesis.operational_extension().is_some()
+                        && self
+                            .genesis
+                            .operational_extension()
+                            .is_some_and(|extension| !extension.is_tail_successor())
                         && std::env::var_os("CEC_SWAPS_S08_OPERATIONAL_EXTENSION_CLOCK").as_deref()
                             == Some(self.root.join(&paths.clock).as_os_str()),
                     "S08_EXTENSION_CONTINUE_SELECTED",

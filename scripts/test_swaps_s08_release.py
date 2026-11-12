@@ -1053,7 +1053,8 @@ class OperationalExtensionTests(unittest.TestCase):
                 extension=dict(permit_digest_hex='55'*32,max_handovers=14,max_native_height=5120,monitor_max_height=5119,effect_lease=lease)
                 rows=[dict(consensus_ready=True,signing_halted=False,config_hash_hex='config',profile_id_hex='profile',height=4082,
                     financial=dict(operational_extension=copy.deepcopy(extension))) for _ in range(4)]
-                value=object.__new__(journey.Journey);value.operational_extension=type('Token',(),dict(_permit_digest_hex='55'*32))()
+                permit_run=mock.Mock();permit_run.select_s08_operational_extension.return_value=helper
+                value=object.__new__(journey.Journey);value.operational_extension=journey.VerifiedOperationalExtension.from_run(permit_run)
                 value.run=type('Run',(),dict(manifest=dict(config_hash_hex='config',profile_id_hex='profile'),
                     s08_operational_environment=lambda self:journey.operational_environment()))()
                 value.api=lambda index,operation:rows[index]
@@ -1386,6 +1387,128 @@ class FurtherOperationalClockTests(unittest.TestCase):
                             journey.select_further_operational_run(other)
         finally:
             for name,value in saved.items():setattr(journey,name,value)
+
+
+class OperationalTailOnlyTests(unittest.TestCase):
+    def test_tail_helper_refuses_old_bounds_or_crossed_immediate_parent(self):
+        helper=dict(schema='cec-swaps-s08-operational-extension-verified-v1',
+            status='VERIFIED_OPERATIONAL_EXTENSION_DATA',permit_file_sha256=journey.OPERATIONAL_TAIL_PERMIT_SHA,
+            permit_digest_hex=journey.OPERATIONAL_TAIL_PERMIT_DIGEST,native_directory=str(journey.ROOT/'native'),
+            anchor_height=4961,base_permit_sha256=journey.OPERATIONAL_BASE_PERMIT_SHA,
+            base_permit_digest_hex=journey.OPERATIONAL_BASE_PERMIT_DIGEST,
+            immediate_parent_permit_sha256=journey.OPERATIONAL_RUN5_PERMIT_SHA,
+            immediate_parent_permit_digest_hex=journey.OPERATIONAL_RUN5_PERMIT_DIGEST,
+            max_handovers=14,max_native_height=6144,monitor_max_height=6143,
+            clock_started=False,writer_opened=False,financial_authority=False)
+        selected=dict(permit=dict(sha256_hex=journey.OPERATIONAL_TAIL_PERMIT_SHA))
+        with mock.patch.multiple(journey,OPERATIONAL_TAIL_ONLY=True,
+             OPERATIONAL_PERMIT_SHA=journey.OPERATIONAL_TAIL_PERMIT_SHA,
+             OPERATIONAL_PERMIT_DIGEST=journey.OPERATIONAL_TAIL_PERMIT_DIGEST):
+            journey.require_operational_verified_data(helper,selected)
+            for key,value in (('max_native_height',5120),('monitor_max_height',5119),
+                              ('immediate_parent_permit_sha256',journey.OPERATIONAL_BASE_PERMIT_SHA)):
+                with self.subTest(key=key),self.assertRaises(RuntimeError):
+                    journey.require_operational_verified_data(dict(helper,**{key:value}),selected)
+
+    def test_completed_claim_pins_import_only_original_onward_approval_and_refuse_claim_phase(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory)
+            def save(name,value):
+                path=root/name;path.parent.mkdir(parents=True,exist_ok=True)
+                path.write_bytes(value if isinstance(value,bytes) else journey.base.encoded(value))
+                return dict(path=str(path),sha256_hex=journey.sha(path))
+            tx='11'*32;candidate='22'*32;proof='33'*32
+            save(journey.PROTECTED_HANDOVER_TIME_STARTUP_SELECTION,dict(context=dict(candidate_identity=dict(
+                transaction_id_hex=tx,candidate_sha256=candidate,proof_sha256=proof))))
+            pins=dict(monitor=save('monitor-completion.json',dict(status='PASS',same_original_continue=True,
+                operational_original_continue=True,no_new_proof_recovery=True,initial_monitor_admission_repeated=False,
+                controller_injected_preimage=False,original_command_id=journey.C1_COMMAND,transaction_id_hex=tx)),
+                financial=save('results/native-claim-financial.json',dict(command_id=journey.C1_COMMAND,
+                    native_command=journey.C1_NATIVE_COMMAND,trade_id=journey.C1_TRADE,branch=2,fee=1,
+                    transaction=tx,candidate_sha256=candidate,proof_sha256=proof)),
+                query=save('s08-operational-extension-query-r11.json',dict(transaction_id_hex=tx,
+                    native_command_hex=journey.C1_NATIVE_COMMAND,original_command_id=journey.C1_COMMAND)),
+                used=save('restored/bob/swap-s08-operational-extension.used',journey.OPERATIONAL_BASE_PIN_SHA.encode()))
+            approval=dict(command='44'*16,local_request_id='55'*16,request_sha256='66'*32)
+            pins['onward_approval']=save('core/service-view/root/requests/native-onward-approval.json',approval)
+            pins['onward_approval']['path']=str(root/'requests/native-onward-approval.json')
+            save('tail-time-owner.json',dict(completion_stage='PAYOUT_ONWARD_ONLY',completed_claim=pins))
+            save('requests/native-onward.json',dict(label='native-onward'))
+            with mock.patch.multiple(journey,ROOT=root,OPERATIONAL_TAIL_ONLY=True,
+                 OPERATIONAL_TIME_OWNER='tail-time-owner.json',OPERATIONAL_RUN_ORDINAL=9):
+                before=(root/'restored/bob/swap-s08-operational-extension.used').read_bytes()
+                journey.completed_operational_claim(import_approval=True)
+                self.assertEqual(journey.read(root/'requests/native-onward-approval.json'),approval)
+                self.assertEqual((root/'restored/bob/swap-s08-operational-extension.used').read_bytes(),before)
+                env={**journey.operational_environment(),'CEC_SWAPS_S08_PHASE':'operational-extension-continue'}
+                with mock.patch.object(journey,'operational_selection',return_value={}):
+                    with self.assertRaisesRegex(RuntimeError,'EXPLICIT_ONLY_CURRENT_ENV'):
+                        journey.require_operational_env(env)
+                # A request without its original approval may not mint a Quote.
+                del pins['onward_approval'];(root/'requests/native-onward-approval.json').unlink()
+                (root/'core/service-view/root/requests/native-onward-approval.json').unlink()
+                save('tail-time-owner.json',dict(completion_stage='PAYOUT_ONWARD_ONLY',completed_claim=pins))
+                with self.assertRaisesRegex(RuntimeError,'REQUEST_WITHOUT_APPROVAL_QUERY_REQUIRED'):
+                    journey.completed_operational_claim()
+
+    def test_tail_capture_uses_only_new_slot_parent_and_observation_needs_none(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory);request=root/'request.json';request.write_bytes(journey.base.encoded(dict(label='native-onward',owner=1)))
+            folder=root/'new-capture';folder.mkdir();(folder/'stdout').write_bytes(b'1 passed; 0 failed; 0 ignored SWAPS_S08_PHASE_PASS')
+            clock=journey.time.monotonic_ns();deadline=clock+60*10**9;parent=clock+30*10**9
+            capture=mock.Mock(deadline_ns=deadline);capture.call.return_value=folder
+            capture.retained_native_ready_parent.return_value=parent
+            roles=dict(wallet_test=dict(path='/unused/component'))
+            with mock.patch.multiple(journey,ROOT=root,OPERATIONAL_TAIL_ONLY=True,OPERATIONAL_RUN_ORDINAL=9),\
+                    mock.patch.object(journey,'operational_selected',return_value=False):
+                journey.phase(capture,roles,'transfer',native_ready=lambda:None,completed_without_ready=True,
+                    CEC_SWAPS_S08_REQUEST=str(request))
+                capture.retained_native_ready_parent.assert_called_once_with('s08-transfer-native-onward-tail-r12')
+                self.assertEqual(capture.call.call_args.args[0],'s08-transfer-native-onward-tail-r12')
+                self.assertEqual(capture.call.call_args.kwargs['native_ready_deadline_ns'],parent)
+                self.assertTrue(capture.call.call_args.kwargs['completed_without_ready'])
+                capture.reset_mock();capture.call.return_value=folder
+                journey.phase(capture,roles,'command',CEC_SWAPS_S08_REQUEST=str(request))
+                capture.retained_native_ready_parent.assert_not_called()
+                self.assertEqual(capture.call.call_args.args[0],'s08-command-native-onward-tail-r12')
+                self.assertIsNone(capture.call.call_args.kwargs['native_ready_deadline_ns'])
+                self.assertEqual(journey.read(request),dict(label='native-onward',owner=1))
+
+    def test_tail_saved_approval_allows_completed_without_ready_only_for_exact_transfer(self):
+        class Captured(Exception):pass
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory);(root/'requests').mkdir();calls=[]
+            def step(*args,**kwargs):calls.append((args,kwargs));raise Captured()
+            runner=type('Tail',(),dict(step=staticmethod(step)))()
+            with mock.patch.multiple(journey,ROOT=root,OPERATIONAL_TAIL_ONLY=True):
+                for saved in (False,True):
+                    if saved:(root/'requests/native-onward-approval.json').write_bytes(b'{}')
+                    with self.assertRaises(Captured):journey.Journey.transfer(runner,'ab'*32)
+                    self.assertEqual(calls[-1][0],('transfer',))
+                    self.assertEqual(calls[-1][1]['completed_without_ready'],saved)
+                    self.assertTrue(calls[-1][1]['release'])
+                request=journey.read(root/'requests/native-onward.json')
+                self.assertEqual((request['label'],request['amount'],request['fee']),('native-onward',39,1))
+
+    def test_partial_payout_completes_only_original_cut_audit_without_claim_step(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory);name='s08-native-payout-reopened-owner-1-snapshot.json'
+            row=dict(height=4510,state_hash='a'*64,notes=[])
+            (root/name).write_bytes(journey.base.encoded(row));original=(root/name).read_bytes();calls=[]
+            def step(phase,target,**env):
+                self.assertEqual((phase,target),('snapshot',4510));calls.append((phase,target,env))
+                self.assertEqual(env,dict(CEC_SWAPS_S08_OWNER='1',CEC_SWAPS_S08_LABEL='native-payout'))
+                (root/'results').mkdir(exist_ok=True)
+                (root/'results/state-native-payout-1.json').write_bytes(journey.base.encoded(dict(
+                    height=4510,disk_reopened=True,trade_closure_audited=True,native_context=dict(network='original'))))
+            runner=type('Tail',(),{})();runner.step=step
+            runner.height=lambda:self.fail('partial observation chose a newer cut')
+            with mock.patch.multiple(journey,ROOT=root,OPERATIONAL_TAIL_ONLY=True):
+                rows=journey.Journey.snapshot(runner,'native-payout',(1,))
+                self.assertEqual(rows,[row]);self.assertEqual(len(calls),1)
+                self.assertEqual((root/name).read_bytes(),original)
+                with self.assertRaisesRegex(RuntimeError,'SELECTED_CUT'):
+                    journey.Journey.snapshot(runner,'native-payout',(1,),height=4511)
 
 
 if __name__ == '__main__':

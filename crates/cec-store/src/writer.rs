@@ -1013,7 +1013,11 @@ impl State {
                     || self.local.completed_handovers() > extension.max_handovers()
                     || self.operational_clock.as_ref().is_none_or(|old| {
                         hex::encode(old.clock_sha256())
-                            != cec_core::pndr_swaps_s08_extension::RUN5_PREDECESSOR_CLOCK_SHA256
+                            != if extension.is_tail_successor() {
+                                cec_core::pndr_swaps_s08_extension::TAIL_PREDECESSOR_CLOCK_SHA256
+                            } else {
+                                cec_core::pndr_swaps_s08_extension::RUN5_PREDECESSOR_CLOCK_SHA256
+                            }
                     })
             } else {
                 self.local.completed_handovers()
@@ -1139,7 +1143,9 @@ impl State {
                     .ok_or(StoreError::Limit)?;
                 records.push(Record::new(
                     "meta",
-                    if extension.is_successor() {
+                    if extension.is_tail_successor() {
+                        b"swaps-s08-operational-extension-tail".as_slice()
+                    } else if extension.is_successor() {
                         b"swaps-s08-operational-extension-run5".as_slice()
                     } else {
                         b"swaps-s08-operational-extension".as_slice()
@@ -1148,7 +1154,9 @@ impl State {
                 ));
                 records.push(Record::new(
                     "meta",
-                    if extension.is_successor() {
+                    if extension.is_tail_successor() {
+                        b"swaps-s08-operational-reservation-tail".as_slice()
+                    } else if extension.is_successor() {
                         b"swaps-s08-operational-reservation-run5".as_slice()
                     } else {
                         b"swaps-s08-operational-reservation".as_slice()

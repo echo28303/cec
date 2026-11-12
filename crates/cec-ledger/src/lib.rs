@@ -1156,7 +1156,7 @@ impl Ledger {
             || self
                 .operational_extension
                 .as_ref()
-                .is_some_and(|old| old != &extension && !extension.is_successor_of(old))
+                .is_some_and(|old| !extension.permits_history(old))
         {
             return Err(LedgerError::PublicStateCorrupt);
         }

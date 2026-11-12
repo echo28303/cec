@@ -566,12 +566,11 @@ where
             .extension
             .verify_clock_binding(&selected.clock, selected.selection_digest)
             .map_err(error::core)?;
-        if clock.effect_lease().is_some()
-            && (!selected.extension.is_successor()
-                || clock
-                    .effect_lease()
-                    .is_some_and(|lease| lease.run_ordinal >= 6))
-        {
+        // A new height permit must append its guarded activation even in a
+        // later finite slot. Only the same already-installed permit can renew
+        // a lease; the writer authenticates both ancestry and the exact anchor.
+        let installed = writer.operational_extension().map_err(error::store)?;
+        if clock.effect_lease().is_some() && installed.as_ref() == Some(&selected.extension) {
             writer
                 .renew_operational_effect_lease(
                     &selected.extension,

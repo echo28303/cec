@@ -12,7 +12,6 @@ use cec_core::pndr_swaps_s08_extension::{
 
 pub(super) const PIN: &str = "swap-s08-operational-extension.json";
 const PERMIT: &str = "s08-operational-extension-permit.json";
-const SUCCESSOR_PERMIT: &str = "s08-operational-extension-run5-permit.json";
 const SELECTION: &str = "s08-operational-extension-selection-r4.json";
 const CLOCK: &str = "s08-operational-extension-started-r4.json";
 const QUERY: &str = "s08-operational-extension-query.json";
@@ -117,14 +116,7 @@ pub(crate) fn load_selected_operational_runtime() -> Result<Option<SelectedOpera
     let paths = OperationalExecutionPaths::selected().map_err(|_| WalletError::RecoveryGuarded)?;
     require(paths.ordinal == 1 || (5..=10).contains(&paths.ordinal))?;
     for (name, file) in [
-        (
-            names[0].0,
-            if paths.ordinal >= 5 {
-                SUCCESSOR_PERMIT.to_owned()
-            } else {
-                PERMIT.to_owned()
-            },
-        ),
+        (names[0].0, paths.permit_file().to_owned()),
         (names[1].0, paths.selection.clone()),
         (names[2].0, paths.clock.clone()),
     ] {
@@ -140,11 +132,7 @@ fn load_operational_runtime_files(
     let paths = OperationalExecutionPaths::from_selection(&root.join(selection_file))
         .map_err(|_| WalletError::RecoveryGuarded)?;
     require(clock_file == paths.clock)?;
-    let (permit_pin, raw) = private_pin(root.join(if paths.ordinal >= 5 {
-        SUCCESSOR_PERMIT
-    } else {
-        PERMIT
-    }))?;
+    let (permit_pin, raw) = private_pin(root.join(paths.permit_file()))?;
     let permit =
         VerifiedOperationalExtension::verify(&raw).map_err(|_| WalletError::RecoveryGuarded)?;
     let (selection_pin, raw) = private_pin(root.join(selection_file))?;
@@ -401,6 +389,9 @@ impl OperationalS08 {
         // Observation is controller DATA, never permission. The separately
         // typed grant is matched to the actual current row at every live edge.
         let active = load_selected_operational_runtime()?.ok_or(WalletError::RecoveryGuarded)?;
+        // The tail successor carries history/publication and exact onward
+        // authority only. It cannot mint another completed-Claim lease.
+        require(!active.permit.is_tail_successor())?;
         if let Some(lease) = &self.lease {
             require(
                 lease.schema == "cec-swaps-s08-operational-effect-lease-pin-v1"

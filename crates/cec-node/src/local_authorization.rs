@@ -355,7 +355,9 @@ pub(crate) fn attach_selected_extension(
         return Ok(genesis);
     }
     let root = extension_root(config)?;
-    let path = root.join("s08-operational-extension-run5-permit.json");
+    let paths = cec_core::pndr_swaps_s08_extension::OperationalExecutionPaths::selected()
+        .map_err(|_| Code::WrongNetwork)?;
+    let path = root.join(paths.permit_file());
     selected_path(S08_EXTENSION_ENV, &path)?;
     let raw = super::runtime::private(&path, 131072)?;
     let extension = cec_core::pndr_swaps_s08_extension::VerifiedOperationalExtension::verify(&raw)
@@ -417,7 +419,7 @@ pub(crate) fn operational_launch(
     if selected.schema != "cec-swaps-s08-operational-extension-selection-v1"
         || selected.root != root
         || selected.owner_decision_sha256 != S08_EXTENSION_DECISION
-        || selected.permit.path != root.join("s08-operational-extension-run5-permit.json")
+        || selected.permit.path != root.join(paths.permit_file())
         || selected.source_head.len() != 40
         || !selected
             .source_head

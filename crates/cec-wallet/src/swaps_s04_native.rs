@@ -756,8 +756,9 @@ impl Run {
             .root
             .join("requests")
             .join(format!("{name}-approval.json"));
+        let approval_preexisting = approval.exists();
         if let Some(required) = required {
-            if !approval.exists() {
+            if !approval_preexisting {
                 // Ensure any valid selection MUST include the original payout,
                 // before authorizing an ordinary command. Other CEC fee notes
                 // remain separate when the original payout is a native token.
@@ -815,7 +816,9 @@ impl Run {
             let retained = if approval.exists() {
                 let saved: Value = ck(serde_json::from_slice(&read(&approval, 16384)?), "S04_TRANSFER_APPROVAL")?;
                 let retained = ck(client.load(saved["local_request_id"].as_str().ok_or("S04_TRANSFER_RETAINED")?), "S04_TRANSFER_LOAD")?;
-                need(saved["request_sha256"].as_str() == Some(retained.request_sha256_hex()), "S04_TRANSFER_ORIGINAL_APPROVAL")?;
+                need(saved["command"].as_str() == retained.command_id()
+                    && saved["request_sha256"].as_str() == Some(retained.request_sha256_hex()),
+                    "S04_TRANSFER_ORIGINAL_APPROVAL")?;
                 retained
             } else {
                 let request = Command::Quote {legs:legs.clone(), fee, memo:"Exact original native swap payout".into(), request_id:None};
@@ -828,7 +831,53 @@ impl Run {
                 retained
             };
             let receipt = ck(client.receipt_file(&retained), "S04_TRANSFER_RECEIPT")?;
-            let reply = if receipt.exists() {client.continue_original_contact_payment(&retained)} else {client.deliver_once(&retained)};
+            // Reopening never grants permission to repeat Confirm or create a
+            // replacement quote. Observe this retained command before Continue.
+            if approval_preexisting && !receipt.exists() {
+                // Observe if possible, but missing attempt evidence never
+                // authorizes Confirm, a new quote, or another proof.
+                let _ = client.query_original(&retained);
+                return Err("S04_TRANSFER_ORIGINAL_RECEIPT_MISSING_UNKNOWN".into());
+            }
+            let reply = if receipt.exists() {
+                // Read existing client DATA only. Continue below never
+                // redelivers Confirm or reconstructs its quote. The ordinary
+                // backend, with recovery=None, owns the fresh dispatch/outbox
+                // guard and refuses marked work whose proof output is absent.
+                let original = ck(client.validate_original_contact_attempt(&retained),
+                    "S04_TRANSFER_ORIGINAL_ATTEMPT")?;
+                need(matches!(&original, Command::Confirm { command_id, quote }
+                    if Some(command_id.as_str()) == retained.command_id()
+                        && quote.payments() == legs && quote.fee == fee),
+                    "S04_TRANSFER_ORIGINAL_TERMS")?;
+                let observed = loop {
+                    need(!actor.is_finished() && Instant::now()<deadline,"S04_TRANSFER_QUERY_PARENT")?;
+                    let response=ck(client.query_original(&retained),"S04_TRANSFER_QUERY_BEFORE_CONTINUE")?;
+                    if matches!(response.status,ResponseStatus::Refused|ResponseStatus::Stopped) {
+                        return Err("S04_TRANSFER_ORIGINAL_REFUSED".into());
+                    }
+                    if matches!(response.status,ResponseStatus::Accepted|ResponseStatus::Observed) {
+                        if let Some(Response::Operation{operation})=&response.contact_payment {
+                            need(operation.command_id.as_deref()==retained.command_id()
+                                && operation.legs==legs && operation.fee==Some(fee)
+                                && operation.freshness!=api::Freshness::Guarded,
+                                "S04_TRANSFER_QUERY_EXACT_CURRENT_ORIGINAL")?;
+                            break response;
+                        }
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                };
+                let already_checkpointed = if let Some(Response::Operation{operation})=&observed.contact_payment {
+                    if let Some(tx)=&operation.transaction_id_hex {
+                        let address=ck(self.manifest["validators"][sender]["api_address"].as_str().ok_or("S04_TRANSFER_API")?.parse(),"S04_TRANSFER_API")?;
+                        match cec_api::http::post_blocking(address,&cec_api::Request::GetPaymentStatus{tx_id_hex:tx.clone()},65536,Duration::from_secs(3)).map(|reply|reply.into_result()) {
+                            Ok(Ok(row))=>payment_checkpointed(tx,&row)?,
+                            _=>false,
+                        }
+                    } else {false}
+                } else {false};
+                if already_checkpointed {Ok(observed)} else {client.continue_original_contact_payment(&retained)}
+            } else {client.deliver_once(&retained)};
             match reply {
                 Ok(reply) => need(!matches!(reply.status, ResponseStatus::Refused | ResponseStatus::Stopped), "S04_TRANSFER_ADMISSION")?,
                 Err(ClientError::UnknownQueryOriginal | ClientError::Deferred | ClientError::RuntimeRefused) => (),
@@ -925,7 +974,24 @@ impl Run {
         need(selected < 3 && label(&name), "S04_SNAPSHOT_SCOPE")?;
         let actor_label = format!("{}-{name}-owner-{selected}", self.swaps_slice());
         let snapshot_label = format!("{}-{name}-reopened-owner-{selected}", self.swaps_slice());
-        let mut state = if self.s05_journey()
+        let retained_path = self.root.join(format!("{snapshot_label}-snapshot.json"));
+        let mut state = if self.swaps_s08_journey() && retained_path.exists() {
+            let retained: Value = ck(
+                serde_json::from_slice(&read(&retained_path, 1 << 20)?),
+                "S08_PARTIAL_SNAPSHOT_DATA",
+            )?;
+            let state = self.published(selected, &self.config(selected, target, false)?)?;
+            need(
+                retained["height"] == target
+                    && retained["owner"] == NAMES[selected]
+                    && state.view.height() == target
+                    && retained["state_hash"] == hex::encode(state.view.state_hash())
+                    && retained["tree_root"] == hex::encode(state.view.root())
+                    && retained["tree_size"] == state.view.tree_size(),
+                "S08_PARTIAL_SNAPSHOT_EXACT_AUTHENTICATED_CUT",
+            )?;
+            state
+        } else if self.s05_journey()
             || self.swaps_s06_journey()
             || self.swaps_s08_journey()
             || self.swaps_s07_journey()

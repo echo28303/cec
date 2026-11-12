@@ -322,10 +322,7 @@ fn check_operational_effect_clock(
     )
     .map_err(|_| Error::Guarded)?;
     clock.check_live(extension).map_err(|_| Error::Guarded)?;
-    let permit = read_operational_effect_file(
-        &root.join("s08-operational-extension-run5-permit.json"),
-        16384,
-    )?;
+    let permit = read_operational_effect_file(&root.join(extension.permit_filename()), 16384)?;
     let selection = read_operational_effect_file(&root.join(&paths.selection), 1 << 20)?;
     let selected_clock = read_operational_effect_file(&root.join(&paths.clock), 16384)?;
     if permit != extension.canonical_bytes()

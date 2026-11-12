@@ -593,3 +593,25 @@ may remove only that fixed, privately owned, unchanged socket inode. Live or
 uncertain endpoints and owner/wallet sockets remain untouched. A clean probe
 connection that sends no command or descriptor does not stop the live supervisor.
 This handles a retained control socket after interrupted supervisor cleanup.
+
+After the original S08 Claim and its exact payout audit complete, use the explicit
+`prepare-operational-tail` / `resume-operational-tail` entrypoints with the next
+remaining finite run ordinal. Pin and reuse the completed Claim, payout snapshot,
+and original onward approval; query that same onward command before ordinary
+Continue. A dispatch marker without a retained outbox still refuses. This path
+does not issue another Claim, replace the onward request, or repeat completed
+snapshot imports. New capture labels bind the prospective slot's deadline while
+preserving the old captures and financial command. Incomplete snapshots retain
+their original authenticated cut. Once all financial observations are complete,
+only the missing final signed replay runs.
+
+The fixed tail height successor retains the Run5 permit and the installed Run8
+clock as predecessors, with native/monitor limits 6144/6143 and the same 14
+handover ceiling. Its expected activation checkpoint is H4961; historical state
+bytes through that height retain their earlier permit. Stopped database point
+reads are only preflight hints. The normal single writer reopen must authenticate
+the checkpoint and reject staged or pending transitions before activation; the
+existing Comet handshake then reconciles its retained H4962. No signing journal
+scan is added to stopped inventory. The remaining forecast excludes the completed
+Claim/payout and retains 3000 seconds for onward/intakes, 600 for final accounting
+and replay, plus the separate startup and cleanup reserves.

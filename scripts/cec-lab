@@ -1439,7 +1439,9 @@ class Run:
                     "S08_EXTENSION_PIN_CHANGED")
             return target
         permit = pin(value["permit"], 131072)
-        require(permit == root / "s08-operational-extension-run5-permit.json", "S08_EXTENSION_PERMIT_PATH")
+        tail = int(revision[1]) >= 12
+        permit_name = "s08-operational-extension-tail-permit.json" if tail else "s08-operational-extension-run5-permit.json"
+        require(permit == root / permit_name, "S08_EXTENSION_PERMIT_PATH")
         roles_path = pin(value["roles"], 1048576)
         roles = read_json(roles_path, 1048576)
         require(type(roles) is dict and all(roles.get(name) == value[name] for name in ("node", "generator"))
@@ -1469,14 +1471,24 @@ class Run:
         require(verified.get("status") == "VERIFIED_OPERATIONAL_EXTENSION_DATA"
                 and verified.get("permit_file_sha256") == value["permit"]["sha256_hex"]
                 and verified.get("native_directory") == str(self.path)
-                and verified.get("max_handovers") == 14 and verified.get("max_native_height") == 5120
-                and verified.get("monitor_max_height") == 5119
-                and verified.get("anchor_height") == 4081
+                and verified.get("max_handovers") == 14
+                and verified.get("max_native_height") == (6144 if tail else 5120)
+                and verified.get("monitor_max_height") == (6143 if tail else 5119)
+                and verified.get("anchor_height") == (4961 if tail else 4081)
                 and verified.get("base_permit_sha256") == "2a8a92617a63b14e6e2a06c49b244b5a650ade21f7a624d751b2ec46058e3138"
                 and verified.get("base_permit_digest_hex") == "4357a8f705d7330ea7a85ceaa8966cd91d0db139ed829b1d4800347248e5735a"
                 and verified.get("clock_started") is False and verified.get("writer_opened") is False
                 and verified.get("financial_authority") is False,
                 "S08_EXTENSION_CHECKED_BOUNDS")
+        if tail:
+            require(verified.get("permit_file_sha256") == "01f571735b046257e179575cfa1ab06a5b53cd24337de215d83330484141e235"
+                    and verified.get("permit_digest_hex") == "42d630d11559f95864de8d391d0f1f8ac0199c0d442253853d5d87b3211b7a12"
+                    and verified.get("anchor_block_hash_hex") == "77fa1c93d051b6e65b9aae9f847fc89148b4c977b4876198659df0d92c5f4b01"
+                    and verified.get("anchor_header_app_hash_hex") == "71027320cf686bb80a682b1ab4278e9e0f03f273130c7ace87e01331a9c3c9f4"
+                    and verified.get("anchor_state_hash_hex") == "bfcfeb75b854f749bbf211a7d1677df41a6a700abc23cafd248a3710af4fa3c6"
+                    and verified.get("immediate_parent_permit_sha256") == "e7d87834de4a1b612c3c61f4ffec08373f56f780919fde07c1fdf23ca3ac5041"
+                    and verified.get("immediate_parent_permit_digest_hex") == "0db5cbef3bcc0e5d59dfed2985b00a0f9c239d6bfb88f467b5b3c9fe72af1b50",
+                    "S08_EXTENSION_CHECKED_TAIL_SUCCESSOR")
         self._s08_operational_selection = dict(path=path, sha256=expected_sha256,
                                                value=value, effective=effective, images=images, verified=verified)
         return json.loads(encoded(verified))
@@ -1487,7 +1499,7 @@ class Run:
             return {}
         root = self.path.parent
         require(digest(selected["path"]) == selected["sha256"], "S08_EXTENSION_SELECTION_CHANGED")
-        return {"CEC_SWAPS_S08_OPERATIONAL_EXTENSION": str(root / "s08-operational-extension-run5-permit.json"),
+        return {"CEC_SWAPS_S08_OPERATIONAL_EXTENSION": selected["value"]["permit"]["path"],
                 "CEC_SWAPS_S08_OPERATIONAL_EXTENSION_SELECTION": str(selected["path"]),
                 "CEC_SWAPS_S08_OPERATIONAL_EXTENSION_CLOCK": str(selected["path"].with_name(selected["path"].name.replace("-selection-", "-started-")))}
 
