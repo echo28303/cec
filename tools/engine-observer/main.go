@@ -47,7 +47,7 @@ const s08OperationalEntrySchema = "cec-network-dpos-s08-operational-entry-local-
 const b03AuthorityContinuitySchema = "cec-network-dpos-b03-authority-continuity-local-v1"
 
 // Filled from the matching implemented staking profile before build selection.
-const b03AuthorityContinuityProfile = "d5c81baca442ab3c7482c81aa3393f4da24a01f81c504180f5341944dccb1207"
+const b03AuthorityContinuityProfile = "144da3014a12d00bd66aca7c57909c9ec0a857a398de04a856da060e2997ff55"
 const b03MaxActiveNative = 32
 const b03MaxNativeKeys = 192 // 128 candidates plus 64 accepted control records
 const b01NativeLifecycleSchema = "cec-network-dpos-b01-native-lifecycle-local-v1"

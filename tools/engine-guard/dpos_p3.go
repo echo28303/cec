@@ -45,7 +45,7 @@ const dposP6Profile = "842cdcaa196b43e8866dd0b2db1cb65c3021d8105d04d1bb2b452f27c
 const dposP5Profile = "8dd8e7bab4efbf02638f72ee1399fc659e89da2c8cb8c602c6bb49b81d0f3eae"
 
 const continuityDescriptorSchema = "cec-network-dpos-b03-authority-continuity-local-v1"
-const continuityProfile = "d5c81baca442ab3c7482c81aa3393f4da24a01f81c504180f5341944dccb1207"
+const continuityProfile = "144da3014a12d00bd66aca7c57909c9ec0a857a398de04a856da060e2997ff55"
 const continuityGenesisPopSchema = "cec-dpos-b03-authority-continuity-genesis-pop-v1"
 const lifecycleDescriptorSchema = "cec-network-dpos-b01-native-lifecycle-local-v1"
 const lifecycleProfile = "91694d0e6b5a4fc1a0d616b36b705376fab7c1b0538ea5a33573bb4af9511a31"

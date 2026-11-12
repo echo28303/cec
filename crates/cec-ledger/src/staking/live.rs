@@ -354,7 +354,8 @@ impl State {
                 continue;
             }
             if receipt.accepted_height < self.config.initial_height
-                || !self.blocks.contains_key(&receipt.accepted_height)
+                || (!self.blocks.contains_key(&receipt.accepted_height)
+                    && !(self.in_progress.is_some() && receipt.accepted_height == self.height))
                 || !positions.insert((receipt.accepted_height, receipt.accepted_operation))
             {
                 return Err(Reject::Context);
@@ -392,7 +393,8 @@ impl State {
         if self.controls.values().any(|r| {
             r.accepted_height > self.height
                 || r.accepted_height < self.config.initial_height
-                || !self.blocks.contains_key(&r.accepted_height)
+                || (!self.blocks.contains_key(&r.accepted_height)
+                    && !(self.in_progress.is_some() && r.accepted_height == self.height))
         }) {
             return Err(Reject::State);
         }

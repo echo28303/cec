@@ -416,6 +416,30 @@ fn cert(writers: &[DurableWriter], bytes: &[u8]) -> Vec<u8> {
 }
 fn phase(root: &Path, helper: &Path, name: &str) {
     let g = load(root, helper);
+    if name == "diagnose-refusal" {
+        let ledger = g.ledger();
+        let entry = fs::read(root.join("register.entry")).unwrap();
+        let block = cec_ledger::BlockContext {
+            height: 1,
+            engine_hash: None,
+            time: ledger.block_context().time.or_else(|| g.initial_time()),
+        };
+        let crypto = NativeCrypto::new();
+        let single = ledger
+            .validate_checkpoint_entry_with_context(&crypto, block, &entry)
+            .map(|_| ());
+        let batch = ledger.validate_operational_native_controls(&crypto, block, &[entry]);
+        save(
+            root.join("refusal-diagnosis.json"),
+            &json!({
+                "scope":"stopped original exact CheckTx input; no service/writer/signing/proof",
+                "genesis_height":ledger.height(), "single":format!("{:?}",single),
+                "ordered_proposal":format!("{:?}",batch),
+                "seconds":block.time.map(|t|t.seconds),
+            }),
+        );
+        return;
+    }
     if name == "preflight" || name == "preflight-resume" {
         assert!(
             !root.join("native-deadline.json").exists(),
@@ -470,6 +494,19 @@ fn phase(root: &Path, helper: &Path, name: &str) {
                 &fs::read(root.join("register.candidate")).unwrap(),
             ),
         );
+        // Exercise the exact initial native CheckTx path before consuming a
+        // service window; a signed receipt alone does not establish proposal admission.
+        g.ledger()
+            .validate_operational_native_controls(
+                &NativeCrypto::new(),
+                cec_ledger::BlockContext {
+                    height: 1,
+                    engine_hash: None,
+                    time: g.ledger().block_context().time.or_else(|| g.initial_time()),
+                },
+                &[fs::read(root.join("register.entry")).unwrap()],
+            )
+            .unwrap();
         save(
             root.join("preflight.json"),
             &json!({"status":"PASS","epoch_blocks":5,"block_interval_ms":12000,"original_reserve_votes":votes.len()}),

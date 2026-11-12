@@ -1,8 +1,8 @@
 # B03 authority and financial-obligation continuity
 
-B03 is in implementation. No native case has started and no B03 closure is
-claimed. The remaining count stays **8 backend + 4 testnet** until every selected
-subdeliverable in the B03 packet has passed.
+**PARTIAL: implementation and focused checks; selected native integration failed.**
+D03 is approved. B03 is not closed; **8 backend + 4 testnet** remain. No second
+campaign or later outcome is authorized by this result.
 
 ## D03 owner decision
 
@@ -118,8 +118,12 @@ B04, S14, qualification, deployment and public activation remain outside scope.
 
 ## Offline verification before the native window
 
-The selected profile is
+The executed native case selected profile
 `d5c81baca442ab3c7482c81aa3393f4da24a01f81c504180f5341944dccb1207`.
+The corrected current capability selects
+`144da3014a12d00bd66aca7c57909c9ec0a857a398de04a856da060e2997ff55`.
+Original executed binaries and bindings remain retained; no old private store is
+converted or repinned to the corrected capability.
 Focused Rust checks passed for genuine administrator/possession authentication,
 historical mapping, two authorized rotations, permanent pricing and retirement,
 exact weighted quorum, all report/ACK barriers, pending-cut suspension and
@@ -134,3 +138,38 @@ parity, retained-custody return, complete monetary proposal evaluation and nativ
 progress during financial unavailability. Its final source/helper/controller
 review found no remaining material issue in that scope. The reviewer ran no
 builds, proofs or services. Actual native runtime evidence remains separate.
+
+## Selected native result and exact remaining scope
+
+The one fresh instance used source `9ab432b1093fb9d77679beea8a677fb4b507f687`
+and immutable build
+`c926c7d9b8243230f16e174ad8f5e391805dd9c3cf7891884af2f41ac048340e`.
+Offline setup produced genuine genesis ownership, the original fee7 candidate,
+its four guarded reservation votes/certificate, registration/enrollment/rotation
+objects and the self-bond proof. An initial offline financial-kind refusal was
+corrected using the same identities, root, proofs and exact reservation; the
+original failed preparation and its executable remain retained.
+
+The sole live window stopped after 14.32 seconds when the first registration
+submission returned CheckTx code1. All four application projections remained at
+height0. All eight owned application/engine groups were reaped without force;
+engine shutdown returned a nonzero native-sync error, so this is **not** a passing
+orderly-lifecycle result. The marker remains consumed. No second launch, identity,
+root, proof replacement or repeated completed financial action followed.
+
+A separately bounded stopped diagnostic reproduced the exact retained input:
+individual entry validation succeeded, while the ordered hypothetical fold
+returned `Staking(State)`. Chronological registry validation incorrectly required
+an already-committed native block for the proposed current control. The correction
+allows only the current incomplete fold's own receipt, without creating a native
+block. Durable encoding still refuses that preview. Focused regression checks
+exercise this boundary; the corrected native path has not been rerun.
+
+Actual non-genesis native voting, first E/E+1 authentication, native consensus-key
+handoff/exclusion, genuine membership handover, pending-install/ACK reopen and
+once-only final financial completion/accounting remain **NOT_RUN** after that
+refusal. Component signed-fact/codec/capacity checks do not replace those results.
+The original candidate and registration financial duties remain retained; no
+payment completion, cancellation, refund or input release is inferred. Original
+B02/F1 state and evidence were never opened or changed. Both mains and concurrent
+work remain outside publication scope.

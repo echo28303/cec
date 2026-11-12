@@ -280,6 +280,15 @@ Todd's separate D02 approval is implemented/tested; current remaining work is
 **8 backend + 4 additional testnet**. Original H10/Stage11 remains unchanged;
 fifth-member financial activation stays B03. Historical A01/B02 records remain intact.
 
+2026-11-12 B03 progress: [PARTIAL — approved D03, implemented continuity, native admission refusal](dpos-b03-authority-continuity.md).
+Todd separately approved unsupported original-admin-root replacement. Focused
+checks and one bounded review/corrections passed at their reported scopes. The
+sole fresh native case refused its first registration; all owned groups were
+reaped and the exact input diagnosed offline. The proposal-preview correction
+has no fresh native acceptance. Original B02/F1 evidence and coverage remain
+unchanged; **8 backend + 4 additional testnet** remain. No B03 closure or later
+outcome, S14, qualification, deployment or public activation follows.
+
 These are outcomes including implementation, focused checks, documentation and
 scoped publication. Interface owners are code/workstream boundaries; **accountable
 engineers are unassigned**. A01 does not appoint an engineer, spend a campaign

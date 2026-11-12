@@ -15,7 +15,7 @@
     "bin_go_sha256": "30969f97169d7f43fe6a085873d75613adc21e30818a8c61d95bd27275df4624"
   },
   "sources_sha256": {
-    "tools/engine-observer/main.go": "7aa67894085a83b78344a34e3aaf8c3d2be7db3914f79b59209a57540e7e8a83",
+    "tools/engine-observer/main.go": "4c51c710119a45a35b8f4ba51864674ab315c0d48f0549128bfb8cb1d6442788",
     "tools/engine-observer/main_test.go": "c7129bdec246d58faf3cb39bac0837912af417a0fda984fcdbe9aa7792670114",
     "tools/engine-observer/llwr_suffix_test.go": "85276ac87ccb538c5e602b2e108fd9125a2cb9ff96691c3803b039fcb3d2258b",
     "tools/engine-observer/llwr_history_fixture_test.go": "e88f2a1937afb42a98b95d728d45bb12c8b47651c0ea4f33b41cd96a7d220c56",
@@ -30,7 +30,7 @@
     "tools/engine-observer/s08_operational_entry_test.go": "351f6762140cf45e2f2244cc1f41b53263a55e8c945ec0e4aefa41d2416d2ff1",
     "tools/engine-observer/b03_authority_continuity_test.go": "3d8311d1fe4b20f92395aabbf609a68e527bccf9cb23e0a8a548d65d98a40a5b"
   },
-  "binary_sha256": "83e6b0af504ed8fbde5a6f7dba1e9ed252cef95dfc7bb44e1b7cc5fb65aa5dd8",
+  "binary_sha256": "198acad0e0b1b7199603fc62bd160227e6f762944022b7c722127c2397dfdf98",
   "build_flags": [
     "-p",
     "2",

@@ -41,7 +41,7 @@
     "sync_native.go": "b490f7050b6b898356fcb4968dccff2a346031c8758913ca9c242e08d5e73727",
     "native_storage.go": "9584a8106117b665259dd2f84d240604ceb88c897f6e63e47c9d65bddaeec82c",
     "native_storage_protocol.go": "25984e6695041d97e502511e2d84f04fc8b14569bb79b127b16182751f51e29a",
-    "dpos_p3.go": "65edb2d61a386b55acb9da6df1bf22ecca585d872c2796d0a07ea36747a6fa32",
+    "dpos_p3.go": "c09bedcbdb13c592c713caf3c680a89cb8e03547a587b455a34131b853ada6db",
     "terminal.go": "dfea7f2377b06f446338babe8bc0d007b067e62e343e7816d58faeea90af0c7c",
     "operational_entry.go": "bbba131f4e30e3652525f867e773e0c3f0378b5668ed1d2d0f093e681b30bb77",
     "lifecycle_entry.go": "bb45a9f48fcba61a8515429e834a11edceee9385695987545206f7fb49497d10",
@@ -64,8 +64,8 @@
     "authority_continuity_test.go": "2aa4033e877fce8d0d8b9f2dbeec87b95f7f72defc82f0ac436eac633538f7a3"
   },
   "test_dependency_sha256": {},
-  "binary_sha256": "f36746c7134fdb362a07b3fa2e898c701f4324ef5cb27f35a4d04c3a693d9baf",
-  "test_binary_sha256": "1c0e3ca9b61f2d3082dd5abf0c2ffaa530cf8dfc81da7b9ab3015e455e0c4dd6",
+  "binary_sha256": "081bf01e7c279c5b9c2f64663afc19b472aefbd65d2ac7845df8d500c17c020b",
+  "test_binary_sha256": "619b4bd4f6e9021a0a7f0db21d4d4357337d189a3229dfe86aa7c9b34a0131a9",
   "capability": "cec-dpos-b03-authority-continuity-v1",
   "build_flags": [
     "-p",

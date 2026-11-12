@@ -380,3 +380,18 @@ fn b03_registration_financial_enrollment_append_only_historical_slots() {
     finish(&mut s, &t);
     assert_eq!(s.financial_mapping(&origins, 3).unwrap(), mapping);
 }
+
+#[test]
+fn b03_hypothetical_control_fold_is_not_durable_native_evidence() {
+    let (mut state, _) = origin();
+    let pool = state.current[0].pool;
+    state.begin_commission_proposal(1).unwrap();
+    let request = control(&state, pool, 1, ControlAction::Pause, None);
+    accept(&mut state, &request);
+    assert!(state.candidate(pool).unwrap().paused);
+    assert!(!state.blocks.contains_key(&1));
+    assert!(
+        state.encode().is_err(),
+        "a proposal preview must never serialize as native state"
+    );
+}
