@@ -28,12 +28,17 @@ import (
 
 const b03F1NativeRoot = "/media/echo/WD4TB1/privacy_coin/cec_subagents/nam-dpos-main-integration-source/.local/dpos-b03-f1/native-01"
 const b03F2NativeRoot = "/media/echo/WD4TB1/privacy_coin/cec_subagents/nam-dpos-main-integration-source/.local/dpos-b03-f2/native-01"
+const b05CaptureNativeRoot = "/media/echo/WD4TB1/privacy_coin/cec_subagents/nam-dpos-main-integration-source/.local/dpos-b05/native-01"
 const b03F1Height = int64(128)
 
 func b03FollowupCaptureSchemas(root string) (string, string) {
 	switch root {
 	case b03F1NativeRoot:
 		return "cec-b03-f1-stopped-public-history-job-v1", "cec-b03-f1-stopped-public-history-capture-v1"
+	case b05OfflineExportRoot:
+		return "cec-b05-offline-export-job-v1", "cec-b05-offline-export-capture-v1"
+	case b05CaptureNativeRoot:
+		return "cec-b05-stopped-public-history-job-v1", "cec-b05-stopped-public-history-capture-v1"
 	case b03F2NativeRoot:
 		return "cec-b03-f2-stopped-public-history-job-v1", "cec-b03-f2-stopped-public-history-capture-v1"
 	default:
@@ -88,6 +93,9 @@ func b03F1CaptureJobShape(j b03F1CaptureJob) error {
 	}
 	seen := map[int]bool{}
 	for _, s := range j.Slots {
+		if (j.Run == b05CaptureNativeRoot || j.Run == b05OfflineExportRoot) && s.Index > 4 {
+			return errors.New("B05_CAPTURE_SLOT_BINDING")
+		}
 		if s.Index < 0 || s.Index > 5 || seen[s.Index] || !lowerHex(s.PublicKey, 32) || !lowerHex(s.NativeConfig, 32) || !lowerHex(s.ExpectedAppHash, 32) || s.ExpectedHeight != j.ExpectedHeight {
 			return errors.New("B03_F1_CAPTURE_SLOT_BINDING")
 		}
@@ -212,7 +220,11 @@ func b03F1Capture(j b03F1CaptureJob) (result *b03F1CaptureResult, err error) {
 			PublicKey string `json:"public_key_hex"`
 		} `json:"nodes"`
 	}
-	if e != nil || json.Unmarshal(networkRaw, &network) != nil || network.RunID != j.RunID || len(network.Nodes) != 6 {
+	nodes := 6
+	if j.Run == b05CaptureNativeRoot || j.Run == b05OfflineExportRoot {
+		nodes = 5
+	}
+	if e != nil || json.Unmarshal(networkRaw, &network) != nil || network.RunID != j.RunID || len(network.Nodes) != nodes {
 		return nil, errors.New("B03_F1_CAPTURE_NETWORK_METADATA")
 	}
 	opened := []*s12CaptureStore{}

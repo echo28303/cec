@@ -3,6 +3,9 @@
 2026-11-11 UTC. Accepted post-S13-P1 cut: source `9f3a6971c6890e8e495aa4d5346de53eb16af6cb`;
 support `5925776d8eb3225c8bb32be779dbf155f3daa57d`, both `codex/dpos`.
 
+Current B05 progress: [partial implementation and retained stopped reconciliation](dpos-b05-evidence-clocks-terminal.md).
+B05 is not closed; **7 backend + 4 testnet** remain.
+
 DPoS has substantial working accounting, real ownership proofs, native financial
 and recovery journeys, signed offline current-policy integrations, guarded native
 signing/restart, bounded admission and stopped-history tools. **Backend development
@@ -758,3 +761,27 @@ files, B02/B02-F1, mains and original coverage/reports remained intact.
 See [maintained B03 notes](dpos-b03-authority-continuity.md) and
 [FOLLOWUP-05](https://github.com/echo28303/cec-support/blob/codex/dpos/reports/CEC-DPoS/B03/FOLLOWUP-05.md).
 Stop before later backend outcomes, S14, qualification, deployment or activation.
+
+
+## 2026-11-12 — B05 current evidence, clock and terminal integration (partial)
+
+B03 and F1–F5 stay closed and unchanged. D02/D03 and PR01-H are unchanged; D04
+exceptional repair remains OPEN. B05 added current-format signed-offline callback,
+owner and terminal fixtures, a narrowly bound stopped exporter and one-use native
+controller. It reused existing verifier, reducer, writer, owner and guard code.
+No native service started and `.local/dpos-b05/native-use.json` does not exist.
+
+The original late/mature fixture failed before its first application Stage or
+owner operation because its config directory had mode0775 rather than0700. The
+source is corrected, but its ephemeral consensus secrets did not survive cleanup.
+No identity/proof was regenerated and no replacement fixture was started. This
+required pre-native case is BLOCKED. Separate timely/terminal original invocations
+reached real durable effects; their failed collector/reopen paths and stopped
+reconciliations are reported separately, without repeated financial operations.
+
+See the [maintained B05 note](dpos-b05-evidence-clocks-terminal.md) and support
+[B05 SUMMARY](https://github.com/echo28303/cec-support/blob/codex/dpos/reports/CEC-DPoS/B05/SUMMARY.md)
+for exact checks, retained accounting, failures and limitations. Full same-block
+timely-owner, mature first-late Redeem and native F/F+1 acceptance are incomplete.
+B05 remains **PARTIAL/BLOCKED; 7 backend + 4 additional testnet outcomes remain**.
+No B04/B06/other outcome, S14, qualification, main merge or activation followed.

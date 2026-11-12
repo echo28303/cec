@@ -1411,9 +1411,37 @@ func s07SelectProfile(t *testing.T, f *s03Fixture) {
 }
 
 func TestS07LiveEvidenceCommandBeforeCurrentCommit(t *testing.T) {
+	s07LiveEvidenceCommandBeforeCurrentCommit(t, false)
+}
+
+func TestB05LiveEvidenceCurrentCapability(t *testing.T) {
+	s07LiveEvidenceCommandBeforeCurrentCommit(t, true)
+}
+
+func s07LiveEvidenceCommandBeforeCurrentCommit(t *testing.T, continuity bool) {
 	f := s07FreshFixture(t)
-	s07SelectProfile(t, f)
-	block, _, want := s07Checked(t, f, "both")
+	var block *types.Block
+	var want []observedEvidence
+	if continuity {
+		f.genesis = s08RemovalProfile(t, f, b03AuthorityContinuitySchema, b03AuthorityContinuityProfile)
+		raw, err := cmtjson.Marshal(f.genesis)
+		if err != nil || os.WriteFile(filepath.Join(f.root, "engine-genesis.json"), raw, 0600) != nil {
+			t.Fatal("current fixture genesis")
+		}
+		f.genesisSHA = digest(raw)
+		request, _ := json.Marshal(map[string]interface{}{"op": "block", "height": 2, "header_app_hash_hex": hex.EncodeToString(bytes.Repeat([]byte{2}, 32)), "entries_hex": []string{}, "evidence_case": "both", "current_validators": evidenceSetWire(f.roster), "next_validators": evidenceSetWire(f.roster), "previous_validators": evidenceSetWire(f.roster)})
+		if _, err := s07Block(f, request); err != nil {
+			t.Fatal(err)
+		}
+		h := newEvidenceHistory(true)
+		if err := runFromSelectedHistory(filepath.Join(f.root, "engine-genesis.json"), f.genesisSHA, filepath.Join(f.root, "blocks"), 2, nil, io.Discard, false, b03AuthorityContinuityCapability, h); err != nil {
+			t.Fatal(err)
+		}
+		block, want = h.lastBlock, h.lastRows
+	} else {
+		s07SelectProfile(t, f)
+		block, _, want = s07Checked(t, f, "both")
+	}
 	// FinalizeBlock's containing block is saved before its application commit.
 	// Neither an exported current certificate nor its commit RPC is available.
 	if err := os.Remove(filepath.Join(f.root, "blocks", "commit-2.json")); err != nil {
@@ -1445,7 +1473,13 @@ func TestS07LiveEvidenceCommandBeforeCurrentCommit(t *testing.T) {
 	}))
 	defer server.Close()
 	arguments := []string{"--verify-finalized-evidence", "--genesis", filepath.Join(f.root, "engine-genesis.json"), "--genesis-sha256", f.genesisSHA, "--rpc-url", server.URL, "--expected-block-hash", hex.EncodeToString(block.Hash()), "--height", "2", "--time-seconds", fmt.Sprint(block.Time.Unix()), "--time-nanos", fmt.Sprint(block.Time.Nanosecond())}
+	if continuity {
+		arguments = append(arguments, "--cec-dpos-b03-authority-continuity")
+	}
 	authority := map[string]interface{}{"current_validators": evidenceSetWire(f.roster), "next_validators": evidenceSetWire(f.roster), "app_hash_hex": hex.EncodeToString(block.AppHash)}
+	if continuity {
+		authority["last_commit_validators"] = evidenceSetWire(f.roster)
+	}
 	call := func() ([]byte, error) {
 		input, err := json.Marshal(authority)
 		if err != nil {

@@ -25,6 +25,13 @@ mod p10;
     feature = "local-fault-tests",
     feature = "pndr-local-network-candidate"
 ))]
+#[path = "dpos_b05_tests.rs"]
+mod b05;
+
+#[cfg(all(
+    feature = "local-fault-tests",
+    feature = "pndr-local-network-candidate"
+))]
 #[path = "dpos_s07_p11_tests.rs"]
 mod p11;
 
