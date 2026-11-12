@@ -730,3 +730,24 @@ cleanup, and uses the same original r15 absolute clock. Corrected execution
 identity is checked separately from the original financial clock-selection digest.
 The v9 parser, installed predecessor, recovery-grant schema and original one-use
 consumption remain unchanged; this route grants neither time nor reconstruction.
+
+
+R15 closeout retained further controller failures: create-only updates of the
+six-duration table and fixed capacity-report path, plus rejection of the two
+pinned host-correction variables at the private Core supervisor boundary. Timing
+updates are now atomic and non-authoritative; capacity reports use the existing
+selected-attempt path. The supervisor accepts those two variables only for the
+exact selected host pin. Actual writer, CLI dispatch and supervisor-envelope
+regressions cover these observed paths. Authority records remain create-only.
+
+Current matched measurements support a 500-second startup forecast: native
+startup 156.284 seconds, provider initialization 121.859 seconds, and measured
+artifact/profile/Core setup within the remaining envelope. The final retry's
+native startup was 162.101 seconds. Keep the 3600-second onward/accounting tail,
+300-second post-node scheduling reserve, original absolute cutoffs and cleanup
+reserve. Do not substitute these component measurements for completed payment
+or replay evidence. The final capacity-report fix was checked offline after
+cleanup; no subsequent live financial execution was selected. Original onward
+reconciliation, proof/protection/publication and final accounting/replay remain
+incomplete. Another allowance or reconstructed payment is not implied by the
+published fixes; retain the original unused financial permission and UNKNOWN.

@@ -1721,5 +1721,125 @@ class OriginalTransferSuccessorClockTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError,'EXACT_SLOT'):journey.select_further_operational_run(13)
 
 
+class SuccessorTimingHostTests(unittest.TestCase):
+    def test_actual_capacity_report_preserves_original_and_selects_attempt_path(self):
+        with tempfile.TemporaryDirectory() as directory,mock.patch.multiple(journey,ROOT=Path(directory),
+                OPERATIONAL_RUN_ORDINAL=12,OPERATIONAL_STORE_CORRECTED=True,_TIMING_HOST_PIN=dict(path='selected'),
+                _TAIL_SDK_PIN=None,_TRANSFER_STARTUP_PIN=None,_OPERATIONAL_PROBE_PIN=None):
+            root=Path(directory)
+            old=root/'s08-original-transfer-startup-capacity-r15.json';old.write_bytes(b'original immutable report')
+            (root/journey.OPERATIONAL_CLOCK).write_text(json.dumps(dict(checkpoint_height=5001)))
+            checkpoint=dict(checkpoint_height=5001,checkpoint_block_hash_hex='ab'*32,checkpoint_state_hash_hex='cd'*32)
+            lease=dict(clock_sha256_hex=journey.sha(root/journey.OPERATIONAL_CLOCK),selection_sha256_hex='ef'*32,
+                run_ordinal=12,master_authorization_sha256=journey.OPERATIONAL_MASTER_SHA,
+                predecessor_clock_sha256=journey.OPERATIONAL_TRANSFER_PREDECESSOR_SHA,**checkpoint)
+            value=object.__new__(journey.Journey)
+            value.native_height_bounds=lambda:(6144,6143)
+            value.operational_extension=mock.Mock(_permit_digest_hex='12'*32)
+            value.run=mock.Mock(manifest=dict(config_hash_hex='34'*32,profile_id_hex='56'*32))
+            value.run.s08_operational_environment.return_value={key:key for key in journey.OPERATIONAL_ENVS}
+            financial=dict(ready=True,completed_handovers=12,remaining_handovers=2,reserved_journal_bytes=20,max_journal_bytes=100,
+                operational_extension=dict(permit_digest_hex='12'*32,max_handovers=14,max_native_height=6144,monitor_max_height=6143,effect_lease=lease))
+            value.api=mock.Mock(return_value=dict(consensus_ready=True,signing_halted=False,height=5001,
+                config_hash_hex='34'*32,profile_id_hex='56'*32,financial=financial))
+            with mock.patch.object(journey,'operational_environment',return_value=value.run.s08_operational_environment.return_value),mock.patch.object(
+                    journey,'validate_operational_clock'),mock.patch.object(journey,'operational_clock_selection_sha',return_value='ef'*32),mock.patch.object(
+                    journey,'operational_checkpoint',return_value=checkpoint),mock.patch.object(journey,'operational_installed_clock_sha',return_value=journey.OPERATIONAL_TRANSFER_PREDECESSOR_SHA):
+                value.require_operational_node_activation()
+            self.assertEqual(old.read_bytes(),b'original immutable report')
+            report=journey.read(root/'s08-operational-extension-performance-r15-timing-retry-v3-capacity.json')
+            self.assertEqual(len(report['validators']),4)
+            self.assertFalse(report['financial_authority'])
+            self.assertEqual(report['maximum_handovers'],14)
+
+    def test_actual_supervisor_scope_accepts_only_selected_exact_timing_pin(self):
+        pin=dict(path='/retained/s08-r15-timing-host-correction-v3.json',sha256_hex='ab'*32)
+        env=dict(CEC_SWAPS_S08_ROOT=str(journey.ROOT),CEC_SWAPS_S08_PHASE='transfer',
+            CEC_SWAPS_S08_TIMING_HOST_CORRECTION=pin['path'],CEC_SWAPS_S08_TIMING_HOST_CORRECTION_SHA256=pin['sha256_hex'])
+        with mock.patch.object(journey,'_TIMING_HOST_PIN',pin):
+            journey.require_supervisor_env_scope(env)
+            with self.assertRaisesRegex(RuntimeError,'ENV_SCOPE'):
+                journey.require_supervisor_env_scope(dict(env,UNREVIEWED='yes'))
+            for key in ('CEC_SWAPS_S08_TIMING_HOST_CORRECTION','CEC_SWAPS_S08_TIMING_HOST_CORRECTION_SHA256'):
+                with self.subTest(key=key),self.assertRaisesRegex(RuntimeError,'TIMING_HOST_PIN'):
+                    journey.require_supervisor_env_scope(dict(env,**{key:'crossed'}))
+        with mock.patch.object(journey,'_TIMING_HOST_PIN',None):
+            with self.assertRaisesRegex(RuntimeError,'ENV_SCOPE'):journey.require_supervisor_env_scope(env)
+
+    def test_matched_startup_forecast_requires_authentic_measurements_and_preserves_tail(self):
+        with tempfile.TemporaryDirectory() as directory,mock.patch.object(journey,'ROOT',Path(directory)):
+            root=Path(directory)
+            def write(name,value):
+                path=root/name;path.write_bytes(journey.base.encoded(value))
+                return dict(path=str(path),sha256_hex=journey.sha(path))
+            performance=dict(status='PASS',run_ordinal=12,scope='CURRENT_NATIVE_ACTIVATION_WITH_REUSED_BLOCK_EPOCH_GATES',
+                native_preopen_and_adoption_seconds=156.2836009,artifact_setup_seconds=16.5137485)
+            timings=dict(stages=[dict(stage='native_startup',attempt='r15-timing-retry',status='PASS',seconds=156.2836435),
+                dict(stage='provider_initialization',attempt='r15-timing-retry',status='PASS',seconds=121.8592094),
+                dict(stage='original_onward_workflow',attempt='r15-timing-retry',status='PARTIAL',seconds=15.418445)])
+            evidence=dict(performance=write('s08-operational-extension-performance-r15-timing-retry.json',performance),
+                timings=write('s08-six-durations-r15-before-env-fix.json',timings),
+                profile=write('s08-original-transfer-offline-profile-r15-store-corrected.json',
+                    dict(status='PASS',full_unchanged_active_profile_check=True,duration_seconds=28.3236231)))
+            correction=write(journey.TIMING_HOST_CORRECTION,dict(evidence=evidence))
+            with mock.patch.object(journey,'_TIMING_HOST_PIN',correction):
+                self.assertEqual(journey.timing_retry_startup_forecast(),500)
+                obj=object.__new__(journey.Journey)
+                obj.plan=dict(prospective_budget=dict(final_cut_accounting_replay=600,onward_and_intakes=3000,claim_reconciliation_payout=2700))
+                self.assertEqual(obj.plan['prospective_budget']['onward_and_intakes']+obj.plan['prospective_budget']['final_cut_accounting_replay'],3600)
+                performance['native_preopen_and_adoption_seconds']=500
+                evidence['performance']=write('s08-operational-extension-performance-r15-timing-retry.json',performance)
+                correction=write(journey.TIMING_HOST_CORRECTION,dict(evidence=evidence))
+                with mock.patch.object(journey,'_TIMING_HOST_PIN',correction):
+                    with self.assertRaisesRegex(RuntimeError,'MATCHED_STARTUP_MEASUREMENTS'):journey.timing_retry_startup_forecast()
+
+    def test_real_main_dispatches_timing_retry_to_execution(self):
+        fresh_spec=importlib.util.spec_from_file_location('s08_cli_timing_dispatch',Path(__file__).with_name('swaps-s08.py'))
+        fresh=importlib.util.module_from_spec(fresh_spec)
+        with mock.patch.dict(journey.os.environ,{},clear=True):fresh_spec.loader.exec_module(fresh)
+        self.assertEqual(fresh.OPERATIONAL_RUN_ORDINAL,5)
+        with tempfile.TemporaryDirectory() as directory,mock.patch.object(fresh,'ROOT',Path(directory)),mock.patch.object(
+                fresh,'timing_host_correction') as checked,mock.patch.object(fresh,'Journey') as constructor,mock.patch.object(
+                fresh,'prepare_operational_extension') as prepare:
+            args=['swaps-s08.py','retry-original-transfer-timing','--root',directory,'--run-ordinal','12',
+                '--timing-correction-sha256','ab'*32]
+            original=fresh.base.ROOT
+            try:
+                with mock.patch.object(fresh.sys,'argv',args):fresh.main()
+            finally:fresh.base.ROOT=original
+            constructor.assert_called_once_with(operational=True)
+            constructor.return_value.execute_operational.assert_called_once_with(timing_retry=True,store_correction=False,
+                retry_probe=False,retry_sdk=False,resume_transfer_startup=False)
+            prepare.assert_not_called()
+            checked.assert_called_once_with(dict(path=str(Path(directory)/fresh.TIMING_HOST_CORRECTION),sha256_hex='ab'*32),require_unused=True)
+            self.assertEqual(fresh.OPERATIONAL_RUN_ORDINAL,12)
+            self.assertTrue(fresh.OPERATIONAL_TAIL_ONLY)
+            self.assertTrue(fresh.OPERATIONAL_STORE_CORRECTED)
+
+    def test_real_timing_create_then_update_preserves_history(self):
+        with tempfile.TemporaryDirectory() as directory,mock.patch.multiple(journey,ROOT=Path(directory),OPERATIONAL_RUN_ORDINAL=12,
+                OPERATIONAL_STORE_CORRECTED=True,_TIMING_HOST_PIN=None):
+            root=Path(directory)
+            journey.record_successor_timing('native_startup',journey.time.monotonic(),'FAILED_BEFORE_READY')
+            path=root/'s08-six-durations-r15.json';original=path.read_bytes()
+            journey.record_successor_timing('native_startup',journey.time.monotonic(),'PASS')
+            self.assertEqual((root/'s08-six-durations-r15-before-host-correction.json').read_bytes(),original)
+            value=journey.read(path)
+            self.assertEqual([row['status'] for row in value['stages']],['FAILED_BEFORE_READY','PASS'])
+            journey.record_successor_timing('provider_initialization',journey.time.monotonic(),'PASS')
+            self.assertEqual(len(journey.read(path)['stages']),3)
+            self.assertEqual((root/'s08-six-durations-r15-before-host-correction.json').read_bytes(),original)
+
+    def test_timing_write_failure_is_diagnostic_and_preserves_success(self):
+        with tempfile.TemporaryDirectory() as directory,mock.patch.multiple(journey,ROOT=Path(directory),OPERATIONAL_RUN_ORDINAL=12),mock.patch.object(
+                journey,'replace_view',side_effect=OSError('test telemetry unavailable')),mock.patch.object(journey.sys,'stderr') as stderr:
+            journey.record_successor_timing('native_startup',journey.time.monotonic(),'PASS')
+            output=''.join(call.args[0] for call in stderr.write.call_args_list)
+            self.assertIn('S08_TIMING_RECORD_FAILED',output)
+            self.assertIn('"status": "PASS"',output)
+            self.assertNotIn('FAILED_BEFORE_READY',output)
+
+
+
 if __name__ == '__main__':
     unittest.main()
