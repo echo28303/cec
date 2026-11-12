@@ -547,3 +547,43 @@ actual installed predecessor. Earlier clocks, UNKNOWN, proofs and financial
 inputs remain immutable. No allowance begins during offline implementation,
 checks, review or stopped inventory. The next necessary run reuses the passing
 block/epoch gates rather than repeating them.
+
+Run6/r9 reused those gates and stopped normally at provider startup after two
+provider domains accumulated about 396 GB of logical reads. It had not reached
+Core, history export or the wallet continuation. The reached multiplier was
+startup inventory: each bounded object or certificate batch repeated a full
+payload audit. Wallet reconciliation batching cannot fix that earlier path.
+
+Current-local startup inventory now uses one finite request per provider domain.
+The existing write lock, complete physical/metadata/accounting audit, current
+capability checks and WAL barrier cover the whole request. The payload bytes
+already checked by that audit are emitted in bounded provisional frames, along
+with signed catalog pages and historical certificates. The client returns an
+inventory only after the complete frame and exact catalog/receipt/count checks;
+EOF or failure cannot yield a partial trusted result. This adds no cross-request
+authority cache. Ordinary endpoints retain their existing explicit path, and a
+failed current-local stream never falls back to repeated scans.
+
+Only identical, fully verified terminal certificates from both domains survive
+as immutable historical DATA during discovery. Pending and absent observations
+are discarded before any reconciliation; those operations retain fresh scalar
+checks and mutations. A pending ID therefore does not make all later completed
+IDs repeat full audits. Startup logs report each scope's exact payload bytes and
+elapsed time. The retained runtime benefit is not established by a small fixture;
+measure it at the next necessary continuation without repeating block/epoch
+smoke checks or scanning the stopped journals.
+
+The genuine socket regression uses three 64-byte objects, multiple catalog and
+transaction frames, and asserts exactly three payload readbacks and 192 emitted
+payload bytes. It passes in 0.65 seconds, including incomplete/corrupt/foreign
+authority refusals. The existing signed-certificate regression passes in 0.017
+seconds with complete–pending–complete history and crossed-history refusal. These
+are scoped payload measurements, not whole-process I/O ceilings.
+
+Artifact selection, the S08 manifest and original worker checks share the same
+process-local immutable image receipt. Role aliases and hard links reuse one
+verified read of that inode; another inode or a changed image requires its own
+validation. Build manifests, current context, owner/mode, expected digest and
+deadlines remain checked. The tiny artifact cases exercise both loader orders,
+changed bytes, replacement and crossed identity without opening retained binary
+objects.

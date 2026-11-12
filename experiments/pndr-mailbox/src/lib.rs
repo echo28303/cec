@@ -603,6 +603,47 @@ impl Node {
                                 let mut fixed = [0; protocol::GET_BATCH_FIXED];
                                 fixed[..9].copy_from_slice(&tag);
                                 read_deadline(&mut stream, &mut fixed[9..], deadline, &metrics)?;
+                                if &tag == b"PNDRS28Q\x03" {
+                                    let capacity = store.publication_capacity()?;
+                                    if declared != protocol::INVENTORY_REQUEST
+                                        || fixed[9..41] != capacity.identity()
+                                        || fixed[41..43] != 3u16.to_be_bytes()
+                                    {
+                                        return Err(Error::Invalid);
+                                    }
+                                    let mut body = vec![0; protocol::INVENTORY_REQUEST - fixed.len()];
+                                    read_deadline(&mut stream, &mut body, deadline, &metrics)?;
+                                    let pair = body[..32].try_into().unwrap();
+                                    let at = 32 + catalog::HEADER;
+                                    let catalog = catalog::Header11::parse(
+                                        catalog::HEADER, &body[32..at], &store.pin(), &metrics,
+                                    )?;
+                                    let object = Header::parse(REQUEST_FIXED,
+                                        body[at..at + REQUEST_FIXED].try_into().map_err(|_| Error::Invalid)?, &store.pin(), &metrics)?;
+                                    let publication = publication::Header::parse_for_capacity(
+                                        publication::HEADER, &body[at + REQUEST_FIXED..],
+                                        &store.pin(), &metrics, capacity,
+                                    )?;
+                                    store.authorize11(&catalog.capability)?;
+                                    store.authorize_catalog_access(object.capability.bytes(), catalog::Access::Read)?;
+                                    store.authorize_publication_header(&publication.capability)?;
+                                    authorized = true;
+                                    s28_read_work = true;
+                                    op = 2;
+                                    query = catalog.query;
+                                    #[cfg(test)]
+                                    if let Some(hook) = &store.hook { hook(Stage::BeforeWork)?; }
+                                    let scope_deadline = Instant::now() + Duration::from_secs(120);
+                                    let output = std::sync::Mutex::new(&mut stream);
+                                    let emit = |kind, bytes: &[u8]| {
+                                        let frame = protocol::inventory_frame(&query, kind, bytes)?;
+                                        let mut stream = output.lock().map_err(|_| Error::StorageUnavailable)?;
+                                        write_deadline(&mut stream, &frame,
+                                            scope_deadline.min(Instant::now() + Duration::from_secs(2)), &metrics)
+                                    };
+                                    store.startup_inventory(capacity, pair, &catalog, &object, &publication, &emit)?;
+                                    return Ok(Vec::new());
+                                }
                                 if s28_catalog_batch {
                                     let (capacity, count) =
                                         catalog::parse_page_batch_header(declared, &fixed)?;

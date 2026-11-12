@@ -1509,12 +1509,18 @@ mod batch_tests {
                     3 => pages[1].1[..HEAD_LEN].copy_from_slice(foreign_head.bytes()),
                     4 => pages[0].0.capability = foreign.enrollment.discover().clone(),
                     5 => pages[0].1[HEAD_LEN + 8] = 0,
-                    6 => pages[0].1[HEAD_LEN..HEAD_LEN + 8].copy_from_slice(&u64::MAX.to_be_bytes()),
+                    6 => {
+                        pages[0].1[HEAD_LEN..HEAD_LEN + 8].copy_from_slice(&u64::MAX.to_be_bytes())
+                    }
                     _ => pages[0].0.query = [0; 32],
                 }
                 assert!(store.handle11_pages(capacity, &pages).is_err());
             }
-            assert!(store.handle11_pages(capacity, &fixture.pages(&head, 9)).is_err());
+            assert!(
+                store
+                    .handle11_pages(capacity, &fixture.pages(&head, 9))
+                    .is_err()
+            );
             assert!(store.handle11_pages(capacity, &[]).is_err());
             assert!(fixture.wire(&fixture.pages(&head, 9)).is_err());
             let after = fixture.metrics.snapshot_s11();
@@ -2031,6 +2037,37 @@ impl Store {
             }
         })())
     }
+    // Only startup_inventory calls this under the same fully audited write
+    // guard. Pages retain their enrolled bounds and signatures.
+    pub(super) fn inventory_catalog(
+        &self,
+        header: &Header11,
+        emit: &impl Fn(u8, &[u8]) -> Result<()>,
+    ) -> Result<()> {
+        use super::super::protocol as p;
+        let enrollment = self.enrollment()?;
+        let (count, tail) = self.head_state()?;
+        let head = self.signer.catalog_head(HeadFields {
+            enrollment,
+            challenge: header.query,
+            count,
+            tail,
+        })?;
+        self.metrics.add(metric::CAT_OPEN, 1);
+        self.metrics.add(metric::CAT_DECLARED_EVENTS, count);
+        emit(p::INVENTORY_HEAD, &head.raw)?;
+        let limit = header.capability.max_page();
+        let mut offset = 0;
+        while offset < count {
+            let query = p::inventory_page_query(&header.query, offset, &self.metrics);
+            emit(
+                p::INVENTORY_PAGE,
+                &self.sign_page(&head, offset, limit, query)?,
+            )?;
+            offset = (offset + u64::from(limit)).min(count);
+        }
+        Ok(())
+    }
     /// One bounded, read-only operation. Every aggregate reacquires the store
     /// lock and performs the complete physical audit; no checked state escapes.
     /// The retained discover limit applies separately to every unchanged PAGE.
@@ -2132,6 +2169,10 @@ impl Store {
         self.metrics.add(metric::CAT_PAGE, 1);
         self.metrics.add(metric::CAT_RETURNED_EVENTS, returned);
         Ok(page.raw)
+    }
+    #[cfg(test)]
+    pub(super) fn test_inventory_enrollment(&self) -> Result<Enrollment> {
+        self.enrollment()
     }
     #[cfg(test)]
     pub fn test_discover(&self, f: DiscoverFields) -> Result<Discover> {

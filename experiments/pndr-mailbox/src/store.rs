@@ -75,7 +75,8 @@ struct AuditedRows {
 }
 
 // Only one locked audit owns this work. Fresh I/R checks precede the disjoint
-// O scans, and all workers join before accounting or any response callback.
+// O scans, and all workers join before accounting or response completion.
+// The finite inventory alone can stream provisional checked object frames.
 const AUDIT_OBJECT_WORKERS: usize = 4;
 const AUDIT_LARGE_OBJECT_WORKERS: usize = 8;
 const AUDIT_LARGE_BYTES: u64 = 512 * 1024 * 1024;
@@ -84,6 +85,7 @@ struct ObjectAudit<'a> {
     indexes: &'a BTreeMap<Id, Receipt>,
     requested: &'a BTreeSet<Id>,
     retain_payloads: bool,
+    provisional: Option<&'a (dyn Fn(&Receipt, &[u8]) -> Result<()> + Sync)>,
 }
 #[derive(Default)]
 struct AuditedObjects {
@@ -934,6 +936,72 @@ impl Store {
             },
         ))
     }
+    /// One finite read scope. Payload frames are provisional and reuse the
+    /// actual immutable bytes checked by the full audit, without rereading O.
+    /// The final frame is emitted only after all checks and the WAL barrier.
+    pub(crate) fn startup_inventory(
+        &self,
+        capacity: Capacity,
+        pair: Id,
+        catalog: &catalog::Header11,
+        object: &super::protocol::Header,
+        publication: &publication::Header,
+        emit: &(dyn Fn(u8, &[u8]) -> Result<()> + Sync),
+    ) -> Result<()> {
+        use super::protocol as p;
+        if capacity != self.config.capacity
+            || catalog.op != 1
+            || catalog.length != 0
+            || object.op != 2
+            || object.length != 0
+            || object.object != [0; 32]
+            || publication.op != publication::CURRENT
+            || publication.length != 0
+            || catalog.query == [0; 32]
+            || object.request != catalog.query
+            || publication.query != catalog.query
+        {
+            return Err(Error::Invalid);
+        }
+        let authorize = || {
+            self.authorize11(&catalog.capability)?;
+            self.authorize_catalog_access(object.capability.bytes(), catalog::Access::Read)?;
+            self.authorize_inventory_publication(&publication.capability)
+        };
+        authorize()?;
+        let _guard = self.write.lock().map_err(|_| Error::StorageUnavailable)?;
+        if self.poisoned.load(Ordering::SeqCst) {
+            return Err(Error::StorageUnavailable);
+        }
+        authorize()?;
+        // A disconnected reader cannot poison durable provider state. Actual
+        // audit/storage errors retain guarded()'s original poison semantics.
+        let send = |kind, bytes: &[u8]| emit(kind, bytes).map_err(|_| Error::Busy);
+        let payload = |receipt: &Receipt, bytes: &[u8]| {
+            let mut frame = Zeroizing::new(Vec::with_capacity(
+                32 + super::protocol::RECEIPT_LEN + bytes.len(),
+            ));
+            frame.extend(receipt.fields().object);
+            frame.extend(receipt.bytes());
+            frame.extend(bytes);
+            send(p::INVENTORY_OBJECT, &frame)
+        };
+        let (counts, transactions) = self.guarded(self.audit_inner_stream(
+            &BTreeSet::new(),
+            0,
+            Some(&payload),
+            |counts, _, _, _| {
+                self.inventory_catalog(catalog, &send)?;
+                let transactions = self.inventory_publications(pair, &send)?;
+                self.barrier()?;
+                authorize()?;
+                Ok((counts, transactions))
+            },
+        ))?;
+        let mut complete = counts.encode().to_vec();
+        complete.extend(transactions.to_be_bytes());
+        send(p::INVENTORY_COMPLETE, &complete)
+    }
     pub fn audit(&self) -> Result<Counts> {
         let _guard = self.write.lock().map_err(|_| Error::StorageUnavailable)?;
         if self.poisoned.load(Ordering::SeqCst) {
@@ -981,6 +1049,14 @@ impl Store {
             let bytes = iterator.value().ok_or(Error::IntegrityFailure)?;
             receipt.verify_bytes(bytes, &self.metrics)?;
             self.metrics.add(metric::READBACK, 1);
+            if let Some(provisional) = work.provisional {
+                // These frames confer no completed inventory: the caller must
+                // withhold completion until every remaining audit check passes.
+                if self.migration_delivery_retired(&id)? {
+                    return Err(Error::Stale);
+                }
+                provisional(receipt, bytes)?;
+            }
             out.lengths.insert(id, bytes.len());
             if work.retain_payloads && work.requested.contains(&id) {
                 out.payloads.insert(id, bytes.to_vec());
@@ -1063,6 +1139,20 @@ impl Store {
         &self,
         requested: &BTreeSet<Id>,
         payload_limit: usize,
+        finish: impl FnOnce(
+            Counts,
+            &AuditedAssociations,
+            Option<&admission::HistoricalProtectionAudit>,
+            BTreeMap<Id, Vec<u8>>,
+        ) -> Result<T>,
+    ) -> Result<T> {
+        self.audit_inner_stream(requested, payload_limit, None, finish)
+    }
+    fn audit_inner_stream<T>(
+        &self,
+        requested: &BTreeSet<Id>,
+        payload_limit: usize,
+        provisional: Option<&(dyn Fn(&Receipt, &[u8]) -> Result<()> + Sync)>,
         finish: impl FnOnce(
             Counts,
             &AuditedAssociations,
@@ -1237,6 +1327,7 @@ impl Store {
             indexes: &indexes,
             requested,
             retain_payloads,
+            provisional,
         };
         let objects = self.audit_objects(&work, claimed_total.bytes)?;
         if objects.lengths.keys().ne(indexes.keys())
