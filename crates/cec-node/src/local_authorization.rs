@@ -346,13 +346,85 @@ fn operational_master_evidence(
     let file = match ordinal {
         5 => "s08-five-additional-runs-owner-decision.json",
         6..=10 => "s08-five-further-runs-owner-decision.json",
-        11 => cec_core::pndr_swaps_s08_extension::CONTACT_MASTER_FILE,
+        11 | 12 => cec_core::pndr_swaps_s08_extension::CONTACT_MASTER_FILE,
         _ => return Err(Code::WrongNetwork),
     };
     Ok(ExtensionPin {
         path: root.join(file),
         sha256_hex: hex::encode(master_authorization_sha256),
     })
+}
+/// The successor changes execution time/artifacts, never the original financial
+/// amendment or its one-use recovery lineage. This constructor is also exercised
+/// offline against the selected metadata without opening any native writer.
+fn operational_successor_evidence(
+    root: &Path,
+    paths: &cec_core::pndr_swaps_s08_extension::OperationalExecutionPaths,
+    selected: &ExtensionSelection,
+    roles: &Value,
+) -> Result<Vec<ExtensionPin>> {
+    use cec_core::pndr_swaps_s08_extension as extension;
+    if paths.ordinal != 12 {
+        return Ok(Vec::new());
+    }
+    if selected.schema != "cec-swaps-s08-operational-extension-selection-v1"
+        || selected.root != root
+        || selected.owner_decision_sha256 != S08_EXTENSION_DECISION
+        || selected.permit.path != root.join(paths.permit_file())
+        || selected.roles.path != root.join(&paths.roles)
+        || selected.source_head.len() != 40
+        || !selected
+            .source_head
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+        || selected.node.sha256_hex
+            == "7b4defd87896cc569b8e7066111670617129c5b24616c9082a0c5ff09488411e"
+    {
+        return Err(Code::WrongNetwork);
+    }
+    for (name, pin) in [("node", &selected.node), ("generator", &selected.generator)] {
+        if roles[name]["path"].as_str() != pin.path.to_str()
+            || roles[name]["sha256_hex"] != pin.sha256_hex
+        {
+            return Err(Code::WrongNetwork);
+        }
+    }
+    let pins = [
+        (
+            "s08-operational-extension-started-r14.json",
+            extension::CONTACT_FAILED_CLOCK_SHA256,
+        ),
+        (
+            "s08-operational-extension-selection-r14.json",
+            extension::CONTACT_FAILED_SELECTION_SHA256,
+        ),
+        (
+            "cleanup-1794496015748363570.json",
+            extension::CONTACT_FAILED_CLEANUP_SHA256,
+        ),
+        (
+            "s08-original-transfer-preparation-r14.json",
+            extension::CONTACT_PREPARATION_RECEIPT_SHA256,
+        ),
+        (
+            extension::CONTACT_SUCCESSOR_TIME_OWNER_FILE,
+            extension::CONTACT_SUCCESSOR_TIME_OWNER_SHA256,
+        ),
+        (
+            extension::CONTACT_MASTER_FILE,
+            extension::CONTACT_MASTER_SHA256,
+        ),
+    ]
+    .into_iter()
+    .map(|(name, digest)| ExtensionPin {
+        path: root.join(name),
+        sha256_hex: digest.to_owned(),
+    })
+    .collect::<Vec<_>>();
+    for pin in &pins {
+        check_pin(pin, 131072)?;
+    }
+    Ok(pins)
 }
 /// Pure checked DATA attachment. No journal activation or live authority here.
 pub(crate) fn attach_selected_extension(
@@ -381,7 +453,7 @@ pub(crate) fn attach_selected_extension(
     let genesis = genesis
         .with_operational_extension(extension.clone())
         .map_err(|_| Code::WrongNetwork)?;
-    if !matches!(paths.ordinal, 10 | 11) {
+    if !matches!(paths.ordinal, 10 | 11 | 12) {
         return Ok(genesis);
     }
     if !extension.is_tail_successor() {
@@ -471,7 +543,7 @@ pub(crate) fn operational_launch(
     let root = extension_root(config)?;
     let paths = cec_core::pndr_swaps_s08_extension::OperationalExecutionPaths::selected()
         .map_err(|_| Code::WrongNetwork)?;
-    if !(5..=11).contains(&paths.ordinal) {
+    if !(5..=12).contains(&paths.ordinal) {
         return Err(Code::WrongNetwork);
     }
     let selection_path = root.join(&paths.selection);
@@ -539,7 +611,7 @@ pub(crate) fn operational_launch(
             sha256_hex: hex::encode(original.consumed_pin_sha256),
         },
     ];
-    if matches!(paths.ordinal, 10 | 11) {
+    if matches!(paths.ordinal, 10 | 11 | 12) {
         let build: ExtensionPin =
             serde_json::from_value(roles["_build_metadata"]["native_observer_build"].clone())
                 .map_err(|_| Code::WrongNetwork)?;
@@ -548,6 +620,9 @@ pub(crate) fn operational_launch(
         }
         evidence.push(build);
     }
+    evidence.extend(operational_successor_evidence(
+        &root, &paths, &selected, &roles,
+    )?);
     let clock = super::runtime::private(&clock_path, 65536)?;
     let checked = extension
         .verify_clock_binding(&clock, selection_digest)
@@ -655,8 +730,8 @@ mod tests {
             fs::write(&path, raw).unwrap();
             fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
         }
-        for ordinal in 5..=11 {
-            let raw = if ordinal == 11 {
+        for ordinal in 5..=12 {
+            let raw = if matches!(ordinal, 11 | 12) {
                 b"contact".as_slice()
             } else if ordinal >= 6 {
                 b"further".as_slice()
@@ -670,10 +745,58 @@ mod tests {
         let crossed =
             operational_master_evidence(&root, 11, Sha256::digest(b"further").into()).unwrap();
         assert_eq!(check_pin(&crossed, 128), Err(Code::WrongNetwork));
-        for ordinal in [4, 12] {
+        for ordinal in [4, 13] {
             assert!(operational_master_evidence(&root, ordinal, [1; 32]).is_err());
         }
         fs::remove_dir_all(root).unwrap();
+    }
+    /// Runs after immutable r15 selection preparation, before the live clock.
+    /// Reads only small public metadata; never constructs a runtime or writer.
+    #[test]
+    #[ignore = "requires the actual retained r15 selection; non-effect offline preflight"]
+    fn operational_successor_actual_selected_metadata_preflight() {
+        use cec_core::pndr_swaps_s08_extension as extension;
+        let root = Path::new(extension::RUN_ROOT);
+        let paths = extension::OperationalExecutionPaths::for_ordinal(12).unwrap();
+        let selected: ExtensionSelection = serde_json::from_slice(
+            &super::super::runtime::private(&root.join(&paths.selection), 1048576).unwrap(),
+        )
+        .unwrap();
+        let roles: Value =
+            serde_json::from_slice(&check_pin(&selected.roles, 1048576).unwrap()).unwrap();
+        let evidence = operational_successor_evidence(root, &paths, &selected, &roles).unwrap();
+        assert_eq!(evidence.len(), 6);
+        let master = operational_master_evidence(
+            root,
+            paths.ordinal,
+            cec_api::id(extension::CONTACT_MASTER_SHA256).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(master.path, root.join(extension::CONTACT_MASTER_FILE));
+        check_pin(&master, 131072).unwrap();
+        let crossed_master = operational_master_evidence(
+            root,
+            paths.ordinal,
+            cec_api::id(extension::FURTHER_MASTER_SHA256).unwrap(),
+        )
+        .unwrap();
+        assert!(check_pin(&crossed_master, 131072).is_err());
+        let mut crossed_roles = roles.clone();
+        crossed_roles["node"]["sha256_hex"] = serde_json::json!("00".repeat(32));
+        assert!(operational_successor_evidence(root, &paths, &selected, &crossed_roles).is_err());
+        let mut faulty = selected;
+        faulty.node.sha256_hex =
+            "7b4defd87896cc569b8e7066111670617129c5b24616c9082a0c5ff09488411e".into();
+        let mut old_roles = roles;
+        old_roles["node"]["sha256_hex"] = serde_json::json!(faulty.node.sha256_hex);
+        assert!(operational_successor_evidence(root, &paths, &faulty, &old_roles).is_err());
+        let old_raw = super::super::runtime::private(
+            &root.join("s08-operational-extension-selection-r14.json"),
+            1048576,
+        )
+        .unwrap();
+        let old: ExtensionSelection = serde_json::from_slice(&old_raw).unwrap();
+        assert!(operational_successor_evidence(root, &paths, &old, &old_roles).is_err());
     }
     #[test]
     fn operational_extension_file_pin_refuses_missing_changed_and_writable_metadata() {

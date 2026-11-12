@@ -691,3 +691,27 @@ workers only a bounded grace; unfinished work remains UNKNOWN. An unobserved
 hard crash is never proof of nonexecution. Later adoption/protection/publication
 still requires current authority, policies and unspent inputs; each seal exchange
 is clipped to the original absolute parent deadline.
+
+
+S08-NS1 selects one closed ordinal-12/r15 time-and-artifact successor (clock v9).
+It preserves failed r14 clock/selection/cleanup and the original Transfer amendment
+and preparation receipt. Its financial master and native-command keyed one-use
+reconstruction record remain r14's; its separate prospective time-owner record
+cannot replenish that permission. The installed predecessor remains ordinal 10,
+because the failed r14 nodes refused before opening writers. The initial selected
+checkpoint is H5001. No general renewal or arbitrary next slot is supported.
+
+Prepare with `prepare-original-transfer-successor --run-ordinal 12 --roles <checked-roles>`
+and execute with `resume-original-transfer-successor --run-ordinal 12` through
+`scripts/swaps-s08.py`, using the retained root. Complete affected builds, focused
+checks, independent delta review, actual selected-metadata node preflight and
+restored helper/configuration checks before execution. The new 7200-second clock
+(6600 actions plus 600 cleanup) starts at the first selected live service launch.
+Keep the 3600-second onward/accounting tail and separate startup reserves; reuse
+original Claim/payout evidence and reconcile the exact original onward operation
+before any permitted reconstruction. The six requested stage durations describe
+necessary execution, with pure proof time separate and overlaps explicit.
+
+This successor removes no financial guard. It reuses existing immutable selection,
+clock, effect-lease and recovery records rather than adding another journal or a
+renewal service. Historical r14 records remain immutable.

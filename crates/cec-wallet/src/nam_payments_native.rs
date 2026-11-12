@@ -3640,7 +3640,7 @@ fn swaps_s08_operational_selection(
         "S08_EXTENSION_FINITE_SELECTION",
     )?;
     need(
-        (5..=11).contains(&paths.ordinal),
+        (5..=12).contains(&paths.ordinal),
         "S08_EXTENSION_FINITE_SLOT",
     )?;
     need(
@@ -3747,7 +3747,7 @@ fn sdk_worker_role(
 ) -> Check<PinnedFile> {
     if name == "helper"
         && cec_core::pndr_swaps_s08_binding::is_fixture_root(root)
-        && operational.is_some_and(|paths| matches!(paths.ordinal, 10 | 11))
+        && operational.is_some_and(|paths| matches!(paths.ordinal, 10 | 11 | 12))
     {
         original_swaps_s08_history_helper(native, manifest, original_roles)
     } else {
@@ -3769,6 +3769,38 @@ fn swaps_s08_sdk_helper_keeps_original_pin_for_restored_and_original_configs() {
     let roles = json!({"helper":{"path":"/immutable/new-finalized-observer","sha256_hex":live},
         "archive":{"path":"/immutable/original-archive","sha256_hex":"33".repeat(32)}});
     let slot10 = OperationalExecutionPaths::for_ordinal(10).unwrap();
+    for ordinal in [11, 12] {
+        let selected = OperationalExecutionPaths::for_ordinal(ordinal).unwrap();
+        let helper = sdk_worker_role(
+            root,
+            &native,
+            &manifest,
+            &original_roles,
+            &roles,
+            "helper",
+            Some(&selected),
+        )
+        .unwrap();
+        assert_eq!(
+            helper.path,
+            Path::new("/immutable/enrolled-history-observer")
+        );
+        assert_eq!(helper.sha256_hex, original);
+        let mut crossed_roles = original_roles.clone();
+        crossed_roles["helper"]["sha256_hex"] = json!(live);
+        assert!(
+            sdk_worker_role(
+                root,
+                &native,
+                &manifest,
+                &crossed_roles,
+                &roles,
+                "helper",
+                Some(&selected),
+            )
+            .is_err()
+        );
+    }
     let helper = sdk_worker_role(
         root,
         &native,
@@ -5267,7 +5299,7 @@ impl Run {
     fn original_transfer_recovery_selected(&self) -> bool {
         self.swaps_s08_journey()
             && cec_core::pndr_swaps_s08_extension::OperationalExecutionPaths::selected()
-                .is_ok_and(|paths| paths.ordinal == 11)
+                .is_ok_and(|paths| matches!(paths.ordinal, 11 | 12))
     }
     fn original_transfer_recovery_request(
         &self,
@@ -5598,7 +5630,7 @@ impl Run {
         if run.swaps_s08_journey()
             && operational
                 .as_ref()
-                .is_some_and(|paths| matches!(paths.ordinal, 10 | 11))
+                .is_some_and(|paths| matches!(paths.ordinal, 10 | 11 | 12))
             && std::env::var("CEC_SWAPS_S08_PHASE").as_deref() == Ok("validate-profile")
             && run.root.join("original-owner-offline.json").exists()
         {

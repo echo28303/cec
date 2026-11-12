@@ -1210,7 +1210,7 @@ impl ContactTransferRecoveryGrant {
             .verify_clock_binding(&self.clock, self.selection_sha256)
             .map_err(|_| WalletError::RecoveryGuarded)?;
         if clock.effect_lease().is_none_or(|lease| {
-            lease.run_ordinal != 11
+            !matches!(lease.run_ordinal, 11 | 12)
                 || hex::encode(lease.master_authorization_sha256) != CONTACT_TRANSFER_OWNER_DECISION
         }) {
             return Err(WalletError::RecoveryGuarded);
@@ -1935,7 +1935,7 @@ impl WalletStore {
         let active =
             crate::pndr_owner_backend::claim_continuation::load_selected_operational_runtime()?
                 .ok_or(WalletError::RecoveryGuarded)?;
-        if active.paths.ordinal != 11
+        if !matches!(active.paths.ordinal, 11 | 12)
             || active.selection_digest()? != grant.selection_sha256
             || active
                 .clock
@@ -6586,6 +6586,48 @@ pub(crate) mod tests {
         ] {
             assert!(check_contact_recovery_unused(Some(&consumed), &binding, repeated).is_err());
         }
+        // A time/artifact successor changes execution identity only. It can use
+        // the unused original capability, but an r14 consumption still refuses
+        // it after reopen; selection changes cannot replenish financial quota.
+        let mut successor_wire = wire.clone();
+        successor_wire["schema"] = CLOCK_CONTACT_SUCCESSOR_SCHEMA.into();
+        successor_wire["run_ordinal"] = 12.into();
+        successor_wire["time_owner_decision_sha256"] = CONTACT_SUCCESSOR_TIME_OWNER_SHA256.into();
+        successor_wire["failed_clock_sha256"] = CONTACT_FAILED_CLOCK_SHA256.into();
+        successor_wire["failed_selection_sha256"] = CONTACT_FAILED_SELECTION_SHA256.into();
+        successor_wire["failed_cleanup_sha256"] = CONTACT_FAILED_CLEANUP_SHA256.into();
+        successor_wire["original_preparation_receipt_sha256"] =
+            CONTACT_PREPARATION_RECEIPT_SHA256.into();
+        successor_wire["checkpoint_height"] = 5001.into();
+        successor_wire["checkpoint_block_hash_hex"] =
+            "b081a6c4b1fd44c37d64a815df4962f0ea0a25778b7bcebe48ad8440f902361d".into();
+        successor_wire["checkpoint_state_hash_hex"] =
+            "6b4f98aeacc10bd79fbd3d7f01336da01b5cec1edbd4d09d467b4b805f5d25af".into();
+        let mut successor_request = request.clone();
+        successor_request.clock = cec_core::cj::encode(&successor_wire).unwrap();
+        let successor = successor_request
+            .bind(binding.clone(), authority.clone())
+            .unwrap();
+        successor.check_live().unwrap();
+        assert_eq!(
+            successor.base.owner_decision_sha256,
+            grant.base.owner_decision_sha256
+        );
+        assert!(successor.base.binding == grant.base.binding);
+        check_contact_recovery_unused(None, &binding, &successor).unwrap();
+        let reopened: ContactTransferRecoveryConsumed =
+            serde_json::from_slice(&serde_json::to_vec(&consumed).unwrap()).unwrap();
+        assert!(check_contact_recovery_unused(Some(&reopened), &binding, &successor).is_err());
+        let successor_consumed = ContactTransferRecoveryConsumed {
+            grant: successor.clone(),
+        };
+        assert!(
+            check_contact_recovery_unused(Some(&successor_consumed), &binding, &grant).is_err()
+        );
+        let mut crossed_successor = successor.clone();
+        crossed_successor.selection_sha256[0] ^= 1;
+        assert!(crossed_successor.validate().is_err());
+
         let mut stale_head = binding.clone();
         stale_head.source_head[0] ^= 1;
         assert!(check_contact_recovery_unused(None, &stale_head, &grant).is_err());
