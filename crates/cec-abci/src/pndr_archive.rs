@@ -304,6 +304,7 @@ impl Verifier {
         archive: Vec<u8>,
         deadline: Instant,
     ) -> Result<ProtectedArchive> {
+        let preparation_started = Instant::now();
         if Instant::now() >= deadline {
             return Err(Error::Guarded);
         }
@@ -359,6 +360,7 @@ impl Verifier {
         input.extend(identity);
         input.extend((archive.len() as u64).to_be_bytes());
         input.extend(&archive);
+        let preparation_us = preparation_started.elapsed().as_micros();
         let started = Instant::now();
         let mut child = Command::new(format!(
             "/proc/{}/fd/{}",
@@ -369,13 +371,16 @@ impl Verifier {
         .arg(&self.root)
         .env_clear()
         .env("RAYON_NUM_THREADS", "4")
+        .env("CEC_PNDR_ARCHIVE_TIMINGS", "1")
         .stdin(Stdio::piped())
         .stdout(stdout)
         .stderr(stderr)
         .spawn()
         .map_err(|_| Error::Io)?;
+        let spawn_us = started.elapsed().as_micros();
         let mut stdin = child.stdin.take().ok_or(Error::Io)?;
         let writer = std::thread::spawn(move || {
+            let pipe_started = Instant::now();
             let result = stdin.write_all(&input).and_then(|_| stdin.flush());
             // The frame includes borrowed age identity bytes. It is never logged.
             for byte in &mut input {
@@ -383,7 +388,7 @@ impl Verifier {
                     std::ptr::write_volatile(byte, 0);
                 }
             }
-            result
+            (result, pipe_started.elapsed().as_micros())
         });
         let mut timed_out = false;
         let exit = loop {
@@ -418,10 +423,17 @@ impl Verifier {
         )
         .and_then(|_| status.sync_all())
         .map_err(|_| Error::Io)?;
-        let wrote = writer.join().map_err(|_| Error::Io)?;
+        let (wrote, pipe_us) = writer.join().map_err(|_| Error::Io)?;
+        writeln!(
+            status,
+            "preparation_us={preparation_us} spawn_us={spawn_us} pipe_us={pipe_us}"
+        )
+        .and_then(|_| status.sync_all())
+        .map_err(|_| Error::Io)?;
         if timed_out || !exit.success() || wrote.is_err() || Instant::now() >= deadline {
             return Err(Error::Guarded);
         }
+        let parse_started = Instant::now();
         let mut output = OpenOptions::new()
             .read(true)
             .custom_flags(NOFOLLOW)
@@ -451,6 +463,16 @@ impl Verifier {
             return Err(Error::Guarded);
         }
         let descriptor = actual.split_off(at + 4);
+        writeln!(
+            status,
+            "result_parse_us={}",
+            parse_started.elapsed().as_micros()
+        )
+        .and_then(|_| status.sync_all())
+        .map_err(|_| Error::Io)?;
+        if Instant::now() >= deadline {
+            return Err(Error::Guarded);
+        }
         Ok(ProtectedArchive {
             binding,
             original,
@@ -911,6 +933,85 @@ mod genuine_reader_adoption_tests {
             expected == hex::encode(digest(bytes)),
             "retained fixture digest differs"
         );
+    }
+
+    /// Non-authorizing archive DATA diagnostic. Runs the production subprocess
+    /// join and final immutable-reader checks, then discards the completion.
+    /// It deliberately does not construct/check live reader-adoption authority.
+    #[test]
+    #[ignore = "requires explicit private archive request, immutable helper and fresh scratch paths"]
+    fn archive_component_pair() {
+        let input = PrivateInput(read_private(
+            &opted_in_file("CEC_ARCHIVE_COMPONENT_REQUEST"),
+            MAX_ARCHIVE as u64 + 65536,
+        ));
+        let mut at = 0;
+        assert!(take(&input.0, &mut at, INPUT.len()) == INPUT);
+        let original = take(&input.0, &mut at, 160).try_into().unwrap();
+        let binding = NativeBinding::parse(take(&input.0, &mut at, 201)).unwrap();
+        let head = blob(&input.0, &mut at, 4096);
+        let source = blob(&input.0, &mut at, 4096);
+        let private = blob(&input.0, &mut at, 4096);
+        let identity = blob(&input.0, &mut at, 256);
+        let length = u64::from_be_bytes(take(&input.0, &mut at, 8).try_into().unwrap());
+        assert!(length > 0 && length <= MAX_ARCHIVE as u64);
+        let archive = take(&input.0, &mut at, length as usize);
+        assert!(at == input.0.len());
+        let root = opted_in_file("CEC_ARCHIVE_COMPONENT_ROOT");
+        fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+        let primary_root = root.join("primary");
+        let supplemental_root = root.join("supplemental");
+        for path in [&primary_root, &supplemental_root] {
+            fs::DirBuilder::new().mode(0o700).create(path).unwrap();
+        }
+        let helper = opted_in_file("CEC_ARCHIVE_COMPONENT_HELPER");
+        let helper_hash = digest(&read_private(&helper, 2 * 1024 * 1024 * 1024));
+        let primary = Verifier::pin(&helper, helper_hash, &primary_root, 60).unwrap();
+        let supplemental = Verifier::pin(&helper, helper_hash, &supplemental_root, 60).unwrap();
+        let started = Instant::now();
+        let deadline = started + Duration::from_secs(60);
+        let checked = primary.verify_parallel_before(
+            &supplemental,
+            original,
+            binding,
+            head,
+            source,
+            private,
+            identity,
+            archive.to_vec(),
+            deadline,
+        );
+        let checked = checked.and_then(|checked| {
+            let final_started = Instant::now();
+            final_reader_check(deadline, || {
+                primary.check_reader_selection()?;
+                supplemental.check_reader_selection()
+            })?;
+            eprintln!(
+                "PNDR_ARCHIVE_PARENT final_check_us={}",
+                final_started.elapsed().as_micros()
+            );
+            Ok(checked)
+        });
+        eprintln!(
+            "PNDR_ARCHIVE_PAIR success={} elapsed_us={} margin_us={}",
+            checked.is_ok(),
+            started.elapsed().as_micros(),
+            deadline
+                .saturating_duration_since(Instant::now())
+                .as_micros()
+        );
+        let checked = checked.unwrap();
+        let descriptor_path = root.join("descriptor.bin");
+        private_file(&descriptor_path)
+            .unwrap()
+            .write_all(checked.descriptor())
+            .unwrap();
+        if let Some(expected) = std::env::var_os("CEC_ARCHIVE_COMPONENT_DESCRIPTOR") {
+            assert!(checked.descriptor() == read_private(Path::new(&expected), 24576));
+        }
+        // No capability-bearing object is returned from this DATA component.
+        drop(checked);
     }
 
     /// Real retained H3505 archive auditing only: two executions of one adopted

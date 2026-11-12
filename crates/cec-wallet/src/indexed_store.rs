@@ -134,7 +134,8 @@ struct InitializationStage {
 
 #[derive(Clone)]
 struct ExportSelection {
-    capacity: PublicationCapacity,
+    // Guarded archive DATA can borrow the immutable reader without export authority.
+    capacity: Option<PublicationCapacity>,
     selected_head: Vec<u8>,
     metadata_objects: Vec<(Hash, Vec<u8>)>,
 }
@@ -1375,6 +1376,31 @@ impl Drop for WriterLock {
     }
 }
 
+// Private, finite decrypted DATA reuse for one owned immutable archive audit.
+// Never serialized or installed on a writer. Cached plaintext zeroizes on drop.
+type ObjectStamp = (u64, u64, u64, i64, i64, i64, i64, u32, u32, u64);
+fn object_stamp(m: &fs::Metadata) -> ObjectStamp {
+    (
+        m.dev(),
+        m.ino(),
+        m.len(),
+        m.mtime(),
+        m.mtime_nsec(),
+        m.ctime(),
+        m.ctime_nsec(),
+        m.mode(),
+        m.uid(),
+        m.nlink(),
+    )
+}
+#[derive(Default)]
+struct ArchiveAuditObjects {
+    values: std::collections::BTreeMap<Hash, (ObjectStamp, Zeroizing<Vec<u8>>)>,
+    bytes: usize,
+    hits: u64,
+    reused_cipher_bytes: u64,
+}
+
 pub struct IndexedStore {
     directory: PathBuf,
     keyring: PathBuf,
@@ -1382,6 +1408,7 @@ pub struct IndexedStore {
     joint: Option<OpenedJointHead>,
     native_publication_budget: Option<cec_ledger::page_store::PublicationBudget>,
     export_snapshot: Option<ExportSelection>,
+    archive_audit_objects: Option<ArchiveAuditObjects>,
     local_capacity_installed: Option<PublicationCapacity>,
     export_control: Option<(Arc<AtomicBool>, Instant)>,
     exact_history_resume: Option<RetainedHistoryCandidate>,
@@ -1471,6 +1498,7 @@ impl IndexedStore {
             root: None,
             metadata: Zeroizing::new(Vec::new()),
             poisoned: false,
+            archive_audit_objects: None,
             work: Work::default(),
             #[cfg(test)]
             failpoint: None,
@@ -1539,6 +1567,7 @@ impl IndexedStore {
             root: None,
             metadata: Zeroizing::new(Vec::new()),
             poisoned: false,
+            archive_audit_objects: None,
             work: Work::default(),
             #[cfg(test)]
             failpoint: None,
@@ -1846,7 +1875,7 @@ impl IndexedStore {
             manifest: private.manifest_cipher_sha,
         };
         let selection = ExportSelection {
-            capacity: self.export_capacity()?,
+            capacity: Some(self.export_capacity()?),
             selected_head: head.selected_head_bytes().map_err(joint_error)?,
             metadata_objects: head.selected_backup_objects().map_err(joint_error)?,
         };
@@ -2589,7 +2618,7 @@ impl IndexedStore {
                 native_publication_budget: None,
                 local_capacity_installed: None,
                 export_snapshot: Some(ExportSelection {
-                    capacity: data.capacity,
+                    capacity: Some(data.capacity),
                     selected_head: data.selected_head,
                     metadata_objects: data.metadata_objects,
                 }),
@@ -2611,6 +2640,7 @@ impl IndexedStore {
                 root: None,
                 metadata: Zeroizing::new(Vec::new()),
                 poisoned: false,
+                archive_audit_objects: None,
                 work: Work::default(),
                 #[cfg(test)]
                 failpoint: None,
@@ -2716,7 +2746,7 @@ impl IndexedStore {
                 native_publication_budget: None,
                 local_capacity_installed: None,
                 export_snapshot: Some(ExportSelection {
-                    capacity,
+                    capacity: Some(capacity),
                     selected_head,
                     metadata_objects,
                 }),
@@ -2732,6 +2762,7 @@ impl IndexedStore {
                 root: self.root.clone(),
                 metadata: self.metadata.clone(),
                 poisoned: false,
+                archive_audit_objects: None,
                 work: Work::default(),
                 #[cfg(test)]
                 failpoint: None,
@@ -2801,7 +2832,7 @@ impl IndexedStore {
             native_publication_budget: None,
             local_capacity_installed: None,
             export_snapshot: Some(ExportSelection {
-                capacity: self.export_capacity()?,
+                capacity: Some(self.export_capacity()?),
                 selected_head: prepared.head_bytes().to_vec(),
                 metadata_objects: prepared.metadata_objects().to_vec(),
             }),
@@ -2817,6 +2848,7 @@ impl IndexedStore {
             root,
             metadata,
             poisoned: false,
+            archive_audit_objects: None,
             work: Work::default(),
             #[cfg(test)]
             failpoint: None,
@@ -2927,7 +2959,7 @@ impl IndexedStore {
             native_publication_budget: None,
             local_capacity_installed: None,
             export_snapshot: Some(ExportSelection {
-                capacity,
+                capacity: Some(capacity),
                 selected_head,
                 metadata_objects,
             }),
@@ -2943,6 +2975,7 @@ impl IndexedStore {
             root: None,
             metadata: Zeroizing::new(Vec::new()),
             poisoned: false,
+            archive_audit_objects: None,
             work: Work::default(),
             #[cfg(test)]
             failpoint: None,
@@ -3068,6 +3101,7 @@ impl IndexedStore {
             root,
             metadata,
             poisoned: false,
+            archive_audit_objects: None,
             work: Work::default(),
             #[cfg(test)]
             failpoint: None,
@@ -3369,7 +3403,7 @@ impl IndexedStore {
             return Ok(capacity);
         }
         if let Some(snapshot) = &self.export_snapshot {
-            return Ok(snapshot.capacity);
+            return snapshot.capacity.ok_or(WalletError::Permissions);
         }
         self.joint
             .as_ref()
@@ -3396,7 +3430,7 @@ impl IndexedStore {
             Some(snapshot.clone())
         } else if let Some(head) = self.joint.as_ref() {
             Some(ExportSelection {
-                capacity: self.export_capacity()?,
+                capacity: Some(self.export_capacity()?),
                 selected_head: head.selected_head_bytes().map_err(joint_error)?,
                 metadata_objects: head.selected_backup_objects().map_err(joint_error)?,
             })
@@ -3404,7 +3438,10 @@ impl IndexedStore {
             return Err(WalletError::Permissions);
         };
         let selected = if let Some(selection) = selection {
-            output.select_capacity(selection.capacity, self.anchor.generation)?;
+            output.select_capacity(
+                selection.capacity.ok_or(WalletError::Permissions)?,
+                self.anchor.generation,
+            )?;
             let selected = selection.selected_head;
             output
                 .write_all(JOINT_EXPORT)
@@ -3775,6 +3812,8 @@ impl IndexedStore {
             length: 0,
             control: &control,
         };
+        #[cfg(feature = "pndr-recovery-candidate")]
+        let timer = crate::pndr_archive_verifier::Stage::start("restore_first_authentication");
         let checked =
             checked_restore_archive(&mut first, &actual, &context, wallet, &identity, None)?;
         let archive_length = first.length;
@@ -3786,6 +3825,10 @@ impl IndexedStore {
         if read_private(&keyring.join("current-head"), 4096)? != actual {
             return Err(WalletError::JournalRollback);
         }
+        #[cfg(feature = "pndr-recovery-candidate")]
+        drop(timer);
+        #[cfg(feature = "pndr-recovery-candidate")]
+        let timer = crate::pndr_archive_verifier::Stage::start("restore_stage_durability");
         let destination = restore_destination(directory)?;
         let stage_path = restore_stage_path(directory, keyring)?;
         let stage = RestoreStage {
@@ -3882,6 +3925,10 @@ impl IndexedStore {
             length: 0,
             control: &control,
         };
+        #[cfg(feature = "pndr-recovery-candidate")]
+        drop(timer);
+        #[cfg(feature = "pndr-recovery-candidate")]
+        let timer = crate::pndr_archive_verifier::Stage::start("restore_second_materialization");
         let repeated = checked_restore_archive(
             &mut second,
             &actual,
@@ -3915,6 +3962,10 @@ impl IndexedStore {
         drop(owner);
         // Actual head/keyring ownership, exact source and complete audits remain
         // mandatory on EVERY retry. The resume journal never mints authority.
+        #[cfg(feature = "pndr-recovery-candidate")]
+        drop(timer);
+        #[cfg(feature = "pndr-recovery-candidate")]
+        let timer = crate::pndr_archive_verifier::Stage::start("restore_open");
         let mut head = if recovery_guarded {
             OpenedJointHead::open_guarded(keyring, &objects, context, wallet)
         } else {
@@ -3936,8 +3987,20 @@ impl IndexedStore {
         if encode_anchor(&restored.anchor)? != checked.anchor {
             return Err(WalletError::JournalRollback);
         }
+        #[cfg(feature = "pndr-recovery-candidate")]
+        drop(timer);
+        #[cfg(feature = "pndr-recovery-candidate")]
+        let timer = crate::pndr_archive_verifier::Stage::start("restore_ancestry");
         restored.audit_retained_ancestry()?;
+        #[cfg(feature = "pndr-recovery-candidate")]
+        drop(timer);
+        #[cfg(feature = "pndr-recovery-candidate")]
+        let timer = crate::pndr_archive_verifier::Stage::start("restore_export_audit");
         crate::wallet_store::audit_export_engine(&mut restored)?;
+        #[cfg(feature = "pndr-recovery-candidate")]
+        drop(timer);
+        #[cfg(feature = "pndr-recovery-candidate")]
+        let _timer = crate::pndr_archive_verifier::Stage::start("restore_completion");
         restored.check_export_control()?;
         restored.check_current()?;
         verify_restore_stage(&stage_path, &restored.identity, &stage)?;
@@ -4159,7 +4222,7 @@ impl IndexedStore {
         }
         Ok(())
     }
-    fn decode_object(&mut self, ciphertext: &[u8]) -> Result<Object> {
+    fn decrypt_object(&mut self, ciphertext: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
         let decryptor =
             age::Decryptor::new_buffered(ciphertext).map_err(|_| WalletError::Encryption)?;
         let mut reader = decryptor
@@ -4178,7 +4241,14 @@ impl IndexedStore {
         if raw.len() > MAX_OBJECT {
             return Err(WalletError::Limit);
         }
-        let envelope: Envelope = serde_json::from_slice(&raw).map_err(|_| WalletError::Artifact)?;
+        Ok(raw)
+    }
+    fn decode_object(&mut self, ciphertext: &[u8]) -> Result<Object> {
+        let raw = self.decrypt_object(ciphertext)?;
+        self.decode_envelope(&raw)
+    }
+    fn decode_envelope(&mut self, raw: &[u8]) -> Result<Object> {
+        let envelope: Envelope = serde_json::from_slice(raw).map_err(|_| WalletError::Artifact)?;
         if envelope.schema != SCHEMA
             || envelope.wallet != self.anchor.wallet
             || envelope.context != self.anchor.context
@@ -4199,8 +4269,72 @@ impl IndexedStore {
         Ok(envelope.object)
     }
     fn read_object(&mut self, hash: Hash) -> Result<Object> {
+        if self.archive_audit_objects.is_some() {
+            return self.read_archive_audit_object(hash);
+        }
         let bytes = self.read_cipher(hash)?;
         self.decode_object(&bytes)
+    }
+    fn read_archive_audit_object(&mut self, hash: Hash) -> Result<Object> {
+        self.check_export_control()?;
+        let mut file = open_readonly_object(&self.path(hash), MAX_CIPHER as u64)?;
+        let before = file.metadata().map_err(|_| WalletError::Io)?;
+        let stamp = object_stamp(&before);
+        let cache = self
+            .archive_audit_objects
+            .as_mut()
+            .ok_or(WalletError::Permissions)?;
+        if let Some((checked, raw)) = cache.values.get(&hash) {
+            // Reuse only the same authenticated immutable inode. Replacing,
+            // truncating, chmod/chown, rewriting or relinking it fails closed.
+            if *checked != stamp {
+                return Err(WalletError::Artifact);
+            }
+            let raw = raw.clone();
+            cache.hits = cache.hits.saturating_add(1);
+            cache.reused_cipher_bytes = cache.reused_cipher_bytes.saturating_add(before.len());
+            return self.decode_envelope(&raw);
+        }
+        let mut bytes = Vec::with_capacity(before.len() as usize);
+        Read::by_ref(&mut file)
+            .take(MAX_CIPHER as u64 + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|_| WalletError::Io)?;
+        if object_stamp(&file.metadata().map_err(|_| WalletError::Io)?) != stamp
+            || bytes.len() as u64 != before.len()
+            || digest(&bytes) != hash
+        {
+            return Err(WalletError::Artifact);
+        }
+        self.work.objects_read = self.work.objects_read.saturating_add(1);
+        self.work.ciphertext_read = self.work.ciphertext_read.saturating_add(bytes.len() as u64);
+        let raw = self.decrypt_object(&bytes)?;
+        let object = self.decode_envelope(&raw)?;
+        if object_stamp(&file.metadata().map_err(|_| WalletError::Io)?) != stamp {
+            return Err(WalletError::Artifact);
+        }
+        let cache = self
+            .archive_audit_objects
+            .as_mut()
+            .ok_or(WalletError::Permissions)?;
+        // Soft memory bound: an uncached object is still fully authenticated.
+        if cache.values.len() < 8192
+            && raw.len() <= (8 * 1024 * 1024usize).saturating_sub(cache.bytes)
+        {
+            cache.bytes += raw.len();
+            cache.values.insert(hash, (stamp, raw));
+        }
+        Ok(object)
+    }
+    #[cfg(feature = "pndr-send-candidate")]
+    pub(crate) fn archive_audit_work(&self) -> (usize, u64, u64, Work) {
+        let c = self.archive_audit_objects.as_ref();
+        (
+            c.map_or(0, |c| c.values.len()),
+            c.map_or(0, |c| c.hits),
+            c.map_or(0, |c| c.reused_cipher_bytes),
+            self.work,
+        )
     }
     fn write_object(&mut self, object: Object) -> Result<Hash> {
         let raw = Zeroizing::new(
@@ -6544,7 +6678,7 @@ pub(crate) mod tests {
             native_publication_budget: None,
             local_capacity_installed: None,
             export_snapshot: Some(ExportSelection {
-                capacity: PublicationCapacity::S28LocalV1,
+                capacity: Some(PublicationCapacity::S28LocalV1),
                 selected_head: b"synthetic private-store unit-test DATA".to_vec(),
                 metadata_objects: (0u8..3)
                     .map(|v| {
@@ -6571,6 +6705,7 @@ pub(crate) mod tests {
             root: None,
             metadata: Zeroizing::new(metadata),
             poisoned: false,
+            archive_audit_objects: None,
             work: Work::default(),
             failpoint: None,
             fixture_export_hook: None,
@@ -6678,6 +6813,64 @@ pub(crate) mod tests {
         store.keyring = keyring.clone();
         store.joint = Some(joint);
         let detached = store.export_snapshot.take();
+        #[cfg(feature = "pndr-send-candidate")]
+        {
+            let mut selected = pndr_native::capture_joint(&mut store).unwrap();
+            selected.context[0] ^= 1;
+            assert!(pndr_native::guarded_archive_reader(&mut store, &selected).is_err());
+            selected.context[0] ^= 1;
+            let mut reader = pndr_native::guarded_archive_reader(&mut store, &selected).unwrap();
+            assert!(matches!(
+                reader.check_native_writable(),
+                Err(WalletError::Permissions)
+            ));
+            assert!(matches!(
+                reader.transaction(),
+                Err(WalletError::Permissions)
+            ));
+            assert!(matches!(
+                reader.export_capacity(),
+                Err(WalletError::Permissions)
+            ));
+            let mut output = ExportStream::count(s28_export_limits());
+            assert!(matches!(
+                reader.stream_export(&mut output),
+                Err(WalletError::Permissions)
+            ));
+            assert_eq!(output.usage().archive_bytes, 0);
+            let manifest = reader.anchor.manifest;
+            reader.read_object(manifest).unwrap();
+            reader.read_object(manifest).unwrap();
+            assert_eq!(reader.archive_audit_work().1, 1);
+            let path = store.path(manifest);
+            let before = fs::metadata(&path).unwrap();
+            let cipher = read_private(&path, MAX_CIPHER).unwrap();
+            let mut changed = cipher.clone();
+            changed[0] ^= 1;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+            fs::write(&path, &changed).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o400)).unwrap();
+            let times = std::fs::FileTimes::new().set_modified(before.modified().unwrap());
+            File::open(&path).unwrap().set_times(times).unwrap();
+            assert!(matches!(
+                reader.read_object(manifest),
+                Err(WalletError::Artifact)
+            ));
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+            fs::write(&path, &cipher).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o400)).unwrap();
+            // Restoring bytes cannot resurrect a completed cache stamp.
+            assert!(matches!(
+                reader.read_object(manifest),
+                Err(WalletError::Artifact)
+            ));
+            drop(reader);
+            assert!(
+                pndr_native::capture_joint(&mut store)
+                    .unwrap()
+                    .same(&selected)
+            );
+        }
         let record = [91; 32];
         let payload = b"completed exact selected result: encrypted DATA only";
         {
@@ -6760,9 +6953,20 @@ pub(crate) mod tests {
                 .is_err()
         );
         reopened.export_control = None;
+        #[cfg(feature = "pndr-send-candidate")]
+        let archive_reader = {
+            let selection = pndr_native::capture_joint(&mut reopened).unwrap();
+            pndr_native::guarded_archive_reader(&mut reopened, &selection).unwrap()
+        };
         let mut crossed = head.clone();
         crossed[0] ^= 1;
         fs::write(keyring.join("current-head"), crossed).unwrap();
+        #[cfg(feature = "pndr-send-candidate")]
+        {
+            // Same final selected-head recheck used by the publication audit.
+            assert!(pndr_native::capture_joint(&mut reopened).is_err());
+            drop(archive_reader);
+        }
         assert!(
             reopened
                 .runtime_retained_job_write([92; 32], payload)
@@ -8389,6 +8593,36 @@ pub(crate) mod pndr_native {
             return Err(WalletError::JournalRollback);
         }
         Ok(store)
+    }
+    /// Borrow the already authenticated, permanently guarded archive selection.
+    /// The owning Joint lease stays alive in the caller. First reads authenticate
+    /// ciphertext; reuse checks immutable file stamps. The caller rechecks the selection after
+    /// the closed domain audit. This reader has no writer or export capacity.
+    #[cfg(feature = "pndr-send-candidate")]
+    pub(crate) fn guarded_archive_reader(
+        store: &mut IndexedStore,
+        selection: &Selection,
+    ) -> Result<IndexedStore> {
+        if !capture_joint(store)?.same(selection)
+            || !matches!(
+                store.check_native_writable(),
+                Err(WalletError::PersistenceUncertain)
+            )
+        {
+            return Err(WalletError::Permissions);
+        }
+        let mut reader = store.history_comparison_reader(
+            store.anchor.clone(),
+            store.root.clone(),
+            store.metadata.clone(),
+            ExportSelection {
+                capacity: None,
+                selected_head: selection.head.to_vec(),
+                metadata_objects: Vec::new(),
+            },
+        );
+        reader.archive_audit_objects = Some(ArchiveAuditObjects::default());
+        Ok(reader)
     }
     pub(crate) fn ancestry(store: &mut IndexedStore) -> Result<()> {
         store.audit_retained_ancestry()

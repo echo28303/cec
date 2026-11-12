@@ -23,6 +23,78 @@ use std::{
 };
 use zeroize::Zeroizing;
 
+// Closed helper-only diagnostics. No payload, path, identity or authority is logged.
+// Disabled for library callers; binary stdout remains the exact protocol.
+thread_local! { static TIMING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
+pub(crate) struct Stage {
+    label: &'static str,
+    started: Option<std::time::Instant>,
+}
+fn counters() -> String {
+    let mut usage = std::mem::MaybeUninit::<libc::rusage>::zeroed();
+    let cpu = unsafe {
+        if libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr()) == 0 {
+            let usage = usage.assume_init();
+            format!(
+                "user_us={} sys_us={}",
+                usage.ru_utime.tv_sec * 1_000_000 + usage.ru_utime.tv_usec,
+                usage.ru_stime.tv_sec * 1_000_000 + usage.ru_stime.tv_usec
+            )
+        } else {
+            String::new()
+        }
+    };
+    let io = std::fs::read_to_string("/proc/self/io").unwrap_or_default();
+    let selected = io
+        .lines()
+        .filter(|line| {
+            [
+                "rchar:",
+                "wchar:",
+                "read_bytes:",
+                "write_bytes:",
+                "syscr:",
+                "syscw:",
+            ]
+            .iter()
+            .any(|key| line.starts_with(key))
+        })
+        .map(|line| line.replace(": ", "="))
+        .collect::<Vec<_>>()
+        .join(" ");
+    format!("{cpu} {selected}")
+}
+impl Stage {
+    #[cfg(feature = "pndr-send-candidate")]
+    pub(crate) fn audit_work(work: (usize, u64, u64, crate::indexed_store::Work)) {
+        if TIMING.with(|enabled| enabled.get()) {
+            eprintln!(
+                "PNDR_ARCHIVE_REUSE objects={} hits={} reused_cipher_bytes={} decrypted_bytes={}",
+                work.0, work.1, work.2, work.3.plaintext_decrypted
+            );
+        }
+    }
+    pub(crate) fn start(label: &'static str) -> Self {
+        let started = TIMING.with(|enabled| enabled.get().then(std::time::Instant::now));
+        if started.is_some() {
+            eprintln!("PNDR_ARCHIVE_STAGE begin={label} {}", counters());
+        }
+        Self { label, started }
+    }
+}
+impl Drop for Stage {
+    fn drop(&mut self) {
+        if let Some(started) = self.started {
+            eprintln!(
+                "PNDR_ARCHIVE_STAGE end={} elapsed_us={} {}",
+                self.label,
+                started.elapsed().as_micros(),
+                counters()
+            );
+        }
+    }
+}
+
 const INPUT: &[u8] = b"PNDR-NATIVE-ARCHIVE-VERIFY-v1\n";
 const OUTPUT: &[u8] = b"PNDR-NATIVE-ARCHIVE-VERIFIED-v1\n";
 pub const ARCHIVE_CAP: u64 = 64 * 1024 * 1024;
@@ -256,6 +328,7 @@ fn audit(
         head,
         identity,
     };
+    let timer = Stage::start("reconstruct");
     let engine = pndr_native::reconstruct_joint(
         &root.join("quarantine"),
         archive,
@@ -263,6 +336,8 @@ fn audit(
         context.clone(),
     )
     .map_err(|_| Error::Archive)?;
+    drop(timer);
+    let timer = Stage::start("wallet_open_binding");
     let mut store = WalletStore::from_joint_engine(engine).map_err(|_| Error::Archive)?;
     store
         .check_recovered_joint_binding(&context)
@@ -284,6 +359,8 @@ fn audit(
     if <[u8; 32]>::from(Sha256::digest(command)) != native.command {
         return Err(Error::Binding);
     }
+    drop(timer);
+    let timer = Stage::start("publication_audit");
     pndr_recovery::audit_publication_import_contents(
         &mut store,
         &selection,
@@ -297,6 +374,8 @@ fn audit(
         WalletError::Permissions => Error::Owner,
         _ => Error::Archive,
     })?;
+    drop(timer);
+    let timer = Stage::start("descriptor");
     let descriptor = pndr_recovery::describe_joint_archive(
         &mut store,
         &pndr_recovery::Original(*original),
@@ -307,6 +386,7 @@ fn audit(
     if descriptor.is_empty() || descriptor.len() > OWNER_DESCRIPTOR_CAP {
         return Err(Error::Archive);
     }
+    drop(timer);
     Ok(descriptor)
 }
 fn run(root: &Path, input: &mut impl Read, output: &mut impl Write) -> Result<()> {
@@ -324,7 +404,9 @@ fn run(root: &Path, input: &mut impl Read, output: &mut impl Write) -> Result<()
     let identity = blob(input, 256)?;
     let root = new_validation_directory(root)?;
     let archive = root.join("input.native");
+    let timer = Stage::start("input_write_hash_flush");
     write_archive(input, &archive, &native)?;
+    drop(timer);
     let descriptor = audit(
         &root,
         &original,
@@ -358,6 +440,13 @@ pub fn run_stdio() -> Result<()> {
         return Err(Error::Input);
     }
     private_root(&root)?;
+    TIMING.with(|enabled| {
+        enabled.set(
+            std::env::var_os("CEC_PNDR_ARCHIVE_TIMINGS").as_deref()
+                == Some(std::ffi::OsStr::new("1")),
+        )
+    });
+    let _timer = Stage::start("helper_total");
     run(
         &root,
         &mut std::io::stdin().lock(),

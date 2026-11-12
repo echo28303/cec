@@ -840,3 +840,64 @@ exact-original continuation requires separate explicit authority, fresh current
 checks and resolution of the archive-workload timeout; no replacement grant or
 live window was created. Focused component checks and the disposable long-path
 Stop rehearsal passed; full retained financial continuation/replay was not run.
+
+### S08-DIAG2: bounded immutable archive audit DATA
+
+DIAG2 selects offline archive inspection only. It grants no retained startup,
+owner activation, Continue, financial reconstruction/proof permission, clock,
+lease, live artifact adoption, main merge or S09. Reuse DIAG1's unchanged Stop and
+local consumption evidence at its original head; local absence, old-worker
+UNKNOWN and an unestablished NS2 proof count remain distinct from authority.
+
+The failed NS2 roots each retain one `input.native` and one failed status. Their
+archive bytes agree. Recover the complete request from the authenticated target,
+retained source head/private descriptor, original context/wallet and age identity.
+The native command kind is **not** the rooted-private format tag: the producer in
+`joint_head` selects kind 1 when the public record is unchanged, otherwise kind 2.
+A reconstructed canonical frame is not a retained original stdin capture. Keep
+missing bindings and representative requests explicit rather than substituting a
+bootstrap target/source pair.
+
+The helper's publication audit now uses a temporary immutable DATA reader for its
+runtime domains, retaining the owning guarded Joint lease and the exact selection
+checks at both edges. The reader has no writer, history overlay, publication
+budget or export capacity. Its bounded object table reuses authenticated decrypted
+bytes only inside that one audit: at most 8192 objects and 8 MiB of zeroizing
+plaintext. First reads hash/decrypt and validate the complete envelope. Reuse opens
+the same no-follow 0400 object and checks device, inode, length, mode, owner, link
+count, modification time and change time including nanoseconds. Rewrites or
+replacement fail closed; envelope schema/wallet/context and all domain validators
+still run. Above the soft table bounds, reads retain complete validation without
+reuse. Nothing survives into another request or writer.
+
+The matched workload showed repeated workflow/swap object decryption and reads;
+merely switching to an immutable reader did not materially reduce runtime.
+Keep complete restore passes, index/blob/key/domain audits, parent/retention and
+ancestry checks, archive hashes, durability, descriptor equality and independent
+helper execution. No necessary audit or fsync was removed. Do not broaden this
+DATA scope into a live-state or cross-request acceptance cache.
+
+The parent explicitly enables `CEC_PNDR_ARCHIVE_TIMINGS=1` in its cleared child
+environment. Direct helper invocations retain their quiet-stderr contract unless
+that diagnostic variable is selected. Closed helper stderr stages record wall
+time and process CPU and `/proc/self/io`
+counters without payloads. Counters are cumulative; subtract stage endpoints and
+keep nested/overlapping stages separate. Binary stdout is unchanged. Parent status
+records separate frame preparation, spawn, pipe delivery and successful result
+parsing. Both children still share the same absolute production 60-second bound,
+including comparison and final immutable-reader checks; they each use Rayon4.
+Cargo16 is a separate build budget.
+
+`pndr_archive::genuine_reader_adoption_tests::archive_component_pair` is an ignored,
+non-authorizing DATA seam for an explicitly supplied private request, pinned 0500
+helper and fresh private scratch root (`CEC_ARCHIVE_COMPONENT_REQUEST`,
+`CEC_ARCHIVE_COMPONENT_HELPER`, `CEC_ARCHIVE_COMPONENT_ROOT`). Optional
+`CEC_ARCHIVE_COMPONENT_DESCRIPTOR` supplies an independently checked private
+reference. It calls the production parallel subprocess join and final pinned
+reader/deadline checks, then discards the completion. It does not construct live
+reader-adoption authority. Run with a read-only retained filesystem and only fresh
+private scratch writable; preserve all original evidence. A separately capped
+single-helper diagnostic (at most 180 seconds) cannot satisfy paired readiness.
+See the matching support S08 SUMMARY for actual artifacts, measurements, refusals
+and remaining live selection requirements. No helper timing is a live-stage or
+proof-generation duration.

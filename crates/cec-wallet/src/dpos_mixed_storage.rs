@@ -123,6 +123,7 @@ impl IndexedStore {
             root: None,
             metadata: Zeroizing::new(metadata),
             poisoned: false,
+            archive_audit_objects: None,
             work: Work::default(),
             failpoint: None,
             fixture_export_hook: None,
@@ -222,6 +223,7 @@ impl IndexedStore {
             root: None,
             metadata: Zeroizing::new(Vec::new()),
             poisoned: false,
+            archive_audit_objects: None,
             work: Work::default(),
             failpoint: None,
             fixture_export_hook: None,
@@ -467,7 +469,7 @@ impl IndexedStore {
             checked.history().map_err(metadata_error),
         )?;
         self.export_snapshot = Some(ExportSelection {
-            capacity: PublicationCapacity::DposI5LocalV1,
+            capacity: Some(PublicationCapacity::DposI5LocalV1),
             selected_head: selected.clone(),
             metadata_objects,
         });
