@@ -515,6 +515,12 @@ impl LocalPndrAuthorization {
         } else if descriptor.dpos_s06_local() {
             let schema = if cec_core::pndr_wallet_s10_binding::verify(&m["pndr_binding"]).is_ok() {
                 cec_core::pndr_wallet_s10_binding::AUTHORIZATION_SCHEMA
+            } else if cec_core::pndr_wallet_w06_s06_r2_binding::verify(&m["pndr_binding"]).is_ok() {
+                cec_core::pndr_wallet_w06_s06_r2_binding::ROUTES
+                    .iter()
+                    .find(|r| m["pndr_binding"]["schema_version"] == r.schema)
+                    .ok_or(LedgerError::Descriptor)?
+                    .authorization
             } else if cec_core::pndr_wallet_w06_s06_binding::verify(&m["pndr_binding"]).is_ok() {
                 cec_core::pndr_wallet_w06_s06_binding::AUTHORIZATION_SCHEMA
             } else if cec_core::pndr_wallet_s05b_binding::verify(&m["pndr_binding"]).is_ok() {

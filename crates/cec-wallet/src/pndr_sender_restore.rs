@@ -291,6 +291,8 @@ impl PinnedArchiveWorker {
             cec_core::pndr_wallet_s10_binding::RESTORED_OWNER_ROOT,
             cec_core::pndr_wallet_s05b_binding::RESTORED_OWNER_ROOT,
             cec_core::pndr_wallet_w06_s06_binding::RESTORED_OWNER_ROOT,
+            cec_core::pndr_wallet_w06_s06_r2_binding::PRIMARY.restored,
+            cec_core::pndr_wallet_w06_s06_r2_binding::REPLACEMENT.restored,
         ]
         .into_iter()
         .any(|root| destination == Path::new(root))
@@ -546,6 +548,8 @@ impl PinnedArchiveWorker {
                     | crate::pndr_owner_restore::RecoveryProfile::WalletW04W05S09
                     | crate::pndr_owner_restore::RecoveryProfile::WalletW04W05S10
                     | crate::pndr_owner_restore::RecoveryProfile::WalletW06W10S05b
+                    | crate::pndr_owner_restore::RecoveryProfile::WalletW06W10S06R2Primary
+                    | crate::pndr_owner_restore::RecoveryProfile::WalletW06W10S06R2Replacement
                     | crate::pndr_owner_restore::RecoveryProfile::WalletW06W10S06 => false,
                     crate::pndr_owner_restore::RecoveryProfile::ReserveP10 => {
                         crate::pndr_owner_restore::p10_imported_guarded_resume(recovery)?

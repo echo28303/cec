@@ -101,13 +101,22 @@ impl Driver {
     /// owner proofs between requests. It never extends a financial deadline.
     pub fn with_timeout(binary: &Path, root: &Path, timeout: Duration) -> Self {
         assert!(timeout.as_secs() > 0 && timeout.subsec_nanos() == 0);
+        Self::spawn(binary, root, &format!("{}s", timeout.as_secs()))
+    }
+    /// The finite outer test owner gates all new effects and joins this signer.
+    /// No independent Go alarm may abort an admitted signing operation during
+    /// the owner's cleanup reserve or honestly reported drain overrun.
+    pub fn with_owned_lifetime(binary: &Path, root: &Path) -> Self {
+        Self::spawn(binary, root, "0")
+    }
+    fn spawn(binary: &Path, root: &Path, timeout: &str) -> Self {
         let mut child = Command::new(binary)
             .args([
                 "-test.run",
                 "^TestS07SignedEvidenceFixture$",
                 "-test.v=true",
             ])
-            .arg(format!("-test.timeout={}s", timeout.as_secs()))
+            .arg(format!("-test.timeout={timeout}"))
             .env("CEC_S07_SIGNED_ROOT", root)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

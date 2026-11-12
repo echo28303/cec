@@ -142,6 +142,14 @@ impl NativeOwnerRestore {
                     cec_core::pndr_wallet_w06_s06_binding::RUN_ROOT,
                 ),
                 (
+                    cec_core::pndr_wallet_w06_s06_r2_binding::PRIMARY.restored,
+                    cec_core::pndr_wallet_w06_s06_r2_binding::PRIMARY.root,
+                ),
+                (
+                    cec_core::pndr_wallet_w06_s06_r2_binding::REPLACEMENT.restored,
+                    cec_core::pndr_wallet_w06_s06_r2_binding::REPLACEMENT.root,
+                ),
+                (
                     cec_core::pndr_wallet_s05b_binding::RESTORED_OWNER_ROOT,
                     cec_core::pndr_wallet_s05b_binding::RUN_ROOT,
                 ),

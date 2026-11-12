@@ -5325,6 +5325,7 @@ fn s09_protected_authority_scope(path: &Path) -> bool {
         || path == Path::new(w06_s06::OWNER_ROOT)
         || path == Path::new(w06_s06::RESTORED_OWNER_ROOT)
         || path == Path::new(w06_s06::RUN_ROOT).join("p")
+        || cec_core::pndr_wallet_w06_s06_r2_binding::is_authority_root(path)
 }
 
 /// Select only the maintained local contexts. A root selects candidate DATA;
@@ -5345,6 +5346,8 @@ fn s28_archive_run(path: &Path) -> Result<std::path::PathBuf> {
         cec_core::pndr_wallet_s10_binding::RUN_ROOT,
         cec_core::pndr_wallet_s05b_binding::RUN_ROOT,
         cec_core::pndr_wallet_w06_s06_binding::RUN_ROOT,
+        cec_core::pndr_wallet_w06_s06_r2_binding::PRIMARY.root,
+        cec_core::pndr_wallet_w06_s06_r2_binding::REPLACEMENT.root,
         cec_core::pndr_wallet_s08_binding::RUN_ROOT,
         "/media/echo/WD4TB1/privacy_coin/cec_subagents/wallet-w04-w05/cec/.local/w04-w05-s01b-native",
         "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S04-I5/run-r3-01",
@@ -5452,6 +5455,7 @@ fn s28_archive_roles(run: &Path, recovering: bool) -> &'static [&'static str] {
         || cec_core::pndr_wallet_s10_binding::is_fixture_root(run)
         || cec_core::pndr_wallet_s05b_binding::is_fixture_root(run)
         || cec_core::pndr_wallet_w06_s06_binding::is_fixture_root(run)
+        || cec_core::pndr_wallet_w06_s06_r2_binding::is_fixture_root(run)
     {
         &["p"]
     } else if recovering {

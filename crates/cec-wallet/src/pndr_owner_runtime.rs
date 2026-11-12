@@ -126,6 +126,8 @@ fn local_api_endpoint(
                     | cec_core::pndr_wallet_s10_binding::AUTHORIZATION_SCHEMA
                     | cec_core::pndr_wallet_s05b_binding::AUTHORIZATION_SCHEMA
                     | cec_core::pndr_wallet_w06_s06_binding::AUTHORIZATION_SCHEMA
+                    | cec_core::pndr_wallet_w06_s06_r2_binding::PRIMARY_AUTHORIZATION_SCHEMA
+                    | cec_core::pndr_wallet_w06_s06_r2_binding::REPLACEMENT_AUTHORIZATION_SCHEMA
                     | "cec-dpos-s05-p6-local-network-authorization-v1"
                     | "cec-dpos-s05-p7-local-network-authorization-v1"
                     | "cec-dpos-s05-p9-local-network-authorization-v1"
@@ -247,7 +249,14 @@ impl CheckedLocalSelection {
             if raw["schema_version"] == "cec-network-dpos-s06-local-v3" {
                 cec_core::pndr_dpos_s06_binding::verify(&permit.manifest()["pndr_binding"])
                     .map_err(|_| Error::Configuration)?;
-                if permit.manifest()["schema_version"]
+                if let Some(route) = permit.manifest()["schema_version"]
+                    .as_str()
+                    .and_then(cec_core::pndr_wallet_w06_s06_r2_binding::for_authorization)
+                {
+                    cec_core::pndr_wallet_w06_s06_r2_binding::verify_manifest(permit.manifest())
+                        .map_err(|_| Error::Configuration)?;
+                    route.authorization
+                } else if permit.manifest()["schema_version"]
                     == cec_core::pndr_wallet_w06_s06_binding::AUTHORIZATION_SCHEMA
                 {
                     cec_core::pndr_wallet_w06_s06_binding::verify(
@@ -920,6 +929,10 @@ fn protected_wallet_binding(
         Some(cec_core::pndr_wallet_s05b_binding::AUTHORIZATION_SCHEMA) => {
             cec_core::pndr_wallet_s05b_binding::verify(&manifest["pndr_binding"])
         }
+        Some(
+            cec_core::pndr_wallet_w06_s06_r2_binding::PRIMARY_AUTHORIZATION_SCHEMA
+            | cec_core::pndr_wallet_w06_s06_r2_binding::REPLACEMENT_AUTHORIZATION_SCHEMA,
+        ) => cec_core::pndr_wallet_w06_s06_r2_binding::verify_manifest(manifest),
         Some(cec_core::pndr_wallet_w06_s06_binding::AUTHORIZATION_SCHEMA) => {
             cec_core::pndr_wallet_w06_s06_binding::verify(&manifest["pndr_binding"])
         }
@@ -957,7 +970,12 @@ fn check_protected_wallet_restored_runtime(
         return Err(Error::Configuration);
     }
     let binding = protected_wallet_binding(permit.manifest())?;
-    let dest = if permit.manifest()["schema_version"]
+    let dest = if let Some(route) = permit.manifest()["schema_version"]
+        .as_str()
+        .and_then(cec_core::pndr_wallet_w06_s06_r2_binding::for_authorization)
+    {
+        Path::new(route.restored)
+    } else if permit.manifest()["schema_version"]
         == cec_core::pndr_wallet_w06_s06_binding::AUTHORIZATION_SCHEMA
     {
         Path::new(cec_core::pndr_wallet_w06_s06_binding::RESTORED_OWNER_ROOT)
@@ -1332,12 +1350,20 @@ fn check_runtime_writer_context(
                         | cec_core::pndr_wallet_s10_binding::AUTHORIZATION_SCHEMA
                         | cec_core::pndr_wallet_s05b_binding::AUTHORIZATION_SCHEMA
                         | cec_core::pndr_wallet_w06_s06_binding::AUTHORIZATION_SCHEMA
+                        | cec_core::pndr_wallet_w06_s06_r2_binding::PRIMARY_AUTHORIZATION_SCHEMA
+                        | cec_core::pndr_wallet_w06_s06_r2_binding::REPLACEMENT_AUTHORIZATION_SCHEMA
                 )
             )
         {
             return Err(Error::Configuration);
         }
         let binding = if permit.manifest()["schema_version"]
+            .as_str()
+            .and_then(cec_core::pndr_wallet_w06_s06_r2_binding::for_authorization)
+            .is_some()
+        {
+            cec_core::pndr_wallet_w06_s06_r2_binding::verify_manifest(permit.manifest())
+        } else if permit.manifest()["schema_version"]
             == cec_core::pndr_wallet_w06_s06_binding::AUTHORIZATION_SCHEMA
         {
             cec_core::pndr_wallet_w06_s06_binding::verify(&permit.manifest()["pndr_binding"])
@@ -1791,6 +1817,8 @@ impl OwnerRuntimeHandle {
                             | cec_core::pndr_wallet_s10_binding::AUTHORIZATION_SCHEMA
                             | cec_core::pndr_wallet_s05b_binding::AUTHORIZATION_SCHEMA
                             | cec_core::pndr_wallet_w06_s06_binding::AUTHORIZATION_SCHEMA
+                            | cec_core::pndr_wallet_w06_s06_r2_binding::PRIMARY_AUTHORIZATION_SCHEMA
+                            | cec_core::pndr_wallet_w06_s06_r2_binding::REPLACEMENT_AUTHORIZATION_SCHEMA
                     )
                 ) {
                     ApplicationGenesis::load_dpos_s06_local_with_cancel
@@ -2036,6 +2064,8 @@ impl OwnerRuntimeHandle {
                             | cec_core::pndr_wallet_s10_binding::AUTHORIZATION_SCHEMA
                             | cec_core::pndr_wallet_s05b_binding::AUTHORIZATION_SCHEMA
                             | cec_core::pndr_wallet_w06_s06_binding::AUTHORIZATION_SCHEMA
+                            | cec_core::pndr_wallet_w06_s06_r2_binding::PRIMARY_AUTHORIZATION_SCHEMA
+                            | cec_core::pndr_wallet_w06_s06_r2_binding::REPLACEMENT_AUTHORIZATION_SCHEMA
                     )
                 )
             }) {

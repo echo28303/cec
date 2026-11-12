@@ -14,8 +14,6 @@ use std::{
     },
 };
 
-const W06_S06_WORKSPACE: &str =
-    "/media/echo/WD4TB1/privacy_coin/cec_subagents/w06-w10/cec/.local/w6s1/protected-worker";
 const S05B_WORKSPACE: &str =
     "/media/echo/WD4TB1/privacy_coin/cec_subagents/w06-w10/cec/.local/w5b1/protected-worker";
 const S10_WORKSPACE: &str = "/media/echo/WD4TB1/privacy_coin/cec_subagents/wallet-w04-w05/cec/.local/w10r1/protected-worker";
@@ -77,8 +75,9 @@ impl WorkerCall {
 pub(super) fn worker(driver: &Driver, role: u8, paths: &[&Path]) -> Result<WorkerCall> {
     let root = l::current_local_root(&driver.sender.work).ok_or(Error::Denied)?;
     admission(&root)?;
+    let selected_workspace = root.join("protected-worker");
     let workspace = if l::is_wallet_w06_s06_root(&root) {
-        W06_S06_WORKSPACE
+        selected_workspace.to_str().ok_or(Error::Denied)?
     } else if l::is_wallet_s05b_root(&root) {
         S05B_WORKSPACE
     } else if l::is_wallet_s10_root(&root) {

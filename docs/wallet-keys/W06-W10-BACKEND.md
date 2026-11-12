@@ -592,3 +592,28 @@ chain signer cannot be reconstructed from public history. Component evidence and
 the normal consumer build do not establish payment, delivery or cold terminal
 acceptance. See the retained S06 support summary; no replacement run is authorized
 by this implementation or its tests.
+
+S06-R2 is the separately authorized acceptance follow-up over this implementation.
+It uses fresh exact R2 identities, genesis, worker bindings and a single shared
+finite clock. Its result is recorded in support
+`reports/CEC-W06-W10/S06/FOLLOWUP-01.md`, preserving the earlier `SUMMARY.md`.
+Request-linked Payment is unsupported at the owning review admission, as are
+staking and swap continuation. New fixture routing supplies no general activation
+or old-campaign authority.
+
+Verified R2 corrections include the missing Catalog-provider export gate, exact
+recovered geometry/discovery endpoint, and authenticated destination self-recipient
+routing. The discovery endpoint now shares the existing closed recovered-master
+predicate rather than duplicating an incomplete family match. Runtime client
+reply-loss testing preserves UNKNOWN and verifies actual reservation before loss.
+These corrections preserve the existing review/client/Continue engines.
+
+R2 selected acceptance remains **BLOCKED**: genuine proof, transaction, delivery,
+fee/accounting and cold completed-history evidence were not obtained. One original
+was retained and prepared through approved Continue; normal-library observation
+proved zero automatic proof/network work with unchanged client bytes. Its last
+admitted proof continuation failed route preflight before dispatch; the self-route correction
+passed focused tests and review but was not exercised natively before the final
+full-tail guard stopped admission. The original `SUMMARY.md` and new
+`FOLLOWUP-01.md` retain their separate cuts. Both R2 fixtures and the original
+clock are stopped/retained; their private signer cannot be reconstructed.

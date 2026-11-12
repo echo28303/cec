@@ -76,8 +76,13 @@ fn test_discard_contact_reply(
     let Some(ready) = ready else {
         return Ok(false);
     };
-    if response.status != ResponseStatus::Accepted {
-        return Err(ClientError::RuntimeRefused);
+    if !matches!(
+        response.status,
+        ResponseStatus::Accepted | ResponseStatus::Deferred | ResponseStatus::Unknown
+    ) {
+        // A real refusal/terminal observation remains that exact response.
+        // Only the owning reservation signal below can select reply loss.
+        return Ok(false);
     }
     let deadline = Instant::now() + Duration::from_secs(60);
     while !ready.load(std::sync::atomic::Ordering::Acquire) {
@@ -3642,6 +3647,33 @@ mod tests {
         let first = client
             .retain_contact_confirmation(id.clone(), quote.clone())
             .unwrap();
+        // Test-hook DATA regression: a lost/late IPC acknowledgement is not a
+        // native refusal. Each uncertain class still waits for its owning
+        // reservation signal; no response status supplies that signal itself.
+        for status in [
+            ResponseStatus::Accepted,
+            ResponseStatus::Deferred,
+            ResponseStatus::Unknown,
+        ] {
+            let ready = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            test_drop_contact_reply_after_reservation(id.clone(), ready.clone()).unwrap();
+            let producer = ready.clone();
+            let producer = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(25));
+                producer.store(true, std::sync::atomic::Ordering::Release);
+            });
+            let response = RuntimeResponse::new(status);
+            assert!(test_discard_contact_reply(&first, &response).unwrap());
+            assert!(ready.load(std::sync::atomic::Ordering::Acquire));
+            producer.join().unwrap();
+        }
+        let ready = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        test_drop_contact_reply_after_reservation(id.clone(), ready.clone()).unwrap();
+        let mut refusal = RuntimeResponse::new(ResponseStatus::Refused);
+        refusal.error_code = Some(ResponseCode::RuntimeRefused);
+        assert!(!test_discard_contact_reply(&first, &refusal).unwrap());
+        assert!(refusal.status == ResponseStatus::Refused);
+        assert!(!ready.load(std::sync::atomic::Ordering::Acquire));
         assert_eq!(first.command_id(), Some(id.as_str()));
         assert_eq!(first.local_request_id(), id);
         drop(client);

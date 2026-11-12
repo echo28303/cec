@@ -6,7 +6,7 @@ use crate::{
     pndr_owner_restore::{OwnerRestoreReport, OwnerRestoreRequest},
     pndr_owner_runtime::{
         ArchiveCodecSettings, OpenMode, OwnerRuntimeConfig, PinnedFile, ProtectedRuntimeCustody,
-        ServiceSettings,
+        RecipientServiceSettings, ServiceSettings,
     },
     pndr_recovery_kit::{ExpectedKitAccount, SoftwareRecoveryKitV1},
     protected_records::SelectedRecordKey,
@@ -19,13 +19,40 @@ use cec_core::Id;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fs::{self, File, OpenOptions},
     os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     time::Instant,
 };
 use zeroize::Zeroizing;
+/// Recovered custody supports only its authenticated own receiving route.
+/// Empty remains valid for observation-only callers; no foreign inherited
+/// route, alias, or caller-provided ciphertext hash supplies an alternative.
+fn check_self_recipient_routes(
+    recipients: &BTreeMap<String, RecipientServiceSettings>,
+    enrollment: &PinnedFile,
+    key_cipher: &PinnedFile,
+) -> Result<()> {
+    if recipients.is_empty() {
+        return Ok(());
+    }
+    if recipients.len() != 1 {
+        return Err(WalletError::RecoveryGuarded);
+    }
+    let recipient = recipients
+        .get(&key_cipher.sha256_hex)
+        .ok_or(WalletError::RecoveryGuarded)?;
+    if recipient.enrollment.path != enrollment.path
+        || recipient.enrollment.sha256_hex != enrollment.sha256_hex
+        || recipient.key_cipher.path != key_cipher.path
+        || recipient.key_cipher.sha256_hex != key_cipher.sha256_hex
+    {
+        return Err(WalletError::RecoveryGuarded);
+    }
+    Ok(())
+}
+
 fn recovery_profile(directory: &Path) -> Result<crate::pndr_owner_restore::RecoveryProfile> {
     use crate::pndr_owner_restore::RecoveryProfile;
     let profile = RecoveryProfile::from_destination(directory)?;
@@ -34,6 +61,8 @@ fn recovery_profile(directory: &Path) -> Result<crate::pndr_owner_restore::Recov
         RecoveryProfile::WalletW04W05S09
             | RecoveryProfile::WalletW04W05S10
             | RecoveryProfile::WalletW06W10S05b
+            | RecoveryProfile::WalletW06W10S06R2Primary
+            | RecoveryProfile::WalletW06W10S06R2Replacement
             | RecoveryProfile::WalletW06W10S06
     ) {
         Ok(profile)
@@ -691,6 +720,16 @@ impl RecoveredOwner {
         c.services.current_local_plan = None;
         c.services.replacement_bootstrap = None;
         c.services.recipients.clear();
+        // These two pins were derived above from this destination's authenticated
+        // imported records. The immutable payment still names its original
+        // locator; preflight refuses if it differs rather than retargeting it.
+        c.services.recipients.insert(
+            c.services.discovery_key_cipher.sha256_hex.clone(),
+            RecipientServiceSettings {
+                enrollment: c.services.receive_enrollment.clone(),
+                key_cipher: c.services.discovery_key_cipher.clone(),
+            },
+        );
         c.own_contact_root_hex = hex::encode(self.summary.trust.receive_root);
         c.own_change_root_hex = hex::encode(self.summary.trust.change_root);
         c.history_target = Some(r.verified_height);
@@ -777,6 +816,11 @@ impl RecoveredOwner {
             || settings.current_local_plan.is_some()
         {
             return Err(WalletError::RecoveryGuarded);
+        }
+        if !settings.recipients.is_empty() {
+            let enrollment = self.pin(&report.original_inputs.join("enrollment"), 16384)?;
+            let key_cipher = self.pin(&report.original_inputs.join("receive-key-cipher"), 65536)?;
+            check_self_recipient_routes(&settings.recipients, &enrollment, &key_cipher)?;
         }
         Ok(())
     }
@@ -929,5 +973,50 @@ impl ProtectedRuntimeCustody for RecoveredOwner {
             return Err(WalletError::JournalRollback);
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod self_recipient_tests {
+    use super::*;
+    #[test]
+    fn recovered_recipient_selection_allows_only_exact_authenticated_self_route() {
+        let enrollment = PinnedFile {
+            path: "/selected/recovered/original-inputs/enrollment".into(),
+            sha256_hex: hex::encode([1; 32]),
+        };
+        let key_cipher = PinnedFile {
+            path: "/selected/recovered/original-inputs/receive-key-cipher".into(),
+            sha256_hex: hex::encode([2; 32]),
+        };
+        let selected = || RecipientServiceSettings {
+            enrollment: enrollment.clone(),
+            key_cipher: key_cipher.clone(),
+        };
+        let mut routes = BTreeMap::new();
+        check_self_recipient_routes(&routes, &enrollment, &key_cipher).unwrap();
+        routes.insert(key_cipher.sha256_hex.clone(), selected());
+        check_self_recipient_routes(&routes, &enrollment, &key_cipher).unwrap();
+        for changed in 0..5 {
+            let mut recipient = selected();
+            let mut route = key_cipher.sha256_hex.clone();
+            match changed {
+                0 => route = hex::encode([3; 32]),
+                1 => recipient.enrollment.path = "/unavailable-source/enrollment".into(),
+                2 => recipient.enrollment.sha256_hex = hex::encode([3; 32]),
+                3 => recipient.key_cipher.path = "/other-account/receive-key-cipher".into(),
+                _ => recipient.key_cipher.sha256_hex = hex::encode([3; 32]),
+            }
+            let changed = BTreeMap::from([(route, recipient)]);
+            assert!(matches!(
+                check_self_recipient_routes(&changed, &enrollment, &key_cipher),
+                Err(WalletError::RecoveryGuarded)
+            ));
+        }
+        routes.insert(hex::encode([3; 32]), selected());
+        assert!(matches!(
+            check_self_recipient_routes(&routes, &enrollment, &key_cipher),
+            Err(WalletError::RecoveryGuarded)
+        ));
     }
 }

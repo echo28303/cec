@@ -99,12 +99,46 @@ impl SignedCorpus {
     }
 }
 
+pub(crate) const R2_ROLES_SCHEMA: &str = "cec-wallet-w06-w10-s06-r2-artifacts-v1";
 pub(crate) const ROLES_SCHEMA: &str = "cec-wallet-w06-w10-s06-artifacts-v1";
+pub(crate) fn r2_route() -> Option<cec_core::pndr_wallet_w06_s06_r2_binding::Route> {
+    match std::env::var("CEC_W06_W10_S06_R2_ATTEMPT").as_deref() {
+        Ok("primary") => Some(cec_core::pndr_wallet_w06_s06_r2_binding::PRIMARY),
+        Ok("replacement") => Some(cec_core::pndr_wallet_w06_s06_r2_binding::REPLACEMENT),
+        Err(std::env::VarError::NotPresent) => None,
+        _ => panic!("exact R2 attempt required"),
+    }
+}
 pub(crate) fn selected() -> bool {
-    std::env::var("CEC_W06_W10_S06").as_deref() == Ok("1")
+    r2_route().is_some() || std::env::var("CEC_W06_W10_S06").as_deref() == Ok("1")
+}
+fn action_remaining() -> Option<Duration> {
+    let end: u64 = std::env::var("CEC_W06_W10_S06_DEADLINE_NS")
+        .ok()?
+        .parse()
+        .ok()?;
+    let mut now = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut now) } != 0 {
+        return None;
+    }
+    let now = now.tv_sec as u64 * 1_000_000_000 + now.tv_nsec as u64;
+    let left = end.checked_sub(now)?;
+    (left > 0 && left <= 7200 * 1_000_000_000).then(|| Duration::from_nanos(left))
 }
 pub(crate) fn remaining() -> Duration {
-    let end: u64 = std::env::var("CEC_W06_W10_S06_DEADLINE_NS")
+    action_remaining().expect("unchanged action deadline required")
+}
+pub(crate) fn action_is_open() -> bool {
+    action_remaining().is_some()
+}
+pub(crate) fn signer_remaining() -> Duration {
+    if r2_route().is_none() {
+        return Duration::from_secs(remaining().as_secs());
+    }
+    let raw: u64 = std::env::var("CEC_W06_W10_S06_R2_CLEANUP_DEADLINE_NS")
         .unwrap()
         .parse()
         .unwrap();
@@ -117,8 +151,8 @@ pub(crate) fn remaining() -> Duration {
         0
     );
     let now = now.tv_sec as u64 * 1_000_000_000 + now.tv_nsec as u64;
-    assert!(end > now && end - now <= 7200 * 1_000_000_000);
-    Duration::from_nanos(end - now)
+    assert!(raw > now && raw - now <= 7800 * 1_000_000_000);
+    Duration::from_secs((raw - now) / 1_000_000_000)
 }
 struct Chain {
     driver: base::signed_fixture::Driver,
@@ -130,9 +164,14 @@ struct Chain {
     corpus: SignedCorpus,
     candidate: Option<Vec<u8>>,
     transaction: Option<[u8; 32]>,
+    submission_calls: u64,
 }
 impl Chain {
     fn submit(&mut self, raw: Vec<u8>) -> cec_api::Result<Value> {
+        if !action_is_open() {
+            return Err(Code::Unavailable);
+        }
+        self.submission_calls += 1;
         let candidate = cec_nam::operation::Candidate::decode(&raw).map_err(|_| Code::Malformed)?;
         let id = candidate.identity().map_err(|_| Code::Malformed)?;
         if candidate.body.kind != cec_nam::operation::Kind::Transfer
@@ -160,6 +199,9 @@ impl Chain {
             .map_err(|_| Code::Malformed)?;
         // Retain exact original bytes before the first signing effect. A failed
         // later stage remains guarded and cannot select another transaction.
+        if !action_is_open() {
+            return Err(Code::Unavailable);
+        }
         base::write(&self.run.join("native/original-candidate"), &raw);
         self.candidate = Some(raw.clone());
         self.transaction = Some(id);
@@ -222,7 +264,7 @@ impl Chain {
         clock.sync_all().unwrap();
         base::save(
             &self.run.join("native/monetary-inclusion"),
-            &json!({"transaction":hex::encode(id),"candidate_sha256":hex::encode(Sha256::digest(&raw)),"inclusion_height":3,"authenticated_successor":4,"transactions":1,"state_hash":hex::encode(replay.ledger().state_hash()),"tree_size":replay.ledger().tree_size(),"spent_count":replay.ledger().spends().len(),"fee":candidate.body.fee,"fee_delta":(replay.ledger().fees()-prior_fees).to_string(),"nullifiers":candidate.body.nullifiers.iter().map(|n|hex::encode(n.bytes())).collect::<Vec<_>>(),"output_commitments":candidate.body.outputs.iter().map(|n|hex::encode(n.bytes())).collect::<Vec<_>>()}),
+            &json!({"transaction":hex::encode(id),"candidate_sha256":hex::encode(Sha256::digest(&raw)),"inclusion_height":3,"authenticated_successor":4,"transactions":1,"submission_calls":self.submission_calls,"state_hash":hex::encode(replay.ledger().state_hash()),"tree_size":replay.ledger().tree_size(),"spent_count":replay.ledger().spends().len(),"fee":candidate.body.fee,"fee_delta":(replay.ledger().fees()-prior_fees).to_string(),"nullifiers":candidate.body.nullifiers.iter().map(|n|hex::encode(n.bytes())).collect::<Vec<_>>(),"output_commitments":candidate.body.outputs.iter().map(|n|hex::encode(n.bytes())).collect::<Vec<_>>()}),
         );
         // Preserve signed public terminal history beyond the private tmpfs
         // service lifetime, retaining the original height-two manifest as well.
@@ -264,6 +306,7 @@ impl SignedChain {
             corpus,
             candidate: None,
             transaction: None,
+            submission_calls: 0,
         }));
         let service = state.clone();
         let native = cec_api::http::serve_blocking_for_local_fault(
@@ -320,8 +363,22 @@ impl Drop for SignedChain {
     fn drop(&mut self) {
         drop(self.native.take());
         drop(self.history_server.take());
-        if !std::thread::panicking() {
-            self.state.lock().unwrap().driver.finish();
+        if let Ok(mut state) = self.state.lock() {
+            if r2_route().is_some() {
+                base::save(
+                    &state.run.join("public-retained/s06-r2-final-native-counts"),
+                    &json!({"submission_calls":state.submission_calls,"committed_transactions":u64::from(state.corpus.archived_height()==4),"candidate_selected":state.candidate.is_some(),"charged_fee":u64::from(state.corpus.archived_height()==4)}),
+                );
+                let finished = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    state.driver.finish()
+                }));
+                assert!(
+                    finished.is_ok() || std::thread::panicking(),
+                    "R2 signer healthy finish failed"
+                );
+            } else if !std::thread::panicking() {
+                state.driver.finish();
+            }
         }
     }
 }
@@ -330,4 +387,97 @@ impl Drop for SignedChain {
 fn supported_recovered_original() {
     assert!(selected());
     crate::wallet_w06_w10_s05b_native::journey::supported_derived_recovery();
+}
+
+#[test]
+#[ignore = "one exact S06-R2 finite campaign; no automatic replacement"]
+fn supported_recovered_original_r2() {
+    assert!(r2_route().is_some());
+    crate::wallet_w06_w10_s05b_native::journey::supported_derived_recovery();
+}
+
+/// Execute one corrected caller against the already-held replacement fixture.
+/// The original parent outcome stays FAIL; this selector reports only the real
+/// delegated child result and never initializes custody, services or a signer.
+#[test]
+#[ignore = "exact held S06-R2 replacement, corrected caller and unchanged parent authority"]
+fn supplementary_original_child() {
+    let route = r2_route().expect("R2 replacement route required");
+    assert_eq!(
+        route.root,
+        cec_core::pndr_wallet_w06_s06_r2_binding::REPLACEMENT.root
+    );
+    let root = Path::new(route.root);
+    crate::protected_worker::require_tmpfs(root).unwrap();
+    assert!(!root.join("a").exists() && !root.join("b").exists());
+    assert!(
+        !Path::new("/inputs/a").exists()
+            && !Path::new("/inputs/b").exists()
+            && !Path::new("/inputs/package").exists()
+    );
+    assert!(!Path::new("/home").exists() && !Path::new("/run").exists());
+    assert!(action_is_open());
+    let event = root.join("control/failed-recover-1.json");
+    let raw = crate::secret_store::read_private(&event, 4096).unwrap();
+    assert_eq!(
+        hex::encode(Sha256::digest(&raw)),
+        std::env::var("CEC_W06_W10_S06_R2_SUPPLEMENT_EVENT_SHA256").unwrap()
+    );
+    let value: Value = serde_json::from_slice(&raw).unwrap();
+    assert_eq!(value["schema"], "cec-wallet-s06-r2-child-failure-v1");
+    assert_eq!(value["phase"], "recover");
+    assert_eq!(value["attempt"], 1);
+    assert_eq!(value["signer_retained"], true);
+    let phase = std::env::var("CEC_W06_W10_S06_R2_SUPPLEMENT_PHASE").unwrap();
+    assert!(matches!(
+        phase.as_str(),
+        "recover"
+            | "cold"
+            | "observe"
+            | "continue"
+            | "terminal"
+            | "inspect-original"
+            | "hold-original"
+    ));
+    let attempt: u32 = std::env::var("CEC_W06_W10_S06_R2_SUPPLEMENT_ATTEMPT")
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(attempt > 0 && (phase != "recover" || attempt >= 2));
+    if matches!(phase.as_str(), "recover" | "cold") {
+        assert!(
+            !root.join("c/original-creation-boundary.json").exists(),
+            "a technical recovery/cold creation phase cannot recreate an existing original"
+        );
+    }
+    if phase == "cold" {
+        assert!(remaining() >= Duration::from_secs(4200));
+    }
+    if phase == "hold-original" {
+        assert!(remaining() >= Duration::from_secs(3000));
+    }
+    if phase == "continue" {
+        // The retained runtime config caps proof at 300 seconds. Price the
+        // prepared original: startup 300 + proof 300 + protection/finality 600
+        // + measured cold tail 300. Remaining margin is additional; the
+        // original separate 600-second cleanup reserve is untouched.
+        assert!(remaining() >= Duration::from_secs(1500));
+    }
+    if phase == "terminal" {
+        assert!(remaining() >= Duration::from_secs(300));
+    }
+    let fixture = crate::wallet_w06_w10_s05b_native::recovered_fixture();
+    assert_eq!(
+        std::env::current_exe().unwrap(),
+        fixture.roles["wallet_test"].path
+    );
+    let (_, healthy) =
+        crate::wallet_w06_w10_s05b_native::source_denied_peer_attempt(&fixture, &phase, attempt);
+    assert!(
+        healthy,
+        "corrected supplementary child failed; original parent is not a PASS"
+    );
+    eprintln!(
+        "CEC_S06_R2_SUPPLEMENT_CHILD_PASS phase={phase} attempt={attempt} no_new_fixture=true"
+    );
 }

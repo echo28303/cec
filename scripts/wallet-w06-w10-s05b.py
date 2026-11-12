@@ -185,7 +185,10 @@ def resume_capture_inputs(selected):
     return scratch,ORIGINAL_CAPTURE_DEADLINE,checkpoint
 
 
-def run(args, selected, *, s06=False):
+def run(args, selected, *, s06=False, r2=False, worker_preflight=False):
+    record_root = args.preflight_output if worker_preflight else ROOT
+    storage_root = ROOT
+    leaves = ('a', 'b', 'c', 'recovery', 'public-retained') + (('control',) if r2 else ())
     cleanup_seconds = 600 if s06 else 90
     need(not s06 or (not args.resume_capture and args.seconds == 7800), "exact fresh S06 finite parent required")
     need(ROOT.parent.resolve(strict=True) == ROOT.parent, 'canonical S05B parent required')
@@ -207,22 +210,25 @@ def run(args, selected, *, s06=False):
             original_cleanup_reserve_seconds=90),sort_keys=True).encode())
     else:
         need(not os.path.lexists(ROOT), 'fresh absent S05B run root required; no reset or retry root')
-        private_dir(ROOT, create=True)
+        private_dir(record_root, create=True)
         scratch = Path(tempfile.mkdtemp(prefix='cec-w6s-' if s06 else 'cec-w5b-', dir='/dev/shm'))
         private_dir(scratch)
         for leaf in ('inputs', 'run'):
             private_dir(scratch / leaf, create=True)
-        for leaf in ('a', 'b', 'c', 'recovery', 'public-retained'):
-            private_dir(ROOT / leaf, create=True)
-        for device in ('a', 'b', 'c', 'package'):
+        storage_root = scratch / 'storage' if worker_preflight else ROOT
+        if worker_preflight: private_dir(storage_root, create=True)
+        for leaf in leaves:
+            private_dir(storage_root / leaf, create=True)
+        for device in (() if worker_preflight else ('a', 'b', 'c', 'package')):
             write(scratch / 'inputs' / device, secrets.token_bytes(32))
-        deadline = time.monotonic_ns() + (args.seconds - cleanup_seconds) * 10**9
+        deadline = args.r2_action_deadline_ns if r2 else time.monotonic_ns() + (args.seconds - cleanup_seconds) * 10**9
         launch = dict(schema='cec-wallet-w06-w10-s06-launch-v1' if s06 else 'cec-wallet-w06-w10-s05b-launch-v1', roles_sha256=sha(args.roles),
                       deadline_monotonic_ns=deadline, cleanup_seconds=cleanup_seconds,
                       block_interval_ms=12000, epoch_blocks=5, selector=SELECTORS[args.case],
-                      scratch=str(scratch), new_payments=1 if s06 else 0)
-        write(ROOT / 'launch.json', json.dumps(launch, sort_keys=True).encode())
-        write(ROOT / 'roles.json', args.roles.read_bytes())
+                      scratch=str(scratch), new_payments=1 if s06 and not worker_preflight else 0)
+        if r2: launch.update(attempt=args.attempt, cleanup_deadline_monotonic_ns=args.r2_cleanup_deadline_ns, worker_preflight=worker_preflight)
+        write(record_root / 'launch.json', json.dumps(launch, sort_keys=True).encode())
+        write(record_root / 'roles.json', args.roles.read_bytes())
         suffix=''
     bwrap = Path('/usr/bin/bwrap').resolve(strict=True)
     bash = Path('/bin/bash').resolve(strict=True)
@@ -254,14 +260,17 @@ def run(args, selected, *, s06=False):
         command += ['--ro-bind',str(source),target]
     command += ['--bind',str(scratch / 'run'),str(ROOT), '--bind',str(scratch / 'inputs'),'/inputs',
                 '--ro-bind',str(args.roles),'/inputs/s05b-roles.json', '--dir','/dev/shm','--tmpfs','/dev/shm']
-    for leaf in ('a', 'b', 'c', 'recovery', 'public-retained'):
-        command += ['--bind',str(ROOT / leaf),str(ROOT / leaf)]
+    for leaf in leaves:
+        command += ['--bind',str(storage_root / leaf),str(ROOT / leaf)]
     environment={'HOME':'/tmp', 'TMPDIR':'/tmp', 'LANG':'C','LC_ALL':'C',
                        'CEC_S01B_ROLES':'/inputs/s05b-roles.json','CEC_W06_W10_S05B':'1',
                        'CEC_W06_W10_S05B_DEADLINE_NS':str(deadline),
                        'RAYON_NUM_THREADS':'4','RUST_TEST_THREADS':'1'}
     if s06:
         environment.update(CEC_W06_W10_S06='1', CEC_W06_W10_S06_DEADLINE_NS=str(deadline))
+    if r2:
+        environment.update(CEC_W06_W10_S06_R2_ATTEMPT=args.attempt, CEC_W06_W10_S06_R2_CLEANUP_DEADLINE_NS=str(args.r2_cleanup_deadline_ns))
+        if worker_preflight: environment['CEC_W06_W10_S06_R2_PREFLIGHT']='1'
     if args.resume_capture:
         environment['CEC_W06_W10_S05B_RESUME_CAPTURE']='1'
     for key,value in environment.items():
@@ -276,11 +285,22 @@ def run(args, selected, *, s06=False):
         process = subprocess.Popen(command, env={}, stdin=subprocess.DEVNULL,stdout=output,stderr=error,
                                    close_fds=True,start_new_session=True)
         try:
-            process.wait(timeout=max(0,(deadline-time.monotonic_ns())/10**9))
+            if r2:
+                try: process.wait(timeout=max(0,(deadline-time.monotonic_ns())/10**9))
+                except subprocess.TimeoutExpired:
+                    write(record_root/'action-expired.json',json.dumps(dict(action_deadline_monotonic_ns=deadline, cleanup_deadline_monotonic_ns=args.r2_cleanup_deadline_ns, shutdown='cooperative signer drain; no automatic signal')).encode())
+                    # The bounded owner refuses new effects and joins its signer.
+                    # A real cleanup overrun is retained rather than killing a
+                    # potentially signing process to manufacture on-time cleanup.
+                    process.wait()
+            else:
+                process.wait(timeout=max(0,(deadline-time.monotonic_ns())/10**9))
             need(process.returncode == 0 and b'1 passed; 0 failed; 0 ignored' in (scratch/('stdout'+suffix)).read_bytes(),
                  'exact S05B native selector failed')
             status = 'PASS'
         finally:
+            if r2 and process.poll() is None:
+                process.wait()
             if process.poll() is None:
                 os.killpg(process.pid,signal.SIGTERM)
                 try:
@@ -288,9 +308,14 @@ def run(args, selected, *, s06=False):
                 except subprocess.TimeoutExpired:
                     os.killpg(process.pid,signal.SIGKILL)
                     process.wait(timeout=10)
-            write(ROOT / ('stop'+suffix+'.json'),json.dumps(dict(status='STOPPED', result=status,
-                  test_process_returncode=process.returncode, private_runtime_retained=str(scratch))).encode())
-    print(f'S05B {args.case}: {status}; owned test process stopped; private evidence retained')
+            stopped=dict(status='STOPPED', result=status, test_process_returncode=process.returncode,
+                         private_runtime_retained=str(scratch))
+            if r2:
+                ended=time.monotonic_ns()
+                stopped.update(ended_monotonic_ns=ended,
+                               cleanup_overrun_ns=max(0,ended-args.r2_cleanup_deadline_ns))
+            write(record_root / ('stop'+suffix+'.json'),json.dumps(stopped).encode())
+    print(f'{"S06-R2" if r2 else "S06" if s06 else "S05B"} {args.case}: {status}; owned test process stopped; private evidence retained')
 
 
 def main():

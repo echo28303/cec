@@ -712,3 +712,17 @@ The restricted command-to-effect map is:
 | ReceivedSpendability | Read-only, restricted to the original selected by the live approved workflow; cold review uses terminal evidence and recovery readiness |
 | Quote, Confirm, generic contact Continue, Sync and unrelated controls | Denied in observation mode |
 | Staking and swap commands, including generic queries | Unsupported here; no verified side-effect-safe adapter is selected |
+
+S06-R2 distinguishes an authenticated retained workflow (`intent_retained`) from
+an authenticated native intent and input locks (`preparing`). Query the exact
+original after UNKNOWN; neither state authorizes repeating Confirm. An explicitly
+reviewed Continue can prepare that same original before proof. The R2 fixture
+exercised this preparation, held its real reservation and cold-reviewed it with
+zero automatic proof/network work. Its genuine proof/payment/terminal acceptance
+remains BLOCKED; see support `reports/CEC-W06-W10/S06/FOLLOWUP-01.md`.
+
+Recovered runtime configuration removes inherited foreign recipient routes and
+derives its one self-route from authenticated destination enrollment and receive
+ciphertext. The original payment's locator must match; a different or missing
+recipient dependency remains guarded. This does not qualify arbitrary recipient,
+staking, swap or request-linked continuation.

@@ -708,3 +708,46 @@ its selected coordinator's peer PID as zero. Owner-local PNDR admission uses
 the kernel-mapped owner UID, private parent/socket permissions and pinned
 inodes across connect. Signed provider evidence and current writer checks
 remain the protocol-authority boundary.
+
+### W06–W10 S06-R2 acceptance follow-up
+
+The R2 controller selects exact new `.local/w6s2` and, only after diagnosed,
+corrected and affirmatively payment-free failure, `.local/w6s3`. Historical
+`.local/w6s1` and `.local/w5b1` remain retained and cannot be execution inputs.
+One shared finite action deadline covers all R2 attempts, including diagnosis and
+rebuilds after launch; cleanup has its separate 600-second reserve. The signer
+lives under the campaign owner through wallet child failures and cold reopens.
+The finite campaign owner enforces the action cutoff and joins the signer during
+cleanup; the R2 signer has no hard Go-test timeout that could interrupt an admitted
+signature. Cleanup overruns must be recorded. Public history cannot restore a lost
+ephemeral signer.
+
+Before a funded launch, run the selected corrected worker through real protected
+pinning and enrollment in the R2 nonmonetary preflight. Artifact `--check-only`
+validates identity and source consistency; it does not establish enrollment.
+Rebuild affected source-including roles and preserve historical object provenance.
+The selected result belongs in support `reports/CEC-W06-W10/S06/FOLLOWUP-01.md`;
+the original `SUMMARY.md` remains the unchanged BLOCKED history. R2 never implies
+whole-wallet, hardware, external-chain or S07 acceptance.
+
+R2 execution is now retained and stopped: both allowed fresh roots were consumed.
+The primary stopped before selected-original creation; the replacement retains
+one prepared original and its locks. Do not relaunch either root, reset the
+shared clock or recreate the departed ephemeral signer from public history.
+`FOLLOWUP-01.md` records the BLOCKED monetary result and all corrected attempts.
+
+The actual selected runtime proof timeout was 300 seconds. Proof-only tail
+planning was corrected to use that value, with startup 300, protection/finality
+600 and measured cold review 300 (1500 mandatory action seconds). The original
+7200 action/600 cleanup ceiling and protocol/service/quote/height rules never
+changed. The final corrected role selection had only 1484 action seconds left;
+no proof-only child was admitted after that boundary. Earlier conservative
+headroom estimates and their refusals remain in private diagnostics.
+
+The exact R2 child supplement joins only the existing carrier's owned namespaces,
+uses fresh source-denied mounts and immutable corrected callers, and preserves
+all fifteen enrolled service/helper/verifier role pins. It supplies no setup or
+signer restart path. Its old carrier FAIL remains a FAIL. The normal consumer
+creates and validates its private tmpfs checker workspace before opening custody;
+its reply-loss hook treats UNKNOWN as uncertainty and still waits for a genuine
+reservation signal. Actual refusals are not turned into acceptance.

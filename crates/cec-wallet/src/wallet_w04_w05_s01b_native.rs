@@ -444,7 +444,7 @@ impl NativeFixture {
             roles,
             owner,
             true,
-            Path::new(cec_core::pndr_wallet_w06_s06_binding::RUN_ROOT),
+            crate::wallet_w06_w10_s05b_native::root(),
             false,
             false,
             Some(&mut driver),
@@ -460,7 +460,8 @@ impl NativeFixture {
         s10: bool,
         retained_driver: Option<&mut Option<signed_fixture::Driver>>,
     ) -> Self {
-        let w06_s06 = cec_core::pndr_wallet_w06_s06_binding::is_fixture_root(run);
+        let r2 = cec_core::pndr_wallet_w06_s06_r2_binding::for_root(run);
+        let w06_s06 = r2.is_some() || cec_core::pndr_wallet_w06_s06_binding::is_fixture_root(run);
         let s05b = cec_core::pndr_wallet_s05b_binding::is_fixture_root(run);
         let native = run.join("native");
         directory(&native);
@@ -492,7 +493,9 @@ impl NativeFixture {
             assert_eq!(opening.owner.bytes(), owner);
             assert_eq!(opening.amount, 1000);
         }
-        let binding_schema = if w06_s06 {
+        let binding_schema = if let Some(route) = r2 {
+            route.schema
+        } else if w06_s06 {
             cec_core::pndr_wallet_w06_s06_binding::SCHEMA
         } else if s05b {
             cec_core::pndr_wallet_s05b_binding::SCHEMA
@@ -505,7 +508,9 @@ impl NativeFixture {
         } else {
             binding::SCHEMA
         };
-        let authorization_schema = if w06_s06 {
+        let authorization_schema = if let Some(route) = r2 {
+            route.authorization
+        } else if w06_s06 {
             cec_core::pndr_wallet_w06_s06_binding::AUTHORIZATION_SCHEMA
         } else if s05b {
             cec_core::pndr_wallet_s05b_binding::AUTHORIZATION_SCHEMA
@@ -540,15 +545,19 @@ impl NativeFixture {
         let powers = initial.staking().unwrap().authority_at(1).unwrap();
         let validators = native_keys.iter().map(|key| json!({"seed_hex":hex::encode(key.to_bytes()),
             "power":powers.iter().find(|power| power.consensus == key.verifying_key().to_bytes()).unwrap().power})).collect::<Vec<_>>();
-        let mut driver = signed_fixture::Driver::with_timeout(
-            &roles["signed_fixture"].path,
-            &public,
-            if w06_s06 {
-                Duration::from_secs(crate::wallet_w06_w10_s06_native::remaining().as_secs())
-            } else {
-                Duration::from_secs(600)
-            },
-        );
+        let mut driver = if r2.is_some() {
+            signed_fixture::Driver::with_owned_lifetime(&roles["signed_fixture"].path, &public)
+        } else {
+            signed_fixture::Driver::with_timeout(
+                &roles["signed_fixture"].path,
+                &public,
+                if w06_s06 {
+                    crate::wallet_w06_w10_s06_native::signer_remaining()
+                } else {
+                    Duration::from_secs(600)
+                },
+            )
+        };
         let initialized = driver.call(json!({"op":"init","chain_id":initial.chain_id(),"app_state_hex":hex::encode(state.encode().unwrap()),
             "app_hash_hex":hex::encode(initial.state_hash()),"validators":validators}));
         drop(native_keys);
@@ -563,7 +572,9 @@ impl NativeFixture {
                 )
             })
             .collect::<serde_json::Map<_, _>>();
-        let restored_root = if w06_s06 {
+        let restored_root = if let Some(route) = r2 {
+            route.restored
+        } else if w06_s06 {
             cec_core::pndr_wallet_w06_s06_binding::RESTORED_OWNER_ROOT
         } else if s05b {
             cec_core::pndr_wallet_s05b_binding::RESTORED_OWNER_ROOT
@@ -574,7 +585,9 @@ impl NativeFixture {
         } else {
             binding::RESTORED_OWNER_ROOT
         };
-        let owner_root = if w06_s06 {
+        let owner_root = if let Some(route) = r2 {
+            route.owner
+        } else if w06_s06 {
             cec_core::pndr_wallet_w06_s06_binding::OWNER_ROOT
         } else if s05b {
             cec_core::pndr_wallet_s05b_binding::OWNER_ROOT
@@ -588,7 +601,9 @@ impl NativeFixture {
         let selected = json!({"schema_version":binding_schema,"restored_owner_root":restored_root,
             "capacity_id_hex":hex::encode(cec_core::pndr_publication::Capacity::DposI5LocalV1.identity()),
             "owners":[{"owner":"alice","owner_key_hex":hex::encode(owner),"owner_root":owner_root,"endpoint_root":run.join("p")}],"workers":workers});
-        if w06_s06 {
+        if r2.is_some() {
+            cec_core::pndr_wallet_w06_s06_r2_binding::verify(&selected).unwrap();
+        } else if w06_s06 {
             cec_core::pndr_wallet_w06_s06_binding::verify(&selected).unwrap();
         } else if s05b {
             cec_core::pndr_wallet_s05b_binding::verify(&selected).unwrap();
@@ -709,9 +724,9 @@ impl NativeFixture {
         let history_trust = native.join("history-trust");
         save(
             &history_trust,
-            &json!({"schema":if w06_s06 { crate::pndr_owner_restore::WALLET_W06_S06_HISTORY_SOURCE_SCHEMA } else if s05b { crate::pndr_owner_restore::WALLET_S05B_HISTORY_SOURCE_SCHEMA } else if s10 { crate::pndr_owner_restore::WALLET_S10_HISTORY_SOURCE_SCHEMA } else if s09 { crate::pndr_owner_restore::WALLET_S09_HISTORY_SOURCE_SCHEMA } else if s02 { crate::pndr_owner_restore::WALLET_S02_HISTORY_SOURCE_SCHEMA } else { crate::pndr_owner_restore::WALLET_S01B_HISTORY_SOURCE_SCHEMA },
+            &json!({"schema":if r2.is_some() { crate::pndr_owner_restore::WALLET_W06_S06_R2_HISTORY_SOURCE_SCHEMA } else if w06_s06 { crate::pndr_owner_restore::WALLET_W06_S06_HISTORY_SOURCE_SCHEMA } else if s05b { crate::pndr_owner_restore::WALLET_S05B_HISTORY_SOURCE_SCHEMA } else if s10 { crate::pndr_owner_restore::WALLET_S10_HISTORY_SOURCE_SCHEMA } else if s09 { crate::pndr_owner_restore::WALLET_S09_HISTORY_SOURCE_SCHEMA } else if s02 { crate::pndr_owner_restore::WALLET_S02_HISTORY_SOURCE_SCHEMA } else { crate::pndr_owner_restore::WALLET_S01B_HISTORY_SOURCE_SCHEMA },
             "history":{"schema":crate::pndr_owner_restore::CURRENT_HISTORY_SOURCE_SCHEMA,
-                "profile":if w06_s06 { cec_core::pndr_wallet_w06_s06_binding::PROFILE } else if s05b { cec_core::pndr_wallet_s05b_binding::PROFILE } else if s10 { cec_core::pndr_wallet_s10_binding::PROFILE } else if s09 { cec_core::pndr_wallet_s09_binding::PROFILE } else if s02 { "wallet-w04-w05-s02-local-v1" } else { "wallet-w04-w05-s01b-local-v1" }, "source":{"schema":crate::pndr_owner_restore::HISTORY_SOURCE_SCHEMA,
+                "profile":if let Some(route)=r2 { route.profile } else if w06_s06 { cec_core::pndr_wallet_w06_s06_binding::PROFILE } else if s05b { cec_core::pndr_wallet_s05b_binding::PROFILE } else if s10 { cec_core::pndr_wallet_s10_binding::PROFILE } else if s09 { cec_core::pndr_wallet_s09_binding::PROFILE } else if s02 { "wallet-w04-w05-s02-local-v1" } else { "wallet-w04-w05-s01b-local-v1" }, "source":{"schema":crate::pndr_owner_restore::HISTORY_SOURCE_SCHEMA,
                 "engine_genesis_sha256_hex":hex::encode(genesis.engine_sha256()),"address":HISTORY_ADDRESS},
                 "genesis_artifact_hex":hex::encode(fixture.trust.genesis.artifact),"proof_hex":hex::encode(fixture.trust.genesis.proof),
                 "policy_hex":hex::encode(fixture.trust.genesis.policy),"descriptor_hex":hex::encode(fixture.trust.descriptor),

@@ -15,12 +15,15 @@ use cec_wallet::{
     runtime_ipc::ResponseStatus,
     wallet_recovery_package::OfflineChecker,
 };
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
     fs,
     io::Write,
-    os::unix::fs::OpenOptionsExt,
+    os::{
+        fd::AsRawFd,
+        unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
+    },
     path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, Instant},
@@ -28,6 +31,16 @@ use std::{
 use zeroize::Zeroizing;
 
 const ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec_subagents/w06-w10/cec/.local/w6s1";
+fn r2_route() -> Option<cec_core::pndr_wallet_w06_s06_r2_binding::Route> {
+    use cec_core::pndr_wallet_w06_s06_r2_binding::{PRIMARY, REPLACEMENT};
+    match std::env::var("CEC_W06_W10_S06_R2_ATTEMPT") {
+        Ok(attempt) if attempt == "primary" => Some(PRIMARY),
+        Ok(attempt) if attempt == "replacement" => Some(REPLACEMENT),
+        Err(std::env::VarError::NotPresent) => None,
+        _ => panic!("closed S06-R2 attempt selector required"),
+    }
+}
+
 fn hash(raw: &[u8]) -> String {
     hex::encode(Sha256::digest(raw))
 }
@@ -77,7 +90,16 @@ fn save(path: &Path, value: Value) {
 #[test]
 #[ignore = "one exact fresh S06 controller; real original payment; never run standalone"]
 fn recovered_original_review_native() {
-    let root = Path::new(ROOT);
+    let route = r2_route();
+    let child_attempt = route.map(|_| {
+        let attempt: u32 = std::env::var("CEC_W06_W10_S06_R2_CHILD_ATTEMPT")
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!(attempt > 0);
+        attempt
+    });
+    let root = Path::new(route.map_or(ROOT, |route| route.root));
     let phase = std::env::var("CEC_W06_W10_S06_PHASE").unwrap();
     assert!(matches!(
         phase.as_str(),
@@ -110,6 +132,25 @@ fn recovered_original_review_native() {
         worker: pin("archive"),
         workspace: root.join("check"),
     };
+    // The ordinary checker creates bounded private children beneath an existing
+    // selected directory; the fresh source-denied sandbox supplies this parent.
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&checker.workspace)
+        .unwrap();
+    assert_eq!(checker.workspace.canonicalize().unwrap(), checker.workspace);
+    let checking = fs::File::open(&checker.workspace).unwrap();
+    let metadata = checking.metadata().unwrap();
+    assert!(metadata.is_dir());
+    assert_eq!(metadata.uid(), unsafe { libc::geteuid() });
+    assert_eq!(metadata.mode() & 0o7777, 0o700);
+    let mut filesystem: libc::statfs = unsafe { std::mem::zeroed() };
+    assert_eq!(
+        unsafe { libc::fstatfs(checking.as_raw_fd(), &mut filesystem) },
+        0
+    );
+    assert_eq!(filesystem.f_type, libc::TMPFS_MAGIC);
+    drop(checking);
     let secret = Zeroizing::new(fs::read("/inputs/c").unwrap());
     assert_eq!(secret.len(), 32);
     let staged = RestoreOpening::begin(
@@ -191,7 +232,13 @@ fn recovered_original_review_native() {
     );
     let authorization = fs::read(root.join("native/pndr-local-authorization.json")).unwrap();
     let permit: Value = serde_json::from_slice(&authorization).unwrap();
-    cec_core::pndr_wallet_w06_s06_binding::verify(&permit["pndr_binding"]).unwrap();
+    if let Some(route) = route {
+        assert_eq!(permit["schema_version"], route.authorization);
+        assert_eq!(permit["pndr_binding"]["schema_version"], route.schema);
+        cec_core::pndr_wallet_w06_s06_r2_binding::verify_manifest(&permit).unwrap();
+    } else {
+        cec_core::pndr_wallet_w06_s06_binding::verify(&permit["pndr_binding"]).unwrap();
+    }
     let profile = cec_abci::cli::NamProfileFiles::load(&root.join("native/profile")).unwrap();
     let genesis = Arc::new(
         cec_abci::genesis::ApplicationGenesis::load_dpos_s06_local(
@@ -270,12 +317,21 @@ fn recovered_original_review_native() {
     assert_eq!(first.payments.len(), 1);
     assert_eq!(first.payments[0].amount, "5");
     assert!(client.continue_original_contact_payment(&original).is_err());
-    let mut terminal = phase == "terminal";
+    let initial_effect = first.next_effect;
+    let mut terminal = matches!(initial_effect, RecoveredOperationEffect::Terminal);
+    let admitted_continuation = phase == "continue" && !terminal;
+    let expected_proof_jobs = u64::from(
+        admitted_continuation && matches!(initial_effect, RecoveredOperationEffect::FirstProof),
+    );
     let mut transaction = first.transaction.clone();
-    if phase == "continue" {
+    let mut continuation_failure: Option<&str> = None;
+    let mut last_pre_dispatch_review = None;
+    if admitted_continuation {
         assert!(matches!(
-            first.next_effect,
+            initial_effect,
             RecoveredOperationEffect::FirstProof
+                | RecoveredOperationEffect::SubmitCandidate
+                | RecoveredOperationEffect::FinishOriginal
         ));
         let duplicate = wallet
             .review_original_contact_payment(&client, &original)
@@ -284,19 +340,35 @@ fn recovered_original_review_native() {
         // The transport outcome is deliberately discarded. Subsequent facts
         // come only from exact-original query and a fresh owning review.
         let _lost = wallet.continue_recovered_operation(&client, &original, review, &grant);
-        assert!(
-            wallet
-                .continue_recovered_operation(&client, &original, duplicate, &grant)
-                .is_err()
-        );
+        assert!(wallet
+            .continue_recovered_operation(&client, &original, duplicate, &grant)
+            .is_err());
+        let pre_dispatch_end = end.min(Instant::now() + Duration::from_secs(120));
         loop {
-            assert!(
-                Instant::now() < end,
-                "original continuation deadline reached; preserve UNKNOWN"
-            );
+            if Instant::now() >= end {
+                continuation_failure =
+                    Some("original continuation deadline reached; original preserved");
+                break;
+            }
             let _ = client.query_original(&original);
             if let Ok(current) = wallet.review_original_contact_payment(&client, &original) {
                 let view = wallet.recovered_operation_view(&current).unwrap();
+                // An owning FirstProof review is unavailable after durable proof
+                // dispatch. Repeated Preparing/FirstProof with no candidate is
+                // therefore a bounded pre-dispatch stall, not an uncertain proof
+                // outcome. Stop cleanly and preserve this exact reservation.
+                if matches!(view.next_effect, RecoveredOperationEffect::FirstProof)
+                    && matches!(
+                        view.financial,
+                        cec_wallet::pndr_api::FinancialState::Preparing
+                    )
+                    && view.transaction.is_none()
+                    && Instant::now() >= pre_dispatch_end
+                {
+                    last_pre_dispatch_review = Some(serde_json::to_value(&view).unwrap());
+                    continuation_failure = Some("authenticated original remains prepared before proof dispatch after bounded admission wait");
+                    break;
+                }
                 if matches!(view.next_effect, RecoveredOperationEffect::Terminal) {
                     transaction = view.transaction;
                     // Discard a genuine completion reply after durable finality;
@@ -319,40 +391,77 @@ fn recovered_original_review_native() {
             RecoveredOperationEffect::Terminal
         ));
         assert!(wallet.approve_recovered_operation(&review).is_err());
-    } else {
+    } else if phase == "observe" {
         assert!(matches!(
             first.next_effect,
             RecoveredOperationEffect::FirstProof
         ));
         // Deliberately no continuation approval on this cold observation.
+    } else {
+        assert!(
+            terminal,
+            "a terminal original is observed without new effect admission"
+        );
+        assert!(wallet.approve_recovered_operation(&review).is_err());
     }
     // Spendability is scoped to the approved live original. The cold process
     // independently checks owning recovery readiness, accounting and terminal review.
-    if terminal && phase == "continue" {
-        let spendability = client
-            .received_spendability(transaction.as_deref().unwrap())
-            .unwrap();
-        assert!(spendability.included && spendability.owned_output_count > 0);
-        assert_eq!(
-            spendability.owned_output_count,
-            spendability.witness_verified_output_count
-        );
+    if terminal && admitted_continuation {
+        let intake_end = end.min(Instant::now() + Duration::from_secs(120));
+        loop {
+            // Sender terminal recognition does not imply recipient intake.
+            // Observe only this transaction while the approved existing tail
+            // finishes; this call cannot queue another Continue or payment.
+            if let Ok(spendability) = client.received_spendability(transaction.as_deref().unwrap())
+            {
+                assert!(spendability.owned_output_count <= 2);
+                if spendability.included
+                    && spendability.owned_output_count == 2
+                    && spendability.witness_verified_output_count == 2
+                {
+                    break;
+                }
+            }
+            assert!(
+                Instant::now() < intake_end,
+                "exact original recipient intake incomplete; preserve original state"
+            );
+            std::thread::sleep(Duration::from_millis(250));
+        }
     }
     let report = wallet.close().unwrap().unwrap();
     assert!(matches!(report.outcome, OwnerOutcome::Stopped));
     assert!(report.terminal_error.is_none());
     assert_eq!(report.worker_failures, 0);
-    assert_eq!(report.proof_jobs_started, u64::from(phase == "continue"));
-    if phase != "continue" {
+    if continuation_failure.is_none() {
+        assert_eq!(report.proof_jobs_started, expected_proof_jobs);
+    }
+    if !admitted_continuation {
         assert_eq!(report.network_jobs_started, 0);
     }
     assert_eq!(fs::read(&request_path).unwrap(), request_bytes);
     assert_eq!(fs::read(&receipt_path).unwrap(), receipt_bytes);
+    let output = match child_attempt {
+        Some(attempt) => format!("c/external-{phase}-attempt-{attempt}.json"),
+        None => format!("c/external-{phase}.json"),
+    };
     save(
-        &root.join(format!("c/external-{phase}.json")),
-        json!({"phase":phase,"normal_library":true,
+        &root.join(output),
+        json!({"phase":phase,"normal_library":true,"child_attempt":child_attempt,
+        "initial_effect":initial_effect,"admitted_continuation":admitted_continuation,
         "original_request_sha256":original.request_sha256_hex(),"request_cipher_sha256":hash(&request_bytes),
         "receipt_cipher_sha256":hash(&receipt_bytes),"fence_sha256":hash(&fence),"terminal":terminal,
-        "transaction":transaction,"terminal_accounting":terminal_accounting,"runtime":report}),
+        "transaction":transaction,"terminal_accounting":terminal_accounting,"runtime":report,
+        "continuation_failure":continuation_failure,"last_pre_dispatch_review":last_pre_dispatch_review,
+        "original_records_unchanged":true,"healthy_closed":true}),
+    );
+    if last_pre_dispatch_review.is_some() {
+        assert_eq!(report.proof_jobs_started, 0);
+        assert_eq!(report.network_jobs_started, 0);
+    }
+    assert!(
+        continuation_failure.is_none(),
+        "{}",
+        continuation_failure.unwrap_or_default()
     );
 }

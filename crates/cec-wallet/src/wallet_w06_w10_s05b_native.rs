@@ -10,7 +10,7 @@ use crate::{
     wallet_accounts::{AccountBinding, AccountContext},
     wallet_w04_w05_s01b_native::{self as base, NativeFixture, ServiceProcess},
 };
-use cec_core::{Id, cj, pndr_wallet_s05b_binding as binding};
+use cec_core::{cj, pndr_wallet_s05b_binding as binding, Id};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::{
@@ -26,45 +26,59 @@ use zeroize::Zeroizing;
 pub(crate) const ROLES_SCHEMA: &str = "cec-wallet-w06-w10-s05b-artifacts-v1";
 pub(crate) const SLOT: [u8; 16] = [0x5b; 16];
 pub(crate) fn root() -> &'static Path {
-    Path::new(if is_s06() {
-        cec_core::pndr_wallet_w06_s06_binding::RUN_ROOT
-    } else {
-        binding::RUN_ROOT
-    })
+    Path::new(
+        if let Some(route) = crate::wallet_w06_w10_s06_native::r2_route() {
+            route.root
+        } else if is_s06() {
+            cec_core::pndr_wallet_w06_s06_binding::RUN_ROOT
+        } else {
+            binding::RUN_ROOT
+        },
+    )
 }
 pub(crate) fn is_s06() -> bool {
     crate::wallet_w06_w10_s06_native::selected()
 }
 pub(crate) fn selected_roles_schema() -> &'static str {
-    if is_s06() {
+    if crate::wallet_w06_w10_s06_native::r2_route().is_some() {
+        crate::wallet_w06_w10_s06_native::R2_ROLES_SCHEMA
+    } else if is_s06() {
         crate::wallet_w06_w10_s06_native::ROLES_SCHEMA
     } else {
         ROLES_SCHEMA
     }
 }
 pub(crate) fn restored_owner_root() -> &'static str {
-    if is_s06() {
+    if let Some(route) = crate::wallet_w06_w10_s06_native::r2_route() {
+        route.restored
+    } else if is_s06() {
         cec_core::pndr_wallet_w06_s06_binding::RESTORED_OWNER_ROOT
     } else {
         binding::RESTORED_OWNER_ROOT
     }
 }
 fn owner_root() -> &'static str {
-    if is_s06() {
+    if let Some(route) = crate::wallet_w06_w10_s06_native::r2_route() {
+        route.owner
+    } else if is_s06() {
         cec_core::pndr_wallet_w06_s06_binding::OWNER_ROOT
     } else {
         binding::OWNER_ROOT
     }
 }
 fn authorization_schema() -> &'static str {
-    if is_s06() {
+    if let Some(route) = crate::wallet_w06_w10_s06_native::r2_route() {
+        route.authorization
+    } else if is_s06() {
         cec_core::pndr_wallet_w06_s06_binding::AUTHORIZATION_SCHEMA
     } else {
         binding::AUTHORIZATION_SCHEMA
     }
 }
 fn verify_binding(value: &serde_json::Value) -> cec_core::Result<binding::Binding> {
-    if is_s06() {
+    if crate::wallet_w06_w10_s06_native::r2_route().is_some() {
+        cec_core::pndr_wallet_w06_s06_r2_binding::verify(value)
+    } else if is_s06() {
         cec_core::pndr_wallet_w06_s06_binding::verify(value)
     } else {
         binding::verify(value)
@@ -435,9 +449,61 @@ pub(crate) fn usable_quote(client: &RuntimeClient, recipient: Id) -> Quote {
 /// remain alive. Every readable file is selected explicitly; A/B, source
 /// credentials, source Catalogs, aliases and inherited descriptors are absent.
 pub(crate) fn source_denied_peer(fixture: &NativeFixture, phase: &str) -> u32 {
+    let r2 = crate::wallet_w06_w10_s06_native::r2_route().is_some();
+    let mut attempt = 1u32;
+    loop {
+        let (pid, healthy) = source_denied_peer_attempt(fixture, phase, attempt);
+        if healthy {
+            return pid;
+        }
+        assert!(r2, "S05B source-denied recovery peer failed");
+        // The finite parent keeps the original signer and services alive while
+        // the controller diagnoses this exact child; no retry is automatic.
+        let control = root().join("control");
+        let event = control.join(format!("failed-{phase}-{attempt}.json"));
+        let value = json!({"schema":"cec-wallet-s06-r2-child-failure-v1","phase":phase,"attempt":attempt,"child_pid":pid,"signer_retained":true,"replacement_forbidden":root().join("c/original-creation-boundary.json").exists()});
+        base::save(&event, &value);
+        let event_hash = hex::encode(Sha256::digest(fs::read(&event).unwrap()));
+        let decision = control.join(format!("decision-{phase}-{attempt}.json"));
+        while !decision.exists() {
+            assert!(
+                crate::wallet_w06_w10_s06_native::action_is_open(),
+                "R2 action deadline expired while preserving failed child evidence"
+            );
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        let raw = crate::secret_store::read_private(&decision, 4096).unwrap();
+        let parsed: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+        assert_eq!(parsed["event_sha256"], event_hash);
+        assert_eq!(parsed["phase"], phase);
+        assert_eq!(parsed["attempt"], attempt);
+        assert_eq!(parsed["schema"], "cec-wallet-s06-r2-child-decision-v1");
+        assert!(parsed["diagnosis"].as_str().is_some_and(|s| !s.is_empty()));
+        match parsed["action"].as_str() {
+            Some("retry") => {
+                attempt = attempt.checked_add(1).unwrap();
+            }
+            Some("stop") => panic!("R2 controller stopped after diagnosed child failure"),
+            _ => panic!("R2 exact child decision required"),
+        }
+    }
+}
+pub(crate) fn source_denied_peer_attempt(
+    fixture: &NativeFixture,
+    phase: &str,
+    attempt: u32,
+) -> (u32, bool) {
     assert!(matches!(
         phase,
-        "outage" | "recover" | "cold" | "pending" | "observe" | "continue" | "terminal"
+        "outage"
+            | "recover"
+            | "cold"
+            | "pending"
+            | "observe"
+            | "continue"
+            | "terminal"
+            | "inspect-original"
+            | "hold-original"
     ));
     let external = matches!(phase, "observe" | "continue" | "terminal");
     assert!(!external || is_s06());
@@ -632,6 +698,21 @@ pub(crate) fn source_denied_peer(fixture: &NativeFixture, phase: &str) -> u32 {
             &std::env::var("CEC_W06_W10_S06_DEADLINE_NS").unwrap(),
         ]);
     }
+    if let Ok(attempt) = std::env::var("CEC_W06_W10_S06_R2_ATTEMPT") {
+        command.args(["--setenv", "CEC_W06_W10_S06_R2_ATTEMPT", &attempt]);
+        command.args([
+            "--setenv",
+            "CEC_W06_W10_S06_R2_CLEANUP_DEADLINE_NS",
+            &std::env::var("CEC_W06_W10_S06_R2_CLEANUP_DEADLINE_NS").unwrap(),
+        ]);
+    }
+    if crate::wallet_w06_w10_s06_native::r2_route().is_some() {
+        command.args([
+            "--setenv",
+            "CEC_W06_W10_S06_R2_CHILD_ATTEMPT",
+            &attempt.to_string(),
+        ]);
+    }
     command.args(["--setenv", "CEC_W06_W10_S05B_PHASE", phase]);
     command
         .args(["--remount-ro", "/", "--chdir"])
@@ -659,9 +740,22 @@ pub(crate) fn source_denied_peer(fixture: &NativeFixture, phase: &str) -> u32 {
             Ok(())
         });
     }
-    let tail = format!("-{phase}");
-    let output_path = root().join(format!("recovery-peer{tail}.stdout"));
-    let error_path = root().join(format!("recovery-peer{tail}.stderr"));
+    let tail = if crate::wallet_w06_w10_s06_native::r2_route().is_some() {
+        format!("-{phase}-{attempt}")
+    } else {
+        format!("-{phase}")
+    };
+    let capture_root = if std::env::var_os("CEC_W06_W10_S06_R2_SUPPLEMENT_PHASE").is_some() {
+        let capture = root()
+            .join("control")
+            .join(format!("supplement-{phase}-{attempt}"));
+        crate::pndr_owner_setup::private_directory(&capture).unwrap();
+        capture
+    } else {
+        root().to_path_buf()
+    };
+    let output_path = capture_root.join(format!("recovery-peer{tail}.stdout"));
+    let error_path = capture_root.join(format!("recovery-peer{tail}.stderr"));
     let capture = |path: &Path| {
         fs::OpenOptions::new()
             .write(true)
@@ -677,12 +771,12 @@ pub(crate) fn source_denied_peer(fixture: &NativeFixture, phase: &str) -> u32 {
         .unwrap();
     let process_id = child.id();
     base::save(
-        &root().join(format!("recovery-peer{tail}.process")),
+        &capture_root.join(format!("recovery-peer{tail}.process")),
         &json!({"parent_namespace_pid":process_id,"phase":phase,"fresh_empty_filesystem":true}),
     );
     let end = deadline();
     while child.try_wait().unwrap().is_none() {
-        if Instant::now() >= end {
+        if Instant::now() >= end && crate::wallet_w06_w10_s06_native::r2_route().is_none() {
             let _ = child.kill();
             let _ = child.wait();
             panic!("S05B recovery peer deadline expired");
@@ -690,14 +784,12 @@ pub(crate) fn source_denied_peer(fixture: &NativeFixture, phase: &str) -> u32 {
         std::thread::sleep(Duration::from_millis(50));
     }
     let status = child.wait().unwrap();
-    assert!(status.success(), "S05B source-denied recovery peer failed");
-    let output = crate::secret_store::read_private(&output_path, 1024 * 1024).unwrap();
-    assert!(
-        output
+    let output = crate::secret_store::read_private(&output_path, 1024 * 1024).unwrap_or_default();
+    let healthy = status.success()
+        && output
             .windows(b"1 passed; 0 failed".len())
-            .any(|bytes| bytes == b"1 passed; 0 failed")
-    );
-    process_id
+            .any(|b| b == b"1 passed; 0 failed");
+    (process_id, healthy)
 }
 
 pub(crate) fn require_source_denied() {

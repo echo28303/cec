@@ -60,6 +60,14 @@ mod bitcoin;
 #[path = "swap_claim_continuation.rs"]
 pub(crate) mod claim_continuation;
 
+// S06 reviews only ordinary contact payments. A request-linked Payment owns
+// additional request duties and must not acquire this bounded effect scope.
+fn recovered_payment_supported(operation: &WorkflowOperation) -> bool {
+    matches!(&operation.intent,
+        crate::wallet_store::pndr_workflow_store::WorkflowIntent::Payment(quote)
+        if quote.request_id.is_none())
+}
+
 fn history_observation_deadline(parent: Option<Instant>, now: Instant) -> Result<Instant> {
     let deadline = match parent {
         Some(deadline) => deadline,
@@ -2750,10 +2758,7 @@ impl PndrOwnerBackend {
             .iter()
             .find(|op| op.command == command)
             .ok_or(WalletError::UnknownOperation)?;
-        if !matches!(
-            operation.intent,
-            crate::wallet_store::pndr_workflow_store::WorkflowIntent::Payment(_)
-        ) {
+        if !recovered_payment_supported(operation) {
             return Err(WalletError::RecoveryGuarded);
         }
         let original = Command::Confirm {
@@ -2842,12 +2847,7 @@ impl PndrOwnerBackend {
                 .wallet
                 .store
                 .pndr_workflow_operation(&local(command_id)?)?
-                .is_some_and(|op| {
-                    matches!(
-                        op.intent,
-                        crate::wallet_store::pndr_workflow_store::WorkflowIntent::Payment(_)
-                    )
-                }),
+                .is_some_and(|op| recovered_payment_supported(&op)),
             T::ContactPayment {
                 operation: Command::Activity { .. },
             } => true,
@@ -2859,10 +2859,12 @@ impl PndrOwnerBackend {
                         .store
                         .pndr_workflow_operation(&command)?
                         .ok_or(WalletError::Artifact)?;
-                    self.wallet
-                        .store
-                        .pndr_outbox(&op.native_command)?
-                        .is_some_and(|outbox| hex::encode(outbox.tx) == *tx_id_hex)
+                    recovered_payment_supported(&op)
+                        && self
+                            .wallet
+                            .store
+                            .pndr_outbox(&op.native_command)?
+                            .is_some_and(|outbox| hex::encode(outbox.tx) == *tx_id_hex)
                 } else {
                     false
                 }
@@ -7285,7 +7287,9 @@ impl Backend for PndrOwnerBackend {
                         .is_some_and(|permit| {
                             matches!(permit.manifest()["schema_version"].as_str(), Some(
                                 cec_core::pndr_wallet_s08_binding::AUTHORIZATION_SCHEMA
-                                | cec_core::pndr_wallet_w06_s06_binding::AUTHORIZATION_SCHEMA))
+                                | cec_core::pndr_wallet_w06_s06_binding::AUTHORIZATION_SCHEMA
+                                | cec_core::pndr_wallet_w06_s06_r2_binding::PRIMARY_AUTHORIZATION_SCHEMA
+                                | cec_core::pndr_wallet_w06_s06_r2_binding::REPLACEMENT_AUTHORIZATION_SCHEMA))
                         });
                     if shared_history {
                         let deadline = history_observation_deadline(
@@ -7601,5 +7605,59 @@ impl crate::pndr_snapshot::SnapshotSource for PndrOwnerBackend {
         plan: &SnapshotPlan,
     ) -> Result<Vec<zeroize::Zeroizing<cec_nam::note::FieldBytes>>> {
         self.recheck_snapshot(plan)
+    }
+}
+
+#[cfg(test)]
+mod recovered_payment_scope_tests {
+    use super::*;
+    use crate::wallet_store::pndr_workflow_store::WorkflowIntent;
+    #[test]
+    fn recovered_contact_scope_refuses_valid_request_linked_and_reserved_payments() {
+        let mut quote = api::Quote {
+            quote_id: hex::encode([8; 32]),
+            legs: vec![api::QuoteLeg {
+                payment: api::PaymentLeg {
+                    root_hex: hex::encode([11; 32]),
+                    asset_hex: hex::encode([0; 32]),
+                    amount: 10,
+                },
+                bundle_id_hex: hex::encode([12; 32]),
+                policy_commitment_hex: hex::encode([13; 32]),
+                bundle_generation: 1,
+            }],
+            sender_bundle_id_hex: hex::encode([14; 32]),
+            sender_policy_commitment_hex: hex::encode([15; 32]),
+            sender_bundle_generation: 1,
+            network_hex: hex::encode([1; 32]),
+            config_hex: hex::encode([3; 32]),
+            profile_hex: hex::encode([2; 32]),
+            genesis_hex: hex::encode([4; 32]),
+            fee: 1,
+            memo: String::new(),
+            request_id: None,
+            valid_until: 1000,
+            service_allowance: api::ServiceAllowance::Covered,
+        };
+        let mut operation = WorkflowOperation {
+            command: [1; 16],
+            native_command: [2; 32],
+            intent: WorkflowIntent::Payment(quote.clone()),
+        };
+        assert!(operation.valid() && recovered_payment_supported(&operation));
+        quote.request_id = Some(hex::encode([16; 32]));
+        operation.intent = WorkflowIntent::Payment(quote.clone());
+        assert!(
+            operation.valid(),
+            "request-linked payment is valid in its owning protocol"
+        );
+        assert!(
+            !recovered_payment_supported(&operation),
+            "request duties do not fit S06 ordinary-contact scope"
+        );
+        quote.request_id = None;
+        operation.intent = WorkflowIntent::ReservedPayment(quote);
+        assert!(operation.valid());
+        assert!(!recovered_payment_supported(&operation));
     }
 }
