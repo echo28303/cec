@@ -615,3 +615,13 @@ existing Comet handshake then reconciles its retained H4962. No signing journal
 scan is added to stopped inventory. The remaining forecast excludes the completed
 Claim/payout and retains 3000 seconds for onward/intakes, 600 for final accounting
 and replay, plus the separate startup and cleanup reserves.
+
+Comet may retain block H4962 while its application is still committed at H4961.
+Its startup handshake replays that block before the RPC listener starts. The
+final slot selects a separately pinned observer that reads the two retained
+public block/validator records for this one typed successor block. It applies
+the same hash, time, app-hash, validator, signature and evidence checks as RPC;
+missing or altered records refuse. Later blocks use normal RPC. Original
+genesis and history verification keep the original observer and signing state.
+The focused real Comet handshake test covers this recovery with RPC absent;
+do not repeat a full native launch merely to test the transport correction.

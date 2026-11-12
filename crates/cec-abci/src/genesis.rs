@@ -1515,6 +1515,27 @@ impl ApplicationGenesis {
         self.ledger = self.ledger.with_operational_extension(extension)?;
         Ok(self)
     }
+    /// Replace only the live tail reader after validating the enrolled original
+    /// genesis. No descriptor, authorization or initialization bytes change.
+    pub fn with_swaps_s08_tail_observer(
+        mut self,
+        helper: &Path,
+        cancel: Arc<AtomicBool>,
+        deadline: Instant,
+    ) -> Result<Self, BootstrapError> {
+        if !self.ledger.descriptor().swaps_s08_local()
+            || !self
+                .operational_extension()
+                .is_some_and(|extension| extension.is_tail_successor())
+            || self.native_executable.is_none()
+        {
+            return Err(BootstrapError::Contract);
+        }
+        self.native_executable = Some(Arc::new(NativeExecutable::pin_swaps_s08_tail_controlled(
+            helper, cancel, deadline,
+        )?));
+        Ok(self)
+    }
     pub fn operational_extension(
         &self,
     ) -> Option<&cec_core::pndr_swaps_s08_extension::VerifiedOperationalExtension> {

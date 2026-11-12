@@ -126,6 +126,10 @@ def operational_selected_bounds():
     return (6144,6143) if OPERATIONAL_TAIL_ONLY else (5120,5119)
 
 
+def operational_mutable_roles():
+    return OPERATIONAL_MUTABLE_ROLES|({'helper'} if OPERATIONAL_TAIL_ONLY and OPERATIONAL_RUN_ORDINAL==10 else set())
+
+
 def completed_operational_claim(import_approval=False):
     """Pinned completed DATA; never another Claim continuation capability."""
     decision=read(ROOT/OPERATIONAL_TIME_OWNER)
@@ -572,7 +576,7 @@ def operational_roles(value,check_builds=False):
          and roles['verifier']['sha256_hex'] == C1_PRIMARY_SHA
          and roles['provider'] == roles['current_discovery']
          and all(roles[name] != previous[name] for name in ('provider','current_discovery','history'))
-         and all(roles[name] == previous[name] for name in previous if name not in OPERATIONAL_MUTABLE_ROLES),
+         and all(roles[name] == previous[name] for name in previous if name not in operational_mutable_roles()),
          'S08_OPERATIONAL_UNAFFECTED_ROLE_PINS')
     for row in roles.values():
         path=_operational_pin(row,check_bytes=False)
@@ -581,6 +585,17 @@ def operational_roles(value,check_builds=False):
     need(isinstance(metadata,dict) and metadata,'S08_OPERATIONAL_BUILD_METADATA')
     host=operational_host_execution(metadata,roles,check_bytes=not check_builds)
     operational_reader_adoption(metadata,roles)
+    if OPERATIONAL_TAIL_ONLY and OPERATIONAL_RUN_ORDINAL==10:
+        observer_path=_operational_pin(metadata['native_observer_build'],ROOT/'s08-native-observer-tail-build.json')
+        observer=read(observer_path)
+        need(observer['schema']=='cec-native-observer-build-v1' and observer['status']=='VERIFIED_LOCAL_BUILD'
+             and observer['capability']=='cec-swaps-s04-fixed-four-v1'
+             and observer['finalized_block_transport']=='rpc-or-fixed-tail-blocks-v1'
+             and observer['binary_sha256']==roles['helper']['sha256_hex']
+             and metadata['native_observer_build']['sha256_hex']==sha(C/'artifacts/abci-observer-swaps-s08-tail-lock.json')
+             and observer['engine_lock_sha256']==sha(C/'artifacts/abci-engine-lock.json')
+             and all(sha(C/name)==digest for name,digest in observer['sources_sha256'].items()),
+             'S08_TAIL_QUALIFIED_FINALIZED_OBSERVER')
     if check_builds:
         checked_roles={**roles,'driver':host['driver']}
         images={name:observer_file_image(row['path']) for name,row in checked_roles.items()}
@@ -592,7 +607,7 @@ def operational_roles(value,check_builds=False):
         actual={name:row['sha256'] for build in (runtime,workers,supplemental) for name,row in build['roles'].items()}
         need(all(roles[name] == dict(path=str(store.object(actual[name])),sha256_hex=actual[name]) for name in roles)
              and all(actual[name] == digest for name,digest in metadata['selected_role_sha256'].items())
-             and OPERATIONAL_MUTABLE_ROLES|{'driver'} <= set(metadata['selected_role_sha256'])
+             and operational_mutable_roles()|{'driver'} <= set(metadata['selected_role_sha256'])
              and host['driver']==dict(path=str(store.object(actual['driver'])),sha256_hex=actual['driver'])
              and metadata['compiled_contents_equal_committed_head'] == _operational_source_head(),
              'S08_OPERATIONAL_ACTUAL_COMPILED_ROLE_PINS')
@@ -1146,6 +1161,9 @@ def service_mounts(roles,query_only=False):
                         replace_view(tree/name,source.read_bytes())
         approval=ROOT/'requests/native-onward-approval.json'
         if approval.exists():replace_view(tree/'requests/native-onward-approval.json',approval.read_bytes())
+        if OPERATIONAL_RUN_ORDINAL==10:
+            source=ROOT/'s08-native-observer-tail-build.json'
+            replace_view(tree/source.name,source.read_bytes())
     if OPERATIONAL_RUN_ORDINAL>=6:
         names=['s08-five-additional-runs-owner-decision.json','s08-five-additional-runs-started-r8.json']
         for ordinal in range(5,OPERATIONAL_RUN_ORDINAL):
@@ -1215,6 +1233,11 @@ def service_mounts(roles,query_only=False):
     for name in ('bitcoin-cli','bitcoind'): mount(btc.TOOLS/name)
     for name in ('manifest.json','engine-genesis.json','pndr-local-authorization.json','profile'):
         mount(ROOT/'native'/name)
+    if OPERATIONAL_TAIL_ONLY and OPERATIONAL_RUN_ORDINAL==10:
+        original_helper=ROOT/'native/bin/cec-engine-observer'
+        manifest=read(ROOT/'native/manifest.json')
+        _operational_executable_pin(dict(path=str(original_helper),sha256_hex=manifest['binaries']['helper']['sha256']))
+        mount(original_helper)
     mount(ROOT/'restored',writable=True)
     mount(ROOT/'s08-import',writable=True)
     mount(ROOT/'recovery-inputs')

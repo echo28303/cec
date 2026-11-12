@@ -3703,6 +3703,21 @@ fn swaps_s08_operational_selection(
     )?;
     Ok(Some((token, selected)))
 }
+fn original_swaps_s08_history_helper(native: &Path, manifest: &Value) -> Check<PinnedFile> {
+    let row = &manifest["binaries"]["helper"];
+    need(
+        row["file"] == "bin/cec-engine-observer",
+        "S08_ORIGINAL_GENESIS_HELPER",
+    )?;
+    let sha = row["sha256"]
+        .as_str()
+        .ok_or("S08_ORIGINAL_GENESIS_HELPER")?;
+    hash(sha)?;
+    Ok(PinnedFile {
+        path: native.join("bin/cec-engine-observer"),
+        sha256_hex: sha.into(),
+    })
+}
 fn check_swaps_s08_operational_retained_roles(
     roles: &Value,
     chosen: &Value,
@@ -3710,6 +3725,27 @@ fn check_swaps_s08_operational_retained_roles(
 ) -> Check<()> {
     let before = roles.as_object().ok_or("S08_EXTENSION_PRIOR_ROLES")?;
     let after = chosen.as_object().ok_or("S08_EXTENSION_ROLES")?;
+    let root = Path::new(cec_core::pndr_swaps_s08_extension::RUN_ROOT);
+    let tail_observer_lock = cec_ledger::native_verifier::swaps_s08_tail_build_lock();
+    let tail_observer: Value = ck(
+        serde_json::from_slice(tail_observer_lock),
+        "S08_TAIL_OBSERVER_LOCK",
+    )?;
+    let tail_helper = selected["roles"]["path"].as_str()
+        == root
+            .join("s08-operational-extension-roles-r13.json")
+            .to_str()
+        && selected["permit"]["path"].as_str()
+            == root
+                .join("s08-operational-extension-tail-permit.json")
+                .to_str()
+        && chosen["_build_metadata"]["native_observer_build"]["path"].as_str()
+            == root.join("s08-native-observer-tail-build.json").to_str()
+        && chosen["_build_metadata"]["native_observer_build"]["sha256_hex"]
+            == hex::encode(Sha256::digest(tail_observer_lock))
+        && chosen["helper"]["sha256_hex"] == tail_observer["binary_sha256"]
+        && chosen["_build_metadata"]["selected_role_sha256"]["helper"]
+            == chosen["helper"]["sha256_hex"];
     need(
         after.keys().all(|name| {
             before.contains_key(name)
@@ -3729,7 +3765,8 @@ fn check_swaps_s08_operational_retained_roles(
                             | "provider"
                             | "current_discovery"
                             | "history"
-                    ) || current == previous
+                    ) || name == "helper" && tail_helper
+                        || current == previous
                 })
             })
             && ["node", "generator"]
@@ -3818,6 +3855,30 @@ fn select_swaps_s08_operational_workers(root: &Path, roles: &mut Value) -> Check
         .get("_build_metadata")
         .and_then(Value::as_object)
         .ok_or("S08_EXTENSION_BUILD_METADATA")?;
+    if ck(
+        cec_core::pndr_swaps_s08_extension::OperationalExecutionPaths::selected(),
+        "S08_TAIL_OBSERVER_SLOT",
+    )?
+    .ordinal
+        == 10
+    {
+        need(extension.is_tail_successor(), "S08_TAIL_OBSERVER_PERMIT")?;
+        let build: PinnedFile = ck(
+            serde_json::from_value(
+                metadata
+                    .get("native_observer_build")
+                    .cloned()
+                    .ok_or("S08_TAIL_OBSERVER_BUILD")?,
+            ),
+            "S08_TAIL_OBSERVER_BUILD",
+        )?;
+        need(
+            build.path == root.join("s08-native-observer-tail-build.json")
+                && ck(build.private_bytes(262144), "S08_TAIL_OBSERVER_BUILD")?.as_slice()
+                    == cec_ledger::native_verifier::swaps_s08_tail_build_lock(),
+            "S08_TAIL_OBSERVER_BUILD",
+        )?;
+    }
     for name in ["runtime_build", "worker_build", "supplemental_build"] {
         hash(
             metadata
@@ -4338,10 +4399,19 @@ impl Run {
             select_swaps_s08_c1_workers(&root, &native, &mut roles)?;
         }
         select_current_discovery_input(&root, &native, &mut input, &roles)?;
-        let helper: PinnedFile = ck(
-            serde_json::from_value(roles["helper"].clone()),
-            "HELPER_ROLE",
-        )?;
+        // The selected new helper is the Node's tail finalized-block reader.
+        // Genesis and wallet historical readers retain original enrollment.
+        let helper: PinnedFile = if cec_core::pndr_swaps_s08_binding::is_fixture_root(&root)
+            && cec_core::pndr_swaps_s08_extension::OperationalExecutionPaths::selected()
+                .is_ok_and(|paths| paths.ordinal == 10)
+        {
+            original_swaps_s08_history_helper(&native, &manifest)?
+        } else {
+            ck(
+                serde_json::from_value(roles["helper"].clone()),
+                "HELPER_ROLE",
+            )?
+        };
         let profile = ck(
             cec_abci::cli::NamProfileFiles::load(&native.join("profile")),
             "CURRENT_PROFILE",
@@ -4467,12 +4537,20 @@ impl Run {
             .and_then(|n| n.checked_sub(1))
             .ok_or("FUNDING_HORIZON".into())
     }
+    fn historical_helper(&self) -> Check<PinnedFile> {
+        if self.swaps_s08_journey()
+            && cec_core::pndr_swaps_s08_extension::OperationalExecutionPaths::selected()
+                .is_ok_and(|paths| paths.ordinal == 10)
+        {
+            original_swaps_s08_history_helper(&self.native, &self.manifest)
+        } else {
+            self.role("helper")
+        }
+    }
     fn input_helper(&self) -> PathBuf {
-        PathBuf::from(
-            self.roles["helper"]["path"]
-                .as_str()
-                .expect("validated helper"),
-        )
+        self.historical_helper()
+            .expect("validated historical helper")
+            .path
     }
     fn request(&self, n: usize) -> CreateWallet {
         CreateWallet {
@@ -4875,7 +4953,7 @@ impl Run {
             json!({"schema":crate::pndr_owner_runtime::SCHEMA,"owner_root":self.root,"wallet_directory":owner.join("wallet"),"keyring_directory":owner.join("keyring"),"socket":self.root.join(format!("owner-{n}.sock")),"open_mode":"published",
             "expected":{"network_hex":hex::encode(c.network),"config_hex":hex::encode(c.config),"profile_hex":hex::encode(c.profile),"genesis_hex":hex::encode(self.genesis.ledger().genesis_hash())},
             "own_contact_root_hex":self.card(n,false)?.0,"own_change_root_hex":self.card(n,true)?.0,
-            "engine_genesis":pin(&self.engine)?,"profile_directory":self.native.join("profile"),"history_helper":self.role("helper")?,"history_blocks":self.root.join("history"),"public_pages":owner.join("public-pages"),"contact_history_worker":self.role("contact")?,"seal_worker":self.role("seal")?,
+            "engine_genesis":pin(&self.engine)?,"profile_directory":self.native.join("profile"),"history_helper":self.historical_helper()?,"history_blocks":self.root.join("history"),"public_pages":owner.join("public-pages"),"contact_history_worker":self.role("contact")?,"seal_worker":self.role("seal")?,
             "services":self.settings_value(n,change,false)?,"release":{"mode":"local","authorization":pin(&self.native.join("pndr-local-authorization.json"))?,"api_address":self.manifest["validators"][if self.s06_journey() {1} else {n}]["api_address"],"maximum_response_bytes":65536,"timeout_ms":30000},
             "requests":null,"swap_claim_continuation":swap_claim_continuation,"swap_fund_continuation":swap_fund_continuation,"swap_external":if (self.s05_journey() || self.swaps_s06_journey() || self.swaps_s08_journey() || self.swaps_s07_journey()) && self.owner(n).join("swap-external-selection.json").exists(){Some(pin(&self.owner(n).join("swap-external-selection.json"))?)}else{None},"escrow_worker":if self.swaps_journey(){Some(self.role("escrow")?)}else{None},"startup_timeout_seconds":if self.monetary_journey(){1800}else{180},"proof_timeout_seconds":proof_timeout_seconds,"seal_timeout_ms":30000,"history_target":target}),
         )
@@ -4925,7 +5003,7 @@ impl Run {
                         .map(PinnedFile::worker)
                         .transpose()
                         .map_err(|_| "CURRENT_DISCOVERY_WORKER")?,
-                    history_helper: ck(self.role("helper")?.worker(), "HELPER_PIN")?,
+                    history_helper: ck(self.historical_helper()?.worker(), "HELPER_PIN")?,
                     engine_genesis: self.engine.clone(),
                     history_blocks: PathBuf::from(
                         config["history_blocks"].as_str().ok_or("HISTORY_BLOCKS")?,

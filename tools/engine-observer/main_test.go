@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
@@ -18,11 +19,16 @@ import (
 	"testing"
 	"time"
 
+	dbm "github.com/cometbft/cometbft-db"
 	abci "github.com/cometbft/cometbft/abci/types"
+	"github.com/cometbft/cometbft/consensus"
 	"github.com/cometbft/cometbft/crypto/ed25519"
 	cmtjson "github.com/cometbft/cometbft/libs/json"
 	cmtproto "github.com/cometbft/cometbft/proto/tendermint/types"
+	"github.com/cometbft/cometbft/proxy"
 	rpctypes "github.com/cometbft/cometbft/rpc/core/types"
+	sm "github.com/cometbft/cometbft/state"
+	"github.com/cometbft/cometbft/store"
 	"github.com/cometbft/cometbft/types"
 )
 
@@ -469,6 +475,25 @@ func TestFinalizedBlockInspectionAuthenticatesCompleteEvidence(t *testing.T) {
 	if json.Unmarshal(frame[20:20+length], &metadata) != nil || len(metadata.Evidence) != 1 || metadata.Evidence[0].Validator != nil || metadata.Evidence[0].Kind != 0 || metadata.EvidenceHash != digest(block.EvidenceHash) {
 		t.Fatal("complete evidence hold missing")
 	}
+	// The stopped-block transport must authenticate the same complete evidence
+	// dependencies and produce exactly the existing RPC verifier's result.
+	validators, err := cmtjson.Marshal(rpctypes.ResultValidators{BlockHeight: 1, Validators: old.Validators, Count: len(old.Validators), Total: len(old.Validators)})
+	if err != nil || os.WriteFile(filepath.Join(directory, "block-2.json"), encoded, 0600) != nil || os.WriteFile(filepath.Join(directory, "validators-1.json"), validators, 0600) != nil {
+		t.Fatal("public finalized evidence fixture", err)
+	}
+	arguments := []string{"--inspect-finalized-block", "--genesis", genesisFile, "--genesis-sha256", sha,
+		"--blocks", directory, "--expected-block-hash", hash, "--height", "2",
+		"--time-seconds", strconv.FormatInt(block.Time.Unix(), 10), "--time-nanos", strconv.Itoa(block.Time.Nanosecond())}
+	var fromFiles bytes.Buffer
+	if err = observerCommand(arguments, bytes.NewReader(authority), &fromFiles); err != nil || !bytes.Equal(frame, fromFiles.Bytes()) {
+		t.Fatal("public files changed finalized evidence verification", err)
+	}
+	if err = os.Remove(filepath.Join(directory, "validators-1.json")); err != nil {
+		t.Fatal(err)
+	}
+	if observerCommand(arguments, bytes.NewReader(authority), io.Discard) == nil {
+		t.Fatal("incomplete public evidence closure accepted")
+	}
 	for _, bad := range []struct {
 		hash    string
 		seconds int64
@@ -548,6 +573,176 @@ func TestP3FinalizedFullAuthorityAndLastCommit(t *testing.T) {
 			}
 			authority[field] = original
 		}
+	}
+}
+
+// A real Comet handshaker must finish H+1 before Node.OnStart opens RPC. The
+// application below invokes the actual observer command, not a canned native
+// verification result. Its state and signed blocks are isolated public fixtures.
+type finalizedFileHandshakeApp struct {
+	abci.BaseApplication
+	genesisFile, genesisSHA, directory string
+	genesis                            *types.GenesisDoc
+	current, next, last                *types.ValidatorSet
+	height                             int64
+	appHash, resultHash                []byte
+	finalized, commits                 int
+}
+
+func (a *finalizedFileHandshakeApp) Info(context.Context, *abci.RequestInfo) (*abci.ResponseInfo, error) {
+	return &abci.ResponseInfo{LastBlockHeight: a.height, LastBlockAppHash: a.appHash}, nil
+}
+
+func (a *finalizedFileHandshakeApp) FinalizeBlock(_ context.Context, request *abci.RequestFinalizeBlock) (*abci.ResponseFinalizeBlock, error) {
+	if request.Height != a.height+1 || a.finalized != 0 || len(request.Txs) != 0 {
+		return nil, fmt.Errorf("unexpected finalized replay request")
+	}
+	input, err := json.Marshal(map[string]interface{}{
+		"current_powers":     powersFor(a.genesis, a.current),
+		"next_powers":        powersFor(a.genesis, a.next),
+		"last_commit_powers": powersFor(a.genesis, a.last),
+		"app_hash_hex":       hex.EncodeToString(a.appHash),
+	})
+	if err != nil {
+		return nil, err
+	}
+	arguments := []string{"--inspect-finalized-block", "--genesis", a.genesisFile,
+		"--genesis-sha256", a.genesisSHA, "--blocks", a.directory,
+		"--expected-block-hash", hex.EncodeToString(request.Hash), "--height", strconv.FormatInt(request.Height, 10),
+		"--time-seconds", strconv.FormatInt(request.Time.Unix(), 10), "--time-nanos", strconv.Itoa(request.Time.Nanosecond())}
+	var output bytes.Buffer
+	if err = observerCommand(arguments, bytes.NewReader(input), &output); err != nil {
+		return nil, err
+	}
+	frame := output.Bytes()
+	if len(frame) < 24 || !bytes.Equal(frame[:8], replayMagic[:]) || frame[8] != 2 || int(binary.BigEndian.Uint32(frame[12:16])) != len(frame)-16 {
+		return nil, fmt.Errorf("incomplete finalized replay frame")
+	}
+	length := int(binary.BigEndian.Uint32(frame[16:20]))
+	var metadata struct {
+		Schema string `json:"schema"`
+		Height int64  `json:"height"`
+		Hash   string `json:"block_hash_hex"`
+	}
+	if length > len(frame)-24 || json.Unmarshal(frame[20:20+length], &metadata) != nil || metadata.Schema != "cec-native-finalized-block-v1" || metadata.Height != request.Height || metadata.Hash != hex.EncodeToString(request.Hash) || len(frame) != 24+length || binary.BigEndian.Uint32(frame[20+length:]) != 0 {
+		return nil, fmt.Errorf("finalized replay frame does not match ABCI request")
+	}
+	a.finalized++
+	return &abci.ResponseFinalizeBlock{AppHash: a.resultHash}, nil
+}
+
+func (a *finalizedFileHandshakeApp) Commit(context.Context, *abci.RequestCommit) (*abci.ResponseCommit, error) {
+	if a.finalized != 1 || a.commits != 0 {
+		return nil, fmt.Errorf("unexpected replay commit")
+	}
+	a.height++
+	a.appHash = a.resultHash
+	a.commits++
+	return &abci.ResponseCommit{}, nil
+}
+
+func TestFinalizedPublicFilesCompleteHandshakeWithoutRPC(t *testing.T) {
+	for _, corruption := range []string{"none", "missing-previous", "tampered-current"} {
+		t.Run(corruption, func(t *testing.T) {
+			genesisFile, sha, directory, _, _, old, changed := dynamicNativeFixture(t)
+			genesisRaw, err := os.ReadFile(genesisFile)
+			if err != nil {
+				t.Fatal(err)
+			}
+			genesis, _, err := loadGenesis(genesisRaw)
+			if err != nil {
+				t.Fatal(err)
+			}
+			stateDB, blockDB := dbm.NewMemDB(), dbm.NewMemDB()
+			defer stateDB.Close()
+			defer blockDB.Close()
+			states := sm.NewStore(stateDB, sm.StoreOptions{})
+			blocks := store.NewBlockStore(blockDB)
+			var previous, pending rpctypes.ResultBlock
+			for height := int64(1); height <= 2; height++ {
+				raw, err := os.ReadFile(filepath.Join(directory, fmt.Sprintf("block-%d.json", height)))
+				var block rpctypes.ResultBlock
+				if err != nil || decodeResult(raw, &block) != nil || block.Block == nil {
+					t.Fatal("signed block fixture", err)
+				}
+				raw, err = os.ReadFile(filepath.Join(directory, fmt.Sprintf("commit-%d.json", height)))
+				var commit rpctypes.ResultCommit
+				if err != nil || decodeResult(raw, &commit) != nil || old.VerifyCommit(genesis.ChainID, block.BlockID, height, commit.Commit) != nil {
+					t.Fatal("genuine fixture commit", err)
+				}
+				parts, err := block.Block.MakePartSet(types.BlockPartSizeBytes)
+				if err != nil {
+					t.Fatal(err)
+				}
+				blocks.SaveBlock(block.Block, parts, commit.Commit)
+				if height == 1 {
+					previous = block
+				} else {
+					pending = block
+				}
+			}
+			retained, err := sm.MakeGenesisState(genesis)
+			if err != nil {
+				t.Fatal(err)
+			}
+			// Preserve the genuine H1 validator record used by Comet when it
+			// constructs DecidedLastCommit during the H2 handshake callback.
+			if err = states.Save(retained); err != nil {
+				t.Fatal(err)
+			}
+			// The engine and application agree at H1, with saved H2 pending.
+			retained.LastBlockHeight, retained.LastBlockID, retained.LastBlockTime = 1, previous.BlockID, previous.Block.Time
+			retained.Validators, retained.NextValidators, retained.LastValidators = old.Copy(), changed.Copy(), old.Copy()
+			retained.LastHeightValidatorsChanged = 3
+			retained.AppHash = pending.Block.AppHash
+			retained.LastResultsHash = types.NewResults(nil).Hash()
+			if err = states.Save(retained); err != nil {
+				t.Fatal(err)
+			}
+			switch corruption {
+			case "missing-previous":
+				if err = os.Remove(filepath.Join(directory, "block-1.json")); err != nil {
+					t.Fatal(err)
+				}
+			case "tampered-current":
+				bad := *pending.Block
+				bad.AppHash = bytes.Repeat([]byte{0x7f}, 32)
+				raw, err := cmtjson.Marshal(&rpctypes.ResultBlock{BlockID: pending.BlockID, Block: &bad})
+				if err != nil || os.WriteFile(filepath.Join(directory, "block-2.json"), raw, 0600) != nil {
+					t.Fatal("tampered public block fixture", err)
+				}
+			}
+			app := &finalizedFileHandshakeApp{genesisFile: genesisFile, genesisSHA: sha, directory: directory,
+				genesis: genesis, current: old, next: changed, last: old, height: 1,
+				appHash: retained.AppHash, resultHash: bytes.Repeat([]byte{0x42}, 32)}
+			connections := proxy.NewAppConns(proxy.NewLocalClientCreator(app), proxy.NopMetrics())
+			if err = connections.Start(); err != nil {
+				t.Fatal(err)
+			}
+			defer connections.Stop()
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			err = consensus.NewHandshaker(states, retained, blocks, genesis).HandshakeWithContext(ctx, connections)
+			final, loadErr := states.Load()
+			if loadErr != nil {
+				t.Fatal(loadErr)
+			}
+			if corruption != "none" {
+				if err == nil || app.finalized != 0 || app.commits != 0 || final.LastBlockHeight != 1 || blocks.Height() != 2 {
+					t.Fatal("invalid public bytes changed the pending replay", err)
+				}
+				return
+			}
+			if err != nil || app.finalized != 1 || app.commits != 1 || final.LastBlockHeight != 2 || !bytes.Equal(final.AppHash, app.resultHash) {
+				t.Fatal("public-file observer did not complete actual handshake", err)
+			}
+			// No network listener was created. Supplying both source kinds is
+			// refused before either is read, rather than selecting a fallback.
+			if observerCommand([]string{"--inspect-finalized-block", "--genesis", genesisFile, "--genesis-sha256", sha,
+				"--blocks", directory, "--rpc-url", "http://127.0.0.1:1"}, bytes.NewReader(nil), io.Discard) == nil {
+				t.Fatal("ambiguous finalized public source accepted")
+			}
+		})
 	}
 }
 

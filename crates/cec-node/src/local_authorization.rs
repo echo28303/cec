@@ -362,8 +362,58 @@ pub(crate) fn attach_selected_extension(
     let raw = super::runtime::private(&path, 131072)?;
     let extension = cec_core::pndr_swaps_s08_extension::VerifiedOperationalExtension::verify(&raw)
         .map_err(|_| Code::WrongNetwork)?;
+    let genesis = genesis
+        .with_operational_extension(extension.clone())
+        .map_err(|_| Code::WrongNetwork)?;
+    if paths.ordinal != 10 {
+        return Ok(genesis);
+    }
+    if !extension.is_tail_successor() {
+        return Err(Code::WrongNetwork);
+    }
+    // Original genesis admission above keeps its enrolled observer. The live
+    // tail reader is independently selected and pinned only after that check.
+    let selection_raw = super::runtime::private(&root.join(&paths.selection), 1048576)?;
+    let selected: ExtensionSelection =
+        serde_json::from_slice(&selection_raw).map_err(|_| Code::WrongNetwork)?;
+    if selected.schema != "cec-swaps-s08-operational-extension-selection-v1"
+        || selected.root != root
+        || selected.owner_decision_sha256 != S08_EXTENSION_DECISION
+        || selected.permit.path != path
+        || check_pin(&selected.permit, 131072)? != raw
+    {
+        return Err(Code::WrongNetwork);
+    }
+    let roles: Value = serde_json::from_slice(&check_pin(&selected.roles, 1048576)?)
+        .map_err(|_| Code::WrongNetwork)?;
+    let helper: ExtensionPin =
+        serde_json::from_value(roles["helper"].clone()).map_err(|_| Code::WrongNetwork)?;
+    let build: ExtensionPin =
+        serde_json::from_value(roles["_build_metadata"]["native_observer_build"].clone())
+            .map_err(|_| Code::WrongNetwork)?;
+    let compiled = cec_ledger::native_verifier::swaps_s08_tail_build_lock();
+    let lock: Value = serde_json::from_slice(compiled).map_err(|_| Code::WrongNetwork)?;
+    if build.path != root.join("s08-native-observer-tail-build.json")
+        || check_pin(&build, 262144)? != compiled
+        || lock["binary_sha256"] != helper.sha256_hex
+        || helper.path.canonicalize().map_err(|_| Code::WrongNetwork)? != helper.path
+    {
+        return Err(Code::WrongNetwork);
+    }
+    let metadata = fs::symlink_metadata(&helper.path).map_err(|_| Code::WrongNetwork)?;
+    if !metadata.is_file()
+        || metadata.file_type().is_symlink()
+        || metadata.mode() & 0o222 != 0
+        || metadata.uid() != rustix::process::geteuid().as_raw()
+    {
+        return Err(Code::WrongNetwork);
+    }
     genesis
-        .with_operational_extension(extension)
+        .with_swaps_s08_tail_observer(
+            &helper.path,
+            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            std::time::Instant::now() + cec_abci::cli::PUBLIC_NATIVE_WAIT,
+        )
         .map_err(|_| Code::WrongNetwork)
 }
 /// Process selection is separate from original enrollment. These immutable
@@ -473,6 +523,15 @@ pub(crate) fn operational_launch(
             sha256_hex: hex::encode(original.consumed_pin_sha256),
         },
     ];
+    if paths.ordinal == 10 {
+        let build: ExtensionPin =
+            serde_json::from_value(roles["_build_metadata"]["native_observer_build"].clone())
+                .map_err(|_| Code::WrongNetwork)?;
+        if build.path != root.join("s08-native-observer-tail-build.json") {
+            return Err(Code::WrongNetwork);
+        }
+        evidence.push(build);
+    }
     let clock = super::runtime::private(&clock_path, 65536)?;
     let checked = extension
         .verify_clock_binding(&clock, selection_digest)

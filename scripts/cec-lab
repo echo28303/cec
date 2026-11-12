@@ -1449,13 +1449,33 @@ class Run:
                 "S08_EXTENSION_ROLE_BINDINGS")
         host = s08_operational_host_execution(roles, value, digest(ROOT / "scripts/cec-lab"))
         effective = {"node": value["node"], "generator": value["generator"], "driver": host["driver"]}
+        if int(revision[1]) == 13:
+            build = roles.get("_build_metadata", {}).get("native_observer_build")
+            build_path = pin(build, 262144)
+            require(build_path == root / "s08-native-observer-tail-build.json"
+                    and build["sha256_hex"] == digest(ROOT / "artifacts/abci-observer-swaps-s08-tail-lock.json"),
+                    "S08_TAIL_OBSERVER_BUILD")
+            observer = read_json(build_path, 262144)
+            helper = roles.get("helper")
+            require(type(helper) is dict and set(helper) == {"path", "sha256_hex"}
+                    and type(helper["path"]) is str
+                    and observer.get("schema") == "cec-native-observer-build-v1"
+                    and observer.get("status") == "VERIFIED_LOCAL_BUILD"
+                    and observer.get("replay_protocol") == "cec-native-observer-frames-v2"
+                    and observer.get("capability") == "cec-swaps-s04-fixed-four-v1"
+                    and observer.get("finalized_block_transport") == "rpc-or-fixed-tail-blocks-v1"
+                    and observer.get("engine_lock_sha256") == digest(ROOT / "artifacts/abci-engine-lock.json")
+                    and observer.get("binary_sha256") == helper["sha256_hex"]
+                    and roles["_build_metadata"].get("selected_role_sha256", {}).get("helper") == helper["sha256_hex"],
+                    "S08_TAIL_OBSERVER_ROLE")
+            effective["helper"] = helper
         previous = self._s08_operational_selection
         if previous is not None:
             require(previous["sha256"] == expected_sha256 and previous["value"] == value,
                     "S08_EXTENSION_SELECTION_CHANGED")
             return json.loads(encoded(previous["verified"]))
         images = {}
-        for name in ("node", "generator", "driver"):
+        for name in effective:
             target = Path(effective[name]["path"])
             s08_verify_execution_image(target, effective[name]["sha256_hex"])
             info = target.stat()
@@ -2119,7 +2139,7 @@ class Run:
 
     def binary(self, name: str) -> str:
         selected = getattr(self, "_s08_operational_selection", None)
-        if selected is not None and name in ("node", "generator", "driver"):
+        if selected is not None and name in selected["effective"]:
             require(digest(selected["path"]) == selected["sha256"], "S08_EXTENSION_SELECTION_CHANGED")
             row = selected["effective"][name]
             target = Path(row["path"])
@@ -2161,7 +2181,7 @@ class Run:
         return str(self.path / self.manifest["binaries"][name]["file"])
 
     def binary_sha256(self, name: str) -> str:
-        if getattr(self, "_s08_operational_selection", None) is not None and name in ("node", "generator", "driver"):
+        if getattr(self, "_s08_operational_selection", None) is not None and name in self._s08_operational_selection["effective"]:
             self.binary(name)
             return self._s08_operational_selection["effective"][name]["sha256_hex"]
         application = getattr(self, "_s04_application_selection", None)

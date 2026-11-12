@@ -732,6 +732,78 @@ fn id(encoded: &str) -> Result<Id, ReplayError> {
 
 /// Native RPC transports bytes; only an actual ABCI finalization hash/time/height
 /// grants this bounded inspection authority. No snapshot or RPC height does so.
+// Only the first typed tail block can be pending in Comet's application
+// handshake before its RPC listener exists. These files are untrusted public
+// transport; the same native verifier checks hash/time/app-hash and powers.
+fn finalized_tail_blocks(
+    extension: Option<&cec_core::pndr_swaps_s08_extension::VerifiedOperationalExtension>,
+    engine_genesis: &Path,
+    height: u64,
+) -> Result<Option<std::path::PathBuf>, ReplayError> {
+    let Some(extension) = extension.filter(|extension| extension.is_tail_successor()) else {
+        return Ok(None);
+    };
+    if height
+        != extension
+            .anchor()
+            .height
+            .checked_add(1)
+            .ok_or(ReplayError::Evidence)?
+    {
+        return Ok(None);
+    }
+    let native = Path::new(cec_core::pndr_swaps_s08_extension::RUN_ROOT).join("native");
+    if engine_genesis != native.join("engine-genesis.json") {
+        return Err(ReplayError::Evidence);
+    }
+    Ok(Some(native.join("s08-tail-handshake-blocks")))
+}
+
+#[cfg(test)]
+#[test]
+fn tail_handshake_transport_is_only_the_typed_first_tail_block() {
+    use cec_core::pndr_swaps_s08_extension::{
+        RUN_ROOT, VerifiedOperationalExtension, approved_successor_permit_bytes,
+        approved_tail_successor_permit_bytes,
+    };
+    let tail =
+        VerifiedOperationalExtension::verify(&approved_tail_successor_permit_bytes().unwrap())
+            .unwrap();
+    let old =
+        VerifiedOperationalExtension::verify(&approved_successor_permit_bytes().unwrap()).unwrap();
+    let native = Path::new(RUN_ROOT).join("native");
+    let genesis = native.join("engine-genesis.json");
+    assert_eq!(
+        finalized_tail_blocks(Some(&tail), &genesis, 4962).unwrap(),
+        Some(native.join("s08-tail-handshake-blocks"))
+    );
+    for height in [4961, 4963] {
+        assert!(
+            finalized_tail_blocks(Some(&tail), &genesis, height)
+                .unwrap()
+                .is_none()
+        );
+    }
+    assert!(
+        finalized_tail_blocks(None, &genesis, 4962)
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        finalized_tail_blocks(Some(&old), &genesis, 4962)
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        finalized_tail_blocks(
+            Some(&tail),
+            Path::new("/tmp/other-engine-genesis.json"),
+            4962
+        )
+        .is_err()
+    );
+}
+
 pub(crate) fn inspect_finalized_native(
     genesis: &ApplicationGenesis,
     helper: &crate::native::NativeExecutable,
@@ -795,6 +867,15 @@ pub(crate) fn inspect_finalized_native(
     let height = context.height.to_string();
     let seconds = time.seconds.to_string();
     let nanos = time.nanos.to_string();
+    let blocks = finalized_tail_blocks(
+        genesis.operational_extension(),
+        engine_genesis,
+        context.height,
+    )?;
+    let (transport, endpoint) = match &blocks {
+        Some(directory) => (OsStr::new("--blocks"), directory.as_os_str()),
+        None => (OsStr::new("--rpc-url"), OsStr::new(rpc)),
+    };
     let mut child = NativeProcess::spawn_pinned(
         helper,
         &[
@@ -803,8 +884,8 @@ pub(crate) fn inspect_finalized_native(
             engine_genesis.as_os_str(),
             OsStr::new("--genesis-sha256"),
             OsStr::new(&sha),
-            OsStr::new("--rpc-url"),
-            OsStr::new(rpc),
+            transport,
+            endpoint,
             OsStr::new("--expected-block-hash"),
             OsStr::new(&block_hash),
             OsStr::new("--height"),

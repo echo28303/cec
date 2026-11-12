@@ -85,6 +85,26 @@ impl SwapsS04FixedFourLock {
     }
 }
 
+#[derive(Deserialize)]
+struct SwapsS08TailLock {
+    #[serde(flatten)]
+    fixed_four: SwapsS04FixedFourLock,
+    finalized_block_transport: String,
+}
+impl SwapsS08TailLock {
+    fn validate(&self) -> Result<(), NativeError> {
+        self.fixed_four.validate()?;
+        if self.finalized_block_transport != "rpc-or-fixed-tail-blocks-v1" {
+            return Err(NativeError::BinaryPin);
+        }
+        Ok(())
+    }
+}
+/// Public build DATA only; original S08 enrollment and its lock remain exact.
+pub fn swaps_s08_tail_build_lock() -> &'static [u8] {
+    include_bytes!("../../../artifacts/abci-observer-swaps-s08-tail-lock.json")
+}
+
 impl BuildLock {
     fn validate(&self) -> Result<(), NativeError> {
         if self.schema != "cec-native-observer-build-v1"
@@ -383,6 +403,29 @@ impl NativeExecutable {
         let file = inspect_executable_controlled(
             binary,
             &lock.build.binary_sha256,
+            &mut work,
+            &cancel,
+            deadline,
+        )?;
+        Ok(Self {
+            file,
+            execution: ObserverExecution::SwapsS04FixedFour,
+        })
+    }
+    /// Qualified tail reader, appointed only after the original genesis has
+    /// been checked and a typed operational-tail permit is attached.
+    pub fn pin_swaps_s08_tail_controlled(
+        binary: &Path,
+        cancel: Arc<AtomicBool>,
+        deadline: Instant,
+    ) -> Result<Self, NativeError> {
+        check_control(&cancel, deadline)?;
+        let lock: SwapsS08TailLock = serde_json::from_slice(swaps_s08_tail_build_lock())?;
+        lock.validate()?;
+        let mut work = VerifierPinWork::default();
+        let file = inspect_executable_controlled(
+            binary,
+            &lock.fixed_four.build.binary_sha256,
             &mut work,
             &cancel,
             deadline,
@@ -827,6 +870,28 @@ impl Drop for NativeProcess {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn swaps_s08_tail_observer_keeps_original_lock_and_requires_reviewed_transport() {
+        let raw = swaps_s08_tail_build_lock();
+        let lock: SwapsS08TailLock = serde_json::from_slice(raw).unwrap();
+        lock.validate().unwrap();
+        let original = include_bytes!("../../../artifacts/abci-observer-swaps-s08-lock.json");
+        let old: SwapsS04FixedFourLock = serde_json::from_slice(original).unwrap();
+        old.validate().unwrap();
+        assert_ne!(lock.fixed_four.build.binary_sha256, old.build.binary_sha256);
+        assert!(serde_json::from_slice::<SwapsS08TailLock>(original).is_err());
+        let mut crossed: SwapsS08TailLock = serde_json::from_slice(raw).unwrap();
+        crossed.finalized_block_transport = "unchecked-files".into();
+        assert!(crossed.validate().is_err());
+        assert!(matches!(
+            NativeExecutable::pin_swaps_s08_tail_controlled(
+                Path::new("/bin/true"),
+                Arc::new(AtomicBool::new(false)),
+                Instant::now() + Duration::from_secs(1)
+            ),
+            Err(NativeError::BinaryPin)
+        ));
+    }
     #[test]
     fn swaps_s08_observer_uses_reviewed_fixed_four_record() {
         let raw = include_bytes!("../../../artifacts/abci-observer-swaps-s08-lock.json");
