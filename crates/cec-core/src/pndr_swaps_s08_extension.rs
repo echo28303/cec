@@ -223,10 +223,23 @@ impl OperationalExecutionPaths {
         let revision = ordinal + 3;
         Ok(Self {
             ordinal,
-            selection: format!("s08-operational-extension-selection-r{revision}.json"),
-            roles: format!("s08-operational-extension-roles-r{revision}.json"),
+            // The initial r17 artifacts were frozen before a prestart launcher
+            // refusal. This sole corrected route keeps those records intact;
+            // no operational clock or retained writer had started.
+            selection: if ordinal == 14 {
+                "s08-operational-extension-selection-r17-checked.json".into()
+            } else {
+                format!("s08-operational-extension-selection-r{revision}.json")
+            },
+            roles: if ordinal == 14 {
+                "s08-operational-extension-roles-r17-checked.json".into()
+            } else {
+                format!("s08-operational-extension-roles-r{revision}.json")
+            },
             clock: format!("s08-operational-extension-started-r{revision}.json"),
-            reader_adoption: if ordinal == 12 {
+            reader_adoption: if ordinal == 14 {
+                "s08-operational-extension-reader-adoption-r17-checked.json".to_owned()
+            } else if ordinal == 12 {
                 "s08-operational-extension-reader-adoption-r15-checked.json".to_owned()
             } else {
                 format!("s08-operational-extension-reader-adoption-r{revision}.json")
@@ -2042,8 +2055,33 @@ mod tests {
         let paths = OperationalExecutionPaths::for_ordinal(14).unwrap();
         assert_eq!(
             paths.selection,
-            "s08-operational-extension-selection-r17.json"
+            "s08-operational-extension-selection-r17-checked.json"
         );
+        assert_eq!(
+            paths.roles,
+            "s08-operational-extension-roles-r17-checked.json"
+        );
+        assert_eq!(
+            paths.reader_adoption,
+            "s08-operational-extension-reader-adoption-r17-checked.json"
+        );
+        assert_eq!(paths.clock, "s08-operational-extension-started-r17.json");
+        assert_eq!(paths.query, "s08-operational-extension-query-r17.json");
+        assert_eq!(paths.pin, "swap-s08-operational-effect-lease-r17.json");
+        let root = std::path::Path::new(RUN_ROOT);
+        assert_eq!(
+            OperationalExecutionPaths::from_selection(&root.join(&paths.selection))
+                .unwrap()
+                .ordinal,
+            14
+        );
+        for refused in [
+            "s08-operational-extension-selection-r17.json",
+            "s08-operational-extension-selection-r17-checked-copy.json",
+            "s08-operational-extension-selection-r18-checked.json",
+        ] {
+            assert!(OperationalExecutionPaths::from_selection(&root.join(refused)).is_err());
+        }
         assert_eq!(paths.time_owner, CONTACT_NS3_TIME_OWNER_FILE);
         assert_eq!(paths.permit_file(), tail.permit_filename());
         assert!(OperationalExecutionPaths::for_ordinal(15).is_err());

@@ -114,6 +114,8 @@ OPERATIONAL_NS3_PREDECESSOR_SHA = 'cc19937ca28bccb929447117a5bb67f13295181db3f56
 OPERATIONAL_NS3_SELECTION_SHA = '3fa5aa2e4e43814c33954fd8871402f184f9732745ad71ce745f0ed91cfa8035'
 OPERATIONAL_NS3_CLEANUP = 'cleanup-1794504905032195056.json'
 OPERATIONAL_NS3_CLEANUP_SHA = '9356995a98665df857124ddce40412780082c2b4cc65bf9f559f20d082cf7621'
+OPERATIONAL_NS3_PRESTART_CORRECTION = 's08-ns3-prestart-artifact-correction.json'
+OPERATIONAL_NS3_PRESTART_CORRECTION_SHA = 'aed7b807738fcad102288d429a47736b92c214ea3573a954a64b0351ca8ad078'
 OPERATIONAL_STORE_CORRECTED = False
 OPERATIONAL_STORE_CORRECTION = 's08-r15-store-artifact-correction-authority.json'
 OPERATIONAL_STORE_CORRECTION_USED = 's08-r15-store-artifact-correction.used'
@@ -158,7 +160,12 @@ def select_further_operational_run(ordinal):
         OPERATIONAL_TIME_OWNER=OPERATIONAL_TRANSFER_MASTER
         if ordinal==12:OPERATIONAL_TIME_OWNER=OPERATIONAL_TRANSFER_SUCCESSOR;OPERATIONAL_READER_ADOPTION='s08-operational-extension-reader-adoption-r15-checked.json'
         if ordinal==13:OPERATIONAL_TIME_OWNER=OPERATIONAL_NS2_OWNER
-        if ordinal==14:OPERATIONAL_TIME_OWNER=OPERATIONAL_NS3_OWNER
+        if ordinal==14:
+            OPERATIONAL_TIME_OWNER=OPERATIONAL_NS3_OWNER
+            OPERATIONAL_SELECTION='s08-operational-extension-selection-r17-checked.json'
+            OPERATIONAL_ROLES='s08-operational-extension-roles-r17-checked.json'
+            OPERATIONAL_READER_ADOPTION='s08-operational-extension-reader-adoption-r17-checked.json'
+            OPERATIONAL_STOPPED='s08-operational-extension-stopped-state-r17-checked.json'
 
 
 def select_operational_store_correction():
@@ -313,8 +320,9 @@ def operational_installed_clock_sha():
 
 _selected_environment=os.environ.get('CEC_SWAPS_S08_OPERATIONAL_EXTENSION_SELECTION')
 if _selected_environment:
-    _selection_match=re.fullmatch(re.escape(str(ROOT))+r'/s08-operational-extension-selection-r(9|1[0-7])\.json',_selected_environment)
+    _selection_match=re.fullmatch(re.escape(str(ROOT))+r'/s08-operational-extension-selection-r(9|1[0-6])\.json',_selected_environment)
     if _selection_match:select_further_operational_run(int(_selection_match[1])-3)
+    if _selected_environment==str(ROOT/'s08-operational-extension-selection-r17-checked.json'):select_further_operational_run(14)
     if _selected_environment==str(ROOT/'s08-operational-extension-selection-r15-store-corrected.json'):
         select_further_operational_run(12);select_operational_store_correction()
     if os.environ.get('CEC_SWAPS_S08_OPERATIONAL_EXTENSION')==str(ROOT/'s08-operational-extension-tail-permit.json'):
@@ -947,6 +955,7 @@ def operational_selection(value=None,check_builds=False):
          and selected['stopped_reconciliation_sha256'] == sha(ROOT/OPERATIONAL_STOPPED),
          'S08_OPERATIONAL_FROZEN_SELECTION')
     if OPERATIONAL_STORE_CORRECTED:operational_store_correction(selected)
+    if OPERATIONAL_RUN_ORDINAL==14:ns3_prestart_artifact_correction()
     _operational_pin(selected['permit'],ROOT/OPERATIONAL_PERMIT)
     _operational_pin(dict(path=str(ROOT/OPERATIONAL_BASE_PERMIT),sha256_hex=OPERATIONAL_BASE_PERMIT_SHA),ROOT/OPERATIONAL_BASE_PERMIT)
     roles=read(_operational_pin(selected['roles'],ROOT/OPERATIONAL_ROLES))
@@ -977,6 +986,10 @@ def operational_roles(value,check_builds=False):
         _operational_pin(metadata['original_transfer_successor'],ROOT/owner)
         need(metadata['original_transfer_successor']['sha256_hex']==owner_sha,
              'S08_TRANSFER_SUCCESSOR_METADATA_PIN')
+    if OPERATIONAL_RUN_ORDINAL==14:
+        need(metadata['ns3_prestart_correction']==dict(path=str(ROOT/OPERATIONAL_NS3_PRESTART_CORRECTION),
+             sha256_hex=OPERATIONAL_NS3_PRESTART_CORRECTION_SHA),'S08_NS3_PRESTART_METADATA_PIN')
+        ns3_prestart_artifact_correction()
     if OPERATIONAL_RUN_ORDINAL in (11,12,13,14):
         evidence=read(_operational_pin(metadata['original_transfer_recovery_evidence'],
             ROOT/'s08-original-transfer-recovery-evidence-r14.json'))
@@ -1267,8 +1280,42 @@ def original_transfer_ns2_authority():
     return OPERATIONAL_NS2_OWNER_SHA
 
 
+def ns3_prestart_artifact_correction(require_unstarted=False):
+    """One failed pre-clock selection has one fixed replacement, never new time."""
+    value=read(_operational_pin(dict(path=str(ROOT/OPERATIONAL_NS3_PRESTART_CORRECTION),
+        sha256_hex=OPERATIONAL_NS3_PRESTART_CORRECTION_SHA)))
+    need(value['schema']=='cec-swaps-s08-ns3-prestart-artifact-correction-v1'
+         and value['task']=='S08-NS3' and value['root']==str(ROOT)
+         and value['goal_sha256']==OPERATIONAL_NS3_GOAL_SHA
+         and value['financial_master_sha256']==OPERATIONAL_TRANSFER_MASTER_SHA
+         and value['clock']==str(ROOT/'s08-operational-extension-started-r17.json')
+         and value['clock_started'] is False and value['retained_services_started'] is False
+         and value['no_additional_time'] is True and value['no_additional_reconstruction'] is True
+         and value['preserve_all_prior_records'] is True
+         and value['failure_stage']=='LAB_SELECTION_PATH_BEFORE_JOURNEY_CONSTRUCTION_AND_CLOCK'
+         and value['corrected_selection']==str(ROOT/OPERATIONAL_SELECTION)
+         and value['corrected_roles']==str(ROOT/OPERATIONAL_ROLES)
+         and value['corrected_reader_adoption']==str(ROOT/OPERATIONAL_READER_ADOPTION)
+         and value['corrected_stopped']==str(ROOT/OPERATIONAL_STOPPED),
+         'S08_NS3_EXACT_PRESTART_CORRECTION')
+    for key,name in (('failed_selection','s08-operational-extension-selection-r17.json'),
+                     ('failed_roles','s08-operational-extension-roles-r17.json'),
+                     ('failed_reader_adoption','s08-operational-extension-reader-adoption-r17.json'),
+                     ('prospective_authority',OPERATIONAL_NS3_OWNER),
+                     ('original_financial_master',OPERATIONAL_TRANSFER_MASTER)):
+        _operational_pin(value[key],ROOT/name)
+    for key in ('failed_stderr','original_preflight'):_operational_pin(value[key])
+    need(value['prospective_authority']['sha256_hex']==OPERATIONAL_NS3_OWNER_SHA
+         and value['original_financial_master']['sha256_hex']==OPERATIONAL_TRANSFER_MASTER_SHA,
+         'S08_NS3_PRESTART_UNCHANGED_AUTHORITY')
+    if require_unstarted:
+        need(not os.path.lexists(ROOT/OPERATIONAL_CLOCK),'S08_NS3_PRESTART_CLOCK_NOT_STARTED')
+    return value
+
+
 def original_transfer_ns3_authority():
     """Submitted NS3 instruction owns one new window, never another proof quota."""
+    ns3_prestart_artifact_correction()
     value=read(_operational_pin(dict(path=str(ROOT/OPERATIONAL_NS3_OWNER),sha256_hex=OPERATIONAL_NS3_OWNER_SHA)))
     need(value['schema']=='cec-swaps-s08-original-transfer-time-artifact-successor-v1'
          and value['root']==str(ROOT) and value['task']=='S08-NS3'
@@ -1564,6 +1611,7 @@ def prepare_operational_extension(roles_path):
          and (OPERATIONAL_STORE_CORRECTED or not os.path.lexists(ROOT/OPERATIONAL_CLOCK))
          and not os.path.lexists(ROOT/OPERATIONAL_ROLES),'S08_OPERATIONAL_PREPARE_ONCE')
     if OPERATIONAL_STORE_CORRECTED:operational_store_correction(require_unused=True)
+    if OPERATIONAL_RUN_ORDINAL==14:ns3_prestart_artifact_correction(require_unstarted=True)
     roles=read(roles_path);operational_roles(roles,check_builds=True)
     stopped=operational_stopped()
     _operational_pin(dict(path=str(ROOT/OPERATIONAL_PERMIT),sha256_hex=sha(ROOT/OPERATIONAL_PERMIT)))
@@ -1790,6 +1838,7 @@ def service_mounts(roles,query_only=False):
     for name in ('root','control'):
         private_dir(view/name)
     tree = view/'root'
+    ns3_external_evidence=[]
     if _TIMING_HOST_PIN is not None:
         correction=timing_host_correction(require_used=True)
         for name in (TIMING_HOST_CORRECTION,TIMING_HOST_USED,TIMING_HOST_STOPPED,'cleanup-1794500706999310205.json',
@@ -1802,6 +1851,13 @@ def service_mounts(roles,query_only=False):
         for name in (OPERATIONAL_STORE_CORRECTION,OPERATIONAL_STORE_CORRECTION_USED,'s08-operational-extension-selection-r15.json','cleanup-1794498986803438756.json'):
             source=ROOT/name
             if source.exists():replace_view(tree/name,source.read_bytes())
+    if OPERATIONAL_RUN_ORDINAL==14:
+        correction=ns3_prestart_artifact_correction()
+        for key in ('failed_selection','failed_roles','failed_reader_adoption','failed_stderr','original_preflight'):
+            source=_operational_pin(correction[key])
+            if source.is_relative_to(ROOT):replace_view(tree/source.relative_to(ROOT),source.read_bytes())
+            else:ns3_external_evidence.append(source)
+        replace_view(tree/OPERATIONAL_NS3_PRESTART_CORRECTION,(ROOT/OPERATIONAL_NS3_PRESTART_CORRECTION).read_bytes())
     if OPERATIONAL_RUN_ORDINAL in (12,13,14):
         successor=read(ROOT/(OPERATIONAL_NS3_OWNER if OPERATIONAL_RUN_ORDINAL==14 else
                              OPERATIONAL_NS2_OWNER if OPERATIONAL_RUN_ORDINAL==13 else OPERATIONAL_TRANSFER_SUCCESSOR))
@@ -1908,6 +1964,7 @@ def service_mounts(roles,query_only=False):
         args.extend(['--bind' if writable else '--ro-bind',str(source),str(destination)])
         if source.is_dir(): directories.add(destination)
     mount(tree,ROOT,True)
+    for source in ns3_external_evidence:mount(source)
     mount(view/'control',ROOT/'core/control',True)
     mount(ROOT/'core/data',writable=True)
     for path in (value['path'] for value in roles.values()): mount(Path(path))
@@ -1967,6 +2024,8 @@ def service_mounts(roles,query_only=False):
     if operational_selected():
         selected=operational_selection();manifest['operational_selection_sha256']=sha(ROOT/OPERATIONAL_SELECTION);manifest['operational_permit_sha256']=selected['permit']['sha256_hex']
         if OPERATIONAL_RUN_ORDINAL>=6:manifest['operational_run_ordinal']=OPERATIONAL_RUN_ORDINAL
+        if OPERATIONAL_RUN_ORDINAL==14:manifest['ns3_prestart_correction']=dict(
+            path=str(ROOT/OPERATIONAL_NS3_PRESTART_CORRECTION),sha256_hex=OPERATIONAL_NS3_PRESTART_CORRECTION_SHA)
         if OPERATIONAL_STORE_CORRECTED:manifest['operational_store_correction']=True
         if _TIMING_HOST_PIN is not None:manifest['timing_host_correction']=_TIMING_HOST_PIN
         if OPERATIONAL_TAIL_ONLY:manifest['operational_tail_only']=True
@@ -7481,6 +7540,10 @@ def require_protected_tail_request(name, request, query_file=None):
 def require_service_selection(selection):
     if 'operational_run_ordinal' in selection:select_further_operational_run(selection['operational_run_ordinal'])
     if selection.get('operational_store_correction') is True:select_operational_store_correction()
+    if OPERATIONAL_RUN_ORDINAL==14:
+        need(selection.get('ns3_prestart_correction')==dict(path=str(ROOT/OPERATIONAL_NS3_PRESTART_CORRECTION),
+             sha256_hex=OPERATIONAL_NS3_PRESTART_CORRECTION_SHA),'S08_NS3_CORE_PRESTART_CORRECTION_PIN')
+        ns3_prestart_artifact_correction()
     if selection.get('operational_tail_only') is True:select_operational_tail();completed_operational_claim()
     if OPERATIONAL_STORE_CORRECTED:operational_store_correction(require_used=True)
     if selection.get('timing_host_correction') is not None:timing_host_correction(selection['timing_host_correction'],require_used=True)

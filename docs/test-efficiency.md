@@ -952,3 +952,11 @@ renewal, replacement payment, main merge or S09.
 Simplification: extend the existing finite paths and append/reopen fixtures,
 and reuse the existing selected wrapper and encrypted records. No renewal
 framework, second financial journal or extra proof capability is introduced.
+
+The initial r17 controller construction stopped at the lab selection-path check,
+before any retained service or clock. Preserve that selection and its successful
+offline reader checks. One fixed prestart correction selects `r17-checked`
+selection/roles/adoption/stopped records, with the same absent `started-r17.json`,
+original NS3 owner and financial master. Its immutable correction record pins the
+failed selection and refusal; it grants no time or reconstruction. Check the
+actual normal lab loader and publication effect-clock guard before starting.

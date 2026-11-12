@@ -102,11 +102,13 @@ class CompositionTests(unittest.TestCase):
                    CEC_SWAPS_S08_OWNER='1', CEC_SWAPS_S08_LABEL='native-payout',
                    CEC_NAM_PHASE_DEADLINE_NS=str(clock['action_deadline_monotonic_ns']),
                    **s.operational_environment())
+        if ordinal==14:selection['ns3_prestart_correction']=dict(path=str(self.root/s.OPERATIONAL_NS3_PRESTART_CORRECTION),
+            sha256_hex=s.OPERATIONAL_NS3_PRESTART_CORRECTION_SHA)
         # Only expensive retained metadata authentication is substituted. The
         # real selected-run router, finite clock and both env consumers execute.
         with mock.patch.object(s, 'operational_selection', return_value=selected), mock.patch.object(
                 s, 'operational_time_owner', return_value=clock['time_owner_decision_sha256']), mock.patch.object(
-                s, 'completed_operational_claim'):
+                s, 'completed_operational_claim'), mock.patch.object(s, 'ns3_prestart_artifact_correction'):
             yield selection, dict(env=env, timeout=5), clock
 
     def exchange(self, selection, request, ready=False):
@@ -325,6 +327,7 @@ class CompositionTests(unittest.TestCase):
             value['failed_clock'] = pin(clock)
             s.replace_view(stopped, s.base.encoded(dict(installed_clock_sha256=s.sha(clock), **checkpoint)))
             stack.enter_context(mock.patch.object(s, 'completed_operational_claim'))
+            stack.enter_context(mock.patch.object(s, 'ns3_prestart_artifact_correction'))
             def install(record):
                 s.replace_view(owner, s.base.encoded(record))
                 s.OPERATIONAL_NS3_OWNER_SHA = s.sha(owner)
@@ -520,6 +523,77 @@ class CompositionTests(unittest.TestCase):
             actor.api.return_value = bad_health
             with self.assertRaisesRegex(RuntimeError, 'CURRENT_JOURNAL_CLOCK_LEASES'):
                 actor.require_operational_node_activation()
+
+
+class CheckedNs3LabTests(unittest.TestCase):
+    def lab(self):
+        s = controller()
+        return s, s.module('s08_checked_production_lab', s.C/'scripts/cec-lab')
+
+    def test_actual_lab_selector_refuses_unchecked_and_crossed_suffixes_before_read(self):
+        s, lab = self.lab()
+        run = object.__new__(lab.Run)
+        run.path = s.ROOT/'native'
+        run._swaps_s08 = True
+        for name in ('_context', 'runtime_selection', '_s28_node_selection', '_p7_node_selection',
+                     '_s04_application_selection', '_nam_supply_controller'):
+            setattr(run, name, None)
+        for name in ('s08-operational-extension-selection-r17.json',
+                     's08-operational-extension-selection-r17-store-corrected.json',
+                     's08-operational-extension-selection-r16-checked.json',
+                     's08-operational-extension-selection-r18-checked.json'):
+            with self.subTest(name=name), mock.patch.object(lab, 's28_node_selection_json') as loading:
+                with self.assertRaisesRegex(lab.LabError, 'S08_EXTENSION_SELECTION_PATH'):
+                    run.select_s08_operational_extension(s.ROOT/name, 'ab'*32)
+                loading.assert_not_called()
+        with mock.patch.object(lab, 's28_node_selection_json', side_effect=RuntimeError('CHECKED_SELECTION_REACHED')) as loading:
+            with self.assertRaisesRegex(RuntimeError, 'CHECKED_SELECTION_REACHED'):
+                run.select_s08_operational_extension(s.ROOT/'s08-operational-extension-selection-r17-checked.json', 'ab'*32)
+            loading.assert_called_once()
+
+    def test_actual_lab_checked_environment_keeps_original_single_clock_name(self):
+        s, lab = self.lab()
+        run = object.__new__(lab.Run)
+        run.path = s.ROOT/'native'
+        path = s.ROOT/'s08-operational-extension-selection-r17-checked.json'
+        run._s08_operational_selection = dict(path=path, sha256='ab'*32,
+            value=dict(permit=dict(path=str(s.ROOT/'s08-operational-extension-tail-permit.json'))))
+        with mock.patch.object(lab, 'digest', return_value='ab'*32):
+            env = run.s08_operational_environment()
+        self.assertEqual(env['CEC_SWAPS_S08_OPERATIONAL_EXTENSION_SELECTION'], str(path))
+        self.assertEqual(env['CEC_SWAPS_S08_OPERATIONAL_EXTENSION_CLOCK'], str(s.ROOT/'s08-operational-extension-started-r17.json'))
+
+    @unittest.skipUnless(os.environ.get('CEC_S08_NS3_CHECKED_PREFLIGHT') == '1',
+                         'explicit frozen checked NS3 artifacts not selected: actual offline Journey preflight NOT_RUN')
+    def test_actual_checked_ns3_journey_and_profile_before_clock(self):
+        # This opt-in check exercises the normal Journey/Run constructor and
+        # production selector with frozen real metadata. It starts no clock or
+        # retained service, opens no wallet, and performs no financial action.
+        s = controller()
+        s.select_further_operational_run(14)
+        s.select_operational_tail()
+        clock = s.ROOT/s.OPERATIONAL_CLOCK
+        self.assertFalse(os.path.lexists(clock))
+        correction = s.ns3_prestart_artifact_correction(require_unstarted=True)
+        prior = {key: Path(correction[key]['path']).read_bytes()
+                 for key in ('failed_selection', 'failed_roles', 'failed_reader_adoption')}
+        actor = s.Journey(operational=True)
+        self.assertIsInstance(actor.run, actor.lab.Run)
+        self.assertEqual(actor.run._s08_operational_selection['path'], s.ROOT/s.OPERATIONAL_SELECTION)
+        self.assertEqual(actor.run.s08_operational_environment(), s.operational_environment())
+        with s.operational_environment_scope():
+            s.phase(actor.capture, actor.roles, 'validate-profile')
+        offline = s.read(s.ROOT/'offline-validation.json')
+        self.assertEqual(offline['status'], 'PASS')
+        self.assertFalse(offline['clocks_started'])
+        self.assertFalse(offline['native_services_started'])
+        self.assertEqual(offline['actual_epoch_blocks'], 5)
+        self.assertFalse(os.path.lexists(clock))
+        self.assertTrue(all(Path(correction[key]['path']).read_bytes()==raw for key, raw in prior.items()))
+        self.assertTrue(all(process.poll() is not None for process, _, _ in actor.capture.children))
+        print(json.dumps(dict(scope='ACTUAL_CHECKED_NS3_JOURNEY_RUN_AND_OFFLINE_PROFILE', status='PASS',
+            selection_sha256=s.sha(s.ROOT/s.OPERATIONAL_SELECTION), clock_started=False,
+            retained_services_started=False, original_failed_records_unchanged=True)), flush=True)
 
 
 if __name__ == '__main__':

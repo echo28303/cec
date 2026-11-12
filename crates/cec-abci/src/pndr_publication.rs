@@ -310,7 +310,7 @@ fn check_operational_effect_clock(
     };
     let clock = clock.ok_or(Error::Guarded)?;
     let lease = clock.effect_lease().ok_or(Error::Guarded)?;
-    if !(5..=13).contains(&lease.run_ordinal)
+    if !(5..=14).contains(&lease.run_ordinal)
         || (lease.run_ordinal == 5
             && hex::encode(lease.predecessor_clock_sha256)
                 != cec_core::pndr_swaps_s08_extension::RUN5_PREDECESSOR_CLOCK_SHA256)
@@ -334,7 +334,7 @@ fn check_operational_effect_clock(
     let permit = read_operational_effect_file(&root.join(extension.permit_filename()), 16384)?;
     let selection = read_operational_effect_file(&root.join(&paths.selection), 1 << 20)?;
     let selected_clock = read_operational_effect_file(&root.join(&paths.clock), 16384)?;
-    if matches!(lease.run_ordinal, 11 | 12 | 13) {
+    if matches!(lease.run_ordinal, 11 | 12 | 13 | 14) {
         let amendment = read_operational_effect_file(
             &root.join(cec_core::pndr_swaps_s08_extension::CONTACT_MASTER_FILE),
             131072,
@@ -345,10 +345,12 @@ fn check_operational_effect_clock(
             return Err(Error::Guarded);
         }
     }
-    if matches!(lease.run_ordinal, 12 | 13) {
+    if matches!(lease.run_ordinal, 12 | 13 | 14) {
         let time_owner = read_operational_effect_file(&root.join(&paths.time_owner), 131072)?;
         if hex::encode(Sha256::digest(&time_owner))
-            != if lease.run_ordinal == 13 {
+            != if lease.run_ordinal == 14 {
+                cec_core::pndr_swaps_s08_extension::CONTACT_NS3_TIME_OWNER_SHA256
+            } else if lease.run_ordinal == 13 {
                 cec_core::pndr_swaps_s08_extension::CONTACT_NS2_TIME_OWNER_SHA256
             } else {
                 cec_core::pndr_swaps_s08_extension::CONTACT_SUCCESSOR_TIME_OWNER_SHA256
@@ -1590,6 +1592,95 @@ mod tests {
             permit
         );
         assert_eq!(permit.max_native_height(), 5120);
+        // Opted-in immutable owner DATA covers the actual publication effect
+        // guard for NS3. All clock/selection files below live only in this
+        // disposable directory; no retained clock or capability is created.
+        if let Some(owner_path) = std::env::var_os("CEC_SWAPS_S08_CONTACT_OWNER_RECORD") {
+            use cec_core::pndr_swaps_s08_extension as e;
+            assert_eq!(
+                Path::new(&owner_path),
+                Path::new(RUN_ROOT).join(e::CONTACT_MASTER_FILE)
+            );
+            let master = read_operational_effect_file(Path::new(&owner_path), 131072).unwrap();
+            let time_owner = read_operational_effect_file(
+                &Path::new(RUN_ROOT).join(e::CONTACT_NS3_TIME_OWNER_FILE),
+                131072,
+            )
+            .unwrap();
+            let permit = VerifiedOperationalExtension::verify(
+                &e::approved_tail_successor_permit_bytes().unwrap(),
+            )
+            .unwrap();
+            let paths = e::OperationalExecutionPaths::for_ordinal(14).unwrap();
+            let mut ns3 = value.clone();
+            for (key, field) in [
+                ("schema", e::CLOCK_CONTACT_NS3_SCHEMA),
+                (
+                    "time_owner_decision_sha256",
+                    e::CONTACT_NS3_TIME_OWNER_SHA256,
+                ),
+                ("master_authorization_sha256", e::CONTACT_MASTER_SHA256),
+                (
+                    "predecessor_clock_sha256",
+                    e::CONTACT_NS3_FAILED_CLOCK_SHA256,
+                ),
+                ("failed_clock_sha256", e::CONTACT_NS3_FAILED_CLOCK_SHA256),
+                (
+                    "failed_selection_sha256",
+                    e::CONTACT_NS3_FAILED_SELECTION_SHA256,
+                ),
+                (
+                    "failed_cleanup_sha256",
+                    e::CONTACT_NS3_FAILED_CLEANUP_SHA256,
+                ),
+                (
+                    "original_preparation_receipt_sha256",
+                    e::CONTACT_PREPARATION_RECEIPT_SHA256,
+                ),
+                (
+                    "checkpoint_block_hash_hex",
+                    e::CONTACT_NS3_CHECKPOINT_BLOCK_HEX,
+                ),
+                (
+                    "checkpoint_state_hash_hex",
+                    e::CONTACT_NS3_CHECKPOINT_STATE_HEX,
+                ),
+            ] {
+                ns3[key] = field.into();
+            }
+            ns3["permit_sha256"] = hex::encode(permit.permit_sha256()).into();
+            ns3["run_ordinal"] = 14.into();
+            ns3["checkpoint_height"] = e::CONTACT_NS3_CHECKPOINT_HEIGHT.into();
+            ns3["budget_seconds"] = 7200.into();
+            ns3["started_monotonic_ns"] = mono.into();
+            ns3["action_deadline_monotonic_ns"] = (mono + 6_600_000_000_000u64).into();
+            ns3["deadline_monotonic_ns"] = (mono + 7_200_000_000_000u64).into();
+            ns3["start_unix"] = unix.into();
+            ns3["action_deadline_unix"] = (unix + 6600).into();
+            ns3["deadline_unix"] = (unix + 7200).into();
+            let raw = cec_core::cj::encode(&ns3).unwrap();
+            let clock = permit.verify_live_clock(&raw, selection_id).unwrap();
+            write(permit.permit_filename(), permit.canonical_bytes());
+            write(&paths.selection, selection);
+            write(&paths.clock, &raw);
+            write(e::CONTACT_MASTER_FILE, &master);
+            write(&paths.time_owner, &time_owner);
+            check_operational_effect_clock(Some(&permit), Some(&clock), &root).unwrap();
+            for (name, original) in [
+                (paths.selection.as_str(), selection.as_slice()),
+                (paths.clock.as_str(), raw.as_slice()),
+                (e::CONTACT_MASTER_FILE, master.as_slice()),
+                (paths.time_owner.as_str(), time_owner.as_slice()),
+            ] {
+                write(name, b"crossed immutable DATA");
+                assert_eq!(
+                    check_operational_effect_clock(Some(&permit), Some(&clock), &root),
+                    Err(Error::Guarded)
+                );
+                write(name, original);
+            }
+            eprintln!("S08_NS3_PUBLICATION_EFFECT_FIXTURE status=PASS scope=disposable_DATA_only");
+        }
         fs::remove_dir_all(root).unwrap();
     }
     #[test]
