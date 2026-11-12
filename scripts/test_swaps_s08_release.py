@@ -889,9 +889,14 @@ class OperationalExtensionTests(unittest.TestCase):
                         with self.assertRaises(RuntimeError):journey.load_operational_query(0,token)
 
     def test_actual_operational_execution_times_its_own_profile_and_preserves_startup_error(self):
-        for fails in (False,True):
-            with self.subTest(preopen_failure=fails),tempfile.TemporaryDirectory() as directory:
+        for retry_probe,fails in ((False,False),(False,True),(True,False),(True,True)):
+            with self.subTest(retry_probe=retry_probe,preopen_failure=fails),tempfile.TemporaryDirectory() as directory:
                 root=Path(directory);save,selected,roles,clock,helper,primary=self.scaffold(root)
+                if retry_probe:
+                    save(journey.OPERATIONAL_CLOCK,clock)
+                    save(journey.OPERATIONAL_PROBE_STOPPED,dict(checkpoint_height=4082))
+                original_clock=(root/journey.OPERATIONAL_CLOCK).read_bytes() if retry_probe else None
+                correction_pin=dict(path=str(root/journey.OPERATIONAL_PROBE_CORRECTION),sha256_hex='cd'*32) if retry_probe else None
                 save('clock-origin.json',dict(unix_seconds=int(journey.time.time())))
                 save('limits.json',dict(funded_seconds=100000))
                 save('offline-validation.json',dict(status='PASS',clocks_started=False,native_services_started=False,actual_epoch_blocks=5))
@@ -914,7 +919,9 @@ class OperationalExtensionTests(unittest.TestCase):
                 def profile(*args,**kwargs):events.append('offline-profile')
                 def start(*args,**kwargs):events.append('start-clock');return clock
                 with self.patches(root,selected,primary),journey.contextlib.ExitStack() as stack:
-                    for name,replacement in dict(operational_stopped=lambda:{},phase=profile,start_operational_clock=start,
+                    stopped=mock.Mock(return_value={})
+                    for name,replacement in dict(operational_stopped=stopped,phase=profile,start_operational_clock=start,
+                            operational_probe_correction=lambda *args,**kwargs:dict(clock_sha256='ab'*32),
                             validate_operational_clock=lambda _: (clock['deadline_monotonic_ns'],clock['action_deadline_monotonic_ns']),
                             core_module=lambda:core,operational_environment_scope=journey.contextlib.nullcontext,
                             fresh_s08_profile_handoff=lambda *args:{'status':'PASS'},
@@ -922,17 +929,18 @@ class OperationalExtensionTests(unittest.TestCase):
                             preopen_protected_readiness_nodes=preopen,require_protected_readiness_adoption=lambda *args,**kwargs:None,
                             CoreService=lambda _:journey.contextlib.nullcontext(mock.Mock())).items():
                         stack.enter_context(mock.patch.object(journey,name,replacement))
+                    stack.enter_context(mock.patch.object(journey,'_OPERATIONAL_PROBE_PIN',correction_pin))
                     factory=stack.enter_context(mock.patch.object(journey,'OperationalPerformanceProbe',return_value=probe))
                     stack.enter_context(mock.patch.object(journey.time,'monotonic',side_effect=[0,1,2,3,4,65]))
                     if fails:
-                        with self.assertRaisesRegex(RuntimeError,'^ORIGINAL_PREOPEN_DIAGNOSIS$'):value.execute_operational()
-                        report=journey.read(root/'s08-operational-extension-performance-r8.json')
+                        with self.assertRaisesRegex(RuntimeError,'^ORIGINAL_PREOPEN_DIAGNOSIS$'):value.execute_operational(retry_probe=retry_probe)
+                        report=journey.read(journey.operational_performance_path())
                         self.assertGreaterEqual(report['offline_sdk_profile_seconds'],0)
                         self.assertEqual(report['error'],'ORIGINAL_PREOPEN_DIAGNOSIS')
                         value.shutdown.assert_called_once_with(False,'S08-OPERATIONAL-EXTENSION')
                         value.resume_activated_monitor.assert_not_called()
                     else:
-                        value.execute_operational()
+                        value.execute_operational(retry_probe=retry_probe)
                         timings=factory.call_args.args[2]
                         self.assertGreaterEqual(timings['offline_sdk_profile_seconds'],0)
                         self.assertEqual(timings['native_preopen_and_adoption_seconds'],61)
@@ -942,8 +950,16 @@ class OperationalExtensionTests(unittest.TestCase):
                         value.shutdown.assert_called_once_with(True,'S08-OPERATIONAL-EXTENSION')
                         probe.run.assert_called_once()
                         value.until.assert_not_called()
-                        value.history.assert_called_once_with(4090)
-                    self.assertEqual(events,['offline-profile','start-clock']+([] if fails else ['smoke-pass','history','providers']))
+                        value.history.assert_not_called()
+                        value.start_recovery_history.assert_not_called()
+                    self.assertEqual(events,([] if retry_probe else ['offline-profile','start-clock'])+([] if fails else ['smoke-pass','providers']))
+                    stopped.assert_called_once_with(journey.OPERATIONAL_PROBE_STOPPED if retry_probe else journey.OPERATIONAL_STOPPED)
+                    if retry_probe:
+                        self.assertEqual((root/journey.OPERATIONAL_CLOCK).read_bytes(),original_clock)
+                        self.assertEqual(journey.read(root/journey.OPERATIONAL_PROBE_USED),dict(
+                            schema='cec-swaps-s08-probe-correction-used-v1',correction_sha256='cd'*32,clock_sha256='ab'*32))
+                        with mock.patch.object(journey.time,'monotonic',return_value=70),self.assertRaisesRegex(RuntimeError,'ONE_RETRY'):
+                            value.execute_operational(retry_probe=True)
 
     def test_observer_recopied_expected_bytes_refresh_image_but_changed_bytes_refuse(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -980,6 +996,59 @@ class OperationalExtensionTests(unittest.TestCase):
                 rows[3]['financial']['operational_extension']['effect_lease']=lease;rows[3]['height']=4080
                 with self.assertRaisesRegex(RuntimeError,'CURRENT_JOURNAL_CLOCK_LEASES'):value.require_operational_node_activation()
 
+class OperationalProbeCorrectionTests(unittest.TestCase):
+    def test_pinned_sources_evidence_and_fresh_core_used_marker_are_required(self):
+        with tempfile.TemporaryDirectory() as directory,journey.contextlib.ExitStack() as stack:
+            checkout=Path(directory);root=checkout/'run';root.mkdir()
+            def save(name,value):
+                path=root/name;path.write_bytes(journey.base.encoded(value));return path
+            sources={}
+            for name in ('scripts/swaps-s08.py','scripts/test_swaps_s08_release.py'):
+                path=checkout/name;path.parent.mkdir(exist_ok=True);path.write_bytes(b'reviewed correction')
+                sources[name]=dict(previous_sha256='11'*32,current_sha256=journey.sha(path))
+            hashes={journey.OPERATIONAL_SELECTION:'a032b9aff67e1e225abb574bed181ac4412304e6d20640fb0a6d704f2dd00c80',
+                    journey.OPERATIONAL_CLOCK:'a0d3ed8af9897f0db330bbf412d53dbf15ef89fb5db27da011b3482dda826588'}
+            for name in hashes:save(name,{})
+            evidence={}
+            for name in (journey.OPERATIONAL_PROBE_STOPPED,journey.OPERATIONAL_STOPPED,journey.OPERATIONAL_ROLES,
+                         's08-operational-extension-performance-r8.json','cleanup-1794447098389601065.json',
+                         's08-operational-probe-block-check-r8.json','offline-validation.json'):
+                data=dict(status='FAIL',error='S08_PERFORMANCE_EMPTY_COMMITTED_BLOCK',blocks=[],stages=[]) if name=='s08-operational-extension-performance-r8.json' else {}
+                evidence[name]=journey.sha(save(name,data))
+            value=dict(schema='cec-swaps-s08-probe-correction-v1',root=str(root),source_head='895f89deafefa16ef452676d9ea4959a2ab3a2a5',
+                selection_sha256=hashes[journey.OPERATIONAL_SELECTION],clock_sha256=hashes[journey.OPERATIONAL_CLOCK],
+                new_clock=False,new_claim_proof=False,host_sources=sources,evidence_sha256=evidence)
+            path=save(journey.OPERATIONAL_PROBE_CORRECTION,value)
+            pin=dict(path=str(path),sha256_hex=journey.sha(path));original_sha=journey.sha
+            def sha(path):
+                path=Path(path)
+                return hashes[path.name] if path.parent==root and path.name in hashes else original_sha(path)
+            for name,replacement in dict(ROOT=root,C=checkout,_OPERATIONAL_PROBE_PIN=None,sha=sha,
+                    _operational_source_head=lambda:value['source_head']).items():
+                stack.enter_context(mock.patch.object(journey,name,replacement))
+            self.assertEqual(journey.operational_probe_correction(pin),value)
+            self.assertTrue(journey.operational_source_matches('scripts/swaps-s08.py','11'*32))
+            self.assertFalse(journey.operational_source_matches('scripts/swaps-s08.py','22'*32))
+            with self.assertRaisesRegex(RuntimeError,'CORE_REQUIRES_CORRECTION_PIN'):journey.require_service_selection({})
+            with self.assertRaises(FileNotFoundError):journey.require_service_selection(dict(operational_probe_correction=pin))
+            used=dict(schema='cec-swaps-s08-probe-correction-used-v1',correction_sha256=pin['sha256_hex'],clock_sha256=value['clock_sha256'])
+            save(journey.OPERATIONAL_PROBE_USED,dict(used,clock_sha256='00'*32))
+            with self.assertRaisesRegex(RuntimeError,'CONSUMED_SAME_CLOCK'):journey.operational_probe_correction(pin,require_used=True)
+            save(journey.OPERATIONAL_PROBE_USED,used)
+            manifest=dict(operational_probe_correction=pin,operational_selection_sha256=value['selection_sha256'],
+                operational_permit_sha256='33'*32,parent_sha256=value['clock_sha256'],deadline_monotonic_ns=99)
+            with mock.patch.object(journey,'_OPERATIONAL_PROBE_PIN',None),mock.patch.object(journey,'operational_selection',return_value=dict(permit=dict(sha256_hex='33'*32))),mock.patch.object(journey,'validate_operational_clock',return_value=(100,99)):
+                journey.require_service_selection(manifest)
+                self.assertEqual(journey._OPERATIONAL_PROBE_PIN,pin)
+            source=checkout/'scripts/swaps-s08.py';source.write_bytes(b'unreviewed')
+            with self.assertRaisesRegex(RuntimeError,'ONLY_REVIEWED_HOST_SOURCES'):journey.operational_probe_correction(pin)
+            source.write_bytes(b'reviewed correction')
+            save('offline-validation.json',dict(changed=True))
+            with self.assertRaisesRegex(RuntimeError,'RETAINED_EVIDENCE'):journey.operational_probe_correction(pin)
+            save(journey.OPERATIONAL_PROBE_CORRECTION,dict(value,new_clock=True))
+            with self.assertRaisesRegex(RuntimeError,'PIN_CHANGED'):journey.operational_source_matches('scripts/swaps-s08.py','11'*32)
+
+
 class OperationalPerformanceTests(unittest.TestCase):
     def test_actual_process_sample_matches_launcher_string_identity_and_refuses_reuse(self):
         pid=journey.os.getpid()
@@ -994,9 +1063,23 @@ class OperationalPerformanceTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError,'S08_PERFORMANCE_PID_REUSED'):
             probe._process_sample()
 
-    def probe(self,root):
+    def probe(self,root,powers=(40,30,20,10),signers=(0,1)):
         records=[dict(operator=f'v{i:03d}',kind=kind,pid=100+i*2+j,start_ticks='7')
                  for i in range(4) for j,kind in enumerate(('node','engine'))]
+        # Fixed Comet SimpleValidator/Merkle vectors. Signatures are shape-only
+        # public test bytes: this observer does not verify their cryptography.
+        validator_hash={(40,30,20,10):'F70CBA2136AD37DF2387A7E221AAA76862DE4979503647AFC04B05B9349F5C01',
+                        (5,3,3,1):'1F454F105881F7EADD8920841350AF2E842A8CC198B6C6353DBDD4018CFDB7D2'}[powers]
+        validators=[]
+        for index,power in enumerate(powers,1):
+            key=bytes([index])*32
+            validators.append(dict(address=journey.base.hashlib.sha256(key).digest()[:20].hex().upper(),
+                pub_key=dict(type='tendermint/PubKeyEd25519',value=journey.base64.b64encode(key).decode()),
+                voting_power=str(power)))
+        signatures=[dict(block_id_flag=2,validator_address=row['address'],
+                        signature=journey.base64.b64encode(bytes([index+1])*64).decode()) if index in signers
+                    else dict(block_id_flag=1,validator_address='',signature=None)
+                    for index,row in enumerate(validators)]
         class Probe(journey.OperationalPerformanceProbe):
             heights=iter((4064,4065,4069,4074))
             def _process_sample(self):
@@ -1006,16 +1089,51 @@ class OperationalPerformanceTests(unittest.TestCase):
                 height=next(self.heights);return [dict(height=height) for _ in range(4)]
             def _rpc(self,index,method,height):
                 from datetime import datetime,timezone
-                header=dict(height=str(height),time=datetime.fromtimestamp((height-4064)*12,timezone.utc).isoformat())
+                header=dict(height=str(height),time=datetime.fromtimestamp((height-4064)*12,timezone.utc).isoformat(),
+                            validators_hash=validator_hash)
                 block_id=dict(hash=f'{height:064x}')
                 if method=='block':value=dict(block_id=block_id,block=dict(header=header,data=dict(txs=None)))
-                else:value=dict(signed_header=dict(header=header,commit=dict(height=str(height),block_id=block_id,
-                    signatures=[dict(block_id_flag=2,signature='observed-public-signature') for _ in range(4)])))
+                elif method=='validators':value=dict(block_height=str(height),count='4',total='4',validators=copy.deepcopy(validators))
+                elif method=='commit':value=dict(signed_header=dict(header=header,commit=dict(height=str(height),block_id=block_id,
+                    signatures=copy.deepcopy(signatures))))
+                else:raise AssertionError('unexpected probe RPC: '+method)
                 return value,'aa'*32
         run=type('Run',(),dict(check_process=lambda self,r:True))()
         value=type('Journey',(),dict(run=run,capture=type('Capture',(),dict(deadline_ns=journey.time.monotonic_ns()+7000*10**9))()))()
         return Probe(value,records,dict(native_preopen_and_adoption_seconds=4,fresh_profile_handoff_seconds=2,
             offline_sdk_profile_seconds=3,artifact_setup_seconds=5))
+
+    def test_two_signatures_with_seventy_percent_power_pass_and_reuse_bound_vector(self):
+        probe=self.probe(Path('.'));original=probe._rpc;calls=[]
+        def rpc(index,method,height):
+            calls.append((index,method,height));return original(index,method,height)
+        probe._rpc=rpc
+        self.assertEqual(probe._committed(4065)['height'],4065)
+        self.assertEqual(probe._committed(4066)['height'],4066)
+        self.assertEqual([call for call in calls if call[1]=='validators'],[(0,'validators',4065)])
+        signatures=original(0,'commit',4065)[0]['signed_header']['commit']['signatures']
+        self.assertEqual(sum(row['block_id_flag']==2 for row in signatures),2)
+
+    def test_insufficient_and_exactly_two_thirds_signed_power_refuse(self):
+        for powers,signers in (((40,30,20,10),(0,2)),((5,3,3,1),(0,1))):
+            with self.subTest(powers=powers),self.assertRaisesRegex(RuntimeError,'COMMIT_VOTING_POWER'):
+                self.probe(Path('.'),powers,signers)._committed(4065)
+
+    def test_duplicate_signer_and_tampered_validator_vector_refuse(self):
+        for change,code in (('duplicate-signer','UNIQUE_CURRENT_SIGNER'),
+                            ('tampered-power','AUTHENTICATED_VALIDATOR_SET')):
+            probe=self.probe(Path('.'));original=probe._rpc
+            def rpc(index,method,height):
+                value,digest=original(index,method,height)
+                if index==0:
+                    if change=='duplicate-signer' and method=='commit':
+                        signatures=value['signed_header']['commit']['signatures']
+                        signatures[1]['validator_address']=signatures[0]['validator_address']
+                    elif change=='tampered-power' and method=='validators':
+                        value['validators'][0]['voting_power']='41'
+                return value,digest
+            probe._rpc=rpc
+            with self.subTest(change=change),self.assertRaisesRegex(RuntimeError,code):probe._committed(4065)
 
     def test_one_five_and_ten_commits_pass_in_order_without_restarting(self):
         with tempfile.TemporaryDirectory() as directory,mock.patch.object(journey,'ROOT',Path(directory)),mock.patch.object(journey.time,'sleep'),mock.patch('builtins.print'):
@@ -1059,7 +1177,7 @@ class OperationalPerformanceTests(unittest.TestCase):
                         if change=='nonempty' and method=='block':value['block']['data']['txs']=['unexpected']
                         elif change=='crossed':
                             if method=='block':value['block_id']['hash']='ff'*32
-                            else:value['signed_header']['commit']['block_id']['hash']='ff'*32
+                            elif method=='commit':value['signed_header']['commit']['block_id']['hash']='ff'*32
                         elif change=='missing-quorum' and method=='commit':value['signed_header']['commit']['signatures']=[]
                     return value,digest
                 probe._rpc=rpc

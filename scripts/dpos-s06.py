@@ -802,9 +802,9 @@ class Journey(base.Journey):
                 source = root/'history'/f'{kind}-{height}.json'
                 raw = source.read_bytes(); value = json.loads(raw)
                 formats.add('cometbft_rpc_v1' if 'result' in value else 'cometbft_result_v1')
+                if kind == 'block': header = value.get('result',value)['block']['header']
                 exact(corpus/source.name,raw); (corpus/source.name).chmod(0o400)
                 entry[kind+'_sha256'] = base.hashlib.sha256(raw).hexdigest(); entry[kind+'_bytes'] = len(raw)
-            block = read(root/'history'/f'block-{height}.json'); header = block.get('result',block)['block']['header']
             if header['validators_hash'] != header['next_validators_hash']:
                 source = root/'history'/f'validators-{height+1}.json'
                 raw = source.read_bytes(); exact(corpus/source.name,raw); (corpus/source.name).chmod(0o400)
