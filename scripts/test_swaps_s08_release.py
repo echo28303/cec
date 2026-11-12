@@ -646,6 +646,92 @@ class OperationalExtensionTests(unittest.TestCase):
                 bad=dict(node);bad.pop(key)
                 self.assertFalse(lab.s08_operational_node_process_matches(bad,chosen))
             self.assertFalse(lab.s08_operational_node_process_matches(dict(node,node_binary_sha256='crossed'),chosen))
+            corrected=dict(path='/corrected/node',sha256_hex='cd'*32)
+            adoption=dict(path=root/'adoption.json',sha256='ef'*32)
+            adopted=dict(chosen,effective=dict(node=corrected),execution_adoption=adoption)
+            actual=dict(node,executable=corrected['path'],node_binary_sha256=corrected['sha256_hex'],
+                s08_execution_adoption_path=str(adoption['path']),s08_execution_adoption_sha256=adoption['sha256'])
+            self.assertTrue(lab.s08_operational_node_process_matches(actual,adopted))
+            self.assertFalse(lab.s08_operational_node_process_matches(node,adopted))
+            self.assertFalse(lab.s08_operational_node_process_matches(actual,chosen))
+            self.assertFalse(lab.s08_operational_node_process_matches(dict(actual,s08_execution_adoption_sha256='crossed'),adopted))
+
+    def test_execution_adoption_reuses_one_build_audit_and_refuses_changed_images(self):
+        lab=journey.base.module('s08_adoption_lab',journey.C/'scripts/cec-lab')
+        second=journey.base.module('s08_adoption_second_lab',journey.C/'scripts/cec-lab')
+        artifacts=journey.base.module('s08_adoption_artifacts',journey.C/'scripts/cec_artifacts.py')
+        with tempfile.TemporaryDirectory() as directory:
+            source=Path(directory)/'source';root=source/'.local/CEC-SWAPS/S08/r2'
+            save,selected,roles,clock,_,_=self.scaffold(root)
+            selection_sha=journey.sha(root/journey.OPERATIONAL_SELECTION)
+            save(journey.OPERATIONAL_CLOCK,clock)
+            def pinned(path):return dict(path=str(path),sha256_hex=journey.sha(path))
+            files={name:('corrected '+name).encode() for name in (
+                'scripts/cec-lab','scripts/swaps-s08.py','scripts/cec_artifacts.py','Cargo.lock',
+                'crates/cec-node/src/runtime.rs','crates/cec-node/src/local_authorization.rs')}
+            for name,raw in files.items():
+                target=source/name;target.parent.mkdir(parents=True,exist_ok=True);target.write_bytes(raw)
+            hashes={name:journey.sha(source/name) for name in files}
+            compiled=dict(source_head='b'*40,source_files={name:sha for name,sha in hashes.items() if name.startswith('crates/')},
+                cargo_lock_sha256=hashes['Cargo.lock'],selected_features=['pndr-local-network-candidate'])
+            store=artifacts.Store(Path(directory)/'store',free_margin=0)
+            build_id=store.publish_build(dict(node=source/'crates/cec-node/src/runtime.rs',
+                driver=source/'scripts/cec-lab',generator=source/'crates/cec-node/src/local_authorization.rs'),
+                dict(source_head='b'*40,source_files={name:dict(sha256=sha) for name,sha in hashes.items()},native_compiled_source=compiled))
+            effective={name:pinned(store.object(hashes[rel])) for name,rel in dict(
+                node='crates/cec-node/src/runtime.rs',driver='scripts/cec-lab',generator='crates/cec-node/src/local_authorization.rs').items()}
+            build_path=save('s08-operational-extension-run3-execution-build.json',dict(
+                schema='cec-swaps-s08-operational-run3-execution-build-v1',scope='SAME_RUN3_EXECUTION_ONLY',
+                base_source_head=selected['source_head'],corrected_source_head='b'*40,artifact_build=build_id,
+                source_files_sha256=hashes,roles=effective,native_compiled_source=compiled,
+                unchanged_roles_sha256={name:row['sha256_hex'] for name,row in roles.items() if name not in ('_build_metadata','node','generator')},
+                base_roles_sha256=selected['roles']['sha256_hex']))
+            stopped=source/'.local/CEC-SWAPS/S08/build/c2r/operational-extension/run-r6-stopped-metadata.json'
+            stopped.parent.mkdir(parents=True);stopped.write_bytes(b'{"metadata_only":true}')
+            terminal_path=save('s08-operational-extension-run3-cold-start-stopped.json',dict(
+                schema='cec-swaps-s08-operational-run3-cold-start-stopped-v1',root=str(root),
+                base_selection_sha256=selection_sha,clock_sha256=journey.sha(root/journey.OPERATIONAL_CLOCK),run_ordinal=3,
+                normal_stop=True,engines_started=False,claim_query_started=False,journal_file_images_unchanged=True,
+                checkpoint_height=4064,checkpoint_block_hash_hex='a3e681dcf70f993e368a93c3aa49d844e20c94f51772806ad7efba3b0672a831',
+                checkpoint_state_hash_hex='6ea9f3a055e1e74cfd102ed7ef23233a82f289c2ec1817039cc3e5f6b889529e',
+                failure=pinned(save('failure.json',dict(stopped=True))),cleanup=pinned(save('cleanup.json',dict(stopped=True))),
+                stopped_metadata=pinned(stopped)))
+            adopted=dict(schema='cec-swaps-s08-operational-run3-execution-adoption-v1',root=str(root),
+                base_selection_sha256=selection_sha,clock_sha256=journey.sha(root/journey.OPERATIONAL_CLOCK),
+                permit_sha256=selected['permit']['sha256_hex'],master_authorization_sha256=journey.sha(root/journey.OPERATIONAL_MASTER),
+                run_ordinal=3,base_source_head=selected['source_head'],corrected_source_head='b'*40,**effective,
+                node_sources_sha256=compiled['source_files'],terminal_receipt=pinned(terminal_path),build_metadata=pinned(build_path))
+            adoption_path=save('s08-operational-extension-run3-execution-adoption.json',adopted)
+            with journey.contextlib.ExitStack() as stack:
+                stack.enter_context(mock.patch.object(lab.sys,'_cec_s08_run3_execution_receipts',{},create=True))
+                stack.enter_context(mock.patch.dict(journey.os.environ,{},clear=True))
+                stack.enter_context(mock.patch.object(lab.subprocess,'run',return_value=lab.subprocess.CompletedProcess([],0,stdout='b'*40+'\n')))
+                for module in (lab,second):
+                    for name,value in dict(ROOT=source,NAM_SUPPLY_ARTIFACT_STORE=store.root,
+                        S08_EXECUTION_BASE_SELECTION=selection_sha,S08_EXECUTION_CLOCK=adopted['clock_sha256'],
+                        S08_EXECUTION_MASTER=adopted['master_authorization_sha256'],S08_EXECUTION_TERMINAL=journey.sha(terminal_path)).items():
+                        stack.enter_context(mock.patch.object(module,name,value))
+                    stack.enter_context(mock.patch.object(module,'s28_node_artifact_store',return_value=store))
+                audit=stack.enter_context(mock.patch.object(store,'select',wraps=store.select))
+                self.assertIsNone(lab.s08_operational_execution_adoption(root,selected,selection_sha))
+                self.assertEqual(lab.s08_operational_execution_adoption(root,selected,selection_sha,adoption_path),adopted)
+                self.assertEqual(second.s08_operational_execution_adoption(root,selected,selection_sha,adoption_path),adopted)
+                audit.assert_called_once_with(build_id)
+                self.assertEqual(lab.s08_checked_execution_image(Path(effective['generator']['path']),effective['generator']['sha256_hex']),
+                    lab.s08_execution_image(Path(effective['generator']['path'])))
+                returned=lab.s08_operational_execution_adoption(root,selected,selection_sha,adoption_path)
+                returned['run_ordinal']=4
+                self.assertEqual(second.s08_operational_execution_adoption(root,selected,selection_sha,adoption_path)['run_ordinal'],3)
+                (source/'scripts/swaps-s08.py').write_bytes(b'changed controller')
+                with self.assertRaisesRegex(lab.LabError,'IMAGE_CHANGED'):
+                    lab.s08_operational_execution_adoption(root,selected,selection_sha,adoption_path)
+                (source/'scripts/swaps-s08.py').write_bytes(files['scripts/swaps-s08.py'])
+                for field,value in [('run_ordinal',4),('clock_sha256','00'*32),('corrected_source_head','a'*40),
+                                    ('node_sources_sha256',{}),('terminal_receipt',pinned(build_path))]:
+                    lab.sys._cec_s08_run3_execution_receipts.clear()
+                    save(adoption_path.name,dict(adopted,**{field:value}))
+                    with self.assertRaises(lab.LabError):
+                        lab.s08_operational_execution_adoption(root,selected,selection_sha,adoption_path)
 
     def test_actual_history_producer_adds_checked_permit_without_rewriting_old_prefix(self):
         with tempfile.TemporaryDirectory() as directory:

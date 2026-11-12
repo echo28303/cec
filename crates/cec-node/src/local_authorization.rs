@@ -280,9 +280,12 @@ pub(crate) fn validate_configuration(config: &Config, genesis: &ApplicationGenes
 const S08_EXTENSION_ENV: &str = "CEC_SWAPS_S08_OPERATIONAL_EXTENSION";
 const S08_EXTENSION_SELECTION_ENV: &str = "CEC_SWAPS_S08_OPERATIONAL_EXTENSION_SELECTION";
 const S08_EXTENSION_CLOCK_ENV: &str = "CEC_SWAPS_S08_OPERATIONAL_EXTENSION_CLOCK";
+const S08_EXECUTION_ADOPTION_ENV: &str = "CEC_SWAPS_S08_OPERATIONAL_EXECUTION_ADOPTION";
+const S08_RUN3_SELECTION: &str = "1f12f75a8c25efcda50b7ed796660099f57cb85ac3e9eb0a38a4519d54d5917e";
+const S08_RUN3_CLOCK: &str = "71f33f586009f77af346dac705f0a6859bdec95d0de8f0b43da50f9db13fd40d";
 const S08_EXTENSION_DECISION: &str =
     "0f4c532d8615eea6af51e1f548c61afda415a5b58e4d3ed2f5e3538d5fb73bc8";
-#[derive(Clone, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ExtensionPin {
     path: std::path::PathBuf,
@@ -300,6 +303,208 @@ struct ExtensionSelection {
     generator: ExtensionPin,
     source_head: String,
     stopped_reconciliation_sha256: String,
+}
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ExecutionAdoption {
+    schema: String,
+    root: std::path::PathBuf,
+    base_selection_sha256: String,
+    clock_sha256: String,
+    permit_sha256: String,
+    master_authorization_sha256: String,
+    run_ordinal: u8,
+    base_source_head: String,
+    corrected_source_head: String,
+    node: ExtensionPin,
+    driver: ExtensionPin,
+    generator: ExtensionPin,
+    node_sources_sha256: BTreeMap<String, String>,
+    terminal_receipt: ExtensionPin,
+    build_metadata: ExtensionPin,
+}
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ExecutionStoppedReceipt {
+    schema: String,
+    root: std::path::PathBuf,
+    base_selection_sha256: String,
+    clock_sha256: String,
+    run_ordinal: u8,
+    normal_stop: bool,
+    engines_started: bool,
+    claim_query_started: bool,
+    journal_file_images_unchanged: bool,
+    checkpoint_height: u64,
+    checkpoint_block_hash_hex: String,
+    checkpoint_state_hash_hex: String,
+    failure: ExtensionPin,
+    cleanup: ExtensionPin,
+    stopped_metadata: ExtensionPin,
+}
+fn check_execution_adoption(
+    adoption: &ExecutionAdoption,
+    selected: &ExtensionSelection,
+    root: &Path,
+    selection_digest: cec_core::Id,
+    permit_sha256: cec_core::Id,
+    clock_digest: cec_core::Id,
+) -> Result<()> {
+    let source = |head: &str| {
+        head.len() == 40
+            && head
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+    };
+    let sources = BTreeMap::from([
+        (
+            "crates/cec-node/src/runtime.rs".to_owned(),
+            hex::encode(Sha256::digest(include_bytes!("runtime.rs"))),
+        ),
+        (
+            "crates/cec-node/src/local_authorization.rs".to_owned(),
+            hex::encode(Sha256::digest(include_bytes!("local_authorization.rs"))),
+        ),
+    ]);
+    if adoption.schema != "cec-swaps-s08-operational-run3-execution-adoption-v1"
+        || adoption.root != root
+        || adoption.base_selection_sha256 != S08_RUN3_SELECTION
+        || adoption.base_selection_sha256 != hex::encode(selection_digest)
+        || adoption.clock_sha256 != S08_RUN3_CLOCK
+        || adoption.clock_sha256 != hex::encode(clock_digest)
+        || adoption.permit_sha256 != hex::encode(permit_sha256)
+        || adoption.master_authorization_sha256
+            != cec_core::pndr_swaps_s08_extension::EFFECT_MASTER_SHA256
+        || adoption.run_ordinal != 3
+        || adoption.base_source_head != selected.source_head
+        || !source(&adoption.corrected_source_head)
+        || adoption.corrected_source_head == adoption.base_source_head
+        || adoption.node.sha256_hex == selected.node.sha256_hex
+        || adoption.generator.sha256_hex == selected.generator.sha256_hex
+        || adoption.node_sources_sha256 != sources
+        || adoption.terminal_receipt.path
+            != root.join("s08-operational-extension-run3-cold-start-stopped.json")
+        || adoption.terminal_receipt.sha256_hex
+            != "6b634fa8618daee0842253927eec8f6ea2a4daaf2eafea3e5516f8627cb5eb78"
+    {
+        return Err(Code::WrongNetwork);
+    }
+    Ok(())
+}
+fn check_execution_stopped(receipt: &ExecutionStoppedReceipt, root: &Path) -> Result<()> {
+    if receipt.schema != "cec-swaps-s08-operational-run3-cold-start-stopped-v1"
+        || receipt.root != root
+        || receipt.base_selection_sha256 != S08_RUN3_SELECTION
+        || receipt.clock_sha256 != S08_RUN3_CLOCK
+        || receipt.run_ordinal != 3
+        || !receipt.normal_stop
+        || receipt.engines_started
+        || receipt.claim_query_started
+        || !receipt.journal_file_images_unchanged
+        || receipt.checkpoint_height != 4064
+        || receipt.checkpoint_block_hash_hex
+            != "a3e681dcf70f993e368a93c3aa49d844e20c94f51772806ad7efba3b0672a831"
+        || receipt.checkpoint_state_hash_hex
+            != "6ea9f3a055e1e74cfd102ed7ef23233a82f289c2ec1817039cc3e5f6b889529e"
+    {
+        return Err(Code::WrongNetwork);
+    }
+    Ok(())
+}
+// Verify each execution/evidence file once at owned startup; keep its exact
+// immutable image at every effect boundary without rehashing large executables.
+struct ExecutionImage {
+    path: std::path::PathBuf,
+    image: (u64, u64, u64, i64, i64, i64, i64, u32, u32),
+}
+impl ExecutionImage {
+    fn image(meta: &fs::Metadata) -> (u64, u64, u64, i64, i64, i64, i64, u32, u32) {
+        (
+            meta.dev(),
+            meta.ino(),
+            meta.len(),
+            meta.mtime(),
+            meta.mtime_nsec(),
+            meta.ctime(),
+            meta.ctime_nsec(),
+            meta.mode(),
+            meta.uid(),
+        )
+    }
+    fn verified(pin: &ExtensionPin, maximum: u64, executable: bool) -> Result<Self> {
+        let before = fs::symlink_metadata(&pin.path).map_err(|_| Code::WrongNetwork)?;
+        if executable && before.mode() & 0o222 != 0 {
+            return Err(Code::WrongNetwork);
+        }
+        check_pin(pin, maximum)?;
+        let value = Self {
+            path: pin.path.clone(),
+            image: Self::image(&before),
+        };
+        value.check()?;
+        Ok(value)
+    }
+    fn check(&self) -> Result<()> {
+        let current = fs::symlink_metadata(&self.path).map_err(|_| Code::WrongNetwork)?;
+        if !current.is_file()
+            || current.file_type().is_symlink()
+            || Self::image(&current) != self.image
+            || self.path.canonicalize().map_err(|_| Code::WrongNetwork)? != self.path
+        {
+            return Err(Code::WrongNetwork);
+        }
+        Ok(())
+    }
+}
+fn load_execution_adoption(
+    root: &Path,
+    selected: &ExtensionSelection,
+    selection_digest: cec_core::Id,
+    permit_sha256: cec_core::Id,
+    clock_digest: cec_core::Id,
+) -> Result<Option<(ExtensionPin, Vec<ExecutionImage>)>> {
+    if std::env::var_os(S08_EXECUTION_ADOPTION_ENV).is_none() {
+        return Ok(None);
+    }
+    let path = root.join("s08-operational-extension-run3-execution-adoption.json");
+    selected_path(S08_EXECUTION_ADOPTION_ENV, &path)?;
+    let raw = super::runtime::private(&path, 131072)?;
+    cec_core::cj::parse_unique(&raw, 131072).map_err(|_| Code::WrongNetwork)?;
+    let adoption: ExecutionAdoption =
+        serde_json::from_slice(&raw).map_err(|_| Code::WrongNetwork)?;
+    check_execution_adoption(
+        &adoption,
+        selected,
+        root,
+        selection_digest,
+        permit_sha256,
+        clock_digest,
+    )?;
+    let receipt_raw = check_pin(&adoption.terminal_receipt, 131072)?;
+    cec_core::cj::parse_unique(&receipt_raw, 131072).map_err(|_| Code::WrongNetwork)?;
+    let receipt: ExecutionStoppedReceipt =
+        serde_json::from_slice(&receipt_raw).map_err(|_| Code::WrongNetwork)?;
+    check_execution_stopped(&receipt, root)?;
+    let sidecar_pin = ExtensionPin {
+        path,
+        sha256_hex: hex::encode(Sha256::digest(&raw)),
+    };
+    let mut images = Vec::new();
+    for pin in [
+        &sidecar_pin,
+        &adoption.terminal_receipt,
+        &adoption.build_metadata,
+        &receipt.failure,
+        &receipt.cleanup,
+        &receipt.stopped_metadata,
+    ] {
+        images.push(ExecutionImage::verified(pin, 16 * 1024 * 1024, false)?);
+    }
+    // The host owns driver/generator verification. This process verifies its
+    // actual executable once below through health::provenance; reading the
+    // selected node here would hash those same bytes a second time.
+    cec_api::id(&adoption.driver.sha256_hex)?;
+    Ok(Some((adoption.node, images)))
 }
 fn extension_root(config: &Config) -> Result<std::path::PathBuf> {
     let root = std::path::PathBuf::from(cec_core::pndr_swaps_s08_binding::RUN_ROOT);
@@ -346,6 +551,7 @@ pub(crate) fn attach_selected_extension(
     if std::env::var_os(S08_EXTENSION_ENV).is_none() {
         if std::env::var_os(S08_EXTENSION_SELECTION_ENV).is_some()
             || std::env::var_os(S08_EXTENSION_CLOCK_ENV).is_some()
+            || std::env::var_os(S08_EXECUTION_ADOPTION_ENV).is_some()
         {
             return Err(Code::WrongNetwork);
         }
@@ -373,9 +579,13 @@ pub(crate) struct OperationalLaunch {
     clock_pin: ExtensionPin,
     roles: ExtensionPin,
     evidence: Vec<ExtensionPin>,
+    execution_images: Vec<ExecutionImage>,
 }
 impl OperationalLaunch {
     pub(crate) fn check_live(&self) -> Result<()> {
+        for image in &self.execution_images {
+            image.check()?;
+        }
         check_pin(&self.selection, 1048576)?;
         check_pin(&self.permit, 131072)?;
         check_pin(&self.roles, 1048576)?;
@@ -435,8 +645,22 @@ pub(crate) fn operational_launch(
             return Err(Code::WrongNetwork);
         }
     }
+    let clock = super::runtime::private(&clock_path, 65536)?;
+    // Preserve the original Run3 selection digest for all clock/journal checks.
+    extension
+        .check_live_clock(&clock, selection_digest)
+        .map_err(|_| Code::LocalAuthRequired)?;
+    let adopted = load_execution_adoption(
+        &root,
+        &selected,
+        selection_digest,
+        extension.permit_sha256(),
+        Sha256::digest(&clock).into(),
+    )?;
+    let (effective_node, mut execution_images) =
+        adopted.unwrap_or_else(|| (selected.node.clone(), Vec::new()));
     let executable = fs::metadata("/proc/self/exe").map_err(|_| Code::WrongNetwork)?;
-    let selected_executable = fs::metadata(&selected.node.path).map_err(|_| Code::WrongNetwork)?;
+    let selected_executable = fs::metadata(&effective_node.path).map_err(|_| Code::WrongNetwork)?;
     if executable.dev() != selected_executable.dev()
         || executable.ino() != selected_executable.ino()
         || !selected_executable.is_file()
@@ -445,9 +669,15 @@ pub(crate) fn operational_launch(
         return Err(Code::WrongNetwork);
     }
     let provenance = crate::health::provenance()?;
-    if provenance["node_binary_sha256"] != selected.node.sha256_hex {
+    if provenance["node_binary_sha256"] != effective_node.sha256_hex {
         return Err(Code::WrongNetwork);
     }
+    let node_image = ExecutionImage {
+        path: effective_node.path,
+        image: ExecutionImage::image(&selected_executable),
+    };
+    node_image.check()?;
+    execution_images.push(node_image);
     let original = extension.original_claim();
     let mut evidence = vec![
         ExtensionPin {
@@ -463,7 +693,6 @@ pub(crate) fn operational_launch(
             sha256_hex: hex::encode(original.consumed_pin_sha256),
         },
     ];
-    let clock = super::runtime::private(&clock_path, 65536)?;
     let checked = extension
         .verify_clock_binding(&clock, selection_digest)
         .map_err(|_| Code::WrongNetwork)?;
@@ -504,6 +733,7 @@ pub(crate) fn operational_launch(
         permit: selected.permit,
         roles: selected.roles,
         evidence,
+        execution_images,
         clock_pin: ExtensionPin {
             path: clock_path,
             sha256_hex: clock_digest,
@@ -516,6 +746,104 @@ pub(crate) fn operational_launch(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn run3_execution_adoption_binds_original_clock_and_compiled_sources() {
+        let root = Path::new(cec_core::pndr_swaps_s08_binding::RUN_ROOT);
+        let pin = |label: &str| serde_json::json!({"path":format!("/isolated/{label}"),"sha256_hex":hex::encode(Sha256::digest(label.as_bytes()))});
+        let selected: ExtensionSelection = serde_json::from_value(serde_json::json!({
+            "schema":"cec-swaps-s08-operational-extension-selection-v1","root":root,
+            "owner_decision_sha256":S08_EXTENSION_DECISION,"permit":pin("permit"),
+            "roles":pin("roles"),"node":pin("old-node"),"generator":pin("old-generator"),
+            "source_head":"1".repeat(40),"stopped_reconciliation_sha256":hex::encode([7;32])
+        }))
+        .unwrap();
+        let raw = serde_json::json!({
+            "schema":"cec-swaps-s08-operational-run3-execution-adoption-v1","root":root,
+            "base_selection_sha256":S08_RUN3_SELECTION,"clock_sha256":S08_RUN3_CLOCK,
+            "permit_sha256":hex::encode([8;32]),
+            "master_authorization_sha256":cec_core::pndr_swaps_s08_extension::EFFECT_MASTER_SHA256,
+            "run_ordinal":3,"base_source_head":selected.source_head,"corrected_source_head":"2".repeat(40),
+            "node":pin("new-node"),"driver":pin("new-driver"),"generator":pin("new-generator"),
+            "node_sources_sha256":{
+                "crates/cec-node/src/runtime.rs":hex::encode(Sha256::digest(include_bytes!("runtime.rs"))),
+                "crates/cec-node/src/local_authorization.rs":hex::encode(Sha256::digest(include_bytes!("local_authorization.rs")))
+            },
+            "terminal_receipt":{"path":root.join("s08-operational-extension-run3-cold-start-stopped.json"),"sha256_hex":"6b634fa8618daee0842253927eec8f6ea2a4daaf2eafea3e5516f8627cb5eb78"},
+            "build_metadata":pin("build")
+        });
+        let check = |value: Value, selection, clock| {
+            let adoption: ExecutionAdoption =
+                serde_json::from_value(value).map_err(|_| Code::WrongNetwork)?;
+            check_execution_adoption(&adoption, &selected, root, selection, [8; 32], clock)
+        };
+        let selection = cec_api::id(S08_RUN3_SELECTION).unwrap();
+        let clock = cec_api::id(S08_RUN3_CLOCK).unwrap();
+        assert!(check(raw.clone(), selection, clock).is_ok());
+        assert!(check(raw.clone(), [0; 32], clock).is_err());
+        assert!(check(raw.clone(), selection, [0; 32]).is_err());
+        for (key, value) in [
+            ("run_ordinal", serde_json::json!(4)),
+            ("base_source_head", serde_json::json!("3".repeat(40))),
+            (
+                "corrected_source_head",
+                serde_json::json!(selected.source_head),
+            ),
+            (
+                "master_authorization_sha256",
+                serde_json::json!(hex::encode([0; 32])),
+            ),
+            ("clock_sha256", serde_json::json!(hex::encode([0; 32]))),
+            ("permit_sha256", serde_json::json!(hex::encode([0; 32]))),
+            ("node", pin("old-node")),
+            ("generator", pin("old-generator")),
+            ("node_sources_sha256", serde_json::json!({})),
+        ] {
+            let mut crossed = raw.clone();
+            crossed[key] = value;
+            assert!(check(crossed, selection, clock).is_err(), "{key}");
+        }
+        let mut missing = raw.clone();
+        missing.as_object_mut().unwrap().remove("terminal_receipt");
+        assert!(check(missing, selection, clock).is_err());
+        let mut extra = raw;
+        extra["new_clock"] = serde_json::json!(true);
+        assert!(check(extra, selection, clock).is_err());
+    }
+    #[test]
+    fn run3_execution_stopped_receipt_refuses_uncertainty_or_changed_checkpoint() {
+        let root = Path::new(cec_core::pndr_swaps_s08_binding::RUN_ROOT);
+        let pin = serde_json::json!({"path":"/isolated/evidence","sha256_hex":hex::encode([7;32])});
+        let raw = serde_json::json!({
+            "schema":"cec-swaps-s08-operational-run3-cold-start-stopped-v1","root":root,
+            "base_selection_sha256":S08_RUN3_SELECTION,"clock_sha256":S08_RUN3_CLOCK,
+            "run_ordinal":3,"normal_stop":true,"engines_started":false,"claim_query_started":false,
+            "journal_file_images_unchanged":true,"checkpoint_height":4064,
+            "checkpoint_block_hash_hex":"a3e681dcf70f993e368a93c3aa49d844e20c94f51772806ad7efba3b0672a831",
+            "checkpoint_state_hash_hex":"6ea9f3a055e1e74cfd102ed7ef23233a82f289c2ec1817039cc3e5f6b889529e",
+            "failure":pin,"cleanup":pin,"stopped_metadata":pin
+        });
+        let check = |v| {
+            let receipt: ExecutionStoppedReceipt =
+                serde_json::from_value(v).map_err(|_| Code::WrongNetwork)?;
+            check_execution_stopped(&receipt, root)
+        };
+        assert!(check(raw.clone()).is_ok());
+        for (key, value) in [
+            ("normal_stop", serde_json::json!(false)),
+            ("engines_started", serde_json::json!(true)),
+            ("claim_query_started", serde_json::json!(true)),
+            ("journal_file_images_unchanged", serde_json::json!(false)),
+            ("checkpoint_height", serde_json::json!(4065)),
+            (
+                "checkpoint_state_hash_hex",
+                serde_json::json!(hex::encode([0; 32])),
+            ),
+        ] {
+            let mut crossed = raw.clone();
+            crossed[key] = value;
+            assert!(check(crossed).is_err(), "{key}");
+        }
+    }
     #[test]
     fn operational_extension_file_pin_refuses_missing_changed_and_writable_metadata() {
         use std::os::unix::fs::{PermissionsExt, symlink};
@@ -539,8 +867,12 @@ mod tests {
         fs::write(&path, raw).unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
         assert_eq!(check_pin(&pin, 128).unwrap(), raw);
+        let image = ExecutionImage::verified(&pin, 128, false).unwrap();
+        assert!(image.check().is_ok());
+        assert!(ExecutionImage::verified(&pin, 128, true).is_err());
         assert!(check_pin(&pin, 1).is_err());
         fs::write(&path, b"changed").unwrap();
+        assert!(image.check().is_err());
         assert!(check_pin(&pin, 128).is_err());
         fs::write(&path, raw).unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o660)).unwrap();

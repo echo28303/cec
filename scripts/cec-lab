@@ -368,14 +368,21 @@ def reference_profile_identity(generator: Path, expected_binary_sha256: str | No
         before = os.fstat(executable.fileno())
         require(stat.S_ISREG(before.st_mode) and 0 < before.st_size <= 1024 * 1024 * 1024,
                 "PROFILE_IDENTITY_BINARY_BOUND")
-        digest_state, remaining = hashlib.sha256(), before.st_size
-        while remaining:
-            block = executable.read(min(65536, remaining))
-            require(bool(block), "PROFILE_IDENTITY_BINARY_CHANGED")
-            digest_state.update(block)
-            remaining -= len(block)
-        require(not executable.read(1), "PROFILE_IDENTITY_BINARY_CHANGED")
-        binary_sha256 = digest_state.hexdigest()
+        checked = s08_checked_execution_image(generator, expected_binary_sha256)
+        if checked is None:
+            digest_state, remaining = hashlib.sha256(), before.st_size
+            while remaining:
+                block = executable.read(min(65536, remaining))
+                require(bool(block), "PROFILE_IDENTITY_BINARY_CHANGED")
+                digest_state.update(block)
+                remaining -= len(block)
+            require(not executable.read(1), "PROFILE_IDENTITY_BINARY_CHANGED")
+            binary_sha256 = digest_state.hexdigest()
+        else:
+            require((before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns,
+                     before.st_ctime_ns, before.st_mode, before.st_uid) == checked,
+                    "PROFILE_IDENTITY_BINARY_CHANGED")
+            binary_sha256 = expected_binary_sha256
         require(expected_binary_sha256 is None or binary_sha256 == expected_binary_sha256,
                 "RUN_BINARY_CHANGED")
         argv = [str(generator), "__profile_identity"]
@@ -388,6 +395,11 @@ def reference_profile_identity(generator: Path, expected_binary_sha256: str | No
         after, named = os.fstat(executable.fileno()), generator.stat()
         identity = lambda meta: (meta.st_dev, meta.st_ino, meta.st_size, meta.st_mtime_ns)
         require(identity(before) == identity(after) == identity(named), "PROFILE_IDENTITY_BINARY_CHANGED")
+        if checked is not None:
+            require(s08_checked_execution_image(generator, expected_binary_sha256) == checked
+                    and (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns,
+                         after.st_ctime_ns, after.st_mode, after.st_uid) == checked,
+                    "PROFILE_IDENTITY_BINARY_CHANGED")
     require(result.returncode == 0 and not result.stderr and 0 < len(result.stdout) <= 4096,
             "PROFILE_IDENTITY_QUERY_FAILED")
     value = json.loads(result.stdout, object_pairs_hook=pairs)
@@ -1183,12 +1195,210 @@ def s08_operational_host_execution(roles: dict, selection: dict, driver_sha256: 
     return host
 
 
+S08_EXECUTION_ADOPTION_ENV = "CEC_SWAPS_S08_OPERATIONAL_EXECUTION_ADOPTION"
+S08_EXECUTION_BASE_SELECTION = "1f12f75a8c25efcda50b7ed796660099f57cb85ac3e9eb0a38a4519d54d5917e"
+S08_EXECUTION_CLOCK = "71f33f586009f77af346dac705f0a6859bdec95d0de8f0b43da50f9db13fd40d"
+S08_EXECUTION_MASTER = "6238f3002190fa2006536d3a7564e21f0b50c131b7ea62a70ab1eff5fc9d2da9"
+S08_EXECUTION_TERMINAL = "6b634fa8618daee0842253927eec8f6ea2a4daaf2eafea3e5516f8627cb5eb78"
+
+
+def s08_execution_image(path: Path) -> tuple:
+    info = path.lstat()
+    require(path.is_absolute() and path.resolve(strict=True) == path
+            and stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid()
+            and not info.st_mode & 0o022, "S08_EXECUTION_FILE_IMAGE")
+    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns,
+            info.st_ctime_ns, info.st_mode, info.st_uid)
+
+
+def s08_checked_execution_image(path: Path, expected: str | None) -> tuple | None:
+    # Only this process's successful fixed-Run3 audit can supply a receipt.
+    # Ordinary profile queries keep their existing independent byte check.
+    for receipt in getattr(sys, "_cec_s08_run3_execution_receipts", {}).values():
+        row = receipt["value"]["generator"]
+        if row == dict(path=str(path), sha256_hex=expected):
+            require(all(s08_execution_image(Path(name)) == image
+                        for name, image in receipt["images"].items()), "S08_EXECUTION_IMAGE_CHANGED")
+            return receipt["images"][str(path)]
+    return None
+
+
+def s08_operational_execution_adoption(root: Path, selected: dict, selection_sha256: str,
+                                      adoption_path: Path | None = None) -> dict | None:
+    """Check this Run 3's execution correction; never issue or renew authority.
+
+    The controller and frozen driver load separate module instances. One private
+    process-local receipt shares their identical startup audit; later callers
+    recheck the source HEAD and every checked file image, including executables.
+    """
+    explicit = adoption_path if adoption_path is not None else os.environ.get(S08_EXECUTION_ADOPTION_ENV)
+    if explicit is None:
+        return None
+    root, path = Path(root), Path(explicit)
+    require(root == ROOT / ".local/CEC-SWAPS/S08/r2"
+            and path == root / "s08-operational-extension-run3-execution-adoption.json"
+            and selection_sha256 == S08_EXECUTION_BASE_SELECTION,
+            "S08_EXECUTION_ADOPTION_SCOPE")
+    source_head = subprocess.run(["git", "-C", str(ROOT), "rev-parse", "HEAD"],
+                                 capture_output=True, text=True, check=True).stdout.strip()
+    cache = getattr(sys, "_cec_s08_run3_execution_receipts", {})
+    key = (str(root), str(path))
+    previous = cache.get(key)
+    if previous is not None:
+        require(previous["selection"] == selected
+                and previous["value"]["corrected_source_head"] == source_head,
+                "S08_EXECUTION_ADOPTION_CHANGED")
+        require(all(s08_execution_image(Path(name)) == image
+                    for name, image in previous["images"].items()), "S08_EXECUTION_IMAGE_CHANGED")
+        return json.loads(encoded(previous["value"]))
+
+    images = {}
+    def pin(row, maximum=131072):
+        require(type(row) is dict and set(row) == {"path", "sha256_hex"}
+                and type(row["path"]) is str and type(row["sha256_hex"]) is str
+                and re.fullmatch(r"[0-9a-f]{64}", row["sha256_hex"]), "S08_EXECUTION_PIN")
+        target = Path(row["path"])
+        before = s08_execution_image(target)
+        require(0 < before[2] <= maximum and digest(target) == row["sha256_hex"]
+                and s08_execution_image(target) == before, "S08_EXECUTION_PIN_CHANGED")
+        images[str(target)] = before
+        return target
+
+    before = s08_execution_image(path)
+    require(0 < before[2] <= 131072 and not before[5] & 0o077
+            and path.stat().st_nlink == 1, "S08_EXECUTION_ADOPTION_PRIVATE")
+    value = read_json(path, 131072)
+    require(s08_execution_image(path) == before, "S08_EXECUTION_IMAGE_CHANGED")
+    images[str(path)] = before
+    fields = {"schema", "root", "base_selection_sha256", "clock_sha256", "permit_sha256",
+              "master_authorization_sha256", "run_ordinal", "base_source_head", "corrected_source_head",
+              "node", "driver", "generator", "node_sources_sha256", "terminal_receipt", "build_metadata"}
+    require(type(value) is dict and set(value) == fields
+            and value["schema"] == "cec-swaps-s08-operational-run3-execution-adoption-v1"
+            and value["root"] == str(root) and value["run_ordinal"] == 3
+            and type(value["run_ordinal"]) is int
+            and value["base_selection_sha256"] == selection_sha256
+            and value["clock_sha256"] == S08_EXECUTION_CLOCK
+            and value["permit_sha256"] == selected["permit"]["sha256_hex"]
+            and value["master_authorization_sha256"] == S08_EXECUTION_MASTER
+            and value["base_source_head"] == selected["source_head"]
+            and value["corrected_source_head"] == source_head != value["base_source_head"]
+            and re.fullmatch(r"[0-9a-f]{40}", source_head), "S08_EXECUTION_ADOPTION_BINDING")
+    selection_path = pin(dict(path=str(root / "s08-operational-extension-selection-r6.json"), sha256_hex=selection_sha256))
+    require(read_json(selection_path, 131072) == selected, "S08_EXECUTION_BASE_SELECTION")
+    clock_path = pin(dict(path=str(root / "s08-operational-extension-started-r6.json"), sha256_hex=S08_EXECUTION_CLOCK))
+    clock = read_json(clock_path, 65536)
+    require(clock.get("run_ordinal") == 3 and clock.get("selection_sha256") == selection_sha256
+            and clock.get("master_authorization_sha256") == S08_EXECUTION_MASTER
+            and clock.get("budget_seconds") == 10800 and clock.get("cleanup_reserve_seconds") == 600,
+            "S08_EXECUTION_ORIGINAL_CLOCK")
+    require(Path(selected["permit"]["path"]) == root / "s08-operational-extension-permit.json",
+            "S08_EXECUTION_PERMIT_PATH")
+    pin(selected["permit"])
+    pin(dict(path=str(root / "s08-five-additional-runs-owner-decision.json"), sha256_hex=S08_EXECUTION_MASTER))
+    require(Path(selected["roles"]["path"]) == root / "s08-operational-extension-roles-r6.json",
+            "S08_EXECUTION_BASE_ROLES")
+    base_roles = read_json(pin(selected["roles"], 1048576), 1048576)
+    require(all(base_roles.get(name) == selected[name] for name in ("node", "generator")),
+            "S08_EXECUTION_BASE_ROLES")
+
+    require(value["terminal_receipt"] == dict(
+        path=str(root / "s08-operational-extension-run3-cold-start-stopped.json"), sha256_hex=S08_EXECUTION_TERMINAL),
+        "S08_EXECUTION_TERMINAL_PIN")
+    terminal = read_json(pin(value["terminal_receipt"]), 131072)
+    terminal_fields = {"schema", "root", "base_selection_sha256", "clock_sha256", "run_ordinal", "normal_stop",
+                       "engines_started", "claim_query_started", "journal_file_images_unchanged", "checkpoint_height",
+                       "checkpoint_block_hash_hex", "checkpoint_state_hash_hex", "failure", "cleanup", "stopped_metadata"}
+    require(type(terminal) is dict and set(terminal) == terminal_fields
+            and terminal["schema"] == "cec-swaps-s08-operational-run3-cold-start-stopped-v1"
+            and terminal["root"] == str(root) and terminal["base_selection_sha256"] == selection_sha256
+            and terminal["clock_sha256"] == S08_EXECUTION_CLOCK and terminal["run_ordinal"] == 3
+            and terminal["normal_stop"] is True and terminal["engines_started"] is False
+            and terminal["claim_query_started"] is False and terminal["journal_file_images_unchanged"] is True
+            and terminal["checkpoint_height"] == 4064
+            and terminal["checkpoint_block_hash_hex"] == "a3e681dcf70f993e368a93c3aa49d844e20c94f51772806ad7efba3b0672a831"
+            and terminal["checkpoint_state_hash_hex"] == "6ea9f3a055e1e74cfd102ed7ef23233a82f289c2ec1817039cc3e5f6b889529e",
+            "S08_EXECUTION_TERMINAL_BINDING")
+    require(Path(terminal["stopped_metadata"]["path"]) == ROOT / ".local/CEC-SWAPS/S08/build/c2r/operational-extension/run-r6-stopped-metadata.json",
+            "S08_EXECUTION_STOPPED_METADATA")
+    for name in ("failure", "cleanup", "stopped_metadata"):
+        pin(terminal[name], 16 * 1024 * 1024)
+
+    require(Path(value["build_metadata"]["path"]) == root / "s08-operational-extension-run3-execution-build.json",
+            "S08_EXECUTION_BUILD_PATH")
+    metadata = read_json(pin(value["build_metadata"], 16 * 1024 * 1024), 16 * 1024 * 1024)
+    metadata_fields = {"schema", "base_source_head", "corrected_source_head", "artifact_build", "source_files_sha256",
+                       "roles", "unchanged_roles_sha256", "base_roles_sha256", "native_compiled_source", "scope"}
+    effective = {name: value[name] for name in ("node", "driver", "generator")}
+    require(type(metadata) is dict and set(metadata) == metadata_fields
+            and metadata["schema"] == "cec-swaps-s08-operational-run3-execution-build-v1"
+            and metadata["scope"] == "SAME_RUN3_EXECUTION_ONLY"
+            and metadata["base_source_head"] == value["base_source_head"]
+            and metadata["corrected_source_head"] == source_head
+            and metadata["roles"] == effective and metadata["base_roles_sha256"] == selected["roles"]["sha256_hex"]
+            and metadata["unchanged_roles_sha256"] == {name: row["sha256_hex"] for name, row in base_roles.items()
+                if name not in ("_build_metadata", "node", "generator")}
+            and all(value[name] != selected[name] for name in ("node", "generator")),
+            "S08_EXECUTION_BUILD_BINDING")
+    sources = metadata["source_files_sha256"]
+    compiled = metadata["native_compiled_source"]
+    node_sources = {"crates/cec-node/src/runtime.rs", "crates/cec-node/src/local_authorization.rs"}
+    mandatory = node_sources | {"scripts/cec-lab", "scripts/swaps-s08.py", "scripts/cec_artifacts.py", "Cargo.lock"}
+    require(type(sources) is dict and mandatory <= sources.keys() and len(sources) <= 4096
+            and type(compiled) is dict and compiled.get("source_head") == source_head
+            and type(compiled.get("source_files")) is dict and node_sources <= compiled["source_files"].keys()
+            and type(compiled.get("selected_features")) is list and compiled["selected_features"]
+            and all(sources.get(name) == sha for name, sha in compiled["source_files"].items())
+            and compiled.get("cargo_lock_sha256") == sources["Cargo.lock"]
+            and value["node_sources_sha256"] == {name: sources[name] for name in node_sources},
+            "S08_EXECUTION_COMPILED_SOURCE")
+    for name, sha in sources.items():
+        relative = Path(name)
+        require(type(name) is str and not relative.is_absolute() and relative.as_posix() == name
+                and relative.parts and not any(part in ("..", ".git", ".local") for part in relative.parts),
+                "S08_EXECUTION_SOURCE_PATH")
+        pin(dict(path=str(ROOT / relative), sha256_hex=sha), 16 * 1024 * 1024)
+    require(effective["driver"]["sha256_hex"] == sources["scripts/cec-lab"], "S08_EXECUTION_DRIVER_SOURCE")
+
+    store = s28_node_artifact_store(NAM_SUPPLY_ARTIFACT_STORE)
+    build_id = metadata["artifact_build"]
+    require(type(build_id) is str and re.fullmatch(r"[0-9a-f]{64}", build_id), "S08_EXECUTION_BUILD_ID")
+    manifest_path = store.root / "builds" / (build_id + ".json")
+    before_build = s08_execution_image(manifest_path)
+    object_images = {}
+    for name, row in effective.items():
+        require(type(row) is dict and set(row) == {"path", "sha256_hex"}
+                and row["path"] == str(store.object(row["sha256_hex"])), "S08_EXECUTION_ROLE_OBJECT")
+        image = s08_execution_image(Path(row["path"]))
+        require(image[2] <= 1024 * 1024 * 1024 and image[5] & 0o111 and not image[5] & 0o222,
+                "S08_EXECUTION_IMMUTABLE_ROLE")
+        object_images[row["path"]] = image
+    checked_id, build = store.select(build_id)
+    require(checked_id == build_id and set(build["roles"]) == set(effective)
+            and all(build["roles"][name]["sha256"] == row["sha256_hex"] for name, row in effective.items())
+            and build["provenance"].get("source_head") == source_head
+            and build["provenance"].get("native_compiled_source") == compiled
+            and {name: row["sha256"] for name, row in build["provenance"]["source_files"].items()} == sources,
+            "S08_EXECUTION_BUILD_PROVENANCE")
+    images[str(manifest_path)] = before_build
+    images.update(object_images)
+    require(all(s08_execution_image(Path(name)) == image for name, image in images.items()),
+            "S08_EXECUTION_IMAGE_CHANGED")
+    cache[key] = dict(value=json.loads(encoded(value)), selection=json.loads(encoded(selected)), images=images)
+    sys._cec_s08_run3_execution_receipts = cache
+    return json.loads(encoded(value))
+
+
 def s08_operational_node_process_matches(record: dict, selected: dict) -> bool:
+    node = selected.get("effective", selected["value"])["node"]
+    adoption = selected.get("execution_adoption")
     return (record.get("kind") == "node"
             and record.get("s08_operational_selection_path") == str(selected["path"])
             and record.get("s08_operational_selection_sha256") == selected["sha256"]
-            and record.get("node_binary_sha256") == selected["value"]["node"]["sha256_hex"]
-            and record.get("executable") == selected["value"]["node"]["path"])
+            and record.get("node_binary_sha256") == node["sha256_hex"]
+            and record.get("executable") == node["path"]
+            and record.get("s08_execution_adoption_path") == (str(adoption["path"]) if adoption else None)
+            and record.get("s08_execution_adoption_sha256") == (adoption["sha256"] if adoption else None))
 
 
 class Run:
@@ -1366,9 +1576,11 @@ class Run:
                 "S08_EXTENSION_SELECTION_SCHEMA")
         require(digest(root / "protected-claim-operational-extension-owner-decision.json")
                     == value["owner_decision_sha256"], "S08_EXTENSION_OWNER_DECISION")
-        source_head = subprocess.run(["git", "-C", str(ROOT), "rev-parse", "HEAD"],
-                                     capture_output=True, text=True, check=True).stdout.strip()
-        require(source_head == value["source_head"], "S08_EXTENSION_SOURCE_HEAD")
+        adopted = s08_operational_execution_adoption(root, value, expected_sha256)
+        if adopted is None:
+            source_head = subprocess.run(["git", "-C", str(ROOT), "rev-parse", "HEAD"],
+                                         capture_output=True, text=True, check=True).stdout.strip()
+            require(source_head == value["source_head"], "S08_EXTENSION_SOURCE_HEAD")
         def pin(row, maximum):
             require(type(row) is dict and set(row) == {"path", "sha256_hex"}
                     and type(row["path"]) is str and type(row["sha256_hex"]) is str
@@ -1387,21 +1599,32 @@ class Run:
         require(type(roles) is dict and all(roles.get(name) == value[name] for name in ("node", "generator"))
                 and roles_path == root / "s08-operational-extension-roles-r6.json",
                 "S08_EXTENSION_ROLE_BINDINGS")
-        host = s08_operational_host_execution(roles, value, digest(ROOT / "scripts/cec-lab"))
-        effective = {"node": value["node"], "generator": value["generator"], "driver": host["driver"]}
+        if adopted is None:
+            host = s08_operational_host_execution(roles, value, digest(ROOT / "scripts/cec-lab"))
+            effective = {"node": value["node"], "generator": value["generator"], "driver": host["driver"]}
+            adoption = None
+        else:
+            effective = {name: adopted[name] for name in ("node", "generator", "driver")}
+            adoption_path = root / "s08-operational-extension-run3-execution-adoption.json"
+            adoption = dict(path=adoption_path, sha256=digest(adoption_path), value=adopted)
         previous = self._s08_operational_selection
         if previous is not None:
-            require(previous["sha256"] == expected_sha256 and previous["value"] == value,
+            require(previous["sha256"] == expected_sha256 and previous["value"] == value
+                    and previous["effective"] == effective and previous.get("execution_adoption") == adoption,
                     "S08_EXTENSION_SELECTION_CHANGED")
             return json.loads(encoded(previous["verified"]))
         images = {}
         for name in ("node", "generator", "driver"):
-            target = pin(effective[name], 1024 * 1024 * 1024)
-            info = target.stat()
-            require(info.st_mode & 0o222 == 0, "S08_EXTENSION_IMMUTABLE_EXECUTABLE")
-            images[name] = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns,
-                            info.st_ctime_ns, info.st_mode, info.st_uid)
-        argv = [value["generator"]["path"], "__s08_operational_extension_verify", str(self.path), str(permit)]
+            if adopted is None:
+                target = pin(effective[name], 1024 * 1024 * 1024)
+                images[name] = s08_execution_image(target)
+            else:
+                target = Path(effective[name]["path"])
+                receipt = sys._cec_s08_run3_execution_receipts[(str(root), str(adoption["path"]))]
+                images[name] = receipt["images"][str(target)]
+                require(s08_execution_image(target) == images[name], "S08_EXECUTION_IMAGE_CHANGED")
+            require(images[name][5] & 0o222 == 0, "S08_EXTENSION_IMMUTABLE_EXECUTABLE")
+        argv = [effective["generator"]["path"], "__s08_operational_extension_verify", str(self.path), str(permit)]
         result = subprocess.run(argv, cwd=ROOT, capture_output=True, timeout=120,
                                 env={**os.environ, "RAYON_NUM_THREADS": "2", "GOMAXPROCS": "1"})
         require(result.returncode == 0 and not result.stderr and 0 < len(result.stdout) <= 65536,
@@ -1416,7 +1639,8 @@ class Run:
                 and verified.get("financial_authority") is False,
                 "S08_EXTENSION_CHECKED_BOUNDS")
         self._s08_operational_selection = dict(path=path, sha256=expected_sha256,
-                                               value=value, effective=effective, images=images, verified=verified)
+                                               value=value, effective=effective, images=images, verified=verified,
+                                               execution_adoption=adoption)
         return json.loads(encoded(verified))
 
     def s08_operational_environment(self) -> dict:
@@ -1425,9 +1649,16 @@ class Run:
             return {}
         root = self.path.parent
         require(digest(selected["path"]) == selected["sha256"], "S08_EXTENSION_SELECTION_CHANGED")
-        return {"CEC_SWAPS_S08_OPERATIONAL_EXTENSION": str(root / "s08-operational-extension-permit.json"),
+        adoption = selected.get("execution_adoption")
+        require(os.environ.get(S08_EXECUTION_ADOPTION_ENV) == (str(adoption["path"]) if adoption else None),
+                "S08_EXECUTION_ADOPTION_ENV_CHANGED")
+        environment = {"CEC_SWAPS_S08_OPERATIONAL_EXTENSION": str(root / "s08-operational-extension-permit.json"),
                 "CEC_SWAPS_S08_OPERATIONAL_EXTENSION_SELECTION": str(selected["path"]),
                 "CEC_SWAPS_S08_OPERATIONAL_EXTENSION_CLOCK": str(root / "s08-operational-extension-started-r6.json")}
+        if adoption is not None:
+            require(digest(adoption["path"]) == adoption["sha256"], "S08_EXECUTION_ADOPTION_CHANGED")
+            environment[S08_EXECUTION_ADOPTION_ENV] = str(adoption["path"])
+        return environment
 
     def _check_nam_supply_controller(self):
         """Bind reviewed current orchestration bytes separately from the original driver."""
@@ -2047,11 +2278,12 @@ class Run:
         selected = getattr(self, "_s08_operational_selection", None)
         if selected is not None and name in ("node", "generator", "driver"):
             require(digest(selected["path"]) == selected["sha256"], "S08_EXTENSION_SELECTION_CHANGED")
+            adoption = selected.get("execution_adoption")
+            if adoption is not None:
+                require(digest(adoption["path"]) == adoption["sha256"], "S08_EXECUTION_ADOPTION_CHANGED")
             row = selected["effective"][name]
             target = Path(row["path"])
-            info = target.stat()
-            require((info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns,
-                     info.st_ctime_ns, info.st_mode, info.st_uid) == selected["images"][name],
+            require(s08_execution_image(target) == selected["images"][name],
                     "S08_EXTENSION_EXECUTABLE_CHANGED")
             return str(target)
         application = getattr(self, "_s04_application_selection", None)
@@ -2173,29 +2405,38 @@ class Run:
         else:
             cached_binding, cached_image, identity = cached
             require(binding == cached_binding, "RUN_PROFILE_GENERATOR_CHANGED")
-        # Only the costly deterministic derivation is reused. Re-open and hash
-        # the actual pinned executable at every launch boundary, including a
-        # stable held-FD/path identity check. A replacement cannot inherit the
-        # earlier result, even if its bytes happen to match the same digest.
-        descriptor = os.open(generator, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-        with os.fdopen(descriptor, "rb") as executable:
-            before = os.fstat(executable.fileno())
-            image = lambda meta: (meta.st_dev, meta.st_ino, meta.st_size, meta.st_mtime_ns)
-            require(stat.S_ISREG(before.st_mode) and 0 < before.st_size <= 1024 * 1024 * 1024,
-                    "PROFILE_IDENTITY_BINARY_BOUND")
+        operational = getattr(self, "_s08_operational_selection", None)
+        if operational is not None:
+            # Its immutable image was byte-checked at managed startup. Retain
+            # the current pathname/inode/ctime/mode checks without rereading it.
+            self.binary("generator")
+            checked_image = operational["images"]["generator"][:4]
             if cached is not None:
-                require(image(before) == cached_image, "RUN_PROFILE_GENERATOR_CHANGED")
-            actual, remaining = hashlib.sha256(), before.st_size
-            while remaining:
-                block = executable.read(min(65536, remaining))
-                require(bool(block), "PROFILE_IDENTITY_BINARY_CHANGED")
-                actual.update(block)
-                remaining -= len(block)
-            require(not executable.read(1), "PROFILE_IDENTITY_BINARY_CHANGED")
-            require(actual.hexdigest() == expected_binary, "RUN_BINARY_CHANGED")
-            require(image(before) == image(os.fstat(executable.fileno())) == image(generator.stat()),
-                    "PROFILE_IDENTITY_BINARY_CHANGED")
-            checked_image = image(before)
+                require(checked_image == cached_image, "RUN_PROFILE_GENERATOR_CHANGED")
+        else:
+            # Only the costly deterministic derivation is reused. Re-open and hash
+            # the actual pinned executable at every launch boundary, including a
+            # stable held-FD/path identity check. A replacement cannot inherit the
+            # earlier result, even if its bytes happen to match the same digest.
+            descriptor = os.open(generator, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            with os.fdopen(descriptor, "rb") as executable:
+                before = os.fstat(executable.fileno())
+                image = lambda meta: (meta.st_dev, meta.st_ino, meta.st_size, meta.st_mtime_ns)
+                require(stat.S_ISREG(before.st_mode) and 0 < before.st_size <= 1024 * 1024 * 1024,
+                        "PROFILE_IDENTITY_BINARY_BOUND")
+                if cached is not None:
+                    require(image(before) == cached_image, "RUN_PROFILE_GENERATOR_CHANGED")
+                actual, remaining = hashlib.sha256(), before.st_size
+                while remaining:
+                    block = executable.read(min(65536, remaining))
+                    require(bool(block), "PROFILE_IDENTITY_BINARY_CHANGED")
+                    actual.update(block)
+                    remaining -= len(block)
+                require(not executable.read(1), "PROFILE_IDENTITY_BINARY_CHANGED")
+                require(actual.hexdigest() == expected_binary, "RUN_BINARY_CHANGED")
+                require(image(before) == image(os.fstat(executable.fileno())) == image(generator.stat()),
+                        "PROFILE_IDENTITY_BINARY_CHANGED")
+                checked_image = image(before)
         validate_profile_identity(identity, expected, expected_driver_sha256=expected_driver)
         require({"Cargo.lock": digest(ROOT / "Cargo.lock")} == {"Cargo.lock": expected["Cargo.lock"]},
                 "REFERENCE_PROFILE_ARTIFACT_CHANGED")
@@ -2207,7 +2448,8 @@ class Run:
                      or getattr(self, "_s08_operational_selection", None) is not None
                      or self.manifest.get("driver_sha256") == identity["driver_sha256"])
                 and self.binary_sha256("driver") == identity["driver_sha256"]
-                and digest(Path(self.binary("driver"))) == identity["driver_sha256"],
+                and (operational is not None
+                     or digest(Path(self.binary("driver"))) == identity["driver_sha256"]),
                 "RUN_ACTIVE_PROFILE_IDENTITY_MISMATCH")
         if generated.get("pndr_local_authorization") is True:
             relative = "pndr-local-authorization.json"
@@ -2591,7 +2833,11 @@ class Run:
                 require(executable == self.binary("node"), "S08_EXTENSION_PROCESS_NODE_CHANGED")
                 record["s08_operational_selection_path"] = str(selected["path"])
                 record["s08_operational_selection_sha256"] = selected["sha256"]
-                record["node_binary_sha256"] = selected["value"]["node"]["sha256_hex"]
+                record["node_binary_sha256"] = selected["effective"]["node"]["sha256_hex"]
+                adoption = selected.get("execution_adoption")
+                if adoption is not None:
+                    record["s08_execution_adoption_path"] = str(adoption["path"])
+                    record["s08_execution_adoption_sha256"] = adoption["sha256"]
             if kind == "node" and getattr(self, "_s04_application_selection", None) is not None:
                 selected = self._s04_application_selection
                 record["s04_application_selection_sha256"] = selected["sha256"]

@@ -435,3 +435,17 @@ continuation, then reuse those services for the ten-block checkpoint and remaini
 work. Do not rerun the retained copy merely to attribute test-only reference-audit
 time; the first copy check passed correctness in 139.108 seconds and missed its
 60-second total-time target. That test duration is not a native startup result.
+
+Run3's first native startup stopped at the 60-second gate, before engines or
+Claim work. Its four continuity-journal file images remained unchanged; RocksDB
+had opened and rotated small metadata. Preserve that failure and the original
+Run3 clock. The scoped execution-adoption sidecar selects a corrected node,
+matching generator and driver under that same live clock, with a single-use
+startup marker; it does not change the financial selection, lease or run count.
+The correction omits DPoS claim key setup because S08 admission rejects those
+transactions. Required NAM and swap setup remain. Reuse the unchanged SDK profile
+result and artifacts; check the new generator's compiled profile. Host validation
+shares its checked executable images across preparation, profile and launch
+calls. Each node verifies its own actual executable once and owns its locked
+native history audit. Record the corrected runtime measurement separately before
+claiming a performance improvement.

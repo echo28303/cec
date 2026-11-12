@@ -17,6 +17,37 @@ journey=importlib.util.module_from_spec(spec)
 spec.loader.exec_module(journey)
 
 class S08ControllerTests(unittest.TestCase):
+    def test_operational_execution_retry_keeps_clock_and_consumes_only_once(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory)
+            clock=dict(started_monotonic_ns=100,action_deadline_monotonic_ns=200,deadline_monotonic_ns=300)
+            for name,value in ((journey.OPERATIONAL_CLOCK,clock),(journey.OPERATIONAL_SELECTION,{'old':'selection'}),
+                               (journey.OPERATIONAL_EXECUTION_ADOPTION,{'corrected':'execution'})):
+                (root/name).write_bytes(journey.base.encoded(value))
+            before=(root/journey.OPERATIONAL_CLOCK).read_bytes()
+            with mock.patch.object(journey,'ROOT',root),mock.patch.object(journey,'operational_execution_adoption',return_value={'checked':True}),\
+                 mock.patch.object(journey,'validate_operational_clock',return_value=(300,200)) as live,\
+                 mock.patch.object(journey,'operational_execution_stopped',return_value={'native_records':344}),\
+                 mock.patch.object(journey,'start_operational_clock',side_effect=AssertionError('must not reset clock')):
+                actual,stopped=journey.start_operational_execution_retry()
+                self.assertEqual(actual,clock);self.assertEqual(stopped,{'native_records':344})
+                live.assert_called_once_with(clock)
+                used=journey.read(root/journey.OPERATIONAL_EXECUTION_USED)
+                self.assertEqual(used['original_started_monotonic_ns'],100)
+                self.assertEqual(used['action_deadline_monotonic_ns'],200)
+                self.assertEqual(used['deadline_monotonic_ns'],300)
+                with self.assertRaisesRegex(RuntimeError,'ONE_CORRECTED_START'):
+                    journey.start_operational_execution_retry()
+            self.assertEqual((root/journey.OPERATIONAL_CLOCK).read_bytes(),before)
+
+    def test_operational_execution_retry_expiry_consumes_nothing(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory);(root/journey.OPERATIONAL_CLOCK).write_text('{}')
+            with mock.patch.object(journey,'ROOT',root),mock.patch.object(journey,'operational_execution_adoption',return_value={'checked':True}),\
+                 mock.patch.object(journey,'validate_operational_clock',side_effect=RuntimeError('EXPIRED')):
+                with self.assertRaisesRegex(RuntimeError,'EXPIRED'):journey.start_operational_execution_retry()
+            self.assertFalse((root/journey.OPERATIONAL_EXECUTION_USED).exists())
+
     def test_operational_executable_reuses_checked_image_and_rechecks_replacement(self):
         with tempfile.TemporaryDirectory() as directory, mock.patch.dict(journey._OPERATIONAL_EXECUTABLE_IMAGES, clear=True):
             path=Path(directory)/'generator'
@@ -538,6 +569,7 @@ class S08FreshProfileTests(unittest.TestCase):
         run=type('Run',(),{})();run.path=native;run.runtime_selection=None;run._context=None;run._compiled_profile_identity=None
         run.binary=lambda name:str(generator);run.binary_sha256=lambda name:journey.sha(generator)
         lab=type('Lab',(),{})();lab.ROOT=root;lab.digest=journey.sha;lab.pairs=dict
+        lab.s08_checked_execution_image=lambda path,digest:None
         calls=[]
         def validate(value,expected):
             self.assertEqual(value,{'compiled':True});self.assertEqual(expected,{'Cargo.lock':journey.sha(root/'Cargo.lock')});calls.append('validator')
@@ -548,13 +580,21 @@ class S08FreshProfileTests(unittest.TestCase):
         return run,lab,calls
 
     def test_actual_fresh_fd_query_uses_existing_validator_and_cache_contract(self):
-        with tempfile.TemporaryDirectory() as directory:
-            root=Path(directory);run,lab,calls=self.fake(root)
-            with mock.patch.object(journey,'ROOT',root):
-                record=journey.fresh_s08_profile_handoff(run,lab)
+        for checked in (False,True):
+            with self.subTest(checked=checked),tempfile.TemporaryDirectory() as directory:
+                root=Path(directory);run,lab,calls=self.fake(root)
+                if checked:
+                    lab.s08_checked_execution_image=lambda path,digest:journey.observer_file_image(path)
+                original_read=os.read;generator_reads=[]
+                def counted_read(fd,size):
+                    if os.readlink(f'/proc/self/fd/{fd}')==run.binary('generator'):generator_reads.append(size)
+                    return original_read(fd,size)
+                with mock.patch.object(journey,'ROOT',root),mock.patch.object(journey.os,'read',side_effect=counted_read):
+                    record=journey.fresh_s08_profile_handoff(run,lab)
+                    if checked:self.assertEqual(generator_reads,[])
                 self.assertEqual(calls,['validator','unchanged-active-gate'])
                 self.assertEqual((record['rayon_threads'],record['timeout_seconds']),(2,30))
-                with self.assertRaises(RuntimeError):journey.fresh_s08_profile_handoff(run,lab)
+                with mock.patch.object(journey,'ROOT',root),self.assertRaises(RuntimeError):journey.fresh_s08_profile_handoff(run,lab)
 
     def test_changed_generator_and_runtime_selection_refuse(self):
         for mutation in ('image','selection','hash'):

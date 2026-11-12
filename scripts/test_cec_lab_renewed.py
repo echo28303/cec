@@ -89,7 +89,8 @@ def node_selection_subject_code(*, controller_fixture=False):
     tree = ast.parse(DRIVER.read_text(), filename=str(DRIVER))
     names = {"LabError", "require", "digest", "pairs", "private", "s28_node_selection_json",
              "validate_profile_identity", "reference_profile_identity", "profile_artifact_hashes",
-             "profile_file", "require_generated_profile", "read_json", "immutable_file", "encoded"}
+             "profile_file", "require_generated_profile", "read_json", "immutable_file", "encoded",
+             "s08_checked_execution_image", "s08_execution_image"}
     constants = {"MAX_LOCAL_PLAN", "MAX_PROFILE_FILE", "ACTIVE_PROFILE_NAME", "PROFILE_FILES"}
     body = [node for node in tree.body
             if ((isinstance(node, (ast.FunctionDef, ast.ClassDef)) and node.name in names)
@@ -140,7 +141,7 @@ class S28NodeSelectionTests(unittest.TestCase):
         scope = {"__file__": str(self.root / "scripts/cec-lab"), "Path": Path,
                  "ROOT": self.root, "SUPPORT": self.support, "os": os,
                  "stat": stat, "re": re, "json": json, "hashlib": hashlib,
-                 "subprocess": subprocess, "time": time}
+                 "subprocess": subprocess, "time": time, "sys": sys}
         exec(NODE_SELECTION_SUBJECT, scope)
         self.scope = scope
         self.subject = types.SimpleNamespace(**scope)
@@ -429,7 +430,7 @@ class ReviewedControllerBindingTests(unittest.TestCase):
                  "NAM_SUPPLY_SOURCE_ROOT": self.base / "nam",
                  "NAM_SUPPLY_ARTIFACT_STORE": self.base / "store",
                  "Path": Path, "os": os, "stat": stat, "re": re, "json": json,
-                 "hashlib": hashlib, "subprocess": subprocess, "time": time}
+                 "hashlib": hashlib, "subprocess": subprocess, "time": time, "sys": sys}
         exec(CONTROLLER_SUBJECT, scope)
         self.scope = scope
         self.subject = types.SimpleNamespace(**scope)

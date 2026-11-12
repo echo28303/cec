@@ -461,8 +461,11 @@ where
     }
     // Prepare the unchanged claim verifier before this admitted I5 node serves
     // requests. First-use setup must not consume a submit response deadline.
+    // S08 rejects every DPoS claim at admission, so its claim verifier/proving
+    // keys cannot serve an admitted operation and need no startup setup.
     if genesis.ledger().descriptor().dpos_enabled()
         && !genesis.ledger().descriptor().dpos_reward_only()
+        && !genesis.ledger().descriptor().swaps_s08_local()
     {
         cec_nam::dpos::Artifacts::shared().map_err(|_| Code::SafetyHalt)?;
     }
