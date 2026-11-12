@@ -92,7 +92,11 @@ impl OperationalExecutionPaths {
             selection: format!("s08-operational-extension-selection-r{revision}.json"),
             roles: format!("s08-operational-extension-roles-r{revision}.json"),
             clock: format!("s08-operational-extension-started-r{revision}.json"),
-            reader_adoption: format!("s08-operational-extension-reader-adoption-r{revision}.json"),
+            reader_adoption: if ordinal == 12 {
+                "s08-operational-extension-reader-adoption-r15-checked.json".to_owned()
+            } else {
+                format!("s08-operational-extension-reader-adoption-r{revision}.json")
+            },
             query: format!("s08-operational-extension-query-r{revision}.json"),
             pin: format!("swap-s08-operational-effect-lease-r{revision}.json"),
             time_owner: if ordinal == 12 {
