@@ -704,6 +704,23 @@ fn phase(root: &Path, helper: &Path, name: &str) {
         }
         assert_eq!(l.spends().len(), 2);
         let state = l.staking().unwrap();
+        let row = state.candidate(id(&p["pool_hex"])).unwrap();
+        assert_eq!(
+            (
+                row.origin.initial_commission,
+                row.accepted_commission,
+                row.accepted_maximum_commission
+            ),
+            (100_000, 100_000, 200_000)
+        );
+        assert_eq!(
+            row.origin.consensus,
+            id(&read(root.join("network.json"))["nodes"][4]["public_key_hex"])
+        );
+        assert_eq!(
+            row.consensus,
+            id(&read(root.join("network.json"))["nodes"][5]["public_key_hex"])
+        );
         let initial = g.ledger().staking().unwrap().diagnostics();
         let now = state.diagnostics();
         assert_eq!(
