@@ -587,3 +587,9 @@ validation. Build manifests, current context, owner/mode, expected digest and
 deadlines remain checked. The tiny artifact cases exercise both loader orders,
 changed bytes, replacement and crossed identity without opening retained binary
 objects.
+
+Before binding the private Core supervisor control socket, a refused connection
+may remove only that fixed, privately owned, unchanged socket inode. Live or
+uncertain endpoints and owner/wallet sockets remain untouched. A clean probe
+connection that sends no command or descriptor does not stop the live supervisor.
+This handles a retained control socket after interrupted supervisor cleanup.

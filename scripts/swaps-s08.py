@@ -5,6 +5,7 @@ import argparse
 import contextlib
 import array
 import base64
+import errno
 import socket
 import select
 import sys
@@ -1248,6 +1249,41 @@ def connect_control_socket(channel,directory):
     with contextlib.chdir(directory):channel.connect('service.sock')
 
 
+def prepare_control_socket(directory):
+    """Remove only the fixed private control endpoint after a refused probe."""
+    directory=Path(directory)
+    need(directory==ROOT/'core/control' and directory.resolve()==directory,
+         'S08_CORE_CONTROL_DIRECTORY')
+    descriptor=os.open(directory,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
+    try:
+        parent=os.fstat(descriptor)
+        need(stat.S_ISDIR(parent.st_mode) and parent.st_uid==os.geteuid()
+             and parent.st_mode&0o777==0o700,'S08_CORE_CONTROL_PRIVATE_DIRECTORY')
+        try:before=os.stat('service.sock',dir_fd=descriptor,follow_symlinks=False)
+        except FileNotFoundError:return False
+        need(stat.S_ISSOCK(before.st_mode) and before.st_uid==os.geteuid()
+             and not before.st_mode&0o077,'S08_CORE_CONTROL_SOCKET_METADATA')
+        with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as probe:
+            probe.settimeout(.2)
+            with contextlib.chdir(directory):
+                current=os.stat('.')
+                need((current.st_dev,current.st_ino)==(parent.st_dev,parent.st_ino),
+                     'S08_CORE_CONTROL_DIRECTORY_CHANGED')
+                result=probe.connect_ex('service.sock')
+        need(result==errno.ECONNREFUSED,'S08_CORE_CONTROL_SOCKET_LIVE_OR_UNCERTAIN')
+        current=directory.lstat()
+        need((current.st_dev,current.st_ino,current.st_mode,current.st_uid)==
+             (parent.st_dev,parent.st_ino,parent.st_mode,parent.st_uid),
+             'S08_CORE_CONTROL_DIRECTORY_CHANGED')
+        after=os.stat('service.sock',dir_fd=descriptor,follow_symlinks=False)
+        fields=lambda info:(info.st_dev,info.st_ino,info.st_mode,info.st_uid,
+                            info.st_mtime_ns,info.st_ctime_ns)
+        need(fields(before)==fields(after),'S08_CORE_CONTROL_SOCKET_CHANGED')
+        os.unlink('service.sock',dir_fd=descriptor)
+        return True
+    finally:os.close(descriptor)
+
+
 def read_message(stream,maximum=131072):
     header = bytearray()
     while len(header) < 8:
@@ -1376,6 +1412,7 @@ def supervisor():
          and sha(Path(selection['wallet']['path'])) == selection['wallet']['sha256_hex'],'S08_SUPERVISOR_EXACT_SELECTION')
     require_service_selection(selection)
     endpoint=ROOT/'core/control/service.sock'
+    prepare_control_socket(endpoint.parent)
     server=socket.socket(socket.AF_UNIX,socket.SOCK_STREAM)
     bind_control_socket(server,endpoint.parent);server.listen(1);server.settimeout(.5)
     parent,child=socket.socketpair()
@@ -1401,7 +1438,9 @@ def supervisor():
             with connection:
                 connection.settimeout(min(30,remaining))
                 request,fds=receive_executor_request(connection)
-                need(request is not None,'S08_SUPERVISOR_REQUEST_REQUIRED')
+                if request is None:
+                    need(not fds,'S08_SUPERVISOR_EMPTY_CONNECTION_FD')
+                    continue  # A live-endpoint probe sends no command or FD.
                 try:
                     need(set(request) == {'env','timeout'} and isinstance(request['env'],dict),'S08_SUPERVISOR_TYPED_REQUEST')
                     env=request['env']

@@ -520,6 +520,73 @@ class ProtectedReleaseTests(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError,'ACTUAL_STOPPED_INVENTORY'):journey.c2r_stopped(root,initial=False)
 
 
+class CoreControlSocketTests(unittest.TestCase):
+    def test_only_refused_stable_private_control_socket_is_removed(self):
+        original_cwd=Path.cwd()
+        with tempfile.TemporaryDirectory() as temporary:
+            root=Path(temporary);control=root/'core/control';control.mkdir(parents=True,mode=0o700)
+            endpoint=control/'service.sock';real_socket=journey.socket.socket
+            def bound(path):
+                server=real_socket(journey.socket.AF_UNIX,journey.socket.SOCK_STREAM)
+                with journey.contextlib.chdir(path.parent):server.bind(path.name)
+                path.chmod(0o700)
+                return server
+            with mock.patch.object(journey,'ROOT',root):
+                self.assertFalse(journey.prepare_control_socket(control))
+                stale=bound(endpoint);stale.close()
+                self.assertTrue(journey.prepare_control_socket(control))
+                self.assertFalse(endpoint.exists())
+                with bound(endpoint) as live:
+                    live.listen(1);identity=endpoint.stat().st_ino
+                    with self.assertRaisesRegex(RuntimeError,'SOCKET_LIVE_OR_UNCERTAIN'):
+                        journey.prepare_control_socket(control)
+                    self.assertEqual(endpoint.stat().st_ino,identity)
+                    accepted,_=live.accept()
+                    with accepted:self.assertEqual(journey.receive_executor_request(accepted),(None,[]))
+                self.assertTrue(journey.prepare_control_socket(control))
+                endpoint.write_bytes(b'preserve')
+                with self.assertRaisesRegex(RuntimeError,'SOCKET_METADATA'):
+                    journey.prepare_control_socket(control)
+                self.assertEqual(endpoint.read_bytes(),b'preserve');endpoint.unlink()
+                owner=root/'restored/bob/owner-1.sock';owner.parent.mkdir(parents=True)
+                with bound(owner):
+                    identity=owner.stat().st_ino;endpoint.symlink_to(owner)
+                    with self.assertRaisesRegex(RuntimeError,'SOCKET_METADATA'):
+                        journey.prepare_control_socket(control)
+                    self.assertTrue(endpoint.is_symlink());endpoint.unlink()
+                    with self.assertRaisesRegex(RuntimeError,'CONTROL_DIRECTORY'):
+                        journey.prepare_control_socket(owner.parent)
+                    self.assertEqual(owner.stat().st_ino,identity)
+                stale=bound(endpoint);stale.close()
+                control.chmod(0o755)
+                with self.assertRaisesRegex(RuntimeError,'PRIVATE_DIRECTORY'):
+                    journey.prepare_control_socket(control)
+                self.assertTrue(endpoint.is_socket());control.chmod(0o700)
+                class ReplacedProbe:
+                    def __enter__(self):self.probe=real_socket(journey.socket.AF_UNIX,journey.socket.SOCK_STREAM);return self
+                    def __exit__(self,*unused):self.probe.close()
+                    def settimeout(self,value):self.probe.settimeout(value)
+                    def connect_ex(self,name):
+                        result=self.probe.connect_ex(name)
+                        self_test.assertEqual(result,journey.errno.ECONNREFUSED)
+                        endpoint.rename(control/'old-stale.sock')
+                        replacement=bound(endpoint);replacement.close()
+                        return result
+                self_test=self
+                with mock.patch.object(journey.socket,'socket',return_value=ReplacedProbe()):
+                    with self.assertRaisesRegex(RuntimeError,'SOCKET_CHANGED'):
+                        journey.prepare_control_socket(control)
+                self.assertTrue(endpoint.is_socket())
+                self.assertTrue((control/'old-stale.sock').is_socket())
+                left,right=journey.socket.socketpair()
+                try:
+                    left.sendall(b'X')
+                    with self.assertRaisesRegex(RuntimeError,'SUPERVISOR_FD_FRAME'):
+                        journey.receive_executor_request(right)
+                finally:left.close();right.close()
+        self.assertEqual(Path.cwd(),original_cwd)
+
+
 class OperationalExtensionTests(unittest.TestCase):
     def scaffold(self,root):
         def save(name,value):
