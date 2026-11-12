@@ -775,3 +775,16 @@ The original onward operation must reconcile first; exact retained results or
 inclusion require zero new proofs. Collect the six stage durations only during
 necessary execution. Simplification: extend existing finite paths and fixtures,
 without a renewal framework, second financial journal or replacement payment.
+
+NS2 reached actual ordinal-13 native adoption and provider readiness, then the
+same original Transfer Continue returned `AUTHORITY_GUARDED`. Its remaining
+read-only queries did not establish candidate progress. The attempt is closed;
+no further live continuation is selected. Controller cleanup stopped the owned
+services with zero overrun. The private PID boundary refused host-side actor
+Stop, so controller shutdown was used and no terminal actor report was produced.
+Keep the old worker UNKNOWN, the shared reconstruction consumption unresolved,
+and all locks/records retained; do not infer an unused permit or zero new jobs
+from the missing report. The onward receipt, final accounting and independent
+signed replay remain incomplete. See the current S08 support report for the
+measured scopes; do not restart or recheck the closed window without new authority
+or materially changed evidence.
