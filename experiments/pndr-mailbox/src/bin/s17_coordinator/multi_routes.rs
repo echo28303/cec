@@ -1221,7 +1221,7 @@ fn staged_route_count_allowed(root: &Path, count: usize) -> bool {
     if l::is_wallet_s01b_root(root)
         || l::is_wallet_s08_root(root)
         || ((l::is_wallet_s09_root(root)
-            || l::is_wallet_s05b_root(root)
+            || (l::is_wallet_s05b_root(root) || l::is_wallet_s07r1_root(root))
             || l::is_wallet_w06_s06_root(root))
             || l::is_wallet_s10_root(root))
     {
@@ -1248,7 +1248,7 @@ pub(super) fn initialize_staged(
     if l::is_wallet_s01b_root(&root)
         || l::is_wallet_s08_root(&root)
         || ((l::is_wallet_s09_root(&root)
-            || l::is_wallet_s05b_root(&root)
+            || (l::is_wallet_s05b_root(&root) || l::is_wallet_s07r1_root(&root))
             || l::is_wallet_w06_s06_root(&root))
             || l::is_wallet_s10_root(&root))
     {

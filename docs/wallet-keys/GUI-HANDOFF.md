@@ -827,3 +827,27 @@ retention is authorized only inside the same live session, never across Lock.
 Cold open requires fresh authorization and acquisition. Standalone backups and
 imports have no inferred pairing attribution. Sender and receiver observations
 remain independent even if a test can inspect both.
+
+The adjacent normal-library caller
+[spending_known_access](../../crates/cec-wallet/tests/spending_known_access.rs)
+exercises genuine SelectedSpending import, owning material reopening, and a
+receiver-only cold process. Its independently prepared original comes from
+[the S07-R1 fixture](../../crates/cec-wallet/src/wallet_w06_w10_s07r1_fixture.rs),
+compiled separately with `local-fault-tests`. The consumer itself uses only the
+normal features above. A real pinned archive worker is required; the viewing-only
+caller's intentionally unused archive placeholder cannot validate spending.
+The receiver-only namespace also needs the public `ldd`/loader libraries and
+`bwrap` used by the owning checker, plus private tmpfs `/tmp`, `/dev/shm` and
+validation scratch. These are offline validation dependencies. Source custody,
+source credentials, separate source kit files and service sockets stay absent.
+
+[The bounded launcher](../../scripts/wallet-w06-w10-s07r1.py) selects only the
+exact purpose-bound `.local/w7r1` logical route in an absent owner-only tmpfs
+output. It reuses unfunded setup, two genuinely signed bootstrap blocks with
+authenticated 12000-ms cadence/five-block epochs, original enrollment/protection
+and saved-kit readback. It finishes the signer and stops setup services before
+starting the consumer in a separate process namespace. Select current immutable
+roles and the separately built normal consumer before invoking it; `--check-only`
+verifies source/role/isolation inputs without starting setup. Failed outputs are
+retained, and a possibly admitted operation must retain/reconcile its original.
+This fixture grants no payment, Restore/FENCE, writer handoff or S08 execution.

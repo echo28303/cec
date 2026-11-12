@@ -37,6 +37,9 @@ pub const WALLET_W04_W05_S01B_ROOT: &str =
     "/media/echo/WD4TB1/privacy_coin/cec_subagents/wallet-w04-w05/cec/.local/w04-w05-s01b-native";
 pub const WALLET_W04_W05_S10_ROOT: &str =
     "/media/echo/WD4TB1/privacy_coin/cec_subagents/wallet-w04-w05/cec/.local/w10r1";
+/// Fresh S07R1 enrollment-only setup route, with no retained campaign reuse.
+pub const WALLET_W06_W10_S07R1_ROOT: &str =
+    "/media/echo/WD4TB1/privacy_coin/cec_subagents/w06-w10/cec/.local/w7r1";
 pub const WALLET_W06_W10_S05B_ROOT: &str =
     "/media/echo/WD4TB1/privacy_coin/cec_subagents/w06-w10/cec/.local/w5b1";
 pub const WALLET_W06_W10_S06_ROOT: &str =
@@ -927,6 +930,9 @@ pub fn verify_local_endpoint_files(
     let wallet_s06 = root
         .parent()
         .is_some_and(|parent| parent == std::path::Path::new(WALLET_W06_W10_S06_ROOT));
+    let wallet_s07r1 = root.parent().is_some_and(|parent| {
+        parent.as_os_str() == std::path::Path::new(WALLET_W06_W10_S07R1_ROOT).as_os_str()
+    });
     let wallet_s05b = root
         .parent()
         .is_some_and(|parent| parent == std::path::Path::new(WALLET_W06_W10_S05B_ROOT));
@@ -962,6 +968,7 @@ pub fn verify_local_endpoint_files(
             || wallet_s06_r2
             || wallet_s06
             || wallet_s05b
+            || wallet_s07r1
             || wallet_s09
             || wallet_s10)
             == (expected_capacity == DposI5Local::identity()),
@@ -994,6 +1001,10 @@ fn s28_endpoint_root(endpoint: &std::path::Path) -> Result<std::path::PathBuf> {
     let s06 = std::path::Path::new(WALLET_W06_W10_S06_ROOT).join("p");
     if endpoint == s06.join("c.sock") {
         return Ok(s06);
+    }
+    let s07r1 = std::path::Path::new(WALLET_W06_W10_S07R1_ROOT).join("p");
+    if endpoint.as_os_str() == s07r1.join("c.sock").as_os_str() {
+        return Ok(s07r1);
     }
     let s05b = std::path::Path::new(WALLET_W06_W10_S05B_ROOT).join("p");
     if endpoint.as_os_str() == s05b.join("c.sock").as_os_str() {
@@ -1182,6 +1193,30 @@ mod tests {
         }
         let root = std::path::Path::new(WALLET_W06_W10_S06_R4_ROUTES[0].root);
         assert!(s28_endpoint_root(&root.parent().unwrap().join("w6s11/p/c.sock")).is_err());
+    }
+    #[test]
+    fn wallet_s07r1_routes_only_its_exact_original_endpoint() {
+        let root = std::path::Path::new(WALLET_W06_W10_S07R1_ROOT);
+        assert_eq!(
+            s28_endpoint_root(&root.join("p/c.sock")).unwrap(),
+            root.join("p")
+        );
+        for tail in [
+            "q/c.sock",
+            "source/account/c.sock",
+            "unused-restored/c.sock",
+            "p/./c.sock",
+            "p/../p/c.sock",
+            "p/c.sock/extra",
+        ] {
+            assert!(s28_endpoint_root(&root.join(tail)).is_err(), "{tail}");
+        }
+        assert!(
+            s28_endpoint_root(&std::path::PathBuf::from(format!(
+                "{WALLET_W06_W10_S07R1_ROOT}-other/p/c.sock"
+            )))
+            .is_err()
+        );
     }
     #[test]
     fn wallet_s01b_routes_only_the_original_owner_endpoint() {

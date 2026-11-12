@@ -422,3 +422,11 @@ pub fn nam_owner_from_seed(seed: &[u8; 32]) -> Result<[u8; 32]> {
 mod proof_pool_tests;
 #[cfg(test)]
 mod tests;
+
+#[cfg(all(
+    test,
+    feature = "wallet-accounts-candidate",
+    feature = "pndr-local-network-candidate",
+    target_os = "linux"
+))]
+mod wallet_w06_w10_s07r1_fixture;

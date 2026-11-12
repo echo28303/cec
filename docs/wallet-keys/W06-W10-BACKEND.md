@@ -108,9 +108,13 @@ acceptance only. Original-root capability in a FullWallet capture is separate
 from its included/uncovered operational coverage and receiver root adoption.
 No synchronization, writer activation, retirement or revocation is provided.
 Historical W04/W05 FullWallet evidence is v2, not current-v3 qualification.
-S07 acceptance and its remaining fixture limits are recorded separately in the
-support S07 report; implementation availability does not imply every acceptance
-requirement passed.
+The original support S07 report remains PARTIAL at its recorded cut. The
+[S07-R1 follow-up](https://github.com/echo28303/cec-support/blob/codex/w06-w10/reports/CEC-W06-W10/S07/FOLLOWUP-01.md)
+closes its missing genuine spending import/projection and receiver-only cold
+reopening, using one fresh unfunded original and the same retained import through
+the cold dependency correction. Combined selected S07 evidence passes at its
+Linux/native scope. This does not qualify payments, whole-wallet recovery,
+physical QR scanning, other platforms or writer activation.
 
 **S09 — ADOPT the writer protocol; NEEDS_LATER_JOIN for recovered-account and
 normal-host composition.** The `snapshot_handoff_lane` closure in

@@ -14,6 +14,8 @@ use std::{
     },
 };
 
+const S07R1_WORKSPACE: &str =
+    "/media/echo/WD4TB1/privacy_coin/cec_subagents/w06-w10/cec/.local/w7r1/protected-worker";
 const S05B_WORKSPACE: &str =
     "/media/echo/WD4TB1/privacy_coin/cec_subagents/w06-w10/cec/.local/w5b1/protected-worker";
 const S10_WORKSPACE: &str = "/media/echo/WD4TB1/privacy_coin/cec_subagents/wallet-w04-w05/cec/.local/w10r1/protected-worker";
@@ -36,6 +38,7 @@ pub(super) fn admission(root: &Path) -> Result<()> {
             || l::is_wallet_s08_root(root)
             || (l::is_wallet_s09_root(root)
                 || l::is_wallet_s05b_root(root)
+                || l::is_wallet_s07r1_root(root)
                 || l::is_wallet_w06_s06_root(root))
             || l::is_wallet_s10_root(root),
     )?;
@@ -78,6 +81,8 @@ pub(super) fn worker(driver: &Driver, role: u8, paths: &[&Path]) -> Result<Worke
     let selected_workspace = root.join("protected-worker");
     let workspace = if l::is_wallet_w06_s06_root(&root) {
         selected_workspace.to_str().ok_or(Error::Denied)?
+    } else if l::is_wallet_s07r1_root(&root) {
+        S07R1_WORKSPACE
     } else if l::is_wallet_s05b_root(&root) {
         S05B_WORKSPACE
     } else if l::is_wallet_s10_root(&root) {
