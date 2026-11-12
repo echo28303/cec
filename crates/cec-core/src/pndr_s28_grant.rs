@@ -37,6 +37,14 @@ pub const WALLET_W04_W05_S01B_ROOT: &str =
     "/media/echo/WD4TB1/privacy_coin/cec_subagents/wallet-w04-w05/cec/.local/w04-w05-s01b-native";
 pub const WALLET_W04_W05_S10_ROOT: &str =
     "/media/echo/WD4TB1/privacy_coin/cec_subagents/wallet-w04-w05/cec/.local/w10r1";
+pub const WALLET_W06_W10_S05B_ROOT: &str =
+    "/media/echo/WD4TB1/privacy_coin/cec_subagents/w06-w10/cec/.local/w5b1";
+pub const WALLET_W06_W10_S06_ROOT: &str =
+    "/media/echo/WD4TB1/privacy_coin/cec_subagents/w06-w10/cec/.local/w6s1";
+pub const WALLET_W06_W10_S06_R2_ROOTS: [&str; 2] = [
+    "/media/echo/WD4TB1/privacy_coin/cec_subagents/w06-w10/cec/.local/w6s2",
+    "/media/echo/WD4TB1/privacy_coin/cec_subagents/w06-w10/cec/.local/w6s3",
+];
 pub const WALLET_W04_W05_S09_ROOT: &str =
     "/media/echo/WD4TB1/privacy_coin/cec_subagents/wallet-w04-w05/cec/.local/w09r3";
 pub const WALLET_W04_W05_S08_ROOT: &str =
@@ -867,6 +875,17 @@ pub fn verify_local_endpoint_files(
     let wallet_s10 = root
         .parent()
         .is_some_and(|parent| parent == std::path::Path::new(WALLET_W04_W05_S10_ROOT));
+    let wallet_s06_r2 = root.parent().is_some_and(|parent| {
+        WALLET_W06_W10_S06_R2_ROOTS
+            .iter()
+            .any(|r| parent == std::path::Path::new(r))
+    });
+    let wallet_s06 = root
+        .parent()
+        .is_some_and(|parent| parent == std::path::Path::new(WALLET_W06_W10_S06_ROOT));
+    let wallet_s05b = root
+        .parent()
+        .is_some_and(|parent| parent == std::path::Path::new(WALLET_W06_W10_S05B_ROOT));
     let wallet_s09 = root
         .parent()
         .is_some_and(|parent| parent == std::path::Path::new(WALLET_W04_W05_S09_ROOT));
@@ -896,6 +915,9 @@ pub fn verify_local_endpoint_files(
             || swaps
             || wallet_s01b
             || wallet_s08
+            || wallet_s06_r2
+            || wallet_s06
+            || wallet_s05b
             || wallet_s09
             || wallet_s10)
             == (expected_capacity == DposI5Local::identity()),
@@ -913,6 +935,20 @@ fn s28_endpoint_root(endpoint: &std::path::Path) -> Result<std::path::PathBuf> {
     let s10 = std::path::Path::new(WALLET_W04_W05_S10_ROOT).join("p");
     if endpoint == s10.join("c.sock") {
         return Ok(s10);
+    }
+    for root in WALLET_W06_W10_S06_R2_ROOTS {
+        let p = std::path::Path::new(root).join("p");
+        if endpoint == p.join("c.sock") {
+            return Ok(p);
+        }
+    }
+    let s06 = std::path::Path::new(WALLET_W06_W10_S06_ROOT).join("p");
+    if endpoint == s06.join("c.sock") {
+        return Ok(s06);
+    }
+    let s05b = std::path::Path::new(WALLET_W06_W10_S05B_ROOT).join("p");
+    if endpoint.as_os_str() == s05b.join("c.sock").as_os_str() {
+        return Ok(s05b);
     }
     let s09 = std::path::Path::new(WALLET_W04_W05_S09_ROOT).join("p");
     if endpoint.as_os_str() == s09.join("c.sock").as_os_str() {

@@ -475,11 +475,105 @@ fn open_body(
 }
 /// Deliberately omits W03's select_account/restore and any writable Catalog API.
 pub struct InactiveImport {
+    plan: PortablePlan,
+    intended_digest: [u8; 32],
+    saved_file: Option<SavedFileVerification>,
+    verified_at: std::time::Instant,
+    exercised_method: crate::native_session::OpeningMethod,
+    exercised_slot: [u8; 16],
     package: ValidatedRecoveryPackage,
     ciphertext_digest: [u8; 32],
     package_id: [u8; 32],
 }
+/// Owning saved-file evidence, minted only after authenticated full-file opening
+/// and material validation. It grants no financial restore or writer authority.
+/// Paths, descriptors and authenticated capture joins stay private, with no
+/// Debug, serialization, Clone or caller-supplied constructor.
+pub(crate) struct SavedFileVerification {
+    identity: files::SavedIdentity,
+    package_id: [u8; 32],
+    body_version: u8,
+    summary: RecoveryPreview,
+    enrolled_methods: Vec<crate::native_session::OpeningMethod>,
+    exercised_method: crate::native_session::OpeningMethod,
+    exercised_slot: [u8; 16],
+    verified_at_unix_ms: u64,
+}
+impl SavedFileVerification {
+    pub(crate) fn verify_location(&self, path: &Path) -> Result<()> {
+        self.identity.recheck(path)
+    }
+    pub(crate) fn ciphertext_digest(&self) -> [u8; 32] {
+        self.identity.digest()
+    }
+    pub(crate) fn ciphertext_len(&self) -> u64 {
+        self.identity.len()
+    }
+    pub(crate) fn package_id(&self) -> [u8; 32] {
+        self.package_id
+    }
+    pub(crate) fn body_version(&self) -> u8 {
+        self.body_version
+    }
+    pub(crate) fn summary(&self) -> &RecoveryPreview {
+        &self.summary
+    }
+    pub(crate) fn enrolled_methods(&self) -> Vec<crate::native_session::OpeningMethod> {
+        self.enrolled_methods.clone()
+    }
+    pub(crate) fn exercised_method(&self) -> crate::native_session::OpeningMethod {
+        self.exercised_method
+    }
+    pub(crate) fn exercised_slot(&self) -> [u8; 16] {
+        self.exercised_slot
+    }
+    /// Historical local wall-clock observation, not a monotonic age or trusted
+    /// service timestamp. Persist this original cut unchanged on later display.
+    pub(crate) fn verified_at_unix_ms(&self) -> u64 {
+        self.verified_at_unix_ms
+    }
+}
 impl InactiveImport {
+    pub(crate) fn matches_intended(&self, intended: &IntendedCapture) -> Result<bool> {
+        Ok(self.intended_digest
+            == digest(
+                &serde_json::to_vec(&super::records::IntendedRecord::new(intended))
+                    .map_err(|_| WalletError::Artifact)?,
+            ))
+    }
+    /// Only native lifecycle/application code receives authenticated contents.
+    pub(crate) fn verified_personal_snapshot(
+        &self,
+    ) -> Result<crate::personal_records::PersonalSnapshot> {
+        require(self.saved_file.is_some())?;
+        self.package.verified_personal_snapshot()
+    }
+    pub(crate) fn inventory_verified_at(&self) -> std::time::Instant {
+        self.verified_at
+    }
+    pub(crate) fn inventory_saved_file_verified(&self) -> bool {
+        self.saved_file.is_some()
+    }
+    pub(crate) fn inventory_exercised_method(&self) -> crate::native_session::OpeningMethod {
+        self.exercised_method
+    }
+    pub(crate) fn saved_file_verification(&self) -> Result<&SavedFileVerification> {
+        self.saved_file.as_ref().ok_or(WalletError::RecoveryGuarded)
+    }
+    pub(crate) fn inventory_package(&self) -> &ValidatedRecoveryPackage {
+        &self.package
+    }
+    pub(crate) fn inventory_methods(&self) -> Vec<crate::native_session::OpeningMethod> {
+        use crate::native_session::OpeningMethod;
+        self.plan
+            .methods()
+            .map(|m| match m {
+                MethodDescriptor::Password { .. } => OpeningMethod::Password,
+                MethodDescriptor::Hardware(..) => OpeningMethod::Hardware,
+                MethodDescriptor::Passkey(..) => OpeningMethod::Passkey,
+            })
+            .collect()
+    }
     /// Consumed only by the native protected-master adoption boundary. No public
     /// imported value can turn captured metadata into a writable Catalog.
     pub(crate) fn into_validated_master(self) -> Result<super::ValidatedMasterMaterial> {
@@ -518,10 +612,7 @@ pub fn import_file(
     approval: &RecoveryPreview,
     checker: &OfflineChecker,
 ) -> Result<InactiveImport> {
-    let raw = files::read(path, MAX_CIPHERTEXT)?;
-    let inactive = import_bytes(&raw, plan, material, intended, approval, checker, None)?;
-    files::resync(path, &raw)?;
-    Ok(inactive)
+    import_saved_file(path, plan, material, intended, approval, checker, None)
 }
 /// Explicit current-body import; original S05 import remains a v1-only route.
 /// Trusted helper pins are installation inputs, never supplied by the package.
@@ -534,17 +625,59 @@ pub fn import_file_with_imports(
     checker: &OfflineChecker,
     helpers: &cec_disclosure::account_view::PinnedHelpers,
 ) -> Result<InactiveImport> {
-    let raw = files::read(path, MAX_CIPHERTEXT)?;
-    let inactive = import_bytes(
-        &raw,
+    import_saved_file(
+        path,
         plan,
         material,
         intended,
         approval,
         checker,
         Some(helpers),
+    )
+}
+fn import_saved_file(
+    path: &Path,
+    plan: &PortablePlan,
+    material: MethodMaterial,
+    intended: &IntendedCapture,
+    approval: &RecoveryPreview,
+    checker: &OfflineChecker,
+    helpers: Option<&cec_disclosure::account_view::PinnedHelpers>,
+) -> Result<InactiveImport> {
+    let selected = files::SavedRead::open(path, MAX_CIPHERTEXT)?;
+    let mut inactive = import_bytes(
+        selected.bytes(),
+        plan,
+        material,
+        intended,
+        approval,
+        checker,
+        helpers,
     )?;
-    files::resync(path, &raw)?;
+    let identity = selected.finish()?;
+    require(identity.digest() == inactive.ciphertext_digest)?;
+    let verified_at_unix_ms = u64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|_| WalletError::RecoveryGuarded)?
+            .as_millis(),
+    )
+    .map_err(|_| WalletError::Limit)?;
+    inactive.saved_file = Some(SavedFileVerification {
+        identity,
+        package_id: inactive.package_id,
+        body_version: if wire::is_current(&inactive.package._raw) {
+            3
+        } else {
+            1
+        },
+        summary: inactive.summary().clone(),
+        enrolled_methods: inactive.inventory_methods(),
+        exercised_method: inactive.exercised_method,
+        exercised_slot: inactive.exercised_slot,
+        verified_at_unix_ms,
+    });
+    inactive.verified_at = std::time::Instant::now();
     Ok(inactive)
 }
 
@@ -559,6 +692,16 @@ pub(crate) fn import_bytes(
     checker: &OfflineChecker,
     helpers: Option<&cec_disclosure::account_view::PinnedHelpers>,
 ) -> Result<InactiveImport> {
+    let exercised_slot = material.slot_id();
+    let exercised_method = plan
+        .methods()
+        .find(|descriptor| descriptor.slot_id() == exercised_slot)
+        .map(|descriptor| match descriptor {
+            MethodDescriptor::Password { .. } => crate::native_session::OpeningMethod::Password,
+            MethodDescriptor::Hardware(..) => crate::native_session::OpeningMethod::Hardware,
+            MethodDescriptor::Passkey(..) => crate::native_session::OpeningMethod::Passkey,
+        })
+        .ok_or(WalletError::RecoveryGuarded)?;
     let body = open_body(raw, plan, material)?;
     require(
         approval.recipient_commitment == plan.context_commitment()
@@ -570,6 +713,15 @@ pub(crate) fn import_bytes(
     };
     require(package.summary() == approval)?;
     Ok(InactiveImport {
+        plan: plan.clone(),
+        intended_digest: digest(
+            &serde_json::to_vec(&super::records::IntendedRecord::new(intended))
+                .map_err(|_| WalletError::Artifact)?,
+        ),
+        saved_file: None,
+        verified_at: std::time::Instant::now(),
+        exercised_method,
+        exercised_slot,
         package,
         ciphertext_digest: digest(raw),
         package_id: plan.package_id,
@@ -692,6 +844,7 @@ mod tests {
             validate_portable(
                 body,
                 &IntendedCapture {
+                    personal: None,
                     current: None,
                     catalog: Expectation {
                         scope: cec_wallet_catalog::Scope {

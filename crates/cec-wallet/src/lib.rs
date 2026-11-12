@@ -41,11 +41,17 @@ pub mod native_hardware;
 #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
 pub mod native_passkey;
 #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
+pub mod native_restore_staging;
+#[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
 pub mod native_session;
 #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
 pub(crate) mod native_session_recovered_master;
+#[cfg(feature = "pndr-send-candidate")]
+pub mod native_session_operation_review;
 #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
 pub mod paired_exchange;
+#[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
+pub mod personal_records;
 #[cfg(feature = "pndr-send-candidate")]
 pub mod pndr_api;
 #[cfg(feature = "pndr-recovery-candidate")]
@@ -192,6 +198,22 @@ mod wallet_w04_w05_s09_native;
     target_os = "linux"
 ))]
 mod wallet_w04_w05_s10_native;
+#[cfg(all(
+    test,
+    feature = "wallet-accounts-candidate",
+    feature = "pndr-local-network-candidate",
+    target_os = "linux"
+))]
+mod wallet_w06_w10_s05b_native;
+#[cfg(all(
+    test,
+    feature = "wallet-accounts-candidate",
+    feature = "pndr-local-network-candidate",
+    target_os = "linux"
+))]
+mod wallet_w06_w10_s06_native;
+#[cfg(all(test,feature="wallet-accounts-candidate",feature="pndr-local-network-candidate",target_os="linux"))]
+mod wallet_w06_w10_s06_r2_preflight;
 
 pub mod current_wallet;
 pub use current_wallet::CurrentWallet;
@@ -285,6 +307,8 @@ pub enum WalletError {
     UnknownOperation,
     #[error("RECOVERY_NOT_AUTHORIZED_OR_GUARDED")]
     RecoveryGuarded,
+    #[error("PERSONAL_RECORD_CONFLICT")]
+    PersonalConflict,
     #[error("TERMINAL_OR_SUPERSEDED_OPERATION")]
     TerminalOperation,
 }

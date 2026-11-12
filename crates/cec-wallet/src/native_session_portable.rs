@@ -45,13 +45,50 @@ impl PortableRecoveryAction {
     }
 }
 
-struct FrozenDestination {
-    path: PathBuf,
-    device: u64,
-    inode: u64,
+// Copy facts reuse the current FullWallet expectation bundle. Exchange opening
+// and sealing still explicitly require their one-password plan.
+pub(super) type SavedCopyExpectation = FullWalletExchangeExpectation;
+
+pub(crate) fn validate_copy_capture(
+    raw: &[u8],
+    package: Id,
+    scope: cec_wallet_catalog::Scope,
+    summary: Option<&RecoveryPreview>,
+) -> Result<()> {
+    let expected = SavedCopyExpectation::decode(raw)?;
+    require(expected.plan.package_id() == package && expected.intended.catalog.scope == scope)?;
+    if let Some(summary) = summary {
+        require(&expected.preview == summary)?;
+    }
+    Ok(())
+}
+
+impl PortableRecoveryAction {
+    pub(super) fn copy_expectation(&self) -> Result<SavedCopyExpectation> {
+        Ok(SavedCopyExpectation {
+            plan: PortablePlan::decode(&self.operation.plan.encode())?,
+            intended: self.operation.intended.clone(),
+            preview: self.operation.preview.clone(),
+        })
+    }
+    pub(super) fn copy_destination(&self) -> &Path {
+        &self.operation.destination.path
+    }
+    pub(super) fn check_copy_session(&self, wallet: &NativeWallet) -> Result<()> {
+        wallet
+            .authority
+            .check_session(&self.session)
+            .map_err(refused)
+    }
+}
+
+pub(super) struct FrozenDestination {
+    pub(super) path: PathBuf,
+    pub(super) device: u64,
+    pub(super) inode: u64,
 }
 impl FrozenDestination {
-    fn capture(path: &Path) -> Result<Self> {
+    pub(super) fn capture(path: &Path) -> Result<Self> {
         if !path.is_absolute()
             || path.file_name().is_none()
             || path.as_os_str().as_bytes().len() > PATH_MAX
@@ -70,20 +107,20 @@ impl FrozenDestination {
             inode: m.ino(),
         })
     }
-    fn recheck(&self) -> Result<()> {
+    pub(super) fn recheck(&self) -> Result<()> {
         let now = Self::capture(&self.path)?;
         require(now.device == self.device && now.inode == self.inode)
     }
 }
-struct FrozenOperation {
-    plan: PortablePlan,
-    generation: u64,
-    source: Id,
-    destination: FrozenDestination,
-    body: Zeroizing<Vec<u8>>,
-    key: Zeroizing<Id>,
-    preview: RecoveryPreview,
-    intended: IntendedCapture,
+pub(super) struct FrozenOperation {
+    pub(super) plan: PortablePlan,
+    pub(super) generation: u64,
+    pub(super) source: Id,
+    pub(super) destination: FrozenDestination,
+    pub(super) body: Zeroizing<Vec<u8>>,
+    pub(super) key: Zeroizing<Id>,
+    pub(super) preview: RecoveryPreview,
+    pub(super) intended: IntendedCapture,
 }
 fn require(ok: bool) -> Result<()> {
     if ok {
@@ -129,7 +166,7 @@ impl<'a> Reader<'a> {
     }
 }
 impl FrozenOperation {
-    fn encode(&self) -> Result<Zeroizing<Vec<u8>>> {
+    pub(super) fn encode(&self) -> Result<Zeroizing<Vec<u8>>> {
         let mut out = Zeroizing::new(b"CECS05P1".to_vec());
         out.extend(self.generation.to_le_bytes());
         out.extend(self.source);
@@ -152,7 +189,7 @@ impl FrozenOperation {
         require(out.len() <= PLAN_MAX)?;
         Ok(out)
     }
-    fn decode(raw: &[u8]) -> Result<Self> {
+    pub(super) fn decode(raw: &[u8]) -> Result<Self> {
         require(raw.len() <= PLAN_MAX)?;
         let mut r = Reader(raw);
         require(r.take(8)? == b"CECS05P1")?;
@@ -192,13 +229,13 @@ impl FrozenOperation {
             intended,
         })
     }
-    fn binding(&self) -> Result<Id> {
+    pub(super) fn binding(&self) -> Result<Id> {
         let mut h = Sha256::new();
         h.update(b"CEC-S05-NATIVE-PORTABLE-EXACT-v1");
         h.update(self.encode()?.as_slice());
         Ok(h.finalize().into())
     }
-    fn paths(&self) -> (PathBuf, PathBuf) {
+    pub(super) fn paths(&self) -> (PathBuf, PathBuf) {
         let root = self
             .destination
             .path
@@ -239,7 +276,7 @@ enum RecoverySourceCapture<'a> {
     Composed(crate::protected_setup::ProtectedComposedCapture<'a>),
 }
 impl RecoverySourceCapture<'_> {
-    fn recheck(&self) -> Result<()> {
+    pub(super) fn recheck(&self) -> Result<()> {
         match self {
             Self::Original(c) => c.recheck(),
             Self::Composed(c) => c.recheck(),
@@ -299,6 +336,68 @@ fn capture_source<'a>(
     }
 }
 
+pub(super) fn read_frozen_backup(
+    records: &SelectedRecordKey,
+    package: Id,
+    root: &Path,
+) -> Result<FrozenOperation> {
+    let operation = FrozenOperation::decode(&protected_read(
+        records,
+        &root.join(format!("portable-recovery-{}.plan", hex::encode(package))),
+        PLAN_MAX,
+    )?)?;
+    require(
+        operation.plan.package_id() == package && operation.destination.path.parent() == Some(root),
+    )?;
+    Ok(operation)
+}
+
+pub(super) enum RecoveryAdmission<'a> {
+    Manual(&'a ActionPreview),
+    Policy(&'a super::backup_policy::RevisionAdmission<'a>),
+}
+impl RecoveryAdmission<'_> {
+    fn deadline(&self, wallet: &NativeWallet, session: &Session) -> Result<Instant> {
+        match self {
+            Self::Manual(preview) => wallet
+                .authority
+                .pending_sensitive_deadline(session, preview)
+                .map_err(refused),
+            Self::Policy(admission) => {
+                admission.check()?;
+                Ok(admission.deadline)
+            }
+        }
+    }
+    fn check(&self) -> Result<()> {
+        match self {
+            Self::Manual(_) => Ok(()),
+            Self::Policy(a) => a.check(),
+        }
+    }
+    fn consume(&self, wallet: &NativeWallet, session: &Session, binding: Id) -> Result<()> {
+        match self {
+            Self::Manual(preview) => {
+                let grant = wallet
+                    .authority
+                    .approve_sensitive_authenticated(session, preview)
+                    .map_err(refused)?;
+                wallet
+                    .authority
+                    .consume_local(&grant, LocalAction::RecoveryExport, &binding)
+                    .map_err(refused)
+            }
+            Self::Policy(a) => a.bind(binding),
+        }
+    }
+    fn commit(&self, effect: impl FnOnce() -> Result<()>) -> Result<()> {
+        match self {
+            Self::Manual(_) => effect(),
+            Self::Policy(a) => a.commit(effect),
+        }
+    }
+}
+
 impl NativeWallet {
     /// The source remains inactive. This only captures and protects a frozen
     /// plan/body; no provider operation or destination publication occurs here.
@@ -354,6 +453,34 @@ impl NativeWallet {
         checker: &OfflineChecker,
         helpers: Option<&cec_disclosure::account_view::PinnedHelpers>,
     ) -> Result<PortableRecoveryAction> {
+        self.freeze_recovery_inner(
+            session,
+            current,
+            request,
+            plan,
+            destination,
+            checker,
+            helpers,
+            None,
+            |_, _| Ok(()),
+        )
+        .and_then(|operation| self.portable_action(session, operation))
+    }
+    /// Shared source owner. Policy admission durably joins the exact original
+    /// before the existing encrypted plan is retained; manual admission is unchanged.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn freeze_recovery_inner(
+        &self,
+        session: &Session,
+        current: Credential<'_>,
+        request: Option<&setup::CreateWallet>,
+        plan: PortablePlan,
+        destination: &Path,
+        checker: &OfflineChecker,
+        helpers: Option<&cec_disclosure::account_view::PinnedHelpers>,
+        backup_cut: Option<&crate::protected_setup::BackupSourceCut>,
+        before_retain: impl FnOnce(&FrozenOperation, &SelectedRecordKey) -> Result<()>,
+    ) -> Result<FrozenOperation> {
         self.authority.check_session(session).map_err(refused)?;
         let destination = FrozenDestination::capture(destination)?;
         require(!destination.path.starts_with(&self.directory))?;
@@ -369,6 +496,11 @@ impl NativeWallet {
             checker,
             helpers,
         )?;
+        if let Some(cut) = backup_cut {
+            require(
+                matches!(&capture, RecoverySourceCapture::Composed(c) if c.matches_backup_cut(cut)),
+            )?;
+        }
         let operation = FrozenOperation {
             plan,
             generation: custody.generation(),
@@ -380,8 +512,10 @@ impl NativeWallet {
             intended: capture.intended().clone(),
         };
         capture.recheck()?;
-        let records = capture
-            .record_key()
+        let records = capture.record_key();
+        before_retain(&operation, &records)?;
+        self.authority.check_session(session).map_err(refused)?;
+        let records = records
             .portable_continuation(
                 operation.plan.package_id(),
                 operation
@@ -394,7 +528,7 @@ impl NativeWallet {
         let (pending, _) = operation.paths();
         retain_exact(&records, &pending, &operation.encode()?, PLAN_MAX)?;
         capture.recheck()?;
-        self.portable_action(session, operation)
+        Ok(operation)
     }
     fn portable_action(
         &self,
@@ -477,7 +611,7 @@ impl NativeWallet {
         // Authenticate only to obtain the existing selected record capability;
         // source capture is rechecked under its full guard before admission.
         let source_records = match helpers {
-            Some(_) => custody.portable_import_record_key()?,
+            Some(_) => custody.composed_source_records(borrow_credential(&current), request)?,
             None => custody.portable_source_records(
                 borrow_credential(&current),
                 request.ok_or(WalletError::RecoveryGuarded)?,
@@ -496,7 +630,14 @@ impl NativeWallet {
             operation.plan.package_id() == package_id
                 && operation.generation == custody.generation(),
         )?;
-        require(operation.intended.current.is_some() == helpers.is_some())?;
+        require(
+            operation
+                .intended
+                .current
+                .as_ref()
+                .is_none_or(|c| c.imports.is_empty())
+                || helpers.is_some(),
+        )?;
         let capture = capture_source(
             &custody,
             borrow_credential(&current),
@@ -579,61 +720,86 @@ impl NativeWallet {
         self.authority
             .check_session(&action.session)
             .map_err(refused)?;
-        let deadline = self
-            .authority
-            .pending_sensitive_deadline(session, &action.approval)
-            .map_err(refused)?;
+        self.export_frozen_inner(
+            session,
+            action.operation,
+            action.binding,
+            current,
+            request,
+            checker,
+            helpers,
+            RecoveryAdmission::Manual(&action.approval),
+            acquire,
+        )
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn export_frozen_inner(
+        &self,
+        session: &Session,
+        operation: FrozenOperation,
+        binding: Id,
+        current: Credential<'_>,
+        request: Option<&setup::CreateWallet>,
+        checker: &OfflineChecker,
+        helpers: Option<&cec_disclosure::account_view::PinnedHelpers>,
+        admission: RecoveryAdmission<'_>,
+        acquire: impl FnOnce(
+            &PortablePlan,
+            Instant,
+            &dyn Fn() -> Result<()>,
+        ) -> Result<Vec<MethodMaterial>>,
+    ) -> Result<Id> {
+        self.authority.check_session(session).map_err(refused)?;
+        admission.check()?;
+        let deadline = admission.deadline(self, session)?;
         let custody =
             ProtectedSetup::open(&self.directory, self.vault_id, borrow_credential(&current))?;
         require(
             custody.generation() == self.configuration_generation
-                && custody.generation() == action.operation.generation,
+                && custody.generation() == operation.generation,
         )?;
-        require(action.operation.intended.current.is_some() == helpers.is_some())?;
+        require(
+            operation
+                .intended
+                .current
+                .as_ref()
+                .is_none_or(|c| c.imports.is_empty())
+                || helpers.is_some(),
+        )?;
         let capture = capture_source(
             &custody,
             borrow_credential(&current),
             request,
-            action.operation.plan.context_commitment(),
+            operation.plan.context_commitment(),
             checker,
             helpers,
         )?;
-        require(
-            capture.source_binding() == action.operation.source
-                && action.operation.binding()? == action.binding,
-        )?;
-        action.operation.destination.recheck()?;
+        require(capture.source_binding() == operation.source && operation.binding()? == binding)?;
+        operation.destination.recheck()?;
         capture.recheck()?;
         let records = capture
             .record_key()
             .portable_continuation(
-                action.operation.plan.package_id(),
-                action
-                    .operation
+                operation.plan.package_id(),
+                operation
                     .destination
                     .path
                     .parent()
                     .ok_or(WalletError::Permissions)?,
             )
             .map_err(refused)?;
-        let (pending, retained) = action.operation.paths();
+        let (pending, retained) = operation.paths();
         require(
             protected_read(&records, &pending, PLAN_MAX)?.as_slice()
-                == action.operation.encode()?.as_slice(),
+                == operation.encode()?.as_slice(),
         )?;
-        let grant = self
-            .authority
-            .approve_sensitive_authenticated(session, &action.approval)
-            .map_err(refused)?;
-        self.authority
-            .consume_local(&grant, LocalAction::RecoveryExport, &action.binding)
-            .map_err(refused)?;
+        admission.consume(self, session, binding)?;
         let candidate = if files::exists(&retained)? {
             let raw = protected_read(&records, &retained, CANDIDATE_MAX)?;
             let mut r = Reader(&raw);
-            require(r.take(8)? == b"CECS05C1" && r.id()? == action.binding)?;
+            require(r.take(8)? == b"CECS05C1" && r.id()? == binding)?;
             let candidate = PortableCandidate::from_retained(
-                &action.operation.plan,
+                &operation.plan,
                 r.bytes(crate::wallet_recovery_package::MAX_CIPHERTEXT)?,
             )?;
             require(r.0.is_empty())?;
@@ -641,42 +807,43 @@ impl NativeWallet {
         } else {
             // A missing saved candidate after any destination publication is an
             // uncertain outcome, never permission to generate replacement bytes.
-            require(!files::exists(&action.operation.destination.path)?)?;
+            require(!files::exists(&operation.destination.path)?)?;
             let attempted = pending.with_extension("seal-attempt");
             // A prior encryption may have consumed this key/nonce even when
             // its caller lost the candidate. Never repeat it with new AAD.
             require(!files::exists(&attempted)?)?;
             let check = || {
                 hardware::admitted_check(&self.hardware_cancelled, deadline).map_err(refused)?;
-                self.authority.check_session(session).map_err(refused)
+                self.authority.check_session(session).map_err(refused)?;
+                admission.check()
             };
             check()?;
-            let materials = acquire(&action.operation.plan, deadline, &check)?;
+            let materials = acquire(&operation.plan, deadline, &check)?;
             check()?;
-            let prepared = PortableCandidate::prepare_methods(&action.operation.plan, materials)?;
+            let prepared = PortableCandidate::prepare_methods(&operation.plan, materials)?;
             // Consume every method while the original action is live. Below
             // this final check only bounded, already-admitted ciphertext work
             // remains; expiry/Lock cannot admit another provider result.
             check()?;
             let mut marker = b"CECS05S1".to_vec();
-            marker.extend(action.binding);
-            retain_exact(&records, &attempted, &marker, 40)?;
+            marker.extend(binding);
+            admission.commit(|| retain_exact(&records, &attempted, &marker, 40))?;
             let candidate = PortableCandidate::seal_prepared(
-                &action.operation.plan,
-                &action.operation.body,
+                &operation.plan,
+                &operation.body,
                 prepared,
-                Zeroizing::new(*action.operation.key),
+                Zeroizing::new(*operation.key),
             )?;
             let mut raw = Zeroizing::new(b"CECS05C1".to_vec());
-            raw.extend(action.binding);
+            raw.extend(binding);
             append(&mut raw, candidate.as_bytes())?;
             retain_exact(&records, &retained, &raw, CANDIDATE_MAX)?;
             candidate
         };
         // No provider output or new interactive authority is admitted below.
         capture.recheck()?;
-        action.operation.destination.recheck()?;
-        candidate.publish_saved(&action.operation.destination.path)?;
+        operation.destination.recheck()?;
+        candidate.publish_saved(&operation.destination.path)?;
         capture.recheck()?;
         Ok(Sha256::digest(candidate.as_bytes()).into())
     }
@@ -688,21 +855,19 @@ impl NativeWallet {
 // their arrays alone can occupy over 6 MiB across 4096 receipts. The fixed 8 MiB
 // exchange budget applies to the actual encoded inventory, with no truncation.
 const FULL_WALLET_EXPECTATION_MAX: usize = 8 * 1024 * 1024;
-const FULL_WALLET_EXPECTATION_MAGIC: &[u8; 8] = b"CECW07F1";
-// Existing one-slot Password plan: context 10, package ID 32, nonce 24, count
-// 1, kind 1, slot ID 16, slot nonce 24, descriptor length 2 and descriptor 48.
-const FULL_WALLET_PASSWORD_PLAN_LEN: usize = 158;
+const FULL_WALLET_EXPECTATION_MAGIC: &[u8; 8] = b"CECW07F2";
 
 pub(crate) struct FullWalletExchangeExpectation {
-    plan: PortablePlan,
-    intended: IntendedCapture,
-    preview: RecoveryPreview,
+    pub(super) plan: PortablePlan,
+    pub(super) intended: IntendedCapture,
+    pub(super) preview: RecoveryPreview,
 }
 impl FullWalletExchangeExpectation {
     fn validate(&self) -> Result<()> {
-        let _ = self.password_slot()?;
         require(
             self.intended.catalog == self.preview.catalog
+                && self.intended.personal == self.preview.personal
+                && self.intended.personal.is_some()
                 && self.preview.recipient_commitment == self.plan.context_commitment(),
         )?;
         match (&self.intended.current, &self.preview.current) {
@@ -729,10 +894,9 @@ impl FullWalletExchangeExpectation {
         }
     }
 
-    fn encode(&self) -> Result<Zeroizing<Vec<u8>>> {
+    pub(super) fn encode(&self) -> Result<Zeroizing<Vec<u8>>> {
         self.validate()?;
         let plan = self.plan.encode();
-        require(plan.len() == FULL_WALLET_PASSWORD_PLAN_LEN)?;
         let mut encoded = Zeroizing::new(FULL_WALLET_EXPECTATION_MAGIC.to_vec());
         append(&mut encoded, &plan)?;
         append_exchange_record(&mut encoded, &IntendedRecord::new(&self.intended))?;
@@ -746,7 +910,7 @@ impl FullWalletExchangeExpectation {
         }
         let mut r = Reader(raw);
         require(r.take(FULL_WALLET_EXPECTATION_MAGIC.len())? == FULL_WALLET_EXPECTATION_MAGIC)?;
-        let plan = PortablePlan::decode(r.bytes(FULL_WALLET_PASSWORD_PLAN_LEN)?)?;
+        let plan = PortablePlan::decode(r.bytes(CONTEXT_MAX)?)?;
         let intended: IntendedRecord =
             serde_json::from_slice(r.bytes(FULL_WALLET_EXPECTATION_MAX)?)
                 .map_err(|_| WalletError::Artifact)?;
@@ -774,9 +938,14 @@ impl FullWalletExchangeExpectation {
         helpers: Option<&cec_disclosure::account_view::PinnedHelpers>,
     ) -> Result<crate::wallet_recovery_package::portable::InactiveImport> {
         require(opening.len() == 32)?;
-        // Only the installation selects the checker and view helpers. A v1
-        // offer does not need view helpers, even if they are installed.
-        let helpers = if self.intended.current.is_some() {
+        // Only installation selects the checker and view helpers. Own-only
+        // current captures do not require imported-view validators.
+        let helpers = if self
+            .intended
+            .current
+            .as_ref()
+            .is_some_and(|c| !c.imports.is_empty())
+        {
             Some(helpers.ok_or(WalletError::RecoveryGuarded)?)
         } else {
             None
@@ -1050,8 +1219,15 @@ mod tests {
         };
         let plan =
             PortablePlan::new([3; 32], vec![MethodDescriptor::password([4; 16]).unwrap()]).unwrap();
+        let personal = Some(
+            crate::wallet_recovery_package::PersonalCaptureSummary::capture(
+                scope,
+                &crate::personal_records::PersonalSnapshot::empty(scope).unwrap(),
+            ),
+        );
         let mut expectation = FullWalletExchangeExpectation {
             intended: IntendedCapture {
+                personal: personal.clone(),
                 catalog: catalog.clone(),
                 accounts: vec![],
                 current: Some(CurrentInventoryExpectation {
@@ -1060,6 +1236,7 @@ mod tests {
                 }),
             },
             preview: RecoveryPreview {
+                personal,
                 catalog,
                 accounts: vec![],
                 content_digest: [6; 32],
@@ -1083,6 +1260,30 @@ mod tests {
             FullWalletExchangeExpectation::decode(&vec![0; FULL_WALLET_EXPECTATION_MAX + 1]),
             Err(WalletError::Limit)
         ));
+        // Copy expectations support enrolled alternatives through the same
+        // codec; the exchange password-only opener keeps its narrower guard.
+        let mut local_bytes =
+            crate::native_hardware::HardwareDescriptor::test_fixture([8; 32], [9; 16], 10).encode();
+        let key = p256::ecdsa::SigningKey::from_bytes((&[1; 32]).into()).unwrap();
+        let at = local_bytes.len() - 64;
+        local_bytes[at..]
+            .copy_from_slice(&key.verifying_key().to_encoded_point(false).as_bytes()[1..]);
+        let local = crate::native_hardware::HardwareDescriptor::decode(&local_bytes).unwrap();
+        let hardware =
+            crate::native_hardware::PackageHardwareDescriptor::reuse(&local, [3; 32], [10; 16])
+                .unwrap();
+        expectation.plan = PortablePlan::new(
+            [3; 32],
+            vec![
+                MethodDescriptor::password([4; 16]).unwrap(),
+                MethodDescriptor::Hardware(hardware),
+            ],
+        )
+        .unwrap();
+        expectation.preview.recipient_commitment = expectation.plan.context_commitment();
+        let multi = FullWalletExchangeExpectation::decode(&expectation.encode().unwrap()).unwrap();
+        assert_eq!(multi.plan.methods().count(), 2);
+        assert!(multi.password_slot().is_err());
         expectation.preview.current.as_mut().unwrap().root_binding = [7; 32];
         assert!(expectation.encode().is_err());
     }

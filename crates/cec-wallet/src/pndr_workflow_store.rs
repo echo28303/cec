@@ -1001,6 +1001,50 @@ impl WalletStore {
         }
         Ok(())
     }
+    /// Closed S06 retained domain. Each admitted row is content-addressed and
+    /// joins an owning current record; decoding a familiar shape is insufficient.
+    pub(crate) fn recovered_payment_workflow_row(&mut self, k: &[u8], raw: &[u8]) -> Result<bool> {
+        if let Ok(value) = decode::<TrustedContact>(raw) {
+            return Ok(k == retained_key(&value)?
+                && !value.label.is_empty()
+                && value.label.len() <= 128
+                && !value.label.chars().any(char::is_control)
+                && self.pndr_workflow_contact(&value.root)?.is_some());
+        }
+        if let Ok(value) = decode::<WorkflowOperation>(raw) {
+            return Ok(k == retained_key(&value)?
+                && matches!(value.intent, WorkflowIntent::Payment(_))
+                && self.pndr_workflow_operation(&value.command)?.as_ref() == Some(&value));
+        }
+        if let Ok(value) = decode::<[u8; 16]>(raw) {
+            return Ok(k == retained_key(&value)?
+                && self
+                    .pndr_workflow_operation(&value)?
+                    .is_some_and(|op| matches!(op.intent, WorkflowIntent::Payment(_))));
+        }
+        if let Ok(value) = decode::<ProofDispatch>(raw) {
+            return Ok(value.domain == PROOF_DISPATCH_DOMAIN
+                && k == retained_key(&value)?
+                && self
+                    .pndr_workflow_operation(&value.command)?
+                    .is_some_and(|op| {
+                        op.native_command == value.native_command
+                            && matches!(op.intent, WorkflowIntent::Payment(_))
+                    })
+                && self.pndr_workflow_proof_dispatched(&value.native_command)?);
+        }
+        if let Ok(value) = decode::<InitialProtection>(raw) {
+            let current = self
+                .engine
+                .read(current_key(PROTECTED, &value.command)?.as_bytes())?;
+            return Ok(k == retained_key(&value)?
+                && current
+                    .as_ref()
+                    .is_some_and(|current| current.as_slice() == raw)
+                && self.pndr_workflow_initial_protection(&value.command)?);
+        }
+        Ok(false)
+    }
     fn check_workflow_retained<T: Serialize>(&mut self, value: &T) -> Result<()> {
         let raw = self
             .engine

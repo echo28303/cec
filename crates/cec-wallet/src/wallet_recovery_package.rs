@@ -29,6 +29,7 @@ mod restore;
 pub use restore::{
     OriginalMaterialization, RestoredAccount, SelectedRecoveryAccount, TrustedRestoreExecution,
 };
+pub(crate) mod inactive_v3;
 #[cfg(test)]
 mod tests;
 pub(crate) mod wire;
@@ -79,6 +80,27 @@ pub struct IntendedCapture {
     pub accounts: Vec<AccountExpectation>,
     /// Present only for the explicit origin-aware current FullWallet body.
     pub current: Option<CurrentInventoryExpectation>,
+    /// Exact default-included personal snapshot; absent only for distinct historical purposes.
+    pub personal: Option<PersonalCaptureSummary>,
+}
+/// Nonsecret exact snapshot commitment. Inclusion is explicit even when the
+/// authenticated snapshot contains no records; absent is never treated as empty.
+#[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PersonalCaptureSummary {
+    pub scope: cec_wallet_catalog::Scope,
+    pub snapshot: crate::personal_records::PersonalSummary,
+}
+impl PersonalCaptureSummary {
+    pub(crate) fn capture(
+        scope: cec_wallet_catalog::Scope,
+        snapshot: &crate::personal_records::PersonalSnapshot,
+    ) -> Self {
+        Self {
+            scope,
+            snapshot: snapshot.summary(),
+        }
+    }
 }
 /// Independently retained custody binding and accepted import receipts. Neither
 /// a package-supplied RootRef nor an imported account can supply this binding.
@@ -152,11 +174,10 @@ pub(crate) struct ValidatedMasterMaterial {
 }
 impl ValidatedMasterMaterial {
     fn from_package(package: ValidatedRecoveryPackage) -> Result<Self> {
-        let payload = if wire::is_current(&package._raw) {
-            wire::decode_current(&package._raw)?.derived
-        } else {
-            wire::decode_portable(&package._raw)?
-        };
+        // Complete-set financial adoption does not yet install personal records.
+        // Refuse rather than silently discard an approved metadata snapshot.
+        require(package.preview.personal.is_none())?;
+        let payload = wire::decode_portable(&package._raw)?;
         require(payload.catalog == package.preview.catalog)?;
         Ok(Self {
             root: payload.root,
@@ -297,6 +318,7 @@ pub struct RecoveryPreview {
     pub accounts: Vec<FactorSummary>,
     pub known_uncovered: Vec<DerivationPath>,
     pub current: Option<CurrentInventorySummary>,
+    pub personal: Option<PersonalCaptureSummary>,
 }
 #[derive(Clone, PartialEq, Eq)]
 pub struct FactorSummary {
@@ -339,6 +361,22 @@ pub struct RecoveryCapture {
     pub(crate) preview: RecoveryPreview,
 }
 impl RecoveryCapture {
+    pub(crate) fn inventory_snapshot(&self) -> Result<ImportedSnapshot> {
+        let payload = if wire::is_current(&self.raw) {
+            wire::decode_current(&self.raw)?.derived
+        } else if self.raw.starts_with(b"CECW05RB") {
+            wire::decode_portable(&self.raw)?
+        } else {
+            wire::decode(&self.raw)?
+        };
+        ImportedSnapshot::from_bytes(
+            &payload.checkpoint,
+            &StorageKey::from_bytes(*payload.key),
+            self.preview.catalog.scope,
+            Some(&self.preview.catalog),
+        )
+        .map_err(catalog_error)
+    }
     pub fn preview(&self) -> &RecoveryPreview {
         &self.preview
     }
@@ -361,6 +399,21 @@ impl ValidatedRecoveryPackage {
     }
     pub fn summary(&self) -> &RecoveryPreview {
         &self.preview
+    }
+    pub(crate) fn verified_personal_snapshot(
+        &self,
+    ) -> Result<crate::personal_records::PersonalSnapshot> {
+        let expected = self
+            .preview
+            .personal
+            .as_ref()
+            .ok_or(WalletError::RecoveryGuarded)?;
+        let payload = wire::decode_current(&self._raw)?;
+        require(
+            expected
+                == &PersonalCaptureSummary::capture(self.preview.catalog.scope, &payload.personal),
+        )?;
+        Ok(payload.personal)
     }
     pub fn catalog(&self) -> &ImportedSnapshot {
         &self.snapshot
@@ -432,10 +485,14 @@ pub struct CurrentCoverage {
 /// Constructed only after actual file authentication and current guarded recheck.
 /// This describes the saved capture at validation time, never future freshness.
 pub struct CheckedSavedRecovery {
+    verified_at: std::time::Instant,
     package: ValidatedRecoveryPackage,
     ciphertext_digest: [u8; 32],
 }
 impl CheckedSavedRecovery {
+    pub(crate) fn inventory_verified_at(&self) -> std::time::Instant {
+        self.verified_at
+    }
     pub fn package(&self) -> &ValidatedRecoveryPackage {
         &self.package
     }
@@ -444,6 +501,9 @@ impl CheckedSavedRecovery {
     }
 }
 
+// Historical financial-factor fixture producer. Normal callers use the native
+// protected FullWallet capture, which always includes its personal snapshot.
+#[cfg(test)]
 pub fn capture(
     root: Zeroizing<[u8; 32]>,
     key: Zeroizing<[u8; 32]>,
@@ -470,6 +530,7 @@ pub fn capture(
     })
 }
 
+#[cfg(test)]
 pub fn export_saved(
     capture: &RecoveryCapture,
     approval: &RecoveryPreview,
@@ -529,6 +590,7 @@ pub fn check_saved(
     )?;
     files::resync(path, &raw)?;
     Ok(CheckedSavedRecovery {
+        verified_at: std::time::Instant::now(),
         package,
         ciphertext_digest: digest(&raw),
     })
@@ -593,7 +655,7 @@ fn validate(
     checker: &OfflineChecker,
 ) -> Result<ValidatedRecoveryPackage> {
     let payload = wire::decode(&raw)?;
-    require(intended.current.is_none())?;
+    require(intended.current.is_none() && intended.personal.is_none())?;
     validate_body(raw, payload, intended, checker, false, None, None)
 }
 pub(crate) fn validate_portable(
@@ -601,8 +663,11 @@ pub(crate) fn validate_portable(
     intended: &IntendedCapture,
     checker: &OfflineChecker,
 ) -> Result<ValidatedRecoveryPackage> {
+    if wire::is_current(&raw) {
+        return validate_current(raw, intended, checker, None);
+    }
     let payload = wire::decode_portable(&raw)?;
-    require(intended.current.is_none())?;
+    require(intended.current.is_none() && intended.personal.is_none())?;
     validate_body(raw, payload, intended, checker, true, None, None)
 }
 /// Current origin-aware validation is an explicit dispatch. Imported material is
@@ -617,12 +682,22 @@ pub(crate) fn validate_portable_with_imports(
     if !wire::is_current(&raw) {
         return validate_portable(raw, intended, checker);
     }
+    validate_current(raw, intended, checker, Some(helpers))
+}
+fn validate_current(
+    raw: Zeroizing<Vec<u8>>,
+    intended: &IntendedCapture,
+    checker: &OfflineChecker,
+    helpers: Option<&cec_disclosure::account_view::PinnedHelpers>,
+) -> Result<ValidatedRecoveryPackage> {
     let payload = wire::decode_current(&raw)?;
     let expected = intended
         .current
         .as_ref()
         .ok_or(WalletError::RecoveryGuarded)?;
     check_current_root(&payload, expected)?;
+    let personal = PersonalCaptureSummary::capture(intended.catalog.scope, &payload.personal);
+    require(intended.personal.as_ref() == Some(&personal))?;
     let snapshot = ImportedSnapshot::from_bytes(
         &payload.derived.checkpoint,
         &StorageKey::from_bytes(*payload.derived.key),
@@ -630,6 +705,12 @@ pub(crate) fn validate_portable_with_imports(
         Some(&intended.catalog),
     )
     .map_err(catalog_error)?;
+    validate_personal_contexts(
+        &payload.personal,
+        &snapshot,
+        &payload.derived.root,
+        intended,
+    )?;
     for (imported, expected) in payload.imports.iter().zip(&expected.imports) {
         require(
             imported.receipt == expected.receipt
@@ -644,7 +725,7 @@ pub(crate) fn validate_portable_with_imports(
             &imported.receipt,
             expected.minimum_required_until,
             checker,
-            helpers,
+            helpers.ok_or(WalletError::RecoveryGuarded)?,
         )?;
     }
     // A derived account remains genuine and uncovered without a checked kit.
@@ -682,6 +763,70 @@ pub(crate) fn validate_portable_with_imports(
         Some(snapshot),
     )
 }
+/// Metadata remains advisory, but its account references must be the original
+/// authenticated account and context, including retained deleted revisions.
+fn validate_personal_contexts(
+    personal: &crate::personal_records::PersonalSnapshot,
+    catalog: &ImportedSnapshot,
+    root: &[u8; 32],
+    intended: &IntendedCapture,
+) -> Result<()> {
+    use crate::personal_records::{PersonalAccount, PersonalValue};
+    let root = RootSecret::from_bytes(*root);
+    for value in personal.values() {
+        let account = match value {
+            PersonalValue::Annotation { account, .. }
+            | PersonalValue::Template { account, .. }
+            | PersonalValue::Note {
+                account: Some(account),
+                ..
+            } => account,
+            _ => continue,
+        };
+        match account {
+            PersonalAccount::Imported { receipt } => require(
+                catalog
+                    .import_receipt(&receipt.command.metadata.identity)
+                    .map_err(catalog_error)?
+                    == Some(receipt),
+            )?,
+            PersonalAccount::Derived {
+                allocation,
+                identity,
+            } => {
+                require(catalog.allocation_receipt(allocation.path) == Some(allocation))?;
+                let row = catalog
+                    .accounts()
+                    .iter()
+                    .find(|a| a.path == allocation.path)
+                    .ok_or(WalletError::RecoveryGuarded)?;
+                let backend = row.backend.as_ref().ok_or(WalletError::RecoveryGuarded)?;
+                require(
+                    identity.owner
+                        == crate::nam_owner_from_seed(
+                            root.derive_nam_account_seed(allocation.path)
+                                .borrow_for_nam(),
+                        )?
+                        && backend.configuration == identity.configuration
+                        && backend.profile == identity.profile
+                        && backend.genesis == identity.genesis,
+                )?;
+                // Catalog backend rows do not independently authenticate the
+                // network ID. A selected genuine factor owns that context.
+                require(intended.accounts.iter().any(|factor| {
+                    factor.allocation == *allocation
+                        && factor.expected.owner == identity.owner
+                        && factor.expected.network == identity.network
+                        && factor.expected.config == identity.configuration
+                        && factor.expected.profile == identity.profile
+                        && factor.expected.genesis == identity.genesis
+                }))?;
+            }
+        }
+    }
+    Ok(())
+}
+
 fn check_current_root(
     payload: &wire::CurrentPayload,
     expected: &CurrentInventoryExpectation,
@@ -694,7 +839,7 @@ fn check_current_root(
                     &payload.derived.key,
                     &payload.derived.catalog,
                 )
-            && !expected.imports.is_empty()
+            && (!expected.imports.is_empty() || !payload.derived.factors.is_empty())
             && expected.imports.len() <= MAX_IMPORTED_FACTORS
             && payload.imports.len() == expected.imports.len(),
     )
@@ -863,6 +1008,7 @@ fn validate_body(
         accounts,
         known_uncovered,
         current,
+        personal: intended.personal.clone(),
     };
     scratch.finish()?;
     Ok(ValidatedRecoveryPackage {

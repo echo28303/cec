@@ -1,0 +1,193 @@
+//! Exact recovered-operation DATA. Only the owner authenticates the evidence;
+//! neither these transport values nor persisted review history grant authority.
+use crate::pndr_api::{ActivityItem, Command, FinancialState, InitialProtection};
+use crate::{Id, Result, WalletError};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RecoveredOperationSelection {
+    pub command_id: String,
+    pub evidence: Id,
+    pub request_sha256: Id,
+}
+impl RecoveredOperationSelection {
+    pub(crate) fn valid(&self) -> bool {
+        crate::pndr_api::hex_id(&self.command_id, 32)
+            && self.evidence != [0; 32]
+            && self.request_sha256 != [0; 32]
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RecoveredOperationEffect {
+    FirstProof,
+    SubmitCandidate,
+    FinishOriginal,
+    Terminal,
+}
+
+/// Owner-private transport, never a renderer projection or approval source.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RecoveredOperationEvidence {
+    pub selection: RecoveredOperationSelection,
+    pub original: Command,
+    pub observation: ActivityItem,
+    pub next_effect: RecoveredOperationEffect,
+    pub pending_siblings: u32,
+    pub paused: bool,
+}
+impl RecoveredOperationEvidence {
+    pub(crate) fn valid(&self) -> bool {
+        self.selection.valid()
+            && matches!(&self.original, Command::Confirm { command_id, .. }
+                if command_id == &self.selection.command_id)
+            && self.original.valid()
+            && original_request_sha256(&self.original).ok() == Some(self.selection.request_sha256)
+            && crate::pndr_api::Response::Operation {
+                operation: self.observation.clone(),
+            }
+            .valid_for(&self.original)
+            && (self.next_effect != RecoveredOperationEffect::Terminal
+                || self.observation.financial == FinancialState::VerifiedFinal
+                    && self.observation.initial_protection == InitialProtection::Established)
+    }
+    pub(crate) fn view(&self) -> Result<RecoveredOperationView> {
+        if !self.valid() {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        let Command::Confirm { quote, .. } = &self.original else {
+            return Err(WalletError::RecoveryGuarded);
+        };
+        Ok(RecoveredOperationView {
+            payments: quote
+                .payments()
+                .into_iter()
+                .map(|leg| ReviewedPaymentLeg {
+                    recipient_root: leg.root_hex,
+                    asset: leg.asset_hex,
+                    amount: leg.amount.to_string(),
+                })
+                .collect(),
+            fee: quote.fee.to_string(),
+            network: quote.network_hex.clone(),
+            configuration: quote.config_hex.clone(),
+            profile: quote.profile_hex.clone(),
+            genesis: quote.genesis_hex.clone(),
+            financial: self.observation.financial,
+            next_effect: self.next_effect,
+            transaction: self.observation.transaction_id_hex.clone(),
+            verified_height: self.observation.verified_height,
+            evidence_cut: hex::encode(self.selection.evidence),
+            inventory_complete: true,
+            pending_siblings: self.pending_siblings,
+            paused: self.paused,
+            one_original_only: true,
+            whole_wallet_partial: true,
+            latest_acquisition: None,
+            capabilities: RecoveredOperationCapabilities::current(),
+        })
+    }
+}
+
+pub(crate) fn original_request_sha256(original: &Command) -> Result<Id> {
+    let request = crate::runtime_ipc::RuntimeRequest {
+        schema: crate::runtime_ipc::SCHEMA.into(),
+        command: crate::runtime_ipc::TypedRuntimeCommand::ContactPayment {
+            operation: original.clone(),
+        },
+    };
+    Ok(Sha256::digest(serde_json::to_vec(&request).map_err(|_| WalletError::Artifact)?).into())
+}
+
+#[derive(Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReviewedPaymentLeg {
+    pub recipient_root: String,
+    pub asset: String,
+    pub amount: String,
+}
+#[derive(Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RecoveredOperationAcquisition {
+    Authenticated,
+    OriginalDependencyUnavailable,
+    InventoryUnavailableOrIncomplete,
+    UnavailableOrGuarded,
+}
+/// Support descriptions only: these values report neither discovered
+/// obligations nor current admission eligibility for an account.
+#[derive(Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RecoveredOperationCapabilities {
+    pub ordinary_contact_payment: RecoveredFamilyCapability,
+    pub request_linked_contact_payment: RecoveredFamilyCapability,
+    pub staking: RecoveredFamilyCapability,
+    pub swap: RecoveredFamilyCapability,
+}
+#[derive(Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RecoveredFamilyCapability {
+    SupportedConditional,
+    Unsupported,
+}
+impl RecoveredOperationCapabilities {
+    pub(crate) const fn current() -> Self {
+        Self {
+            ordinary_contact_payment: RecoveredFamilyCapability::SupportedConditional,
+            request_linked_contact_payment: RecoveredFamilyCapability::Unsupported,
+            staking: RecoveredFamilyCapability::Unsupported,
+            swap: RecoveredFamilyCapability::Unsupported,
+        }
+    }
+}
+/// Allowlisted, live-published DATA. The host must conceal its copies on Lock.
+#[derive(Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RecoveredOperationView {
+    pub payments: Vec<ReviewedPaymentLeg>,
+    pub fee: String,
+    pub network: String,
+    pub configuration: String,
+    pub profile: String,
+    pub genesis: String,
+    pub financial: FinancialState,
+    pub next_effect: RecoveredOperationEffect,
+    pub transaction: Option<String>,
+    pub verified_height: u64,
+    pub evidence_cut: String,
+    pub inventory_complete: bool,
+    pub pending_siblings: u32,
+    pub one_original_only: bool,
+    pub paused: bool,
+    pub whole_wallet_partial: bool,
+    /// Latest acquisition is separate from this retained authenticated cut.
+    pub latest_acquisition: Option<RecoveredOperationAcquisition>,
+    pub capabilities: RecoveredOperationCapabilities,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn recovered_family_capabilities_are_support_descriptions_not_inventory() {
+        let data = serde_json::to_value(RecoveredOperationCapabilities::current()).unwrap();
+        assert_eq!(
+            data,
+            serde_json::json!({
+                "ordinary_contact_payment":"supported_conditional",
+                "request_linked_contact_payment":"unsupported",
+                "staking":"unsupported",
+                "swap":"unsupported",
+            })
+        );
+        assert_eq!(
+            serde_json::to_value(RecoveredOperationAcquisition::InventoryUnavailableOrIncomplete)
+                .unwrap(),
+            "inventory_unavailable_or_incomplete"
+        );
+    }
+}

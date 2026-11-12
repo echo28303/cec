@@ -4,6 +4,9 @@
 #[cfg(feature = "pndr-send-candidate")]
 #[path = "dpos_owner_store.rs"]
 pub(crate) mod dpos_owner_store;
+#[cfg(feature = "pndr-send-candidate")]
+#[path = "pndr_recovered_start.rs"]
+pub(crate) mod pndr_recovered_start;
 #[cfg(feature = "pndr-recovery-candidate")]
 #[path = "pndr_recovery.rs"]
 pub(crate) mod pndr_recovery;
@@ -1323,6 +1326,9 @@ impl WalletStore {
             return Err(WalletError::Artifact);
         }
         self.engine.runtime_job_write(id, bytes, active)
+    }
+    pub(crate) fn recovered_start_runtime_inventory(&mut self, policy: Id) -> Result<Id> {
+        self.engine.recovered_start_runtime_inventory(policy)
     }
     pub(crate) fn runtime_job_active(
         &mut self,

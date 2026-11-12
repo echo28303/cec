@@ -1,0 +1,848 @@
+//! Protected v3 destination custody and explicit promotion admission. Register
+//! the lifecycle endpoint before any prompt; Catalog recovery remains separate.
+use crate::native_session::{LifecycleEvent, PersonalRecordsView};
+use crate::protected_master_recovery::inactive::{InactiveMasterRecovery, SourceBinding};
+pub use crate::protected_master_recovery::progress::{
+    RecoveryProgressGap, RestoreAccountGap, RestoreAccountRecovery, RestoreObservedCut,
+    RestoreRecoveryObservation, RestoreRecoveryStage,
+};
+use crate::protected_setup::{Credential, Protection};
+use crate::wallet_recovery_package::portable::{self, MethodMaterial, PortablePlan};
+use crate::wallet_recovery_package::{
+    self as package, IntendedCapture, OfflineChecker, RecoveryPreview,
+};
+use crate::{Result, WalletError};
+use cec_core::Id;
+use serde::{Deserialize, Serialize};
+use std::{
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+
+fn require(value: bool) -> Result<()> {
+    if value {
+        Ok(())
+    } else {
+        Err(WalletError::RecoveryGuarded)
+    }
+}
+fn guarded<T>(_: T) -> WalletError {
+    WalletError::RecoveryGuarded
+}
+
+/// Native trust input retained independently of the saved candidate. Decoding
+/// authenticates no provenance: the host must select these from its trusted
+/// retained capture, never an adjacent file or the candidate's preview.
+pub struct RestoreExpectations {
+    plan: PortablePlan,
+    intended: IntendedCapture,
+    approval: RecoveryPreview,
+    ciphertext_digest: Id,
+    ciphertext_len: u64,
+}
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ExpectationsRecord {
+    purpose: String,
+    version: u16,
+    plan: Vec<u8>,
+    intended: package::records::IntendedRecord,
+    approval: package::records::ApprovalRecord,
+    ciphertext_digest: Id,
+    ciphertext_len: u64,
+}
+impl RestoreExpectations {
+    pub fn new(
+        plan: PortablePlan,
+        intended: IntendedCapture,
+        approval: RecoveryPreview,
+        ciphertext_digest: Id,
+        ciphertext_len: u64,
+    ) -> Result<Self> {
+        require(
+            ciphertext_digest != [0; 32]
+                && ciphertext_len > 0
+                && ciphertext_len <= package::MAX_CIPHERTEXT as u64
+                && intended.personal.is_some()
+                && approval.personal.is_some()
+                && intended.current.is_some()
+                && approval.current.is_some(),
+        )?;
+        Ok(Self {
+            plan,
+            intended,
+            approval,
+            ciphertext_digest,
+            ciphertext_len,
+        })
+    }
+    /// Native private transport only; full trust records are never a UI DTO.
+    pub fn encode(&self) -> Result<Vec<u8>> {
+        let raw = serde_json::to_vec(&ExpectationsRecord {
+            purpose: "cec-inactive-v3-restore-expectations".into(),
+            version: 1,
+            plan: self.plan.encode(),
+            intended: package::records::IntendedRecord::new(&self.intended),
+            approval: package::records::ApprovalRecord::new(&self.approval),
+            ciphertext_digest: self.ciphertext_digest,
+            ciphertext_len: self.ciphertext_len,
+        })
+        .map_err(guarded)?;
+        require(raw.len() <= 8 * 1024 * 1024)?;
+        Ok(raw)
+    }
+    pub fn decode(raw: &[u8]) -> Result<Self> {
+        require(raw.len() <= 8 * 1024 * 1024)?;
+        let value: ExpectationsRecord = serde_json::from_slice(raw).map_err(guarded)?;
+        require(value.purpose == "cec-inactive-v3-restore-expectations" && value.version == 1)?;
+        Self::new(
+            PortablePlan::decode(&value.plan)?,
+            value.intended.intended()?,
+            value.approval.approval()?,
+            value.ciphertext_digest,
+            value.ciphertext_len,
+        )
+    }
+}
+struct Life {
+    revoked: bool,
+    windows: u16,
+    catalogs: Vec<crate::native_catalog::CatalogLifecycle>,
+}
+#[derive(Clone)]
+pub struct RestoreLifecycle {
+    shared: Arc<Mutex<Life>>,
+}
+impl RestoreLifecycle {
+    pub fn notify(&self, event: LifecycleEvent) -> Result<bool> {
+        let mut life = self.shared.lock().map_err(guarded)?;
+        match event {
+            LifecycleEvent::WindowOpened => {
+                life.windows = life
+                    .windows
+                    .checked_add(1)
+                    .filter(|v| *v <= 64)
+                    .ok_or(WalletError::Limit)?;
+            }
+            LifecycleEvent::WindowClosed => {
+                life.windows = life.windows.saturating_sub(1);
+                if life.windows == 0 {
+                    life.revoked = true;
+                }
+            }
+            LifecycleEvent::Minimize
+            | LifecycleEvent::ApplicationSwitch
+            | LifecycleEvent::ScreenUnlock => {}
+            _ => life.revoked = true,
+        }
+        let revoked = life.revoked;
+        let catalogs = life.catalogs.clone();
+        drop(life);
+        for catalog in catalogs {
+            catalog.notify(event)?;
+        }
+        Ok(revoked)
+    }
+    fn check(&self) -> Result<()> {
+        require(!self.shared.lock().map_err(guarded)?.revoked)
+    }
+    fn publish<T>(&self, work: impl FnOnce() -> T) -> Result<T> {
+        let life = self.shared.lock().map_err(guarded)?;
+        require(!life.revoked)?;
+        Ok(work())
+    }
+}
+/// A fresh interaction created before acquisition or credential prompts.
+pub struct RestoreOpening {
+    directory: PathBuf,
+    id: Id,
+    operation: Id,
+    life: RestoreLifecycle,
+    deadline: Instant,
+    completed: bool,
+}
+/// Exact native-only confirmation. It contains private scope and target data;
+/// it must never be serialized into routine frontend progress.
+pub struct RestoreConsent<'a> {
+    pub destination: &'a Path,
+    pub capture: &'a RecoveryPreview,
+    pub password_slot: [u8; 16],
+}
+pub struct RestorePreview {
+    opening: RestoreOpening,
+    expectations: RestoreExpectations,
+    source_path: PathBuf,
+    inactive: portable::InactiveImport,
+}
+pub struct StagedRestore {
+    custody: InactiveMasterRecovery,
+    life: RestoreLifecycle,
+    recovery: Option<RestoreRecoveryObservation>,
+}
+impl RestoreOpening {
+    pub fn begin(directory: &Path, id: Id, operation: Id) -> Result<Self> {
+        require(
+            directory.is_absolute()
+                && id != [0; 32]
+                && operation != [0; 32]
+                && !directory.components().any(|c| {
+                    matches!(
+                        c,
+                        std::path::Component::CurDir | std::path::Component::ParentDir
+                    )
+                }),
+        )?;
+        Ok(Self {
+            directory: directory.into(),
+            id,
+            operation,
+            life: RestoreLifecycle {
+                shared: Arc::new(Mutex::new(Life {
+                    revoked: false,
+                    windows: 1,
+                    catalogs: Vec::new(),
+                })),
+            },
+            deadline: Instant::now() + Duration::from_secs(120),
+            completed: false,
+        })
+    }
+    pub fn lifecycle_handle(&self) -> RestoreLifecycle {
+        self.life.clone()
+    }
+    fn check(&self) -> Result<()> {
+        self.life.check()?;
+        require(Instant::now() < self.deadline)
+    }
+    pub fn prepare_saved(
+        self,
+        path: &Path,
+        expectations: RestoreExpectations,
+        material: MethodMaterial,
+        checker: &OfflineChecker,
+        helpers: &cec_disclosure::account_view::PinnedHelpers,
+    ) -> Result<RestorePreview> {
+        self.check()?;
+        let inactive = portable::import_file_with_imports(
+            path,
+            &expectations.plan,
+            material,
+            &expectations.intended,
+            &expectations.approval,
+            checker,
+            helpers,
+        )?;
+        let saved = inactive.saved_file_verification()?;
+        require(
+            saved.body_version() == 3
+                && saved.package_id() == expectations.plan.package_id()
+                && saved.ciphertext_digest() == expectations.ciphertext_digest
+                && saved.ciphertext_len() == expectations.ciphertext_len,
+        )?;
+        self.check()?;
+        Ok(RestorePreview {
+            opening: self,
+            expectations,
+            source_path: path.into(),
+            inactive,
+        })
+    }
+}
+macro_rules! redacted { ($($ty:ty),*) => { $(impl std::fmt::Debug for $ty { fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result { f.write_str(concat!(stringify!($ty), "([REDACTED])")) } })* }; }
+redacted!(
+    RestoreExpectations,
+    RestoreLifecycle,
+    RestoreOpening,
+    RestoreConsent<'_>,
+    RestorePreview,
+    StagedRestore
+);
+impl RestorePreview {
+    pub fn native_consent(&self, password_slot: [u8; 16]) -> Result<RestoreConsent<'_>> {
+        self.opening.check()?;
+        self.opening.life.publish(|| RestoreConsent {
+            destination: &self.opening.directory,
+            capture: self.inactive.summary(),
+            password_slot,
+        })
+    }
+    /// Calling this method confirms the exact native preview and separately
+    /// selected local password. The package password is never retained.
+    pub fn confirm_password(self, slot: [u8; 16], password: &[u8]) -> Result<StagedRestore> {
+        self.select(slot, password, false)
+    }
+    /// Reconcile the original durable candidate only, with unchanged source
+    /// expectations. This does not select a replacement job or regenerate keys.
+    pub fn resume_password(self, slot: [u8; 16], password: &[u8]) -> Result<StagedRestore> {
+        self.select(slot, password, true)
+    }
+    fn select(self, slot: [u8; 16], password: &[u8], resume: bool) -> Result<StagedRestore> {
+        self.opening.check()?;
+        let material = package::inactive_v3::InactiveV3Material::from_saved(
+            &self.inactive,
+            &self.source_path,
+            &self.expectations.intended,
+        )?;
+        let source = SourceBinding {
+            package_id: self.expectations.plan.package_id(),
+            ciphertext_digest: self.expectations.ciphertext_digest,
+            ciphertext_len: self.expectations.ciphertext_len,
+        };
+        let mut opening = self.opening;
+        let custody = if resume {
+            InactiveMasterRecovery::resume(
+                &opening.directory,
+                opening.id,
+                opening.operation,
+                &source,
+                material,
+                &self.expectations.intended,
+                Credential::Password { slot, password },
+                &|| opening.check(),
+            )?
+        } else {
+            InactiveMasterRecovery::stage(
+                &opening.directory,
+                opening.id,
+                opening.operation,
+                source,
+                material,
+                &self.expectations.intended,
+                Protection::Password { slot, password },
+                &|| opening.check(),
+            )?
+        };
+        opening.check()?;
+        opening.completed = true;
+        Ok(StagedRestore {
+            custody,
+            life: opening.life.clone(),
+            recovery: None,
+        })
+    }
+}
+impl RestoreOpening {
+    /// Fresh destination authentication; no saved package, package password or
+    /// original installation is needed after successful custody selection.
+    pub fn open_password(
+        mut self,
+        slot: [u8; 16],
+        password: &[u8],
+        checker: &OfflineChecker,
+        helpers: &cec_disclosure::account_view::PinnedHelpers,
+    ) -> Result<StagedRestore> {
+        self.check()?;
+        let custody = InactiveMasterRecovery::open(
+            &self.directory,
+            self.id,
+            self.operation,
+            Credential::Password { slot, password },
+            checker,
+            helpers,
+            &|| self.check(),
+        )?;
+        self.check()?;
+        self.completed = true;
+        Ok(StagedRestore {
+            custody,
+            life: self.life.clone(),
+            recovery: None,
+        })
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub enum RestoreOrigin {
+    Derived,
+    ImportedSpending,
+    ImportedViewing,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub enum RestoreMaterial {
+    Included,
+    Missing,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub enum ExposureState {
+    Unassessed,
+    UserDeclaredPossible,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct RestoreRow {
+    pub row: u32,
+    pub origin: RestoreOrigin,
+    pub material: RestoreMaterial,
+    pub shared_current_dependencies_established: bool,
+    pub financially_usable: bool,
+    pub recovery: RestoreAccountRecovery,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct RestoreProgress {
+    pub rows: Vec<RestoreRow>,
+    pub captured_catalog_generation: u64,
+    pub captured_metadata_readable: bool,
+    pub personal_generation: u64,
+    pub personal_live_records: u32,
+    pub personal_tombstones: u32,
+    pub paused: bool,
+    pub exposure: ExposureState,
+    pub activation_pending: bool,
+    pub current_catalog_established: bool,
+    pub later_inventory_known: bool,
+    pub pending_obligations_established: bool,
+    pub local_acquisition: LocalAcquisitionState,
+    pub retry_eligible: bool,
+    pub recovery: Option<RestoreRecoveryObservation>,
+}
+impl StagedRestore {
+    pub fn lifecycle_handle(&self) -> RestoreLifecycle {
+        self.life.clone()
+    }
+    /// Native Catalog composition uses this only inside a separately registered
+    /// opening. Exact destination authentication does not consent to RECOVER.
+    pub(crate) fn promotion_material(
+        &self,
+        current: &Credential<'_>,
+    ) -> Result<(
+        PathBuf,
+        Id,
+        package::inactive_v3::PromotedV3Material,
+        crate::protected_master_recovery::inactive::PromotionOrigin,
+    )> {
+        self.custody.promotion(current, &|| self.life.check())
+    }
+    /// Cache only opaque evidence issued by the existing protected master owner.
+    /// Pure rendering never opens the child Vault or refreshes authority.
+    pub(crate) fn record_recovery_progress(
+        &mut self,
+        evidence: crate::protected_master_recovery::progress::RecoveryProgressEvidence,
+    ) -> Result<()> {
+        use sha2::Digest;
+        self.life.check()?;
+        let material = self.custody.material();
+        let view = evidence.into_view(
+            material.lineage()?,
+            sha2::Sha256::digest(material.raw()).into(),
+        )?;
+        self.life.publish(|| self.recovery = view)
+    }
+    pub(crate) fn captured_intended(&self) -> Result<&IntendedCapture> {
+        self.life.check()?;
+        Ok(self.custody.material().intended())
+    }
+    pub(crate) fn check_promotion_lifecycle(&self) -> Result<()> {
+        self.life.check()
+    }
+    pub(crate) fn bind_catalog_lifecycle(
+        &self,
+        catalog: &crate::native_catalog::CatalogLifecycle,
+    ) -> Result<()> {
+        let mut life = self.life.shared.lock().map_err(guarded)?;
+        require(!life.revoked)?;
+        catalog.check_pending()?;
+        // Retain every route: a second opening cannot sever an earlier one's
+        // lock route, including after an unavailable provider or lost response.
+        require(life.catalogs.len() < 64)?;
+        life.catalogs.push(catalog.clone());
+        Ok(())
+    }
+    pub(crate) fn publish_promotion<T>(&self, work: impl FnOnce() -> T) -> Result<T> {
+        self.life.publish(work)
+    }
+
+    /// Pure projection of already authenticated local results: no acquisition,
+    /// KDF, provider calls, writes or new trust is performed here.
+    pub fn progress(&self) -> Result<RestoreProgress> {
+        self.life.check()?;
+        let material = self.custody.material();
+        let summary = material.summary();
+        let snapshot = material.snapshot();
+        let mut rows = Vec::new();
+        for account in snapshot.accounts() {
+            rows.push(RestoreRow {
+                row: rows.len() as u32,
+                origin: RestoreOrigin::Derived,
+                material: if summary.accounts.iter().any(|a| a.path == account.path) {
+                    RestoreMaterial::Included
+                } else {
+                    RestoreMaterial::Missing
+                },
+                shared_current_dependencies_established: false,
+                financially_usable: false,
+                recovery: RestoreAccountRecovery {
+                    row: rows.len() as u32,
+                    stage: RestoreRecoveryStage::NotPrepared,
+                    gap: None,
+                    last_verified_height: None,
+                    retained_writer_generation: None,
+                },
+            });
+        }
+        for imported in snapshot.imports() {
+            rows.push(RestoreRow {
+                row: rows.len() as u32,
+                origin: match imported.command.metadata.origin {
+                    cec_wallet_catalog::ImportedOrigin::Spending => RestoreOrigin::ImportedSpending,
+                    cec_wallet_catalog::ImportedOrigin::Viewing => RestoreOrigin::ImportedViewing,
+                },
+                material: if summary
+                    .current
+                    .as_ref()
+                    .is_some_and(|c| c.imports.iter().any(|i| i.receipt == *imported))
+                {
+                    RestoreMaterial::Included
+                } else {
+                    RestoreMaterial::Missing
+                },
+                shared_current_dependencies_established: false,
+                financially_usable: false,
+                recovery: RestoreAccountRecovery {
+                    row: rows.len() as u32,
+                    stage: RestoreRecoveryStage::NotPrepared,
+                    gap: None,
+                    last_verified_height: None,
+                    retained_writer_generation: None,
+                },
+            });
+        }
+        let current_catalog = self
+            .recovery
+            .as_ref()
+            .is_some_and(|r| r.current_catalog_established);
+        for row in &mut rows {
+            row.recovery.gap = match (row.origin, row.material) {
+                (RestoreOrigin::Derived, RestoreMaterial::Missing) => {
+                    Some(RestoreAccountGap::MissingFactor)
+                }
+                (RestoreOrigin::ImportedSpending | RestoreOrigin::ImportedViewing, _) => {
+                    Some(RestoreAccountGap::UnsupportedOrigin)
+                }
+                _ => None,
+            };
+            if let Some(observed) = self
+                .recovery
+                .as_ref()
+                .and_then(|r| r.accounts.iter().find(|a| a.row == row.row))
+            {
+                row.recovery = observed.clone();
+            }
+            row.shared_current_dependencies_established = current_catalog
+                && row.recovery.gap != Some(RestoreAccountGap::CurrentCatalogMismatch);
+        }
+        let personal = material.personal()?.summary();
+        let facts = self.custody.facts()?;
+        self.life.publish(|| RestoreProgress {
+            rows,
+            captured_catalog_generation: summary.catalog.generation,
+            captured_metadata_readable: true,
+            personal_generation: personal.generation,
+            personal_live_records: personal.live_records,
+            personal_tombstones: personal.tombstones,
+            paused: facts.paused,
+            exposure: if facts.exposure_declared {
+                ExposureState::UserDeclaredPossible
+            } else {
+                ExposureState::Unassessed
+            },
+            activation_pending: true,
+            current_catalog_established: current_catalog,
+            later_inventory_known: current_catalog,
+            pending_obligations_established: false,
+            local_acquisition: match facts.acquisition {
+                0 => LocalAcquisitionState::NotAttempted,
+                1 => LocalAcquisitionState::Authenticated,
+                2 => LocalAcquisitionState::Unavailable,
+                _ => LocalAcquisitionState::Refused,
+            },
+            retry_eligible: facts.acquisition == 2 && !facts.paused,
+            recovery: self.recovery.clone(),
+        })
+    }
+    /// Deliberate native personal view through the shared S02 field allowlist.
+    pub fn personal_records(&self) -> Result<PersonalRecordsView> {
+        self.life.check()?;
+        let snapshot = self.custody.material().personal()?;
+        self.life
+            .publish(|| crate::native_session::restored_personal_view(&snapshot))
+    }
+    pub fn set_paused(
+        &mut self,
+        operation: Id,
+        current: Credential<'_>,
+        paused: bool,
+    ) -> Result<()> {
+        self.life.check()?;
+        if paused {
+            // Stop new job effects before the local mutation can become
+            // uncertain. Retained original decisions remain in owning records.
+            let catalogs = self.life.shared.lock().map_err(guarded)?.catalogs.clone();
+            for catalog in catalogs {
+                catalog.notify(LifecycleEvent::ManualLock)?;
+            }
+        }
+        let exposed = self.custody.facts()?.exposure_declared;
+        self.custody
+            .set_policy(operation, current, paused, exposed, &|| self.life.check())?;
+        self.life.check()
+    }
+    /// Persistent user declaration, never an authenticated no-exposure claim.
+    pub fn declare_possible_exposure(
+        &mut self,
+        operation: Id,
+        current: Credential<'_>,
+    ) -> Result<()> {
+        self.life.check()?;
+        let paused = self.custody.facts()?.paused;
+        self.custody
+            .set_policy(operation, current, paused, true, &|| self.life.check())?;
+        self.life.check()
+    }
+}
+impl Drop for StagedRestore {
+    fn drop(&mut self) {
+        let catalogs = self
+            .life
+            .shared
+            .lock()
+            .ok()
+            .map(|mut life| {
+                life.revoked = true;
+                life.catalogs.clone()
+            })
+            .unwrap_or_default();
+        for catalog in catalogs {
+            let _ = catalog.notify(LifecycleEvent::ManualLock);
+        }
+    }
+}
+
+impl Drop for RestoreOpening {
+    fn drop(&mut self) {
+        if !self.completed {
+            if let Ok(mut life) = self.life.shared.lock() {
+                life.revoked = true;
+            }
+        }
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LocalAcquisitionState {
+    NotAttempted,
+    Authenticated,
+    Unavailable,
+    Refused,
+}
+impl StagedRestore {
+    /// One caller-driven read of the unchanged authorized original. The attempt
+    /// result is separate from retained authenticated custody and coverage.
+    pub fn recheck_saved(
+        &mut self,
+        operation: Id,
+        current: Credential<'_>,
+        path: &Path,
+        expected: &RestoreExpectations,
+        material: MethodMaterial,
+        checker: &OfflineChecker,
+        helpers: &cec_disclosure::account_view::PinnedHelpers,
+    ) -> Result<()> {
+        self.life.check()?;
+        require(!self.custody.facts()?.paused)?;
+        let source = self.custody.source_binding()?;
+        require(
+            source.package_id == expected.plan.package_id()
+                && source.ciphertext_digest == expected.ciphertext_digest
+                && source.ciphertext_len == expected.ciphertext_len
+                && self.custody.material().summary() == &expected.approval,
+        )?;
+        require(self.custody.matches_intended(&expected.intended)?)?;
+        let missing = matches!(std::fs::symlink_metadata(path),Err(e) if e.kind()==std::io::ErrorKind::NotFound);
+        let result = (|| {
+            self.life.check()?;
+            if missing {
+                return Err(WalletError::Io);
+            }
+            let opened = portable::import_file_with_imports(
+                path,
+                &expected.plan,
+                material,
+                &expected.intended,
+                &expected.approval,
+                checker,
+                helpers,
+            )?;
+            let saved = opened.saved_file_verification()?;
+            require(
+                saved.body_version() == 3
+                    && saved.ciphertext_digest() == expected.ciphertext_digest
+                    && saved.ciphertext_len() == expected.ciphertext_len,
+            )?;
+            self.life.check()
+        })();
+        let status = match &result {
+            Ok(()) => 1,
+            Err(_) if missing => 2,
+            Err(_) => 3,
+        };
+        self.custody
+            .set_acquisition(operation, current, status, &|| self.life.check())?;
+        result
+    }
+}
+impl RestoreOpening {
+    /// Reconcile only an exact previously admitted local policy mutation.
+    pub fn resume_policy_password(
+        self,
+        slot: [u8; 16],
+        password: &[u8],
+        mutation: Id,
+        expected_generation: u64,
+        paused: bool,
+        exposure_declared: bool,
+        acquisition: LocalAcquisitionState,
+        checker: &OfflineChecker,
+        helpers: &cec_disclosure::account_view::PinnedHelpers,
+    ) -> Result<StagedRestore> {
+        self.check()?;
+        InactiveMasterRecovery::resume_policy(
+            &self.directory,
+            self.id,
+            self.operation,
+            mutation,
+            expected_generation,
+            Credential::Password { slot, password },
+            paused,
+            exposure_declared,
+            match acquisition {
+                LocalAcquisitionState::NotAttempted => 0,
+                LocalAcquisitionState::Authenticated => 1,
+                LocalAcquisitionState::Unavailable => 2,
+                LocalAcquisitionState::Refused => 3,
+            },
+            &|| self.check(),
+        )?;
+        self.open_password(slot, password, checker, helpers)
+    }
+}
+/// Deliberately requested private captured metadata. No key, native path, full
+/// trust record, receipt or live allocator is included in this display type.
+#[derive(Clone, PartialEq, Eq, Serialize)]
+pub struct CapturedAccountView {
+    pub row: u32,
+    pub label: String,
+    pub archived: bool,
+    pub account_index: u32,
+}
+#[derive(Clone, PartialEq, Eq, Serialize)]
+pub struct CapturedCatalogView {
+    pub generation: u64,
+    pub accounts: Vec<CapturedAccountView>,
+    pub imported_spending: u32,
+    pub imported_viewing: u32,
+}
+redacted!(CapturedAccountView, CapturedCatalogView);
+impl StagedRestore {
+    pub fn captured_catalog(&self) -> Result<CapturedCatalogView> {
+        self.life.check()?;
+        let snapshot = self.custody.material().snapshot();
+        let generation = snapshot.identity().map_err(guarded)?.generation;
+        let accounts = snapshot
+            .accounts()
+            .iter()
+            .enumerate()
+            .map(|(i, a)| CapturedAccountView {
+                row: i as u32,
+                label: a.label.clone(),
+                archived: a.archived,
+                account_index: a.path.account_index,
+            })
+            .collect();
+        let imported_spending = snapshot
+            .imports()
+            .iter()
+            .filter(|i| i.command.metadata.origin == cec_wallet_catalog::ImportedOrigin::Spending)
+            .count() as u32;
+        let imported_viewing = snapshot.imports().len() as u32 - imported_spending;
+        self.life.publish(|| CapturedCatalogView {
+            generation,
+            accounts,
+            imported_spending,
+            imported_viewing,
+        })
+    }
+    /// Retain this native original mutation parent before a policy update; a
+    /// lost reply can only reconcile the same mutation and desired flags.
+    pub fn policy_generation(&self) -> Result<u64> {
+        self.life.publish(|| self.custody.generation())
+    }
+}
+
+/// Use the genuine owning fixture with the same lifecycle callback supplied by
+/// production select. Lock after the admitted Vault selection, before output.
+#[cfg(test)]
+pub(crate) fn exercise_durable_lock(
+    imported: &portable::InactiveImport,
+    saved: &Path,
+    intended: &IntendedCapture,
+    checker: &OfflineChecker,
+    helpers: &cec_disclosure::account_view::PinnedHelpers,
+    parent: &Path,
+) {
+    let target = parent.join("inactive-durable-lock");
+    let opening = RestoreOpening::begin(&target, [91; 32], [92; 32]).unwrap();
+    let life = opening.lifecycle_handle();
+    let checks = std::cell::Cell::new(0);
+    let material =
+        package::inactive_v3::InactiveV3Material::from_saved(imported, saved, intended).unwrap();
+    let source = SourceBinding {
+        package_id: material.package_id().unwrap(),
+        ciphertext_digest: material.ciphertext_digest().unwrap(),
+        ciphertext_len: material.ciphertext_len().unwrap(),
+    };
+    let result = InactiveMasterRecovery::stage(
+        &target,
+        [91; 32],
+        [92; 32],
+        source,
+        material,
+        intended,
+        Protection::Password {
+            slot: [93; 16],
+            password: b"durable lock destination",
+        },
+        &|| {
+            checks.set(checks.get() + 1);
+            if checks.get() == 4 {
+                life.notify(LifecycleEvent::ManualLock)?;
+            }
+            opening.check()
+        },
+    );
+    assert!(result.is_err());
+    assert_eq!(checks.get(), 4);
+    assert!(opening.check().is_err());
+    let current = target.join("vault-v1/CURRENT");
+    let original = std::fs::read(&current).unwrap();
+    drop(opening);
+    let recovered = RestoreOpening::begin(&target, [91; 32], [92; 32])
+        .unwrap()
+        .open_password([93; 16], b"durable lock destination", checker, helpers)
+        .unwrap();
+    assert!(recovered.progress().unwrap().activation_pending);
+    assert!(recovered.progress().unwrap().captured_metadata_readable);
+    assert!(std::fs::read(current).unwrap() == original);
+    // Both an unavailable original opening and its bounded continuation remain
+    // connected to the restore lifecycle. Lock denies late capability output.
+    let first = crate::native_catalog::NativeCatalog::begin_opening();
+    let second = crate::native_catalog::NativeCatalog::begin_opening();
+    recovered
+        .bind_catalog_lifecycle(&first.lifecycle_handle())
+        .unwrap();
+    recovered
+        .bind_catalog_lifecycle(&second.lifecycle_handle())
+        .unwrap();
+    let life = recovered.lifecycle_handle();
+    life.notify(LifecycleEvent::ManualLock).unwrap();
+    assert!(first.check_pending().is_err());
+    assert!(second.check_pending().is_err());
+    assert!(recovered.publish_promotion(|| ()).is_err());
+}

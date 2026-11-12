@@ -1220,7 +1220,10 @@ mod tests {
 fn staged_route_count_allowed(root: &Path, count: usize) -> bool {
     if l::is_wallet_s01b_root(root)
         || l::is_wallet_s08_root(root)
-        || (l::is_wallet_s09_root(root) || l::is_wallet_s10_root(root))
+        || ((l::is_wallet_s09_root(root)
+            || l::is_wallet_s05b_root(root)
+            || l::is_wallet_w06_s06_root(root))
+            || l::is_wallet_s10_root(root))
     {
         // Stage-1 initialization retains its original self delivery route.
         count == 1
@@ -1244,7 +1247,10 @@ pub(super) fn initialize_staged(
     l::need(staged_route_count_allowed(&root, peers.len()))?;
     if l::is_wallet_s01b_root(&root)
         || l::is_wallet_s08_root(&root)
-        || (l::is_wallet_s09_root(&root) || l::is_wallet_s10_root(&root))
+        || ((l::is_wallet_s09_root(&root)
+            || l::is_wallet_s05b_root(&root)
+            || l::is_wallet_w06_s06_root(&root))
+            || l::is_wallet_s10_root(&root))
     {
         super::wallet_s01b::admission(&root)?;
         let own = driver.own_receive.as_ref().ok_or(Error::Denied)?;

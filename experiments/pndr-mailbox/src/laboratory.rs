@@ -88,6 +88,15 @@ pub fn is_wallet_s01b_root(path: &Path) -> bool {
 pub fn is_wallet_s09_root(path: &Path) -> bool {
     path.as_os_str() == Path::new(crate::pndr_s28_grant::WALLET_W04_W05_S09_ROOT).as_os_str()
 }
+pub fn is_wallet_w06_s06_root(path: &Path) -> bool {
+    path == Path::new(crate::pndr_s28_grant::WALLET_W06_W10_S06_ROOT)
+        || crate::pndr_s28_grant::WALLET_W06_W10_S06_R2_ROOTS
+            .iter()
+            .any(|r| path == Path::new(r))
+}
+pub fn is_wallet_s05b_root(path: &Path) -> bool {
+    path.as_os_str() == Path::new(crate::pndr_s28_grant::WALLET_W06_W10_S05B_ROOT).as_os_str()
+}
 pub fn is_wallet_s10_root(path: &Path) -> bool {
     path.as_os_str() == Path::new(crate::pndr_s28_grant::WALLET_W04_W05_S10_ROOT).as_os_str()
 }
@@ -136,11 +145,19 @@ fn wallet_local_root(path: &Path) -> Option<&'static Path> {
         crate::pndr_s28_grant::WALLET_W04_W05_S08_ROOT,
         crate::pndr_s28_grant::WALLET_W04_W05_S09_ROOT,
         crate::pndr_s28_grant::WALLET_W04_W05_S10_ROOT,
+        crate::pndr_s28_grant::WALLET_W06_W10_S05B_ROOT,
+        crate::pndr_s28_grant::WALLET_W06_W10_S06_ROOT,
+        crate::pndr_s28_grant::WALLET_W06_W10_S06_R2_ROOTS[0],
+        crate::pndr_s28_grant::WALLET_W06_W10_S06_R2_ROOTS[1],
     ] {
         let root = Path::new(base);
         let local_scope = if is_wallet_s01b_root(root) {
             ["retained/v/account", "restored/p", "protected-worker"]
-        } else if is_wallet_s09_root(root) || is_wallet_s10_root(root) {
+        } else if is_wallet_s09_root(root)
+            || is_wallet_s10_root(root)
+            || is_wallet_s05b_root(root)
+            || is_wallet_w06_s06_root(root)
+        {
             ["a/vault/account", "c/recovered", "protected-worker"]
         } else {
             ["a/account", "b/shared", "a/shared"]
@@ -164,7 +181,10 @@ fn wallet_local_root(path: &Path) -> Option<&'static Path> {
             ]
             .into_iter()
             .any(|name| path.as_os_str() == root.join(name).as_os_str())
-            || ((is_wallet_s09_root(root) || is_wallet_s10_root(root))
+            || ((is_wallet_s09_root(root)
+                || is_wallet_s10_root(root)
+                || is_wallet_s05b_root(root)
+                || is_wallet_w06_s06_root(root))
                 && path.as_os_str() == root.join("catalog-provider-enrollment").as_os_str())
             || is_wallet_s01b_provider_file(path, root)
         {
@@ -228,6 +248,8 @@ pub fn is_current_same_pair_recovery_root(path: &Path) -> bool {
         || is_wallet_s01b_root(path)
         || is_wallet_s09_root(path)
         || is_wallet_s10_root(path)
+        || is_wallet_s05b_root(path)
+        || is_wallet_w06_s06_root(path)
 }
 
 pub fn is_dpos_p6_root(path: &Path) -> bool {
@@ -265,6 +287,8 @@ pub fn uses_dpos_local_capacity(path: &Path) -> bool {
         || is_wallet_s01b_root(path)
         || is_wallet_s09_root(path)
         || is_wallet_s10_root(path)
+        || is_wallet_s05b_root(path)
+        || is_wallet_w06_s06_root(path)
         || is_wallet_s08_root(path)
         || is_swaps_local_root(path)
         || is_dpos_i5_root(path)
@@ -552,6 +576,10 @@ fn is_wallet_s01b_channel(path: &Path) -> bool {
         crate::pndr_s28_grant::WALLET_W04_W05_S08_ROOT,
         crate::pndr_s28_grant::WALLET_W04_W05_S09_ROOT,
         crate::pndr_s28_grant::WALLET_W04_W05_S10_ROOT,
+        crate::pndr_s28_grant::WALLET_W06_W10_S05B_ROOT,
+        crate::pndr_s28_grant::WALLET_W06_W10_S06_ROOT,
+        crate::pndr_s28_grant::WALLET_W06_W10_S06_R2_ROOTS[0],
+        crate::pndr_s28_grant::WALLET_W06_W10_S06_R2_ROOTS[1],
     ]
     .into_iter()
     .map(Path::new)

@@ -191,6 +191,7 @@ impl Run {
         .clone();
         let c = self.genesis.ledger().context();
         let intended = IntendedCapture {
+            personal: None,
             current: None,
             catalog: ck(catalog.identity(), "W03_S08_Q_CATALOG_IDENTITY")?,
             accounts: vec![AccountExpectation {

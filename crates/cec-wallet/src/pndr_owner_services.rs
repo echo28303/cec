@@ -458,6 +458,9 @@ fn bootstrap_binding_matches(
 fn is_recovered_master(restored: &Path) -> bool {
     restored == Path::new(cec_core::pndr_wallet_s09_binding::RESTORED_OWNER_ROOT)
         || restored == Path::new(cec_core::pndr_wallet_s10_binding::RESTORED_OWNER_ROOT)
+        || restored == Path::new(cec_core::pndr_wallet_s05b_binding::RESTORED_OWNER_ROOT)
+        || restored == Path::new(cec_core::pndr_wallet_w06_s06_binding::RESTORED_OWNER_ROOT)
+        || cec_core::pndr_wallet_w06_s06_r2_binding::for_destination(restored).is_some()
 }
 
 fn restored_service_inputs(restored: &Path) -> PathBuf {
@@ -522,13 +525,9 @@ fn original_discovery_endpoint(restored: &Path) -> Result<Option<PathBuf>> {
     }
     let profile = crate::pndr_owner_restore::RecoveryProfile::from_destination(restored)?;
     Ok((profile.is_wallet_w03_s07()
-        || matches!(
-            profile,
-            crate::pndr_owner_restore::RecoveryProfile::WalletW04W05S01b
-                | crate::pndr_owner_restore::RecoveryProfile::WalletW04W05S09
-                | crate::pndr_owner_restore::RecoveryProfile::WalletW04W05S10
-        ))
-    .then(|| profile.run_root().join(profile.coordinator_role())))
+        || is_recovered_master(restored)
+        || profile == crate::pndr_owner_restore::RecoveryProfile::WalletW04W05S01b)
+        .then(|| profile.run_root().join(profile.coordinator_role())))
 }
 
 /// Route only identical imported scope bytes through the original worker's
@@ -1411,6 +1410,26 @@ mod protection_snapshot_tests {
     }
 }
 
+/// Select owning finalization records before effects. Restricted review uses an
+/// exact native lookup and never visits a sibling's financial finalizer.
+pub(crate) fn history_reconciliation_operations(
+    store: &mut crate::wallet_store::WalletStore,
+    original: Option<Id>,
+    after: Option<[u8; 16]>,
+) -> Result<Vec<crate::wallet_store::pndr_workflow_store::WorkflowOperation>> {
+    if let Some(original) = original {
+        if after.is_some() {
+            return Ok(Vec::new());
+        }
+        return Ok(vec![
+            store
+                .pndr_workflow_native_operation(original)?
+                .ok_or(WalletError::RecoveryGuarded)?,
+        ]);
+    }
+    store.pndr_workflow_operations(after, 32)
+}
+
 /// Authenticated discovery DATA, still requiring native financial validation.
 /// No public constructor or financial-status field is exposed.
 pub(crate) struct DiscoveredDeliveries {
@@ -1418,6 +1437,11 @@ pub(crate) struct DiscoveredDeliveries {
     recovered_key: Option<pndr_recovery::RecoveredDeliveryKey>,
 }
 impl DiscoveredDeliveries {
+    /// Intake for one reviewed original cannot import sibling candidates.
+    pub(crate) fn retain_original(mut self, transaction: Id) -> Self {
+        self.frames.retain(|(id, _)| *id == transaction);
+        self
+    }
     pub(crate) fn len(&self) -> usize {
         self.frames.len()
     }
@@ -1968,6 +1992,10 @@ impl PndrOwnerServices {
                                     | cec_core::pndr_wallet_s08_binding::SCHEMA
                                     | cec_core::pndr_wallet_s09_binding::SCHEMA
                                     | cec_core::pndr_wallet_s10_binding::SCHEMA
+                                    | cec_core::pndr_wallet_s05b_binding::SCHEMA
+                                    | cec_core::pndr_wallet_w06_s06_binding::SCHEMA
+                                    | cec_core::pndr_wallet_w06_s06_r2_binding::PRIMARY_SCHEMA
+                                    | cec_core::pndr_wallet_w06_s06_r2_binding::REPLACEMENT_SCHEMA
                             )
                         )
                     })
@@ -2743,6 +2771,9 @@ impl PndrOwnerServices {
         let expected_plan = if s08
             || cec_core::pndr_wallet_s09_binding::is_fixture_root(Path::new(run_root))
             || cec_core::pndr_wallet_s10_binding::is_fixture_root(Path::new(run_root))
+            || cec_core::pndr_wallet_s05b_binding::is_fixture_root(Path::new(run_root))
+            || cec_core::pndr_wallet_w06_s06_binding::is_fixture_root(Path::new(run_root))
+            || cec_core::pndr_wallet_w06_s06_r2_binding::is_fixture_root(Path::new(run_root))
             || cec_core::pndr_wallet_s01b_binding::is_fixture_root(Path::new(run_root))
         {
             Path::new(run_root).join("provider-setup-plan-p")
@@ -5277,7 +5308,7 @@ impl PndrOwnerServices {
         height: u64,
         deadline: Instant,
     ) -> Result<()> {
-        self.advance_history_input(wallet, view, height, deadline, true)
+        self.advance_history_input(wallet, view, height, deadline, true, None)
     }
 
     /// Use the independent native history endpoint authenticated by the live
@@ -5289,12 +5320,49 @@ impl PndrOwnerServices {
         view: &mut VerifiedIncremental,
         deadline: Instant,
     ) -> Result<()> {
+        self.refresh_shared_account_history_scoped(wallet, view, deadline, None)
+    }
+    /// Authenticated replay is shared DATA; original financial finalization is
+    /// restricted before any sibling owning record or lock can be advanced.
+    pub(crate) fn refresh_recovered_original_history(
+        &self,
+        wallet: &mut WalletV2,
+        view: &mut VerifiedIncremental,
+        deadline: Instant,
+        original: Id,
+    ) -> Result<()> {
+        let operation = wallet
+            .store
+            .pndr_workflow_native_operation(original)?
+            .ok_or(WalletError::RecoveryGuarded)?;
+        if !matches!(
+            operation.intent,
+            crate::wallet_store::pndr_workflow_store::WorkflowIntent::Payment(_)
+        ) {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        self.refresh_shared_account_history_scoped(wallet, view, deadline, Some(original))
+    }
+    fn refresh_shared_account_history_scoped(
+        &self,
+        wallet: &mut WalletV2,
+        view: &mut VerifiedIncremental,
+        deadline: Instant,
+        original: Option<Id>,
+    ) -> Result<()> {
         let descriptor = self.genesis.ledger().descriptor();
         let permit = descriptor
             .local_pndr_authorization()
             .ok_or(WalletError::Network)?;
         let manifest = permit.manifest();
-        if manifest["schema_version"] != cec_core::pndr_wallet_s08_binding::AUTHORIZATION_SCHEMA {
+        if manifest["schema_version"] != cec_core::pndr_wallet_s08_binding::AUTHORIZATION_SCHEMA
+            && manifest["schema_version"]
+                != cec_core::pndr_wallet_w06_s06_binding::AUTHORIZATION_SCHEMA
+            && manifest["schema_version"]
+                .as_str()
+                .and_then(cec_core::pndr_wallet_w06_s06_r2_binding::for_authorization)
+                .is_none()
+        {
             return Err(WalletError::Network);
         }
         if self.protected.is_none()
@@ -5324,7 +5392,11 @@ impl PndrOwnerServices {
             deadline,
         )
         .map_err(|_| WalletError::History)?;
-        if tip > view.height() {
+        if original.is_some() {
+            // Reconcile the selected original even when this verified prefix
+            // was already present at cold open and the native tip is unchanged.
+            self.advance_history_input(wallet, view, tip, deadline, false, original)?;
+        } else if tip > view.height() {
             self.advance_downloaded_history(wallet, view, tip, deadline)?;
         }
         Ok(())
@@ -5412,7 +5484,28 @@ impl PndrOwnerServices {
         height: u64,
         deadline: Instant,
     ) -> Result<()> {
-        self.advance_history_input(wallet, view, height, deadline, false)
+        self.advance_history_input(wallet, view, height, deadline, false, None)
+    }
+
+    pub(crate) fn advance_recovered_original_history(
+        &self,
+        wallet: &mut WalletV2,
+        view: &mut VerifiedIncremental,
+        height: u64,
+        deadline: Instant,
+        original: Id,
+    ) -> Result<()> {
+        let operation = wallet
+            .store
+            .pndr_workflow_native_operation(original)?
+            .ok_or(WalletError::RecoveryGuarded)?;
+        if !matches!(
+            operation.intent,
+            crate::wallet_store::pndr_workflow_store::WorkflowIntent::Payment(_)
+        ) {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        self.advance_history_input(wallet, view, height, deadline, true, Some(original))
     }
 
     fn advance_history_input(
@@ -5422,6 +5515,7 @@ impl PndrOwnerServices {
         height: u64,
         deadline: Instant,
         fetch_original: bool,
+        original: Option<Id>,
     ) -> Result<()> {
         if height < view.height() {
             return Err(WalletError::History);
@@ -5564,7 +5658,7 @@ impl PndrOwnerServices {
             // One bounded page may establish that the selected history needs
             // no sender work. A completed empty/terminal page is not a new
             // operation whose admission depends on leftover replay time.
-            let operations = wallet.store.pndr_workflow_operations(after, 32)?;
+            let operations = history_reconciliation_operations(&mut wallet.store, original, after)?;
             let complete = operations.len() < 32;
             for operation in operations {
                 after = Some(operation.command);
@@ -7616,13 +7710,33 @@ pub(crate) fn recovery_same_pair_restore_layout(
     {
         return Some(owner_root.to_path_buf());
     }
+    for profile in [
+        crate::pndr_owner_restore::RecoveryProfile::WalletW06W10S06,
+        crate::pndr_owner_restore::RecoveryProfile::WalletW06W10S06R2Primary,
+        crate::pndr_owner_restore::RecoveryProfile::WalletW06W10S06R2Replacement,
+    ] {
+        if let Some(restored) =
+            selected_recovery_layout(profile, original, endpoint, writer, owner_root)
+        {
+            return Some(restored);
+        }
+    }
     selected_recovery_layout(
-        crate::pndr_owner_restore::RecoveryProfile::WalletW04W05S10,
+        crate::pndr_owner_restore::RecoveryProfile::WalletW06W10S05b,
         original,
         endpoint,
         writer,
         owner_root,
     )
+    .or_else(|| {
+        selected_recovery_layout(
+            crate::pndr_owner_restore::RecoveryProfile::WalletW04W05S10,
+            original,
+            endpoint,
+            writer,
+            owner_root,
+        )
+    })
     .or_else(|| {
         selected_recovery_layout(
             crate::pndr_owner_restore::RecoveryProfile::WalletW04W05S09,
@@ -8673,6 +8787,110 @@ mod selected_service_custody_tests {
             assert!(
                 recovery_same_pair_restore_layout(&original, &endpoint, &writer, &owner).is_none()
             );
+        }
+    }
+
+    #[test]
+    fn s06_recovery_workspace_requires_exact_owning_attempt() {
+        use cec_core::pndr_wallet_w06_s06_r2_binding as r2;
+        let routes = [
+            (
+                cec_core::pndr_wallet_w06_s06_binding::RUN_ROOT,
+                cec_core::pndr_wallet_w06_s06_binding::RESTORED_OWNER_ROOT,
+            ),
+            (r2::PRIMARY.root, r2::PRIMARY.restored),
+            (r2::REPLACEMENT.root, r2::REPLACEMENT.restored),
+        ];
+        for (run, destination) in routes {
+            let restored = Path::new(destination);
+            let original = restored.join("owner/original");
+            let endpoint = Path::new(run).join("p");
+            let writer = restored.join("writer-context");
+            for owner in [restored.to_path_buf(), restored.join("owner")] {
+                assert_eq!(
+                    recovery_same_pair_restore_layout(&original, &endpoint, &writer, &owner),
+                    Some(restored.to_path_buf())
+                );
+            }
+            assert!(is_recovered_master(restored));
+            assert_eq!(
+                original_discovery_endpoint(restored).unwrap(),
+                Some(endpoint.clone())
+            );
+            assert_eq!(restored_service_inputs(restored), restored.join("owner"));
+            for owner in [restored.to_path_buf(), restored.join("owner")] {
+                assert_eq!(
+                    protected_restore_fence_path(&original, &endpoint, &writer, &owner),
+                    Some(restored.join("same-pair-fence"))
+                );
+            }
+            let bytes = b"same retained descriptor DATA";
+            for (private, public) in [
+                ("receive-discovery", "own-receive-original"),
+                ("change-discovery", "sender-original"),
+            ] {
+                let imported = restored.join("owner").join(private);
+                let descriptor = endpoint.join(public);
+                assert_eq!(
+                    w03_discovery_descriptor(
+                        restored,
+                        &endpoint,
+                        (&imported, bytes),
+                        (&descriptor, bytes)
+                    )
+                    .unwrap(),
+                    descriptor
+                );
+                assert!(
+                    w03_discovery_descriptor(
+                        restored,
+                        &endpoint,
+                        (&imported, bytes),
+                        (&descriptor, b"changed descriptor DATA")
+                    )
+                    .is_err()
+                );
+            }
+
+            for (o, e, w, owner) in [
+                (
+                    restored.join("original-inputs/original"),
+                    endpoint.clone(),
+                    writer.clone(),
+                    restored.to_path_buf(),
+                ),
+                (
+                    original.clone(),
+                    endpoint.join("child"),
+                    writer.clone(),
+                    restored.to_path_buf(),
+                ),
+                (
+                    original.clone(),
+                    endpoint.clone(),
+                    restored.join("owner/writer-context"),
+                    restored.to_path_buf(),
+                ),
+                (
+                    original.clone(),
+                    endpoint.clone(),
+                    writer.clone(),
+                    restored.join("child"),
+                ),
+            ] {
+                assert!(recovery_same_pair_restore_layout(&o, &e, &w, &owner).is_none());
+            }
+            for (other, _) in routes.into_iter().filter(|(other, _)| *other != run) {
+                assert!(
+                    recovery_same_pair_restore_layout(
+                        &original,
+                        &Path::new(other).join("p"),
+                        &writer,
+                        restored
+                    )
+                    .is_none()
+                );
+            }
         }
     }
 

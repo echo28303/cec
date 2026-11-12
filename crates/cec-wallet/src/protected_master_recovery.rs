@@ -274,6 +274,10 @@ struct Payload {
     adoption_draft: Vec<u8>,
     continuity: CatalogContinuity,
     owners: Vec<OwnerCustody>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    promotion: Option<inactive::PromotionOrigin>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    progress: Option<progress::ProgressRecord>,
 }
 impl Drop for Payload {
     fn drop(&mut self) {
@@ -288,6 +292,7 @@ pub(crate) struct ProtectedMasterRecovery {
     directory: PathBuf,
     id: Id,
     vault: vault::Vault,
+    parent_configuration: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
 }
 enum SavedProtection<'a> {
     Credential(Credential<'a>),
@@ -324,11 +329,15 @@ impl ProtectedMasterRecovery {
         .map_err(vault_error)
     }
     fn load(&self) -> Result<Payload> {
+        if let Some(parent) = &self.parent_configuration {
+            require(parent())?;
+        }
         require(local_custody::read_marker(&self.directory).map_err(refused)? == Some(self.id))?;
         self.vault.is_protected().map_err(vault_error)?;
         let data: Payload = serde_json::from_slice(self.vault.payload()).map_err(refused)?;
         require(
-            data.version == 1
+            (data.version == 1 && data.promotion.is_none()
+                || data.version == 2 && data.promotion.is_some())
                 && data.vault_id == self.id
                 && data.location == location(&self.directory)
                 && data.root_binding
@@ -340,6 +349,14 @@ impl ProtectedMasterRecovery {
                 && matches!(data.adoption_kind, authority::HANDOFF | authority::RECOVER)
                 && data.owners.len() <= recovery::MAX_ACCOUNTS,
         )?;
+        if let Some(origin) = &data.promotion {
+            origin.validate(&self.directory, self.id)?;
+            require(data.body_digest == origin.body && data.adoption_kind == authority::RECOVER)?;
+        }
+        if let Some(progress) = &data.progress {
+            require(data.promotion.is_some())?;
+            progress.validate()?;
+        }
         check_continuity(&data.continuity, data.root_binding, data.captured.scope)?;
         Self::check_adoption_draft(&data, &self.directory, self.id)?;
         Ok(data)
@@ -398,14 +415,70 @@ impl ProtectedMasterRecovery {
         kind: AdoptionKind,
         method: Protection<'_>,
     ) -> Result<Self> {
+        require(material.package().summary().personal.is_none())?;
+        Self::stage_adoption_inner(
+            directory, id, material, None, continuity, current, request, kind, method,
+        )
+    }
+    /// V3 promotion is admitted only by the authenticated inactive destination.
+    /// Its full body and personal snapshot remain separate protected records;
+    /// no v3 bytes or approved expectations are converted to a legacy package.
+    pub(crate) fn stage_v3_adoption(
+        directory: &Path,
+        id: Id,
+        material: &recovery::inactive_v3::PromotedV3Material,
+        origin: inactive::PromotionOrigin,
+        continuity: CatalogContinuity,
+        current: &authority::Current,
+        request: Id,
+        method: Protection<'_>,
+    ) -> Result<Self> {
+        origin.validate(directory, id)?;
+        require(material.master().package().summary().personal.is_some())?;
+        let mut custody = Self::stage_adoption_inner(
+            directory,
+            id,
+            material.master(),
+            Some(origin),
+            continuity,
+            current,
+            request,
+            AdoptionKind::Recovery,
+            method,
+        )?;
+        custody.parent_configuration = Some(material.parent_configuration());
+        custody.load()?;
+        Ok(custody)
+    }
+    fn stage_adoption_inner(
+        directory: &Path,
+        id: Id,
+        material: &ValidatedMasterMaterial,
+        promotion: Option<inactive::PromotionOrigin>,
+        continuity: CatalogContinuity,
+        current: &authority::Current,
+        request: Id,
+        kind: AdoptionKind,
+        method: Protection<'_>,
+    ) -> Result<Self> {
         require(id != [0; 32] && request != [0; 32])?;
         setup::private_directory(directory.parent().ok_or(WalletError::Permissions)?)?;
         let captured = material.package().summary().catalog.clone();
         let root_binding = material.lineage()?;
         let (root, catalog_key, body_digest) =
             material.with_original(|root, key, raw| Ok((*root, *key, hash(raw))))?;
+        if let Some(origin) = &promotion {
+            require(
+                body_digest == origin.body
+                    && material
+                        .package()
+                        .verified_personal_snapshot()?
+                        .commitment()
+                        == origin.personal,
+            )?;
+        }
         let mut data = Payload {
-            version: 1,
+            version: if promotion.is_some() { 2 } else { 1 },
             vault_id: id,
             location: location(directory),
             root,
@@ -419,6 +492,8 @@ impl ProtectedMasterRecovery {
             adoption_draft: Vec::new(),
             continuity,
             owners: Vec::new(),
+            promotion,
+            progress: None,
         };
         Self::check_lineage(&data, current)?;
         require(data.continuity.pending.is_none())?;
@@ -479,8 +554,10 @@ impl ProtectedMasterRecovery {
             directory: directory.into(),
             id,
             vault,
+            parent_configuration: None,
         };
         custody.retain_package(material)?;
+        custody.install_promoted_personal(material)?;
         Ok(custody)
     }
     pub(crate) fn adopt(
@@ -568,6 +645,7 @@ impl ProtectedMasterRecovery {
             directory: directory.into(),
             id,
             vault,
+            parent_configuration: None,
         };
         custody.retain_package(material)?;
         Ok(custody)
@@ -591,6 +669,7 @@ impl ProtectedMasterRecovery {
             trusted,
             current,
             SavedProtection::Credential(credential),
+            None,
         )
     }
     /// Continue the original hardware-only saved adoption using a fresh native
@@ -616,7 +695,32 @@ impl ProtectedMasterRecovery {
                 operation,
                 readback,
             },
+            None,
         )
+    }
+    pub(crate) fn resume_v3_stage_saved(
+        directory: &Path,
+        id: Id,
+        material: &recovery::inactive_v3::PromotedV3Material,
+        origin: &inactive::PromotionOrigin,
+        trusted: &CatalogContinuity,
+        current: &authority::Current,
+        credential: Credential<'_>,
+    ) -> Result<Self> {
+        origin.validate(directory, id)?;
+        require(material.master().package().summary().personal.is_some())?;
+        let mut custody = Self::resume_stage_saved_with(
+            directory,
+            id,
+            material.master(),
+            trusted,
+            current,
+            SavedProtection::Credential(credential),
+            Some(origin),
+        )?;
+        custody.parent_configuration = Some(material.parent_configuration());
+        custody.load()?;
+        Ok(custody)
     }
     fn resume_stage_saved_with(
         directory: &Path,
@@ -625,6 +729,7 @@ impl ProtectedMasterRecovery {
         trusted: &CatalogContinuity,
         current: &authority::Current,
         protection: SavedProtection<'_>,
+        promotion: Option<&inactive::PromotionOrigin>,
     ) -> Result<Self> {
         setup::private_directory(directory)?;
         require(local_custody::read_marker(directory).map_err(refused)? == Some(id))?;
@@ -632,7 +737,9 @@ impl ProtectedMasterRecovery {
             let data: Payload = serde_json::from_slice(bytes).map_err(|_| vault::Error::Invalid)?;
             let valid = || -> Result<()> {
                 require(
-                    data.version == 1
+                    (data.version == 1 && promotion.is_none()
+                        || data.version == 2 && promotion.is_some())
+                        && data.promotion.as_ref() == promotion
                         && data.vault_id == id
                         && data.location == location(directory)
                         && data.root_binding == material.lineage()?
@@ -681,12 +788,49 @@ impl ProtectedMasterRecovery {
             directory: directory.into(),
             id,
             vault,
+            parent_configuration: None,
         };
         custody.load()?;
         custody.retain_package(material)?;
+        custody.install_promoted_personal(material)?;
         Ok(custody)
     }
     pub(crate) fn open(directory: &Path, id: Id, current: Credential<'_>) -> Result<Self> {
+        setup::private_directory(directory)?;
+        require(local_custody::read_marker(directory).map_err(refused)? == Some(id))?;
+        let vault = vault::Vault::open(&directory.join(VAULT_DIRECTORY), id, unlock(&current))
+            .map_err(vault_error)?;
+        let mut custody = Self {
+            directory: directory.into(),
+            id,
+            vault,
+            parent_configuration: None,
+        };
+        let data = custody.load()?;
+        if let Some(origin) = &data.promotion {
+            custody.parent_configuration = Some(inactive::authenticate_promoted_parent(
+                origin,
+                &current,
+                &data.root,
+                &data.catalog_key,
+                data.root_binding,
+            )?);
+        }
+        custody.load()?;
+        custody.promoted_personal(&data)?;
+        Ok(custody)
+    }
+    /// Reuse the live inactive owner's freshly authenticated parent pin; do
+    /// not recursively acquire its already-held parent Vault lease.
+    pub(crate) fn open_v3_with_parent(
+        directory: &Path,
+        id: Id,
+        current: Credential<'_>,
+        material: &recovery::inactive_v3::PromotedV3Material,
+        origin: &inactive::PromotionOrigin,
+    ) -> Result<Self> {
+        require(material.parent_configuration()())?;
+        origin.validate(directory, id)?;
         setup::private_directory(directory)?;
         require(local_custody::read_marker(directory).map_err(refused)? == Some(id))?;
         let vault = vault::Vault::open(&directory.join(VAULT_DIRECTORY), id, unlock(&current))
@@ -695,9 +839,76 @@ impl ProtectedMasterRecovery {
             directory: directory.into(),
             id,
             vault,
+            parent_configuration: Some(material.parent_configuration()),
         };
-        custody.load()?;
+        let data = custody.load()?;
+        require(
+            data.promotion.as_ref() == Some(origin)
+                && data.root_binding == material.master().lineage()?,
+        )?;
+        material.master().with_original(|root, key, raw| {
+            require(root == &data.root && key == &data.catalog_key && hash(raw) == data.body_digest)
+        })?;
+        custody.promoted_personal(&data)?;
         Ok(custody)
+    }
+    fn install_promoted_personal(&self, material: &ValidatedMasterMaterial) -> Result<()> {
+        let data = self.load()?;
+        let Some(origin) = &data.promotion else {
+            return require(material.package().summary().personal.is_none());
+        };
+        let snapshot = material.package().verified_personal_snapshot()?;
+        require(snapshot.commitment() == origin.personal)?;
+        let raw = Zeroizing::new(snapshot.canonical_bytes()?);
+        let path = self.directory.join("promoted-personal-v1");
+        let key = self.records(&data)?;
+        if !files::exists(&path)? {
+            let encrypted = key
+                .seal(
+                    &path,
+                    RecordPurpose::PersonalRecords,
+                    &raw,
+                    crate::personal_records::MAX_SNAPSHOT_BYTES,
+                )
+                .map_err(refused)?;
+            files::publish_new(&path, &encrypted)?;
+        }
+        let installed = self
+            .promoted_personal(&data)?
+            .ok_or(WalletError::RecoveryGuarded)?;
+        require(installed == snapshot)?;
+        let encrypted = files::read(
+            &path,
+            crate::personal_records::MAX_SNAPSHOT_BYTES + crate::protected_records::OVERHEAD,
+        )?;
+        files::resync(&path, &encrypted)
+    }
+    fn promoted_personal(
+        &self,
+        data: &Payload,
+    ) -> Result<Option<crate::personal_records::PersonalSnapshot>> {
+        let Some(origin) = &data.promotion else {
+            return Ok(None);
+        };
+        origin.validate(&self.directory, self.id)?;
+        let path = self.directory.join("promoted-personal-v1");
+        let encrypted = files::read(
+            &path,
+            crate::personal_records::MAX_SNAPSHOT_BYTES + crate::protected_records::OVERHEAD,
+        )?;
+        let raw = self
+            .records(data)?
+            .open(
+                &path,
+                RecordPurpose::PersonalRecords,
+                &encrypted,
+                crate::personal_records::MAX_SNAPSHOT_BYTES,
+            )
+            .map_err(refused)?;
+        let snapshot =
+            crate::personal_records::PersonalSnapshot::decode(&raw, data.captured.scope)?;
+        require(snapshot.commitment() == origin.personal)?;
+        Ok(Some(snapshot))
     }
     fn retain_package(&self, material: &ValidatedMasterMaterial) -> Result<()> {
         let data = self.load()?;
@@ -745,6 +956,7 @@ impl ProtectedMasterRecovery {
     /// staged destination custody has no Catalog and grants no allocator use.
     pub(crate) fn finish_adoption(&self, current: &authority::Current) -> Result<()> {
         let data = self.load()?;
+        self.promoted_personal(&data)?;
         Self::admit(&data, current)?;
         let change = current
             .decision()
@@ -823,6 +1035,7 @@ impl ProtectedMasterRecovery {
     /// required before any caller can use these bytes for remote dispatch.
     pub(crate) fn catalog_adoption_draft(&self) -> Result<Vec<u8>> {
         let data = self.load()?;
+        self.promoted_personal(&data)?;
         Self::check_adoption_draft(&data, &self.directory, self.id)?;
         let path = self.directory.join("captured-master");
         let saved = files::read(
@@ -932,8 +1145,13 @@ impl ProtectedMasterRecovery {
             .map_err(vault_error)
     }
     pub(crate) fn configuration_check(&self) -> Result<Arc<dyn Fn() -> bool + Send + Sync>> {
-        self.load()?;
-        self.vault.configuration_check().map_err(vault_error)
+        let data = self.load()?;
+        require(data.promotion.is_none() || self.parent_configuration.is_some())?;
+        let local = self.vault.configuration_check().map_err(vault_error)?;
+        let parent = self.parent_configuration.clone();
+        Ok(Arc::new(move || {
+            local() && parent.as_ref().is_none_or(|check| check())
+        }))
     }
     pub(crate) fn configuration_generation(&self) -> u64 {
         self.vault.generation()
@@ -1000,7 +1218,10 @@ impl ProtectedMasterRecovery {
                 && row.dependencies == expected.account.dependencies
                 && !row.archived,
         )?;
-        package.select_portable_account(path, expected)
+        match self.promoted_personal(&data)? {
+            Some(personal) => package.select_promoted_v3_account(path, expected, &personal),
+            None => package.select_portable_account(path, expected),
+        }
     }
     pub(crate) fn check_owner_custody(
         &self,
@@ -1061,6 +1282,7 @@ impl ProtectedMasterRecovery {
         current: &authority::Current,
     ) -> Result<()> {
         let data = self.load()?;
+        self.promoted_personal(&data)?;
         let catalog = self.catalog(current)?;
         require(
             selected.allocation().command.scope == data.captured.scope
@@ -1204,3 +1426,7 @@ fn prepare_prefix(directory: &Path, id: Id) -> Result<()> {
     }
     Ok(())
 }
+
+pub(crate) mod inactive;
+
+pub(crate) mod progress;

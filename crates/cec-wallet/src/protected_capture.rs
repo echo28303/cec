@@ -13,6 +13,10 @@ use crate::{
 use cec_wallet_catalog::Account;
 use std::os::unix::ffi::OsStrExt;
 
+#[path = "protected_backup_source.rs"]
+mod backup_source;
+pub(crate) use backup_source::{BackupSourceCut, BackupSourceWatch};
+
 struct SourceRequest {
     binding: AccountBinding,
     archive: ArchiveWorkerPin,
@@ -21,6 +25,35 @@ struct SourceRequest {
 // This parser is ONLY for the original request already authenticated by the
 // location-bound vault. It establishes historical capture identity, never an
 // active ApplicationGenesis, current proof artifact or ledger freshness claim.
+pub(super) fn retained_inventory_context(
+    data: &Payload,
+    directory: &Path,
+) -> Result<Option<([[u8; 32]; 4], Id)>> {
+    let Some(material) = &data.material else {
+        return Ok(None);
+    };
+    if material.phase != FinancialPhase::Initialized {
+        return Ok(None);
+    }
+    const TAG: &[u8] = b"CEC-PNDR-PROTECTED-INITIALIZATION\x01";
+    let id: [u8; 16] = material
+        .request
+        .get(TAG.len()..TAG.len() + 16)
+        .ok_or(WalletError::RecoveryGuarded)?
+        .try_into()
+        .map_err(|_| WalletError::RecoveryGuarded)?;
+    let request = setup::CreateWallet {
+        command_id: id,
+        directory: directory.join("account"),
+        transport: TransportMode::Off,
+    };
+    let source = source_request(data, &request)?;
+    let c = source.binding.context;
+    Ok(Some((
+        [c.network, c.configuration, c.profile, c.genesis],
+        material.association,
+    )))
+}
 fn source_request(data: &Payload, request: &setup::CreateWallet) -> Result<SourceRequest> {
     let material = data.material.as_ref().ok_or(WalletError::RecoveryGuarded)?;
     source_material_request(material, request)
@@ -225,6 +258,7 @@ pub(crate) struct ProtectedCapture<'a> {
     intended: IntendedCapture,
     accounts: Vec<Account>,
     capture: RecoveryCapture,
+    personal_binding: Id,
 }
 
 impl ProtectedSetup {
@@ -271,24 +305,47 @@ impl ProtectedSetup {
             data.catalog_expected.as_ref(),
         )
         .map_err(catalog_error)?;
+        // The own-only route has no imported-material validators. An imported
+        // Catalog must use composed capture rather than omit its factors.
+        if !catalog.imports().map_err(catalog_error)?.is_empty() {
+            return Err(WalletError::RecoveryGuarded);
+        }
         let catalog_binding = catalog.capture_source_binding().map_err(catalog_error)?;
         let (original, account, factor) = capture_original(self, &data, &catalog, request)?;
         let accounts = catalog.accounts().map_err(catalog_error)?.to_vec();
+        let personal = self.personal_snapshot()?;
+        let personal_binding = personal.commitment();
+        let identity = catalog.identity().map_err(catalog_error)?;
         let intended = IntendedCapture {
-            current: None,
+            personal: Some(recovery::PersonalCaptureSummary::capture(
+                identity.scope,
+                &personal,
+            )),
+            current: Some(recovery::CurrentInventoryExpectation {
+                root_binding: recovery::root_capture_binding(
+                    &data.root,
+                    &data.catalog_key,
+                    &identity,
+                ),
+                imports: vec![],
+            }),
             catalog: catalog.identity().map_err(catalog_error)?,
             accounts: vec![account],
         };
         // All Catalog rows enter the encrypted checkpoint. The shared validator
         // enumerates known uncovered rows instead of claiming one kit covers all.
         let checkpoint = Zeroizing::new(catalog.capture_checkpoint_bytes().map_err(catalog_error)?);
-        let raw = recovery::wire::encode_portable(&recovery::wire::Payload {
-            root: Zeroizing::new(data.root),
-            key: Zeroizing::new(data.catalog_key),
-            checkpoint,
-            catalog: intended.catalog.clone(),
-            recipient: context,
-            factors: vec![factor],
+        let raw = recovery::wire::encode_current(&recovery::wire::CurrentPayload {
+            personal,
+            imports: vec![],
+            derived: recovery::wire::Payload {
+                root: Zeroizing::new(data.root),
+                key: Zeroizing::new(data.catalog_key),
+                checkpoint,
+                catalog: intended.catalog.clone(),
+                recipient: context,
+                factors: vec![factor],
+            },
         })?;
         let capture = recovery::validate_portable(raw, &intended, checker)?.into_capture();
         let mut hash = Sha256::new();
@@ -308,6 +365,7 @@ impl ProtectedSetup {
         // otherwise self-consistent Catalog. Only this opaque digest leaves.
         hash.update(data.root);
         hash.update(data.catalog_key);
+        hash.update(personal_binding);
         let guard = ProtectedCapture {
             custody: self,
             catalog,
@@ -320,6 +378,7 @@ impl ProtectedSetup {
             intended,
             accounts,
             capture,
+            personal_binding,
         };
         guard.recheck()?;
         Ok(guard)
@@ -330,6 +389,7 @@ impl ProtectedCapture<'_> {
     pub(crate) fn recheck(&self) -> Result<()> {
         if !(self.configuration)()
             || self.custody.generation() != self.generation
+            || self.custody.personal_snapshot()?.commitment() != self.personal_binding
             || vault_identity(self.custody)? != self.vault_identity
             || self.catalog.identity().map_err(catalog_error)? != self.intended.catalog
             || self
@@ -479,8 +539,27 @@ pub(crate) struct ProtectedComposedCapture<'a> {
     accounts: Vec<Account>,
     capture: RecoveryCapture,
     records: SelectedRecordKey,
+    personal_binding: Id,
 }
 impl ProtectedSetup {
+    /// Select the same existing source continuation custody as composed capture.
+    /// Import enrollment keeps its original key; a Derived-only source uses its
+    /// authenticated original owner key without creating import custody.
+    pub(crate) fn composed_source_records(
+        &self,
+        current: Credential<'_>,
+        own_original: Option<&setup::CreateWallet>,
+    ) -> Result<SelectedRecordKey> {
+        let data = self.load()?;
+        if data.imports.is_some() {
+            self.vault
+                .authenticate_current(current.unlock())
+                .map_err(vault_error)?;
+            self.portable_import_record_key()
+        } else {
+            self.portable_source_records(current, own_original.ok_or(WalletError::RecoveryGuarded)?)
+        }
+    }
     pub(crate) fn capture_composed_recovery(
         &self,
         current: Credential<'_>,
@@ -534,13 +613,27 @@ impl ProtectedSetup {
         } else {
             (None, Vec::new(), Vec::new())
         };
-        let records = self.portable_import_record_key()?;
+        let records = if data.imports.is_some() {
+            self.portable_import_record_key()?
+        } else {
+            original
+                .as_ref()
+                .ok_or(WalletError::RecoveryGuarded)?
+                .selected
+                .portable_record_key()?
+        };
         let mut imports = self.portable_import_materials(&catalog, checker, helpers)?;
         imports.sort_by_key(|i| i.receipt.command.metadata.identity.digest());
-        if imports.is_empty() {
+        if imports.is_empty() && factors.is_empty() {
             return Err(WalletError::RecoveryGuarded);
         }
+        let personal = self.personal_snapshot()?;
+        let personal_binding = personal.commitment();
         let intended = IntendedCapture {
+            personal: Some(recovery::PersonalCaptureSummary::capture(
+                identity.scope,
+                &personal,
+            )),
             catalog: identity.clone(),
             accounts: original_accounts,
             current: Some(recovery::CurrentInventoryExpectation {
@@ -559,6 +652,7 @@ impl ProtectedSetup {
             }),
         };
         let raw = recovery::wire::encode_current(&recovery::wire::CurrentPayload {
+            personal,
             derived: recovery::wire::Payload {
                 root: Zeroizing::new(data.root),
                 key: Zeroizing::new(data.catalog_key),
@@ -589,6 +683,7 @@ impl ProtectedSetup {
         h.update(vault_identity.1.to_be_bytes());
         h.update(catalog_binding);
         h.update(import_binding);
+        h.update(personal_binding);
         if let Some(original) = &original {
             h.update(original.binding);
         }
@@ -607,15 +702,23 @@ impl ProtectedSetup {
             accounts,
             capture,
             records,
+            personal_binding,
         };
         guard.recheck()?;
         Ok(guard)
     }
 }
 impl ProtectedComposedCapture<'_> {
+    pub(crate) fn matches_backup_cut(&self, cut: &BackupSourceCut) -> bool {
+        self.intended.catalog == cut.catalog
+            && self.import_binding == cut.imports
+            && self.intended.personal.as_ref() == Some(&cut.personal)
+    }
+
     pub(crate) fn recheck(&self) -> Result<()> {
         if !(self.configuration)()
             || self.custody.generation() != self.generation
+            || self.custody.personal_snapshot()?.commitment() != self.personal_binding
             || vault_identity(self.custody)? != self.vault_identity
             || self.catalog.identity().map_err(catalog_error)? != self.intended.catalog
             || self

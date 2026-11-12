@@ -37,6 +37,9 @@ impl Drop for ImportCustody {
     }
 }
 impl ImportCustody {
+    pub(super) fn pending_recovery_request(&self) -> Option<Id> {
+        self.pending.as_ref().map(|p| p.command.request_id)
+    }
     fn identity(&self) -> Result<x25519::Identity> {
         if self.recipient.is_empty() || self.recipient.len() > MAX_RECIPIENT {
             return Err(refused());
@@ -1458,6 +1461,42 @@ thread_local! {
     static FAIL_AFTER_MATERIAL_PUBLISH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+/// Root-free source observation only. These ciphertext fingerprints do not
+/// validate imported authority; owning capture still decodes every included factor.
+pub(super) fn portable_import_files_binding(directory: &Path, catalog: &Catalog) -> Result<Id> {
+    use std::os::unix::fs::MetadataExt;
+    let mut h = Sha256::new();
+    h.update(b"CEC-W04-W05-IMPORT-SOURCE-v1\0");
+    for receipt in catalog.imports().map_err(catalog_error)? {
+        let path = directory.join("imports").join(format!(
+            "material-{}",
+            hex::encode(receipt.command.metadata.material_id)
+        ));
+        h.update(receipt.command.metadata.material_id);
+        let before = match fs::symlink_metadata(&path) {
+            Ok(m) => m,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                h.update([0]);
+                continue;
+            }
+            Err(_) => return Err(refused()),
+        };
+        // Pin even corrupt ciphertext without accepting it. A symlink or
+        // unbounded input never becomes an approved source locator.
+        let bytes = files::read(&path, MAX_RECORD + OVERHEAD)?;
+        let after = fs::symlink_metadata(&path).map_err(|_| refused())?;
+        if (before.dev(), before.ino(), before.len()) != (after.dev(), after.ino(), after.len()) {
+            return Err(refused());
+        }
+        h.update([1]);
+        h.update(after.dev().to_be_bytes());
+        h.update(after.ino().to_be_bytes());
+        h.update(after.len().to_be_bytes());
+        h.update(Sha256::digest(bytes.as_slice()));
+    }
+    Ok(h.finalize().into())
+}
+
 impl ProtectedSetup {
     /// Separate continuation custody, never included in a portable body.
     pub(crate) fn portable_import_record_key(&self) -> Result<SelectedRecordKey> {
@@ -1467,39 +1506,11 @@ impl ProtectedSetup {
     /// Pin each authenticated material's original file identity and content for
     /// before/after capture checks under the existing vault/Catalog leases.
     pub(crate) fn portable_import_source_binding(&self, catalog: &Catalog) -> Result<Id> {
-        use std::os::unix::fs::MetadataExt;
         let data = self.load()?;
         if catalog.identity().map_err(catalog_error)?.scope != data.allocation.scope {
             return Err(refused());
         }
-        let mut h = Sha256::new();
-        h.update(b"CEC-W04-W05-IMPORT-SOURCE-v1\0");
-        for receipt in catalog.imports().map_err(catalog_error)? {
-            let path = self.material_path(&receipt.command.metadata);
-            h.update(receipt.command.metadata.material_id);
-            let before = match fs::symlink_metadata(&path) {
-                Ok(m) => m,
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                    h.update([0]);
-                    continue;
-                }
-                Err(_) => return Err(refused()),
-            };
-            // Pin even corrupt ciphertext without accepting it. A symlink or
-            // unbounded input never becomes an approved source locator.
-            let bytes = files::read(&path, MAX_RECORD + OVERHEAD)?;
-            let after = fs::symlink_metadata(&path).map_err(|_| refused())?;
-            if (before.dev(), before.ino(), before.len()) != (after.dev(), after.ino(), after.len())
-            {
-                return Err(refused());
-            }
-            h.update([1]);
-            h.update(after.dev().to_be_bytes());
-            h.update(after.ino().to_be_bytes());
-            h.update(after.len().to_be_bytes());
-            h.update(Sha256::digest(bytes.as_slice()));
-        }
-        Ok(h.finalize().into())
+        portable_import_files_binding(&self.directory, catalog)
     }
 
     #[cfg(test)]
@@ -1514,62 +1525,9 @@ impl ProtectedSetup {
         &mut self,
         current: Credential<'_>,
     ) -> Result<(Id, Receipt)> {
-        self.vault
-            .authenticate_current(current.unlock())
-            .map_err(vault_error)?;
-        let mut data = self.load()?;
-        let path = self.directory.join("catalog");
-        let mut catalog = match data.catalog_phase {
-            CatalogPhase::NeverCreated => {
-                match fs::symlink_metadata(&path) {
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => (),
-                    _ => return Err(refused()),
-                }
-                data.catalog_phase = CatalogPhase::Creating;
-                self.save(&data, &current, b"catalog-creating")?;
-                Catalog::create_new(
-                    &path,
-                    StorageKey::from_bytes(data.catalog_key),
-                    data.allocation.scope,
-                )
-                .map_err(catalog_error)?
-            }
-            CatalogPhase::Creating => match fs::symlink_metadata(&path) {
-                Err(error) if error.kind() == io::ErrorKind::NotFound => Catalog::create_new(
-                    &path,
-                    StorageKey::from_bytes(data.catalog_key),
-                    data.allocation.scope,
-                )
-                .map_err(catalog_error)?,
-                _ => Catalog::open(
-                    &path,
-                    StorageKey::from_bytes(data.catalog_key),
-                    data.allocation.scope,
-                    data.catalog_expected.as_ref(),
-                )
-                .map_err(catalog_error)?,
-            },
-            CatalogPhase::Selected => Catalog::open(
-                &path,
-                StorageKey::from_bytes(data.catalog_key),
-                data.allocation.scope,
-                data.catalog_expected.as_ref(),
-            )
-            .map_err(catalog_error)?,
-        };
-        if data.catalog_phase == CatalogPhase::Creating {
-            data.catalog_phase = CatalogPhase::Selected;
-            data.catalog_expected = Some(catalog.identity().map_err(catalog_error)?);
-            self.save(&data, &current, b"catalog-selected")?;
-        }
-        let receipt = catalog.execute(&data.allocation).map_err(catalog_error)?;
-        if data
-            .allocation_receipt
-            .as_ref()
-            .is_some_and(|old| old != &receipt)
-        {
-            return Err(refused());
-        }
+        let receipt = self.allocate_initial_catalog(current)?;
+        let data = self.load()?;
+        let catalog = self.continuity_catalog()?;
         let root = RootSecret::from_bytes(data.root);
         let account = AllocatedAccount::authenticate(
             &catalog,
@@ -1578,11 +1536,6 @@ impl ProtectedSetup {
             &receipt,
             receipt.path,
         )?;
-        if data.allocation_receipt.is_none() {
-            data.allocation_receipt = Some(receipt.clone());
-            data.catalog_expected = Some(catalog.identity().map_err(catalog_error)?);
-            self.save(&data, &current, b"allocated")?;
-        }
         Ok((account.owner()?, receipt))
     }
     #[cfg(test)]

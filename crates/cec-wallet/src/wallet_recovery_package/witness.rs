@@ -78,6 +78,7 @@ struct AccountRecord {
 }
 impl IntendedRecord {
     fn new(value: &IntendedCapture) -> Self {
+        assert!(value.current.is_none() && value.personal.is_none());
         Self {
             schema: 1,
             catalog: value.catalog.clone(),
@@ -107,6 +108,7 @@ impl IntendedRecord {
     fn intended(self) -> Result<IntendedCapture> {
         require(self.schema == 1 && self.accounts.len() == 2)?;
         Ok(IntendedCapture {
+            personal: None,
             current: None,
             catalog: self.catalog,
             accounts: self
@@ -169,6 +171,7 @@ struct SummaryRecord {
 }
 impl ApprovalRecord {
     fn new(p: &RecoveryPreview) -> Self {
+        assert!(p.current.is_none() && p.personal.is_none());
         Self {
             schema: 1,
             content_digest: p.content_digest,
@@ -200,6 +203,7 @@ impl ApprovalRecord {
     fn approval(self) -> Result<RecoveryPreview> {
         require(self.schema == 1 && self.accounts.len() == 2)?;
         Ok(RecoveryPreview {
+            personal: None,
             current: None,
             content_digest: self.content_digest,
             recipient_commitment: self.recipient_commitment,
@@ -788,6 +792,7 @@ fn retained_capture() -> Result<()> {
         });
     }
     let intended = IntendedCapture {
+        personal: None,
         current: None,
         catalog: before.clone(),
         accounts,

@@ -16,7 +16,13 @@ unchanged. Public Rust accessibility grants no new run, writer or production sco
 | --- | --- |
 | Selected spending | One terminal financial leaf, original owner and full native context, and the checked original kit and card. |
 | Selected viewing | The existing W03 delivery keys, signed READ/DISCOVER scopes and original public trust. |
-| FullWallet | The owning root and Catalog plus the authorized original and imported factors actually captured. |
+| FullWallet | The owning root and Catalog plus the authorized original/imported factors and exact personal-record snapshot actually captured. |
+
+Personal records belong to each private original wallet. Sharing Household does
+not share labels, contacts, annotations, notes, templates, presentation preferences
+or their master metadata key. The selected spending/viewing grammars carry no new
+personal snapshot. Metadata never supplies verified-destination status, writer
+authority or fresh payment approval; those remain owning live decisions.
 
 The selected spending transport is `CECW06SE` version 1, using an independent
 age X25519 recipient. The authority body has no master root, ancestor seed,

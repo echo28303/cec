@@ -40,6 +40,8 @@ pub(crate) struct IntendedRecord {
     accounts: Vec<AccountRecord>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     current: Option<CurrentInventoryExpectation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    personal: Option<PersonalCaptureSummary>,
 }
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -63,7 +65,8 @@ struct AccountRecord {
 impl IntendedRecord {
     pub(crate) fn new(value: &IntendedCapture) -> Self {
         Self {
-            schema: if value.current.is_some() { 2 } else { 1 },
+            schema: if value.personal.is_some() { 3 } else { 1 },
+            personal: value.personal.clone(),
             current: value.current.clone(),
             catalog: value.catalog.clone(),
             accounts: value
@@ -91,12 +94,20 @@ impl IntendedRecord {
     }
     pub(crate) fn intended(self) -> Result<IntendedCapture> {
         require(
-            ((self.schema == 1 && self.current.is_none() && !self.accounts.is_empty())
-                || (self.schema == 2 && valid_current_expectation(self.current.as_ref())))
+            ((self.schema == 1
+                && self.current.is_none()
+                && self.personal.is_none()
+                && !self.accounts.is_empty())
+                || (self.schema == 3
+                    && valid_current_expectation(self.current.as_ref())
+                    && valid_personal(self.personal.as_ref(), self.catalog.scope)
+                    && (!self.accounts.is_empty()
+                        || self.current.as_ref().is_some_and(|c| !c.imports.is_empty()))))
                 && self.accounts.len() <= MAX_ACCOUNTS,
         )?;
         Ok(IntendedCapture {
             current: self.current,
+            personal: self.personal,
             catalog: self.catalog,
             accounts: self
                 .accounts
@@ -139,6 +150,8 @@ pub(crate) struct ApprovalRecord {
     known_uncovered: Vec<PathRecord>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     current: Option<CurrentInventorySummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    personal: Option<PersonalCaptureSummary>,
 }
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -161,7 +174,8 @@ struct SummaryRecord {
 impl ApprovalRecord {
     pub(crate) fn new(p: &RecoveryPreview) -> Self {
         Self {
-            schema: if p.current.is_some() { 2 } else { 1 },
+            schema: if p.personal.is_some() { 3 } else { 1 },
+            personal: p.personal.clone(),
             current: p.current.clone(),
             content_digest: p.content_digest,
             recipient_commitment: p.recipient_commitment,
@@ -191,8 +205,14 @@ impl ApprovalRecord {
     }
     pub(crate) fn approval(self) -> Result<RecoveryPreview> {
         require(
-            ((self.schema == 1 && self.current.is_none() && !self.accounts.is_empty())
-                || (self.schema == 2
+            ((self.schema == 1
+                && self.current.is_none()
+                && self.personal.is_none()
+                && !self.accounts.is_empty())
+                || (self.schema == 3
+                    && valid_personal(self.personal.as_ref(), self.catalog.scope)
+                    && (!self.accounts.is_empty()
+                        || self.current.as_ref().is_some_and(|c| !c.imports.is_empty()))
                     && self.current.as_ref().is_some_and(|c| {
                         c.known_uncovered_imports.len() <= 4096
                             && valid_current_expectation(Some(&CurrentInventoryExpectation {
@@ -204,6 +224,7 @@ impl ApprovalRecord {
         )?;
         Ok(RecoveryPreview {
             current: self.current,
+            personal: self.personal,
             content_digest: self.content_digest,
             recipient_commitment: self.recipient_commitment,
             catalog: self.catalog,
@@ -250,11 +271,19 @@ fn hex_array<const N: usize>(s: &str) -> Result<[u8; N]> {
 fn valid_current_expectation(current: Option<&CurrentInventoryExpectation>) -> bool {
     current.is_some_and(|c| {
         c.root_binding != [0; 32]
-            && !c.imports.is_empty()
             && c.imports.len() <= MAX_IMPORTED_FACTORS
             && c.imports.windows(2).all(|w| {
                 w[0].receipt.command.metadata.identity.digest()
                     < w[1].receipt.command.metadata.identity.digest()
             })
+    })
+}
+
+fn valid_personal(
+    personal: Option<&PersonalCaptureSummary>,
+    scope: cec_wallet_catalog::Scope,
+) -> bool {
+    personal.is_some_and(|p| {
+        p.scope == scope && p.snapshot.version == 1 && p.snapshot.digest != [0; 32]
     })
 }

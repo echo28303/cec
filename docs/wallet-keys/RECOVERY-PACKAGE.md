@@ -134,17 +134,36 @@ original identity/context and exact factors. Included viewing is revalidated
 with the original view codec and pinned helpers, and supplies no financial
 recovery. A captured import never becomes a descendant of the backup root.
 
-The explicitly selected current body is `CECW05RB` version 2. It carries the
-same root/Catalog fields with bounded origin-specific factors, allowing zero
-own factors when it contains valid imported material. The schema-2 intended
-record binds the independently authenticated root and Catalog; the approval
-binds the exact body and coverage. An included import or a RootRef cannot
-authenticate the backup root. The S05 `CECW05RP` version-1 protector and method
-contexts remain unchanged. Current `portable::import_file_with_imports` validates
-v2 with independently selected original and view checkers. Historical
-`portable::import_file` remains the v1 path with its original positive-factor
-requirement. Neither path converts unsupported bytes or promotes a checkpoint.
+The explicitly selected current body is `CECW05RB` version 3. It carries the
+same root/Catalog fields with bounded origin-specific factors and a mandatory
+bounded personal-record snapshot, allowing zero own factors when it contains
+valid imported material. The schema-3 intended record binds the independently
+authenticated root, Catalog and exact personal snapshot; the approval binds the
+same body and coverage. An included import or a RootRef cannot authenticate the
+backup root. The S05 `CECW05RP` version-1 protector and method contexts remain
+unchanged. Current `portable::import_file_with_imports` validates v3 with
+independently selected original and view checkers. The distinct active v1 purpose
+retains its original positive-factor requirement and cannot acquire personal
+coverage. Version 2 refuses without conversion or promotion of a checkpoint.
 Native composed capture checks its 16-import bound before opening material.
+
+Personal records are included by default, even when the authenticated cut is
+empty. Capture, intended preview, exact approval, source recheck, saved bytes and
+owning validation bind the same scope/revision/counts/digest. All existing required
+financial recovery material and validators remain required. Native local record
+ciphertext is path-bound; the portable body carries canonical snapshot content
+under the existing package encryption, never local record keys, paths or slots.
+
+Actual saved-file opening returns an inactive authenticated snapshot. The native
+`preview_personal_application`/`apply_personal_records` adapter requires separately
+authenticated custody of the same original wallet and exact destination/snapshot
+consent. It rewraps under that destination's protection and atomically refuses
+conflicting or stale imports before destructive writes. A local newer value or
+tombstone cannot be rewound by an old backup. Application does not install a
+Catalog writer, financial owner, provider authority or FENCE result. The existing
+complete-set/original-master and selected portable financial adapters explicitly
+refuse metadata-bearing bodies until their separate composition is selected.
+No cold-master financial restoration is established by metadata application.
 
 `export_composed_recovery` and `resume_composed_recovery` use the same fresh
 CURRENT admission and exact encrypted continuation. Recipient and protected
@@ -207,7 +226,7 @@ The outer limit adds the fixed framing, expectation budget, kind-specific inner
 and opening limits, 8-byte file tag, 512-byte age header budget, 16-byte nonce
 and 16-byte tag per started 64-KiB plaintext chunk.
 
-FullWallet expectations contain `CECW07F1` and three little-endian u32
+FullWallet expectations contain `CECW07F2` and three little-endian u32
 length-prefixed fields. These hold the 158-byte single-Password `PortablePlan`,
 canonical `IntendedRecord` and canonical `ApprovalRecord`. The 8-MiB cap
 covers the complete encoded inventory. For example, 4,096 uncovered import
@@ -221,7 +240,7 @@ buffers and transported solely within outer encryption. The source freezes the
 approved inner body because a new Catalog capture uses a fresh checkpoint
 ciphertext. Source revalidation checks the original custody and expected
 inventory. Retry publishes only the retained carrier. The receiver validates
-the original expected root binding for v2, imported origins and coverage with
+the original expected root binding for v3, imported origins, personal snapshot and coverage with
 installation-pinned checkers. It retains a separate opaque inactive result
 that can reopen under fresh local approval while preserving its own root and
 Catalog. Later accounts remain Unknown.
@@ -230,6 +249,13 @@ See [native custody](LOCAL-CUSTODY.md#s07-paired-exchange-custody) and the
 [trusted host handoff](GUI-HANDOFF.md#selected-sharing-and-current-writer-readiness).
 
 # W03 S06 protected portable recovery composition
+
+This section documents retained W03 financial-factor bytes and their explicit
+readers. The old `capture`/`export_saved` producers are test-only fixtures; normal
+native callers produce FullWallet v3 with the personal snapshot by default.
+Reading a retained v1 package supplies no personal-record coverage or current
+whole-wallet claim. `NativeWallet` selected `RecoveryExportAction` is a separate
+path-bound kit/card rewrap with no root/Catalog/FullWallet body.
 
 The Linux `wallet-accounts-candidate` owner API in
 [`wallet_recovery_package`](../../crates/cec-wallet/src/wallet_recovery_package.rs)
@@ -437,3 +463,162 @@ No S06 or earlier retained deadline or service horizon is renewed.
 Simplification: one protected composition around the unchanged catalog and kit
 validators, with a private bounded codec; no projected second catalog, persistent
 receipt service, mutable imported catalog, generic archive or recovery engine.
+
+
+## W06–W10 S03 owning saved-copy observations
+
+The ordinary native saved-copy caller is documented in
+[GUI-HANDOFF](GUI-HANDOFF.md#s03-saved-copy-caller). It reuses the current v3 body,
+`CECW05RP` protector, original schema-3 expectations and every existing financial
+and personal validator. Local copy records are outside the portable body; the
+receipt cannot be recursively included in the package whose ciphertext it hashes.
+
+`import_file` and `import_file_with_imports` retain one selected private descriptor
+across full authentication/validation and recheck that descriptor, name, parent,
+exact bytes/length and private-file rules. Only this owning path mints a saved-file
+receipt. `import_bytes`, enrollment inventory, export hash and local unlock
+success cannot do so. The receipt records only the method/slot exercised by the
+successful opening; other enrolled methods remain untested. It grants no restore,
+financial writer, enrollment or current service authority.
+
+Per-location receipt storage joins that result to independently retained original
+capture expectations under original-master custody. Another path requires its
+own owning check. Original historical local wall time and last successful receipt
+survive reopen and failed later checks. Uncertain copy-record selection reconciles
+only its original encrypted candidate; it does not repeat package encryption or
+claim a new opening. Saved ciphertext and consumed seal markers remain immutable.
+
+Current v3 original-master/complete-set and selected financial adoption refusals
+remain in force. A supported complete-set route still requires its exact
+`RecoverySetExpectation`, matching FullWallet/continuity companion/protected
+opener, scope/root/enrollment and independent component identities. S03 neither
+omits personal records nor downgrades to obtain a financial pass. Provider/history
+retention, trust and opening dependencies remain separate; rehearsal is NOT_RUN.
+
+## W06–W10 S04 authorized revisions
+
+S04 reuses FullWallet v3, schema-3 independent expectations, `CECW07F2`,
+`CECW05RP` protection and S03 owning saved-file opening without changing their
+formats or validators. The separate local `backup-policy-v1` record supplies
+standing consent and exact revision lineage; it is not a portable recovery field,
+credential or old one-use `RecoveryExport` grant. Package import cannot enable it.
+
+The [native caller](GUI-HANDOFF.md#s04-bounded-backup-policy-caller) enrolls from a
+verified current S03 base using a separate exact sensitive CURRENT preview and
+approval. `BackupPolicyEnrollment::native_consent()` supplies a non-serialized,
+Debug-redacted `BackupPolicyConsent` with full derived rows/backend contexts,
+imported origins/full contexts, destination and finite limits from that exact
+cut. These private native consent facts stay out of ordinary safe display DTOs.
+Terms bind original custody generation; method/CURRENT changes across reopen
+require review and fresh sensitive policy approval. Initialization adopts only
+its own authenticated CURRENT successor under normal owning capability guards.
+The bounded path supports imported-factor FullWallet capture, explicit
+uncovered derived rows and wallet-wide personal notes only. Its scope includes
+the actual root-bearing Catalog and every current origin/context; a restrictive
+manifest cannot attenuate that root. Own-original factors, expanded scope or
+changed included factors require review. One approved directory identity and one
+Password credential relation govern immutable `backup-<package-id>.cecrp`
+revisions. Invocation credentials are not retained for unattended operation;
+hardware/passkey automation is not established.
+
+An unchanged authenticated source observation performs no root capture,
+credential KDF or helper work. New work retains its original source cut, plan,
+package, destination and consumed-seal history before effects. A saved-only
+opening creates its S03 receipt; `VerifiedPendingSelection` is an explicit boundary
+before a later exact policy selection. Already saved historical revisions retain
+their independent expectations and original verification time while a newer cut
+remains pending. `newer_source_pending: Option<bool>` with
+`source_refresh: ObservationState` distinguishes known later content from an
+unknown source observation; unavailable does not become empty/current coverage.
+Missing replies do not authorize a new package or reseal. Exact pending protected
+non-selection bookkeeping uses `reconcile_backup_policy_operation`, never
+arbitrary incoming policy bytes; receipt-selection candidates retain
+`reconcile_backup_policy` and its actual saved-file checks.
+Disable serializes against the consumed-seal admission marker: after admission,
+only bounded existing ciphertext finishing may continue, and lifecycle checks
+still deny late private results/live selection. Explicit historical reconciliation
+never reenables consent.
+
+The policy has four originals/16 policy revisions/64 operations/16 MiB plaintext;
+S03 retains four captures/32 locations/256 operations/8 MiB expectations/64 MiB
+plaintext. Both stores reserve remaining bookkeeping tails. One required base
+capture in an empty copy store leaves at most three new automatic captures,
+possibly fewer with pending/manual work or other limits. No deletion or pruning
+is implemented. The later retention intent is latest three verified revisions,
+daily points for 30 days and monthly points for 12 months, preserving pinned and
+only-required copies; these finite bounds do not supply that horizon.
+
+The existing Unsupported current-v3 financial adoption/complete-set paths,
+Unknown services, independent opening/trust/history dependencies and unestablished
+restoration/rehearsal remain unchanged. A verified revision is a saved local
+opening observation, not financial recovery, independent survival or live service
+completeness. See the [backend contract](W06-W10-BACKEND.md#s04-authorized-automatic-revisions).
+
+## W06–W10 S05A destination custody
+
+FullWallet v3, mandatory personal snapshot, schema-3 approvals and CECW07F2 are
+unchanged. The [inactive restore path](../../crates/cec-wallet/src/native_restore_staging.rs)
+consumes actual saved-file validation against independently retained capture,
+plan, approval and ciphertext identity. A native trust codec only transports that
+independent expectation; it does not authenticate its origin.
+
+The existing recovery boundary now has a narrowly typed inactive v3 owner that
+places the original root/Catalog key and complete captured body under fresh
+explicit password protection. Destination-only reopen revalidates the captured
+Catalog with the original key, root binding, imported rights/full contexts and
+personal revision/tombstone data. There is no source installation or package
+credential dependency after local selection. Metadata access remains captured and
+read-only; known uncovered siblings and unknown later scope remain explicit.
+
+S05A custody alone grants no financial master adoption. The legacy
+`ValidatedMasterMaterial` personal guard and `stage_adoption` Current requirements
+remain. S05B adds the explicit composition below; S06 separately reviews continuation.
+No local verification receipts or enabled policies are installed. Exposure is
+unassessed or persistent user-declared possible exposure; recovery clears neither
+copied keys nor obligations. See [local schema](../current-data-formats.md#s05a-inactive-v3-restore-staging).
+
+## W06–W10 S05B supported Derived continuation
+
+`CatalogOpening::{begin_staged_recovery,resume_staged_recovery}` authenticate the
+selected S05A destination and a separately protected continuity companion. The
+fixed `recovered-master` child retains the same root, Catalog key and complete v3
+body, installs the verified personal snapshot, and records its original parent
+association. The original staged custody remains available. The owning Catalog
+protocol still requires fresh challenged enrolled-provider agreement and separate
+exact RECOVER consent. Capture-time metadata cannot allocate accounts.
+
+Derived-only composed source capture uses its existing authenticated original
+continuation key when import custody is absent. Sources with import custody keep
+that existing key. Plan resume selects the same owning key before full capture
+revalidation; it never enrolls a dummy import or guesses between decryptors.
+
+`preview_staged_owner_restore` selects original factors and independently retained
+capture expectations from destination protection. It reacquires enrolled Catalog
+authority before preview and before Restore/FENCE, and refuses a changed head.
+Original operations and the recovered archive-opening identity survive technical
+recovery and cold reopen. Destination wrapping has its own identity. Imported
+spending and unsupported complete-set paths remain guarded; viewing stays viewing.
+
+`RecoveredMasterOwner::recovery_readiness` explicitly opens the actual current
+financial owner, checks complete supported obligations and reservations, and
+counts eligible native inputs through the owning eligibility checks. Recovered
+Start separately authenticates the exact current policy and carries its opaque
+history/inventory checkpoint to the backend before actor startup. Unreviewed
+nonempty, unknown or unsupported work refuses while originals remain retained.
+This slice dispatches no financial continuation. A quote remains readiness evidence.
+
+Explicit Catalog progress acquisition persists captured-row outcomes and separate
+last authenticated/attempted cuts in the existing promoted Vault. Pure staged
+display uses cached evidence. Retained FENCE/history selection is historical
+progress; the financial readiness/Start surface reacquires current evidence.
+Restore-job pause and suspected exposure retain their parent owner and independent
+meaning. See [caller contract](GUI-HANDOFF.md#s05b-supported-account-recovery).
+
+W06–W10 S06 separately supports restricted observation and explicitly reviewed
+continuation of an original ordinary contact payment. The positive route depends
+on authentic destination-local client request/attempt records surviving at their
+original location and socket. FullWallet does not reconstruct those approvals;
+missing originals remain a guarded dependency. Its owning census distinguishes
+completed supported history from unfinished obligations without deleting either.
+No portable format, captured policy, factor coverage or restore-job exposure
+semantics change. See [S06 caller contract](GUI-HANDOFF.md#s06-recovered-original-review-caller).

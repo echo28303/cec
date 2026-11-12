@@ -55,6 +55,11 @@ fn selected_authority_grammar_is_closed_bounded_and_root_free() {
     let mut changed = raw.to_vec();
     changed.push(0);
     assert!(wire::decode(&changed).is_err());
+    // S02 synthetic carrier component: the real closed selected-spending
+    // decoder has no personal-record extension or wallet-wide key slot.
+    let mut personal_extension = raw.to_vec();
+    personal_extension.extend(b"S02_PRIVATE_PERSONAL_RECORD_MARKER");
+    assert!(wire::decode(&personal_extension).is_err());
     for byte in [0, 8, 9] {
         let mut changed = raw.to_vec();
         changed[byte] ^= 1;

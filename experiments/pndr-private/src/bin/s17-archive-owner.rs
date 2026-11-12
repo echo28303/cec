@@ -39,9 +39,21 @@ const DPOS_P11_ROOT: &str =
 const WALLET_W03_S06_ROOT: &str =
     "/media/echo/WD4TB1/privacy_coin/cec_subagents/wallet-w03/cec/.local/w03-s06";
 const PROTECTED_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec_subagents/wallet-w04-w05/cec/.local/w04-w05-s01b-native/protected-worker";
+const W06_S06_R2_PRIMARY_PROTECTED_ROOT: &str =
+    "/media/echo/WD4TB1/privacy_coin/cec_subagents/w06-w10/cec/.local/w6s2/protected-worker";
+const W06_S06_R2_REPLACEMENT_PROTECTED_ROOT: &str =
+    "/media/echo/WD4TB1/privacy_coin/cec_subagents/w06-w10/cec/.local/w6s3/protected-worker";
+const W06_S06_PROTECTED_ROOT: &str =
+    "/media/echo/WD4TB1/privacy_coin/cec_subagents/w06-w10/cec/.local/w6s1/protected-worker";
+const S05B_PROTECTED_ROOT: &str =
+    "/media/echo/WD4TB1/privacy_coin/cec_subagents/w06-w10/cec/.local/w5b1/protected-worker";
 const S10_PROTECTED_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec_subagents/wallet-w04-w05/cec/.local/w10r1/protected-worker";
 const S09_PROTECTED_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec_subagents/wallet-w04-w05/cec/.local/w09r3/protected-worker";
-const ROOTS: [&str; 31] = [
+const ROOTS: [&str; 35] = [
+    S05B_PROTECTED_ROOT,
+    W06_S06_PROTECTED_ROOT,
+    W06_S06_R2_PRIMARY_PROTECTED_ROOT,
+    W06_S06_R2_REPLACEMENT_PROTECTED_ROOT,
     S10_PROTECTED_ROOT,
     S09_PROTECTED_ROOT,
     PROTECTED_ROOT,
@@ -193,9 +205,17 @@ fn inside(path: &Path) -> Result<()> {
 fn parent(path: &Path) -> Result<()> {
     inside(path)?;
     let directory = path.parent().ok_or(Error::Storage)?;
-    if let Some(root) = [PROTECTED_ROOT, S09_PROTECTED_ROOT, S10_PROTECTED_ROOT]
-        .into_iter()
-        .find(|root| path.starts_with(root))
+    if let Some(root) = [
+        PROTECTED_ROOT,
+        S09_PROTECTED_ROOT,
+        S10_PROTECTED_ROOT,
+        S05B_PROTECTED_ROOT,
+        W06_S06_PROTECTED_ROOT,
+        W06_S06_R2_PRIMARY_PROTECTED_ROOT,
+        W06_S06_R2_REPLACEMENT_PROTECTED_ROOT,
+    ]
+    .into_iter()
+    .find(|root| path.starts_with(root))
     {
         protected_isolation(Path::new(root))?;
     }
@@ -421,6 +441,10 @@ fn run(raw: &[u8]) -> Result<u8> {
         need(
             i5 == (original_path.starts_with(PROTECTED_ROOT)
                 || original_path.starts_with(S09_PROTECTED_ROOT)
+                || original_path.starts_with(S05B_PROTECTED_ROOT)
+                || original_path.starts_with(W06_S06_PROTECTED_ROOT)
+                || original_path.starts_with(W06_S06_R2_PRIMARY_PROTECTED_ROOT)
+                || original_path.starts_with(W06_S06_R2_REPLACEMENT_PROTECTED_ROOT)
                 || original_path.starts_with(S10_PROTECTED_ROOT)
                 || original_path.starts_with(NAM_S10_PREFLIGHT_ROOT)
                 || original_path.starts_with(NAM_S10_ROOT)

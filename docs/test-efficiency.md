@@ -109,6 +109,84 @@ Updating this repository does not update ChatGPT project settings.
 
 ## Protected owner fixture (W04/W05 S01B)
 
+### W06–W10 S06 original payment selection
+
+`scripts/wallet-w06-w10-s06.py` selects only the fresh `.local/w6s1` fixture in
+the W06–W10 checkout, with its own exact purpose/permit and one original payment.
+It reuses the S05B fixture builders, never S05B custody or its allowance. The
+distinct route authenticates 12000-ms blocks and five-block epochs. The existing
+test signer and production native replay advance genuine funded history from
+height 2 through the one real payment at 3 and signed successor at 4. This is
+signed local test history, not a live consensus or chain-restart qualification.
+
+One prospective parent allowance covers 7200 seconds of setup, recovery, held
+reservation/reply loss, source-denied observation, explicit reviewed proof,
+protection/submission, finality/intake and cold terminal recognition, followed by
+600 seconds reserved for cleanup. Original protocol/service restrictions remain
+independent. A failed stage retains the original clock, command, keys, candidate
+and diagnostics; there is no automatic renewal or second fresh fixture. The
+controller checks 3000 seconds of remaining monetary tail before Continue and
+600 seconds before final cold observation.
+
+The 17 frozen roles include a normal-library external consumer and omit S05B's
+unused read-only history executable. Only the unit fixture needs local-fault-tests;
+the external consumer uses the normal candidate features. Record actual source
+closures and root/private/mailbox locks, reuse compatible Go helpers honestly,
+and rebuild changed Rust/source-including roles with one 16-job build owner.
+The real initial reply-loss hook waits for the original durable reservation and
+preserves its encrypted attempted-UNKNOWN receipt. Automatic review must report
+zero proof/network work. The chain signer remains live across separate wallet
+processes; recovered children cannot access source private custody or credentials.
+Proof, authenticated inclusion, private delivery, exact fees, resolved original
+locks and healthy close are separate acceptance facts, not implied by an ACK.
+
+The first S06 attempt stopped after 15.30 seconds during protected source
+enrollment: the exact S06 authority path was missing from the protected-worker
+allowlist. That omission is corrected with an exact-path regression. The stopped
+fixture retains signed height 2 and encrypted source setup, but its ephemeral
+signer has exited and no supported private signing history remains for height 3.
+Do not reset `.local/w6s1`, regenerate signing identities, or relaunch it as fresh.
+The reviewed monetary continuation and cold terminal acceptance are **BLOCKED**;
+the source correction alone does not qualify them. A later fresh campaign needs
+separate owner authority. The original deadline and failed diagnostics remain.
+
+### W06–W10 S05B selection
+
+The separate `scripts/wallet-w06-w10-s05b.py` selects only the fresh
+`cec_subagents/w06-w10/cec/.local/w5b1` Linux/password/Derived recovery fixture.
+It authenticates `DposS06Local` 12000-ms blocks and five-block epochs with a
+genuine minimal signed funded history. The historical S09 controller and retained
+roots remain unchanged. The new selector requires its exact 17 immutable roles,
+current root/private/mailbox locks and actual transitive consumed-source closure,
+including source-included coordinator/archive checks. Use the canonical compatible
+targets and installed Clang paths with one 16-job build owner.
+
+Before services, retain the finite parent budget, cleanup reserve, role/proof/
+source pins, exact receiving configurations and stage forecast in private metadata.
+The normal route stages a saved current v3 body, admits current Catalog recovery,
+restores one covered original Derived account, checks owning inventory and fresh
+policy Start, obtains a nonzero quote and closes healthily. A controlled durable
+Catalog reply loss reconciles its original request. Fresh source-denied cold open
+uses destination custody/credential and current services without package credentials;
+the original FENCE remains unchanged. No monetary settlement or continuation is
+selected. A final held pre-dispatch original reservation checks actual native and
+backend startup refusal without proving or sending it; retain that guarded state.
+
+Per-stage elapsed lines are cumulative campaign times; use differences for stage
+durations. They do not measure proof generation. Corrected work retains its original
+clock, identities, service horizons and attempt limits; expiry grants no new run.
+Missing terminal actor output is UNKNOWN. Results and any blocked tail belong in
+the single retained S05B report, not an inferred extension of S09 qualification.
+
+The retained campaign's `--resume-capture` supplement is restricted to its exact
+stopped pre-export source checkpoint. It reuses original custody, factors, Catalog,
+service plans, signed history, 16 noncaller pins and deadline, appends diagnostics,
+and requires the priced remaining tail before restarting original services. Its
+correction removes a Derived-only capture's accidental import-custody dependency:
+capture and plan resume select the existing original owner key when import custody
+is absent, preserving the existing import key whenever that custody exists.
+It cannot recreate funding, reenroll, reset a destination or repeat a consumed run.
+
 S11 independent integration uses an external normal-library construction example
 and focused nonphysical checks; see [GUI-HANDOFF](wallet-keys/GUI-HANDOFF.md).
 It starts no services/chain and does not run the S10 journey, receipt audit or
@@ -664,3 +742,46 @@ its selected coordinator's peer PID as zero. Owner-local PNDR admission uses
 the kernel-mapped owner UID, private parent/socket permissions and pinned
 inodes across connect. Signed provider evidence and current writer checks
 remain the protocol-authority boundary.
+
+### W06–W10 S06-R2 acceptance follow-up
+
+The R2 controller selects exact new `.local/w6s2` and, only after diagnosed,
+corrected and affirmatively payment-free failure, `.local/w6s3`. Historical
+`.local/w6s1` and `.local/w5b1` remain retained and cannot be execution inputs.
+One shared finite action deadline covers all R2 attempts, including diagnosis and
+rebuilds after launch; cleanup has its separate 600-second reserve. The signer
+lives under the campaign owner through wallet child failures and cold reopens.
+The finite campaign owner enforces the action cutoff and joins the signer during
+cleanup; the R2 signer has no hard Go-test timeout that could interrupt an admitted
+signature. Cleanup overruns must be recorded. Public history cannot restore a lost
+ephemeral signer.
+
+Before a funded launch, run the selected corrected worker through real protected
+pinning and enrollment in the R2 nonmonetary preflight. Artifact `--check-only`
+validates identity and source consistency; it does not establish enrollment.
+Rebuild affected source-including roles and preserve historical object provenance.
+The selected result belongs in support `reports/CEC-W06-W10/S06/FOLLOWUP-01.md`;
+the original `SUMMARY.md` remains the unchanged BLOCKED history. R2 never implies
+whole-wallet, hardware, external-chain or S07 acceptance.
+
+R2 execution is now retained and stopped: both allowed fresh roots were consumed.
+The primary stopped before selected-original creation; the replacement retains
+one prepared original and its locks. Do not relaunch either root, reset the
+shared clock or recreate the departed ephemeral signer from public history.
+`FOLLOWUP-01.md` records the BLOCKED monetary result and all corrected attempts.
+
+The actual selected runtime proof timeout was 300 seconds. Proof-only tail
+planning was corrected to use that value, with startup 300, protection/finality
+600 and measured cold review 300 (1500 mandatory action seconds). The original
+7200 action/600 cleanup ceiling and protocol/service/quote/height rules never
+changed. The final corrected role selection had only 1484 action seconds left;
+no proof-only child was admitted after that boundary. Earlier conservative
+headroom estimates and their refusals remain in private diagnostics.
+
+The exact R2 child supplement joins only the existing carrier's owned namespaces,
+uses fresh source-denied mounts and immutable corrected callers, and preserves
+all fifteen enrolled service/helper/verifier role pins. It supplies no setup or
+signer restart path. Its old carrier FAIL remains a FAIL. The normal consumer
+creates and validates its private tmpfs checker workspace before opening custody;
+its reply-loss hook treats UNKNOWN as uncertainty and still waits for a genuine
+reservation signal. Actual refusals are not turned into acceptance.

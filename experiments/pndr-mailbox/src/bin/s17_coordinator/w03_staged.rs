@@ -7,7 +7,10 @@ const ROUTE: &[u8] = b"PNDRW03ROUTE\x01";
 pub(super) fn is_root(root: &Path) -> bool {
     if l::is_wallet_s01b_root(root)
         || l::is_wallet_s08_root(root)
-        || (l::is_wallet_s09_root(root) || l::is_wallet_s10_root(root))
+        || ((l::is_wallet_s09_root(root)
+            || l::is_wallet_s05b_root(root)
+            || l::is_wallet_w06_s06_root(root))
+            || l::is_wallet_s10_root(root))
     {
         return true;
     }
@@ -49,7 +52,10 @@ impl Selection {
                 && (1..=2).contains(&count),
         )?;
         let protected = l::is_wallet_s01b_root(&root)
-            || (l::is_wallet_s09_root(&root) || l::is_wallet_s10_root(&root))
+            || ((l::is_wallet_s09_root(&root)
+                || l::is_wallet_s05b_root(&root)
+                || l::is_wallet_w06_s06_root(&root))
+                || l::is_wallet_s10_root(&root))
             || s08;
         if protected {
             super::super::wallet_s01b::admission(&root)?;
@@ -216,6 +222,14 @@ fn original_plan(s: &Selection, n: usize, owner: &Owner, imported: bool) -> Resu
     }
     Ok(())
 }
+fn exports_initial_catalog_providers(root: &Path, mode: u8) -> bool {
+    mode == 1
+        && (l::is_wallet_s09_root(root)
+            || l::is_wallet_s05b_root(root)
+            || l::is_wallet_s10_root(root)
+            || l::is_wallet_w06_s06_root(root))
+}
+
 fn initialize(
     s: &Selection,
     n: usize,
@@ -483,7 +497,7 @@ pub(super) fn run(raw: &[u8]) -> Result<()> {
             scopes.push((service.endpoint.clone(), service.catalog.clone()));
         }
     }
-    if (l::is_wallet_s09_root(&s.root) || l::is_wallet_s10_root(&s.root)) && s.mode == 1 {
+    if exports_initial_catalog_providers(&s.root, s.mode) {
         // Exact original object-service capability bytes select initial Catalog
         // enrollment. The native fixture reads this private tmpfs record; it is
         // never mounted into source-denied recovery and grants no account writer.
@@ -870,4 +884,29 @@ fn provider_only_readiness_authenticates_all_fixed_scopes_without_owner_or_issue
         .is_err()
     );
     Ok(())
+}
+
+#[test]
+fn initial_catalog_provider_export_selects_exact_protected_routes() {
+    for root in [
+        pndr_mailbox::pndr_s28_grant::WALLET_W04_W05_S09_ROOT,
+        pndr_mailbox::pndr_s28_grant::WALLET_W04_W05_S10_ROOT,
+        pndr_mailbox::pndr_s28_grant::WALLET_W06_W10_S05B_ROOT,
+        pndr_mailbox::pndr_s28_grant::WALLET_W06_W10_S06_ROOT,
+        pndr_mailbox::pndr_s28_grant::WALLET_W06_W10_S06_R2_ROOTS[0],
+        pndr_mailbox::pndr_s28_grant::WALLET_W06_W10_S06_R2_ROOTS[1],
+    ] {
+        let root = Path::new(root);
+        assert!(exports_initial_catalog_providers(root, 1));
+        for mode in [0, 2, 3, 4] {
+            assert!(!exports_initial_catalog_providers(root, mode));
+        }
+        for refused in [
+            root.join("child"),
+            root.join("p"),
+            PathBuf::from(format!("{}-other", root.display())),
+        ] {
+            assert!(!exports_initial_catalog_providers(&refused, 1));
+        }
+    }
 }

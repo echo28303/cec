@@ -79,7 +79,9 @@ fn command_reply_waits(command: &TypedRuntimeCommand) -> (Duration, Duration) {
     let extended = extended
         || matches!(
             command,
-            TypedRuntimeCommand::DisclosurePreview { .. }
+            TypedRuntimeCommand::RecoveredOperationReview { .. }
+                | TypedRuntimeCommand::RecoveredOperationContinue { .. }
+                | TypedRuntimeCommand::DisclosurePreview { .. }
                 | TypedRuntimeCommand::DisclosureExport { .. }
                 | TypedRuntimeCommand::ControlPreview { .. }
                 | TypedRuntimeCommand::ControlStart { .. }
@@ -129,6 +131,14 @@ pub enum TypedRuntimeCommand {
     #[cfg(feature = "pndr-send-candidate")]
     ContactPayment {
         operation: crate::pndr_api::Command,
+    },
+    #[cfg(feature = "pndr-send-candidate")]
+    RecoveredOperationReview {
+        command_id: String,
+    },
+    #[cfg(feature = "pndr-send-candidate")]
+    RecoveredOperationContinue {
+        selection: crate::native_session_operation_review::RecoveredOperationSelection,
     },
     #[cfg(feature = "pndr-local-network-candidate")]
     Staking {
@@ -323,6 +333,31 @@ fn response_valid_context(
                     && matches!(response.status, ResponseStatus::Observed)
                     && observation.valid()
                     && response.payload.is_none()
+            })
+}
+
+#[cfg(feature = "pndr-send-candidate")]
+fn recovered_operation_response_valid(
+    response: &RuntimeResponse,
+    command: &TypedRuntimeCommand,
+) -> bool {
+    let TypedRuntimeCommand::RecoveredOperationReview { command_id } = command else {
+        return response.recovered_operation.is_none();
+    };
+    if response.status != ResponseStatus::Observed {
+        return response.recovered_operation.is_none();
+    }
+    response.error_code.is_none()
+        && response.payload.is_none()
+        && response.received_spendability.is_none()
+        && response.contact_payment.is_none()
+        && response.staking.is_none()
+        && response.swap.is_none()
+        && response
+            .recovered_operation
+            .as_ref()
+            .is_some_and(|evidence| {
+                evidence.valid() && &evidence.selection.command_id == command_id
             })
 }
 
@@ -532,6 +567,10 @@ pub struct RuntimeResponse {
     pub contact_payment: Option<crate::pndr_api::Response>,
     #[cfg(feature = "pndr-send-candidate")]
     #[serde(default)]
+    pub recovered_operation:
+        Option<crate::native_session_operation_review::RecoveredOperationEvidence>,
+    #[cfg(feature = "pndr-send-candidate")]
+    #[serde(default)]
     pub staking: Option<serde_json::Value>,
     #[cfg(feature = "pndr-send-candidate")]
     #[serde(default)]
@@ -571,6 +610,8 @@ impl RuntimeResponse {
             received_spendability: None,
             #[cfg(feature = "pndr-send-candidate")]
             contact_payment: None,
+            #[cfg(feature = "pndr-send-candidate")]
+            recovered_operation: None,
             #[cfg(feature = "pndr-send-candidate")]
             staking: None,
             #[cfg(feature = "pndr-send-candidate")]
@@ -710,6 +751,10 @@ impl TypedRuntimeCommand {
             #[cfg(feature = "pndr-send-candidate")]
             Self::ContactPayment { operation } => operation.command_id(),
             #[cfg(feature = "pndr-send-candidate")]
+            Self::RecoveredOperationReview { command_id } => Some(command_id),
+            #[cfg(feature = "pndr-send-candidate")]
+            Self::RecoveredOperationContinue { selection } => Some(&selection.command_id),
+            #[cfg(feature = "pndr-send-candidate")]
             Self::Swap { operation } => match operation {
                 crate::swap_owner::Command::Fund { command_id, .. }
                 | crate::swap_owner::Command::Claim { command_id, .. }
@@ -726,6 +771,10 @@ impl TypedRuntimeCommand {
         let valid = match self {
             #[cfg(feature = "pndr-send-candidate")]
             Self::ContactPayment { operation } => operation.valid(),
+            #[cfg(feature = "pndr-send-candidate")]
+            Self::RecoveredOperationReview { command_id } => hex_id(command_id, 32),
+            #[cfg(feature = "pndr-send-candidate")]
+            Self::RecoveredOperationContinue { selection } => selection.valid(),
             #[cfg(feature = "pndr-send-candidate")]
             Self::Swap { operation } => operation.valid(),
             #[cfg(feature = "pndr-local-network-candidate")]
@@ -1556,6 +1605,11 @@ fn call_inner(
     #[cfg(feature = "pndr-send-candidate")]
     let contact_operation = match &command {
         TypedRuntimeCommand::ContactPayment { operation } => Some(operation.clone()),
+        TypedRuntimeCommand::RecoveredOperationContinue { selection } => {
+            Some(crate::pndr_api::Command::Continue {
+                command_id: selection.command_id.clone(),
+            })
+        }
         TypedRuntimeCommand::CommandStatus { command_id } => {
             Some(crate::pndr_api::Command::Query {
                 command_id: command_id.clone(),
@@ -1600,7 +1654,8 @@ fn call_inner(
         });
     #[cfg(feature = "pndr-send-candidate")]
     let contact_valid = response.as_ref().is_ok_and(|r| {
-        disclosure_response_valid(r, &disclosure_context)
+        recovered_operation_response_valid(r, &disclosure_context)
+            && disclosure_response_valid(r, &disclosure_context)
             && r.swap
                 .as_ref()
                 .is_none_or(|data| swap_query && data.is_object())
@@ -2603,6 +2658,14 @@ enum TypedRuntimeCommandWire {
     ContactPayment {
         operation: crate::pndr_api::Command,
     },
+    #[cfg(feature = "pndr-send-candidate")]
+    RecoveredOperationReview {
+        command_id: String,
+    },
+    #[cfg(feature = "pndr-send-candidate")]
+    RecoveredOperationContinue {
+        selection: crate::native_session_operation_review::RecoveredOperationSelection,
+    },
     #[cfg(feature = "pndr-local-network-candidate")]
     Staking {
         operation: crate::dpos_owner::Command,
@@ -2679,6 +2742,14 @@ impl<'de> Deserialize<'de> for TypedRuntimeCommand {
             #[cfg(feature = "pndr-send-candidate")]
             TypedRuntimeCommandWire::ContactPayment { operation } => {
                 Self::ContactPayment { operation }
+            }
+            #[cfg(feature = "pndr-send-candidate")]
+            TypedRuntimeCommandWire::RecoveredOperationReview { command_id } => {
+                Self::RecoveredOperationReview { command_id }
+            }
+            #[cfg(feature = "pndr-send-candidate")]
+            TypedRuntimeCommandWire::RecoveredOperationContinue { selection } => {
+                Self::RecoveredOperationContinue { selection }
             }
             #[cfg(feature = "pndr-local-network-candidate")]
             TypedRuntimeCommandWire::Staking { operation } => Self::Staking { operation },

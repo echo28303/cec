@@ -40,6 +40,18 @@ pub use recovery::{RecoveryAction, RecoveryExportAction};
 #[path = "native_session_portable.rs"]
 mod portable;
 pub use portable::PortableRecoveryAction;
+pub(crate) use portable::validate_copy_capture;
+#[path = "native_backup_policy.rs"]
+mod backup_policy;
+pub use backup_policy::{
+    BackupPasswords, BackupPolicy, BackupPolicyConsent, BackupPolicyEnrollment, BackupPolicyView,
+    BackupTurnState,
+};
+#[path = "native_saved_copies.rs"]
+mod saved_copies;
+pub use saved_copies::{
+    CopyCheckState, CopyFailure, CopyRecords, CopyRecordsView, CopyVerificationView, SavedCopyView,
+};
 #[path = "native_session_selected_spending.rs"]
 mod selected_spending;
 pub use selected_spending::SelectedSpendingAction;
@@ -76,6 +88,21 @@ pub use shared_host::{
     SharedWriterRestore, SharedWriterRuntime,
 };
 
+#[path = "native_recovery_inventory.rs"]
+mod recovery_inventory;
+pub(crate) use recovery_inventory::LocalRecoveryFacts;
+pub use recovery_inventory::{
+    CaptureFacts, Exposure, MaterialState, ObservationState, OpeningMethod, PersonalRecoveryFacts,
+    RecoveryAccountRef, RecoveryEvidence, RecoveryInventory, RecoveryNextAction,
+    RecoveryObligations, RecoveryObservation, RecoveryOrigin, RecoveryRow, Usability,
+};
+#[path = "native_personal_records.rs"]
+mod personal_records;
+pub(crate) use personal_records::view as restored_personal_view;
+pub use personal_records::{
+    AppliedPersonalRecords, PersonalAccountView, PersonalApplication, PersonalContextView,
+    PersonalOrigin, PersonalRecordView, PersonalRecords, PersonalRecordsView, PersonalValueView,
+};
 use views::NativeViews;
 #[cfg(all(test, feature = "pndr-local-network-candidate"))]
 pub(crate) use views::verify_native_selected_views;
@@ -469,7 +496,12 @@ impl NativeWallet {
         command: &TypedRuntimeCommand,
     ) -> Result<ActionPreview> {
         self.runtime_records(session)?;
-        if classify(command) != ActionClass::Ordinary {
+        if classify(command) != ActionClass::Ordinary
+            || matches!(
+                command,
+                TypedRuntimeCommand::RecoveredOperationContinue { .. }
+            )
+        {
             return Err(WalletError::RecoveryGuarded);
         }
         self.authority

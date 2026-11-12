@@ -270,6 +270,50 @@ impl NativeOpening {
         let result = NativeWallet::open_methods(&self.directory, self.vault_id, current);
         self.complete_finished(result)
     }
+    /// Reconcile only the original personal-store initialization. This explicit
+    /// opening remains method-only; unrelated pending custody changes refuse.
+    /// Register the ordinary opening lifecycle before credential acquisition.
+    pub fn resume_personal_records(
+        self,
+        current: Credential<'_>,
+    ) -> Result<(NativeWallet, Session)> {
+        if matches!(
+            current,
+            Credential::Hardware { .. } | Credential::Passkey { .. }
+        ) {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        self.ensure_pending()?;
+        let result =
+            NativeWallet::resume_personal_initialization(&self.directory, self.vault_id, current);
+        self.complete_finished(result)
+    }
+    /// Resume the retained original copy-record initialization only.
+    pub fn resume_copy_records(self, current: Credential<'_>) -> Result<(NativeWallet, Session)> {
+        if matches!(
+            current,
+            Credential::Hardware { .. } | Credential::Passkey { .. }
+        ) {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        self.ensure_pending()?;
+        let result =
+            NativeWallet::resume_copy_initialization(&self.directory, self.vault_id, current);
+        self.complete_finished(result)
+    }
+    /// Resume only retained original policy-store initialization, with normal authentication.
+    pub fn resume_backup_policy(self, current: Credential<'_>) -> Result<(NativeWallet, Session)> {
+        if matches!(
+            current,
+            Credential::Hardware { .. } | Credential::Passkey { .. }
+        ) {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        self.ensure_pending()?;
+        let result =
+            NativeWallet::resume_backup_initialization(&self.directory, self.vault_id, current);
+        self.complete_finished(result)
+    }
     pub fn open_recovered(
         self,
         current: Credential<'_>,

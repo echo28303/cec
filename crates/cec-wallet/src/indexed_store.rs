@@ -2211,6 +2211,13 @@ impl IndexedStore {
         let Some((records, _)) = self.job_directories(false)? else {
             return Ok(None);
         };
+        self.runtime_job_record_at(&records, id)
+    }
+    fn runtime_job_record_at(
+        &mut self,
+        records: &Path,
+        id: Hash,
+    ) -> Result<Option<Zeroizing<Vec<u8>>>> {
         let path = records.join(hex::encode(id));
         match fs::symlink_metadata(&path) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -2452,6 +2459,66 @@ impl IndexedStore {
         }
         self.check_current()?;
         Ok(result)
+    }
+    /// Complete owning census of the separate encrypted runtime-job domain.
+    /// Recovered Start permits only its exact inactive owner policy; old jobs,
+    /// orphan markers, incomplete directories and unknown record names refuse.
+    pub(crate) fn recovered_start_runtime_inventory(&mut self, policy: Hash) -> Result<Hash> {
+        // The real writer/current admission remains outside the shared scanner.
+        let paths = self.job_directories(false)?;
+        match paths {
+            Some((records, active)) => {
+                self.recovered_runtime_inventory_at(policy, &records, &active)
+            }
+            None => {
+                self.check_current()?;
+                Ok(Sha256::digest(b"CEC-RECOVERED-RUNTIME-INVENTORY-v1\0").into())
+            }
+        }
+    }
+    fn recovered_runtime_inventory_at(
+        &mut self,
+        policy: Hash,
+        records: &Path,
+        active: &Path,
+    ) -> Result<Hash> {
+        private_dir(records)?;
+        private_dir(active)?;
+        let mut digest = Sha256::new();
+        digest.update(b"CEC-RECOVERED-RUNTIME-INVENTORY-v1\0");
+        let base = records.parent().ok_or(WalletError::Artifact)?;
+        if active.parent() != Some(base)
+            || records.file_name().and_then(|name| name.to_str()) != Some("records")
+            || active.file_name().and_then(|name| name.to_str()) != Some("active")
+        {
+            return Err(WalletError::Artifact);
+        }
+        private_dir(base)?;
+        for entry in fs::read_dir(base).map_err(|_| WalletError::Io)? {
+            let entry = entry.map_err(|_| WalletError::Io)?;
+            if !matches!(entry.file_name().to_str(), Some("records" | "active")) {
+                return Err(WalletError::RecoveryGuarded);
+            }
+        }
+        if !self.job_active_ids(active)?.is_empty() {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        let expected = hex::encode(policy);
+        let mut count = 0;
+        for entry in fs::read_dir(records).map_err(|_| WalletError::Io)? {
+            let entry = entry.map_err(|_| WalletError::Io)?;
+            if entry.file_name().to_str() != Some(expected.as_str()) || count != 0 {
+                return Err(WalletError::RecoveryGuarded);
+            }
+            let raw = self
+                .runtime_job_record_at(records, policy)?
+                .ok_or(WalletError::Artifact)?;
+            digest.update(policy);
+            digest.update(raw.as_slice());
+            count += 1;
+        }
+        self.check_current()?;
+        Ok(digest.finalize().into())
     }
     // Only the private recovery adapter can mint this DATA overlay. Normal
     // transaction()/check_native_writable remain closed to all export readers.
@@ -6777,6 +6844,69 @@ pub(crate) mod tests {
         FrozenExport {
             selection_hash: digest(selected),
             reader,
+        }
+    }
+
+    #[test]
+    fn recovered_runtime_census_checks_encrypted_records_active_markers_and_complete_directories() {
+        // Component encrypted scanner only: the production public entry still
+        // requires its real current writer before reaching these exact readers.
+        for case in 0..7 {
+            let (directory, mut store) = workflow_audit_snapshot(
+                vec![1],
+                [2; 32],
+                [3; 32],
+                vec![(b"p/component-record".to_vec(), vec![4])],
+            );
+            let base = directory.join("export-jobs-v1");
+            make_dir(&base).unwrap();
+            let records = base.join("records");
+            make_dir(&records).unwrap();
+            let active = base.join("active");
+            make_dir(&active).unwrap();
+            let policy = [5; 32];
+            let envelope = JobEnvelope {
+                schema: JOB_SCHEMA.into(),
+                wallet: store.anchor.wallet,
+                context: store.anchor.context,
+                id: policy,
+                payload: b"exact inactive owner policy".to_vec(),
+            };
+            let plaintext = serde_json::to_vec(&envelope).unwrap();
+            let encrypted = age::encrypt(&store.identity.to_public(), &plaintext).unwrap();
+            write_new(&records.join(hex::encode(policy)), &encrypted).unwrap();
+            let before = fs::read(records.join(hex::encode(policy))).unwrap();
+            match case {
+                0 => (),
+                1 => write_new(&records.join(hex::encode([6; 32])), &encrypted).unwrap(),
+                2 => write_new(&active.join(hex::encode([6; 32])), &[1]).unwrap(),
+                3 => fs::remove_dir(&active).unwrap(),
+                4 => {
+                    fs::remove_file(records.join(hex::encode(policy))).unwrap();
+                    fs::remove_dir(&records).unwrap();
+                }
+                5 => write_new(&base.join("unrecognized-job"), &[1]).unwrap(),
+                _ => {
+                    fs::write(records.join(hex::encode(policy)), b"not an age envelope").unwrap();
+                }
+            }
+            let observed = store.recovered_runtime_inventory_at(policy, &records, &active);
+            if case == 0 {
+                let digest = observed.unwrap();
+                assert_eq!(
+                    digest,
+                    store
+                        .recovered_runtime_inventory_at(policy, &records, &active)
+                        .unwrap()
+                );
+            } else {
+                assert!(observed.is_err(), "case {case}");
+            }
+            if case != 4 && case != 6 {
+                assert_eq!(before, fs::read(records.join(hex::encode(policy))).unwrap());
+            }
+            drop(store);
+            fs::remove_dir_all(directory).unwrap();
         }
     }
 

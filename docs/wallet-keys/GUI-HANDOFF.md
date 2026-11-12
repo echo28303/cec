@@ -128,7 +128,7 @@ and existing-vault recovery retain their narrower contracts.
 | `RecoveredMasterWallet::{configure_runtime,recovered_start_preview,recovered_start_policy,approve_recovered_start,approve_recovered_start_hardware,confirm_unprotected_recovered_start,start_recovered}` | L; selected development runtime requires its actual N configuration | Independent config/genesis/deadline; explicit `pause_first`; fresh local credential for exact Start | `MasterStart`, selected `RecoveredPolicy`, exact one-use grant and sole owner start | Display actual Pause policy and `local_pause_was_not_restored`; its generation stays internally bound and rechecks at Start. No archived Pause sidecar or implicit startup. Unprotected confirmation is unavailable for protected custody. |
 | `RecoveredMasterWallet::{preview_command,approve,client,lifecycle_handle,lock,close}` | L | Exact ordinary command, original socket/private client state and native events | Existing exact grants, managed `RuntimeClient`, lifecycle/cleanup ownership | Same ordinary-command and UNKNOWN rules as original owners. Revoke/conceal before join; retain cleanup ownership. No raw `NativeRecoveredWallet`, `RecoveredOwner`, `StartAdmission` or record-key export. |
 
-The recovered-original-owner runtime remains closed to the exact **S09/S10**
+The recovered-original-owner runtime remains closed to the exact **S09/S10/S05B**
 development destination roots, coordinator sockets, original factors, participant/
 worker/profile/transport bindings, `DposI5LocalV1` codec and existing finite bounds.
 The wrapper does not admit arbitrary paths or production configuration. It grants
@@ -140,7 +140,11 @@ eligible credential registers no replacement key and does not reuse local DEK,
 salts or method context.
 
 The selected complete-set source starts from already saved FullWallet/companion
-files. `export_composed_recovery` also accepts a native method-acquisition callback:
+files. Current S02 metadata-bearing FullWallet v3 is explicitly refused by its
+financial adoption adapter until that composition is selected; inactive validation
+and same-original-wallet personal-record application remain available. Historical
+S09/S10 financial results retain their pinned body formats and scope.
+`export_composed_recovery` also accepts a native method-acquisition callback:
 password material is externally composable, but hardware/passkey package creation
 workers remain crate-private. External provider-acquisition adapters for that source
 callback are still missing; the saved-hardware opening method above does not supply
@@ -265,6 +269,208 @@ uses `state`, with snake_case variants. Pending/dismissed/approved/paid request
 states remain distinct; signed requests authenticate the issuer, not the eventual
 payment sender (`SenderIdentity::Unverified`). Preserve unknown and unavailable
 values instead of displaying empty/zero/failed.
+
+## S03 saved-copy caller
+
+Use the ordinary library's existing `prepare_composed_recovery`,
+`resume_composed_recovery` and exact sensitive export admission. Open the
+session-bound `CopyRecords` with `open_copy_records` before preparing an export;
+first-store initialization changes custody configuration, so reacquire any older
+personal-record capability afterward. `NativeOpening::resume_copy_records`
+reconciles only a retained first-store initialization with the normal opening
+lifecycle registered before credentials are acquired.
+
+1. Register the actual owning preview using `register_saved_copy` with fresh
+   original operation/copy IDs and a private label. This is Prepared only.
+2. `export_saved_copy_composed` uses that exact frozen action, selected native
+   destination and approved package methods. Its hash means Saved, not opened.
+3. Explicit `verify_saved_copy` supplies the package credential. The
+   `verify_saved_copy_with` acquisition closure receives a bounded session check;
+   check it before and after any native factor acquisition. Successful owning
+   file opening persists an opaque receipt; failures retain successful history.
+4. For another selected local file, `register_copy_location` creates an unchecked
+   location. It needs its own verify call. Labels never dispatch network requests.
+5. Use a fresh operation for a genuinely new verification observation. A lost
+   bookkeeping reply uses `reconcile_copy_records` with the exact original ID;
+   it must not acquire material, reseal or manufacture another timestamp.
+6. `copy_list` reads cached facts only. `refresh_copy_records` explicitly acquires
+   protected records and surfaces failures while retaining historical facts.
+   `record_copy_observation` explicitly joins owning copy records into S01;
+   `recovery_inventory` remains pure. Never feed a serialized display DTO back
+   as evidence. `postpone_copy_verification` is durable advisory, not an admission
+   gate and not a substitute for verification.
+
+Display `latest`, latest operation/time/failure and `last_success` separately.
+A guarded pending selection exposes its original operation/copy reference;
+reconcile that exact original instead of showing its unselected success as Verified.
+`Verified` means the recorded local opening observation, not current file/service
+availability, independent location survival, complete recovery or financial
+restoration. Preserve original local Unix-millisecond clock basis across reopen.
+Expose Unsupported complete-set/financial adoption, Unknown services and all
+other gaps in Simple mode. Conceal/discard copied private views on revocation.
+No path, opening material, root, raw package or trust object belongs in renderer
+serialization. See the [backend contract](W06-W10-BACKEND.md#s03-explicit-saved-copies).
+
+## S04 bounded backup-policy caller
+
+Use [native_backup_policy](../../crates/cec-wallet/src/native_backup_policy.rs)
+with an actual live `Session`. Initialize/open `CopyRecords` and personal records
+before policy use. `open_backup_policy` takes native CURRENT custody and returns
+an opaque session-bound `BackupPolicy`. First initialization adopts only its own
+authenticated CURRENT successor. Reacquire previously issued copy/personal handles
+before effectful use after that generation change; their owning guards remain
+strict. Reopening an initialized policy does not repeat initialization. An interrupted first
+initialization uses `NativeOpening::resume_backup_policy`, registered through the
+normal opening lifecycle before acquiring credentials. Missing/corrupt initialized
+policy data never becomes an empty enabled policy.
+
+1. Prepare, save and genuinely verify an S03 base with the supported single
+   Password method. Its current full-root Catalog/personal cut and independent
+   expectations must match policy enrollment. The bounded source path supports
+   imported factors and explicit uncovered derived material; own-original factors
+   require review. Wallet-wide notes are the only admitted personal class.
+2. Call `preview_backup_policy` with original request/policy IDs, that base copy,
+   native-selected destination directory, password and pinned checker/helpers.
+   Read `BackupPolicyEnrollment::native_consent() -> &BackupPolicyConsent` to
+   show the full derived rows/backend contexts, imported origins/full contexts,
+   destination and finite limits from that same exact source cut, alongside its
+   sensitive authorization preview, root-bearing nature, uncovered dependencies,
+   Password relation and disable action. The consent description is deliberately
+   non-serialized with redacted Debug and stays in trusted native UI; ordinary
+   safe DTOs still exclude paths and private context fingerprints.
+   Obtain fresh CURRENT approval for that preview, then pass its grant to
+   `enroll_backup_policy`. Changed authority/reenable uses a new exact approval;
+   old manual `RecoveryExport` approval does not enroll this policy. Terms bind
+   the original custody generation: method/CURRENT changes across reopen require
+   review and fresh sensitive approval rather than adopting the new method.
+3. Schedule one `backup_host_turn` on the host's existing worker. Missing inputs
+   yield `AwaitingFactor`; unchanged source needs no factor, root capture,
+   credential KDF, crypto helper or new package. `backup_host_turn_with` offers a
+   checked, deadline-bounded package-password acquisition closure. Supply native
+   CURRENT and `BackupPasswords { sealing, opening }` only for the bounded call;
+   both package passwords must match the approved relation. Check lifecycle
+   before and after acquisition. Do not infer unattended or hardware support.
+4. A changed admitted cut retains a unique immutable original, plan and child
+   file under the approved directory identity. A successful saved-only opening
+   returns `VerifiedPendingSelection`. Invoke a later turn, or explicitly call
+   `reconcile_backup_policy` with that original, to select the matching durable
+   S03 receipt. Preserve `pending_original`, `pending_write`,
+   `newer_source_pending: Option<bool>`, `source_refresh: ObservationState`,
+   `latest` and the verified predecessor separately. Unknown source refresh does
+   not mean no newer content or an empty/current source. Receipt reconciliation
+   rechecks original ciphertext identity and keeps the original verification
+   time; it does not recapture current source or reseal. For an exact pending
+   protected non-selection bookkeeping operation, use
+   `reconcile_backup_policy_operation`. It refuses arbitrary incoming policy
+   bytes; selection candidates must use the saved-file checks in
+   `reconcile_backup_policy`.
+5. `disable_backup_policy` uses the live session without requesting a factor.
+   Disable ordered before the consumed-seal marker denies new work. A marker
+   already committed permits bounded ciphertext finishing only. Lock/revocation
+   denies late private results; retained effects need explicit current-session
+   reconciliation and never reactivate policy. Disabled historical receipt
+   bookkeeping is distinct from authorizing further output or factor acquisition.
+6. `backup_policy_view` is a safe cached projection. Explicitly use
+   `record_backup_policy_observation` to attach owning facts to S01; pure
+   `recovery_inventory` must not start a host turn, unlock, refresh providers or
+   acquire files. Retain Unsupported financial adoption/complete-set, Unknown
+   services and other gaps in Simple mode. Do not send native paths, private
+   scopes/context fingerprints, credentials or package bytes to a renderer.
+
+Scope/factor changes require `NeedsReview`; observation uncertainty is
+`SourceUnavailable`, not Unchanged. Capacity returns `CapacityDeferred`. Policy
+limits are four originals, 16 revisions, 64 operations and 16 MiB; unchanged S03
+limits are four captures/32 locations/256 operations/64 MiB with 8 MiB expectations.
+Both stores reserve outstanding bookkeeping tails. One required base in an empty
+copy store leaves at most three new automatic captures, fewer with pending/manual
+copies or other exhausted bounds. No pruning, calendar retention, sync/cloud
+upload, financial Restore/FENCE or current v3 financial adoption is added. See the
+[backend scope](W06-W10-BACKEND.md#s04-authorized-automatic-revisions).
+
+## S02 personal-record caller
+
+The ordinary-library native APIs are
+`NativeWallet::{open_personal_records,personal_records,mutate_personal_records,
+preview_personal_application,apply_personal_records,record_personal_application}`.
+Open the opaque `PersonalRecords` capability with current master authentication
+once per live session. Subsequent edits need that session, exact mutation request
+and selected parent revision; they do not prompt for a password per label edit.
+Register `NativeOpening` lifecycle before authentication; use its explicit
+`resume_personal_records` only for retained first-store initialization.
+
+`PersonalMutation` is closed typed input. Display uses `PersonalRecordsView`,
+`PersonalRecordView`, `PersonalValueView` and flattened context/account fields;
+never serialize raw custody, package or receipt structures. Exact monetary
+template amounts are decimal integers in the display. `PersonalApplication`
+exposes its exact `authorization_preview`; use ordinary `approve`, then apply
+that exact action. Only a real saved-file `InactiveImport` can supply the source.
+Opening remains inactive; same-wallet application needs independently authenticated
+destination custody and does not grant a financial writer or Catalog authority.
+
+Conflicts return `PERSONAL_RECORD_CONFLICT`; uncertainty retains the original
+request/candidate. Reopen and reconcile that original rather than inventing a new
+mutation or resetting the store. Lock wins over late publication, even if an
+original metadata write became durable. Conceal/discard already-copied private
+DTOs on revocation. Contacts/templates remain advisory data; create a later
+payment through owning destination/context validation and fresh exact consent.
+See the [S02 backend contract](W06-W10-BACKEND.md#s02-protected-personal-records-and-backup-composition).
+
+## S01 native recovery inventory caller
+
+On Linux with `wallet-accounts-candidate,pndr-local-network-candidate`, use the
+existing `NativeOpening` lifecycle and live `Session`:
+
+```rust,ignore
+let mut observation = wallet.observe_recovery(&session, current, evidence)?;
+let private_view = wallet.recovery_inventory(&session, &observation)?;
+// Only an explicitly requested acquisition supplies a new credential:
+let refresh_result = wallet.refresh_recovery(&session, next_current, &mut observation);
+// Surface an acquisition error; the prior evidence remains accessible if live.
+let updated_view = wallet.recovery_inventory(&session, &observation)?;
+```
+
+`evidence` is optional `native_session::RecoveryEvidence::{Capture,CheckedSaved,
+Portable}` over existing opaque owning results, never `RecoveryPreview`, editable
+Catalog inventory, replacement declarations or ready/verified flags. Its exact
+scope must match authenticated custody. `observe_recovery` opens the guarded local
+Catalog and may resync its existing durable bytes; it does not contact providers,
+adopt selected metadata, reconcile or open a financial owner. Use
+`ProtectedSetup::allocate_initial_catalog` only as an explicit original metadata
+allocation step, never from display or as refresh recovery.
+
+`recovery_inventory` is the deterministic effect-free display operation. It
+checks the originating authority/session and final publication gate. The host
+must conceal/discard copied private fields immediately on revocation; visible
+account/network switching cannot rebind the observation. `RecoveryAccountRef`
+is private to this observation and must not be used for cross-observation joins
+or financial dispatch. Native `Instant` cuts are available on the Rust DTO;
+serialization deliberately does not export those process-local clock values and
+is not a wire/caching/authentication format.
+
+The view separates selected recorded financial/viewing factors, unknown current
+factors/context, audit gaps, service dependencies, saved-copy verification,
+metadata freshness, pending originals, exposure and unestablished usability.
+Always expose every gap/action in Simple mode. `whole_wallet_complete` is false;
+`later_inventory_unknown` stays true. Missing personal-record coverage, unsupported external
+swap closure and validator history are explicit, with validator applicability
+unknown. Imported viewing never implies spending. A portable import opened from
+exchange bytes does not prove a saved file was verified; only the owning saved
+file validator's successful readback sets that fact. No restore is inferred.
+
+Refresh returns collector failures without replacing legitimate facts by an empty
+inventory. Show `Unavailable`/`Guarded` alongside the original cut. Retained local
+Catalog data is not a current provider/financial observation. Known allocation or
+import pending requests stay original; missing financial enumeration leaves
+reservations unknown. `declare_recovery_exposure` records only a labeled user
+declaration and cannot clear exposure or authorize any action. Suggested routes
+must go through their existing independent review/check flows; later-feature
+routes are unavailable here. This projection has no command/continuation method.
+
+The output is an explicit private allowlist, not native runtime JSON or whole
+Catalog/package/trust objects. Do not turn it into a public diagnostic export.
+Focused genuine evidence is `--test recovery_inventory`; component comparison
+fixtures are explicitly labeled and do not claim genuine package import,
+financial restoration, real OS lock/sleep or cross-platform qualification.
 
 ## Other W03 composition and safe projections
 
@@ -397,3 +603,126 @@ safeguards and verify matching immutable worker/source provenance. A source comm
 does not update a frozen executable or historical proof binding. No production
 activation, public validator operation, real-fund use or arbitrary new run is
 authorized by this handoff.
+
+## S05A Restore wallet caller
+
+Use [RestoreOpening](../../crates/cec-wallet/src/native_restore_staging.rs) before
+prompts and register its lifecycle endpoint. Supply independently retained
+`RestoreExpectations` and the package credential to `prepare_saved`. Show the
+native-only exact capture/destination/password-slot consent, then explicitly
+confirm new destination protection with `confirm_password`. The host must conceal
+previously copied personal DTOs when revoked. Never serialize native consent or
+expectation bytes as ordinary progress or infer trust from an adjacent file.
+
+Cold reopen uses `open_password` with only destination protection and selected
+compatible installed validators. Exact candidate resume reacquires only the
+original saved input and expectations via `prepare_saved`/`resume_password`.
+Retain original operation and destination IDs; do not invent replacements after
+missing replies. `StagedRestore` has no financial owner/allocator conversion.
+`progress` is pure; `personal_records` is an intentional S02 allowlisted view.
+`set_paused` and `declare_possible_exposure` persist local job facts;
+`recheck_saved` performs one explicit unchanged local acquisition while unpaused.
+The latest acquisition result never erases already authenticated capture facts.
+
+Show captured metadata/material separately from unknown current dependencies,
+later inventory, obligations and exposure. Every row remains financially unusable
+and activation pending. No recovered S04 policy, monitoring, sweep or implicit
+continuation is enabled. See the [backend boundary](W06-W10-BACKEND.md#s05a-inactive-v3-destination-custody).
+S05A is not S05 financial completion. S05B supplies the supported composition
+below; S06 retains explicit financial continuation review.
+
+## S05B supported account recovery
+
+Register both restore and Catalog lifecycles before prompting. Use the authenticated
+`StagedRestore` with `CatalogOpening::begin_staged_recovery`, a separately selected
+continuity companion/opener, current destination credential and enrolled service
+transports. Confirm the existing exact `preview_recovery`/`recover` action separately.
+`resume_staged_recovery` selects only an original initial local candidate;
+`open_staged_catalog` reopens selected custody. Resume a signed RECOVER through its
+existing original-request journal. A lost reply never authorizes another transition.
+
+`preview_staged_owner_restore` takes the intended Derived path, pinned validators,
+current Catalog decision and transports, original owner operation and exact restore
+request. It obtains original capture expectations from protected staged custody,
+rechecks current provider authority at admission and returns `MasterOwnerRestore`.
+Fresh destination authentication admits the existing Restore/FENCE engine.
+`RecoveredMasterOwner::{recovery_report,configure_runtime,recovery_readiness,open}`
+provide native execution inputs, explicit current input/inventory evidence and the
+ordinary recovered wallet. Keep execution paths out of renderer DTOs.
+
+Start remains a separate exact policy choice. Its checkpoint includes actual
+current history, supported encrypted workflow/reservation inventory and policy
+generation. The backend checks the same admitted cut before constructing an actor.
+Unknown, incomplete, unreviewed nonempty and unsupported work prevents startup,
+including cold/direct owner entry. Display flags cannot authorize this boundary.
+The supported clean account can obtain an ordinary nonzero quote; no continuation,
+monitor, replacement, reservation release or S04 policy activation is implied.
+
+`read_staged_progress` explicitly loads retained progress; `refresh_staged_progress`
+explicitly acquires current provider evidence and returns a new Catalog session.
+`progress` remains pure. Show each missing sibling and shared gap, captured and
+last authenticated/attempted cuts, restore-job pause and suspected exposure.
+`SelectionRetained` describes historical FENCE/history progress; obtain fresh
+`recovery_readiness` and exact Start before use. Whole-wallet coverage can remain
+partial while the separately supported account is ready. ImportedViewing remains
+viewing-only and unsupported complete-set/imported-spending routes stay guarded.
+
+## S06 recovered original review caller
+
+For supported pending contact payments, use
+`RecoveredMasterWallet::recovered_observation_preview`, approve the distinct Start
+action, then `start_recovered`. This opens the sole owner with observation-only
+admission enforced before scheduler work. Ordinary `recovered_start_preview`
+still requires an empty or authenticated completed supported inventory.
+
+Load the same location-bound `RuntimeClient` and `RetainedCommand` created at the
+destination. `query_original` observes the exact command.
+`review_original_contact_payment` acquires fresh owning evidence; display only
+`recovered_operation_view` and `recovered_operation_acquisition`. Keep the evidence
+cut, verified height, pending siblings, restrictions and last acquisition failure
+visible in Simple mode. Failed refresh does not turn last authenticated facts
+into fresh facts. Unsupported/missing records and incomplete inventory stay
+guarded; UNKNOWN never means absent, failed or safe to resend.
+
+After an explicit native choice, call `approve_recovered_operation` and
+`continue_recovered_operation` with that opaque review and the same client/original.
+Generic `preview_command` cannot approve the specialized continuation. The
+managed join revalidates the attempted original and the backend revalidates the
+exact selected cut under its writer lease. One approval covers only the selected
+existing workflow and its required finalization. Poll/query the same original
+after reply loss. Do not repeat Confirm, refresh its quote, move retained client
+files or infer permission from a persisted review record. A terminal original
+returns observation without another effect.
+
+The view exposes exact integer strings, intended recipient/asset/context,
+observed financial state, eligible effect and opaque evidence cut. It excludes
+paths, private inputs/witnesses, proof bytes, grants and master identifiers.
+Lock/revocation denies new admission and late private output; the host conceals
+copied views. It does not undo durable effects, release reservations, clear
+exposure, unpause the parent restore job or restore S04 policy. Selected support
+is request-unlinked ordinary contact Payment; staking/swaps and other unsupported
+families remain guarded rather than silently omitted.
+
+The restricted command-to-effect map is:
+
+| Command | Recovered observation admission |
+| --- | --- |
+| Status, exact supported CommandStatus / contact Query, contact Activity, RecoveredOperationReview | Read-only owning observations; unknown families remain guarded |
+| RecoveredOperationContinue | Ordinary effect, requiring fresh exact native consent and backend revalidation; authenticated terminal original returns observation |
+| ReceivedSpendability | Read-only, restricted to the original selected by the live approved workflow; cold review uses terminal evidence and recovery readiness |
+| Quote, Confirm, generic contact Continue, Sync and unrelated controls | Denied in observation mode |
+| Staking and swap commands, including generic queries | Unsupported here; no verified side-effect-safe adapter is selected |
+
+S06-R2 distinguishes an authenticated retained workflow (`intent_retained`) from
+an authenticated native intent and input locks (`preparing`). Query the exact
+original after UNKNOWN; neither state authorizes repeating Confirm. An explicitly
+reviewed Continue can prepare that same original before proof. The R2 fixture
+exercised this preparation, held its real reservation and cold-reviewed it with
+zero automatic proof/network work. Its genuine proof/payment/terminal acceptance
+remains BLOCKED; see support `reports/CEC-W06-W10/S06/FOLLOWUP-01.md`.
+
+Recovered runtime configuration removes inherited foreign recipient routes and
+derives its one self-route from authenticated destination enrollment and receive
+ciphertext. The original payment's locator must match; a different or missing
+recipient dependency remains guarded. This does not qualify arbitrary recipient,
+staking, swap or request-linked continuation.

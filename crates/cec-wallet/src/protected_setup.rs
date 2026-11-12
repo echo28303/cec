@@ -23,15 +23,27 @@ use std::{
     path::{Path, PathBuf},
 };
 use zeroize::{Zeroize, Zeroizing};
+#[path = "protected_backup_policy.rs"]
+pub(crate) mod backup_policy;
 #[path = "protected_catalog_source.rs"]
 mod catalog_continuity;
+#[path = "protected_copy_records.rs"]
+pub(crate) mod copies;
 #[path = "protected_owner.rs"]
 mod owner;
+#[path = "protected_personal_records.rs"]
+pub(crate) mod personal;
+#[path = "protected_recovery_inventory.rs"]
+mod recovery_inventory;
+pub(crate) use owner::{
+    DeviceRestoreDecision, PendingSharedOwner, SharedImportBinding, SharedOwner,
+};
 pub use owner::{SelectedAnnotations, SelectedOwner};
-pub(crate) use owner::{DeviceRestoreDecision, PendingSharedOwner, SharedImportBinding, SharedOwner};
 #[path = "protected_capture.rs"]
 mod capture;
-pub(crate) use capture::{ProtectedCapture, ProtectedComposedCapture};
+pub(crate) use capture::{
+    BackupSourceCut, BackupSourceWatch, ProtectedCapture, ProtectedComposedCapture,
+};
 #[path = "protected_imports.rs"]
 pub(crate) mod imports;
 pub use imports::{ImportedAccountApproval, ImportedSpending, ImportedViewing};
@@ -282,6 +294,12 @@ struct Payload {
     imports: Option<imports::ImportCustody>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     catalog_continuity: Option<crate::protected_catalog::CatalogContinuity>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    personal_records_initialized: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    copy_records_initialized: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    backup_policy_initialized: bool,
 }
 impl Drop for Payload {
     fn drop(&mut self) {
@@ -381,7 +399,12 @@ fn next_payload_phase(data: &Payload) -> Result<&'static [u8]> {
     }
 }
 fn validate_payload_transition(old: &Payload, new: &Payload, phase: &[u8]) -> Result<()> {
-    if old.imports != new.imports || old.catalog_continuity != new.catalog_continuity {
+    if old.imports != new.imports
+        || old.catalog_continuity != new.catalog_continuity
+        || old.personal_records_initialized != new.personal_records_initialized
+        || old.copy_records_initialized != new.copy_records_initialized
+        || old.backup_policy_initialized != new.backup_policy_initialized
+    {
         return Err(WalletError::RecoveryGuarded);
     }
     let valid = match phase {
@@ -1096,6 +1119,9 @@ impl ProtectedSetup {
             material: None,
             imports: None,
             catalog_continuity: None,
+            personal_records_initialized: false,
+            copy_records_initialized: false,
+            backup_policy_initialized: false,
         };
         let protection = match protection {
             Protection::Unprotected => vault::Protection::Unprotected,
@@ -1367,25 +1393,22 @@ impl ProtectedSetup {
             )
             .map_err(vault_error)
     }
-    /// Actual Catalog allocation -> derived setup -> genuine native financial
-    /// initialization. All output remains explicitly pre-recovery, without actor
-    /// startup, identity-ready, software credential, or plaintext setup aggregate.
-    pub fn initialize(
-        &mut self,
-        current: Credential<'_>,
-        binding: &AccountBinding,
-        request: &setup::CreateWallet,
-        env: &setup::SetupEnvironment<'_>,
-    ) -> Result<Status> {
+    /// Execute the already retained initial Catalog allocation only. This is an
+    /// explicit metadata mutation, with no financial setup, service or writer
+    /// admission. Retries reconcile the same original command.
+    pub fn allocate_initial_catalog(&mut self, current: Credential<'_>) -> Result<Receipt> {
         self.vault
             .authenticate_current(current.unlock())
             .map_err(vault_error)?;
-        if request.directory != self.directory.join("account")
-            || request.transport != crate::pndr_recovery_kit::TransportMode::Off
-        {
-            return Err(WalletError::Request);
-        }
         let mut data = self.load()?;
+        let (_, receipt, _) = self.initial_catalog(&current, &mut data)?;
+        Ok(receipt)
+    }
+    fn initial_catalog(
+        &mut self,
+        current: &Credential<'_>,
+        data: &mut Payload,
+    ) -> Result<(Catalog, Receipt, AllocatedAccount)> {
         if data
             .imports
             .as_ref()
@@ -1399,7 +1422,7 @@ impl ProtectedSetup {
                 return Err(WalletError::RecoveryGuarded);
             }
             data.catalog_phase = CatalogPhase::Creating;
-            self.save(&data, &current, b"catalog-creating")?;
+            self.save(data, current, b"catalog-creating")?;
             Catalog::create_new(
                 &catalog_path,
                 StorageKey::from_bytes(data.catalog_key),
@@ -1425,7 +1448,7 @@ impl ProtectedSetup {
         if data.catalog_phase == CatalogPhase::Creating {
             data.catalog_phase = CatalogPhase::Selected;
             data.catalog_expected = Some(catalog.identity().map_err(catalog_error)?);
-            self.save(&data, &current, b"catalog-selected")?;
+            self.save(data, current, b"catalog-selected")?;
         }
         // execute() reconciles the identical original command before CAS, even
         // after an uncertain reply. Never generate a replacement allocation.
@@ -1449,12 +1472,33 @@ impl ProtectedSetup {
             &receipt,
             receipt.path,
         )?;
-        drop(root);
         if data.allocation_receipt.is_none() {
-            data.allocation_receipt = Some(receipt);
+            data.allocation_receipt = Some(receipt.clone());
             data.catalog_expected = Some(catalog.identity().map_err(catalog_error)?);
-            self.save(&data, &current, b"allocated")?;
+            self.save(data, current, b"allocated")?;
         }
+        Ok((catalog, receipt, account))
+    }
+    /// Actual Catalog allocation -> derived setup -> genuine native financial
+    /// initialization. All output remains explicitly pre-recovery, without actor
+    /// startup, identity-ready, software credential, or plaintext setup aggregate.
+    pub fn initialize(
+        &mut self,
+        current: Credential<'_>,
+        binding: &AccountBinding,
+        request: &setup::CreateWallet,
+        env: &setup::SetupEnvironment<'_>,
+    ) -> Result<Status> {
+        self.vault
+            .authenticate_current(current.unlock())
+            .map_err(vault_error)?;
+        if request.directory != self.directory.join("account")
+            || request.transport != crate::pndr_recovery_kit::TransportMode::Off
+        {
+            return Err(WalletError::Request);
+        }
+        let mut data = self.load()?;
+        let (mut catalog, _receipt, account) = self.initial_catalog(&current, &mut data)?;
         account.check_binding(&catalog, binding, env)?;
         let identity = account.initialization_identity(binding, request, env)?;
         let exact_request = Zeroizing::new(setup::protected_request_bytes(request, env)?);

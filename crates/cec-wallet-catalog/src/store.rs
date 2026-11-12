@@ -131,6 +131,15 @@ impl Catalog {
         Ok(receipt)
     }
 
+    /// Borrow the authenticated original allocation for a retained account.
+    /// No reconciliation, mutation, index guessing or authority promotion.
+    pub fn recovery_allocation(
+        &self,
+        path: cec_wallet_keys::DerivationPath,
+    ) -> Result<Option<&Receipt>> {
+        self.check_current()?;
+        Ok(self.stored.body.allocation_receipt(path))
+    }
     pub fn lookup_request(&self, request_id: [u8; 32]) -> Result<Option<&Receipt>> {
         self.check_current()?;
         Ok(self.stored.body.lookup_request(&request_id))

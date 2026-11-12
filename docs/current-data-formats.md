@@ -5,6 +5,141 @@ obsolete implementations and migrate current callers together. Backward
 compatibility requires an explicit later user request; it is not supplied by a
 fallback, feature flag, alternate executable or silent state conversion.
 
+## W06–W10 S02 personal records and FullWallet composition
+
+The current portable FullWallet body is `CECW05RB` version 3. It retains the
+root/Catalog and original/imported factor fields and appends one mandatory
+big-endian u32 length and bounded canonical personal snapshot. Version 2 is
+refused without conversion. The distinct version-1 financial-purpose readers
+retain their existing positive-factor contract and establish no personal-record
+coverage. Retained historical packages are unchanged. The outer portable
+`CECW05RP` protector, package methods and financial-factor validators are reused.
+
+The snapshot purpose is `CEC-W06-PERSONAL-SNAPSHOT-v1`, version 1. It binds the
+private original Catalog scope, a bounded ordered revision prefix and exact
+request, stable record, parent and content identities, including tombstones.
+Canonical UTF-8 JSON has one representation, explicit closed variants, complete
+EOF and no unknown fields. Limits are 128 record identities, 512 revisions,
+4096 text bytes, 16 KiB per value and 1 MiB per snapshot. Overflow refuses;
+records and tombstones are never truncated or evicted. A wallet-wide record
+does not acquire an invented financial account or genesis.
+
+The current independently retained intended/approval records use schema 3 and
+bind the exact personal scope, revision generation, counts and digest, including
+authenticated empty snapshots. FullWallet exchange expectations use `CECW07F2`.
+Frozen native continuations retain the exact body and approval; a changed source
+snapshot requires a new admission. Current consumers validate the same snapshot
+or explicitly refuse their unsupported financial adoption path. In particular,
+the original-master/complete-set and selected portable financial restore adapters
+refuse metadata-bearing bodies pending their separately selected composition;
+inactive opening and same-original-wallet metadata application are supported.
+
+Local files reuse `CECREC01` under the dedicated `personal-records-v1` purpose
+and a master-custody HKDF domain. They bind their local directory/path, original
+wallet scope and bounds; copying their ciphertext is not portable recovery.
+An authenticated custody initialization fact distinguishes never-created empty
+from missing initialized data. Atomic candidate/selection publication retains an
+uncertain original for exact reconciliation. There is no independent anchor
+against rollback of an entire copied custody/store history. See the
+[backend contract](wallet-keys/W06-W10-BACKEND.md) and
+[recovery contract](wallet-keys/RECOVERY-PACKAGE.md).
+
+## W06–W10 S03 local copy records
+
+Local `saved-copy-records-v1` uses `CECREC01` purpose `saved-copy-records-v1`,
+with an HKDF-SHA256 key derived inside original master custody from the private
+root, vault-ID salt and `CEC-S03-MASTER-COPY-RECORD-v1` domain. An account-sharing
+or exported Catalog key cannot derive it. The authenticated custody
+`copy_records_initialized` fact distinguishes never-created from initialized
+missing/corrupt selection. These private local bytes are not a portable backup.
+
+The canonical closed JSON snapshot is version 1. It binds original Catalog scope,
+generation/parent digest, at most four captures, 32 location records and 256 exact
+operations. A capture retains body version 3, package identity and original
+expectation bytes once. The existing `CECW07F2` expectation bundle contains the
+length-prefixed portable plan and schema-3 intended/approval records with complete
+EOF and an 8 MiB bound. Copy records support current enrolled plans through this
+same codec; exchange opening/sealing still require their one-password plan.
+Existing one-password expectation bytes and portable encryption are unchanged.
+
+Each location retains private path/label, original/current operation IDs, capture
+reference, optional exact ciphertext hash/length, latest attempt/cut and separate
+last successful owning verification (original operation, local Unix milliseconds,
+actual method/slot). Explicit advisory postponement and last successful selection
+are independent. Snapshot plaintext is bounded to 64 MiB; refusal never evicts
+records or truncates coverage. Time is historical local wall-clock DATA and does
+not order revisions or supply an external freshness guarantee.
+
+`saved-copy-records-v1-candidate` retains the original encrypted snapshot;
+selection atomically replaces only local bookkeeping after final admission and
+readback. Package destinations/candidates are immutable. Exact-operation restart
+reconciles retained bytes without resealing or refreshing a receipt. Missing
+initialized state, corrupt/unknown formats, changed originals, scope mismatches,
+stale parents and wrong-purpose ciphertext refuse. Full copied-history rollback
+is not independently detectable. No pruning, synchronization or portable receipt
+format is introduced.
+
+## W06–W10 S04 local backup policy and lineage
+
+Local `backup-policy-v1` and `backup-policy-v1-candidate` use the existing
+`CECREC01` envelope under the distinct `backup-policy-v1` purpose. The
+HKDF-SHA256 key derives inside original master custody from its private root,
+vault-ID salt and `CEC-S04-MASTER-BACKUP-POLICY-v1` domain. Path/directory,
+original wallet scope and the 16 MiB plaintext bound remain authenticated.
+The `backup_policy_initialized` custody fact distinguishes never-created from
+initialized missing/corrupt state. Exact first-initialization continuation accepts
+only its original empty record/custody transition; it cannot select an unrelated
+candidate. Selected/candidate local policy bytes are not portable recovery DATA.
+
+Canonical closed JSON version 1 binds scope, generation/parent, exact approval
+and policy revisions, terms, frozen originals, verified receipt joins,
+per-destination selections and operation identities. Bounds are four originals,
+16 policy revisions, 64 operations, 128 KiB terms per revision, 1 MiB frozen
+association per original and 16 MiB snapshot plaintext. Terms retain the exact
+full-root scope, baseline copy/expectations, origins/uncovered coverage,
+original `custody_generation`, destination directory identity and approved
+Password slot/relation. Method/CURRENT changes across reopen require review and
+fresh sensitive policy approval; no silent custody-method adoption is permitted.
+First initialization adopts only its own authenticated CURRENT successor under
+the existing owning capability guards. The
+master-private salted credential verifier is not a general password or portable
+opening secret. The record cannot itself unlock custody, resurrect a session
+or authorize imported auto-enablement. Whole copied-history rollback has no
+independent anchor.
+
+Admission projects encoded bytes and remaining operations for pending
+verification/selection and disable. The unchanged S03 copy-v1 store separately
+reserves its saved/verification/failure tails without changing its codec, AAD,
+counts or byte bounds. Exhaustion refuses rather than evicting history. With an
+empty S03 store and one required base capture, at most three automatic new
+captures fit; pending/manual records and other limits can lower that count.
+Receipt selection and policy selection are distinct durable writes. A retained
+original reconciles the exact bytes and original saved-opening time, never a new
+capture, package, nonce/key use or approval. Disable serializes with the final
+consumed-seal marker; subsequent bounded ciphertext finishing is distinct from
+new admission or live result publication. Exact pending non-selection protected
+bookkeeping reconciles through `reconcile_backup_policy_operation`, never by
+accepting arbitrary incoming policy bytes; selection candidates require
+`reconcile_backup_policy` and its actual original file checks.
+
+`BackupPolicyEnrollment::native_consent()` exposes a non-serialized,
+Debug-redacted native `BackupPolicyConsent` with full rows/contexts, imported
+origins/full contexts, destination and finite limits from the exact approved cut.
+It adds no renderer/portable codec. Safe views exclude those native paths/context
+fingerprints. Their `newer_source_pending: Option<bool>` and
+`source_refresh: ObservationState` retain unknown source freshness distinctly
+from a known later change; unavailable is not empty/current source evidence.
+
+No portable format changes: FullWallet remains `CECW05RB` v3, intended/approval
+records schema 3, expectations `CECW07F2`, and the outer protector `CECW05RP`.
+Copy-v1 remains purpose `saved-copy-records-v1` with its original 64 MiB AAD
+bound. The bounded native policy supports imported factors and wallet-wide notes;
+own-original factors require review. Financial adoption/complete-set refusals and
+independent trust/opening/history requirements are unchanged. No pruning, calendar
+retention, synchronization or cloud format is introduced. See the
+[policy contract](wallet-keys/W06-W10-BACKEND.md#s04-authorized-automatic-revisions)
+and [native caller](wallet-keys/GUI-HANDOFF.md#s04-bounded-backup-policy-caller).
+
 ## S10 companion opening record
 
 S11 adds [native caller composition](wallet-keys/GUI-HANDOFF.md) without changing
@@ -458,3 +593,124 @@ keep their base bindings. Later generations use a canonical operation-specific
 sibling directory. Each directory retains its own protected state, writer epoch
 and completion receipt. The native runtime client selects that admitted record
 root automatically.
+
+## S05A inactive v3 restore staging
+
+Producer/consumer: the Linux candidate normal-library
+[`native_restore_staging`](../crates/cec-wallet/src/native_restore_staging.rs) facade
+and the purpose-separated
+[`protected_master_recovery::inactive`](../crates/cec-wallet/src/protected_master_recovery/inactive.rs)
+owner. FullWallet v3/schema-3/CECW07F2 and historical financial adoption formats
+are unchanged. There is no fallback conversion or historical reinterpretation.
+Unsupported local schemas/purposes refuse.
+
+The explicit local schema is version 1, purpose `inactive-fullwallet-v3`:
+
+- `restore-v3-intent`: strict native-only JSON, at most 16 KiB. Binds original
+  restore operation, package ID, expected ciphertext digest/length, destination
+  vault ID/path digest/device/inode, password slot, original canonical body digest
+  and independent intended-record digest. These private associations are not UI
+  identifiers or public fingerprints. The authenticated Vault payload commits
+  its exact bytes; a loose intent file grants no capability.
+- `restore-v3-captured`: one CECREC01 `RecoveryArtifact` encrypted record holding
+  the exact canonical v3 body and its independent schema-3 intended record.
+  Key selection binds destination path, vault ID, original lineage and intent
+  digest; no plaintext body is written. Its plaintext cap is
+  `5 * MAX_PLAINTEXT + 8 MiB` (323 MiB), accommodating bounded JSON byte encoding
+  of the existing at-most-63-MiB body, not a larger portable package. Native
+  FullWallet validation retains its own factor/roster/personal bounds.
+- `vault-v1`: existing recovered Vault/CURRENT protection. Its strict schema-1
+  small payload contains original root/Catalog key/lineage, captured-record key,
+  exact intent digest, pause, persistent possible-exposure declaration and local
+  acquisition state (`0` not attempted, `1` authenticated, `2` unavailable,
+  `3` coarse refusal). Policy/acquisition mutations reuse Vault generation,
+  original mutation ID, durable candidate and atomic selection.
+
+Ordering is private destination/marker → exact intent → original encrypted
+captured record → recovered Vault ciphertext candidate/readback/selection.
+There is no cross-file atomic transaction. Failure before durable Vault ciphertext
+leaves a guarded prefix; missing key history cannot be regenerated. Initial
+resume requires the same source identity, independent expectations, original
+operation and destination protection, authenticates the exact captured record
+and admits only the original generation-1 candidate (or its selected reply-lost
+result). Wrong operation/credentials, foreign candidate, moved/replaced destination,
+missing/corrupt selected data and conflicting initialization refuse without reset.
+
+Later local mutations require exact original mutation/base generation, pause,
+exposure and acquisition result when reconciling a candidate. Exposure cannot be
+cleared. Stale competing mutation parents refuse via Vault selection. Fresh
+reopen needs destination protection and installed owning validators, not the
+source package or its opening credential; it revalidates the original Catalog
+key/root association, receipts, full imported contexts/material and personal
+history from destination encryption. The native-only expectation transport has
+separate purpose `cec-inactive-v3-restore-expectations`, version 1, 8 MiB cap;
+decoding transports trusted input but does not establish independent provenance.
+
+Pure progress reads use only authenticated memory and lifecycle checks. Captured
+Catalog and personal displays are explicit private projections. Acquisition is
+bounded caller work, suppressed by job pause, with previous authenticated facts
+retained. Only definite local unavailability is retry eligible; coarse errors are
+not reclassified as a precise authentication or corruption diagnosis.
+
+This is captured read-only custody, never current Catalog, financial Restore/FENCE,
+owner start, enabled backup policy or continuation authority. Missing pending
+inventory remains unestablished. Whole-root exposure remains independent. Complete
+rollback of all local custody/history lacks an independent anchor. S05B retains
+financial restoration/startup acceptance; S06 retains continuation review.
+
+## S05B local v3 promotion
+
+Producer/consumer: explicit staged Catalog opening and
+[`protected_master_recovery`](../crates/cec-wallet/src/protected_master_recovery.rs).
+This local version-2 protected master payload is selected only through an
+authenticated S05A parent. Portable FullWallet v3, schema-3 and CECW07F2 are unchanged.
+Legacy version-1 adoption retains its personal-metadata refusal.
+
+The fixed `recovered-master` child carries the original root, Catalog key,
+complete canonical body digest, captured Catalog and owning continuity. Its
+promotion association binds parent directory/vault, original restore operation,
+exact intent/source/ciphertext, body/trust and personal commitment. Parent CURRENT
+is freshly authenticated on cold opening; live composition retains its owning
+configuration pin. Parent pause and pending mutations invalidate child authority.
+
+Ordering is original parent → child original Vault candidate/CURRENT → unchanged
+encrypted `captured-master` → encrypted `promoted-personal-v1` → existing Catalog
+recovery draft/journal and atomic remote predecessor selection. A partial prefix
+remains guarded. Original initial candidate resume reuses its request, writer,
+record/wrapping keys and root. Once selected and advanced, normal cold open uses
+current destination protection and services. No cross-file atomic transaction is
+claimed, and the staged v3 parent is preserved.
+
+Optional bounded progress in the same child payload retains its mutation/base,
+last authenticated and last attempted Catalog cuts, typed shared gap, later-row
+counts and at most the existing included-account bound of protected per-account
+deltas. A selected owner association is joined through its owning protected
+pending/selection records and committed original FENCE before reporting historical
+selection. These observations confer no Start permission. Same-cut forks/rewinds
+and conflicting mutations refuse; interrupted progress selection resumes only its
+original candidate with every non-progress field unchanged.
+
+The owning financial formats remain unchanged. Start checkpoints are opaque,
+process-local and single opening; they bind actual current history, context,
+encrypted obligation/reservation/runtime census and policy generation. They are
+never serialized as live authority. Unreviewed obligations remain for S06, and
+unanchored complete custody/history rollback remains a limitation.
+
+## W06–W10 S06 local reviewed attempts
+
+The encrypted owning wallet index retains
+`p/recovered-operation-review/<native-command32><evidence-cut32>` with closed fields `command`
+(original client command16), `native` (owning command32), `request_sha256` and
+`evidence` (reviewed cut32). The key and every original association are validated
+against the authenticated workflow. The owner commits this small admission
+record for each exact approved cut before queueing the existing Continue workflow. It records consent and
+dispatch continuity only: financial terms, inputs, proofs, candidate, locks and
+completion remain in their existing owning records. It is never a live grant.
+
+Recovered Start mode and review capabilities remain nonportable, native session
+authority. Reopening retains the admission history and original client records
+but requires fresh consent before any new effect admission. Missing, contradictory,
+unknown or incomplete rows refuse; no migration, reset or approval reconstruction
+exists. FullWallet v3, schema-3 and CECW07F2 remain unchanged, including their
+whole-custody rollback limitation. See the
+[S06 caller contract](wallet-keys/GUI-HANDOFF.md#s06-recovered-original-review-caller).
