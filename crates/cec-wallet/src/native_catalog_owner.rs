@@ -333,6 +333,29 @@ impl RecoveredMasterOwner {
             Ok(result)
         })
     }
+    #[cfg(test)]
+    pub(crate) fn preflight_proposed_payment(
+        &self,
+        config: &OwnerRuntimeConfig,
+        genesis: Arc<cec_abci::genesis::ApplicationGenesis>,
+        command: Id,
+        request: &crate::NamPaymentRequest,
+        recipients: &[crate::pndr_send_contact::CheckedReceivingPolicy],
+        sender: &crate::pndr_send_contact::CheckedReceivingPolicy,
+        planned_changes: usize,
+    ) -> Result<crate::pndr_owner_services::WorkflowCapacityPreflight> {
+        self.lifecycle.check_pending()?;
+        self.owner.preflight_proposed_payment(
+            config,
+            genesis,
+            command,
+            request,
+            recipients,
+            sender,
+            planned_changes,
+        )
+    }
+
     /// Native-only authenticated recovery result. Paths are execution inputs,
     /// not frontend progress; this grants no policy or current Start authority.
     pub fn recovery_report(&self) -> Result<&crate::pndr_owner_restore::OwnerRestoreReport> {

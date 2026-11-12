@@ -617,3 +617,34 @@ passed focused tests and review but was not exercised natively before the final
 full-tail guard stopped admission. The original `SUMMARY.md` and new
 `FOLLOWUP-01.md` retain their separate cuts. Both R2 fixtures and the original
 clock are stopped/retained; their private signer cannot be reconstructed.
+
+S06-R3 selects only the independently authorized `.local/w6s4` route, with distinct
+purpose, authorization, binding and history schemas. Historical R2 meanings and
+the unresolved w6s3 original are unchanged. The restored configuration keeps the
+authenticated height as a floor and preserves a later requested fetch target;
+ordinary signed history replay and anti-rewind checks still own advancement.
+
+The production proposed-payment preflight shares current route/enrollment,
+receive-key ciphertext/locator and capacity validation with the existing original
+Continue path. It has no wallet admission capability: it cannot reserve, install
+capacity, export, prove or publish. The live Continue still performs its own fresh
+checks. A test-only recovered-owner bridge exercises this before Confirm against
+the actual destination services. Initial workflow retention, explicitly approved
+preparatory Continue/input hold, proof and durable terminal completion remain
+distinct stages. The finite carrier keeps its signer across child failures;
+caller supplements preserve every enrolled service pin and refuse production
+source drift without a reviewed compatibility selection.
+
+The R3 execution result belongs in support `reports/CEC-W06-W10/S06/FOLLOWUP-02.md`.
+Component checks alone do not establish its monetary, delivery or cold-terminal
+acceptance. No S07 or broader recovery activation follows from this route.
+
+R3 native result is **BLOCKED**. The single funded fixture stopped during initial
+protection bootstrap before any recovery child or payment original. The archive
+transport had a separate closed protected-workspace list missing w6s4, despite
+successful in-process enrollment preflight. That exact allowlist/isolation/I5
+classification is corrected; a fresh no-funded frozen-subprocess enrollment and
+seal/open round trip with refusal checks passes. Corrected coordinator bootstrap,
+actual recovered recipient availability, full protected `configure_runtime`,
+payment and cold-terminal integration remain NOT_RUN. The stopped signer cannot
+resume H3/H4; the fixture is retained without replacement or signing reset.

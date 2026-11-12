@@ -53,6 +53,22 @@ fn check_self_recipient_routes(
     Ok(())
 }
 
+/// Apply only the fetch target to launch DATA. The owning wrapper authenticates
+/// the restore floor before calling this and checks the returned configuration;
+/// neither this target nor this helper establishes verified history.
+fn configure_history_target(
+    mut config: OwnerRuntimeConfig,
+    verified_height: u64,
+) -> OwnerRuntimeConfig {
+    config.history_target = Some(
+        config
+            .history_target
+            .unwrap_or(verified_height)
+            .max(verified_height),
+    );
+    config
+}
+
 fn recovery_profile(directory: &Path) -> Result<crate::pndr_owner_restore::RecoveryProfile> {
     use crate::pndr_owner_restore::RecoveryProfile;
     let profile = RecoveryProfile::from_destination(directory)?;
@@ -63,6 +79,7 @@ fn recovery_profile(directory: &Path) -> Result<crate::pndr_owner_restore::Recov
             | RecoveryProfile::WalletW06W10S05b
             | RecoveryProfile::WalletW06W10S06R2Primary
             | RecoveryProfile::WalletW06W10S06R2Replacement
+            | RecoveryProfile::WalletW06W10S06R3
             | RecoveryProfile::WalletW06W10S06
     ) {
         Ok(profile)
@@ -553,14 +570,11 @@ impl RecoveredOwner {
         })
     }
 
-    /// Open the genuine retained financial selection for policy preview. No
-    /// actor is started and no previous Start approval is restored here.
-    pub(crate) fn open_current(
+    fn current_services(
         &self,
         config: &OwnerRuntimeConfig,
         genesis: std::sync::Arc<cec_abci::genesis::ApplicationGenesis>,
-        deadline: Instant,
-    ) -> Result<crate::CurrentWallet> {
+    ) -> Result<(crate::pndr_owner_services::PndrOwnerServices, File)> {
         self.check_config(config)?;
         let original = self.summary.trust.original;
         let context = genesis.ledger().context();
@@ -656,6 +670,43 @@ impl RecoveredOwner {
             genesis.clone(),
             self.service_custody(settings)?,
         )?;
+        Ok((services, lease))
+    }
+
+    /// Check the actual protected service routes/capacity before retaining a
+    /// payment. This holds destination custody but opens no financial wallet.
+    pub(crate) fn preflight_proposed_payment(
+        &self,
+        config: &OwnerRuntimeConfig,
+        genesis: std::sync::Arc<cec_abci::genesis::ApplicationGenesis>,
+        command: Id,
+        request: &crate::NamPaymentRequest,
+        recipients: &[crate::pndr_send_contact::CheckedReceivingPolicy],
+        sender: &crate::pndr_send_contact::CheckedReceivingPolicy,
+        planned_changes: usize,
+    ) -> Result<crate::pndr_owner_services::WorkflowCapacityPreflight> {
+        let (services, _lease) = self.current_services(config, genesis)?;
+        let result = services.preflight_proposed_payment(
+            command,
+            request,
+            recipients,
+            sender,
+            planned_changes,
+        )?;
+        self.check_ready()?;
+        Ok(result)
+    }
+
+    /// Open the genuine retained financial selection for policy preview. No
+    /// actor is started and no previous Start approval is restored here.
+    pub(crate) fn open_current(
+        &self,
+        config: &OwnerRuntimeConfig,
+        genesis: std::sync::Arc<cec_abci::genesis::ApplicationGenesis>,
+        deadline: Instant,
+    ) -> Result<crate::CurrentWallet> {
+        let (services, lease) = self.current_services(config, genesis.clone())?;
+        let report = &self.report;
         let (mut wallet, view) = services.reopen_published(
             &report.indexed_wallet,
             &report.keyring,
@@ -732,7 +783,10 @@ impl RecoveredOwner {
         );
         c.own_contact_root_hex = hex::encode(self.summary.trust.receive_root);
         c.own_change_root_hex = hex::encode(self.summary.trust.change_root);
-        c.history_target = Some(r.verified_height);
+        // The restored selection authenticates a floor, not a ceiling on later
+        // history. A caller's later target still has to pass ordinary download,
+        // signed replay and private-state guards before any height is selected.
+        c = configure_history_target(c, r.verified_height);
         self.check_config(&c)?;
         Ok(c)
     }
@@ -977,6 +1031,76 @@ impl ProtectedRuntimeCustody for RecoveredOwner {
 }
 
 #[cfg(test)]
+mod history_config_tests {
+    use super::*;
+    use serde_json::json;
+
+    // Launch DATA only: no selected owner, trusted floor, file or authority is
+    // fabricated by this fixture. The owning wrapper and genuine replay have
+    // separate authentication checks.
+    fn config(target: Option<u64>) -> OwnerRuntimeConfig {
+        let pin = json!({"path":"/component/pin", "sha256_hex":hex::encode([1; 32])});
+        let mut services = json!({
+            "archive_codec":"dpos_i5_local_v1", "endpoint_root":"/component/endpoint",
+            "clock":"/component/clock", "recipients":{}, "required_until":10,
+        });
+        for name in [
+            "enrollment",
+            "receive_enrollment",
+            "writer_context",
+            "original",
+            "recovery_backend",
+            "sender_key_cipher",
+            "discovery_original",
+            "discovery_key_cipher",
+            "archive_worker",
+            "archive_verifier",
+            "envelope_worker",
+            "provider_worker",
+        ] {
+            services[name] = pin.clone();
+        }
+        serde_json::from_value(json!({
+            "schema":crate::pndr_owner_runtime::SCHEMA,
+            "owner_root":"/component/owner", "wallet_directory":"/component/wallet",
+            "keyring_directory":"/component/keyring", "socket":"/component/socket",
+            "open_mode":"published",
+            "expected":{"network_hex":hex::encode([2;32]),"config_hex":hex::encode([3;32]),
+                "profile_hex":hex::encode([4;32]),"genesis_hex":hex::encode([5;32])},
+            "own_contact_root_hex":hex::encode([6;32]), "own_change_root_hex":hex::encode([7;32]),
+            "engine_genesis":pin, "profile_directory":"/component/profile", "history_helper":pin,
+            "history_blocks":"/component/history", "public_pages":"/component/pages",
+            "contact_history_worker":pin, "seal_worker":pin, "escrow_worker":null,
+            "services":services,
+            "release":{"mode":"local","authorization":pin,"api_address":"127.0.0.1:1",
+                "maximum_response_bytes":65536,"timeout_ms":30000}, "requests":null,
+            "startup_timeout_seconds":300,"proof_timeout_seconds":300,"seal_timeout_ms":30000,
+            "history_target":target,
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn returned_history_configuration_preserves_later_target_and_restore_floor() {
+        for (requested, floor, expected) in [
+            (Some(4), 2, 4),
+            (None, 2, 2),
+            (Some(0), 2, 2),
+            (Some(1), 2, 2),
+            (Some(2), 2, 2),
+            (Some(4), 5, 5),
+            (Some(u64::MAX), 2, u64::MAX),
+        ] {
+            let effective = configure_history_target(config(requested), floor);
+            assert_eq!(effective.history_target, Some(expected));
+            assert_eq!(effective.history_blocks, Path::new("/component/history"));
+            assert_eq!(effective.public_pages, Path::new("/component/pages"));
+            assert_eq!(effective.expected.genesis_hex, hex::encode([5; 32]));
+        }
+    }
+}
+
+#[cfg(test)]
 mod self_recipient_tests {
     use super::*;
     #[test]
@@ -1018,5 +1142,205 @@ mod self_recipient_tests {
             check_self_recipient_routes(&routes, &enrollment, &key_cipher),
             Err(WalletError::RecoveryGuarded)
         ));
+    }
+}
+
+#[cfg(all(
+    test,
+    feature = "local-fault-tests",
+    feature = "pndr-local-network-candidate"
+))]
+#[path = "../../cec-abci/src/nam_fixtures.rs"]
+mod history_fixture;
+
+#[cfg(all(
+    test,
+    feature = "local-fault-tests",
+    feature = "pndr-local-network-candidate"
+))]
+mod history_target_tests {
+    use super::*;
+    use crate::{
+        pndr_import_history::{HistoryPaths, advance_until, create_fresh, reopen},
+        wallet_w04_w05_s01b_native::signed_fixture::{BlockRequest, Driver},
+    };
+    use cec_abci::genesis::{ApplicationGenesis, EngineAppState};
+    use ed25519_dalek::SigningKey;
+    use rand_core::{OsRng, RngCore};
+    use serde_json::{Value, json};
+    use std::{sync::Arc, time::Duration};
+
+    struct Scratch(PathBuf);
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            if !std::thread::panicking() {
+                fs::remove_dir_all(&self.0).unwrap();
+            }
+        }
+    }
+
+    /// Fresh public signed empty blocks, an unrelated unfunded private wallet,
+    /// and ordinary replay/cold opening. No recovery campaign or service starts.
+    /// The existing S07 fixture deliberately retains its scripted one-second
+    /// component timestamps; it grants no native runtime authority.
+    #[test]
+    #[ignore = "explicit matched observer/signed fixture; fresh unfunded history component"]
+    fn later_signed_history_preserves_floors_refuses_bad_data_and_cold_reopens() {
+        let helper = PathBuf::from(std::env::var_os("CEC_S07_OBSERVER").expect("pinned observer"));
+        let signer =
+            PathBuf::from(std::env::var_os("CEC_S07_FIXTURE_BIN").expect("matched signed fixture"));
+        let scratch = Scratch(crate::tests::scratch().canonicalize().unwrap());
+        let public = scratch.0.join("public");
+        setup::new_directory(&public).unwrap();
+        let fresh_key = || {
+            let mut seed = Zeroizing::new([0; 32]);
+            OsRng.fill_bytes(seed.as_mut());
+            SigningKey::from_bytes(&seed)
+        };
+        let native: [SigningKey; 4] = std::array::from_fn(|_| fresh_key());
+        let cec = std::array::from_fn(|_| fresh_key().verifying_key().to_bytes());
+        let artifacts = Arc::new(cec_nam::proof::Artifacts::derive().unwrap());
+        let mut fixture = history_fixture::financial_handover::fixture_with_native_keys(
+            &cec,
+            artifacts.clone(),
+            &native,
+        );
+        let mut descriptor: Value = serde_json::from_slice(&fixture.descriptor).unwrap();
+        descriptor["schema_version"] = json!("cec-network-dpos-s07-core-v1");
+        descriptor["staking"]["local_profile_hex"] =
+            json!(hex::encode(cec_ledger::staking::s07_profile()));
+        descriptor["staking"]["trust_seconds"] = json!(5 * 86400);
+        descriptor["staking"]["evidence_seconds"] = json!(6 * 86400);
+        descriptor["staking"]["unbonding_seconds"] = json!(7 * 86400);
+        fixture.descriptor = cec_core::cj::encode(&descriptor).unwrap();
+        fixture.trust.descriptor = cec_ledger::descriptor_digest(&fixture.descriptor);
+        let initial = fixture.ledger(&cec_crypto::NativeCrypto::new());
+        assert_eq!(initial.staking().unwrap().config().epoch_blocks(), 5);
+        assert!(!initial.descriptor().network_admission_allowed());
+        let app = EngineAppState {
+            network_descriptor: fixture.descriptor.clone(),
+            nam_genesis: fixture.genesis_bytes.clone(),
+            config_hash: initial.context().config,
+        };
+        let powers = initial.staking().unwrap().authority_at(1).unwrap();
+        let validators = native.iter().map(|key| json!({
+            "seed_hex": hex::encode(key.to_bytes()),
+            "power": powers.iter().find(|power| power.consensus == key.verifying_key().to_bytes()).unwrap().power,
+        })).collect::<Vec<_>>();
+        let mut driver = Driver::new(&signer, &public);
+        let initialized = driver.call(json!({
+            "op":"init", "chain_id":initial.chain_id(),
+            "app_state_hex":hex::encode(app.encode().unwrap()),
+            "app_hash_hex":hex::encode(initial.state_hash()), "validators":validators,
+        }));
+        drop(native);
+        let engine = public.join("engine-genesis.json");
+        let blocks = public.join("blocks");
+        let genesis = ApplicationGenesis::load_s07_component(
+            &helper,
+            &engine,
+            &blocks,
+            hex::decode(initialized["genesis_sha256"].as_str().unwrap())
+                .unwrap()
+                .try_into()
+                .unwrap(),
+            initial.context().config,
+            artifacts,
+            &fixture.trust,
+        )
+        .unwrap();
+        driver.block(BlockRequest::new(1, genesis.ledger().state_hash(), &[]));
+        let wallet_dir = scratch.0.join("wallet");
+        let keyring = scratch.0.join("keyring");
+        let pages = scratch.0.join("public-pages");
+        setup::new_directory(&pages).unwrap();
+        let paths = HistoryPaths {
+            helper: &helper,
+            engine_genesis: &engine,
+            blocks: &blocks,
+            pages: &pages,
+        };
+        let mut seed = Zeroizing::new([0; 32]);
+        OsRng.fill_bytes(seed.as_mut());
+        let (mut wallet, view) =
+            create_fresh(&wallet_dir, &keyring, seed, &genesis, &paths, 1).unwrap();
+        assert_eq!(view.height(), 1);
+        assert!(wallet.store.nam_notes(None, 1).unwrap().is_empty());
+        let state1 = view.state_hash();
+        drop(view);
+        drop(wallet);
+        let (mut wallet, view) = reopen(&wallet_dir, &keyring, &genesis, &pages).unwrap();
+        assert_eq!(view.height(), 1);
+        let selection1 = view.selection_hash();
+        let unchanged = |wallet: &mut crate::wallet_v2::WalletV2| {
+            let restored = cec_abci::incremental::VerifiedIncremental::restore(
+                &genesis,
+                wallet.store.joint_head().unwrap(),
+                &pages,
+            )
+            .unwrap();
+            assert_eq!(restored.height(), 1);
+            assert_eq!(restored.selection_hash(), selection1);
+            let metadata = wallet.store.metadata().unwrap();
+            assert_eq!(metadata.observed_floor.as_ref().unwrap().height, 1);
+            assert_eq!(metadata.private_floor.as_ref().unwrap().height, 1);
+            assert_eq!(metadata.observed_floor.as_ref().unwrap().state_hash, state1);
+            assert_eq!(metadata.private_floor.as_ref().unwrap().state_hash, state1);
+        };
+        let deadline = Instant::now() + Duration::from_secs(120);
+        // A requested height alone, before any signed suffix exists, cannot
+        // advance the public selection or either authenticated private floor.
+        assert!(advance_until(&mut wallet, &genesis, &paths, 2, deadline).is_err());
+        unchanged(&mut wallet);
+        driver.block(BlockRequest::new(2, state1, &[]));
+        driver.finish();
+        drop(driver);
+
+        let foreign_engine = scratch.0.join("foreign-engine.json");
+        let mut foreign: Value = serde_json::from_slice(&fs::read(&engine).unwrap()).unwrap();
+        foreign["chain_id"] = json!("foreign-history-component");
+        fs::write(&foreign_engine, serde_json::to_vec(&foreign).unwrap()).unwrap();
+        fs::set_permissions(&foreign_engine, fs::Permissions::from_mode(0o400)).unwrap();
+        let foreign_paths = HistoryPaths {
+            engine_genesis: &foreign_engine,
+            ..paths
+        };
+        assert!(advance_until(&mut wallet, &genesis, &foreign_paths, 2, deadline).is_err());
+        unchanged(&mut wallet);
+
+        let commit = blocks.join("commit-2.json");
+        let raw = fs::read(&commit).unwrap();
+        let mut unverified: Value = serde_json::from_slice(&raw).unwrap();
+        let signature = &mut unverified["signed_header"]["commit"]["signatures"][0]["signature"];
+        let mut signature_bytes = cec_api::decode(signature.as_str().unwrap(), 64).unwrap();
+        signature_bytes[0] ^= 1;
+        *signature = json!(cec_api::encode(&signature_bytes));
+        let permissions = fs::metadata(&commit).unwrap().permissions();
+        fs::set_permissions(&commit, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::write(&commit, serde_json::to_vec(&unverified).unwrap()).unwrap();
+        fs::set_permissions(&commit, permissions.clone()).unwrap();
+        assert!(advance_until(&mut wallet, &genesis, &paths, 2, deadline).is_err());
+        unchanged(&mut wallet);
+        fs::set_permissions(&commit, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::write(&commit, raw).unwrap();
+        fs::set_permissions(&commit, permissions).unwrap();
+
+        let later = advance_until(&mut wallet, &genesis, &paths, 2, deadline).unwrap();
+        assert_eq!(later.height(), 2);
+        let state2 = later.state_hash();
+        assert!(advance_until(&mut wallet, &genesis, &paths, 1, deadline).is_err());
+        drop(later);
+        drop(view);
+        drop(wallet);
+        let (mut wallet, mut cold) = reopen(&wallet_dir, &keyring, &genesis, &pages).unwrap();
+        assert_eq!(cold.height(), 2);
+        assert_eq!(cold.state_hash(), state2);
+        assert_eq!(cold.state_hash_at(1).unwrap(), state1);
+        assert_eq!(cold.payment_count(), 0);
+        assert_eq!(cold.collected_fees().unwrap(), 0);
+        assert!(wallet.store.nam_notes(None, 1).unwrap().is_empty());
+        let metadata = wallet.store.metadata().unwrap();
+        assert_eq!(metadata.observed_floor.as_ref().unwrap().height, 2);
+        assert_eq!(metadata.private_floor.as_ref().unwrap().height, 2);
     }
 }

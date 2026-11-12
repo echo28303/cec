@@ -128,6 +128,7 @@ fn local_api_endpoint(
                     | cec_core::pndr_wallet_w06_s06_binding::AUTHORIZATION_SCHEMA
                     | cec_core::pndr_wallet_w06_s06_r2_binding::PRIMARY_AUTHORIZATION_SCHEMA
                     | cec_core::pndr_wallet_w06_s06_r2_binding::REPLACEMENT_AUTHORIZATION_SCHEMA
+                    | cec_core::pndr_wallet_w06_s06_r2_binding::R3_AUTHORIZATION_SCHEMA
                     | "cec-dpos-s05-p6-local-network-authorization-v1"
                     | "cec-dpos-s05-p7-local-network-authorization-v1"
                     | "cec-dpos-s05-p9-local-network-authorization-v1"
@@ -931,7 +932,8 @@ fn protected_wallet_binding(
         }
         Some(
             cec_core::pndr_wallet_w06_s06_r2_binding::PRIMARY_AUTHORIZATION_SCHEMA
-            | cec_core::pndr_wallet_w06_s06_r2_binding::REPLACEMENT_AUTHORIZATION_SCHEMA,
+            | cec_core::pndr_wallet_w06_s06_r2_binding::REPLACEMENT_AUTHORIZATION_SCHEMA
+            | cec_core::pndr_wallet_w06_s06_r2_binding::R3_AUTHORIZATION_SCHEMA,
         ) => cec_core::pndr_wallet_w06_s06_r2_binding::verify_manifest(manifest),
         Some(cec_core::pndr_wallet_w06_s06_binding::AUTHORIZATION_SCHEMA) => {
             cec_core::pndr_wallet_w06_s06_binding::verify(&manifest["pndr_binding"])
@@ -1352,6 +1354,7 @@ fn check_runtime_writer_context(
                         | cec_core::pndr_wallet_w06_s06_binding::AUTHORIZATION_SCHEMA
                         | cec_core::pndr_wallet_w06_s06_r2_binding::PRIMARY_AUTHORIZATION_SCHEMA
                         | cec_core::pndr_wallet_w06_s06_r2_binding::REPLACEMENT_AUTHORIZATION_SCHEMA
+                        | cec_core::pndr_wallet_w06_s06_r2_binding::R3_AUTHORIZATION_SCHEMA
                 )
             )
         {
@@ -1819,6 +1822,7 @@ impl OwnerRuntimeHandle {
                             | cec_core::pndr_wallet_w06_s06_binding::AUTHORIZATION_SCHEMA
                             | cec_core::pndr_wallet_w06_s06_r2_binding::PRIMARY_AUTHORIZATION_SCHEMA
                             | cec_core::pndr_wallet_w06_s06_r2_binding::REPLACEMENT_AUTHORIZATION_SCHEMA
+                            | cec_core::pndr_wallet_w06_s06_r2_binding::R3_AUTHORIZATION_SCHEMA
                     )
                 ) {
                     ApplicationGenesis::load_dpos_s06_local_with_cancel
@@ -2066,6 +2070,7 @@ impl OwnerRuntimeHandle {
                             | cec_core::pndr_wallet_w06_s06_binding::AUTHORIZATION_SCHEMA
                             | cec_core::pndr_wallet_w06_s06_r2_binding::PRIMARY_AUTHORIZATION_SCHEMA
                             | cec_core::pndr_wallet_w06_s06_r2_binding::REPLACEMENT_AUTHORIZATION_SCHEMA
+                            | cec_core::pndr_wallet_w06_s06_r2_binding::R3_AUTHORIZATION_SCHEMA
                     )
                 )
             }) {

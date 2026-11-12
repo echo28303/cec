@@ -577,7 +577,7 @@ impl WalletV2 {
     /// to the full native command in the pre-signing reservation. Reopen reads
     /// this same mapping; no native hash prefix can select a different command.
 
-    fn pndr_creation_data(
+    pub(crate) fn pndr_creation_data(
         command: Id,
         local_command: [u8; 16],
         request: &crate::NamPaymentRequest,

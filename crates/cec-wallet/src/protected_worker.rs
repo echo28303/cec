@@ -82,6 +82,7 @@ fn selected_endpoint_scope(endpoint: &Path) -> bool {
         cec_core::pndr_wallet_w06_s06_binding::RUN_ROOT,
         cec_core::pndr_wallet_w06_s06_r2_binding::PRIMARY.root,
         cec_core::pndr_wallet_w06_s06_r2_binding::REPLACEMENT.root,
+        cec_core::pndr_wallet_w06_s06_r2_binding::R3.root,
     ]
     .into_iter()
     .any(|root| endpoint == Path::new(root).join("p"))

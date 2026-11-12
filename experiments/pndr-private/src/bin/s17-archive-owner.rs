@@ -39,6 +39,8 @@ const DPOS_P11_ROOT: &str =
 const WALLET_W03_S06_ROOT: &str =
     "/media/echo/WD4TB1/privacy_coin/cec_subagents/wallet-w03/cec/.local/w03-s06";
 const PROTECTED_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec_subagents/wallet-w04-w05/cec/.local/w04-w05-s01b-native/protected-worker";
+const W06_S06_R3_PROTECTED_ROOT: &str =
+    "/media/echo/WD4TB1/privacy_coin/cec_subagents/w06-w10/cec/.local/w6s4/protected-worker";
 const W06_S06_R2_PRIMARY_PROTECTED_ROOT: &str =
     "/media/echo/WD4TB1/privacy_coin/cec_subagents/w06-w10/cec/.local/w6s2/protected-worker";
 const W06_S06_R2_REPLACEMENT_PROTECTED_ROOT: &str =
@@ -49,11 +51,12 @@ const S05B_PROTECTED_ROOT: &str =
     "/media/echo/WD4TB1/privacy_coin/cec_subagents/w06-w10/cec/.local/w5b1/protected-worker";
 const S10_PROTECTED_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec_subagents/wallet-w04-w05/cec/.local/w10r1/protected-worker";
 const S09_PROTECTED_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec_subagents/wallet-w04-w05/cec/.local/w09r3/protected-worker";
-const ROOTS: [&str; 35] = [
+const ROOTS: [&str; 36] = [
     S05B_PROTECTED_ROOT,
     W06_S06_PROTECTED_ROOT,
     W06_S06_R2_PRIMARY_PROTECTED_ROOT,
     W06_S06_R2_REPLACEMENT_PROTECTED_ROOT,
+    W06_S06_R3_PROTECTED_ROOT,
     S10_PROTECTED_ROOT,
     S09_PROTECTED_ROOT,
     PROTECTED_ROOT,
@@ -213,6 +216,7 @@ fn parent(path: &Path) -> Result<()> {
         W06_S06_PROTECTED_ROOT,
         W06_S06_R2_PRIMARY_PROTECTED_ROOT,
         W06_S06_R2_REPLACEMENT_PROTECTED_ROOT,
+        W06_S06_R3_PROTECTED_ROOT,
     ]
     .into_iter()
     .find(|root| path.starts_with(root))
@@ -445,6 +449,7 @@ fn run(raw: &[u8]) -> Result<u8> {
                 || original_path.starts_with(W06_S06_PROTECTED_ROOT)
                 || original_path.starts_with(W06_S06_R2_PRIMARY_PROTECTED_ROOT)
                 || original_path.starts_with(W06_S06_R2_REPLACEMENT_PROTECTED_ROOT)
+                || original_path.starts_with(W06_S06_R3_PROTECTED_ROOT)
                 || original_path.starts_with(S10_PROTECTED_ROOT)
                 || original_path.starts_with(NAM_S10_PREFLIGHT_ROOT)
                 || original_path.starts_with(NAM_S10_ROOT)
@@ -996,6 +1001,50 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn w06_r3_translated_worker_scope_requires_exact_root_and_i5_codec() {
+        let root = Path::new(W06_S06_R3_PROTECTED_ROOT);
+        let original = root.join("input-0");
+        let backend = root.join("input-1");
+        assert!(inside(&root.join("request")).is_ok());
+        assert!(s28_scope(&[&original, &backend, &root.join("operation-0")]).is_ok());
+        for foreign in [
+            PathBuf::from(format!("{W06_S06_R3_PROTECTED_ROOT}-other/input-0")),
+            root.parent().unwrap().join("neighbor/input-0"),
+            root.parent()
+                .unwrap()
+                .parent()
+                .unwrap()
+                .join("w6s5/protected-worker/input-0"),
+            root.join("../protected-worker/input-0"),
+        ] {
+            assert!(inside(&foreign).is_err());
+            assert!(s28_scope(&[&original, &foreign]).is_err());
+        }
+        for old in [
+            W06_S06_PROTECTED_ROOT,
+            W06_S06_R2_PRIMARY_PROTECTED_ROOT,
+            W06_S06_R2_REPLACEMENT_PROTECTED_ROOT,
+        ] {
+            assert!(inside(&Path::new(old).join("input-0")).is_ok());
+            assert!(s28_scope(&[&original, &Path::new(old).join("input-1")]).is_err());
+        }
+        let request = |tag: &[u8]| {
+            let mut raw = tag.to_vec();
+            raw.push(2);
+            for path in [&original, &backend] {
+                let value = path.as_os_str().as_encoded_bytes();
+                raw.extend((value.len() as u32).to_be_bytes());
+                raw.extend(value);
+            }
+            raw
+        };
+        // No file is opened: the current codec reaches its missing authority
+        // fields, while the historical codec refuses before that parse.
+        assert!(matches!(run(&request(DPOS_I5_TAG)), Err(Error::Encoding)));
+        assert!(matches!(run(&request(S28_LOCAL_TAG)), Err(Error::Context)));
+    }
+
     #[test]
     fn i5_shared_control_primitive_requires_distinct_plaintext_profile() {
         let selected = pndr_private::s28_capacity::DposI5Local::identity();

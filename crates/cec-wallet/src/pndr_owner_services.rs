@@ -90,6 +90,28 @@ fn nam_selected_route_enrollment<'a>(
     Ok(selected)
 }
 
+/// Authenticate the payment's immutable route against the actual enrolled
+/// receiving references and retained receive-key ciphertext, after the caller
+/// has read those bytes through the selected service custody boundary.
+fn check_recipient_service_binding(
+    enrollment: &[u8],
+    recipient: &crate::wallet_store::pndr_send_store::RecipientData,
+    key_cipher: &[u8],
+) -> Result<()> {
+    let (_, refs, _) = guarded(protection::enrollment_context(enrollment))?;
+    if recipient.recovery_locator == [0; 32]
+        || <Id>::from(Sha256::digest(key_cipher)) != recipient.recovery_locator
+        || (
+            recipient.directory,
+            recipient.arrangement,
+            recipient.receiving_policy,
+        ) != (refs.directory, refs.arrangement, refs.policy)
+    {
+        return Err(WalletError::RecoveryGuarded);
+    }
+    Ok(())
+}
+
 fn nam_original_history_config(
     source: &crate::pndr_owner_restore::NamHistorySourceV1,
     original: &Original,
@@ -1996,6 +2018,7 @@ impl PndrOwnerServices {
                                     | cec_core::pndr_wallet_w06_s06_binding::SCHEMA
                                     | cec_core::pndr_wallet_w06_s06_r2_binding::PRIMARY_SCHEMA
                                     | cec_core::pndr_wallet_w06_s06_r2_binding::REPLACEMENT_SCHEMA
+                                    | cec_core::pndr_wallet_w06_s06_r2_binding::R3_SCHEMA
                             )
                         )
                     })
@@ -3714,6 +3737,64 @@ impl PndrOwnerServices {
         )
     }
 
+    /// Read the proposed immutable payment's real enrolled routes and current
+    /// service capacity before retaining any command or reserving inputs. This
+    /// does not install capacity or create an admission capability; Continue
+    /// still performs its original fresh preflight at the effect boundary.
+    pub(crate) fn preflight_proposed_payment(
+        &self,
+        command: Id,
+        request: &crate::NamPaymentRequest,
+        recipients: &[crate::pndr_send_contact::CheckedReceivingPolicy],
+        sender: &crate::pndr_send_contact::CheckedReceivingPolicy,
+        planned_changes: usize,
+    ) -> Result<WorkflowCapacityPreflight> {
+        let now = self.trusted_now()?;
+        let context = self.genesis.ledger().context();
+        if command == [0; 32]
+            || request.network != context.network
+            || request.legs.is_empty()
+            || request.legs.len() != recipients.len()
+            || request
+                .legs
+                .len()
+                .checked_add(planned_changes)
+                .is_none_or(|count| count > cec_nam::note::OUTPUTS)
+        {
+            return Err(WalletError::Request);
+        }
+        for policy in recipients.iter().chain(std::iter::once(sender)) {
+            policy.valid_at(now)?;
+            let delivery = policy.context();
+            if delivery.network() != context.network
+                || delivery.config() != context.config
+                || delivery.profile() != context.profile
+                || delivery.genesis() != self.genesis.ledger().genesis_hash()
+            {
+                return Err(WalletError::Network);
+            }
+        }
+        if request
+            .legs
+            .iter()
+            .zip(recipients)
+            .any(|(leg, policy)| leg.receiver.bytes() != policy.destination())
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        let mut proposed =
+            WalletV2::pndr_creation_data(command, [0; 16], request, recipients, sender, now, &[]);
+        // Capacity depends on the count, not speculative change values. Nothing
+        // in this transient proposal is written to the wallet or used to sign.
+        proposed.changes.resize(planned_changes, ([0; 32], 0));
+        self.preflight_request(
+            None,
+            &proposed,
+            self.send_publication_bound(),
+            WorkflowAdmission::Fresh,
+        )
+    }
+
     /// Admit only the remaining recovery/completion work of an included outbox.
     /// The provider must verify the exact retained output collection without adding new
     /// delivery objects or recipient protection sets.
@@ -3934,6 +4015,22 @@ impl PndrOwnerServices {
             .store
             .pndr_send_request(&command)?
             .ok_or(WalletError::UnknownOperation)?;
+        self.preflight_request(
+            Some(wallet),
+            &request,
+            remaining_native_publications,
+            admission,
+        )
+    }
+
+    fn preflight_request(
+        &self,
+        mut wallet: Option<&mut WalletV2>,
+        request: &SendRequestData,
+        remaining_native_publications: usize,
+        admission: WorkflowAdmission,
+    ) -> Result<WorkflowCapacityPreflight> {
+        let command = request.command;
         let mut routes = request
             .legs
             .iter()
@@ -3956,8 +4053,8 @@ impl PndrOwnerServices {
         for (_route_index, route) in routes.into_iter().enumerate() {
             let result = self
                 .preflight_route(
-                    wallet,
-                    command,
+                    wallet.as_deref_mut(),
+                    request,
                     remaining_native_publications,
                     &admission,
                     route,
@@ -4006,12 +4103,13 @@ impl PndrOwnerServices {
     }
     fn preflight_route(
         &self,
-        wallet: &mut WalletV2,
-        command: Id,
+        wallet: Option<&mut WalletV2>,
+        request: &SendRequestData,
         remaining_native_publications: usize,
         admission: &WorkflowAdmission,
         route: Id,
     ) -> Result<WorkflowCapacityPreflight> {
+        let command = request.command;
         let stage = admission.stage();
         let completion = admission.binding();
         let current_local = self.current_local_capacity()?;
@@ -4042,10 +4140,6 @@ impl PndrOwnerServices {
         {
             return Err(WalletError::RecoveryGuarded);
         }
-        let request = wallet
-            .store
-            .pndr_send_request(&command)?
-            .ok_or(WalletError::UnknownOperation)?;
         if request.completion_reserve < 32768
             || remaining_native_publications == 0
             || remaining_native_publications > S28Local::MAX_SEND_PUBLICATIONS
@@ -4083,7 +4177,7 @@ impl PndrOwnerServices {
                 configured
             }
         };
-        let (route_pair, refs, route_sender) =
+        let (route_pair, _, route_sender) =
             guarded(protection::enrollment_context(&route_enrollment))?;
         let (_, _, base_sender) = guarded(protection::enrollment_context(&enrollment))?;
         if route_pair != pair || route_sender != base_sender {
@@ -4094,13 +4188,7 @@ impl PndrOwnerServices {
             .iter()
             .filter(|leg| leg.recipient.recovery_locator == route)
             .collect::<Vec<_>>();
-        if (!sender_only && selected.is_empty())
-            || selected.iter().any(|leg| {
-                leg.recipient.directory != refs.directory
-                    || leg.recipient.arrangement != refs.arrangement
-                    || leg.recipient.receiving_policy != refs.policy
-            })
-        {
+        if !sender_only && selected.is_empty() {
             return Err(WalletError::RecoveryGuarded);
         }
         let recipient_key = if sender_only {
@@ -4112,9 +4200,10 @@ impl PndrOwnerServices {
             )?
         };
         let sender_key = self.read_record(&self.config.sender_key_cipher, 65536)?;
-        if (!sender_only && <Id>::from(Sha256::digest(recipient_key.as_slice())) != route)
-            || <Id>::from(Sha256::digest(sender_key.as_slice())) != request.sender_recovery_locator
-        {
+        for leg in &selected {
+            check_recipient_service_binding(&route_enrollment, &leg.recipient, &recipient_key)?;
+        }
+        if <Id>::from(Sha256::digest(sender_key.as_slice())) != request.sender_recovery_locator {
             return Err(WalletError::RecoveryGuarded);
         }
         let clock = self.read_record(&self.config.clock, 8)?;
@@ -4409,7 +4498,7 @@ impl PndrOwnerServices {
         })?;
         let admitted_head;
         let admission_commitment;
-        {
+        if let Some(wallet) = wallet {
             let authority = self.connect().inspect_err(|_| {
                 if dpos_diagnostic {
                     eprintln!("PNDR_CAPACITY stage=CAPACITY_CONNECT class=REFUSED");
@@ -4474,6 +4563,11 @@ impl PndrOwnerServices {
             hash.update((planned as u64).to_be_bytes());
             admitted_head = Some(reserve.selected_head);
             admission_commitment = Some(hash.finalize().into());
+        } else {
+            // This read-only projection is deliberately unusable as live
+            // admission: no wallet capacity, export reserve or head binding.
+            admitted_head = None;
+            admission_commitment = None;
         }
         Ok(WorkflowCapacityPreflight {
             admitted_head,
@@ -7714,6 +7808,7 @@ pub(crate) fn recovery_same_pair_restore_layout(
         crate::pndr_owner_restore::RecoveryProfile::WalletW06W10S06,
         crate::pndr_owner_restore::RecoveryProfile::WalletW06W10S06R2Primary,
         crate::pndr_owner_restore::RecoveryProfile::WalletW06W10S06R2Replacement,
+        crate::pndr_owner_restore::RecoveryProfile::WalletW06W10S06R3,
     ] {
         if let Some(restored) =
             selected_recovery_layout(profile, original, endpoint, writer, owner_root)
@@ -7904,6 +7999,87 @@ mod nam_original_sender_binding_tests {
             }
         }
         raw
+    }
+
+    #[test]
+    fn proposed_recipient_reads_selected_enrollment_and_ciphertext_before_any_wallet() {
+        use crate::wallet_store::pndr_send_store::RecipientData;
+        let workspace = crate::protected_worker::MemoryWorkspace::new().unwrap();
+        let root = workspace.path();
+        let enrollment_path = root.join("enrollment");
+        let key_path = root.join("receive-key-cipher");
+        let state = ProtectedServiceState {
+            financial_identity: age::x25519::Identity::generate(),
+            records: crate::protected_records::SelectedRecordKey::from_persisted(
+                [41; 32], [42; 32], [43; 32], [44; 32], root,
+            )
+            .unwrap(),
+            encrypted_paths: [enrollment_path.clone(), key_path.clone()]
+                .into_iter()
+                .collect(),
+            public_paths: BTreeSet::new(),
+        };
+        let selected = selected();
+        let enrolled = &selected.enrollment;
+        let key_cipher = b"retained original receive-key ciphertext";
+        for (path, bytes, max) in [
+            (&enrollment_path, enrolled.as_slice(), 16384),
+            (&key_path, key_cipher.as_slice(), 65536),
+        ] {
+            crate::private_authority_store::accept_protected(
+                path,
+                bytes,
+                max,
+                &state.records,
+                |prior| {
+                    assert!(prior.is_none());
+                    Ok(())
+                },
+            )
+            .unwrap();
+        }
+        let enrollment = read_service_record(Some(&state), &enrollment_path, 16384).unwrap();
+        let cipher = read_service_record(Some(&state), &key_path, 65536).unwrap();
+        let (_, refs, _) = protection::enrollment_context(&enrollment).unwrap();
+        let recipient = RecipientData {
+            policy: Vec::new(),
+            context: Vec::new(),
+            key: Vec::new(),
+            recovery_key: Vec::new(),
+            until: 1000,
+            directory: refs.directory,
+            arrangement: refs.arrangement,
+            receiving_policy: refs.policy,
+            recovery_locator: Sha256::digest(cipher.as_slice()).into(),
+        };
+        check_recipient_service_binding(&enrollment, &recipient, &cipher).unwrap();
+        let mut wrong = recipient.clone();
+        wrong.recovery_locator[0] ^= 1;
+        assert!(check_recipient_service_binding(&enrollment, &wrong, &cipher).is_err());
+        assert!(
+            check_recipient_service_binding(&enrollment, &recipient, b"foreign ciphertext")
+                .is_err()
+        );
+        for field in 0..3 {
+            let mut wrong = recipient.clone();
+            match field {
+                0 => wrong.directory[0] ^= 1,
+                1 => wrong.arrangement[0] ^= 1,
+                _ => wrong.receiving_policy[0] ^= 1,
+            }
+            assert!(check_recipient_service_binding(&enrollment, &wrong, &cipher).is_err());
+        }
+        assert!(
+            check_recipient_service_binding(b"foreign enrollment", &recipient, &cipher).is_err()
+        );
+        // A different protected route is not an admissible fallback reader.
+        assert!(read_service_record(Some(&state), &root.join("foreign-route"), 65536).is_err());
+        let sealed = read(&key_path, 65536 + crate::protected_records::OVERHEAD).unwrap();
+        assert!(
+            !sealed
+                .windows(key_cipher.len())
+                .any(|window| window == key_cipher)
+        );
     }
 
     // A genuine signed S28 directory and complete five-record A/B -> B/C
@@ -8800,6 +8976,7 @@ mod selected_service_custody_tests {
             ),
             (r2::PRIMARY.root, r2::PRIMARY.restored),
             (r2::REPLACEMENT.root, r2::REPLACEMENT.restored),
+            (r2::R3.root, r2::R3.restored),
         ];
         for (run, destination) in routes {
             let restored = Path::new(destination);

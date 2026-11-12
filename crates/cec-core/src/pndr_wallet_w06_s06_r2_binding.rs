@@ -1,4 +1,4 @@
-//! Closed S06-R2 fixture routes. Each attempt authenticates a distinct purpose;
+//! Closed S06-R2 and S06-R3 fixture routes. Each attempt authenticates a distinct purpose;
 //! path selection alone never supplies current writer or monetary authority.
 use crate::{Error, Result, pndr_p6_binding};
 pub use pndr_p6_binding::{Binding, ROLES, abi};
@@ -12,6 +12,12 @@ pub const REPLACEMENT_AUTHORIZATION_SCHEMA: &str =
     "cec-wallet-w06-w10-s06-r2-replacement-local-network-authorization-v1";
 pub const PRIMARY_SCHEMA: &str = "cec-wallet-w06-w10-s06-r2-primary-binding-v1";
 pub const REPLACEMENT_SCHEMA: &str = "cec-wallet-w06-w10-s06-r2-replacement-binding-v1";
+pub const R3_PROFILE: &str = "wallet-w06-w10-s06-r3-local-v1";
+pub const R3_AUTHORIZATION_SCHEMA: &str =
+    "cec-wallet-w06-w10-s06-r3-local-network-authorization-v1";
+pub const R3_SCHEMA: &str = "cec-wallet-w06-w10-s06-r3-binding-v1";
+pub const R2_HISTORY_SCHEMA: &str = "cec-wallet-w06-w10-s06-r2-history-source-v1";
+pub const R3_HISTORY_SCHEMA: &str = "cec-wallet-w06-w10-s06-r3-history-source-v1";
 #[derive(Clone, Copy)]
 pub struct Route {
     pub root: &'static str,
@@ -20,6 +26,7 @@ pub struct Route {
     pub profile: &'static str,
     pub authorization: &'static str,
     pub schema: &'static str,
+    pub history_schema: &'static str,
 }
 pub const PRIMARY: Route = Route {
     root: crate::pndr_s28_grant::WALLET_W06_W10_S06_R2_ROOTS[0],
@@ -28,6 +35,7 @@ pub const PRIMARY: Route = Route {
     profile: PRIMARY_PROFILE,
     authorization: PRIMARY_AUTHORIZATION_SCHEMA,
     schema: PRIMARY_SCHEMA,
+    history_schema: R2_HISTORY_SCHEMA,
 };
 pub const REPLACEMENT: Route = Route {
     root: crate::pndr_s28_grant::WALLET_W06_W10_S06_R2_ROOTS[1],
@@ -36,8 +44,18 @@ pub const REPLACEMENT: Route = Route {
     profile: REPLACEMENT_PROFILE,
     authorization: REPLACEMENT_AUTHORIZATION_SCHEMA,
     schema: REPLACEMENT_SCHEMA,
+    history_schema: R2_HISTORY_SCHEMA,
 };
-pub const ROUTES: [Route; 2] = [PRIMARY, REPLACEMENT];
+pub const R3: Route = Route {
+    root: crate::pndr_s28_grant::WALLET_W06_W10_S06_R3_ROOT,
+    owner: "/media/echo/WD4TB1/privacy_coin/cec_subagents/w06-w10/cec/.local/w6s4/a/vault/account",
+    restored: "/media/echo/WD4TB1/privacy_coin/cec_subagents/w06-w10/cec/.local/w6s4/c/recovered",
+    profile: R3_PROFILE,
+    authorization: R3_AUTHORIZATION_SCHEMA,
+    schema: R3_SCHEMA,
+    history_schema: R3_HISTORY_SCHEMA,
+};
+pub const ROUTES: [Route; 3] = [PRIMARY, REPLACEMENT, R3];
 pub fn for_root(root: &Path) -> Option<Route> {
     ROUTES.into_iter().find(|r| root == Path::new(r.root))
 }

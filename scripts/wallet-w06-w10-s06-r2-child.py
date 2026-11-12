@@ -25,6 +25,19 @@ ROOT = r2.ROOTS['replacement']
 SELECTOR = 'wallet_w06_w10_s06_native::supplementary_original_child'
 EVENT = ROOT / 'control/failed-recover-1.json'
 CALLERS = {'wallet_test', 'external_test'}
+# These files are launcher inputs or cfg(test) fixture/consumer modules. They
+# are absent from the enrolled normal worker/service compilation paths. Any
+# production source change needs a separately reviewed compatibility selection;
+# immutable executable equality by itself cannot establish that separation.
+R3_CALLER_ONLY_SOURCES = {
+    'scripts/wallet-w06-w10-s06-r3.py',
+    'scripts/wallet-w06-w10-s06-r2-child.py',
+    'scripts/wallet-w06-w10-s05b.py',
+    'crates/cec-wallet/src/wallet_w06_w10_s06_native.rs',
+    'crates/cec-wallet/src/wallet_w06_w10_s05b_native.rs',
+    'crates/cec-wallet/src/wallet_w06_w10_s05b_journey.rs',
+    'crates/cec-wallet/tests/native_operation_review.rs',
+}
 
 
 def load(path):
@@ -67,11 +80,27 @@ def main():
     parser.add_argument('--phase', choices=('recover', 'cold', 'inspect-original', 'hold-original', 'observe', 'continue', 'terminal'), required=True)
     parser.add_argument('--child-attempt', type=int, required=True)
     parser.add_argument('--check-only', action='store_true')
+    parser.add_argument('--r3', action='store_true', help='select only the independently authorized w6s4 carrier')
+    parser.add_argument('--failed-phase', choices=('outage', 'recover', 'cold', 'hold-original', 'inspect-original', 'observe', 'continue', 'terminal'), default='recover')
+    parser.add_argument('--failed-attempt', type=int, default=1)
     args = parser.parse_args()
+    global r2, base, ROOT, EVENT
+    if args.r3:
+        selected_spec = importlib.util.spec_from_file_location('s06_r3_child_primitives', C / 'scripts/wallet-w06-w10-s06-r3.py')
+        r2 = importlib.util.module_from_spec(selected_spec)
+        selected_spec.loader.exec_module(r2)
+        base = r2.base
+        ROOT = r2.ROOTS['r3']
+        EVENT = ROOT / 'control' / f'failed-{args.failed_phase}-{args.failed_attempt}.json'
+    else:
+        base.need(args.failed_phase == 'recover' and args.failed_attempt == 1, 'historical R2 event selection unchanged')
+    base.need(args.failed_attempt > 0, 'positive original failed-child attempt required')
+    owning_attempt = 'r3' if args.r3 else 'replacement'
+    decision = EVENT.with_name(f'decision-{args.failed_phase}-{args.failed_attempt}.json')
     base.need(args.child_attempt >= (2 if args.phase == 'recover' else 1), 'exact positive child attempt required')
     clock = r2.parent_clock()
     launch = load(ROOT / 'launch.json')
-    base.need(launch['attempt'] == 'replacement'
+    base.need(launch['attempt'] == owning_attempt
               and launch['deadline_monotonic_ns'] == clock['action_deadline_monotonic_ns']
               and launch['cleanup_deadline_monotonic_ns'] == clock['cleanup_deadline_monotonic_ns'],
               'original replacement clock required')
@@ -86,11 +115,17 @@ def main():
     base.need(base.sha(ROOT / 'roles.json') == launch['roles_sha256'], 'original role selection changed')
     for name in set(original['roles']) - CALLERS:
         base.need(selected['roles'][name] == original['roles'][name], 'original enrolled worker/helper/service pin changed')
+    if args.r3:
+        old_sources = original['source_files_sha256']
+        new_sources = selected['source_files_sha256']
+        shared = (set(old_sources) | set(new_sources)) - R3_CALLER_ONLY_SOURCES
+        changed = sorted(name for name in shared if old_sources.get(name) != new_sources.get(name))
+        base.need(not changed, 'R3 supplement changes enrolled-worker consumed source without reviewed compatibility: ' + ', '.join(changed))
     event = load(EVENT)
     base.need(event['schema'] == 'cec-wallet-s06-r2-child-failure-v1'
-              and event['phase'] == 'recover' and event['attempt'] == 1
+              and event['phase'] == args.failed_phase and event['attempt'] == args.failed_attempt
               and event['signer_retained'] is True
-              and not (ROOT / 'control/decision-recover-1.json').exists(),
+              and not decision.exists(),
               'original failed child must remain held without a parent decision')
     identity = process_identity(args.carrier_pid)
     base.need(identity['start_ticks'] == args.carrier_start_ticks
@@ -128,7 +163,7 @@ def main():
     if args.phase == 'recover':
         relatives.append('recovery/catalog-continuity.cec')
     permit = load(source(scratch, 'native/pndr-local-authorization.json'))
-    base.need(permit['schema_version'] == 'cec-wallet-w06-w10-s06-r2-replacement-local-network-authorization-v1',
+    base.need(permit['schema_version'] == ('cec-wallet-w06-w10-s06-r3-local-network-authorization-v1' if args.r3 else 'cec-wallet-w06-w10-s06-r2-replacement-local-network-authorization-v1'),
               'replacement permit required')
     for node in permit['nodes']:
         path = Path(node['engine_config_path'])
@@ -172,10 +207,14 @@ def main():
            'CEC_W06_W10_S05B_DEADLINE_NS': str(clock['action_deadline_monotonic_ns']),
            'CEC_W06_W10_S06_DEADLINE_NS': str(clock['action_deadline_monotonic_ns']),
            'CEC_W06_W10_S06_R2_CLEANUP_DEADLINE_NS': str(clock['cleanup_deadline_monotonic_ns']),
-           'CEC_W06_W10_S06_R2_ATTEMPT': 'replacement',
+           'CEC_W06_W10_S06_R2_ATTEMPT': owning_attempt,
            'CEC_W06_W10_S06_R2_SUPPLEMENT_PHASE': args.phase,
            'CEC_W06_W10_S06_R2_SUPPLEMENT_ATTEMPT': str(args.child_attempt),
            'CEC_W06_W10_S06_R2_SUPPLEMENT_EVENT_SHA256': base.sha(EVENT)}
+    if args.r3:
+        env.update(CEC_W06_W10_S06_R3='1',
+                   CEC_W06_W10_S06_R2_SUPPLEMENT_FAILED_PHASE=args.failed_phase,
+                   CEC_W06_W10_S06_R2_SUPPLEMENT_FAILED_ATTEMPT=str(args.failed_attempt))
     for key, value in env.items():
         command += ['--setenv', key, value]
     command += ['--remount-ro', '/', '--chdir', str(ROOT), '--', selected['roles']['wallet_test']['path'],
@@ -191,7 +230,7 @@ def main():
         return
     lock = os.open(ROOT / 'control/supplement.lock', os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    base.need(process_identity(args.carrier_pid) == identity and not (ROOT / 'control/decision-recover-1.json').exists(),
+    base.need(process_identity(args.carrier_pid) == identity and not decision.exists(),
               'carrier changed before child launch')
     base.private_dir(private, create=True)
     base.write(private / 'launch.json', json.dumps(metadata, sort_keys=True).encode())

@@ -895,6 +895,7 @@ fn initial_catalog_provider_export_selects_exact_protected_routes() {
         pndr_mailbox::pndr_s28_grant::WALLET_W06_W10_S06_ROOT,
         pndr_mailbox::pndr_s28_grant::WALLET_W06_W10_S06_R2_ROOTS[0],
         pndr_mailbox::pndr_s28_grant::WALLET_W06_W10_S06_R2_ROOTS[1],
+        pndr_mailbox::pndr_s28_grant::WALLET_W06_W10_S06_R3_ROOT,
     ] {
         let root = Path::new(root);
         assert!(exports_initial_catalog_providers(root, 1));

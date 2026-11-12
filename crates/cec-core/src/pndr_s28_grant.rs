@@ -41,6 +41,8 @@ pub const WALLET_W06_W10_S05B_ROOT: &str =
     "/media/echo/WD4TB1/privacy_coin/cec_subagents/w06-w10/cec/.local/w5b1";
 pub const WALLET_W06_W10_S06_ROOT: &str =
     "/media/echo/WD4TB1/privacy_coin/cec_subagents/w06-w10/cec/.local/w6s1";
+pub const WALLET_W06_W10_S06_R3_ROOT: &str =
+    "/media/echo/WD4TB1/privacy_coin/cec_subagents/w06-w10/cec/.local/w6s4";
 pub const WALLET_W06_W10_S06_R2_ROOTS: [&str; 2] = [
     "/media/echo/WD4TB1/privacy_coin/cec_subagents/w06-w10/cec/.local/w6s2",
     "/media/echo/WD4TB1/privacy_coin/cec_subagents/w06-w10/cec/.local/w6s3",
@@ -878,6 +880,7 @@ pub fn verify_local_endpoint_files(
     let wallet_s06_r2 = root.parent().is_some_and(|parent| {
         WALLET_W06_W10_S06_R2_ROOTS
             .iter()
+            .chain(std::iter::once(&WALLET_W06_W10_S06_R3_ROOT))
             .any(|r| parent == std::path::Path::new(r))
     });
     let wallet_s06 = root
@@ -936,7 +939,10 @@ fn s28_endpoint_root(endpoint: &std::path::Path) -> Result<std::path::PathBuf> {
     if endpoint == s10.join("c.sock") {
         return Ok(s10);
     }
-    for root in WALLET_W06_W10_S06_R2_ROOTS {
+    for root in WALLET_W06_W10_S06_R2_ROOTS
+        .into_iter()
+        .chain([WALLET_W06_W10_S06_R3_ROOT])
+    {
         let p = std::path::Path::new(root).join("p");
         if endpoint == p.join("c.sock") {
             return Ok(p);

@@ -10,7 +10,7 @@ use crate::{
     wallet_accounts::{AccountBinding, AccountContext},
     wallet_w04_w05_s01b_native::{self as base, NativeFixture, ServiceProcess},
 };
-use cec_core::{cj, pndr_wallet_s05b_binding as binding, Id};
+use cec_core::{Id, cj, pndr_wallet_s05b_binding as binding};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::{
@@ -40,7 +40,9 @@ pub(crate) fn is_s06() -> bool {
     crate::wallet_w06_w10_s06_native::selected()
 }
 pub(crate) fn selected_roles_schema() -> &'static str {
-    if crate::wallet_w06_w10_s06_native::r2_route().is_some() {
+    if crate::wallet_w06_w10_s06_native::is_r3() {
+        crate::wallet_w06_w10_s06_native::R3_ROLES_SCHEMA
+    } else if crate::wallet_w06_w10_s06_native::r2_route().is_some() {
         crate::wallet_w06_w10_s06_native::R2_ROLES_SCHEMA
     } else if is_s06() {
         crate::wallet_w06_w10_s06_native::ROLES_SCHEMA
@@ -697,6 +699,9 @@ pub(crate) fn source_denied_peer_attempt(
             "CEC_W06_W10_S06_DEADLINE_NS",
             &std::env::var("CEC_W06_W10_S06_DEADLINE_NS").unwrap(),
         ]);
+    }
+    if std::env::var("CEC_W06_W10_S06_R3").as_deref() == Ok("1") {
+        command.args(["--setenv", "CEC_W06_W10_S06_R3", "1"]);
     }
     if let Ok(attempt) = std::env::var("CEC_W06_W10_S06_R2_ATTEMPT") {
         command.args(["--setenv", "CEC_W06_W10_S06_R2_ATTEMPT", &attempt]);

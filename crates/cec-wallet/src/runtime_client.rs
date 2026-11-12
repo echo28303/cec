@@ -29,7 +29,28 @@ const CONTEXT_SCHEMA: &str = "cec-wallet-runtime-client-context-v1";
 
 #[cfg(all(test, feature = "pndr-send-candidate"))]
 thread_local! {
+    static DROP_CONTACT_REPLY_AFTER_WORKFLOW: std::cell::RefCell<Option<(String, Arc<std::sync::Mutex<Option<RuntimeResponse>>>)>> = const { std::cell::RefCell::new(None) };
     static DROP_CONTACT_REPLY_AFTER_RESERVATION: std::cell::RefCell<Option<(String, Arc<std::sync::atomic::AtomicBool>)>> = const { std::cell::RefCell::new(None) };
+}
+/// R3 loses only an acknowledged, durably retained original workflow reply.
+/// This does not claim an input reservation: a separate approved recovered
+/// Continue must acquire and demonstrate that stage before cold observation.
+#[cfg(all(test, feature = "pndr-send-candidate"))]
+pub(crate) fn test_drop_contact_reply_after_workflow(
+    command_id: String,
+) -> Result<Arc<std::sync::Mutex<Option<RuntimeResponse>>>> {
+    if !crate::pndr_api::hex_id(&command_id, 32) {
+        return Err(ClientError::Invalid);
+    }
+    let actual = Arc::new(std::sync::Mutex::new(None));
+    DROP_CONTACT_REPLY_AFTER_WORKFLOW.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        if slot.is_some() {
+            return Err(ClientError::Busy);
+        }
+        *slot = Some((command_id, actual.clone()));
+        Ok(actual)
+    })
 }
 /// Deterministic reply loss at a real boundary: retain the original unknown
 /// receipt after actual owner admission and durable input reservation. This
@@ -62,6 +83,37 @@ fn test_discard_contact_reply(
     else {
         return Ok(false);
     };
+    let workflow = DROP_CONTACT_REPLY_AFTER_WORKFLOW.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        if slot
+            .as_ref()
+            .is_some_and(|(expected, _)| expected == command_id)
+        {
+            slot.take().map(|(_, actual)| actual)
+        } else {
+            None
+        }
+    });
+    if let Some(actual) = workflow {
+        *actual.lock().map_err(|_| ClientError::Io)? = Some(response.clone());
+        return Ok(matches!(response.status, ResponseStatus::Accepted)
+            && response.command_id.as_deref() == Some(command_id)
+            && matches!(&response.contact_payment,
+                Some(crate::pndr_api::Response::Operation { operation })
+                if operation.command_id.as_deref() == Some(command_id)
+                    && operation.transaction_id_hex.is_none()
+                    && matches!(operation.financial,
+                        crate::pndr_api::FinancialState::IntentRetained
+                        | crate::pndr_api::FinancialState::Preparing))
+            && response.contact_payment.as_ref().is_some_and(|payment| {
+                match retained.command() {
+                    TypedRuntimeCommand::ContactPayment { operation } => {
+                        payment.valid_for(operation)
+                    }
+                    _ => false,
+                }
+            }));
+    }
     let ready = DROP_CONTACT_REPLY_AFTER_RESERVATION.with(|slot| {
         let mut slot = slot.borrow_mut();
         if slot
@@ -3674,6 +3726,51 @@ mod tests {
         assert!(!test_discard_contact_reply(&first, &refusal).unwrap());
         assert!(refusal.status == ResponseStatus::Refused);
         assert!(!ready.load(std::sync::atomic::Ordering::Acquire));
+        // R3's earlier cut requires an actual matching durable workflow
+        // response. A refusal, bare ACK or crossed original is never masked.
+        let mut response = RuntimeResponse::new(ResponseStatus::Accepted);
+        response.command_id = Some(id.clone());
+        response.contact_payment = Some(crate::pndr_api::Response::Operation {
+            operation: crate::pndr_api::ActivityItem {
+                activity_id: format!("outgoing:{id}"),
+                direction: crate::pndr_api::ActivityDirection::Outgoing,
+                command_id: Some(id.clone()),
+                sender_identity: crate::pndr_api::SenderIdentity::Unverified,
+                transaction_id_hex: None,
+                legs: quote.payments(),
+                supply: None,
+                contribution: None,
+                reserve_only: false,
+                fee: Some(quote.fee),
+                request_id: quote.request_id.clone(),
+                financial: crate::pndr_api::FinancialState::IntentRetained,
+                delivery: crate::pndr_api::DeliveryState::NotDispatched,
+                protection: crate::pndr_api::ProtectionState::NotEstablished,
+                initial_protection: crate::pndr_api::InitialProtection::NotEstablished,
+                display: crate::pndr_api::DisplayState::WaitingToConnect,
+                freshness: crate::pndr_api::Freshness::Current,
+                verified_height: 2,
+            },
+        });
+        let actual = test_drop_contact_reply_after_workflow(id.clone()).unwrap();
+        assert!(test_discard_contact_reply(&first, &response).unwrap());
+        assert!(matches!(
+            actual.lock().unwrap().as_ref().unwrap().status,
+            ResponseStatus::Accepted
+        ));
+        for rejected in [
+            RuntimeResponse::refused(runtime_ipc::ResponseCode::RuntimeRefused),
+            RuntimeResponse::new(ResponseStatus::Accepted),
+            {
+                let mut changed = response.clone();
+                changed.command_id = Some("cd".repeat(16));
+                changed
+            },
+        ] {
+            let actual = test_drop_contact_reply_after_workflow(id.clone()).unwrap();
+            assert!(!test_discard_contact_reply(&first, &rejected).unwrap());
+            assert!(actual.lock().unwrap().is_some());
+        }
         assert_eq!(first.command_id(), Some(id.as_str()));
         assert_eq!(first.local_request_id(), id);
         drop(client);

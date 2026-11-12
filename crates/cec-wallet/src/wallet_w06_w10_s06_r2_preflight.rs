@@ -1,4 +1,4 @@
-//! No-funded R2 worker preflight. The launcher exposes exactly one selected
+//! No-funded closed-route S06 worker preflight. The launcher exposes exactly one selected
 //! fixture route on throwaway tmpfs; no genesis, vault or chain is opened here.
 use crate::{
     protected_worker::OriginalBackendCredential,
@@ -11,6 +11,24 @@ use std::{
     os::unix::fs::{DirBuilderExt, MetadataExt},
     path::Path,
 };
+
+fn selected_route() -> binding::Route {
+    let r3 = std::env::var("CEC_W06_W10_S06_R3");
+    let attempt = std::env::var("CEC_W06_W10_S06_R2_ATTEMPT");
+    match (r3.as_deref(), attempt.as_deref()) {
+        (Err(std::env::VarError::NotPresent), Ok("primary")) => binding::PRIMARY,
+        (Err(std::env::VarError::NotPresent), Ok("replacement")) => binding::REPLACEMENT,
+        (Ok("1"), Ok("r3")) => binding::R3,
+        _ => panic!("exact uncrossed S06 attempt selection required"),
+    }
+}
+fn selected_schema(route: binding::Route) -> &'static str {
+    if route.profile == binding::R3_PROFILE {
+        "cec-wallet-w06-w10-s06-r3-artifacts-v1"
+    } else {
+        "cec-wallet-w06-w10-s06-r2-artifacts-v1"
+    }
+}
 
 fn private_directory(path: &Path, root: &Path) {
     assert!(path.starts_with(root));
@@ -26,18 +44,215 @@ fn private_directory(path: &Path, root: &Path) {
     assert_eq!(path.canonicalize().unwrap(), path);
 }
 
+// The protected API above uses IN_PROCESS_TAG. The coordinator's bootstrap
+// instead invokes the executable at translated protected-worker paths, where
+// the archive executable owns a separate closed scope and PID/mount guards.
+fn translated_archive_subprocess(
+    route: binding::Route,
+    archive: &crate::pndr_recovery_kit::ArchiveWorkerPin,
+    original: &Original,
+) {
+    use sha2::{Digest, Sha256};
+    use std::{io::Write, os::unix::fs::OpenOptionsExt, process::Command};
+    let root = Path::new(route.root);
+    let workspace = root.join("protected-worker");
+    private_directory(&workspace, root);
+    let write = |name: &str, value: &[u8]| {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(workspace.join(name))
+            .unwrap();
+        file.write_all(value).unwrap();
+        file.sync_all().unwrap();
+    };
+    let encode = |tag: &[u8], role: u8, paths: &[&Path]| {
+        let mut raw = tag.to_vec();
+        raw.push(role);
+        for path in paths {
+            let value = path.as_os_str().as_encoded_bytes();
+            raw.extend((value.len() as u32).to_be_bytes());
+            raw.extend(value);
+        }
+        raw
+    };
+    let invoke = |name: &str, raw: &[u8]| {
+        write(name, raw);
+        let check_pin = || {
+            assert_eq!(
+                <[u8; 32]>::from(Sha256::digest(fs::read(&archive.path).unwrap())),
+                archive.sha256
+            )
+        };
+        check_pin();
+        let mut command = Command::new("/usr/bin/bwrap");
+        command.args([
+            "--unshare-all",
+            "--die-with-parent",
+            "--new-session",
+            "--cap-drop",
+            "ALL",
+            "--clearenv",
+            "--tmpfs",
+            "/",
+            "--proc",
+            "/proc",
+            "--dev",
+            "/dev",
+            "--tmpfs",
+            "/tmp",
+        ]);
+        for path in ["/usr/lib", "/lib", "/lib64"] {
+            if Path::new(path).exists() {
+                command.args(["--ro-bind", path, path]);
+            }
+        }
+        let mut parents = workspace
+            .ancestors()
+            .filter(|path| *path != Path::new("/"))
+            .collect::<Vec<_>>();
+        parents.reverse();
+        for parent in parents {
+            command.args(["--perms", "0700", "--dir"]).arg(parent);
+        }
+        command
+            .arg("--ro-bind")
+            .arg(&archive.path)
+            .arg("/archive-worker")
+            .arg("--bind")
+            .arg(&workspace)
+            .arg(&workspace)
+            .args(["--remount-ro", "/proc", "--chdir"])
+            .arg(&workspace)
+            .args(["--setenv", "HOME"])
+            .arg(&workspace)
+            .args(["--setenv", "TMPDIR", "/tmp", "--", "/archive-worker"])
+            .arg(workspace.join(name));
+        // Only disposable synthetic factors exist in this namespace. Bound
+        // a stalled component without involving any financial writer/signer.
+        let mut child = command
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while child.try_wait().unwrap().is_none() {
+            if std::time::Instant::now() >= deadline {
+                child.kill().unwrap();
+                child.wait().unwrap();
+                panic!("translated archive subprocess exceeded component bound");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let result = child.wait_with_output().unwrap();
+        check_pin();
+        assert!(
+            result.stderr.is_empty(),
+            "archive subprocess emitted a diagnostic"
+        );
+        result
+    };
+    let source = workspace.join("input-0");
+    let backend = workspace.join("input-1");
+    write("input-0", &original.0);
+    let enrolled = invoke(
+        "request-enroll",
+        &encode(b"PNDRS17A\x01", 1, &[&source, &backend]),
+    );
+    assert!(
+        enrolled.status.success(),
+        "translated archive enrollment refused"
+    );
+    assert_eq!(enrolled.stdout, b"S17_ARCHIVE_OWNER_COMPLETE=1\n");
+    let custody = fs::read(&backend).unwrap();
+    assert_eq!(custody.len(), 234);
+    let plain = workspace.join("operation-0");
+    let cipher = workspace.join("operation-1");
+    let opened = workspace.join("operation-2");
+    write(
+        "operation-0",
+        b"disposable no-funded translated archive roundtrip",
+    );
+    let sealed = invoke(
+        "request-seal",
+        &encode(b"PNDRS17A\x01", 4, &[&source, &backend, &plain, &cipher]),
+    );
+    assert!(sealed.status.success(), "translated archive seal refused");
+    assert_eq!(sealed.stdout, b"S17_ARCHIVE_OWNER_COMPLETE=4\n");
+    let recovered = invoke(
+        "request-open",
+        &encode(b"PNDRS17A\x01", 5, &[&source, &backend, &cipher, &opened]),
+    );
+    assert!(
+        recovered.status.success(),
+        "translated archive open refused"
+    );
+    assert_eq!(recovered.stdout, b"S17_ARCHIVE_OWNER_COMPLETE=5\n");
+    assert_eq!(fs::read(&opened).unwrap(), fs::read(&plain).unwrap());
+    let mut wrong = original.0;
+    wrong[0] ^= 1;
+    write("wrong-original", &wrong);
+    for (name, raw, class) in [
+        (
+            "request-foreign-original",
+            encode(
+                b"PNDRS17A\x01",
+                4,
+                &[
+                    &workspace.join("wrong-original"),
+                    &backend,
+                    &plain,
+                    &workspace.join("denied-owner"),
+                ],
+            ),
+            4,
+        ),
+        (
+            "request-neighbor",
+            encode(
+                b"PNDRS17A\x01",
+                4,
+                &[
+                    &source,
+                    &backend,
+                    &plain,
+                    &root.join("protected-worker-other/denied"),
+                ],
+            ),
+            1,
+        ),
+        (
+            "request-codec",
+            encode(b"PNDRS17A\x06", 4, &[&source, &backend]),
+            4,
+        ),
+        (
+            "request-role",
+            encode(b"PNDRS17A\x07", 1, &[&source, &backend]),
+            7,
+        ),
+    ] {
+        let refused = invoke(name, &raw);
+        assert_eq!(refused.status.code(), Some(10));
+        assert_eq!(
+            refused.stdout,
+            format!("S17_ARCHIVE_OWNER_REFUSED_CLASS={class}\n").as_bytes()
+        );
+    }
+    assert!(!workspace.join("denied-owner").exists());
+    assert!(!root.join("protected-worker-other").exists());
+    assert_eq!(fs::read(&backend).unwrap(), custody);
+}
+
 #[test]
-#[ignore = "requires explicit R2 selected-role pins and selected-route tmpfs sandbox"]
+#[ignore = "requires explicit selected-role pins and selected-route tmpfs sandbox"]
 fn actual_guarded_worker_preflight() {
     assert_eq!(
         std::env::var("CEC_W06_W10_S06_R2_PREFLIGHT").as_deref(),
         Ok("1")
     );
-    let route = match std::env::var("CEC_W06_W10_S06_R2_ATTEMPT").as_deref() {
-        Ok("primary") => binding::PRIMARY,
-        Ok("replacement") => binding::REPLACEMENT,
-        _ => panic!("exact R2 attempt selection required"),
-    };
+    let route = selected_route();
     let root = Path::new(route.root);
     // The launcher owns this throwaway mount. Refuse execution on a real run's
     // retained disk root even if a caller merely supplies the expected flags.
@@ -46,7 +261,7 @@ fn actual_guarded_worker_preflight() {
     assert!(!root.join("native").exists());
     assert!(!root.join("a/vault/CURRENT").exists());
     assert!(!root.join("c/vault/CURRENT").exists());
-    let roles = selected_roles("cec-wallet-w06-w10-s06-r2-artifacts-v1");
+    let roles = selected_roles(selected_schema(route));
     let archive = roles
         .get("archive")
         .expect("selected archive worker")
@@ -78,7 +293,7 @@ fn actual_guarded_worker_preflight() {
     wrong_pin[0] ^= 1;
     assert!(PinnedArchiveWorker::pin_protected(&archive.path, wrong_pin, &authorities[0]).is_err());
 
-    // Both R2 routes are intentionally recognized by native code. Only the
+    // All closed routes are intentionally recognized by native code. Only the
     // selected route is mounted in this process; the other attempt must remain
     // unavailable, including its exact otherwise-recognized authority paths.
     for foreign in binding::ROUTES
@@ -99,7 +314,7 @@ fn actual_guarded_worker_preflight() {
     }
 
     // Historical campaign state is not mounted or opened by this no-funded
-    // sandbox. A new R2 selection cannot cross back into either predecessor.
+    // sandbox. A new selection cannot cross back into either predecessor.
     for (old_root, old_owner, old_restored) in [
         (
             cec_core::pndr_wallet_w06_s06_binding::RUN_ROOT,
@@ -153,16 +368,17 @@ fn actual_guarded_worker_preflight() {
         );
         assert!(!forbidden_backend.exists());
     }
+    translated_archive_subprocess(route, &archive, &original);
     assert!(!root.join("native").exists());
     assert!(!root.join("a/vault/CURRENT").exists());
     assert!(!root.join("c/vault/CURRENT").exists());
     eprintln!(
-        "CEC_W06_W10_S06_R2_PREFLIGHT guarded_authorities=3 enrollment=PASS recovery_public=PASS monetary_setup=NOT_RUN"
+        "CEC_W06_W10_S06_R2_PREFLIGHT guarded_authorities=3 enrollment=PASS recovery_public=PASS translated_subprocess_crypto=PASS coordinator_bootstrap=NOT_RUN monetary_setup=NOT_RUN"
     );
 }
 
 #[test]
-#[ignore = "requires explicit R2 selected-role pins and selected-route tmpfs sandbox"]
+#[ignore = "requires explicit selected-role pins and selected-route tmpfs sandbox"]
 fn owned_signer_survives_child_and_refuses_restart() {
     use crate::wallet_w04_w05_s01b_native::signed_fixture::{BlockRequest, Driver};
     use rand_core::RngCore;
@@ -173,16 +389,12 @@ fn owned_signer_survives_child_and_refuses_restart() {
         std::env::var("CEC_W06_W10_S06_R2_PREFLIGHT").as_deref(),
         Ok("1")
     );
-    let route = match std::env::var("CEC_W06_W10_S06_R2_ATTEMPT").as_deref() {
-        Ok("primary") => binding::PRIMARY,
-        Ok("replacement") => binding::REPLACEMENT,
-        _ => panic!("exact R2 attempt selection required"),
-    };
+    let route = selected_route();
     let root = Path::new(route.root);
     crate::protected_worker::require_tmpfs(root).unwrap();
     assert_eq!(root.canonicalize().unwrap(), root);
     assert!(!root.join("native").exists());
-    let roles = selected_roles("cec-wallet-w06-w10-s06-r2-artifacts-v1");
+    let roles = selected_roles(selected_schema(route));
     let binary = &roles.get("signed_fixture").expect("selected signer").path;
     let signer_root = root.join("signer-component");
     assert!(

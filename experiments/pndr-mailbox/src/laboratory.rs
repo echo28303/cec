@@ -92,6 +92,9 @@ pub fn is_wallet_w06_s06_root(path: &Path) -> bool {
     path == Path::new(crate::pndr_s28_grant::WALLET_W06_W10_S06_ROOT)
         || crate::pndr_s28_grant::WALLET_W06_W10_S06_R2_ROOTS
             .iter()
+            .chain(std::iter::once(
+                &crate::pndr_s28_grant::WALLET_W06_W10_S06_R3_ROOT,
+            ))
             .any(|r| path == Path::new(r))
 }
 pub fn is_wallet_s05b_root(path: &Path) -> bool {
@@ -149,6 +152,7 @@ fn wallet_local_root(path: &Path) -> Option<&'static Path> {
         crate::pndr_s28_grant::WALLET_W06_W10_S06_ROOT,
         crate::pndr_s28_grant::WALLET_W06_W10_S06_R2_ROOTS[0],
         crate::pndr_s28_grant::WALLET_W06_W10_S06_R2_ROOTS[1],
+        crate::pndr_s28_grant::WALLET_W06_W10_S06_R3_ROOT,
     ] {
         let root = Path::new(base);
         let local_scope = if is_wallet_s01b_root(root) {
@@ -580,6 +584,7 @@ fn is_wallet_s01b_channel(path: &Path) -> bool {
         crate::pndr_s28_grant::WALLET_W06_W10_S06_ROOT,
         crate::pndr_s28_grant::WALLET_W06_W10_S06_R2_ROOTS[0],
         crate::pndr_s28_grant::WALLET_W06_W10_S06_R2_ROOTS[1],
+        crate::pndr_s28_grant::WALLET_W06_W10_S06_R3_ROOT,
     ]
     .into_iter()
     .map(Path::new)

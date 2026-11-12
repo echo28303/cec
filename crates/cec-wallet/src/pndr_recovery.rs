@@ -5348,6 +5348,7 @@ fn s28_archive_run(path: &Path) -> Result<std::path::PathBuf> {
         cec_core::pndr_wallet_w06_s06_binding::RUN_ROOT,
         cec_core::pndr_wallet_w06_s06_r2_binding::PRIMARY.root,
         cec_core::pndr_wallet_w06_s06_r2_binding::REPLACEMENT.root,
+        cec_core::pndr_wallet_w06_s06_r2_binding::R3.root,
         cec_core::pndr_wallet_s08_binding::RUN_ROOT,
         "/media/echo/WD4TB1/privacy_coin/cec_subagents/wallet-w04-w05/cec/.local/w04-w05-s01b-native",
         "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S04-I5/run-r3-01",

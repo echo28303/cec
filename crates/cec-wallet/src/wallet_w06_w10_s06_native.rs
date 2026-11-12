@@ -99,14 +99,25 @@ impl SignedCorpus {
     }
 }
 
+pub(crate) const R3_ROLES_SCHEMA: &str = "cec-wallet-w06-w10-s06-r3-artifacts-v1";
 pub(crate) const R2_ROLES_SCHEMA: &str = "cec-wallet-w06-w10-s06-r2-artifacts-v1";
 pub(crate) const ROLES_SCHEMA: &str = "cec-wallet-w06-w10-s06-artifacts-v1";
+pub(crate) fn is_r3() -> bool {
+    std::env::var("CEC_W06_W10_S06_R3").as_deref() == Ok("1")
+}
+// Reuse the finite carrier implementation, preserving every historical selector.
+// R3 requires both explicit selections; neither can reinterpret an R2 attempt.
 pub(crate) fn r2_route() -> Option<cec_core::pndr_wallet_w06_s06_r2_binding::Route> {
-    match std::env::var("CEC_W06_W10_S06_R2_ATTEMPT").as_deref() {
-        Ok("primary") => Some(cec_core::pndr_wallet_w06_s06_r2_binding::PRIMARY),
-        Ok("replacement") => Some(cec_core::pndr_wallet_w06_s06_r2_binding::REPLACEMENT),
-        Err(std::env::VarError::NotPresent) => None,
-        _ => panic!("exact R2 attempt required"),
+    use cec_core::pndr_wallet_w06_s06_r2_binding::{PRIMARY, R3, REPLACEMENT};
+    match (
+        std::env::var("CEC_W06_W10_S06_R2_ATTEMPT").as_deref(),
+        std::env::var("CEC_W06_W10_S06_R3").as_deref(),
+    ) {
+        (Ok("primary"), Err(std::env::VarError::NotPresent)) => Some(PRIMARY),
+        (Ok("replacement"), Err(std::env::VarError::NotPresent)) => Some(REPLACEMENT),
+        (Ok("r3"), Ok("1")) => Some(R3),
+        (Err(std::env::VarError::NotPresent), Err(std::env::VarError::NotPresent)) => None,
+        _ => panic!("exact uncrossed S06 route selection required"),
     }
 }
 pub(crate) fn selected() -> bool {
@@ -366,7 +377,11 @@ impl Drop for SignedChain {
         if let Ok(mut state) = self.state.lock() {
             if r2_route().is_some() {
                 base::save(
-                    &state.run.join("public-retained/s06-r2-final-native-counts"),
+                    &state.run.join(if is_r3() {
+                        "public-retained/s06-r3-final-native-counts"
+                    } else {
+                        "public-retained/s06-r2-final-native-counts"
+                    }),
                     &json!({"submission_calls":state.submission_calls,"committed_transactions":u64::from(state.corpus.archived_height()==4),"candidate_selected":state.candidate.is_some(),"charged_fee":u64::from(state.corpus.archived_height()==4)}),
                 );
                 let finished = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -385,14 +400,25 @@ impl Drop for SignedChain {
 #[test]
 #[ignore = "one fresh exact recovered Derived payment and cold external-library review"]
 fn supported_recovered_original() {
-    assert!(selected());
+    assert!(selected() && r2_route().is_none());
     crate::wallet_w06_w10_s05b_native::journey::supported_derived_recovery();
 }
 
 #[test]
 #[ignore = "one exact S06-R2 finite campaign; no automatic replacement"]
 fn supported_recovered_original_r2() {
-    assert!(r2_route().is_some());
+    assert!(r2_route().is_some() && !is_r3());
+    crate::wallet_w06_w10_s05b_native::journey::supported_derived_recovery();
+}
+
+#[test]
+#[ignore = "one exact S06-R3 finite campaign; no replacement fixture"]
+fn supported_recovered_original_r3() {
+    assert_eq!(
+        r2_route().unwrap().root,
+        cec_core::pndr_wallet_w06_s06_r2_binding::R3.root
+    );
+    assert!(is_r3());
     crate::wallet_w06_w10_s05b_native::journey::supported_derived_recovery();
 }
 
@@ -402,10 +428,14 @@ fn supported_recovered_original_r2() {
 #[test]
 #[ignore = "exact held S06-R2 replacement, corrected caller and unchanged parent authority"]
 fn supplementary_original_child() {
-    let route = r2_route().expect("R2 replacement route required");
+    let route = r2_route().expect("exact retained finite route required");
     assert_eq!(
         route.root,
-        cec_core::pndr_wallet_w06_s06_r2_binding::REPLACEMENT.root
+        if is_r3() {
+            cec_core::pndr_wallet_w06_s06_r2_binding::R3.root
+        } else {
+            cec_core::pndr_wallet_w06_s06_r2_binding::REPLACEMENT.root
+        }
     );
     let root = Path::new(route.root);
     crate::protected_worker::require_tmpfs(root).unwrap();
@@ -417,7 +447,27 @@ fn supplementary_original_child() {
     );
     assert!(!Path::new("/home").exists() && !Path::new("/run").exists());
     assert!(action_is_open());
-    let event = root.join("control/failed-recover-1.json");
+    let failed_phase = if is_r3() {
+        std::env::var("CEC_W06_W10_S06_R2_SUPPLEMENT_FAILED_PHASE").unwrap()
+    } else {
+        "recover".to_owned()
+    };
+    assert!(matches!(
+        failed_phase.as_str(),
+        "outage" | "recover" | "cold" | "observe" | "continue" | "terminal" | "hold-original"
+    ));
+    let failed_attempt: u32 = if is_r3() {
+        std::env::var("CEC_W06_W10_S06_R2_SUPPLEMENT_FAILED_ATTEMPT")
+            .unwrap()
+            .parse()
+            .unwrap()
+    } else {
+        1
+    };
+    assert!(failed_attempt > 0);
+    let event = root.join(format!(
+        "control/failed-{failed_phase}-{failed_attempt}.json"
+    ));
     let raw = crate::secret_store::read_private(&event, 4096).unwrap();
     assert_eq!(
         hex::encode(Sha256::digest(&raw)),
@@ -425,8 +475,8 @@ fn supplementary_original_child() {
     );
     let value: Value = serde_json::from_slice(&raw).unwrap();
     assert_eq!(value["schema"], "cec-wallet-s06-r2-child-failure-v1");
-    assert_eq!(value["phase"], "recover");
-    assert_eq!(value["attempt"], 1);
+    assert_eq!(value["phase"], failed_phase);
+    assert_eq!(value["attempt"], failed_attempt);
     assert_eq!(value["signer_retained"], true);
     let phase = std::env::var("CEC_W06_W10_S06_R2_SUPPLEMENT_PHASE").unwrap();
     assert!(matches!(
@@ -444,6 +494,13 @@ fn supplementary_original_child() {
         .parse()
         .unwrap();
     assert!(attempt > 0 && (phase != "recover" || attempt >= 2));
+    if is_r3() {
+        assert!(
+            !matches!(phase.as_str(), "recover" | "cold"),
+            "R3 supplement resumes the same original; RECOVER/FENCE/Confirm cannot repeat"
+        );
+        assert!(root.join("c/original-creation-boundary.json").is_file());
+    }
     if matches!(phase.as_str(), "recover" | "cold") {
         assert!(
             !root.join("c/original-creation-boundary.json").exists(),
@@ -454,17 +511,20 @@ fn supplementary_original_child() {
         assert!(remaining() >= Duration::from_secs(4200));
     }
     if phase == "hold-original" {
-        assert!(remaining() >= Duration::from_secs(3000));
+        assert!(remaining() >= Duration::from_secs(if is_r3() { 5100 } else { 3000 }));
+    }
+    if is_r3() && phase == "observe" {
+        assert!(remaining() >= Duration::from_secs(4800));
     }
     if phase == "continue" {
         // The retained runtime config caps proof at 300 seconds. Price the
         // prepared original: startup 300 + proof 300 + protection/finality 600
         // + measured cold tail 300. Remaining margin is additional; the
         // original separate 600-second cleanup reserve is untouched.
-        assert!(remaining() >= Duration::from_secs(1500));
+        assert!(remaining() >= Duration::from_secs(if is_r3() { 4200 } else { 1500 }));
     }
     if phase == "terminal" {
-        assert!(remaining() >= Duration::from_secs(300));
+        assert!(remaining() >= Duration::from_secs(if is_r3() { 900 } else { 300 }));
     }
     let fixture = crate::wallet_w06_w10_s05b_native::recovered_fixture();
     assert_eq!(
@@ -477,7 +537,10 @@ fn supplementary_original_child() {
         healthy,
         "corrected supplementary child failed; original parent is not a PASS"
     );
-    eprintln!(
-        "CEC_S06_R2_SUPPLEMENT_CHILD_PASS phase={phase} attempt={attempt} no_new_fixture=true"
-    );
+    let marker = if is_r3() {
+        "CEC_S06_R3_SUPPLEMENT_CHILD_PASS"
+    } else {
+        "CEC_S06_R2_SUPPLEMENT_CHILD_PASS"
+    };
+    eprintln!("{marker} phase={phase} attempt={attempt} no_new_fixture=true");
 }

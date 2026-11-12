@@ -785,3 +785,51 @@ signer restart path. Its old carrier FAIL remains a FAIL. The normal consumer
 creates and validates its private tmpfs checker workspace before opening custody;
 its reply-loss hook treats UNKNOWN as uncertainty and still waits for a genuine
 reservation signal. Actual refusals are not turned into acceptance.
+
+### W06–W10 S06-R3 independent qualification
+
+`scripts/wallet-w06-w10-s06-r3.py` selects one fresh `.local/w6s4`, never a
+continuation/replacement of w6s3. Its new independent identities/genesis/payment
+use the authenticated 12000-ms/five-block profile. Existing-root refusal is final;
+no second R3 fixture is available. Preserve all historical wallets, clocks and
+signing state without executing them.
+
+Before funded launch, freeze matching caller/worker sources and run the actual
+guarded-worker and signer-survival preflights, Catalog export, endpoint/geometry,
+protected recipient binding and effective history-target checks. The unfunded
+signed-history component uses its independently pinned existing S07 evidence
+helper/fixture and scripted one-second timestamps; these component roles do not
+enter the R3 campaign. Preserve failed pin/configuration checks as failures.
+
+The new clock starts before setup/services: 7200 action seconds plus 600 cleanup.
+The retained prospective plan records actual ceilings separately from phase-entry
+headroom: restore900, startup300, proof300, seal30, release30, held acquisition300,
+query120 and intake120 seconds. A completed cold Restore reopens Selection rather
+than repeating the original restore. These are ceilings, not proving measurements
+or a guarantee every stage can consume its full ceiling in one finite campaign.
+Admission preserves 5400 seconds before Confirm, 5100 before preparation, 4800
+before observation, 4200 before approved completion and 900 before terminal cold
+opening. The unchanged 1500-second startup/proof/protection-finality/cold floor
+and all actual protocol limits remain. Refuse if required remaining work no longer
+fits; do not shorten a guard, renew a horizon or reset the clock.
+
+R3 retains one Confirm/UNKNOWN receipt, then explicitly approves any preparatory
+Continue needed for the genuine input hold. Fresh observation must have zero
+automatic Continue/proof/network work. A real initial transport UNKNOWN requires
+an authenticated exact-original owning query/review; refusal and bare ACK never
+select deliberate reply loss. Only durable completion permits completion-reply
+discard and destination-only cold terminal acceptance. Reuse the finite R2 carrier
+and exact source-denied supplement with `--r3`; no signer restart exists.
+The support result is `reports/CEC-W06-W10/S06/FOLLOWUP-02.md`; no outcome resolves
+w6s3 or authorizes S07.
+
+R3's funded attempt is consumed and stopped after initial protection bootstrap
+refused the worker's separate `w6s4/protected-worker` transport path. Enrollment
+alone did not exercise that path. The worker preflight now also runs the selected
+frozen executable in a fresh empty-filesystem subprocess through real enrollment,
+seal/open and refused neighbor/codec/role/original cases. It reports coordinator
+bootstrap NOT_RUN explicitly. Postfailure no-funded checks may mount fresh scratch
+at the exact R3 path while the retained host root exists; they never mount its
+wallets/state. A funded launch still refuses that root. The original H1/H2, failed
+pins, clock and zero selected-payment counts remain unchanged; stopped ephemeral
+signing authority cannot be reconstructed for H3/H4.

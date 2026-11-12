@@ -694,6 +694,15 @@ after reply loss. Do not repeat Confirm, refresh its quote, move retained client
 files or infer permission from a persisted review record. A terminal original
 returns observation without another effect.
 
+`configure_runtime` preserves a caller-selected later history fetch target while
+using the saved authenticated restore height as its minimum. A requested target
+is DATA: only the existing downloader, signed replay and current/private-floor
+checks establish a later verified height. Completed Restore reopens its original
+Selection and FENCE; it does not make that historical height a permanent cap.
+Keep a real transport UNKNOWN distinct from refusal. Query/review the exact
+retained original before showing its owning stage; an ACK or quote alone does
+not establish an input reservation or a completed payment.
+
 The view exposes exact integer strings, intended recipient/asset/context,
 observed financial state, eligible effect and opaque evidence cut. It excludes
 paths, private inputs/witnesses, proof bytes, grants and master identifiers.
