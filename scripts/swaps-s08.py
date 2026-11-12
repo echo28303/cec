@@ -155,20 +155,20 @@ def revalidate_observer_images(pins,images):
 
 
 class OperationalPerformanceProbe:
-    """One bounded observation overlapping ordinary Run 3 service startup."""
+    """One bounded observation overlapping ordinary service startup."""
     def __init__(self,journey,records,timings):
         self.journey=journey;self.records=records;self.timings=timings
         self.stop=threading.Event();self.done=threading.Event();self.result=None
         need(len(records)==8 and len({(r['operator'],r['kind']) for r in records})==8
              and all(journey.run.check_process(r) for r in records),'S08_PERFORMANCE_ORIGINAL_EIGHT_PROCESSES')
-        self.thread=threading.Thread(target=self._collect,name='s08-run3-ten-block-observer',daemon=True)
+        self.thread=threading.Thread(target=self._collect,name='s08-ten-block-observer',daemon=True)
 
     def _process_sample(self):
         rows={};ticks=os.sysconf('SC_CLK_TCK');page=os.sysconf('SC_PAGE_SIZE')
         for record in self.records:
             pid=record['pid'];directory=Path('/proc')/str(pid)
             fields=(directory/'stat').read_text().rsplit(')',1)[1].split()
-            need(int(fields[19])==record['start_ticks'],'S08_PERFORMANCE_PID_REUSED')
+            need(fields[19]==record['start_ticks'],'S08_PERFORMANCE_PID_REUSED')
             io={key:int(value) for key,value in (line.split(':',1) for line in (directory/'io').read_text().splitlines())}
             status=dict(line.split(':',1) for line in (directory/'status').read_text().splitlines() if ':' in line)
             high_water=int(status['VmHWM'].split()[0])*1024
@@ -247,6 +247,11 @@ class OperationalPerformanceProbe:
 
     def start(self):
         self.thread.start();return self
+
+    def check(self):
+        # Surface an already-terminal diagnostic failure before more expensive
+        # startup work. A progressing observer still overlaps that work.
+        if self.done.is_set() and self.result['status']!='PASS':self.finish()
 
     def finish(self):
         self.thread.join(min(182,max(0,(self.journey.capture.deadline_ns-time.monotonic_ns())/10**9)))
@@ -7084,9 +7089,12 @@ class Journey(native.Journey):
                     self.require_operational_node_activation()
                     probe=OperationalPerformanceProbe(self,nodes+engines,timings).start();services.callback(probe.close)
                     with self.btc.LocalCore(ROOT) as original_core:setup=original_core.validate()
+                    probe.check()
                     started_height=self.height()
                     self.until(self.height,lambda height:height>started_height+1,'S08_OPERATIONAL_FRESH_COMMITTED_HISTORY',seconds=180)
+                    probe.check()
                     cut=max(2,self.height()-1);self.history(cut+1);self.start_recovery_history(cut+1)
+                    probe.check()
                     self.start_providers();self.services=services
                     self.sandbox=services.enter_context(CoreService(self));self.core=self.sandbox
                     probe.finish()

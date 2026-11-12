@@ -972,8 +972,21 @@ class OperationalExtensionTests(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError,'CURRENT_JOURNAL_CLOCK_LEASES'):value.require_operational_node_activation()
 
 class OperationalPerformanceTests(unittest.TestCase):
+    def test_actual_process_sample_matches_launcher_string_identity_and_refuses_reuse(self):
+        pid=journey.os.getpid()
+        ticks=Path(f'/proc/{pid}/stat').read_text().rsplit(')',1)[1].split()[19]
+        record=dict(operator='v000',kind='node',pid=pid,start_ticks=ticks)
+        probe=object.__new__(journey.OperationalPerformanceProbe);probe.records=[record]
+        row=probe._process_sample()[str(pid)]
+        self.assertEqual(row['start_ticks'],ticks)
+        self.assertGreater(row['rss_bytes'],0)
+        self.assertGreaterEqual(row['cpu_seconds'],0)
+        record['start_ticks']=str(int(ticks)+1)
+        with self.assertRaisesRegex(RuntimeError,'S08_PERFORMANCE_PID_REUSED'):
+            probe._process_sample()
+
     def probe(self,root):
-        records=[dict(operator=f'v{i:03d}',kind=kind,pid=100+i*2+j,start_ticks=7)
+        records=[dict(operator=f'v{i:03d}',kind=kind,pid=100+i*2+j,start_ticks='7')
                  for i in range(4) for j,kind in enumerate(('node','engine'))]
         warmed=journey.threading.Event();observing=journey.threading.Event()
         class Probe(journey.OperationalPerformanceProbe):
@@ -1043,7 +1056,8 @@ class OperationalPerformanceTests(unittest.TestCase):
             probe._health=lambda:(_ for _ in ()).throw(RuntimeError('RPC_UNAVAILABLE'))
             probe.start()
             try:
-                with self.assertRaisesRegex(RuntimeError,'GATE_BEFORE_CLAIM'):probe.finish()
+                self.assertTrue(probe.done.wait(1))
+                with self.assertRaisesRegex(RuntimeError,'GATE_BEFORE_CLAIM'):probe.check()
                 report=journey.read(Path(directory)/'s08-operational-extension-performance-r7.json')
                 self.assertEqual(report['status'],'FAIL');self.assertEqual(report['error'],'RPC_UNAVAILABLE')
             finally:probe.close()

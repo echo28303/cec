@@ -472,3 +472,21 @@ and reserved 6300-second tail; it is not killed merely to turn a missed target
 into another full reopen. Record a missed target honestly, keep the two-epoch
 observation bounded, and continue with those same services when current checks
 permit. No speedup is inferred from source changes alone.
+
+Run4/r7 completed native preopen and lease adoption in **106.498 seconds**. The
+60-second target was missed. Its measurement collector then rejected valid
+processes because it compared integer start ticks with the launcher's string
+records. The failure occurred before any commit samples or Claim query, but was
+only surfaced after history/provider/Core setup. The collector now uses the
+existing string identity, has a real local-process refusal regression, and
+surfaces terminal failures before later expensive setup. Preserve the failed
+report; do not relabel it as a two-epoch measurement.
+
+Normal Run4 cleanup left all 356 recorded native PIDs absent. The stopped signed
+tip is H4081; its small read-only checkpoint lookup took 0.067 seconds, and the
+terminal inventory read zero continuity-journal bytes. With the unchanged
+6300-second completion forecast, H4081 leaves no block for another startup under
+the 4607 monitor bound. Do not repeat that known-failing path. The final allowance
+under the existing five-run decision needs a separately recorded, authenticated
+height successor; earlier permits, clocks, hashes and financial uncertainty stay
+unchanged. This preparation does not start that allowance.
