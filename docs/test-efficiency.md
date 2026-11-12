@@ -516,10 +516,34 @@ from H4082. Store and wallet records append distinct Run5 entries, including
 the observed earlier wallet leases or their absence. No generic height increase
 or new financial/proof slot is introduced.
 
-The smoke gate's last committed block also establishes the existing history
-export stability condition. Export through the preceding height, using its
-preceding cut; do not wait for another two blocks to re-establish readiness.
-Current policy, service, source and financial authority checks still apply at
-their effect boundaries. Explicit sandbox metadata copies include the original
-operational selection/clock/roles and the actual Run4 roles, so continuation does
-not depend on leftover files from an earlier service mirror.
+Providers and Core readiness do not consume the retained-history service.
+Create its corpus at the first wallet step's actual cut, instead of creating an
+earlier corpus and rebuilding it after startup advances the chain. The corpus
+builder reuses the already parsed block header. Current policy, service, source
+and financial authority checks still apply at their effect boundaries. Explicit
+sandbox metadata copies include required predecessor selection/clock/roles, so
+continuation does not depend on leftovers from an earlier service mirror.
+
+The corrected Run5 probe completed one/five/ten committed blocks in
+12.017/60.073/122.167 seconds. Its weighted quorum check authenticates the current
+validator vector and requires more than two thirds voting power; two signatures
+can suffice for this profile. Reuse this completed block/epoch evidence for the
+unchanged consensus path. Startup activation and current authority are checked
+freshly. The report remains distinct from final independent signed replay.
+
+The subsequent original-continuation phase exposed repeated provider payload
+audits: two provider domains accumulated 1.294 TB of logical reads before normal
+stop. Scalar private facts and public inclusion checks can each reach a fresh
+provider observation. Reconciliation now groups its existing bounded operation
+page through one immutable private snapshot and one public inclusion batch,
+retaining authority checks before/after and ordinary checks at mutations. The
+small signed fixture establishes parity and relevant refusals; runtime savings
+on retained state remain unmeasured until the next necessary continuation.
+
+Five further prospective allowances are separately authorized. A bounded v7
+clock maps ordinals 6 through 10 to r9 through r13, preserves the installed
+Run5 permit and 5120/5119 bounds, and separates consumed allowances from the
+actual installed predecessor. Earlier clocks, UNKNOWN, proofs and financial
+inputs remain immutable. No allowance begins during offline implementation,
+checks, review or stopped inventory. The next necessary run reuses the passing
+block/epoch gates rather than repeating them.

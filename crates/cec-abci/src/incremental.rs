@@ -524,6 +524,26 @@ impl VerifiedIncremental {
     pub fn applied(&mut self, id: &Id) -> Result<Option<(u64, u32)>, ReplayError> {
         self.read(|ledger| ledger.applied(id))
     }
+    /// Inclusion DATA for one bounded wallet reconciliation page. All rows
+    /// belong to this immutable public root; both lease edges remain fresh and
+    /// a failed lookup still performs the closing authority check. No result
+    /// authorizes a private mutation without the caller's ordinary inspection.
+    pub fn applied_batch(&mut self, ids: &[Id]) -> Result<Vec<Option<(u64, u32)>>, ReplayError> {
+        if ids.len() > 32 {
+            return Err(ReplayError::Evidence);
+        }
+        self.read(|ledger| {
+            let mut rows = Vec::with_capacity(ids.len());
+            for (index, id) in ids.iter().enumerate() {
+                let row = match ids[..index].iter().position(|previous| previous == id) {
+                    Some(previous) => rows[previous],
+                    None => ledger.applied(id)?,
+                };
+                rows.push(row);
+            }
+            Ok(rows)
+        })
+    }
     pub fn accepted_root(&mut self, root: &Id) -> Result<bool, ReplayError> {
         self.read(|ledger| ledger.accepted_root(root))
     }

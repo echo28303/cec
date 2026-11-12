@@ -3933,7 +3933,7 @@ impl PndrOwnerBackend {
             }
             let selected = claim_continuation::load_selected_operational_runtime()?
                 .ok_or(WalletError::RecoveryGuarded)?;
-            let (current, lease, run3, run4, run5) = self
+            let (current, lease, run3, run4, run5, further) = self
                 .wallet
                 .store
                 .pndr_swap_operational_effect_data(&row.native_command)?;
@@ -3945,11 +3945,13 @@ impl PndrOwnerBackend {
                 || run3 != row.operational_effect_lease_run3
                 || run4 != row.operational_effect_lease_run4
                 || run5 != row.operational_effect_lease_run5
+                || further != row.operational_further_leases
             {
                 return Err(WalletError::RecoveryGuarded);
             }
-            let current_lease = run5
-                .as_ref()
+            let current_lease = further
+                .last()
+                .or(run5.as_ref())
                 .or(run4.as_ref())
                 .or(run3.as_ref())
                 .or(lease.as_ref());

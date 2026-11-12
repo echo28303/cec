@@ -2220,7 +2220,11 @@ impl PndrOwnerServices {
         // OwnerServices::new itself performs the own-receive service check.
         let adoption = cec_core::pndr_swaps_s08_extension::VerifiedReaderAdoption::verify(
             &read(
-                &root.join(cec_core::pndr_swaps_s08_extension::READER_ADOPTION_FILE),
+                &root.join(
+                    cec_core::pndr_swaps_s08_extension::OperationalExecutionPaths::selected()
+                        .map_err(|_| WalletError::RecoveryGuarded)?
+                        .reader_adoption,
+                ),
                 16384,
             )?,
             extension,
@@ -2583,8 +2587,11 @@ impl PndrOwnerServices {
         verifier.open()?;
         if let Some(extension) = self.genesis.operational_extension() {
             let raw = read(
-                &Path::new(cec_core::pndr_swaps_s08_extension::RUN_ROOT)
-                    .join(cec_core::pndr_swaps_s08_extension::READER_ADOPTION_FILE),
+                &Path::new(cec_core::pndr_swaps_s08_extension::RUN_ROOT).join(
+                    cec_core::pndr_swaps_s08_extension::OperationalExecutionPaths::selected()
+                        .map_err(|_| WalletError::RecoveryGuarded)?
+                        .reader_adoption,
+                ),
                 16384,
             )?;
             let adoption =
@@ -5461,21 +5468,36 @@ impl PndrOwnerServices {
             // One bounded page may establish that the selected history needs
             // no sender work. A completed empty/terminal page is not a new
             // operation whose admission depends on leftover replay time.
-            let operations = wallet.store.pndr_workflow_operations(after, 32)?;
+            let operations = wallet.store.pndr_workflow_reconciliation_page(after, 32)?;
             let complete = operations.len() < 32;
-            for operation in operations {
+            let pending = operations
+                .iter()
+                .filter_map(|row| row.pending_tx)
+                .collect::<Vec<_>>();
+            let applied = if pending.is_empty() {
+                Vec::new()
+            } else {
+                view.applied_batch(&pending)
+                    .map_err(|_| WalletError::History)?
+            };
+            let mut applied = applied.into_iter();
+            for row in operations {
+                let operation = row.operation;
                 after = Some(operation.command);
-                let Some(outbox) = wallet.store.pndr_outbox(&operation.native_command)? else {
+                let Some(tx) = row.pending_tx else {
                     continue;
                 };
+                if applied.next().ok_or(WalletError::Artifact)?.is_none() {
+                    continue;
+                }
+                // A previous inclusion in this page may have committed a
+                // private update. Recheck current state before retiring this
+                // one; the ordinary inspection below also validates its exact
+                // outbox and selected public view after every refresh.
                 if wallet
                     .store
-                    .state_data(&outbox.tx)?
+                    .state_data(&tx)?
                     .is_some_and(|s| s.state == crate::wallet_store::CurrentState::Checkpointed)
-                    || view
-                        .applied(&outbox.tx)
-                        .map_err(|_| WalletError::History)?
-                        .is_none()
                 {
                     continue;
                 }

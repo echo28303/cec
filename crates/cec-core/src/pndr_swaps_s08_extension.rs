@@ -14,6 +14,62 @@ pub const CLOCK_RUN4_SCHEMA: &str = "cec-swaps-s08-operational-extension-clock-v
 pub const RUN4_PREDECESSOR_CLOCK_SHA256: &str = RUN3_PREDECESSOR_CLOCK_SHA256;
 pub const SUCCESSOR_SCHEMA: &str = "cec-swaps-s08-operational-extension-successor-v1";
 pub const CLOCK_RUN5_SCHEMA: &str = "cec-swaps-s08-operational-extension-clock-v6";
+pub const CLOCK_FURTHER_SCHEMA: &str = "cec-swaps-s08-operational-extension-clock-v7";
+pub const FURTHER_MASTER_SHA256: &str =
+    "a40996ad287164b2f6ba3d31119457e6dfea7fecb79b9cdc538ca42d63ab831c";
+pub const FURTHER_PREDECESSOR_CLOCK_SHA256: &str =
+    "a0d3ed8af9897f0db330bbf412d53dbf15ef89fb5db27da011b3482dda826588";
+pub const FURTHER_CHECKPOINT_HEIGHT: u64 = 4129;
+pub const FURTHER_CHECKPOINT_BLOCK_HEX: &str =
+    "37990b65490315c0b8638646b82f87251ec44b910b5a02c60f55cf1858c9f935";
+pub const FURTHER_CHECKPOINT_STATE_HEX: &str =
+    "972534af0a290f4dc398dc133098faf4bf3e7dac8a8c1f6dbf5a5d7c05b3ccc7";
+/// Finite exact-r2 file selection; no mutable active pointer or open-ended run.
+#[derive(Clone, Debug)]
+pub struct OperationalExecutionPaths {
+    pub ordinal: u8,
+    pub selection: String,
+    pub roles: String,
+    pub clock: String,
+    pub reader_adoption: String,
+    pub query: String,
+    pub pin: String,
+    pub time_owner: String,
+}
+impl OperationalExecutionPaths {
+    pub fn for_ordinal(ordinal: u8) -> Result<Self> {
+        if !(1..=10).contains(&ordinal) {
+            return Err(Error::InvalidAuthorization);
+        }
+        let revision = ordinal + 3;
+        Ok(Self {
+            ordinal,
+            selection: format!("s08-operational-extension-selection-r{revision}.json"),
+            roles: format!("s08-operational-extension-roles-r{revision}.json"),
+            clock: format!("s08-operational-extension-started-r{revision}.json"),
+            reader_adoption: format!("s08-operational-extension-reader-adoption-r{revision}.json"),
+            query: format!("s08-operational-extension-query-r{revision}.json"),
+            pin: format!("swap-s08-operational-effect-lease-r{revision}.json"),
+            time_owner: format!(
+                "protected-claim-operational-extension-time-owner-decision-r{revision}.json"
+            ),
+        })
+    }
+    pub fn from_selection(path: &std::path::Path) -> Result<Self> {
+        (1..=10)
+            .find_map(|n| {
+                let p = Self::for_ordinal(n).ok()?;
+                (path == std::path::Path::new(RUN_ROOT).join(&p.selection)).then_some(p)
+            })
+            .ok_or(Error::InvalidAuthorization)
+    }
+    pub fn selected() -> Result<Self> {
+        Self::from_selection(&std::path::PathBuf::from(
+            std::env::var_os("CEC_SWAPS_S08_OPERATIONAL_EXTENSION_SELECTION")
+                .ok_or(Error::InvalidAuthorization)?,
+        ))
+    }
+}
 pub const RUN5_PREDECESSOR_CLOCK_SHA256: &str =
     "793d256eb431ed389c1d2178579d9a1fb833df4043c6e64718d7cca9db26c62d";
 pub const BASE_PERMIT_SHA256: &str =
@@ -511,10 +567,11 @@ impl VerifiedOperationalExtension {
         let run3 = v["schema"] == CLOCK_RUN3_SCHEMA;
         let run4 = v["schema"] == CLOCK_RUN4_SCHEMA;
         let run5 = v["schema"] == CLOCK_RUN5_SCHEMA;
-        if run5 != self.is_successor() {
+        let further = v["schema"] == CLOCK_FURTHER_SCHEMA;
+        if (run5 || further) != self.is_successor() {
             return Err(Error::InvalidAuthorization);
         }
-        let effect = v["schema"] == CLOCK_LEASE_SCHEMA || run3 || run4 || run5;
+        let effect = v["schema"] == CLOCK_LEASE_SCHEMA || run3 || run4 || run5 || further;
         let mut fields = vec![
             "schema",
             "root",
@@ -568,7 +625,30 @@ impl VerifiedOperationalExtension {
         if !effect {
             return Ok(None);
         }
-        let (ordinal, height, block, state) = if run5 {
+        let (ordinal, height, block, state) = if further {
+            let ordinal = n("run_ordinal")?;
+            if !(6..=10).contains(&ordinal)
+                || n("checkpoint_height")? < FURTHER_CHECKPOINT_HEIGHT
+                || (ordinal == 6
+                    && (n("checkpoint_height")? != FURTHER_CHECKPOINT_HEIGHT
+                        || v["checkpoint_block_hash_hex"] != FURTHER_CHECKPOINT_BLOCK_HEX
+                        || v["checkpoint_state_hash_hex"] != FURTHER_CHECKPOINT_STATE_HEX))
+                || i("checkpoint_block_hash_hex")? == [0; 32]
+                || i("checkpoint_state_hash_hex")? == [0; 32]
+            {
+                return Err(Error::InvalidAuthorization);
+            }
+            (
+                ordinal,
+                n("checkpoint_height")?,
+                v["checkpoint_block_hash_hex"]
+                    .as_str()
+                    .ok_or(Error::InvalidAuthorization)?,
+                v["checkpoint_state_hash_hex"]
+                    .as_str()
+                    .ok_or(Error::InvalidAuthorization)?,
+            )
+        } else if run5 {
             (
                 5,
                 RUN5_CHECKPOINT_HEIGHT,
@@ -590,7 +670,12 @@ impl VerifiedOperationalExtension {
                 EFFECT_CHECKPOINT_STATE_HEX,
             )
         };
-        if v["master_authorization_sha256"] != EFFECT_MASTER_SHA256
+        if v["master_authorization_sha256"]
+            != if further {
+                FURTHER_MASTER_SHA256
+            } else {
+                EFFECT_MASTER_SHA256
+            }
             || n("checkpoint_height")? != height
             || v["checkpoint_block_hash_hex"] != block
             || v["checkpoint_state_hash_hex"] != state
@@ -660,6 +745,15 @@ fn installed_effect_predecessor_matches(
                 && previous.master_authorization_sha256 == binding.master_authorization_sha256
                 && hex::encode(previous_clock_sha256) == RUN5_PREDECESSOR_CLOCK_SHA256
         }
+        (6..=10, Some(previous)) => {
+            hex::encode(binding.master_authorization_sha256) == FURTHER_MASTER_SHA256
+                && ((previous.run_ordinal == 5
+                    && hex::encode(previous.master_authorization_sha256) == EFFECT_MASTER_SHA256
+                    && hex::encode(previous_clock_sha256) == FURTHER_PREDECESSOR_CLOCK_SHA256)
+                    || ((6..binding.run_ordinal).contains(&previous.run_ordinal)
+                        && previous.master_authorization_sha256
+                            == binding.master_authorization_sha256))
+        }
         _ => false,
     }
 }
@@ -699,7 +793,11 @@ impl VerifiedOperationalClock {
         let old = cj::parse_unique(&prior.raw, MAX_PERMIT_BYTES)?;
         let new = cj::parse_unique(&self.raw, MAX_PERMIT_BYTES)?;
         let n = |v: &serde_json::Value, k: &str| v[k].as_u64().ok_or(Error::InvalidAuthorization);
-        if n(&new, "start_unix")? <= n(&old, "start_unix")?
+        if prior.effect_lease.is_some_and(|p| {
+            binding.checkpoint.height < p.checkpoint.height
+                || (binding.checkpoint.height == p.checkpoint.height
+                    && binding.checkpoint != p.checkpoint)
+        }) || n(&new, "start_unix")? <= n(&old, "start_unix")?
             || (old["boot_id"] == new["boot_id"]
                 && n(&new, "started_monotonic_ns")? <= n(&old, "started_monotonic_ns")?)
         {
@@ -709,7 +807,9 @@ impl VerifiedOperationalClock {
     }
     pub fn monitor_max_height(&self) -> u64 {
         if hex::encode(self.permit) == SUCCESSOR_PERMIT_DIGEST_HEX
-            && self.effect_lease.is_some_and(|b| b.run_ordinal == 5)
+            && self
+                .effect_lease
+                .is_some_and(|b| (5..=10).contains(&b.run_ordinal))
         {
             5119
         } else {
@@ -944,7 +1044,11 @@ impl VerifiedReaderAdoption {
     pub fn check_current(&self) -> Result<()> {
         use std::path::Path;
         let root = Path::new(RUN_ROOT);
-        let selection_path = root.join("s08-operational-extension-selection-r8.json");
+        let paths = OperationalExecutionPaths::selected()?;
+        if !(5..=10).contains(&paths.ordinal) {
+            return Err(Error::InvalidAuthorization);
+        }
+        let selection_path = root.join(&paths.selection);
         let permit_path = root.join("s08-operational-extension-run5-permit.json");
         if std::env::var_os("CEC_SWAPS_S08_OPERATIONAL_EXTENSION_SELECTION").as_deref()
             != Some(selection_path.as_os_str())
@@ -980,16 +1084,12 @@ impl VerifiedReaderAdoption {
             return Err(Error::InvalidAuthorization);
         }
         let roles = cj::parse_unique(
-            &reader_pin(
-                &selection["roles"],
-                &root.join("s08-operational-extension-roles-r8.json"),
-                1 << 20,
-            )?,
+            &reader_pin(&selection["roles"], &root.join(&paths.roles), 1 << 20)?,
             1 << 20,
         )?;
         let selected_record = reader_pin(
             &roles["_build_metadata"]["reader_adoption"],
-            &root.join(READER_ADOPTION_FILE),
+            &root.join(&paths.reader_adoption),
             MAX_PERMIT_BYTES,
         )?;
         if selected_record != self.raw
@@ -1073,6 +1173,107 @@ fn reader_pin(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn five_further_clocks_are_bounded_and_keep_installed_predecessor_separate() {
+        let permit =
+            VerifiedOperationalExtension::verify(&approved_successor_permit_bytes().unwrap())
+                .unwrap();
+        let (unix, mono, boot) = live_now().unwrap();
+        let selection = [71; 32];
+        let mut wire = serde_json::json!({"schema":CLOCK_FURTHER_SCHEMA,"root":RUN_ROOT,"owner_decision_sha256":DECISION_SHA256,
+            "time_owner_decision_sha256":hex::encode([72;32]),"selection_sha256":hex::encode(selection),"permit_sha256":hex::encode(permit.permit_sha256()),
+            "boot_id":boot,"started_monotonic_ns":mono,"action_deadline_monotonic_ns":mono+10_200_000_000_000u64,
+            "deadline_monotonic_ns":mono+10_800_000_000_000u64,"start_unix":unix,"action_deadline_unix":unix+10200,"deadline_unix":unix+10800,
+            "budget_seconds":10800,"cleanup_reserve_seconds":600,"master_authorization_sha256":FURTHER_MASTER_SHA256,"run_ordinal":6,
+            "predecessor_clock_sha256":FURTHER_PREDECESSOR_CLOCK_SHA256,"checkpoint_height":FURTHER_CHECKPOINT_HEIGHT,
+            "checkpoint_block_hash_hex":FURTHER_CHECKPOINT_BLOCK_HEX,"checkpoint_state_hash_hex":FURTHER_CHECKPOINT_STATE_HEX});
+        let first = permit
+            .verify_live_clock(&cj::encode(&wire).unwrap(), selection)
+            .unwrap();
+        assert_eq!(first.monitor_max_height(), 5119);
+        let mut predecessor = first.effect_lease().unwrap();
+        predecessor.run_ordinal = 5;
+        predecessor.master_authorization_sha256 = id(EFFECT_MASTER_SHA256).unwrap();
+        assert!(installed_effect_predecessor_matches(
+            first.effect_lease().unwrap(),
+            Some(predecessor),
+            id(FURTHER_PREDECESSOR_CLOCK_SHA256).unwrap()
+        ));
+        assert!(!installed_effect_predecessor_matches(
+            first.effect_lease().unwrap(),
+            Some(predecessor),
+            [0; 32]
+        ));
+        assert!(!installed_effect_predecessor_matches(
+            first.effect_lease().unwrap(),
+            None,
+            [0; 32]
+        ));
+        for (key, value) in [
+            ("run_ordinal", serde_json::json!(11)),
+            ("run_ordinal", serde_json::json!(5)),
+            (
+                "master_authorization_sha256",
+                serde_json::json!(EFFECT_MASTER_SHA256),
+            ),
+            ("permit_sha256", serde_json::json!(BASE_PERMIT_SHA256)),
+            ("checkpoint_height", serde_json::json!(4128)),
+            (
+                "checkpoint_state_hash_hex",
+                serde_json::json!(RUN5_CHECKPOINT_STATE_HEX),
+            ),
+        ] {
+            let mut bad = wire.clone();
+            bad[key] = value;
+            assert!(
+                permit
+                    .verify_clock_binding(&cj::encode(&bad).unwrap(), selection)
+                    .is_err()
+            );
+        }
+        let mut prior = first;
+        for ordinal in 7..=10 {
+            wire["run_ordinal"] = ordinal.into();
+            wire["predecessor_clock_sha256"] = hex::encode(prior.clock_sha256()).into();
+            wire["selection_sha256"] = hex::encode([ordinal; 32]).into();
+            for key in ["start_unix", "action_deadline_unix", "deadline_unix"] {
+                wire[key] = (wire[key].as_u64().unwrap() + 1).into();
+            }
+            for key in [
+                "started_monotonic_ns",
+                "action_deadline_monotonic_ns",
+                "deadline_monotonic_ns",
+            ] {
+                wire[key] = (wire[key].as_u64().unwrap() + 1_000_000_000).into();
+            }
+            let next = permit
+                .verify_clock_binding(&cj::encode(&wire).unwrap(), [ordinal; 32])
+                .unwrap();
+            next.check_successor_of(&prior).unwrap();
+            assert!(next.check_successor_of(&next).is_err());
+            assert!(prior.check_successor_of(&next).is_err());
+            assert_eq!(
+                OperationalExecutionPaths::for_ordinal(ordinal)
+                    .unwrap()
+                    .selection,
+                format!("s08-operational-extension-selection-r{}.json", ordinal + 3)
+            );
+            prior = next;
+        }
+        assert!(OperationalExecutionPaths::for_ordinal(11).is_err());
+        assert!(
+            OperationalExecutionPaths::from_selection(std::path::Path::new(
+                "/tmp/s08-operational-extension-selection-r9.json"
+            ))
+            .is_err()
+        );
+        wire["boot_id"] = "crossed-boot".into();
+        assert!(
+            permit
+                .verify_live_clock(&cj::encode(&wire).unwrap(), [10; 32])
+                .is_err()
+        );
+    }
     #[test]
     fn run5_successor_preserves_v1_prefix_and_refuses_crossed_limits() {
         let old_raw = approved_permit_bytes().unwrap();

@@ -310,25 +310,24 @@ fn check_operational_effect_clock(
     };
     let clock = clock.ok_or(Error::Guarded)?;
     let lease = clock.effect_lease().ok_or(Error::Guarded)?;
-    if lease.run_ordinal != 5
-        || hex::encode(lease.predecessor_clock_sha256)
-            != cec_core::pndr_swaps_s08_extension::RUN5_PREDECESSOR_CLOCK_SHA256
+    if !(5..=10).contains(&lease.run_ordinal)
+        || (lease.run_ordinal == 5
+            && hex::encode(lease.predecessor_clock_sha256)
+                != cec_core::pndr_swaps_s08_extension::RUN5_PREDECESSOR_CLOCK_SHA256)
     {
         return Err(Error::Guarded);
     }
+    let paths = cec_core::pndr_swaps_s08_extension::OperationalExecutionPaths::for_ordinal(
+        lease.run_ordinal,
+    )
+    .map_err(|_| Error::Guarded)?;
     clock.check_live(extension).map_err(|_| Error::Guarded)?;
     let permit = read_operational_effect_file(
         &root.join("s08-operational-extension-run5-permit.json"),
         16384,
     )?;
-    let selection = read_operational_effect_file(
-        &root.join("s08-operational-extension-selection-r8.json"),
-        1 << 20,
-    )?;
-    let selected_clock = read_operational_effect_file(
-        &root.join("s08-operational-extension-started-r8.json"),
-        16384,
-    )?;
+    let selection = read_operational_effect_file(&root.join(&paths.selection), 1 << 20)?;
+    let selected_clock = read_operational_effect_file(&root.join(&paths.clock), 16384)?;
     if permit != extension.canonical_bytes()
         || <Id>::from(Sha256::digest(&selection)) != clock.selection_digest()
         || selected_clock != clock.canonical_bytes()

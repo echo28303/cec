@@ -54,7 +54,11 @@ impl Run {
         )?;
         need(
             data.operational_effect_lease_run3.is_none()
-                && data.operational_effect_lease_run5.is_none(),
+                && (selected.paths.ordinal != 5 || data.operational_effect_lease_run5.is_none())
+                && data
+                    .operational_further_leases
+                    .iter()
+                    .all(|r| r.run_ordinal < selected.paths.ordinal),
             "S08_OPERATIONAL_RUN5_LEASE_NOT_RESELECTED",
         )?;
         let base_pin_path = self.owner(1).join("swap-s08-operational-extension.json");
@@ -260,7 +264,11 @@ impl Run {
                 .as_ref()
                 .ok_or("S08_OPERATIONAL_BASE_LINEAGE")?;
             let binding = clock.effect_lease().ok_or("S08_OPERATIONAL_RUN5_CLOCK")?;
-            need(binding.run_ordinal == 5, "S08_OPERATIONAL_RUN5_ORDINAL")?;
+            need(
+                binding.run_ordinal == selected.paths.ordinal
+                    && (5..=10).contains(&binding.run_ordinal),
+                "S08_OPERATIONAL_FINITE_ORDINAL",
+            )?;
             let row = crate::wallet_store::pndr_workflow_store::OperationalEffectLease {
                 native_command: claim.native_command,
                 base_operational_completion_digest: ck(
@@ -287,7 +295,14 @@ impl Run {
                 predecessor_clock_sha256: binding.predecessor_clock_sha256,
                 master_authorization_sha256: binding.master_authorization_sha256,
                 run_ordinal: binding.run_ordinal,
-                predecessor_effect_lease_digest: Some(ck(crate::wallet_store::pndr_workflow_store::OperationalEffectLease::run5_predecessor_digest(data.operational_effect_lease.as_ref(),data.operational_effect_lease_run4.as_ref()),"S08_OPERATIONAL_RUN5_PREVIOUS_DATA_DIGEST")?),
+                predecessor_effect_lease_digest: Some(ck(
+                    if binding.run_ordinal == 5 {
+                        crate::wallet_store::pndr_workflow_store::OperationalEffectLease::run5_predecessor_digest(data.operational_effect_lease.as_ref(),data.operational_effect_lease_run4.as_ref())
+                    } else {
+                        crate::wallet_store::pndr_workflow_store::OperationalEffectLease::further_predecessor_digest(data.operational_effect_lease.as_ref(),data.operational_effect_lease_run4.as_ref(),data.operational_effect_lease_run5.as_ref(),&data.operational_further_leases)
+                    },
+                    "S08_OPERATIONAL_PREVIOUS_DATA_DIGEST",
+                )?),
                 completion: completion.clone(),
             };
             ck(
@@ -348,7 +363,7 @@ impl Run {
                 json!(lease.predecessor_effect_lease_digest.map(hex::encode));
         }
         let query_path = self.root.join(if lease.is_some() {
-            "s08-operational-extension-query-r8.json"
+            selected.paths.query.as_str()
         } else {
             "s08-operational-extension-query.json"
         });
@@ -356,15 +371,13 @@ impl Run {
         drop(owner);
         if let Some((base_pin, base_query)) = base_lineage {
             save(
-                &self
-                    .owner(1)
-                    .join("swap-s08-operational-effect-lease-r8.json"),
+                &self.owner(1).join(&selected.paths.pin),
                 &json!({
                     "schema":"cec-swaps-s08-operational-effect-lease-pin-v1",
                     "base_pin":base_pin,"base_query":base_query,
-                    "clock":pin(&self.root.join("s08-operational-extension-started-r8.json"))?,
+                    "clock":pin(&self.root.join(&selected.paths.clock))?,
                     "query":pin(&query_path)?,"permit":pin(&self.root.join(if selected.is_effect_lease() {"s08-operational-extension-run5-permit.json"} else {"s08-operational-extension-permit.json"}))?,
-                    "execution_selection":pin(&self.root.join("s08-operational-extension-selection-r8.json"))?
+                    "execution_selection":pin(&self.root.join(&selected.paths.selection))?
                 }),
             )?;
         } else {

@@ -812,6 +812,11 @@ fn operational_effect_lease_key(
         3 => Ok(b"swaps-s08-operational-effect-lease-3"),
         4 => Ok(b"swaps-s08-operational-effect-lease-4"),
         5 => Ok(b"swaps-s08-operational-effect-lease-5"),
+        6 => Ok(b"swaps-s08-operational-effect-lease-6"),
+        7 => Ok(b"swaps-s08-operational-effect-lease-7"),
+        8 => Ok(b"swaps-s08-operational-effect-lease-8"),
+        9 => Ok(b"swaps-s08-operational-effect-lease-9"),
+        10 => Ok(b"swaps-s08-operational-effect-lease-10"),
         _ => Err(StoreError::Integrity),
     }
 }
@@ -4138,7 +4143,8 @@ mod operational_copy_tests {
 
         let total = Instant::now();
         let selected = PathBuf::from(
-            std::env::var_os("CEC_S08_REPLAY_FIXTURE").expect("explicit closed-copy opt-in required"),
+            std::env::var_os("CEC_S08_REPLAY_FIXTURE")
+                .expect("explicit closed-copy opt-in required"),
         );
         assert_eq!(selected, PathBuf::from(COPY));
         let copy = selected.canonicalize().unwrap();
@@ -4219,7 +4225,8 @@ mod operational_copy_tests {
         let expected_sequence = metadata["expected_guard_sequence"].as_u64().unwrap();
         let expected_hash = id("expected_guard_hash_hex");
         assert!(
-            (extension::ACTIVATION_HEIGHT..=extension::MAX_NATIVE_HEIGHT).contains(&expected_height)
+            (extension::ACTIVATION_HEIGHT..=extension::MAX_NATIVE_HEIGHT)
+                .contains(&expected_height)
         );
         assert!(expected_sequence > 0);
         let mut guard_seconds = 0.0;
@@ -4246,100 +4253,101 @@ mod operational_copy_tests {
                 .unwrap();
             setup_seconds = total.elapsed().as_secs_f64();
             let guard_started = Instant::now();
-            let declined = Guard::open_checked(&copy.join("identity/cec-continuity.bin"), |guard| {
-                guard_seconds = guard_started.elapsed().as_secs_f64();
-                assert!(guard.pending.is_none(), "pending recovery is forbidden");
-                // The checked parser can expose a truncated final frame to its
-                // callback. Require the exact complete header + prepare/commit
-                // frame sizes before accepting any DATA; never repair that tail.
-                let complete_length = guard
-                    .batches
-                    .iter()
-                    .try_fold(80u64, |length, batch| {
-                        length
-                            .checked_add(batch.records.encoded_len())?
-                            .checked_add(190)
-                    })
-                    .unwrap();
-                assert_eq!(guard.len()?, complete_length, "torn or trailing guard DATA");
-                assert_eq!(guard.public_key, expected_key);
-                assert_eq!(guard.committed_seq, expected_sequence);
-                assert_eq!(guard.committed_hash, expected_hash);
-                let mut state = State::new(initial, guard.public_key, guard.nonce)?;
-                check_initialization(guard, &state, &crypto)?;
+            let declined =
+                Guard::open_checked(&copy.join("identity/cec-continuity.bin"), |guard| {
+                    guard_seconds = guard_started.elapsed().as_secs_f64();
+                    assert!(guard.pending.is_none(), "pending recovery is forbidden");
+                    // The checked parser can expose a truncated final frame to its
+                    // callback. Require the exact complete header + prepare/commit
+                    // frame sizes before accepting any DATA; never repair that tail.
+                    let complete_length = guard
+                        .batches
+                        .iter()
+                        .try_fold(80u64, |length, batch| {
+                            length
+                                .checked_add(batch.records.encoded_len())?
+                                .checked_add(190)
+                        })
+                        .unwrap();
+                    assert_eq!(guard.len()?, complete_length, "torn or trailing guard DATA");
+                    assert_eq!(guard.public_key, expected_key);
+                    assert_eq!(guard.committed_seq, expected_sequence);
+                    assert_eq!(guard.committed_hash, expected_hash);
+                    let mut state = State::new(initial, guard.public_key, guard.nonce)?;
+                    check_initialization(guard, &state, &crypto)?;
 
-                let database_started = Instant::now();
-                let diagnostics = copy.with_file_name(format!(
-                    "read-only-replay-diagnostics-{}-{}",
-                    std::process::id(),
-                    SystemTime::now()
-                        .duration_since(UNIX_EPOCH)
-                        .unwrap()
-                        .as_nanos()
-                ));
-                let database =
-                    crate::ForensicStore::open_existing(&copy.join("cec-data"), &diagnostics)?;
-                let mut expected = expected_image(&guard.batches)?;
-                for (index, family) in crate::COLUMN_FAMILIES.iter().enumerate() {
-                    let index = u8::try_from(index).unwrap();
-                    let range = expected.range((index, Vec::new())..(index + 1, Vec::new()));
-                    let (rows, bytes) =
-                        range.fold((0usize, 0usize), |(rows, bytes), ((_, key), value)| {
-                            (
-                                rows.checked_add(1).unwrap(),
-                                bytes
-                                    .checked_add(key.len())
-                                    .unwrap()
-                                    .checked_add(value.len())
-                                    .unwrap(),
-                            )
-                        });
-                    // Keep the existing bounded forensic reader. Unexpected
-                    // rows/bytes and every native iterator error must refuse.
-                    for (key, value) in database.rows(family, rows, bytes)? {
-                        assert!(
-                            expected
-                                .remove(&(index, key))
-                                .is_some_and(|want| want == value),
-                            "database differs from authenticated guard records"
-                        );
+                    let database_started = Instant::now();
+                    let diagnostics = copy.with_file_name(format!(
+                        "read-only-replay-diagnostics-{}-{}",
+                        std::process::id(),
+                        SystemTime::now()
+                            .duration_since(UNIX_EPOCH)
+                            .unwrap()
+                            .as_nanos()
+                    ));
+                    let database =
+                        crate::ForensicStore::open_existing(&copy.join("cec-data"), &diagnostics)?;
+                    let mut expected = expected_image(&guard.batches)?;
+                    for (index, family) in crate::COLUMN_FAMILIES.iter().enumerate() {
+                        let index = u8::try_from(index).unwrap();
+                        let range = expected.range((index, Vec::new())..(index + 1, Vec::new()));
+                        let (rows, bytes) =
+                            range.fold((0usize, 0usize), |(rows, bytes), ((_, key), value)| {
+                                (
+                                    rows.checked_add(1).unwrap(),
+                                    bytes
+                                        .checked_add(key.len())
+                                        .unwrap()
+                                        .checked_add(value.len())
+                                        .unwrap(),
+                                )
+                            });
+                        // Keep the existing bounded forensic reader. Unexpected
+                        // rows/bytes and every native iterator error must refuse.
+                        for (key, value) in database.rows(family, rows, bytes)? {
+                            assert!(
+                                expected
+                                    .remove(&(index, key))
+                                    .is_some_and(|want| want == value),
+                                "database differs from authenticated guard records"
+                            );
+                        }
                     }
-                }
-                assert!(
-                    expected.is_empty(),
-                    "database is missing guard-derived records"
-                );
-                assert!(database.rows("default", 0, 0)?.is_empty());
-                drop(database);
-                database_seconds = database_started.elapsed().as_secs_f64();
-
-                let replay_started = Instant::now();
-                let mut publications = PublicationIndex::default();
-                for (index, batch) in guard.batches.iter().enumerate() {
-                    let event = batch_event(batch)?;
-                    let (records, _) = state.apply(&crypto, &event, batch.seq, None, None)?;
                     assert!(
-                        records.records() == batch.records.records(),
-                        "ordinary replay record mismatch at sequence {}",
-                        batch.seq
+                        expected.is_empty(),
+                        "database is missing guard-derived records"
                     );
-                    publications.insert(index, batch, &event)?;
-                }
-                check_journal_headroom(
-                    guard.len()?,
-                    state.financial.credit,
-                    resources.max_journal_bytes,
-                )?;
-                assert_eq!(state.ledger.height(), expected_height);
-                assert_eq!(state.ledger.state_hash(), expected_state);
-                replay_seconds = replay_started.elapsed().as_secs_f64();
-                batches = guard.batches.len();
-                verified = true;
-                // open_checked's documented callback runs before tail repair
-                // or returning a writable Guard. Always decline that capability,
-                // including after success; no key, writer or signer is created.
-                Err::<(), _>(StoreError::FastPathDisabled)
-            });
+                    assert!(database.rows("default", 0, 0)?.is_empty());
+                    drop(database);
+                    database_seconds = database_started.elapsed().as_secs_f64();
+
+                    let replay_started = Instant::now();
+                    let mut publications = PublicationIndex::default();
+                    for (index, batch) in guard.batches.iter().enumerate() {
+                        let event = batch_event(batch)?;
+                        let (records, _) = state.apply(&crypto, &event, batch.seq, None, None)?;
+                        assert!(
+                            records.records() == batch.records.records(),
+                            "ordinary replay record mismatch at sequence {}",
+                            batch.seq
+                        );
+                        publications.insert(index, batch, &event)?;
+                    }
+                    check_journal_headroom(
+                        guard.len()?,
+                        state.financial.credit,
+                        resources.max_journal_bytes,
+                    )?;
+                    assert_eq!(state.ledger.height(), expected_height);
+                    assert_eq!(state.ledger.state_hash(), expected_state);
+                    replay_seconds = replay_started.elapsed().as_secs_f64();
+                    batches = guard.batches.len();
+                    verified = true;
+                    // open_checked's documented callback runs before tail repair
+                    // or returning a writable Guard. Always decline that capability,
+                    // including after success; no key, writer or signer is created.
+                    Err::<(), _>(StoreError::FastPathDisabled)
+                });
             assert!(verified, "complete DATA verification did not finish");
             assert!(matches!(declined, Err(StoreError::FastPathDisabled)));
         }));
@@ -4678,13 +4686,36 @@ mod operational_effect_lease_tests {
             ],
         );
         assert!(fs::read(&guard_path).unwrap().starts_with(&prefix4));
+        let prefix5 = fs::read(&guard_path).unwrap();
+        let mut further = Vec::new();
+        for ordinal in 6..=10 {
+            let mut wire = fifth.clone();
+            wire["schema"] = ext::CLOCK_FURTHER_SCHEMA.into();
+            wire["master_authorization_sha256"] = ext::FURTHER_MASTER_SHA256.into();
+            wire["run_ordinal"] = ordinal.into();
+            wire["predecessor_clock_sha256"] = ext::FURTHER_PREDECESSOR_CLOCK_SHA256.into();
+            wire["checkpoint_height"] = ext::FURTHER_CHECKPOINT_HEIGHT.into();
+            wire["checkpoint_block_hash_hex"] = ext::FURTHER_CHECKPOINT_BLOCK_HEX.into();
+            wire["checkpoint_state_hash_hex"] = ext::FURTHER_CHECKPOINT_STATE_HEX.into();
+            let raw = cj::encode(&wire).unwrap();
+            let clock = successor.verify_clock_binding(&raw, selection5).unwrap();
+            let key = operational_effect_lease_key(&clock).unwrap();
+            assert_ne!(key, operational_effect_lease_key(&run5).unwrap());
+            persist(
+                &mut store,
+                &mut guard,
+                vec![Record::new("meta", key, raw.clone())],
+            );
+            further.push((key, raw));
+        }
+        assert!(fs::read(&guard_path).unwrap().starts_with(&prefix5));
         let current_hash = guard.committed_hash;
         assert!(fs::read(&guard_path).unwrap().starts_with(&prefix2));
         assert!(prefix2.starts_with(&prefix));
         drop(guard);
         drop(store);
         let (guard, ()) = Guard::open_checked(&guard_path, |g| {
-            if g.public_key != public || g.committed_seq != 5 || g.committed_hash != current_hash {
+            if g.public_key != public || g.committed_seq != 10 || g.committed_hash != current_hash {
                 return Err(StoreError::Integrity);
             }
             Ok(())
@@ -4754,6 +4785,9 @@ mod operational_effect_lease_tests {
                 .unwrap(),
             successor.canonical_bytes()
         );
+        for (key, raw) in further {
+            assert_eq!(store.get("meta", key).unwrap().unwrap(), raw);
+        }
         drop(store);
         drop(guard);
         drop(identity);

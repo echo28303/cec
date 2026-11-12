@@ -6,15 +6,10 @@ use crate::wallet_store::pndr_workflow_store::{
     OperationalEffectLease,
 };
 use cec_core::pndr_swaps_s08_extension::{
-    DECISION_SHA256, RUN_ROOT, VerifiedOperationalClock, VerifiedOperationalExtension,
+    DECISION_SHA256, OperationalExecutionPaths, RUN_ROOT, VerifiedOperationalClock,
+    VerifiedOperationalExtension,
 };
 
-pub(super) const LEASE_PIN: &str = "swap-s08-operational-effect-lease-r8.json";
-const LEASE_QUERY: &str = "s08-operational-extension-query-r8.json";
-const LEASE_SELECTION: &str = "s08-operational-extension-selection-r8.json";
-const LEASE_CLOCK: &str = "s08-operational-extension-started-r8.json";
-const PRIOR_SELECTION: &str = "s08-operational-extension-selection-r7.json";
-const PRIOR_CLOCK: &str = "s08-operational-extension-started-r7.json";
 pub(super) const PIN: &str = "swap-s08-operational-extension.json";
 const PERMIT: &str = "s08-operational-extension-permit.json";
 const SUCCESSOR_PERMIT: &str = "s08-operational-extension-run5-permit.json";
@@ -42,26 +37,56 @@ pub(crate) struct SelectedOperationalRuntime {
     permit_pin: PinnedFile,
     selection_pin: PinnedFile,
     clock_pin: Option<PinnedFile>,
+    pub(crate) paths: OperationalExecutionPaths,
 }
 impl SelectedOperationalRuntime {
     pub(crate) fn is_effect_lease(&self) -> bool {
-        self.selection_pin.path.ends_with(LEASE_SELECTION)
+        self.paths.ordinal >= 2
     }
     pub(crate) fn selection_path(&self) -> &Path {
         &self.selection_pin.path
     }
     pub(crate) fn roles_path(&self) -> PathBuf {
-        Path::new(RUN_ROOT).join(if self.is_effect_lease() {
-            "s08-operational-extension-roles-r8.json"
-        } else {
-            "s08-operational-extension-roles-r4.json"
-        })
+        Path::new(RUN_ROOT).join(&self.paths.roles)
     }
     pub(crate) fn selection_digest(&self) -> Result<Id> {
         full_id(&self.selection_pin.sha256_hex)
     }
 }
 
+pub(super) fn is_lease_pin(path: &Path) -> bool {
+    (5..=10).any(|n| {
+        OperationalExecutionPaths::for_ordinal(n).is_ok_and(|p| {
+            path == Path::new(cec_core::pndr_swaps_s08_binding::RESTORED_OWNER_ROOT).join(p.pin)
+        })
+    })
+}
+fn load_prior_runtime(clock: &VerifiedOperationalClock) -> Result<SelectedOperationalRuntime> {
+    let binding = clock.effect_lease().ok_or(WalletError::RecoveryGuarded)?;
+    let mut found = None;
+    let candidates: Vec<_> = if binding.run_ordinal == 5 {
+        vec![4]
+    } else {
+        (5..binding.run_ordinal).collect()
+    };
+    for n in candidates {
+        let paths =
+            OperationalExecutionPaths::for_ordinal(n).map_err(|_| WalletError::RecoveryGuarded)?;
+        if !Path::new(RUN_ROOT).join(&paths.clock).exists() {
+            continue;
+        }
+        let prior = load_operational_runtime_files(&paths.selection, &paths.clock)?;
+        if prior
+            .clock
+            .as_ref()
+            .is_some_and(|p| p.clock_sha256() == binding.predecessor_clock_sha256)
+        {
+            require(found.is_none())?;
+            found = Some(prior);
+        }
+    }
+    found.ok_or(WalletError::RecoveryGuarded)
+}
 fn private_pin(path: PathBuf) -> Result<(PinnedFile, Vec<u8>)> {
     let bytes = crate::secret_store::read_private(&path, 262144)?;
     let pin = PinnedFile {
@@ -89,36 +114,33 @@ pub(crate) fn load_selected_operational_runtime() -> Result<Option<SelectedOpera
     {
         return Ok(None);
     }
-    let effect_lease = std::env::var_os("CEC_SWAPS_S08_OPERATIONAL_EXTENSION_SELECTION").as_deref()
-        == Some(root.join(LEASE_SELECTION).as_os_str());
-    let selection_file = if effect_lease {
-        LEASE_SELECTION
-    } else {
-        SELECTION
-    };
-    let clock_file = if effect_lease { LEASE_CLOCK } else { CLOCK };
+    let paths = OperationalExecutionPaths::selected().map_err(|_| WalletError::RecoveryGuarded)?;
+    require(paths.ordinal == 1 || (5..=10).contains(&paths.ordinal))?;
     for (name, file) in [
         (
             names[0].0,
-            if effect_lease {
-                SUCCESSOR_PERMIT
+            if paths.ordinal >= 5 {
+                SUCCESSOR_PERMIT.to_owned()
             } else {
-                PERMIT
+                PERMIT.to_owned()
             },
         ),
-        (names[1].0, selection_file),
-        (names[2].0, clock_file),
+        (names[1].0, paths.selection.clone()),
+        (names[2].0, paths.clock.clone()),
     ] {
         require(std::env::var_os(name).as_deref() == Some(root.join(file).as_os_str()))?;
     }
-    load_operational_runtime_files(selection_file, clock_file).map(Some)
+    load_operational_runtime_files(&paths.selection, &paths.clock).map(Some)
 }
 fn load_operational_runtime_files(
     selection_file: &str,
     clock_file: &str,
 ) -> Result<SelectedOperationalRuntime> {
     let root = Path::new(RUN_ROOT);
-    let (permit_pin, raw) = private_pin(root.join(if selection_file == LEASE_SELECTION {
+    let paths = OperationalExecutionPaths::from_selection(&root.join(selection_file))
+        .map_err(|_| WalletError::RecoveryGuarded)?;
+    require(clock_file == paths.clock)?;
+    let (permit_pin, raw) = private_pin(root.join(if paths.ordinal >= 5 {
         SUCCESSOR_PERMIT
     } else {
         PERMIT
@@ -152,13 +174,7 @@ fn load_operational_runtime_files(
                 && full_id(&pin.sha256_hex)? != [0; 32],
         )?;
     }
-    let roles_file = match selection_file {
-        LEASE_SELECTION => "s08-operational-extension-roles-r8.json",
-        PRIOR_SELECTION => "s08-operational-extension-roles-r7.json",
-        SELECTION => "s08-operational-extension-roles-r4.json",
-        _ => return Err(WalletError::RecoveryGuarded),
-    };
-    require(selection.roles.path == root.join(roles_file))?;
+    require(selection.roles.path == root.join(&paths.roles))?;
     selection
         .roles
         .private_bytes(262144)
@@ -171,6 +187,7 @@ fn load_operational_runtime_files(
             let clock = permit
                 .verify_clock_binding(&raw, full_id(&selection_pin.sha256_hex)?)
                 .map_err(|_| WalletError::RecoveryGuarded)?;
+            require(clock.effect_lease().map_or(1, |b| b.run_ordinal) == paths.ordinal)?;
             (Some(pin), Some(clock))
         }
     };
@@ -180,6 +197,7 @@ fn load_operational_runtime_files(
         permit_pin,
         selection_pin,
         clock_pin,
+        paths,
     })
 }
 
@@ -276,7 +294,7 @@ impl OperationalS08 {
         let raw = pin
             .private_bytes(32768)
             .map_err(|_| WalletError::Artifact)?;
-        let lease: Option<LeaseSelection> = if pin.path == owner.join(LEASE_PIN) {
+        let lease: Option<LeaseSelection> = if is_lease_pin(&pin.path) {
             Some(serde_json::from_slice(&raw).map_err(|_| WalletError::Artifact)?)
         } else {
             None
@@ -386,7 +404,7 @@ impl OperationalS08 {
         if let Some(lease) = &self.lease {
             require(
                 lease.schema == "cec-swaps-s08-operational-effect-lease-pin-v1"
-                    && self.pin.path == owner.join(LEASE_PIN)
+                    && self.pin.path == owner.join(&active.paths.pin)
                     && same_pin(&lease.base_pin, &self.base_pin)
                     && same_pin(&lease.base_query, &s.query)
                     && same_pin(&lease.permit, &active.permit_pin)
@@ -395,19 +413,15 @@ impl OperationalS08 {
                         .clock_pin
                         .as_ref()
                         .is_some_and(|pin| same_pin(&lease.clock, pin))
-                    && lease.query.path == root.join(LEASE_QUERY)
+                    && lease.query.path == root.join(&active.paths.query)
                     && active.is_effect_lease()
                     && active.permit.is_successor_of(&runtime.permit)
                     && self.base_pin.sha256_hex == OPERATIONAL_BASE_PIN_SHA256
                     && s.query.sha256_hex == OPERATIONAL_BASE_QUERY_SHA256,
             )?;
             let clock = active.clock.as_ref().ok_or(WalletError::RecoveryGuarded)?;
-            let prior = load_operational_runtime_files(PRIOR_SELECTION, PRIOR_CLOCK)?;
+            let prior = load_prior_runtime(clock)?;
             let prior_clock = prior.clock.as_ref().ok_or(WalletError::RecoveryGuarded)?;
-            require(
-                hex::encode(prior_clock.clock_sha256())
-                    == cec_core::pndr_swaps_s08_extension::RUN5_PREDECESSOR_CLOCK_SHA256,
-            )?;
             clock
                 .check_successor_of(prior_clock)
                 .map_err(|_| WalletError::RecoveryGuarded)?;
@@ -438,9 +452,13 @@ impl OperationalS08 {
                     && next.selection_sha256 == lease.execution_selection.sha256_hex
                     && next.base_pin_sha256.as_deref() == Some(self.base_pin.sha256_hex.as_str())
                     && next.base_query_sha256.as_deref() == Some(s.query.sha256_hex.as_str())
-                    && next.run_ordinal == Some(5)
+                    && next.run_ordinal == clock.effect_lease().map(|b| b.run_ordinal)
                     && next.master_authorization_sha256.as_deref()
-                        == Some("6238f3002190fa2006536d3a7564e21f0b50c131b7ea62a70ab1eff5fc9d2da9"),
+                        == clock
+                            .effect_lease()
+                            .as_ref()
+                            .map(|b| hex::encode(b.master_authorization_sha256))
+                            .as_deref(),
             )?;
             Ok((active, next.completion_authority))
         } else {
@@ -557,12 +575,13 @@ impl OperationalS08 {
                 && approval.fee == 1
                 && approval.trade == claim.trade,
         )?;
-        let (row, previous, run3, run4, run5) = wallet
+        let (row, previous, run3, run4, run5, further) = wallet
             .store
             .pndr_swap_operational_effect_data(&claim.native_command)?;
         let row = row.ok_or(WalletError::RecoveryGuarded)?;
-        let lease = run5
-            .as_ref()
+        let lease = further
+            .last()
+            .or(run5.as_ref())
             .or(run4.as_ref())
             .or(run3.as_ref())
             .or(previous.as_ref());

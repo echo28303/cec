@@ -454,6 +454,29 @@ impl FrozenExport {
             native,
         )
     }
+    /// One bounded reconciliation page from this exact private generation.
+    /// The live caller owns fresh selected-head checks at both edges.
+    #[cfg(feature = "pndr-send-candidate")]
+    pub(crate) fn workflow_reconciliation_page(
+        mut self,
+        context: &JointContext,
+        wallet: Hash,
+        after: Option<[u8; 16]>,
+        limit: u16,
+    ) -> Result<Vec<crate::wallet_store::pndr_workflow_store::WorkflowReconciliationData>> {
+        if self.reader.anchor.wallet != wallet
+            || self.reader.anchor.context != context_digest(context)?
+        {
+            return Err(WalletError::Network);
+        }
+        self.reader.check_current()?;
+        crate::wallet_store::pndr_workflow_store::workflow_reconciliation_page_data(
+            self.reader,
+            context,
+            after,
+            limit,
+        )
+    }
     /// Finite fixture DATA only; no mutable authority or writer escapes.
     #[cfg(all(test, feature = "pndr-send-candidate"))]
     pub(crate) fn retained_swap_reconciliation_data(
@@ -514,6 +537,7 @@ impl FrozenExport {
         Option<crate::wallet_store::pndr_workflow_store::OperationalEffectLease>,
         Option<crate::wallet_store::pndr_workflow_store::OperationalEffectLease>,
         Option<crate::wallet_store::pndr_workflow_store::OperationalEffectLease>,
+        Vec<crate::wallet_store::pndr_workflow_store::OperationalEffectLease>,
     )> {
         if self.reader.anchor.wallet != wallet
             || self.reader.anchor.context != context_digest(context)?

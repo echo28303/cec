@@ -1283,5 +1283,43 @@ class OperationalJournalImagesTests(unittest.TestCase):
                     with self.assertRaisesRegex(RuntimeError,'JOURNAL_MUST_NOT_BE_HASHED'):journey.operational_stopped()
 
 
+class FurtherOperationalClockTests(unittest.TestCase):
+    def test_finite_slots_and_current_clock_keep_installed_parent(self):
+        saved={name:value for name,value in vars(journey).items() if name.startswith('OPERATIONAL_')}
+        try:
+            for ordinal in (6,10):
+                for name,value in saved.items():setattr(journey,name,value)
+                with tempfile.TemporaryDirectory() as directory,mock.patch.object(journey,'ROOT',Path(directory)):
+                    root=Path(directory);journey.select_further_operational_run(ordinal)
+                    self.assertEqual(journey.OPERATIONAL_CLOCK,f's08-operational-extension-started-r{ordinal+3}.json')
+                    self.assertEqual(journey.operational_environment()[journey.OPERATIONAL_ENVS[1]],str(root/journey.OPERATIONAL_SELECTION))
+                    self.assertFalse((root/journey.OPERATIONAL_CLOCK).exists())
+                    selected=dict(owner_decision_sha256=journey.OPERATIONAL_OWNER_SHA,permit=dict(sha256_hex=journey.OPERATIONAL_PERMIT_SHA))
+                    (root/journey.OPERATIONAL_SELECTION).write_text(json.dumps(selected))
+                    checkpoint=dict(checkpoint_height=4129,checkpoint_block_hash_hex='37990b65490315c0b8638646b82f87251ec44b910b5a02c60f55cf1858c9f935',checkpoint_state_hash_hex='972534af0a290f4dc398dc133098faf4bf3e7dac8a8c1f6dbf5a5d7c05b3ccc7')
+                    (root/journey.OPERATIONAL_STOPPED).write_text(json.dumps(checkpoint))
+                    (root/journey.OPERATIONAL_TIME_OWNER).write_text(json.dumps(dict(prior_clock_sha256=journey.OPERATIONAL_RUN5_CLOCK_SHA)))
+                    clock=dict(schema='cec-swaps-s08-operational-extension-clock-v7',root=str(root),
+                        owner_decision_sha256=journey.OPERATIONAL_OWNER_SHA,selection_sha256=journey.sha(root/journey.OPERATIONAL_SELECTION),
+                        permit_sha256=journey.OPERATIONAL_PERMIT_SHA,boot_id='test-boot',started_monotonic_ns=10**9,
+                        action_deadline_monotonic_ns=10201*10**9,deadline_monotonic_ns=10801*10**9,
+                        start_unix=1,action_deadline_unix=10201,deadline_unix=10801,budget_seconds=10800,cleanup_reserve_seconds=600,
+                        time_owner_decision_sha256='ef'*32,master_authorization_sha256=journey.OPERATIONAL_FURTHER_MASTER_SHA,
+                        run_ordinal=ordinal,predecessor_clock_sha256=journey.OPERATIONAL_RUN5_CLOCK_SHA,**checkpoint)
+                    with mock.patch.object(journey,'operational_selection',return_value=selected),mock.patch.object(journey,'operational_time_owner',return_value='ef'*32):
+                        self.assertEqual(journey.validate_operational_clock(clock,now=2*10**9,unix=2,boot='test-boot'),(10801*10**9,10201*10**9))
+                        for field,bad_value in (('schema','cec-swaps-s08-operational-extension-clock-v6'),('run_ordinal',ordinal+1),
+                                ('master_authorization_sha256','00'*32),('predecessor_clock_sha256','11'*32),('action_deadline_unix',10202)):
+                            with self.subTest(ordinal=ordinal,field=field),self.assertRaisesRegex(RuntimeError,'CURRENT_FINITE_CLOCK'):
+                                journey.validate_operational_clock(dict(clock,**{field:bad_value}),now=2*10**9,unix=2,boot='test-boot')
+                        with self.assertRaisesRegex(RuntimeError,'CURRENT_FINITE_CLOCK'):
+                            journey.validate_operational_clock(clock,now=10201*10**9,unix=10201,boot='test-boot')
+                    for other in (5,11,True,'6',7 if ordinal==6 else 6):
+                        with self.subTest(other=other),self.assertRaisesRegex(RuntimeError,'EXACT_SLOT'):
+                            journey.select_further_operational_run(other)
+        finally:
+            for name,value in saved.items():setattr(journey,name,value)
+
+
 if __name__ == '__main__':
     unittest.main()

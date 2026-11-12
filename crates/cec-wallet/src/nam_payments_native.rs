@@ -3633,20 +3633,22 @@ fn swaps_s08_operational_selection(
         )?;
         return Ok(None);
     };
+    let paths = ck(
+        cec_core::pndr_swaps_s08_extension::OperationalExecutionPaths::selected(),
+        "S08_EXTENSION_FINITE_SELECTION",
+    )?;
+    need(
+        (5..=10).contains(&paths.ordinal),
+        "S08_EXTENSION_FINITE_SLOT",
+    )?;
     need(
         cec_core::pndr_swaps_s08_binding::is_fixture_root(root)
             && Path::new(&permit_path) == root.join("s08-operational-extension-run5-permit.json")
             && std::env::var_os("CEC_SWAPS_S08_OPERATIONAL_EXTENSION_SELECTION").as_deref()
-                == Some(
-                    root.join("s08-operational-extension-selection-r8.json")
-                        .as_os_str(),
-                ),
+                == Some(root.join(&paths.selection).as_os_str()),
         "S08_EXTENSION_EXACT_SELECTION",
     )?;
-    let raw = read(
-        &root.join("s08-operational-extension-selection-r8.json"),
-        1 << 20,
-    )?;
+    let raw = read(&root.join(&paths.selection), 1 << 20)?;
     let selected = ck(
         cec_core::cj::parse_unique(&raw, 1 << 20),
         "S08_EXTENSION_SELECTION_JSON",
@@ -3867,7 +3869,14 @@ fn select_swaps_s08_operational_workers(root: &Path, roles: &mut Value) -> Check
         "S08_READER_ADOPTION_PIN",
     )?;
     need(
-        reader.path == root.join(cec_core::pndr_swaps_s08_extension::READER_ADOPTION_FILE),
+        reader.path
+            == root.join(
+                ck(
+                    cec_core::pndr_swaps_s08_extension::OperationalExecutionPaths::selected(),
+                    "S08_READER_ADOPTION_SLOT",
+                )?
+                .reader_adoption,
+            ),
         "S08_READER_ADOPTION_PATH",
     )?;
     let adoption = ck(
@@ -4791,20 +4800,18 @@ impl Run {
                 && std::env::var("CEC_SWAPS_S08_PHASE").as_deref()
                     == Ok("operational-extension-continue")
             {
+                let paths = ck(
+                    cec_core::pndr_swaps_s08_extension::OperationalExecutionPaths::selected(),
+                    "S08_EXTENSION_CONTINUE_SLOT",
+                )?;
                 need(
                     swaps_s08_operational_selection(&self.root)?.is_some()
                         && self.genesis.operational_extension().is_some()
                         && std::env::var_os("CEC_SWAPS_S08_OPERATIONAL_EXTENSION_CLOCK").as_deref()
-                            == Some(
-                                self.root
-                                    .join("s08-operational-extension-started-r8.json")
-                                    .as_os_str(),
-                            ),
+                            == Some(self.root.join(&paths.clock).as_os_str()),
                     "S08_EXTENSION_CONTINUE_SELECTED",
                 )?;
-                let path = self
-                    .root
-                    .join("restored/bob/swap-s08-operational-effect-lease-r8.json");
+                let path = self.root.join("restored/bob").join(&paths.pin);
                 // The metadata-only initial query precedes publication. The
                 // ordinary Continue caller recomputes config after that write.
                 if path.exists() {

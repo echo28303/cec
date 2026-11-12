@@ -40,6 +40,13 @@ const SWAP_OPERATIONAL_EFFECT_LEASE: &[u8] = b"p/swap-operational-effect-lease-r
 const SWAP_OPERATIONAL_EFFECT_LEASE_RUN3: &[u8] = b"p/swap-operational-effect-lease-run3/";
 const SWAP_OPERATIONAL_EFFECT_LEASE_RUN4: &[u8] = b"p/swap-operational-effect-lease-run4/";
 const SWAP_OPERATIONAL_EFFECT_LEASE_RUN5: &[u8] = b"p/swap-operational-effect-lease-run5/";
+const SWAP_OPERATIONAL_FURTHER: [&[u8]; 5] = [
+    b"p/swap-operational-effect-lease-run6/",
+    b"p/swap-operational-effect-lease-run7/",
+    b"p/swap-operational-effect-lease-run8/",
+    b"p/swap-operational-effect-lease-run9/",
+    b"p/swap-operational-effect-lease-run10/",
+];
 const SWAP_OPERATIONAL_COMPLETION: &[u8] = b"p/swap-operational-claim-completion/";
 const SWAP_PROTECTED_RELEASE_COMPLETION: &[u8] = b"p/swap-protected-release-completion/";
 const SWAP_PROTECTED_READINESS_COMPLETION: &[u8] = b"p/swap-protected-readiness-completion/";
@@ -79,6 +86,13 @@ pub(crate) struct WorkflowOperation {
     pub command: [u8; 16],
     pub intent: WorkflowIntent,
     pub native_command: Id,
+}
+/// Immutable facts for one bounded history-reconciliation page. A transaction
+/// here remains pending DATA; inclusion and each mutation need their ordinary
+/// current public/private checks.
+pub(crate) struct WorkflowReconciliationData {
+    pub operation: WorkflowOperation,
+    pub pending_tx: Option<Id>,
 }
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(
@@ -688,6 +702,7 @@ impl OperationalEffectLease {
             3 => b"CEC/SWAP/operational-effect-lease-run3/v1",
             4 => b"CEC/SWAP/operational-effect-lease-run4/v1",
             5 => b"CEC/SWAP/operational-effect-lease-run5/v1",
+            6..=10 => b"CEC/SWAP/operational-effect-lease-further/v1",
             _ => return Err(WalletError::History),
         };
         Ok(cec_nam::digest(
@@ -709,9 +724,10 @@ impl OperationalEffectLease {
                 hex::encode(self.predecessor_clock_sha256)
                     == cec_core::pndr_swaps_s08_extension::RUN5_PREDECESSOR_CLOCK_SHA256
             }
+            6..=10 => self.predecessor_clock_sha256 != [0; 32],
             _ => false,
         };
-        let successor = if self.run_ordinal == 5 {
+        let successor = if (5..=10).contains(&self.run_ordinal) {
             Some(
                 cec_core::pndr_swaps_s08_extension::VerifiedOperationalExtension::verify(
                     &cec_core::pndr_swaps_s08_extension::approved_successor_permit_bytes()
@@ -732,7 +748,11 @@ impl OperationalEffectLease {
                     .map_or(base.operational_extension_identity, |p| p.identity())
             || !predecessor_matches
             || hex::encode(self.master_authorization_sha256)
-                != "6238f3002190fa2006536d3a7564e21f0b50c131b7ea62a70ab1eff5fc9d2da9"
+                != if self.run_ordinal >= 6 {
+                    cec_core::pndr_swaps_s08_extension::FURTHER_MASTER_SHA256
+                } else {
+                    cec_core::pndr_swaps_s08_extension::EFFECT_MASTER_SHA256
+                }
             || hex::encode(self.base_pin_sha256) != OPERATIONAL_BASE_PIN_SHA256
             || hex::encode(self.base_query_sha256) != OPERATIONAL_BASE_QUERY_SHA256
             || self.execution_selection_sha256 == [0; 32]
@@ -813,6 +833,83 @@ impl OperationalEffectLease {
         }
         Ok(())
     }
+    pub(crate) fn further_predecessor_digest(
+        run2: Option<&Self>,
+        run4: Option<&Self>,
+        run5: Option<&Self>,
+        prior: &[Self],
+    ) -> Result<Id> {
+        Ok(cec_nam::digest(
+            b"CEC/SWAP/operational-further-wallet-predecessors/v1",
+            &[&serde_json::to_vec(&(run2, run4, run5, prior))
+                .map_err(|_| WalletError::Artifact)?],
+        ))
+    }
+    pub(crate) fn check_further_previous(
+        &self,
+        base: &OperationalClaimCompletion,
+        run2: Option<&Self>,
+        run4: Option<&Self>,
+        run5: Option<&Self>,
+        prior: &[Self],
+    ) -> Result<()> {
+        self.check_base(base)?;
+        if !(6..=10).contains(&self.run_ordinal)
+            || prior.len() > 4
+            || self.predecessor_effect_lease_digest
+                != Some(Self::further_predecessor_digest(run2, run4, run5, prior)?)
+        {
+            return Err(WalletError::History);
+        }
+        if let Some(row) = run2 {
+            if row.run_ordinal != 2 {
+                return Err(WalletError::History);
+            }
+            row.check_base(base)?;
+        }
+        if let Some(row) = run4 {
+            if row.run_ordinal != 4 {
+                return Err(WalletError::History);
+            }
+            row.check_previous(base, run2)?;
+        }
+        if let Some(row) = run5 {
+            row.check_run5_previous(base, run2, run4)?;
+            self.completion.check_retained_successor(&row.completion)?;
+        }
+        let mut previous = 5;
+        for (i, row) in prior.iter().enumerate() {
+            if row.run_ordinal <= previous || row.run_ordinal >= self.run_ordinal {
+                return Err(WalletError::History);
+            }
+            row.check_further_previous(base, run2, run4, run5, &prior[..i])?;
+            self.completion.check_retained_successor(&row.completion)?;
+            previous = row.run_ordinal;
+        }
+        Ok(())
+    }
+    pub(crate) fn check_further_collection(
+        base: Option<&OperationalClaimCompletion>,
+        run2: Option<&Self>,
+        run3: Option<&Self>,
+        run4: Option<&Self>,
+        run5: Option<&Self>,
+        rows: &[Self],
+    ) -> Result<()> {
+        if rows.len() > 5 || (!rows.is_empty() && run3.is_some()) {
+            return Err(WalletError::History);
+        }
+        for (i, row) in rows.iter().enumerate() {
+            row.check_further_previous(
+                base.ok_or(WalletError::History)?,
+                run2,
+                run4,
+                run5,
+                &rows[..i],
+            )?;
+        }
+        Ok(())
+    }
     fn storage_key(&self) -> Result<Vec<u8>> {
         Ok(key(
             match self.run_ordinal {
@@ -820,6 +917,7 @@ impl OperationalEffectLease {
                 3 => SWAP_OPERATIONAL_EFFECT_LEASE_RUN3,
                 4 => SWAP_OPERATIONAL_EFFECT_LEASE_RUN4,
                 5 => SWAP_OPERATIONAL_EFFECT_LEASE_RUN5,
+                6..=10 => SWAP_OPERATIONAL_FURTHER[(self.run_ordinal - 6) as usize],
                 _ => return Err(WalletError::History),
             },
             &self.native_command,
@@ -856,6 +954,7 @@ pub(crate) struct RetainedSwapReconciliationData {
     pub operational_effect_lease_run3: Option<OperationalEffectLease>,
     pub operational_effect_lease_run4: Option<OperationalEffectLease>,
     pub operational_effect_lease_run5: Option<OperationalEffectLease>,
+    pub operational_further_leases: Vec<OperationalEffectLease>,
     pub operation: WorkflowOperation,
     pub request: super::pndr_send_store::SendRequestData,
     pub intent: IntentData,
@@ -1848,6 +1947,14 @@ impl WalletStore {
             operational_effect_lease.as_ref(),
             operational_effect_lease_run4.as_ref(),
         )?;
+        let operational_further_leases = self.swap_operational_further_rows(
+            &native,
+            operational_completion.as_ref(),
+            operational_effect_lease.as_ref(),
+            operational_effect_lease_run3.as_ref(),
+            operational_effect_lease_run4.as_ref(),
+            operational_effect_lease_run5.as_ref(),
+        )?;
         let operation = self
             .pndr_workflow_operation(&command)?
             .ok_or(WalletError::History)?;
@@ -1879,6 +1986,7 @@ impl WalletStore {
             operational_effect_lease_run3,
             operational_effect_lease_run4,
             operational_effect_lease_run5,
+            operational_further_leases,
             operation,
             request,
             intent,
@@ -2540,6 +2648,7 @@ impl WalletStore {
         Option<OperationalEffectLease>,
         Option<OperationalEffectLease>,
         Option<OperationalEffectLease>,
+        Vec<OperationalEffectLease>,
     )> {
         self.ensure_committed()?;
         if !self.synchronizing()
@@ -2564,7 +2673,15 @@ impl WalletStore {
             lease.as_ref(),
             run4.as_ref(),
         )?;
-        Ok((base, lease, run3, run4, run5))
+        let further = self.swap_operational_further_rows(
+            native,
+            base.as_ref(),
+            lease.as_ref(),
+            run3.as_ref(),
+            run4.as_ref(),
+            run5.as_ref(),
+        )?;
+        Ok((base, lease, run3, run4, run5, further))
     }
     pub(crate) fn pndr_swap_operational_effect_lease(
         &mut self,
@@ -2683,6 +2800,35 @@ impl WalletStore {
         }
         Ok(row)
     }
+    fn swap_operational_further_rows(
+        &mut self,
+        native: &Id,
+        base: Option<&OperationalClaimCompletion>,
+        run2: Option<&OperationalEffectLease>,
+        run3: Option<&OperationalEffectLease>,
+        run4: Option<&OperationalEffectLease>,
+        run5: Option<&OperationalEffectLease>,
+    ) -> Result<Vec<OperationalEffectLease>> {
+        self.ensure_committed()?;
+        let mut rows = Vec::new();
+        for (i, prefix) in SWAP_OPERATIONAL_FURTHER.iter().enumerate() {
+            if let Some(row) = self.optional::<OperationalEffectLease>(&key(prefix, native))? {
+                if row.native_command != *native || row.run_ordinal != i as u8 + 6 || run3.is_some()
+                {
+                    return Err(WalletError::History);
+                }
+                row.check_further_previous(
+                    base.ok_or(WalletError::History)?,
+                    run2,
+                    run4,
+                    run5,
+                    &rows,
+                )?;
+                rows.push(row);
+            }
+        }
+        Ok(rows)
+    }
     pub(crate) fn retain_swap_operational_effect_lease(
         &mut self,
         row: OperationalEffectLease,
@@ -2690,14 +2836,39 @@ impl WalletStore {
         permit: &cec_core::pndr_swaps_s08_extension::VerifiedOperationalExtension,
         clock: &cec_core::pndr_swaps_s08_extension::VerifiedOperationalClock,
     ) -> Result<bool> {
-        let (base, previous, run3, run4, run5) =
+        let (base, previous, run3, run4, run5, further) =
             self.pndr_swap_operational_effect_data(&row.native_command)?;
-        if row.run_ordinal != 5 || run3.is_some() {
+        if !(5..=10).contains(&row.run_ordinal) || run3.is_some() {
             return Err(WalletError::RecoveryGuarded);
         }
-        let installed = run5;
+        let installed = if row.run_ordinal == 5 {
+            run5.clone()
+        } else {
+            further
+                .iter()
+                .find(|old| old.run_ordinal == row.run_ordinal)
+                .cloned()
+        };
         let base = base.ok_or(WalletError::History)?;
-        row.check_run5_previous(&base, previous.as_ref(), run4.as_ref())?;
+        if row.run_ordinal == 5 {
+            row.check_run5_previous(&base, previous.as_ref(), run4.as_ref())?;
+        } else {
+            if further.iter().any(|r| r.run_ordinal > row.run_ordinal) {
+                return Err(WalletError::RecoveryGuarded);
+            }
+            let prior: Vec<_> = further
+                .iter()
+                .filter(|r| r.run_ordinal < row.run_ordinal)
+                .cloned()
+                .collect();
+            row.check_further_previous(
+                &base,
+                previous.as_ref(),
+                run4.as_ref(),
+                run5.as_ref(),
+                &prior,
+            )?;
+        }
         row.check_clock(clock)?;
         clock
             .check_live(permit)
@@ -2735,10 +2906,12 @@ impl WalletStore {
         if check_unused_operational_marker().is_err() {
             return Err(WalletError::PersistenceUncertain);
         }
-        if self
-            .pndr_swap_operational_effect_lease_run5(&row.native_command)?
-            .as_ref()
-            != Some(&row)
+        let checked = self.pndr_swap_operational_effect_data(&row.native_command)?;
+        if (if row.run_ordinal == 5 {
+            checked.4.as_ref()
+        } else {
+            checked.5.iter().find(|r| r.run_ordinal == row.run_ordinal)
+        }) != Some(&row)
         {
             return Err(WalletError::PersistenceUncertain);
         }
@@ -2997,6 +3170,14 @@ impl WalletStore {
             lease.as_ref(),
             run4.as_ref(),
         )?;
+        let operational_further_leases = self.swap_operational_further_rows(
+            &old.native_command,
+            operational.as_ref(),
+            lease.as_ref(),
+            run3.as_ref(),
+            run4.as_ref(),
+            run5.as_ref(),
+        )?;
         if old
             .operational_effect_lease_run5
             .as_ref()
@@ -3028,6 +3209,14 @@ impl WalletStore {
         row.operational_effect_lease = lease;
         row.operational_effect_lease_run3 = run3;
         row.operational_effect_lease_run4 = run4;
+        if old
+            .operational_further_leases
+            .iter()
+            .any(|old| !operational_further_leases.contains(old))
+        {
+            return Err(WalletError::History);
+        }
+        row.operational_further_leases = operational_further_leases;
         row.operational_effect_lease_run5 = run5;
         row.operational_completion = operational;
         row.check(&self.swap_trade(&row.trade)?)?;
@@ -3179,7 +3368,14 @@ impl WalletStore {
             (SWAP_OPERATIONAL_EFFECT_LEASE_RUN3, 3),
             (SWAP_OPERATIONAL_EFFECT_LEASE_RUN4, 4),
             (SWAP_OPERATIONAL_EFFECT_LEASE_RUN5, 5),
-        ] {
+        ]
+        .into_iter()
+        .chain(
+            SWAP_OPERATIONAL_FURTHER
+                .iter()
+                .enumerate()
+                .map(|(i, p)| (*p, i as u8 + 6)),
+        ) {
             let leases = self
                 .engine
                 .prefix(prefix, None, 65, indexed_store::MAX_PAGE_BYTES)?;
@@ -3188,13 +3384,14 @@ impl WalletStore {
             }
             for (k, raw) in leases.rows {
                 let row: OperationalEffectLease = decode(&raw)?;
-                let (_, old, run3, run4, run5) =
+                let (_, old, run3, run4, run5, further) =
                     self.pndr_swap_operational_effect_data(&row.native_command)?;
                 let expected = match ordinal {
                     2 => old,
                     3 => run3,
                     4 => run4,
                     5 => run5,
+                    6..=10 => further.into_iter().find(|r| r.run_ordinal == ordinal),
                     _ => None,
                 };
                 if row.run_ordinal != ordinal
@@ -4361,6 +4558,54 @@ impl WalletStore {
         put(&mut batch, current_key(REQUEST, &value.identity)?, &value)?;
         self.commit(batch)
     }
+    pub(crate) fn pndr_workflow_reconciliation_page(
+        &mut self,
+        after: Option<[u8; 16]>,
+        limit: u16,
+    ) -> Result<Vec<WorkflowReconciliationData>> {
+        self.ensure_committed()?;
+        if limit == 0 || usize::from(limit) > PAGE {
+            return Err(WalletError::Limit);
+        }
+        if !self.synchronizing()
+            && let Some((frozen, context, wallet)) = self.engine.prepare_selected_send_audit()?
+        {
+            let selected = frozen.selection_hash();
+            let generation = frozen.generation();
+            let result = frozen.workflow_reconciliation_page(&context, wallet, after, limit);
+            // A stale or uncertain selection takes precedence even when an
+            // immutable row failed validation. No snapshot survives this call.
+            self.engine
+                .check_selected_send_audit(selected, generation, &context, wallet)?;
+            return result;
+        }
+        self.workflow_reconciliation_rows(after, limit)
+    }
+    fn workflow_reconciliation_rows(
+        &mut self,
+        after: Option<[u8; 16]>,
+        limit: u16,
+    ) -> Result<Vec<WorkflowReconciliationData>> {
+        self.pndr_workflow_operations(after, limit)?
+            .into_iter()
+            .map(|operation| {
+                let pending_tx = match self.pndr_outbox(&operation.native_command)? {
+                    Some(outbox)
+                        if !self.state_data(&outbox.tx)?.is_some_and(|state| {
+                            state.state == super::CurrentState::Checkpointed
+                        }) =>
+                    {
+                        Some(outbox.tx)
+                    }
+                    _ => None,
+                };
+                Ok(WorkflowReconciliationData {
+                    operation,
+                    pending_tx,
+                })
+            })
+            .collect()
+    }
     pub(crate) fn pndr_workflow_operations(
         &mut self,
         after: Option<[u8; 16]>,
@@ -5175,6 +5420,18 @@ impl WalletStore {
     }
 }
 
+/// One immutable page, preserving all ordinary operation/outbox/state joins.
+pub(crate) fn workflow_reconciliation_page_data(
+    reader: crate::indexed_store::IndexedStore,
+    context: &cec_abci::joint_head::Context,
+    after: Option<[u8; 16]>,
+    limit: u16,
+) -> Result<Vec<WorkflowReconciliationData>> {
+    let mut data = crate::wallet_store::pndr_recovery::retained_projection_store(reader)?;
+    data.check_workflow_audit_context(context)?;
+    data.workflow_reconciliation_rows(after, limit)
+}
+
 /// Immutable DATA for one SwapClaim permit check, never live authority or a cache.
 pub(crate) fn check_swap_claim_recovery_permit_data(
     reader: crate::indexed_store::IndexedStore,
@@ -5346,6 +5603,7 @@ pub(crate) fn swap_operational_effect_data(
     Option<OperationalEffectLease>,
     Option<OperationalEffectLease>,
     Option<OperationalEffectLease>,
+    Vec<OperationalEffectLease>,
 )> {
     let mut data = crate::wallet_store::pndr_recovery::retained_projection_store(reader)?;
     data.check_workflow_audit_context(context)?;
@@ -5379,7 +5637,21 @@ pub(crate) fn swap_operational_effect_data(
     {
         return Err(WalletError::History);
     }
-    Ok((base, lease, run3, run4, run5))
+    let further = data.swap_operational_further_rows(
+        native,
+        base.as_ref(),
+        lease.as_ref(),
+        run3.as_ref(),
+        run4.as_ref(),
+        run5.as_ref(),
+    )?;
+    if further
+        .iter()
+        .any(|r| r.completion.authority.wallet != wallet)
+    {
+        return Err(WalletError::History);
+    }
+    Ok((base, lease, run3, run4, run5, further))
 }
 fn check_unused_operational_marker() -> Result<()> {
     let path = std::path::Path::new(cec_core::pndr_swaps_s08_binding::RESTORED_OWNER_ROOT)
@@ -5425,6 +5697,45 @@ fn check_unused_handover_marker(view: &cec_abci::incremental::VerifiedIncrementa
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    pub(crate) fn reconciliation_operation_rows(
+        request: &crate::wallet_store::pndr_send_store::SendRequestData,
+    ) -> Vec<(Vec<u8>, Vec<u8>)> {
+        let approval = request.supply.clone().unwrap();
+        let operation = WorkflowOperation {
+            command: request.local_command,
+            native_command: request.command,
+            intent: WorkflowIntent::Supply(approval.clone()),
+        };
+        let mut rows = Vec::new();
+        rows.push((
+            command_key(OPERATION, &operation.command)
+                .unwrap()
+                .as_bytes()
+                .to_vec(),
+            encode(&operation).unwrap().to_vec(),
+        ));
+        rows.push((
+            current_key(NATIVE, &operation.native_command)
+                .unwrap()
+                .as_bytes()
+                .to_vec(),
+            encode(&operation.command).unwrap().to_vec(),
+        ));
+        rows.push((
+            retained_key(&operation).unwrap(),
+            encode(&operation).unwrap().to_vec(),
+        ));
+        rows.push((
+            retained_key(&operation.command).unwrap(),
+            encode(&operation.command).unwrap().to_vec(),
+        ));
+        rows.push((
+            supply_sequence_key(&approval).unwrap(),
+            encode(&operation.native_command).unwrap().to_vec(),
+        ));
+        rows
+    }
     fn operational_completion_data() -> (
         cec_core::pndr_swaps_s08_extension::VerifiedOperationalExtension,
         ProtectedHandoverCompletion,
@@ -5883,6 +6194,93 @@ pub(crate) mod tests {
             if old_run4.is_some() {
                 assert!(next.check_run5_previous(&base, old_run2, None).is_err());
             }
+            // Five bounded future slots retain every observed old row and
+            // each earlier new row, including the observed absence of Run5.
+            let mut further = Vec::new();
+            for ordinal in 6..=10 {
+                let mut wire = wire.clone();
+                wire["schema"] = CLOCK_FURTHER_SCHEMA.into();
+                wire["master_authorization_sha256"] = FURTHER_MASTER_SHA256.into();
+                wire["run_ordinal"] = ordinal.into();
+                wire["checkpoint_height"] = FURTHER_CHECKPOINT_HEIGHT.into();
+                wire["checkpoint_block_hash_hex"] = FURTHER_CHECKPOINT_BLOCK_HEX.into();
+                wire["checkpoint_state_hash_hex"] = FURTHER_CHECKPOINT_STATE_HEX.into();
+                wire["predecessor_clock_sha256"] = FURTHER_PREDECESSOR_CLOCK_SHA256.into();
+                // Each prospective lease is later than the preceding lease.
+                let delta = u64::from(ordinal - 5) * 10;
+                for key in ["start_unix", "action_deadline_unix", "deadline_unix"] {
+                    wire[key] = (wire[key].as_u64().unwrap() + delta).into();
+                }
+                for key in ["started_monotonic_ns", "action_deadline_monotonic_ns", "deadline_monotonic_ns"] {
+                    wire[key] = (wire[key].as_u64().unwrap() + delta * 1_000_000_000).into();
+                }
+                let clock = permit
+                    .verify_clock_binding(&serde_json::to_vec(&wire).unwrap(), selection)
+                    .unwrap();
+                let mut row = next.clone();
+                row.run_ordinal = ordinal;
+                row.master_authorization_sha256 = id(FURTHER_MASTER_SHA256);
+                row.predecessor_clock_sha256 = id(FURTHER_PREDECESSOR_CLOCK_SHA256);
+                row.predecessor_effect_lease_digest = Some(
+                    OperationalEffectLease::further_predecessor_digest(
+                        old_run2, old_run4, None, &further,
+                    )
+                    .unwrap(),
+                );
+                crate::pndr_owner_backend::claim_continuation::stamp_operational_inner_clock(
+                    &mut row.completion,
+                    &clock,
+                    30_000_000_000 + delta * 1_000_000_000,
+                    300 + delta,
+                )
+                .unwrap();
+                row.check_clock(&clock).unwrap();
+                row.check_further_previous(&base, old_run2, old_run4, None, &further)
+                    .unwrap();
+                let bytes = encode(&row).unwrap();
+                let reopened: OperationalEffectLease = decode(&bytes).unwrap();
+                assert_eq!(encode(&reopened).unwrap(), bytes);
+                assert_ne!(row.storage_key().unwrap(), next.storage_key().unwrap());
+                if !further.is_empty() {
+                    assert!(
+                        row.check_further_previous(&base, old_run2, old_run4, None, &[])
+                            .is_err()
+                    );
+                }
+                let mut crossed = row.clone();
+                crossed.completion.request_digest[0] ^= 1;
+                assert!(
+                    crossed
+                        .check_further_previous(&base, old_run2, old_run4, None, &further)
+                        .is_err()
+                );
+                crossed = row.clone();
+                crossed.run_ordinal = 11;
+                assert!(crossed.storage_key().is_err());
+                further.push(row);
+                OperationalEffectLease::check_further_collection(
+                    Some(&base),
+                    old_run2,
+                    None,
+                    old_run4,
+                    None,
+                    &further,
+                )
+                .unwrap();
+            }
+            let mut crossed = further.clone();
+            crossed.swap(0, 1);
+            assert!(
+                OperationalEffectLease::check_further_collection(
+                    Some(&base),
+                    old_run2,
+                    None,
+                    old_run4,
+                    None,
+                    &crossed
+                )
+                .is_err()
+            );
         }
         assert_eq!(encode(&run2).unwrap(), old2);
         assert_eq!(encode(&run4).unwrap(), old4);
@@ -6288,6 +6686,7 @@ pub(crate) mod tests {
             operational_effect_lease_run4: store
                 .pndr_swap_operational_effect_lease_run4(&native)
                 .unwrap(),
+            operational_further_leases: Vec::new(),
             operational_effect_lease_run5: store
                 .pndr_swap_operational_effect_lease_run5(&native)
                 .unwrap(),
@@ -7127,6 +7526,7 @@ pub(crate) mod tests {
             operational_effect_lease_run4: store
                 .pndr_swap_operational_effect_lease_run4(&native)
                 .unwrap(),
+            operational_further_leases: Vec::new(),
             operational_effect_lease_run5: store
                 .pndr_swap_operational_effect_lease_run5(&native)
                 .unwrap(),

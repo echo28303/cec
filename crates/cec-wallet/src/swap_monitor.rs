@@ -360,6 +360,9 @@ pub(crate) struct MonitorData {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub operational_effect_lease_run5:
         Option<crate::wallet_store::pndr_workflow_store::OperationalEffectLease>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub operational_further_leases:
+        Vec<crate::wallet_store::pndr_workflow_store::OperationalEffectLease>,
     pub mode: Mode,
     pub ticks: u32,
     pub next_due_unix: u64,
@@ -394,6 +397,7 @@ impl MonitorData {
             operational_effect_lease_run3: None,
             operational_effect_lease_run4: None,
             operational_effect_lease_run5: None,
+            operational_further_leases: Vec::new(),
             mode: Mode::Enabled,
             ticks: 0,
             last_check_unix: None,
@@ -517,6 +521,14 @@ impl MonitorData {
                 return Err(WalletError::History);
             }
         }
+        crate::wallet_store::pndr_workflow_store::OperationalEffectLease::check_further_collection(
+            self.operational_completion.as_ref(),
+            self.operational_effect_lease.as_ref(),
+            self.operational_effect_lease_run3.as_ref(),
+            self.operational_effect_lease_run4.as_ref(),
+            self.operational_effect_lease_run5.as_ref(),
+            &self.operational_further_leases,
+        )?;
         if self.operational_effect_lease_run4.is_some()
             && self.operational_effect_lease_run3.is_some()
         {
@@ -600,6 +612,7 @@ impl MonitorData {
             && self.operational_effect_lease_run3 == other.operational_effect_lease_run3
             && self.operational_effect_lease_run4 == other.operational_effect_lease_run4
             && self.operational_effect_lease_run5 == other.operational_effect_lease_run5
+            && self.operational_further_leases == other.operational_further_leases
     }
     pub(crate) fn check_original_operation(
         &self,
@@ -637,8 +650,9 @@ impl MonitorData {
     pub(crate) fn effect_lease(
         &self,
     ) -> Option<&crate::wallet_store::pndr_workflow_store::OperationalEffectLease> {
-        self.operational_effect_lease_run5
-            .as_ref()
+        self.operational_further_leases
+            .last()
+            .or(self.operational_effect_lease_run5.as_ref())
             .or(self.operational_effect_lease_run4.as_ref())
             .or(self.operational_effect_lease_run3.as_ref())
             .or(self.operational_effect_lease.as_ref())
@@ -801,6 +815,13 @@ mod tests {
                 .as_object()
                 .unwrap()
                 .contains_key("operational_effect_lease_run5")
+        );
+        assert!(
+            !serde_json::to_value(&row)
+                .unwrap()
+                .as_object()
+                .unwrap()
+                .contains_key("operational_further_leases")
         );
         row.begin_tick(100, 40).unwrap();
         row.issued = true;
