@@ -1206,10 +1206,19 @@ def s08_execution_image(path: Path) -> tuple:
 
 def s08_checked_execution_image(path: Path, expected: str | None) -> tuple | None:
     # Immutable bytes are reusable DATA within this process, never authority.
-    image = getattr(sys, "_cec_s08_checked_executables", {}).get((str(path), expected))
+    cache = getattr(sys, "_cec_s08_checked_executables", {})
+    image = cache.get((str(path), expected))
     if image is not None:
         require(s08_execution_image(path) == image, "S08_EXECUTION_IMAGE_CHANGED")
-    return image
+        return image
+    if expected is not None:
+        current = s08_execution_image(path)
+        if any(digest == expected and checked == current
+               for (_, digest), checked in tuple(cache.items())):
+            cache[(str(path), expected)] = current
+            sys._cec_s08_checked_executables = cache
+            return current
+    return None
 
 
 def s08_verify_execution_image(path: Path, expected: str) -> tuple:
@@ -1317,7 +1326,11 @@ class Run:
                 <= self.manifest["immutable_files_sha256"].keys(), "RESOURCE_ENVELOPE_REQUIRED")
         self.require_profile_artifacts()
         for entry in self.manifest["binaries"].values():
-            require(digest(immutable_file(self.path, entry["file"])) == entry["sha256"], "RUN_BINARY_CHANGED")
+            path = immutable_file(self.path, entry["file"])
+            if self._swaps_s08:
+                s08_verify_execution_image(path, entry["sha256"])
+            else:
+                require(digest(path) == entry["sha256"], "RUN_BINARY_CHANGED")
         if self._swaps_s04 or self._swaps_s05 or self._swaps_s06 or self._swaps_s08 or self._swaps_s07:
             observer_lock = read_json(ROOT / ("artifacts/abci-observer-swaps-s08-lock.json" if self._swaps_s08 else "artifacts/abci-observer-swaps-s07-lock.json" if self._swaps_s07 else "artifacts/abci-observer-swaps-s06-lock.json" if self._swaps_s06 else "artifacts/abci-observer-swaps-s04-lock.json"))
             require(observer_lock.get("capability") == "cec-swaps-s04-fixed-four-v1"
@@ -3169,8 +3182,11 @@ def validate_owner_worker_files(binding, *, swaps_s04=False, swaps_s05=False, sw
         require(type(row) is dict and set(row) == {"path", "sha256_hex", "abi"}, "DPOS_OWNER_WORKER_FIELDS")
         path = Path(row["path"])
         require(path.is_absolute() and not path.is_symlink() and path.is_file()
-                and str(path.resolve(strict=True)) == str(path)
-                and digest(path) == row["sha256_hex"], "DPOS_OWNER_WORKER_IMMUTABLE_BINDING")
+                and str(path.resolve(strict=True)) == str(path), "DPOS_OWNER_WORKER_IMMUTABLE_BINDING")
+        if swaps_s08:
+            s08_verify_execution_image(path, row["sha256_hex"])
+        else:
+            require(digest(path) == row["sha256_hex"], "DPOS_OWNER_WORKER_IMMUTABLE_BINDING")
 
 
 def bind_p3_pool_authorization(nodes, pools):
