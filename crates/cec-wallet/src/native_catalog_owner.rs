@@ -23,6 +23,7 @@ pub struct MasterOwnerSelection<'a> {
     pub checker: &'a OfflineChecker,
     pub helpers: Option<&'a cec_disclosure::account_view::PinnedHelpers>,
     pub catalog_current: Current,
+    pub catalog_endpoints: [PathBuf; 2],
     pub operation: Id,
     pub request: OwnerRestoreRequest,
 }
@@ -36,12 +37,58 @@ pub struct MasterOwnerRestore {
     session: Session,
     action: recovered::OwnerRestoreAction,
     current: Current,
+    catalog_endpoints: [PathBuf; 2],
     lifecycle: CatalogLifecycle,
     directory: PathBuf,
     id: Id,
 }
 
 impl CatalogOpening {
+    /// Select a covered Derived row from the independently retained S05A
+    /// capture. This authenticates destination custody; package/source files
+    /// and the package-opening credential are not inputs. Restore remains a
+    /// separate exact native action, including on original-request resumption.
+    pub fn preview_staged_owner_restore(
+        self,
+        staged: &crate::native_restore_staging::StagedRestore,
+        current: Credential<'_>,
+        path: DerivationPath,
+        checker: &OfflineChecker,
+        helpers: &cec_disclosure::account_view::PinnedHelpers,
+        catalog_current: Current,
+        catalog_endpoints: [PathBuf; 2],
+        operation: Id,
+        request: OwnerRestoreRequest,
+    ) -> Result<MasterOwnerRestore> {
+        staged.bind_catalog_lifecycle(&self.lifecycle_handle())?;
+        let (directory, vault_id, material, origin) = staged.promotion_material(&current)?;
+        let intended = staged.captured_intended()?.clone();
+        let master = ProtectedMasterRecovery::open_v3_with_parent(
+            &directory,
+            vault_id,
+            credential(&current),
+            &material,
+            &origin,
+        )?;
+        let owner = self.preview_owner_with_master(
+            current,
+            MasterOwnerSelection {
+                directory: &directory,
+                vault_id,
+                path,
+                intended: &intended,
+                checker,
+                helpers: Some(helpers),
+                catalog_current,
+                catalog_endpoints,
+                operation,
+                request,
+            },
+            master,
+        )?;
+        staged.publish_promotion(|| owner)
+    }
+
     /// Register this opening's lifecycle before prompting for `current`.
     /// This checks original material and previews only; it performs no FENCE.
     pub fn preview_owner_restore(
@@ -49,13 +96,26 @@ impl CatalogOpening {
         current: Credential<'_>,
         selection: MasterOwnerSelection<'_>,
     ) -> Result<MasterOwnerRestore> {
+        let master = ProtectedMasterRecovery::open(
+            selection.directory,
+            selection.vault_id,
+            credential(&current),
+        )?;
+        self.preview_owner_with_master(current, selection, master)
+    }
+    fn preview_owner_with_master(
+        self,
+        current: Credential<'_>,
+        mut selection: MasterOwnerSelection<'_>,
+        master: ProtectedMasterRecovery,
+    ) -> Result<MasterOwnerRestore> {
         let lifecycle = self.lifecycle_handle();
         self.finish_owner(|| {
-            let master = ProtectedMasterRecovery::open(
-                selection.directory,
-                selection.vault_id,
-                credential(&current),
-            )?;
+            let fresh = fresh_catalog(&master, selection.catalog_endpoints.clone())?;
+            if fresh.decision().head() != selection.catalog_current.decision().head() {
+                return Err(WalletError::RecoveryGuarded);
+            }
+            selection.catalog_current = fresh;
             let selected = master.select_covered_account(
                 selection.path,
                 selection.intended,
@@ -81,6 +141,7 @@ impl CatalogOpening {
                     session,
                     action,
                     current: selection.catalog_current,
+                    catalog_endpoints: selection.catalog_endpoints,
                     lifecycle,
                     directory: selection.directory.into(),
                     id: selection.vault_id,
@@ -91,7 +152,38 @@ impl CatalogOpening {
     }
 }
 
+fn fresh_catalog(master: &ProtectedMasterRecovery, endpoints: [PathBuf; 2]) -> Result<Current> {
+    let continuity = master
+        .catalog_continuity()?
+        .ok_or(WalletError::RecoveryGuarded)?;
+    let enrollment = Enrollment::authenticate(&continuity.enrollment).map_err(refused)?;
+    master.check_catalog_enrollment(&enrollment)?;
+    let signer = SigningKey::from_bytes(&continuity.device_secret);
+    let client = CatalogClient {
+        transport: UnixTransport { endpoints },
+    };
+    let observed = client.current(
+        &enrollment,
+        &signer,
+        floor_decode(&continuity.selected)?.map(|(index, head)| a::Floor { index, head }),
+    )?;
+    observed
+        .authorize_writer(signer.verifying_key().to_bytes())
+        .map_err(refused)?;
+    Ok(observed)
+}
+
 impl MasterOwnerRestore {
+    fn recheck_catalog(&mut self) -> Result<()> {
+        self.lifecycle.check_pending()?;
+        let master = self.master.as_ref().ok_or(WalletError::RecoveryGuarded)?;
+        let observed = fresh_catalog(master, self.catalog_endpoints.clone())?;
+        if observed.decision().head() != self.current.decision().head() {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        self.current = observed;
+        self.lifecycle.check_pending()
+    }
     pub fn lifecycle_handle(&self) -> CatalogLifecycle {
         self.lifecycle.clone()
     }
@@ -103,7 +195,7 @@ impl MasterOwnerRestore {
     }
 
     pub fn restore(&mut self, current: Credential<'_>) -> Result<RecoveredMasterOwner> {
-        self.lifecycle.check_pending()?;
+        self.recheck_catalog()?;
         let master = self.master.as_mut().ok_or(WalletError::RecoveryGuarded)?;
         let owner = self.admission.restore(
             master,
@@ -115,7 +207,7 @@ impl MasterOwnerRestore {
         self.finish(owner)
     }
     pub fn confirm_unprotected_restore(&mut self) -> Result<RecoveredMasterOwner> {
-        self.lifecycle.check_pending()?;
+        self.recheck_catalog()?;
         let master = self.master.as_mut().ok_or(WalletError::RecoveryGuarded)?;
         let owner = self.admission.confirm_unprotected_restore(
             master,
@@ -165,7 +257,94 @@ pub struct RecoveredMasterOwner {
     directory: PathBuf,
     id: Id,
 }
+/// Explicit native-only current observation. Counts and totals disclose no
+/// notes, roots, nullifiers, paths, factors or reusable authority.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct RecoveryReadiness {
+    pub verified_height: u64,
+    pub writer_generation: u64,
+    pub eligible_native_notes: u64,
+    pub eligible_native_amount: u128,
+    pub obligations_complete_and_empty: bool,
+}
+
 impl RecoveredMasterOwner {
+    /// Acquire actual current writer/history, eligible inputs and complete
+    /// supported owning inventory. This starts no actor and grants no Start.
+    pub fn recovery_readiness(
+        &self,
+        config: &OwnerRuntimeConfig,
+        genesis: Arc<cec_abci::genesis::ApplicationGenesis>,
+        deadline: Instant,
+    ) -> Result<RecoveryReadiness> {
+        self.lifecycle.check_pending()?;
+        let mut observed = self.owner.open_current(config, genesis, deadline)?;
+        crate::pndr_owner_backend::recovered_start_checkpoint(
+            &mut observed.wallet.store,
+            &observed.view,
+            self.owner.contact_root(),
+        )?;
+        let mut after = None;
+        let mut eligible_native_notes = 0u64;
+        let mut eligible_native_amount = 0u128;
+        loop {
+            if Instant::now() >= deadline {
+                return Err(WalletError::RecoveryGuarded);
+            }
+            let notes = observed.wallet.store.nam_notes(after, 32)?;
+            if notes.is_empty() {
+                break;
+            }
+            after = notes.last().map(|n| n.nullifier);
+            for note in notes {
+                let opening = note.opening()?;
+                if opening.asset == cec_nam::note::NATIVE {
+                    if observed
+                        .view
+                        .spend(&note.nullifier)
+                        .map_err(|_| WalletError::History)?
+                        .is_some()
+                    {
+                        continue;
+                    }
+                    observed
+                        .wallet
+                        .pndr_eligible(&mut observed.view, note.nullifier)?;
+                    eligible_native_notes = eligible_native_notes
+                        .checked_add(1)
+                        .ok_or(WalletError::Limit)?;
+                    eligible_native_amount = eligible_native_amount
+                        .checked_add(u128::from(opening.amount))
+                        .ok_or(WalletError::Limit)?;
+                }
+            }
+        }
+        let result = RecoveryReadiness {
+            verified_height: observed.view.height(),
+            writer_generation: self.owner.report().writer_generation,
+            eligible_native_notes,
+            eligible_native_amount,
+            obligations_complete_and_empty: true,
+        };
+        self.lifecycle.publish_pending(|| {
+            if !(self.master.configuration_check()?)() {
+                return Err(WalletError::RecoveryGuarded);
+            }
+            Ok(result)
+        })
+    }
+    /// Native-only authenticated recovery result. Paths are execution inputs,
+    /// not frontend progress; this grants no policy or current Start authority.
+    pub fn recovery_report(&self) -> Result<&crate::pndr_owner_restore::OwnerRestoreReport> {
+        self.lifecycle.check_pending()?;
+        Ok(self.owner.report())
+    }
+    /// Fill the existing owner's authenticated destination layout before open.
+    /// Fresh recovered Start still owns current history/inventory admission.
+    pub fn configure_runtime(&self, config: OwnerRuntimeConfig) -> Result<OwnerRuntimeConfig> {
+        self.lifecycle.check_pending()?;
+        self.owner.configure_restored(config)
+    }
     pub fn lifecycle_handle(&self) -> CatalogLifecycle {
         self.lifecycle.clone()
     }
@@ -214,6 +393,15 @@ pub struct RecoveredMasterWallet {
     id: Id,
 }
 impl RecoveredMasterWallet {
+    #[cfg(test)]
+    pub(crate) fn test_backend_start_refused(
+        &mut self,
+        config: OwnerRuntimeConfig,
+        deadline: Instant,
+    ) -> Result<()> {
+        self.wallet
+            .test_backend_start_refused(&self.session, config, deadline)
+    }
     pub fn lifecycle_handle(&self) -> CatalogLifecycle {
         self.lifecycle.clone()
     }

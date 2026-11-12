@@ -657,3 +657,41 @@ owner start, enabled backup policy or continuation authority. Missing pending
 inventory remains unestablished. Whole-root exposure remains independent. Complete
 rollback of all local custody/history lacks an independent anchor. S05B retains
 financial restoration/startup acceptance; S06 retains continuation review.
+
+## S05B local v3 promotion
+
+Producer/consumer: explicit staged Catalog opening and
+[`protected_master_recovery`](../crates/cec-wallet/src/protected_master_recovery.rs).
+This local version-2 protected master payload is selected only through an
+authenticated S05A parent. Portable FullWallet v3, schema-3 and CECW07F2 are unchanged.
+Legacy version-1 adoption retains its personal-metadata refusal.
+
+The fixed `recovered-master` child carries the original root, Catalog key,
+complete canonical body digest, captured Catalog and owning continuity. Its
+promotion association binds parent directory/vault, original restore operation,
+exact intent/source/ciphertext, body/trust and personal commitment. Parent CURRENT
+is freshly authenticated on cold opening; live composition retains its owning
+configuration pin. Parent pause and pending mutations invalidate child authority.
+
+Ordering is original parent → child original Vault candidate/CURRENT → unchanged
+encrypted `captured-master` → encrypted `promoted-personal-v1` → existing Catalog
+recovery draft/journal and atomic remote predecessor selection. A partial prefix
+remains guarded. Original initial candidate resume reuses its request, writer,
+record/wrapping keys and root. Once selected and advanced, normal cold open uses
+current destination protection and services. No cross-file atomic transaction is
+claimed, and the staged v3 parent is preserved.
+
+Optional bounded progress in the same child payload retains its mutation/base,
+last authenticated and last attempted Catalog cuts, typed shared gap, later-row
+counts and at most the existing included-account bound of protected per-account
+deltas. A selected owner association is joined through its owning protected
+pending/selection records and committed original FENCE before reporting historical
+selection. These observations confer no Start permission. Same-cut forks/rewinds
+and conflicting mutations refuse; interrupted progress selection resumes only its
+original candidate with every non-progress field unchanged.
+
+The owning financial formats remain unchanged. Start checkpoints are opaque,
+process-local and single opening; they bind actual current history, context,
+encrypted obligation/reservation/runtime census and policy generation. They are
+never serialized as live authority. Unreviewed obligations remain for S06, and
+unanchored complete custody/history rollback remains a limitation.

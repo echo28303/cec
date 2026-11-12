@@ -76,6 +76,20 @@ impl ValidatedRecoveryPackage {
         self.select_decoded_account(path, intended, payload)
     }
 
+    /// Only the promoted master calls this after authenticating and installing
+    /// the complete v3 personal snapshot. The portable/legacy guard stays closed.
+    pub(crate) fn select_promoted_v3_account(
+        &self,
+        path: DerivationPath,
+        intended: &AccountExpectation,
+        installed: &crate::personal_records::PersonalSnapshot,
+    ) -> Result<SelectedRecoveryAccount> {
+        require(self.preview.current.is_some() && self.preview.personal.is_some())?;
+        require(&self.verified_personal_snapshot()? == installed)?;
+        let payload = wire::decode_current(&self._raw)?;
+        self.select_decoded_account(path, intended, payload.derived)
+    }
+
     fn select_decoded_account(
         &self,
         path: DerivationPath,

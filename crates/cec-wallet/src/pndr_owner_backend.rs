@@ -1391,7 +1391,71 @@ mod protection_responsiveness_tests {
         assert_eq!(report.stats.proof_jobs_dispatched, 0);
     }
 }
+/// Current recovered Start admission. The result is opaque native evidence,
+/// derived from the actual selected encrypted store and authenticated history;
+/// no renderer flag or pause policy can supply it.
+pub(crate) fn recovered_start_checkpoint(
+    store: &mut crate::wallet_store::WalletStore,
+    view: &VerifiedIncremental,
+    contact: Id,
+) -> Result<Id> {
+    store.check_joint_selection(view.selection_hash())?;
+    let head = store.joint_head()?;
+    let context = head.expected_context();
+    if context.network != view.context().network
+        || context.config != view.context().config
+        || context.profile != view.context().profile
+        || context.genesis != view.genesis_hash()
+        || head.replay_height().map_err(|_| WalletError::History)? != view.height()
+    {
+        return Err(WalletError::History);
+    }
+    let policy = owner_policy_id(context.network, context.genesis, contact);
+    read_owner_policy(store, view.context().network, view.genesis_hash(), contact)?;
+    // Enumerate before auditing: unknown/nonempty domains are guarded, never
+    // interpreted by a fallback or allowed to enqueue during startup.
+    let census = store.recovered_start_inventory()?;
+    let runtime = store.recovered_start_runtime_inventory(policy)?;
+    store.audit()?;
+    crate::wallet_store::pndr_recovery::audit_joint_keys(store)?;
+    crate::wallet_store::pndr_recovery::audit_joint_deliveries(store)?;
+    store.audit_pndr_send()?;
+    store.audit_pndr_contacts()?;
+    store.audit_pndr_workflow()?;
+    store.audit_dpos_owner()?;
+    store.audit_swap_owner()?;
+    store.check_joint_selection(view.selection_hash())?;
+    if store.recovered_start_inventory()? != census
+        || store.recovered_start_runtime_inventory(policy)? != runtime
+    {
+        return Err(WalletError::JournalRollback);
+    }
+    let mut digest = Sha256::new();
+    digest.update(b"CEC-RECOVERED-START-CHECKPOINT-v1\0");
+    digest.update(view.selection_hash());
+    digest.update(view.height().to_le_bytes());
+    digest.update(census);
+    digest.update(runtime);
+    Ok(digest.finalize().into())
+}
+
 impl PndrOwnerBackend {
+    /// Owning entrypoint used for every protected opening. Recovery custody
+    /// checks again while holding this exact wallet, before scheduler startup.
+    pub(crate) fn new_protected(
+        mut wallet: WalletV2,
+        view: VerifiedIncremental,
+        contact: ContactRuntime,
+        services: Arc<PndrOwnerServices>,
+        config: PndrOwnerBackendConfig,
+        custody: Option<&dyn crate::pndr_owner_runtime::ProtectedRuntimeCustody>,
+    ) -> Result<Self> {
+        if let Some(custody) = custody {
+            custody.check_effect_capable_start(&mut wallet.store, &view, contact.own_root)?;
+        }
+        Self::new(wallet, view, contact, services, config)
+    }
+
     pub(crate) fn require_authority(
         &mut self,
         gate: Arc<crate::interactive_authority::InteractiveAuthority>,
@@ -6943,12 +7007,20 @@ impl Backend for PndrOwnerBackend {
         }
         Ok(())
     }
-    #[cfg(all(feature = "wallet-accounts-candidate", feature = "pndr-local-network-candidate", target_os = "linux"))]
+    #[cfg(all(
+        feature = "wallet-accounts-candidate",
+        feature = "pndr-local-network-candidate",
+        target_os = "linux"
+    ))]
     fn shared_writer_lane_idle(&self) -> bool {
         !self.frozen() && self.pending_request.is_none() && self.request_work.is_none()
     }
 
-    #[cfg(all(feature = "wallet-accounts-candidate", feature = "pndr-local-network-candidate", target_os = "linux"))]
+    #[cfg(all(
+        feature = "wallet-accounts-candidate",
+        feature = "pndr-local-network-candidate",
+        target_os = "linux"
+    ))]
     fn shared_writer_source(&mut self) -> Result<crate::native_session::shared_writer::Source> {
         let (status, _, _) = self.wallet.runtime_status()?;
         if self.services.record_key().is_none()
@@ -6966,7 +7038,12 @@ impl Backend for PndrOwnerBackend {
         self.wallet.store.check_native_writable()?;
         self.wallet.refresh_view(&mut self.view)?;
         let owner = crate::nam_owner_from_seed(
-            self.wallet.store.seed_copy()?.as_slice().try_into().map_err(|_| WalletError::Artifact)?,
+            self.wallet
+                .store
+                .seed_copy()?
+                .as_slice()
+                .try_into()
+                .map_err(|_| WalletError::Artifact)?,
         )?;
         let head = self.wallet.store.joint_head()?;
         head.check_successor_handoff_source()

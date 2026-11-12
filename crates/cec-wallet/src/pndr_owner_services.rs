@@ -458,6 +458,7 @@ fn bootstrap_binding_matches(
 fn is_recovered_master(restored: &Path) -> bool {
     restored == Path::new(cec_core::pndr_wallet_s09_binding::RESTORED_OWNER_ROOT)
         || restored == Path::new(cec_core::pndr_wallet_s10_binding::RESTORED_OWNER_ROOT)
+        || restored == Path::new(cec_core::pndr_wallet_s05b_binding::RESTORED_OWNER_ROOT)
 }
 
 fn restored_service_inputs(restored: &Path) -> PathBuf {
@@ -527,6 +528,7 @@ fn original_discovery_endpoint(restored: &Path) -> Result<Option<PathBuf>> {
             crate::pndr_owner_restore::RecoveryProfile::WalletW04W05S01b
                 | crate::pndr_owner_restore::RecoveryProfile::WalletW04W05S09
                 | crate::pndr_owner_restore::RecoveryProfile::WalletW04W05S10
+                | crate::pndr_owner_restore::RecoveryProfile::WalletW06W10S05b
         ))
     .then(|| profile.run_root().join(profile.coordinator_role())))
 }
@@ -1968,6 +1970,7 @@ impl PndrOwnerServices {
                                     | cec_core::pndr_wallet_s08_binding::SCHEMA
                                     | cec_core::pndr_wallet_s09_binding::SCHEMA
                                     | cec_core::pndr_wallet_s10_binding::SCHEMA
+                                    | cec_core::pndr_wallet_s05b_binding::SCHEMA
                             )
                         )
                     })
@@ -2746,6 +2749,7 @@ impl PndrOwnerServices {
         let expected_plan = if s08
             || cec_core::pndr_wallet_s09_binding::is_fixture_root(Path::new(run_root))
             || cec_core::pndr_wallet_s10_binding::is_fixture_root(Path::new(run_root))
+            || cec_core::pndr_wallet_s05b_binding::is_fixture_root(Path::new(run_root))
             || cec_core::pndr_wallet_s01b_binding::is_fixture_root(Path::new(run_root))
         {
             Path::new(run_root).join("provider-setup-plan-p")
@@ -7620,12 +7624,21 @@ pub(crate) fn recovery_same_pair_restore_layout(
         return Some(owner_root.to_path_buf());
     }
     selected_recovery_layout(
-        crate::pndr_owner_restore::RecoveryProfile::WalletW04W05S10,
+        crate::pndr_owner_restore::RecoveryProfile::WalletW06W10S05b,
         original,
         endpoint,
         writer,
         owner_root,
     )
+    .or_else(|| {
+        selected_recovery_layout(
+            crate::pndr_owner_restore::RecoveryProfile::WalletW04W05S10,
+            original,
+            endpoint,
+            writer,
+            owner_root,
+        )
+    })
     .or_else(|| {
         selected_recovery_layout(
             crate::pndr_owner_restore::RecoveryProfile::WalletW04W05S09,

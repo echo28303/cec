@@ -2430,6 +2430,41 @@ impl IndexedStore {
         self.check_current()?;
         Ok(result)
     }
+    /// Complete owning census of the separate encrypted runtime-job domain.
+    /// Recovered Start permits only its exact inactive owner policy; old jobs,
+    /// orphan markers, incomplete directories and unknown record names refuse.
+    pub(crate) fn recovered_start_runtime_inventory(&mut self, policy: Hash) -> Result<Hash> {
+        let mut digest = Sha256::new();
+        digest.update(b"CEC-RECOVERED-RUNTIME-INVENTORY-v1\0");
+        if let Some((records, active)) = self.job_directories(false)? {
+            let base = records.parent().ok_or(WalletError::Artifact)?;
+            for entry in fs::read_dir(base).map_err(|_| WalletError::Io)? {
+                let entry = entry.map_err(|_| WalletError::Io)?;
+                if !matches!(entry.file_name().to_str(), Some("records" | "active")) {
+                    return Err(WalletError::RecoveryGuarded);
+                }
+            }
+            if !self.job_active_ids(&active)?.is_empty() {
+                return Err(WalletError::RecoveryGuarded);
+            }
+            let expected = hex::encode(policy);
+            let mut count = 0;
+            for entry in fs::read_dir(&records).map_err(|_| WalletError::Io)? {
+                let entry = entry.map_err(|_| WalletError::Io)?;
+                if entry.file_name().to_str() != Some(expected.as_str()) || count != 0 {
+                    return Err(WalletError::RecoveryGuarded);
+                }
+                let raw = self
+                    .runtime_job_record(policy)?
+                    .ok_or(WalletError::Artifact)?;
+                digest.update(policy);
+                digest.update(raw.as_slice());
+                count += 1;
+            }
+        }
+        self.check_current()?;
+        Ok(digest.finalize().into())
+    }
     // Only the private recovery adapter can mint this DATA overlay. Normal
     // transaction()/check_native_writable remain closed to all export readers.
     pub(crate) fn history_overlay_active(&self) -> bool {

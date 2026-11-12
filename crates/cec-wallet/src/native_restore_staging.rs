@@ -1,7 +1,11 @@
-//! Inactive v3 destination custody. No writer, financial owner or activation
-//! conversion is exposed. Register the lifecycle endpoint before any prompt.
+//! Protected v3 destination custody and explicit promotion admission. Register
+//! the lifecycle endpoint before any prompt; Catalog recovery remains separate.
 use crate::native_session::{LifecycleEvent, PersonalRecordsView};
 use crate::protected_master_recovery::inactive::{InactiveMasterRecovery, SourceBinding};
+pub use crate::protected_master_recovery::progress::{
+    RecoveryProgressGap, RestoreAccountGap, RestoreAccountRecovery, RestoreObservedCut,
+    RestoreRecoveryObservation, RestoreRecoveryStage,
+};
 use crate::protected_setup::{Credential, Protection};
 use crate::wallet_recovery_package::portable::{self, MethodMaterial, PortablePlan};
 use crate::wallet_recovery_package::{
@@ -104,6 +108,7 @@ impl RestoreExpectations {
 struct Life {
     revoked: bool,
     windows: u16,
+    catalogs: Vec<crate::native_catalog::CatalogLifecycle>,
 }
 #[derive(Clone)]
 pub struct RestoreLifecycle {
@@ -131,7 +136,13 @@ impl RestoreLifecycle {
             | LifecycleEvent::ScreenUnlock => {}
             _ => life.revoked = true,
         }
-        Ok(life.revoked)
+        let revoked = life.revoked;
+        let catalogs = life.catalogs.clone();
+        drop(life);
+        for catalog in catalogs {
+            catalog.notify(event)?;
+        }
+        Ok(revoked)
     }
     fn check(&self) -> Result<()> {
         require(!self.shared.lock().map_err(guarded)?.revoked)
@@ -167,6 +178,7 @@ pub struct RestorePreview {
 pub struct StagedRestore {
     custody: InactiveMasterRecovery,
     life: RestoreLifecycle,
+    recovery: Option<RestoreRecoveryObservation>,
 }
 impl RestoreOpening {
     pub fn begin(directory: &Path, id: Id, operation: Id) -> Result<Self> {
@@ -189,6 +201,7 @@ impl RestoreOpening {
                 shared: Arc::new(Mutex::new(Life {
                     revoked: false,
                     windows: 1,
+                    catalogs: Vec::new(),
                 })),
             },
             deadline: Instant::now() + Duration::from_secs(120),
@@ -305,6 +318,7 @@ impl RestorePreview {
         Ok(StagedRestore {
             custody,
             life: opening.life.clone(),
+            recovery: None,
         })
     }
 }
@@ -333,6 +347,7 @@ impl RestoreOpening {
         Ok(StagedRestore {
             custody,
             life: self.life.clone(),
+            recovery: None,
         })
     }
 }
@@ -359,6 +374,7 @@ pub struct RestoreRow {
     pub material: RestoreMaterial,
     pub shared_current_dependencies_established: bool,
     pub financially_usable: bool,
+    pub recovery: RestoreAccountRecovery,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct RestoreProgress {
@@ -376,11 +392,64 @@ pub struct RestoreProgress {
     pub pending_obligations_established: bool,
     pub local_acquisition: LocalAcquisitionState,
     pub retry_eligible: bool,
+    pub recovery: Option<RestoreRecoveryObservation>,
 }
 impl StagedRestore {
     pub fn lifecycle_handle(&self) -> RestoreLifecycle {
         self.life.clone()
     }
+    /// Native Catalog composition uses this only inside a separately registered
+    /// opening. Exact destination authentication does not consent to RECOVER.
+    pub(crate) fn promotion_material(
+        &self,
+        current: &Credential<'_>,
+    ) -> Result<(
+        PathBuf,
+        Id,
+        package::inactive_v3::PromotedV3Material,
+        crate::protected_master_recovery::inactive::PromotionOrigin,
+    )> {
+        self.custody.promotion(current, &|| self.life.check())
+    }
+    /// Cache only opaque evidence issued by the existing protected master owner.
+    /// Pure rendering never opens the child Vault or refreshes authority.
+    pub(crate) fn record_recovery_progress(
+        &mut self,
+        evidence: crate::protected_master_recovery::progress::RecoveryProgressEvidence,
+    ) -> Result<()> {
+        use sha2::Digest;
+        self.life.check()?;
+        let material = self.custody.material();
+        let view = evidence.into_view(
+            material.lineage()?,
+            sha2::Sha256::digest(material.raw()).into(),
+        )?;
+        self.life.publish(|| self.recovery = view)
+    }
+    pub(crate) fn captured_intended(&self) -> Result<&IntendedCapture> {
+        self.life.check()?;
+        Ok(self.custody.material().intended())
+    }
+    pub(crate) fn check_promotion_lifecycle(&self) -> Result<()> {
+        self.life.check()
+    }
+    pub(crate) fn bind_catalog_lifecycle(
+        &self,
+        catalog: &crate::native_catalog::CatalogLifecycle,
+    ) -> Result<()> {
+        let mut life = self.life.shared.lock().map_err(guarded)?;
+        require(!life.revoked)?;
+        catalog.check_pending()?;
+        // Retain every route: a second opening cannot sever an earlier one's
+        // lock route, including after an unavailable provider or lost response.
+        require(life.catalogs.len() < 64)?;
+        life.catalogs.push(catalog.clone());
+        Ok(())
+    }
+    pub(crate) fn publish_promotion<T>(&self, work: impl FnOnce() -> T) -> Result<T> {
+        self.life.publish(work)
+    }
+
     /// Pure projection of already authenticated local results: no acquisition,
     /// KDF, provider calls, writes or new trust is performed here.
     pub fn progress(&self) -> Result<RestoreProgress> {
@@ -400,6 +469,13 @@ impl StagedRestore {
                 },
                 shared_current_dependencies_established: false,
                 financially_usable: false,
+                recovery: RestoreAccountRecovery {
+                    row: rows.len() as u32,
+                    stage: RestoreRecoveryStage::NotPrepared,
+                    gap: None,
+                    last_verified_height: None,
+                    retained_writer_generation: None,
+                },
             });
         }
         for imported in snapshot.imports() {
@@ -420,7 +496,38 @@ impl StagedRestore {
                 },
                 shared_current_dependencies_established: false,
                 financially_usable: false,
+                recovery: RestoreAccountRecovery {
+                    row: rows.len() as u32,
+                    stage: RestoreRecoveryStage::NotPrepared,
+                    gap: None,
+                    last_verified_height: None,
+                    retained_writer_generation: None,
+                },
             });
+        }
+        let current_catalog = self
+            .recovery
+            .as_ref()
+            .is_some_and(|r| r.current_catalog_established);
+        for row in &mut rows {
+            row.recovery.gap = match (row.origin, row.material) {
+                (RestoreOrigin::Derived, RestoreMaterial::Missing) => {
+                    Some(RestoreAccountGap::MissingFactor)
+                }
+                (RestoreOrigin::ImportedSpending | RestoreOrigin::ImportedViewing, _) => {
+                    Some(RestoreAccountGap::UnsupportedOrigin)
+                }
+                _ => None,
+            };
+            if let Some(observed) = self
+                .recovery
+                .as_ref()
+                .and_then(|r| r.accounts.iter().find(|a| a.row == row.row))
+            {
+                row.recovery = observed.clone();
+            }
+            row.shared_current_dependencies_established = current_catalog
+                && row.recovery.gap != Some(RestoreAccountGap::CurrentCatalogMismatch);
         }
         let personal = material.personal()?.summary();
         let facts = self.custody.facts()?;
@@ -438,8 +545,8 @@ impl StagedRestore {
                 ExposureState::Unassessed
             },
             activation_pending: true,
-            current_catalog_established: false,
-            later_inventory_known: false,
+            current_catalog_established: current_catalog,
+            later_inventory_known: current_catalog,
             pending_obligations_established: false,
             local_acquisition: match facts.acquisition {
                 0 => LocalAcquisitionState::NotAttempted,
@@ -448,6 +555,7 @@ impl StagedRestore {
                 _ => LocalAcquisitionState::Refused,
             },
             retry_eligible: facts.acquisition == 2 && !facts.paused,
+            recovery: self.recovery.clone(),
         })
     }
     /// Deliberate native personal view through the shared S02 field allowlist.
@@ -464,6 +572,14 @@ impl StagedRestore {
         paused: bool,
     ) -> Result<()> {
         self.life.check()?;
+        if paused {
+            // Stop new job effects before the local mutation can become
+            // uncertain. Retained original decisions remain in owning records.
+            let catalogs = self.life.shared.lock().map_err(guarded)?.catalogs.clone();
+            for catalog in catalogs {
+                catalog.notify(LifecycleEvent::ManualLock)?;
+            }
+        }
         let exposed = self.custody.facts()?.exposure_declared;
         self.custody
             .set_policy(operation, current, paused, exposed, &|| self.life.check())?;
@@ -484,8 +600,18 @@ impl StagedRestore {
 }
 impl Drop for StagedRestore {
     fn drop(&mut self) {
-        if let Ok(mut life) = self.life.shared.lock() {
-            life.revoked = true;
+        let catalogs = self
+            .life
+            .shared
+            .lock()
+            .ok()
+            .map(|mut life| {
+                life.revoked = true;
+                life.catalogs.clone()
+            })
+            .unwrap_or_default();
+        for catalog in catalogs {
+            let _ = catalog.notify(LifecycleEvent::ManualLock);
         }
     }
 }
@@ -704,4 +830,19 @@ pub(crate) fn exercise_durable_lock(
     assert!(recovered.progress().unwrap().activation_pending);
     assert!(recovered.progress().unwrap().captured_metadata_readable);
     assert!(std::fs::read(current).unwrap() == original);
+    // Both an unavailable original opening and its bounded continuation remain
+    // connected to the restore lifecycle. Lock denies late capability output.
+    let first = crate::native_catalog::NativeCatalog::begin_opening();
+    let second = crate::native_catalog::NativeCatalog::begin_opening();
+    recovered
+        .bind_catalog_lifecycle(&first.lifecycle_handle())
+        .unwrap();
+    recovered
+        .bind_catalog_lifecycle(&second.lifecycle_handle())
+        .unwrap();
+    let life = recovered.lifecycle_handle();
+    life.notify(LifecycleEvent::ManualLock).unwrap();
+    assert!(first.check_pending().is_err());
+    assert!(second.check_pending().is_err());
+    assert!(recovered.publish_promotion(|| ()).is_err());
 }

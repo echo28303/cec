@@ -21,7 +21,12 @@ use sha2::{Digest, Sha256};
 use std::{path::Path, sync::Arc, time::Instant};
 
 pub(crate) struct StartAdmission {
-    _private: (),
+    checkpoint: Id,
+}
+impl StartAdmission {
+    pub(crate) fn checkpoint(&self) -> Id {
+        self.checkpoint
+    }
 }
 pub(crate) struct RecoveredStart {
     session: Session,
@@ -30,6 +35,7 @@ pub(crate) struct RecoveredStart {
     paused: bool,
     generation: u64,
     pause_first: bool,
+    checkpoint: Id,
 }
 impl RecoveredStart {
     pub(crate) fn paused(&self) -> bool {
@@ -115,6 +121,10 @@ impl NativeOwnerRestore {
             || request.kit.trust != summary.trust
             || !matches!(request.kit.factor, RecoveryFactor::SoftwareRecoveryKitV1)
             || ![
+                (
+                    cec_core::pndr_wallet_s05b_binding::RESTORED_OWNER_ROOT,
+                    cec_core::pndr_wallet_s05b_binding::RUN_ROOT,
+                ),
                 (
                     cec_core::pndr_wallet_s09_binding::RESTORED_OWNER_ROOT,
                     cec_core::pndr_wallet_s09_binding::RUN_ROOT,
@@ -410,6 +420,11 @@ impl NativeRecoveredWallet {
         }
         let selected = self.selected(session)?;
         let mut current = selected.open_current(config, genesis.clone(), deadline)?;
+        let checkpoint = crate::pndr_owner_backend::recovered_start_checkpoint(
+            &mut current.wallet.store,
+            &current.view,
+            selected.contact_root(),
+        )?;
         let (paused, generation) = crate::pndr_owner_backend::read_owner_policy(
             &mut current.wallet.store,
             genesis.ledger().context().network,
@@ -419,6 +434,7 @@ impl NativeRecoveredWallet {
         let mut h = Sha256::new();
         h.update(b"CEC-S09-RECOVERED-START-v1\0");
         h.update(selected.binding());
+        h.update(checkpoint);
         h.update(generation.to_le_bytes());
         h.update([u8::from(paused), u8::from(pause_first)]);
         let binding: Id = h.finalize().into();
@@ -434,6 +450,7 @@ impl NativeRecoveredWallet {
                 paused,
                 generation,
                 pause_first,
+                checkpoint,
             })
             .map_err(refused)
     }
@@ -511,6 +528,14 @@ impl NativeRecoveredWallet {
         {
             return Err(WalletError::JournalRollback);
         }
+        if crate::pndr_owner_backend::recovered_start_checkpoint(
+            &mut current.wallet.store,
+            &current.view,
+            contact,
+        )? != action.checkpoint
+        {
+            return Err(WalletError::JournalRollback);
+        }
         self.authority
             .consume_local(authorization, LocalAction::RecoveryStart, &action.binding)
             .inspect_err(|_| {
@@ -527,9 +552,18 @@ impl NativeRecoveredWallet {
                 true,
             )?;
         }
+        let checkpoint = if action.pause_first {
+            crate::pndr_owner_backend::recovered_start_checkpoint(
+                &mut current.wallet.store,
+                &current.view,
+                contact,
+            )?
+        } else {
+            action.checkpoint
+        };
         drop(current);
         let selected = self.owner.as_mut().ok_or(WalletError::RecoveryGuarded)?;
-        selected.admit_recovered_start(StartAdmission { _private: () });
+        selected.admit_recovered_start(StartAdmission { checkpoint });
         let handle =
             OwnerRuntimeHandle::start_protected(config, selected, deadline, self.authority.clone());
         // Permission is consumed for this single opening, never retained on the
@@ -547,6 +581,35 @@ impl NativeRecoveredWallet {
         self.runtime = Some(handle);
         Ok(())
     }
+    /// Exercise the actual owning entrypoint with a forged native-admission
+    /// checkpoint. Test-only: this must still fail before any actor is constructed.
+    #[cfg(test)]
+    pub(crate) fn test_backend_start_refused(
+        &mut self,
+        session: &Session,
+        config: OwnerRuntimeConfig,
+        deadline: Instant,
+    ) -> Result<()> {
+        self.selected(session)?;
+        if self.runtime.is_some() {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        let selected = self.owner.as_mut().ok_or(WalletError::RecoveryGuarded)?;
+        selected.admit_recovered_start(StartAdmission {
+            checkpoint: [0; 32],
+        });
+        let attempted =
+            OwnerRuntimeHandle::start_protected(config, selected, deadline, self.authority.clone());
+        selected.revoke_recovered_start();
+        match attempted {
+            Err(_) => Ok(()),
+            Ok(handle) => {
+                let _ = handle.stop();
+                Err(WalletError::Artifact)
+            }
+        }
+    }
+
     /// Ordinary exact commands use the same native classification and one-use
     /// grants as an original protected owner. Recovery Start stays separate.
     pub(crate) fn preview_command(

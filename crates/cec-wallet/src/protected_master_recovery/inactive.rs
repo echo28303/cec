@@ -14,6 +14,35 @@ pub(crate) struct SourceBinding {
     pub(crate) ciphertext_digest: Id,
     pub(crate) ciphertext_len: u64,
 }
+/// Authenticated association to the immutable S05A original. This is a local
+/// promotion binding, not a second Catalog or financial operation journal.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PromotionOrigin {
+    directory: PathBuf,
+    id: Id,
+    operation: Id,
+    intent: Id,
+    source: SourceBinding,
+    pub(super) body: Id,
+    trust: Id,
+    pub(super) personal: Id,
+}
+impl PromotionOrigin {
+    pub(super) fn validate(&self, destination: &Path, id: Id) -> Result<()> {
+        let (intent, digest) = read_intent(&self.directory, self.id)?;
+        require(
+            self.id == id
+                && destination == self.directory.join("recovered-master")
+                && self.intent == digest
+                && self.operation == intent.operation
+                && self.source == intent.source
+                && self.body == intent.body_digest
+                && self.trust == intent.trust_digest
+                && self.personal != [0; 32],
+        )
+    }
+}
 #[derive(PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Intent {
@@ -104,6 +133,60 @@ fn read_intent(directory: &Path, id: Id) -> Result<(Intent, Id)> {
 fn records(directory: &Path, id: Id, data: &InactivePayload) -> Result<SelectedRecordKey> {
     SelectedRecordKey::from_persisted(data.record_key, id, data.lineage, data.intent, directory)
         .map_err(refused)
+}
+/// Cold promoted-master opening authenticates the still-owning parent policy.
+/// A live-parent caller uses its existing authenticated configuration pin instead
+/// of recursively acquiring that parent's Vault lease.
+pub(super) fn authenticate_promoted_parent(
+    origin: &PromotionOrigin,
+    current: &Credential<'_>,
+    root: &Id,
+    key: &Id,
+    lineage: Id,
+) -> Result<Arc<dyn Fn() -> bool + Send + Sync>> {
+    origin.validate(&origin.directory.join("recovered-master"), origin.id)?;
+    let vault = vault::Vault::open(
+        &origin.directory.join(VAULT_DIRECTORY),
+        origin.id,
+        unlock(current),
+    )
+    .map_err(vault_error)?;
+    require(vault.is_protected().map_err(vault_error)?)?;
+    let data: InactivePayload = serde_json::from_slice(vault.payload()).map_err(refused)?;
+    require(
+        data.schema == 1
+            && data.intent == origin.intent
+            && !data.paused
+            && data.acquisition <= 3
+            && data.record_key != [0; 32]
+            && &data.root == root
+            && &data.key == key
+            && data.lineage == lineage,
+    )?;
+    let saved = files::read(
+        &origin.directory.join(BODY),
+        MAX_BODY + crate::protected_records::OVERHEAD,
+    )?;
+    let raw = records(&origin.directory, origin.id, &data)?
+        .open(
+            &origin.directory.join(BODY),
+            RecordPurpose::RecoveryArtifact,
+            &saved,
+            MAX_BODY,
+        )
+        .map_err(refused)?;
+    let captured: Captured = serde_json::from_slice(&raw).map_err(refused)?;
+    require(
+        hash(&captured.raw) == origin.body
+            && hash(&serde_json::to_vec(&captured.intended).map_err(refused)?) == origin.trust,
+    )?;
+    let decoded = recovery::wire::decode_current(&captured.raw)?;
+    require(
+        *decoded.derived.root == *root
+            && *decoded.derived.key == *key
+            && decoded.personal.commitment() == origin.personal,
+    )?;
+    vault.configuration_check().map_err(vault_error)
 }
 impl InactiveMasterRecovery {
     pub(crate) fn stage(
@@ -348,6 +431,65 @@ impl InactiveMasterRecovery {
                 && data.lineage == self.material.lineage()?,
         )?;
         Ok(data)
+    }
+    /// Fresh destination authentication followed by exact original association.
+    /// It never reads the source package or reconstructs source custody.
+    pub(crate) fn promotion(
+        &self,
+        current: &Credential<'_>,
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<(
+        PathBuf,
+        Id,
+        recovery::inactive_v3::PromotedV3Material,
+        PromotionOrigin,
+    )> {
+        check()?;
+        self.vault
+            .authenticate_current(unlock(current))
+            .map_err(vault_error)?;
+        let data = self.load()?;
+        require(!data.paused)?;
+        let (intent, digest) = read_intent(&self.directory, self.id)?;
+        let saved = files::read(
+            &self.directory.join(BODY),
+            MAX_BODY + crate::protected_records::OVERHEAD,
+        )?;
+        let plaintext = records(&self.directory, self.id, &data)?
+            .open(
+                &self.directory.join(BODY),
+                RecordPurpose::RecoveryArtifact,
+                &saved,
+                MAX_BODY,
+            )
+            .map_err(refused)?;
+        let captured: Captured = serde_json::from_slice(&plaintext).map_err(refused)?;
+        require(
+            captured.raw == self.material.raw()
+                && hash(&serde_json::to_vec(&captured.intended).map_err(refused)?)
+                    == intent.trust_digest,
+        )?;
+        require(
+            intent.body_digest == hash(self.material.raw())
+                && intent.trust_digest == hash(&trust_bytes(self.material.intended())?),
+        )?;
+        let origin = PromotionOrigin {
+            directory: self.directory.clone(),
+            id: self.id,
+            operation: intent.operation,
+            intent: digest,
+            source: intent.source,
+            body: intent.body_digest,
+            trust: intent.trust_digest,
+            personal: self.material.personal()?.commitment(),
+        };
+        let destination = self.directory.join("recovered-master");
+        origin.validate(&destination, self.id)?;
+        let material = self
+            .material
+            .promotion_material(self.vault.configuration_check().map_err(vault_error)?)?;
+        check()?;
+        Ok((destination, self.id, material, origin))
     }
     pub(crate) fn generation(&self) -> u64 {
         self.vault.generation()
@@ -621,6 +763,68 @@ pub(crate) fn exercise_original_candidate(
         std::fs::read(destination.join(BODY)).unwrap(),
         original_body
     );
+    // S05B authenticates custody afresh and preserves the entire approved v3
+    // body. Preparing promotion material grants no Catalog or remote effect.
+    let child = destination.join("recovered-master");
+    assert!(
+        resumed
+            .promotion(
+                &Credential::Password {
+                    slot: [81; 16],
+                    password: b"wrong",
+                },
+                &|| Ok(())
+            )
+            .is_err()
+    );
+    assert!(
+        resumed
+            .promotion(&credential(), &|| Err(WalletError::RecoveryGuarded))
+            .is_err()
+    );
+    let (promoted_path, promoted_id, promoted, origin) =
+        resumed.promotion(&credential(), &|| Ok(())).unwrap();
+    assert_eq!(promoted_path, child);
+    assert_eq!(promoted_id, [82; 32]);
+    assert!(!child.exists());
+    origin.validate(&child, promoted_id).unwrap();
+    assert!(
+        origin
+            .validate(&destination.join("other-master"), promoted_id)
+            .is_err()
+    );
+    let mut wrong_original = origin.clone();
+    wrong_original.operation[0] ^= 1;
+    assert!(wrong_original.validate(&child, promoted_id).is_err());
+    promoted
+        .master()
+        .with_original(|root, key, raw| {
+            assert_eq!(root, resumed.material().root());
+            assert_eq!(key, resumed.material().key());
+            assert_eq!(raw, resumed.material().raw());
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(
+        promoted
+            .master()
+            .package()
+            .verified_personal_snapshot()
+            .unwrap(),
+        resumed.material().personal().unwrap()
+    );
+    assert_eq!(
+        std::fs::read(destination.join(VAULT_DIRECTORY).join("CURRENT")).unwrap(),
+        original
+    );
+    assert_eq!(
+        std::fs::read(destination.join(BODY)).unwrap(),
+        original_body
+    );
+    let parent_pin = promoted.parent_configuration();
+    assert!(parent_pin());
+    // A selected parent policy mutation or its unresolved candidate invalidates
+    // every previously issued promoted capability, without replacing originals.
     let generation = resumed.generation();
     vault::fail_next_selection();
     assert!(
@@ -628,6 +832,7 @@ pub(crate) fn exercise_original_candidate(
             .set_policy([85; 32], credential(), true, true, &|| Ok(()))
             .is_err()
     );
+    assert!(!parent_pin());
     drop(resumed);
     assert!(
         InactiveMasterRecovery::open(
@@ -681,12 +886,23 @@ pub(crate) fn exercise_original_candidate(
     .unwrap();
     let facts = reopened.facts().unwrap();
     assert!(facts.paused && facts.exposure_declared);
+    assert!(reopened.promotion(&credential(), &|| Ok(())).is_err());
     assert_eq!(
         reopened.material().lineage().unwrap(),
         material().lineage().unwrap()
     );
     assert!(reopened.material().snapshot().accounts() == material().snapshot().accounts());
     drop(reopened);
+    assert!(
+        authenticate_promoted_parent(
+            &origin,
+            &credential(),
+            material().root(),
+            material().key(),
+            material().lineage().unwrap()
+        )
+        .is_err()
+    );
     let protected = std::fs::read(destination.join(BODY)).unwrap();
     std::fs::rename(
         destination.join(BODY),

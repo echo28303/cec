@@ -46,23 +46,27 @@ impl Transport for UnixTransport {
         if !path.is_absolute() {
             return Err(WalletError::Permissions);
         }
-        let mut socket = UnixStream::connect(path).map_err(refused)?;
+        let mut socket = UnixStream::connect(path).map_err(|_| WalletError::Io)?;
         socket
             .set_read_timeout(Some(Duration::from_secs(15)))
-            .map_err(refused)?;
+            .map_err(|_| WalletError::Io)?;
         socket
             .set_write_timeout(Some(Duration::from_secs(15)))
-            .map_err(refused)?;
-        socket.write_all(frame).map_err(refused)?;
+            .map_err(|_| WalletError::Io)?;
+        socket.write_all(frame).map_err(|_| WalletError::Io)?;
         let mut length = [0; 4];
-        socket.read_exact(&mut length).map_err(refused)?;
+        socket
+            .read_exact(&mut length)
+            .map_err(|_| WalletError::Io)?;
         let n = u32::from_be_bytes(length) as usize;
         if n > a::MAX_FRAME {
             return Err(WalletError::Limit);
         }
         let mut raw = vec![0; n + 4];
         raw[..4].copy_from_slice(&length);
-        socket.read_exact(&mut raw[4..]).map_err(refused)?;
+        socket
+            .read_exact(&mut raw[4..])
+            .map_err(|_| WalletError::Io)?;
         Ok(raw)
     }
 }

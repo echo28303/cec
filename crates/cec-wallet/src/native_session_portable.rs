@@ -611,7 +611,7 @@ impl NativeWallet {
         // Authenticate only to obtain the existing selected record capability;
         // source capture is rechecked under its full guard before admission.
         let source_records = match helpers {
-            Some(_) => custody.portable_import_record_key()?,
+            Some(_) => custody.composed_source_records(borrow_credential(&current), request)?,
             None => custody.portable_source_records(
                 borrow_credential(&current),
                 request.ok_or(WalletError::RecoveryGuarded)?,

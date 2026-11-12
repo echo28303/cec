@@ -895,3 +895,91 @@ fn destination_only_cold_child() {
     fs::write(&body, &old).unwrap();
     assert!(files(Path::new("/destination")) == before);
 }
+
+// Ordinary-library consumer coverage for the supported S05B host path. These
+// bodies are type-checked against the linked library, without source inclusion
+// or cfg(test) access to its private adapters. The test below takes function
+// items only: it performs no recovery, network, signing or financial work.
+fn public_s05b_catalog_promotion(
+    staged: &cec_wallet::native_restore_staging::StagedRestore,
+    companion: &Path,
+    identity: &age::x25519::Identity,
+    endpoints: [PathBuf; 2],
+) -> cec_wallet::Result<(
+    cec_wallet::native_catalog::NativeCatalog,
+    cec_wallet::native_session::Session,
+)> {
+    let opening: cec_wallet::native_catalog::CatalogOpening =
+        cec_wallet::native_catalog::NativeCatalog::begin_opening();
+    let (mut catalog, session) = opening.begin_staged_recovery(
+        staged,
+        companion,
+        identity,
+        endpoints,
+        destination_credential(),
+    )?;
+    let action = catalog.preview_recovery(&session)?;
+    catalog.recover(&session, action, destination_credential(), false)?;
+    Ok((catalog, session))
+}
+
+fn public_s05b_catalog_cold_open(
+    staged: &cec_wallet::native_restore_staging::StagedRestore,
+    endpoints: [PathBuf; 2],
+) -> cec_wallet::Result<cec_core::pndr_catalog_authority::Current> {
+    let (catalog, session) = cec_wallet::native_catalog::NativeCatalog::begin_opening()
+        .open_staged_catalog(staged, destination_credential(), endpoints)?;
+    catalog.current_snapshot(&session)
+}
+
+fn public_s05b_owner_restore_preview(
+    staged: &cec_wallet::native_restore_staging::StagedRestore,
+    path: cec_wallet_keys::DerivationPath,
+    checker: &cec_wallet::wallet_recovery_package::OfflineChecker,
+    helpers: &cec_disclosure::account_view::PinnedHelpers,
+    current: cec_core::pndr_catalog_authority::Current,
+    endpoints: [PathBuf; 2],
+    operation: [u8; 32],
+    request: cec_wallet::pndr_owner_restore::OwnerRestoreRequest,
+) -> cec_wallet::Result<cec_wallet::native_catalog::MasterOwnerRestore> {
+    cec_wallet::native_catalog::NativeCatalog::begin_opening().preview_staged_owner_restore(
+        staged,
+        destination_credential(),
+        path,
+        checker,
+        helpers,
+        current,
+        endpoints,
+        operation,
+        request,
+    )
+}
+
+fn public_s05b_recovered_owner_start(
+    mut action: cec_wallet::native_catalog::MasterOwnerRestore,
+    config: cec_wallet::pndr_owner_runtime::OwnerRuntimeConfig,
+    genesis: std::sync::Arc<cec_abci::genesis::ApplicationGenesis>,
+    deadline: std::time::Instant,
+) -> cec_wallet::Result<cec_wallet::native_catalog::RecoveredMasterWallet> {
+    let owner: cec_wallet::native_catalog::RecoveredMasterOwner =
+        action.restore(destination_credential())?;
+    let _report = owner.recovery_report()?;
+    let config = owner.configure_runtime(config)?;
+    let mut wallet = owner.open(destination_credential())?;
+    let config = wallet.configure_runtime(config)?;
+    let start: cec_wallet::native_catalog::MasterStart =
+        wallet.recovered_start_preview(&config, genesis.clone(), false, deadline)?;
+    let _policy: cec_wallet::native_session::RecoveredPolicy =
+        wallet.recovered_start_policy(&start)?;
+    let authorization = wallet.approve_recovered_start(destination_credential(), &start)?;
+    wallet.start_recovered(start, &authorization, config, genesis, deadline)?;
+    Ok(wallet)
+}
+
+#[test]
+fn ordinary_library_exposes_supported_s05b_host_path() {
+    let _promotion = public_s05b_catalog_promotion;
+    let _cold_open = public_s05b_catalog_cold_open;
+    let _owner_preview = public_s05b_owner_restore_preview;
+    let _recovered_start = public_s05b_recovered_owner_start;
+}

@@ -289,6 +289,7 @@ impl PinnedArchiveWorker {
         if ![
             cec_core::pndr_wallet_s09_binding::RESTORED_OWNER_ROOT,
             cec_core::pndr_wallet_s10_binding::RESTORED_OWNER_ROOT,
+            cec_core::pndr_wallet_s05b_binding::RESTORED_OWNER_ROOT,
         ]
         .into_iter()
         .any(|root| destination == Path::new(root))
@@ -542,7 +543,8 @@ impl PinnedArchiveWorker {
                     // selected-custody branch above, never the file route.
                     crate::pndr_owner_restore::RecoveryProfile::WalletW04W05S01b
                     | crate::pndr_owner_restore::RecoveryProfile::WalletW04W05S09
-                    | crate::pndr_owner_restore::RecoveryProfile::WalletW04W05S10 => false,
+                    | crate::pndr_owner_restore::RecoveryProfile::WalletW04W05S10
+                    | crate::pndr_owner_restore::RecoveryProfile::WalletW06W10S05b => false,
                     crate::pndr_owner_restore::RecoveryProfile::ReserveP10 => {
                         crate::pndr_owner_restore::p10_imported_guarded_resume(recovery)?
                     }

@@ -109,6 +109,43 @@ Updating this repository does not update ChatGPT project settings.
 
 ## Protected owner fixture (W04/W05 S01B)
 
+### W06–W10 S05B selection
+
+The separate `scripts/wallet-w06-w10-s05b.py` selects only the fresh
+`cec_subagents/w06-w10/cec/.local/w5b1` Linux/password/Derived recovery fixture.
+It authenticates `DposS06Local` 12000-ms blocks and five-block epochs with a
+genuine minimal signed funded history. The historical S09 controller and retained
+roots remain unchanged. The new selector requires its exact 17 immutable roles,
+current root/private/mailbox locks and actual transitive consumed-source closure,
+including source-included coordinator/archive checks. Use the canonical compatible
+targets and installed Clang paths with one 16-job build owner.
+
+Before services, retain the finite parent budget, cleanup reserve, role/proof/
+source pins, exact receiving configurations and stage forecast in private metadata.
+The normal route stages a saved current v3 body, admits current Catalog recovery,
+restores one covered original Derived account, checks owning inventory and fresh
+policy Start, obtains a nonzero quote and closes healthily. A controlled durable
+Catalog reply loss reconciles its original request. Fresh source-denied cold open
+uses destination custody/credential and current services without package credentials;
+the original FENCE remains unchanged. No monetary settlement or continuation is
+selected. A final held pre-dispatch original reservation checks actual native and
+backend startup refusal without proving or sending it; retain that guarded state.
+
+Per-stage elapsed lines are cumulative campaign times; use differences for stage
+durations. They do not measure proof generation. Corrected work retains its original
+clock, identities, service horizons and attempt limits; expiry grants no new run.
+Missing terminal actor output is UNKNOWN. Results and any blocked tail belong in
+the single retained S05B report, not an inferred extension of S09 qualification.
+
+The retained campaign's `--resume-capture` supplement is restricted to its exact
+stopped pre-export source checkpoint. It reuses original custody, factors, Catalog,
+service plans, signed history, 16 noncaller pins and deadline, appends diagnostics,
+and requires the priced remaining tail before restarting original services. Its
+correction removes a Derived-only capture's accidental import-custody dependency:
+capture and plan resume select the existing original owner key when import custody
+is absent, preserving the existing import key whenever that custody exists.
+It cannot recreate funding, reenroll, reset a destination or repeat a consumed run.
+
 S11 independent integration uses an external normal-library construction example
 and focused nonphysical checks; see [GUI-HANDOFF](wallet-keys/GUI-HANDOFF.md).
 It starts no services/chain and does not run the S10 journey, receipt audit or

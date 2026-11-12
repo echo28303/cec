@@ -55,7 +55,7 @@ pub use recovery_set::{HardwareRecoveryDestination, HardwareRecoverySetAction};
 mod owner;
 pub use owner::{
     MasterOwnerRestore, MasterOwnerSelection, MasterStart, RecoveredMasterOwner,
-    RecoveredMasterWallet,
+    RecoveredMasterWallet, RecoveryReadiness,
 };
 // JSON encodes a ciphertext byte in at most four bytes (three digits and a
 // delimiter). Bound one original enrollment payload plus one pending payload.
@@ -543,6 +543,77 @@ impl NativeCatalog {
             return Err(WalletError::RecoveryGuarded);
         }
         Ok((native, session))
+    }
+    /// Explicit v3 continuation from independently authenticated S05A custody.
+    /// The captured snapshot grants no allocator authority; challenged provider
+    /// agreement and a separately admitted RECOVER remain mandatory.
+    pub(crate) fn stage_v3_recovery(
+        staged: &crate::native_restore_staging::StagedRestore,
+        companion: &Path,
+        identity: &age::x25519::Identity,
+        endpoints: [PathBuf; 2],
+        current: Credential<'_>,
+        resume: bool,
+    ) -> Result<(Self, Session)> {
+        let (directory, id, material, origin) = staged.promotion_material(&current)?;
+        let mut continuity = crate::protected_master_recovery::open_companion(
+            companion,
+            identity,
+            material.master(),
+        )?;
+        let enrollment = Enrollment::authenticate(&continuity.enrollment).map_err(refused)?;
+        let recovery = SigningKey::from_bytes(
+            continuity
+                .recovery_secret
+                .as_ref()
+                .ok_or(WalletError::RecoveryGuarded)?,
+        );
+        let client = CatalogClient {
+            transport: UnixTransport {
+                endpoints: endpoints.clone(),
+            },
+        };
+        let observed = client.current(
+            &enrollment,
+            &recovery,
+            floor_decode(&continuity.selected)?.map(|(index, head)| a::Floor { index, head }),
+        )?;
+        staged.check_promotion_lifecycle()?;
+        let source = if resume {
+            ProtectedMasterRecovery::resume_v3_stage_saved(
+                &directory,
+                id,
+                &material,
+                &origin,
+                &continuity,
+                &observed,
+                current,
+            )?
+        } else {
+            // Destination wrapping authenticates the same selected local method.
+            // Fresh writer/request are retained by the owning Vault before effects.
+            let method = match &current {
+                Credential::Password { slot, password } => Protection::Password {
+                    slot: *slot,
+                    password,
+                },
+                _ => return Err(WalletError::RecoveryGuarded),
+            };
+            continuity.device_secret = random()?;
+            continuity.pending = None;
+            ProtectedMasterRecovery::stage_v3_adoption(
+                &directory,
+                id,
+                &material,
+                origin,
+                continuity,
+                &observed,
+                random()?,
+                method,
+            )?
+        };
+        let result = Self::open_recovered_custody(source, &directory, endpoints)?;
+        staged.publish_promotion(|| result)
     }
     pub fn preview_recovery(&self, session: &Session) -> Result<CatalogRecoveryAction> {
         self.gate.check_session(session).map_err(refused)?;
@@ -1189,6 +1260,56 @@ impl NativeCatalog {
         self.journal.pending = None;
         self.persist()
     }
+    /// Explicit current acquisition and protected progress retention. Returns a
+    /// new session because the same owning Vault generation has changed. A
+    /// failed provider read preserves earlier authenticated rows with a gap.
+    pub fn refresh_staged_progress(
+        &mut self,
+        staged: &mut crate::native_restore_staging::StagedRestore,
+        session: &Session,
+        mutation: Id,
+        current: Credential<'_>,
+    ) -> Result<Session> {
+        self.gate.check_session(session).map_err(refused)?;
+        self.custody.authenticate(&current)?;
+        staged.check_promotion_lifecycle()?;
+        let intended = staged.captured_intended()?.clone();
+        let observed = self.current();
+        let Custody::Recovered(master) = &mut self.custody else {
+            return Err(WalletError::RecoveryGuarded);
+        };
+        let evidence = match observed {
+            Ok(observed) => {
+                master.refresh_recovery_progress(mutation, current, &observed, &intended)?
+            }
+            Err(error) => master.record_recovery_failure(
+                mutation,
+                current,
+                if matches!(error, WalletError::Io) {
+                    crate::native_restore_staging::RecoveryProgressGap::Unavailable
+                } else {
+                    crate::native_restore_staging::RecoveryProgressGap::Refused
+                },
+            )?,
+        };
+        staged.record_recovery_progress(evidence)?;
+        self.reopen_session()
+    }
+    /// Load only previously authenticated progress from the existing protected
+    /// child. Display stays pure; this explicit read grants no fresh authority.
+    pub fn read_staged_progress(
+        &self,
+        staged: &mut crate::native_restore_staging::StagedRestore,
+        session: &Session,
+    ) -> Result<()> {
+        self.gate.check_session(session).map_err(refused)?;
+        let Custody::Recovered(master) = &self.custody else {
+            return Err(WalletError::RecoveryGuarded);
+        };
+        staged.record_recovery_progress(master.retained_recovery_progress()?)?;
+        self.gate.check_session(session).map_err(refused)
+    }
+
     pub fn current_snapshot(&self, session: &Session) -> Result<Current> {
         self.gate.check_session(session).map_err(refused)?;
         self.publish(session, self.current()?)

@@ -82,8 +82,9 @@ destination installation completes only its original authenticated selection.
 
 S02 adds mandatory personal records to current FullWallet v3. Its inactive
 saved-file validator and metadata-only same-wallet application support that
-snapshot; the original-master/complete-set financial adoption adapter explicitly
-refuses metadata-bearing input pending its separate composition. The historical
+snapshot; the legacy original-master/complete-set financial adoption adapter
+refuses metadata-bearing input. The explicit S05B staged-password composition
+preserves that snapshot through supported Derived recovery. The historical
 S09/S10 results below retain their pinned formats and scope. No metadata is
 silently dropped or converted, and opening grants no Catalog or financial writer.
 
@@ -93,7 +94,7 @@ It reuses original-master Vault custody without a Current decision, because that
 new type exposes no writer/allocator or financial conversion. The captured
 snapshot stays read-only, and every row remains activation pending. The existing
 writer-capable Current/companion/adoption guards are unchanged. S05B retains the
-current-continuity and genuine financial restoration acceptance; S06 retains
+current-continuity and genuine financial restoration boundary below; S06 retains
 continuation review. No historical evidence is reinterpreted.
 
 An S09 recovery set comprises an actual saved protected FullWallet package,
@@ -127,7 +128,7 @@ financial recovery; Catalog recovery approval does not authorize that FENCE.
 `recovered_start_preview` and `start_recovered` require the actual local policy
 generation and explicit `pause_first` choice on first use and reopening. A
 package does not restore Pause or start background authority.
-The recovered runtime verifies the exact admitted S09 or S10 authorization purpose and retained
+The recovered runtime verifies the exact admitted S09, S10 or S05B authorization purpose and retained
 FENCE successor epoch. Recovery keeps its authenticated public history cache in
 the same private destination boundary before ordinary startup.
 
@@ -137,6 +138,27 @@ are separate results. A quote is not evidence of a new settlement. Native
 verification results belong in the historical S09/S10 support reports. S11 adds
 caller composition; platform portability remains deferred and public activation
 remains unauthorized.
+
+### S05B currentness and original recovery
+
+The staged v3 route uses the existing independently encrypted companion and
+challenged complete provider prefix/floor selection. Its protected child carries
+the original parent intent, root/key/body and personal commitment. Parent CURRENT
+and pause checks accompany child configuration checks, including direct cold
+openings. A new local writable root is never constructed.
+
+`CatalogOpening::open_staged_catalog` reuses a live authenticated parent without
+recursively opening its held Vault lock. `preview_staged_owner_restore` accepts
+explicit provider transports, reacquires their enrolled current decision at both
+preview and exact Restore admission, and refuses a changed predecessor. Catalog
+RECOVER, account Restore/FENCE and policy Start retain separate admissions.
+
+`NativeCatalog::{read_staged_progress,refresh_staged_progress}` distinguish retained
+observations from explicit current acquisition. Refresh returns a new session
+after its protected progress mutation. Transport unavailability preserves the
+last authenticated cut and owner selection with a shared gap. Missing account
+factors remain independent gaps. Progress mutation resumes only its original
+candidate through `CatalogOpening::resume_staged_progress`.
 
 ## S10 complete Linux hardware recovery set
 

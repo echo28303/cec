@@ -408,7 +408,7 @@ fn equal_inspection(a: &Inspection, b: &Inspection) -> bool {
         && a.generation == b.generation
         && a.row_count == b.row_count
 }
-fn audit_joint_runtime(store: &mut WalletStore) -> Result<()> {
+pub(crate) fn audit_joint_runtime(store: &mut WalletStore) -> Result<()> {
     audit_joint_keys(store)?;
     #[cfg(feature = "pndr-note-import-candidate")]
     audit_joint_deliveries(store)?;
@@ -432,7 +432,7 @@ fn audit_joint_runtime(store: &mut WalletStore) -> Result<()> {
 /// closure audit, not envelope authentication or a replacement for genuine
 /// history verification. Missing selected generations remain explicitly absent.
 #[cfg(feature = "pndr-note-import-candidate")]
-fn audit_joint_deliveries(store: &mut WalletStore) -> Result<()> {
+pub(crate) fn audit_joint_deliveries(store: &mut WalletStore) -> Result<()> {
     use crate::wallet_store::pndr_import::{
         DeliveryData, DeliveryState, ImportAssociation, ImportDisposition,
     };
@@ -5309,6 +5309,7 @@ mod descriptor_tests {
 /// account and provider endpoint. Its enclosing master/root is not authority.
 #[cfg(feature = "pndr-send-candidate")]
 fn s09_protected_authority_scope(path: &Path) -> bool {
+    use cec_core::pndr_wallet_s05b_binding as s05b;
     use cec_core::pndr_wallet_s09_binding as s09;
     use cec_core::pndr_wallet_s10_binding as s10;
     path == Path::new(s09::OWNER_ROOT)
@@ -5317,6 +5318,9 @@ fn s09_protected_authority_scope(path: &Path) -> bool {
         || path == Path::new(s10::OWNER_ROOT)
         || path == Path::new(s10::RESTORED_OWNER_ROOT)
         || path == Path::new(s10::RUN_ROOT).join("p")
+        || path == Path::new(s05b::OWNER_ROOT)
+        || path == Path::new(s05b::RESTORED_OWNER_ROOT)
+        || path == Path::new(s05b::RUN_ROOT).join("p")
 }
 
 /// Select only the maintained local contexts. A root selects candidate DATA;
@@ -5335,6 +5339,7 @@ fn s28_archive_run(path: &Path) -> Result<std::path::PathBuf> {
     [
         cec_core::pndr_wallet_s09_binding::RUN_ROOT,
         cec_core::pndr_wallet_s10_binding::RUN_ROOT,
+        cec_core::pndr_wallet_s05b_binding::RUN_ROOT,
         cec_core::pndr_wallet_s08_binding::RUN_ROOT,
         "/media/echo/WD4TB1/privacy_coin/cec_subagents/wallet-w04-w05/cec/.local/w04-w05-s01b-native",
         "/media/echo/WD4TB1/privacy_coin/cec_subagents/dpos-source/.local/CEC-DPoS/S04-I5/run-r3-01",
@@ -5440,6 +5445,7 @@ fn s28_archive_roles(run: &Path, recovering: bool) -> &'static [&'static str] {
         || cec_core::pndr_wallet_s08_binding::is_fixture_root(run)
         || cec_core::pndr_wallet_s09_binding::is_fixture_root(run)
         || cec_core::pndr_wallet_s10_binding::is_fixture_root(run)
+        || cec_core::pndr_wallet_s05b_binding::is_fixture_root(run)
     {
         &["p"]
     } else if recovering {

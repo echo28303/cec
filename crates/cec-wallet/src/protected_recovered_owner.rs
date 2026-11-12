@@ -31,7 +31,9 @@ fn recovery_profile(directory: &Path) -> Result<crate::pndr_owner_restore::Recov
     let profile = RecoveryProfile::from_destination(directory)?;
     if matches!(
         profile,
-        RecoveryProfile::WalletW04W05S09 | RecoveryProfile::WalletW04W05S10
+        RecoveryProfile::WalletW04W05S09
+            | RecoveryProfile::WalletW04W05S10
+            | RecoveryProfile::WalletW06W10S05b
     ) {
         Ok(profile)
     } else {
@@ -157,6 +159,76 @@ struct Selection {
     writer_generation: u64,
     available_received: usize,
 }
+pub(crate) enum RecoveryProgressState {
+    Pending,
+    Selected {
+        verified_height: u64,
+        writer_generation: u64,
+    },
+}
+/// Explicit authenticated retained-state acquisition. Selection is historical
+/// progress, never current writer/readiness or automatic continuation authority.
+pub(crate) fn recovery_progress(
+    records: &SelectedRecordKey,
+    operation: Id,
+    binding: Id,
+) -> Result<Option<RecoveryProgressState>> {
+    let directory = records.root();
+    require_marker(directory, records.vault_id())?;
+    let Some(raw) = read_record(records, &directory.join(PENDING), MAX_READY)? else {
+        if read_record(records, &directory.join(READY), MAX_READY)?.is_some() {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        return Ok(None);
+    };
+    let pending: Pending =
+        serde_json::from_slice(&raw).map_err(|_| WalletError::RecoveryGuarded)?;
+    if pending.operation != operation || pending.binding != binding {
+        return Err(WalletError::RecoveryGuarded);
+    }
+    let Some(raw) = read_record(records, &directory.join(READY), MAX_READY)? else {
+        return Ok(Some(RecoveryProgressState::Pending));
+    };
+    let selected: Selection =
+        serde_json::from_slice(&raw).map_err(|_| WalletError::RecoveryGuarded)?;
+    if selected.operation != operation
+        || selected.binding != binding
+        || selected.public_pages != directory.join("public-pages")
+        || selected.writer_generation == 0
+        || crate::secret_store::read_private(&directory.join("restore-complete"), 64)?
+            != b"CEC-S26-RESTORED-REOPENED\n"
+    {
+        return Err(WalletError::RecoveryGuarded);
+    }
+    let enrollment = read_record(records, &directory.join("owner/enrollment"), 16384)?
+        .ok_or(WalletError::RecoveryGuarded)?;
+    let (pair, _, _) = crate::pndr_send_protection::enrollment_context(&enrollment)
+        .map_err(|_| WalletError::RecoveryGuarded)?;
+    if Id::from(Sha256::digest(pair.original)) != pending.original {
+        return Err(WalletError::RecoveryGuarded);
+    }
+    let fence = crate::secret_store::read_private(
+        &directory.join("same-pair-fence"),
+        pair.capacity.max_body(),
+    )?;
+    let verified = crate::pndr_owner_restore::committed(&fence, &pair)?;
+    let statement = verified.statement();
+    let writer = read_record(records, &directory.join("writer-context"), 40)?
+        .ok_or(WalletError::RecoveryGuarded)?;
+    if writer.len() != 40
+        || statement.kind != cec_core::pndr_publication::FENCE
+        || statement.generation.checked_add(1) != Some(selected.writer_generation)
+        || writer[..8] != selected.writer_generation.to_be_bytes()
+        || writer[8..] != statement.next_session
+    {
+        return Err(WalletError::RecoveryGuarded);
+    }
+    Ok(Some(RecoveryProgressState::Selected {
+        verified_height: selected.verified_height,
+        writer_generation: selected.writer_generation,
+    }))
+}
+
 impl PendingRecoveredOwner {
     pub(crate) fn new(
         selected: SelectedRecoveryAccount,
@@ -302,7 +374,7 @@ impl PendingRecoveredOwner {
             clock,
             epoch,
             binding: self.binding,
-            start_admitted: false,
+            start_admitted: None,
         };
         owner.check_ready()?;
         Ok(owner)
@@ -393,7 +465,7 @@ pub(crate) struct RecoveredOwner {
     report: OwnerRestoreReport,
     records: SelectedRecordKey,
     binding: Id,
-    start_admitted: bool,
+    start_admitted: Option<crate::native_session_recovered_master::StartAdmission>,
     clock: PathBuf,
     selected: SelectedRecoveryAccount,
     summary: FactorSummary,
@@ -411,12 +483,12 @@ impl RecoveredOwner {
     }
     pub(crate) fn admit_recovered_start(
         &mut self,
-        _admission: crate::native_session_recovered_master::StartAdmission,
+        admission: crate::native_session_recovered_master::StartAdmission,
     ) {
-        self.start_admitted = true;
+        self.start_admitted = Some(admission);
     }
     pub(super) fn revoke_recovered_start(&mut self) {
-        self.start_admitted = false;
+        self.start_admitted = None;
     }
     pub(crate) fn records(&self) -> &SelectedRecordKey {
         &self.records
@@ -824,6 +896,28 @@ impl ProtectedRuntimeCustody for RecoveredOwner {
     }
 
     fn recovered_start_admitted(&self) -> bool {
-        self.start_admitted
+        self.start_admitted.is_some()
+    }
+
+    fn check_effect_capable_start(
+        &self,
+        store: &mut WalletStore,
+        view: &cec_abci::incremental::VerifiedIncremental,
+        contact: Id,
+    ) -> Result<()> {
+        if self.start_admitted.is_none() || contact != self.contact_root() {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        check_store(store, &self.selected)?;
+        let current = crate::pndr_owner_backend::recovered_start_checkpoint(store, view, contact)?;
+        if self
+            .start_admitted
+            .as_ref()
+            .map(|admission| admission.checkpoint())
+            != Some(current)
+        {
+            return Err(WalletError::JournalRollback);
+        }
+        Ok(())
     }
 }

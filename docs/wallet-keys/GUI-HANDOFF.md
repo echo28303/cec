@@ -128,7 +128,7 @@ and existing-vault recovery retain their narrower contracts.
 | `RecoveredMasterWallet::{configure_runtime,recovered_start_preview,recovered_start_policy,approve_recovered_start,approve_recovered_start_hardware,confirm_unprotected_recovered_start,start_recovered}` | L; selected development runtime requires its actual N configuration | Independent config/genesis/deadline; explicit `pause_first`; fresh local credential for exact Start | `MasterStart`, selected `RecoveredPolicy`, exact one-use grant and sole owner start | Display actual Pause policy and `local_pause_was_not_restored`; its generation stays internally bound and rechecks at Start. No archived Pause sidecar or implicit startup. Unprotected confirmation is unavailable for protected custody. |
 | `RecoveredMasterWallet::{preview_command,approve,client,lifecycle_handle,lock,close}` | L | Exact ordinary command, original socket/private client state and native events | Existing exact grants, managed `RuntimeClient`, lifecycle/cleanup ownership | Same ordinary-command and UNKNOWN rules as original owners. Revoke/conceal before join; retain cleanup ownership. No raw `NativeRecoveredWallet`, `RecoveredOwner`, `StartAdmission` or record-key export. |
 
-The recovered-original-owner runtime remains closed to the exact **S09/S10**
+The recovered-original-owner runtime remains closed to the exact **S09/S10/S05B**
 development destination roots, coordinator sockets, original factors, participant/
 worker/profile/transport bindings, `DposI5LocalV1` codec and existing finite bounds.
 The wrapper does not admit arbitrary paths or production configuration. It grants
@@ -628,4 +628,41 @@ Show captured metadata/material separately from unknown current dependencies,
 later inventory, obligations and exposure. Every row remains financially unusable
 and activation pending. No recovered S04 policy, monitoring, sweep or implicit
 continuation is enabled. See the [backend boundary](W06-W10-BACKEND.md#s05a-inactive-v3-destination-custody).
-S05B and S06 remain separately selected work; S05A is not S05 financial completion.
+S05A is not S05 financial completion. S05B supplies the supported composition
+below; S06 retains explicit financial continuation review.
+
+## S05B supported account recovery
+
+Register both restore and Catalog lifecycles before prompting. Use the authenticated
+`StagedRestore` with `CatalogOpening::begin_staged_recovery`, a separately selected
+continuity companion/opener, current destination credential and enrolled service
+transports. Confirm the existing exact `preview_recovery`/`recover` action separately.
+`resume_staged_recovery` selects only an original initial local candidate;
+`open_staged_catalog` reopens selected custody. Resume a signed RECOVER through its
+existing original-request journal. A lost reply never authorizes another transition.
+
+`preview_staged_owner_restore` takes the intended Derived path, pinned validators,
+current Catalog decision and transports, original owner operation and exact restore
+request. It obtains original capture expectations from protected staged custody,
+rechecks current provider authority at admission and returns `MasterOwnerRestore`.
+Fresh destination authentication admits the existing Restore/FENCE engine.
+`RecoveredMasterOwner::{recovery_report,configure_runtime,recovery_readiness,open}`
+provide native execution inputs, explicit current input/inventory evidence and the
+ordinary recovered wallet. Keep execution paths out of renderer DTOs.
+
+Start remains a separate exact policy choice. Its checkpoint includes actual
+current history, supported encrypted workflow/reservation inventory and policy
+generation. The backend checks the same admitted cut before constructing an actor.
+Unknown, incomplete, unreviewed nonempty and unsupported work prevents startup,
+including cold/direct owner entry. Display flags cannot authorize this boundary.
+The supported clean account can obtain an ordinary nonzero quote; no continuation,
+monitor, replacement, reservation release or S04 policy activation is implied.
+
+`read_staged_progress` explicitly loads retained progress; `refresh_staged_progress`
+explicitly acquires current provider evidence and returns a new Catalog session.
+`progress` remains pure. Show each missing sibling and shared gap, captured and
+last authenticated/attempted cuts, restore-job pause and suspected exposure.
+`SelectionRetained` describes historical FENCE/history progress; obtain fresh
+`recovery_readiness` and exact Start before use. Whole-wallet coverage can remain
+partial while the separately supported account is ready. ImportedViewing remains
+viewing-only and unsupported complete-set/imported-spending routes stay guarded.

@@ -124,6 +124,7 @@ fn local_api_endpoint(
                     | cec_core::pndr_wallet_s08_binding::AUTHORIZATION_SCHEMA
                     | cec_core::pndr_wallet_s09_binding::AUTHORIZATION_SCHEMA
                     | cec_core::pndr_wallet_s10_binding::AUTHORIZATION_SCHEMA
+                    | cec_core::pndr_wallet_s05b_binding::AUTHORIZATION_SCHEMA
                     | "cec-dpos-s05-p6-local-network-authorization-v1"
                     | "cec-dpos-s05-p7-local-network-authorization-v1"
                     | "cec-dpos-s05-p9-local-network-authorization-v1"
@@ -246,6 +247,12 @@ impl CheckedLocalSelection {
                 cec_core::pndr_dpos_s06_binding::verify(&permit.manifest()["pndr_binding"])
                     .map_err(|_| Error::Configuration)?;
                 if permit.manifest()["schema_version"]
+                    == cec_core::pndr_wallet_s05b_binding::AUTHORIZATION_SCHEMA
+                {
+                    cec_core::pndr_wallet_s05b_binding::verify(&permit.manifest()["pndr_binding"])
+                        .map_err(|_| Error::Configuration)?;
+                    cec_core::pndr_wallet_s05b_binding::AUTHORIZATION_SCHEMA
+                } else if permit.manifest()["schema_version"]
                     == cec_core::pndr_wallet_s10_binding::AUTHORIZATION_SCHEMA
                 {
                     cec_core::pndr_wallet_s10_binding::verify(&permit.manifest()["pndr_binding"])
@@ -901,6 +908,9 @@ fn protected_wallet_binding(
         Some(cec_core::pndr_wallet_s02_binding::AUTHORIZATION_SCHEMA) => {
             cec_core::pndr_wallet_s02_binding::verify(&manifest["pndr_binding"])
         }
+        Some(cec_core::pndr_wallet_s05b_binding::AUTHORIZATION_SCHEMA) => {
+            cec_core::pndr_wallet_s05b_binding::verify(&manifest["pndr_binding"])
+        }
         Some(cec_core::pndr_wallet_s10_binding::AUTHORIZATION_SCHEMA) => {
             cec_core::pndr_wallet_s10_binding::verify(&manifest["pndr_binding"])
         }
@@ -936,6 +946,10 @@ fn check_protected_wallet_restored_runtime(
     }
     let binding = protected_wallet_binding(permit.manifest())?;
     let dest = if permit.manifest()["schema_version"]
+        == cec_core::pndr_wallet_s05b_binding::AUTHORIZATION_SCHEMA
+    {
+        Path::new(cec_core::pndr_wallet_s05b_binding::RESTORED_OWNER_ROOT)
+    } else if permit.manifest()["schema_version"]
         == cec_core::pndr_wallet_s10_binding::AUTHORIZATION_SCHEMA
     {
         Path::new(cec_core::pndr_wallet_s10_binding::RESTORED_OWNER_ROOT)
@@ -1245,6 +1259,17 @@ pub(crate) trait ProtectedRuntimeCustody {
     fn recovered_start_admitted(&self) -> bool {
         true
     }
+    /// Called by the owning backend before any actor/scheduler can run.
+    /// Ordinary custody has no recovered obligations; recovered custody must
+    /// rederive its complete current inventory under the actual writer lease.
+    fn check_effect_capable_start(
+        &self,
+        _store: &mut crate::wallet_store::WalletStore,
+        _view: &cec_abci::incremental::VerifiedIncremental,
+        _contact: Id,
+    ) -> crate::Result<()> {
+        Ok(())
+    }
     fn shared_writer_epoch(&self) -> Option<[u8; 40]> {
         None
     }
@@ -1286,12 +1311,17 @@ fn check_runtime_writer_context(
                         | "cec-wallet-w04-w05-s02-local-network-authorization-v1"
                         | cec_core::pndr_wallet_s09_binding::AUTHORIZATION_SCHEMA
                         | cec_core::pndr_wallet_s10_binding::AUTHORIZATION_SCHEMA
+                        | cec_core::pndr_wallet_s05b_binding::AUTHORIZATION_SCHEMA
                 )
             )
         {
             return Err(Error::Configuration);
         }
         let binding = if permit.manifest()["schema_version"]
+            == cec_core::pndr_wallet_s05b_binding::AUTHORIZATION_SCHEMA
+        {
+            cec_core::pndr_wallet_s05b_binding::verify(&permit.manifest()["pndr_binding"])
+        } else if permit.manifest()["schema_version"]
             == cec_core::pndr_wallet_s10_binding::AUTHORIZATION_SCHEMA
         {
             cec_core::pndr_wallet_s10_binding::verify(&permit.manifest()["pndr_binding"])
@@ -1735,6 +1765,7 @@ impl OwnerRuntimeHandle {
                             | cec_core::pndr_wallet_s08_binding::AUTHORIZATION_SCHEMA
                             | cec_core::pndr_wallet_s09_binding::AUTHORIZATION_SCHEMA
                             | cec_core::pndr_wallet_s10_binding::AUTHORIZATION_SCHEMA
+                            | cec_core::pndr_wallet_s05b_binding::AUTHORIZATION_SCHEMA
                     )
                 ) {
                     ApplicationGenesis::load_dpos_s06_local_with_cancel
@@ -1978,6 +2009,7 @@ impl OwnerRuntimeHandle {
                         cec_core::pndr_wallet_s08_binding::AUTHORIZATION_SCHEMA
                             | cec_core::pndr_wallet_s09_binding::AUTHORIZATION_SCHEMA
                             | cec_core::pndr_wallet_s10_binding::AUTHORIZATION_SCHEMA
+                            | cec_core::pndr_wallet_s05b_binding::AUTHORIZATION_SCHEMA
                     )
                 )
             }) {
@@ -2215,7 +2247,7 @@ impl OwnerRuntimeHandle {
             .requests
             .map(|request| request.checked(context.network))
             .transpose()?;
-        let mut backend = PndrOwnerBackend::new(
+        let mut backend = PndrOwnerBackend::new_protected(
             wallet,
             view,
             contact,
@@ -2243,6 +2275,7 @@ impl OwnerRuntimeHandle {
                     .ok_or(Error::Configuration)?
                     .to_path_buf(),
             },
+            protected,
         )
         .map_err(|_error| {
             #[cfg(test)]

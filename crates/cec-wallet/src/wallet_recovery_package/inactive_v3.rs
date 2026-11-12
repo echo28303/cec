@@ -1,6 +1,6 @@
 //! Inactive original custody, deliberately distinct from financial adoption.
 //! Only the owning saved-file validator or authenticated destination protection
-//! can admit these bytes. No Current, allocator or financial conversion exists.
+//! can admit these bytes. Promotion remains a separately checked native boundary.
 use super::*;
 
 pub(crate) struct InactiveV3Material {
@@ -9,6 +9,20 @@ pub(crate) struct InactiveV3Material {
     package: ValidatedRecoveryPackage,
     intended: IntendedCapture,
     source: Option<([u8; 32], [u8; 32], u64)>,
+}
+/// Explicit v3-only material for destination promotion. The legacy
+/// `ValidatedMasterMaterial::from_package` admission remains unchanged.
+pub(crate) struct PromotedV3Material {
+    master: ValidatedMasterMaterial,
+    parent_configuration: std::sync::Arc<dyn Fn() -> bool + Send + Sync>,
+}
+impl PromotedV3Material {
+    pub(crate) fn master(&self) -> &ValidatedMasterMaterial {
+        &self.master
+    }
+    pub(crate) fn parent_configuration(&self) -> std::sync::Arc<dyn Fn() -> bool + Send + Sync> {
+        self.parent_configuration.clone()
+    }
 }
 impl InactiveV3Material {
     pub(crate) fn from_saved(
@@ -71,6 +85,41 @@ impl InactiveV3Material {
             package,
             intended: intended.clone(),
             source: None,
+        })
+    }
+    /// Called only after the destination owner authenticates its original intent
+    /// and protected full capture. No portable bytes are rewritten or downgraded.
+    pub(crate) fn promotion_material(
+        &self,
+        parent_configuration: std::sync::Arc<dyn Fn() -> bool + Send + Sync>,
+    ) -> Result<PromotedV3Material> {
+        require(parent_configuration())?;
+        require(self.package.preview.personal.is_some())?;
+        let payload = wire::decode_current(&self.package._raw)?;
+        require(
+            *payload.derived.root == *self.root
+                && *payload.derived.key == *self.key
+                && payload.derived.catalog == self.package.preview.catalog
+                && payload.personal == self.personal()?,
+        )?;
+        let snapshot = ImportedSnapshot::from_bytes(
+            &payload.derived.checkpoint,
+            &StorageKey::from_bytes(*self.key),
+            self.package.preview.catalog.scope,
+            Some(&self.package.preview.catalog),
+        )
+        .map_err(catalog_error)?;
+        Ok(PromotedV3Material {
+            master: ValidatedMasterMaterial {
+                root: self.root.clone(),
+                key: self.key.clone(),
+                package: ValidatedRecoveryPackage {
+                    _raw: self.package._raw.clone(),
+                    snapshot,
+                    preview: self.package.preview.clone(),
+                },
+            },
+            parent_configuration,
         })
     }
     pub(crate) fn root(&self) -> &[u8; 32] {

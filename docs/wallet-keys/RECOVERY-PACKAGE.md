@@ -570,10 +570,46 @@ personal revision/tombstone data. There is no source installation or package
 credential dependency after local selection. Metadata access remains captured and
 read-only; known uncovered siblings and unknown later scope remain explicit.
 
-This path cannot enter financial master adoption. `ValidatedMasterMaterial`'s
-personal guard and `ProtectedMasterRecovery::stage_adoption`'s Current requirements
-remain. S05B must join current continuity, full factors/history and actual pending
-obligations before financial restoration; S06 separately reviews continuation.
+S05A custody alone grants no financial master adoption. The legacy
+`ValidatedMasterMaterial` personal guard and `stage_adoption` Current requirements
+remain. S05B adds the explicit composition below; S06 separately reviews continuation.
 No local verification receipts or enabled policies are installed. Exposure is
 unassessed or persistent user-declared possible exposure; recovery clears neither
 copied keys nor obligations. See [local schema](../current-data-formats.md#s05a-inactive-v3-restore-staging).
+
+## W06–W10 S05B supported Derived continuation
+
+`CatalogOpening::{begin_staged_recovery,resume_staged_recovery}` authenticate the
+selected S05A destination and a separately protected continuity companion. The
+fixed `recovered-master` child retains the same root, Catalog key and complete v3
+body, installs the verified personal snapshot, and records its original parent
+association. The original staged custody remains available. The owning Catalog
+protocol still requires fresh challenged enrolled-provider agreement and separate
+exact RECOVER consent. Capture-time metadata cannot allocate accounts.
+
+Derived-only composed source capture uses its existing authenticated original
+continuation key when import custody is absent. Sources with import custody keep
+that existing key. Plan resume selects the same owning key before full capture
+revalidation; it never enrolls a dummy import or guesses between decryptors.
+
+`preview_staged_owner_restore` selects original factors and independently retained
+capture expectations from destination protection. It reacquires enrolled Catalog
+authority before preview and before Restore/FENCE, and refuses a changed head.
+Original operations and the recovered archive-opening identity survive technical
+recovery and cold reopen. Destination wrapping has its own identity. Imported
+spending and unsupported complete-set paths remain guarded; viewing stays viewing.
+
+`RecoveredMasterOwner::recovery_readiness` explicitly opens the actual current
+financial owner, checks complete supported obligations and reservations, and
+counts eligible native inputs through the owning eligibility checks. Recovered
+Start separately authenticates the exact current policy and carries its opaque
+history/inventory checkpoint to the backend before actor startup. Unreviewed
+nonempty, unknown or unsupported work refuses while originals remain retained.
+This slice dispatches no financial continuation. A quote remains readiness evidence.
+
+Explicit Catalog progress acquisition persists captured-row outcomes and separate
+last authenticated/attempted cuts in the existing promoted Vault. Pure staged
+display uses cached evidence. Retained FENCE/history selection is historical
+progress; the financial readiness/Start surface reacquires current evidence.
+Restore-job pause and suspected exposure retain their parent owner and independent
+meaning. See [caller contract](GUI-HANDOFF.md#s05b-supported-account-recovery).

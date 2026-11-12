@@ -542,6 +542,24 @@ pub(crate) struct ProtectedComposedCapture<'a> {
     personal_binding: Id,
 }
 impl ProtectedSetup {
+    /// Select the same existing source continuation custody as composed capture.
+    /// Import enrollment keeps its original key; a Derived-only source uses its
+    /// authenticated original owner key without creating import custody.
+    pub(crate) fn composed_source_records(
+        &self,
+        current: Credential<'_>,
+        own_original: Option<&setup::CreateWallet>,
+    ) -> Result<SelectedRecordKey> {
+        let data = self.load()?;
+        if data.imports.is_some() {
+            self.vault
+                .authenticate_current(current.unlock())
+                .map_err(vault_error)?;
+            self.portable_import_record_key()
+        } else {
+            self.portable_source_records(current, own_original.ok_or(WalletError::RecoveryGuarded)?)
+        }
+    }
     pub(crate) fn capture_composed_recovery(
         &self,
         current: Credential<'_>,
@@ -595,7 +613,15 @@ impl ProtectedSetup {
         } else {
             (None, Vec::new(), Vec::new())
         };
-        let records = self.portable_import_record_key()?;
+        let records = if data.imports.is_some() {
+            self.portable_import_record_key()?
+        } else {
+            original
+                .as_ref()
+                .ok_or(WalletError::RecoveryGuarded)?
+                .selected
+                .portable_record_key()?
+        };
         let mut imports = self.portable_import_materials(&catalog, checker, helpers)?;
         imports.sort_by_key(|i| i.receipt.command.metadata.identity.digest());
         if imports.is_empty() && factors.is_empty() {

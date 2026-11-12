@@ -31,6 +31,13 @@ impl CatalogLifecycle {
         state.closed = None;
         Ok(())
     }
+    pub(crate) fn publish_pending<T>(&self, work: impl FnOnce() -> Result<T>) -> Result<T> {
+        let state = self.0.state.lock().map_err(refused)?;
+        if state.revoked {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        work()
+    }
     pub(crate) fn check_pending(&self) -> Result<()> {
         if self.0.state.lock().map_err(refused)?.revoked {
             Err(WalletError::RecoveryGuarded)
@@ -159,6 +166,76 @@ impl CatalogOpening {
         endpoints: [PathBuf; 2],
     ) -> Result<(NativeCatalog, Session)> {
         self.finish(|| NativeCatalog::open_recovered(directory, id, current, endpoints))
+    }
+    /// Reopen the selected promoted Catalog with its authenticated live parent.
+    /// This acquires current provider evidence; captured data is never a writer.
+    pub fn open_staged_catalog(
+        self,
+        staged: &crate::native_restore_staging::StagedRestore,
+        current: Credential<'_>,
+        endpoints: [PathBuf; 2],
+    ) -> Result<(NativeCatalog, Session)> {
+        staged.bind_catalog_lifecycle(&self.lifecycle_handle())?;
+        self.finish(|| {
+            let (directory, id, material, origin) = staged.promotion_material(&current)?;
+            let master = ProtectedMasterRecovery::open_v3_with_parent(
+                &directory, id, current, &material, &origin,
+            )?;
+            let result = NativeCatalog::open_recovered_custody(master, &directory, endpoints)?;
+            staged.publish_promotion(|| result)
+        })
+    }
+
+    /// Resume only an original protected progress mutation after interrupted
+    /// selection. Other captured, owner and continuity fields must be unchanged.
+    pub fn resume_staged_progress(
+        self,
+        staged: &crate::native_restore_staging::StagedRestore,
+        mutation: Id,
+        current: Credential<'_>,
+        endpoints: [PathBuf; 2],
+    ) -> Result<(NativeCatalog, Session)> {
+        staged.bind_catalog_lifecycle(&self.lifecycle_handle())?;
+        self.finish(|| {
+            let (directory, id, material, origin) = staged.promotion_material(&current)?;
+            let master = ProtectedMasterRecovery::resume_recovery_progress(
+                &directory, id, current, &material, &origin, mutation,
+            )?;
+            let result = NativeCatalog::open_recovered_custody(master, &directory, endpoints)?;
+            staged.publish_promotion(|| result)
+        })
+    }
+
+    /// Confirm explicit local v3 promotion with the staged destination's current
+    /// credential and a separately protected, independently opened companion.
+    /// The result still requires native preview_recovery/recover consent.
+    pub fn begin_staged_recovery(
+        self,
+        staged: &crate::native_restore_staging::StagedRestore,
+        companion: &Path,
+        identity: &age::x25519::Identity,
+        endpoints: [PathBuf; 2],
+        current: Credential<'_>,
+    ) -> Result<(NativeCatalog, Session)> {
+        staged.bind_catalog_lifecycle(&self.lifecycle_handle())?;
+        self.finish(|| {
+            NativeCatalog::stage_v3_recovery(staged, companion, identity, endpoints, current, false)
+        })
+    }
+    /// Resume only the original protected local promotion candidate; no new
+    /// request, destination writer, wrapping key or source material is created.
+    pub fn resume_staged_recovery(
+        self,
+        staged: &crate::native_restore_staging::StagedRestore,
+        companion: &Path,
+        identity: &age::x25519::Identity,
+        endpoints: [PathBuf; 2],
+        current: Credential<'_>,
+    ) -> Result<(NativeCatalog, Session)> {
+        staged.bind_catalog_lifecycle(&self.lifecycle_handle())?;
+        self.finish(|| {
+            NativeCatalog::stage_v3_recovery(staged, companion, identity, endpoints, current, true)
+        })
     }
     pub fn begin_recovery(
         self,

@@ -498,3 +498,41 @@ monitor starts, or replacement/sweep occurs. S05B retains genuine covered-accoun
 restoration, current continuity, actual operational factors, pending-operation
 startup gating and Restore/FENCE acceptance. S06 owns explicit continuation review.
 S05 overall remains incomplete until that financial acceptance is demonstrated.
+
+## S05B staged v3 supported-account recovery
+
+The [Catalog opening](../../crates/cec-wallet/src/native_catalog_opening.rs) now
+has explicit staged promotion, original-candidate resume and selected cold-open
+routes. They authenticate the original S05A body/independent capture and parent
+policy, preserve root/Catalog identity, install the mandatory personal snapshot,
+and use the existing current-provider RECOVER protocol. The immutable parent keeps
+its original operation, pause and exposure. The fixed local child owns financial
+associations; the [format registry](../current-data-formats.md#s05b-local-v3-promotion)
+defines ordering and resume windows. There is no cross-file atomicity claim.
+
+`preview_staged_owner_restore` composes existing covered Derived selection with
+fresh challenged Catalog authority at preview and final admission, original-factor
+archive/history recovery and exact FENCE. Current Catalog metadata can identify
+later or changed rows without inventing their factors. A missing independent
+sibling remains guarded; shared Catalog/service failures gate dependents.
+
+The recovered native surface obtains actual current writer/history/input and
+reservation evidence before separate policy Start. Its opaque checkpoint reaches
+the backend under the actual writer lease before actor/scheduler construction.
+The closed receive-only census enumerates the complete owning encrypted index and
+separate runtime-job domain, runs existing owning audits and refuses nonempty or
+unknown workflow, outgoing, reservation, swap and DPoS work. This preserves original
+IDs, locks, proofs and uncertainty for S06. Pause-first supplies no inventory proof.
+
+Protected per-account progress records only authenticated originals/selection and
+separate current Catalog cuts/attempt gaps. Pure display performs no I/O; explicit
+current readiness and Start still reacquire their own evidence. Parent CURRENT,
+pause and lifecycle revocation remain part of final authority. Exposure remains
+independent and cannot be cleared by successful restoration.
+
+Simplification: reuse the current Vault, Catalog journal, protected owner and
+ordinary runtime; add one bounded local promotion/progress extension and one
+owning startup census. No new actor, continuation engine, portable format or
+general migration framework. S05B's exact Linux/password/Derived fixture does not
+qualify hardware complete-set, imported-spending, shared-host or platform paths.
+Executed acceptance and remaining gaps belong in the retained S05B support report.
