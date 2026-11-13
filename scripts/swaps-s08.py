@@ -170,7 +170,7 @@ OPERATIONAL_NS8_CHECKPOINT = dict(checkpoint_height=5733,
 # One separately proposed NS8 correction attempt; no live authority until the
 # exact owner record is approved and installed at the maintained selected path.
 OPERATIONAL_NS8_R1_OWNER = 's08-intake-only-time-artifact-successor-r23.json'
-OPERATIONAL_NS8_R1_OWNER_SHA = '2e03f4df0c7fa8106c472065f02d1148858e2fc87cada16ffe1c274f28259a78'
+OPERATIONAL_NS8_R1_OWNER_SHA = '99323027debbdd8ea521838eda211683b32753b3390768eb48f4f27641f297a2'
 OPERATIONAL_NS8_R1_PREDECESSOR_SHA = '39edc79d7eab23b2d8c35e6b21886c824800cc077887971a254943327c945502'
 OPERATIONAL_NS8_R1_SELECTION_SHA = '7f1c665ec1650100b49f2d2b5d8f6a3de874aa7ef390a9b93febac001242864e'
 OPERATIONAL_NS8_R1_CLEANUP = 'cleanup-1794588336455143560.json'

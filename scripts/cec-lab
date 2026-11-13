@@ -1573,7 +1573,7 @@ class Run:
             # This closed receive-only successor retains the consumed NS3
             # financial master as DATA; it grants no payment or proof quota.
             authority_pin = {"path": str(root / f"s08-intake-only-time-artifact-successor-r{revision[1]}.json"),
-                             "sha256_hex": ("2e03f4df0c7fa8106c472065f02d1148858e2fc87cada16ffe1c274f28259a78" if ns8_r1 else "497887b6c6b67bfe3893a2d5f7ed1c4c79e767ee43e71bc0be78678588513f1c" if ns8 else "29a2dec563031fc8c4649767a1ffc7a48c9e60f25918f0a0fcd2251e17aeec76" if ns7 else "3c34714fea5afb21f34f1b1c3a1233aa3e20ef6e435261c2b2582f1b29f58d6a" if ns6 else "704a7bf80fa6c3bb73e61d6ec33f2000007d78dfee98a6f553fac43e24505359" if ns5
+                             "sha256_hex": ("99323027debbdd8ea521838eda211683b32753b3390768eb48f4f27641f297a2" if ns8_r1 else "497887b6c6b67bfe3893a2d5f7ed1c4c79e767ee43e71bc0be78678588513f1c" if ns8 else "29a2dec563031fc8c4649767a1ffc7a48c9e60f25918f0a0fcd2251e17aeec76" if ns7 else "3c34714fea5afb21f34f1b1c3a1233aa3e20ef6e435261c2b2582f1b29f58d6a" if ns6 else "704a7bf80fa6c3bb73e61d6ec33f2000007d78dfee98a6f553fac43e24505359" if ns5
                                             else "a00479e6650e5c00b1f06f8f6d1be572311f02ff474bbd83e4d5f9057662f5ed")}
             authority = read_json(pin(authority_pin, 131072), 131072)
             require(authority.get("schema") == "cec-swaps-s08-intake-only-time-artifact-successor-v1"

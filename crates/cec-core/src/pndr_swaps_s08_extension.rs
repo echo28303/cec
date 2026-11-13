@@ -150,7 +150,7 @@ pub const CLOCK_CONTACT_NS8_R1_SCHEMA: &str = "cec-swaps-s08-operational-extensi
 pub const CONTACT_NS8_R1_TIME_OWNER_FILE: &str = "s08-intake-only-time-artifact-successor-r23.json";
 /// Exact prospective external-accounting-only owner record, pinned before role selection.
 pub const CONTACT_NS8_R1_TIME_OWNER_SHA256: &str =
-    "2e03f4df0c7fa8106c472065f02d1148858e2fc87cada16ffe1c274f28259a78";
+    "99323027debbdd8ea521838eda211683b32753b3390768eb48f4f27641f297a2";
 pub const CONTACT_NS8_R1_CONFIRMED_TRANSFER_SHA256: &str =
     "b8da696da80e8bf3b296b55dd1f0a66c6093483b29437b5378de3c68e8217592";
 pub const CONTACT_NS8_R1_PREDECESSOR_CLOCK_SHA256: &str =

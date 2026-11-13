@@ -1424,8 +1424,10 @@ once; a new UNKNOWN result stops without automatic redispatch.
 The proposed S08-NS8-R1 ordinal20/r23/v17 implementation keeps all earlier clocks
 closed and financial grants restricted to11–14. Its selected Bob archive pair has
 a proposed120-second shared limit, bounded by the authenticated action deadline
-and any earlier request deadline; other selections retain60. Live use of this
-changed limit and any additional conditional six-block refresh require the owner's
-specific approval. Candidate compilation and disposable immutable-input checks
-create no live clock or new financial permission. Reuse the same maintained
+and any earlier request deadline; other selections retain60. The owner explicitly requested another attempt after fixes. This covers the one
+new finite attempt and its necessary conditional six-block dependency, with the
+old successful consumption/AFTER retained. The120-second implementation watchdog
+is not a signed service-lifetime extension; all service/action limits remain.
+Candidate compilation and disposable immutable-input checks create no live clock
+or new financial permission. Reuse the same maintained
 verifier and accountant; preserve the successful r22 BEFORE/AFTER pair permanently.
