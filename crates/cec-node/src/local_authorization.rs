@@ -898,7 +898,7 @@ mod tests {
         let crossed =
             operational_master_evidence(&root, 11, Sha256::digest(b"further").into()).unwrap();
         assert_eq!(check_pin(&crossed, 128), Err(Code::WrongNetwork));
-        for ordinal in [4, 18] {
+        for ordinal in [4, 19] {
             assert!(operational_master_evidence(&root, ordinal, [1; 32]).is_err());
         }
         fs::remove_dir_all(root).unwrap();

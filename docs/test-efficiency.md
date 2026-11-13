@@ -1315,3 +1315,33 @@ and stop without another retained startup or closed-clock/status check.
 Simplification: reuse the finite intake, artifact, composition and Stop paths;
 no financial fallback, new renewal framework, broad transport/provider campaign,
 main merge or S09. Actual execution results belong in the maintained S08 report.
+
+
+NS7 is now **closed** after a conclusive external-accounting preparation error.
+Corrected production transport adoption, native/provider startup, Alice's exact
+39/output0 protected intake/reopen/eligibility and Carol's H5477 observation pass.
+Both actual receiving actors stopped with proof0/network1, no unfinished workers,
+no failures and no terminal error. The immutable maintained native-accounting join
+passes1039/29/29 with exactly the original3 effects/3 fee1 records and reused signed
+H5477/H5478 replay. No monetary operation or reconstruction was repeated.
+
+`IntakeOnlyJourney.external` reached the exact Bob Abort's stale-Core dependency,
+but `persist_c1_record` tried to JSON-encode a header containing `Decimal` before
+the one-use refresh record was created. The six-block helper and Bob Abort/actor
+were NOT_RUN. External final accounting remains incomplete. Preserve the exact
+TypeError and request/state; do not infer RPC refusal, provider failure or journal
+corruption. Do not retry the refresh or reuse the closed NS7 clock. A subsequent
+owner-directed correction should record a bounded canonical header shape or use
+the maintained decimal-safe encoding, with a realistic Decimal-header regression,
+while preserving consume-before-refresh and the one-invocation limit. No successor
+allowance or runtime repair is created by this closeout.
+
+Provider readiness preceded both owner stages; it was still running at the first
+teardown marker and subsequently returned actual exit0. All captured child exits
+are0; native Stop passed6.496s, with no cleanup overrun. Signed stopped H5733 is
+separate from financial accounting H5477/H5478. Historical NS6 class7 uncertainty
+remains historical. The maintained S08 report owns exact timing/provenance/results.
+The node unit's stale negative18 expectation was corrected to19 in an already
+verified read-only source overlay; production bytes are identical. Actual live
+artifact compilation origin remains the pre-closeout source, not this test/docs
+commit. Full S08 acceptance is NOT_ACHIEVED; no main merge or S09 follows.
