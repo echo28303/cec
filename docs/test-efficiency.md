@@ -1765,7 +1765,12 @@ original performance. Known authority or capacity failure still blocks startup.
 Before building, check that the original enrolled helper, primary verifier and
 fixed worker objects still exist at their exact pins. Historical manifests alone
 do not preserve executable bytes after binary retirement; missing pins block
-adoption without starting the original clock. Keep the workspace lock byte-identical
+adoption without starting the original clock. Under authorized rebuild work,
+recover a surviving exact object or reproduce the recorded source, toolchain,
+features, lock and source path, then require the original executable SHA256 before
+importing it. A missing file alone does not establish that reproduction is impossible.
+S08's retained original roles were recovered this way without changing enrolled pins.
+Keep the workspace lock byte-identical
 to the original profile's `Cargo.lock`: NAM proof identity includes that lock.
 OBS1's two incidental swap-base dependencies were removed using existing ABCI type
 reexports, preserving the original proof identity without changing signed pins.
@@ -1775,6 +1780,10 @@ lockfile. Preserve the enrolled primary and each reused role's true origin,
 including DIAG3 provider, DIAG4 mounts, DIAG5 transport/Stop and DIAG2 archive reuse.
 The managed wallet-test late scheduling channel uses real original clocks and
 identity; it does not select ComponentClock or grant financial Ready/release.
+The actual managed `IntakeOnlyJourney` constructor must accept the selected
+r24 metadata before launch. Wallet composition alone does not exercise that lab
+selector. A change to `scripts/cec-lab` also invalidates the generator's embedded
+driver bytes; rebuild that owning executable and verify its profile binding.
 
 The exact original Bob Abort may have one new current admission with a distinct
 durable attempt record; preserve its original UNKNOWN request/receipt. Authenticate
