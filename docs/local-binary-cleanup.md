@@ -8,7 +8,7 @@ Open Codex in `/media/echo/WD4TB1/privacy_coin/cec` and say:
 
 Clean up legacy compiled binaries and verified obsolete small files from this
 checkout's `.local`, the explicitly retired LLWR runs listed below, idle
-generated Cargo outputs in this checkout's `target/`, and the bounded subagent
+generated Cargo outputs in this checkout's `target/`, and the additional Cargo
 cache/executable scopes below. Target **500 GiB** if eligible files provide it;
 otherwise report the recovered space and shortfall without expanding the scope.
 Finish the eligible selections in these authorized scopes even if they exceed
@@ -43,7 +43,7 @@ The owner also authorizes retiring old, idle generated Cargo outputs under
 build-script products, including dependency artifacts, fingerprints, incremental
 caches and generated build directories; they are not limited to ELF/archive
 formats. Do not use a broad `cargo clean`. Other worktrees are covered only by
-the exact cache and executable scopes in the next section; `experiments/`,
+the exact Cargo and executable scopes below; `experiments/`,
 installed tooling and arbitrary directories named `target` remain excluded.
 
 - Identify current Cargo/rustc processes and their actual output paths, open files
@@ -61,6 +61,39 @@ installed tooling and arbitrary directories named `target` remain excluded.
 - Apply the same no-symlink, nested-mount, ownership, identity, active-inode and
   hard-link safeguards as the binary pass. Leave outputs with unresolved current
   use in place and report the skipped scope. Keep recent useful build caches.
+
+### Additional approved Cargo outputs
+
+The owner subsequently approved the **37.12 GiB reviewed rebuildable scope** in
+`.local/main-local-review-20261113T213611Z/additional-Cargo-caches.json`. Include
+these three roots, relative to `/media/echo/WD4TB1/privacy_coin/`, in future
+cleanup selections:
+
+```text
+cec/.local/combined-w07-w08-canonical-build-01/target
+cec_subagents_archive_20260927/w05-provenance-v2-astra-20260920/.local/target-w05-provenance-v2
+cec-explorer/target
+```
+
+Apply the main Cargo pass's three-day age, current-use, existing profile-lock,
+identity, ownership, no-symlink, nested-mount and complete hard-link checks.
+Select only generated `debug/` and `release/` products and their known compiled
+root artifacts. Preserve recent outputs, lock files, cache markers, custom files,
+source, tools and environments. Keep the explorer's `target/audit/`, `target/tmp/`,
+`.local/`, `node_modules/` and source tree; they are outside this selection.
+
+The archived `target-w05-provenance-v2` retains top-level Cargo artifacts after
+its dependency caches were pruned. Missing `deps/` alone does not invalidate
+that recorded provenance. Confirm its Cargo marker, existing profile locks and
+artifact identity; require ELF/archive magic for compiled products and Cargo
+provenance for `.d` outputs. Preserve adjacent native diagnostic fixtures and
+all other directories. Do not remove a whole cache based on its name.
+
+Build a fresh selection rather than replaying the dated review file or helper.
+The corresponding cleanup record is
+`.local/additional-cargo-cleanup-20261113T215102Z/`. This approval covers rebuildable
+outputs only; it does not authorize artifact-generation retirement, NSR/native
+history retirement or verifier-scratch deletion.
 
 ### Reviewed subagent build outputs and frozen executable aliases
 
@@ -315,8 +348,8 @@ Rebuilding can produce different bytes. Retained manifests and reports stay in
 place, but retired binaries may no longer support exact historical replay.
 
 This cleanup permits only the bounded binary, disposable-fixture, redundant
-public-alias, main-checkout Cargo-output, explicitly reviewed subagent
-cache/executable and exact LLWR retirement selections above. It does not authorize
+public-alias, explicitly listed Cargo-output/cache and subagent executable
+scopes, and exact LLWR retirement selections above. It does not authorize
 general deletion of old native runs, other wallets or whole subagent worktrees.
 `scripts/cec-lab-cleanup.py` has a different bounded run contract and is not a
 general bulk-cleanup tool. `cec_artifacts.py gc-dry-run`
