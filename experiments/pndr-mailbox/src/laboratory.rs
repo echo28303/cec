@@ -85,8 +85,12 @@ pub fn is_nam_s12_root(path: &Path) -> bool {
 pub fn is_wallet_s01b_root(path: &Path) -> bool {
     path.as_os_str() == Path::new(crate::pndr_s28_grant::WALLET_W04_W05_S01B_ROOT).as_os_str()
 }
-/// Exact B06 F1 routing DATA; native permit, enrollment and live writer checks
-/// independently authenticate this protected current-DPoS selection.
+/// Exact B04 routing DATA; native permit, enrollment and live writer checks
+/// independently authenticate each owner selection.
+pub fn is_dpos_b04_root(path: &Path) -> bool {
+    path.as_os_str() == Path::new(crate::pndr_s28_grant::DPOS_B04_ROOT).as_os_str()
+}
+/// Historical B06 F1 route, kept distinct from B04.
 pub fn is_dpos_b06_root(path: &Path) -> bool {
     path.as_os_str() == Path::new(crate::pndr_s28_grant::DPOS_B06_ROOT).as_os_str()
 }
@@ -173,6 +177,7 @@ fn wallet_local_root(path: &Path) -> Option<&'static Path> {
         crate::pndr_s28_grant::WALLET_W04_W05_S01B_ROOT,
         crate::pndr_s28_grant::WALLET_W04_W05_S08_ROOT,
         crate::pndr_s28_grant::WALLET_W04_W05_S09_ROOT,
+        crate::pndr_s28_grant::DPOS_B04_ROOT,
         crate::pndr_s28_grant::DPOS_B06_ROOT,
         crate::pndr_s28_grant::WALLET_W04_W05_S10_ROOT,
         crate::pndr_s28_grant::WALLET_W06_W10_S05B_ROOT,
@@ -194,6 +199,19 @@ fn wallet_local_root(path: &Path) -> Option<&'static Path> {
             &["source/account", "protected-worker"]
         } else if is_wallet_s01b_root(root) {
             &["retained/v/account", "restored/p", "protected-worker"]
+        } else if is_dpos_b04_root(root) {
+            &[
+                "vault/account",
+                "recovered/account",
+                "recipient/account",
+                "protected-worker",
+                "recovered-protected-worker",
+                "recipient-protected-worker",
+                "imports/p/originals",
+                "imports/q/originals",
+                "q",
+                "w/q",
+            ]
         } else if is_dpos_b06_root(root) {
             &["vault/account", "recovered/account", "protected-worker"]
         } else if is_wallet_s09_root(root)
@@ -227,14 +245,26 @@ fn wallet_local_root(path: &Path) -> Option<&'static Path> {
             ]
             .into_iter()
             .any(|name| path.as_os_str() == root.join(name).as_os_str())
-            || ((is_dpos_b06_root(root)
+            || ((is_dpos_b04_root(root)
+                || is_dpos_b06_root(root)
                 || is_wallet_s09_root(root)
                 || is_wallet_s10_root(root)
                 || is_wallet_s05b_root(root)
                 || is_wallet_s07r1_root(root)
                 || is_wallet_w06_s06_root(root)
                 || is_wallet_w06_s09_root(root))
-                && path.as_os_str() == root.join("catalog-provider-enrollment").as_os_str())
+                && (path.as_os_str() == root.join("catalog-provider-enrollment").as_os_str()
+                    || (is_dpos_b04_root(root)
+                        && path.as_os_str()
+                            == root.join("catalog-provider-enrollment-q").as_os_str())))
+            || (is_dpos_b04_root(root)
+                && [
+                    "session-b",
+                    "provider-setup-plan-q",
+                    "provider-setup-inputs-q",
+                ]
+                .into_iter()
+                .any(|name| path.as_os_str() == root.join(name).as_os_str()))
             || is_wallet_s01b_provider_file(path, root)
         {
             return Some(root);
@@ -295,6 +325,7 @@ pub fn is_current_same_pair_recovery_root(path: &Path) -> bool {
     is_bob_same_pair_recovery_root(path)
         || is_dpos_same_pair_recovery_root(path)
         || is_wallet_s01b_root(path)
+        || is_dpos_b04_root(path)
         || is_dpos_b06_root(path)
         || is_wallet_s09_root(path)
         || is_wallet_s10_root(path)
@@ -336,6 +367,7 @@ pub fn uses_dpos_local_capacity(path: &Path) -> bool {
         || is_nam_s12_root(path)
         || is_dpos_s06_root(path)
         || is_wallet_s01b_root(path)
+        || is_dpos_b04_root(path)
         || is_dpos_b06_root(path)
         || is_wallet_s09_root(path)
         || is_wallet_s10_root(path)
@@ -629,6 +661,7 @@ fn is_wallet_s01b_channel(path: &Path) -> bool {
         crate::pndr_s28_grant::WALLET_W04_W05_S01B_ROOT,
         crate::pndr_s28_grant::WALLET_W04_W05_S08_ROOT,
         crate::pndr_s28_grant::WALLET_W04_W05_S09_ROOT,
+        crate::pndr_s28_grant::DPOS_B04_ROOT,
         crate::pndr_s28_grant::DPOS_B06_ROOT,
         crate::pndr_s28_grant::WALLET_W04_W05_S10_ROOT,
         crate::pndr_s28_grant::WALLET_W06_W10_S05B_ROOT,
@@ -2318,6 +2351,65 @@ mod current_local_policy_tests {
             }
         }
     }
+    #[test]
+    fn b04_routes_only_source_recovery_and_independent_recipient_scopes() {
+        let root = Path::new(crate::pndr_s28_grant::DPOS_B04_ROOT);
+        assert!(is_dpos_b04_root(root));
+        assert!(!is_dpos_b06_root(root) && !is_dpos_s06_root(root));
+        assert!(uses_dpos_local_capacity(root) && is_current_same_pair_recovery_root(root));
+        for scope in [
+            "p/send",
+            "q/send",
+            "q/sa",
+            "w/p/original",
+            "w/q/original",
+            "imports/p/originals/original",
+            "imports/q/originals/software-backend",
+            "vault/account/original",
+            "recovered/account/original",
+            "recipient/account/original",
+            "protected-worker/backend",
+            "recovered-protected-worker/backend",
+            "recipient-protected-worker/backend",
+            "provider-setup-plan-p",
+            "provider-setup-plan-q",
+            "provider-setup-inputs-q",
+            "session-b",
+            "catalog-provider-enrollment",
+            "catalog-provider-enrollment-q",
+        ] {
+            let path = root.join(scope);
+            assert_eq!(current_local_root(&path).as_deref(), Some(root), "{scope}");
+            assert!(is_s28_capacity_path(&path));
+        }
+        for scope in [
+            "r/send",
+            "w/r/original",
+            "imports/r/originals/original",
+            "imports/p/originals-other/original",
+            "imports/q/other/original",
+            "recipient/account-other/original",
+            "recovered/account-other/original",
+            "vault/account-other/original",
+            "recipient-protected-worker-other/backend",
+            "q/../p/send",
+            "q//send",
+            "q/./send",
+            "provider-setup-plan-r",
+            "catalog-provider-enrollment-r",
+        ] {
+            assert!(current_local_root(&root.join(scope)).is_none(), "{scope}");
+        }
+        for other in [
+            root.join("child"),
+            root.parent().unwrap().join("financial-02"),
+            PathBuf::from(format!("{}-other", root.display())),
+        ] {
+            assert!(!is_dpos_b04_root(&other));
+            assert!(current_local_root(&other.join("p/send")).is_none());
+        }
+    }
+
     #[test]
     fn b06_f1_routes_only_its_selected_protected_scopes() {
         let root = Path::new(crate::pndr_s28_grant::DPOS_B06_ROOT);

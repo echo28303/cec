@@ -1316,6 +1316,43 @@ impl WalletStore {
         )?;
         self.commit(batch)
     }
+    /// Every archived operation barrier must belong to an inventoried original.
+    /// An orphan cannot disappear behind a missing plan during B04 restoration.
+    pub(crate) fn audit_dpos_submission_keys(
+        &mut self,
+        ids: &std::collections::BTreeSet<Id>,
+    ) -> Result<()> {
+        if ids.len() > MAX_PLANS * 3 {
+            return Err(WalletError::Limit);
+        }
+        let mut expected = ids
+            .iter()
+            .map(|id| current_key(b"b06-submit/", id).map(|key| key.as_bytes().to_vec()))
+            .collect::<Result<std::collections::BTreeSet<_>>>()?;
+        let prefix = CurrentIndexKey::new(b"b06-submit/")?;
+        let mut cursor = None;
+        loop {
+            let page = self.engine.prefix(
+                prefix.as_bytes(),
+                cursor.as_ref(),
+                32,
+                indexed_store::MAX_PAGE_BYTES,
+            )?;
+            for (key, _) in page.rows {
+                if !expected.remove(&key) {
+                    return Err(WalletError::RecoveryGuarded);
+                }
+            }
+            cursor = page.next;
+            if cursor.is_none() {
+                break;
+            }
+        }
+        if !expected.is_empty() {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        Ok(())
+    }
     pub(crate) fn dpos_retain_candidate(
         &mut self,
         plan: &PlanData,
@@ -1323,7 +1360,7 @@ impl WalletStore {
     ) -> Result<()> {
         self.dpos_retain_candidate_inner(plan, candidate, None)
     }
-    /// The fresh B06 candidate and authenticated never-submitted marker select
+    /// The fresh B06/B04 candidate and authenticated never-submitted marker select
     /// together. Reobserving an old candidate cannot manufacture this marker.
     pub(crate) fn dpos_retain_candidate_b06(
         &mut self,
@@ -2390,6 +2427,28 @@ mod target_capacity_tests {
             final_operation_failure: None,
             intent_reservation_failure: None,
         }
+    }
+
+    #[test]
+    fn b04_archive_submission_namespace_refuses_missing_and_orphan_barriers() {
+        let root = crate::tests::scratch();
+        let mut store = move_capacity_store(&root.join("b04-barrier-closure"));
+        let mut selected = std::collections::BTreeSet::new();
+        store.audit_dpos_submission_keys(&selected).unwrap();
+        selected.insert([61; 32]);
+        assert!(store.audit_dpos_submission_keys(&selected).is_err());
+        store
+            .b06_submission_records_write(&[([61; 32], b"original")])
+            .unwrap();
+        store.audit_dpos_submission_keys(&selected).unwrap();
+        store
+            .b06_submission_records_write(&[([62; 32], b"unselected")])
+            .unwrap();
+        assert!(store.audit_dpos_submission_keys(&selected).is_err());
+        selected.insert([62; 32]);
+        store.audit_dpos_submission_keys(&selected).unwrap();
+        selected.clear();
+        assert!(store.audit_dpos_submission_keys(&selected).is_err());
     }
 
     /// Storage atomicity only. Syntactic candidate DATA has no monetary proof.

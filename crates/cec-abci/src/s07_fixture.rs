@@ -1,6 +1,6 @@
 //! Test-only driver for the fresh-key signed S07 COMPONENT fixture.
 //! Included directly by owning test modules; this is not a production API.
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::{
     fs,
     io::{BufRead, BufReader, Write},
@@ -129,6 +129,119 @@ impl Driver {
             .unwrap();
         let mut driver = Self::spawn(binary, root, &format!("{}s", timeout.as_secs()));
         driver.retained = Some((decisions, 0));
+        driver
+    }
+    /// Resume the SAME B04 signed producer only at complete retained duties.
+    /// The Go owner independently validates all original signed bytes and keys;
+    /// incomplete signing requests never acquire authority from this collector.
+    pub fn with_b04_continuation(binary: &Path, root: &Path, timeout: Duration) -> Self {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        assert!(timeout.as_secs() > 0 && timeout.subsec_nanos() == 0);
+        let decisions = root.parent().unwrap().join("driver-decisions");
+        for directory in [root, decisions.as_path()] {
+            let m = fs::symlink_metadata(directory).unwrap();
+            assert!(m.is_dir() && !m.file_type().is_symlink());
+            assert_eq!(m.uid(), unsafe { libc::geteuid() });
+            assert_eq!(m.permissions().mode() & 0o777, 0o700);
+        }
+        let count = fs::read_dir(&decisions).unwrap().count();
+        assert!(
+            count >= 6 && count % 2 == 0,
+            "incomplete original signing duty forbids restart"
+        );
+        let mut height = 0u64;
+        let mut genesis = None;
+        let mut tip = None;
+        for sequence in 0..count / 2 {
+            let read = |kind: &str| {
+                let path = decisions.join(format!("{sequence:04}-{kind}.json"));
+                let m = fs::symlink_metadata(&path).unwrap();
+                assert!(m.is_file() && !m.file_type().is_symlink() && m.len() <= 64 * 1024 * 1024);
+                assert_eq!(m.uid(), unsafe { libc::geteuid() });
+                assert_eq!(m.permissions().mode() & 0o777, 0o600);
+                serde_json::from_slice::<Value>(&fs::read(path).unwrap()).unwrap()
+            };
+            let request = read("request");
+            let response = read("response");
+            match request["op"].as_str().unwrap() {
+                "init" => {
+                    assert_eq!(sequence, 0);
+                    assert_eq!(response["op"], "init");
+                    genesis = Some(response["genesis_sha256"].clone());
+                }
+                "block" => {
+                    height += 1;
+                    assert_eq!(request["height"], height);
+                    assert_eq!(response["height"], height);
+                    tip = Some(response["block_hash_hex"].clone());
+                }
+                "resume_b04_exact_prefix" => {
+                    assert_eq!(request["height"], height);
+                    assert_eq!(response["new_signatures"], 0);
+                    assert_eq!(response["block_hash_hex"], tip.clone().unwrap());
+                }
+                _ => panic!("unselected producer duty forbids B04 continuation"),
+            }
+        }
+        let mut driver = Self::spawn(binary, root, &format!("{}s", timeout.as_secs()));
+        driver.retained = Some((decisions, u64::try_from(count / 2).unwrap()));
+        let response=driver.call(json!({"op":"resume_b04_exact_prefix","purpose":"same-b04-financial-01-complete-prefix","height":height,"genesis_sha256":genesis.unwrap(),"tip_block_hash_hex":tip.unwrap()}));
+        assert_eq!(response["new_signatures"], 0);
+        assert_eq!(response["height"], height);
+        driver
+    }
+    /// The handover-complete B04 tail needs only its authenticated surviving keys.
+    /// Its independently frozen seedless projection retains all signing duties.
+    pub fn with_b04_surviving_continuation(binary: &Path, root: &Path, timeout: Duration) -> Self {
+        use std::os::unix::fs::PermissionsExt;
+        assert!(timeout.as_secs() > 0 && timeout.subsec_nanos() == 0);
+        let directory = root.parent().unwrap().join("surviving-driver-decisions");
+        let m = fs::symlink_metadata(&directory).unwrap();
+        assert!(m.is_dir() && !m.file_type().is_symlink());
+        assert_eq!(m.permissions().mode() & 0o777, 0o700);
+        let count = fs::read_dir(&directory).unwrap().count();
+        assert!(count >= 78 && count % 2 == 0);
+        let mut height = 0;
+        let mut genesis = Value::Null;
+        let mut tip = Value::Null;
+        for sequence in 0..count / 2 {
+            for kind in ["request", "response"] {
+                let path = directory.join(format!("{sequence:04}-{kind}.json"));
+                let m = fs::symlink_metadata(&path).unwrap();
+                assert!(m.is_file() && !m.file_type().is_symlink() && m.len() <= 64 * 1024 * 1024);
+                assert_eq!(m.permissions().mode() & 0o777, 0o600);
+                let value: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+                if kind == "request" {
+                    assert!(matches!(
+                        value["op"].as_str(),
+                        Some(
+                            "init_public"
+                                | "block"
+                                | "resume_b04_exact_prefix"
+                                | "resume_b04_surviving_prefix"
+                        )
+                    ));
+                } else {
+                    match value["op"].as_str().unwrap() {
+                        "init" => genesis = value["genesis_sha256"].clone(),
+                        "block" => {
+                            height = value["height"].as_u64().unwrap();
+                            tip = value["block_hash_hex"].clone();
+                        }
+                        "resume_b04_exact_prefix" | "resume_b04_surviving_prefix" => {
+                            assert_eq!(value["new_signatures"], 0)
+                        }
+                        _ => panic!("unselected surviving signing duty"),
+                    }
+                }
+            }
+        }
+        assert!(height >= 38);
+        let mut driver = Self::spawn(binary, root, &format!("{}s", timeout.as_secs()));
+        driver.retained = Some((directory, u64::try_from(count / 2).unwrap()));
+        let response=driver.call(json!({"op":"resume_b04_surviving_prefix","purpose":"same-b04-financial-01-surviving-prefix","height":height,"genesis_sha256":genesis,"tip_block_hash_hex":tip}));
+        assert_eq!(response["new_signatures"], 0);
+        assert_eq!(response["height"], height);
         driver
     }
     /// Resume only the complete original F1 init/H1/H2 transcript. The worker
@@ -794,8 +907,8 @@ impl PublicRpc {
             io::Read,
             net::TcpListener,
             sync::{
-                atomic::{AtomicBool, Ordering},
                 Arc,
+                atomic::{AtomicBool, Ordering},
             },
         };
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();

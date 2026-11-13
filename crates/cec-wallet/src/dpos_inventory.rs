@@ -18,6 +18,9 @@ pub(crate) enum InventoryCompletion {
     Retain,
     /// Unsupported uncertain or included-but-unconfirmed state stays guarded.
     Complete,
+    /// Checked B04 recovery keeps original uncertainty and its locks/barriers.
+    /// This authenticates retained dependencies, never a new effect or balance.
+    PreserveOriginals,
 }
 #[derive(Serialize)]
 pub(crate) struct InventorySummary {
@@ -35,6 +38,7 @@ enum Domain {
 impl Domain {
     fn select(d: &NetworkDescriptor) -> Result<Self> {
         if d.dpos_s06_local()
+            || d.dpos_b04_local()
             || (d.staking_config().is_some_and(|c| {
                 c.local_profile == cec_ledger::staking::funded_entry_core_profile() || c.pr01_h()
             }) && !d.network_admission_allowed())
@@ -956,15 +960,23 @@ pub(crate) fn audit_commission_inventory(
     completion: InventoryCompletion,
 ) -> Result<InventorySummary> {
     let d = genesis.descriptor();
+    if completion == InventoryCompletion::PreserveOriginals
+        && !(d.dpos_b04_local() && d.network_admission_allowed())
+    {
+        return Err(WalletError::Network);
+    }
     let domain = Domain::select(d)?;
     if !matches!(domain, Domain::MixedCore | Domain::FundedEntry)
         && view.note_tree()? != (genesis.root(), genesis.tree_size())
     {
         return Err(WalletError::History);
     }
-    if d.dpos_s06_local() {
+    if d.dpos_s06_local() || d.dpos_b04_local() {
         audit_export_engine(&mut store.engine)?;
         audit_joint_runtime(store)?;
+        if d.dpos_b04_local() {
+            crate::dpos_owner::audit_b04_submission_recovery(store)?;
+        }
     } else {
         store.audit_dpos_owner()?;
         if matches!(domain, Domain::MixedCore | Domain::FundedEntry) {
@@ -1068,7 +1080,7 @@ pub(crate) fn audit_commission_inventory(
         let cec_nam::operation::Kind::DposClaim { statement } = &c.body.kind else {
             if !matches!(domain, Domain::MixedCore | Domain::FundedEntry)
                 || !(c.body.kind == cec_nam::operation::Kind::Transfer
-                    || (d.dpos_s06_local()
+                    || ((d.dpos_s06_local() || d.dpos_b04_local())
                         && matches!(
                             c.body.kind,
                             cec_nam::operation::Kind::FeeContribution { .. }
@@ -1321,6 +1333,8 @@ pub(crate) fn audit_commission_inventory(
         results: vec![],
         pools: vec![],
     };
+    #[cfg(test)]
+    let mut b04_companion_statements = Vec::new();
     for plan in store.dpos_plans()? {
         let witness = plan.witness(secret)?;
         let s = &witness.statement;
@@ -1380,6 +1394,18 @@ pub(crate) fn audit_commission_inventory(
                 _ => return Err(WalletError::History),
             }
         }
+        if d.dpos_b04_local() && status.confirmed.is_none() {
+            summary.results.push(serde_json::json!({
+                "kind":"GUARDED_ORIGINAL", "plan":hex::encode(plan.id),
+                "action":s.action as u8, "transaction":candidate.as_ref().map(|c|hex::encode(c.id)),
+                "included":actual, "proof_started":status.proof_started,
+                "input_claim_nullifiers":s.nullifiers.iter().map(|nf|hex::encode(nf.bytes())).collect::<Vec<_>>(),
+                "output_commitments":s.outputs.iter().map(|(cm,_)|hex::encode(cm.bytes())).collect::<Vec<_>>(),
+                "funding_inputs":plan.funding.iter().map(hex::encode).collect::<Vec<_>>(),
+                "status":if actual.is_some() {"INCLUDED_UNCONFIRMED"} else {"ORIGINAL_UNRESOLVED"},
+                "guarded":true, "spendability_established":false
+            }));
+        }
         let Some(at) = actual else {
             if status.confirmed.is_some() {
                 return Err(WalletError::History);
@@ -1398,6 +1424,8 @@ pub(crate) fn audit_commission_inventory(
             return Err(WalletError::History);
         }
         included(s, &state, pool, at.0, at.1)?;
+        #[cfg(test)]
+        b04_companion_statements.push(s.clone());
         if status.confirmed.is_some()
             && let Some((note, association)) = crate::dpos_owner::confirmed_payout_note(
                 view,
@@ -1925,6 +1953,10 @@ pub(crate) fn audit_commission_inventory(
             r["through_height"].as_u64(),
         )
     });
+    #[cfg(test)]
+    for statement in b04_companion_statements {
+        b04_core_dispatch_companion(store, d, &statement)?;
+    }
     Ok(summary)
 }
 
@@ -1945,7 +1977,7 @@ fn audit_ordinary_inventory(
     native_outputs: &NativeOutputs,
     owned: &mut OwnedNotes,
 ) -> Result<()> {
-    if genesis.descriptor().dpos_s06_local() {
+    if genesis.descriptor().dpos_s06_local() || genesis.descriptor().dpos_b04_local() {
         return audit_native_ordinary_inventory(
             store,
             view,
@@ -2395,7 +2427,7 @@ pub(crate) fn audit_sender_frame_inventory(
     Ok(())
 }
 
-/// Native S06 uses the maintained PNDR domain audits, followed by a monetary
+/// Native S06 and B04 use the maintained PNDR domain audits, followed by a monetary
 /// association join against the same authenticated replay. It admits current
 /// recipient intake and conditional obligations without the component fixture's
 /// zero-delivery/own-change grammar. Neither private rows nor this audit create
@@ -2410,7 +2442,7 @@ fn audit_native_ordinary_inventory(
     native_outputs: &NativeOutputs,
     claim_notes: &mut OwnedNotes,
 ) -> Result<()> {
-    if !genesis.descriptor().dpos_s06_local() {
+    if !(genesis.descriptor().dpos_s06_local() || genesis.descriptor().dpos_b04_local()) {
         return Err(WalletError::Network);
     }
     audit_conditional_send_history(store, view)?;
@@ -2906,6 +2938,56 @@ fn exact_keys(
     }
     Ok(())
 }
+/// Optional focused test companion over actual verified included statements.
+/// No proof, context, result or private row is transplanted into B04. Existing
+/// core tests own cryptography, economics and original-context archive audits;
+/// the independently checked B04 loader selects the new action/inventory gates.
+#[cfg(test)]
+fn b04_core_dispatch_companion(
+    store: &mut WalletStore,
+    original: &NetworkDescriptor,
+    statement: &Statement,
+) -> Result<()> {
+    if original.dpos_b04_local() {
+        return Ok(());
+    }
+    let Some(selected) = crate::dpos_owner::b04_companion_descriptor() else {
+        return Ok(());
+    };
+    crate::dpos_owner::check_b04_companion_statement(statement)?;
+    if !Domain::select(selected)?.allows(statement) {
+        return Err(WalletError::Network);
+    }
+    // Reuse the exact genuine witness/candidate/private-graph validation above;
+    // retain the component import's writer guard instead of creating authority.
+    let writer_guarded = store.check_native_writable().is_err();
+    let role = statement
+        .inputs
+        .first()
+        .or_else(|| statement.outputs.first().map(|(_, m)| m))
+        .map(|m| m.role as u8)
+        .unwrap_or(0);
+    static SEEN: std::sync::Mutex<BTreeSet<(u8, u8, bool, bool, bool)>> =
+        std::sync::Mutex::new(BTreeSet::new());
+    if SEEN.lock().map_err(|_| WalletError::Artifact)?.insert((
+        statement.action as u8,
+        role,
+        statement.commission_selection.is_some(),
+        statement.reserve_selection.is_some(),
+        writer_guarded,
+    )) {
+        eprintln!(
+            "B04_CORE_DISPATCH_COMPANION action={:?} role={} commission={} reserve={} writer_guarded={} scope=checked_B04_gates_with_original_context_genuine_proof_private_closure;B04_native_inclusion_NOT_RUN",
+            statement.action,
+            role,
+            statement.commission_selection.is_some(),
+            statement.reserve_selection.is_some(),
+            writer_guarded
+        );
+    }
+    Ok(())
+}
+
 fn result_summary(r: &ReserveResult) -> serde_json::Value {
     serde_json::json!({"identity":hex::encode(r.identity),"source":hex::encode(r.source),"pool":hex::encode(r.pool),
         "predecessor":r.predecessor,"amount_asset_quanta":r.amount.get(),"origin":hex::encode(r.origin),"origin_height":r.origin_height,

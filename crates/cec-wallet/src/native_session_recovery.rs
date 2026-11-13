@@ -130,6 +130,14 @@ fn checked_restore_root(
 ) -> Result<&'static Path> {
     use cec_core::{pndr_dpos_b06_binding as b06, pndr_wallet_s01b_binding as s01b};
     let descriptor = env.genesis.ledger().descriptor();
+    // B04 independently retained FullWallet factors use NativeOwnerRestore.
+    // Its destination-owned authority cannot fall back to original-vault custody.
+    if descriptor.dpos_b04_local()
+        || owner_request.directory == Path::new(cec_core::pndr_dpos_b04_binding::OWNER_ROOT)
+        || request.destination == Path::new(cec_core::pndr_dpos_b04_binding::RESTORED_OWNER_ROOT)
+    {
+        return Err(WalletError::RecoveryGuarded);
+    }
     if descriptor.dpos_b06_local()
         || owner_request.directory.as_os_str() == Path::new(b06::OWNER_ROOT).as_os_str()
         || request.destination.as_os_str() == Path::new(b06::RESTORED_OWNER_ROOT).as_os_str()

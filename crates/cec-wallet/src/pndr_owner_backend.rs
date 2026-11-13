@@ -1580,8 +1580,12 @@ fn recovered_checkpoint(
         return Err(WalletError::History);
     }
     let policy = owner_policy_id(context.network, context.genesis, contact);
-    if view.network_descriptor().dpos_b06_local() {
-        crate::dpos_owner::audit_b06_submission_recovery(store)?;
+    if (view.network_descriptor().dpos_b06_local() || view.network_descriptor().dpos_b04_local()) {
+        if view.network_descriptor().dpos_b04_local() {
+            crate::dpos_owner::audit_b04_submission_recovery(store)?;
+        } else {
+            crate::dpos_owner::audit_b06_submission_recovery(store)?;
+        }
     }
     read_owner_policy(store, view.context().network, view.genesis_hash(), contact)?;
     // Enumerate before auditing: unknown/nonempty domains are guarded, never
@@ -1687,18 +1691,39 @@ impl PndrOwnerBackend {
     ) -> Result<Self> {
         if let Some(custody) = custody {
             custody.check_effect_capable_start(&mut wallet.store, &mut view, contact.own_root)?;
-            if config
+            if (config
                 .staking_genesis
                 .ledger()
                 .descriptor()
                 .dpos_b06_local()
-                && wallet
-                    .store
-                    .joint_head()?
-                    .keyring_directory()
-                    .starts_with(cec_core::pndr_dpos_b06_binding::RESTORED_OWNER_ROOT)
+                || config
+                    .staking_genesis
+                    .ledger()
+                    .descriptor()
+                    .dpos_b04_local())
+                && wallet.store.joint_head()?.keyring_directory().starts_with(
+                    if config
+                        .staking_genesis
+                        .ledger()
+                        .descriptor()
+                        .dpos_b04_local()
+                    {
+                        cec_core::pndr_dpos_b04_binding::RESTORED_OWNER_ROOT
+                    } else {
+                        cec_core::pndr_dpos_b06_binding::RESTORED_OWNER_ROOT
+                    },
+                )
             {
-                crate::dpos_owner::audit_b06_submission_recovery(&mut wallet.store)?;
+                if config
+                    .staking_genesis
+                    .ledger()
+                    .descriptor()
+                    .dpos_b04_local()
+                {
+                    crate::dpos_owner::audit_b04_submission_recovery(&mut wallet.store)?;
+                } else {
+                    crate::dpos_owner::audit_b06_submission_recovery(&mut wallet.store)?;
+                }
             }
         }
         let observation_only =
@@ -1747,7 +1772,8 @@ impl PndrOwnerBackend {
                 != services.genesis().ledger().descriptor().bytes()
             || config.staking_config.is_some()
                 != (services.genesis().ledger().descriptor().dpos_s06_local()
-                    || services.genesis().ledger().descriptor().dpos_b06_local())
+                    || (services.genesis().ledger().descriptor().dpos_b06_local()
+                        || services.genesis().ledger().descriptor().dpos_b04_local()))
             || config.requests.as_ref().is_some_and(|requests| {
                 requests.config.incoming_floor.network != contact.context.network
             })
@@ -3252,12 +3278,18 @@ impl PndrOwnerBackend {
                         .ledger()
                         .descriptor()
                         .dpos_s06_local()
-                        || self
+                        || (self
                             .services
                             .genesis()
                             .ledger()
                             .descriptor()
-                            .dpos_b06_local())
+                            .dpos_b06_local()
+                            || self
+                                .services
+                                .genesis()
+                                .ledger()
+                                .descriptor()
+                                .dpos_b04_local()))
                 {
                     return Err(WalletError::Network);
                 }
@@ -6362,12 +6394,18 @@ impl PndrOwnerBackend {
         Ok(Some(chain))
     }
     pub(crate) fn check_chain_start(&self) -> Result<()> {
-        if self
+        if (self
             .config
             .staking_genesis
             .ledger()
             .descriptor()
             .dpos_b06_local()
+            || self
+                .config
+                .staking_genesis
+                .ledger()
+                .descriptor()
+                .dpos_b04_local())
         {
             if self
                 .config
@@ -7545,12 +7583,18 @@ impl Backend for PndrOwnerBackend {
                 .retain_proof_observation(&result)
                 .map_err(|error| terminal_backend_error("staking_proof_observation", &error))?;
                 #[cfg(test)]
-                if self
+                if (self
                     .config
                     .staking_genesis
                     .ledger()
                     .descriptor()
                     .dpos_b06_local()
+                    || self
+                        .config
+                        .staking_genesis
+                        .ledger()
+                        .descriptor()
+                        .dpos_b04_local())
                     && self.inflight == Some((ticket, Pool::Proof))
                     && self.staking_inflight == Some(ticket.id)
                 {

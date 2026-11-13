@@ -111,7 +111,7 @@ def main():
         # handler. Compile its real helper closure rather than a stale file list.
         source_files += [ROOT / 'tools/engine-observer' / name for name in
                          ['b01_native_lifecycle_test.go', 'b05_native_test.go',
-                          'b05_f1_resume_test.go', 'view_control_fixture_test.go',
+                          'b05_f1_resume_test.go', 'b04_resume_test.go', 'view_control_fixture_test.go',
                           'view_receipt_fixture_test.go']]
     if args.b01_native_lifecycle:
         source_files.append(ROOT / 'tools/engine-observer/b01_native_lifecycle_test.go')

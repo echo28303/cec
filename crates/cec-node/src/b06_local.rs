@@ -7,7 +7,7 @@ use cec_abci::{
     genesis::ApplicationGenesis,
 };
 use cec_api::{Code, Result};
-use cec_core::pndr_dpos_b06_binding as binding;
+
 use cec_store::{B06FinancialAuthority, DurableWriter, StoreError};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -27,6 +27,28 @@ pub struct FinancialHistory {
     pub independent_pin_sha256_hex: String,
     pub expected_anchor_height: u64,
     pub verification_budget_ms: u64,
+}
+
+impl FinancialHistory {
+    fn check_selection(&self, root: &str, schema: &str) -> Result<()> {
+        let native = Path::new(root).join("native");
+        if self.schema != schema
+            || self.acquisition_source != "native-selected-independent-header-pin"
+            || !(2..=64).contains(&self.expected_anchor_height)
+            || !(100..=60_000).contains(&self.verification_budget_ms)
+            || self.blocks.as_os_str() != native.join("public/blocks").as_os_str()
+            || self.independent_pin.as_os_str()
+                != native
+                    .join(format!(
+                        "independent-pin-{}.json",
+                        self.expected_anchor_height
+                    ))
+                    .as_os_str()
+        {
+            return Err(Code::WrongProfile);
+        }
+        Ok(())
+    }
 }
 
 struct TrustedCut {
@@ -61,27 +83,27 @@ impl Selection {
         deadline: Instant,
     ) -> Result<Self> {
         let selected = config
-            .dpos_b06_financial_history
-            .as_ref()
+            .selected_financial_history()?
             .ok_or(Code::WrongProfile)?;
-        let native = Path::new(binding::RUN_ROOT).join("native");
-        if !genesis.ledger().descriptor().dpos_b06_local()
-            || !genesis.ledger().descriptor().network_admission_allowed()
-            || selected.schema != "cec-dpos-b06-f1-financial-history-v1"
-            || selected.acquisition_source != "native-selected-independent-header-pin"
-            || !(2..=64).contains(&selected.expected_anchor_height)
-            || !(100..=60_000).contains(&selected.verification_budget_ms)
-            || selected.blocks.as_os_str() != native.join("public/blocks").as_os_str()
-            || selected.independent_pin.as_os_str()
-                != native
-                    .join(format!(
-                        "independent-pin-{}.json",
-                        selected.expected_anchor_height
-                    ))
-                    .as_os_str()
-        {
+        let descriptor = genesis.ledger().descriptor();
+        let (root, schema) =
+            if config.dpos_b04_financial_history.is_some() && descriptor.dpos_b04_local() {
+                (
+                    cec_core::pndr_dpos_b04_binding::RUN_ROOT,
+                    "cec-dpos-b04-financial-history-v1",
+                )
+            } else if config.dpos_b06_financial_history.is_some() && descriptor.dpos_b06_local() {
+                (
+                    cec_core::pndr_dpos_b06_binding::RUN_ROOT,
+                    "cec-dpos-b06-f1-financial-history-v1",
+                )
+            } else {
+                return Err(Code::WrongProfile);
+            };
+        if !descriptor.network_admission_allowed() {
             return Err(Code::WrongProfile);
         }
+        selected.check_selection(root, schema)?;
         let raw = private(&selected.independent_pin, 4096)?;
         if cec_api::id(&selected.independent_pin_sha256_hex)?
             != <[u8; 32]>::from(Sha256::digest(&raw))
@@ -92,15 +114,30 @@ impl Selection {
         if pin.header_height() != selected.expected_anchor_height {
             return Err(Code::WrongNetwork);
         }
-        let trust = ClientTrust::bootstrap_b06_local(
-            genesis,
-            &config.native_observer,
-            &config.engine_genesis,
-            &selected.blocks,
-            pin,
-            &mut SystemClock,
-            deadline,
-        )
+        // Each selected descriptor reaches its own closed trust constructor.
+        // Generic clock constructors have distinct function-item types, so call
+        // them explicitly after the unchanged config/descriptor/path checks.
+        let trust = if descriptor.dpos_b04_local() {
+            ClientTrust::bootstrap_b04_local(
+                genesis,
+                &config.native_observer,
+                &config.engine_genesis,
+                &selected.blocks,
+                pin,
+                &mut SystemClock,
+                deadline,
+            )
+        } else {
+            ClientTrust::bootstrap_b06_local(
+                genesis,
+                &config.native_observer,
+                &config.engine_genesis,
+                &selected.blocks,
+                pin,
+                &mut SystemClock,
+                deadline,
+            )
+        }
         .map_err(|_| Code::NotReady)?;
         let selection = Self {
             trust: Mutex::new(trust),
@@ -146,5 +183,69 @@ impl B06FinancialAuthority for Selection {
         self.current_cut()
             .and_then(|cut| cut.matches(ledger))
             .map_err(|_| StoreError::FastPathDisabled)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn history(root: &str, schema: &str) -> FinancialHistory {
+        let native = Path::new(root).join("native");
+        FinancialHistory {
+            schema: schema.into(),
+            acquisition_source: "native-selected-independent-header-pin".into(),
+            blocks: native.join("public/blocks"),
+            independent_pin: native.join("independent-pin-12.json"),
+            independent_pin_sha256_hex: hex::encode([1; 32]),
+            expected_anchor_height: 12,
+            verification_budget_ms: 60_000,
+        }
+    }
+    #[test]
+    fn b04_history_requires_its_exact_paths_and_keeps_b06_selection() {
+        use cec_core::{pndr_dpos_b04_binding as b04, pndr_dpos_b06_binding as b06};
+        let valid = history(b04::RUN_ROOT, "cec-dpos-b04-financial-history-v1");
+        assert!(
+            valid
+                .check_selection(b04::RUN_ROOT, "cec-dpos-b04-financial-history-v1")
+                .is_ok()
+        );
+        let old = history(b06::RUN_ROOT, "cec-dpos-b06-f1-financial-history-v1");
+        assert!(
+            old.check_selection(b06::RUN_ROOT, "cec-dpos-b06-f1-financial-history-v1")
+                .is_ok()
+        );
+        assert!(
+            old.check_selection(b04::RUN_ROOT, "cec-dpos-b04-financial-history-v1")
+                .is_err()
+        );
+        assert!(
+            valid
+                .check_selection(b06::RUN_ROOT, "cec-dpos-b06-f1-financial-history-v1")
+                .is_err()
+        );
+        for pointer in 0..7 {
+            let mut wrong = valid.clone();
+            match pointer {
+                0 => wrong.blocks = PathBuf::from(format!("{}/.", wrong.blocks.display())),
+                1 => {
+                    wrong.independent_pin = wrong
+                        .independent_pin
+                        .with_file_name("independent-pin-13.json")
+                }
+                2 => wrong.expected_anchor_height = 1,
+                3 => wrong.verification_budget_ms = 60_001,
+                4 => wrong.acquisition_source = "backup-supplied-pin".into(),
+                5 => wrong.schema = old.schema.clone(),
+                6 => wrong.blocks = old.blocks.clone(),
+                _ => unreachable!(),
+            }
+            assert!(
+                wrong
+                    .check_selection(b04::RUN_ROOT, "cec-dpos-b04-financial-history-v1")
+                    .is_err(),
+                "case {pointer}"
+            );
+        }
     }
 }

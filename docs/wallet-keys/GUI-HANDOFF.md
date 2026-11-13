@@ -72,6 +72,14 @@ original UNKNOWN. It is not a general retry API.
 
 ## Native ownership, methods and lifecycle
 
+The separately checked [B04 local owner route](../dpos-b04-owner-recovery.md)
+adds current claim-family admission and complete saved-material recovery wiring
+without widening B06/S06/S09 or bare-component permissions. Its genuine funded
+entry passed, but the retained half-Move exceeds the unchanged finite financial
+capacity. Source-denied recovery, uncertain-original reconciliation and mature
+SystemClock payout/recipient onward spending remain NOT_RUN. This is a blocked
+development integration, not a new general wallet or recovery permission.
+
 The table notation **L** means Linux + `wallet-accounts-candidate`, which includes
 `pndr-send-candidate`; **N** additionally requires `pndr-local-network-candidate`.
 See the actual [features](../../crates/cec-wallet/Cargo.toml) and

@@ -7,7 +7,7 @@ const ROUTE: &[u8] = b"PNDRW03ROUTE\x01";
 pub(super) fn is_root(root: &Path) -> bool {
     if l::is_wallet_s01b_root(root)
         || l::is_wallet_s08_root(root)
-        || ((l::is_dpos_b06_root(root)
+        || (((l::is_dpos_b04_root(root) || l::is_dpos_b06_root(root))
             || l::is_wallet_s09_root(root)
             || (l::is_wallet_s05b_root(root) || l::is_wallet_s07r1_root(root))
             || (l::is_wallet_w06_s06_root(root) || l::is_wallet_w06_s09_root(root)))
@@ -53,7 +53,7 @@ impl Selection {
                 && (1..=2).contains(&count),
         )?;
         let protected = l::is_wallet_s01b_root(&root)
-            || ((l::is_dpos_b06_root(&root)
+            || (((l::is_dpos_b04_root(&root) || l::is_dpos_b06_root(&root))
                 || l::is_wallet_s09_root(&root)
                 || (l::is_wallet_s05b_root(&root) || l::is_wallet_s07r1_root(&root))
                 || (l::is_wallet_w06_s06_root(&root) || l::is_wallet_w06_s09_root(&root)))
@@ -61,9 +61,14 @@ impl Selection {
             || s08;
         if protected {
             super::super::wallet_s01b::admission(&root)?;
-            // One independently enrolled original; no later peer, renewal or
-            // replacement-device provisioning is authorized by this fixture.
-            l::need(mode == 1 && count == 1)?;
+            // Historical fixtures retain one original. B04 selects its two
+            // independent originals, read-only providers, or one imported
+            // original. Provider/FENCE authority is checked separately.
+            l::need(if l::is_dpos_b04_root(&root) {
+                (matches!(mode, 1 | 2) && (1..=2).contains(&count)) || (mode == 3 && count == 1)
+            } else {
+                mode == 1 && count == 1
+            })?;
         }
         let mut owners = Vec::new();
         for _ in 0..count {
@@ -71,7 +76,7 @@ impl Selection {
         }
         r.end()?;
         if protected {
-            l::need(owners == [0])?;
+            l::need(protected_owner_selection(&root, mode, &owners))?;
         }
         l::need(if mode == 3 {
             owners.len() == 1 && owners[0] < 2
@@ -129,6 +134,17 @@ impl Selection {
             path_blob(&mut out, p)?;
         }
         Ok(out)
+    }
+}
+fn protected_owner_selection(root: &Path, mode: u8, owners: &[usize]) -> bool {
+    if l::is_dpos_b04_root(root) {
+        match mode {
+            1 | 2 => owners == [0] || owners == [0, 1],
+            3 => owners == [0] || owners == [1],
+            _ => false,
+        }
+    } else {
+        mode == 1 && owners == [0]
     }
 }
 const CATALOG_READY: &[u8] = b"PNDRW03CAT\x01";
@@ -215,18 +231,24 @@ fn original_plan(s: &Selection, n: usize, owner: &Owner, imported: bool) -> Resu
     let inputs = setup_inputs(&raw, std::slice::from_ref(owner))?;
     let hash = p::hash(&inputs, &Metrics::default());
     if imported {
-        l::need(
-            l::read(&path, 16384)?.as_slice() == raw && l::read(&digest, 32)?.as_slice() == hash,
-        )?;
+        check_original_plan_binding(&raw, &hash, &l::read(&path, 16384)?, &l::read(&digest, 32)?)?;
     } else {
         s26::stable(&path, &raw)?;
         s26::stable(&digest, &hash)?;
     }
     Ok(())
 }
+fn check_original_plan_binding(
+    raw: &[u8],
+    hash: &p::Id,
+    retained_plan: &[u8],
+    retained_hash: &[u8],
+) -> Result<()> {
+    l::need(retained_plan == raw && retained_hash == hash)
+}
 fn exports_initial_catalog_providers(root: &Path, mode: u8) -> bool {
     mode == 1
-        && (l::is_dpos_b06_root(root)
+        && ((l::is_dpos_b04_root(root) || l::is_dpos_b06_root(root))
             || l::is_wallet_s09_root(root)
             || (l::is_wallet_s05b_root(root) || l::is_wallet_s07r1_root(root))
             || l::is_wallet_s10_root(root)
@@ -400,8 +422,41 @@ fn restored_rebind_request_with(
     }
     Ok(request)
 }
+fn b04_retained_rebind_with(
+    s: &Selection,
+    n: usize,
+    mut read: impl FnMut(&Path, usize) -> Result<Zeroizing<Vec<u8>>>,
+) -> Result<Vec<u8>> {
+    // Only the original owner's supported recovery may have selected a FENCE.
+    // The independent recipient remains a normal original writer.
+    l::need(s.mode == 3 && l::is_dpos_b04_root(&s.root) && n == 0 && s.owners == [n])?;
+    let imported = s.root.join("imports/p/originals");
+    let retained = s.root.join("p/restore-inputs");
+    let mut body = b"PNDRW09REBIND\x01".to_vec();
+    for (name, limit) in [
+        ("original", 160),
+        ("software-backend", 234),
+        ("service-recovery", 16384),
+    ] {
+        let original = read(&imported.join(name), limit)?;
+        l::need(original == read(&retained.join(name), limit)?)?;
+        l::blob(&mut body, &original)?;
+    }
+    Ok(body)
+}
 fn normalize_restored_factors(s: &Selection, n: usize, d: &mut Driver) -> Result<()> {
     l::need(s.mode == 3 && is_root(&s.root) && n < 2 && s.owners == [n])?;
+    if l::is_dpos_b04_root(&s.root) {
+        let retained = s.root.join(Selection::label(n)).join("restore-inputs");
+        if retained
+            .try_exists()
+            .map_err(|_| Error::StorageUnavailable)?
+        {
+            let body = b04_retained_rebind_with(s, n, l::read)?;
+            s26::rebind(d, &body)?;
+        }
+        return Ok(());
+    }
     let restored = s
         .root
         .join("restored")
@@ -504,26 +559,33 @@ pub(super) fn run(raw: &[u8]) -> Result<()> {
         // Exact original object-service capability bytes select initial Catalog
         // enrollment. The native fixture reads this private tmpfs record; it is
         // never mounted into source-denied recovery and grants no account writer.
-        l::need(drivers.len() == 1)?;
-        let services = &drivers[0].sender.services;
-        l::need(services.len() == 2)?;
-        let mut providers = b"PNDRW09CATS\x01".to_vec();
-        for service in services {
-            let pin = service.catalog.pin();
-            providers.extend(pin.service());
-            providers.extend(pin.public_key());
-            providers.extend(pin.network());
-            let cap = service
-                .puts
-                .iter()
-                .find(|cap| cap.grant().right == 1)
-                .ok_or(Error::Denied)?
-                .bytes();
-            l::need(cap.len() <= 492)?;
-            providers.extend((cap.len() as u16).to_be_bytes());
-            providers.extend(cap);
+        l::need(drivers.len() == 1 || (l::is_dpos_b04_root(&s.root) && drivers.len() == 2))?;
+        for (index, driver) in drivers.iter().enumerate() {
+            let services = &driver.sender.services;
+            l::need(services.len() == 2)?;
+            let mut providers = b"PNDRW09CATS\x01".to_vec();
+            for service in services {
+                let pin = service.catalog.pin();
+                providers.extend(pin.service());
+                providers.extend(pin.public_key());
+                providers.extend(pin.network());
+                let cap = service
+                    .puts
+                    .iter()
+                    .find(|cap| cap.grant().right == 1)
+                    .ok_or(Error::Denied)?
+                    .bytes();
+                l::need(cap.len() <= 492)?;
+                providers.extend((cap.len() as u16).to_be_bytes());
+                providers.extend(cap);
+            }
+            let name = if l::is_dpos_b04_root(&s.root) && s.owners[index] == 1 {
+                "catalog-provider-enrollment-q"
+            } else {
+                "catalog-provider-enrollment"
+            };
+            s26::stable(&s.root.join(name), &providers)?;
         }
-        s26::stable(&s.root.join("catalog-provider-enrollment"), &providers)?;
     }
     let mut providers = if s.mode == 1 {
         Some(startup("STAGED_PROVIDERS", || {
@@ -725,6 +787,140 @@ fn restored_factor_normalization_requires_exact_selected_paths_and_all_three_byt
 }
 
 #[test]
+fn b04_imported_coordinator_selects_one_original_and_preserves_old_profiles() {
+    let root = Path::new(pndr_mailbox::pndr_s28_grant::DPOS_B04_ROOT);
+    for owners in [&[0][..], &[1][..]] {
+        assert!(protected_owner_selection(root, 3, owners));
+    }
+    for owners in [&[][..], &[0, 1][..], &[1, 0][..], &[0, 0][..], &[2][..]] {
+        assert!(!protected_owner_selection(root, 3, owners));
+    }
+    assert!(protected_owner_selection(root, 1, &[0, 1]));
+    assert!(protected_owner_selection(root, 2, &[0, 1]));
+    assert!(!protected_owner_selection(root, 1, &[1]));
+    assert!(!protected_owner_selection(root, 2, &[1]));
+    for other in [
+        PathBuf::from(pndr_mailbox::pndr_s28_grant::DPOS_B06_ROOT),
+        root.join("child"),
+        root.parent().unwrap().join("financial-02"),
+    ] {
+        assert!(!protected_owner_selection(&other, 3, &[0]));
+        assert!(!protected_owner_selection(&other, 3, &[1]));
+    }
+    for n in 0..2 {
+        let selection = Selection {
+            mode: 3,
+            root: root.into(),
+            clock: root.join("clock"),
+            worker: "/immutable/archive".into(),
+            hash: [7; 32],
+            owners: vec![n],
+        };
+        let imported = selection.imported_owner(n);
+        let base = root
+            .join("imports")
+            .join(Selection::label(n))
+            .join("originals");
+        assert_eq!(imported.original, base.join("original"));
+        assert_eq!(imported.backend, base.join("software-backend"));
+        assert_eq!(imported.receive, base.join("receive-key-cipher"));
+        assert_eq!(imported.change, base.join("change-key-cipher"));
+    }
+}
+
+#[test]
+fn b04_imported_coordinator_requires_original_plan_and_input_hash() {
+    let root = Path::new(pndr_mailbox::pndr_s28_grant::DPOS_B04_ROOT);
+    let selection = Selection {
+        mode: 3,
+        root: root.into(),
+        clock: root.join("clock"),
+        worker: "/immutable/archive".into(),
+        hash: [7; 32],
+        owners: vec![0],
+    };
+    let raw = selection.plan(0).unwrap();
+    let mut inputs = raw.clone();
+    for bytes in [&[1; 160][..], &[2; 234][..], &[3; 64][..], &[4; 64][..]] {
+        l::blob(&mut inputs, bytes).unwrap();
+    }
+    let hash = p::hash(&inputs, &Metrics::default());
+    check_original_plan_binding(&raw, &hash, &raw, &hash).unwrap();
+    let mut changed_plan = raw.clone();
+    changed_plan[0] ^= 1;
+    assert!(check_original_plan_binding(&raw, &hash, &changed_plan, &hash).is_err());
+    let mut changed_inputs = inputs.clone();
+    *changed_inputs.last_mut().unwrap() ^= 1;
+    let changed_hash = p::hash(&changed_inputs, &Metrics::default());
+    assert!(check_original_plan_binding(&raw, &changed_hash, &raw, &hash).is_err());
+    let crossed_plan = selection.plan(1).unwrap();
+    assert!(check_original_plan_binding(&crossed_plan, &hash, &raw, &hash).is_err());
+}
+
+#[test]
+fn b04_imported_coordinator_normalizes_only_exact_retained_recovery_factors() {
+    let root = Path::new(pndr_mailbox::pndr_s28_grant::DPOS_B04_ROOT);
+    let mut selection = Selection {
+        mode: 3,
+        root: root.into(),
+        clock: root.join("clock"),
+        worker: "/immutable/archive".into(),
+        hash: [7; 32],
+        owners: vec![0],
+    };
+    let input = root.join("imports/p/originals");
+    let retained = root.join("p/restore-inputs");
+    let roles: [(&str, usize); 3] = [
+        ("original", 160),
+        ("software-backend", 234),
+        ("service-recovery", 512),
+    ];
+    let reader = |changed: Option<&'static str>| {
+        let input = &input;
+        let retained = &retained;
+        let roles = &roles;
+        move |path: &Path, limit: usize| -> Result<Zeroizing<Vec<u8>>> {
+            let name = path.file_name().and_then(|v| v.to_str()).unwrap();
+            assert!(
+                path == input.join(name) || path == retained.join(name),
+                "source-private read attempted"
+            );
+            let (index, (_, len)) = roles
+                .iter()
+                .enumerate()
+                .find(|(_, (role, _))| *role == name)
+                .unwrap();
+            assert!(*len <= limit);
+            let mut bytes = vec![index as u8 + 1; *len];
+            if changed == Some(name) && path.starts_with(&retained) {
+                bytes[0] ^= 1;
+            }
+            Ok(Zeroizing::new(bytes))
+        }
+    };
+    let body = b04_retained_rebind_with(&selection, 0, reader(None)).unwrap();
+    assert!(body.starts_with(b"PNDRW09REBIND\x01"));
+    for (name, _) in roles {
+        assert!(b04_retained_rebind_with(&selection, 0, reader(Some(name))).is_err());
+    }
+    selection.owners = vec![1];
+    assert!(
+        b04_retained_rebind_with(&selection, 1, |_, _| panic!(
+            "recipient rebind must refuse before reads"
+        ))
+        .is_err()
+    );
+    selection.owners = vec![0];
+    selection.mode = 1;
+    assert!(
+        b04_retained_rebind_with(&selection, 0, |_, _| panic!(
+            "wrong mode must refuse before reads"
+        ))
+        .is_err()
+    );
+}
+
+#[test]
 fn staged_envelope_refuses_foreign_root_extra_owner_or_crossed_clock() {
     let root = Path::new(pndr_mailbox::pndr_s28_grant::WALLET_W03_S07_ROOTS[0]);
     let build = |mode: u8, owners: &[u8], clock: &Path| {
@@ -892,6 +1088,8 @@ fn provider_only_readiness_authenticates_all_fixed_scopes_without_owner_or_issue
 #[test]
 fn initial_catalog_provider_export_selects_exact_protected_routes() {
     for root in [
+        pndr_mailbox::pndr_s28_grant::DPOS_B04_ROOT,
+        pndr_mailbox::pndr_s28_grant::DPOS_B06_ROOT,
         pndr_mailbox::pndr_s28_grant::WALLET_W04_W05_S09_ROOT,
         pndr_mailbox::pndr_s28_grant::WALLET_W04_W05_S10_ROOT,
         pndr_mailbox::pndr_s28_grant::WALLET_W06_W10_S05B_ROOT,

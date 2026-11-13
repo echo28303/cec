@@ -221,6 +221,17 @@ fn b06_native_keyring_path(keyring: &Path) -> bool {
     .iter()
     .any(|expected| keyring.as_os_str() == expected.as_os_str())
 }
+fn b04_native_keyring_path(keyring: &Path) -> bool {
+    use cec_core::pndr_dpos_b04_binding::{OWNER_ROOT, RECIPIENT_ROOT, RESTORED_OWNER_ROOT};
+    [
+        Path::new(OWNER_ROOT).join("keyring"),
+        Path::new(RESTORED_OWNER_ROOT).join("keyring"),
+        Path::new(RESTORED_OWNER_ROOT).join("reconstruction/restored/keyring"),
+        Path::new(RECIPIENT_ROOT).join("keyring"),
+    ]
+    .iter()
+    .any(|expected| keyring.as_os_str() == expected.as_os_str())
+}
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum B06NativeUsePhase {
     ReadOnlyOpen,
@@ -627,11 +638,34 @@ impl Authority {
         wallet: Id,
         check: Arc<dyn Fn() -> Result<()> + Send + Sync>,
     ) -> Result<B06NativeUseGuard> {
+        if !genesis.ledger().descriptor().dpos_b06_local() || !b06_native_keyring_path(keyring) {
+            return Err(Error::Protocol);
+        }
+        self.set_selected_native_use_guard(genesis, keyring, wallet, check)
+    }
+    /// The B04 original/recovered owner and independent recipient are checked
+    /// against their own descriptor and exact paths before sharing the lifecycle.
+    pub fn set_b04_native_use_guard(
+        self: &Arc<Self>,
+        genesis: &crate::genesis::ApplicationGenesis,
+        keyring: &Path,
+        wallet: Id,
+        check: Arc<dyn Fn() -> Result<()> + Send + Sync>,
+    ) -> Result<B06NativeUseGuard> {
+        if !genesis.ledger().descriptor().dpos_b04_local() || !b04_native_keyring_path(keyring) {
+            return Err(Error::Protocol);
+        }
+        self.set_selected_native_use_guard(genesis, keyring, wallet, check)
+    }
+    fn set_selected_native_use_guard(
+        self: &Arc<Self>,
+        genesis: &crate::genesis::ApplicationGenesis,
+        keyring: &Path,
+        wallet: Id,
+        check: Arc<dyn Fn() -> Result<()> + Send + Sync>,
+    ) -> Result<B06NativeUseGuard> {
         let descriptor = genesis.ledger().descriptor();
-        let exact_root = b06_native_keyring_path(keyring);
-        if !exact_root
-            || wallet == [0; 32]
-            || !descriptor.dpos_b06_local()
+        if wallet == [0; 32]
             || !descriptor.network_admission_allowed()
             || self.capacity() != wire::Capacity::DposI5LocalV1
         {
@@ -1015,7 +1049,33 @@ impl Authority {
             != Path::new(cec_core::pndr_dpos_b06_binding::OWNER_ROOT)
                 .join("keyring")
                 .as_os_str()
-            || read_marker(&keyring.join(MARKER))?.as_deref() != Some(GUARDED)
+        {
+            return Err(Error::Guarded);
+        }
+        self.reconcile_selected_initial(keyring, candidate)
+    }
+    pub(crate) fn reconcile_b04_initial(
+        &self,
+        keyring: &Path,
+        candidate: &NativeBinding,
+    ) -> Result<B06InitialReconciliation> {
+        if ![
+            cec_core::pndr_dpos_b04_binding::OWNER_ROOT,
+            cec_core::pndr_dpos_b04_binding::RECIPIENT_ROOT,
+        ]
+        .iter()
+        .any(|root| keyring.as_os_str() == Path::new(root).join("keyring").as_os_str())
+        {
+            return Err(Error::Guarded);
+        }
+        self.reconcile_selected_initial(keyring, candidate)
+    }
+    fn reconcile_selected_initial(
+        &self,
+        keyring: &Path,
+        candidate: &NativeBinding,
+    ) -> Result<B06InitialReconciliation> {
+        if read_marker(&keyring.join(MARKER))?.as_deref() != Some(GUARDED)
             || self.capacity() != wire::Capacity::DposI5LocalV1
             || self.generation != 1
             || candidate.command_kind != 3
@@ -1650,6 +1710,36 @@ fn replace_marker(path: &Path, bytes: &[u8]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn b04_native_keyring_selection_preserves_all_original_b06_boundaries() {
+        use cec_core::pndr_dpos_b04_binding::{OWNER_ROOT, RECIPIENT_ROOT, RESTORED_OWNER_ROOT};
+        for path in [
+            Path::new(OWNER_ROOT).join("keyring"),
+            Path::new(RESTORED_OWNER_ROOT).join("keyring"),
+            Path::new(RESTORED_OWNER_ROOT).join("reconstruction/restored/keyring"),
+            Path::new(RECIPIENT_ROOT).join("keyring"),
+        ] {
+            assert!(b04_native_keyring_path(&path));
+            assert!(!b06_native_keyring_path(&path));
+            assert!(!b04_native_keyring_path(&PathBuf::from(format!(
+                "{}/.",
+                path.display()
+            ))));
+        }
+        for root in [
+            cec_core::pndr_dpos_b06_binding::OWNER_ROOT,
+            cec_core::pndr_dpos_b06_binding::RESTORED_OWNER_ROOT,
+        ] {
+            assert!(!b04_native_keyring_path(&Path::new(root).join("keyring")));
+        }
+        for path in [
+            format!("{OWNER_ROOT}-other/keyring"),
+            format!("{RESTORED_OWNER_ROOT}/../vault/account/keyring"),
+            format!("{RECIPIENT_ROOT}/reconstruction/restored/keyring"),
+        ] {
+            assert!(!b04_native_keyring_path(Path::new(&path)));
+        }
+    }
     #[test]
     fn b06_native_keyring_selection_accepts_only_exact_original_or_saved_kit_layout() {
         use cec_core::pndr_dpos_b06_binding::{OWNER_ROOT, RESTORED_OWNER_ROOT};

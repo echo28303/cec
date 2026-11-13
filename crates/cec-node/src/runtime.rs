@@ -45,6 +45,9 @@ pub struct Config {
     /// No native engine, consensus callback or extra continuity store is selected.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dpos_b06_financial_history: Option<crate::B06FinancialHistory>,
+    /// Exact B04 counterpart; the two selections are mutually exclusive.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dpos_b04_financial_history: Option<crate::B04FinancialHistory>,
     /// The exact closed S08 native-entry fixture. This enables no client API.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub dpos_operational_entry: bool,
@@ -77,6 +80,18 @@ pub struct Config {
     pub request_timeout_ms: u64,
     #[serde(default = "default_free_disk")]
     pub minimum_free_disk_bytes: u64,
+}
+impl Config {
+    pub(crate) fn selected_financial_history(&self) -> Result<Option<&crate::B06FinancialHistory>> {
+        match (
+            &self.dpos_b06_financial_history,
+            &self.dpos_b04_financial_history,
+        ) {
+            (Some(_), Some(_)) => Err(Code::WrongProfile),
+            (Some(history), None) | (None, Some(history)) => Ok(Some(history)),
+            (None, None) => Ok(None),
+        }
+    }
 }
 fn default_free_disk() -> u64 {
     1024 * 1024 * 1024
@@ -503,8 +518,7 @@ where
     // The native parent supplies only its remaining finite startup allowance.
     // Carry one deadline through genesis loading, writer replay and history work.
     let b06_verification_deadline = config
-        .dpos_b06_financial_history
-        .as_ref()
+        .selected_financial_history()?
         .map(|selected| {
             if !(100..=60_000).contains(&selected.verification_budget_ms) {
                 return Err(Code::WrongProfile);
@@ -520,7 +534,9 @@ where
     let profile = NamProfileFiles::load(&config.profile_dir).map_err(|_| Code::SafetyHalt)?;
     let genesis = load_admitted_genesis(&config, &profile)?;
     if config.dpos_b06_financial_history.is_some() != genesis.ledger().descriptor().dpos_b06_local()
-        || config.dpos_b06_financial_history.is_some()
+        || config.dpos_b04_financial_history.is_some()
+            != genesis.ledger().descriptor().dpos_b04_local()
+        || config.selected_financial_history()?.is_some()
             && (create || !genesis.ledger().descriptor().network_admission_allowed())
     {
         return Err(Code::WrongProfile);
@@ -595,7 +611,7 @@ where
         node_id: config.engine_node_id.clone(),
     };
     let sync_readers = readers.clone();
-    let sync_control = if config.dpos_b06_financial_history.is_some() {
+    let sync_control = if config.selected_financial_history()?.is_some() {
         None
     } else {
         Some(
@@ -703,7 +719,7 @@ where
     {
         return Err(Code::WrongNetwork);
     }
-    let b06_financial = if config.dpos_b06_financial_history.is_some() {
+    let b06_financial = if config.selected_financial_history()?.is_some() {
         let selected = Arc::new(crate::b06_local::Selection::open(
             &config,
             &genesis,
@@ -1029,7 +1045,7 @@ where
     });
     println!(
         "{}",
-        serde_json::json!({"status":"READY","api_address":api.as_ref().map(|server| server.address),"private_api_unix_enabled":private_api.is_some(),"config_hash_hex":hex::encode(node.context.config),"mode":if node.b06_financial.is_some(){"b06-local-financial-snapshot"}else{"cec"},"consensus_ready":node.b06_financial.is_none()})
+        serde_json::json!({"status":"READY","api_address":api.as_ref().map(|server| server.address),"private_api_unix_enabled":private_api.is_some(),"config_hash_hex":hex::encode(node.context.config),"mode":if node.descriptor.dpos_b04_local(){"b04-local-financial-snapshot"}else if node.b06_financial.is_some(){"b06-local-financial-snapshot"}else{"cec"},"consensus_ready":node.b06_financial.is_none()})
     );
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
         .map_err(|_| Code::Unavailable)?;

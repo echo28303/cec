@@ -807,7 +807,7 @@ pub(super) fn i5_recovery_inputs(driver: &Driver) -> Result<Option<[PathBuf; 3]>
     }
     if let Some(root) = l::current_local_root(&driver.sender.work).filter(|root| {
         l::is_wallet_s01b_root(root)
-            || (l::is_dpos_b06_root(root)
+            || ((l::is_dpos_b04_root(root) || l::is_dpos_b06_root(root))
                 || l::is_wallet_s09_root(root)
                 || l::is_wallet_s05b_root(root)
                 || l::is_wallet_s07r1_root(root)

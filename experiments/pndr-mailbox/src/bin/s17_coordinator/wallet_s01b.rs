@@ -36,7 +36,7 @@ pub(super) fn admission(root: &Path) -> Result<()> {
     l::need(
         l::is_wallet_s01b_root(root)
             || l::is_wallet_s08_root(root)
-            || (l::is_dpos_b06_root(root)
+            || ((l::is_dpos_b04_root(root) || l::is_dpos_b06_root(root))
                 || l::is_wallet_s09_root(root)
                 || l::is_wallet_s05b_root(root)
                 || l::is_wallet_s07r1_root(root)
@@ -79,8 +79,18 @@ impl WorkerCall {
 pub(super) fn worker(driver: &Driver, role: u8, paths: &[&Path]) -> Result<WorkerCall> {
     let root = l::current_local_root(&driver.sender.work).ok_or(Error::Denied)?;
     admission(&root)?;
-    let selected_workspace = root.join("protected-worker");
-    let workspace = if l::is_dpos_b06_root(&root)
+    let owner = driver.sender.work.parent().ok_or(Error::Denied)?;
+    let selected_workspace = if l::is_dpos_b04_root(&root) {
+        l::need(owner == root.join("p") || owner == root.join("q"))?;
+        root.join(if owner == root.join("q") {
+            "recipient-protected-worker"
+        } else {
+            "protected-worker"
+        })
+    } else {
+        root.join("protected-worker")
+    };
+    let workspace = if (l::is_dpos_b04_root(&root) || l::is_dpos_b06_root(&root))
         || l::is_wallet_w06_s06_root(&root)
         || l::is_wallet_w06_s09_root(&root)
     {
@@ -137,10 +147,15 @@ pub(super) fn worker(driver: &Driver, role: u8, paths: &[&Path]) -> Result<Worke
         l::write(&call.directory.join(&name), &l::read(source, bound)?)?;
         path_blob(&mut request, &Path::new(workspace).join(name))?;
     }
+    let operation_root = if l::is_dpos_b04_root(&root) {
+        owner.to_path_buf()
+    } else {
+        root.join("p")
+    };
     for (index, source) in paths.iter().enumerate() {
         // Only original provider/coordinator DATA can be translated. An account
         // or arbitrary host path cannot become an extra mount/input.
-        l::need(source.starts_with(root.join("p")))?;
+        l::need(source.starts_with(&operation_root))?;
         let name = format!("operation-{index}");
         let bound = match (role, index) {
             (2, 0) | (3, 3) => 4096,
@@ -242,8 +257,11 @@ pub(super) fn worker(driver: &Driver, role: u8, paths: &[&Path]) -> Result<Worke
 pub(super) fn rebind_inputs(driver: &Driver, body: &[u8]) -> Result<Vec<u8>> {
     let root = l::current_local_root(&driver.sender.work).ok_or(Error::Denied)?;
     admission(&root)?;
+    if l::is_dpos_b04_root(&root) {
+        l::need(driver.sender.work == root.join("p/send"))?;
+    }
     let mut r = l::Cursor::new(body);
-    if (l::is_dpos_b06_root(&root)
+    if ((l::is_dpos_b04_root(&root) || l::is_dpos_b06_root(&root))
         || l::is_wallet_s09_root(&root)
         || l::is_wallet_s05b_root(&root)
         || (l::is_wallet_w06_s06_root(&root) || l::is_wallet_w06_s09_root(&root)))

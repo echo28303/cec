@@ -24,6 +24,19 @@ pub(crate) struct RestoredStartScope {
     deadline: Instant,
 }
 impl RestoredStartScope {
+    pub(crate) fn new(
+        guard: cec_abci::pndr_publication::B06NativeUseGuard,
+        services: std::sync::Arc<crate::pndr_owner_services::PndrOwnerServices>,
+        chain: crate::pndr_owner_backend::ChainDispatch,
+        deadline: Instant,
+    ) -> Self {
+        Self {
+            guard,
+            services,
+            chain,
+            deadline,
+        }
+    }
     pub(crate) fn join(&self, current: &mut crate::CurrentWallet) -> Result<()> {
         #[cfg(feature = "pndr-local-network-candidate")]
         self.services.advance_b06_startup_history(
@@ -488,7 +501,9 @@ impl SelectedOwner {
         deadline: Instant,
         authority: std::sync::Arc<crate::interactive_authority::InteractiveAuthority>,
     ) -> Result<(crate::CurrentWallet, Option<RestoredStartScope>)> {
-        if !env.genesis.ledger().descriptor().dpos_b06_local() {
+        if !(env.genesis.ledger().descriptor().dpos_b06_local()
+            || env.genesis.ledger().descriptor().dpos_b04_local())
+        {
             return self
                 .restored_open_current(request, env, settings, deadline)
                 .map(|current| (current, None));
@@ -589,7 +604,9 @@ impl SelectedOwner {
             env.genesis.clone(),
             self.restored_service_custody(settings)?,
         )?;
-        let services = if env.genesis.ledger().descriptor().dpos_b06_local() {
+        let services = if (env.genesis.ledger().descriptor().dpos_b06_local()
+            || env.genesis.ledger().descriptor().dpos_b04_local())
+        {
             // restored_check_ready authenticated these exact bytes against the
             // retained original FENCE, not a caller-selected epoch.
             let epoch: [u8; 40] = self

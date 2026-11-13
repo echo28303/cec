@@ -3,6 +3,7 @@ mod admission;
 mod anchor_sync;
 mod b06_local;
 pub use b06_local::FinancialHistory as B06FinancialHistory;
+pub use b06_local::FinancialHistory as B04FinancialHistory;
 mod bench_events;
 mod collector;
 mod dpos_p5;
@@ -686,7 +687,7 @@ impl Node {
         let p7 = descriptor.dpos_commission_share() && !p11;
         let p10 = descriptor.dpos_reserve_recovery();
         let p9 = descriptor.dpos_reserve_capture() && !p10;
-        let expected_profile = if descriptor.dpos_b06_local() {
+        let expected_profile = if descriptor.dpos_b06_local() || descriptor.dpos_b04_local() {
             cec_ledger::staking::authority_continuity_profile()
         } else if descriptor.swaps_s08_local() {
             cec_core::pndr_s28_capacity::SwapsS08Local::identity()
@@ -750,12 +751,16 @@ impl Node {
         let permit = descriptor
             .local_pndr_authorization()
             .ok_or(Code::WrongProfile)?;
-        if descriptor.dpos_b06_local() {
+        if descriptor.dpos_b06_local() || descriptor.dpos_b04_local() {
             native_validators_exact_source(
                 permit.manifest(),
                 &self.engine,
                 &keys,
-                cec_core::pndr_dpos_b06_binding::AUTHORIZATION_SCHEMA,
+                if descriptor.dpos_b04_local() {
+                    cec_core::pndr_dpos_b04_binding::AUTHORIZATION_SCHEMA
+                } else {
+                    cec_core::pndr_dpos_b06_binding::AUTHORIZATION_SCHEMA
+                },
                 4,
             )?;
         } else if descriptor.nam_fee_local() {
@@ -869,7 +874,7 @@ impl Node {
         }
         match request {
             Request::DposP5Control { action } => {
-                if self.descriptor.dpos_b06_local() {
+                if self.descriptor.dpos_b06_local() || self.descriptor.dpos_b04_local() {
                     dpos_p5::control_b06(self.clone(), action, authorization.as_deref()).await
                 } else {
                     dpos_p5::control(self.clone(), action, authorization.as_deref()).await
@@ -963,7 +968,7 @@ impl Node {
                     financial
                 } else { Value::Null };
                 Ok(
-                    json!({"ready":current_financial_snapshot&&node.ready.load(Ordering::Acquire)&&!node.anchor_sync.admission.paused(),"consensus_ready":node.ready.load(Ordering::Acquire)&&node.b06_financial.is_none(),"readiness_source":if node.b06_financial.is_some(){"b06-independent-signed-history"}else{"native-engine"},"financial":financial,"height":head.height,"state_hash_hex":hex::encode(head.state_hash),"config_hash_hex":hex::encode(node.context.config),"profile_id_hex":hex::encode(node.context.profile),"signing_halted":writer.signing_halted,"reserve_count":writer.reserve_count,"reserve_budget":writer.reserve_budget,"durable_sequence":writer.durable_sequence,"backlog":node.admission.len()?,"payment_backlog":payment_backlog,"verification_active":writer.active_verifications,"verification_queued":writer.queued_verifications,"version":env!("CARGO_PKG_VERSION"),"version_hashes":node.provenance,"disk":health::disk(&node.database),"minimum_free_disk_bytes":node.minimum_free_disk_bytes}),
+                    json!({"ready":current_financial_snapshot&&node.ready.load(Ordering::Acquire)&&!node.anchor_sync.admission.paused(),"consensus_ready":node.ready.load(Ordering::Acquire)&&node.b06_financial.is_none(),"readiness_source":if node.descriptor.dpos_b04_local(){"b04-independent-signed-history"}else if node.b06_financial.is_some(){"b06-independent-signed-history"}else{"native-engine"},"financial":financial,"height":head.height,"state_hash_hex":hex::encode(head.state_hash),"config_hash_hex":hex::encode(node.context.config),"profile_id_hex":hex::encode(node.context.profile),"signing_halted":writer.signing_halted,"reserve_count":writer.reserve_count,"reserve_budget":writer.reserve_budget,"durable_sequence":writer.durable_sequence,"backlog":node.admission.len()?,"payment_backlog":payment_backlog,"verification_active":writer.active_verifications,"verification_queued":writer.queued_verifications,"version":env!("CARGO_PKG_VERSION"),"version_hashes":node.provenance,"disk":health::disk(&node.database),"minimum_free_disk_bytes":node.minimum_free_disk_bytes}),
                 )
             }).await,
             Request::GetMetrics => {

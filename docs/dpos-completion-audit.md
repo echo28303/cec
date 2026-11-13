@@ -938,3 +938,73 @@ full-SHA and changed-file byte/Git-mode readback. Independent S09 work, 15 unrel
 untracked support files, original reports/coverage and retained private custody
 remain preserved. **5 backend + 4 additional testnet outcomes remain; D04 is OPEN.**
 No later outcome, qualification, public admission or activation is selected.
+
+
+### 2026-11-13 UTC — B04 owner recovery implementation in progress
+
+B04 execution starts from accepted source `d16b4194e8d6ae9a3957b99d71d077213d5adf4f`
+and support `660fd0a80abb55d921eb1a37a760003c2d4cd2bd` in the retained topic
+worktrees. Wallet S12 confirmed no active overlapping ownership/build. Exact B04
+local selection, full current owner-family consumers and independently saved
+FullWallet recovery are under implementation. The one selected financial case
+has not started. Count remains **5 backend + 4 additional testnet outcomes**;
+D04 remains OPEN. See [B04 owner recovery](dpos-b04-owner-recovery.md).
+
+Initial exact binding/refusal checks passed (two new binding tests, one B04
+endpoint check and two retained B06 binding controls). The first provider compile
+found a Path/PathBuf branch type mismatch before any runtime or money; its failed
+log is retained and the correction is scoped. No joined recovery, payout or
+recipient spend PASS is claimed. Both mains and historical fixtures remain intact.
+
+### 2026-11-13 UTC — B04 original setup retained after launcher refusal
+
+Focused exact admission, history/keyring separation, provider routing, archive scope,
+source-denied selector/self-spawn and wallet barrier checks passed at their stated
+scopes. The first fresh setup invocation stopped after 14.37 seconds at protected
+enrollment: the sandbox lacked the existing B06 launcher's `ldd`/Bash dependency.
+The backend worker had not run; no provider services or Deposit occurred. The
+original custody, genuine signed H2 and 281-file private state inventory remain
+retained. A read-only actual-genesis B04 loader/crossed-permit check passed in
+8.17 seconds. Corrected same-original continuation is in progress; B04 remains
+NOT_ESTABLISHED, count **5 + 4**, D04 OPEN. No historical result is rewritten.
+
+### 2026-11-13 UTC — B04 setup passed; exact first preparation retained
+
+Same-fixture setup 0004 passed (15.69 seconds) after scoped plan, owner-identity
+and selected-sender route corrections. Both original provider domains remain;
+Alice's completed protection/kit were reused unchanged and Bob completed first
+protection. The actual X03 selection is recorded before Deposit. The actual B04
+action gate passed (8.17 seconds), and the genuine entry/core-dispatch companion
+passed (235.77 seconds), without claiming B04 native inclusion.
+
+Entry 0005 was stopped after a diagnosed collector predicate waited for a field
+absent from the normal retained Deposit lookup response. The exact preparation
+intent/delivery, reservation and provider publications remain in the same case;
+no Prove request or inclusion ran. The 1333-file state and failure are retained,
+and owned descendants were reaped. Corrected same-original observation remains
+in progress. Full B04 is NOT_ESTABLISHED; count **5 + 4**, D04 OPEN.
+
+### 2026-11-13 UTC — B04 retained half-Move capacity stop
+
+B04 is **BLOCKED; 5 backend + 4 additional testnet outcomes remain**. The single
+original financial-01 completed Deposit H3 and RealizeEntry H9, authenticated by
+signed H10. Its genuine half-Move preparation/proof completed, but Reserve
+refused before any Move writer intent or vote. The owning retained-record check
+confirms fourteen future completion facts plus three originals require seventeen
+local slots against the unchanged sixteen. Removing duplicate blanket padding
+alone does not resolve that deficit. No operation, financial limit or clock was
+replaced/reset, and no further financial invocation was attempted.
+
+The original-writer authenticated readback passed for all four writers at F9,
+sequence 32, reserve count 2, with no Move duties. Protocol journals and all
+wallet/provider/proof/signed-history files remained unchanged; ordinary RocksDB
+reopen housekeeping is separately recorded. Three genuine entry/target/Reserve
+companions passed at their original-context and checked-current-dispatch scopes.
+The bounded independent review agrees with retaining the original and stopping.
+
+The required uncertain original, complete source-denied recovery, mature
+SystemClock payout and independent recipient onward spend remain NOT_RUN; final
+whole-journey conservation and B04 acceptance are not established. This execution
+does not close B04/X03, change D04 OPEN or select another outcome. See the
+[B04 implementation and retained result](dpos-b04-owner-recovery.md) and
+[support summary](https://github.com/echo28303/cec-support/blob/codex/dpos/reports/CEC-DPoS/B04/SUMMARY.md).

@@ -196,16 +196,24 @@ pub(crate) fn validate_configuration(config: &Config, genesis: &ApplicationGenes
         .ok_or(Code::FastPathDisabled)?
         .manifest();
     let nodes = manifest["nodes"].as_array().ok_or(Code::WrongNetwork)?;
-    let b06_snapshot = config.dpos_b06_financial_history.is_some();
-    if b06_snapshot && !descriptor.dpos_b06_local() {
+    let b06_snapshot = config.selected_financial_history()?.is_some();
+    if config.dpos_b06_financial_history.is_some() && !descriptor.dpos_b06_local()
+        || config.dpos_b04_financial_history.is_some() && !descriptor.dpos_b04_local()
+    {
         return Err(Code::WrongProfile);
     }
     let own = nodes
         .iter()
         .position(|n| n["engine_node_id"] == config.engine_node_id)
         .ok_or(Code::WrongNetwork)?;
-    if descriptor.dpos_b06_local() || descriptor.dpos_s06_local() || descriptor.swaps_local() {
-        let binding = if descriptor.dpos_b06_local() {
+    if descriptor.dpos_b04_local()
+        || descriptor.dpos_b06_local()
+        || descriptor.dpos_s06_local()
+        || descriptor.swaps_local()
+    {
+        let binding = if descriptor.dpos_b04_local() {
+            cec_core::pndr_dpos_b04_binding::verify(&manifest["pndr_binding"])
+        } else if descriptor.dpos_b06_local() {
             cec_core::pndr_dpos_b06_binding::verify(&manifest["pndr_binding"])
         } else if descriptor.swaps_s08_local() {
             cec_core::pndr_swaps_s08_binding::verify(&manifest["pndr_binding"])
@@ -304,7 +312,12 @@ pub(crate) fn validate_configuration(config: &Config, genesis: &ApplicationGenes
         if b06_snapshot {
             // This exact retained configuration selects signed history, not a
             // live Comet process. Its bytes and paths remain independently pinned.
-            if raw != b"B06-F1 finite signed offline history; cadence_ms=12000; epoch_blocks=5\n" {
+            let expected: &[u8] = if descriptor.dpos_b04_local() {
+                b"B04 finite signed offline history; cadence_ms=12000; epoch_blocks=5\n"
+            } else {
+                b"B06-F1 finite signed offline history; cadence_ms=12000; epoch_blocks=5\n"
+            };
+            if raw != expected {
                 return Err(Code::WrongNetwork);
             }
         } else {

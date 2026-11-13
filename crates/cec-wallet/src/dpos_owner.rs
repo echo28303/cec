@@ -1390,6 +1390,44 @@ pub(crate) fn check_live_claim_actions(statement: &dpos::Statement) -> Result<()
     }
     Ok(())
 }
+fn check_descriptor_claim_actions(
+    descriptor: &cec_ledger::NetworkDescriptor,
+    statement: &dpos::Statement,
+) -> Result<()> {
+    if descriptor.dpos_b04_local() {
+        if !descriptor.network_admission_allowed() {
+            return Err(WalletError::Network);
+        }
+        let permit = descriptor
+            .local_pndr_authorization()
+            .ok_or(WalletError::Network)?;
+        cec_core::pndr_dpos_b04_binding::verify(&permit.manifest()["pndr_binding"])
+            .map_err(|_| WalletError::Network)?;
+        Ok(())
+    } else if descriptor.dpos_b06_local() {
+        if !descriptor.network_admission_allowed() {
+            return Err(WalletError::Network);
+        }
+        let permit = descriptor
+            .local_pndr_authorization()
+            .ok_or(WalletError::Network)?;
+        cec_core::pndr_dpos_b06_binding::verify(&permit.manifest()["pndr_binding"])
+            .map_err(|_| WalletError::Network)?;
+        Ok(())
+    } else if descriptor.dpos_s06_local() {
+        if !descriptor.network_admission_allowed() {
+            return Err(WalletError::Network);
+        }
+        let permit = descriptor
+            .local_pndr_authorization()
+            .ok_or(WalletError::Network)?;
+        cec_core::pndr_dpos_s06_binding::verify(&permit.manifest()["pndr_binding"])
+            .map_err(|_| WalletError::Network)?;
+        Ok(())
+    } else {
+        check_live_claim_actions(statement)
+    }
+}
 fn check_admitted_history(
     genesis: &cec_abci::genesis::ApplicationGenesis,
     replayed: &cec_ledger::descriptor::NetworkDescriptor,
@@ -1407,6 +1445,7 @@ fn check_admitted_history(
             "cec-network-dpos-i5-local-v1"
                 | "cec-network-dpos-s06-local-v3"
                 | cec_core::pndr_dpos_b06_binding::DESCRIPTOR_SCHEMA
+                | cec_core::pndr_dpos_b04_binding::DESCRIPTOR_SCHEMA
                 | "cec-network-dpos-s05-p7-local-v1"
                 | "cec-network-dpos-s05-p9-local-v1"
                 | "cec-network-dpos-s05-p10-local-v1"
@@ -1680,11 +1719,15 @@ pub(crate) fn confirmed_liquid_note(
 }
 
 impl DposOwnerContext<'_> {
+    fn archived_submission_barriers(&self) -> bool {
+        let descriptor = self.genesis.ledger().descriptor();
+        descriptor.dpos_b06_local() || descriptor.dpos_b04_local()
+    }
     fn check_chain(&self) -> Result<()> {
         if self.retained_lookup {
             return Ok(());
         }
-        if self.genesis.ledger().descriptor().dpos_b06_local() && self.chain.is_none() {
+        if self.archived_submission_barriers() && self.chain.is_none() {
             return Err(WalletError::RecoveryGuarded);
         }
         self.chain.as_ref().map_or(Ok(()), |chain| chain.check())
@@ -1698,6 +1741,7 @@ impl DposOwnerContext<'_> {
             Some(
                 "cec-network-dpos-s06-local-v3"
                     | cec_core::pndr_dpos_b06_binding::DESCRIPTOR_SCHEMA
+                    | cec_core::pndr_dpos_b04_binding::DESCRIPTOR_SCHEMA
                     | "cec-network-dpos-s05-p7-local-v1"
                     | "cec-network-dpos-s05-p9-local-v1"
                     | "cec-network-dpos-s05-p10-local-v1"
@@ -1710,10 +1754,13 @@ impl DposOwnerContext<'_> {
                 .ok_or(WalletError::Network)?;
             let s06 = raw["schema_version"] == "cec-network-dpos-s06-local-v3";
             let b06 = descriptor.dpos_b06_local();
+            let b04 = descriptor.dpos_b04_local();
             let p10 = raw["schema_version"] == "cec-network-dpos-s05-p10-local-v1";
             let p11 = raw["schema_version"] == "cec-network-dpos-s05-p11-local-v1";
             let s10 = raw["schema_version"] == "cec-network-nam-s10-local-v1";
-            let binding = if b06 {
+            let binding = if b04 {
+                cec_core::pndr_dpos_b04_binding::verify(&permit.manifest()["pndr_binding"])
+            } else if b06 {
                 cec_core::pndr_dpos_b06_binding::verify(&permit.manifest()["pndr_binding"])
             } else if s06 {
                 cec_core::pndr_dpos_s06_binding::verify(&permit.manifest()["pndr_binding"])
@@ -1738,7 +1785,9 @@ impl DposOwnerContext<'_> {
             if owner.owner_key != owner_key {
                 return Err(WalletError::Network);
             }
-            let restored = if b06 {
+            let restored = if b04 {
+                cec_core::pndr_dpos_b04_binding::RESTORED_OWNER_ROOT
+            } else if b06 {
                 cec_core::pndr_dpos_b06_binding::RESTORED_OWNER_ROOT
             } else if s06 {
                 let selected = permit.manifest()["pndr_binding"]["restored_owner_root"]
@@ -1758,24 +1807,31 @@ impl DposOwnerContext<'_> {
             } else {
                 cec_core::pndr_p10_binding::RESTORED_OWNER_ROOT
             };
-            let wallet_root =
-                if (p10 || p11 || s06 || b06) && self.config.wallet_dir.starts_with(restored) {
-                    let head = self.wallet.store.joint_head()?;
-                    let authority = head
-                        .publication_authority()
-                        .ok_or(WalletError::RecoveryGuarded)?;
-                    // The exact restored namespace alone never appoints a writer.
-                    // Its ordinary opener must have verified the same-pair FENCE.
-                    // Same-provider takeover retains the original pair. A
-                    // successor_anchor is specific to provider replacement and
-                    // would incorrectly require a different recovery operation.
-                    if authority.generation() == 0 {
-                        return Err(WalletError::RecoveryGuarded);
-                    }
-                    std::path::PathBuf::from(restored)
-                } else {
-                    owner.owner_root.clone()
-                };
+            let wallet_root = if (p10 || p11 || s06 || b06 || b04)
+                && self.config.wallet_dir.starts_with(restored)
+            {
+                if b04
+                    && owner.owner_root
+                        != std::path::Path::new(cec_core::pndr_dpos_b04_binding::OWNER_ROOT)
+                {
+                    return Err(WalletError::Network);
+                }
+                let head = self.wallet.store.joint_head()?;
+                let authority = head
+                    .publication_authority()
+                    .ok_or(WalletError::RecoveryGuarded)?;
+                // The exact restored namespace alone never appoints a writer.
+                // Its ordinary opener must have verified the same-pair FENCE.
+                // Same-provider takeover retains the original pair. A
+                // successor_anchor is specific to provider replacement and
+                // would incorrectly require a different recovery operation.
+                if authority.generation() == 0 {
+                    return Err(WalletError::RecoveryGuarded);
+                }
+                std::path::PathBuf::from(restored)
+            } else {
+                owner.owner_root.clone()
+            };
             wallet_root
                 .canonicalize()
                 .map_err(|_| WalletError::Network)?
@@ -1815,31 +1871,7 @@ impl DposOwnerContext<'_> {
         self.check_chain()
     }
     fn check_selected_claim_actions(&self, statement: &dpos::Statement) -> Result<()> {
-        if self.genesis.ledger().descriptor().dpos_b06_local() {
-            let descriptor = self.genesis.ledger().descriptor();
-            if !descriptor.network_admission_allowed() {
-                return Err(WalletError::Network);
-            }
-            let permit = descriptor
-                .local_pndr_authorization()
-                .ok_or(WalletError::Network)?;
-            cec_core::pndr_dpos_b06_binding::verify(&permit.manifest()["pndr_binding"])
-                .map_err(|_| WalletError::Network)?;
-            Ok(())
-        } else if self.genesis.ledger().descriptor().dpos_s06_local() {
-            let descriptor = self.genesis.ledger().descriptor();
-            if !descriptor.network_admission_allowed() {
-                return Err(WalletError::Network);
-            }
-            let permit = descriptor
-                .local_pndr_authorization()
-                .ok_or(WalletError::Network)?;
-            cec_core::pndr_dpos_s06_binding::verify(&permit.manifest()["pndr_binding"])
-                .map_err(|_| WalletError::Network)?;
-            Ok(())
-        } else {
-            check_live_claim_actions(statement)
-        }
+        check_descriptor_claim_actions(self.genesis.ledger().descriptor(), statement)
     }
     pub(crate) fn command(
         &mut self,
@@ -1880,7 +1912,7 @@ impl DposOwnerContext<'_> {
         let s06 = self.genesis.ledger().descriptor().dpos_s06_local();
         if !s10
             && !s06
-            && !self.genesis.ledger().descriptor().dpos_b06_local()
+            && !self.archived_submission_barriers()
             && self.genesis.ledger().descriptor().dpos_reserve_capture()
             && !matches!(
                 &command,
@@ -1900,7 +1932,7 @@ impl DposOwnerContext<'_> {
         }
         if !s10
             && !s06
-            && !self.genesis.ledger().descriptor().dpos_b06_local()
+            && !self.archived_submission_barriers()
             && self.genesis.ledger().descriptor().dpos_commission_share()
             && !matches!(
                 &command,
@@ -1973,7 +2005,7 @@ impl DposOwnerContext<'_> {
     }
     fn lookup_preparation(&mut self, original: &Command) -> Result<Value> {
         if !(self.genesis.ledger().descriptor().dpos_s06_local()
-            || self.genesis.ledger().descriptor().dpos_b06_local())
+            || self.archived_submission_barriers())
         {
             return Err(WalletError::Network);
         }
@@ -2041,7 +2073,7 @@ impl DposOwnerContext<'_> {
     }
     fn lookup_adopt(&mut self, fee: u64, entitlement: Id) -> Result<Value> {
         if !(self.genesis.ledger().descriptor().dpos_s06_local()
-            || self.genesis.ledger().descriptor().dpos_b06_local())
+            || self.archived_submission_barriers())
         {
             return Err(WalletError::Network);
         }
@@ -2133,7 +2165,7 @@ impl DposOwnerContext<'_> {
         source: Id,
     ) -> Result<Value> {
         if !(self.genesis.ledger().descriptor().dpos_s06_local()
-            || self.genesis.ledger().descriptor().dpos_b06_local())
+            || self.archived_submission_barriers())
         {
             return Err(WalletError::Network);
         }
@@ -2237,10 +2269,7 @@ impl DposOwnerContext<'_> {
                 .submission_observation(plan.id)?
                 .map(|raw| serde_json::from_slice::<Value>(&raw).map_err(|_| WalletError::Artifact))
                 .transpose()?;
-            if self.genesis.ledger().descriptor().dpos_b06_local()
-                && status.tx.is_some()
-                && submission.is_none()
-            {
+            if self.archived_submission_barriers() && status.tx.is_some() && submission.is_none() {
                 return Err(WalletError::RecoveryGuarded);
             }
             plans.push(json!({"submission_reply":submission,"plan":hex::encode(plan.id),"tx":status.tx.map(hex::encode),"confirmed":status.confirmed,"proof_started":status.proof_started,"action":statement.action as u8,"source":hex::encode(statement.entitlement),"inputs":input_claims,"nullifiers":statement.nullifiers.iter().map(|n|hex::encode(n.bytes())).collect::<Vec<_>>(),"outputs":statement.outputs.iter().map(|(cm,_)|hex::encode(cm.bytes())).collect::<Vec<_>>()}));
@@ -2315,7 +2344,7 @@ impl DposOwnerContext<'_> {
                 | Command::Move { .. }
                 | Command::RealizeMove { .. }
         ) && !(self.genesis.ledger().descriptor().dpos_s06_local()
-            || self.genesis.ledger().descriptor().dpos_b06_local())
+            || self.archived_submission_barriers())
         {
             return Err(WalletError::Network);
         }
@@ -2701,7 +2730,7 @@ impl DposOwnerContext<'_> {
         &mut self,
         plan: Id,
     ) -> Result<(Option<zeroize::Zeroizing<Vec<u8>>>, &'static str)> {
-        if !self.genesis.ledger().descriptor().dpos_b06_local() {
+        if !self.archived_submission_barriers() {
             let raw = self
                 .wallet
                 .store
@@ -2745,8 +2774,9 @@ impl DposOwnerContext<'_> {
             }
             return Ok((Some(zeroize::Zeroizing::new(original)), "archived"));
         }
-        if self.config.wallet_dir
-            != std::path::Path::new(cec_core::pndr_dpos_b06_binding::OWNER_ROOT).join("wallet")
+        if self.genesis.ledger().descriptor().dpos_b04_local()
+            || self.config.wallet_dir
+                != std::path::Path::new(cec_core::pndr_dpos_b06_binding::OWNER_ROOT).join("wallet")
         {
             return Ok((None, "absent"));
         }
@@ -2775,7 +2805,7 @@ impl DposOwnerContext<'_> {
         &mut self,
         plan: Id,
     ) -> Result<(Option<Value>, &'static str)> {
-        if !self.genesis.ledger().descriptor().dpos_b06_local() {
+        if !self.archived_submission_barriers() {
             return Ok((None, "absent"));
         }
         let slot = submission_continuation_record(plan);
@@ -2823,8 +2853,8 @@ impl DposOwnerContext<'_> {
         native_ready: Option<crate::pndr_owner_runtime::NativeReadyHook>,
     ) -> Result<DposSubmitJob> {
         self.dpos_gate()?;
-        let b06 = self.genesis.ledger().descriptor().dpos_b06_local();
-        if b06 {
+        let archived_barriers = self.archived_submission_barriers();
+        if archived_barriers {
             if self
                 .wallet
                 .store
@@ -2866,7 +2896,7 @@ impl DposOwnerContext<'_> {
         let mut job = self.checked_submit_job(id, services, parent, native_ready)?;
         // The exact original intent is durable before queueing or transport.
         // A crash/lost reply leaves UNKNOWN and forbids another Submit.
-        if b06 {
+        if archived_barriers {
             let original = serde_json::to_vec(
                 &json!({"plan":hex::encode(id),"transaction":hex::encode(job.tx),
                 "candidate_sha256":hex::encode(Sha256::digest(&job.bytes)),
@@ -2898,14 +2928,11 @@ impl DposOwnerContext<'_> {
     ) -> Result<DposSubmitJob> {
         let (tx, bytes) = self.dpos_checked_candidate(id)?;
         let s06 = self.genesis.ledger().descriptor().dpos_s06_local();
-        if s06
-            || self.genesis.ledger().descriptor().dpos_b06_local()
-            || self.wallet.store.dpos_plan(&id)?.fee > 0
-        {
+        if s06 || self.archived_submission_barriers() || self.wallet.store.dpos_plan(&id)?.fee > 0 {
             services.dpos_claim_release_preflight(self.wallet, self.view, id)?;
         }
         if s06
-            || self.genesis.ledger().descriptor().dpos_b06_local()
+            || self.archived_submission_barriers()
             || (self.genesis.ledger().descriptor().dpos_reserve_capture()
                 && self.wallet.store.dpos_plan(&id)?.public()?.action == Action::CaptureReserve)
         {
@@ -2951,7 +2978,7 @@ impl DposOwnerContext<'_> {
         else {
             return Err(WalletError::Request);
         };
-        if !command.valid() || !self.genesis.ledger().descriptor().dpos_b06_local() {
+        if !command.valid() || !self.archived_submission_barriers() {
             return Err(WalletError::Network);
         }
         self.dpos_gate()?;
@@ -2978,9 +3005,10 @@ impl DposOwnerContext<'_> {
             None => {
                 // Explicit exact freshly approved adoption of original09 DATA.
                 // A restored owner never substitutes missing archived uncertainty.
-                if self.config.wallet_dir
-                    != std::path::Path::new(cec_core::pndr_dpos_b06_binding::OWNER_ROOT)
-                        .join("wallet")
+                if self.genesis.ledger().descriptor().dpos_b04_local()
+                    || self.config.wallet_dir
+                        != std::path::Path::new(cec_core::pndr_dpos_b06_binding::OWNER_ROOT)
+                            .join("wallet")
                 {
                     return Err(WalletError::RecoveryGuarded);
                 }
@@ -3102,7 +3130,7 @@ impl DposOwnerContext<'_> {
                 .b06_submission_records_write(&[(slot, &encoded)])?;
             return self.wallet.refresh_view(self.view);
         }
-        if self.genesis.ledger().descriptor().dpos_b06_local() {
+        if self.archived_submission_barriers() {
             let raw = self
                 .wallet
                 .store
@@ -3135,7 +3163,7 @@ impl DposOwnerContext<'_> {
             if prior["plan"] != result.response["plan"]
                 || prior["transaction"] != result.response["transaction"]
                 || prior["candidate_sha256"] != result.response["candidate_sha256"]
-                || (self.genesis.ledger().descriptor().dpos_b06_local()
+                || (self.archived_submission_barriers()
                     && prior != result.response
                     && prior["submission"]["observation"] != "SUBMIT_INTENT_RETAINED")
             {
@@ -3173,10 +3201,7 @@ impl DposOwnerContext<'_> {
         let submission = submission
             .map(|raw| serde_json::from_slice::<Value>(&raw).map_err(|_| WalletError::Artifact))
             .transpose()?;
-        if self.genesis.ledger().descriptor().dpos_b06_local()
-            && candidate.is_some()
-            && submission.is_none()
-        {
+        if self.archived_submission_barriers() && candidate.is_some() && submission.is_none() {
             // Missing financial uncertainty is incomplete recovery DATA, never a
             // clean or never-submitted candidate that can be dispatched anew.
             return Err(WalletError::RecoveryGuarded);
@@ -3189,7 +3214,7 @@ impl DposOwnerContext<'_> {
             "candidate_sha256":bytes.as_ref().map(|bytes| hex::encode(Sha256::digest(bytes))),
             "submission_reply":submission, "submission_continuation":continuation, "confirmed":status.confirmed,
         });
-        if self.genesis.ledger().descriptor().dpos_b06_local() {
+        if self.archived_submission_barriers() {
             value["submission_storage"] =
                 json!({"original":original_storage,"continuation_result":continuation_storage});
         }
@@ -3443,6 +3468,29 @@ pub(crate) fn audit_b06_submission_recovery(
         }
     }
     Ok(())
+}
+/// B04 uses the same context-bound encrypted barriers, with exact namespace
+/// closure: a missing original plan cannot hide an orphan submission record.
+pub(crate) fn audit_b04_submission_recovery(
+    store: &mut crate::wallet_store::WalletStore,
+) -> Result<()> {
+    audit_b06_submission_recovery(store)?;
+    let mut keys = std::collections::BTreeSet::new();
+    for plan in store.dpos_plans()? {
+        if store.dpos_candidate(&plan.id)?.is_none() {
+            continue;
+        }
+        keys.insert(submission_record(plan.id));
+        for slot in [
+            submission_observation_record(plan.id),
+            submission_continuation_record(plan.id),
+        ] {
+            if store.b06_submission_record(slot)?.is_some() {
+                keys.insert(slot);
+            }
+        }
+    }
+    store.audit_dpos_submission_keys(&keys)
 }
 fn check_b06_submission_continuation(
     saved: &Value,
@@ -4306,7 +4354,7 @@ impl DposOwnerContext<'_> {
             return Err(WalletError::RecoveryGuarded);
         }
         if self.genesis.ledger().descriptor().dpos_s06_local()
-            || self.genesis.ledger().descriptor().dpos_b06_local()
+            || self.archived_submission_barriers()
         {
             services
                 .ok_or(WalletError::RecoveryGuarded)?
@@ -4388,7 +4436,7 @@ impl DposOwnerContext<'_> {
         .verify(&bytes)
         .map_err(|_| WalletError::Crypto)?;
         self.check_chain()?;
-        if self.genesis.ledger().descriptor().dpos_b06_local() {
+        if self.archived_submission_barriers() {
             let transaction = result
                 .candidate
                 .identity()
@@ -4443,6 +4491,107 @@ impl CurrentWallet {
             genesis: &self.genesis,
         }
         .command(command, services)
+    }
+}
+
+/// Test-only companion selection. The checked B04 descriptor supplies only
+/// dispatch applicability; observed core proofs keep their original context.
+#[cfg(test)]
+fn load_b04_companion_genesis(path: &std::path::Path) -> cec_abci::genesis::ApplicationGenesis {
+    let config: crate::pndr_owner_runtime::OwnerRuntimeConfig =
+        serde_json::from_slice(&crate::secret_store::read_private(path, 128 * 1024).unwrap())
+            .unwrap();
+    let profile = cec_abci::cli::NamProfileFiles::load(&config.profile_directory).unwrap();
+    let helper = config.history_helper.worker().unwrap();
+    let crate::pndr_owner_runtime::ReleaseSettings::Local { authorization, .. } = config.release
+    else {
+        panic!("B04_ORIGINAL_LOCAL_PERMIT");
+    };
+    let permit = authorization.private_bytes(262144).unwrap();
+    cec_abci::genesis::ApplicationGenesis::load_dpos_b04_local(
+        &helper.path,
+        &config.engine_genesis.path,
+        id(&config.engine_genesis.sha256_hex).unwrap(),
+        id(&config.expected.config_hex).unwrap(),
+        profile.artifacts(),
+        profile.trust(),
+        &permit,
+    )
+    .unwrap()
+}
+#[cfg(test)]
+pub(crate) fn b04_companion_descriptor() -> Option<&'static cec_ledger::NetworkDescriptor> {
+    let path = std::env::var_os("CEC_DPOS_B04_OWNER_CONFIG")?;
+    static CHECKED: std::sync::OnceLock<cec_ledger::NetworkDescriptor> = std::sync::OnceLock::new();
+    Some(CHECKED.get_or_init(|| {
+        let genesis = load_b04_companion_genesis(std::path::Path::new(&path));
+        let descriptor = genesis.ledger().descriptor();
+        assert!(descriptor.dpos_b04_local() && descriptor.network_admission_allowed());
+        descriptor.clone()
+    }))
+}
+#[cfg(test)]
+pub(crate) fn check_b04_companion_statement(statement: &dpos::Statement) -> Result<()> {
+    check_descriptor_claim_actions(
+        b04_companion_descriptor().ok_or(WalletError::Network)?,
+        statement,
+    )
+}
+
+/// Actual B04 loader/action-policy join. This reads only reviewed configuration
+/// and public genesis artifacts; action shapes here are policy DATA, not money.
+#[cfg(all(test, feature = "pndr-local-network-candidate"))]
+#[test]
+#[ignore = "requires current B04 owner configuration; read-only admission inspection"]
+fn dpos_b04_current_action_domain_requires_original_checked_admission() {
+    use cec_ledger::descriptor::NetworkDescriptor;
+    let path = std::path::PathBuf::from(
+        std::env::var_os("CEC_DPOS_B04_OWNER_CONFIG").expect("B04_OWNER_CONFIG"),
+    );
+    let genesis = load_b04_companion_genesis(&path);
+    let admitted = genesis.ledger().descriptor();
+    assert!(admitted.dpos_b04_local() && admitted.network_admission_allowed());
+    let replayed = NetworkDescriptor::parse_nam(
+        admitted.bytes(),
+        admitted.nam_genesis(),
+        admitted.nam_artifacts(),
+        genesis.initialization_trust().descriptor,
+    )
+    .unwrap();
+    assert!(replayed.dpos_b04_local() && !replayed.network_admission_allowed());
+    check_admitted_history(
+        &genesis,
+        &replayed,
+        genesis.ledger().context(),
+        genesis.ledger().genesis_hash(),
+    )
+    .unwrap();
+    let mut statement = s06_command_tests::retained_claim_fixture(false)
+        .1
+        .public()
+        .unwrap();
+    for action in [
+        Action::Deposit,
+        Action::RealizeEntry,
+        Action::RefundEntry,
+        Action::Adopt,
+        Action::Split,
+        Action::RequestExit,
+        Action::RealizeExit,
+        Action::CaptureReserve,
+        Action::RealizeReserve,
+        Action::RequestReserve,
+        Action::RequestTarget,
+        Action::RealizeTarget,
+        Action::RequestMove,
+        Action::RealizeMove,
+        Action::Settle,
+        Action::Redeem,
+        Action::Merge,
+    ] {
+        statement.action = action;
+        check_descriptor_claim_actions(admitted, &statement).unwrap();
+        assert!(check_descriptor_claim_actions(&replayed, &statement).is_err());
     }
 }
 
@@ -4530,7 +4679,7 @@ fn dpos_i5_reopened_history_requires_original_admission_and_exact_context() {
 #[cfg(test)]
 mod s06_command_tests {
     use super::*;
-    fn retained_claim_fixture(entry: bool) -> (FieldBytes, PlanData, Command) {
+    pub(super) fn retained_claim_fixture(entry: bool) -> (FieldBytes, PlanData, Command) {
         use cec_nam::dpos::{Claim, Class, Exposure, Metadata};
         let secret = crate::nam_spending_secret(&[7; 32]).unwrap();
         let units = Units::from_atoms(8).unwrap();

@@ -62,6 +62,14 @@ Use the provider read-reuse implementation introduced by CEC commit [`9c89aef34c
 
 ## Reuse the current wallet and provider paths
 
+The [B04 retained half-Move stop](dpos-b04-owner-recovery.md) demonstrates why
+financial fixture planning must include the owning prospective completion debt,
+including retained branches and possible carry Merges, before selecting proofs.
+Three originals plus fourteen future facts exceed its unchanged sixteen-fact
+local envelope. Removing duplicate padding, advancing headers or completing a
+prepaid fact does not release that lifetime shortfall. Preserve the original
+proof and locks; a capacity refusal does not authorize a replacement operation.
+
 - Preserve the later provider improvements: bounded parallel object audits, object/receipt reuse within one fresh locked audit, and bounded publication-certificate batches. Completed-history groups are reusable only when both providers return identical full signed terminal certificates for every item. Discard incomplete groups before scalar reconciliation; retain pending/quarantine handling, response limits and final fresh authority checks. Do not cache mutable authority across requests.
 - The current-local GET batch allows up to 64 objects within the owner-approved 64 MiB aggregate payload, still at most 8 MiB each, and at most 67,132,496 framed bytes. Keep catalog-page and publication batch limits separate. Keep scalar limits, fresh complete audits, exact receipts, retirement checks, WAL durability and two-copy protection. Use exact-size direct serialization and move the final response buffer. Budget up to 136 MiB of response buffers per slot; six namespaces with two slots each can require about 1.6 GiB per provider process, in addition to metadata and database caches. Select matching provider/coordinator artifacts explicitly; this optimization does not renew native deadlines or prove whole-journey fit. The matched 64-object check reduced audit reads from 512 to 64 and elapsed time from 123 ms to 79 ms; these are component results, not whole-run predictions.
 - Use existing resident-owner execution, exact in-flight status polling, paired snapshots and confirmed public-candidate export where applicable. Avoid reopening a wallet just to report progress or export an already confirmed public candidate. Keep candidate identity/context/digest joins, spent/evidence checks, provider freshness, proof verification and required two-copy protection.

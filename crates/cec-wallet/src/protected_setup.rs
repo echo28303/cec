@@ -30,7 +30,7 @@ mod catalog_continuity;
 #[path = "protected_copy_records.rs"]
 pub(crate) mod copies;
 #[path = "protected_owner.rs"]
-mod owner;
+pub(crate) mod owner;
 #[path = "protected_personal_records.rs"]
 pub(crate) mod personal;
 #[path = "protected_recovery_inventory.rs"]
@@ -2366,6 +2366,20 @@ mod native_hardware_tests;
 #[path = "protected_setup_passkey_tests.rs"]
 mod passkey_tests;
 
-#[cfg(all(test, target_os = "linux", feature = "wallet-accounts-candidate", feature = "pndr-local-network-candidate"))]
+#[cfg(all(
+    test,
+    target_os = "linux",
+    feature = "wallet-accounts-candidate",
+    feature = "pndr-local-network-candidate"
+))]
+#[path = "dpos_b04_native.rs"]
+mod dpos_b04_native;
+
+#[cfg(all(
+    test,
+    target_os = "linux",
+    feature = "wallet-accounts-candidate",
+    feature = "pndr-local-network-candidate"
+))]
 #[path = "dpos_b06_f1_native.rs"]
 mod dpos_b06_f1_native;

@@ -1225,6 +1225,31 @@ impl OpenedJointHead {
         Ok(guard)
     }
 
+    /// Convenience for an already opened, clean selected head. Normal startup
+    /// installs the same guard on Authority before opening, then activates it
+    /// with the method below after authenticating the exact selected target.
+    pub fn set_b04_native_use_guard(
+        &self,
+        genesis: &crate::genesis::ApplicationGenesis,
+        check: Arc<dyn Fn() -> crate::pndr_publication::Result<()> + Send + Sync>,
+    ) -> Result<crate::pndr_publication::B06NativeUseGuard> {
+        self.check_current()?;
+        let authority = match &self.publication {
+            PublicationMode::Enrolled(authority) | PublicationMode::Recovering(authority) => {
+                authority
+            }
+            _ => return Err(Error::Poisoned),
+        };
+        authority
+            .check_native_context(&self.expected_context, self.expected_wallet)
+            .map_err(publication_error)?;
+        let guard = authority
+            .set_b04_native_use_guard(genesis, &self.keyring, self.expected_wallet, check)
+            .map_err(publication_error)?;
+        self.activate_b06_native_use_guard(&guard)?;
+        Ok(guard)
+    }
+
     /// ReadOnlyOpen cannot send, resume or materialize a retained WAL. Only this
     /// exact clean v7 B06 head may promote its own token to checked import.
     /// Pending private/history duties remain untouched and require a separately
@@ -1449,10 +1474,18 @@ impl OpenedJointHead {
             let exact_b06 = matches!(&self.selected, Selected::Joint(_, record)
                 if record.version == 7 && record.b06_keyed_prefix.is_some());
             if exact_b06 {
-                match authority
-                    .reconcile_b06_initial(&self.keyring, &binding)
-                    .map_err(publication_error)?
+                let reconciliation = if [
+                    cec_core::pndr_dpos_b04_binding::OWNER_ROOT,
+                    cec_core::pndr_dpos_b04_binding::RECIPIENT_ROOT,
+                ]
+                .iter()
+                .any(|root| self.keyring.as_os_str() == Path::new(root).join("keyring").as_os_str())
                 {
+                    authority.reconcile_b04_initial(&self.keyring, &binding)
+                } else {
+                    authority.reconcile_b06_initial(&self.keyring, &binding)
+                };
+                match reconciliation.map_err(publication_error)? {
                     crate::pndr_publication::B06InitialReconciliation::Committed => {
                         return self.activate_publication(authority);
                     }

@@ -142,6 +142,10 @@ impl NativeOwnerRestore {
             || !matches!(request.kit.factor, RecoveryFactor::SoftwareRecoveryKitV1)
             || ![
                 (
+                    cec_core::pndr_dpos_b04_binding::RESTORED_OWNER_ROOT,
+                    cec_core::pndr_dpos_b04_binding::RUN_ROOT,
+                ),
+                (
                     cec_core::pndr_wallet_w06_s06_binding::RESTORED_OWNER_ROOT,
                     cec_core::pndr_wallet_w06_s06_binding::RUN_ROOT,
                 ),
@@ -953,7 +957,17 @@ impl NativeRecoveredWallet {
         }
         let selected = self.selected(session)?;
         use crate::native_session_operation_review::RecoveredOperationAcquisition as Acquisition;
-        let mut current = match selected.open_current(config, genesis.clone(), deadline) {
+        let native_authority = genesis
+            .ledger()
+            .descriptor()
+            .dpos_b04_local()
+            .then(|| self.authority.clone());
+        let (mut current, _native_use) = match selected.open_current_guarded(
+            config,
+            genesis.clone(),
+            deadline,
+            native_authority,
+        ) {
             Ok(current) => current,
             Err(error) => {
                 *self.last_operation_acquisition.lock().map_err(refused)? =
@@ -1079,8 +1093,13 @@ impl NativeRecoveredWallet {
             .check_session(&action.session)
             .map_err(refused)?;
         let selected = self.selected(session)?;
-        let mut current = selected
-            .open_current(&config, genesis.clone(), deadline)
+        let native_authority = genesis
+            .ledger()
+            .descriptor()
+            .dpos_b04_local()
+            .then(|| self.authority.clone());
+        let (mut current, native_use) = selected
+            .open_current_guarded(&config, genesis.clone(), deadline, native_authority)
             .inspect_err(|error| {
                 eprintln!("PNDR_RECOVERED_START stage=OPEN_CURRENT class={error}");
             })?;
@@ -1111,6 +1130,9 @@ impl NativeRecoveredWallet {
                 eprintln!("PNDR_RECOVERED_START stage=CONSUME_START class=REFUSED");
             })
             .map_err(refused)?;
+        if let Some(scope) = native_use.as_ref() {
+            scope.join(&mut current)?;
+        }
         if action.pause_first {
             crate::pndr_owner_backend::set_owner_paused(
                 &mut current.wallet.store,
@@ -1121,7 +1143,10 @@ impl NativeRecoveredWallet {
                 true,
             )?;
         }
-        let checkpoint = if action.pause_first {
+        let checkpoint = if action.pause_first || native_use.is_some() {
+            if let Some(scope) = native_use.as_ref() {
+                scope.check(&current)?;
+            }
             recovered_checkpoint(
                 &mut current.wallet.store,
                 &mut current.view,

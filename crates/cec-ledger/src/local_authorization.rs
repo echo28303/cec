@@ -28,6 +28,27 @@ fn endpoint(value: &Value) -> Result<SocketAddr> {
 }
 
 impl Ledger {
+    /// B04's distinct exact permit, retaining authority-continuity economics.
+    pub fn authorize_dpos_b04_local(
+        &mut self,
+        raw: &[u8],
+        native_genesis_sha256: Id,
+    ) -> Result<()> {
+        if !self.descriptor().dpos_b04_local() {
+            return Err(LedgerError::Descriptor);
+        }
+        let authorization = LocalPndrAuthorization::verify(
+            raw,
+            self.descriptor(),
+            self.context().config,
+            self.genesis_hash(),
+            native_genesis_sha256,
+            self.height(),
+        )?;
+        Arc::make_mut(&mut self.descriptor).local_authorization = Some(Arc::new(authorization));
+        Ok(())
+    }
+
     /// Exact B06 local selection over unchanged current authority-continuity economics.
     pub fn authorize_dpos_b06_local(
         &mut self,
@@ -410,6 +431,7 @@ impl LocalPndrAuthorization {
             fields.push("optional_selection");
         }
         if descriptor.dpos_b06_local()
+            || descriptor.dpos_b04_local()
             || descriptor.nam_fee_local()
             || descriptor.dpos_owner_transfer()
             || descriptor.dpos_commission_share()
@@ -419,16 +441,21 @@ impl LocalPndrAuthorization {
         }
         let m = cj::exact_fields(&manifest, &fields)?;
         let fixture_root = if descriptor.dpos_b06_local()
+            || descriptor.dpos_b04_local()
             || descriptor.dpos_s06_local()
             || descriptor.swaps_local()
         {
             // Shared worker parsing never converts a B06 selection into an S06 permit.
             if descriptor.dpos_s06_local()
-                && m["pndr_binding"]["schema_version"] == cec_core::pndr_dpos_b06_binding::SCHEMA
+                && (m["pndr_binding"]["schema_version"] == cec_core::pndr_dpos_b06_binding::SCHEMA
+                    || m["pndr_binding"]["schema_version"]
+                        == cec_core::pndr_dpos_b04_binding::SCHEMA)
             {
                 return Err(LedgerError::Descriptor);
             }
-            let binding = if descriptor.dpos_b06_local() {
+            let binding = if descriptor.dpos_b04_local() {
+                cec_core::pndr_dpos_b04_binding::verify(&m["pndr_binding"])
+            } else if descriptor.dpos_b06_local() {
                 cec_core::pndr_dpos_b06_binding::verify(&m["pndr_binding"])
             } else if descriptor.swaps_s08_local() {
                 cec_core::pndr_swaps_s08_binding::verify(&m["pndr_binding"])
@@ -525,7 +552,11 @@ impl LocalPndrAuthorization {
                 .map_err(|_| LedgerError::Descriptor)?;
         }
         let run_id = descriptor::text(&m["run_id"])?;
-        let correct_schema = if descriptor.dpos_b06_local() {
+        let correct_schema = if descriptor.dpos_b04_local() {
+            m["schema_version"] == cec_core::pndr_dpos_b04_binding::AUTHORIZATION_SCHEMA
+                && descriptor::hex_id(&m["local_profile_hex"])?
+                    == crate::staking::authority_continuity_profile()
+        } else if descriptor.dpos_b06_local() {
             m["schema_version"] == cec_core::pndr_dpos_b06_binding::AUTHORIZATION_SCHEMA
                 && descriptor::hex_id(&m["local_profile_hex"])?
                     == crate::staking::authority_continuity_profile()

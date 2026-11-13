@@ -12,12 +12,13 @@ pub(super) fn retained_native_writer(
 ) -> Result<Zeroizing<Vec<u8>>> {
     l::need(domain < 2)?;
     let raw = l::read(&dir.join(format!("writer-{domain}")), j::CAP_LEN12)?;
-    let Some(root) = l::current_local_root(&sender.work)
-        .filter(|root| l::is_bob_same_pair_recovery_root(root) || l::is_dpos_b06_root(root))
-    else {
+    let Some(root) = l::current_local_root(&sender.work).filter(|root| {
+        l::is_bob_same_pair_recovery_root(root)
+            || (l::is_dpos_b04_root(root) || l::is_dpos_b06_root(root))
+    }) else {
         return Ok(raw);
     };
-    let role = if l::is_dpos_b06_root(&root) {
+    let role = if l::is_dpos_b04_root(&root) || l::is_dpos_b06_root(&root) {
         "p/send"
     } else {
         "q/send"
@@ -824,7 +825,7 @@ pub(super) fn successor_fence_work(work: &Path, capacity: w::Capacity) -> bool {
         return work.as_os_str() == Path::new(l::PRIVATE_DPOS_I5).join("r/send").as_os_str()
             || l::current_local_root(work).is_some_and(|root| {
                 (l::is_wallet_s08_root(&root)
-                    || ((l::is_dpos_b06_root(&root)
+                    || (((l::is_dpos_b04_root(&root) || l::is_dpos_b06_root(&root))
                         || l::is_wallet_s09_root(&root)
                         || l::is_wallet_s05b_root(&root)
                         || (l::is_wallet_w06_s06_root(&root) || l::is_wallet_w06_s09_root(&root)))

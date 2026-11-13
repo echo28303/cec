@@ -890,12 +890,15 @@ fn current_nam_sender(work: &Path) -> bool {
                 .any(|owner| work == root.join(owner).join("send"))
     }) || s08_sender(work)
         || b06_same_pair_work(work)
+        || l::current_local_root(work)
+            .is_some_and(|root| l::is_dpos_b04_root(&root) && work == root.join("q/send"))
 }
-// Exact protected B06 service staging only. Original enrollments, complete
+// Exact protected B06/B04 original-owner service staging only. Original enrollments, complete
 // signed ancestry and retained successor credentials still authorize the join.
 fn b06_same_pair_work(work: &Path) -> bool {
     l::current_local_root(work).is_some_and(|root| {
-        l::is_dpos_b06_root(&root) && work.as_os_str() == root.join("p/send").as_os_str()
+        (l::is_dpos_b04_root(&root) || l::is_dpos_b06_root(&root))
+            && work.as_os_str() == root.join("p/send").as_os_str()
     })
 }
 fn s08_sender(work: &Path) -> bool {
@@ -2210,59 +2213,68 @@ mod startup_pending_tests {
     }
     #[test]
     fn b06_fenced_history_requires_exact_service_and_retained_request() -> Result<()> {
-        let run = Path::new(pndr_mailbox::pndr_s28_grant::DPOS_B06_ROOT);
-        let work = run.join("p/send");
-        let (pair, fence) = signed_terminal_for(0, false, w::Capacity::DposI5LocalV1, true)?;
-        let mut binding = fence.statement.native.clone();
-        binding.parent = binding.head;
-        binding.head = [90; 32];
-        binding.command_kind = 2;
-        binding.private_manifest = [91; 32];
-        binding.public_record = [92; 32];
-        let pending = StartupPendingNative {
-            serial: 47,
-            reconciled: false,
-            unsealed: false,
-            statement: None,
-            binding,
-            descriptor: b"retained-descriptor".to_vec(),
-            pre_statement: Some(PreStatementData {
-                stage: PreStatementStage::ParentBound,
-                sealed: Some([[93; 32], [94; 32]]),
-                preflight: None,
-            }),
-            intent: Vec::new(),
-            control: [0; 32],
-        };
-        assert!(current_nam_sender(&work) && s12_same_pair_work(&work));
-        pending.check_uncommitted_parent(&work, &pair, &fence)?;
-        assert!(pending.permits_s12_pending_discovery(32, &[], &work, pair.capacity));
-        assert!(!pending.permits_s12_pending_discovery(33, &[], &work, pair.capacity));
-        assert!(!pending.permits_s12_pending_discovery(32, &[0], &work, pair.capacity));
-        for role in ["q/send", "r/send", "p/recv", "recovery/p/send"] {
-            let wrong = run.join(role);
-            assert!(!current_nam_sender(&wrong) && !s12_same_pair_work(&wrong));
+        for selected in [
+            pndr_mailbox::pndr_s28_grant::DPOS_B06_ROOT,
+            pndr_mailbox::pndr_s28_grant::DPOS_B04_ROOT,
+        ] {
+            let run = Path::new(selected);
+            let work = run.join("p/send");
+            let (pair, fence) = signed_terminal_for(0, false, w::Capacity::DposI5LocalV1, true)?;
+            let mut binding = fence.statement.native.clone();
+            binding.parent = binding.head;
+            binding.head = [90; 32];
+            binding.command_kind = 2;
+            binding.private_manifest = [91; 32];
+            binding.public_record = [92; 32];
+            let pending = StartupPendingNative {
+                serial: 47,
+                reconciled: false,
+                unsealed: false,
+                statement: None,
+                binding,
+                descriptor: b"retained-descriptor".to_vec(),
+                pre_statement: Some(PreStatementData {
+                    stage: PreStatementStage::ParentBound,
+                    sealed: Some([[93; 32], [94; 32]]),
+                    preflight: None,
+                }),
+                intent: Vec::new(),
+                control: [0; 32],
+            };
+            assert!(current_nam_sender(&work) && s12_same_pair_work(&work));
+            pending.check_uncommitted_parent(&work, &pair, &fence)?;
+            assert!(pending.permits_s12_pending_discovery(32, &[], &work, pair.capacity));
+            assert!(!pending.permits_s12_pending_discovery(33, &[], &work, pair.capacity));
+            assert!(!pending.permits_s12_pending_discovery(32, &[0], &work, pair.capacity));
+            for role in ["q/send", "r/send", "p/recv", "recovery/p/send"] {
+                let wrong = run.join(role);
+                assert_eq!(
+                    current_nam_sender(&wrong),
+                    l::is_dpos_b04_root(run) && role == "q/send"
+                );
+                assert!(!s12_same_pair_work(&wrong));
+                assert!(
+                    pending
+                        .check_uncommitted_parent(&wrong, &pair, &fence)
+                        .is_err()
+                );
+            }
+            let mut foreign = fence.statement.clone();
+            foreign.native.head = [95; 32];
+            foreign.native.parent = foreign.native.head;
+            let foreign = signed_statement(&pair, foreign, 10, false)?;
             assert!(
                 pending
-                    .check_uncommitted_parent(&wrong, &pair, &fence)
+                    .check_uncommitted_parent(&work, &pair, &foreign)
                     .is_err()
             );
+            let mut changed = pending.clone();
+            changed.binding.command_kind = 1;
+            assert!(!changed.is_s12_fenced_pre_statement_history(&work, pair.capacity));
+            changed = pending.clone();
+            changed.reconciled = true;
+            assert!(!changed.is_s12_fenced_pre_statement_history(&work, pair.capacity));
         }
-        let mut foreign = fence.statement.clone();
-        foreign.native.head = [95; 32];
-        foreign.native.parent = foreign.native.head;
-        let foreign = signed_statement(&pair, foreign, 10, false)?;
-        assert!(
-            pending
-                .check_uncommitted_parent(&work, &pair, &foreign)
-                .is_err()
-        );
-        let mut changed = pending.clone();
-        changed.binding.command_kind = 1;
-        assert!(!changed.is_s12_fenced_pre_statement_history(&work, pair.capacity));
-        changed = pending.clone();
-        changed.reconciled = true;
-        assert!(!changed.is_s12_fenced_pre_statement_history(&work, pair.capacity));
         Ok(())
     }
 

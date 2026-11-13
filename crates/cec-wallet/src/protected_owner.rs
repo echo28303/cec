@@ -14,7 +14,7 @@ use std::{collections::BTreeSet, time::Instant};
 mod views;
 pub use views::SelectedAnnotations;
 #[path = "protected_restore_owner.rs"]
-mod restore_owner;
+pub(crate) mod restore_owner;
 
 #[path = "protected_shared_owner.rs"]
 mod shared_owner;

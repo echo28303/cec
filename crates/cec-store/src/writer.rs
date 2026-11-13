@@ -2366,7 +2366,9 @@ impl Inner {
         Ok(())
     }
     fn check_b06_financial_authority(&self) -> Result<(), StoreError> {
-        if self.state.ledger.descriptor().dpos_b06_local() {
+        if self.state.ledger.descriptor().dpos_b06_local()
+            || self.state.ledger.descriptor().dpos_b04_local()
+        {
             self.b06_authority
                 .as_ref()
                 .ok_or(StoreError::FastPathDisabled)?
@@ -2640,13 +2642,14 @@ impl Inner {
 }
 impl DurableWriter {
     /// Bind only after the native host has independently admitted this exact
-    /// B06 selection. A reopened writer is unbound until fresh verification.
+    /// B06 or B04 selection. A reopened writer is unbound until fresh verification.
     pub fn bind_b06_financial_authority(
         &self,
         authority: Arc<dyn B06FinancialAuthority>,
     ) -> Result<(), StoreError> {
         let mut g = self.lock()?;
-        if !g.state.ledger.descriptor().dpos_b06_local()
+        if !(g.state.ledger.descriptor().dpos_b06_local()
+            || g.state.ledger.descriptor().dpos_b04_local())
             || !g.state.ledger.descriptor().network_admission_allowed()
             || g.b06_authority.is_some()
         {

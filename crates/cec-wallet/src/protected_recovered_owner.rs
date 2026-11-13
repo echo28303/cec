@@ -53,6 +53,45 @@ fn check_self_recipient_routes(
     Ok(())
 }
 
+fn b04_peer_recipient(route: &str, recipient: &RecipientServiceSettings) -> bool {
+    let root = Path::new(cec_core::pndr_dpos_b04_binding::RUN_ROOT);
+    route.len() == 64
+        && route
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+        && route == recipient.key_cipher.sha256_hex
+        && recipient.enrollment.path.as_os_str()
+            == root
+                .join("p/routes")
+                .join(route)
+                .join("enrollment")
+                .as_os_str()
+        && recipient.key_cipher.path.as_os_str() == root.join("q/receive-key.cipher").as_os_str()
+}
+
+/// B04 adds only the independently admitted recipient's public service route.
+/// Ciphertext hashes and signed namespace/contact bindings are rechecked by the
+/// normal service/protection path; these paths alone create no recipient rights.
+fn check_b04_recipient_routes(
+    recipients: &BTreeMap<String, RecipientServiceSettings>,
+    enrollment: &PinnedFile,
+    key_cipher: &PinnedFile,
+) -> Result<()> {
+    let mut own = BTreeMap::new();
+    let mut foreign = 0;
+    for (route, recipient) in recipients {
+        if b04_peer_recipient(route, recipient) {
+            foreign += 1;
+        } else {
+            own.insert(route.clone(), recipient.clone());
+        }
+    }
+    if foreign > 1 {
+        return Err(WalletError::RecoveryGuarded);
+    }
+    check_self_recipient_routes(&own, enrollment, key_cipher)
+}
+
 /// Apply only the fetch target to launch DATA. The owning wrapper authenticates
 /// the restore floor before calling this and checks the returned configuration;
 /// neither this target nor this helper establishes verified history.
@@ -79,6 +118,7 @@ fn recovery_profile(directory: &Path) -> Result<crate::pndr_owner_restore::Recov
             | RecoveryProfile::WalletW06W10S09Final
             | RecoveryProfile::WalletW06W10S09R2Primary
             | RecoveryProfile::WalletW06W10S09R2Replacement
+            | RecoveryProfile::DposB04
             | RecoveryProfile::DposB06
             | RecoveryProfile::WalletW04W05S09
             | RecoveryProfile::WalletW04W05S10
@@ -643,6 +683,15 @@ pub(crate) fn current_services(
         genesis.clone(),
         custody.service_custody(settings)?,
     )?;
+    let services = if genesis.ledger().descriptor().dpos_b04_local() {
+        services.with_pinned_writer(
+            custody
+                .shared_writer_epoch()
+                .ok_or(WalletError::RecoveryGuarded)?,
+        )?
+    } else {
+        services
+    };
     Ok((services, lease))
 }
 
@@ -895,6 +944,27 @@ impl RecoveredOwner {
         if genesis.ledger().descriptor().dpos_b06_local() {
             return Err(WalletError::RecoveryGuarded);
         }
+        self.open_current_guarded(config, genesis, deadline, None)
+            .map(|(current, _)| current)
+    }
+
+    pub(crate) fn open_current_guarded(
+        &self,
+        config: &OwnerRuntimeConfig,
+        genesis: std::sync::Arc<cec_abci::genesis::ApplicationGenesis>,
+        deadline: Instant,
+        authority: Option<std::sync::Arc<crate::interactive_authority::InteractiveAuthority>>,
+    ) -> Result<(
+        crate::CurrentWallet,
+        Option<crate::protected_setup::owner::restore_owner::RestoredStartScope>,
+    )> {
+        if genesis.ledger().descriptor().dpos_b06_local() {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        let b04 = genesis.ledger().descriptor().dpos_b04_local();
+        if b04 != authority.is_some() {
+            return Err(WalletError::RecoveryGuarded);
+        }
         let (services, lease) = current_services(
             self,
             &self.report,
@@ -902,35 +972,74 @@ impl RecoveredOwner {
             config,
             genesis.clone(),
         )?;
+        let services = std::sync::Arc::new(services);
         let report = &self.report;
-        let (mut wallet, view) = services.reopen_published(
+        let wallet_id = self.summary.trust.original[128..]
+            .try_into()
+            .map_err(|_| WalletError::Artifact)?;
+        #[allow(unused_mut)]
+        let mut native_scope = None;
+        #[cfg(feature = "pndr-local-network-candidate")]
+        let opened = if let Some(authority) = authority {
+            let chain = crate::pndr_owner_backend::ChainDispatch::capture_startup(
+                authority,
+                genesis.clone(),
+            )?;
+            let (opened, guard) = services.reopen_b06_for_start(
+                &report.indexed_wallet,
+                &report.keyring,
+                wallet_id,
+                deadline,
+                chain.clone(),
+            )?;
+            native_scope = Some(
+                crate::protected_setup::owner::restore_owner::RestoredStartScope::new(
+                    guard,
+                    services.clone(),
+                    chain,
+                    deadline,
+                ),
+            );
+            opened
+        } else {
+            services.reopen_published(
+                &report.indexed_wallet,
+                &report.keyring,
+                wallet_id,
+                Some(deadline),
+            )?
+        };
+        #[cfg(not(feature = "pndr-local-network-candidate"))]
+        let opened = services.reopen_published(
             &report.indexed_wallet,
             &report.keyring,
-            self.summary.trust.original[128..]
-                .try_into()
-                .map_err(|_| WalletError::Artifact)?,
+            wallet_id,
             Some(deadline),
         )?;
+        let (mut wallet, view) = opened;
         self.check_ready()?;
         check_store(&mut wallet.store, &self.selected)?;
         drop(lease);
-        Ok(crate::CurrentWallet {
-            wallet,
-            view,
-            genesis: genesis.clone(),
-            config: crate::cli::Config {
-                wallet_dir: report
-                    .indexed_wallet
-                    .parent()
-                    .ok_or(WalletError::Artifact)?
-                    .into(),
-                api_address: "127.0.0.1:1".parse().map_err(|_| WalletError::Artifact)?,
-                native_observer: config.history_helper.path.as_path().into(),
-                engine_genesis_file: config.engine_genesis.path.as_path().into(),
-                history_cache: report.history_cache.clone(),
-                public_pages_v2: Some(report.public_pages.clone()),
+        Ok((
+            crate::CurrentWallet {
+                wallet,
+                view,
+                genesis: genesis.clone(),
+                config: crate::cli::Config {
+                    wallet_dir: report
+                        .indexed_wallet
+                        .parent()
+                        .ok_or(WalletError::Artifact)?
+                        .into(),
+                    api_address: "127.0.0.1:1".parse().map_err(|_| WalletError::Artifact)?,
+                    native_observer: config.history_helper.path.as_path().into(),
+                    engine_genesis_file: config.engine_genesis.path.as_path().into(),
+                    history_cache: report.history_cache.clone(),
+                    public_pages_v2: Some(report.public_pages.clone()),
+                },
             },
-        })
+            native_scope,
+        ))
     }
 
     pub(crate) fn configure_restored(
@@ -969,7 +1078,20 @@ impl RecoveredOwner {
         c.services.discovery_key_cipher = pin(r.original_inputs.join("receive-key-cipher"), 65536)?;
         c.services.current_local_plan = None;
         c.services.replacement_bootstrap = None;
+        let b04_recipients = if recovery_profile(self.directory())?
+            == crate::pndr_owner_restore::RecoveryProfile::DposB04
+        {
+            c.services
+                .recipients
+                .iter()
+                .filter(|(route, recipient)| b04_peer_recipient(route, recipient))
+                .map(|(route, recipient)| (route.clone(), recipient.clone()))
+                .collect::<BTreeMap<_, _>>()
+        } else {
+            BTreeMap::new()
+        };
         c.services.recipients.clear();
+        c.services.recipients.extend(b04_recipients);
         // These two pins were derived above from this destination's authenticated
         // imported records. The immutable payment still names its original
         // locator; preflight refuses if it differs rather than retargeting it.
@@ -1078,7 +1200,13 @@ impl RecoveredOwner {
         if !settings.recipients.is_empty() {
             let enrollment = self.pin(&report.original_inputs.join("enrollment"), 16384)?;
             let key_cipher = self.pin(&report.original_inputs.join("receive-key-cipher"), 65536)?;
-            check_self_recipient_routes(&settings.recipients, &enrollment, &key_cipher)?;
+            if recovery_profile(self.directory())?
+                == crate::pndr_owner_restore::RecoveryProfile::DposB04
+            {
+                check_b04_recipient_routes(&settings.recipients, &enrollment, &key_cipher)?;
+            } else {
+                check_self_recipient_routes(&settings.recipients, &enrollment, &key_cipher)?;
+            }
         }
         Ok(())
     }
@@ -1307,6 +1435,64 @@ mod history_config_tests {
 #[cfg(test)]
 mod self_recipient_tests {
     use super::*;
+    #[test]
+    fn b04_recovered_recipient_requires_exact_public_route_and_cipher_locator() {
+        let root = Path::new(cec_core::pndr_dpos_b04_binding::RUN_ROOT);
+        let pin = |path: PathBuf, id: u8| PinnedFile {
+            path,
+            sha256_hex: hex::encode([id; 32]),
+        };
+        let own_enrollment = pin(PathBuf::from("/selected/enrollment"), 1);
+        let own_cipher = pin(PathBuf::from("/selected/receive-key-cipher"), 2);
+        let locator = hex::encode([3; 32]);
+        let route_path = root.join("p/routes").join(&locator).join("enrollment");
+        let original = RecipientServiceSettings {
+            enrollment: pin(route_path.clone(), 4),
+            key_cipher: pin(root.join("q/receive-key.cipher"), 3),
+        };
+        let recipients = BTreeMap::from([(locator.clone(), original.clone())]);
+        assert!(check_b04_recipient_routes(&recipients, &own_enrollment, &own_cipher).is_ok());
+        assert!(check_self_recipient_routes(&recipients, &own_enrollment, &own_cipher).is_err());
+        for changed in 0..8 {
+            let mut recipient = original.clone();
+            let mut route = locator.clone();
+            match changed {
+                0 => recipient.enrollment.path = root.join("q/own-receive-enrollment"),
+                1 => {
+                    recipient.enrollment.path =
+                        root.join("q/routes").join(&locator).join("enrollment")
+                }
+                2 => {
+                    recipient.enrollment.path = root
+                        .join("p/routes")
+                        .join(hex::encode([5; 32]))
+                        .join("enrollment")
+                }
+                3 => recipient.key_cipher.path = root.join("recipient/account/receive-key.cipher"),
+                4 => recipient.key_cipher.sha256_hex = hex::encode([5; 32]),
+                5 => route = hex::encode([5; 32]),
+                6 => {
+                    recipient.enrollment.path = PathBuf::from(format!("{}/.", route_path.display()))
+                }
+                _ => {
+                    route = "../q".into();
+                    recipient.key_cipher.sha256_hex = route.clone();
+                    recipient.enrollment.path =
+                        root.join("p/routes").join(&route).join("enrollment");
+                }
+            }
+            assert!(
+                check_b04_recipient_routes(
+                    &BTreeMap::from([(route, recipient)]),
+                    &own_enrollment,
+                    &own_cipher
+                )
+                .is_err(),
+                "accepted altered route {changed}"
+            );
+        }
+    }
+
     #[test]
     fn recovered_recipient_selection_allows_only_exact_authenticated_self_route() {
         let enrollment = PinnedFile {

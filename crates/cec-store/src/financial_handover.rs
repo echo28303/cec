@@ -1995,10 +1995,11 @@ impl DurableWriter {
             g.check_b06_financial_authority()?;
             return Ok(report);
         }
-        if g.state.ledger.descriptor().dpos_b06_local()
+        if (g.state.ledger.descriptor().dpos_b06_local()
+            || g.state.ledger.descriptor().dpos_b04_local())
             && g.state.financial_transition()? != *transition
         {
-            // A new B06 cut comes only from this actual current native F/F+1
+            // A new B06/B04 cut comes only from this actual current native F/F+1
             // selection (or its already pinned unfinished original cut).
             return Err(StoreError::Integrity);
         }
@@ -3155,6 +3156,128 @@ fn check_p8_dependency_capacity_with_capacity(
 #[cfg(test)]
 mod p8_capacity_tests {
     use super::*;
+    #[test]
+    #[ignore = "read-only original B04 public candidates; CEC_B04_CAPACITY_ROOT selects native/financial"]
+    fn b04_retained_half_move_exceeds_local_fact_cap_without_duplicate_padding() {
+        use cec_nam::{
+            dpos::{Action, Class, Statement},
+            operation::{Candidate, Kind},
+        };
+        let root = std::path::PathBuf::from(std::env::var_os("CEC_B04_CAPACITY_ROOT").unwrap());
+        let mut rows = Vec::new();
+        let mut bytes = Vec::new();
+        for (height, action) in [
+            (3, Action::Deposit),
+            (9, Action::RealizeEntry),
+            (11, Action::RequestMove),
+        ] {
+            let raw = std::fs::read(root.join(format!("financial-h{height}/candidate"))).unwrap();
+            let candidate = Candidate::decode(&raw).unwrap();
+            let tx = candidate.identity().unwrap();
+            let Kind::DposClaim { statement } = candidate.body.kind else {
+                panic!("exact retained original B04 claim required");
+            };
+            let statement = Statement::decode(&statement).unwrap();
+            assert!(statement.action == action);
+            rows.push((tx, statement));
+            bytes.push(raw);
+        }
+        assert_eq!(
+            rows.iter()
+                .map(|(tx, _)| *tx)
+                .collect::<BTreeSet<_>>()
+                .len(),
+            3
+        );
+        let move_tx = rows[2].0;
+        let applied = |tx: &Id| *tx != move_tx;
+        let deposit = &rows[0].1;
+        let realized = &rows[1].1;
+        let movement = &rows[2].1;
+        assert!(realized.inputs == vec![deposit.outputs[0].1.clone()]);
+        assert!(exit_predecessor_retained(realized, &rows, &applied));
+        let active = &realized
+            .outputs
+            .iter()
+            .find(|(_, m)| m.class == Class::Active)
+            .unwrap()
+            .1;
+        let residual = &realized
+            .outputs
+            .iter()
+            .find(|(_, m)| m.class == Class::EntryResidual)
+            .unwrap()
+            .1;
+        assert_eq!(realized.outputs.len(), 2);
+        assert!(movement.inputs == vec![active.clone()]);
+        assert!(move_request_metadata_matches(movement));
+        assert_eq!(movement.outputs.len(), 2);
+        let retained = &movement.outputs[0].1;
+        let pending = &movement.outputs[1].1;
+        assert!(retained.class == Class::Active && pending.class == Class::MoveReserved);
+        assert_eq!(pending.units.get(), active.units.get() / 2);
+        assert_eq!(retained.pool, residual.pool);
+        assert!(retained.role == residual.role && pending.role == residual.role);
+        assert_ne!(movement.move_destination.unwrap(), residual.pool);
+        assert!(residual.units.get() > 0);
+        let frontier = target_active_frontier(&rows, &applied).unwrap();
+        assert_eq!(frontier.len(), 1);
+        assert!(frontier[0].1 == *retained);
+        let remaining = exit_completion_room(&rows, &applied).unwrap();
+        // One entry-residual refund; seven unknown Move continuations;
+        // four retained-Active exit facts; two possible source-pool Merges.
+        // Neither a prospective Move result nor a missing residual is invented.
+        assert_eq!(remaining, 1 + 7 + 4 + 2);
+        let capacity = Capacity::DposB03Local;
+        assert_eq!(
+            (capacity.max_local_payments(), capacity.max_payments()),
+            (16, 512)
+        );
+        assert_eq!(rows.len() + remaining, 17);
+        assert_eq!(rows.len() + remaining + P8_LOCAL_COMPLETIONS, 29);
+        let slots = capacity.max_slots();
+        let certificate = 41 + AuthorityTag::SIZE + slots.div_ceil(8) + slots * 64;
+        let per = cec_ledger::descriptor::P8_OWNER_CANDIDATE_BYTES + 3 * certificate + 128;
+        let actual = bytes
+            .iter()
+            .map(|raw| raw.len() + 3 * certificate + 128)
+            .sum::<usize>();
+        let check = |authored, local| {
+            check_p8_dependency_capacity_with_capacity(
+                authored,
+                rows.len(),
+                local,
+                actual,
+                per,
+                false,
+                remaining,
+                capacity,
+            )
+        };
+        assert!(
+            check(rows.len(), actual).is_err(),
+            "17 exact future facts exceed 16 even without blanket padding"
+        );
+        // Count and byte headroom remain independent requirements; these are
+        // boundary arithmetic over the same actual fourteen-fact promise.
+        let available = capacity.max_local_payments() - remaining;
+        let local_bytes = capacity.max_origin_dependency_bytes() - remaining * per;
+        assert!(check(available, local_bytes).is_ok());
+        assert!(check(available + 1, local_bytes).is_err());
+        assert!(check(available, local_bytes + 1).is_err());
+        for event in [
+            Event::Reserve(bytes[2].clone()),
+            Event::Publish {
+                payment: bytes[2].clone(),
+                rc: vec![],
+            },
+        ] {
+            assert!(optional_completion_padding(true, &event, capacity).unwrap());
+            assert!(optional_completion_padding(true, &event, Capacity::Legacy).unwrap());
+            assert!(optional_completion_padding(true, &event, Capacity::DposS06Local).unwrap());
+        }
+    }
+
     #[test]
     #[ignore = "read-only regression over the selected B05 retained genuine owner candidates"]
     fn b03_request_exit_prepays_three_continuations_without_blanket_padding() {

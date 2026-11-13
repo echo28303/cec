@@ -1724,7 +1724,7 @@ pub(crate) fn audit_p10_reserve_recovery(
     store.audit_p10_zero_ordinary_state(genesis, view.root(), view.tree_size())?;
     store.check_joint_selection(view.selection_hash())
 }
-/// S06 keeps the complete mixed monetary and staking inventory. Full native
+/// S06 and B04 keep the complete mixed monetary and staking inventory. Full native
 /// replay and ordinary private-note reconciliation precede this audit; neither
 /// the transfer-free nor zero-ordinary P10/P11 shortcut applies.
 #[cfg(feature = "pndr-local-network-candidate")]
@@ -1733,7 +1733,8 @@ pub(crate) fn audit_s06_mixed_recovery(
     view: &mut cec_abci::incremental::VerifiedIncremental,
     genesis: &cec_abci::genesis::ApplicationGenesis,
 ) -> Result<dpos_inventory::InventorySummary> {
-    if !genesis.ledger().descriptor().dpos_s06_local()
+    if !(genesis.ledger().descriptor().dpos_s06_local()
+        || genesis.ledger().descriptor().dpos_b04_local())
         || view.network_descriptor().bytes() != genesis.ledger().descriptor().bytes()
         || view.context() != genesis.ledger().context()
         || view.genesis_hash() != genesis.ledger().genesis_hash()
@@ -2692,7 +2693,11 @@ impl HistoryBoundJointRecovery {
                 &mut self.guarded.store,
                 &mut self.replay,
                 genesis.ledger(),
-                InventoryCompletion::Complete,
+                if genesis.ledger().descriptor().dpos_b04_local() {
+                    InventoryCompletion::PreserveOriginals
+                } else {
+                    InventoryCompletion::Complete
+                },
             )?;
         }
 
@@ -5364,12 +5369,18 @@ mod descriptor_tests {
 /// account and provider endpoint. Its enclosing master/root is not authority.
 #[cfg(feature = "pndr-send-candidate")]
 fn s09_protected_authority_scope(path: &Path) -> bool {
+    use cec_core::pndr_dpos_b04_binding as b04;
     use cec_core::pndr_dpos_b06_binding as b06;
     use cec_core::pndr_wallet_s05b_binding as s05b;
     use cec_core::pndr_wallet_s09_binding as s09;
     use cec_core::pndr_wallet_s10_binding as s10;
     use cec_core::pndr_wallet_w06_s06_binding as w06_s06;
-    path.as_os_str() == Path::new(b06::OWNER_ROOT).as_os_str()
+    path == Path::new(b04::OWNER_ROOT)
+        || path == Path::new(b04::RESTORED_OWNER_ROOT)
+        || path == Path::new(b04::RECIPIENT_ROOT)
+        || path == Path::new(b04::RUN_ROOT).join("p")
+        || path == Path::new(b04::RUN_ROOT).join("q")
+        || path.as_os_str() == Path::new(b06::OWNER_ROOT).as_os_str()
         || path.as_os_str() == Path::new(b06::RESTORED_OWNER_ROOT).as_os_str()
         || path.as_os_str() == Path::new(b06::RUN_ROOT).join("p").as_os_str()
         || path == Path::new(s09::OWNER_ROOT)
@@ -5406,6 +5417,17 @@ fn s28_archive_run(path: &Path) -> Result<std::path::PathBuf> {
         })
     {
         return Err(WalletError::Permissions);
+    }
+    if cec_core::pndr_dpos_b04_binding::is_fixture_root(path)
+        || path == Path::new(cec_core::pndr_dpos_b04_binding::OWNER_ROOT)
+        || path == Path::new(cec_core::pndr_dpos_b04_binding::RESTORED_OWNER_ROOT)
+        || path == Path::new(cec_core::pndr_dpos_b04_binding::RECIPIENT_ROOT)
+        || path == Path::new(cec_core::pndr_dpos_b04_binding::RUN_ROOT).join("p")
+        || path == Path::new(cec_core::pndr_dpos_b04_binding::RUN_ROOT).join("q")
+    {
+        return Ok(std::path::PathBuf::from(
+            cec_core::pndr_dpos_b04_binding::RUN_ROOT,
+        ));
     }
     if cec_core::pndr_dpos_b06_binding::is_fixture_root(path)
         || path == Path::new(cec_core::pndr_dpos_b06_binding::OWNER_ROOT)
