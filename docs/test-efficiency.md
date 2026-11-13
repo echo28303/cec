@@ -1439,3 +1439,37 @@ errors still refuse; recorded exits, sockets and listeners remain checked. This
 replaces duplicate negative /proc existence predicates without touching live
 process identity, effect deadlines or termination. Native binaries are unchanged
 by this controller-only correction; keep their actual prior compilation origin.
+
+
+S08-NS8-R1 ordinal20/r23 is now **closed** after the one owner-requested additional
+attempt. Native startup passed189.944s, provider initialization188.887s and Bob's
+fresh opening/audits94.804s. The actual primary/supplemental archive helpers passed
+at60.993/61.088s under the bounded120-second watchdog; the prior60-second timeout
+correction therefore passed the live boundary. History archive work42.315s and
+provider publication170.718s/local selection1.132s are nested stages, not additive
+whole-attempt timings. The612.847s read-only Abort ended at
+`S08_ORIGINAL_ABORT_OBSERVATION_PENDING`; its owner trace reports
+`SWAP_STALE_OBSERVATION`. This is a native-observation freshness refusal; the
+exact failing predicate was not captured. Core-tip staleness is not established
+(the BTC checked-tip error maps separately to `SWAP_OBSERVATION_INVALID`). Preserve
+the original request and UNKNOWN receipt. No successful original Abort result,
+external accounting or final whole-journey PASS
+was produced. Do not infer a new monetary failure or undo the confirmed Transfer.
+
+One newly authorized conditional six-block refresh passed487→493 in0.019253s,
+with durable consumption before invocation and validated AFTER. Both the earlier
+r22 and new r23 consumption/results remain permanent. Bob's new actual terminal
+is healthy, with proof0/network0/failures0/unfinished0. Providers exited0; native
+Stop passed4.392s and cleanup6.089s had zero overrun. Final stopped H5848 leaves295
+monitor blocks, nominal3540s; native6144/monitor6143,14 total handovers and all signed
+policy/service limits remain. This arithmetic creates no new time allowance.
+
+The old600-second Bob/accounting forecast underestimates this failed613-second
+attempt. A successful remaining-tail estimate is not established under the
+unchanged freshness policy. Retain startup770/shutdown60 as conservative historical
+estimates and cleanup600 as a reserve; do not invent accounting/join timings or
+credit unmeasured reuse of the newly advanced history. Completed Alice/Carol and
+signed H5477/H5478 replay remain excluded. Exact original Bitcoin principal/fees/
+change/reserve accounting and the final evidence joins are still required.
+All owned services stopped; useful scoped fixes and the matching report are the
+closeout. No automatic retry, new allowance, main merge, S09 or activation follows.
