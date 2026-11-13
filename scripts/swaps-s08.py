@@ -189,7 +189,9 @@ def select_further_operational_run(ordinal):
             OPERATIONAL_ROLES='s08-operational-extension-roles-r17-ready.json'
             OPERATIONAL_READER_ADOPTION='s08-operational-extension-reader-adoption-r17-ready.json'
             OPERATIONAL_STOPPED='s08-operational-extension-stopped-state-r17-ready.json'
-        if ordinal==16:OPERATIONAL_TIME_OWNER=OPERATIONAL_NS5_OWNER
+        if ordinal==16:
+            OPERATIONAL_TIME_OWNER=OPERATIONAL_NS5_OWNER
+            OPERATIONAL_READER_ADOPTION='s08-operational-extension-reader-adoption-r19-store-fixed.json'
         if ordinal==15:
             OPERATIONAL_TIME_OWNER=OPERATIONAL_NS4_OWNER
             OPERATIONAL_SELECTION='s08-operational-extension-selection-r18-checked.json'

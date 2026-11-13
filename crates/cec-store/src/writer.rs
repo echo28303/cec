@@ -822,6 +822,7 @@ fn operational_effect_lease_key(
         13 => Ok(b"swaps-s08-operational-effect-lease-13"),
         14 => Ok(b"swaps-s08-operational-effect-lease-14"),
         15 => Ok(b"swaps-s08-operational-effect-lease-15"),
+        16 => Ok(b"swaps-s08-operational-effect-lease-16"),
         _ => Err(StoreError::Integrity),
     }
 }
@@ -4980,7 +4981,7 @@ mod operational_effect_lease_tests {
         drop(guard);
         drop(store);
         let (guard, ()) = Guard::open_checked(&guard_path, |g| {
-            if g.public_key != public || g.committed_seq != 15 || g.committed_hash != current_hash {
+            if g.public_key != public || g.committed_seq != 16 || g.committed_hash != current_hash {
                 return Err(StoreError::Integrity);
             }
             Ok(())

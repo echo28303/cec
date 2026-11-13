@@ -1105,3 +1105,9 @@ freshness checks. NS5 alone may use the existing six-block real regtest refresh
 when those actual predicates are stale; record before/after heads and fixture
 blocks separately. This dependency grants no trade transaction signing/broadcast
 or term/mocktime change. Its request is checked before any refresh.
+
+NS5's preclock Store fixture caught an omitted ordinal16 metadata key; the exact
+key and fixture sequence were corrected before retained services. The first
+unused reader-adoption sidecar remains frozen. The corrected build selects only
+`reader-adoption-r19-store-fixed.json`; r19 selection/roles and its single absent
+clock retain their original names. This offline correction grants no new window.

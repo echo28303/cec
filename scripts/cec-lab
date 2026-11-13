@@ -1565,6 +1565,7 @@ class Run:
         if int(revision[1]) in (18, 19):
             ns5 = revision[1] == "19"
             suffix = "r19" if ns5 else "r18-checked"
+            adoption_suffix = "r19-store-fixed" if ns5 else suffix
             # This closed receive-only successor retains the consumed NS3
             # financial master as DATA; it grants no payment or proof quota.
             authority_pin = {"path": str(root / f"s08-intake-only-time-artifact-successor-r{revision[1]}.json"),
@@ -1693,7 +1694,7 @@ class Run:
                         "S08_NS5_SIGNED_STOPPED_CHECKPOINT")
             adopted_path = pin(metadata.get("reader_adoption"), 16384)
             stopped_path = root / f"s08-operational-extension-stopped-state-{suffix}.json"
-            require(adopted_path == root / f"s08-operational-extension-reader-adoption-{suffix}.json"
+            require(adopted_path == root / f"s08-operational-extension-reader-adoption-{adoption_suffix}.json"
                     and digest(stopped_path) == value["stopped_reconciliation_sha256"]
                     and read_json(stopped_path, 1048576).get("installed_clock_sha256") == authority["predecessor_clock_sha256"],
                     "S08_NS4_SELECTED_DEPENDENT_PATHS")

@@ -284,7 +284,9 @@ impl OperationalExecutionPaths {
                 format!("s08-operational-extension-roles-r{revision}.json")
             },
             clock: format!("s08-operational-extension-started-r{revision}.json"),
-            reader_adoption: if ordinal == 15 {
+            reader_adoption: if ordinal == 16 {
+                "s08-operational-extension-reader-adoption-r19-store-fixed.json".to_owned()
+            } else if ordinal == 15 {
                 "s08-operational-extension-reader-adoption-r18-checked.json".to_owned()
             } else if ordinal == 14 {
                 "s08-operational-extension-reader-adoption-r17-ready.json".to_owned()
@@ -2441,7 +2443,7 @@ mod tests {
         assert_eq!(paths.roles, "s08-operational-extension-roles-r19.json");
         assert_eq!(
             paths.reader_adoption,
-            "s08-operational-extension-reader-adoption-r19.json"
+            "s08-operational-extension-reader-adoption-r19-store-fixed.json"
         );
         assert_eq!(paths.clock, "s08-operational-extension-started-r19.json");
         assert_eq!(paths.time_owner, CONTACT_NS5_TIME_OWNER_FILE);
