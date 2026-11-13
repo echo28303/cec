@@ -1025,3 +1025,39 @@ checked preparation uses the existing64 MiB capture bound for that replay only.
 correction and preserve the rejected unsuffixed records. The same absent
 `started-r18.json`, owner instruction and consumed financial lineage remain;
 this correction supplies no additional time, reconstruction or financial grant.
+
+### S08-DIAG3: isolated provider reopen only
+
+The stopped q/sb database has263 secure regular files:181 archived RocksDB info
+logs and82 other files. The original `verify_db_files` total256 limit rejects it
+before DB open. RocksDB11.8.1 rotates info logs on open and defaults to retaining
+1000; these diagnostic files are distinct from WAL, MANIFEST, CURRENT, OPTIONS
+and SST. Provider options now select that1000 retention explicitly. Preflight
+keeps the existing256 budget for other files (including current LOG), plus at
+most1000 exact `LOG.old` / `LOG.old.<decimal-u64>` archives. Every admitted entry
+still requires a regular non-symlink file, current ownership and0600; roots remain
+0700 with no-follow traversal. At most1256 entries pass. The extra archive slot
+beyond normal999 archives permits one pre-purge rotation. Repeated failed opens
+or deletion failures can exceed this finite local admission policy; it is not a
+promise to admit every recoverable RocksDB directory. No originals were cleaned.
+
+The focused selector is `--lib db_file_tests` in
+`experiments/pndr-mailbox/Cargo.toml`, with the standing Cargo16, release, locked,
+offline build policy and compatible target. The ignored
+`store::reopen_component_tests::retained_copy_complete_reopen` is DATA only and
+requires a private-copy marker plus explicit diagnostic selection. It invokes the
+production domain reopen/full audit and compares a length-delimited digest of
+every logical key/value before and after. Its test-only phase counters separate
+config, metadata, writable scratch DB open and full audit. Never point it at an
+original writable namespace: use the existing read-only-host bubblewrap pattern,
+private PID/user/network namespaces and a complete independently authenticated
+copy mapped at the original logical path. Preserve all WAL/diagnostic files,
+config, seed and copied clock; record inode/device/ctime/path differences.
+
+Use finite process/output bounds and reap the component. Bound stdout/stderr in
+the collector; a process-wide file-size limit also limits RocksDB recovery writes
+and invalidates the experiment. Copies and recorded logical time grant no service
+authority. DIAG3 selects no provider listener, Core/owner actor, live artifact
+adoption, clock/lease, financial action, replay rerun or next execution allowance.
+The maintained support S08 report owns actual outcomes and timings; the six
+historical live-duration rows and incomplete financial acceptance remain separate.

@@ -116,6 +116,7 @@ fn options(create: bool) -> Options {
     o.set_max_write_buffer_number(2);
     o.set_max_background_jobs(2);
     o.set_max_open_files(64);
+    o.set_keep_log_file_num(crate::DB_INFO_LOG_RETENTION);
     let mut block = BlockBasedOptions::default();
     block.set_block_cache(&Cache::new_lru_cache(8 * 1024 * 1024));
     o.set_block_based_table_factory(&block);
@@ -532,6 +533,8 @@ impl Store {
         clock: Arc<dyn admission::Clock>,
         admission_free_bytes: u64,
     ) -> Result<Self> {
+        #[cfg(test)]
+        let diag_started = std::time::Instant::now();
         private_root(root)?;
         let raw = private_read(root, "config", journal::MAX_CONFIG12)?;
         if raw.len() < 118 {
@@ -559,12 +562,18 @@ impl Store {
         fixed.copy_from_slice(&seed);
         let signer = ServiceSigner::from_seed(&fixed, network, metrics.clone())?;
         let config = Config::parse(raw, &signer, &metrics)?;
+        #[cfg(test)]
+        reopen_component_tests::phase("CONFIG", diag_started);
         let path = root.join("db");
         verify_db_files(&path)?;
+        #[cfg(test)]
+        reopen_component_tests::phase("METADATA", diag_started);
         unsafe {
             libc::umask(0o077);
         }
         let db = DB::open(&options(false), &path).map_err(|_| Error::IntegrityFailure)?;
+        #[cfg(test)]
+        reopen_component_tests::phase("DB_OPEN", diag_started);
         let store = Self {
             root: root.to_owned(),
             db,
@@ -580,6 +589,8 @@ impl Store {
             hook: None,
         };
         store.audit_inner()?;
+        #[cfg(test)]
+        reopen_component_tests::phase("AUDIT", diag_started);
         Ok(store)
     }
     /// Reject fresh admissions before they borrow the host's reserved free disk.
@@ -1487,3 +1498,7 @@ mod current_config_tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "reopen_component_tests.rs"]
+mod reopen_component_tests;
