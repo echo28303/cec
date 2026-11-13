@@ -7,9 +7,10 @@ Open Codex in `/media/echo/WD4TB1/privacy_coin/cec` and say:
 ## Cleanup prompt
 
 Clean up legacy compiled binaries and verified obsolete small files from this
-checkout's `.local`, the explicitly retired LLWR runs listed below, and idle
-generated Cargo outputs in this checkout's `target/`. Target **500 GiB** if eligible files provide it; otherwise
-report the recovered space and shortfall without expanding the scope. Finish the
+checkout's `.local`, the explicitly retired LLWR runs listed below, idle
+generated Cargo outputs in this checkout's `target/`, and the bounded subagent
+cache/executable scopes below. Target **500 GiB** if eligible files provide it;
+otherwise report the recovered space and shortfall without expanding the scope. Finish the
 eligible selections in these authorized scopes even if they exceed the target.
 Select binaries, disposable fixtures, aliases and Cargo outputs **older than three
 days** at execution time. LLWR retirement has its own exact-run authorization
@@ -30,8 +31,9 @@ authorized.
   same-device bind mounts.
 - Include eligible frozen run copies and `.local/artifact-store` executable
   objects. Account for every hard link inside the authorized scope. Do not delete
-  copies outside this checkout's `.local` in this binary pass. The separate Cargo
-  output pass below also covers this checkout's `target/`.
+  copies outside the authorized roots. The Cargo and subagent passes below
+  explicitly extend this checkout's `.local` scope; they do not permit a general
+  scan or cleanup of all `privacy_coin` content.
 
 ### Idle Cargo outputs in the main checkout
 
@@ -39,9 +41,9 @@ The owner also authorizes retiring old, idle generated Cargo outputs under
 `/media/echo/WD4TB1/privacy_coin/cec/target/`. These are rebuildable compiler and
 build-script products, including dependency artifacts, fingerprints, incremental
 caches and generated build directories; they are not limited to ELF/archive
-formats. Do not use a broad `cargo clean` or extend this permission to other
-worktrees, `experiments/`, installed tooling or arbitrary directories named
-`target`.
+formats. Do not use a broad `cargo clean`. Other worktrees are covered only by
+the exact cache and executable scopes in the next section; `experiments/`,
+installed tooling and arbitrary directories named `target` remain excluded.
 
 - Identify current Cargo/rustc processes and their actual output paths, open files
   and mappings. Preserve the entire profile/output tree used by an active build,
@@ -58,6 +60,87 @@ worktrees, `experiments/`, installed tooling or arbitrary directories named
 - Apply the same no-symlink, nested-mount, ownership, identity, active-inode and
   hard-link safeguards as the binary pass. Leave outputs with unresolved current
   use in place and report the skipped scope. Keep recent useful build caches.
+
+### Reviewed subagent build outputs and frozen executable aliases
+
+On November 13, 2026 the owner authorized the reviewed **228.11 GiB candidate
+scope** from `.local/artifact-subagent-review-20261113T202933Z/`, subject to fresh
+safety checks. Follow-up removal records are in
+`.local/expanded-binary-cleanup-20261113T205700Z/`. Neither historical inventory
+substitutes for the current checks below. This permits retiring old generated
+compiler products and compiled
+executable copies only. It does not retire any additional native run or private
+state. The review's byte estimate is not a promised filesystem gain.
+
+Resolve the following twelve Cargo cache roots relative to
+`/media/echo/WD4TB1/privacy_coin/`:
+
+```text
+cec_subagents/efficiency-phase1-20261024/.local/efficiency-phase1/target
+cec_subagents/efficiency-phase2-20261024/.local/efficiency-phase2/target
+cec_subagents/efficiency-phase3-20261024/.local/efficiency-phase3/target
+cec_subagents/efficiency-phase4-20261024/.local/efficiency-phase4/target
+cec_subagents_archive_20260927/a5-w05-provenance-compat-sol6-20260922/.local/w05-v3-qualification-01/target
+cec_subagents_archive_20260927/a5-w05-provenance-compat-sol6-20260922/.local/w05-v3-qualification-02/target
+cec_subagents_archive_20260927/a5-w08-release-astra-20260923/target
+cec_subagents_archive_20260927/cec-a4-fuzz-20260919/fuzz/target
+cec_subagents_archive_20260927/cec-a5-backlog-runtime-diagnostics-20260920/.local/target
+cec_subagents_archive_20260927/cec-ironwood-final-qualification-freeze-20260920/.local/final-source-qualification-target
+cec_subagents_archive_20260927/cec-ironwood-source-qualification-20260920/.local/source-qualification-target
+cec_subagents_archive_20260927/primary-a5-w07-integration-20260921/target
+```
+
+Apply the main Cargo pass's generated-layout, per-entry age, ownership, current-use
+and existing profile/cache-lock checks to each root. Recognize Cargo products
+through actual `debug/` or `release/` layouts (`deps/`, `build/`, `.fingerprint/`,
+`incremental/` and `examples/`) and their generated root artifacts. Preserve lock
+files, cache markers, recent outputs, custom files, environments and source.
+Do not delete a mixed-age cache wholesale. A missing cache is already cleaned;
+a newly reused path still needs current classification and inactivity checks.
+
+Keep `cec_subagents/dpos-source/.local/dpos-s02-target` protected: it was excluded
+from the authorized 228.11 GiB selection after observed build activity. A later
+idle observation alone does not add it to this scope. Also preserve the reviewed
+native diagnostic fixtures named `crossed-target` and `different-target`; a
+`*-target` name is not evidence of a Cargo cache. Do not automatically add newly
+discovered cache roots.
+
+For frozen executables, derive the fixed allowed directories from the parents of
+reviewed **non-Cargo compiled-file** paths in
+`.local/artifact-subagent-review-20261113T202933Z/fully-accounted-candidates.json`.
+Use `runtime-binary-directories.json` there to confirm their executable-directory
+classification. Exclude the main artifact object directory from this derivation;
+it is already covered by the artifact-store pass. Scan direct entries of these
+explicit runtime/native `bin/` and build-output `bin/` directories only, rechecking
+ELF/archive format and age. Do not traverse their surrounding wallet, database,
+keyring, public-page, signing, recovery or evidence trees. Source `src/bin/`
+directories, scripts and noncompiled entries remain untouched.
+
+This historical inventory fixes the allowed directory scope; it is not a reusable
+deletion list. Build a fresh selection and process/identity census each time.
+Do not rerun its dated review helpers unchanged. If the scope inventory is
+missing, report that expanded frozen-executable scope as unresolved instead of
+searching broader native state. Other independently authorized scopes may proceed.
+
+Preserve installed tooling even when an inventory entry happens to sit under a
+run directory. In particular, retain the Bitcoin installation at
+`cec_subagents/swaps-s01-source/.local/CEC-SWAPS/S07/tools/bitcoin-28.1/`, all other
+`tools`/toolchain/environment trees, and any aliases of protected inodes. Keep the
+shared CometBFT engine while its complete link set/current use remains unresolved;
+keep unmatched external aliases such as the reviewed `sleep` test inode too.
+
+Coordinate the complete old compiled-file selection across the main artifact
+store, allowed frozen executable directories and allowed Cargo caches. Account
+for **every hard link of each selected inode** before deleting any of its names;
+if any link is unlocated, recent, active, installed tooling or outside the
+explicitly authorized roots, preserve that inode and all its selected aliases.
+Count shared data once. Hold the main artifact store's existing `writer.lock`
+and `migration.lock` throughout deletion of its objects, existing Cargo locks
+through cache removal, and existing managed-run operation leases for affected
+frozen run entries. Preserve a busy tree rather than stopping unrelated work.
+Retain manifests, selectors, source, useful logs and every native state/history
+file; record any loss of historical executable replay without rewriting those
+records or repointing selectors.
 
 ### Explicitly retired LLWR native runs
 
@@ -134,9 +217,9 @@ Recheck these generators and references at execution time. In particular, retain
 `eth-public-policy-v1/store-audit-32769-293461-17559842518988819208` while its
 measurement report refers to it. Preserve `core-tests`, specialized native and
 qualification histories outside the exact LLWR retirement above, and top-level
-reports. Preserve intentionally retained failed diagnostics, including `storage-metrics-tests`; do not infer disposability
-from a `test` or `wallet` name. Leave fixtures containing unclassified special
-files alone.
+reports. Preserve intentionally retained failed diagnostics, including
+`storage-metrics-tests`; do not infer disposability from a `test` or `wallet` name.
+Leave fixtures containing unclassified special files alone.
 
 Also remove redundant `.publication-<pid>-<timestamp>-<sequence>` hard-link aliases
 in inactive, explicitly identified **public** PageStore index `objects/`
@@ -176,8 +259,9 @@ blocks remain allocated.
   whole fixtures, revalidate their complete metadata inventory, then use bounded
   removal that does not follow symlinks. Apply the exact-run checks above for
   LLWR retirement and the generated-output checks for Cargo cleanup. Never use
-  path-based permission changes through untrusted links; skip read-only fixtures or use anchored directory
-  descriptors. Restore any temporary modes on surviving directories.
+  path-based permission changes through untrusted links; skip read-only fixtures
+  or use anchored directory descriptors. Restore any temporary modes on surviving
+  directories.
 - Verify selected paths are gone and measure **actual filesystem available-space
   gain**. Count hard links once. Distinguish file-count reduction from storage
   recovery, and note concurrent disk activity if it affects the measured gain.
@@ -193,10 +277,11 @@ Rebuilding can produce different bytes. Retained manifests and reports stay in
 place, but retired binaries may no longer support exact historical replay.
 
 This cleanup permits only the bounded binary, disposable-fixture, redundant
-public-alias, main-checkout Cargo-output and exact LLWR retirement selections
-above. It does not authorize general deletion of old native runs, other wallets
-or subagent worktrees. `scripts/cec-lab-cleanup.py` has a different bounded run
-contract and is not a general bulk-cleanup tool. `cec_artifacts.py gc-dry-run`
+public-alias, main-checkout Cargo-output, explicitly reviewed subagent
+cache/executable and exact LLWR retirement selections above. It does not authorize
+general deletion of old native runs, other wallets or whole subagent worktrees.
+`scripts/cec-lab-cleanup.py` has a different bounded run contract and is not a
+general bulk-cleanup tool. `cec_artifacts.py gc-dry-run`
 deletes nothing. Alias removal preserves canonical data but changes directory and
 inode metadata; LLWR retirement removes the selected runs' replay and recovery
 state. Do not describe either result as an unchanged forensic snapshot.
