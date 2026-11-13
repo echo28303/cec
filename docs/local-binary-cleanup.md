@@ -10,8 +10,9 @@ Clean up legacy compiled binaries and verified obsolete small files from this
 checkout's `.local`, the explicitly retired LLWR runs listed below, idle
 generated Cargo outputs in this checkout's `target/`, and the bounded subagent
 cache/executable scopes below. Target **500 GiB** if eligible files provide it;
-otherwise report the recovered space and shortfall without expanding the scope. Finish the
-eligible selections in these authorized scopes even if they exceed the target.
+otherwise report the recovered space and shortfall without expanding the scope.
+Finish the eligible selections in these authorized scopes even if they exceed
+the target.
 Select binaries, disposable fixtures, aliases and Cargo outputs **older than three
 days** at execution time. LLWR retirement has its own exact-run authorization
 below. Proceed without another confirmation for this bounded cleanup.
@@ -68,14 +69,23 @@ scope** from `.local/artifact-subagent-review-20261113T202933Z/`, subject to fre
 safety checks. Follow-up removal records are in
 `.local/expanded-binary-cleanup-20261113T205700Z/`. Neither historical inventory
 substitutes for the current checks below. This permits retiring old generated
-compiler products and compiled
-executable copies only. It does not retire any additional native run or private
-state. The review's byte estimate is not a promised filesystem gain.
+compiler products and compiled executable copies only. It does not retire any
+additional native run or private state. The review's byte estimate is not a
+promised filesystem gain.
 
-Resolve the following twelve Cargo cache roots relative to
+The owner's later approval of the rebuildable-first proposal in
+`.local/subagents-cleanup-review-20261113T211236Z/proposal.json` adds the old DPoS
+Cargo children and copied test/observer executables below (review estimate
+**58.61 GiB**). This is separate from the earlier 228.11 GiB selection; it does
+not approve verifier scratch, wallet/history retirement or worktree removal.
+The corresponding removal receipt is
+`.local/subagent-rebuildable-cleanup-20261113T212655Z/receipt.json`.
+
+Resolve the following thirteen Cargo cache roots relative to
 `/media/echo/WD4TB1/privacy_coin/`:
 
 ```text
+cec_subagents/dpos-source/.local/dpos-s02-target
 cec_subagents/efficiency-phase1-20261024/.local/efficiency-phase1/target
 cec_subagents/efficiency-phase2-20261024/.local/efficiency-phase2/target
 cec_subagents/efficiency-phase3-20261024/.local/efficiency-phase3/target
@@ -98,12 +108,40 @@ files, cache markers, recent outputs, custom files, environments and source.
 Do not delete a mixed-age cache wholesale. A missing cache is already cleaned;
 a newly reused path still needs current classification and inactivity checks.
 
-Keep `cec_subagents/dpos-source/.local/dpos-s02-target` protected: it was excluded
-from the authorized 228.11 GiB selection after observed build activity. A later
-idle observation alone does not add it to this scope. Also preserve the reviewed
-native diagnostic fixtures named `crossed-target` and `different-target`; a
-`*-target` name is not evidence of a Cargo cache. Do not automatically add newly
-discovered cache roots.
+The later rebuildable-first approval supersedes the earlier exclusion of
+`cec_subagents/dpos-source/.local/dpos-s02-target`. Clean only its individually
+verified old generated outputs while the selected cache/profile is idle and its
+existing Cargo locks are held. Preserve its recent outputs and every active or
+unresolved profile. This mixed-age cache must never be removed wholesale.
+
+Preserve the reviewed native diagnostic fixtures named `crossed-target` and
+`different-target`; a `*-target` name is not evidence of a Cargo cache. Do not
+automatically add newly discovered cache roots.
+
+The same approval covers copied test executables in these direct-entry build
+output directories, relative to `cec_subagents/`:
+
+```text
+wallet-w04-w05/cec/.local/s03-build
+wallet-w04-w05/cec/.local/s04-build
+wallet-w04-w05/cec/.local/s05-build
+llwr-future-threads-20261008/.local/release14-20261009-01
+dpos-source/.local/dpos-s05-p7-build
+```
+
+It also covers the generated observer executable in direct children matching
+`nam-dpos-main-integration-source/.local/observer-builds/observer-build-*`.
+Recheck each child's build provenance and expected observer role before scanning
+its direct regular files. Newly generated children in this fixed family are
+covered when they meet the same age, ownership, format and inactivity rules.
+
+Use `.local/subagents-cleanup-review-20261113T211236Z/additional-old-executables.json`
+as the original classification record, not a replayable deletion list. Scan only
+direct regular ELF files and magic-verified `.a`/`.rlib` products in these
+explicit directories. Check all links and current use again. Preserve reports,
+manifests, source, GPM/browser profiles, keys, tools, physical-test evidence and
+all other subdirectories. A `*-build` name does not authorize removing the whole
+mixed-content directory or traversing its private data.
 
 For frozen executables, derive the fixed allowed directories from the parents of
 reviewed **non-Cargo compiled-file** paths in
