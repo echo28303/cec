@@ -4736,13 +4736,15 @@ mod operational_effect_lease_tests {
             cec_core::pndr_swaps_s08_extension::VerifiedOperationalClock,
             Id,
         )> = Vec::new();
-        for ordinal in [11u8, 12, 13, 14, 15] {
+        for ordinal in [11u8, 12, 13, 14, 15, 16] {
             let contact_selection = if ordinal == 12 {
                 fixed_id(ext::STORE_CORRECTION_ORIGINAL_SELECTION_SHA256)
             } else if ordinal == 13 {
                 fixed_id(ext::CONTACT_NS3_FAILED_SELECTION_SHA256)
             } else if ordinal == 14 {
                 fixed_id(ext::CONTACT_NS4_PREDECESSOR_SELECTION_SHA256)
+            } else if ordinal == 15 {
+                fixed_id(ext::CONTACT_NS5_PREDECESSOR_SELECTION_SHA256)
             } else {
                 [ordinal; 32]
             };
@@ -4841,9 +4843,31 @@ mod operational_effect_lease_tests {
                 wire["checkpoint_height"] = ext::CONTACT_NS4_CHECKPOINT_HEIGHT.into();
                 wire["checkpoint_block_hash_hex"] = ext::CONTACT_NS4_CHECKPOINT_BLOCK_HEX.into();
                 wire["checkpoint_state_hash_hex"] = ext::CONTACT_NS4_CHECKPOINT_STATE_HEX.into();
-                wire["start_unix"] = (ext::CONTACT_NS4_AFTER_UNIX + 1).into();
-                wire["action_deadline_unix"] = (ext::CONTACT_NS4_AFTER_UNIX + 6601).into();
-                wire["deadline_unix"] = (ext::CONTACT_NS4_AFTER_UNIX + 7201).into();
+                wire["boot_id"] = "cd33d162-62b2-4f43-8bbd-002450e18521".into();
+                wire["started_monotonic_ns"] = 4863382238861u64.into();
+                wire["action_deadline_monotonic_ns"] = 11463382238861u64.into();
+                wire["deadline_monotonic_ns"] = 12063382238861u64.into();
+                wire["start_unix"] = 1794542344u64.into();
+                wire["action_deadline_unix"] = 1794548944u64.into();
+                wire["deadline_unix"] = 1794549544u64.into();
+            } else if ordinal == 16 {
+                wire["schema"] = ext::CLOCK_CONTACT_NS5_SCHEMA.into();
+                wire["time_owner_decision_sha256"] = ext::CONTACT_NS5_TIME_OWNER_SHA256.into();
+                wire["predecessor_clock_sha256"] = ext::CONTACT_NS5_PREDECESSOR_CLOCK_SHA256.into();
+                wire["failed_clock_sha256"] = ext::CONTACT_NS5_PREDECESSOR_CLOCK_SHA256.into();
+                wire["failed_selection_sha256"] =
+                    ext::CONTACT_NS5_PREDECESSOR_SELECTION_SHA256.into();
+                wire["failed_cleanup_sha256"] = ext::CONTACT_NS5_PREDECESSOR_CLEANUP_SHA256.into();
+                wire["original_preparation_receipt_sha256"] =
+                    ext::CONTACT_PREPARATION_RECEIPT_SHA256.into();
+                wire["confirmed_transfer_sha256"] =
+                    ext::CONTACT_NS5_CONFIRMED_TRANSFER_SHA256.into();
+                wire["checkpoint_height"] = ext::CONTACT_NS5_CHECKPOINT_HEIGHT.into();
+                wire["checkpoint_block_hash_hex"] = ext::CONTACT_NS5_CHECKPOINT_BLOCK_HEX.into();
+                wire["checkpoint_state_hash_hex"] = ext::CONTACT_NS5_CHECKPOINT_STATE_HEX.into();
+                wire["start_unix"] = (ext::CONTACT_NS5_AFTER_UNIX + 1).into();
+                wire["action_deadline_unix"] = (ext::CONTACT_NS5_AFTER_UNIX + 6601).into();
+                wire["deadline_unix"] = (ext::CONTACT_NS5_AFTER_UNIX + 7201).into();
             }
             let raw = cj::encode(&wire).unwrap();
             let clock = tail.verify_clock_binding(&raw, contact_selection).unwrap();
@@ -4853,6 +4877,12 @@ mod operational_effect_lease_tests {
                     ext::CONTACT_NS2_FAILED_CLOCK_SHA256
                 );
             } else if ordinal >= 13 {
+                if ordinal == 15 {
+                    assert_eq!(
+                        hex::encode(clock.clock_sha256()),
+                        ext::CONTACT_NS5_PREDECESSOR_CLOCK_SHA256
+                    );
+                }
                 if ordinal == 14 {
                     assert_eq!(
                         hex::encode(clock.clock_sha256()),
@@ -4904,7 +4934,7 @@ mod operational_effect_lease_tests {
             // Ordinals 12/13 reproduce exact retained bytes and can still be
             // wall-clock live when this DATA fixture runs on the same boot.
             // Only synthetic fixture clocks are deliberately expired.
-            if !matches!(ordinal, 12 | 13 | 14) {
+            if !matches!(ordinal, 12 | 13 | 14 | 15) {
                 assert!(clock.check_live(&tail).is_err());
             }
             let key = operational_effect_lease_key(&clock).unwrap();

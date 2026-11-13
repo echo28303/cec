@@ -42,10 +42,14 @@ impl Run {
         if std::env::var_os("CEC_SWAPS_S08_OPERATIONAL_EXTENSION_SELECTION").is_none() {
             return Ok(());
         }
-        let selected = ck(cec_core::pndr_swaps_s08_extension::OperationalExecutionPaths::selected(),
-            "S08_RECEIVE_ONLY_SELECTED_PATHS")?;
-        if selected.ordinal != 15 { return Ok(()); }
-        // All NS4 actors are receiving-only, including the optional missing
+        let selected = ck(
+            cec_core::pndr_swaps_s08_extension::OperationalExecutionPaths::selected(),
+            "S08_RECEIVE_ONLY_SELECTED_PATHS",
+        )?;
+        if !matches!(selected.ordinal, 15 | 16) {
+            return Ok(());
+        }
+        // All NS4/NS5 actors are receiving-only, including the optional missing
         // Bob accounting observation. The original Claim is a DATA binding.
         config["receive_only"] = json!(true);
         if phase == "command" {

@@ -1716,9 +1716,9 @@ class OriginalTransferSuccessorClockTests(unittest.TestCase):
         finally:
             for name,value in saved.items():setattr(journey,name,value)
 
-    def test_successor_has_no_unapproved_slot_after_ns4(self):
+    def test_successor_has_no_unapproved_slot_after_ns5(self):
         with mock.patch.object(journey,'OPERATIONAL_RUN_ORDINAL',5):
-            with self.assertRaisesRegex(RuntimeError,'EXACT_SLOT'):journey.select_further_operational_run(16)
+            with self.assertRaisesRegex(RuntimeError,'EXACT_SLOT'):journey.select_further_operational_run(17)
 
 
 class SuccessorTimingHostTests(unittest.TestCase):

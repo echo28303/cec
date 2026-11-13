@@ -9,11 +9,11 @@ import unittest
 from unittest import mock
 
 
-def controller():
+def controller(ordinal=15):
     spec=importlib.util.spec_from_file_location('s08_ns4_tests',Path(__file__).with_name('swaps-s08.py'))
     value=importlib.util.module_from_spec(spec)
     with mock.patch.dict(os.environ,{},clear=True):spec.loader.exec_module(value)
-    value.select_further_operational_run(15);value.select_operational_tail()
+    value.select_further_operational_run(ordinal);value.select_operational_tail()
     return value
 
 
@@ -94,6 +94,21 @@ class IntakeOnlyTests(unittest.TestCase):
             with self.subTest(owner=owner),self.assertRaisesRegex(RuntimeError,'MISSING_RECIPIENT'):
                 s.require_intake_only_phase('snapshot',dict(CEC_SWAPS_S08_OWNER=owner,CEC_SWAPS_S08_LABEL=label))
 
+    def test_ns5_outgoing_and_recovery_rejected_before_phase_or_queue(self):
+        s=controller(16);current=s.IntakeOnlyJourney.__new__(s.IntakeOnlyJourney)
+        with mock.patch.object(s.Journey,'step',side_effect=AssertionError('queued')):
+            for phase in ('transfer','operational-extension-continue','unit4-recovery-continue','monitor-tick'):
+                with self.subTest(phase=phase),self.assertRaisesRegex(RuntimeError,'NS4_'):
+                    current.step(phase)
+            with self.assertRaisesRegex(RuntimeError,'TRANSFER_DISPATCH_FORBIDDEN'):current.transfer('11'*32)
+            with self.assertRaisesRegex(RuntimeError,'OUTGOING_COMMAND_FORBIDDEN'):
+                current.command('outgoing',1,dict(op='continue'))
+            with self.assertRaisesRegex(RuntimeError,'NO_MONETARY_RELEASE'):
+                current.step('snapshot',release=True,CEC_SWAPS_S08_OWNER='0',CEC_SWAPS_S08_LABEL='native-onward-received')
+        for owner,label in (('1','native-onward-received'),('0','final-carol'),('2','native-onward-received')):
+            with self.subTest(owner=owner),self.assertRaisesRegex(RuntimeError,'MISSING_RECIPIENT'):
+                s.require_intake_only_phase('snapshot',dict(CEC_SWAPS_S08_OWNER=owner,CEC_SWAPS_S08_LABEL=label))
+
     def test_partial_snapshot_invokes_only_missing_alice(self):
         s=controller()
         with tempfile.TemporaryDirectory() as directory:
@@ -151,6 +166,36 @@ class IntakeOnlyTests(unittest.TestCase):
         self.assertEqual(s.operational_successor_clock_fields()['confirmed_transfer_sha256'],s.NS4_TRANSFER)
         self.assertEqual(s.operational_selected_bounds(),(6144,6143))
         with self.assertRaisesRegex(RuntimeError,'EXACT_SLOT'):s.select_further_operational_run(16)
+
+    def test_ns5_refreshes_only_stale_original_abort_dependency(self):
+        for stale in (False,True):
+            with self.subTest(stale=stale),tempfile.TemporaryDirectory() as directory:
+                s=controller(16);s.ROOT=Path(directory);(s.ROOT/'requests').mkdir()
+                timing=dict(external_clock_lag=300,clock_uncertainty=2)
+                (s.ROOT/'requests/terms.json').write_bytes(s.base.encoded(dict(timing=timing)))
+                (s.ROOT/'trade.json').write_bytes(s.base.encoded(dict(terms=dict(timing=timing))))
+                now=int(s.time.time());before=dict(height=100,time=now-(400 if stale else 1),mediantime=now-(400 if stale else 1))
+                after=dict(height=106,time=now,mediantime=now)
+                current=s.IntakeOnlyJourney.__new__(s.IntakeOnlyJourney);current.core=mock.Mock()
+                current.core.validate.return_value=dict(policy=dict(maximum_tip_age=300))
+                current.core.rpc.side_effect=['before',before,'after',after]
+                with mock.patch.object(current,'command',return_value='observed'):
+                    self.assertEqual(current.external('final-external-bob',1,s.C1_TRADE,dict(operation='abort')),'observed')
+                    self.assertEqual(current.core.refresh.call_count,1 if stale else 0)
+                    with self.assertRaisesRegex(RuntimeError,'EXACT_EXTERNAL_OBSERVATION'):
+                        current.external('wrong',1,s.C1_TRADE,dict(operation='refund'))
+                    self.assertEqual(current.core.refresh.call_count,1 if stale else 0)
+                self.assertEqual((s.ROOT/'s08-intake-core-freshness-r19.json').exists(),stale)
+
+    def test_ns5_finite_successor_keeps_consumed_original(self):
+        s=controller(16)
+        self.assertEqual(s.OPERATIONAL_CLOCK,'s08-operational-extension-started-r19.json')
+        self.assertEqual(s.operational_clock_schema(),'cec-swaps-s08-operational-extension-clock-v13')
+        self.assertEqual(s.operational_successor_clock_fields()['confirmed_transfer_sha256'],s.NS4_TRANSFER)
+        self.assertEqual(s.operational_installed_clock_sha(),s.OPERATIONAL_NS5_PREDECESSOR_SHA)
+        self.assertEqual(s.OPERATIONAL_TIME_OWNER,s.OPERATIONAL_NS5_OWNER)
+        self.assertEqual(s.operational_selected_bounds(),(6144,6143))
+        with self.assertRaisesRegex(RuntimeError,'EXACT_SLOT'):s.select_further_operational_run(17)
 
 
 if __name__=='__main__':unittest.main()

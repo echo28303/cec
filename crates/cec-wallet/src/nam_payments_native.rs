@@ -3640,7 +3640,7 @@ fn swaps_s08_operational_selection(
         "S08_EXTENSION_FINITE_SELECTION",
     )?;
     need(
-        (5..=15).contains(&paths.ordinal),
+        (5..=16).contains(&paths.ordinal),
         "S08_EXTENSION_FINITE_SLOT",
     )?;
     need(
@@ -3751,7 +3751,8 @@ fn sdk_worker_role(
 ) -> Check<PinnedFile> {
     if name == "helper"
         && cec_core::pndr_swaps_s08_binding::is_fixture_root(root)
-        && operational.is_some_and(|paths| matches!(paths.ordinal, 10 | 11 | 12 | 13 | 14 | 15))
+        && operational
+            .is_some_and(|paths| matches!(paths.ordinal, 10 | 11 | 12 | 13 | 14 | 15 | 16))
     {
         original_swaps_s08_history_helper(native, manifest, original_roles)
     } else {
@@ -4782,7 +4783,7 @@ fn select_swaps_s08_operational_workers(root: &Path, roles: &mut Value) -> Check
             "S08_TAIL_OBSERVER_SLOT",
         )?
         .ordinal,
-        10 | 11 | 12 | 13 | 14 | 15
+        10 | 11 | 12 | 13 | 14 | 15 | 16
     ) {
         need(extension.is_tail_successor(), "S08_TAIL_OBSERVER_PERMIT")?;
         let build: PinnedFile = ck(
@@ -5693,7 +5694,7 @@ impl Run {
         if run.swaps_s08_journey()
             && operational
                 .as_ref()
-                .is_some_and(|paths| matches!(paths.ordinal, 10 | 11 | 12 | 13 | 14 | 15))
+                .is_some_and(|paths| matches!(paths.ordinal, 10 | 11 | 12 | 13 | 14 | 15 | 16))
             && std::env::var("CEC_SWAPS_S08_PHASE").as_deref() == Ok("validate-profile")
             && run.root.join("original-owner-offline.json").exists()
         {

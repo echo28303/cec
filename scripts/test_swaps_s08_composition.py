@@ -83,7 +83,7 @@ class CompositionTests(unittest.TestCase):
                      owner_decision_sha256=selected['owner_decision_sha256'],
                      selection_sha256=s.sha(self.root/s.OPERATIONAL_SELECTION),
                      permit_sha256=selected['permit']['sha256_hex'],
-                     time_owner_decision_sha256=(s.OPERATIONAL_NS4_OWNER_SHA if ordinal==15 else s.OPERATIONAL_NS3_OWNER_SHA if ordinal==14 else s.OPERATIONAL_NS2_OWNER_SHA),
+                     time_owner_decision_sha256=(s.OPERATIONAL_NS5_OWNER_SHA if ordinal==16 else s.OPERATIONAL_NS4_OWNER_SHA if ordinal==15 else s.OPERATIONAL_NS3_OWNER_SHA if ordinal==14 else s.OPERATIONAL_NS2_OWNER_SHA),
                      master_authorization_sha256=s.OPERATIONAL_MASTER_SHA, run_ordinal=ordinal,
                      predecessor_clock_sha256=s.operational_installed_clock_sha(),
                      boot_id=Path('/proc/sys/kernel/random/boot_id').read_text().strip(),
@@ -102,8 +102,9 @@ class CompositionTests(unittest.TestCase):
                    CEC_SWAPS_S08_OWNER='1', CEC_SWAPS_S08_LABEL='native-payout',
                    CEC_NAM_PHASE_DEADLINE_NS=str(clock['action_deadline_monotonic_ns']),
                    **s.operational_environment())
-        if ordinal==15:
+        if ordinal in (15,16):
             env.update(CEC_SWAPS_S08_OWNER='0',CEC_SWAPS_S08_LABEL='native-onward-received')
+        if ordinal==15:
             selection['ns4_prestart_correction']=dict(path=str(self.root/s.OPERATIONAL_NS4_PRESTART_CORRECTION),
                 sha256_hex=s.OPERATIONAL_NS4_PRESTART_CORRECTION_SHA)
         if ordinal==14:selection['ns3_prestart_correction']=dict(path=str(self.root/s.OPERATIONAL_NS3_PRESTART_CORRECTION),
@@ -262,6 +263,22 @@ class CompositionTests(unittest.TestCase):
         with self.operational(15) as (selection,request,clock):
             s=self.s08
             self.assertEqual(clock['schema'],'cec-swaps-s08-operational-extension-clock-v12')
+            self.assertEqual(clock['confirmed_transfer_sha256'],s.NS4_TRANSFER)
+            s.validate_operational_clock(clock)
+            observed=self.exchange(selection,request)
+            self.assertEqual(observed['env']['CEC_SWAPS_S08_ACTOR_OWNER'],'0')
+            for name in ('transfer','operational-extension-continue','unit4-recovery-continue'):
+                bad=copy.deepcopy(request);bad['env']['CEC_SWAPS_S08_PHASE']=name
+                self.refuse_at_broker(selection,bad,'NS4_OUTGOING_PHASE_FORBIDDEN')
+                with self.assertRaisesRegex(RuntimeError,'NS4_OUTGOING_PHASE_FORBIDDEN'):
+                    s.execute_wallet_request(selection,bad,[])
+            with self.assertRaisesRegex(RuntimeError,'CURRENT_FINITE_CLOCK'):
+                s.validate_operational_clock(dict(clock,confirmed_transfer_sha256='00'*32))
+
+    def test_actual_ns5_clock_broker_guest_refuses_outgoing_before_queue(self):
+        with self.operational(16) as (selection,request,clock):
+            s=self.s08
+            self.assertEqual(clock['schema'],'cec-swaps-s08-operational-extension-clock-v13')
             self.assertEqual(clock['confirmed_transfer_sha256'],s.NS4_TRANSFER)
             s.validate_operational_clock(clock)
             observed=self.exchange(selection,request)

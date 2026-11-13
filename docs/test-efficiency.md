@@ -1061,3 +1061,47 @@ authority. DIAG3 selects no provider listener, Core/owner actor, live artifact
 adoption, clock/lease, financial action, replay rerun or next execution allowance.
 The maintained support S08 report owns actual outcomes and timings; the six
 historical live-duration rows and incomplete financial acceptance remain separate.
+
+### S08-NS5: corrected provider and the missing receiving tail
+
+The submitted closeout v0.5.0 goal selects one prospective ordinal16/r19,
+clock v13, through the existing `prepare-intake-only-successor` and
+`resume-intake-only-successor` entries with `--run-ordinal 16`. Its predecessor
+is the actually installed ordinal15/r18 clock, authenticated post-NS4 stopped
+inventory and signed H5599 checkpoint. Preserve every earlier record. The
+7200-second allowance (6600 actions plus600 cleanup) starts immediately before
+retained services, after offline checks, review and artifact verification.
+No ordinal16 financial recovery grant exists; reconstruction remains consumed.
+
+Select the frozen corrected DIAG3 production coordinator as both `provider` and
+`current_discovery`, with its actual compilation origin and exact source closure.
+Its domain children use that same executable. Inspect metadata across all twelve
+selected provider namespaces before launch; retain full normal locked startup
+audits. Reuse DIAG3's complete copied-domain reopen and record equality; do not
+repeat its campaign or manually remove RocksDB logs. Rebuild only the operational
+clock/selector/reader consumers invalidated by the new finite slot.
+
+Reuse the exact confirmed original Transfer, Bob's H5477 snapshot and the
+independent H5477/H5478 replay with unchanged corpus/context/verifier/result
+bindings. Finish Alice's original39-CEC receipt/protection/normal reopen and
+eligibility, Carol's matching observation, and native/external accounting.
+Receiving publication requires current authority independently of accounting at
+an earlier cut. Never rewind a wallet, repeat the Transfer or issue a new proof.
+Use authenticated active-owner Stop and collect actual terminal counters.
+
+The starting forecast remains5030 action seconds plus600 cleanup; Alice1800 and
+Carol1500 remain uncertain intake allocations. At stopped H5599 the monitor6143
+limit leaves544 blocks, nominally6528 seconds. Four validators,12000ms/five-block
+cadence, native6144,14 total handovers, signed policies and service horizons are
+unchanged. Recheck the full unfinished tail against live bounds at its existing
+boundaries. A conclusive refusal closes this single attempt without renewal.
+
+Simplification: extend the existing finite receiving route and reuse corrected
+provider bytes and completed financial/replay evidence. No new scheduler, repair
+path, recovery capability or general renewal mechanism is introduced.
+
+The missing final Bob Abort observation reaches the maintained Bitcoin tip/MTP
+freshness checks. NS5 alone may use the existing six-block real regtest refresh
+when those actual predicates are stale; record before/after heads and fixture
+blocks separately. This dependency grants no trade transaction signing/broadcast
+or term/mocktime change. Its request is checked before any refresh.
