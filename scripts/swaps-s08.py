@@ -156,6 +156,17 @@ OPERATIONAL_NS7_CLEANUP_SHA = '29d9ef6040c8e2cae4931e8cbb417db6f2aed754645690baa
 OPERATIONAL_NS7_CHECKPOINT = dict(checkpoint_height=5641,
     checkpoint_block_hash_hex='c5dbafbe02bda3303f2663237aa654d38b900d688d694e39f445d361796e208b',
     checkpoint_state_hash_hex='7563d845a8ffd4fb5daed53ab578c058d6d7fa1014ecd70d65fe78a667f7793d')
+# One prospective NS8 external-only successor; NS7 receiving is immutable DATA.
+OPERATIONAL_NS8_OWNER = 's08-intake-only-time-artifact-successor-r22.json'
+OPERATIONAL_NS8_OWNER_SHA = '497887b6c6b67bfe3893a2d5f7ed1c4c79e767ee43e71bc0be78678588513f1c'
+OPERATIONAL_NS8_GOAL_SHA = '0103a9fe19b52bec40178aee08e80971130b858e58b9df2b6e99e9790ff812e8'
+OPERATIONAL_NS8_PREDECESSOR_SHA = 'dab70b03efe1ab0599042ef8be1d79ebf53e4ff2241ffb8d8e6ac54bcfb7725d'
+OPERATIONAL_NS8_SELECTION_SHA = 'ff09ce6b71860d4cf670c314cc07121eac69a36cc8b6a7a093f726c24039a909'
+OPERATIONAL_NS8_CLEANUP = 'cleanup-1794584156328980117.json'
+OPERATIONAL_NS8_CLEANUP_SHA = '9d01d1be0dc6ca8b0e73221b379733a0e0fb2c881925aaf33516ddb898ca9a1b'
+OPERATIONAL_NS8_CHECKPOINT = dict(checkpoint_height=5733,
+    checkpoint_block_hash_hex='b91139c821bc2fd8683ecfb7f1b09a0777914dfe01a9199013bb47dc91f99957',
+    checkpoint_state_hash_hex='d5ab060e25ddd6f4043a8b6c887617bdae4541f0bcde1a53e0dfe1a8a6c6fee2')
 NS7_TRANSPORT_SHA = '01bd36ba7ee14c52a96b7cee7e0a03904e4e54199382e3013976ef8829f9c7de'
 NS5_PROVIDER_SHA = 'b387f04416ec89e70b01593998688d1381d4115f9a3dd38ae4e62d73ee20a072'
 NS4_TRANSFER = 'b8da696da80e8bf3b296b55dd1f0a66c6093483b29437b5378de3c68e8217592'
@@ -187,7 +198,7 @@ def select_further_operational_run(ordinal):
     global OPERATIONAL_RUN_ORDINAL,OPERATIONAL_SELECTION,OPERATIONAL_CLOCK,OPERATIONAL_ROLES
     global OPERATIONAL_STOPPED,OPERATIONAL_QUERY,OPERATIONAL_LEASE_PIN,OPERATIONAL_READER_ADOPTION
     global OPERATIONAL_TIME_OWNER,OPERATIONAL_MASTER,OPERATIONAL_MASTER_SHA,OPERATIONAL_PRIOR_RUN
-    need(type(ordinal) is int and 6<=ordinal<=18 and OPERATIONAL_RUN_ORDINAL in (5,ordinal),
+    need(type(ordinal) is int and 6<=ordinal<=19 and OPERATIONAL_RUN_ORDINAL in (5,ordinal),
          'S08_FIVE_FURTHER_EXACT_SLOT')
     OPERATIONAL_RUN_ORDINAL=ordinal;revision=ordinal+3
     OPERATIONAL_SELECTION=f's08-operational-extension-selection-r{revision}.json'
@@ -201,7 +212,7 @@ def select_further_operational_run(ordinal):
     OPERATIONAL_MASTER=OPERATIONAL_FURTHER_MASTER;OPERATIONAL_MASTER_SHA=OPERATIONAL_FURTHER_MASTER_SHA
     OPERATIONAL_PRIOR_RUN=('s08-five-additional-runs-started-r8.json' if ordinal==6
         else f's08-five-further-runs-started-r{revision-1}.json')
-    if ordinal in (11,12,13,14,15,16,17,18):
+    if ordinal in (11,12,13,14,15,16,17,18,19):
         OPERATIONAL_MASTER=OPERATIONAL_TRANSFER_MASTER;OPERATIONAL_MASTER_SHA=OPERATIONAL_TRANSFER_MASTER_SHA
         OPERATIONAL_TIME_OWNER=OPERATIONAL_TRANSFER_MASTER
         if ordinal==12:OPERATIONAL_TIME_OWNER=OPERATIONAL_TRANSFER_SUCCESSOR;OPERATIONAL_READER_ADOPTION='s08-operational-extension-reader-adoption-r15-checked.json'
@@ -212,6 +223,12 @@ def select_further_operational_run(ordinal):
             OPERATIONAL_ROLES='s08-operational-extension-roles-r17-ready.json'
             OPERATIONAL_READER_ADOPTION='s08-operational-extension-reader-adoption-r17-ready.json'
             OPERATIONAL_STOPPED='s08-operational-extension-stopped-state-r17-ready.json'
+        if ordinal==19:
+            OPERATIONAL_TIME_OWNER=OPERATIONAL_NS8_OWNER
+            OPERATIONAL_SELECTION='s08-operational-extension-selection-r22-checked.json'
+            OPERATIONAL_ROLES='s08-operational-extension-roles-r22-checked.json'
+            OPERATIONAL_STOPPED='s08-operational-extension-stopped-state-r22-checked.json'
+            OPERATIONAL_READER_ADOPTION='s08-operational-extension-reader-adoption-r22-checked.json'
         if ordinal==18:
             OPERATIONAL_TIME_OWNER=OPERATIONAL_NS7_OWNER
             OPERATIONAL_SELECTION='s08-operational-extension-selection-r21-checked.json'
@@ -304,7 +321,7 @@ def operational_clock_selection_sha():
 
 def select_operational_tail():
     global OPERATIONAL_TAIL_ONLY,OPERATIONAL_PERMIT,OPERATIONAL_PERMIT_SHA,OPERATIONAL_PERMIT_DIGEST
-    need(OPERATIONAL_RUN_ORDINAL in (9,10,11,12,13,14,15,16,17,18),'S08_TAIL_REMAINING_FINITE_SLOT')
+    need(OPERATIONAL_RUN_ORDINAL in (9,10,11,12,13,14,15,16,17,18,19),'S08_TAIL_REMAINING_FINITE_SLOT')
     OPERATIONAL_TAIL_ONLY=True
     OPERATIONAL_PERMIT='s08-operational-extension-tail-permit.json'
     OPERATIONAL_PERMIT_SHA=OPERATIONAL_TAIL_PERMIT_SHA
@@ -316,13 +333,13 @@ def operational_selected_bounds():
 
 
 def operational_mutable_roles():
-    return OPERATIONAL_MUTABLE_ROLES|({'helper'} if OPERATIONAL_TAIL_ONLY and OPERATIONAL_RUN_ORDINAL in (10,11,12,13,14,15,16,17,18) else set())
+    return OPERATIONAL_MUTABLE_ROLES|({'helper'} if OPERATIONAL_TAIL_ONLY and OPERATIONAL_RUN_ORDINAL in (10,11,12,13,14,15,16,17,18,19) else set())
 
 
 def completed_operational_claim(import_approval=False):
     """Pinned completed DATA; never another Claim continuation capability."""
     completion_owner=('protected-claim-operational-extension-time-owner-decision-r13.json'
-                      if OPERATIONAL_RUN_ORDINAL in (11,12,13,14,15,16,17,18) else OPERATIONAL_TIME_OWNER)
+                      if OPERATIONAL_RUN_ORDINAL in (11,12,13,14,15,16,17,18,19) else OPERATIONAL_TIME_OWNER)
     decision=read(ROOT/completion_owner)
     need(decision.get('completion_stage')=='PAYOUT_ONWARD_ONLY','S08_TAIL_EXPLICIT_COMPLETED_STAGE')
     pins=decision.get('completed_claim')
@@ -373,6 +390,7 @@ def operational_tail_query_file():
 
 
 def operational_clock_schema():
+    if OPERATIONAL_RUN_ORDINAL==19:return 'cec-swaps-s08-operational-extension-clock-v16'
     if OPERATIONAL_RUN_ORDINAL==18:return 'cec-swaps-s08-operational-extension-clock-v15'
     if OPERATIONAL_RUN_ORDINAL==17:return 'cec-swaps-s08-operational-extension-clock-v14'
     if OPERATIONAL_RUN_ORDINAL==16:return 'cec-swaps-s08-operational-extension-clock-v13'
@@ -385,6 +403,7 @@ def operational_clock_schema():
 
 
 def operational_installed_clock_sha():
+    if OPERATIONAL_RUN_ORDINAL==19:return OPERATIONAL_NS8_PREDECESSOR_SHA
     if OPERATIONAL_RUN_ORDINAL==18:return OPERATIONAL_NS7_PREDECESSOR_SHA
     if OPERATIONAL_RUN_ORDINAL==17:return OPERATIONAL_NS6_PREDECESSOR_SHA
     if OPERATIONAL_RUN_ORDINAL==16:return OPERATIONAL_NS5_PREDECESSOR_SHA
@@ -401,6 +420,7 @@ if _selected_environment:
     _selection_match=re.fullmatch(re.escape(str(ROOT))+r'/s08-operational-extension-selection-r(9|1[0-6])\.json',_selected_environment)
     if _selection_match:select_further_operational_run(int(_selection_match[1])-3)
     if _selected_environment==str(ROOT/'s08-operational-extension-selection-r17-ready.json'):select_further_operational_run(14)
+    if _selected_environment==str(ROOT/'s08-operational-extension-selection-r22-checked.json'):select_further_operational_run(19)
     if _selected_environment==str(ROOT/'s08-operational-extension-selection-r21-checked.json'):select_further_operational_run(18)
     if _selected_environment==str(ROOT/'s08-operational-extension-selection-r20-checked.json'):select_further_operational_run(17)
     if _selected_environment==str(ROOT/'s08-operational-extension-selection-r19-checked.json'):select_further_operational_run(16)
@@ -1058,15 +1078,16 @@ def operational_roles(value,check_builds=False):
          and all(roles[name] != previous[name] for name in ('provider','current_discovery','history'))
          and all(roles[name] == previous[name] for name in previous if name not in operational_mutable_roles()),
          'S08_OPERATIONAL_UNAFFECTED_ROLE_PINS')
-    if OPERATIONAL_RUN_ORDINAL in (16,17,18):
+    if OPERATIONAL_RUN_ORDINAL in (16,17,18,19):
         need(roles['provider']['sha256_hex']==NS5_PROVIDER_SHA,'S08_NS5_CORRECTED_PROVIDER_ROLES')
     for row in roles.values():
         path=_operational_pin(row,check_bytes=False)
         need(path.stat().st_mode & 0o111 and not path.stat().st_mode & 0o222,'S08_OPERATIONAL_IMMUTABLE_EXECUTABLE')
     metadata=value.get('_build_metadata')
     need(isinstance(metadata,dict) and metadata,'S08_OPERATIONAL_BUILD_METADATA')
-    if OPERATIONAL_RUN_ORDINAL in (12,13,14,15,16,17,18):
-        owner,owner_sha=((OPERATIONAL_NS7_OWNER,OPERATIONAL_NS7_OWNER_SHA) if OPERATIONAL_RUN_ORDINAL==18 else
+    if OPERATIONAL_RUN_ORDINAL in (12,13,14,15,16,17,18,19):
+        owner,owner_sha=((OPERATIONAL_NS8_OWNER,OPERATIONAL_NS8_OWNER_SHA) if OPERATIONAL_RUN_ORDINAL==19 else
+                         (OPERATIONAL_NS7_OWNER,OPERATIONAL_NS7_OWNER_SHA) if OPERATIONAL_RUN_ORDINAL==18 else
                          (OPERATIONAL_NS6_OWNER,OPERATIONAL_NS6_OWNER_SHA) if OPERATIONAL_RUN_ORDINAL==17 else
                          (OPERATIONAL_NS5_OWNER,OPERATIONAL_NS5_OWNER_SHA) if OPERATIONAL_RUN_ORDINAL==16 else
                          (OPERATIONAL_NS4_OWNER,OPERATIONAL_NS4_OWNER_SHA) if OPERATIONAL_RUN_ORDINAL==15 else
@@ -1084,7 +1105,7 @@ def operational_roles(value,check_builds=False):
         need(metadata['ns4_prestart_correction']==dict(path=str(ROOT/OPERATIONAL_NS4_PRESTART_CORRECTION),
              sha256_hex=OPERATIONAL_NS4_PRESTART_CORRECTION_SHA),'S08_NS4_PRESTART_METADATA_PIN')
         ns4_prestart_artifact_correction()
-    if OPERATIONAL_RUN_ORDINAL in (11,12,13,14,15,16,17,18):
+    if OPERATIONAL_RUN_ORDINAL in (11,12,13,14,15,16,17,18,19):
         evidence=read(_operational_pin(metadata['original_transfer_recovery_evidence'],
             ROOT/'s08-original-transfer-recovery-evidence-r14.json'))
         need(evidence['schema']=='cec-swaps-s08-original-transfer-recovery-evidence-v1'
@@ -1113,7 +1134,7 @@ def operational_roles(value,check_builds=False):
              'S08_TRANSFER_ORIGINAL_PREPARATION_OBSERVATION')
     host=operational_host_execution(metadata,roles,check_bytes=not check_builds)
     operational_reader_adoption(metadata,roles)
-    if OPERATIONAL_TAIL_ONLY and OPERATIONAL_RUN_ORDINAL in (10,11,12,13,14,15,16,17,18):
+    if OPERATIONAL_TAIL_ONLY and OPERATIONAL_RUN_ORDINAL in (10,11,12,13,14,15,16,17,18,19):
         observer_path=_operational_pin(metadata['native_observer_build'],ROOT/'s08-native-observer-tail-build.json')
         observer=read(observer_path)
         need(observer['schema']=='cec-native-observer-build-v1' and observer['status']=='VERIFIED_LOCAL_BUILD'
@@ -1243,15 +1264,15 @@ def further_operational_time_owner():
 
 
 def record_successor_timing(stage,started,status,*,measured_seconds=None,**details):
-    if OPERATIONAL_RUN_ORDINAL not in (12,13,14,15,16,17,18):return
+    if OPERATIONAL_RUN_ORDINAL not in (12,13,14,15,16,17,18,19):return
     try:
         path=ROOT/f's08-six-durations-r{OPERATIONAL_RUN_ORDINAL+3}.json'
-        if path.exists() and OPERATIONAL_RUN_ORDINAL not in (14,15,16,17,18):
+        if path.exists() and OPERATIONAL_RUN_ORDINAL not in (14,15,16,17,18,19):
             baseline=ROOT/f's08-six-durations-r{OPERATIONAL_RUN_ORDINAL+3}-before-host-correction.json'
             if not baseline.exists():exact(baseline,path.read_bytes())
         value=read(path) if path.exists() else dict(schema='cec-swaps-s08-six-durations-v1',run_ordinal=OPERATIONAL_RUN_ORDINAL,
             monotonic_clock=True,overlap='onward workflow includes wallet audits/reconciliation; categories are not additive',stages=[])
-        attempt='r21-ns7' if OPERATIONAL_RUN_ORDINAL==18 else 'r20-ns6' if OPERATIONAL_RUN_ORDINAL==17 else 'r19-ns5' if OPERATIONAL_RUN_ORDINAL==16 else 'r18-ns4' if OPERATIONAL_RUN_ORDINAL==15 else 'r17-ns3' if OPERATIONAL_RUN_ORDINAL==14 else 'r16-ns2' if OPERATIONAL_RUN_ORDINAL==13 else 'r15-timing-retry-v3' if _TIMING_HOST_PIN is not None else 'r15-store-corrected' if OPERATIONAL_STORE_CORRECTED else 'r15'
+        attempt='r22-ns8' if OPERATIONAL_RUN_ORDINAL==19 else 'r21-ns7' if OPERATIONAL_RUN_ORDINAL==18 else 'r20-ns6' if OPERATIONAL_RUN_ORDINAL==17 else 'r19-ns5' if OPERATIONAL_RUN_ORDINAL==16 else 'r18-ns4' if OPERATIONAL_RUN_ORDINAL==15 else 'r17-ns3' if OPERATIONAL_RUN_ORDINAL==14 else 'r16-ns2' if OPERATIONAL_RUN_ORDINAL==13 else 'r15-timing-retry-v3' if _TIMING_HOST_PIN is not None else 'r15-store-corrected' if OPERATIONAL_STORE_CORRECTED else 'r15'
         seconds=time.monotonic()-started if measured_seconds is None else measured_seconds
         need(type(seconds) in (int,float) and seconds>=0,'S08_MEASURED_TIMING_INTERVAL')
         value['stages'].append(dict(stage=stage,attempt=attempt,seconds=seconds,status=status,**details))
@@ -1287,6 +1308,10 @@ def record_selected_wallet_timings(folder):
         print(json.dumps(dict(event='S08_TIMING_READBACK_FAILED',error_class=type(error).__name__)),file=sys.stderr,flush=True)
 
 def operational_successor_clock_fields():
+    if OPERATIONAL_RUN_ORDINAL==19:
+        return dict(failed_clock_sha256=OPERATIONAL_NS8_PREDECESSOR_SHA,
+            failed_selection_sha256=OPERATIONAL_NS8_SELECTION_SHA,failed_cleanup_sha256=OPERATIONAL_NS8_CLEANUP_SHA,
+            original_preparation_receipt_sha256=OPERATIONAL_TRANSFER_PREPARATION_SHA,confirmed_transfer_sha256=NS4_TRANSFER)
     if OPERATIONAL_RUN_ORDINAL==18:
         return dict(failed_clock_sha256=OPERATIONAL_NS7_PREDECESSOR_SHA,
             failed_selection_sha256=OPERATIONAL_NS7_SELECTION_SHA,failed_cleanup_sha256=OPERATIONAL_NS7_CLEANUP_SHA,
@@ -1521,6 +1546,105 @@ def ns4_original_outcome(value):
     return result,inputs,snapshot,audit
 
 
+_NS8_COMPLETED_EVIDENCE = {}
+
+
+def ns8_completed_owner_evidence(authority):
+    """Checked immutable NS7 receiving bundles; never an actor-open fallback."""
+    pins=authority['reused_ns7']
+    expected={'closeout','native_accounting','phase_evidence','alice_snapshot','alice_audit','alice_terminal',
+              'carol_snapshot','carol_audit','carol_terminal'}
+    need(type(pins) is dict and set(pins)==expected,'S08_NS8_EXACT_REUSE_BUNDLE')
+    images=tuple((key,pins[key]['sha256_hex'],observer_file_image(_operational_pin(pins[key],check_bytes=False)))
+                 for key in sorted(pins))
+    key=base.encoded(pins)
+    cached=_NS8_COMPLETED_EVIDENCE.get(key)
+    if cached is not None and cached[0]==images:return cached[1]
+    started=time.monotonic()
+    data={name:read(_operational_pin(pin)) for name,pin in pins.items()}
+    result,inputs,bob,bob_audit=ns4_original_outcome(authority)
+    replay=ns4_signed_replay(authority['shared_cut']['signed_replay'])
+    close=data['closeout'];native_data=data['native_accounting'];phase=data['phase_evidence']
+    need(close['ordinal']==18 and close['revision']=='r21'
+         and close['clock']['sha256_hex']==OPERATIONAL_NS8_PREDECESSOR_SHA
+         and close['selection']['sha256_hex']==OPERATIONAL_NS8_SELECTION_SHA
+         and close['native_accounting']==pins['native_accounting']
+         and close['failure']['refresh_invocations']==0 and close['failure']['refresh_used_record_created'] is False
+         and close['failure']['bob_abort_dispatches']==0 and close['failure']['bob_actor']=='NOT_RUN'
+         and close['reconstruction']=='CONSUMED_UNCHANGED'
+         and native_data['status']=='PASS' and native_data['cut']==5477 and native_data['signed_successor']==5478
+         and native_data['balances']==[1039,29,29] and native_data['private_generations']==[17,139,39]
+         and native_data['native_fees']==3 and native_data['transactions'][-1]==NS4_TRANSFER
+         and native_data['replay_sha256']==authority['shared_cut']['signed_replay']['sha256_hex']
+         and all(native_data[name] is True for name in ('alice_unspent_unlocked_eligible','exact_transfer_output0',
+             'sole_original_onward_input','subsidy_supply_separate','unchanged_registry_and_tokens','unique_nullifiers')),
+         'S08_NS8_COMPLETED_NATIVE_SCOPE')
+    need(phase['schema']=='cec-swaps-s08-intake-only-phase-evidence-v1' and phase['run_ordinal']==18
+         and len(phase['phases'])==len(phase['actor_reports'])==2,'S08_NS8_COMPLETED_PHASES')
+    for name,owner,label,generation,balance in (('alice','p','native-onward-received',17,1039),('carol','r','final-carol',39,29)):
+        snapshot=data[name+'_snapshot'];audit=data[name+'_audit'];terminal=data[name+'_terminal']
+        need(snapshot['owner']==owner and snapshot['height']==audit['height']==bob['height']==5477
+             and snapshot['state_hash']==bob['state_hash']==replay['state_hash_hex']
+             and snapshot['private_generation']==generation and snapshot['payment_count']==3
+             and int(snapshot['balances'].get(CEC,0))==balance
+             and audit['disk_reopened'] is True and audit['trade_closure_audited'] is True
+             and audit['native_context']==bob_audit['native_context']
+             and audit['trade_ids']==([] if name=='alice' else [C1_TRADE]),
+             'S08_NS8_COMPLETED_OWNER_SNAPSHOT_AUDIT')
+        need(terminal['schema']=='cec-pndr-owner-runtime-v3' and terminal['outcome']=='stopped'
+             and terminal['terminal_error'] is None and terminal['terminal_stage'] is None
+             and terminal['terminal_wallet_error'] is None
+             and terminal['proof_jobs_started']==terminal['unfinished_workers']==terminal['worker_failures']==0
+             and terminal['network_jobs_started']==1,'S08_NS8_COMPLETED_OWNER_HEALTHY_STOP')
+        owner_number='0' if name=='alice' else '2'
+        matched=[row for row in phase['phases'] if row['phase']=='snapshot' and row['owner']==owner_number and row['label']==label]
+        need(len(matched)==1 and matched[0]['phase_status']==matched[0]['terminal_report_status']=='PASS'
+             and len(matched[0]['actor_reports'])==1,'S08_NS8_COMPLETED_OWNER_PHASE')
+        report=matched[0]['actor_reports'][0]
+        need({field:report[field] for field in ('path','sha256_hex')}==pins[name+'_terminal']
+             and report in phase['actor_reports'] and report in close['terminal_reports']
+             and report['terminal_fields_complete'] is True
+             and all(report[field]==terminal[field] for field in ('outcome','terminal_error','proof_jobs_started',
+                 'network_jobs_started','unfinished_workers','worker_failures')),'S08_NS8_TERMINAL_BUNDLE_JOIN')
+    received=[row for row in data['alice_snapshot']['notes'] if row['origin']==NS4_TRANSFER and row['index']==0]
+    transfer=[row for row in replay['monetary_records'] if row['transaction']==NS4_TRANSFER]
+    need(len(received)==len(transfer)==1 and transfer[0]['nullifiers']==[result['required_input']]
+         and transfer[0]['outputs']==[received[0]['commitment']]
+         and received[0]['asset']==CEC and received[0]['amount']=='39'
+         and received[0]['eligible'] is True and received[0]['spent'] is False and received[0]['locked'] is False,
+         'S08_NS8_EXACT_REUSED_ORIGINAL_OUTPUT')
+    _NS8_COMPLETED_EVIDENCE[key]=(images,data)
+    return data
+
+
+def freshness_header(header,expected_hash):
+    """Only exact decision fields cross the strict JSON evidence boundary."""
+    need(type(header) is dict and type(expected_hash) is str and re.fullmatch('[0-9a-f]{64}',expected_hash)
+         and expected_hash!='00'*32 and header.get('hash')==expected_hash,'S08_INTAKE_CORE_HEADER_IDENTITY')
+    for field,minimum,maximum in (('height',0,0x7fffffff),('time',1,0xffffffff),('mediantime',1,0xffffffff)):
+        need(type(header.get(field)) is int and minimum<=header[field]<=maximum,'S08_INTAKE_CORE_HEADER_INTEGER_'+field.upper())
+    need(header['mediantime']<=header['time'],'S08_INTAKE_CORE_HEADER_MEDIAN_TIME')
+    return dict(schema='cec-swaps-s08-core-freshness-header-v1',hash=expected_hash,
+                height=header['height'],time=header['time'],mediantime=header['mediantime'])
+
+
+def persist_freshness_record(path,value):
+    # Exclusive creation, file fsync, directory fsync and byte-for-byte readback.
+    # A failed write may leave a marker; uncertainty always consumes that slot.
+    raw=base.encoded(value)
+    descriptor=os.open(path,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600)
+    try:
+        with os.fdopen(descriptor,'wb') as output:
+            output.write(raw);output.flush();os.fsync(output.fileno())
+        directory=os.open(path.parent,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
+        try:os.fsync(directory)
+        finally:os.close(directory)
+        need(path.read_bytes()==raw and read(path)==value,'S08_INTAKE_FRESHNESS_DURABLE_READBACK')
+    except BaseException:
+        # Retain incomplete bytes and the exact error. Never remove to permit retry.
+        raise
+
+
 def ns4_prestart_artifact_correction(require_unstarted=False):
     """One rejected pre-clock r18 packet has one exact replacement, no new time."""
     need(OPERATIONAL_RUN_ORDINAL==15,'S08_NS4_PRESTART_EXACT_SLOT')
@@ -1557,17 +1681,18 @@ def ns4_prestart_artifact_correction(require_unstarted=False):
 
 
 def intake_only_successor_authority(return_record=False):
-    ns5=OPERATIONAL_RUN_ORDINAL==16;ns6=OPERATIONAL_RUN_ORDINAL==17;ns7=OPERATIONAL_RUN_ORDINAL==18
+    ns5=OPERATIONAL_RUN_ORDINAL==16;ns6=OPERATIONAL_RUN_ORDINAL==17;ns7=OPERATIONAL_RUN_ORDINAL==18;ns8=OPERATIONAL_RUN_ORDINAL==19
     owner,owner_sha,goal_sha,predecessor,selection_sha,cleanup_file,cleanup_sha=(
+        (OPERATIONAL_NS8_OWNER,OPERATIONAL_NS8_OWNER_SHA,OPERATIONAL_NS8_GOAL_SHA,OPERATIONAL_NS8_PREDECESSOR_SHA,OPERATIONAL_NS8_SELECTION_SHA,OPERATIONAL_NS8_CLEANUP,OPERATIONAL_NS8_CLEANUP_SHA) if ns8 else
         (OPERATIONAL_NS7_OWNER,OPERATIONAL_NS7_OWNER_SHA,OPERATIONAL_NS7_GOAL_SHA,OPERATIONAL_NS7_PREDECESSOR_SHA,OPERATIONAL_NS7_SELECTION_SHA,OPERATIONAL_NS7_CLEANUP,OPERATIONAL_NS7_CLEANUP_SHA) if ns7 else
         (OPERATIONAL_NS6_OWNER,OPERATIONAL_NS6_OWNER_SHA,OPERATIONAL_NS6_GOAL_SHA,OPERATIONAL_NS6_PREDECESSOR_SHA,OPERATIONAL_NS6_SELECTION_SHA,OPERATIONAL_NS6_CLEANUP,OPERATIONAL_NS6_CLEANUP_SHA) if ns6 else
         (OPERATIONAL_NS5_OWNER,OPERATIONAL_NS5_OWNER_SHA,OPERATIONAL_NS5_GOAL_SHA,OPERATIONAL_NS5_PREDECESSOR_SHA,OPERATIONAL_NS5_SELECTION_SHA,OPERATIONAL_NS5_CLEANUP,OPERATIONAL_NS5_CLEANUP_SHA) if ns5 else
         (OPERATIONAL_NS4_OWNER,OPERATIONAL_NS4_OWNER_SHA,OPERATIONAL_NS4_GOAL_SHA,OPERATIONAL_NS4_PREDECESSOR_SHA,OPERATIONAL_NS4_SELECTION_SHA,OPERATIONAL_NS4_CLEANUP,OPERATIONAL_NS4_CLEANUP_SHA))
-    need(OPERATIONAL_RUN_ORDINAL in (15,16,17,18) and OPERATIONAL_TAIL_ONLY,'S08_NS4_CLOSED_INTAKE_ONLY_SLOT')
-    if not (ns5 or ns6 or ns7):ns4_prestart_artifact_correction()
+    need(OPERATIONAL_RUN_ORDINAL in (15,16,17,18,19) and OPERATIONAL_TAIL_ONLY,'S08_NS4_CLOSED_INTAKE_ONLY_SLOT')
+    if not (ns5 or ns6 or ns7 or ns8):ns4_prestart_artifact_correction()
     value=read(_operational_pin(dict(path=str(ROOT/owner),sha256_hex=owner_sha)))
     need(value['schema']=='cec-swaps-s08-intake-only-time-artifact-successor-v1'
-         and value['root']==str(ROOT) and value['task']==('S08-NS7' if ns7 else 'S08-NS6' if ns6 else 'S08-NS5' if ns5 else 'S08-NS4')
+         and value['root']==str(ROOT) and value['task']==('S08-NS8' if ns8 else 'S08-NS7' if ns7 else 'S08-NS6' if ns6 else 'S08-NS5' if ns5 else 'S08-NS4')
          and value['authorized_run_ordinal']==OPERATIONAL_RUN_ORDINAL and value['maximum_runs']==1
          and (value['budget_seconds'],value['action_seconds'],value['cleanup_reserve_seconds'])==(7200,6600,600)
          and value['new_financial_permissions']==value['new_reconstruction_attempts']==value['new_monetary_proof_jobs']==0
@@ -1580,8 +1705,8 @@ def intake_only_successor_authority(return_record=False):
          and value['original_preparation_sha256']==NS4_PREPARATION
          and (value['maximum_handovers'],value['maximum_native_height'],value['maximum_monitor_height'])==(14,6144,6143),
          'S08_NS4_PROSPECTIVE_INTAKE_ONLY_AUTHORITY')
-    fixed={'failed_clock':('s08-operational-extension-started-r20.json' if ns7 else 's08-operational-extension-started-r19.json' if ns6 else 's08-operational-extension-started-r18.json' if ns5 else 's08-operational-extension-started-r17.json',predecessor),
-        'failed_selection':('s08-operational-extension-selection-r20-checked.json' if ns7 else 's08-operational-extension-selection-r19-checked.json' if ns6 else 's08-operational-extension-selection-r18-checked.json' if ns5 else 's08-operational-extension-selection-r17-ready.json',selection_sha),
+    fixed={'failed_clock':('s08-operational-extension-started-r21.json' if ns8 else 's08-operational-extension-started-r20.json' if ns7 else 's08-operational-extension-started-r19.json' if ns6 else 's08-operational-extension-started-r18.json' if ns5 else 's08-operational-extension-started-r17.json',predecessor),
+        'failed_selection':('s08-operational-extension-selection-r21-checked.json' if ns8 else 's08-operational-extension-selection-r20-checked.json' if ns7 else 's08-operational-extension-selection-r19-checked.json' if ns6 else 's08-operational-extension-selection-r18-checked.json' if ns5 else 's08-operational-extension-selection-r17-ready.json',selection_sha),
         'failed_cleanup':(cleanup_file,cleanup_sha),
         'original_amendment':(OPERATIONAL_TRANSFER_MASTER,OPERATIONAL_TRANSFER_MASTER_SHA),
         'original_preparation':('s08-original-transfer-preparation-r14.json',OPERATIONAL_TRANSFER_PREPARATION_SHA)}
@@ -1589,7 +1714,7 @@ def intake_only_successor_authority(return_record=False):
         need(value[key]==dict(path=str(ROOT/name),sha256_hex=digest),'S08_NS4_FIXED_HISTORY')
         _operational_pin(value[key],ROOT/name)
     for key in ('failed_performance','prior_closeout'):_operational_pin(value[key])
-    previous=read(ROOT/('s08-operational-extension-started-r20.json' if ns7 else 's08-operational-extension-started-r19.json' if ns6 else 's08-operational-extension-started-r18.json' if ns5 else 's08-operational-extension-started-r17.json'))
+    previous=read(ROOT/('s08-operational-extension-started-r21.json' if ns8 else 's08-operational-extension-started-r20.json' if ns7 else 's08-operational-extension-started-r19.json' if ns6 else 's08-operational-extension-started-r18.json' if ns5 else 's08-operational-extension-started-r17.json'))
     cleanup=read(ROOT/cleanup_file)
     need(previous['run_ordinal']==OPERATIONAL_RUN_ORDINAL-1 and previous['selection_sha256']==selection_sha
          and previous['master_authorization_sha256']==OPERATIONAL_TRANSFER_MASTER_SHA
@@ -1597,38 +1722,42 @@ def intake_only_successor_authority(return_record=False):
          and cleanup['native_stop_complete'] is True and cleanup['cleanup_overrun_seconds']==0,
          'S08_NS4_ACTUAL_INSTALLED_PREDECESSOR')
     forecast=value['remaining_intake_forecast']
-    stages=('startup_seconds','alice_intake_reopen_seconds','carol_observation_seconds','accounting_seconds','corpus_export_seconds','shutdown_seconds')
+    stages=('startup_seconds','accounting_seconds','corpus_export_seconds','shutdown_seconds') if ns8 else ('startup_seconds','alice_intake_reopen_seconds','carol_observation_seconds','accounting_seconds','corpus_export_seconds','shutdown_seconds')
     need(set(forecast)==set(stages)|{'total_seconds','basis'}
          and all(type(forecast[key]) is int and forecast[key]>0 for key in stages)
          and type(forecast['total_seconds']) is int and sum(forecast[key] for key in stages)==forecast['total_seconds']<=6600
          and isinstance(forecast['basis'],str) and forecast['basis'].strip(),'S08_NS4_REMAINING_INTAKE_FORECAST')
-    if ns5 or ns6 or ns7:
+    if ns5 or ns6 or ns7 or ns8:
         need(value['corrected_provider_sha256']==NS5_PROVIDER_SHA and value['reconstruction']=='CONSUMED',
              'S08_NS5_CORRECTED_PROVIDER_AND_CONSUMED_QUOTA')
         _operational_pin(value['provider_diagnosis']);_operational_pin(value['stopped_checkpoint'])
-    if ns6 or ns7:
+    if ns6 or ns7 or ns8:
         _operational_pin(value['receiving_diagnosis'])
         need(value['receiving_correction_commit']=='1c3a40253b2ac59eeaf3d9a570a934e2c05beb1c',
              'S08_NS6_SELECTED_RECEIVING_COMPOSITION')
-        need(value['checkpoint']==(OPERATIONAL_NS7_CHECKPOINT if ns7 else OPERATIONAL_NS6_CHECKPOINT)
-             and tuple(forecast[key] for key in stages)==(770,1800,1500,600,300,60)
-             and forecast['total_seconds']==5030,'S08_NS6_UNDISCOUNTED_INTAKE_FORECAST')
-    if ns7:
+        need(value['checkpoint']==(OPERATIONAL_NS8_CHECKPOINT if ns8 else OPERATIONAL_NS7_CHECKPOINT if ns7 else OPERATIONAL_NS6_CHECKPOINT)
+             and tuple(forecast[key] for key in stages)==((770,600,300,60) if ns8 else (770,1800,1500,600,300,60))
+             and forecast['total_seconds']==(1730 if ns8 else 5030),'S08_NS6_UNDISCOUNTED_INTAKE_FORECAST')
+    if ns7 or ns8:
         _operational_pin(value['transport_diagnosis'])
         need(value['transport_correction_commit']=='3c4edc88246feef85877c7ec93c14b5fd1695ad5'
              and value['transport_source_sha256']==NS7_TRANSPORT_SHA
              and sha(C/'crates/cec-abci/src/pndr_transport.rs')==NS7_TRANSPORT_SHA,
              'S08_NS7_SELECTED_CORRECTED_TRANSPORT')
     ns4_original_outcome(value)
+    if ns8:
+        need(value.get("external_only") is True,"S08_NS8_EXTERNAL_ONLY_AUTHORITY")
+        ns8_completed_owner_evidence(value)
     return value if return_record else owner_sha
 
 
 def require_intake_only_phase(name,env,native_ready=None):
     """The closed controller/broker/guest route has no financial queue."""
-    if OPERATIONAL_RUN_ORDINAL not in (15,16,17,18):return
+    if OPERATIONAL_RUN_ORDINAL not in (15,16,17,18,19):return
     need(native_ready is None,'S08_NS4_NO_MONETARY_RELEASE')
     if name=='validate-profile':return
     if name=='snapshot':
+        need(OPERATIONAL_RUN_ORDINAL!=19,'S08_NS8_COMPLETED_RECEIVING_DISPATCH_FORBIDDEN')
         need((env.get('CEC_SWAPS_S08_OWNER'),env.get('CEC_SWAPS_S08_LABEL')) in
              (('0','native-onward-received'),('2','final-carol')),'S08_NS4_MISSING_RECIPIENT_OBSERVATIONS_ONLY')
         return
@@ -1642,7 +1771,7 @@ def require_intake_only_phase(name,env,native_ready=None):
 
 
 def operational_time_owner():
-    if OPERATIONAL_RUN_ORDINAL in (15,16,17,18):return intake_only_successor_authority()
+    if OPERATIONAL_RUN_ORDINAL in (15,16,17,18,19):return intake_only_successor_authority()
     if OPERATIONAL_RUN_ORDINAL==14:return original_transfer_ns3_authority()
     if OPERATIONAL_RUN_ORDINAL==13:return original_transfer_ns2_authority()
     if OPERATIONAL_RUN_ORDINAL==12:return original_transfer_successor_authority()
@@ -1832,12 +1961,12 @@ def operational_checkpoint():
 
 def validate_operational_clock(value,now=None,unix=None,boot=None):
     selected=operational_selection()
-    budget,action=(7200,6600) if OPERATIONAL_RUN_ORDINAL in (11,12,13,14,15,16,17,18) else (10800,10200)
+    budget,action=(7200,6600) if OPERATIONAL_RUN_ORDINAL in (11,12,13,14,15,16,17,18,19) else (10800,10200)
     now=time.monotonic_ns() if now is None else now;unix=int(time.time()) if unix is None else unix
     boot=Path('/proc/sys/kernel/random/boot_id').read_text().strip() if boot is None else boot
     fields={'schema','root','owner_decision_sha256','selection_sha256','permit_sha256','boot_id','started_monotonic_ns',
             'action_deadline_monotonic_ns','deadline_monotonic_ns','start_unix','action_deadline_unix','deadline_unix','budget_seconds','cleanup_reserve_seconds','time_owner_decision_sha256','master_authorization_sha256','run_ordinal','predecessor_clock_sha256',*OPERATIONAL_CHECKPOINT_FIELDS}
-    if OPERATIONAL_RUN_ORDINAL in (12,13,14,15,16,17,18):fields.update(operational_successor_clock_fields())
+    if OPERATIONAL_RUN_ORDINAL in (12,13,14,15,16,17,18,19):fields.update(operational_successor_clock_fields())
     need(set(value)==fields and all(value.get(key)==data for key,data in operational_successor_clock_fields().items())
          and value['schema']==operational_clock_schema() and value['root']==str(ROOT)
          and value['owner_decision_sha256']==selected['owner_decision_sha256']
@@ -1855,6 +1984,8 @@ def validate_operational_clock(value,now=None,unix=None,boot=None):
          and (OPERATIONAL_RUN_ORDINAL!=14 or value['start_unix']>1794504905)
          and (OPERATIONAL_RUN_ORDINAL!=15 or value['start_unix']>1794523695)
          and (OPERATIONAL_RUN_ORDINAL!=16 or value['start_unix']>1794542516)
+         and (OPERATIONAL_RUN_ORDINAL!=19 or (value['start_unix']>1794584156
+              and value['started_monotonic_ns']>46675127870581))
          and (OPERATIONAL_RUN_ORDINAL!=18 or (value['start_unix']>1794577156
               and value['confirmed_transfer_sha256']==NS4_TRANSFER))
          and (OPERATIONAL_RUN_ORDINAL!=17 or (value['start_unix']>1794564601
@@ -1871,7 +2002,7 @@ def start_operational_clock(selected):
     need(not os.path.lexists(ROOT/OPERATIONAL_CLOCK) and selected==operational_selection()
          and operational_stopped()['receipt_sha256']==selected['stopped_reconciliation_sha256'], 'S08_OPERATIONAL_ONE_CLOCK_AFTER_OFFLINE_STOP')
     approval=operational_time_owner()
-    budget,action=(7200,6600) if OPERATIONAL_RUN_ORDINAL in (11,12,13,14,15,16,17,18) else (10800,10200)
+    budget,action=(7200,6600) if OPERATIONAL_RUN_ORDINAL in (11,12,13,14,15,16,17,18,19) else (10800,10200)
     now=time.monotonic_ns();unix=int(time.time())
     value=dict(schema=operational_clock_schema(),root=str(ROOT),owner_decision_sha256=selected['owner_decision_sha256'],
         selection_sha256=sha(ROOT/OPERATIONAL_SELECTION),permit_sha256=selected['permit']['sha256_hex'],time_owner_decision_sha256=approval,
@@ -1880,7 +2011,7 @@ def start_operational_clock(selected):
         deadline_monotonic_ns=now+budget*10**9,start_unix=unix,action_deadline_unix=unix+action,deadline_unix=unix+budget,budget_seconds=budget,cleanup_reserve_seconds=600)
     value.update(operational_successor_clock_fields())
     validate_operational_clock(value);persist_c1_record(ROOT/OPERATIONAL_CLOCK,value)
-    if OPERATIONAL_RUN_ORDINAL in (12,13,14,15,16,17,18):
+    if OPERATIONAL_RUN_ORDINAL in (12,13,14,15,16,17,18,19):
         persist_c1_record(ROOT/f's08-original-transfer-successor-started-r{OPERATIONAL_RUN_ORDINAL+3}.json',dict(
             schema='cec-swaps-s08-original-transfer-successor-started-v1',authorization_sha256=approval,
             original_amendment_sha256=OPERATIONAL_TRANSFER_MASTER_SHA,authorized_run_ordinal=OPERATIONAL_RUN_ORDINAL,maximum_runs=1,
@@ -2175,12 +2306,13 @@ def service_mounts(roles,query_only=False):
             else:ns3_external_evidence.append(source)
         for key in ('original_request','original_result','original_inputs'):
             source=_operational_pin(authority[key]);replace_view(tree/source.relative_to(ROOT),source.read_bytes())
-    if OPERATIONAL_RUN_ORDINAL in (16,17,18):
+    if OPERATIONAL_RUN_ORDINAL in (16,17,18,19):
         authority=intake_only_successor_authority(return_record=True)
         for pin in (authority['original_outcome_evidence'],authority['shared_cut']['signed_replay'],
                     authority['provider_diagnosis'],authority['stopped_checkpoint'],
-                    *((authority['receiving_diagnosis'],) if OPERATIONAL_RUN_ORDINAL in (17,18) else ()),
-                    *((authority['transport_diagnosis'],) if OPERATIONAL_RUN_ORDINAL==18 else ())):
+                    *((authority['receiving_diagnosis'],) if OPERATIONAL_RUN_ORDINAL in (17,18,19) else ()),
+                    *((authority['transport_diagnosis'],) if OPERATIONAL_RUN_ORDINAL in (18,19) else ()),
+                    *(tuple(authority['reused_ns7'].values()) if OPERATIONAL_RUN_ORDINAL==19 else ())):
             source=_operational_pin(pin)
             if source.is_relative_to(ROOT):replace_view(tree/source.relative_to(ROOT),source.read_bytes())
             else:ns3_external_evidence.append(source)
@@ -2193,16 +2325,16 @@ def service_mounts(roles,query_only=False):
             if source.is_relative_to(ROOT):replace_view(tree/source.relative_to(ROOT),source.read_bytes())
             else:ns3_external_evidence.append(source)
         replace_view(tree/OPERATIONAL_NS3_PRESTART_CORRECTION,(ROOT/OPERATIONAL_NS3_PRESTART_CORRECTION).read_bytes())
-    if OPERATIONAL_RUN_ORDINAL in (12,13,14,15,16,17,18):
-        successor=read(ROOT/(OPERATIONAL_NS7_OWNER if OPERATIONAL_RUN_ORDINAL==18 else OPERATIONAL_NS6_OWNER if OPERATIONAL_RUN_ORDINAL==17 else OPERATIONAL_NS5_OWNER if OPERATIONAL_RUN_ORDINAL==16 else OPERATIONAL_NS4_OWNER if OPERATIONAL_RUN_ORDINAL==15 else
+    if OPERATIONAL_RUN_ORDINAL in (12,13,14,15,16,17,18,19):
+        successor=read(ROOT/(OPERATIONAL_NS8_OWNER if OPERATIONAL_RUN_ORDINAL==19 else OPERATIONAL_NS7_OWNER if OPERATIONAL_RUN_ORDINAL==18 else OPERATIONAL_NS6_OWNER if OPERATIONAL_RUN_ORDINAL==17 else OPERATIONAL_NS5_OWNER if OPERATIONAL_RUN_ORDINAL==16 else OPERATIONAL_NS4_OWNER if OPERATIONAL_RUN_ORDINAL==15 else
                              OPERATIONAL_NS3_OWNER if OPERATIONAL_RUN_ORDINAL==14 else
                              OPERATIONAL_NS2_OWNER if OPERATIONAL_RUN_ORDINAL==13 else OPERATIONAL_TRANSFER_SUCCESSOR))
         for key in ('failed_clock','failed_selection','failed_cleanup','failed_performance','original_amendment','original_preparation',
-                    *(('prior_closeout',) if OPERATIONAL_RUN_ORDINAL in (13,14,15,16,17,18) else ())):
+                    *(('prior_closeout',) if OPERATIONAL_RUN_ORDINAL in (13,14,15,16,17,18,19) else ())):
             source=_operational_pin(successor[key])
             if source.is_relative_to(ROOT):replace_view(tree/source.relative_to(ROOT),source.read_bytes())
             else:ns3_external_evidence.append(source)
-    if OPERATIONAL_RUN_ORDINAL in (11,12,13,14,15,16,17,18):
+    if OPERATIONAL_RUN_ORDINAL in (11,12,13,14,15,16,17,18,19):
         evidence_pin=read(ROOT/OPERATIONAL_ROLES)['_build_metadata']['original_transfer_recovery_evidence']
         source=_operational_pin(evidence_pin,ROOT/'s08-original-transfer-recovery-evidence-r14.json')
         replace_view(tree/source.name,source.read_bytes())
@@ -2240,7 +2372,7 @@ def service_mounts(roles,query_only=False):
                         replace_view(tree/name,source.read_bytes())
         approval=ROOT/'requests/native-onward-approval.json'
         if approval.exists():replace_view(tree/'requests/native-onward-approval.json',approval.read_bytes())
-        if OPERATIONAL_RUN_ORDINAL in (10,11,12,13,14,15,16,17,18):
+        if OPERATIONAL_RUN_ORDINAL in (10,11,12,13,14,15,16,17,18,19):
             source=ROOT/'s08-native-observer-tail-build.json'
             replace_view(tree/source.name,source.read_bytes())
     if OPERATIONAL_RUN_ORDINAL>=6:
@@ -2313,7 +2445,7 @@ def service_mounts(roles,query_only=False):
     for name in ('bitcoin-cli','bitcoind'): mount(btc.TOOLS/name)
     for name in ('manifest.json','engine-genesis.json','pndr-local-authorization.json','profile'):
         mount(ROOT/'native'/name)
-    if OPERATIONAL_TAIL_ONLY and OPERATIONAL_RUN_ORDINAL in (10,11,12,13,14,15,16,17,18):
+    if OPERATIONAL_TAIL_ONLY and OPERATIONAL_RUN_ORDINAL in (10,11,12,13,14,15,16,17,18,19):
         original_helper=read(ROOT/'runtime.json')['roles']['helper']
         manifest=read(ROOT/'native/manifest.json')
         # Recovery authenticates the original artifact pathname as well as its
@@ -2443,9 +2575,9 @@ class CoreService:
         # The selected wallet phase owns actor Stop and its terminal report.
         # Capture that DATA before dismantling the serving namespace, including
         # failed phases; missing reports remain missing, never successful Stop.
-        if OPERATIONAL_RUN_ORDINAL==18:
+        if OPERATIONAL_RUN_ORDINAL in (18,19):
             self.journey.intake_provider_teardown()
-        before_teardown=self.journey.c1 and OPERATIONAL_RUN_ORDINAL in (14,15,16,17,18)
+        before_teardown=self.journey.c1 and OPERATIONAL_RUN_ORDINAL in (14,15,16,17,18,19)
         try:
             if before_teardown:self.collect()
         finally:
@@ -2885,10 +3017,10 @@ def supervised_exec():
                 send_message(channel,OWNER_STOP_REQUEST)
         previous=signal.signal(signal.SIGTERM,request_stop)
         try:
-            if OPERATIONAL_RUN_ORDINAL==18:
+            if OPERATIONAL_RUN_ORDINAL in (18,19):
                 # Watchers signal only after this handler is installed. No
                 # inherited signal mask or unauthenticated owner IPC is added.
-                persist_c1_record(ROOT/f's08-ns7-stop-ready-{os.getpid()}.json',dict(
+                persist_c1_record(ROOT/f's08-ns{OPERATIONAL_RUN_ORDINAL-11}-stop-ready-{os.getpid()}.json',dict(
                     pid=os.getpid(),start_ticks=Path('/proc/self/stat').read_text().rsplit(')',1)[1].split()[19]))
             connect_control_socket(channel,endpoint.parent)
             need(not requested,'S08_PROVIDER_EXIT_BEFORE_OWNER_DISPATCH')
@@ -2908,7 +3040,7 @@ def phase(capture,roles,name,height=1,native_ready=None,completed_without_ready=
         need(name in ('validate-profile','c2r-consumption-reconcile') and native_ready is None,'S08_C2R_QUERY_PHASE_ONLY')
     require_intake_only_phase(name,extra,native_ready)
     label = 's08-'+name
-    deadline = min(capture.deadline_ns-(120*10**9 if OPERATIONAL_RUN_ORDINAL in (15,16,17,18) and name!='validate-profile' else 0),time.monotonic_ns()+7200*10**9)
+    deadline = min(capture.deadline_ns-(120*10**9 if OPERATIONAL_RUN_ORDINAL in (15,16,17,18,19) and name!='validate-profile' else 0),time.monotonic_ns()+7200*10**9)
     if name in ('command','transfer'):
         request = read(extra['CEC_SWAPS_S08_REQUEST'])
         label += '-'+request['label']
@@ -3020,7 +3152,7 @@ def phase(capture,roles,name,height=1,native_ready=None,completed_without_ready=
         supervised = name.startswith(('recovery-','package-')) or name in ('monitor-tick','monitor-successor-activate','monitor-successor-reconcile','completion-authorize','completion-continue','c2r-recovery-preflight','c2r-recovery-continue','c2r-consumption-reconcile','startup-reissue-preflight','startup-reissue-continue',UNIT2_QUERY_PHASE,'unit3-recovery-preflight','unit3-recovery-continue','unit4-recovery-preflight','unit4-recovery-continue','retained-completion-continue','protected-claim-continue','operational-extension-continue')
         if name == 'recovery-stale-writer-check':supervised = False
         if name in ('command','transfer'):supervised = read(extra['CEC_SWAPS_S08_REQUEST'])['owner'] == 1
-        if name == 'snapshot':supervised = OPERATIONAL_RUN_ORDINAL in (15,16,17,18) or extra['CEC_SWAPS_S08_OWNER'] == '1'
+        if name == 'snapshot':supervised = OPERATIONAL_RUN_ORDINAL in (15,16,17,18,19) or extra['CEC_SWAPS_S08_OWNER'] == '1'
     if supervised: command = [sys.executable,'-B',str(C/'scripts/swaps-s08.py'),'_core-exec']
     children=getattr(capture,'children',())
     first_child=len(children) if isinstance(children,(tuple,list)) else 0
@@ -5239,9 +5371,11 @@ def protected_readiness_startup_stopped(selected):
 def operational_tail_reserve_is_selected(seconds):
     if not OPERATIONAL_TAIL_ONLY:return False
     if OPERATIONAL_RUN_ORDINAL in (11,12,13,14):return seconds==3600
-    if OPERATIONAL_RUN_ORDINAL in (15,16,17,18):
+    if OPERATIONAL_RUN_ORDINAL in (15,16,17,18,19):
         forecast=intake_only_successor_authority(return_record=True)['remaining_intake_forecast']
-        return seconds==forecast['total_seconds']-forecast['startup_seconds']
+        if OPERATIONAL_RUN_ORDINAL==19:
+            ns8_completed_owner_evidence(intake_only_successor_authority(return_record=True))
+        return seconds==forecast['total_seconds']-forecast['startup_seconds']-(forecast['corpus_export_seconds'] if OPERATIONAL_RUN_ORDINAL==19 else 0)
     return False
 
 
@@ -8405,12 +8539,41 @@ class Journey(native.Journey):
     def check_external_accounting(self,setup,external):
         receipts = [read(ROOT/'results'/f'external-terminal-{name}.json') for name in ('external-fund','external-claim')]
         need(len({r['transaction_id_hex'] for r in receipts}) == 2,'S08_TWO_EXTERNAL_ORIGINALS')
-        transactions = {}
+        transactions = {};checked_transactions={}
+        def transaction_at(txid):
+            if txid not in checked_transactions:
+                row=self.core.rpc('getrawtransaction',[txid,'true'])
+                need(row['txid']==txid and row['confirmations']>=2,'S08_EXTERNAL_PARENT_IDENTITY')
+                checked_transactions[txid]=row
+            return checked_transactions[txid]
+        originals={row['kind']:row for row in setup['setup_transactions']}
+        need(set(originals)=={'bob_funding','bob_refund_fee','carol_claim_fee'},'S08_EXACT_SETUP_OUTPOINTS')
+        for kind,coin in setup['coins'].items():
+            fixture=originals[kind];parent=transaction_at(fixture['transaction'])
+            actor='carol' if kind=='carol_claim_fee' else 'bob'
+            output=parent['vout'][fixture['vout']]
+            need(coin==dict(parent=fixture['parent_hex'],vout=fixture['vout'])
+                 and parent['hex']==fixture['parent_hex'] and output['n']==fixture['vout']
+                 and self.btc.sats(output['value'])==fixture['satoshis']
+                 and output['scriptPubKey']['hex']==setup['actors'][actor]['script'],
+                 'S08_ORIGINAL_OWNED_FIXTURE_PARENT_AND_VALUE')
+        need(setup['policy']['claim_fee_reserve']==originals['carol_claim_fee']['transaction']+':'+str(originals['carol_claim_fee']['vout'])
+             and setup['policy']['refund_fee_reserve']==originals['bob_refund_fee']['transaction']+':'+str(originals['bob_refund_fee']['vout']),
+             'S08_EXACT_ORIGINAL_FEE_RESERVES')
+        fund_receipt=receipts[0]
+        need([(row['action'],row['owner']) for row in receipts]==[('Fund',1),('Claim',2)],'S08_EXACT_ORIGINAL_EXTERNAL_ACTORS')
         for row in receipts:
             display_txid = bytes.fromhex(row['transaction_id_hex'])[::-1].hex()
-            transaction = self.core.rpc('getrawtransaction',[display_txid,'true'])
+            transaction = transaction_at(display_txid)
+            charge=row['canonical_charge'];delivery=row['checked_delivery']
             need(transaction['confirmations'] >= 2 and transaction['txid'] == display_txid
-                 and self.core.rpc('getblockhash',[str(row['canonical_charge']['block']['height'])]) == transaction['blockhash'],
+                 and self.core.rpc('getblockhash',[str(charge['block']['height'])]) == transaction['blockhash']==charge['block']['hash']
+                 and charge['transaction']==delivery['transaction']==list(bytes.fromhex(row['transaction_id_hex']))
+                 and charge['wtxid']==delivery['wtxid'] and transaction['hash']==bytes(charge['wtxid'])[::-1].hex()
+                 and charge['block']==delivery['block'] and charge['paid']==delivery['paid']
+                 and charge['principal_vout']==0 and delivery['principal_sats']==1000000
+                 and delivery['outpoint']==display_txid+':0'
+                 and delivery['path']==('Claim' if row['action']=='Claim' else None),
                  'S08_ACTUAL_CANONICAL_BITCOIN_TRANSACTION')
             if self.c1 and row['action']=='Claim':
                 need(transaction['hash']==bytes(row['canonical_charge']['wtxid'])[::-1].hex()
@@ -8419,7 +8582,7 @@ class Journey(native.Journey):
             inputs = transaction['vin']
             input_total = 0
             for coin in inputs:
-                parent = self.core.rpc('getrawtransaction',[coin['txid'],'true'])
+                parent = transaction_at(coin['txid'])
                 input_total += self.btc.sats(parent['vout'][coin['vout']]['value'])
             outputs = transaction['vout']
             actual_fee = input_total-sum(self.btc.sats(o['value']) for o in outputs)
@@ -8429,7 +8592,16 @@ class Journey(native.Journey):
                  'S08_ACTUAL_VSIZE_BASED_FEES')
             need(self.btc.sats(outputs[0]['value']) == int(self.plan['external_atoms']),
                  'S08_FULL_PRINCIPAL_OUTPUT_ZERO')
+            points=[coin['txid']+':'+str(coin['vout']) for coin in inputs]
+            if row['action']=='Fund':
+                original=originals['bob_funding']
+                need(points==[original['transaction']+':'+str(original['vout'])] and len(outputs)==2
+                     and outputs[1]['scriptPubKey']['hex']==setup['actors']['bob']['script']
+                     and self.btc.sats(outputs[1]['value'])==original['satoshis']-1000000-actual_fee,
+                     'S08_ORIGINAL_FUND_INPUT_AND_OWNED_CHANGE')
             if row['action'] == 'Claim':
+                need(len(points)==2 and set(points)=={bytes.fromhex(fund_receipt['transaction_id_hex'])[::-1].hex()+':0',
+                     setup['policy']['claim_fee_reserve']},'S08_ORIGINAL_CLAIM_PRINCIPAL_AND_OWNED_FEE_INPUT')
                 need(len(inputs) == 2 and len(outputs) == 2
                      and outputs[0]['scriptPubKey']['hex'] == setup['actors']['carol']['script']
                      and outputs[1]['scriptPubKey']['hex'] == setup['actors']['carol']['script']
@@ -8437,7 +8609,9 @@ class Journey(native.Journey):
                      'S08_EXACT_PAYOUT_AND_SEPARATE_SAME_SCRIPT_FEE_CHANGE')
             transactions[row['action']] = dict(transaction_id=row['transaction_id_hex'],wtxid=transaction['hash'],
                 principal_vout=0,principal_satoshis=self.btc.sats(outputs[0]['value']),actual_fee_satoshis=actual_fee,
-                blockhash=transaction['blockhash'],confirmations=transaction['confirmations'],vsize=transaction['vsize'])
+                blockhash=transaction['blockhash'],confirmations=transaction['confirmations'],vsize=transaction['vsize'],
+                inputs=points,change_script=outputs[1]['scriptPubKey']['hex'],change_satoshis=self.btc.sats(outputs[1]['value']),
+                canonical_charge=charge,checked_delivery=delivery)
         refund = setup['policy']['refund_fee_reserve'].rsplit(':',1)
         reserve = self.core.rpc('gettxout',[refund[0],refund[1],'true'])
         need(reserve is not None and reserve['confirmations'] >= 2
@@ -8446,8 +8620,8 @@ class Journey(native.Journey):
              'S08_UNTOUCHED_EXTERNAL_CONTRIBUTOR_REFUND_RESERVE')
         setup_rows = []
         for row in setup['setup_transactions']:
-            raw = self.core.rpc('getrawtransaction',[row['transaction'],'true'])
-            inputs = sum(self.btc.sats(self.core.rpc('getrawtransaction',[coin['txid'],'true'])['vout'][coin['vout']]['value'])
+            raw = transaction_at(row['transaction'])
+            inputs = sum(self.btc.sats(transaction_at(coin['txid'])['vout'][coin['vout']]['value'])
                 for coin in raw['vin'])
             paid = inputs-sum(self.btc.sats(output['value']) for output in raw['vout'])
             need(paid > 0,'S08_SETUP_FEE_ACCOUNTED_SEPARATELY')
@@ -8801,10 +8975,10 @@ class Journey(native.Journey):
         return dict(operational_extension_hex=(ROOT/OPERATIONAL_PERMIT).read_bytes().hex())
 
     def operational_tail_seconds(self,startup=False):
-        if OPERATIONAL_RUN_ORDINAL in (15,16,17,18):
+        if OPERATIONAL_RUN_ORDINAL in (15,16,17,18,19):
             forecast=intake_only_successor_authority(return_record=True)['remaining_intake_forecast']
             seconds=forecast['total_seconds'] if startup else forecast['total_seconds']-forecast['startup_seconds']
-            if OPERATIONAL_RUN_ORDINAL in (17,18):
+            if OPERATIONAL_RUN_ORDINAL in (17,18,19):
                 seconds-=sum(forecast[key] for key in getattr(self,'intake_completed_stages',set()))
             return seconds
         if (ROOT/'journey-completion.json').exists():return self.plan['prospective_budget']['final_cut_accounting_replay']
@@ -8827,10 +9001,10 @@ class Journey(native.Journey):
         seconds=self.operational_tail_seconds(startup) if OPERATIONAL_TAIL_ONLY else 6300+(1300 if startup else 0)
         need((action-time.monotonic_ns())/10**9>seconds and self.total_deadline_ns-action==600*10**9,
              'S08_OPERATIONAL_FULL_TAIL_AND_CLEANUP_HEADROOM')
-        if not startup or OPERATIONAL_RUN_ORDINAL in (17,18):
+        if not startup or OPERATIONAL_RUN_ORDINAL in (17,18,19):
             horizon=read(ROOT/'clock-origin.json')['unix_seconds']+read(ROOT/'limits.json')['funded_seconds']
             height=operational_checkpoint()['checkpoint_height'] if startup else self.height()
-            bounded_seconds=seconds+(600 if OPERATIONAL_RUN_ORDINAL in (17,18) else 0)
+            bounded_seconds=seconds+(600 if OPERATIONAL_RUN_ORDINAL in (17,18,19) else 0)
             need(time.time()+bounded_seconds<horizon and height+(bounded_seconds+11)//12<self.native_height_bounds()[1],
                  'S08_OPERATIONAL_CURRENT_SERVICE_AND_HEIGHT_HEADROOM')
 
@@ -8853,7 +9027,7 @@ class Journey(native.Journey):
         need(all(row['height']>=clock['checkpoint_height']
              and row['financial']['operational_extension']['effect_lease']==lease for row in rows),
              'S08_OPERATIONAL_ALL_FOUR_CURRENT_JOURNAL_CLOCK_LEASES')
-        if OPERATIONAL_RUN_ORDINAL in (11,12,13,14,15,16,17,18):
+        if OPERATIONAL_RUN_ORDINAL in (11,12,13,14,15,16,17,18,19):
             capacity=[dict(validator=index,height=row['height'],**{
                 key:row['financial'][key] for key in ('ready','completed_handovers','remaining_handovers',
                     'reserved_journal_bytes','max_journal_bytes')}) for index,row in enumerate(rows)]
@@ -8892,9 +9066,9 @@ class Journey(native.Journey):
         # or writer activation. Current clock/activation checks still own effects.
         seconds=self.operational_tail_seconds(True) if OPERATIONAL_TAIL_ONLY else 1300+6300
         horizon=read(ROOT/'clock-origin.json')['unix_seconds']+read(ROOT/'limits.json')['funded_seconds']
-        height_seconds=seconds+600 if OPERATIONAL_RUN_ORDINAL in (17,18) else (self.operational_tail_seconds(False) if OPERATIONAL_TAIL_ONLY else 6300)
+        height_seconds=seconds+600 if OPERATIONAL_RUN_ORDINAL in (17,18,19) else (self.operational_tail_seconds(False) if OPERATIONAL_TAIL_ONLY else 6300)
         need(read(ROOT/receipt_name)['checkpoint_height']+(height_seconds+11)//12<self.native_height_bounds()[1]
-             and time.time()+(seconds+600 if OPERATIONAL_RUN_ORDINAL in (17,18) else seconds)<horizon,
+             and time.time()+(seconds+600 if OPERATIONAL_RUN_ORDINAL in (17,18,19) else seconds)<horizon,
              'S08_OPERATIONAL_PROSPECTIVE_SERVICE_AND_HEIGHT_HEADROOM')
         profile_started=time.monotonic()
         if not retry_probe and not retry_sdk and not resume_transfer_startup and not timing_retry:phase(self.capture,self.roles,'validate-profile')
@@ -8905,7 +9079,7 @@ class Journey(native.Journey):
             prepared_profile=read(ROOT/'s08-original-transfer-offline-profile-r14.json')
         elif timing_retry:
             prepared_profile=read(ROOT/'s08-original-transfer-offline-profile-r15-store-corrected.json')
-        elif OPERATIONAL_RUN_ORDINAL in (11,12,13,14,15,16,17,18):
+        elif OPERATIONAL_RUN_ORDINAL in (11,12,13,14,15,16,17,18,19):
             # Profile preparation is offline. Finish it before the single new
             # clock starts immediately ahead of the first live clock service.
             handoff_started=time.monotonic()
@@ -8936,7 +9110,7 @@ class Journey(native.Journey):
                 correction_sha256=_TRANSFER_STARTUP_PIN['sha256_hex'],clock_sha256=sha(ROOT/OPERATIONAL_CLOCK),
                 selection_sha256=sha(ROOT/OPERATIONAL_SELECTION),used_monotonic_ns=time.monotonic_ns(),
                 action_deadline_monotonic_ns=clock['action_deadline_monotonic_ns'],deadline_monotonic_ns=clock['deadline_monotonic_ns']))
-        if OPERATIONAL_RUN_ORDINAL not in (15,16,17,18) and OPERATIONAL_TAIL_ONLY and (ROOT/'journey-completion.json').exists():
+        if OPERATIONAL_RUN_ORDINAL not in (15,16,17,18,19) and OPERATIONAL_TAIL_ONLY and (ROOT/'journey-completion.json').exists():
             with operational_environment_scope():self.verify_final()
             return
         if retry_probe:
@@ -8971,8 +9145,8 @@ class Journey(native.Journey):
                     self.clock(resume=True)
                     handoff_seconds=prepared_profile_seconds if prepared_profile is not None else time.monotonic()-handoff_started
                     cold_started=time.monotonic()
-                    tail_seconds=self.operational_tail_seconds(False) if OPERATIONAL_RUN_ORDINAL in (15,16,17,18) else 3600 if OPERATIONAL_RUN_ORDINAL in (11,12,13,14) else 6300
-                    if OPERATIONAL_RUN_ORDINAL in (11,12,13,14,15,16,17,18):
+                    tail_seconds=self.operational_tail_seconds(False) if OPERATIONAL_RUN_ORDINAL in (15,16,17,18,19) else 3600 if OPERATIONAL_RUN_ORDINAL in (11,12,13,14) else 6300
+                    if OPERATIONAL_RUN_ORDINAL in (11,12,13,14,15,16,17,18,19):
                         need(self.operational_tail_seconds(False)==tail_seconds,'S08_TRANSFER_ORIGINAL_REMAINING_TAIL_RESERVE')
                     preopen_deadline,adoption_deadline=protected_handover_preopen_deadlines(self.capture.deadline_ns,tail_seconds=tail_seconds)
                     engines=[]
@@ -9005,17 +9179,19 @@ class Journey(native.Journey):
                             cold_process_metrics_since_spawn=probe._process_sample()))
                         print(json.dumps(dict(event='S08_REUSED_BLOCK_EPOCH_GATES',evidence=reused)),flush=True)
                     else:probe.run()
-                    with self.btc.LocalCore(ROOT) as original_core:setup=original_core.validate()
+                    if OPERATIONAL_RUN_ORDINAL!=19:
+                        with self.btc.LocalCore(ROOT) as original_core:setup=original_core.validate()
                     # Providers and Core readiness do not consume history.
                     # The first wallet step exports once at its actual cut.
-                    provider_started=time.monotonic() if OPERATIONAL_RUN_ORDINAL in (12,13,14,15,16,17,18) else None;provider_status='PARTIAL'
+                    provider_started=time.monotonic() if OPERATIONAL_RUN_ORDINAL in (12,13,14,15,16,17,18,19) else None;provider_status='PARTIAL'
                     try:
                         self.start_providers();provider_status='PASS'
                     finally:record_successor_timing('provider_initialization',provider_started,provider_status)
                     self.services=services
                     self.sandbox=services.enter_context(CoreService(self));self.core=self.sandbox
+                    if OPERATIONAL_RUN_ORDINAL==19:setup=self.core.validate()
                     self.require_operational_headroom()
-                    if OPERATIONAL_RUN_ORDINAL in (15,16,17,18):self.finish_intake_only(setup)
+                    if OPERATIONAL_RUN_ORDINAL in (15,16,17,18,19):self.finish_intake_only(setup)
                     elif OPERATIONAL_TAIL_ONLY:self.resume_completed_claim_tail(setup)
                     else:self.resume_activated_monitor(setup,self.operational_selection)
                     success=True
@@ -9089,7 +9265,8 @@ class Journey(native.Journey):
         try:
             with contextlib.ExitStack() as services:
                 if not preopen:
-                    with self.btc.LocalCore(ROOT) as original_core:setup=original_core.validate()
+                    if OPERATIONAL_RUN_ORDINAL!=19:
+                        with self.btc.LocalCore(ROOT) as original_core:setup=original_core.validate()
                     self.clock(resume=True)
                 profile=fresh_s08_profile_handoff(self.run,self.lab)
                 exact(ROOT/('s08-retained-completion-profile-'+str(time.time_ns())+'.json'),base.encoded(profile))
@@ -9125,7 +9302,8 @@ class Journey(native.Journey):
                     if not handover_time:self.clock(resume=True)
                     self.lifecycle('s08-protected-readiness-startup-adopt','start',deadline_ns=adoption_deadline)
                     require_protected_readiness_adoption(self.run,stopped,nodes,expected_engines=engines)
-                    with self.btc.LocalCore(ROOT) as original_core:setup=original_core.validate()
+                    if OPERATIONAL_RUN_ORDINAL!=19:
+                        with self.btc.LocalCore(ROOT) as original_core:setup=original_core.validate()
                 started_height=self.height()
                 self.until(self.height,lambda height:height>started_height+1,'S08_POSTPROOF_FRESH_COMMITTED_NATIVE_HISTORY',seconds=180)
                 cut=max(2,self.height()-1);self.history(cut+1);self.start_recovery_history(cut+1)
@@ -9506,11 +9684,13 @@ class Journey(native.Journey):
             self.lifecycle('s08-native-stop','stop')
             complete = True
         finally:
-            save(ROOT/f'cleanup-{time.time_ns()}.json',dict(success=success and complete,scope=scope,owned_children=stopped,
+            cleanup_path=ROOT/f'cleanup-{time.time_ns()}.json'
+            save(cleanup_path,dict(success=success and complete,scope=scope,owned_children=stopped,
                 native_stop_complete=complete,
                 original_parent_deadline_ns=self.total_deadline_ns,
                 cleanup_finished_monotonic_ns=time.monotonic_ns(),
                 cleanup_overrun_seconds=max(0,(time.monotonic_ns()-self.total_deadline_ns)/10**9)))
+            if OPERATIONAL_RUN_ORDINAL==19:self.ns8_cleanup_pin=dict(path=str(cleanup_path),sha256_hex=sha(cleanup_path))
 
     def verify_final(self):
         journey = read(ROOT/'journey-completion.json')
@@ -9519,7 +9699,7 @@ class Journey(native.Journey):
         capture.deadline_ns = self.total_deadline_ns
         replay_started=time.monotonic();replay_status='PARTIAL'
         try:
-            if OPERATIONAL_RUN_ORDINAL in (15,16,17,18):
+            if OPERATIONAL_RUN_ORDINAL in (15,16,17,18,19):
                 # NS4 explicitly authorizes immutable historical DATA replay.
                 # Reuse the pinned independent full H/H+1 replay; unchanged
                 # signed corpus does not need a second execution for formatting.
@@ -9561,13 +9741,14 @@ class Journey(native.Journey):
                 need(all(before['balances'].get(asset,0) == after['balances'].get(asset,0) for asset in ('01'*32,'02'*32)),'S08_UNRELATED_TOKEN_BALANCE')
                 need(before['supplies']['tokens'] == after['supplies']['tokens'] and after['supplies']['records_sha256'] == replay['registry_records_sha256_hex'],'S08_REGISTRY_UNCHANGED_AND_AUTHENTICATED')
                 need({k:str(v) for k,v in after['supplies']['native'].items()} == {k:str(v) for k,v in replay['native_supply'].items()},'S08_SUBSIDY_SUPPLY_ACCOUNTED_SEPARATELY')
-            if OPERATIONAL_RUN_ORDINAL in (15,16,17,18):
+            if OPERATIONAL_RUN_ORDINAL in (15,16,17,18,19):
                 recipient=[note for note in final[0]['notes'] if note['origin']==NS4_TRANSFER and note['index']==0]
                 need(len(recipient)==1 and recipient[0]['commitment']==by_tx[NS4_TRANSFER]['outputs'][0]
                      and len(by_tx[NS4_TRANSFER]['outputs'])==1
                      and recipient[0]['asset']==CEC and int(recipient[0]['amount'])==39
                      and recipient[0]['eligible'] is True and recipient[0]['spent'] is False
                      and recipient[0]['locked'] is False,'S08_NS4_EXACT_REPLAY_RECIPIENT_OUTPUT')
+            if OPERATIONAL_RUN_ORDINAL==19:self.require_ns8_final_terminal(journey)
             summary = dict(status='PASS',checked_height=cut,signed_successor=cut+1,signed_checkpoint=replay['signed_state_checkpoint'],
                 monetary_records=records,applied_transactions=applied,explicit_cec_fees=3,native_supply=replay['native_supply'],
                 registry_digest_hex=replay['registry_digest_hex'],registry_records_sha256_hex=replay['registry_records_sha256_hex'],
@@ -9576,9 +9757,9 @@ class Journey(native.Journey):
             journey['status'] = 'PASS'; journey['final_replay_sha256'] = sha(ROOT/'final-replay.json')
             save(ROOT/'journey-result.json',journey);replay_status='PASS'
         finally:
-            record_successor_timing('final_accounting_against_reused_signed_replay' if OPERATIONAL_RUN_ORDINAL in (15,16,17,18) else 'final_independent_signed_replay',
+            record_successor_timing('final_accounting_against_reused_signed_replay' if OPERATIONAL_RUN_ORDINAL in (15,16,17,18,19) else 'final_independent_signed_replay',
                 replay_started,replay_status,checked_height=cut,signed_successor=cut+1,
-                scope='accounting against pinned prior NS4 offline replay; original execution timing retained separately' if OPERATIONAL_RUN_ORDINAL in (15,16,17,18)
+                scope='accounting against pinned prior NS4 offline replay; original execution timing retained separately' if OPERATIONAL_RUN_ORDINAL in (15,16,17,18,19)
                 else 'replay call and final accounting verification; prior history export excluded')
             save(ROOT/'replay-cleanup.json',capture.stop())
 
@@ -9586,14 +9767,17 @@ class Journey(native.Journey):
 class IntakeOnlyJourney(Journey):
     """One closed reuse of observations below the completed financial workflow."""
     def __init__(self,**options):
-        need(OPERATIONAL_RUN_ORDINAL in (15,16,17,18) and OPERATIONAL_TAIL_ONLY,'S08_NS4_EXPLICIT_INTAKE_ENTRY')
+        need(OPERATIONAL_RUN_ORDINAL in (15,16,17,18,19) and OPERATIONAL_TAIL_ONLY,'S08_NS4_EXPLICIT_INTAKE_ENTRY')
+        checked_started=time.monotonic()
         self.intake_authority=intake_only_successor_authority(return_record=True)
-        self.intake_phases=[];self.intake_actor_reports=[];self.intake_completed_stages=set()
+        self.completed_ns7_validation_seconds=time.monotonic()-checked_started
+        self.intake_phases=[];self.intake_actor_reports=[]
+        self.intake_completed_stages={'corpus_export_seconds'} if OPERATIONAL_RUN_ORDINAL==19 else set()
         super().__init__(**options)
 
     def intake_lifecycle(self,event,**fields):
-        if OPERATIONAL_RUN_ORDINAL!=18:return
-        persist_c1_record(ROOT/f's08-ns7-lifecycle-{time.monotonic_ns()}-{event}.json',dict(
+        if OPERATIONAL_RUN_ORDINAL not in (18,19):return
+        persist_c1_record(ROOT/f's08-ns{OPERATIONAL_RUN_ORDINAL-11}-lifecycle-{time.monotonic_ns()}-{event}.json',dict(
             schema='cec-swaps-s08-intake-lifecycle-v1',event=event,
             monotonic_ns=time.monotonic_ns(),**fields))
 
@@ -9603,7 +9787,7 @@ class IntakeOnlyJourney(Journey):
         except BaseException:
             self.intake_lifecycle('PROVIDER_START_FAILED',actual_exit=None if self.provider is None else self.provider.poll())
             raise
-        if OPERATIONAL_RUN_ORDINAL!=18:return
+        if OPERATIONAL_RUN_ORDINAL not in (18,19):return
         self.intake_lifecycle('PROVIDER_READY',pid=self.provider.pid,actual_exit=self.provider.poll())
         self.provider_unexpected_exit=False
         self.provider_watch_stop=threading.Event()
@@ -9619,7 +9803,7 @@ class IntakeOnlyJourney(Journey):
                 # handler before requesting authenticated active-owner Stop.
                 for process,folder,record in tuple(self.capture.children):
                     if not record['label'].startswith(('s08-snapshot','s08-command')) or process.pid in cancelled or process.poll() is not None:continue
-                    ready=ROOT/f's08-ns7-stop-ready-{process.pid}.json'
+                    ready=ROOT/f's08-ns{OPERATIONAL_RUN_ORDINAL-11}-stop-ready-{process.pid}.json'
                     if not ready.exists():continue
                     try:value=read(ready)
                     except (FileNotFoundError,json.JSONDecodeError):continue
@@ -9643,16 +9827,17 @@ class IntakeOnlyJourney(Journey):
 
     def shutdown(self,success,scope):
         provider=self.provider
-        if OPERATIONAL_RUN_ORDINAL==18:self.intake_provider_teardown()
+        if OPERATIONAL_RUN_ORDINAL in (18,19):self.intake_provider_teardown()
         try:return super().shutdown(success,scope)
         finally:
-            if OPERATIONAL_RUN_ORDINAL==18:
+            if OPERATIONAL_RUN_ORDINAL in (18,19):
                 self.intake_lifecycle('DEPENDENCIES_STOPPED',provider_actual_exit=None if provider is None else provider.poll())
+                if OPERATIONAL_RUN_ORDINAL==19:self.ns8_provider_actual_exit=None if provider is None else provider.poll()
 
     def step(self,name,height=None,release=False,completed_without_ready=False,**extra):
         require_intake_only_phase(name,extra,native_ready=True if release else None)
         need(not completed_without_ready,'S08_NS4_NO_RECOVERY_COMPLETION_ROUTE')
-        if OPERATIONAL_RUN_ORDINAL==18:
+        if OPERATIONAL_RUN_ORDINAL in (18,19):
             need(not getattr(self,'provider_unexpected_exit',False) and self.provider.poll() is None,
                  'S08_NS7_PROVIDER_UNEXPECTED_TERMINAL')
             self.intake_lifecycle('OWNER_STAGE_BEGIN',phase=name,owner=extra.get('CEC_SWAPS_S08_OWNER','1'))
@@ -9682,7 +9867,7 @@ class IntakeOnlyJourney(Journey):
                         'network_jobs_started','unfinished_workers','worker_failures')),
                     **{key:report.get(key) for key in ('outcome','terminal_error','proof_jobs_started',
                         'network_jobs_started','unfinished_workers','worker_failures')}))
-            if OPERATIONAL_RUN_ORDINAL==18:
+            if OPERATIONAL_RUN_ORDINAL in (18,19):
                 self.intake_lifecycle('OWNER_STAGE_END',phase=name,owner=extra.get('CEC_SWAPS_S08_OWNER','1'),
                     phase_completed=completed,provider_actual_exit=self.provider.poll(),terminal_reports=len(reports))
             self.intake_actor_reports.extend(reports)
@@ -9696,9 +9881,56 @@ class IntakeOnlyJourney(Journey):
                 schema='cec-swaps-s08-intake-only-phase-evidence-v1',run_ordinal=OPERATIONAL_RUN_ORDINAL,
                 phases=self.intake_phases,actor_reports=self.intake_actor_reports)))
         need(terminal_ok,'S08_NS4_ACTUAL_TERMINAL_AND_ZERO_NEW_MONETARY_PROOFS')
-        if OPERATIONAL_RUN_ORDINAL==18:
+        if OPERATIONAL_RUN_ORDINAL in (18,19):
             need(not self.provider_unexpected_exit and self.provider.poll() is None,'S08_NS7_PROVIDER_UNEXPECTED_TERMINAL')
         return result
+
+    def reuse_ns8_bob_terminal(self):
+        # Reconciliation may reuse a completed original observation, never
+        # manufacture terminal counters or issue a second command to obtain them.
+        evidence=read(ROOT/'s08-intake-only-phase-evidence-r22.json')
+        need(evidence['schema']=='cec-swaps-s08-intake-only-phase-evidence-v1' and evidence['run_ordinal']==19
+             and evidence['phases'] and evidence['actor_reports'],'S08_NS8_RETAINED_BOB_TERMINAL_REQUIRED')
+        for phase in evidence['phases']:
+            need(phase['phase']=='command' and phase['owner']=='1' and phase['label']=='final-external-bob'
+                 and phase['phase_status']==phase['terminal_report_status']=='PASS'
+                 and phase['actor_reports'],'S08_NS8_RETAINED_BOB_PHASE')
+            need(all(row in evidence['actor_reports'] for row in phase['actor_reports']),'S08_NS8_RETAINED_BOB_REPORT_JOIN')
+        for row in evidence['actor_reports']:
+            path=Path(row['path'])
+            need(path.parent==ROOT and path.name.startswith('s08-final-external-bob') and path.name.endswith('-actor.json'),
+                 'S08_NS8_RETAINED_BOB_REPORT_PATH')
+            terminal=read(_operational_pin({key:row[key] for key in ('path','sha256_hex')}))
+            need(row['terminal_fields_complete'] is True and terminal['outcome']=='stopped'
+                 and terminal['terminal_error'] is None
+                 and terminal['proof_jobs_started']==terminal['unfinished_workers']==terminal['worker_failures']==0,
+                 'S08_NS8_RETAINED_BOB_HEALTHY_STOP')
+        self.intake_reused_bob_phases=evidence['phases'];self.intake_reused_bob_reports=evidence['actor_reports']
+
+    def require_ns8_final_terminal(self,journey):
+        ns8_completed_owner_evidence(self.intake_authority)
+        cleanup=read(_operational_pin(self.ns8_cleanup_pin))
+        clock=read(ROOT/OPERATIONAL_CLOCK)
+        need(cleanup['success'] is True and cleanup['native_stop_complete'] is True
+             and cleanup['cleanup_overrun_seconds']==0 and cleanup['original_parent_deadline_ns']==self.total_deadline_ns
+             and cleanup['cleanup_finished_monotonic_ns']>clock['started_monotonic_ns']
+             and self.ns8_provider_actual_exit==0 and not self.provider_unexpected_exit,
+             'S08_NS8_ACTUAL_CLEANUP_AND_PROVIDER_TERMINAL')
+        phases=self.intake_phases or getattr(self,'intake_reused_bob_phases',[])
+        reports=self.intake_actor_reports or getattr(self,'intake_reused_bob_reports',[])
+        need(phases and all(row['phase']=='command' and row['owner']=='1'
+             and row['label']=='final-external-bob' and row['phase_status']==row['terminal_report_status']=='PASS'
+             for row in phases) and reports,
+             'S08_NS8_ACTUAL_BOB_HEALTHY_TERMINAL_REQUIRED')
+        for row in reports:
+            terminal=read(_operational_pin({key:row[key] for key in ('path','sha256_hex')}))
+            need(terminal['outcome']=='stopped' and terminal['terminal_error'] is None
+                 and terminal['proof_jobs_started']==terminal['unfinished_workers']==terminal['worker_failures']==0
+                 and type(terminal['network_jobs_started']) is int and terminal['network_jobs_started']>=0,
+                 'S08_NS8_ACTUAL_BOB_ZERO_PROOFS_HEALTHY_STOP')
+        external=read(ROOT/'external-accounting.json')
+        need(external['status']=='PASS' and external['external']==journey['external']
+             and journey['native_transactions'][-1]==NS4_TRANSFER,'S08_NS8_REQUIRED_EXTERNAL_JOIN')
 
     def transfer(self,*arguments,**options):
         raise RuntimeError('S08_NS4_TRANSFER_DISPATCH_FORBIDDEN')
@@ -9712,52 +9944,89 @@ class IntakeOnlyJourney(Journey):
     def external(self,label,owner,trade,operation):
         need(label=='final-external-bob' and owner==1 and trade==C1_TRADE
              and operation==dict(operation='abort'),'S08_INTAKE_EXACT_EXTERNAL_OBSERVATION')
-        if OPERATIONAL_RUN_ORDINAL in (17,18):
-            request=ROOT/'requests/final-external-bob.json'
+        request=ROOT/'requests/final-external-bob.json'
+        if OPERATIONAL_RUN_ORDINAL in (16,17,18,19):
             exact(request,base.encoded(dict(schema='cec-swaps-s08-command-v1',label=label,owner=owner,
                 operation=dict(op='external',trade_id_hex=trade,operation=operation),drop_native_ack=False)))
             require_intake_only_phase('command',dict(CEC_SWAPS_S08_REQUEST=str(request)))
             need(not (ROOT/'results/final-external-bob.json').exists(),'S08_COMMAND_IS_SINGLE_USE')
-        if OPERATIONAL_RUN_ORDINAL in (16,17,18):
-            # Only the existing real regtest freshness dependency is selected.
-            # No trade transaction, mocktime or signed-term change is involved.
-            policy=self.core.validate()['policy']
+        if OPERATIONAL_RUN_ORDINAL in (16,17,18,19):
+            started=time.monotonic()
+            used=ROOT/f's08-intake-core-freshness-r{OPERATIONAL_RUN_ORDINAL+3}.used'
+            outcome=used.with_suffix('.json')
+            # Existing or incomplete evidence is uncertainty, even if today's tip
+            # is fresh. A new clock never authorizes replay of an earlier call.
+            need(not os.path.lexists(used) and not os.path.lexists(outcome),'S08_INTAKE_FRESHNESS_ALREADY_CONSUMED_OR_UNCERTAIN')
+            setup=self.core.validate();policy=setup['policy']
             timing=read(ROOT/'requests/terms.json')['timing']
             need(timing==read(ROOT/'trade.json')['terms']['timing'],'S08_NS5_ORIGINAL_SIGNED_TERMS')
-            before=self.core.rpc('getblockheader',[self.core.rpc('getbestblockhash'),'true'])
-            now=int(time.time())
-            stale=(now-before['time']>policy['maximum_tip_age'] or
-                   now-before['mediantime']>timing['external_clock_lag']+timing['clock_uncertainty'])
+            need(all(type(value) is int and value>=0 for value in
+                (policy['maximum_tip_age'],timing['external_clock_lag'],timing['clock_uncertainty'])),
+                'S08_INTAKE_FRESHNESS_EXACT_POLICY_BOUNDS')
+            if OPERATIONAL_RUN_ORDINAL==19:
+                ns8_completed_owner_evidence(self.intake_authority)
+                need(not any(os.path.lexists(ROOT/f's08-intake-core-freshness-r{revision}.{suffix}')
+                     for revision in (19,20,21) for suffix in ('used','json')),
+                     'S08_NS8_PRIOR_FRESHNESS_UNCERTAINTY')
+                need(setup==read(ROOT/'core/setup.json'),'S08_NS8_SELECTED_ORIGINAL_CORE')
+            before=freshness_header(self.core.rpc('getblockheader',[head:=self.core.rpc('getbestblockhash'),'true']),head)
+            def fresh(header):
+                now=int(time.time())
+                return now-header['time']<=policy['maximum_tip_age'] and now-header['mediantime']<=timing['external_clock_lag']+timing['clock_uncertainty']
+            stale=not fresh(before)
+            record_successor_timing('header_request_freshness_decision',started,'PASS',refresh_required=stale,
+                scope='validated exact original request, original Core context and projected real tip')
             if stale:
                 started=time.monotonic()
-                if OPERATIONAL_RUN_ORDINAL in (17,18):
-                    self.require_operational_headroom()
-                    # Consume before Core work; a failed/missing refresh reply
-                    # cannot become permission for another six blocks.
-                    persist_c1_record(ROOT/f's08-intake-core-freshness-r{OPERATIONAL_RUN_ORDINAL+3}.used',dict(
-                        schema='cec-swaps-s08-intake-core-freshness-used-v1',
-                        request_sha256=sha(request),before=before,fixture_blocks=6))
-                self.core.refresh()
-                after=self.core.rpc('getblockheader',[self.core.rpc('getbestblockhash'),'true'])
-                need(after['height']==before['height']+6,'S08_NS5_BOUNDED_FRESHNESS_BLOCKS')
-                persist_c1_record(ROOT/f's08-intake-core-freshness-r{OPERATIONAL_RUN_ORDINAL+3}.json',dict(
-                    schema='cec-swaps-s08-intake-core-freshness-v1',scope='ORIGINAL_TRADE_READ_ONLY_ABORT_DEPENDENCY',
-                    before=before,after=after,fixture_blocks=6,seconds=time.monotonic()-started,
-                    transaction_signing=False,transaction_broadcast=False,mocktime=False))
-        return self.command(label,owner,dict(op='external',trade_id_hex=trade,operation=operation))
+                self.require_operational_headroom() if OPERATIONAL_RUN_ORDINAL in (17,18,19) else None
+                binding=dict(request_sha256=sha(request),core_context_sha256=base.hashlib.sha256(base.encoded(setup)).hexdigest(),
+                    before=before,fixture_blocks=6)
+                if OPERATIONAL_RUN_ORDINAL==19:
+                    binding.update(run_ordinal=19,selected_clock_sha256=sha(ROOT/OPERATIONAL_CLOCK),
+                        selection_sha256=sha(ROOT/OPERATIONAL_SELECTION),prior_closeout_sha256=self.intake_authority['prior_closeout']['sha256_hex'])
+                consume=dict(schema='cec-swaps-s08-intake-core-freshness-used-v2',**binding)
+                # Pre-encode the mandatory BEFORE schema before any effect. The
+                # AFTER header uses the very same bounded projection.
+                base.encoded(consume)
+                persist_freshness_record(used,consume)
+                record_successor_timing('durable_one_use_freshness_record',started,'PASS',scope='exclusive file fsync/directory fsync/exact readback before refresh')
+                started=time.monotonic();status='PARTIAL'
+                try:
+                    self.core.refresh()
+                    after=freshness_header(self.core.rpc('getblockheader',[head:=self.core.rpc('getbestblockhash'),'true']),head)
+                    need(after['height']==before['height']+6 and after['hash']!=before['hash'],
+                         'S08_NS5_BOUNDED_FRESHNESS_BLOCKS')
+                    need(self.core.rpc('getblockhash',[str(before['height'])])==before['hash'],
+                         'S08_INTAKE_REFRESH_PRESERVES_ORIGINAL_ANCESTRY')
+                    need(fresh(after),'S08_INTAKE_REFRESH_FRESH_TIP_AND_MEDIAN_TIME')
+                    persist_freshness_record(outcome,dict(schema='cec-swaps-s08-intake-core-freshness-v2',
+                        scope='ORIGINAL_TRADE_READ_ONLY_ABORT_DEPENDENCY',**binding,after=after,
+                        consumed_record_sha256=sha(used),seconds=time.monotonic()-started,
+                        transaction_signing=False,transaction_broadcast=False,mocktime=False))
+                    status='PASS'
+                finally:record_successor_timing('conditional_real_six_block_refresh',started,status,
+                    scope='one invocation; failure/missing AFTER remains consumed')
+        started=time.monotonic();status='PARTIAL'
+        try:
+            value=self.command(label,owner,dict(op='external',trade_id_hex=trade,operation=operation));status='PASS'
+            return value
+        finally:record_successor_timing('bob_original_read_only_abort',started,status,
+            scope='normal restored CHANGE-route owner; nested opening/audits retained separately')
 
     def finish_intake_only(self,setup):
         authority=intake_only_successor_authority(return_record=True)
         result,inputs,bob,audit=ns4_original_outcome(authority)
         required=result['required_input'];cut=bob['height']
-        self.included(NS4_TRANSFER)
+        reused=ns8_completed_owner_evidence(authority) if OPERATIONAL_RUN_ORDINAL==19 else None
+        if reused is None:self.included(NS4_TRANSFER)
         started=time.monotonic();status='PARTIAL'
         try:
-            if OPERATIONAL_RUN_ORDINAL in (17,18):self.require_operational_headroom()
-            rows=self.snapshot('native-onward-received',(1,0),height=cut)
+            if OPERATIONAL_RUN_ORDINAL in (17,18,19):self.require_operational_headroom()
+            rows=[bob,reused['alice_snapshot']] if reused is not None else self.snapshot('native-onward-received',(1,0),height=cut)
             status='PASS'
-        finally:record_successor_timing('alice_intake_and_durable_reopen',started,status,checked_height=cut,
-            scope='missing Alice only; completed Bob snapshot and matching audit reused')
+        finally:
+            if reused is None:record_successor_timing('alice_intake_and_durable_reopen',started,status,checked_height=cut,
+                scope='missing Alice only; completed Bob snapshot and matching audit reused')
         spent=[note for note in rows[0]['notes'] if note['nullifier']==required]
         received=[note for note in rows[1]['notes'] if note['origin']==NS4_TRANSFER and note['asset']==CEC
                   and int(note['amount'])==39 and note['index']==0]
@@ -9766,11 +10035,12 @@ class IntakeOnlyJourney(Journey):
              and rows[1]['owner']=='p','S08_NS4_EXACT_PAYOUT_SPEND_AND_ALICE_ELIGIBILITY')
         started=time.monotonic();status='PARTIAL'
         try:
-            if OPERATIONAL_RUN_ORDINAL in (17,18):
-                self.intake_completed_stages.add('alice_intake_reopen_seconds')
+            if OPERATIONAL_RUN_ORDINAL in (17,18,19):
+                if reused is None:self.intake_completed_stages.add('alice_intake_reopen_seconds')
                 self.require_operational_headroom()
-            carol=self.snapshot('final-carol',(2,),height=cut)[0];status='PASS'
-        finally:record_successor_timing('carol_shared_cut_observation',started,status,checked_height=cut)
+            carol=reused['carol_snapshot'] if reused is not None else self.snapshot('final-carol',(2,),height=cut)[0];status='PASS'
+        finally:
+            if reused is None:record_successor_timing('carol_shared_cut_observation',started,status,checked_height=cut)
         final=[rows[1],rows[0],carol]
         need([int(row['balances'].get(CEC,0)) for row in final]==[1039,29,29], 'S08_NS4_FINAL_PRINCIPAL_AND_THREE_FEES')
         # Exact original joins below are observations; no Claim/payout/Transfer
@@ -9782,33 +10052,46 @@ class IntakeOnlyJourney(Journey):
         external={'carol':self.retained_c1_carol_claim(trade)}
         started=time.monotonic();status='PARTIAL'
         try:
-            if OPERATIONAL_RUN_ORDINAL in (17,18):
-                self.intake_completed_stages.add('carol_observation_seconds')
+            if OPERATIONAL_RUN_ORDINAL in (17,18,19):
+                if reused is None:self.intake_completed_stages.add('carol_observation_seconds')
                 self.require_operational_headroom()
             bob_observation_retained=(ROOT/'results/final-external-bob.json').exists()
+            if reused is not None and bob_observation_retained:self.reuse_ns8_bob_terminal()
             external['bob'],_=self.abort_check('final-external-bob',1,trade,funding['transaction_id_hex'],
                 'native_resolved',backing,consumed_by=claim_tx)
             external['bob']['perspective']=dict(scope=('retained restored Bob native_resolved observation at its original cut'
                 if bob_observation_retained else 'current restored Bob native_resolved observation'),
                 original_native_backing=backing,consumed_by_transaction_id_hex=claim_tx)
-            self.check_external_accounting(setup,external);status='PASS'
+            accounting_started=time.monotonic()
+            self.check_external_accounting(setup,external)
+            record_successor_timing('original_bitcoin_accounting',accounting_started,'PASS',scope='canonical original Fund/Claim, fees, owned input/change, untouched refund and separate fixture')
+            status='PASS'
         finally:record_successor_timing('final_original_outcome_accounting',started,status)
         started=time.monotonic();status='PARTIAL'
         try:
-            if OPERATIONAL_RUN_ORDINAL in (17,18):
+            if OPERATIONAL_RUN_ORDINAL in (17,18,19):
                 self.intake_completed_stages.add('accounting_seconds')
                 self.require_operational_headroom()
-            self.history(cut+1);status='PASS'
-        finally:record_successor_timing('signed_corpus_export',started,status,through_height=cut+1)
-        if OPERATIONAL_RUN_ORDINAL in (17,18):
+            if reused is None:self.history(cut+1)
+            else:ns4_signed_replay(authority['shared_cut']['signed_replay'])
+            status='PASS'
+        finally:record_successor_timing('signed_corpus_reused_binding' if reused is not None else 'signed_corpus_export',
+            started,status,through_height=cut+1,scope='REUSED_NS4_PASS; full replay/corpus unchanged' if reused is not None else 'new export')
+        if OPERATIONAL_RUN_ORDINAL in (17,18,19):
             self.intake_completed_stages.add('corpus_export_seconds')
             self.require_operational_headroom()
-        need(any(phase['phase']=='snapshot' and phase['owner']=='0' and phase['actor_reports']
+        need(reused is not None or any(phase['phase']=='snapshot' and phase['owner']=='0' and phase['actor_reports']
                  for phase in self.intake_phases),'S08_NS4_NEW_ALICE_ORDERLY_STOP_REPORT_REQUIRED')
+        if reused is not None:
+            need(all(phase['phase']=='command' and phase['owner']=='1' and phase['label']=='final-external-bob'
+                 for phase in self.intake_phases),'S08_NS8_EXACT_EXTERNAL_ONLY_PHASES')
         persist_c1_record(ROOT/f's08-intake-only-execution-r{OPERATIONAL_RUN_ORDINAL+3}.json',dict(
             schema='cec-swaps-s08-intake-only-execution-v1',run_ordinal=OPERATIONAL_RUN_ORDINAL,confirmed_transfer_sha256=NS4_TRANSFER,
             selected_clock_sha256=sha(ROOT/OPERATIONAL_CLOCK),phases=self.intake_phases,
-            actor_reports=self.intake_actor_reports,new_payment_dispatches=0,
+            completed_owners=('REUSED_NS7' if reused is not None else 'CURRENT_INTAKE'),
+            reused_ns7=(authority['reused_ns7'] if reused is not None else None),
+            actor_reports=self.intake_actor_reports,
+            reused_bob_terminal_reports=getattr(self,'intake_reused_bob_reports',[]),new_payment_dispatches=0,
             new_monetary_proof_jobs=sum(row['proof_jobs_started'] for row in self.intake_actor_reports),
             financial_dispatch_interval='NOT_APPLICABLE_COMPLETED_IN_NS3',
             scope='actual closed controller phases plus actual new terminal actor counters'))
@@ -9842,7 +10125,7 @@ def main():
     base.ROOT = ROOT
     need((args.run_ordinal is not None)==(args.action in ('prepare-intake-only-successor','resume-intake-only-successor','retry-original-transfer-timing','prepare-original-transfer-store-correction','resume-original-transfer-store-correction','prepare-original-transfer-successor','resume-original-transfer-successor','retry-original-transfer-preopen','retry-operational-tail','prepare-operational-tail','resume-operational-tail','prepare-further-operational-extension','resume-further-operational-extension')),'S08_FURTHER_EXPLICIT_SLOT_ARGUMENT')
     intake_action=args.action in ('prepare-intake-only-successor','resume-intake-only-successor')
-    need((args.run_ordinal in (15,16,17,18))==intake_action,'S08_NS4_CLOSED_CLI_ROUTE')
+    need((args.run_ordinal in (15,16,17,18,19))==intake_action,'S08_NS4_CLOSED_CLI_ROUTE')
     if args.run_ordinal is not None:select_further_operational_run(args.run_ordinal)
     if intake_action:select_operational_tail()
     if args.action in ('retry-original-transfer-timing','prepare-original-transfer-store-correction','resume-original-transfer-store-correction'):select_operational_store_correction()

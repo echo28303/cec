@@ -1345,3 +1345,47 @@ The node unit's stale negative18 expectation was corrected to19 in an already
 verified read-only source overlay; production bytes are identical. Actual live
 artifact compilation origin remains the pre-closeout source, not this test/docs
 commit. Full S08 acceptance is NOT_ACHIEVED; no main merge or S09 follows.
+
+
+### S08-NS8: decimal-safe external observation and final joins
+
+The submitted closeout v0.8.0 goal authorizes one finite ordinal19/r22/v16
+successor of closed NS7 ordinal18 and signed stopped H5733. It permits only the
+original restored Bob `final-external-bob` Abort observation, conditional fixture
+freshness and original external accounting. Abort is read-only observation. The
+Transfer remains confirmed and reconstruction consumed; no outgoing Continue,
+financial proof, payment, swap, signing or trade broadcast is authorized.
+
+Validate the pinned NS7 Alice/Carol snapshot, audit and healthy terminal bundles,
+original Bob snapshot, native1039/29/29 accounting and NS4 H5477/H5478 replay before
+pricing remaining work. Reuse them with their original execution provenance.
+Never start a completed receiving actor to fill a report or satisfy a finalizer.
+The initial remaining forecast is1730 action seconds (startup770, Bob observation
+and accounting600, export300, shutdown60) plus600 cleanup. Omit export only after
+its exact retained signed corpus/result bindings satisfy the maintained finalizer.
+These are estimates, not measured Abort performance. Preserve native6144,
+monitor6143,14 total handovers, capacity and signed service/policy horizons.
+
+Core RPC fractional values remain Decimal and monetary values remain exact
+satoshis. Freshness evidence projects only validated hash, height, timestamp and
+median-time identity fields. Reject missing/malformed fields and booleans used as
+integers. Do not change strict canonical JSON encoders or signed freshness bounds.
+The exact original request and selected Core context precede a durable one-use
+record/readback; only then may the existing real six-block refresh run once if
+actual tip/MTP checks require it. BEFORE and AFTER use the same bounded format.
+An interrupted/missing AFTER result leaves consumption intact and forbids reissue.
+A fresh tip needs no refresh or artificial consumed marker.
+
+Finish affected offline checks, one bounded review and checked artifact adoption
+before the single prospective7200-second window (6600 actions plus600 cleanup).
+Start only dependencies needed by Bob's normal restored CHANGE route and retain
+them through the observation. Keep actual provider readiness/exit/teardown and
+Bob authenticated Stop/terminal evidence. Whole-journey PASS requires the missing
+external accounting, original native/receiving/replay joins and actual new cleanup;
+native-only PASS or COMPLETE_PENDING_REPLAY remains insufficient. A conclusive
+refusal closes this attempt without renewal. No main merge, S09 or activation.
+
+Simplification: drop completed Alice/Carol execution and their forecast allocations;
+reuse the existing controller, accountant, strict encoder and finite selection
+paths. Actual execution status and all six timing categories belong in the matching
+support S08 SUMMARY; historical failures, clocks and role origins remain retained.

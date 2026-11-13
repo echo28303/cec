@@ -810,7 +810,10 @@ class S08C1Tests(unittest.TestCase):
                 save('results/external-terminal-external-claim.json',dict(owner=2,action='Claim',attempt_id_hex='original-attempt',
                     transaction_id_hex=claim,canonical_charge=charge,checked_delivery=checked))
                 save('results/external-terminal-external-fund.json',dict(owner=1,action='Fund',transaction_id_hex=fund,
-                    canonical_charge=dict(block=dict(height=158),paid=1000)))
+                    canonical_charge=dict(block=dict(height=158,hash='fund-block'),paid=1000,principal_vout=0,
+                        transaction=list(bytes.fromhex(fund)),wtxid=list(witness)),
+                    checked_delivery=dict(block=dict(height=158,hash='fund-block'),paid=1000,path=None,principal_sats=1000000,
+                        outpoint=fund+':0',transaction=list(bytes.fromhex(fund)),wtxid=list(witness))))
                 save('monitor-completion.json',dict(status='PASS',duplicate_tick_same_original=True,
                     controller_injected_preimage=False,transaction_id_hex='native-claim',same_original_continue=True,initial_monitor_admission_repeated=False,recovered_marked_original=True,startup_reissued_original=True,unknown_reissued_original=True,unit4_reissued_original=True,ordinary_retained_outbox_continue=True,protected_original_continue=True,original_command_id=journey.C1_COMMAND,no_new_proof_recovery=True,operational_original_continue=True,time_owner_decision_sha256='0b'*32))
                 selected=dict(time_owner_decision_sha256='0b'*32,context=dict(retained_files={name:journey.sha(root/name) for name in
@@ -823,14 +826,18 @@ class S08C1Tests(unittest.TestCase):
                         if operation=='getblockhash':return 'claim-block' if args[0]=='242' else 'fund-block'
                         if operation=='gettxout':return dict(confirmations=10,value=100000,scriptPubKey=dict(hex='bob-script'))
                         self.assert_operation(operation)
-                        if args[0] in ('fund-input','claim-fee'):
-                            return dict(vout=[dict(value=1010000 if args[0]=='fund-input' else 100000)])
+                        if args[0]=='fixture-origin':return dict(txid='fixture-origin',confirmations=10,vout=[dict(value=3000000)])
+                        if args[0] in ('fund-input','claim-fee','reserve'):
+                            return dict(txid=args[0],hex=args[0]+'-raw',confirmations=10,
+                                vin=[dict(txid='fixture-origin',vout=0)],
+                                vout=[dict(n=0,value=1010000 if args[0]=='fund-input' else 100000,
+                                    scriptPubKey=dict(hex='carol-script' if args[0]=='claim-fee' else 'bob-script'))])
                         is_claim=args[0]==claim
-                        return dict(confirmations=10,txid=args[0],hash=witness[::-1].hex() if is_claim else 'fund-witness',
+                        return dict(confirmations=10,txid=args[0],hash=witness[::-1].hex(),
                             blockhash='claim-block' if is_claim else 'fund-block',vsize=200,
                             vin=[dict(txid=fund,vout=0),dict(txid='claim-fee',vout=0)] if is_claim else [dict(txid='fund-input',vout=0)],
                             vout=[dict(value=1000000,scriptPubKey=dict(hex='carol-script')),
-                                  dict(value=99000 if is_claim else 9000,scriptPubKey=dict(hex='carol-script'))])
+                                  dict(value=99000 if is_claim else 9000,scriptPubKey=dict(hex='carol-script' if is_claim else 'bob-script'))])
                     def assert_operation(self,operation):
                         if operation!='getrawtransaction':raise AssertionError(operation)
                 value=object.__new__(journey.Journey);value.c1=continuation;value.post_activation_correction=False
@@ -868,8 +875,12 @@ class S08C1Tests(unittest.TestCase):
                         (journey.C1_TRADE,'native-fund','native_resolved',backing,'native-claim'))
                     return dict(accounting=accounting(1 if owner==2 else 0)),backing
                 value.abort_check=abort;value.history=lambda height:calls.append(('history',height))
-                setup=dict(fee_satoshis=dict(Fund=1000,Claim=1000),policy=dict(minimum_sat_vbyte=1,refund_fee_reserve='reserve:0'),
-                    actors=dict(bob=dict(script='bob-script'),carol=dict(script='carol-script')),setup_transactions=[])
+                setup=dict(fee_satoshis=dict(Fund=1000,Claim=1000),policy=dict(minimum_sat_vbyte=1,refund_fee_reserve='reserve:0',claim_fee_reserve='claim-fee:0'),
+                    actors=dict(bob=dict(script='bob-script'),carol=dict(script='carol-script')),
+                    coins={kind:dict(parent=tx+'-raw',vout=0) for kind,tx in
+                        [('bob_funding','fund-input'),('bob_refund_fee','reserve'),('carol_claim_fee','claim-fee')]},
+                    setup_transactions=[dict(kind=kind,transaction=tx,parent_hex=tx+'-raw',vout=0,satoshis=amount) for kind,tx,amount in
+                        [('bob_funding','fund-input',1010000),('bob_refund_fee','reserve',100000),('carol_claim_fee','claim-fee',100000)]])
                 with mock.patch.object(journey,'ROOT',root),mock.patch.object(journey,'c1_selection',return_value=selected),mock.patch.object(journey,'load_retained_completion_preflight',return_value=dict(transaction_id_hex='native-claim')),mock.patch.object(journey,'load_protected_claim_query',return_value=dict(transaction_id_hex='native-claim')),mock.patch.object(journey,'load_operational_query',return_value=dict(transaction_id_hex='native-claim')):
                     value.finish_activated_monitor_tail(setup,journey.C1_TRADE,'native-fund',{},backing,{}, {},
                         dict(elapsed_seconds=54),journey.time.monotonic_ns())
@@ -903,6 +914,21 @@ class S08C1Tests(unittest.TestCase):
                 self.assertEqual(output['transactions']['Claim']['transaction_id'],claim)
                 self.assertEqual(output['transactions']['Claim']['principal_satoshis'],1000000)
                 self.assertEqual(output['transactions']['Claim']['actual_fee_satoshis'],1000)
+                if continuation=='operational':
+                    original_rpc=value.core.rpc
+                    for mutation in ('fund_wtxid','saved_block','fund_change','claim_input','fixture_parent','refund_reserve'):
+                        def changed_rpc(method,args):
+                            observed=copy.deepcopy(original_rpc(method,args))
+                            if method=='getrawtransaction' and args[0]==fund:
+                                if mutation=='fund_wtxid':observed['hash']='ff'*32
+                                elif mutation=='saved_block':observed['blockhash']='different-block'
+                                elif mutation=='fund_change':observed['vout'][1]['scriptPubKey']['hex']='other-owner'
+                            if method=='getrawtransaction' and args[0]==claim and mutation=='claim_input':observed['vin'][1]['txid']='reserve'
+                            if method=='getrawtransaction' and args[0]=='fund-input' and mutation=='fixture_parent':observed['hex']='replaced-parent'
+                            if method=='gettxout' and mutation=='refund_reserve':observed['value']=99999
+                            return observed
+                        with self.subTest(accounting_mutation=mutation),mock.patch.object(journey,'ROOT',root),mock.patch.object(value.core,'rpc',side_effect=changed_rpc):
+                            with self.assertRaises(RuntimeError):value.check_external_accounting(setup,output['external'])
                 self.assertEqual([r['canonical_paid'] for r in output['external']['carol']['accounting']],[0,1000,0])
                 self.assertIn(('getrawtransaction',(claim,'true')),calls)
                 scope=journey.read(root/'recovery-metrics.json')['restore_interval_scope']

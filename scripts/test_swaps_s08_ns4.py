@@ -184,11 +184,11 @@ class IntakeOnlyTests(unittest.TestCase):
                 timing=dict(external_clock_lag=300,clock_uncertainty=2)
                 (s.ROOT/'requests/terms.json').write_bytes(s.base.encoded(dict(timing=timing)))
                 (s.ROOT/'trade.json').write_bytes(s.base.encoded(dict(terms=dict(timing=timing))))
-                now=int(s.time.time());before=dict(height=100,time=now-(400 if stale else 1),mediantime=now-(400 if stale else 1))
-                after=dict(height=106,time=now,mediantime=now)
+                now=int(s.time.time());before=dict(hash="ab"*32,height=100,time=now-(400 if stale else 1),mediantime=now-(400 if stale else 1))
+                after=dict(hash="cd"*32,height=106,time=now,mediantime=now)
                 current=s.IntakeOnlyJourney.__new__(s.IntakeOnlyJourney);current.core=mock.Mock()
                 current.core.validate.return_value=dict(policy=dict(maximum_tip_age=300))
-                current.core.rpc.side_effect=['before',before,'after',after]
+                current.core.rpc.side_effect=['ab'*32,before,'cd'*32,after,'ab'*32]
                 with mock.patch.object(current,'command',return_value='observed'):
                     self.assertEqual(current.external('final-external-bob',1,s.C1_TRADE,dict(operation='abort')),'observed')
                     self.assertEqual(current.core.refresh.call_count,1 if stale else 0)
@@ -276,10 +276,10 @@ class IntakeOnlyTests(unittest.TestCase):
                 timing=dict(external_clock_lag=300,clock_uncertainty=2)
                 (s.ROOT/'requests/terms.json').write_bytes(s.base.encoded(dict(timing=timing)))
                 (s.ROOT/'trade.json').write_bytes(s.base.encoded(dict(terms=dict(timing=timing))))
-                now=int(s.time.time());before=dict(height=100,time=now-400,mediantime=now-400)
+                now=int(s.time.time());before=dict(hash="ab"*32,height=100,time=now-400,mediantime=now-400)
                 current=s.IntakeOnlyJourney.__new__(s.IntakeOnlyJourney);current.core=mock.Mock()
                 current.core.validate.return_value=dict(policy=dict(maximum_tip_age=300))
-                current.core.rpc.side_effect=lambda method,*args:'before' if method=='getbestblockhash' else before
+                current.core.rpc.side_effect=lambda method,*args:'ab'*32 if method=='getbestblockhash' else before
                 def refuse():
                     self.assertTrue((s.ROOT/f's08-intake-core-freshness-r{ordinal+3}.used').exists())
                     raise RuntimeError('REFRESH_REPLY_LOST')
@@ -289,7 +289,7 @@ class IntakeOnlyTests(unittest.TestCase):
                     with self.assertRaisesRegex(RuntimeError,'EXACT_EXTERNAL_OBSERVATION'):
                         current.external('final-external-bob',1,s.C1_TRADE,dict(operation='refund'))
                     current.core.refresh.assert_not_called()
-                    for error in (RuntimeError,FileExistsError):
+                    for error in (RuntimeError,RuntimeError):
                         with self.assertRaises(error):
                             current.external('final-external-bob',1,s.C1_TRADE,dict(operation='abort'))
                     current.core.refresh.assert_called_once();command.assert_not_called()
@@ -426,6 +426,173 @@ class IntakeOnlyTests(unittest.TestCase):
             self.assertEqual(rows[1]['terminal_reports'],1)
             self.assertEqual(len(current.intake_actor_reports),1)
             self.assertEqual(current.intake_actor_reports[0]['proof_jobs_started'],0)
+
+
+    def test_ns8_finite_external_only_route(self):
+        s=controller(19)
+        self.assertEqual(s.OPERATIONAL_CLOCK,'s08-operational-extension-started-r22.json')
+        self.assertEqual(s.operational_clock_schema(),'cec-swaps-s08-operational-extension-clock-v16')
+        self.assertEqual(s.operational_installed_clock_sha(),s.OPERATIONAL_NS8_PREDECESSOR_SHA)
+        self.assertEqual(s.OPERATIONAL_NS8_CHECKPOINT['checkpoint_height'],5733)
+        self.assertEqual(s.operational_selected_bounds(),(6144,6143))
+        for owner,label in (('0','native-onward-received'),('2','final-carol')):
+            with self.assertRaisesRegex(RuntimeError,'COMPLETED_RECEIVING_DISPATCH_FORBIDDEN'):
+                s.require_intake_only_phase('snapshot',dict(CEC_SWAPS_S08_OWNER=owner,CEC_SWAPS_S08_LABEL=label))
+        with self.assertRaisesRegex(RuntimeError,'EXACT_SLOT'):s.select_further_operational_run(20)
+
+    def ns8_freshness_fixture(self,s,root,stale=True):
+        import json
+        from types import SimpleNamespace
+        s.ROOT=root;(root/'requests').mkdir();(root/'core').mkdir()
+        def put(path,value):(root/path).write_bytes(s.base.encoded(value))
+        timing=dict(external_clock_lag=300,clock_uncertainty=2)
+        put('requests/terms.json',dict(timing=timing));put('trade.json',dict(terms=dict(timing=timing)))
+        setup=dict(policy=dict(maximum_tip_age=300),genesis='ef'*32)
+        put('core/setup.json',setup);put(s.OPERATIONAL_CLOCK,{});put(s.OPERATIONAL_SELECTION,{})
+        current=s.IntakeOnlyJourney.__new__(s.IntakeOnlyJourney);current.intake_authority=dict(prior_closeout=dict(sha256_hex='12'*32))
+        btc=s.module('ns8_real_core_decoder',Path(__file__).with_name('cec-swap-btc-local.py'))
+        real=btc.LocalCore.__new__(btc.LocalCore);real.cli=Path('/fixture-cli');real.datadir=root/'core'
+        current.core=mock.Mock();current.core.validate.return_value=setup;current.core.rpc=real.rpc
+        current.require_operational_headroom=mock.Mock();events=[];refreshed=False
+        now=int(s.time.time())
+        def header(after):
+            value=dict(hash=('cd' if after else 'ab')*32,height=106 if after else 100,
+                time=now if after or not stale else now-400,mediantime=now if after or not stale else now-400)
+            # Representative ancillary fields, not the uncaptured historical field.
+            return json.dumps(value)[:-1]+',"difficulty": 4.656542373906925e-10, "fractional": 1.2300, "exponent": 1e40}'
+        def rpc(command,**options):
+            method=command[-1]
+            events.append(method)
+            output=json.dumps('ab'*32) if method=='getblockhash' else json.dumps(('cd' if refreshed else 'ab')*32) if method=='getbestblockhash' else header(refreshed)
+            return SimpleNamespace(returncode=0,stdout=output.encode())
+        def refresh():
+            nonlocal refreshed
+            marker=s.read(root/'s08-intake-core-freshness-r22.used')
+            self.assertEqual(marker['before']['hash'],'ab'*32)
+            self.assertNotIn('difficulty',marker['before'])
+            events.append('durable-before-refresh');refreshed=True
+        current.core.refresh.side_effect=refresh
+        current.command=mock.Mock(side_effect=lambda *args:events.append('abort') or 'observed')
+        return current,btc,rpc,events,header
+
+    def test_ns8_rpc_decimal_headers_round_trip_before_after_and_event_order(self):
+        for stale in (True,False):
+            with self.subTest(stale=stale),tempfile.TemporaryDirectory() as directory:
+                s=controller(19);root=Path(directory);current,btc,rpc,events,header=self.ns8_freshness_fixture(s,root,stale)
+                with mock.patch.object(btc.subprocess,'run',side_effect=rpc), \
+                     mock.patch.object(s,'ns8_completed_owner_evidence',return_value={}):
+                    raw=current.core.rpc('getblockheader',[])
+                    with self.assertRaises(TypeError):s.base.encoded(raw)
+                    self.assertEqual(current.external('final-external-bob',1,s.C1_TRADE,dict(operation='abort')),'observed')
+                self.assertEqual(current.core.refresh.call_count,1 if stale else 0)
+                if stale:
+                    used=s.read(root/'s08-intake-core-freshness-r22.used');result=s.read(root/'s08-intake-core-freshness-r22.json')
+                    self.assertEqual(used['before'],result['before']);self.assertEqual(result['after']['height'],106)
+                    self.assertEqual(result['consumed_record_sha256'],s.sha(root/'s08-intake-core-freshness-r22.used'))
+                    self.assertLess(events.index('durable-before-refresh'),events.index('abort'))
+                else:self.assertFalse((root/'s08-intake-core-freshness-r22.used').exists())
+
+    def test_ns8_crossed_after_ancestor_refuses_with_refresh_consumed(self):
+        with tempfile.TemporaryDirectory() as directory:
+            s=controller(19);root=Path(directory);current,btc,rpc,events,_=self.ns8_freshness_fixture(s,root)
+            def crossed(command,**options):
+                result=rpc(command,**options)
+                if command[-1]=='getblockhash':result.stdout=('"'+'ff'*32+'"').encode()
+                return result
+            with mock.patch.object(btc.subprocess,'run',side_effect=crossed),mock.patch.object(s,'ns8_completed_owner_evidence',return_value={}):
+                with self.assertRaisesRegex(RuntimeError,'PRESERVES_ORIGINAL_ANCESTRY'):
+                    current.external('final-external-bob',1,s.C1_TRADE,dict(operation='abort'))
+            current.core.refresh.assert_called_once();current.command.assert_not_called()
+            self.assertTrue((root/'s08-intake-core-freshness-r22.used').exists())
+            self.assertFalse((root/'s08-intake-core-freshness-r22.json').exists())
+
+    def test_ns8_bad_required_header_fields_refuse_before_consumption(self):
+        s=controller(19)
+        header=dict(hash='ab'*32,height=100,time=1000,mediantime=999)
+        for field,value in [('hash',None),('height',True),('height',-1),('time',1.2),('time',0),('mediantime',2**32)]:
+            with self.subTest(field=field,value=value),self.assertRaises(RuntimeError):s.freshness_header(dict(header,**{field:value}),'ab'*32)
+        with self.assertRaises(RuntimeError):s.freshness_header(header,'cd'*32)
+
+    def test_ns8_failed_before_and_after_writes_preserve_effect_boundary(self):
+        for fail_suffix in ('used','json'):
+            with self.subTest(fail_suffix=fail_suffix),tempfile.TemporaryDirectory() as directory:
+                s=controller(19);root=Path(directory);current,btc,rpc,events,_=self.ns8_freshness_fixture(s,root)
+                persist=s.persist_freshness_record
+                def failure(path,value):
+                    if path.suffix=='.'+fail_suffix:raise OSError('DISPOSABLE_WRITE_FAILURE')
+                    return persist(path,value)
+                with mock.patch.object(btc.subprocess,'run',side_effect=rpc), \
+                     mock.patch.object(s,'ns8_completed_owner_evidence',return_value={}), \
+                     mock.patch.object(s,'persist_freshness_record',side_effect=failure):
+                    with self.assertRaises(OSError):current.external('final-external-bob',1,s.C1_TRADE,dict(operation='abort'))
+                    self.assertEqual(current.core.refresh.call_count,0 if fail_suffix=='used' else 1)
+                    current.command.assert_not_called()
+                    if fail_suffix=='json':
+                        self.assertTrue((root/'s08-intake-core-freshness-r22.used').exists())
+                        with self.assertRaisesRegex(RuntimeError,'ALREADY_CONSUMED_OR_UNCERTAIN'):
+                            current.external('final-external-bob',1,s.C1_TRADE,dict(operation='abort'))
+                        self.assertEqual(current.core.refresh.call_count,1)
+
+    def test_ns8_retained_bob_healthy_terminal_reused_without_new_counters(self):
+        with tempfile.TemporaryDirectory() as directory:
+            s=controller(19);s.ROOT=Path(directory);current=s.IntakeOnlyJourney.__new__(s.IntakeOnlyJourney)
+            path=s.ROOT/'s08-final-external-bob-actor.json'
+            terminal=dict(outcome='stopped',terminal_error=None,proof_jobs_started=0,network_jobs_started=1,unfinished_workers=0,worker_failures=0)
+            path.write_bytes(s.base.encoded(terminal));row=dict(path=str(path),sha256_hex=s.sha(path),terminal_fields_complete=True)
+            phase=dict(phase='command',owner='1',label='final-external-bob',phase_status='PASS',terminal_report_status='PASS',actor_reports=[row])
+            evidence=dict(schema='cec-swaps-s08-intake-only-phase-evidence-v1',run_ordinal=19,phases=[phase],actor_reports=[row])
+            (s.ROOT/'s08-intake-only-phase-evidence-r22.json').write_bytes(s.base.encoded(evidence))
+            current.reuse_ns8_bob_terminal();self.assertEqual(current.intake_reused_bob_reports,[row])
+            terminal['proof_jobs_started']=1;path.write_bytes(s.base.encoded(terminal))
+            with self.assertRaises(RuntimeError):current.reuse_ns8_bob_terminal()
+
+
+    def test_ns8_reused_bundle_refuses_crossed_unhealthy_and_missing_evidence(self):
+        for change in (None,'missing','crossed','unhealthy'):
+            with self.subTest(change=change),tempfile.TemporaryDirectory() as directory:
+                s=controller(19);root=Path(directory);value,put=self.fixture(s,root)
+                state=value['shared_cut']['state_hash_hex'];bob=s.read(root/'s08-native-onward-received-reopened-owner-1-snapshot.json')
+                replay=s.read(root/'replay/stdout');replay['monetary_records']=[dict(transaction=s.NS4_TRANSFER,nullifiers=['11'*32],outputs=['55'*32])]
+                value['shared_cut']['signed_replay']=put('replay/stdout',replay)
+                pins={};reports=[];phases=[]
+                for name,owner,number,generation,balance,label in [('alice','p','0',17,1039,'native-onward-received'),('carol','r','2',39,29,'final-carol')]:
+                    snapshot=dict(owner=owner,height=5477,state_hash=state,private_generation=generation,payment_count=3,balances={s.CEC:str(balance)},notes=[])
+                    if name=='alice':snapshot['notes']=[dict(origin=s.NS4_TRANSFER,index=0,commitment='55'*32,asset=s.CEC,amount='39',eligible=True,spent=False,locked=False)]
+                    audit=dict(height=5477,disk_reopened=True,trade_closure_audited=True,native_context={'network':'test'},trade_ids=[] if name=='alice' else [s.C1_TRADE])
+                    terminal=dict(schema='cec-pndr-owner-runtime-v3',outcome='stopped',terminal_error=None,terminal_stage=None,terminal_wallet_error=None,proof_jobs_started=0,network_jobs_started=1,unfinished_workers=0,worker_failures=0)
+                    if change=='unhealthy' and name=='alice':terminal['worker_failures']=1
+                    if change=='crossed' and name=='alice':snapshot['state_hash']='ff'*32
+                    pins[name+'_snapshot']=put(name+'-snapshot.json',snapshot);pins[name+'_audit']=put(name+'-audit.json',audit)
+                    pins[name+'_terminal']=put(name+'-terminal.json',terminal)
+                    report=dict(pins[name+'_terminal'],terminal_fields_complete=True,**{k:terminal[k] for k in ('outcome','terminal_error','proof_jobs_started','network_jobs_started','unfinished_workers','worker_failures')})
+                    reports.append(report);phases.append(dict(phase='snapshot',owner=number,label=label,actor_reports=[report],phase_status='PASS',terminal_report_status='PASS'))
+                pins['phase_evidence']=put('phase.json',dict(schema='cec-swaps-s08-intake-only-phase-evidence-v1',run_ordinal=18,phases=phases,actor_reports=reports))
+                pins['native_accounting']=put('native.json',dict(status='PASS',cut=5477,signed_successor=5478,balances=[1039,29,29],private_generations=[17,139,39],native_fees=3,transactions=[s.NS4_TRANSFER],replay_sha256=value['shared_cut']['signed_replay']['sha256_hex'],**{k:True for k in ('alice_unspent_unlocked_eligible','exact_transfer_output0','sole_original_onward_input','subsidy_supply_separate','unchanged_registry_and_tokens','unique_nullifiers')}))
+                pins['closeout']=put('closeout.json',dict(ordinal=18,revision='r21',clock=dict(sha256_hex=s.OPERATIONAL_NS8_PREDECESSOR_SHA),selection=dict(sha256_hex=s.OPERATIONAL_NS8_SELECTION_SHA),native_accounting=pins['native_accounting'],failure=dict(refresh_invocations=0,refresh_used_record_created=False,bob_abort_dispatches=0,bob_actor='NOT_RUN'),reconstruction='CONSUMED_UNCHANGED',terminal_reports=reports))
+                value['reused_ns7']=pins
+                if change=='missing':Path(pins['alice_audit']['path']).unlink()
+                if change is None:
+                    checked=s.ns8_completed_owner_evidence(value);self.assertEqual(checked['alice_snapshot']['private_generation'],17)
+                else:
+                    with self.assertRaises((RuntimeError,FileNotFoundError)):s.ns8_completed_owner_evidence(value)
+
+    def test_ns8_final_status_requires_actual_cleanup_bob_and_external_joins(self):
+        for change in (None,'cleanup','provider','bob','external'):
+            with self.subTest(change=change),tempfile.TemporaryDirectory() as directory:
+                s=controller(19);s.ROOT=Path(directory);current=s.IntakeOnlyJourney.__new__(s.IntakeOnlyJourney)
+                def put(name,value):
+                    p=s.ROOT/name;p.write_bytes(s.base.encoded(value));return dict(path=str(p),sha256_hex=s.sha(p))
+                current.intake_authority={};current.total_deadline_ns=100;current.ns8_provider_actual_exit=0 if change!='provider' else 1;current.provider_unexpected_exit=False
+                current.ns8_cleanup_pin=put('cleanup.json',dict(success=change!='cleanup',native_stop_complete=True,cleanup_overrun_seconds=0,original_parent_deadline_ns=100,cleanup_finished_monotonic_ns=50))
+                put(s.OPERATIONAL_CLOCK,dict(started_monotonic_ns=1))
+                current.intake_phases=[dict(phase='command',owner='1',label='final-external-bob',phase_status='PASS',terminal_report_status='PASS')]
+                current.intake_actor_reports=[put('bob.json',dict(outcome='stopped',terminal_error=None,proof_jobs_started=0,network_jobs_started=7,unfinished_workers=0,worker_failures=1 if change=='bob' else 0))]
+                external=dict(bob='same',carol='same');put('external-accounting.json',dict(status='PASS' if change!='external' else 'PARTIAL',external=external))
+                journey=dict(external=external,native_transactions=[s.NS4_TRANSFER])
+                with mock.patch.object(s,'ns8_completed_owner_evidence',return_value={}):
+                    if change is None:current.require_ns8_final_terminal(journey)
+                    else:
+                        with self.assertRaises(RuntimeError):current.require_ns8_final_terminal(journey)
 
 
 if __name__=='__main__':unittest.main()

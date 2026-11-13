@@ -46,10 +46,12 @@ impl Run {
             cec_core::pndr_swaps_s08_extension::OperationalExecutionPaths::selected(),
             "S08_RECEIVE_ONLY_SELECTED_PATHS",
         )?;
-        if !matches!(selected.ordinal, 15 | 16 | 17 | 18) {
+        if !matches!(selected.ordinal, 15 | 16 | 17 | 18 | 19) {
             return Ok(());
         }
-        // All NS4/NS5/NS6/NS7 actors are receiving-only, including the optional missing
+        // NS8 admits only the exact Bob Abort; snapshots are completed history.
+        need(selected.ordinal != 19 || phase == "command", "S08_NS8_EXTERNAL_COMMAND_ONLY")?;
+        // All NS4/NS5/NS6/NS7/NS8 actors are receiving-only, including the optional missing
         // Bob accounting observation. The original Claim is a DATA binding.
         config["receive_only"] = json!(true);
         if phase == "command" {
@@ -68,6 +70,18 @@ impl Run {
         Ok(())
     }
 }
+fn ns8_runtime_phase_allowed(phase: &str) -> bool {
+    matches!(phase, "validate-profile" | "owner-stop" | "command")
+}
+#[test]
+fn ns8_external_only_route_refuses_receiving_and_financial_phases() {
+    for phase in ["validate-profile", "owner-stop", "command"] {
+        assert!(ns8_runtime_phase_allowed(phase));
+    }
+    for phase in ["snapshot", "identity", "setup", "monitor", "continue", "transfer", "fund", "claim", "refund"] {
+        assert!(!ns8_runtime_phase_allowed(phase));
+    }
+}
 fn ns4_read_only_abort_request(request: &Value, trade: Id) -> bool {
     request["schema"] == "cec-swaps-s08-command-v1"
         && request["owner"] == 1 && request["label"] == "final-external-bob"
@@ -83,8 +97,10 @@ fn ns4_abort_observation_cannot_select_another_trade_or_effect() {
         "operation":{"op":"external","trade_id_hex":"11".repeat(32),"operation":{"operation":"abort"}}});
     assert!(ns4_read_only_abort_request(&request, [0x11;32]));
     assert!(!ns4_read_only_abort_request(&request, [0x22;32]));
-    request["operation"]["operation"]["operation"] = json!("observe");
-    assert!(!ns4_read_only_abort_request(&request, [0x11;32]));
+    for operation in ["observe", "sign", "broadcast", "rbf", "refund", "continue", "confirm", "reserve", "transfer", "supply", "fund", "claim"] {
+        request["operation"]["operation"]["operation"] = json!(operation);
+        assert!(!ns4_read_only_abort_request(&request, [0x11;32]));
+    }
     request["operation"]["operation"]["operation"] = json!("abort");
     request["owner"] = json!(0);
     assert!(!ns4_read_only_abort_request(&request, [0x11;32]));
@@ -1218,6 +1234,12 @@ fn native_swaps_s08_phase() {
         )?;
         let _selected = TestEnvironment::set("CEC_NAM_PAYMENTS_ROOT", &root);
         let phase = std::env::var("CEC_SWAPS_S08_PHASE").map_err(|_| "S08_PHASE")?;
+        if std::env::var_os("CEC_SWAPS_S08_OPERATIONAL_EXTENSION_SELECTION").is_some() {
+            let selected = ck(cec_core::pndr_swaps_s08_extension::OperationalExecutionPaths::selected(),
+                "S08_FINITE_RUNTIME_SELECTION")?;
+            need(selected.ordinal != 19 || ns8_runtime_phase_allowed(&phase),
+                "S08_NS8_EXTERNAL_ONLY_PHASE")?;
+        }
         if phase == "owner-stop" {
             // Called only by the selected guest executor. Keep the exact root,
             // pinned socket/path and SO_PEERCRED checks; no wallet is opened
@@ -1342,11 +1364,13 @@ fn diag4_original_configuration() {
         crate::pndr_owner_backend::claim_continuation::load_selected_operational_runtime()
             .unwrap()
             .unwrap();
+    let ns8 = std::env::var("CEC_SWAPS_S08_NS8_PREFLIGHT").as_deref() == Ok("1");
+    assert_eq!(ns8, selected.paths.ordinal == 19, "NS8_EXACT_SELECTED_SLOT");
     let ns7 = std::env::var("CEC_SWAPS_S08_NS7_PREFLIGHT").as_deref() == Ok("1");
     let ns6 = std::env::var("CEC_SWAPS_S08_NS6_PREFLIGHT").as_deref() == Ok("1");
     assert_eq!(ns7, selected.paths.ordinal == 18, "NS7_EXACT_SELECTED_SLOT");
     assert_eq!(ns6, selected.paths.ordinal == 17, "NS6_EXACT_SELECTED_SLOT");
-    if ns6 || ns7 {
+    if ns6 || ns7 || ns8 {
         assert!(std::env::var_os("CEC_DIAG4_BASELINE").is_none());
     }
     let profile = cec_abci::cli::NamProfileFiles::load(&config.profile_directory).unwrap();
@@ -1390,12 +1414,13 @@ fn diag4_original_configuration() {
         .parse::<usize>()
         .unwrap();
     assert!(matches!(owner, 0 | 1 | 2));
+    assert!(!ns8 || owner == 1, "NS8_BOB_ONLY_COMPOSITION");
     let target = raw["history_target"].as_u64().unwrap();
     let mut candidate = run.config(owner, target, owner == 1).unwrap();
     run.s08_receive_only_actor_config(owner, &mut candidate)
         .unwrap();
     if owner == 0 {
-        if ns6 || ns7 {
+        if ns6 || ns7 || ns8 {
             // New selected workers may differ; original owner/context and
             // service inputs still match the immutable DIAG4 capture.
             assert_eq!(candidate["expected"], raw["expected"], "NS6_ORIGINAL_CONTEXT");
@@ -1430,13 +1455,15 @@ fn diag4_original_configuration() {
             &candidate,
         )
         .unwrap();
-        if ns6 || ns7 {
+        if ns6 || ns7 || ns8 {
             // Reuse unchanged DIAG4 refusals; this route exercises only the
             // three newly selected positive compositions, without authority.
             let delta = cec_abci::pndr_call_metrics::snapshot().delta_since(before);
             assert_eq!(delta.coordinator_calls, 0, "NS6_NO_PROVIDER_IPC");
             assert_eq!(delta.discovery_worker_calls, 0, "NS6_NO_DISCOVERY_WORKER");
-            if ns7 {
+            if ns8 {
+                eprintln!("NS8_COMPOSITION owner={owner} composed_ok=true");
+            } else if ns7 {
                 eprintln!("NS7_COMPOSITION owner={owner} composed_ok=true");
             } else {
                 eprintln!("NS6_COMPOSITION owner={owner} composed_ok=true");
