@@ -1275,3 +1275,43 @@ H5477/H5478 replay evidence where unchanged; do not repeat them for this boundar
 
 Simplification: extend the existing production predicate and disposable fixture;
 no proxy, selectable peer-policy flag, second validator or new test framework.
+
+
+### S08-NS7: corrected transport adoption and final accounting only
+
+The submitted v0.7.0 goal authorizes one finite ordinal18/r21/v15 intake successor
+of closed NS6 ordinal17 and signed stopped H5641. Checked selection, roles,
+reader-adoption and stopped-state names use `r21-checked`; `started-r21.json` is
+the only prospective clock. Start immediately before retained services, after
+changed joins, review and artifact verification;7200 total/6600 action/600 cleanup,
+no renewal. Do not reopen a closed NS7 attempt or select another slot.
+
+Actual SDK/wallet compiled dependency closures must include DIAG5's corrected
+transport source SHA256 `01bd36ba7ee14c52a96b7cee7e0a03904e4e54199382e3013976ef8829f9c7de`.
+Preserve DIAG4's owner-specific read-only mounts and shared composition, all signed
+enrollment/currentness checks, exact private pinned endpoints and the separate
+owner-client/Stop policy. Reuse the live-verified corrected provider with its own
+compilation origin, DIAG5 focused evidence and earlier unchanged optimizations.
+Check only changed finite consumers and actual selected artifact/configuration joins.
+
+Receiving-only ordinal18 creates no financial grant: confirmed Transfer and consumed
+reconstruction are immutable. Finish Alice's exact39/output0 protected intake,
+normal reopen/eligibility, Carol's matching observation and original native/external
+accounting; reuse Bob H5477 and signed H5477/H5478 replay where bindings match.
+The unchanged forecast is5030 actions (770 startup,1800 Alice,1500 Carol,600
+accounting,300 export,60 shutdown) plus600 cleanup. H5641 leaves502 monitor blocks,
+nominal6024 seconds; every stage remains subordinate to actual height6143/6144,
+14 total handovers, capacity and signed policy/service limits. No socket timing
+is a receiving forecast. Remove only conclusively completed work.
+
+Record closed monotonic provider readiness/exit, owner-stage results and dependency
+teardown markers. An unexpected provider exit forbids new stages and requests Stop
+from active phases through their existing authenticated route. Preserve actual
+terminal reports before dependencies; process absence is not graceful completion.
+Historical NS6 class7 uncertainty remains. Conclusive refusal closes NS7: retain
+exact stage/inner error/durable state, finish offline reporting/topic publication
+and stop without another retained startup or closed-clock/status check.
+
+Simplification: reuse the finite intake, artifact, composition and Stop paths;
+no financial fallback, new renewal framework, broad transport/provider campaign,
+main merge or S09. Actual execution results belong in the maintained S08 report.

@@ -46,10 +46,10 @@ impl Run {
             cec_core::pndr_swaps_s08_extension::OperationalExecutionPaths::selected(),
             "S08_RECEIVE_ONLY_SELECTED_PATHS",
         )?;
-        if !matches!(selected.ordinal, 15 | 16 | 17) {
+        if !matches!(selected.ordinal, 15 | 16 | 17 | 18) {
             return Ok(());
         }
-        // All NS4/NS5/NS6 actors are receiving-only, including the optional missing
+        // All NS4/NS5/NS6/NS7 actors are receiving-only, including the optional missing
         // Bob accounting observation. The original Claim is a DATA binding.
         config["receive_only"] = json!(true);
         if phase == "command" {
@@ -1342,9 +1342,11 @@ fn diag4_original_configuration() {
         crate::pndr_owner_backend::claim_continuation::load_selected_operational_runtime()
             .unwrap()
             .unwrap();
+    let ns7 = std::env::var("CEC_SWAPS_S08_NS7_PREFLIGHT").as_deref() == Ok("1");
     let ns6 = std::env::var("CEC_SWAPS_S08_NS6_PREFLIGHT").as_deref() == Ok("1");
+    assert_eq!(ns7, selected.paths.ordinal == 18, "NS7_EXACT_SELECTED_SLOT");
     assert_eq!(ns6, selected.paths.ordinal == 17, "NS6_EXACT_SELECTED_SLOT");
-    if ns6 {
+    if ns6 || ns7 {
         assert!(std::env::var_os("CEC_DIAG4_BASELINE").is_none());
     }
     let profile = cec_abci::cli::NamProfileFiles::load(&config.profile_directory).unwrap();
@@ -1393,7 +1395,7 @@ fn diag4_original_configuration() {
     run.s08_receive_only_actor_config(owner, &mut candidate)
         .unwrap();
     if owner == 0 {
-        if ns6 {
+        if ns6 || ns7 {
             // New selected workers may differ; original owner/context and
             // service inputs still match the immutable DIAG4 capture.
             assert_eq!(candidate["expected"], raw["expected"], "NS6_ORIGINAL_CONTEXT");
@@ -1428,13 +1430,17 @@ fn diag4_original_configuration() {
             &candidate,
         )
         .unwrap();
-        if ns6 {
+        if ns6 || ns7 {
             // Reuse unchanged DIAG4 refusals; this route exercises only the
             // three newly selected positive compositions, without authority.
             let delta = cec_abci::pndr_call_metrics::snapshot().delta_since(before);
             assert_eq!(delta.coordinator_calls, 0, "NS6_NO_PROVIDER_IPC");
             assert_eq!(delta.discovery_worker_calls, 0, "NS6_NO_DISCOVERY_WORKER");
-            eprintln!("NS6_COMPOSITION owner={owner} composed_ok=true");
+            if ns7 {
+                eprintln!("NS7_COMPOSITION owner={owner} composed_ok=true");
+            } else {
+                eprintln!("NS6_COMPOSITION owner={owner} composed_ok=true");
+            }
             return;
         }
         for (name, changed) in [

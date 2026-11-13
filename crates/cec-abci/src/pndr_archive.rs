@@ -1057,7 +1057,7 @@ mod genuine_reader_adoption_tests {
 
         let root = Path::new(RUN_ROOT);
         let paths = OperationalExecutionPaths::selected().unwrap();
-        assert!(matches!(paths.ordinal, 14 | 15 | 16 | 17));
+        assert!(matches!(paths.ordinal, 14 | 15 | 16 | 17 | 18));
         let permit_raw = read_private(&root.join(paths.permit_file()), 16384);
         let permit = VerifiedOperationalExtension::verify(&permit_raw).unwrap();
         let adoption = VerifiedReaderAdoption::verify(
