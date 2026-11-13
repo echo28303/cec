@@ -53,6 +53,7 @@ class SwapsS08Startup(unittest.TestCase):
             for role in roles:
                 path = Path(temporary) / role
                 path.write_bytes(role.encode())
+                path.chmod(0o500)
                 workers[role] = dict(path=str(path), sha256_hex=lab.digest(path),
                                      abi='pndr-s04-escrow-stdio-v1' if role == 'escrow' else role)
             binding = dict(workers=workers)

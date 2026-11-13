@@ -36,6 +36,11 @@ pub(crate) static TEST_STOP_ADMISSIONS: (Mutex<u64>, std::sync::Condvar) =
     (Mutex::new(0), std::sync::Condvar::new());
 
 fn command_reply_waits(command: &TypedRuntimeCommand) -> (Duration, Duration) {
+    if matches!(command, TypedRuntimeCommand::Stop) {
+        // One nonrenewable outer 15-second cleanup grace owns the helper and
+        // terminal report too. This finite drain wait grants no action time.
+        return (Duration::from_secs(12), Duration::from_secs(13));
+    }
     #[cfg(feature = "pndr-send-candidate")]
     if matches!(
         command,
@@ -819,6 +824,10 @@ fn authenticate(stream: &UnixStream) -> Result<()> {
 }
 
 fn authenticate_owner(stream: &UnixStream, owner: u32) -> Result<()> {
+    authenticate_peer(stream, owner, None)
+}
+
+fn authenticate_peer(stream: &UnixStream, owner: u32, expected_pid: Option<u32>) -> Result<()> {
     let mut credentials = libc::ucred {
         pid: 0,
         uid: 0,
@@ -839,6 +848,7 @@ fn authenticate_owner(stream: &UnixStream, owner: u32) -> Result<()> {
         && size as usize == std::mem::size_of::<libc::ucred>()
         && credentials.pid > 0
         && credentials.uid == owner
+        && expected_pid.is_none_or(|pid| credentials.pid as u32 == pid)
     {
         Ok(())
     } else {
@@ -1351,6 +1361,15 @@ pub fn call_guarded(
     command: TypedRuntimeCommand,
     mut guard: impl FnMut() -> Result<()>,
 ) -> Result<RuntimeResponse> {
+    call_guarded_peer(path, command, None, &mut guard)
+}
+
+fn call_guarded_peer(
+    path: &Path,
+    command: TypedRuntimeCommand,
+    expected_pid: Option<u32>,
+    mut guard: impl FnMut() -> Result<()>,
+) -> Result<RuntimeResponse> {
     command.validate()?;
     let endpoint = if command.control_lane() {
         control_path(path)
@@ -1366,7 +1385,7 @@ pub fn call_guarded(
         return Err(IpcError::Permissions);
     }
     let (mut stream, selected) = connect_before(&endpoint)?;
-    authenticate(&stream)?;
+    authenticate_peer(&stream, uid(), expected_pid)?;
     let mut endpoint_guard = || -> Result<()> {
         selected
             .check_current()
@@ -1449,6 +1468,151 @@ pub fn call_guarded(
             Ok(response)
         }
         _ => Ok(RuntimeResponse::unknown(id)),
+    }
+}
+
+#[cfg(test)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct OwnerStopContext {
+    pub(crate) session: String,
+    pub(crate) phase: String,
+    pub(crate) owner: usize,
+}
+#[cfg(test)]
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OwnerStopBinding {
+    schema: String,
+    context: OwnerStopContext,
+    pid: u32,
+    dev: u64,
+    ino: u64,
+}
+#[cfg(test)]
+impl OwnerStopContext {
+    pub(crate) fn from_env() -> Result<Option<Self>> {
+        let session = std::env::var("CEC_SWAPS_S08_ACTOR_SESSION");
+        let phase = std::env::var("CEC_SWAPS_S08_ACTOR_PHASE");
+        let owner = std::env::var("CEC_SWAPS_S08_ACTOR_OWNER");
+        if session.is_err() && phase.is_err() && owner.is_err() {
+            return Ok(None);
+        }
+        let context = Self {
+            session: session.map_err(|_| IpcError::InvalidFrame)?,
+            phase: phase.map_err(|_| IpcError::InvalidFrame)?,
+            owner: owner
+                .map_err(|_| IpcError::InvalidFrame)?
+                .parse()
+                .map_err(|_| IpcError::InvalidFrame)?,
+        };
+        if context.session.len() != 32
+            || !context
+                .session
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            return Err(IpcError::InvalidFrame);
+        }
+        let allowed = if context.phase == "snapshot" {
+            context.owner < 3
+        } else {
+            context.owner == 1
+                && matches!(
+                    context.phase.as_str(),
+                    "command"
+                        | "transfer"
+                        | "monitor-tick"
+                        | "monitor-idle"
+                        | "monitor-successor-activate"
+                        | "monitor-successor-reconcile"
+                        | "completion-authorize"
+                        | "completion-continue"
+                        | "c2r-recovery-preflight"
+                        | "c2r-recovery-continue"
+                        | "c2r-consumption-reconcile"
+                        | "startup-reissue-preflight"
+                        | "startup-reissue-continue"
+                        | "startup-reissue-unit2-consumption-reconcile"
+                        | "unit3-recovery-preflight"
+                        | "unit3-recovery-continue"
+                        | "unit4-recovery-preflight"
+                        | "unit4-recovery-continue"
+                        | "retained-completion-continue"
+                        | "protected-claim-continue"
+                        | "operational-extension-continue"
+                        | "recovery-restore-to-fence"
+                        | "recovery-resume-to-fence"
+                        | "recovery-guard-refusal"
+                        | "recovery-resume"
+                )
+        };
+        if !allowed {
+            return Err(IpcError::InvalidFrame);
+        }
+        Ok(Some(context))
+    }
+    fn binding_path(&self, root: &Path) -> PathBuf {
+        root.join(format!("owner-stop-{}.json", self.session))
+    }
+    fn socket(&self, root: &Path) -> PathBuf {
+        root.join(format!("owner-{}.sock", self.owner))
+    }
+    pub(crate) fn bind(&self, root: &Path) -> Result<()> {
+        use std::os::unix::fs::OpenOptionsExt;
+        let endpoint = control_path(&self.socket(root));
+        checked_parent(&endpoint)?;
+        let metadata = fs::symlink_metadata(&endpoint).map_err(|_| IpcError::Io)?;
+        if !metadata.file_type().is_socket()
+            || metadata.uid() != uid()
+            || metadata.mode() & 0o777 != 0o600
+        {
+            return Err(IpcError::Permissions);
+        }
+        let binding = OwnerStopBinding {
+            schema: "cec-swaps-s08-owner-stop-binding-v1".into(),
+            context: self.clone(),
+            pid: std::process::id(),
+            dev: metadata.dev(),
+            ino: metadata.ino(),
+        };
+        let bytes = serde_json::to_vec(&binding).map_err(|_| IpcError::InvalidFrame)?;
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(self.binding_path(root))
+            .map_err(|_| IpcError::Io)?;
+        file.write_all(&bytes)
+            .and_then(|_| file.sync_all())
+            .map_err(|_| IpcError::Io)
+    }
+    pub(crate) fn stop(&self, root: &Path) -> Result<RuntimeResponse> {
+        let path = self.binding_path(root);
+        let raw =
+            crate::secret_store::read_private(&path, 4096).map_err(|_| IpcError::Permissions)?;
+        let binding: OwnerStopBinding =
+            serde_json::from_slice(&raw).map_err(|_| IpcError::InvalidFrame)?;
+        if binding.schema != "cec-swaps-s08-owner-stop-binding-v1"
+            || binding.context != *self
+            || binding.pid == 0
+        {
+            return Err(IpcError::Peer);
+        }
+        let endpoint = control_path(&self.socket(root));
+        call_guarded_peer(
+            &self.socket(root),
+            TypedRuntimeCommand::Stop,
+            Some(binding.pid),
+            || {
+                let current = fs::symlink_metadata(&endpoint).map_err(|_| IpcError::Io)?;
+                if current.dev() != binding.dev || current.ino() != binding.ino {
+                    return Err(IpcError::InvalidPath);
+                }
+                Ok(())
+            },
+        )
     }
 }
 

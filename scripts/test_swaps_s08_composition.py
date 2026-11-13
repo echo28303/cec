@@ -83,7 +83,7 @@ class CompositionTests(unittest.TestCase):
                      owner_decision_sha256=selected['owner_decision_sha256'],
                      selection_sha256=s.sha(self.root/s.OPERATIONAL_SELECTION),
                      permit_sha256=selected['permit']['sha256_hex'],
-                     time_owner_decision_sha256=(s.OPERATIONAL_NS3_OWNER_SHA if ordinal==14 else s.OPERATIONAL_NS2_OWNER_SHA),
+                     time_owner_decision_sha256=(s.OPERATIONAL_NS4_OWNER_SHA if ordinal==15 else s.OPERATIONAL_NS3_OWNER_SHA if ordinal==14 else s.OPERATIONAL_NS2_OWNER_SHA),
                      master_authorization_sha256=s.OPERATIONAL_MASTER_SHA, run_ordinal=ordinal,
                      predecessor_clock_sha256=s.operational_installed_clock_sha(),
                      boot_id=Path('/proc/sys/kernel/random/boot_id').read_text().strip(),
@@ -102,6 +102,7 @@ class CompositionTests(unittest.TestCase):
                    CEC_SWAPS_S08_OWNER='1', CEC_SWAPS_S08_LABEL='native-payout',
                    CEC_NAM_PHASE_DEADLINE_NS=str(clock['action_deadline_monotonic_ns']),
                    **s.operational_environment())
+        if ordinal==15:env.update(CEC_SWAPS_S08_OWNER='0',CEC_SWAPS_S08_LABEL='native-onward-received')
         if ordinal==14:selection['ns3_prestart_correction']=dict(path=str(self.root/s.OPERATIONAL_NS3_PRESTART_CORRECTION),
             sha256_hex=s.OPERATIONAL_NS3_PRESTART_CORRECTION_SHA)
         # Only expensive retained metadata authentication is substituted. The
@@ -253,6 +254,33 @@ class CompositionTests(unittest.TestCase):
             self.refuse_at_broker(selection, crossed, 'EXPLICIT_ONLY_CURRENT_ENV')
             with self.assertRaisesRegex(RuntimeError, 'EXPLICIT_ONLY_CURRENT_ENV'):
                 s.execute_wallet_request(selection, crossed, [])
+
+    def test_actual_ns4_clock_broker_guest_refuses_outgoing_before_queue(self):
+        with self.operational(15) as (selection,request,clock):
+            s=self.s08
+            self.assertEqual(clock['schema'],'cec-swaps-s08-operational-extension-clock-v12')
+            self.assertEqual(clock['confirmed_transfer_sha256'],s.NS4_TRANSFER)
+            s.validate_operational_clock(clock)
+            observed=self.exchange(selection,request)
+            self.assertEqual(observed['env']['CEC_SWAPS_S08_ACTOR_OWNER'],'0')
+            for name in ('transfer','operational-extension-continue','unit4-recovery-continue'):
+                bad=copy.deepcopy(request);bad['env']['CEC_SWAPS_S08_PHASE']=name
+                self.refuse_at_broker(selection,bad,'NS4_OUTGOING_PHASE_FORBIDDEN')
+                with self.assertRaisesRegex(RuntimeError,'NS4_OUTGOING_PHASE_FORBIDDEN'):
+                    s.execute_wallet_request(selection,bad,[])
+            with self.assertRaisesRegex(RuntimeError,'CURRENT_FINITE_CLOCK'):
+                s.validate_operational_clock(dict(clock,confirmed_transfer_sha256='00'*32))
+
+    def test_real_cli_selects_only_closed_ns4_class(self):
+        s=self.s08;old_base_root=s.base.ROOT
+        try:
+            with mock.patch.object(s.sys,'argv',['swaps-s08.py','resume-intake-only-successor',
+                    '--root',str(self.root),'--run-ordinal','15']),mock.patch.object(s,'IntakeOnlyJourney') as launch, \
+                    mock.patch.object(s,'Journey') as outgoing:
+                s.main()
+            launch.assert_called_once_with(operational=True);outgoing.assert_not_called()
+            self.assertEqual(s.OPERATIONAL_TIME_OWNER,s.OPERATIONAL_NS4_OWNER)
+        finally:s.base.ROOT=old_base_root
 
     def test_real_cli_dispatches_only_closed_ns3_successor_slot(self):
         s = self.s08
@@ -615,6 +643,45 @@ class CheckedNs3LabTests(unittest.TestCase):
         print(json.dumps(dict(scope='ACTUAL_CHECKED_NS3_JOURNEY_RUN_AND_OFFLINE_PROFILE', status='PASS',
             selection_sha256=s.sha(s.ROOT/s.OPERATIONAL_SELECTION), clock_started=False,
             retained_services_started=False, original_failed_records_unchanged=True)), flush=True)
+
+
+class CheckedNs4LabTests(unittest.TestCase):
+    def test_actual_lab_unsuffixed_ns4_route_and_original_clock(self):
+        s=controller();lab=s.module('s08_ns4_lab',s.C/'scripts/cec-lab')
+        run=object.__new__(lab.Run);run.path=s.ROOT/'native';run._swaps_s08=True
+        for name in ('_context','runtime_selection','_s28_node_selection','_p7_node_selection',
+                     '_s04_application_selection','_nam_supply_controller'):setattr(run,name,None)
+        path=s.ROOT/'s08-operational-extension-selection-r18.json'
+        with mock.patch.object(lab,'s28_node_selection_json',side_effect=RuntimeError('NS4_SELECTION_REACHED')) as load:
+            with self.assertRaisesRegex(RuntimeError,'NS4_SELECTION_REACHED'):
+                run.select_s08_operational_extension(path,'ab'*32)
+            load.assert_called_once()
+        run._s08_operational_selection=dict(path=path,sha256='ab'*32,
+            value=dict(permit=dict(path=str(s.ROOT/'s08-operational-extension-tail-permit.json'))))
+        with mock.patch.object(lab,'digest',return_value='ab'*32):env=run.s08_operational_environment()
+        self.assertEqual(env['CEC_SWAPS_S08_OPERATIONAL_EXTENSION_CLOCK'],str(s.ROOT/'s08-operational-extension-started-r18.json'))
+
+    @unittest.skipUnless(os.environ.get('CEC_S08_NS4_CHECKED_PREFLIGHT')=='1',
+        'explicit frozen NS4 artifacts not selected: actual offline Journey preflight NOT_RUN')
+    def test_actual_ns4_journey_run_sdk_and_fresh_profile_before_clock(self):
+        s=controller();s.select_further_operational_run(15);s.select_operational_tail()
+        self.addCleanup(setattr,s.base,'ROOT',s.base.ROOT);s.base.ROOT=s.ROOT
+        clock=s.ROOT/s.OPERATIONAL_CLOCK;self.assertFalse(os.path.lexists(clock))
+        authority=s.intake_only_successor_authority(return_record=True)
+        before={key:s.sha(Path(authority[key]['path'])) for key in ('failed_clock','failed_selection','failed_cleanup')}
+        actor=s.IntakeOnlyJourney(operational=True)
+        self.assertIsInstance(actor.run,actor.lab.Run)
+        self.assertEqual(actor.run._s08_operational_selection['path'],s.ROOT/s.OPERATIONAL_SELECTION)
+        with s.operational_environment_scope():
+            s.phase(actor.capture,actor.roles,'validate-profile')
+            profile=s.fresh_s08_profile_handoff(actor.run,actor.lab)
+        self.assertEqual(profile['status'],'PASS');self.assertTrue(profile['full_unchanged_active_profile_check'])
+        self.assertEqual(s.read(s.ROOT/'offline-validation.json')['actual_epoch_blocks'],5)
+        self.assertFalse(os.path.lexists(clock))
+        self.assertTrue(all(s.sha(Path(authority[key]['path']))==digest for key,digest in before.items()))
+        self.assertTrue(all(process.poll() is not None for process,_,_ in actor.capture.children))
+        print(json.dumps(dict(scope='ACTUAL_NS4_JOURNEY_RUN_SDK_FRESH_PROFILE',status='PASS',
+            selection_sha256=s.sha(s.ROOT/s.OPERATIONAL_SELECTION),clock_started=False,retained_services_started=False)),flush=True)
 
 
 if __name__ == '__main__':

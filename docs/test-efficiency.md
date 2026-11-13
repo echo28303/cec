@@ -970,3 +970,50 @@ lab selector. Remove that duplicate; retain the original bounded fresh handoff
 and its full checks. `r17-ready` binds this pre-clock refusal and preserves all
 earlier selections, with the same original NS3 clock. The real preflight now
 exercises selection, SDK profile validation **and** fresh handoff together.
+
+### S08-NS4: confirmed-transfer receiving and immutable replay
+
+The submitted closeout v0.4.0 goal selects one prospective ordinal15/r18 window:
+7200 seconds total, 6600 actions and600 cleanup. Clock v12 binds the installed
+NS3 clock, actual stopped H5599 checkpoint and confirmed original Transfer.
+The financial master and consumed reconstruction remain historical DATA. No
+ordinal15 financial recovery grant is supported. Native6144/monitor6143 and14
+total handovers remain independent limits; a run ordinal is not a handover count.
+
+Use the closed `prepare-intake-only-successor` and
+`resume-intake-only-successor` entries with `--run-ordinal 15`. They require the
+original request/result/input and consumed-pair joins before receiving work.
+Missing or crossed evidence refuses; it cannot select the payment tail. The
+receiving actor refuses outgoing commands and background financial work, while
+normal incoming validation, protection and publication remain enforced.
+
+The offline `swaps_s08_ns4_guarded_data_preflight` reads the selected Bob/Alice
+heads under their guarded read leases and writes a new private report selected
+by `CEC_SWAPS_S08_NS4_DATA_REPORT`. It checks original consumption/result DATA,
+Alice's cursor and frames, pending-publication presence and unchanged sources.
+Pending payloads require reconciliation through their normal exact receiving
+path. Offline DATA never supplies current publication authority.
+
+Stop derives the active owner from the checked request and binds its phase,
+session and actual socket identity in the guest PID namespace. Owner0 receiving
+and any selected owner2 observation use the same authenticated route. Preserve
+peer/path guards, available results and the single nonrenewable15-second cleanup
+grace. Reserve drain headroom before cutoff; synchronous audits retain their
+full bounds. Missing terminal reports remain unknown.
+
+H5477 is the shared observation candidate, distinct from stopped H5599. Reuse
+Bob's complete snapshot/audit only with matching independently signed H/H+1
+replay and original transaction inclusion. Resume only missing Alice/Carol
+observations, without rewinding selected state. Immutable replay uses the
+supported generator `__replay` DATA entry with the selected tail permit and a
+finite1800-second bound; it grants no service restart or writable-owner open.
+Stop live dependencies before offline replay/report work. Keep all failed
+attempts and their clocks, including NS3's missing Alice terminal report.
+
+Simplification: the new entry removes completed funding, Claim, Transfer,
+reconstruction and Bob intake from execution; it reuses existing receiving,
+snapshot, external-accounting and signed-replay checks. Remaining-stage budgets
+come from retained measurements and explicit uncertainty, never the superseded
+4100-second whole-payment forecast. Component tests, actual cutoff/Stop and
+selected-reader checks precede the sole live window. The support S08 report
+records their actual scope and the final acceptance result.

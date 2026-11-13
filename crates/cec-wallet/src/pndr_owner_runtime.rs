@@ -618,6 +618,14 @@ pub struct OwnerRuntimeConfig {
     pub keyring_directory: PathBuf,
     pub socket: PathBuf,
     pub open_mode: OpenMode,
+    /// Restrict this actor to authenticated receiving/history intake. This can
+    /// only remove capabilities; it grants no signing or financial authority.
+    #[serde(default)]
+    pub receive_only: bool,
+    /// Optional exact read-only external Abort observation; no other external
+    /// command or trade becomes reachable in a receiving-only actor.
+    #[serde(default)]
+    pub receive_only_external_abort_trade_hex: Option<String>,
     pub expected: ContextBinding,
     pub own_contact_root_hex: String,
     pub own_change_root_hex: String,
@@ -886,7 +894,7 @@ pub struct OwnerRuntimeReport {
 /// stop/join also returns the actual final counters and terminal actor outcome.
 pub struct OwnerRuntimeHandle {
     actor: Option<RuntimeActor>,
-    contact_recovery: SyncSender<ContactTransferRecoveryRequest>,
+    contact_recovery: Option<SyncSender<ContactTransferRecoveryRequest>>,
 }
 
 fn id(raw: &str) -> Result<Id> {
@@ -1268,6 +1276,14 @@ impl OwnerRuntimeHandle {
                 config.restored_indexed_directory.is_some(),
             )?;
         }
+        if !config.receive_only && config.receive_only_external_abort_trade_hex.is_some() {
+            return Err(Error::Configuration);
+        }
+        if config.receive_only
+            && (recovery.is_some() || native_ready.is_some() || native_response.is_some())
+        {
+            return Err(Error::Configuration);
+        }
         if native_ready.is_some() || native_response.is_some() {
             if parent.is_none() {
                 return Err(Error::Configuration);
@@ -1448,6 +1464,18 @@ impl OwnerRuntimeHandle {
                 None => genesis,
             };
         let genesis = Arc::new(genesis);
+        let receive_only_external_abort_trade = config
+            .receive_only_external_abort_trade_hex
+            .as_deref()
+            .map(id)
+            .transpose()?;
+        if receive_only_external_abort_trade.is_some_and(|trade| {
+            genesis
+                .operational_extension()
+                .is_none_or(|selected| selected.original_claim().trade != trade)
+        }) {
+            return Err(Error::Configuration);
+        }
         if genesis.operational_extension().is_some() && supplemental_auditor.is_none() {
             return Err(Error::Configuration);
         }
@@ -1763,6 +1791,8 @@ impl OwnerRuntimeHandle {
             contact,
             services,
             PndrOwnerBackendConfig {
+                receive_only: config.receive_only,
+                receive_only_external_abort_trade,
                 crypto: genesis.crypto(),
                 staking_config,
                 staking_genesis: genesis.clone(),
@@ -1791,9 +1821,15 @@ impl OwnerRuntimeHandle {
             eprintln!("PNDR_OWNER_STARTUP stage=BACKEND_NEW class={_error}");
             Error::Wallet
         })?;
-        let contact_recovery = backend
-            .contact_recovery_channel()
-            .map_err(|_| Error::Wallet)?;
+        let contact_recovery = if config.receive_only {
+            None
+        } else {
+            Some(
+                backend
+                    .contact_recovery_channel()
+                    .map_err(|_| Error::Wallet)?,
+            )
+        };
         let actor = if let Some(recovery) = recovery {
             // Keep the owner error classification while the actor owns both
             // bound endpoints and the backend's startup-cancellation guard.
@@ -1841,9 +1877,13 @@ impl OwnerRuntimeHandle {
         if self.is_finished() {
             return Err(Error::Actor);
         }
-        self.contact_recovery
+        self.contact_recovery_sender()?
             .try_send(request)
             .map_err(|_| Error::Configuration)
+    }
+
+    fn contact_recovery_sender(&self) -> Result<&SyncSender<ContactTransferRecoveryRequest>> {
+        self.contact_recovery.as_ref().ok_or(Error::Configuration)
     }
 
     /// Nonblocking actor liveness observation. It creates no work or authority.
@@ -1870,6 +1910,19 @@ impl OwnerRuntimeHandle {
             .map_err(|_| Error::Actor)?;
         Ok(finish(report))
     }
+}
+
+#[cfg(test)]
+#[test]
+fn receive_only_runtime_has_no_recovery_injection_channel() {
+    let handle = OwnerRuntimeHandle {
+        actor: None,
+        contact_recovery: None,
+    };
+    assert!(matches!(
+        handle.contact_recovery_sender(),
+        Err(Error::Configuration)
+    ));
 }
 
 fn finish(report: ActorReport) -> OwnerRuntimeReport {

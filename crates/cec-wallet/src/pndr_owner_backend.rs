@@ -267,6 +267,8 @@ pub(crate) enum ReleaseTarget {
     },
 }
 pub(crate) struct PndrOwnerBackendConfig {
+    pub(crate) receive_only: bool,
+    pub(crate) receive_only_external_abort_trade: Option<Id>,
     pub(crate) crypto: Arc<NativeCrypto>,
     pub(crate) staking_config: Option<crate::cli::Config>,
     pub(crate) staking_genesis: Arc<cec_abci::genesis::ApplicationGenesis>,
@@ -1626,7 +1628,7 @@ impl PndrOwnerBackend {
     pub(crate) fn contact_recovery_channel(
         &mut self,
     ) -> Result<SyncSender<ContactTransferRecoveryRequest>> {
-        if self.contact_recovery.is_some() {
+        if self.config.receive_only || self.contact_recovery.is_some() {
             return Err(WalletError::RecoveryGuarded);
         }
         let (sender, receiver) = sync_channel(1);
@@ -2167,7 +2169,11 @@ impl PndrOwnerBackend {
         if self.discovery_counts.is_none() {
             self.discovery_counts = Some((0, 0));
             self.discover_requested = true;
-            self.request_discover_requested = self.config.requests.is_some();
+            // A receiving-only snapshot collects native payments, not request
+            // creation/delivery work. Do not leave an unserviceable request
+            // lane keeping the paired discovery completion pending.
+            self.request_discover_requested =
+                !self.config.receive_only && self.config.requests.is_some();
         }
         // Explicit repeated discovery may retry the same retained nonfinancial
         // stage. Worker failures alone never select an automatic retry.
@@ -5901,6 +5907,121 @@ impl PndrOwnerBackend {
         Ok(())
     }
 }
+// A complete 60-second helper audit plus the existing 15-second Stop reserve.
+// This prevents new intake at the tail; it does not interrupt an active audit.
+fn receive_discovery_has_headroom(deadline: Option<Instant>, now: Instant) -> bool {
+    deadline.is_some_and(|end| {
+        end.checked_duration_since(now)
+            .is_some_and(|remaining| remaining > Duration::from_secs(75))
+    })
+}
+
+fn receive_only_command(command: &TypedRuntimeCommand, abort_trade: Option<Id>) -> bool {
+    if let TypedRuntimeCommand::Swap {
+        operation:
+            crate::swap_owner::Command::External {
+                trade_id_hex,
+                operation: crate::swap_owner::ExternalCommand::Abort,
+            },
+    } = command
+    {
+        return abort_trade.is_some_and(|expected| full_id(trade_id_hex).ok() == Some(expected));
+    }
+    matches!(
+        command,
+        TypedRuntimeCommand::Status
+            | TypedRuntimeCommand::Sync
+            | TypedRuntimeCommand::Stop
+            | TypedRuntimeCommand::ReceivedSpendability { .. }
+            | TypedRuntimeCommand::ContactPayment {
+                operation: Command::Discover { .. }
+            }
+    )
+}
+fn receive_only_refusal() -> RuntimeResponse {
+    let mut response = RuntimeResponse::new(ResponseStatus::Refused);
+    response.error_code = Some(ResponseCode::AuthorityGuarded);
+    response
+}
+
+#[cfg(test)]
+#[test]
+fn receiving_actor_refuses_original_continuation_and_financial_commands() {
+    let abort = |trade: &str| TypedRuntimeCommand::Swap {
+        operation: crate::swap_owner::Command::External {
+            trade_id_hex: trade.into(),
+            operation: crate::swap_owner::ExternalCommand::Abort,
+        },
+    };
+    assert!(!receive_only_command(&abort(&"11".repeat(32)), None));
+    assert!(receive_only_command(
+        &abort(&"11".repeat(32)),
+        Some([0x11; 32])
+    ));
+    assert!(!receive_only_command(
+        &abort(&"22".repeat(32)),
+        Some([0x11; 32])
+    ));
+    let status = TypedRuntimeCommand::Swap {
+        operation: crate::swap_owner::Command::External {
+            trade_id_hex: "11".repeat(32),
+            operation: crate::swap_owner::ExternalCommand::Status,
+        },
+    };
+    assert!(!receive_only_command(&status, Some([0x11; 32])));
+    let now = Instant::now();
+    assert!(!receive_discovery_has_headroom(None, now));
+    assert!(!receive_discovery_has_headroom(
+        Some(now + Duration::from_secs(75)),
+        now
+    ));
+    assert!(receive_discovery_has_headroom(
+        Some(now + Duration::from_secs(76)),
+        now
+    ));
+    for command in [
+        TypedRuntimeCommand::Status,
+        TypedRuntimeCommand::Sync,
+        TypedRuntimeCommand::Stop,
+        TypedRuntimeCommand::ReceivedSpendability {
+            tx_id_hex: "11".repeat(32),
+        },
+        TypedRuntimeCommand::ContactPayment {
+            operation: Command::Discover { limit: 1 },
+        },
+    ] {
+        assert!(receive_only_command(&command, None));
+    }
+    for command in [
+        TypedRuntimeCommand::ContactPayment {
+            operation: Command::Continue {
+                command_id: "11".repeat(16),
+            },
+        },
+        TypedRuntimeCommand::ContactPayment {
+            operation: Command::Supply {
+                command_id: "11".repeat(16),
+                request: api::SupplyRequest::Burn {
+                    asset_hex: "11".repeat(32),
+                    amount: 1,
+                    fee: 1,
+                },
+            },
+        },
+        TypedRuntimeCommand::Swap {
+            operation: crate::swap_owner::Command::MonitorTick {
+                trade_id_hex: "11".repeat(32),
+            },
+        },
+        TypedRuntimeCommand::Resume,
+    ] {
+        assert!(!receive_only_command(&command, Some([0x11; 32])));
+        let refusal = receive_only_refusal();
+        assert!(refusal.status == ResponseStatus::Refused);
+        assert!(refusal.error_code == Some(ResponseCode::AuthorityGuarded));
+    }
+}
+
 impl Backend for PndrOwnerBackend {
     type ProofJob = OwnerProofJob;
     type NetworkJob = OwnerNetworkJob;
@@ -5923,6 +6044,23 @@ impl Backend for PndrOwnerBackend {
         &mut self,
         request: RuntimeRequest,
     ) -> std::result::Result<RuntimeResponse, ActorError> {
+        if self.config.receive_only {
+            if !receive_only_command(
+                &request.command,
+                self.config.receive_only_external_abort_trade,
+            ) || (matches!(
+                &request.command,
+                TypedRuntimeCommand::Sync
+                    | TypedRuntimeCommand::ContactPayment {
+                        operation: Command::Discover { .. }
+                    }
+            ) && !receive_discovery_has_headroom(
+                self.config.observation_deadline,
+                Instant::now(),
+            )) {
+                return Ok(receive_only_refusal());
+            }
+        }
         if self
             .config
             .swap_original_continuation
@@ -6090,6 +6228,31 @@ impl Backend for PndrOwnerBackend {
         &mut self,
         pool: Pool,
     ) -> std::result::Result<Option<WorkJob<Self::ProofJob, Self::NetworkJob>>, ActorError> {
+        if self.config.receive_only {
+            // Keep the normal receive worker and its guarded import/protection
+            // path. No outgoing, proof, seal, release, request or staking
+            // selection is reachable, even if retained outgoing DATA exists.
+            if pool != Pool::Network
+                || self.policy.paused
+                || self.inflight.is_some()
+                || !self.discover_requested
+                || self.payment_discover_deferred
+                || !receive_discovery_has_headroom(self.config.observation_deadline, Instant::now())
+            {
+                return Ok(None);
+            }
+            self.discover_requested = false;
+            let ticket = self
+                .ticket(self.policy_id, pool)
+                .map_err(|_| ActorError::Backend)?;
+            return Ok(Some(WorkJob::Network {
+                ticket,
+                job: OwnerNetworkJob::Discover {
+                    services: self.services.clone(),
+                    deadline: self.config.observation_deadline,
+                },
+            }));
+        }
         // Expiry clears queued witnesses even while ordinary proof work is paused.
         self.control_jobs.expire();
         self.snapshot_jobs.expire();

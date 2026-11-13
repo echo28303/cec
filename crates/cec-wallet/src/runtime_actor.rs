@@ -143,6 +143,10 @@ pub(crate) trait Backend: Send + 'static {
     fn proof_delivery_observer(_job: &Self::ProofJob) -> Option<Arc<AtomicBool>> {
         None
     }
+    #[cfg(test)]
+    fn network_delivery_observer(_job: &Self::NetworkJob) -> Option<Arc<AtomicBool>> {
+        None
+    }
     type ProofJob: Send + 'static;
     type NetworkJob: Send + 'static;
     type ProofResult: Send + 'static;
@@ -393,6 +397,8 @@ impl<B: Backend> Workers<B> {
                             break;
                         }
                         let guard = enter(&stats);
+                        #[cfg(test)]
+                        let delivered = B::network_delivery_observer(&job.payload);
                         let result = catch_unwind(AssertUnwindSafe(|| B::network(job.payload)))
                             .unwrap_or(Err(WorkerError::Panicked));
                         drop(guard);
@@ -428,6 +434,10 @@ impl<B: Backend> Workers<B> {
                             atomic_increment(&delivery);
                             stop.store(true, Ordering::Release);
                             break;
+                        }
+                        #[cfg(test)]
+                        if let Some(delivered) = delivered {
+                            delivered.store(true, Ordering::Release);
                         }
                     }
                 })
@@ -1452,6 +1462,9 @@ mod shutdown_race_tests {
         fn proof_delivery_observer(job: &Self::ProofJob) -> Option<Arc<AtomicBool>> {
             Some(job.delivered.clone())
         }
+        fn network_delivery_observer(job: &Self::NetworkJob) -> Option<Arc<AtomicBool>> {
+            Some(job.delivered.clone())
+        }
         fn execute(&mut self, _: RuntimeRequest) -> Result<RuntimeResponse, ActorError> {
             Ok(RuntimeResponse::new(ResponseStatus::Observed))
         }
@@ -1727,9 +1740,14 @@ mod shutdown_race_tests {
             fs::read(root.join("nonfinancial-fixture")).unwrap(),
             b"S08_STOP_DISPOSABLE"
         );
-        let socket = root.join("owner-1.sock");
+        let context = runtime_ipc::OwnerStopContext::from_env()
+            .unwrap()
+            .expect("guest session");
+        assert_eq!(context.phase, "snapshot");
+        assert_eq!(context.owner, 0);
+        let socket = root.join("owner-0.sock");
         if std::env::var("CEC_SWAPS_S08_PHASE").unwrap() == "owner-stop" {
-            let reply = runtime_ipc::call(&socket, TypedRuntimeCommand::Stop).unwrap();
+            let reply = context.stop(&root).unwrap();
             assert!(reply.status == ResponseStatus::Stopped);
         } else {
             let record = root.join("synthetic.state");
@@ -1747,7 +1765,7 @@ mod shutdown_race_tests {
             });
             let model = Model {
                 record: record.clone(),
-                pool: Some(Pool::Proof),
+                pool: Some(Pool::Network),
                 selected: false,
                 cancelled: 0,
                 cancel_failure: 0,
@@ -1757,15 +1775,17 @@ mod shutdown_race_tests {
             let actor = RuntimeActor::start_inner(&socket, model, |_| Ok(()), Some(probe)).unwrap();
             entered_rx.recv_timeout(SHUTDOWN_TEST_WAIT).unwrap();
             jobs.wait_entered();
-            jobs.release();
-            // The actor is held before its next emergency-lane poll. Complete
-            // the synthetic result before Stop, then release that rendezvous
-            // only after the unchanged IPC server has admitted the real Stop.
-            let until = Instant::now() + SHUTDOWN_TEST_WAIT;
-            while !jobs.delivered.load(Ordering::Acquire) {
-                assert!(Instant::now() < until);
-                thread::yield_now();
-            }
+            context.bind(&root).unwrap();
+            // Owner/session confusion cannot select another serving actor.
+            let mut wrong = context.clone();
+            wrong.owner = 1;
+            assert!(wrong.stop(&root).is_err());
+            wrong = context.clone();
+            wrong.session = "00".repeat(16);
+            assert!(wrong.stop(&root).is_err());
+            // Intake is genuinely in progress at cutoff: the nonfinancial
+            // receive worker cannot finish until the real Stop is admitted.
+            assert!(!jobs.delivered.load(Ordering::Acquire));
             let mut ready = OpenOptions::new()
                 .write(true)
                 .create_new(true)
@@ -1782,10 +1802,18 @@ mod shutdown_race_tests {
                 .unwrap();
             assert!(*admitted == 1 && !timeout.timed_out());
             drop(admitted);
+            jobs.release();
+            let until = Instant::now() + SHUTDOWN_TEST_WAIT;
+            while !jobs.delivered.load(Ordering::Acquire) {
+                assert!(Instant::now() < until);
+                thread::yield_now();
+            }
             release.send(()).unwrap();
             let report = actor.join().unwrap();
             let value = serde_json::json!({"schema":"cec-s08-nonfinancial-stop-rehearsal-v1",
-                "healthy":report.result.is_ok(),"proof_jobs_started":report.stats.proof_jobs_started,
+                "healthy":report.result.is_ok(),"owner":context.owner,"active_intake_at_cutoff":true,
+                "wrong_owner_refused":true,"stale_session_refused":true,
+                "proof_jobs_started":report.stats.proof_jobs_started,
                 "network_jobs_started":report.stats.network_jobs_started,"unfinished_workers":report.stats.unfinished_workers,
                 "worker_failures":report.stats.worker_failures,"emergency_commands":report.stats.emergency_commands,
                 "deferred_results_retained":report.stats.deferred_results_retained});

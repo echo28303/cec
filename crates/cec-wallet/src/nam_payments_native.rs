@@ -3640,7 +3640,7 @@ fn swaps_s08_operational_selection(
         "S08_EXTENSION_FINITE_SELECTION",
     )?;
     need(
-        (5..=14).contains(&paths.ordinal),
+        (5..=15).contains(&paths.ordinal),
         "S08_EXTENSION_FINITE_SLOT",
     )?;
     need(
@@ -3751,7 +3751,7 @@ fn sdk_worker_role(
 ) -> Check<PinnedFile> {
     if name == "helper"
         && cec_core::pndr_swaps_s08_binding::is_fixture_root(root)
-        && operational.is_some_and(|paths| matches!(paths.ordinal, 10 | 11 | 12 | 13 | 14))
+        && operational.is_some_and(|paths| matches!(paths.ordinal, 10 | 11 | 12 | 13 | 14 | 15))
     {
         original_swaps_s08_history_helper(native, manifest, original_roles)
     } else {
@@ -3895,7 +3895,7 @@ fn check_swaps_s08_operational_retained_roles(
         serde_json::from_slice(tail_observer_lock),
         "S08_TAIL_OBSERVER_LOCK",
     )?;
-    let tail_helper = ((10..=14).any(|ordinal| {
+    let tail_helper = ((10..=15).any(|ordinal| {
         cec_core::pndr_swaps_s08_extension::OperationalExecutionPaths::for_ordinal(ordinal)
             .is_ok_and(|paths| {
                 selected["roles"]["path"].as_str() == root.join(paths.roles).to_str()
@@ -4782,7 +4782,7 @@ fn select_swaps_s08_operational_workers(root: &Path, roles: &mut Value) -> Check
             "S08_TAIL_OBSERVER_SLOT",
         )?
         .ordinal,
-        10 | 11 | 12 | 13 | 14
+        10 | 11 | 12 | 13 | 14 | 15
     ) {
         need(extension.is_tail_successor(), "S08_TAIL_OBSERVER_PERMIT")?;
         let build: PinnedFile = ck(
@@ -5693,7 +5693,7 @@ impl Run {
         if run.swaps_s08_journey()
             && operational
                 .as_ref()
-                .is_some_and(|paths| matches!(paths.ordinal, 10 | 11 | 12 | 13 | 14))
+                .is_some_and(|paths| matches!(paths.ordinal, 10 | 11 | 12 | 13 | 14 | 15))
             && std::env::var("CEC_SWAPS_S08_PHASE").as_deref() == Ok("validate-profile")
             && run.root.join("original-owner-offline.json").exists()
         {
@@ -6889,7 +6889,13 @@ impl Run {
         // is captured, so EOF cannot make the supervisor kill those diagnostics.
         // This clone neither invokes the hook nor permits another handoff.
         let _ready_diagnostic_lifetime = native_ready.clone();
-        let config = self.config(n, target, change)?;
+        if self.swaps_s08_journey() {
+            swaps_s08::validate_actor_stop_context(n)?;
+        }
+        let mut config = self.config(n, target, change)?;
+        if self.swaps_s08_journey() {
+            self.s08_receive_only_actor_config(n, &mut config)?;
+        }
         save(&self.root.join(format!("{label}-config.json")), &config)?;
         let config = ck(
             serde_json::from_value::<OwnerRuntimeConfig>(config),
@@ -6955,6 +6961,9 @@ impl Run {
             );
         }
         let actor = actor?;
+        if self.swaps_s08_journey() {
+            swaps_s08::bind_actor_stop_context(&self.root, n)?;
+        }
         let clients = if self.restored_layout(n) {
             self.owner(n).join("owner/client")
         } else {
@@ -13267,3 +13276,6 @@ fn swaps_s08_postproof_worker_override_preserves_all_other_roles() {
     selected["roles"]["wallet_test"] = prior["wallet_test"].clone();
     assert!(swaps_s08_postproof_worker_roles(&prior, &selected).is_err());
 }
+
+// Guarded NS4 DATA inspection is separate from live Run construction.
+include!("swaps_s08_ns4_data.rs");

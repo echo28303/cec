@@ -10,6 +10,82 @@ mod c2r;
 #[path = "swaps_s08_operational_native.rs"]
 mod operational;
 
+// The guest mints this context after validating the execution request. No
+// incoming Stop frame supplies an owner, endpoint, pathname or new authority.
+pub(super) fn validate_actor_stop_context(owner: usize) -> Check {
+    if let Some(context) = ck(crate::runtime_ipc::OwnerStopContext::from_env(), "S08_OWNER_STOP_CONTEXT")? {
+        need(context.owner == owner
+            && std::env::var("CEC_SWAPS_S08_PHASE").as_deref() == Ok(context.phase.as_str()),
+            "S08_OWNER_STOP_ACTIVE_OWNER_PHASE")?;
+        if context.phase == "snapshot" && owner != 1 {
+            let expected = if owner == 0 { "native-onward-received" } else { "final-carol" };
+            need(std::env::var("CEC_SWAPS_S08_LABEL").as_deref() == Ok(expected),
+                "S08_OWNER_STOP_SELECTED_SNAPSHOT")?;
+        }
+    }
+    Ok(())
+}
+pub(super) fn bind_actor_stop_context(root: &Path, owner: usize) -> Check {
+    validate_actor_stop_context(owner)?;
+    if let Some(context) = ck(crate::runtime_ipc::OwnerStopContext::from_env(), "S08_OWNER_STOP_CONTEXT")? {
+        ck(context.bind(root), "S08_OWNER_STOP_BIND_SESSION_ENDPOINT")?;
+    }
+    Ok(())
+}
+
+impl Run {
+    pub(super) fn s08_receive_only_actor_config(&self, owner: usize, config: &mut Value) -> Check {
+        let phase = std::env::var("CEC_SWAPS_S08_PHASE").map_err(|_| "S08_PHASE")?;
+        if phase == "snapshot" {
+            config["receive_only"] = json!(true);
+        }
+        if std::env::var_os("CEC_SWAPS_S08_OPERATIONAL_EXTENSION_SELECTION").is_none() {
+            return Ok(());
+        }
+        let selected = ck(cec_core::pndr_swaps_s08_extension::OperationalExecutionPaths::selected(),
+            "S08_RECEIVE_ONLY_SELECTED_PATHS")?;
+        if selected.ordinal != 15 { return Ok(()); }
+        // All NS4 actors are receiving-only, including the optional missing
+        // Bob accounting observation. The original Claim is a DATA binding.
+        config["receive_only"] = json!(true);
+        if phase == "command" {
+            let path = PathBuf::from(std::env::var_os("CEC_SWAPS_S08_REQUEST").ok_or("S08_NS4_READ_ONLY_REQUEST")?);
+            need(owner == 1 && path == self.root.join("requests/final-external-bob.json"),
+                "S08_NS4_FIXED_ABORT_REQUEST")?;
+            let request: Value = ck(serde_json::from_slice(&read(&path, 65536)?), "S08_NS4_ABORT_REQUEST")?;
+            let trade = self.genesis.operational_extension().ok_or("S08_NS4_ORIGINAL_CONTEXT")?.original_claim().trade;
+            need(ns4_read_only_abort_request(&request, trade), "S08_NS4_EXACT_ABORT_OBSERVATION")?;
+            config["receive_only_external_abort_trade_hex"] = json!(hex::encode(trade));
+        } else {
+            let label = std::env::var("CEC_SWAPS_S08_LABEL").map_err(|_| "S08_NS4_SNAPSHOT_LABEL")?;
+            need(phase == "snapshot" && matches!((owner, label.as_str()),
+                (0, "native-onward-received") | (2, "final-carol")), "S08_NS4_RECEIVING_ACTOR_ONLY")?;
+        }
+        Ok(())
+    }
+}
+fn ns4_read_only_abort_request(request: &Value, trade: Id) -> bool {
+    request["schema"] == "cec-swaps-s08-command-v1"
+        && request["owner"] == 1 && request["label"] == "final-external-bob"
+        && request["original_label"].is_null()
+        && request["drop_native_ack"] == false
+        && request["operation"] == json!({"op":"external", "trade_id_hex":hex::encode(trade),
+            "operation":{"operation":"abort"}})
+}
+#[test]
+fn ns4_abort_observation_cannot_select_another_trade_or_effect() {
+    let mut request = json!({"schema":"cec-swaps-s08-command-v1","owner":1,"label":"final-external-bob",
+        "original_label":null,"drop_native_ack":false,
+        "operation":{"op":"external","trade_id_hex":"11".repeat(32),"operation":{"operation":"abort"}}});
+    assert!(ns4_read_only_abort_request(&request, [0x11;32]));
+    assert!(!ns4_read_only_abort_request(&request, [0x22;32]));
+    request["operation"]["operation"]["operation"] = json!("observe");
+    assert!(!ns4_read_only_abort_request(&request, [0x11;32]));
+    request["operation"]["operation"]["operation"] = json!("abort");
+    request["owner"] = json!(0);
+    assert!(!ns4_read_only_abort_request(&request, [0x11;32]));
+}
+
 fn identity(root: &Path) -> Check {
     let input = root.join("identity-input.json");
     save(
@@ -1143,10 +1219,9 @@ fn native_swaps_s08_phase() {
             // pinned socket/path and SO_PEERCRED checks; no wallet is opened
             // and expired financial authority is neither refreshed nor used.
             let reply = ck(
-                crate::runtime_ipc::call(
-                    &root.join("owner-1.sock"),
-                    crate::runtime_ipc::TypedRuntimeCommand::Stop,
-                ),
+                ck(crate::runtime_ipc::OwnerStopContext::from_env(), "S08_OWNER_STOP_CONTEXT")?
+                    .ok_or("S08_OWNER_STOP_SESSION_REQUIRED")?
+                    .stop(&root),
                 "S08_OWNER_STOP_IPC",
             )?;
             return need(

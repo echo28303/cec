@@ -1412,7 +1412,7 @@ class Run:
                 and self._s04_application_selection is None and self._nam_supply_controller is None,
                 "S08_EXTENSION_SELECTION_SCOPE")
         path = Path(path)
-        revision = re.fullmatch(r"s08-operational-extension-selection-r(8|9|1[0-7])(-store-corrected|-ready)?\.json", path.name)
+        revision = re.fullmatch(r"s08-operational-extension-selection-r(8|9|1[0-8])(-store-corrected|-ready)?\.json", path.name)
         require(path.parent == root and revision is not None
                 and ((revision[1] != "17" and revision[2] is None)
                      or (revision[1] == "15" and revision[2] == "-store-corrected")
@@ -1457,7 +1457,7 @@ class Run:
                 "S08_EXTENSION_ROLE_BINDINGS")
         host = s08_operational_host_execution(roles, value, digest(ROOT / "scripts/cec-lab"))
         effective = {"node": value["node"], "generator": value["generator"], "driver": host["driver"]}
-        if int(revision[1]) in (14, 15, 16, 17):
+        if int(revision[1]) in (14, 15, 16, 17, 18):
             pin({"path": str(root / "s08-original-transfer-owner-amendment-r14.json"),
                  "sha256_hex": "4c78f2ae6261755bf5618cf68955eeeebc6d25646bdb218de227d863169c813b"}, 131072)
         if int(revision[1]) == 15:
@@ -1561,6 +1561,90 @@ class Run:
                     and adoption.get("scope") == "READER_IMPLEMENTATION_ONLY_FOR_APPROVED_EXTENSION"
                     and adoption.get("authority_basis") == "EXISTING_STANDING_COMPLETION_GRANT_AND_APPROVED_OPERATIONAL_EXTENSION",
                     "S08_NS3_CHECKED_READER_ADOPTION")
+        if int(revision[1]) == 18:
+            # This closed receive-only successor retains the consumed NS3
+            # financial master as DATA; it grants no payment or proof quota.
+            authority_pin = {"path": str(root / "s08-intake-only-time-artifact-successor-r18.json"),
+                             "sha256_hex": "a00479e6650e5c00b1f06f8f6d1be572311f02ff474bbd83e4d5f9057662f5ed"}
+            authority = read_json(pin(authority_pin, 131072), 131072)
+            require(authority.get("schema") == "cec-swaps-s08-intake-only-time-artifact-successor-v1"
+                    and authority.get("root") == str(root) and authority.get("task") == "S08-NS4"
+                    and authority.get("authorized_run_ordinal") == 15 and authority.get("maximum_runs") == 1
+                    and tuple(authority.get(key) for key in ("new_financial_permissions",
+                        "new_reconstruction_attempts", "new_monetary_proof_jobs")) == (0, 0, 0)
+                    and authority.get("financial_master_sha256") == "4c78f2ae6261755bf5618cf68955eeeebc6d25646bdb218de227d863169c813b"
+                    and authority.get("goal_sha256") == "71b5592594e1ac2f261c75bb024cfcb3a03396500f1afeb5fc17ed2edf17076d"
+                    and authority.get("confirmed_transfer_sha256") == "b8da696da80e8bf3b296b55dd1f0a66c6093483b29437b5378de3c68e8217592"
+                    and authority.get("original_owner_command") == "a6a0443b3d4a5619071227d2dd45687e"
+                    and authority.get("original_native_command") == "ec00acd69fd5df4ecb2a19f691da54f41fb418eb946357f68e43323c2fae39ab"
+                    and authority.get("original_preparation_sha256") == "f595332ee3f8dc5ff218dd20ec46f14e345128bdc0c6317b53bfd64953f7b811"
+                    and authority.get("predecessor_clock_sha256") == "a67c8d01fb6385a2e758d8cb26b502859b76dfe69c8167a7715e31cb3ac37a37"
+                    and authority.get("checkpoint") == {"checkpoint_height": 5599,
+                        "checkpoint_block_hash_hex": "0d9d52f5f61a37dddb97a4a2addec38b81e5d7682cb51763dfafed59acd420a9",
+                        "checkpoint_state_hash_hex": "9c2ec4850f4bc004e04ce61f5735e60c22306cbc056354c8e3c91c7fcf0635b2"}
+                    and tuple(authority.get(key) for key in ("budget_seconds", "action_seconds", "cleanup_reserve_seconds")) == (7200, 6600, 600)
+                    and tuple(authority.get(key) for key in ("maximum_handovers", "maximum_native_height", "maximum_monitor_height")) == (14, 6144, 6143)
+                    and authority.get("no_automatic_renewal") is True
+                    and authority.get("prospective_only") is True
+                    and authority.get("preserve_prior_clocks_and_consumed_records") is True,
+                    "S08_NS4_EXACT_INTAKE_ONLY_SUCCESSOR")
+            fixed = {
+                "failed_clock": ("s08-operational-extension-started-r17.json", "a67c8d01fb6385a2e758d8cb26b502859b76dfe69c8167a7715e31cb3ac37a37"),
+                "failed_selection": ("s08-operational-extension-selection-r17-ready.json", "e9bb66de54a95f435a12efd05287ec920e8fb2e531fd11295d4d32b976f357fc"),
+                "failed_cleanup": ("cleanup-1794523695853024568.json", "c6ad4e9eb23e1bb273b0e1944fcce0c7cf893ee2721d21dad1160ab3e2f10e7c"),
+                "original_amendment": ("s08-original-transfer-owner-amendment-r14.json", "4c78f2ae6261755bf5618cf68955eeeebc6d25646bdb218de227d863169c813b"),
+                "original_preparation": ("s08-original-transfer-preparation-r14.json", "ba6d6a1806be71e18db1bf25590cf7bf296ce3ac96432d0415480aebac7eb336"),
+            }
+            for name, (leaf, identity) in fixed.items():
+                require(authority.get(name) == {"path": str(root / leaf), "sha256_hex": identity},
+                        "S08_NS4_FIXED_HISTORY")
+                pin(authority[name], 1048576)
+            for name in ("failed_performance", "prior_closeout", "original_request", "original_result",
+                         "original_inputs", "original_outcome_evidence"):
+                pin(authority[name], 1048576)
+            for name in ("bob_snapshot", "bob_audit", "signed_replay"):
+                pin(authority["shared_cut"][name], 1048576)
+            previous = read_json(root / fixed["failed_clock"][0], 16384)
+            cleanup = read_json(root / fixed["failed_cleanup"][0], 1048576)
+            require(previous.get("run_ordinal") == 14
+                    and previous.get("selection_sha256") == fixed["failed_selection"][1]
+                    and previous.get("master_authorization_sha256") == authority["financial_master_sha256"]
+                    and cleanup.get("native_stop_complete") is True and cleanup.get("cleanup_overrun_seconds") == 0,
+                    "S08_NS4_ACTUAL_INSTALLED_PREDECESSOR")
+            forecast = authority.get("remaining_intake_forecast", {})
+            stages = ("startup_seconds", "alice_intake_reopen_seconds", "carol_observation_seconds",
+                      "accounting_seconds", "corpus_export_seconds", "shutdown_seconds")
+            require(type(forecast) is dict and set(forecast) == set(stages) | {"total_seconds", "basis"}
+                    and all(type(forecast[key]) is int and forecast[key] > 0 for key in stages)
+                    and type(forecast["total_seconds"]) is int
+                    and sum(forecast[key] for key in stages) == forecast["total_seconds"] <= 6600
+                    and type(forecast["basis"]) is str and forecast["basis"].strip(),
+                    "S08_NS4_REMAINING_INTAKE_FORECAST")
+            metadata = roles.get("_build_metadata", {})
+            require(metadata.get("original_transfer_successor") == authority_pin,
+                    "S08_NS4_SELECTED_AUTHORITY_METADATA")
+            adopted_path = pin(metadata.get("reader_adoption"), 16384)
+            stopped_path = root / "s08-operational-extension-stopped-state-r18.json"
+            require(adopted_path == root / "s08-operational-extension-reader-adoption-r18.json"
+                    and digest(stopped_path) == value["stopped_reconciliation_sha256"]
+                    and read_json(stopped_path, 1048576).get("installed_clock_sha256") == authority["predecessor_clock_sha256"],
+                    "S08_NS4_SELECTED_DEPENDENT_PATHS")
+            adoption = read_json(adopted_path, 16384)
+            require(adoption.get("schema") == "cec-swaps-s08-operational-reader-adoption-v1"
+                    and adoption.get("root") == str(root)
+                    and adoption.get("owner_decision_sha256") == value["owner_decision_sha256"]
+                    and adoption.get("permit_sha256") == value["permit"]["sha256_hex"]
+                    and adoption.get("permit_digest_hex") == "42d630d11559f95864de8d391d0f1f8ac0199c0d442253853d5d87b3211b7a12"
+                    and adoption.get("enrolled_primary_sha256") == roles["verifier"]["sha256_hex"]
+                        == "6b2a74acd9f84ba782a5982d902701e5907b1ac1fcc52dfb75c0303f9d5f1287"
+                    and adoption.get("adopted_reader_sha256") == adoption.get("supplemental_sha256")
+                        == roles["supplemental_verifier"]["sha256_hex"]
+                    and adoption.get("source_head") == value["source_head"]
+                    and adoption.get("production_compiled_source_json_sha256")
+                        == s08_compiled_source_sha256(metadata["production_compiled_source"])
+                    and adoption.get("scope") == "READER_IMPLEMENTATION_ONLY_FOR_APPROVED_EXTENSION"
+                    and adoption.get("authority_basis") == "EXISTING_STANDING_COMPLETION_GRANT_AND_APPROVED_OPERATIONAL_EXTENSION",
+                    "S08_NS4_CHECKED_READER_ADOPTION")
         if revision[2] == "-store-corrected":
             correction_path = pin({"path": str(root / "s08-r15-store-artifact-correction-authority.json"),
                 "sha256_hex": "02bb43a4ccbca3bb7987eefb7c7b742ec7b1d9c85c509a89644dde6c8f10a375"}, 131072)
@@ -1573,7 +1657,7 @@ class Run:
                     "S08_STORE_CORRECTED_ARTIFACT_SELECTION")
             for name in ("prospective_authority", "original_clock", "original_selection", "failed_cleanup", "original_amendment", "original_preparation"):
                 pin(correction[name], 1048576)
-        if int(revision[1]) in (13, 14, 15, 16, 17):
+        if int(revision[1]) in (13, 14, 15, 16, 17, 18):
             build = roles.get("_build_metadata", {}).get("native_observer_build")
             build_path = pin(build, 262144)
             require(build_path == root / "s08-native-observer-tail-build.json"

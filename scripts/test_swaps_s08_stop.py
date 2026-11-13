@@ -6,7 +6,6 @@ import json
 import os
 from pathlib import Path
 import shutil
-import signal
 import socket
 import subprocess
 import sys
@@ -41,20 +40,21 @@ class StopTests(unittest.TestCase):
         s = controller()
         with mock.patch.object(s.subprocess, 'run', return_value=mock.Mock(
                 returncode=0, stdout=b'SWAPS_S08_PHASE_PASS')) as run:
-            s.stop_serving_owner(dict(path='/selected/executor'))
+            s.stop_serving_owner(dict(path='/selected/executor'), dict(CEC_SWAPS_S08_ACTOR_SESSION='ab'*16, CEC_SWAPS_S08_ACTOR_PHASE='snapshot', CEC_SWAPS_S08_ACTOR_OWNER='0'))
         argv = run.call_args.args[0]
         self.assertEqual(argv[0], '/selected/executor')
         self.assertEqual(run.call_args.kwargs['env']['CEC_SWAPS_S08_PHASE'], 'owner-stop')
         self.assertEqual(set(run.call_args.kwargs['env']),
-                         {'PATH', 'RAYON_NUM_THREADS', 'RUST_TEST_THREADS', 'CEC_SWAPS_S08_ROOT', 'CEC_SWAPS_S08_PHASE'})
-        self.assertEqual(run.call_args.kwargs['timeout'], 3)
+                         {'PATH', 'RAYON_NUM_THREADS', 'RUST_TEST_THREADS', 'CEC_SWAPS_S08_ROOT', 'CEC_SWAPS_S08_PHASE', *s.OWNER_ACTOR_FIELDS})
+        self.assertEqual(run.call_args.kwargs['timeout'], 14)
 
     def test_stop_refusal_and_unknown_do_not_claim_terminal_success(self):
         s = controller()
-        for result in (mock.Mock(returncode=1, stdout=b''), mock.Mock(returncode=0, stdout=b'UNKNOWN')):
+        temporary=tempfile.TemporaryDirectory();self.addCleanup(temporary.cleanup);s.ROOT=Path(temporary.name)
+        for result in (mock.Mock(returncode=1, stdout=b'',stderr=b'refused'), mock.Mock(returncode=0, stdout=b'UNKNOWN',stderr=b'unknown')):
             with self.subTest(result=result.returncode), mock.patch.object(s.subprocess, 'run', return_value=result):
                 with self.assertRaisesRegex(RuntimeError, 'STOP_REFUSED_OR_UNKNOWN'):
-                    s.stop_serving_owner(dict(path='/selected/executor'))
+                    s.stop_serving_owner(dict(path='/selected/executor'), dict(CEC_SWAPS_S08_ACTOR_SESSION=os.urandom(16).hex(), CEC_SWAPS_S08_ACTOR_PHASE='snapshot', CEC_SWAPS_S08_ACTOR_OWNER='0'))
 
     def test_near_expired_action_still_allows_one_finite_terminal_cleanup(self):
         s = controller()
@@ -68,7 +68,7 @@ class StopTests(unittest.TestCase):
                                   'while not p.exists():time.sleep(.005)\nprint("terminal report")\n')
             executable.chmod(0o700)
             client, guest = socket.socketpair()
-            def stop(_wallet):
+            def stop(_wallet, _context, **_options):
                 # Current action time expires during necessary Stop handling.
                 time.sleep(.15)
                 finished.write_bytes(b'nonfinancial terminal')
@@ -77,7 +77,7 @@ class StopTests(unittest.TestCase):
             try:
                 with mock.patch.object(s, 'stop_serving_owner', side_effect=stop) as stopping:
                     result = s.execute_bounded_wallet(dict(path=str(executable)),
-                        dict(CEC_SWAPS_S08_PHASE='snapshot'), [], .05, guest)
+                        dict(CEC_SWAPS_S08_PHASE='snapshot', CEC_SWAPS_S08_OWNER='0', CEC_SWAPS_S08_LABEL='native-onward-received'), [], .05, guest)
                 self.assertEqual(result['code'], 0)
                 self.assertIn(b'terminal report', base64.b64decode(result['stdout']))
                 stopping.assert_called_once()
@@ -100,7 +100,7 @@ class StopTests(unittest.TestCase):
             try:
                 with mock.patch.object(s, 'stop_serving_owner') as stopping, mock.patch.object(s, 'OWNER_STOP_GRACE_SECONDS', .1):
                     with self.assertRaisesRegex(RuntimeError, 'OWNER_STOP_TERMINAL_TIMEOUT'):
-                        s.execute_bounded_wallet(dict(path=str(executable)), dict(CEC_SWAPS_S08_PHASE='snapshot'), [], .05, guest)
+                        s.execute_bounded_wallet(dict(path=str(executable)), dict(CEC_SWAPS_S08_PHASE='snapshot', CEC_SWAPS_S08_OWNER='0', CEC_SWAPS_S08_LABEL='native-onward-received'), [], .05, guest)
             finally:client.close();guest.close()
             self.assertLess(time.monotonic()-started, 2)
             stopping.assert_called_once()
@@ -149,14 +149,14 @@ class StopTests(unittest.TestCase):
             child.write_text('#!'+sys.executable+'\nprint("actual terminal report")\n')
             child.chmod(0o700)
             client, guest = socket.socketpair()
-            def raced_stop(_wallet):
+            def raced_stop(_wallet, _context, **_options):
                 time.sleep(.1)
                 raise RuntimeError('S08_OWNER_STOP_REFUSED_OR_UNKNOWN')
             try:
                 s.send_message(client, s.OWNER_STOP_REQUEST)
                 with mock.patch.object(s, 'stop_serving_owner', side_effect=raced_stop):
                     result = s.execute_bounded_wallet(dict(path=str(child)),
-                        dict(CEC_SWAPS_S08_PHASE='snapshot'), [], 2, guest)
+                        dict(CEC_SWAPS_S08_PHASE='snapshot', CEC_SWAPS_S08_OWNER='0', CEC_SWAPS_S08_LABEL='native-onward-received'), [], 2, guest)
                 self.assertEqual(result['code'], 0)
                 self.assertIn(b'actual terminal report', base64.b64decode(result['stdout']))
             finally:client.close();guest.close()
@@ -175,7 +175,7 @@ class StopTests(unittest.TestCase):
             root.mkdir(parents=True, mode=0o700)
             root.chmod(0o700)
             (root/'nonfinancial-fixture').write_bytes(b'S08_STOP_DISPOSABLE')
-            self.assertGreater(len(os.fsencode(root/'owner-1.sock.control')), 108)
+            self.assertGreater(len(os.fsencode(root/'owner-0.sock.control')), 108)
             s.ROOT = root
             s.SELECTOR = fixture
             deadline = time.monotonic_ns()+30*10**9
@@ -184,8 +184,8 @@ class StopTests(unittest.TestCase):
             selection = dict(wallet=dict(path=executable, sha256_hex=s.sha(Path(executable))),
                              deadline_monotonic_ns=deadline, parent_sha256=s.sha(parent_record))
             request = dict(env=dict(CEC_SWAPS_S08_ROOT=str(root), CEC_SWAPS_S08_PHASE='snapshot',
-                                    CEC_SWAPS_S08_OWNER='1', CEC_SWAPS_S08_LABEL='nonfinancial-stop',
-                                    CEC_NAM_PHASE_DEADLINE_NS=str(deadline)), timeout=20)
+                                    CEC_SWAPS_S08_OWNER='0', CEC_SWAPS_S08_LABEL='native-onward-received',
+                                    CEC_NAM_PHASE_DEADLINE_NS=str(time.monotonic_ns()+2*10**9)), timeout=2)
             parent, child = socket.socketpair()
             server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
             for channel in (parent, child, server):
@@ -264,7 +264,7 @@ s.ROOT=Path(os.environ['CEC_SWAPS_S08_ROOT']);s.supervised_exec()
                 with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as wrong:
                     wrong.settimeout(2)
                     with s.contextlib.chdir(root):
-                        wrong.connect('owner-1.sock.control')
+                        wrong.connect('owner-0.sock.control')
                     # Authentication refuses before accepting any command
                     # bytes; avoid an unread-input reset hiding that refusal.
                     wrong.shutdown(socket.SHUT_WR)
@@ -278,19 +278,25 @@ s.ROOT=Path(os.environ['CEC_SWAPS_S08_ROOT']);s.supervised_exec()
                     refusal = json.loads(payload)
                 self.assertEqual(refusal['error_code'], 'UNAUTHORIZED_PEER')
                 self.assertFalse((root/'actor-report.json').exists())
-                # Exercise the actual controller-side _core-exec SIGTERM
-                # handler rather than constructing its cancellation ourselves.
-                frontend.send_signal(signal.SIGTERM)
+                # The broker/guest action deadline triggers Stop during active intake.
+                # The worker is blocked until that authenticated Stop is admitted.
                 frontend_stdout, frontend_stderr = frontend.communicate(timeout=20)
                 worker.join(5)
                 self.assertFalse(worker.is_alive())
-                self.assertEqual(errors, [])
+                if errors and guest.poll() is not None:
+                    guest_error=guest.stderr.read().decode()
+                else:guest_error=''
+                self.assertEqual(errors, [], guest_error+'\nfrontend:'+frontend_stderr.decode()+'\nStop:'+''.join(path.read_text() for path in root.glob('executor-stderr/owner-stop-*.stderr')))
                 self.assertEqual(frontend.returncode, 0, frontend_stderr.decode())
                 self.assertIn(b'SWAPS_S08_PHASE_PASS', frontend_stdout)
                 report = s.read(root/'actor-report.json')
                 self.assertTrue(report['healthy'])
-                self.assertEqual(report['proof_jobs_started'], 1)  # Synthetic u8 job, no cryptography or money.
-                self.assertEqual(report['network_jobs_started'], 0)
+                self.assertEqual(report['owner'], 0)
+                self.assertTrue(report['active_intake_at_cutoff'])
+                self.assertTrue(report['wrong_owner_refused'])
+                self.assertTrue(report['stale_session_refused'])
+                self.assertEqual(report['proof_jobs_started'], 0)
+                self.assertEqual(report['network_jobs_started'], 1)  # Synthetic u8 receive job.
                 self.assertEqual(report['worker_failures'], 0)
                 self.assertEqual(report['unfinished_workers'], 0)
                 self.assertEqual(report['emergency_commands'], 1)
@@ -301,7 +307,7 @@ s.ROOT=Path(os.environ['CEC_SWAPS_S08_ROOT']);s.supervised_exec()
                 self.assertEqual(guest.returncode, 0, stderr.decode())
                 self.assertEqual(s.sha(Path(executable)), selection['wallet']['sha256_hex'])
                 print(json.dumps(dict(scope='DISPOSABLE_NONFINANCIAL_PRIVATE_PID_STOP',
-                    logical_path_bytes=len(os.fsencode(root/'owner-1.sock.control')),
+                    logical_path_bytes=len(os.fsencode(root/'owner-0.sock.control')),
                     wrong_peer='UNAUTHORIZED_PEER', report_before_teardown=True,
                     executor=selection['wallet'], report=report)), flush=True)
             finally:
