@@ -36,11 +36,110 @@ use signed_fixture::{BlockRequest as SignedBlockRequest, Driver as SignedDriver}
 use std::{
     collections::BTreeMap,
     io::{Read, Write},
-    os::unix::fs::{DirBuilderExt, OpenOptionsExt},
+    os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, Instant},
 };
+
+/// Narrow fresh-component selection. A consumed selection is never a resume API.
+pub(super) fn select_b05_f1_root(purpose: &str) -> PathBuf {
+    let worktree = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .canonicalize()
+        .unwrap();
+    let selections = worktree.join(".local/dpos-b05-f1");
+    if !selections.exists() {
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&selections)
+            .unwrap();
+        std::fs::File::open(selections.parent().unwrap())
+            .unwrap()
+            .sync_all()
+            .unwrap();
+    }
+    check_b05_private_directory(&selections);
+    let root = match purpose {
+        "timing" => {
+            let parent = worktree.join(".local/dpos-b05/offline-timing");
+            check_b05_private_directory(&parent);
+            let mut nonce = [0; 16];
+            rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut nonce);
+            parent.join(format!("joined-{}", hex::encode(nonce)))
+        }
+        "timely-owner" => selections.join("offline-timely-owner"),
+        _ => panic!("unknown F1 component purpose"),
+    };
+    assert!(!root.exists());
+    let selection = serde_json::json!({"schema":"cec-b05-f1-component-selection-v1",
+        "purpose":purpose,"root":root,"independent_fresh_context":true,
+        "saved_seeds_are_not_restart_authority":true});
+    retain_b05_private(
+        &selections.join(format!("{purpose}-selection.json")),
+        &serde_json::to_vec_pretty(&selection).unwrap(),
+    );
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&root)
+        .unwrap();
+    std::fs::File::open(root.parent().unwrap())
+        .unwrap()
+        .sync_all()
+        .unwrap();
+    retain_b05_private(
+        &root.join("f1-selection.json"),
+        &serde_json::to_vec(&selection).unwrap(),
+    );
+    root
+}
+
+fn check_b05_private_directory(path: &Path) {
+    let metadata = std::fs::symlink_metadata(path).unwrap();
+    assert!(metadata.is_dir() && !metadata.file_type().is_symlink());
+    assert_eq!(metadata.permissions().mode() & 0o777, 0o700);
+    // Neither a private leaf nor any of its ancestors may redirect custody.
+    for ancestor in path.ancestors() {
+        assert!(
+            !std::fs::symlink_metadata(ancestor)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+    }
+}
+
+/// Existing create-new private-file pattern, including parent durability and
+/// byte readback. Never prints retained values or overwrites a prior intent.
+pub(super) fn retain_b05_private(path: &Path, bytes: &[u8]) {
+    let parent = path.parent().unwrap();
+    check_b05_private_directory(parent);
+    let mut file = std::fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .open(path)
+        .unwrap();
+    file.write_all(bytes).unwrap();
+    file.sync_all().unwrap();
+    std::fs::File::open(parent).unwrap().sync_all().unwrap();
+    assert_eq!(
+        std::fs::metadata(path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    // Boolean comparison keeps secret bytes out of panic diagnostics.
+    assert!(std::fs::read(path).unwrap() == bytes);
+}
+
+fn retain_b05_signing_key(root: &Path, name: &str, key: &SigningKey) {
+    let path = root.join(name);
+    retain_b05_private(&path, &key.to_bytes());
+    let saved: [u8; 32] = std::fs::read(path).unwrap().as_slice().try_into().unwrap();
+    assert_eq!(
+        SigningKey::from_bytes(&saved).verifying_key(),
+        key.verifying_key()
+    );
+}
 
 const PUBLIC_RAW_CAP: usize = 32 * 1024 * 1024;
 const PUBLIC_JSON_CAP: usize = 48 * 1024 * 1024;
@@ -854,6 +953,28 @@ impl Core {
         admin: AdminMode,
     ) -> Self {
         let authority_continuity = matches!(admin, AdminMode::AuthorityContinuity);
+        if authority_continuity {
+            check_b05_private_directory(root);
+            // The caller independently selected these financial owners. Save
+            // every allocation owner before genesis owner proofs or signatures.
+            for (name, secret) in [
+                ("delegation-owner", own),
+                ("operator-financial-owner", foreign),
+                ("liquid-owner", s07.unwrap()),
+                ("fixture-remainder-owner", field(44)),
+            ] {
+                retain_b05_private(&root.join(format!("{name}.field")), &secret.bytes());
+                let saved = FieldBytes::new(
+                    std::fs::read(root.join(format!("{name}.field")))
+                        .unwrap()
+                        .as_slice()
+                        .try_into()
+                        .unwrap(),
+                )
+                .unwrap();
+                assert!(owner(saved) == owner(secret));
+            }
+        }
         let retirement = matches!(admin, AdminMode::Retire);
         let combined = matches!(admin, AdminMode::RotationRemoval);
         let rotation = matches!(admin, AdminMode::Rotate | AdminMode::RotationRemoval);
@@ -900,6 +1021,9 @@ impl Core {
             rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut finalizer_seed);
         }
         let finalizer = SigningKey::from_bytes(&finalizer_seed);
+        if authority_continuity {
+            retain_b05_signing_key(root, "genesis-finalizer.key", &finalizer);
+        }
         let bootstrap = Bootstrap {
             network: [9; 32],
             native_precision: 0,
@@ -1041,6 +1165,29 @@ impl Core {
             })
             .collect::<Vec<_>>();
         order.sort_by_key(|(pool, _, _)| *pool);
+        if authority_continuity {
+            for (pool, admin, consensus) in &order {
+                retain_b05_signing_key(
+                    root,
+                    &format!("operator-admin-{}.key", hex::encode(pool)),
+                    admin,
+                );
+                retain_b05_signing_key(
+                    root,
+                    &format!(
+                        "native-consensus-{}.key",
+                        hex::encode(consensus.verifying_key().to_bytes())
+                    ),
+                    consensus,
+                );
+            }
+            // Provisioned financial identities already use their protected
+            // create/fsync path; read the pristine custody back before use.
+            for identity in &identities {
+                let saved = ProvisionedIdentity::open_unbound(identity.directory()).unwrap();
+                assert_eq!(saved.public_key(), identity.public_key());
+            }
+        }
         // Fixture roles use stable sorted slots, independently of commission.
         let own_pool = order[1].0;
         let foreign_pool = order[2].0;
@@ -1052,27 +1199,30 @@ impl Core {
         } else {
             vec![]
         };
-        let operator_admins = if retirement || rotation || emergency_removal {
+        let operator_admins = if retirement || rotation || emergency_removal || authority_continuity
+        {
             order
                 .iter()
                 .map(|(pool, admin, _)| {
                     let path = root.join(format!(
                         "{}-{}.key",
-                        if rotation || emergency_removal {
+                        if rotation || emergency_removal || authority_continuity {
                             "operator-admin"
                         } else {
                             "retirement-admin"
                         },
                         hex::encode(pool)
                     ));
-                    let mut file = std::fs::OpenOptions::new()
-                        .write(true)
-                        .create_new(true)
-                        .mode(0o600)
-                        .open(path)
-                        .unwrap();
-                    file.write_all(&admin.to_bytes()).unwrap();
-                    file.sync_all().unwrap();
+                    if !authority_continuity {
+                        let mut file = std::fs::OpenOptions::new()
+                            .write(true)
+                            .create_new(true)
+                            .mode(0o600)
+                            .open(path)
+                            .unwrap();
+                        file.write_all(&admin.to_bytes()).unwrap();
+                        file.sync_all().unwrap();
+                    }
                     (*pool, admin.clone())
                 })
                 .collect()
@@ -1226,6 +1376,41 @@ impl Core {
             )
             .unwrap();
         }
+        if authority_continuity {
+            for pool in g.partition().pools() {
+                let registration = &pool.registration;
+                for (filename, expected) in [
+                    (
+                        format!("operator-admin-{}.key", hex::encode(registration.pool)),
+                        registration.operator,
+                    ),
+                    (
+                        format!(
+                            "native-consensus-{}.key",
+                            hex::encode(registration.consensus)
+                        ),
+                        registration.consensus,
+                    ),
+                ] {
+                    let seed: [u8; 32] = std::fs::read(root.join(filename))
+                        .unwrap()
+                        .as_slice()
+                        .try_into()
+                        .unwrap();
+                    assert_eq!(
+                        SigningKey::from_bytes(&seed).verifying_key().to_bytes(),
+                        expected
+                    );
+                }
+            }
+            retain_b05_private(&root.join("custody-public-binding.json"), &serde_json::to_vec_pretty(
+                &serde_json::json!({"descriptor_sha256": hex::encode(trust.descriptor),
+                    "genesis_artifact":hex::encode(trust.genesis.artifact),
+                    "profile":hex::encode(cec_ledger::staking::authority_continuity_profile()),
+                    "financial_roster":public.iter().map(hex::encode).collect::<Vec<_>>(),
+                    "consensus_roster":g.partition().pools().iter().map(|p|hex::encode(p.registration.consensus)).collect::<Vec<_>>(),
+                    "seeds_are_not_private_signing_history":true})).unwrap());
+        }
         let crypto = NativeCrypto::new();
         let make_ledger = || {
             Ledger::initialize_nam(&crypto, artifacts.clone(), &descriptor, &bytes, &trust).unwrap()
@@ -1254,15 +1439,18 @@ impl Core {
                 "seed_hex": hex::encode(key.to_bytes()),
                 "power": powers.iter().find(|p| p.consensus == key.verifying_key().to_bytes()).unwrap().power,
             })).collect::<Vec<_>>();
-            let mut driver =
-                SignedDriver::with_timeout(&binary, &public_root, Duration::from_secs(1200));
+            let mut driver = if authority_continuity {
+                SignedDriver::with_retained_timeout(&binary, &public_root, Duration::from_secs(600))
+            } else {
+                SignedDriver::with_timeout(&binary, &public_root, Duration::from_secs(1200))
+            };
             let mut init_request = serde_json::json!({"op":"init", "chain_id":unbound.chain_id(), "app_state_hex":hex::encode(app.encode().unwrap()), "app_hash_hex":hex::encode(unbound.state_hash()), "validators":validators});
             if let Some(key) = &rotation_successor {
                 init_request["successor_seed_hex"] = serde_json::json!(hex::encode(key.to_bytes()));
             }
             // Keep fresh B05 test custody before handing it to the process.
             // This does not reconstruct the lost original timing attempt.
-            if rotation || emergency_removal || authority_continuity {
+            if rotation || emergency_removal {
                 for old in &native_signers {
                     let mut file = std::fs::OpenOptions::new()
                         .create_new(true)
@@ -1667,6 +1855,274 @@ impl Core {
             }),
         }
     }
+    /// Exact selected F1 timing H2 continuation. The worker first reconciles
+    /// all original duties; reopening the same guarded stores preserves their
+    /// private signing histories. No constructor or genesis signing runs here.
+    pub fn resume_b05_f1_timing_h2(root: &Path) -> Self {
+        Self::resume_b05_f1_timing(root, 2)
+    }
+    pub fn resume_b05_f1_timing_h6(root: &Path) -> Self {
+        Self::resume_b05_f1_timing(root, 6)
+    }
+    fn resume_b05_f1_timing(root: &Path, retained_height: u64) -> Self {
+        assert!(matches!(retained_height, 2 | 6));
+        use sha2::{Digest, Sha256};
+        check_b05_private_directory(root);
+        let selection: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(
+                Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("../../.local/dpos-b05-f1/timing-selection.json"),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(selection["purpose"], "timing");
+        assert_eq!(Path::new(selection["root"].as_str().unwrap()), root);
+        let pins: [[u8; 32]; 4] =
+            serde_json::from_slice(&std::fs::read(root.join("pins.json")).unwrap()).unwrap();
+        let trust = InitializationTrust {
+            genesis: genesis::Trust {
+                artifact: pins[0],
+                proof: pins[1],
+                policy: pins[2],
+            },
+            descriptor: pins[3],
+        };
+        let artifacts = Arc::new(Artifacts::derive().unwrap());
+        let crypto = NativeCrypto::new();
+        let unbound = Ledger::initialize_nam(
+            &crypto,
+            artifacts.clone(),
+            &std::fs::read(root.join("descriptor.json")).unwrap(),
+            &std::fs::read(root.join("genesis.bin")).unwrap(),
+            &trust,
+        )
+        .unwrap();
+        assert!(unbound.descriptor().dpos_authority_continuity());
+        let helper = PathBuf::from(std::env::var("CEC_S07_OBSERVER").unwrap());
+        let worker = PathBuf::from(std::env::var("CEC_S07_FIXTURE_BIN").unwrap());
+        let public_root = root.join("signed-public");
+        let engine_sha: [u8; 32] =
+            Sha256::digest(std::fs::read(public_root.join("engine-genesis.json")).unwrap()).into();
+        let genesis = ApplicationGenesis::load_authority_continuity_component(
+            &helper,
+            &public_root.join("engine-genesis.json"),
+            &public_root.join("blocks"),
+            engine_sha,
+            unbound.context().config,
+            artifacts.clone(),
+            &trust,
+        )
+        .unwrap();
+        let replay = VerifiedReplay::replay_until(
+            &genesis,
+            &helper,
+            &public_root.join("engine-genesis.json"),
+            &public_root.join("blocks"),
+            retained_height,
+            Instant::now() + Duration::from_secs(120),
+        )
+        .unwrap();
+        let ledger = replay.ledger().clone();
+        assert_eq!(ledger.height(), retained_height);
+        let tip: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(root.join(format!(
+                "driver-decisions/{:04}-response.json",
+                if retained_height == 2 { 2 } else { 8 }
+            )))
+            .unwrap(),
+        )
+        .unwrap();
+        let mut driver = if retained_height == 2 {
+            SignedDriver::with_retained_continuation(
+                &worker,
+                &public_root,
+                Duration::from_secs(600),
+            )
+        } else {
+            SignedDriver::with_retained_timing_h6(&worker, &public_root, Duration::from_secs(600))
+        };
+        let resume_operation = if retained_height == 2 {
+            "resume_b05_f1_h2"
+        } else {
+            "resume_b05_f1_timing_h6"
+        };
+        let resumed = driver.call(serde_json::json!({"op":resume_operation,"purpose":"timing",
+            "genesis_sha256":hex::encode(engine_sha),"tip_block_hash_hex":tip["block_hash_hex"]}));
+        assert_eq!(resumed["op"], resume_operation);
+        assert_eq!(resumed["height"], retained_height);
+        assert_eq!(resumed["new_signatures"], 0);
+        let engine = root.join("application-engine/config/genesis.json");
+        assert!(
+            std::fs::read(&engine).unwrap()
+                == std::fs::read(public_root.join("engine-genesis.json")).unwrap()
+        );
+        let rpc = signed_fixture::PublicRpc::new(public_root.join("blocks"));
+        let live_genesis = Arc::new(
+            ApplicationGenesis::load_authority_continuity(
+                &helper,
+                &engine,
+                &rpc.url(),
+                engine_sha,
+                unbound.context().config,
+                artifacts,
+                &trust,
+            )
+            .unwrap(),
+        );
+        assert!(live_genesis.ledger().evidence_rpc_matches(&rpc.url()));
+        let writers = (0..4)
+            .map(|i| {
+                DurableWriter::open_nam_with_limits(
+                    config(root, i),
+                    live_genesis.ledger().clone(),
+                    limits(),
+                )
+                .unwrap()
+            })
+            .collect::<Vec<_>>();
+        let mut rows = Vec::new();
+        for (index, writer) in writers.iter().enumerate() {
+            let snapshot = writer.snapshot().unwrap();
+            assert_eq!(snapshot.height(), retained_height);
+            assert_eq!(snapshot.state_hash(), ledger.state_hash());
+            assert!(!writer.status().unwrap().signing_halted);
+            assert!(
+                writer
+                    .checkpoint_record(retained_height + 1)
+                    .unwrap()
+                    .is_none()
+            );
+            for height in 1..=retained_height {
+                let record = writer.checkpoint_record(height).unwrap().unwrap();
+                assert!(record.committed);
+                assert_eq!(
+                    record,
+                    writers[0].checkpoint_record(height).unwrap().unwrap()
+                );
+            }
+            rows.push(serde_json::json!({"writer":index,"sequence":writer.status().unwrap().durable_sequence,
+                "reserve_count":writer.status().unwrap().reserve_count,"state_hash":hex::encode(snapshot.state_hash()),
+                "height":snapshot.height()}));
+        }
+        retain_b05_private(
+            &root.join(format!(
+                "continuation-h{retained_height}-writer-reconciliation.json"
+            )),
+            &serde_json::to_vec(&rows).unwrap(),
+        );
+        // Public pages are a derived evaluator cache, never private authority.
+        // Reconstruct them beside the preserved original pages from exact input.
+        let initial = genesis.ledger().clone();
+        let mut pages = PagedLedger::import_genesis(
+            &root.join(if retained_height == 2 {
+                "continued-public-pages"
+            } else {
+                "continued-public-pages-h6"
+            }),
+            &initial,
+        )
+        .unwrap();
+        let mut journal = Vec::new();
+        let mut state_hashes = BTreeMap::new();
+        for height in 1..=retained_height {
+            let record = writers[0].checkpoint_record(height).unwrap().unwrap();
+            let context = BlockContext {
+                height,
+                time: record.time,
+                engine_hash: Some(record.engine_block_hash),
+            };
+            let native = record.native_input.unwrap();
+            let prepared = pages
+                .prepare_with_native_context(&crypto, context, &record.entries, &native)
+                .unwrap();
+            assert_eq!(prepared.state_hash(), record.state_hash);
+            pages.activate(&prepared).unwrap();
+            state_hashes.insert(height, record.state_hash);
+            journal.push((context, record.entries, native));
+        }
+        assert_eq!(pages.state_hash(), ledger.state_hash());
+        let own_pool = initial
+            .descriptor()
+            .nam_genesis()
+            .partition()
+            .entitlements()
+            .iter()
+            .find(|e| e.role == gp::Role::Delegation)
+            .unwrap()
+            .pool;
+        let foreign_pool = initial
+            .descriptor()
+            .nam_genesis()
+            .partition()
+            .pools()
+            .iter()
+            .find(|p| p.registration.commission == 500_000)
+            .unwrap()
+            .registration
+            .pool;
+        let initial_backing = initial
+            .staking()
+            .unwrap()
+            .pool_ids()
+            .into_iter()
+            .map(|pool| {
+                (
+                    pool,
+                    initial
+                        .staking()
+                        .unwrap()
+                        .diagnostics_for(pool)
+                        .unwrap()
+                        .backing,
+                )
+            })
+            .collect();
+        if retained_height == 6 {
+            for writer in &writers {
+                let status = writer.financial_handover_status().unwrap();
+                assert!(status.sealed && !status.ready);
+                assert_eq!(status.financial.unwrap().effective_height, 1);
+                assert_eq!(status.effective.unwrap().effective_height, 7);
+            }
+        }
+        let financial_height = writers[0]
+            .financial_handover_status()
+            .unwrap()
+            .financial
+            .unwrap()
+            .effective_height;
+        Self {
+            ledger,
+            initial,
+            pages,
+            writers,
+            proofs: dpos::Artifacts::derive().unwrap(),
+            proof_count: 2,
+            own_pool,
+            foreign_pool,
+            crypto,
+            initial_backing,
+            root: root.to_path_buf(),
+            journal,
+            state_hashes,
+            rotation_successor: None,
+            operator_admins: BTreeMap::new(),
+            signed: Some(SignedState {
+                driver: Some(driver),
+                genesis,
+                replay: Some(replay),
+                helper,
+                public_root,
+                financial_height,
+                current_application: Some(CurrentApplication {
+                    genesis: live_genesis,
+                    engine,
+                    rpc,
+                }),
+            }),
+        }
+    }
     /// Test-only continuation of the current retained two-block component.
     /// Original signed checkpoint records and all four guarded stores own the
     /// result. Rebuild only a fresh public view; never issue votes or proofs.
@@ -1963,6 +2419,20 @@ impl Core {
     }
     pub fn prove(&mut self, witness: &Witness) -> Candidate {
         let started = Instant::now();
+        if self.ledger.descriptor().dpos_authority_continuity() {
+            // Freeze randomized claim openings and the exact selected intent
+            // before the prover can consume them. Retained custody never grants
+            // a replacement operation over an uncertain result.
+            retain_b05_private(&self.root.join(format!("owner-witness-{}.json", self.proof_count + 1)),
+                &serde_json::to_vec(&serde_json::json!({
+                    "statement_hex":hex::encode(witness.statement.encode().unwrap()),
+                    "inputs_hex":witness.input_claims().iter().map(|c|hex::encode(c.encode().unwrap())).collect::<Vec<_>>(),
+                    "outputs_hex":witness.output_claims().iter().map(|c|hex::encode(c.encode().unwrap())).collect::<Vec<_>>(),
+                    "memberships":witness.input_memberships().iter().map(|m|serde_json::json!({"position":m.position,
+                        "siblings_hex":m.siblings.iter().map(|s|hex::encode(s.bytes())).collect::<Vec<_>>()})).collect::<Vec<_>>(),
+                    "payout_hex":witness.payout_opening().map(|n|hex::encode(n.encode().unwrap()))
+                })).unwrap());
+        }
         let candidate = cec_nam::proof::Prover::new(self.ledger.descriptor().nam_artifacts())
             .unwrap()
             .fund_claim(
@@ -1975,6 +2445,15 @@ impl Core {
             )
             .unwrap();
         self.proof_count += 1;
+        if self.ledger.descriptor().dpos_authority_continuity() {
+            retain_b05_private(
+                &self.root.join(format!(
+                    "owner-candidate-{}.bin",
+                    hex::encode(candidate.identity().unwrap())
+                )),
+                &candidate.encode().unwrap(),
+            );
+        }
         if self.signed.is_some() {
             eprintln!(
                 "S07 owner_prove action={:?} elapsed_ms={}",
@@ -2130,6 +2609,13 @@ impl Core {
                 .exists()
         );
         let before = self.ledger.state_hash();
+        assert!(
+            current
+                .genesis
+                .ledger()
+                .evidence_rpc_matches(&current.rpc.url()),
+            "Stage reopen must retain the live finalized source while current Commit is withheld"
+        );
         let mut writer = Arc::new(self.writers.remove(0));
         let request = RequestFinalizeBlock {
             height: height as i64,
@@ -2151,6 +2637,14 @@ impl Core {
             )
             .unwrap()
         };
+        retain_b05_private(
+            &self.root.join(format!("finalize-{height}-request.json")),
+            &serde_json::to_vec(&serde_json::json!({"height":height,"seconds":time.seconds,
+                "nanos":time.nanos,"engine_hash":hex::encode(context.engine_hash.unwrap()),
+                "entries_hex":entries.iter().map(hex::encode).collect::<Vec<_>>(),
+                "same_writer":0}))
+            .unwrap(),
+        );
         let mut app = open(writer.clone());
         let finalized = app.finalize_block(request.clone());
         assert_eq!(finalized.tx_results.len(), entries.len());
@@ -2158,6 +2652,11 @@ impl Core {
         assert_eq!(writer.snapshot().unwrap().state_hash(), before);
         let staged = writer.checkpoint_record(height).unwrap().unwrap();
         assert!(!staged.committed);
+        let staged_sequence = writer.status().unwrap().durable_sequence;
+        retain_b05_private(
+            &self.root.join(format!("finalize-{height}-stage.txt")),
+            format!("sequence={staged_sequence}\n{staged:?}\n").as_bytes(),
+        );
         if interrupt {
             drop(app);
             drop(
@@ -2175,14 +2674,22 @@ impl Core {
             );
             assert_eq!(writer.snapshot().unwrap().state_hash(), before);
             assert_eq!(writer.checkpoint_record(height).unwrap().unwrap(), staged);
+            assert_eq!(writer.status().unwrap().durable_sequence, staged_sequence);
             app = open(writer.clone());
             let retried = app.finalize_block(request.clone());
             assert_eq!(retried.app_hash, finalized.app_hash);
             assert_eq!(writer.checkpoint_record(height).unwrap().unwrap(), staged);
+            assert_eq!(writer.status().unwrap().durable_sequence, staged_sequence);
         }
         app.commit();
         let committed = writer.checkpoint_record(height).unwrap().unwrap();
         assert!(committed.committed);
+        let committed_sequence = writer.status().unwrap().durable_sequence;
+        assert_eq!(committed_sequence, staged_sequence + 1);
+        retain_b05_private(
+            &self.root.join(format!("finalize-{height}-commit.txt")),
+            format!("sequence={committed_sequence}\n{committed:?}\n").as_bytes(),
+        );
         assert_eq!(committed.state_hash.as_slice(), finalized.app_hash.as_ref());
         if interrupt {
             let state = writer.snapshot().unwrap().state_hash();
@@ -2191,6 +2698,18 @@ impl Core {
             assert_eq!(retried.app_hash, finalized.app_hash);
             app.commit();
             assert_eq!(writer.snapshot().unwrap().state_hash(), state);
+            assert_eq!(
+                writer.status().unwrap().durable_sequence,
+                committed_sequence
+            );
+            retain_b05_private(
+                &self
+                    .root
+                    .join(format!("finalize-{height}-exact-retry.json")),
+                &serde_json::to_vec(&serde_json::json!({"unchanged_sequence":committed_sequence,
+                    "unchanged_state_hash":hex::encode(state),"stage_reopen_retry":true}))
+                .unwrap(),
+            );
             assert_eq!(
                 writer.checkpoint_record(height).unwrap().unwrap(),
                 committed
@@ -2670,7 +3189,7 @@ impl Core {
         self.conservation();
     }
     pub fn complete_handover(&self, old_height: u64, new_height: u64) {
-        use cec_core::handover::{Completion, Manifest};
+        use cec_core::handover::{Capacity, Completion, Manifest};
         let old = self.ledger.cec_roster_at(old_height).unwrap();
         let new = self.ledger.cec_roster_at(new_height).unwrap();
         let old_writers = self
@@ -2695,15 +3214,34 @@ impl Core {
         }
         let reports = old_writers
             .iter()
-            .map(|w| w.seal_financial(&transition).unwrap())
+            .map(|w| {
+                let sealed = w.financial_handover_status().unwrap().sealed;
+                let sequence = w.status().unwrap().durable_sequence;
+                let report = w.seal_financial(&transition).unwrap();
+                if sealed {
+                    assert_eq!(
+                        w.status().unwrap().durable_sequence,
+                        sequence,
+                        "exact retry reuses the original sealed report"
+                    );
+                }
+                report
+            })
             .collect();
-        let manifest = Manifest::new(reports, &old, &new).unwrap();
+        let capacity = if self.ledger.descriptor().dpos_authority_continuity() {
+            Capacity::DposB03Local
+        } else {
+            Capacity::Legacy
+        };
+        let manifest = Manifest::new_with_capacity(reports, &old, &new, capacity).unwrap();
         let acks = new_writers
             .iter()
             .map(|w| w.install_financial(&manifest).unwrap())
             .collect();
         let completion = Completion { manifest, acks };
-        completion.verify(&old, &new).unwrap();
+        completion
+            .verify_with_capacity(&old, &new, capacity)
+            .unwrap();
         for w in new_writers {
             w.release_financial(&completion).unwrap();
         }

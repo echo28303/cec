@@ -27,6 +27,49 @@ Authoritative details stay in the [authority inventory](README.md#current-author
 Those contracts own byte encodings and recovery dependencies; this handoff does not
 introduce a migration, fallback reader or replacement format.
 
+## B06 current chain trust join
+
+The trusted native host can provision exact independent pin expectations through
+`NativeTrustInput`/`NativeWallet::provision_chain_trust`, obtain checked current
+observations and renew/rebootstrap the sealed continuity handle. Production uses
+SystemClock plus private monotonic elapsed time. Custody unlock/reopen, backup
+assertions and renderer reports never recreate chain permission. Recovered-master
+adapters share the retained-guard gate and cannot select Create. Exact consent,
+account/session/CURRENT and the existing timer policy remain unchanged.
+
+The [B06 contract](../dpos-b06-operational-trust.md) records the normal-host
+signed-history evidence, genuine admitted local financial caller and actual saved-kit
+recovered Start. B06 passes at this local scope; whole X01 and other wallet permissions
+retain their independent admission and completion requirements.
+
+B06-F1 implementation follow-up (2026-11-13 UTC): the separately checked
+`cec-network-dpos-b06-f1-local-v1` permit now selects the current-DPoS local
+financial loader, original protected writer and authenticated recovered/FENCE
+route. It retains the approved current economics; bare component descriptors,
+trust alone and backups grant no provider or writer permission. Use the normal
+`NativeWallet` preview/approval and managed client/actor path. Trust is checked
+after waits before new financial effects; renewal does not revive an old approval.
+`RuntimeClient::query_original` for Prove/Submit uses an exact `LookupPlan`, whose
+single-original response has `freshness: retained`. It exposes the retained proof,
+Submit intent and receipt/UNKNOWN without granting fresh spending authority.
+A durable Submit intent forbids another Submit of that original; retain its locks
+and reconcile by original ID. Recovered Start additionally requires its retained
+FENCE/writer epoch, independent continuity, fresh trust and ordinary consent.
+The one F1 original has completed genuine normal Prepare, proof and protection,
+and actual actor dispatch/worker expiry controls. The original now has genuine local acceptance, deliberate reply loss and real
+expiry observation with UNKNOWN retained. Scripted H12 inclusion/signed H13 and
+source confirmation passed. Actual recovered Start under H14/F13, missing-trust and
+use-time expiry refusals, refresh-revoked consent and archived original barriers also
+passed. B06 is PASS; 5 backend + 4 testnet remain. D04 stays OPEN. The completion-only
+join keeps the same Authority read-only before opening; a backup/completion marker
+cannot create live trust. Exact reconstructed keyring and private page-root checks
+remain mandatory.
+For B06, archived candidate eligibility/UNKNOWN and the consumed same-original
+continuation slot survive the normal financial archive. Missing restored barriers
+refuse; missing local sidecars never authorize another Submit. The explicit
+original-only correction requires fresh exact native consent and preserves the
+original UNKNOWN. It is not a general retry API.
+
 ## Native ownership, methods and lifecycle
 
 The table notation **L** means Linux + `wallet-accounts-candidate`, which includes
@@ -565,7 +608,7 @@ not the later protected package or master recovery APIs.
 | Fixed disclosures and reusable account view | [Disclosure](../disclosure/CONTRACT.md), [account view](ACCOUNT-VIEW.md) and [observation](OBSERVATION.md) keep exact recipient/content/challenge/cut and independent signed history/helper trust. Control-only proof leaves spent status NotChecked; viewing/key decryption does not imply all-origin completeness or available balance. Native preview/export/observer handles stay session-bound. |
 | Older selected package restore | [RECOVERY-PACKAGE](RECOVERY-PACKAGE.md) and [RESTORE](RESTORE.md) own capture guards, approved saved readback, independent account/factor expectations and `SelectedRecoveryAccount::{restore,resume}`. Imported/validated packages are inactive. These selected routes alone do not recover writable Catalog or discover later accounts; the original-master route above is separate. |
 | Exposure response | [REPLACEMENT](REPLACEMENT.md) composes assessment, checked replacement custody, exact quote/approval, original retained payment and selected receipt verification. `Progress` and readiness preserve provenance/obligations. Even verified selected scope remains PARTIAL; `whole_wallet_complete()` / `whole_root_complete()` remain false. No automatic sweep, root-wide revocation, refund or cancellation follows. |
-| Staking/swaps | `TypedRuntimeCommand::Staking` requires N and the selected DposS06Local context; `Swap` requires `pndr-send-candidate` and its actual SwapsS04Local descriptor. They are development positions/operations with exact continuation and recovery rules, not ordinary liquid notes or general activation. [DPoS](../../crates/cec-wallet/src/dpos_owner.rs) / [swap owner](../../crates/cec-wallet/src/swap_owner.rs) own current semantics. |
+| Staking/swaps | `TypedRuntimeCommand::Staking` requires N and an explicitly checked selected DposS06Local or B06-F1 local context; `Swap` requires `pndr-send-candidate` and its actual SwapsS04Local descriptor. They are development positions/operations with exact continuation and recovery rules, not ordinary liquid notes or general activation. [DPoS](../../crates/cec-wallet/src/dpos_owner.rs) / [swap owner](../../crates/cec-wallet/src/swap_owner.rs) own current semantics. |
 
 No ordinary projection may include financial root/leaf, wrapping/storage/recovery
 keys, credential-derived output, plaintext recovery material, bearer viewer scopes,

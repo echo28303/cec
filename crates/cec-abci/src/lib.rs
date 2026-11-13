@@ -65,3 +65,6 @@ mod b05_finalization_tests;
 mod b05_native_tests;
 #[cfg(test)]
 mod b05_terminal_tests;
+
+#[cfg(test)]
+mod b05_f1_owner_tests;

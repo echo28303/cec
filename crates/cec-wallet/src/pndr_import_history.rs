@@ -530,6 +530,19 @@ pub(crate) fn advance_until(
     end_height: u64,
     deadline: Instant,
 ) -> Result<VerifiedIncremental> {
+    advance_until_checked(wallet, genesis, paths, end_height, deadline, &|_| Ok(()))
+}
+
+/// The native caller may impose an additional sealed target check. It runs on
+/// the genuine completion before any public effects or coherent selection.
+pub(crate) fn advance_until_checked(
+    wallet: &mut WalletV2,
+    genesis: &ApplicationGenesis,
+    paths: &HistoryPaths<'_>,
+    end_height: u64,
+    deadline: Instant,
+    check: &dyn Fn(&CompletedReplay) -> Result<()>,
+) -> Result<VerifiedIncremental> {
     let head = wallet.store.joint_head().map_err(|error| {
         // WalletError Display is a closed, payload-free class, not Debug data.
         eprintln!("S23_RECIPIENT_HISTORY stage=BEGIN class={error} to={end_height}");
@@ -581,6 +594,7 @@ pub(crate) fn advance_until(
         );
         return Err(WalletError::History);
     }
+    check(&completed)?;
     advance_completed(wallet, genesis, completed, paths.pages).map_err(|error| {
         eprintln!("S23_RECIPIENT_HISTORY stage=INSTALL class={error} from={from} to={end_height} delta={delta}");
         error

@@ -568,6 +568,7 @@ async fn case(readiness_handoff: bool, fee_ordering: bool) -> TestResult {
         // This cfg(test) construction isolates admission; no native readiness
         // callback, consensus connection or transport authentication is claimed.
         ready: AtomicBool::new(true),
+        b06_financial: None,
         workers: Arc::new(Semaphore::new(1)),
         fee_collectors: Arc::new(Semaphore::new(1)),
         readers: Arc::new(Semaphore::new(1)),

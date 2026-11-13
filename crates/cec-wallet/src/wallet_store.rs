@@ -1317,6 +1317,36 @@ impl WalletStore {
         })
     }
 
+    /// B06 financial uncertainty/barriers use the existing selected encrypted KV,
+    /// so the ordinary native archive carries them through original-kit restore.
+    /// The opaque payload keeps the existing metadata and archive codecs intact.
+    pub(crate) fn b06_submission_record(&mut self, id: Id) -> Result<Option<Zeroizing<Vec<u8>>>> {
+        self.engine
+            .read(current_key(b"b06-submit/", &id)?.as_bytes())?
+            .map(|raw| {
+                let encoded: String = decode(&raw)?;
+                cec_api::decode(&encoded, 64 * 1024)
+                    .map(Zeroizing::new)
+                    .map_err(|_| WalletError::Artifact)
+            })
+            .transpose()
+    }
+    pub(crate) fn b06_submission_records_write(&mut self, records: &[(Id, &[u8])]) -> Result<()> {
+        if records.is_empty()
+            || records.len() > 2
+            || records.iter().any(|(_, bytes)| bytes.len() > 64 * 1024)
+            || (records.len() == 2 && records[0].0 == records[1].0)
+        {
+            return Err(WalletError::Limit);
+        }
+        self.check_native_writable()?;
+        let mut batch = self.batch();
+        for (id, bytes) in records {
+            batch.current(current_key(b"b06-submit/", id)?, &cec_api::encode(bytes))?;
+        }
+        self.commit(batch)
+    }
+
     pub(crate) fn runtime_job_record(&mut self, id: Id) -> Result<Option<Zeroizing<Vec<u8>>>> {
         self.engine.runtime_job_record(id)
     }

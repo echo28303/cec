@@ -38,6 +38,7 @@ pub fn fixture_roots() -> impl Iterator<Item = &'static str> {
 }
 pub fn is_fixture_root(root: &std::path::Path) -> bool {
     if crate::pndr_wallet_w06_s09_binding::is_fixture_root(root)
+        || crate::pndr_dpos_b06_binding::is_fixture_root(root)
         || crate::pndr_wallet_s01b_binding::is_fixture_root(root)
         || crate::pndr_wallet_s08_binding::is_fixture_root(root)
         || crate::pndr_wallet_s09_binding::is_fixture_root(root)
@@ -58,6 +59,9 @@ pub fn is_fixture_root(root: &std::path::Path) -> bool {
 pub fn restored_owner_root(root: &std::path::Path) -> Option<std::path::PathBuf> {
     if crate::pndr_wallet_w06_s09_binding::is_fixture_root(root) {
         return crate::pndr_wallet_w06_s09_binding::restored_owner_root(root);
+    }
+    if crate::pndr_dpos_b06_binding::is_fixture_root(root) {
+        return crate::pndr_dpos_b06_binding::restored_owner_root(root);
     }
     if crate::pndr_wallet_s10_binding::is_fixture_root(root) {
         return crate::pndr_wallet_s10_binding::restored_owner_root(root);
@@ -131,6 +135,9 @@ pub fn verify(value: &Value) -> Result<Binding> {
         .is_some()
     {
         return crate::pndr_wallet_w06_s09_binding::verify(value);
+    }
+    if value["schema_version"] == crate::pndr_dpos_b06_binding::SCHEMA {
+        return crate::pndr_dpos_b06_binding::verify(value);
     }
     if value["schema_version"] == crate::pndr_wallet_s10_binding::SCHEMA {
         return crate::pndr_wallet_s10_binding::verify(value);

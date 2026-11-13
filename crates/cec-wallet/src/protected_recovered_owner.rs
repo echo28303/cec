@@ -79,6 +79,7 @@ fn recovery_profile(directory: &Path) -> Result<crate::pndr_owner_restore::Recov
             | RecoveryProfile::WalletW06W10S09Final
             | RecoveryProfile::WalletW06W10S09R2Primary
             | RecoveryProfile::WalletW06W10S09R2Replacement
+            | RecoveryProfile::DposB06
             | RecoveryProfile::WalletW04W05S09
             | RecoveryProfile::WalletW04W05S10
             | RecoveryProfile::WalletW06W10S05b
@@ -671,6 +672,23 @@ pub(crate) struct SharedRecoveredBinding {
 }
 
 impl RecoveredOwner {
+    pub(crate) fn check_chain_context(
+        &self,
+        genesis: &cec_abci::genesis::ApplicationGenesis,
+    ) -> Result<()> {
+        self.check_ready()?;
+        let original = self.summary.trust.original;
+        let context = genesis.ledger().context();
+        if original[..32] != context.network
+            || original[32..64] != context.config
+            || original[64..96] != context.profile
+            || original[96..128] != genesis.ledger().genesis_hash()
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        Ok(())
+    }
+
     fn shared_commitment(&self) -> Result<Id> {
         self.check_ready()?;
         let mut h = Sha256::new();
@@ -872,6 +890,11 @@ impl RecoveredOwner {
         genesis: std::sync::Arc<cec_abci::genesis::ApplicationGenesis>,
         deadline: Instant,
     ) -> Result<crate::CurrentWallet> {
+        // The checked B06 route is the selected original SavedKit owner. This
+        // independent master-catalog opener has no B06 native startup scope.
+        if genesis.ledger().descriptor().dpos_b06_local() {
+            return Err(WalletError::RecoveryGuarded);
+        }
         let (services, lease) = current_services(
             self,
             &self.report,

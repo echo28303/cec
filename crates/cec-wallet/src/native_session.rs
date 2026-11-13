@@ -1,6 +1,7 @@
 //! Trusted native application boundary over selected custody. Interactive
 //! handles are ephemeral; financial identities, commands and receipts are not.
 pub use crate::interactive_authority::{ActionPreview, Session, WireAuthorization};
+pub use crate::native_chain_trust::{NativeTrustError, NativeTrustInput};
 use crate::{
     Result, WalletError,
     interactive_authority::{ActionClass, InteractiveAuthority, LocalAction, classify},
@@ -242,6 +243,116 @@ pub struct NativeWallet {
     exchange: exchange::ExchangeState,
 }
 impl NativeWallet {
+    /// Native-owned independent expectation and current signed replay. A backup,
+    /// report, renderer flag or custody unlock cannot call this by serialization.
+    pub fn provision_chain_trust(
+        &self,
+        session: &Session,
+        genesis: Arc<cec_abci::genesis::ApplicationGenesis>,
+        input: &NativeTrustInput,
+        deadline: Instant,
+    ) -> std::result::Result<(), NativeTrustError> {
+        self.authority
+            .check_session(session)
+            .map_err(|_| NativeTrustError::Session)?;
+        if let Some(selected) = &self.selected {
+            let expected = selected
+                .expected_kit_account()
+                .map_err(|_| NativeTrustError::Session)?;
+            let context = genesis.ledger().context();
+            if expected.network != context.network
+                || expected.config != context.config
+                || expected.profile != context.profile
+                || expected.genesis != genesis.ledger().genesis_hash()
+            {
+                return Err(NativeTrustError::Snapshot);
+            }
+        }
+        crate::native_chain_trust::provision_native_chain(
+            &self.authority,
+            session,
+            &self.directory,
+            self.recovered,
+            genesis,
+            input,
+            deadline,
+        )
+    }
+    pub fn current_chain_observation(
+        &self,
+        session: &Session,
+    ) -> std::result::Result<cec_abci::client_trust::CurrentObservation, NativeTrustError> {
+        self.authority
+            .check_session(session)
+            .map_err(|_| NativeTrustError::Session)?;
+        let chain = self
+            .authority
+            .chain_trust()
+            .map_err(|_| NativeTrustError::Session)?
+            .ok_or(NativeTrustError::Required)?;
+        let result = chain.observe();
+        if result.is_err() {
+            let _ = self.authority.retire_chain_grants();
+        }
+        let report = result?;
+        self.authority
+            .publish_session(session, || report)
+            .map_err(|_| NativeTrustError::Session)
+    }
+    pub fn renew_chain_trust(
+        &self,
+        session: &Session,
+        engine: &Path,
+        blocks: &Path,
+        height: u64,
+        deadline: Instant,
+    ) -> std::result::Result<(), NativeTrustError> {
+        self.authority
+            .check_session(session)
+            .map_err(|_| NativeTrustError::Session)?;
+        self.authority
+            .retire_chain_grants()
+            .map_err(|_| NativeTrustError::Session)?;
+        let chain = self
+            .authority
+            .chain_trust()
+            .map_err(|_| NativeTrustError::Session)?
+            .ok_or(NativeTrustError::Required)?;
+        let result = chain.renew(engine, blocks, height, deadline);
+        self.authority
+            .retire_chain_grants()
+            .map_err(|_| NativeTrustError::Session)?;
+        result?;
+        self.authority
+            .check_session(session)
+            .map_err(|_| NativeTrustError::Session)
+    }
+    pub fn rebootstrap_chain_trust(
+        &self,
+        session: &Session,
+        input: &NativeTrustInput,
+        deadline: Instant,
+    ) -> std::result::Result<(), NativeTrustError> {
+        self.authority
+            .check_session(session)
+            .map_err(|_| NativeTrustError::Session)?;
+        self.authority
+            .retire_chain_grants()
+            .map_err(|_| NativeTrustError::Session)?;
+        let chain = self
+            .authority
+            .chain_trust()
+            .map_err(|_| NativeTrustError::Session)?
+            .ok_or(NativeTrustError::Required)?;
+        let result = chain.rebootstrap(input, deadline);
+        self.authority
+            .retire_chain_grants()
+            .map_err(|_| NativeTrustError::Session)?;
+        result?;
+        self.authority
+            .check_session(session)
+            .map_err(|_| NativeTrustError::Session)
+    }
     fn from_authenticated(
         directory: &Path,
         vault_id: Id,
@@ -1037,7 +1148,20 @@ impl NativeWallet {
             return Err(WalletError::RecoveryGuarded);
         }
         let selected = self.selected(session)?;
-        let mut current = selected.open_current(request, env, settings, deadline)?;
+        let (mut current, _native_use) = if env.genesis.ledger().descriptor().dpos_b06_local() {
+            selected.restored_open_current_guarded(
+                request,
+                env,
+                settings,
+                deadline,
+                self.authority.clone(),
+            )?
+        } else {
+            (
+                selected.open_current(request, env, settings, deadline)?,
+                None,
+            )
+        };
         let context = env.genesis.ledger().context();
         // The engine keys local policy by its receiving contact root, not by
         // the distinct financial-note owner derived from the account seed.
@@ -1088,7 +1212,20 @@ impl NativeWallet {
             .check_session(&action.session)
             .map_err(refused)?;
         let selected = self.selected(session)?;
-        let mut current = selected.open_current(request, env, settings, deadline)?;
+        let (mut current, native_use) = if env.genesis.ledger().descriptor().dpos_b06_local() {
+            selected.restored_open_current_guarded(
+                request,
+                env,
+                settings,
+                deadline,
+                self.authority.clone(),
+            )?
+        } else {
+            (
+                selected.open_current(request, env, settings, deadline)?,
+                None,
+            )
+        };
         let context = env.genesis.ledger().context();
         let genesis = env.genesis.ledger().genesis_hash();
         let owner = selected.secrets()[128..160]
@@ -1106,6 +1243,11 @@ impl NativeWallet {
         self.authority
             .consume_local(authorization, LocalAction::RecoveryStart, &action.binding)
             .map_err(refused)?;
+        if let Some(scope) = &native_use {
+            // Exact Start consent precedes activation/import and the optional
+            // policy publication. Preview retains only the read-only opener.
+            scope.join(&mut current)?;
+        }
         if action.pause_first {
             crate::pndr_owner_backend::set_owner_paused(
                 &mut current.wallet.store,
@@ -1116,7 +1258,11 @@ impl NativeWallet {
                 true,
             )?;
         }
+        if let Some(scope) = &native_use {
+            scope.check(&current)?;
+        }
         drop(current);
+        drop(native_use);
         let config = self.selected(session)?.configure_restored(config)?;
         self.start_selected(session, config, deadline)
     }

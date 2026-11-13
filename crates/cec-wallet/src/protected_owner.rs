@@ -18,7 +18,9 @@ mod restore_owner;
 
 #[path = "protected_shared_owner.rs"]
 mod shared_owner;
-pub(crate) use shared_owner::{DeviceRestoreDecision, PendingSharedOwner, SharedImportBinding, SharedOwner};
+pub(crate) use shared_owner::{
+    DeviceRestoreDecision, PendingSharedOwner, SharedImportBinding, SharedOwner,
+};
 
 #[derive(Serialize, Deserialize, PartialEq, Eq)]
 pub(super) enum OperationPhase {
@@ -54,6 +56,27 @@ struct SavedSelection {
     worker_sha: Id,
     until: u64,
     context: Id,
+}
+#[cfg(test)]
+impl Operational {
+    /// Exact retained B06 refusal cut, with no enrollment worker effect yet.
+    pub(super) fn b06_pre_protection(&self) -> bool {
+        self.phase == OperationPhase::Enrolled && self.backend.is_some() && self.restore.is_none()
+    }
+    pub(super) fn b06_pre_enrollment(&self) -> bool {
+        self.phase == OperationPhase::Keys && self.backend.is_none() && self.restore.is_none()
+    }
+    /// Read-only fixture eligibility for the original already-created B06
+    /// destination. Production restore admission remains independently required.
+    pub(super) fn b06_created_restore_scope(&self) -> bool {
+        self.phase == OperationPhase::Enrolled
+            && self.backend.is_some()
+            && self.restore.as_ref().is_some_and(|scope| {
+                scope.created
+                    && scope.directory.as_path()
+                        == Path::new(cec_core::pndr_dpos_b06_binding::RESTORED_OWNER_ROOT)
+            })
+    }
 }
 impl Drop for Operational {
     fn drop(&mut self) {
@@ -609,6 +632,10 @@ impl ProtectedSetup {
                     .to_owned(),
             );
         }
+        let b06 = request.directory == Path::new(cec_core::pndr_dpos_b06_binding::OWNER_ROOT);
+        if b06 {
+            allowed.remove("service-captures");
+        }
         let mut verifier_directories = 0;
         for name in entries(&request.directory)? {
             if allowed.remove(&name) {
@@ -653,64 +680,132 @@ impl ProtectedSetup {
         ] {
             selected.read(&request.directory.join(name), 65536)?;
         }
-        let captures = request.directory.join("service-captures");
-        let found = entries(&captures)?;
-        if !(4..=20).contains(&found.len()) {
-            return Err(WalletError::RecoveryGuarded);
-        }
-        let mut stems = std::collections::BTreeMap::<String, u8>::new();
-        for name in found {
-            let (stem, bit) = if let Some(stem) = name.strip_suffix(".stdout.cec") {
-                (stem, 1)
-            } else if let Some(stem) = name.strip_suffix(".stderr.cec") {
-                (stem, 2)
-            } else {
-                return Err(WalletError::RecoveryGuarded);
-            };
-            if stem != "coordinator"
-                && stem != "history"
-                && stem != "verifier-diagnostic-coordinator"
-            {
-                let nonce = stem
-                    .strip_prefix("verifier-diagnostic-coordinator-")
-                    .ok_or(WalletError::RecoveryGuarded)?;
-                if nonce.len() != 16
-                    || !nonce
-                        .bytes()
-                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-                {
-                    return Err(WalletError::RecoveryGuarded);
+        if b06 {
+            // The exact F1 owner captures service diagnostics at its retained
+            // fixture root. Their independent controller pins are checked by
+            // the private caller before this authenticated boundary.
+            for stem in ["coordinator-continuation03", "history"] {
+                for kind in ["stdout", "stderr"] {
+                    crate::secret_store::read_private(
+                        &Path::new(cec_core::pndr_dpos_b06_binding::RUN_ROOT)
+                            .join(format!("runtime-captures/{stem}.{kind}")),
+                        1024 * 1024,
+                    )?;
                 }
             }
-            *stems.entry(stem.to_owned()).or_default() |= bit;
-            let path = captures.join(name);
-            let bytes = crate::secret_store::read_private(&path, 1024 * 1024 + 512)?;
-            selected
-                .records
-                .open(
-                    &path,
-                    crate::protected_records::RecordPurpose::BinaryOutput,
-                    &bytes,
-                    1024 * 1024,
-                )
-                .map_err(|_| WalletError::RecoveryGuarded)?;
-        }
-        if stems.get("coordinator") != Some(&3)
-            || stems.get("history") != Some(&3)
-            || stems.values().any(|bits| *bits != 3)
-        {
-            return Err(WalletError::RecoveryGuarded);
+        } else {
+            let captures = request.directory.join("service-captures");
+            let found = entries(&captures)?;
+            if !(4..=20).contains(&found.len()) {
+                return Err(WalletError::RecoveryGuarded);
+            }
+            let mut stems = std::collections::BTreeMap::<String, u8>::new();
+            for name in found {
+                let (stem, bit) = if let Some(stem) = name.strip_suffix(".stdout.cec") {
+                    (stem, 1)
+                } else if let Some(stem) = name.strip_suffix(".stderr.cec") {
+                    (stem, 2)
+                } else {
+                    return Err(WalletError::RecoveryGuarded);
+                };
+                if stem != "coordinator"
+                    && stem != "history"
+                    && stem != "verifier-diagnostic-coordinator"
+                {
+                    let nonce = stem
+                        .strip_prefix("verifier-diagnostic-coordinator-")
+                        .ok_or(WalletError::RecoveryGuarded)?;
+                    if nonce.len() != 16
+                        || !nonce
+                            .bytes()
+                            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                    {
+                        return Err(WalletError::RecoveryGuarded);
+                    }
+                }
+                *stems.entry(stem.to_owned()).or_default() |= bit;
+                let path = captures.join(name);
+                let bytes = crate::secret_store::read_private(&path, 1024 * 1024 + 512)?;
+                selected
+                    .records
+                    .open(
+                        &path,
+                        crate::protected_records::RecordPurpose::BinaryOutput,
+                        &bytes,
+                        1024 * 1024,
+                    )
+                    .map_err(|_| WalletError::RecoveryGuarded)?;
+            }
+            if stems.get("coordinator") != Some(&3)
+                || stems.get("history") != Some(&3)
+                || stems.values().any(|bits| *bits != 3)
+            {
+                return Err(WalletError::RecoveryGuarded);
+            }
         }
         let _setup = selected.setup_lease()?;
-        let (mut wallet, view) = crate::pndr_import_history::reopen_with_identity(
-            &request.directory.join("wallet"),
-            &request.directory.join("keyring"),
-            &env.genesis,
-            &request.directory.join("public-pages"),
-            selected.identity(),
-        )?;
+        let marker = request.directory.join("keyring/pndr-publication-v1");
+        let guarded_bytes = if b06
+            && crate::secret_store::read_private(&marker, 64)
+                .ok()
+                .as_deref()
+                == Some(b"PNDR-NATIVE-GUARDED-v1\n")
+        {
+            Some(crate::secret_store::read_private(&marker, 64)?)
+        } else {
+            None
+        };
+        let (mut wallet, view) = if guarded_bytes.is_some() {
+            let c = env.genesis.ledger().context();
+            let context = cec_abci::joint_head::Context {
+                network: c.network,
+                config: c.config,
+                profile: c.profile,
+                genesis: env.genesis.ledger().genesis_hash(),
+            };
+            let head = cec_abci::joint_head::OpenedJointHead::open_guarded_custodied(
+                &request.directory.join("keyring"),
+                &request.directory.join("wallet/indexed-objects-v2/objects"),
+                context,
+                selected.original.0[128..]
+                    .try_into()
+                    .map_err(|_| WalletError::Artifact)?,
+                selected.identity().clone(),
+                |opening, identity| {
+                    crate::financial_custody::authenticate_selection(
+                        &request.directory.join("wallet"),
+                        &request.directory.join("keyring"),
+                        opening,
+                        identity,
+                    )
+                    .map_err(|_| cec_abci::joint_head::Error::Corrupt)
+                },
+            )
+            .map_err(crate::indexed_store::joint_error)?;
+            let store = WalletStore::open_joint(
+                &request.directory.join("wallet/indexed-objects-v2"),
+                head,
+            )?;
+            let view = cec_abci::incremental::VerifiedIncremental::restore(
+                &env.genesis,
+                store.joint_head()?,
+                &request.directory.join("public-pages"),
+            )
+            .map_err(|_| WalletError::History)?;
+            (crate::wallet_v2::WalletV2::from_store(store), view)
+        } else {
+            crate::pndr_import_history::reopen_with_identity(
+                &request.directory.join("wallet"),
+                &request.directory.join("keyring"),
+                &env.genesis,
+                &request.directory.join("public-pages"),
+                selected.identity(),
+            )?
+        };
         selected.check_store(&mut wallet.store)?;
-        wallet.store.check_native_writable()?;
+        if guarded_bytes.is_none() {
+            wallet.store.check_native_writable()?;
+        }
         let head = wallet.store.joint_head()?;
         let selection = head
             .selection_hash()
@@ -726,7 +821,9 @@ impl ProtectedSetup {
         }
         crate::wallet_store::pndr_recovery::selected_financial_data(&mut wallet.store)?;
         selected.check_store(&mut wallet.store)?;
-        wallet.store.check_native_writable()?;
+        if guarded_bytes.is_none() {
+            wallet.store.check_native_writable()?;
+        }
         let head = wallet.store.joint_head()?;
         if head
             .selection_hash()
@@ -738,6 +835,11 @@ impl ProtectedSetup {
                 != generation
         {
             return Err(WalletError::JournalRollback);
+        }
+        if let Some(bytes) = guarded_bytes {
+            if crate::secret_store::read_private(&marker, 64)? != bytes {
+                return Err(WalletError::JournalRollback);
+            }
         }
         Ok(binding)
     }
@@ -2767,6 +2869,22 @@ impl SelectedOwner {
     }
 }
 impl crate::pndr_owner_runtime::ProtectedRuntimeCustody for SelectedOwner {
+    fn shared_writer_epoch(&self) -> Option<[u8; 40]> {
+        if self.directory.as_os_str()
+            != Path::new(cec_core::pndr_dpos_b06_binding::RESTORED_OWNER_ROOT).as_os_str()
+        {
+            return None;
+        }
+        self.restored_check_ready().ok()?;
+        let report = self.restored.as_ref()?;
+        // Readiness authenticated this generation/session against the actual
+        // retained original FENCE and its destination-encrypted writer record.
+        self.read(&report.writer_context, 40)
+            .ok()?
+            .as_slice()
+            .try_into()
+            .ok()
+    }
     fn directory(&self) -> &Path {
         self.directory()
     }

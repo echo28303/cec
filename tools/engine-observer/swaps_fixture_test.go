@@ -32,11 +32,15 @@ import (
 const s03InputLimit = 2 * 1024 * 1024
 
 type s03InitRequest struct {
-	Op          string `json:"op"`
-	ChainID     string `json:"chain_id"`
-	AppStateHex string `json:"app_state_hex"`
-	AppHashHex  string `json:"app_hash_hex"`
-	Validators  []struct {
+	// Test-only initial time for a recent SystemClock caller fixture. Omission
+	// preserves every historical signed fixture's exact 100s/123ns binding.
+	InitialSeconds *int64 `json:"initial_seconds,omitempty"`
+	InitialNanos   int32  `json:"initial_nanos,omitempty"`
+	Op             string `json:"op"`
+	ChainID        string `json:"chain_id"`
+	AppStateHex    string `json:"app_state_hex"`
+	AppHashHex     string `json:"app_hash_hex"`
+	Validators     []struct {
 		SeedHex string `json:"seed_hex"`
 		Power   int64  `json:"power"`
 	} `json:"validators"`
@@ -110,7 +114,16 @@ func (f *s03Fixture) init(raw []byte) (interface{}, error) {
 	params := types.DefaultConsensusParams()
 	params.Block.MaxBytes = 32 * 1024 * 1024
 	params.ABCI.VoteExtensionsEnableHeight = 0
-	genesis := &types.GenesisDoc{GenesisTime: time.Unix(100, 123).UTC(), ChainID: request.ChainID, InitialHeight: 1, ConsensusParams: params, Validators: validators, AppHash: initial, AppState: app}
+	initialTime := time.Unix(100, 123).UTC()
+	if request.InitialSeconds != nil {
+		if *request.InitialSeconds < 0 || *request.InitialSeconds > 253402300799 || request.InitialNanos < 0 || request.InitialNanos >= 1000000000 {
+			return nil, errors.New("S03_INITIAL_TIME")
+		}
+		initialTime = time.Unix(*request.InitialSeconds, int64(request.InitialNanos)).UTC()
+	} else if request.InitialNanos != 0 {
+		return nil, errors.New("S03_INITIAL_TIME")
+	}
+	genesis := &types.GenesisDoc{GenesisTime: initialTime, ChainID: request.ChainID, InitialHeight: 1, ConsensusParams: params, Validators: validators, AppHash: initial, AppState: app}
 	encoded, err := cmtjson.Marshal(genesis)
 	if err != nil {
 		return nil, errors.New("S03_GENESIS_ENCODING")

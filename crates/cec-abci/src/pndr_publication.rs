@@ -10,7 +10,10 @@ use std::{
     io::{Read, Write},
     os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex, MutexGuard,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 const NOFOLLOW: i32 = 0x20000;
@@ -207,6 +210,52 @@ impl Diagnostics {
         Ok(self.failure.clone())
     }
 }
+type B06NativeUseCheck = dyn Fn() -> Result<()> + Send + Sync;
+fn b06_native_keyring_path(keyring: &Path) -> bool {
+    use cec_core::pndr_dpos_b06_binding::{OWNER_ROOT, RESTORED_OWNER_ROOT};
+    [
+        Path::new(OWNER_ROOT).join("keyring"),
+        Path::new(RESTORED_OWNER_ROOT).join("keyring"),
+        Path::new(RESTORED_OWNER_ROOT).join("reconstruction/restored/keyring"),
+    ]
+    .iter()
+    .any(|expected| keyring.as_os_str() == expected.as_os_str())
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum B06NativeUsePhase {
+    ReadOnlyOpen,
+    CheckedImport,
+}
+struct B06NativeUseSlot {
+    id: u64,
+    phase: B06NativeUsePhase,
+    check: Arc<B06NativeUseCheck>,
+}
+static B06_NATIVE_USE_SEQUENCE: AtomicU64 = AtomicU64::new(1);
+
+/// Process-local startup restriction. Its lifetime spans verified history
+/// import and publication; it adds no serialized or restart authority.
+pub struct B06NativeUseGuard {
+    authority: Arc<Authority>,
+    id: u64,
+    keyring: PathBuf,
+    wallet: Id,
+}
+impl B06NativeUseGuard {
+    pub(crate) fn matches_keyring_wallet(&self, keyring: &Path, wallet: Id) -> bool {
+        self.keyring.as_os_str() == keyring.as_os_str() && self.wallet == wallet
+    }
+}
+impl Drop for B06NativeUseGuard {
+    fn drop(&mut self) {
+        if let Ok(mut selected) = self.authority.b06_native_use.lock()
+            && selected.as_ref().is_some_and(|slot| slot.id == self.id)
+        {
+            *selected = None;
+        }
+    }
+}
+
 pub struct Authority {
     pair: Pair,
     generation: u64,
@@ -215,6 +264,7 @@ pub struct Authority {
     verifier: Arc<crate::pndr_archive::Verifier>,
     state: Mutex<State>,
     diagnostics: Mutex<Diagnostics>,
+    b06_native_use: Mutex<Option<B06NativeUseSlot>>,
     // Authenticated arrangement DATA, not a maintenance-issued writer token.
     successor: Option<NativeAnchor>,
     operational_extension: Option<cec_core::pndr_swaps_s08_extension::VerifiedOperationalExtension>,
@@ -365,6 +415,7 @@ impl Authority {
                 marker: None,
             }),
             diagnostics: Mutex::new(Diagnostics::default()),
+            b06_native_use: Mutex::new(None),
             successor: None,
             operational_extension: None,
             operational_effect_clock: None,
@@ -566,7 +617,101 @@ impl Authority {
         self.operational_effect_clock = Some(clock);
         Ok(self)
     }
+    /// Install one native-owned startup restriction on this exact authority.
+    /// The callback must check sealed trust/epoch/deadline and must not call
+    /// back into Authority or the opened joint head.
+    pub fn set_b06_native_use_guard(
+        self: &Arc<Self>,
+        genesis: &crate::genesis::ApplicationGenesis,
+        keyring: &Path,
+        wallet: Id,
+        check: Arc<dyn Fn() -> Result<()> + Send + Sync>,
+    ) -> Result<B06NativeUseGuard> {
+        let descriptor = genesis.ledger().descriptor();
+        let exact_root = b06_native_keyring_path(keyring);
+        if !exact_root
+            || wallet == [0; 32]
+            || !descriptor.dpos_b06_local()
+            || !descriptor.network_admission_allowed()
+            || self.capacity() != wire::Capacity::DposI5LocalV1
+        {
+            return Err(Error::Protocol);
+        }
+        let context = genesis.ledger().context();
+        let mut expected = [0u8; 128];
+        for (index, value) in [
+            context.network,
+            context.config,
+            context.profile,
+            genesis.ledger().genesis_hash(),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            expected[index * 32..(index + 1) * 32].copy_from_slice(&value);
+        }
+        if self.pair.original[..128] != expected || self.pair.original[128..] != wallet {
+            return Err(Error::Protocol);
+        }
+        check()?;
+        let mut selected = self.b06_native_use.lock().map_err(|_| Error::Guarded)?;
+        if selected.is_some() {
+            return Err(Error::Guarded);
+        }
+        let id = B06_NATIVE_USE_SEQUENCE
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |next| {
+                next.checked_add(1)
+            })
+            .map_err(|_| Error::Guarded)?;
+        *selected = Some(B06NativeUseSlot {
+            id,
+            phase: B06NativeUsePhase::ReadOnlyOpen,
+            check,
+        });
+        Ok(B06NativeUseGuard {
+            authority: Arc::clone(self),
+            id,
+            keyring: keyring.to_path_buf(),
+            wallet,
+        })
+    }
+    pub(crate) fn activate_b06_native_use_guard(
+        self: &Arc<Self>,
+        guard: &B06NativeUseGuard,
+    ) -> Result<()> {
+        if !Arc::ptr_eq(self, &guard.authority) {
+            return Err(Error::Protocol);
+        }
+        let check = {
+            let selected = self.b06_native_use.lock().map_err(|_| Error::Guarded)?;
+            let slot = selected.as_ref().ok_or(Error::Guarded)?;
+            if slot.id != guard.id || slot.phase != B06NativeUsePhase::ReadOnlyOpen {
+                return Err(Error::Guarded);
+            }
+            Arc::clone(&slot.check)
+        };
+        check()?;
+        let mut selected = self.b06_native_use.lock().map_err(|_| Error::Guarded)?;
+        let slot = selected.as_mut().ok_or(Error::Guarded)?;
+        if slot.id != guard.id || slot.phase != B06NativeUsePhase::ReadOnlyOpen {
+            return Err(Error::Guarded);
+        }
+        slot.phase = B06NativeUsePhase::CheckedImport;
+        Ok(())
+    }
     pub fn check_operational_effect(&self) -> Result<()> {
+        let native_check = self
+            .b06_native_use
+            .lock()
+            .map_err(|_| Error::Guarded)?
+            .as_ref()
+            .map(|slot| (slot.phase, Arc::clone(&slot.check)));
+        if let Some((phase, check)) = native_check {
+            if phase == B06NativeUsePhase::ReadOnlyOpen {
+                return Err(Error::Guarded);
+            }
+            check()?;
+        }
         check_operational_effect_clock(
             self.operational_extension.as_ref(),
             self.operational_effect_clock.as_ref(),
@@ -755,7 +900,7 @@ impl Authority {
         }
         Ok(())
     }
-    fn observe(&self, head: Id) -> Result<Id> {
+    fn fresh_snapshots(&self) -> Result<(MutexGuard<'_, State>, [Result<Snapshot>; 2])> {
         let mut state = self.state.lock().map_err(|_| Error::Guarded)?;
         if let Some((path, retained_epoch)) = &state.marker {
             let raw = read_marker(path)?.ok_or(Error::Guarded)?;
@@ -780,9 +925,8 @@ impl Authority {
             return Err(Error::Io);
         }
         let observations = self.transport.observe(challenge, state.floors);
-        let mut publication = None;
+        let mut snapshots = [Err(Error::Guarded), Err(Error::Guarded)];
         let mut floors = state.floors;
-        let mut refusal = None;
         for (i, observed) in observations.into_iter().enumerate() {
             let checked = (|| -> Result<Snapshot> {
                 let o = observed?;
@@ -813,26 +957,9 @@ impl Authority {
                 floors[i] = floor;
                 Ok(snapshot)
             })();
-            let snapshot = match checked {
-                Ok(s) => s,
-                Err(e) => {
-                    retain_observation_failure(&mut refusal, e);
-                    continue;
-                }
-            };
-            let f = snapshot.fields();
-            // Each verified contiguous higher cut is retained even if another
-            // provider is absent or this snapshot cannot authorize writing.
-            if !f.ready || f.pending != [0; 32] {
-                retain_observation_failure(&mut refusal, Error::Guarded);
-            }
-            if f.generation != self.generation || f.session != self.session || f.head != head {
-                retain_observation_failure(&mut refusal, Error::Stale);
-            }
-            if publication.is_some_and(|p| p != f.publication) || f.publication == [0; 32] {
-                retain_observation_failure(&mut refusal, Error::Guarded);
-            }
-            publication = Some(f.publication);
+            // Keep per-domain refusals as well as successful snapshots: a
+            // verified peer refusal must still outrank an unavailable domain.
+            snapshots[i] = checked;
         }
         if let Some((path, retained_epoch)) = &state.marker {
             // An attach may be checking a newer epoch while its old retained
@@ -845,10 +972,109 @@ impl Authority {
             replace_marker(path, &encode_marker(*retained_epoch, floors))?;
         }
         state.floors = floors;
+        Ok((state, snapshots))
+    }
+    fn observe(&self, head: Id) -> Result<Id> {
+        let (_state, snapshots) = self.fresh_snapshots()?;
+        let mut publication = None;
+        let mut refusal = None;
+        for observed in snapshots {
+            let snapshot = match observed {
+                Ok(snapshot) => snapshot,
+                Err(error) => {
+                    retain_observation_failure(&mut refusal, error);
+                    continue;
+                }
+            };
+            let f = snapshot.fields();
+            if !f.ready || f.pending != [0; 32] {
+                retain_observation_failure(&mut refusal, Error::Guarded);
+            }
+            if f.generation != self.generation || f.session != self.session || f.head != head {
+                retain_observation_failure(&mut refusal, Error::Stale);
+            }
+            if publication.is_some_and(|p| p != f.publication) || f.publication == [0; 32] {
+                retain_observation_failure(&mut refusal, Error::Guarded);
+            }
+            publication = Some(f.publication);
+        }
         if let Some(error) = refusal {
             return Err(error);
         }
         publication.ok_or(Error::Guarded)
+    }
+
+    /// Reconcile only an explicitly reopened original B06 bootstrap. Unsigned
+    /// transport errors and diagnostic dispatched flags never establish absence.
+    pub(crate) fn reconcile_b06_initial(
+        &self,
+        keyring: &Path,
+        candidate: &NativeBinding,
+    ) -> Result<B06InitialReconciliation> {
+        if keyring.as_os_str()
+            != Path::new(cec_core::pndr_dpos_b06_binding::OWNER_ROOT)
+                .join("keyring")
+                .as_os_str()
+            || read_marker(&keyring.join(MARKER))?.as_deref() != Some(GUARDED)
+            || self.capacity() != wire::Capacity::DposI5LocalV1
+            || self.generation != 1
+            || candidate.command_kind != 3
+            || candidate.parent != [0; 32]
+            || candidate.head == [0; 32]
+            || candidate.archive_digest == [0; 32]
+            || candidate.archive_length == 0
+        {
+            return Err(Error::Guarded);
+        }
+        let (_state, observations) = self.fresh_snapshots()?;
+        let mut snapshots = Vec::with_capacity(2);
+        let mut refusal = None;
+        for observed in observations {
+            match observed {
+                Ok(snapshot) => snapshots.push(snapshot),
+                Err(error) => retain_observation_failure(&mut refusal, error),
+            }
+        }
+        if let Some(error) = refusal {
+            return Err(error);
+        }
+        if snapshots.len() != 2 {
+            return Err(Error::Guarded);
+        }
+        let pair = self.pair_identity()?;
+        let virgin = |snapshot: &Snapshot| {
+            b06_virgin_snapshot(snapshot, pair, self.generation, self.session)
+        };
+        if snapshots.iter().all(virgin) {
+            return Ok(B06InitialReconciliation::Virgin);
+        }
+        if snapshots.iter().any(virgin)
+            || snapshots.iter().any(|snapshot| {
+                let f = snapshot.fields();
+                f.generation != self.generation
+                    || f.session != self.session
+                    || !f.ready
+                    || f.pending != [0; 32]
+            })
+        {
+            return Err(Error::Guarded);
+        }
+        let committed = self.verified(self.transport.current_publication()?)?;
+        let statement = committed.statement();
+        self.verify_epoch(statement)?;
+        let publication = statement.identity().map_err(|_| Error::Protocol)?;
+        if statement.kind != wire::PUBLISH
+            || statement.native != *candidate
+            || snapshots.iter().any(|snapshot| {
+                let f = snapshot.fields();
+                f.head != candidate.head || f.publication != publication
+            })
+        {
+            return Err(Error::Stale);
+        }
+        // attach() rechecks the full certificate and challenged currentness
+        // before replacing GUARDED with the enrolled marker. No publish occurs.
+        Ok(B06InitialReconciliation::Committed)
     }
     pub fn check_current(&self, head: Id) -> Result<()> {
         let result = self.observe(head).map(|_| ());
@@ -1233,6 +1459,26 @@ fn history_recovery_binding(
 pub(crate) fn marker_present(keyring: &Path) -> Result<bool> {
     Ok(read_marker(&keyring.join(MARKER))?.is_some())
 }
+fn b06_virgin_snapshot(snapshot: &Snapshot, pair: Id, generation: u64, session: Id) -> bool {
+    let f = snapshot.fields();
+    f.generation == generation
+        && f.session == session
+        && f.revision == 0
+        && f.cut == pair
+        && f.head == [0; 32]
+        && f.publication == [0; 32]
+        && f.pending == [0; 32]
+        && !f.ready
+}
+
+pub(crate) enum B06InitialReconciliation {
+    /// Both independently challenged original providers remain at their
+    /// authenticated revision-zero publication state, with no pending decision.
+    Virgin,
+    /// The exact original publication is already fully committed and current.
+    Committed,
+}
+
 pub(crate) enum InitialPublicationMarker {
     Absent,
     Guarded,
@@ -1404,6 +1650,29 @@ fn replace_marker(path: &Path, bytes: &[u8]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn b06_native_keyring_selection_accepts_only_exact_original_or_saved_kit_layout() {
+        use cec_core::pndr_dpos_b06_binding::{OWNER_ROOT, RESTORED_OWNER_ROOT};
+        for path in [
+            Path::new(OWNER_ROOT).join("keyring"),
+            Path::new(RESTORED_OWNER_ROOT).join("keyring"),
+            Path::new(RESTORED_OWNER_ROOT).join("reconstruction/restored/keyring"),
+        ] {
+            assert!(b06_native_keyring_path(&path));
+            assert!(!b06_native_keyring_path(&PathBuf::from(format!(
+                "{}/.",
+                path.display()
+            ))));
+        }
+        for path in [
+            Path::new(OWNER_ROOT).join("reconstruction/restored/keyring"),
+            Path::new(RESTORED_OWNER_ROOT).join("reconstruction/other/keyring"),
+            Path::new(RESTORED_OWNER_ROOT).join("reconstruction/restored/keyring/child"),
+            Path::new("/foreign/account/reconstruction/restored/keyring").to_path_buf(),
+        ] {
+            assert!(!b06_native_keyring_path(&path));
+        }
+    }
     #[cfg(target_os = "linux")]
     #[test]
     fn operational_effect_clock_requires_live_current_files_but_not_for_historical_data() {
@@ -1706,6 +1975,74 @@ mod tests {
         );
         assert_eq!(decode_marker(&old).unwrap().epoch.verifier, enrolled);
     }
+    #[test]
+    fn b06_virgin_requires_fresh_signed_original_state_without_pending_or_history() {
+        use ed25519_dalek::{Signer, SigningKey};
+        let keys = [
+            SigningKey::from_bytes(&[31; 32]),
+            SigningKey::from_bytes(&[32; 32]),
+        ];
+        let pair = Pair {
+            capacity: wire::Capacity::DposI5LocalV1,
+            original: [7; 160],
+            domains: std::array::from_fn(|i| wire::Domain {
+                service: [i as u8 + 1; 32],
+                key: keys[i].verifying_key().to_bytes(),
+                enrollment: [i as u8 + 3; 32],
+            }),
+        };
+        let challenge = [9; 32];
+        let pair_id = pair.identity().unwrap();
+        let session = [11; 32];
+        let fields = |domain| wire::SnapshotFields {
+            pair: pair_id,
+            challenge,
+            generation: 1,
+            session,
+            head: [0; 32],
+            publication: [0; 32],
+            revision: 0,
+            cut: pair_id,
+            pending: [0; 32],
+            ready: false,
+            domain,
+        };
+        let sign = |fields: &wire::SnapshotFields| {
+            let mut raw = fields.body().unwrap();
+            raw.extend(
+                keys[fields.domain as usize]
+                    .sign(&wire::signature_message(&raw))
+                    .to_bytes(),
+            );
+            raw
+        };
+        for domain in 0..=1 {
+            let original = fields(domain);
+            let raw = sign(&original);
+            let snapshot = Snapshot::verify(&raw, &pair, challenge, domain).unwrap();
+            assert!(b06_virgin_snapshot(&snapshot, pair_id, 1, session));
+            assert!(Snapshot::verify(&raw, &pair, [10; 32], domain).is_err());
+            assert!(Snapshot::verify(&raw, &pair, challenge, 1 - domain).is_err());
+            for change in 0..7 {
+                let mut changed = original.clone();
+                match change {
+                    0 => changed.pending = [13; 32],
+                    1 => changed.publication = [14; 32],
+                    2 => changed.head = [15; 32],
+                    3 => changed.revision = 1,
+                    4 => changed.cut = [16; 32],
+                    5 => changed.generation = 2,
+                    _ => changed.session = [17; 32],
+                }
+                let checked = Snapshot::verify(&sign(&changed), &pair, challenge, domain).unwrap();
+                assert!(
+                    !b06_virgin_snapshot(&checked, pair_id, 1, session),
+                    "{change}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn unavailable_never_masks_a_peer_observation_refusal() {
         let mut unavailable = None;

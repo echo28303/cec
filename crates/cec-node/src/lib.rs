@@ -1,6 +1,8 @@
 //! Reference node composition. The wallet retains all spending/viewing secrets.
 mod admission;
 mod anchor_sync;
+mod b06_local;
+pub use b06_local::FinancialHistory as B06FinancialHistory;
 mod bench_events;
 mod collector;
 mod dpos_p5;
@@ -50,6 +52,7 @@ pub struct Node {
     pub network: cec_network::fixed::NetworkHandle,
     pub engine: engine::Engine,
     ready: AtomicBool,
+    b06_financial: Option<Arc<b06_local::Selection>>,
     workers: Arc<Semaphore>,
     readers: Arc<Semaphore>,
     fee_collectors: Arc<Semaphore>,
@@ -68,6 +71,9 @@ pub struct Node {
 }
 impl Node {
     pub(crate) fn require_operational_clock(&self) -> Result<()> {
+        if let Some(selected) = &self.b06_financial {
+            selected.check(&self.writer)?;
+        }
         #[cfg(feature = "pndr-local-network-candidate")]
         if let Some(selected) = &self.operational_launch {
             selected.check_live()?;
@@ -155,6 +161,9 @@ impl Node {
     }
     pub(crate) fn require_consensus_ready(&self) -> Result<()> {
         self.require_network_admission()?;
+        if let Some(selected) = &self.b06_financial {
+            selected.check(&self.writer)?;
+        }
         if self.descriptor.dpos_reward_only() {
             return Err(Code::FastPathDisabled);
         }
@@ -677,7 +686,9 @@ impl Node {
         let p7 = descriptor.dpos_commission_share() && !p11;
         let p10 = descriptor.dpos_reserve_recovery();
         let p9 = descriptor.dpos_reserve_capture() && !p10;
-        let expected_profile = if descriptor.swaps_s08_local() {
+        let expected_profile = if descriptor.dpos_b06_local() {
+            cec_ledger::staking::authority_continuity_profile()
+        } else if descriptor.swaps_s08_local() {
             cec_core::pndr_s28_capacity::SwapsS08Local::identity()
         } else if descriptor.swaps_s07_local() {
             cec_core::pndr_s28_capacity::SwapsS07Local::identity()
@@ -739,7 +750,15 @@ impl Node {
         let permit = descriptor
             .local_pndr_authorization()
             .ok_or(Code::WrongProfile)?;
-        if descriptor.nam_fee_local() {
+        if descriptor.dpos_b06_local() {
+            native_validators_exact_source(
+                permit.manifest(),
+                &self.engine,
+                &keys,
+                cec_core::pndr_dpos_b06_binding::AUTHORIZATION_SCHEMA,
+                4,
+            )?;
+        } else if descriptor.nam_fee_local() {
             native_validators_exact_source(
                 permit.manifest(),
                 &self.engine,
@@ -849,7 +868,13 @@ impl Node {
             return Err(Code::FastPathDisabled);
         }
         match request {
-            Request::DposP5Control { action } => dpos_p5::control(self.clone(), action, authorization.as_deref()).await,
+            Request::DposP5Control { action } => {
+                if self.descriptor.dpos_b06_local() {
+                    dpos_p5::control_b06(self.clone(), action, authorization.as_deref()).await
+                } else {
+                    dpos_p5::control(self.clone(), action, authorization.as_deref()).await
+                }
+            },
             Request::NamS10FeeWindow {height} => {
                 if !self.descriptor.nam_fee_local() {return Err(Code::FastPathDisabled);}
                 if authorization.as_deref()!=Some(self.metrics_authorization.as_str()) {return Err(Code::LocalAuthRequired);}
@@ -909,6 +934,8 @@ impl Node {
             }
             Request::GetCheckpoint { .. } | Request::StreamCheckpoints { .. } => Err(Code::Malformed),
             Request::GetHealth => self.read(|node| {
+                let current_financial_snapshot = node.b06_financial.as_ref()
+                    .is_none_or(|selected| selected.check(&node.writer).is_ok());
                 // One bounded writer read keeps the retained-payment census,
                 // checkpoint and durable sequence coherent. Its lock is
                 // released before the separate volatile collector observation.
@@ -936,7 +963,7 @@ impl Node {
                     financial
                 } else { Value::Null };
                 Ok(
-                    json!({"ready":node.ready.load(Ordering::Acquire)&&!node.anchor_sync.admission.paused(),"consensus_ready":node.ready.load(Ordering::Acquire),"financial":financial,"height":head.height,"state_hash_hex":hex::encode(head.state_hash),"config_hash_hex":hex::encode(node.context.config),"profile_id_hex":hex::encode(node.context.profile),"signing_halted":writer.signing_halted,"reserve_count":writer.reserve_count,"reserve_budget":writer.reserve_budget,"durable_sequence":writer.durable_sequence,"backlog":node.admission.len()?,"payment_backlog":payment_backlog,"verification_active":writer.active_verifications,"verification_queued":writer.queued_verifications,"version":env!("CARGO_PKG_VERSION"),"version_hashes":node.provenance,"disk":health::disk(&node.database),"minimum_free_disk_bytes":node.minimum_free_disk_bytes}),
+                    json!({"ready":current_financial_snapshot&&node.ready.load(Ordering::Acquire)&&!node.anchor_sync.admission.paused(),"consensus_ready":node.ready.load(Ordering::Acquire)&&node.b06_financial.is_none(),"readiness_source":if node.b06_financial.is_some(){"b06-independent-signed-history"}else{"native-engine"},"financial":financial,"height":head.height,"state_hash_hex":hex::encode(head.state_hash),"config_hash_hex":hex::encode(node.context.config),"profile_id_hex":hex::encode(node.context.profile),"signing_halted":writer.signing_halted,"reserve_count":writer.reserve_count,"reserve_budget":writer.reserve_budget,"durable_sequence":writer.durable_sequence,"backlog":node.admission.len()?,"payment_backlog":payment_backlog,"verification_active":writer.active_verifications,"verification_queued":writer.queued_verifications,"version":env!("CARGO_PKG_VERSION"),"version_hashes":node.provenance,"disk":health::disk(&node.database),"minimum_free_disk_bytes":node.minimum_free_disk_bytes}),
                 )
             }).await,
             Request::GetMetrics => {

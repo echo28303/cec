@@ -81,6 +81,19 @@ pub(super) fn run_retained_public_completion(current: bool) {
             .unwrap()
             .starts_with("joined-")
     );
+    if current {
+        let selection: Value = serde_json::from_slice(
+            &fs::read(
+                Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("../../.local/dpos-b05-f1/timing-selection.json"),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(selection["purpose"], "timing");
+        assert_eq!(Path::new(selection["root"].as_str().unwrap()), source);
+        assert_eq!(selection["saved_seeds_are_not_restart_authority"], true);
+    }
     let mut nonce = [0; 16];
     rand_core::OsRng.fill_bytes(&mut nonce);
     let root = parent.join(format!("observation-{}", hex::encode(nonce)));
@@ -219,6 +232,20 @@ fn genuine_first_late_evidence_and_mature_redeem() {
 /// Reuse the owner/proof/accounting construction, not a retained instance.
 /// B05 selects current authority continuity and the real ABCI writer callback.
 pub(super) fn run_first_late_evidence_and_mature_redeem(current: bool) {
+    run_first_late_selected(current, 0);
+}
+
+pub(super) fn resume_f1_timing_h2() {
+    run_first_late_selected(true, 2);
+}
+
+pub(super) fn resume_f1_timing_h6() {
+    run_first_late_selected(true, 6);
+}
+
+fn run_first_late_selected(current: bool, resume_height: u64) {
+    assert!(matches!(resume_height, 0 | 2 | 6));
+    let resume = resume_height > 0;
     let started = Instant::now();
     let parent = Path::new(env!("CARGO_MANIFEST_DIR")).join(if current {
         "../../.local/dpos-b05/offline-timing"
@@ -226,31 +253,93 @@ pub(super) fn run_first_late_evidence_and_mature_redeem(current: bool) {
         "../../.local/s07-p10"
     });
     assert!(parent.is_dir(), "explicit P10 execution directory required");
-    let mut nonce = [0; 16];
-    rand_core::OsRng.fill_bytes(&mut nonce);
-    let root = parent
-        .canonicalize()
-        .unwrap()
-        .join(format!("joined-{}", hex::encode(nonce)));
-    fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+    let root = if resume {
+        let selection: Value = serde_json::from_slice(
+            &fs::read(
+                Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("../../.local/dpos-b05-f1/timing-selection.json"),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(selection["purpose"], "timing");
+        let root = std::path::PathBuf::from(selection["root"].as_str().unwrap());
+        assert_eq!(root.parent().unwrap(), parent.canonicalize().unwrap());
+        root
+    } else if current {
+        fixture::select_b05_f1_root("timing")
+    } else {
+        let mut nonce = [0; 16];
+        rand_core::OsRng.fill_bytes(&mut nonce);
+        let root = parent
+            .canonicalize()
+            .unwrap()
+            .join(format!("joined-{}", hex::encode(nonce)));
+        fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+        root
+    };
     eprintln!(
-        "S07_P10 retained fresh root={} budget_seconds=600",
+        "S07_P10 retained {} root={} budget_seconds=600",
+        if resume {
+            "same-instance continuation"
+        } else {
+            "fresh"
+        },
         root.display()
     );
     let mut seeds = [[0; 32]; 3];
-    for seed in &mut seeds {
-        rand_core::OsRng.fill_bytes(seed);
+    if resume {
+        for (index, seed) in seeds.iter_mut().enumerate() {
+            *seed = fs::read(root.join(format!("financial-owner-{index}.seed")))
+                .unwrap()
+                .as_slice()
+                .try_into()
+                .unwrap();
+        }
+    } else {
+        for seed in &mut seeds {
+            rand_core::OsRng.fill_bytes(seed);
+        }
+    }
+    if current && !resume {
+        for (index, seed) in seeds.iter().enumerate() {
+            fixture::retain_b05_private(&root.join(format!("financial-owner-{index}.seed")), seed);
+        }
     }
     let [owner_secret, unused_liquid_owner, operator] =
         seeds.map(|s| crate::nam_spending_secret(&s).unwrap());
-    let mut core = if current {
+    if current {
+        for (index, secret) in [owner_secret, unused_liquid_owner, operator]
+            .iter()
+            .enumerate()
+        {
+            let seed: [u8; 32] = fs::read(root.join(format!("financial-owner-{index}.seed")))
+                .unwrap()
+                .as_slice()
+                .try_into()
+                .unwrap();
+            assert!(crate::nam_spending_secret(&seed).unwrap() == *secret);
+        }
+    }
+    let mut core = if resume_height == 6 {
+        Core::resume_b05_f1_timing_h6(&root)
+    } else if resume {
+        Core::resume_b05_f1_timing_h2(&root)
+    } else if current {
         Core::new_b05(&root, owner_secret, unused_liquid_owner, operator)
     } else {
         Core::new_s07_p3(&root, owner_secret, unused_liquid_owner, operator)
     };
     let initial = core.initial.clone();
     let source = core.own_pool;
-    let mut store = fresh(&root.join("owner"), &initial, seeds[0]);
+    let mut store = if resume {
+        from_engine(
+            IndexedStore::component_reopen(&root.join("owner"), context(&initial), [51; 32])
+                .unwrap(),
+        )
+    } else {
+        fresh(&root.join("owner"), &initial, seeds[0])
+    };
     let config = initial.staking().unwrap().config();
     assert_eq!(
         config.local_profile,
@@ -269,7 +358,9 @@ pub(super) fn run_first_late_evidence_and_mature_redeem(current: bool) {
         (5, 6 * 86400, 7 * 86400)
     );
     assert!(!initial.descriptor().network_admission_allowed());
-    core.apply(None); // H1
+    if !resume {
+        core.apply(None);
+    } // H1
     let entitlement = initial
         .descriptor()
         .nam_genesis()
@@ -279,25 +370,48 @@ pub(super) fn run_first_late_evidence_and_mature_redeem(current: bool) {
         .find(|e| e.pool == source && e.owner == owner(owner_secret) && e.role == Role::Delegation)
         .unwrap()
         .identity;
-    let state = core.ledger.staking().unwrap();
-    let adoption = Witness::adoption(
-        state.binding(),
-        state.checkpoint(),
-        entitlement,
-        owner_secret.field(),
-        state.initial_metadata(entitlement).unwrap(),
-        initial.descriptor().nam_context().identity(),
-        FieldBytes::new(core.ledger.root()).unwrap(),
-    )
-    .unwrap();
-    let adopted = commit(&mut core, &mut store, &adoption); // H2
+    let adopted = if resume {
+        let plans = store.dpos_plans().unwrap();
+        assert_eq!(
+            plans.len(),
+            2,
+            "exact Adopt and original RequestExit plans required"
+        );
+        let selected = plans
+            .into_iter()
+            .find(|p| p.public().unwrap().action == Action::Adopt)
+            .unwrap();
+        let candidate = store.dpos_candidate(&selected.id).unwrap().unwrap();
+        let raw = cec_api::decode(&candidate.bytes, 1_048_576).unwrap();
+        let candidate = Candidate::decode(&raw).unwrap();
+        assert_eq!(core.ledger.applied()[&candidate.identity().unwrap()].0, 2);
+        assert_eq!(selected.public().unwrap().entitlement, entitlement);
+        selected
+    } else {
+        let state = core.ledger.staking().unwrap();
+        let adoption = Witness::adoption(
+            state.binding(),
+            state.checkpoint(),
+            entitlement,
+            owner_secret.field(),
+            state.initial_metadata(entitlement).unwrap(),
+            initial.descriptor().nam_context().identity(),
+            FieldBytes::new(core.ledger.root()).unwrap(),
+        )
+        .unwrap();
+        commit(&mut core, &mut store, &adoption)
+    }; // Original H2 adoption is never repeated.
     let active = claim(&mut store, &adopted, 0);
     // Historical H3 duty begins with the adopted, funded origin still bonded.
-    let reference = core.ledger.height() + 1;
-    assert_eq!(reference, 3);
+    let reference = 3;
+    if resume_height < 6 {
+        assert_eq!(core.ledger.height() + 1, reference);
+    }
     assert!(active.metadata.class == Class::Active);
     assert_eq!(active.metadata.exposures[0].history, entitlement);
-    assert!(assets(&core, &active.metadata) > Units::ZERO);
+    if resume_height < 6 {
+        assert!(assets(&core, &active.metadata) > Units::ZERO);
+    }
     let source_power = core
         .ledger
         .staking()
@@ -308,24 +422,105 @@ pub(super) fn run_first_late_evidence_and_mature_redeem(current: bool) {
         .find(|p| p.pool == source)
         .unwrap();
     assert!(source_power.power > 0);
-    let request_exit = continuation(
-        &core,
-        owner_secret,
-        active.clone(),
-        Action::RequestExit,
-        Some(active.metadata.units.units().unwrap().get()),
-    );
-    let requested = commit(&mut core, &mut store, &request_exit); // H3
+    let requested = if resume {
+        let selected = store
+            .dpos_plans()
+            .unwrap()
+            .into_iter()
+            .find(|p| p.public().unwrap().action == Action::RequestExit)
+            .unwrap();
+        let statement = selected.public().unwrap();
+        assert_eq!(statement.inputs.len(), 1);
+        assert!(statement.inputs[0] == active.metadata);
+        if resume_height == 2 {
+            assert_eq!(
+                statement.checkpoint,
+                core.ledger.staking().unwrap().checkpoint()
+            );
+        }
+        let retained = store.dpos_candidate(&selected.id).unwrap().unwrap();
+        let bytes = cec_api::decode(&retained.bytes, 1_048_576).unwrap();
+        let candidate = Candidate::decode(&bytes).unwrap();
+        assert_eq!(retained.id, candidate.identity().unwrap());
+        assert!(
+            fs::read(root.join(format!("owner-candidate-{}.bin", hex::encode(retained.id))))
+                .unwrap()
+                == bytes
+        );
+        let cec_nam::operation::Kind::DposClaim { statement: encoded } = &candidate.body.kind
+        else {
+            panic!("original owner request required")
+        };
+        assert!(*encoded == statement.encode().unwrap());
+        if resume_height == 6 {
+            assert_eq!(
+                core.ledger.applied()[&retained.id].0,
+                3,
+                "the original RequestExit already owns signed H3; never resubmit it"
+            );
+            assert_eq!(
+                store
+                    .dpos_status(&selected.id)
+                    .unwrap()
+                    .confirmed
+                    .unwrap()
+                    .0,
+                3
+            );
+        } else {
+            core.ledger
+                .verify_payment(&cec_crypto::NativeCrypto::new(), &bytes)
+                .unwrap();
+            assert!(!core.ledger.applied().contains_key(&retained.id));
+            let mut statuses = Vec::new();
+            for (index, writer) in core.writers.iter().enumerate() {
+                let status = writer.financial_candidate_status(retained.id).unwrap();
+                statuses.push(
+                    json!({"writer":index,"sequence":writer.status().unwrap().durable_sequence,
+                "original_candidate":hex::encode(retained.id),"payment_known":status.payment_known,
+                "fact_known":status.fact_known,"restriction_count":status.restriction_count}),
+                );
+            }
+            fixture::retain_b05_private(
+                &root.join("continuation-original-request-status.json"),
+                &serde_json::to_vec(&statuses).unwrap(),
+            );
+            // Exact original candidate only: reserve/publish reuse any original
+            // durable intent/vote rather than creating a competing payment.
+            core.apply(Some(&candidate));
+            confirm(&mut core, &mut store, &selected, &candidate);
+        }
+        selected
+    } else {
+        let request_exit = continuation(
+            &core,
+            owner_secret,
+            active.clone(),
+            Action::RequestExit,
+            Some(active.metadata.units.units().unwrap().get()),
+        );
+        commit(&mut core, &mut store, &request_exit)
+    }; // H3
     let reserved = claim(&mut store, &requested, 0);
     let request = reserved.metadata.reservation;
     assert!(core.ledger.staking().unwrap().result(request).is_none());
-    core.apply(None); // H4 authenticates canonical H3 duty by successor LastCommit.
-    let materialized = core.materialize_signed_evidence(SignedEvidence {
-        case: "duplicate_vote",
-        reference_height: reference,
-        conflicting_height: reference,
-        duplicate_consensus: Some(source_power.consensus),
-    });
+    if resume_height < 6 {
+        core.apply(None);
+    } // H4 already retained for H6.
+    let materialized = if resume_height == 6 {
+        // The original proof was signed once at H4 and retained before H5.
+        // Reload its exact response; the resumed worker verifies the same raw
+        // native proof and anchor without invoking its materializer again.
+        serde_json::from_slice(&fs::read(root.join("driver-decisions/0006-response.json")).unwrap())
+            .unwrap()
+    } else {
+        core.materialize_signed_evidence(SignedEvidence {
+            case: "duplicate_vote",
+            reference_height: reference,
+            conflicting_height: reference,
+            duplicate_consensus: Some(source_power.consensus),
+        })
+    };
     assert_eq!(materialized["op"], "materialize_evidence");
     assert_eq!(materialized["materialized_height"], 4);
     assert_eq!(materialized["reference_height"], reference);
@@ -343,6 +538,14 @@ pub(super) fn run_first_late_evidence_and_mature_redeem(current: bool) {
         hex::encode(native_hash)
     ));
     let retained_before = fs::read(&retained_path).unwrap();
+    if resume_height == 6 {
+        let saved: Value = serde_json::from_slice(&retained_before).unwrap();
+        assert!(
+            saved == materialized,
+            "original materialized proof bytes and metadata must be unchanged"
+        );
+    }
+
     let ref_seconds = materialized["reference_seconds"].as_u64().unwrap();
     let ref_nanos = materialized["reference_nanos"].as_u64().unwrap();
     let cec_deadline = ref_seconds + config.evidence_seconds;
@@ -584,6 +787,8 @@ pub(super) fn run_first_late_evidence_and_mature_redeem(current: bool) {
         "elapsed_ms":started.elapsed().as_millis()});
     let mut report = report;
     report["authority_continuity"] = json!(current);
+    report["same_instance_continuation_from_height"] = json!(resume_height);
+    report["reused_owner_proofs"] = json!(if resume { 2 } else { 0 });
     report["real_finalize_commit"] = json!(current);
     report["scripted_component_time_jump"] = json!(true);
     report["ordinary_block_interval_ms"] = json!(if current { 12000 } else { 1000 });

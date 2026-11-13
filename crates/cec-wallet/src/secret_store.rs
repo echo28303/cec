@@ -727,7 +727,7 @@ pub(crate) fn read_private(path: &Path, max: usize) -> Result<Vec<u8>> {
     cec_swap_core::private_io::read_private(path, max).map_err(WalletError::from)
 }
 
-fn write_new_sync(path: &Path, bytes: &[u8]) -> Result<()> {
+pub(crate) fn write_new_sync(path: &Path, bytes: &[u8]) -> Result<()> {
     let parent = path.parent().ok_or(WalletError::Io)?;
     private_dir(parent)?;
     #[cfg(feature = "local-fault-tests")]

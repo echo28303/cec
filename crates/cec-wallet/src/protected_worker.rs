@@ -77,6 +77,7 @@ fn selected_endpoint_scope(endpoint: &Path) -> bool {
         cec_core::pndr_wallet_s01b_binding::RUN_ROOT,
         cec_core::pndr_wallet_s08_binding::RUN_ROOT,
         cec_core::pndr_wallet_s09_binding::RUN_ROOT,
+        cec_core::pndr_dpos_b06_binding::RUN_ROOT,
         cec_core::pndr_wallet_s10_binding::RUN_ROOT,
         cec_core::pndr_wallet_s05b_binding::RUN_ROOT,
         cec_core::pndr_wallet_s07r1_binding::RUN_ROOT,
@@ -345,6 +346,20 @@ mod workspace_tests {
             }
         }
     }
+    #[test]
+    fn b06_f1_workspace_requires_its_exact_original_endpoint() {
+        let run = Path::new(cec_core::pndr_dpos_b06_binding::RUN_ROOT);
+        assert!(selected_endpoint_scope(&run.join("p")));
+        for refused in [
+            run.to_owned(), run.join("q"), run.join("p/child"),
+            run.join("recovered/account"),
+            PathBuf::from(format!("{}-other/p", run.display())),
+            run.parent().unwrap().join("financial-02/p"),
+        ] {
+            assert!(!selected_endpoint_scope(&refused));
+        }
+    }
+
     #[test]
     fn selected_endpoint_rejects_arbitrary_tmpfs_and_drop_preserves_replacement() -> Result<()> {
         let run = Path::new(cec_core::pndr_wallet_s09_binding::RUN_ROOT);

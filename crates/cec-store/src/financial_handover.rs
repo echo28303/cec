@@ -69,6 +69,11 @@ pub(super) struct FinancialState {
     pub(super) outbox: BTreeMap<u64, AuthorityTag>,
 }
 impl FinancialState {
+    /// Retained historical DATA, including dependencies whose current signing
+    /// authority has retired. This never authorizes their emission or reuse.
+    pub(super) fn historical_dependency(&self, tx: Id) -> bool {
+        self.dependencies.contains_key(&tx)
+    }
     /// Exact indexed admission knowledge; never scans lifetime handover history.
     pub(super) fn admission_duty(&self, tx: Id, payment: &[u8]) -> Result<bool, StoreError> {
         let mut duty = false;
@@ -1546,14 +1551,15 @@ impl State {
 }
 /// The old blanket padding predates typed prospective owner obligations. In
 /// B03 ordinary payments/administration create no future owner claim; Deposit's
-/// exact active/residual/exit branches are already prepaid by exit_completion_room.
+/// exact branches and RequestExit's three continuations are already prepaid by
+/// exit_completion_room.
 /// Other optional shapes retain their older conservative padding.
 fn optional_completion_padding(
-    state: &State,
+    new_optional: bool,
     event: &Event,
     capacity: Capacity,
 ) -> Result<bool, StoreError> {
-    if !state.financial.new_optional {
+    if !new_optional {
         return Ok(false);
     }
     if capacity != Capacity::DposB03Local {
@@ -1567,12 +1573,12 @@ fn optional_completion_padding(
         cec_nam::operation::Candidate::decode(payment).map_err(|_| StoreError::Integrity)?;
     Ok(match candidate.body.kind {
         cec_nam::operation::Kind::Transfer | cec_nam::operation::Kind::DposAdmin { .. } => false,
-        cec_nam::operation::Kind::DposClaim { statement } => {
+        cec_nam::operation::Kind::DposClaim { statement } => !matches!(
             cec_nam::dpos::Statement::decode(&statement)
                 .map_err(|_| StoreError::Integrity)?
-                .action
-                != cec_nam::dpos::Action::Deposit
-        }
+                .action,
+            cec_nam::dpos::Action::Deposit | cec_nam::dpos::Action::RequestExit
+        ),
         _ => true,
     })
 }
@@ -1614,7 +1620,8 @@ impl Inner {
             .is_some_and(|s| s.config().reserve_capture())
         {
             let exit_remaining = next.exit_completion_room()?;
-            let padding = optional_completion_padding(next, event, capacity)?;
+            let padding =
+                optional_completion_padding(next.financial.new_optional, event, capacity)?;
             next.check_exit_note_headroom()?;
             if next.financial.new_optional || exit_remaining > 0 {
                 next.local.check_financial_completion_headroom(
@@ -1675,6 +1682,7 @@ impl Inner {
         if let Some(vote) = self.state.financial.votes.get(&key) {
             let vote = vote.clone();
             self.check_operational_clock()?;
+            self.check_b06_financial_authority()?;
             return Ok(VoteOutcome::Vote(vote));
         }
         if !self.state.financial.continuations.contains(&key) {
@@ -1691,6 +1699,7 @@ impl Inner {
         #[cfg(test)]
         self.hit(crate::tests::Point::BeforeSign)?;
         self.check_operational_clock()?;
+        self.check_b06_financial_authority()?;
         let vote = Vote {
             phase,
             tx,
@@ -1710,6 +1719,7 @@ impl Inner {
         #[cfg(test)]
         self.hit(crate::tests::Point::BeforeReturn)?;
         self.check_operational_clock()?;
+        self.check_b06_financial_authority()?;
         Ok(VoteOutcome::Vote(
             self.state
                 .financial
@@ -1846,6 +1856,7 @@ impl DurableWriter {
     pub fn validate_vote_emission(&self, pending: &PendingVote) -> Result<(), StoreError> {
         let g = self.lock()?;
         g.check_operational_clock()?;
+        g.check_b06_financial_authority()?;
         if g.failed
             || g.state.integrity_halt
             || g.state.local.halted()
@@ -1864,6 +1875,7 @@ impl DurableWriter {
     pub fn validate_signed_vote_emission(&self, vote: &Vote) -> Result<(), StoreError> {
         let g = self.lock()?;
         g.check_operational_clock()?;
+        g.check_b06_financial_authority()?;
         if g.failed
             || g.state.integrity_halt
             || g.state.local.halted()
@@ -1957,6 +1969,9 @@ impl DurableWriter {
     pub fn seal_financial(&self, transition: &Transition) -> Result<FinancialReport, StoreError> {
         let mut g = self.lock()?;
         g.check_operational_clock()?;
+        // Current B06 authority owns the irreversible seal/install/release too,
+        // not only the later report or ACK signature. Other profiles are unchanged.
+        g.check_b06_financial_authority()?;
         let capacity = handover_capacity(&g.state.ledger);
         g.state.require_handover()?;
         if g.failed || g.state.terminal_fenced() {
@@ -1977,7 +1992,15 @@ impl DurableWriter {
         if let Some(report) = g.state.financial.reports.get(&id) {
             let report = report.clone();
             g.check_operational_clock()?;
+            g.check_b06_financial_authority()?;
             return Ok(report);
+        }
+        if g.state.ledger.descriptor().dpos_b06_local()
+            && g.state.financial_transition()? != *transition
+        {
+            // A new B06 cut comes only from this actual current native F/F+1
+            // selection (or its already pinned unfinished original cut).
+            return Err(StoreError::Integrity);
         }
         if !g.state.financial.seals.contains_key(&id) {
             if Some(transition.old.tag) != g.state.local.financial_authority_tag() {
@@ -2018,6 +2041,7 @@ impl DurableWriter {
         }
         let statement = report.statement_with_capacity(capacity)?;
         g.check_operational_clock()?;
+        g.check_b06_financial_authority()?;
         report.signature = g.key.sign(&statement).to_bytes();
         g.persist(
             &self.crypto,
@@ -2027,11 +2051,15 @@ impl DurableWriter {
         #[cfg(test)]
         g.hit(crate::tests::Point::BeforeReturn)?;
         g.check_operational_clock()?;
+        g.check_b06_financial_authority()?;
         Ok(report)
     }
     pub fn install_financial(&self, manifest: &Manifest) -> Result<InstallAck, StoreError> {
         let mut g = self.lock()?;
         g.check_operational_clock()?;
+        // Current B06 authority owns the irreversible seal/install/release too,
+        // not only the later report or ACK signature. Other profiles are unchanged.
+        g.check_b06_financial_authority()?;
         let capacity = handover_capacity(&g.state.ledger);
         g.state.require_handover()?;
         if g.failed || g.state.terminal_fenced() {
@@ -2100,6 +2128,7 @@ impl DurableWriter {
         if let Some(ack) = g.state.financial.acks.get(&id) {
             let ack = ack.clone();
             g.check_operational_clock()?;
+            g.check_b06_financial_authority()?;
             return Ok(ack);
         }
         let raw = g
@@ -2118,6 +2147,7 @@ impl DurableWriter {
         };
         let statement = ack.statement_with_capacity(capacity)?;
         g.check_operational_clock()?;
+        g.check_b06_financial_authority()?;
         ack.signature = g.key.sign(&statement).to_bytes();
         g.persist(
             &self.crypto,
@@ -2127,11 +2157,15 @@ impl DurableWriter {
         #[cfg(test)]
         g.hit(crate::tests::Point::BeforeReturn)?;
         g.check_operational_clock()?;
+        g.check_b06_financial_authority()?;
         Ok(ack)
     }
     pub fn release_financial(&self, completion: &Completion) -> Result<(), StoreError> {
         let mut g = self.lock()?;
         g.check_operational_clock()?;
+        // Current B06 authority owns the irreversible seal/install/release too,
+        // not only the later report or ACK signature. Other profiles are unchanged.
+        g.check_b06_financial_authority()?;
         let capacity = handover_capacity(&g.state.ledger);
         g.state.require_handover()?;
         if g.failed || g.state.terminal_fenced() {
@@ -2144,6 +2178,7 @@ impl DurableWriter {
         if let Some(prior) = g.state.financial.releases.get(&id) {
             let matches = prior == completion;
             g.check_operational_clock()?;
+            g.check_b06_financial_authority()?;
             return if matches {
                 Ok(())
             } else {
@@ -2156,6 +2191,7 @@ impl DurableWriter {
             None,
         )?;
         g.check_operational_clock()?;
+        g.check_b06_financial_authority()?;
         Ok(())
     }
     pub fn continue_financial(
@@ -3119,6 +3155,104 @@ fn check_p8_dependency_capacity_with_capacity(
 #[cfg(test)]
 mod p8_capacity_tests {
     use super::*;
+    #[test]
+    #[ignore = "read-only regression over the selected B05 retained genuine owner candidates"]
+    fn b03_request_exit_prepays_three_continuations_without_blanket_padding() {
+        use cec_nam::{
+            dpos::{Action, Statement},
+            operation::{Candidate, Kind},
+        };
+        use std::fs;
+        let root = std::path::PathBuf::from(std::env::var_os("CEC_B05_CAPACITY_ROOT").unwrap());
+        assert_eq!(root.canonicalize().unwrap(), root);
+        let mut rows = Vec::new();
+        let mut lengths = Vec::new();
+        let mut request = None;
+        for entry in fs::read_dir(&root).unwrap() {
+            let path = entry.unwrap().path();
+            if !path
+                .file_name()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .starts_with("owner-candidate-")
+            {
+                continue;
+            }
+            assert_eq!(path.canonicalize().unwrap(), path);
+            let bytes = fs::read(path).unwrap();
+            let candidate = Candidate::decode(&bytes).unwrap();
+            let tx = candidate.identity().unwrap();
+            let Kind::DposClaim { statement } = candidate.body.kind else {
+                panic!("expected retained owner claim");
+            };
+            let statement = Statement::decode(&statement).unwrap();
+            if !matches!(statement.action, Action::Adopt | Action::RequestExit) {
+                continue;
+            }
+            if statement.action == Action::RequestExit {
+                assert!(request.replace((tx, bytes.clone())).is_none());
+            }
+            lengths.push(bytes.len());
+            rows.push((tx, statement));
+        }
+        assert_eq!(rows.len(), 2, "exact original adoption and refused exit");
+        let (request_tx, request) = request.unwrap();
+        let remaining = exit_completion_room(&rows, &|tx| *tx != request_tx).unwrap();
+        assert_eq!(
+            remaining, 3,
+            "RealizeExit, Settle and Redeem remain promised"
+        );
+        let capacity = Capacity::DposB03Local;
+        assert_eq!(capacity.max_local_payments(), 16);
+        assert_eq!(rows.len() + remaining + P8_LOCAL_COMPLETIONS, 17);
+        let slots = capacity.max_slots();
+        let cert = 41 + AuthorityTag::SIZE + slots.div_ceil(8) + slots * 64;
+        let per = cec_ledger::descriptor::P8_OWNER_CANDIDATE_BYTES + 3 * cert + 128;
+        let actual = lengths.iter().map(|len| len + 3 * cert + 128).sum();
+        for event in [
+            Event::Reserve(request.clone()),
+            Event::Publish {
+                payment: request,
+                rc: vec![],
+            },
+        ] {
+            let padding = optional_completion_padding(true, &event, capacity).unwrap();
+            assert!(!padding);
+            assert!(
+                check_p8_dependency_capacity_with_capacity(
+                    2, 2, actual, actual, per, padding, remaining, capacity
+                )
+                .is_ok()
+            );
+            assert!(
+                check_p8_dependency_capacity_with_capacity(
+                    2, 2, actual, actual, per, true, remaining, capacity
+                )
+                .is_err()
+            );
+            assert!(optional_completion_padding(true, &event, Capacity::Legacy).unwrap());
+            assert!(optional_completion_padding(true, &event, Capacity::DposS06Local).unwrap());
+        }
+        // The selected fact limit, byte limits and all three future slots still
+        // apply independently after deleting only the duplicate blanket margin.
+        let check = |a, d, l, g| {
+            check_p8_dependency_capacity_with_capacity(a, d, l, g, per, false, remaining, capacity)
+        };
+        let a = capacity.max_local_payments() - remaining;
+        let d = capacity.max_payments() - remaining;
+        let l = capacity.max_origin_dependency_bytes() - remaining * per;
+        let g = capacity.global_dependency_bytes() - remaining * per;
+        assert!(check(a, d, l, g).is_ok());
+        for (a, d, l, g) in [
+            (a + 1, d, l, g),
+            (a, d + 1, l, g),
+            (a, d, l + 1, g),
+            (a, d, l, g + 1),
+        ] {
+            assert!(check(a, d, l, g).is_err());
+        }
+    }
     #[test]
     fn b03_prepaid_deposit_completion_fits_selected_origin_and_refuses_exhaustion() {
         let capacity = Capacity::DposB03Local;

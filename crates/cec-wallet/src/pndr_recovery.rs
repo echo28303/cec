@@ -5364,11 +5364,15 @@ mod descriptor_tests {
 /// account and provider endpoint. Its enclosing master/root is not authority.
 #[cfg(feature = "pndr-send-candidate")]
 fn s09_protected_authority_scope(path: &Path) -> bool {
+    use cec_core::pndr_dpos_b06_binding as b06;
     use cec_core::pndr_wallet_s05b_binding as s05b;
     use cec_core::pndr_wallet_s09_binding as s09;
     use cec_core::pndr_wallet_s10_binding as s10;
     use cec_core::pndr_wallet_w06_s06_binding as w06_s06;
-    path == Path::new(s09::OWNER_ROOT)
+    path.as_os_str() == Path::new(b06::OWNER_ROOT).as_os_str()
+        || path.as_os_str() == Path::new(b06::RESTORED_OWNER_ROOT).as_os_str()
+        || path.as_os_str() == Path::new(b06::RUN_ROOT).join("p").as_os_str()
+        || path == Path::new(s09::OWNER_ROOT)
         || path == Path::new(s09::RESTORED_OWNER_ROOT)
         || path == Path::new(s09::RUN_ROOT).join("p")
         || path == Path::new(s10::OWNER_ROOT)
@@ -5402,6 +5406,15 @@ fn s28_archive_run(path: &Path) -> Result<std::path::PathBuf> {
         })
     {
         return Err(WalletError::Permissions);
+    }
+    if cec_core::pndr_dpos_b06_binding::is_fixture_root(path)
+        || path == Path::new(cec_core::pndr_dpos_b06_binding::OWNER_ROOT)
+        || path == Path::new(cec_core::pndr_dpos_b06_binding::RESTORED_OWNER_ROOT)
+        || path == Path::new(cec_core::pndr_dpos_b06_binding::RUN_ROOT).join("p")
+    {
+        return Ok(std::path::PathBuf::from(
+            cec_core::pndr_dpos_b06_binding::RUN_ROOT,
+        ));
     }
     [
         cec_core::pndr_wallet_s09_binding::RUN_ROOT,
@@ -5483,6 +5496,7 @@ fn local_archive_capacity(path: &Path) -> Result<cec_core::pndr_publication::Cap
             || cec_core::pndr_nam_s10_binding::is_fixture_root(&run)
             || cec_core::pndr_nam_s12_binding::is_fixture_root(&run)
             || cec_core::pndr_dpos_s06_binding::is_fixture_root(&run)
+            || cec_core::pndr_dpos_b06_binding::is_fixture_root(&run)
             || cec_core::pndr_swaps_s04_binding::is_fixture_root(&run)
             || cec_core::pndr_swaps_s05_binding::is_fixture_root(&run)
             || cec_core::pndr_swaps_s06_binding::is_fixture_root(&run)
@@ -5521,6 +5535,7 @@ fn s28_archive_roles(run: &Path, recovering: bool) -> &'static [&'static str] {
         || run == Path::new(cec_core::pndr_p9_binding::RUN_ROOT)
         || run == Path::new(cec_core::pndr_p10_binding::RUN_ROOT)
         || run == Path::new(cec_core::pndr_p11_binding::RUN_ROOT)
+        || cec_core::pndr_dpos_b06_binding::is_fixture_root(run)
         || cec_core::pndr_wallet_s08_binding::is_fixture_root(run)
         || cec_core::pndr_wallet_s09_binding::is_fixture_root(run)
         || cec_core::pndr_wallet_s10_binding::is_fixture_root(run)
@@ -6925,6 +6940,42 @@ fn same_pair_i5_archive_keeps_original_provider_authority() {
 #[cfg(all(test, feature = "pndr-send-candidate"))]
 mod protected_worker_tests {
     use super::*;
+    #[test]
+    fn b06_protected_worker_scope_and_original_archive_route_are_exact() {
+        use cec_core::pndr_dpos_b06_binding as b06;
+        use std::path::PathBuf;
+        let run = Path::new(b06::RUN_ROOT);
+        for accepted in [
+            Path::new(b06::OWNER_ROOT).to_owned(),
+            Path::new(b06::RESTORED_OWNER_ROOT).to_owned(),
+            run.join("p"),
+        ] {
+            assert!(s09_protected_authority_scope(&accepted));
+            assert_eq!(s28_archive_run(&accepted).unwrap(), run);
+            assert_eq!(
+                local_archive_capacity(&accepted).unwrap(),
+                cec_core::pndr_publication::Capacity::DposI5LocalV1
+            );
+        }
+        // The root names fixture DATA; it does not appoint protected custody.
+        assert!(!s09_protected_authority_scope(run));
+        assert_eq!(s28_archive_run(run).unwrap(), run);
+        for refused in [
+            run.join("q"),
+            run.join("p/child"),
+            run.join("protected-worker"),
+            Path::new(b06::OWNER_ROOT).join("keyring"),
+            Path::new(b06::RESTORED_OWNER_ROOT).join("child"),
+            PathBuf::from(format!("{}-unselected/p", b06::RUN_ROOT)),
+            PathBuf::from(format!("{}/./p", b06::RUN_ROOT)),
+        ] {
+            assert!(!s09_protected_authority_scope(&refused));
+            assert!(s28_archive_run(&refused).is_err());
+        }
+        assert_eq!(s28_archive_roles(run, false), &["p"]);
+        assert_eq!(s28_archive_roles(run, true), &["p"]);
+    }
+
     #[test]
     fn w06_s09_protected_routes_keep_original_recovered_and_operation_scopes_exact() {
         use cec_core::pndr_wallet_w06_s09_binding as binding;

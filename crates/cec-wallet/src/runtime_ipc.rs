@@ -249,6 +249,7 @@ pub enum ResponseCode {
     InsufficientValue,
     ConsolidationRequired,
     AuthorityGuarded,
+    ChainTrustGuarded,
     HistoryNotReady,
 }
 
@@ -1354,6 +1355,13 @@ fn serve_connection(
         );
         return;
     }
+    if !cleanup && authority.is_some_and(|gate| gate.check_chain(&request.command).is_err()) {
+        write_response(
+            &mut stream,
+            RuntimeResponse::refused(ResponseCode::ChainTrustGuarded),
+        );
+        return;
+    }
     if request.command.control_lane() != control {
         write_response(
             &mut stream,
@@ -1416,10 +1424,20 @@ fn serve_connection(
     let invalid_private = !disclosure_valid
         || result.status != ResponseStatus::Observed
         || result.error_code.is_some();
-    if !cleanup && authority.is_some_and(|gate| gate.check_wire(authorization.as_ref()).is_err()) {
+    if crate::interactive_authority::classify(&disclosure_context)
+        == crate::interactive_authority::ActionClass::Read
+        && authority.is_some_and(|gate| gate.check_chain(&disclosure_context).is_err())
+    {
+        result = RuntimeResponse::refused(ResponseCode::ChainTrustGuarded);
+    } else if !cleanup
+        && result.error_code != Some(ResponseCode::ChainTrustGuarded)
+        && authority.is_some_and(|gate| gate.check_wire(authorization.as_ref()).is_err())
+    {
         result = RuntimeResponse::refused(ResponseCode::AuthorityGuarded);
     }
-    let delivered = if cleanup {
+    let delivered = if cleanup || result.error_code == Some(ResponseCode::ChainTrustGuarded) {
+        // No private state is carried by the typed trust refusal. Preserve its
+        // primary reason even after stale approvals have been retired.
         write_response(&mut stream, result)
     } else {
         write_private_response(&mut stream, result, authority, authorization.as_ref())

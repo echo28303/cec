@@ -30,6 +30,56 @@ fn swaps_s04_action_allowed(action: &Action) -> bool {
     )
 }
 
+fn b06_handover_action_allowed(action: &Action) -> bool {
+    matches!(
+        action,
+        Action::Status {}
+            | Action::Transition {}
+            | Action::SealTransition { .. }
+            | Action::Upload { .. }
+            | Action::Install { .. }
+            | Action::Release { .. }
+    )
+}
+
+/// Exact B06 owner maintenance of the existing guarded financial handover.
+/// Uploaded DATA never grants authority; the original writer authenticates the
+/// current native target, every report/dependency, target ACK and completion.
+pub(crate) async fn control_b06(
+    node: Arc<Node>,
+    action: Action,
+    authorization: Option<&str>,
+) -> Result<Value> {
+    node.require_network_admission()?;
+    if !node.descriptor.dpos_b06_local()
+        || !node.descriptor.dpos_native_financial()
+        || !node.descriptor.dpos_authority_continuity()
+        || node.descriptor.staking_config().map(|c| c.local_profile)
+            != Some(cec_ledger::staking::authority_continuity_profile())
+    {
+        return Err(Code::WrongProfile);
+    }
+    if authorization != Some(node.metrics_authorization.as_str()) {
+        return Err(Code::LocalAuthRequired);
+    }
+    if !b06_handover_action_allowed(&action) {
+        return Err(Code::WrongProfile);
+    }
+    let selected = node.b06_financial.as_ref().ok_or(Code::WrongProfile)?;
+    selected.check(&node.writer)?;
+    let result = control_for_profile(
+        node.clone(),
+        action,
+        authorization,
+        cec_ledger::staking::authority_continuity_profile(),
+    )
+    .await?;
+    // Async service work cannot export cached reports/ACKs as current after
+    // expiry or a changed writer snapshot. Retained records remain untouched.
+    selected.check(&node.writer)?;
+    Ok(result)
+}
+
 pub(crate) fn preflight(max_body: usize) -> Result<()> {
     // Base64 expansion plus the finite strict upload envelope must fit the
     // existing HTTP admission bound; this never widens a global transport cap.
@@ -260,7 +310,9 @@ async fn control_for_profile(
     }
     // The loaded descriptor has passed admission and the exact profile check.
     // Neither uploaded bytes nor the requested action can choose this bound.
-    let capacity = if node.descriptor.dpos_s06_local() {
+    let capacity = if node.descriptor.dpos_b06_local() {
+        Capacity::DposB03Local
+    } else if node.descriptor.dpos_s06_local() {
         Capacity::DposS06Local
     } else {
         Capacity::Legacy
@@ -295,10 +347,10 @@ async fn control_for_profile(
                 "max_native_height":extension.max_native_height(),
                 "monitor_max_height":extension.monitor_max_height(),"effect_lease":effect_lease}));
             let pending = node.writer.pending_financial_transition().map_err(error::store)?;
-            let pending_transition_b64 = pending.as_ref().map(|t| t.encode().map(|raw| cec_api::encode(&raw))).transpose().map_err(error::core)?;
-            let pending_transition_id_hex = pending.as_ref().map(|t| t.id().map(hex::encode)).transpose().map_err(error::core)?;
+            let pending_transition_b64 = pending.as_ref().map(|t| t.encode_with_capacity(capacity).map(|raw| cec_api::encode(&raw))).transpose().map_err(error::core)?;
+            let pending_transition_id_hex = pending.as_ref().map(|t| t.id_with_capacity(capacity).map(hex::encode)).transpose().map_err(error::core)?;
             let tag = |tag: Option<cec_core::certificate::AuthorityTag>| tag.map(|tag| hex::encode(tag.encode()));
-            Ok(json!({"consensus_ready":node.ready.load(std::sync::atomic::Ordering::Acquire),
+            Ok(json!({"consensus_ready":node.ready.load(std::sync::atomic::Ordering::Acquire) && node.b06_financial.is_none(),
                 "financial_ready":status.ready,"operational_extension":operational_extension,
                 "effective_authority_hex":tag(status.effective),
                 "financial_authority_hex":tag(status.financial),"sealed":status.sealed,
@@ -324,15 +376,16 @@ async fn control_for_profile(
             Ok(json!({"received_bytes":received,"complete":received == total_bytes as usize}))
         }
         Action::Transition {} => {
-            if !node.descriptor.dpos_s06_local() { return Err(Code::WrongProfile); }
+            if !(node.descriptor.dpos_s06_local() || node.descriptor.dpos_b06_local()) { return Err(Code::WrongProfile); }
             node.read(move |node| {
                 let (transition, pending) = node.writer.selected_financial_transition().map_err(error::store)?;
-                transition_view(&transition, pending)
+                transition_view_with_capacity(&transition, pending, capacity)
             }).await
         }
         Action::SealTransition { transition_b64 } => {
-            if !node.descriptor.dpos_s06_local() { return Err(Code::WrongProfile); }
-            let transition = Transition::decode(&cec_api::decode(&transition_b64, 1024)?).map_err(error::core)?;
+            if !(node.descriptor.dpos_s06_local() || node.descriptor.dpos_b06_local()) { return Err(Code::WrongProfile); }
+            let maximum = if node.descriptor.dpos_b06_local() { capacity.max_transition_bytes() } else { 1024 };
+            let transition = Transition::decode_with_capacity(&cec_api::decode(&transition_b64, maximum)?, capacity).map_err(error::core)?;
             let writer = node.writer.clone();
             let report = node.blocking(move || writer.seal_financial(&transition).map_err(error::store)?.encode_with_capacity(capacity).map_err(error::core)).await?;
             Ok(json!({"report_b64":cec_api::encode(&report)}))
@@ -356,7 +409,7 @@ async fn control_for_profile(
                 if install {
                     let manifest = Manifest::decode_with_capacity(&raw, capacity).map_err(error::core)?;
                     let ack = writer.install_financial(&manifest).map_err(error::store)?;
-                    Ok(json!({"ack_b64":cec_api::encode(&ack.encode().map_err(error::core)?),"installed_root_hex":hex::encode(manifest.root_with_capacity(capacity).map_err(error::core)?)}))
+                    Ok(json!({"ack_b64":cec_api::encode(&ack.encode_with_capacity(capacity).map_err(error::core)?),"installed_root_hex":hex::encode(manifest.root_with_capacity(capacity).map_err(error::core)?)}))
                 } else {
                     writer.release_financial(&Completion::decode_with_capacity(&raw, capacity).map_err(error::core)?).map_err(error::store)?;
                     Ok(json!({"released":true}))
@@ -402,15 +455,23 @@ async fn control_for_profile(
     }
 }
 
+#[cfg(test)]
 fn transition_view(transition: &Transition, pending: bool) -> Result<Value> {
+    transition_view_with_capacity(transition, pending, Capacity::Legacy)
+}
+fn transition_view_with_capacity(
+    transition: &Transition,
+    pending: bool,
+    capacity: Capacity,
+) -> Result<Value> {
     let members = |snapshot: &cec_core::handover::Snapshot| {
         snapshot.members.iter().enumerate().map(|(signer, (key, power))| {
             json!({"signer":signer,"key_hex":hex::encode(key),"power":power})
         }).collect::<Vec<_>>()
     };
     Ok(json!({
-        "transition_b64":cec_api::encode(&transition.encode().map_err(error::core)?),
-        "transition_id_hex":hex::encode(transition.id().map_err(error::core)?),
+        "transition_b64":cec_api::encode(&transition.encode_with_capacity(capacity).map_err(error::core)?),
+        "transition_id_hex":hex::encode(transition.id_with_capacity(capacity).map_err(error::core)?),
         "old_authority_hex":hex::encode(transition.old.tag.encode()),
         "target_authority_hex":hex::encode(transition.target.tag.encode()),
         "old_members":members(&transition.old),"target_members":members(&transition.target),
@@ -423,6 +484,114 @@ fn transition_view(transition: &Transition, pending: bool) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn b06_handover_dispatch_allows_only_existing_selected_cut_maintenance() {
+        for raw in [
+            r#"{"kind":"status"}"#,
+            r#"{"kind":"transition"}"#,
+            r#"{"kind":"seal_transition","transition_b64":"AA=="}"#,
+            r#"{"kind":"upload","record":"manifest","sha256_hex":"00","total_bytes":1,"offset":0,"chunk_b64":"AA=="}"#,
+            r#"{"kind":"upload","record":"completion","sha256_hex":"00","total_bytes":1,"offset":0,"chunk_b64":"AA=="}"#,
+            r#"{"kind":"install","sha256_hex":"00"}"#,
+            r#"{"kind":"release","sha256_hex":"00"}"#,
+        ] {
+            assert!(b06_handover_action_allowed(
+                &serde_json::from_str(raw).unwrap()
+            ));
+        }
+        for raw in [
+            r#"{"kind":"seal"}"#,
+            r#"{"kind":"candidate_status","tx_id_hex":"00"}"#,
+            r#"{"kind":"vote","phase":"reserve","payment_b64":"AA==","reservation_b64":null,"continuation":false}"#,
+            r#"{"kind":"learn_receipt","receipt_b64":"AA=="}"#,
+            r#"{"kind":"learn_reservation","payment_b64":"AA==","reservation_b64":"AA=="}"#,
+        ] {
+            assert!(!b06_handover_action_allowed(
+                &serde_json::from_str(raw).unwrap()
+            ));
+        }
+        for raw in [
+            r#"{"kind":"set_ready","ready":true}"#,
+            r#"{"kind":"status","ready":true}"#,
+        ] {
+            assert!(serde_json::from_str::<Action>(raw).is_err());
+        }
+    }
+
+    /// Public codec DATA only, not an authenticated report/ACK or handover PASS.
+    #[test]
+    fn b06_transition_and_ack_wire_use_selected_authority_continuity_capacity() {
+        let keys = (1..=5)
+            .map(|n| {
+                libp2p::identity::Keypair::ed25519_from_bytes([n; 32])
+                    .unwrap()
+                    .public()
+                    .try_into_ed25519()
+                    .unwrap()
+                    .to_bytes()
+            })
+            .collect::<Vec<_>>();
+        let old = cec_core::certificate::Roster::from_weighted_keys(
+            &keys[..4].iter().map(|k| (*k, 1)).collect::<Vec<_>>(),
+            1,
+            [7; 32],
+        )
+        .unwrap();
+        let target = cec_core::certificate::Roster::from_weighted_keys(
+            &keys
+                .iter()
+                .enumerate()
+                .map(|(i, k)| (*k, if i == 0 { 0 } else { 1 }))
+                .collect::<Vec<_>>(),
+            6,
+            [8; 32],
+        )
+        .unwrap();
+        let transition = Transition::new_with_capacity(
+            wire::Context {
+                network: [1; 32],
+                config: [2; 32],
+                profile: [3; 32],
+            },
+            &old,
+            &target,
+            [9; 32],
+            Capacity::DposB03Local,
+        )
+        .unwrap();
+        let view =
+            transition_view_with_capacity(&transition, true, Capacity::DposB03Local).unwrap();
+        let raw = cec_api::decode(
+            view["transition_b64"].as_str().unwrap(),
+            Capacity::DposB03Local.max_transition_bytes(),
+        )
+        .unwrap();
+        assert_eq!(
+            Transition::decode_with_capacity(&raw, Capacity::DposB03Local).unwrap(),
+            transition
+        );
+        assert!(Transition::decode(&raw).is_err());
+        assert_eq!(
+            view["transition_id_hex"],
+            hex::encode(transition.id_with_capacity(Capacity::DposB03Local).unwrap())
+        );
+        assert_eq!(view["old_signers"], json!([0, 1, 2, 3]));
+        assert_eq!(view["target_signers"], json!([1, 2, 3, 4]));
+        let ack = cec_core::handover::InstallAck {
+            transition: transition.clone(),
+            manifest_root: [10; 32],
+            signer: 1,
+            signature: [0; 64],
+        };
+        let raw = ack.encode_with_capacity(Capacity::DposB03Local).unwrap();
+        assert_eq!(
+            cec_core::handover::InstallAck::decode_with_capacity(&raw, Capacity::DposB03Local)
+                .unwrap(),
+            ack
+        );
+        assert!(cec_core::handover::InstallAck::decode(&raw).is_err());
+    }
+
     #[test]
     fn swaps_s04_handover_actions_keep_the_fixed_committee() {
         // These are the exact existing fee_ready maintenance steps. Uploads
@@ -499,6 +668,16 @@ mod tests {
         )
         .unwrap();
         let view = transition_view(&transition, true).unwrap();
+        assert_eq!(
+            view,
+            transition_view_with_capacity(&transition, true, Capacity::DposS06Local).unwrap()
+        );
+        assert_eq!(
+            transition.encode().unwrap(),
+            transition
+                .encode_with_capacity(Capacity::DposS06Local)
+                .unwrap()
+        );
         assert_eq!(view["target_members"].as_array().unwrap().len(), 4);
         assert_eq!(view["target_signers"], json!([0, 2, 3]));
         assert_eq!(view["old_signers"], json!([0, 1, 2, 3]));

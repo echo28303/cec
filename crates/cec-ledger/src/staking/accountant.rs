@@ -908,44 +908,61 @@ impl State {
             };
             if let Some(kind) = kind {
                 let operation_index = operation_index.ok_or(Reject::Context)?;
-                if next.in_progress.is_none() || !next.blocks.contains_key(&next.height) {
+                if next.in_progress.is_none() {
                     return Err(Reject::Context);
                 }
                 let reservation = matches!(kind, EconomicDebitKind::ReserveBranches { .. });
-                let debit = EconomicDebit {
-                    height: next.height,
-                    operation_index,
-                    statement: digest(b"CEC/DPoS/owner-request/v1", &[&s.encode()?]),
-                    nullifier: s.nullifiers.first().ok_or(Reject::Encoding)?.bytes(),
-                    second_nullifier: if s.action == Action::Merge {
-                        Some(s.nullifiers[1].bytes())
-                    } else {
-                        None
-                    },
-                    pool: s.inputs[0].pool,
-                    role: s.inputs[0].role,
-                    kind,
-                    input_units: if reservation {
-                        Units::ZERO
-                    } else {
-                        s.inputs
-                            .iter()
-                            .try_fold(Units::ZERO, |sum, m| sum.checked_add(m.units))?
-                    },
-                    payout_atoms: if reservation { 0 } else { s.payout_atoms },
-                    carry: if reservation {
-                        Units::ZERO
-                    } else {
-                        s.outputs[0].1.units.units()?
-                    },
-                };
-                if next.monetary_debits.last().is_some_and(|old| {
-                    (old.height, old.operation_index) >= (debit.height, debit.operation_index)
-                }) {
-                    return Err(Reject::Conflict);
+                // The B03 ordered advisory fold has an incomplete proposal,
+                // never a fabricated finalized block, timestamp, evidence or E.
+                // A partial RequestExit must still charge its exact branch
+                // capacity in that ephemeral book. It creates no accepted
+                // EconomicDebit/history, payout or native authorization; the
+                // incomplete-state encoding fence remains unchanged.
+                if next.config.authority_continuity()
+                    && !next.blocks.contains_key(&next.height)
+                    && s.action == Action::RequestExit
+                    && reservation
+                {
+                    next.update_economic(|_, book| book.reserve_branches(count))?;
+                } else {
+                    if !next.blocks.contains_key(&next.height) {
+                        return Err(Reject::Context);
+                    }
+                    let debit = EconomicDebit {
+                        height: next.height,
+                        operation_index,
+                        statement: digest(b"CEC/DPoS/owner-request/v1", &[&s.encode()?]),
+                        nullifier: s.nullifiers.first().ok_or(Reject::Encoding)?.bytes(),
+                        second_nullifier: if s.action == Action::Merge {
+                            Some(s.nullifiers[1].bytes())
+                        } else {
+                            None
+                        },
+                        pool: s.inputs[0].pool,
+                        role: s.inputs[0].role,
+                        kind,
+                        input_units: if reservation {
+                            Units::ZERO
+                        } else {
+                            s.inputs
+                                .iter()
+                                .try_fold(Units::ZERO, |sum, m| sum.checked_add(m.units))?
+                        },
+                        payout_atoms: if reservation { 0 } else { s.payout_atoms },
+                        carry: if reservation {
+                            Units::ZERO
+                        } else {
+                            s.outputs[0].1.units.units()?
+                        },
+                    };
+                    if next.monetary_debits.last().is_some_and(|old| {
+                        (old.height, old.operation_index) >= (debit.height, debit.operation_index)
+                    }) {
+                        return Err(Reject::Conflict);
+                    }
+                    next.monetary_debits.push(debit.clone());
+                    next.update_economic(|state, book| state.economic_apply_debit(book, &debit))?;
                 }
-                next.monetary_debits.push(debit.clone());
-                next.update_economic(|state, book| state.economic_apply_debit(book, &debit))?;
             }
         }
         next.validate()?;

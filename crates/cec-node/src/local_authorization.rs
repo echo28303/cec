@@ -196,8 +196,18 @@ pub(crate) fn validate_configuration(config: &Config, genesis: &ApplicationGenes
         .ok_or(Code::FastPathDisabled)?
         .manifest();
     let nodes = manifest["nodes"].as_array().ok_or(Code::WrongNetwork)?;
-    if descriptor.dpos_s06_local() || descriptor.swaps_local() {
-        let binding = if descriptor.swaps_s08_local() {
+    let b06_snapshot = config.dpos_b06_financial_history.is_some();
+    if b06_snapshot && !descriptor.dpos_b06_local() {
+        return Err(Code::WrongProfile);
+    }
+    let own = nodes
+        .iter()
+        .position(|n| n["engine_node_id"] == config.engine_node_id)
+        .ok_or(Code::WrongNetwork)?;
+    if descriptor.dpos_b06_local() || descriptor.dpos_s06_local() || descriptor.swaps_local() {
+        let binding = if descriptor.dpos_b06_local() {
+            cec_core::pndr_dpos_b06_binding::verify(&manifest["pndr_binding"])
+        } else if descriptor.swaps_s08_local() {
             cec_core::pndr_swaps_s08_binding::verify(&manifest["pndr_binding"])
         } else if descriptor.swaps_s07_local() {
             cec_core::pndr_swaps_s07_binding::verify(&manifest["pndr_binding"])
@@ -218,9 +228,28 @@ pub(crate) fn validate_configuration(config: &Config, genesis: &ApplicationGenes
         let native = root.join("native");
         if config.engine_genesis != native.join("engine-genesis.json")
             || config.profile_dir != native.join("profile")
-            || !config.database.starts_with(native.join("validators"))
-            || !config.identity.starts_with(native.join("validators"))
-            || !config.transport_key.starts_with(native.join("validators"))
+            || if b06_snapshot {
+                config.database.as_os_str()
+                    != native
+                        .join(format!("cec-certificates/db-{own}"))
+                        .as_os_str()
+                    || config.identity.as_os_str()
+                        != native
+                            .join(format!("cec-certificates/identity-{own}"))
+                            .as_os_str()
+                    || config.transport_key.as_os_str()
+                        != native
+                            .join(format!("validators/v{own}/transport-key"))
+                            .as_os_str()
+                    || config.metrics_token.as_os_str()
+                        != native
+                            .join(format!("validators/v{own}/metrics-token"))
+                            .as_os_str()
+            } else {
+                !config.database.starts_with(native.join("validators"))
+                    || !config.identity.starts_with(native.join("validators"))
+                    || !config.transport_key.starts_with(native.join("validators"))
+            }
         {
             return Err(Code::WrongProfile);
         }
@@ -272,7 +301,15 @@ pub(crate) fn validate_configuration(config: &Config, genesis: &ApplicationGenes
         if hex::encode(Sha256::digest(&raw)) != text(&node["engine_config_sha256_hex"])? {
             return Err(Code::WrongNetwork);
         }
-        validate_engine_configuration(&raw, nodes, index)?;
+        if b06_snapshot {
+            // This exact retained configuration selects signed history, not a
+            // live Comet process. Its bytes and paths remain independently pinned.
+            if raw != b"B06-F1 finite signed offline history; cadence_ms=12000; epoch_blocks=5\n" {
+                return Err(Code::WrongNetwork);
+            }
+        } else {
+            validate_engine_configuration(&raw, nodes, index)?;
+        }
     }
     Ok(())
 }

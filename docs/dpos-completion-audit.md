@@ -3,8 +3,10 @@
 2026-11-11 UTC. Accepted post-S13-P1 cut: source `9f3a6971c6890e8e495aa4d5346de53eb16af6cb`;
 support `5925776d8eb3225c8bb32be779dbf155f3daa57d`, both `codex/dpos`.
 
-Current B05 progress: [partial implementation and retained stopped reconciliation](dpos-b05-evidence-clocks-terminal.md).
-B05 is not closed; **7 backend + 4 testnet** remain.
+Current progress (2026-11-13 UTC): B05 is closed at its retained scope.
+[B06-F1](dpos-b06-operational-trust.md) is PASS at the selected local financial and
+recovered-wallet scope. **5 backend + 4 testnet** remain. D04 is OPEN.
+The original A01 cut and dated progress below remain historical records.
 
 DPoS has substantial working accounting, real ownership proofs, native financial
 and recovery journeys, signed offline current-policy integrations, guarded native
@@ -785,3 +787,154 @@ for exact checks, retained accounting, failures and limitations. Full same-block
 timely-owner, mature first-late Redeem and native F/F+1 acceptance are incomplete.
 B05 remains **PARTIAL/BLOCKED; 7 backend + 4 additional testnet outcomes remain**.
 No B04/B06/other outcome, S14, qualification, main merge or activation followed.
+
+
+## 2026-11-12 — B05-F1 component joins pass; original native attempt consumed
+
+B03/F1–F5 and original B05 SUMMARY/coverage remain unchanged. F1's one replacement
+late/mature history passes genuine R11 Redeem/signed R12 with exact payout/carry
+and original E clocks. Independent timely-owner H8/signed H9 and intact terminal
+H+1 refusal pass. Signed scripted time is component evidence. Same-instance
+continuations retain original proofs, private decisions and failed attempts.
+
+The bounded affected review and preparation preceded the single original native
+window. Actual12000ms/five-block profile, weighted300/310 survivor quorum, custody,
+normal handlers and exporter/consumer were checked. Native FAIL after159.255s
+including cleanup: Adopt H1 committed, original Exit Reserve/Publish retained,
+CheckTx refused before inclusion. No rotation/evidence/native owner closeout or
+named F/F+1 was reached. No relaunch/replacement is authorized by unused time.
+
+The stopped original-candidate diagnosis isolated proposal-only branch reservation
+and a narrow accountant correction; actual negative/corrected receipts remain
+separate. No financial action was repeated. Original durable pending duties stay
+held; all owned service groups were reaped. See [B05 notes](dpos-b05-evidence-clocks-terminal.md)
+and [FOLLOWUP-01](https://github.com/echo28303/cec-support/blob/codex/dpos/reports/CEC-DPoS/B05/FOLLOWUP-01.md).
+B05 remains **PARTIAL; 7 backend + 4 testnet**. D02/D03/PR01-H unchanged, D04 OPEN.
+Stop before later outcomes, S14, qualification, activation or exceptional repair.
+
+## 2026-11-13 UTC — B05-F2 closes the retained native owner/evidence outcome
+
+B05 is PASS at its selected scope; **6 backend + 4 additional testnet outcomes
+remain**. This dated progress supersedes the earlier B05 partial status without
+rewriting the original audit, coverage, B05 SUMMARY/FOLLOWUP-01 or failed attempts.
+D02/D03 and PR01-H are unchanged; D04 exceptional repair stays OPEN.
+
+The SAME native-01 resumes H1 under one separately bound F2 allowance after complete
+private-history replay, four ordinary constructors and one bounded affected-path
+review. Exact original Exit R2, rotation R3/E7, stopped H6 successor handoff,
+predecessor-key evidence R9, genuine owner Realize R10, actual exclusion E11 and
+named F11/signed F12 pass. Strict stopped replay checks unique effects, frozen
+original E/liability/maturity, lawful owner net, Treasury and conservation. The
+window finishes601.796s including cleanup; all43 runtime groups are empty without
+force. Old histories, failures, duties, artifacts and mains remain preserved.
+
+F1's three component cases are reused at their original scopes. Live mature
+withdrawal is NOT_RUN; latest H12 survivors remain financially blocked on their
+later cut. No duty is released or future operation implied. See the
+[maintained B05 note](dpos-b05-evidence-clocks-terminal.md) and
+[FOLLOWUP-02](https://github.com/echo28303/cec-support/blob/codex/dpos/reports/CEC-DPoS/B05/FOLLOWUP-02.md).
+Stop before later outcomes, S14, qualification, activation or exceptional repair.
+
+## 2026-11-13 UTC — B06 native trust implementation; caller admission remains partial
+
+B06 is **PARTIAL; 6 backend + 4 additional testnet outcomes remain**. Sealed current
+trust/continuity now joins the normal native host for genuine current F/F+1 display,
+independent expected-pin provisioning, renewal/rebootstrap, reopening and lifecycle
+refusal. Caller/actor/queued-worker/recovered gates compile; one bounded independent
+review's four findings were corrected. The signed offline normal-host check and
+existing password/CURRENT/consent/lifecycle regression pass at their stated scopes.
+
+The actual current authority-continuity financial caller is still not admitted by
+the existing runtime loader, DposS06Local staking dispatch and closed financial
+history policy. Valid prepare/submit and managed-actor/recovered Start expiry
+controls were NOT_RUN. No downstream refusal, mock or compile-only composition
+closes that boundary; no network admission was weakened. See the
+[B06 operational contract](dpos-b06-operational-trust.md) and
+[B06 summary](https://github.com/echo28303/cec-support/blob/codex/dpos/reports/CEC-DPoS/B06/SUMMARY.md).
+
+The failed initial fixture is retained. All owned helper groups are reaped; no
+live validator/provider campaign, old B03/B05 reopening, monetary effect, coverage
+rewrite or main change occurred. D02/D03/PR01-H stay unchanged; D04 stays OPEN.
+Stop before other outcomes, qualification, activation or exceptional repair.
+
+## 2026-11-13 UTC — B06-F1 actual financial admission (in progress)
+
+B06 remains **PARTIAL; 6 backend + 4 additional testnet outcomes remain**. The
+exact checked B06 local route now spans the protected loader, owner/actor,
+provider/API/writer and recovered/FENCE consumers, preserving the unadmitted
+component and historical profiles. The same fresh retained fixture completed
+normal Prepare, proof and protection. Actual approval-to-dispatch and asynchronous
+worker expiry controls passed; original Submit reached a real write-time expiry
+refusal and remains UNKNOWN with its duties retained. No acceptance receipt or
+post-effect reply loss has been established; recovered Start is still outstanding.
+
+Continuation10 stopped before sending: the actual local API financial writer
+requires its genuine authority handover/install after the native roster transition.
+Native freshness alone cannot supply that readiness; no ready flag was bypassed.
+Continuation11 then completed that genuine four-report/four-ACK handover and actual
+normal local Submit. Reply loss, same-actor real expiry, original UNKNOWN/result
+retention and lifecycle revocation passed. The later collector used a current
+roster for an older receipt and failed before inclusion; its historical-authority
+resolver is being corrected without repeating finance. Actual recovered Start
+remains outstanding; no full B06 PASS is claimed.
+The corrected collector then verified historical receipt authorities, included the
+same original at H12 with signed H13 and completed native source confirmation.
+Source Pause correctly refused missing interactive approval before dispatch; its
+same retained command will receive fresh consent before the recovery-only tail.
+
+The affected review corrected a restoration gap by moving B06 submission barriers
+into the existing authenticated private archive. Focused archive/consent/legacy
+continuation checks passed. Stopped audit02 authenticated complete original wallet
+and four writer histories with no original financial duty/effect; it grants no
+retry authority. All prior failures, signing decisions, original SUMMARY/coverage,
+B03/B05 and concurrent S09 are preserved. Current details and eventual closeout:
+[B06 operational contract](dpos-b06-operational-trust.md) and
+[FOLLOWUP-01](https://github.com/echo28303/cec-support/blob/codex/dpos/reports/CEC-DPoS/B06/FOLLOWUP-01.md).
+D04 stays OPEN. No later outcome, live validator campaign or activation is selected.
+
+
+### 2026-11-13 UTC — B06-F1 completed
+
+B06 is PASS at its selected local scope. The ordinary protected NativeWallet/managed
+actor completed genuine Prepare, proof/protection and one local Submit; real actor
+expiry/reply loss preserved the original UNKNOWN, locks and archived one-use slot.
+H12 scripted inclusion/signed H13 and accounting were verified. Genuine saved-kit,
+current-writer/FENCE restoration and actual recovered Start passed with independent
+H14/F13 trust, no-trust/expired refusal, refresh-revoked consent, exact original
+lookup/barriers and lifecycle cleanup. Original signing decisions were preserved;
+only one required empty successorH14 was added. The final successful native test was
+recollected after a collector-only marker defect without rerunning any effect.
+
+**5 backend + 4 additional testnet outcomes remain. D04 stays OPEN.** Original A01
+coverage and B06 SUMMARY, B03/B05 state, main refs and independent S09 work remain
+unchanged by B06. Whole X01, native/public consensus, mature withdrawal, full B04,
+qualification and activation were not selected. See the maintained
+[B06 contract](dpos-b06-operational-trust.md) and
+[FOLLOWUP-01](https://github.com/echo28303/cec-support/blob/codex/dpos/reports/CEC-DPoS/B06/FOLLOWUP-01.md).
+
+
+### 2026-11-13 UTC — owner-authorized B06 main integration
+
+After separate topic publication, the owner authorized merging B06 into main and
+synchronizing source and support. The source merge combines main
+`ae0a2d8894bf5d4c1adbb312d5e01831a197fcd2` with B06-F1
+`1fa3712cc96f11aa2440e016c7a4a34a4ee6fee4`; the support merge combines main
+`405cf5962bc74ffaa44ca01d1c87ada76018b1d7` with follow-up
+`da383ea89a8f529feb25e775d21538b079aefeb5`.
+
+Overlaps preserve S09's exact receiver-owned authority, shared-writer/recovery and
+stop gates alongside B06's separate checked local permit, native trust, SavedKit
+recovery and dispatch deadlines. The merge flattens duplicate route predicates
+without adding an engine, trust service or admission route. Independent bounded
+merge review found no material issue. Cargo16 focused checks passed 39 tests:
+17 transport, three profile routing, 11 wallet restore/scope and eight coordinator,
+provider-routing/archive and legacy FENCE checks. The stopped-original B06 and S12
+audits remained ignored; accepted native financial/recovery evidence above retains its
+actual executable provenance. No payment, history signing or recovery campaign was
+repeated for this merge.
+
+Source/support main and topic refs are synchronized by normal publication with
+full-SHA and changed-file byte/Git-mode readback. Independent S09 work, 15 unrelated
+untracked support files, original reports/coverage and retained private custody
+remain preserved. **5 backend + 4 additional testnet outcomes remain; D04 is OPEN.**
+No later outcome, qualification, public admission or activation is selected.
