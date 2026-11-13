@@ -48,7 +48,12 @@ class LocalCore:
         self.datadir, self.wallet = self.directory/'data', 's07-fixture'
         self.cli, self.daemon = TOOLS/'bitcoin-cli', TOOLS/'bitcoind'
         self.process = None
-    def rpc(self,method,args=(),wallet=None):
+    def remaining(self,deadline_ns,maximum=30):
+        if deadline_ns is None:return maximum
+        left=(deadline_ns-time.monotonic_ns())/10**9
+        need(left>0,'BTC_ORIGINAL_PARENT_EXPIRED')
+        return min(maximum,left)
+    def rpc(self,method,args=(),wallet=None,deadline_ns=None):
         # No RPC payload, private key or raw secret-bearing transaction enters
         # argv or diagnostics. This fixture never broadcasts a trade transaction.
         need(method.isalnum() and all('\n' not in str(a) and '\r' not in str(a) for a in args),'BTC_RPC_SHAPE')
@@ -56,7 +61,8 @@ class LocalCore:
             f'-datadir={self.datadir}',f'-rpcport={PORT}']
         if wallet: command.append('-rpcwallet='+wallet)
         result = subprocess.run(command+[method],input=(''.join(str(a)+'\n' for a in args)).encode(),
-            stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,timeout=30)
+            stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,timeout=self.remaining(deadline_ns))
+        self.remaining(deadline_ns)
         need(result.returncode == 0,'BTC_RPC_'+method.upper())
         output = result.stdout.strip()
         if not output: return None
@@ -100,27 +106,27 @@ class LocalCore:
                     os.killpg(self.process.pid,signal.SIGTERM); self.process.wait(timeout=30)
         finally:
             need(self.process.poll() is not None,'BTC_OWNED_CORE_STOP')
-    def mine(self,count=2):
+    def mine(self,count=2,deadline_ns=None):
         need(type(count) is int and 0 < count <= 200,'BTC_FINITE_MINING')
         setup = read(self.directory/'setup.json')
-        return self.rpc('generatetoaddress',[str(count),setup['mining_address']])
-    def refresh(self):
+        return self.rpc('generatetoaddress',[str(count),setup['mining_address']],deadline_ns=deadline_ns)
+    def refresh(self,deadline_ns=None):
         # No mocktime: new blocks use actual wall time and mature the canonical
         # view. Stop mining while the owner's coherent-tip query is in progress.
-        self.mine(6)
+        self.mine(6,deadline_ns=deadline_ns)
         until = time.monotonic()+15
         while True:
-            header = self.rpc('getblockheader',[self.rpc('getbestblockhash'),'true'])
+            header = self.rpc('getblockheader',[self.rpc('getbestblockhash',deadline_ns=deadline_ns),'true'],deadline_ns=deadline_ns)
             if header['time'] <= int(time.time())+1: return
             need(time.monotonic() < until,'BTC_WALL_CLOCK_HEAD_FRESHNESS')
-            time.sleep(.2)
-    def validate(self):
+            time.sleep(self.remaining(deadline_ns,.2))
+    def validate(self,deadline_ns=None):
         setup = read(self.directory/'setup.json')
         need(setup['schema'] == 'cec-swaps-s07-core-preflight-v1'
-             and setup['genesis'] == self.rpc('getblockhash',['0']) == GENESIS
-             and self.rpc('getnetworkinfo')['version'] == setup['policy']['core_version']
-             and self.rpc('getblockhash',[str(setup['policy']['anchor']['height'])]) == setup['policy']['anchor']['hash']
-             and descriptor_digest(self.wallet,self.rpc('listdescriptors',[],self.wallet))
+             and setup['genesis'] == self.rpc('getblockhash',['0'],deadline_ns=deadline_ns) == GENESIS
+             and self.rpc('getnetworkinfo',deadline_ns=deadline_ns)['version'] == setup['policy']['core_version']
+             and self.rpc('getblockhash',[str(setup['policy']['anchor']['height'])],deadline_ns=deadline_ns) == setup['policy']['anchor']['hash']
+             and descriptor_digest(self.wallet,self.rpc('listdescriptors',[],self.wallet,deadline_ns=deadline_ns))
                 == bytes(setup['policy']['wallet_descriptor_sha256']).hex(),'BTC_ORIGINAL_CORE_BINDING')
         return setup
     def preflight(self):

@@ -465,7 +465,7 @@ class IntakeOnlyTests(unittest.TestCase):
             events.append(method)
             output=json.dumps('ab'*32) if method=='getblockhash' else json.dumps(('cd' if refreshed else 'ab')*32) if method=='getbestblockhash' else header(refreshed)
             return SimpleNamespace(returncode=0,stdout=output.encode())
-        def refresh():
+        def refresh(*arguments,**options):
             nonlocal refreshed
             marker=s.read(root/f's08-intake-core-freshness-r{s.OPERATIONAL_RUN_ORDINAL+3}.used')
             self.assertEqual(marker['before']['hash'],'ab'*32)

@@ -1635,3 +1635,63 @@ final compiled source. See the maintained S08 SUMMARY for counts,
 nonadditive stage timings, exact scope and the remaining original-live boundary.
 Do not extrapolate these sub-megabyte archives to the original63,301,764-byte archive
 or promise a fit within the historical295 monitor blocks.
+
+
+### S08-NS9: offline readiness closeout, original window unused
+
+The v0.9.0 closeout requires a credible retained-workload freshness margin before
+any original service launch. That gate is **NOT_ESTABLISHED**. No ordinal21/r24/v18,
+original clock, service, owner open, Abort admission, protected selection or refresh
+was allocated or executed. The closed ordinal20/r23 predecessor, original UNKNOWN,
+r22/r23 consumptions and confirmed Transfer/consumed reconstruction remain intact.
+This is an offline partial closeout, not whole-S08 acceptance or automatic renewal.
+
+Source tracing corrects the overlap model: archive construction42.315s, the maximum
+of the concurrent complete readers60.993/61.088s, and the enclosing publication/local
+selection174.207s are sequential, totaling277.610s. Do not add the nested170.718s
+publication and1.132s local selection again. The successful r23 archive is63,773,351
+bytes;63,301,764 bytes names the earlier failed input. These are retained measurements,
+not a measured successful new suffix or a mathematical runtime lower bound.
+
+One fresh real-Core funded/claimed subset reproduced anchor1/Fund158/Claim242/tip493.
+Its actual adapter observation took1.752381s and final check0.016286s. It deliberately
+has no retained attempts; original Bob has one Fund attempt. It therefore omits
+original-attempt reconciliation and cannot forecast the complete original branch.
+Combined with the retained subtotal and2s uncertainty, optimistic planning leaves
+18.621333s before sampled-header age, native fetch/replay/reconciliation/proof and
+remaining guards. No positive original margin or whole-tail forecast follows.
+The supported immutable archive reader audits DATA in guarded scratch; it does not
+measure successful current protected suffix publication. Do not reopen an original
+writer or construct a padded/different-wallet benchmark to fill that gap.
+
+The scoped late-refresh implementation uses the existing Core executor with a
+separate nonfinancial socket, after protected preparation and genuine initial native
+verification. It preserves one conditional six-block effect, durable consumption
+before invocation, exact scope and one parent across both selections. The proposed
+ordinal21 path remains dormant because finite original selectors still refuse it;
+no checked runtime adoption is claimed. The component-only fixture path cannot
+select original descriptors or grant original authority. The focused regression
+reuses the genuine signed/protected fixture setup and skips the completed DIAG6
+negative campaign; all virtual timing is separate from actual work. Current checks
+and precise qualification limits are recorded in the matching S08 report.
+
+The unchanged production two-selection correction, both-chain final checks,
+300/300/2 policy, normal60s and selected original120s reader watchdogs, complete
+audits and consumption-winner checks remain required. The new component tool's
+`observe-only` phase measures real `observe_abort` plus final tip checking without
+an extra preliminary preimage scan; its synthetic native terms do not establish
+native financial authority. Reuse the completed NS7/NS4 immutable joins rather than
+reopening Alice/Carol or repeating signed replay. No original execution follows
+this closeout automatically; the missing matched suffix evidence is the readiness
+boundary for a separately directed continuation.
+
+NS9 focused verification passed42 Python checks (one existing skip), one genuine
+100.486s scheduling fixture and the bounded independent review after its deadline
+finding was fixed. The corrected fixture performed one real six-block refresh on
+selection1, then H38→H63 selection2 without another handshake. Its final native
+lag/lifetime margins297/298s and Bitcoin tip/MTP margins3/0s are virtual component
+samples, not original margins. A first fixture scalar-decoder setup failure was
+preserved; the focused retry used unchanged Rust bytes. Six fresh setup proofs
+across both attempts remain separate from zero original proofs. All owned fixture
+services stopped. Exact stage/overlap/bytes and all six historical durations are
+in the maintained support report; the A01 original readiness blocker remains.

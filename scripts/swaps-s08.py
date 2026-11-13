@@ -1712,6 +1712,99 @@ def persist_freshness_record(path,value):
         raise
 
 
+
+def conditional_core_freshness(core,request,used,outcome,binding,deadline_ns,wall_time=None):
+    """One conditional six-block effect; uncertainty permanently consumes it."""
+    need(time.monotonic_ns()<deadline_ns,'S08_LATE_ABORT_PARENT_EXPIRED')
+    need(not os.path.lexists(used) and not os.path.lexists(outcome),
+         'S08_INTAKE_FRESHNESS_ALREADY_CONSUMED_OR_UNCERTAIN')
+    def current_parent():need(time.monotonic_ns()<deadline_ns,'S08_LATE_ABORT_PARENT_EXPIRED')
+    def rpc(method,args=()):
+        current_parent();result=core.rpc(method,args,deadline_ns=deadline_ns);current_parent();return result
+    setup=core.validate(deadline_ns=deadline_ns);current_parent();policy=setup['policy']
+    request_root=request.parent.parent
+    timing=read(request_root/'requests/terms.json')['timing']
+    need(timing==read(request_root/'trade.json')['terms']['timing'],'S08_NS5_ORIGINAL_SIGNED_TERMS')
+    need(all(type(value) is int and value>=0 for value in
+        (policy['maximum_tip_age'],timing['external_clock_lag'],timing['clock_uncertainty'])),
+        'S08_INTAKE_FRESHNESS_EXACT_POLICY_BOUNDS')
+    before=freshness_header(rpc('getblockheader',[head:=rpc('getbestblockhash'),'true']),head)
+    def fresh(header):
+        now=int((wall_time or time.time)())
+        return now-header['time']<=policy['maximum_tip_age'] and now-header['mediantime']<=timing['external_clock_lag']+timing['clock_uncertainty']
+    if fresh(before):return False
+    binding=dict(binding,request_sha256=sha(request),
+        core_context_sha256=base.hashlib.sha256(base.encoded(setup)).hexdigest(),before=before,fixture_blocks=6)
+    consume=dict(schema='cec-swaps-s08-intake-core-freshness-used-v2',**binding)
+    persist_freshness_record(used,consume)
+    # The same absolute parent bounds persistence, invocation and AFTER. An
+    # expired or uncertain invocation cannot acquire a replacement allowance.
+    need(time.monotonic_ns()<deadline_ns,'S08_LATE_ABORT_PARENT_EXPIRED')
+    core.refresh(deadline_ns=deadline_ns);current_parent()
+    after=freshness_header(rpc('getblockheader',[head:=rpc('getbestblockhash'),'true']),head)
+    need(after['height']==before['height']+6 and after['hash']!=before['hash'],
+         'S08_NS5_BOUNDED_FRESHNESS_BLOCKS')
+    need(rpc('getblockhash',[str(before['height'])])==before['hash'],
+         'S08_INTAKE_REFRESH_PRESERVES_ORIGINAL_ANCESTRY')
+    need(fresh(after),'S08_INTAKE_REFRESH_FRESH_TIP_AND_MEDIAN_TIME')
+    current_parent()
+    persist_freshness_record(outcome,dict(schema='cec-swaps-s08-intake-core-freshness-v2',
+        scope='ORIGINAL_TRADE_READ_ONLY_ABORT_DEPENDENCY',**binding,after=after,
+        consumed_record_sha256=sha(used),transaction_signing=False,transaction_broadcast=False,mocktime=False))
+    need(time.monotonic_ns()<deadline_ns,'S08_LATE_ABORT_PARENT_EXPIRED')
+    return True
+
+
+def late_abort_schedule_scope(selection,env):
+    """Only a separately admitted NS9 command can create this scheduling lane."""
+    if selection.get('operational_run_ordinal')!=21:return None
+    require_service_selection(selection)
+    require_intake_only_phase(env['CEC_SWAPS_S08_PHASE'],env)
+    need(env['CEC_SWAPS_S08_PHASE']=='command' and not any(key.startswith('CEC_NAM_NATIVE_READY_') for key in env),
+         'S08_LATE_ABORT_NO_FINANCIAL_READY')
+    request=ROOT/'requests/final-external-bob.json'
+    need(env.get('CEC_SWAPS_S08_REQUEST')==str(request),'S08_LATE_ABORT_EXACT_REQUEST_PATH')
+    need(read(request)==dict(schema='cec-swaps-s08-command-v1',label='final-external-bob',owner=1,
+        operation=dict(op='external',trade_id_hex=C1_TRADE,operation=dict(operation='abort')),drop_native_ack=False),
+        'S08_LATE_ABORT_EXACT_REQUEST')
+    original=original_abort_retained_identity((ROOT/'requests/final-external-bob.retained').read_bytes())
+    need(original['local_request_id']=='f53c14a9e64e914d6361022d6bb7768a','S08_LATE_ABORT_ORIGINAL_LOCAL_REQUEST')
+    prior={f'r{revision}_{suffix}':sha(ROOT/f's08-intake-core-freshness-r{revision}.{suffix}')
+           for revision in (22,23) for suffix in ('used','json')}
+    parent=int(env['CEC_NAM_PHASE_DEADLINE_NS'])
+    need(time.monotonic_ns()<parent<=selection['deadline_monotonic_ns'],'S08_LATE_ABORT_PARENT_EXPIRED')
+    return dict(schema='cec-swaps-s08-late-abort-schedule-v1',owner=1,trade_id_hex=C1_TRADE,
+        request_path=str(request),request_sha256=sha(request),run_ordinal=21,
+        selected_clock_path=str(ROOT/OPERATIONAL_CLOCK),selected_clock_sha256=sha(ROOT/OPERATIONAL_CLOCK),
+        selection_path=str(ROOT/OPERATIONAL_SELECTION),selection_sha256=sha(ROOT/OPERATIONAL_SELECTION),
+        service_identity_sha256=base.hashlib.sha256(base.encoded(selection)).hexdigest(),
+        original_client_identity=original,prior_freshness_sha256=prior,deadline_monotonic_ns=parent)
+
+
+def receive_late_abort_schedule(channel,scope,core,handled):
+    """A single fixed nonfinancial trigger; there is no pathname or operation input."""
+    need(not handled[0],'S08_LATE_ABORT_DUPLICATE_TRIGGER')
+    deadline=scope['deadline_monotonic_ns']
+    need(time.monotonic_ns()<deadline,'S08_LATE_ABORT_PARENT_EXPIRED')
+    channel.settimeout(max(.001,(deadline-time.monotonic_ns())/10**9))
+    expected=b'A'+base.hashlib.sha256(base.encoded(scope)).digest()
+    pending=bytearray()
+    while len(pending)<len(expected):
+        part=channel.recv(len(expected)-len(pending))
+        if not part and not pending:return False # Native refusal can finish before the first BTC read.
+        need(part,'S08_LATE_ABORT_TRIGGER_EOF');pending.extend(part)
+        need(expected.startswith(pending),'S08_LATE_ABORT_WRONG_SCOPE')
+    handled[0]=True # Even a fresh decision or failed effect cannot trigger again.
+    used=Path(scope['request_path']).parent.parent/f"s08-intake-core-freshness-r{scope['run_ordinal']+3}.used"
+    conditional_core_freshness(core,Path(scope['request_path']),used,used.with_suffix('.json'),
+        dict(run_ordinal=scope['run_ordinal'],selected_clock_sha256=scope['selected_clock_sha256'],
+             selection_sha256=scope['selection_sha256'],late_schedule_scope_sha256=expected[1:].hex(),
+             late_schedule_scope=scope),deadline,
+        getattr(core,'fixture_wall_time',None))
+    need(time.monotonic_ns()<deadline,'S08_LATE_ABORT_PARENT_EXPIRED')
+    channel.sendall(b'A'+expected[1:])
+    return True
+
 def ns4_prestart_artifact_correction(require_unstarted=False):
     """One rejected pre-clock r18 packet has one exact replacement, no new time."""
     need(OPERATIONAL_RUN_ORDINAL==15,'S08_NS4_PRESTART_EXACT_SLOT')
@@ -2903,12 +2996,18 @@ def stop_serving_owner(wallet,context,timeout=14):
         raise RuntimeError('S08_OWNER_STOP_REFUSED_OR_UNKNOWN')
 
 
-def execute_bounded_wallet(wallet,env,fds,timeout,control=None):
+def execute_bounded_wallet(wallet,env,fds,timeout,control=None,late_schedule=None,core=None):
     """One direct child in Core's user/PID namespace, with bounded pipes."""
     import selectors
     need(len(fds) <= 1,'S08_EXECUTOR_ONE_READY_FD')
     deadline=time.monotonic()+timeout
     if 'CEC_NAM_PHASE_DEADLINE_NS' in env:deadline=min(deadline,int(env['CEC_NAM_PHASE_DEADLINE_NS'])/10**9)
+    schedule_parent=schedule_child=None
+    if late_schedule is not None:
+        need(not fds and core is not None,'S08_LATE_ABORT_NO_READY_FD')
+        schedule_parent,schedule_child=socket.socketpair()
+        env={**env,'CEC_SWAPS_S08_ABORT_SCHEDULE_FD':str(schedule_child.fileno()),
+             'CEC_SWAPS_S08_ABORT_SCHEDULE_SCOPE':base.encoded(late_schedule).decode()}
     context=execution_owner_context(env)
     if context is not None:env={**env,**context}
     phase_name=env.get('CEC_SWAPS_S08_PHASE','wallet')
@@ -2923,16 +3022,21 @@ def execute_bounded_wallet(wallet,env,fds,timeout,control=None):
     argv=[wallet['path'],SELECTOR,'--ignored','--exact','--nocapture','--test-threads=1']
     # FD3 is the anonymous executor transport in this process. In the child it
     # is replaced with nativeReady (when present), and every duplicate closes.
-    keep=tuple(set(fds)|({3} if fds else set()))
+    keep=tuple(set(fds)|({3} if fds else set())|({schedule_child.fileno()} if schedule_child else set()))
     try:
         process=subprocess.Popen(argv,env=env,stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.PIPE,
             close_fds=True,pass_fds=keep,preexec_fn=ready_fd if fds else None)
     except BaseException:
-        os.close(spool);raise
+        os.close(spool)
+        if schedule_parent is not None:schedule_parent.close();schedule_child.close()
+        raise
+    if schedule_child is not None:schedule_child.close()
     buffers={'stdout':bytearray(),'stderr':bytearray()}
     selector=selectors.DefaultSelector()
     selector.register(process.stdout,selectors.EVENT_READ,'stdout');selector.register(process.stderr,selectors.EVENT_READ,'stderr')
     if control is not None:selector.register(control,selectors.EVENT_READ,'control')
+    if schedule_parent is not None:selector.register(schedule_parent,selectors.EVENT_READ,'abort_schedule')
+    schedule_handled=[False];schedule_failure=None
     stop_requested=False
     def request_owner_stop():
         if process.poll() is not None:return
@@ -2944,7 +3048,7 @@ def execute_bounded_wallet(wallet,env,fds,timeout,control=None):
             # Preserve that actual exit/report; an active child still fails.
             if process.poll() is None:raise
     try:
-        while any(key.data!='control' for key in selector.get_map().values()):
+        while any(key.data not in ('control','abort_schedule') for key in selector.get_map().values()):
             remaining=deadline-time.monotonic()
             if remaining<=0 and not stop_requested:
                 need(control is not None,'S08_EXECUTOR_ORIGINAL_COMMAND_DEADLINE')
@@ -2956,6 +3060,16 @@ def execute_bounded_wallet(wallet,env,fds,timeout,control=None):
                 remaining=deadline-time.monotonic()
             need(remaining > 0,'S08_EXECUTOR_OWNER_STOP_TERMINAL_TIMEOUT')
             for key,_ in selector.select(min(1,remaining)):
+                if key.data=='abort_schedule':
+                    try:receive_late_abort_schedule(schedule_parent,late_schedule,core,schedule_handled)
+                    except Exception as error:
+                        # Close without ACK so the actor refuses normally and
+                        # emits its authenticated Stop/terminal before teardown.
+                        schedule_failure=type(error).__name__+': '+str(error)
+                        persist_freshness_record(spool_dir/('abort-schedule-failure-'+str(time.monotonic_ns())+'.json'),
+                            dict(scope_sha256=base.hashlib.sha256(base.encoded(late_schedule)).hexdigest(),error=schedule_failure))
+                    selector.unregister(schedule_parent);schedule_parent.close();schedule_parent=None
+                    continue
                 if key.data=='control':
                     receive_owner_stop(control)
                     # The broker and guest may observe the same deadline in
@@ -2972,9 +3086,11 @@ def execute_bounded_wallet(wallet,env,fds,timeout,control=None):
                 if key.data=='stderr':
                     need(os.write(spool,part)==len(part),'S08_EXECUTOR_COMPLETE_PRIVATE_STDERR_WRITE');os.fsync(spool)
         code=process.wait(timeout=max(.001,deadline-time.monotonic()))
+        need(schedule_failure is None,'S08_LATE_ABORT_SCHEDULING_REFUSED_AFTER_ACTOR_TERMINAL')
         return dict(code=code,stdout=base64.b64encode(buffers['stdout']).decode(),stderr=base64.b64encode(buffers['stderr']).decode())
     finally:
         selector.close()
+        if schedule_parent is not None:schedule_parent.close()
         if process.poll() is None:
             process.terminate()
             try:process.wait(timeout=5)
@@ -2982,7 +3098,7 @@ def execute_bounded_wallet(wallet,env,fds,timeout,control=None):
         process.stdout.close();process.stderr.close();os.close(spool)
 
 
-def execute_wallet_request(selection,request,fds,control=None):
+def execute_wallet_request(selection,request,fds,control=None,core=None):
     """Guest receiver validation and bounded execution, shared by offline composition."""
     timeout=min(float(request['timeout']),(selection['deadline_monotonic_ns']-time.monotonic_ns())/10**9)
     need(0 < timeout <= 7200,'S08_EXECUTOR_FINITE_COMMAND')
@@ -2996,7 +3112,8 @@ def execute_wallet_request(selection,request,fds,control=None):
              and request['env']['CEC_SWAPS_S08_PHASE']=='c2r-consumption-reconcile','S08_C2R_QUERY_EXECUTOR_ONLY')
     env={'PATH':'/usr/bin:/bin','RAYON_NUM_THREADS':'2','RUST_TEST_THREADS':'1',**request['env']}
     if fds:env.update(CEC_NAM_NATIVE_READY_FD='3',CEC_NAM_NATIVE_READY_LAUNCHER='bwrap-private-pid')
-    return execute_bounded_wallet(selection['wallet'],env,fds,timeout,control)
+    scope=late_abort_schedule_scope(selection,env)
+    return execute_bounded_wallet(selection['wallet'],env,fds,timeout,control,scope,core)
 
 
 def core_executor():
@@ -3019,7 +3136,7 @@ def core_executor():
             request,fds=receive_executor_request(channel)
             if request is None:break
             try:
-                send_message(channel,execute_wallet_request(selection,request,fds,channel))
+                send_message(channel,execute_wallet_request(selection,request,fds,channel,core))
             finally:
                 for fd in fds:os.close(fd)
     channel.close()

@@ -449,6 +449,12 @@ impl BitcoinFixture {
         Ok(tip.expect("six-block fixture suffix"))
     }
 
+    pub(super) fn late_schedule_descriptor(&self) -> Value {
+        json!({"bitcoin_cli":self.rpc.bitcoin_cli,"datadir":self.rpc.datadir,
+            "port":self.rpc.port,"mining_address":self.mining_address,
+            "policy":{"maximum_tip_age":300}})
+    }
+
     pub(super) fn stop(&mut self) {
         self.core.stop();
     }

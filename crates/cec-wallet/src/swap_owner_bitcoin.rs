@@ -566,8 +566,122 @@ pub(crate) struct AbortClock {
     pub(crate) after_external: std::cell::RefCell<Option<Box<dyn FnMut()>>>,
     #[cfg(test)]
     pub(crate) after_native_verify: std::cell::RefCell<Option<Box<dyn FnMut()>>>,
+    #[cfg(test)]
+    pub(crate) late_schedule_sent: std::cell::Cell<bool>,
+    #[cfg(test)]
+    pub(crate) late_schedule_fixture:
+        std::cell::RefCell<Option<Box<dyn FnMut() -> cec_swap_core::Result<()>>>>,
 }
 impl AbortClock {
+    // The selected native wallet fixture owns this lane; SDK/library builds do
+    // not expose it. It schedules Core only and never calls NativeReadyHook.
+    #[cfg(test)]
+    fn schedule_external(&self, trade: &TradeData, deadline: Instant) -> cec_swap_core::Result<()> {
+        if self.late_schedule_sent.get() {
+            return Ok(());
+        }
+        if let Some(mut fixture) = self.late_schedule_fixture.borrow_mut().take() {
+            #[cfg(feature = "local-fault-tests")]
+            if self.component.is_some() {
+                self.late_schedule_sent.set(true);
+                return fixture();
+            }
+            return Err(cec_swap_core::Error::Terms);
+        }
+        let fd = std::env::var("CEC_SWAPS_S08_ABORT_SCHEDULE_FD").ok();
+        let raw = std::env::var("CEC_SWAPS_S08_ABORT_SCHEDULE_SCOPE").ok();
+        if fd.is_none() && raw.is_none() {
+            return Ok(());
+        }
+        // One clock is shared by both finite selections. A second selection
+        // reuses only the scheduling decision; all currentness checks still run.
+        if self.late_schedule_sent.replace(true) {
+            return Ok(());
+        }
+        let run = || -> Option<()> {
+            let raw = raw?;
+            let scope: serde_json::Value = serde_json::from_str(&raw).ok()?;
+            let root = std::path::Path::new(cec_core::pndr_swaps_s08_binding::RUN_ROOT);
+            let request = root.join("requests/final-external-bob.json");
+            let request_bytes = std::fs::read(&request).ok()?;
+            let request_value: serde_json::Value = serde_json::from_slice(&request_bytes).ok()?;
+            let expected = serde_json::json!({"schema":"cec-swaps-s08-command-v1","owner":1,
+                "label":"final-external-bob","drop_native_ack":false,
+                "operation":{"op":"external","trade_id_hex":hex::encode(trade.id),
+                    "operation":{"operation":"abort"}}});
+            let digest_file = |name: &str| -> Option<String> {
+                Some(hex::encode(Sha256::digest(std::fs::read(name).ok()?)))
+            };
+            let selected =
+                cec_core::pndr_swaps_s08_extension::OperationalExecutionPaths::selected().ok()?;
+            if scope["schema"] != "cec-swaps-s08-late-abort-schedule-v1"
+                || scope["owner"] != 1
+                || scope["run_ordinal"] != 21
+                || selected.ordinal != 21
+                || scope["trade_id_hex"] != hex::encode(trade.id)
+                || scope["request_path"] != request.to_str()?
+                || scope["request_sha256"] != hex::encode(Sha256::digest(&request_bytes))
+                || request_value != expected
+                || scope["selected_clock_path"] != root.join(&selected.clock).to_str()?
+                || scope["selection_path"] != root.join(&selected.selection).to_str()?
+                || scope["selected_clock_sha256"]
+                    != digest_file(scope["selected_clock_path"].as_str()?)?
+                || scope["selection_sha256"] != digest_file(scope["selection_path"].as_str()?)?
+                || scope["service_identity_sha256"].as_str()?.len() != 64
+                || std::env::var_os("CEC_NAM_NATIVE_READY_FD").is_some()
+            {
+                return None;
+            }
+            let client = &scope["original_client_identity"];
+            let local_id = client["local_request_id"].as_str()?;
+            if local_id != "f53c14a9e64e914d6361022d6bb7768a"
+                || std::fs::read(root.join("requests/final-external-bob.retained")).ok()?
+                    != local_id.as_bytes()
+                || client["command_sha256_hex"]
+                    != digest_file(
+                        root.join("restored/bob/owner/client")
+                            .join(format!("{local_id}.request.json"))
+                            .to_str()?,
+                    )?
+            {
+                return None;
+            }
+            for revision in [22, 23] {
+                for suffix in ["used", "json"] {
+                    if scope["prior_freshness_sha256"][format!("r{revision}_{suffix}")]
+                        != digest_file(
+                            root.join(format!("s08-intake-core-freshness-r{revision}.{suffix}"))
+                                .to_str()?,
+                        )?
+                    {
+                        return None;
+                    }
+                }
+            }
+            let end = scope["deadline_monotonic_ns"].as_u64()?;
+            if std::env::var("CEC_NAM_PHASE_DEADLINE_NS")
+                .ok()?
+                .parse::<u64>()
+                .ok()?
+                != end
+            {
+                return None;
+            }
+            let mut clock: libc::timespec = unsafe { std::mem::zeroed() };
+            if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut clock) } != 0
+                || clock.tv_sec < 0
+                || clock.tv_nsec < 0
+            {
+                return None;
+            }
+            let now = (clock.tv_sec as u128) * 1_000_000_000 + clock.tv_nsec as u128;
+            if now >= u128::from(end) || Instant::now() >= deadline {
+                return None;
+            }
+            late_abort_schedule_request(fd?.parse().ok()?, &raw, deadline).ok()
+        };
+        run().ok_or(cec_swap_core::Error::Deadline)
+    }
     fn verify<'a>(
         &self,
         view: &'a mut VerifiedIncremental,
@@ -587,6 +701,51 @@ impl AbortClock {
         }
         cec_swap_base::nam::NativeFunding::verify(view, approved, funding, c, n)
     }
+}
+
+#[cfg(test)]
+pub(crate) fn late_abort_schedule_request(
+    fd: i32,
+    scope: &str,
+    deadline: Instant,
+) -> cec_swap_core::Result<()> {
+    use std::{
+        io::{Read, Write},
+        os::fd::FromRawFd,
+        os::unix::net::UnixStream,
+    };
+    let run = || -> Option<()> {
+        if fd < 3 {
+            return None;
+        }
+        let mut peer: libc::ucred = unsafe { std::mem::zeroed() };
+        let mut size = std::mem::size_of_val(&peer) as libc::socklen_t;
+        if unsafe {
+            libc::getsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_PEERCRED,
+                (&mut peer as *mut libc::ucred).cast(),
+                &mut size,
+            )
+        } != 0
+            || peer.uid != unsafe { libc::geteuid() }
+            || peer.pid != unsafe { libc::getppid() }
+        {
+            return None;
+        }
+        let mut stream = unsafe { UnixStream::from_raw_fd(fd) };
+        let left = deadline.checked_duration_since(Instant::now())?;
+        stream.set_read_timeout(Some(left)).ok()?;
+        stream.set_write_timeout(Some(left)).ok()?;
+        let mut frame = vec![b'A'];
+        frame.extend_from_slice(&Sha256::digest(scope.as_bytes()));
+        stream.write_all(&frame).ok()?;
+        let mut reply = vec![0; frame.len()];
+        stream.read_exact(&mut reply).ok()?;
+        (reply == frame && Instant::now() < deadline).then_some(())
+    };
+    run().ok_or(cec_swap_core::Error::Deadline)
 }
 
 // Two source selections at most, under the single original parent. A stale
@@ -638,6 +797,14 @@ pub(crate) fn observe_bitcoin_abort(
         let result = observe_bitcoin_abort_selected(
             view, trade, approved, funding, adapter, deadline, clock,
         );
+        eprintln!(
+            "SWAP_ABORT_OBSERVATION stage=Selection attempt={} native_height={} native_consensus_seconds={} elapsed_us={} ok={}",
+            attempt + 1,
+            cursor.0,
+            cursor.1,
+            started.elapsed().as_micros(),
+            result.is_ok()
+        );
         match result {
             Ok(result) => return Ok(result),
             Err(cec_swap_core::Error::Stale) if attempt + 1 < ABORT_OBSERVATION_SELECTIONS => {
@@ -672,6 +839,8 @@ pub(crate) fn observe_bitcoin_abort_selected(
     if Instant::now() >= deadline {
         return Err(cec_swap_core::Error::Deadline);
     }
+    #[cfg(test)]
+    clock.schedule_external(trade, deadline)?;
     let started = Instant::now();
     let external = adapter.observe_abort()?;
     if Instant::now() >= deadline {
@@ -683,7 +852,7 @@ pub(crate) fn observe_bitcoin_abort_selected(
         delay();
     }
     eprintln!(
-        "SWAP_ABORT_OBSERVATION stage=External attempt=1 elapsed_us={}",
+        "SWAP_ABORT_OBSERVATION stage=External elapsed_us={}",
         started.elapsed().as_micros()
     );
     if Instant::now() >= deadline {

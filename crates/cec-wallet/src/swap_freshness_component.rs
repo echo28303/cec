@@ -224,6 +224,127 @@ fn genuine_protected_abort_freshness() {
     ));
     let baseline_seconds = baseline_started.elapsed().as_secs_f64();
     eprintln!("DIAG6_COMPONENT case=StaleInitial elapsed_seconds={baseline_seconds}");
+    if std::env::var_os("CEC_DIAG6_LATE_SCHEDULE_ONLY").is_some() {
+        // This reuses the genuine protected setup and production two-selection
+        // path. The only synthetic interval is the declared virtual414s delay.
+        let fresh_target = (clock.sample().unwrap().0 - GENESIS_SECONDS) / 12 + 1;
+        view = pndr_import_history::advance_until(
+            &mut wallet,
+            &native.genesis,
+            &paths,
+            fresh_target,
+            deadline,
+        )
+        .unwrap();
+        let early = AbortClock {
+            component: Some(clock.clone()),
+            late_schedule_fixture: std::cell::RefCell::new(Some(Box::new(|| Ok(())))),
+            ..Default::default()
+        };
+        let early_result = bitcoin::observe_bitcoin_abort_selected(
+            &mut view,
+            &trade,
+            &approved,
+            native.funding_transaction,
+            &mut adapter,
+            deadline,
+            &early,
+        );
+        assert!(matches!(
+            early_result,
+            Err(cec_swap_core::Error::Observation)
+        ));
+        eprintln!(
+            "DIAG6_COMPONENT case=EarlyCoreAgedAfterProtectedPreparation native_initial_current=true actual_btc_refusal=true virtual_delay_seconds=414"
+        );
+        let requests = root.join("requests");
+        fs::create_dir(&requests).unwrap();
+        fs::write(
+            requests.join("final-external-bob.json"),
+            serde_json::to_vec(&serde_json::json!({
+            "fixture_trade":hex::encode(trade.id)}))
+            .unwrap(),
+        )
+        .unwrap();
+        let terms = serde_json::json!({"timing":{"external_clock_lag":300,"clock_uncertainty":2}});
+        fs::write(
+            requests.join("terms.json"),
+            serde_json::to_vec(&terms).unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            root.join("trade.json"),
+            serde_json::to_vec(&serde_json::json!({"terms":terms})).unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            root.join("late-core.json"),
+            serde_json::to_vec(&btc.late_schedule_descriptor()).unwrap(),
+        )
+        .unwrap();
+        fs::write(root.join("late-now"), clock.sample().unwrap().0.to_string()).unwrap();
+        let fd: i32 = std::env::var("CEC_SWAPS_S08_ABORT_SCHEDULE_FD")
+            .unwrap()
+            .parse()
+            .unwrap();
+        let scope = std::env::var("CEC_SWAPS_S08_ABORT_SCHEDULE_SCOPE").unwrap();
+        let resample_clock = clock.clone();
+        let resample_now = root.join("late-now");
+        let scheduled = AbortClock {
+            component: Some(clock.clone()),
+            after_external: std::cell::RefCell::new(Some(Box::new(move || {
+                // First observation consumes the sole schedule. Cross native
+                // lag only, leaving BTC just inside its final MTP bound; the
+                // production loop must select native once more without a hook.
+                resample_clock.advance_seconds(295).unwrap();
+                fs::write(
+                    &resample_now,
+                    resample_clock.sample().unwrap().0.to_string(),
+                )
+                .unwrap();
+            }))),
+            late_schedule_fixture: std::cell::RefCell::new(Some(Box::new(move || {
+                bitcoin::late_abort_schedule_request(fd, &scope, deadline)
+            }))),
+            ..Default::default()
+        };
+        let mut selections = 0;
+        let started = Instant::now();
+        let result = bitcoin::observe_bitcoin_abort(
+            &mut wallet,
+            &mut view,
+            &trade,
+            &approved,
+            native.funding_transaction,
+            &mut adapter,
+            deadline,
+            |wallet, view, parent| {
+                selections += 1;
+                let target = (clock.sample().unwrap().0 - GENESIS_SECONDS) / 12 + 1;
+                if target > view.height() {
+                    *view = pndr_import_history::advance_until(
+                        wallet,
+                        &native.genesis,
+                        &paths,
+                        target,
+                        parent,
+                    )?;
+                }
+                Ok(())
+            },
+            &scheduled,
+        )
+        .unwrap();
+        assert_eq!(selections, 2);
+        assert_eq!(result["decision"], "native_resolved");
+        assert_eq!(result["financial_effects"], false);
+        eprintln!(
+            "DIAG6_COMPONENT case=LateCoreSchedule selections={selections} virtual_delay_seconds=414 elapsed_seconds={} financial_effects=false",
+            started.elapsed().as_secs_f64()
+        );
+        btc.stop();
+        return;
+    }
     let helper = native.helper.clone();
     let engine = native.engine_genesis.clone();
     let blocks = native.history.clone();
@@ -296,6 +417,7 @@ fn genuine_protected_abort_freshness() {
         after_external: std::cell::RefCell::new(Some(Box::new(move || {
             delayed_clock.advance_seconds(300).unwrap()
         }))),
+        ..Default::default()
     };
     eprintln!("DIAG6_COMPONENT case=CorrectedExternal begin=true");
     let external_aged_started = Instant::now();
@@ -365,6 +487,7 @@ fn genuine_protected_abort_freshness() {
         after_external: std::cell::RefCell::new(Some(Box::new(move || {
             edge_clock.advance_seconds(2).unwrap()
         }))),
+        ..Default::default()
     };
     assert!(matches!(
         bitcoin::observe_bitcoin_abort_selected(
@@ -606,6 +729,7 @@ fn genuine_protected_abort_freshness() {
         after_external: std::cell::RefCell::new(Some(Box::new(move || {
             equality_clock.advance_seconds(298).unwrap()
         }))),
+        ..Default::default()
     };
     assert!(matches!(
         bitcoin::observe_bitcoin_abort_selected(

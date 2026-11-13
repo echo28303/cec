@@ -11,6 +11,7 @@ import json
 import os
 from pathlib import Path
 import signal
+import sys
 import subprocess
 import tempfile
 import time
@@ -20,6 +21,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", required=True, type=Path)
     parser.add_argument("--tools", required=True, type=Path)
+    parser.add_argument("--late-schedule-only", action="store_true")
     parser.add_argument("--mask-repository", required=True, action="append", type=Path,
                         help="support repository; repeat for any other retained repository")
     args = parser.parse_args()
@@ -60,6 +62,11 @@ def main():
                 '/usr/sbin/ip link set lo up && exec "$@"', "diag6", str(binary),
                 "wallet_store::swap_owner_store::tests::freshness_component::genuine_protected_abort_freshness",
                 "--exact", "--ignored", "--nocapture", "--test-threads=1"]
+    if args.late_schedule_only:
+        # Keep the exact masking/tool setup; replace only the inner test driver
+        # with the production Python executor and its nonfinancial socket lane.
+        position=command.index("diag6")+1
+        command[position:]=[sys.executable,"-B",str(source/"scripts/swaps_s08_late_schedule_component.py"),str(binary)]
     environment = {"PATH": "/usr/bin:/bin", "RAYON_NUM_THREADS": "2",
                    "CEC_PNDR_ARCHIVE_TIMINGS": "1",
                    "CEC_DIAG6_COMPONENT_ROOT": "/tmp/cec-diag6-component/case"}
