@@ -51,6 +51,28 @@ at a time, reuse unaffected evidence and distinguish component timings from
 whole-journey claims. The [verification and runtime rules](../AGENTS.md#4-use-the-smallest-meaningful-verification)
 and the standing **16 Cargo build jobs per build** remain in force.
 
+## PageStore publication file count
+
+Successful `cec-ledger` PageStore writes retain one immutable canonical hash-named
+file per new object. The writer validates the canonical bytes, context and access
+mode, then removes only its own completed `.publication-*` temporary. The final
+directory sync commits the canonical link and temporary removal before success.
+The existing one full file sync and two directory syncs per new object remain.
+
+Publication budgets still reserve the temporary-plus-canonical peak. Successful
+retained growth is one name and one encoded payload; batched accounting advances
+by that retained amount after each completed object. Report the reduced
+materialized footprint only after directory durability succeeds. An unlink or
+sync failure retains the conservative reported floor and refuses success.
+
+Earlier failed or interrupted publications remain diagnostic evidence. Exact
+canonical reuse still validates bytes and retries directory durability; it does
+not scan or delete older aliases. Existing binaries and historical datasets keep
+their original behavior until rebuilt or separately cleaned under the
+[local cleanup instructions](local-binary-cleanup.md). This reduces new file-name
+growth; a hard-link alias shares data blocks with its canonical object, so its
+removal does not reclaim another payload's worth of physical disk space.
+
 ## Required PNDR provider optimization for relevant testing
 
 Use the provider read-reuse implementation introduced by CEC commit [`9c89aef34c1eeb4cd7424935f3481f694a6da9d6`](https://github.com/echo28303/cec/commit/9c89aef34c1eeb4cd7424935f3481f694a6da9d6), **or a verified equivalent or successor**, for future DPoS, PNDR, NAM, wallet, swap, and recovery tests that exercise this provider. This is a minimum implementation baseline, not an instruction to check out that old commit or change unrelated test paths.

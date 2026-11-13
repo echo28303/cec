@@ -51,6 +51,8 @@ enum PublicationStage {
     Link,
     Published,
     Validated,
+    Remove,
+    AliasRemoved,
     DirectorySync,
     DirectorySynced,
     Acknowledged,
@@ -1011,11 +1013,8 @@ impl PageStore {
                         PublicationGrowth {
                             bytes: (bytes.len() as u64).checked_mul(2).ok_or(())?,
                             files: 2,
-                            retained_bytes: i64::try_from(bytes.len())
-                                .map_err(|_| ())?
-                                .checked_mul(2)
-                                .ok_or(())?,
-                            retained_files: 2,
+                            retained_bytes: i64::try_from(bytes.len()).map_err(|_| ())?,
+                            retained_files: 1,
                             height: None,
                         },
                     )
@@ -1103,9 +1102,8 @@ impl PageStore {
         #[cfg(test)]
         self.publication_event(PublicationStage::TemporaryDurable)?;
         // Same-filesystem hard linking atomically installs a complete immutable
-        // object and refuses replacement. Complete aliases remain read-only;
-        // earlier failures retain their reached bytes/mode as evidence.
-        // No cleanup or history deletion occurs here.
+        // object and refuses replacement. Earlier failures retain their reached
+        // bytes/mode as evidence; only this call's verified temporary is retired.
         #[cfg(test)]
         self.publication_event(PublicationStage::Link)?;
         #[cfg(test)]
@@ -1136,7 +1134,21 @@ impl PageStore {
         self.verify_existing(hash, bytes)?;
         #[cfg(test)]
         self.publication_event(PublicationStage::Validated)?;
+        // The canonical page is exact and immutable. Retire only our temporary,
+        // never an earlier failed publication or a caller-selected old page.
+        #[cfg(test)]
+        self.publication_event(PublicationStage::Remove)?;
+        fs::remove_file(&temporary).map_err(|_| Error::Io)?;
+        #[cfg(test)]
+        self.publication_event(PublicationStage::AliasRemoved)?;
+        // One directory sync commits both the canonical link and temporary
+        // removal. Until it succeeds, an interruption can restore the alias;
+        // keep the conservative materialized peak through that uncertainty.
         self.sync_publication()?;
+        if let Some(p) = permit {
+            p.materialized(base_bytes + bytes.len() as i64, base_files + 1)
+                .map_err(|_| Error::Budget)?;
+        }
         self.remember(hash, object, bytes.len());
         Ok(hash)
     }
@@ -1149,8 +1161,8 @@ impl PageStore {
                 .checked_mul(2)
                 .ok_or(Error::Bounds)?,
             files: (self.pending.len() as u64) * 2,
-            retained_bytes: (self.pending_bytes as i64) * 2,
-            retained_files: (self.pending.len() as i64) * 2,
+            retained_bytes: self.pending_bytes as i64,
+            retained_files: self.pending.len() as i64,
             height: None,
         };
         // No object path is created before this exact, bounded admission.
@@ -1170,8 +1182,8 @@ impl PageStore {
                 bytes,
                 files,
             )?;
-            bytes += 2 * object.bytes.len() as i64;
-            files += 2;
+            bytes += object.bytes.len() as i64;
+            files += 1;
             #[cfg(test)]
             self.publication_event(PublicationStage::Acknowledged)?;
         }
@@ -1702,10 +1714,9 @@ mod tests {
                 let entry = entry.unwrap();
                 let metadata = entry.metadata().unwrap();
                 assert_eq!(metadata.mode() & 0o777, mode);
-                assert_eq!(metadata.nlink(), 2);
-                if entry.file_name().len() == 64 {
-                    out.insert(entry.file_name(), fs::read(entry.path()).unwrap());
-                }
+                assert_eq!(metadata.nlink(), 1);
+                assert_eq!(entry.file_name().len(), 64);
+                out.insert(entry.file_name(), fs::read(entry.path()).unwrap());
             }
             assert!(!out.is_empty());
             out
@@ -1748,8 +1759,8 @@ mod tests {
         let tracked = charged.clone();
         store.set_publication_budget(Some(std::sync::Arc::new(move |_, growth| {
             assert_eq!(growth.files, 2);
-            assert_eq!(growth.retained_files, 2);
-            assert_eq!(growth.bytes as i64, growth.retained_bytes);
+            assert_eq!(growth.retained_files, 1);
+            assert_eq!(growth.bytes as i64, 2 * growth.retained_bytes);
             tracked.fetch_add(1, Ordering::Relaxed);
             Ok(Box::new(Permit))
         })));
@@ -1758,7 +1769,7 @@ mod tests {
             value: b"value".to_vec(),
         };
         let id = store.write(object.clone()).unwrap();
-        assert_eq!(fs::read_dir(&store.directory).unwrap().count(), before + 2);
+        assert_eq!(fs::read_dir(&store.directory).unwrap().count(), before + 1);
         assert_eq!(store.write(object).unwrap(), id);
         assert_eq!(charged.load(Ordering::Relaxed), 1);
     }
@@ -1770,10 +1781,29 @@ mod tests {
         active: bool,
         fail_files: Option<i64>,
     }
-    struct BatchPermit(std::sync::Arc<std::sync::Mutex<BatchState>>);
+    fn directory_footprint(directory: &Path) -> (i64, i64) {
+        fs::read_dir(directory)
+            .unwrap()
+            .fold((0, 0), |(bytes, files), entry| {
+                let metadata = entry.unwrap().metadata().unwrap();
+                assert!(metadata.is_file());
+                (bytes + metadata.len() as i64, files + 1)
+            })
+    }
+    struct BatchPermit {
+        state: std::sync::Arc<std::sync::Mutex<BatchState>>,
+        directory: PathBuf,
+        baseline: (i64, i64),
+        retained: (i64, i64),
+    }
     impl PublicationPermit for BatchPermit {
         fn materialized(&self, bytes: i64, files: i64) -> std::result::Result<(), ()> {
-            let mut state = self.0.lock().unwrap();
+            let actual = directory_footprint(&self.directory);
+            assert_eq!(
+                (actual.0 - self.baseline.0, actual.1 - self.baseline.1),
+                (bytes, files)
+            );
+            let mut state = self.state.lock().unwrap();
             state.events.push((bytes, files));
             if state.fail_files == Some(files) {
                 Err(())
@@ -1782,18 +1812,25 @@ mod tests {
             }
         }
         fn published(self: Box<Self>) -> std::result::Result<(), ()> {
-            self.0.lock().unwrap().completed += 1;
+            let actual = directory_footprint(&self.directory);
+            assert_eq!(
+                (actual.0 - self.baseline.0, actual.1 - self.baseline.1),
+                self.retained
+            );
+            let mut state = self.state.lock().unwrap();
+            assert_eq!(state.events.last(), Some(&self.retained));
+            state.completed += 1;
             Ok(())
         }
     }
     impl Drop for BatchPermit {
         fn drop(&mut self) {
-            self.0.lock().unwrap().active = false;
+            self.state.lock().unwrap().active = false;
         }
     }
     fn batch_budget(state: &std::sync::Arc<std::sync::Mutex<BatchState>>) -> PublicationBudget {
         let state = state.clone();
-        std::sync::Arc::new(move |_, growth| {
+        std::sync::Arc::new(move |directory, growth| {
             let mut current = state.lock().unwrap();
             assert!(!current.active, "nested publication admission");
             current.active = true;
@@ -1801,7 +1838,12 @@ mod tests {
             assert!(growth.bytes <= 2 * PUBLICATION_BATCH_BYTES as u64 || growth.files == 2);
             current.growth.push(growth);
             drop(current);
-            Ok(Box::new(BatchPermit(state.clone())))
+            Ok(Box::new(BatchPermit {
+                state: state.clone(),
+                directory: directory.to_owned(),
+                baseline: directory_footprint(directory),
+                retained: (growth.retained_bytes, growth.retained_files),
+            }))
         })
     }
     #[test]
@@ -1897,6 +1939,8 @@ mod tests {
                 assert_eq!(state.growth.len(), 1);
                 assert_eq!(state.growth[0].bytes, exact * 2);
                 assert_eq!(state.growth[0].files, 4);
+                assert_eq!(state.growth[0].retained_bytes, exact as i64);
+                assert_eq!(state.growth[0].retained_files, 2);
             }
         }
         let fixture = Fixture::new();
@@ -1974,12 +2018,12 @@ mod tests {
         );
         for entry in fs::read_dir(&plain.directory).unwrap() {
             let entry = entry.unwrap();
-            if !entry.file_name().to_string_lossy().starts_with('.') {
-                assert_eq!(
-                    fs::read(entry.path()).unwrap(),
-                    fs::read(public.directory.join(entry.file_name())).unwrap()
-                );
-            }
+            assert_eq!(entry.file_name().len(), 64);
+            assert_eq!(entry.metadata().unwrap().nlink(), 1);
+            assert_eq!(
+                fs::read(entry.path()).unwrap(),
+                fs::read(public.directory.join(entry.file_name())).unwrap()
+            );
         }
         assert_eq!(plain.work.object_writes, public.work.object_writes);
         assert_eq!(plain.work.bytes_written, public.work.bytes_written);
@@ -1993,13 +2037,13 @@ mod tests {
         assert_eq!(reopened.get(&public_old, &key(2)).unwrap(), None);
     }
     #[test]
-    fn public_batch_partial_failure_retains_aliases_floor_and_reopens_without_pending_nodes() {
+    fn public_batch_link_refusal_retains_aliases_floor_and_reopens_without_pending_nodes() {
         let fixture = Fixture::new();
         let mut store = fixture.store(1, Coverage::Sparse);
         let old = populate(&mut store, 1);
         let before = fs::read_dir(&store.directory).unwrap().count();
         let state = std::sync::Arc::new(std::sync::Mutex::new(BatchState {
-            fail_files: Some(3),
+            fail_files: Some(2),
             ..Default::default()
         }));
         store.set_publication_budget(Some(batch_budget(&state)));
@@ -2007,13 +2051,13 @@ mod tests {
             store.apply(&old, &[put(1)], Budget::default()),
             Err(Error::Budget)
         );
-        assert_eq!(fs::read_dir(&store.directory).unwrap().count(), before + 3);
+        assert_eq!(fs::read_dir(&store.directory).unwrap().count(), before + 2);
         assert!(store.pending.is_empty());
         assert_eq!(store.get(&old, &key(1)).unwrap(), None);
         let growth = state.lock().unwrap().growth[0];
         assert_eq!(growth.files, 4);
         assert_eq!(state.lock().unwrap().completed, 0);
-        assert_eq!(state.lock().unwrap().events.last().unwrap().1, 3);
+        assert_eq!(state.lock().unwrap().events.last().unwrap().1, 2);
         drop(store);
         let mut reopened = fixture.store(1, Coverage::Sparse);
         assert_eq!(
@@ -2028,8 +2072,9 @@ mod tests {
             Some(b"public-row-1".to_vec())
         );
         let state = state.lock().unwrap();
-        // Failed reservation is not refunded; durable first record is reused,
-        // so only the missing leaf is charged in the successful retry.
+        // The refused link's peak reservation is not refunded; its exact
+        // canonical record is synced and reused, and only the missing leaf
+        // needs a new reservation on retry. Its earlier alias remains evidence.
         assert_eq!(state.growth[0].files, 4);
         assert_eq!(state.growth[1].files, 2);
         assert_eq!(state.completed, 1);
@@ -2574,6 +2619,7 @@ mod tests {
         assert_eq!(fs::read(store.directory.join(hex(&hash))).unwrap(), bytes);
         assert!(store.get(&next, &key(1)).unwrap().is_some());
         assert!(evidence.iter().all(|path| path.exists()));
+        assert_eq!(publication_paths(&store).len(), evidence.len());
     }
     #[test]
     fn repeated_short_writes_finish_exact_bytes_before_publication() {
@@ -2621,6 +2667,8 @@ mod tests {
                 Link,
                 Published,
                 Validated,
+                Remove,
+                AliasRemoved,
                 DirectorySync,
                 DirectorySynced,
                 Acknowledged,
@@ -2638,11 +2686,8 @@ mod tests {
         assert_eq!(after.objects_published - before.objects_published, 1);
         let final_meta = fs::metadata(store.directory.join(hex(&hash))).unwrap();
         assert_eq!(final_meta.mode() & 0o777, 0o444);
-        let temp_meta = fs::metadata(&publication_paths(&store)[0]).unwrap();
-        assert_eq!(
-            (temp_meta.dev(), temp_meta.ino()),
-            (final_meta.dev(), final_meta.ino())
-        );
+        assert_eq!(final_meta.nlink(), 1);
+        assert!(publication_paths(&store).is_empty());
         assert_eq!(store.observation().unwrap().file_sync.successes, 1);
         store.publication_trace.as_mut().unwrap().clear();
         let before = store.work();
@@ -2687,6 +2732,7 @@ mod tests {
             (FileSync, 1, 0, 0, 0, false),
             (TemporaryDirectorySync, 1, 1, 1, 0, false),
             (Link, 1, 1, 1, 1, false),
+            (Remove, 1, 1, 1, 1, true),
             (DirectorySync, 1, 1, 2, 1, true),
         ] {
             let fixture = Fixture::new();
@@ -2766,11 +2812,13 @@ mod tests {
                 assert!(matches!(result, Err(Error::Corrupt)));
                 assert_eq!(fs::read(&path).unwrap(), b"collision");
                 assert_eq!(store.work().directory_syncs - before.directory_syncs, 1);
+                assert_eq!(publication_paths(&store).len(), 1);
             } else {
                 let next = result.unwrap();
                 assert!(store.get(&next, &key(1)).unwrap().is_some());
                 assert_eq!(fs::read(&path).unwrap(), bytes);
                 assert_eq!(store.work().directory_syncs - before.directory_syncs, 4);
+                assert!(publication_paths(&store).is_empty());
             }
             assert_eq!(store.work().objects_published, before.objects_published);
             assert_eq!(fs::metadata(path).unwrap().mode() & 0o777, 0o444);
@@ -2822,6 +2870,36 @@ mod tests {
         }
     }
     #[test]
+    fn alias_removal_does_not_lower_materialized_floor_before_directory_durability() {
+        let fixture = Fixture::new();
+        let mut store = fixture.store(1, Coverage::Sparse);
+        let state = Default::default();
+        store.set_publication_budget(Some(batch_budget(&state)));
+        let object = Object::Record {
+            key: key(0),
+            value: b"public-row-0".to_vec(),
+        };
+        let (hash, bytes) = row_object(&store, 0);
+        store.fault = Some(TestFault::DirectoryError);
+        assert_eq!(store.write(object.clone()), Err(Error::Io));
+        assert!(publication_paths(&store).is_empty());
+        assert_eq!(fs::read(store.directory.join(hex(&hash))).unwrap(), bytes);
+        {
+            let state = state.lock().unwrap();
+            assert_eq!(state.events.last(), Some(&(2 * bytes.len() as i64, 2)));
+            assert_eq!(state.completed, 0);
+        }
+        // Existing canonical bytes still require a successful directory sync;
+        // exact retry does not create another alias or refund the old permit.
+        assert_eq!(store.write(object.clone()), Err(Error::Io));
+        store.fault = None;
+        assert_eq!(store.write(object), Ok(hash));
+        let state = state.lock().unwrap();
+        assert_eq!(state.growth.len(), 1);
+        assert_eq!(state.completed, 0);
+        assert!(publication_paths(&store).is_empty());
+    }
+    #[test]
     fn directory_uncertainty_requires_repeated_fsync_even_on_existing_object() {
         let fixture = Fixture::new();
         let mut store = fixture.store(1, Coverage::Sparse);
@@ -2871,6 +2949,8 @@ mod tests {
             "file-sync" => PublicationStage::FileSynced,
             "durable" => PublicationStage::TemporaryDurable,
             "published" => PublicationStage::Published,
+            "remove" => PublicationStage::Remove,
+            "alias-removed" => PublicationStage::AliasRemoved,
             "directory" => PublicationStage::DirectorySync,
             "directory-synced" => PublicationStage::DirectorySynced,
             _ => panic!("fixed fixture stage"),
@@ -2889,6 +2969,8 @@ mod tests {
             "file-sync",
             "durable",
             "published",
+            "remove",
+            "alias-removed",
             "directory",
             "directory-synced",
         ] {
@@ -2940,7 +3022,12 @@ mod tests {
                 assert_eq!(fs::read(reopen.directory.join(hex(&hash))).unwrap(), bytes);
             }
             let evidence = publication_paths(&reopen);
-            assert_eq!(evidence.len(), original_temporaries + 1);
+            let alias_removed =
+                matches!(boundary, "alias-removed" | "directory" | "directory-synced");
+            assert_eq!(
+                evidence.len(),
+                original_temporaries + usize::from(!alias_removed)
+            );
             let next = reopen
                 .apply(&selected, &[put(1)], Budget::default())
                 .unwrap();
