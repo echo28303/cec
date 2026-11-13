@@ -633,7 +633,11 @@ impl StartupPendingNative {
             current_nam_sender(work)
                 && (pending_parent_matches(statement, &self.binding, &current.statement, pair_id)
                     || s08_private_statement_parent_matches(
-                        work, statement, &self.binding, &current.statement, pair_id,
+                        work,
+                        statement,
+                        &self.binding,
+                        &current.statement,
+                        pair_id,
                     ))
                 && statement.native.head != statement.native.parent
         } else {
@@ -887,8 +891,14 @@ fn current_nam_sender(work: &Path) -> bool {
     }) || s08_sender(work)
 }
 fn s08_sender(work: &Path) -> bool {
+    l::current_local_root(work).is_some_and(|root| {
+        (l::is_wallet_s08_root(&root) || l::is_wallet_w06_s09_root(&root))
+            && work == root.join("p/send")
+    })
+}
+fn s09_sender(work: &Path) -> bool {
     l::current_local_root(work)
-        .is_some_and(|root| l::is_wallet_s08_root(&root) && work == root.join("p/send"))
+        .is_some_and(|root| l::is_wallet_w06_s09_root(&root) && work == root.join("p/send"))
 }
 fn w03_imported_sender(work: &Path) -> bool {
     pndr_mailbox::pndr_s28_grant::WALLET_W03_S07_ROOTS
@@ -1533,24 +1543,7 @@ fn s08_retained_fences(
     use w::device_fence::DeviceFenceRequest;
     l::need(s08_sender(&sender.work))?;
     let root = l::current_local_root(&sender.work).ok_or(Error::Denied)?;
-    let native = root.join("native");
-    pndr_mailbox::private_root(&native)?;
-    let mut file = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
-        .open(native.join("s08-dispatch-key"))
-        .map_err(|_| Error::StorageUnavailable)?;
-    let metadata = file.metadata().map_err(|_| Error::StorageUnavailable)?;
-    l::need(
-        metadata.is_file()
-            && metadata.uid() == unsafe { libc::geteuid() }
-            && metadata.mode() & 0o7777 == 0o400
-            && metadata.nlink() == 1
-            && metadata.len() == 32,
-    )?;
-    let mut key = [0; 32];
-    file.read_exact(&mut key).map_err(|_| Error::StorageUnavailable)?;
-    l::need(file.read(&mut [0]).map_err(|_| Error::StorageUnavailable)? == 0 && key != [0; 32])?;
+    let key = device_fence::key(&root)?;
     let mut history = Vec::new();
     let mut count = 0;
     for entry in std::fs::read_dir(&sender.work).map_err(|_| Error::StorageUnavailable)? {
@@ -1564,7 +1557,11 @@ fn s08_retained_fences(
         count += 1;
         l::need(count <= sender.pair.capacity.max_transactions())?;
         pndr_mailbox::private_root(&directory)?;
-        if !directory.join("committed").try_exists().map_err(|_| Error::StorageUnavailable)? {
+        if !directory
+            .join("committed")
+            .try_exists()
+            .map_err(|_| Error::StorageUnavailable)?
+        {
             continue;
         }
         let signed = l::read(&directory.join("request"), DeviceFenceRequest::SIGNED_BYTES)?;
@@ -1587,7 +1584,10 @@ fn s08_retained_fences(
     Ok(history)
 }
 
-fn s08_saved_fence_writers(sender: &Coordinator, proof: &w::Committed) -> Result<[j::Capability12; 2]> {
+fn s08_saved_fence_writers(
+    sender: &Coordinator,
+    proof: &w::Committed,
+) -> Result<[j::Capability12; 2]> {
     let mut selected = None;
     for (directory, _, fence) in s08_retained_fences(sender)? {
         if fence.statement != *proof.statement() {
@@ -1595,16 +1595,26 @@ fn s08_saved_fence_writers(sender: &Coordinator, proof: &w::Committed) -> Result
         }
         let mut writers = Vec::new();
         for domain in 0..2 {
-            let raw = l::read(&directory.join(format!("recovered-writer-{domain}")), j::CAP_LEN12)?;
+            let raw = l::read(
+                &directory.join(format!("recovered-writer-{domain}")),
+                j::CAP_LEN12,
+            )?;
             let service = &sender.services[domain];
             let writer = j::Capability12::parse(&raw, &service.enrollment.pin, &sender.m)?;
-            l::need(*writer.fields() == cap_fields(
-                &service.enrollment,
-                j::WRITER,
-                proof.statement().generation.checked_add(1).ok_or(Error::Invalid)?,
-                proof.statement().next_session,
-                proof.statement().next_grants[domain],
-            ))?;
+            l::need(
+                *writer.fields()
+                    == cap_fields(
+                        &service.enrollment,
+                        j::WRITER,
+                        proof
+                            .statement()
+                            .generation
+                            .checked_add(1)
+                            .ok_or(Error::Invalid)?,
+                        proof.statement().next_session,
+                        proof.statement().next_grants[domain],
+                    ),
+            )?;
             writers.push(writer);
         }
         let writers: [j::Capability12; 2] = writers.try_into().map_err(|_| Error::Invalid)?;
@@ -2077,11 +2087,126 @@ fn load_startup_pending_at(
 mod startup_pending_tests {
     use super::*;
     #[test]
+    fn s09_signed_initial_recovery_and_two_device_transitions_keep_exact_predecessors() -> Result<()>
+    {
+        use ed25519_dalek::{Signer, SigningKey};
+        use w::device_fence::DeviceFenceRequest;
+        let (pair, initial_fence) =
+            signed_terminal_for(0, false, w::Capacity::DposI5LocalV1, true)?;
+        let recovered = certificate(&pair, &initial_fence)?;
+        let mut native = initial_fence.statement.clone();
+        native.kind = w::PUBLISH;
+        native.generation = recovered.statement().generation + 1;
+        native.session = recovered.statement().next_session;
+        native.next_session = [0; 32];
+        native.next_grants = [[0; 32]; 2];
+        native.native.parent = recovered.statement().native.head;
+        native.native.head = [0x81; 32];
+        native.native.command_kind = 2;
+        native.request = [0x82; 32];
+        let initial_native = signed_statement(&pair, native, 10, false)?;
+        check_i5_published_successor(
+            &pair,
+            &initial_native,
+            &initial_native,
+            &initial_native.statement.native,
+            &initial_fence,
+        )?;
+        let dispatch = SigningKey::from_bytes(&[0x83; 32]);
+        let mut previous = v::Transaction {
+            statement: initial_native.statement.clone(),
+            records: initial_native.records.clone(),
+        };
+        let mut operations = Vec::new();
+        for ordinal in 0..2u8 {
+            let predecessor = certificate(&pair, &previous)?;
+            let before = predecessor.statement();
+            let (generation, session) = if before.kind == w::FENCE {
+                (before.generation + 1, before.next_session)
+            } else {
+                (before.generation, before.session)
+            };
+            let request = DeviceFenceRequest {
+                pair: checked(pair.identity())?,
+                operation: [0x84 + ordinal; 32],
+                destination: [0x88 + ordinal; 32],
+                predecessor: checked(before.identity())?,
+                generation,
+                session,
+                head: before.native.head,
+                next_session: [0x8c + ordinal; 32],
+                next_grants: [[0x90 + 2 * ordinal; 32], [0x91 + 2 * ordinal; 32]],
+            };
+            let mut signed = checked(request.encode())?;
+            signed.extend(dispatch.sign(&w::signature_message(&signed)).to_bytes());
+            l::need(
+                checked(DeviceFenceRequest::authenticate(
+                    &signed,
+                    dispatch.verifying_key().to_bytes(),
+                ))? == request,
+            )?;
+            let mut fence = before.clone();
+            fence.kind = w::FENCE;
+            fence.generation = generation;
+            fence.session = session;
+            fence.request = checked(request.commitment())?;
+            fence.native.parent = fence.native.head;
+            fence.next_session = request.next_session;
+            fence.next_grants = request.next_grants;
+            fence.intents = [[0x94 + 2 * ordinal; 140], [0x95 + 2 * ordinal; 140]];
+            for domain in 0..2 {
+                fence.closure[domain].members.push(fence.intents[domain]);
+                fence.closure[domain]
+                    .sets
+                    .push([0xa0 + domain as u8 + 2 * ordinal; 64]);
+            }
+            let committed = signed_statement(&pair, fence, 20 + u64::from(ordinal) * 10, false)?;
+            let proof = certificate(&pair, &committed)?;
+            checked(request.check_transition(&predecessor, &proof))?;
+            assert!(request.check_transition(&recovered, &proof).is_err());
+            let mut crossed = request;
+            crossed.operation[0] ^= 1;
+            assert!(crossed.check_transition(&predecessor, &proof).is_err());
+            crossed = request;
+            crossed.destination[0] ^= 1;
+            assert!(crossed.check_transition(&predecessor, &proof).is_err());
+            crossed = request;
+            crossed.generation += 1;
+            assert!(crossed.check_transition(&predecessor, &proof).is_err());
+            operations.push(request.operation);
+            previous = committed;
+        }
+        assert_ne!(operations[0], operations[1]);
+        let mut wrong = initial_native.statement.clone();
+        wrong.session[0] ^= 1;
+        let wrong = signed_statement(&pair, wrong, 50, false)?;
+        assert!(
+            check_i5_published_successor(
+                &pair,
+                &wrong,
+                &wrong,
+                &wrong.statement.native,
+                &initial_fence
+            )
+            .is_err()
+        );
+        for route in pndr_mailbox::pndr_s28_grant::WALLET_W06_W10_S09_ROUTES {
+            let work = Path::new(route.root).join("p/send");
+            assert!(s09_sender(&work));
+            assert!(s08_sender(&work));
+            assert!(published_successor_restart_work(&work));
+            assert!(!s09_sender(&Path::new(route.root).join("q/send")));
+        }
+        Ok(())
+    }
+    #[test]
     fn s08_fence_stage_layout_requires_the_complete_operation_record() -> Result<()> {
         use std::os::unix::fs::DirBuilderExt;
         let fixture = PreflightFixture::new()?;
         let directory = fixture.0.join("device-fence");
-        std::fs::DirBuilder::new().mode(0o700).create(&directory)
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&directory)
             .map_err(|_| Error::StorageUnavailable)?;
         for name in s08_fence_file_names() {
             fixture.write(&format!("device-fence/{name}"), b"synthetic layout only")?;
@@ -2089,7 +2214,8 @@ mod startup_pending_tests {
         check_s08_fence_files(&directory)?;
         fixture.write("device-fence/unbound-success", b"synthetic layout only")?;
         assert!(check_s08_fence_files(&directory).is_err());
-        std::fs::remove_file(directory.join("unbound-success")).map_err(|_| Error::StorageUnavailable)?;
+        std::fs::remove_file(directory.join("unbound-success"))
+            .map_err(|_| Error::StorageUnavailable)?;
         std::fs::remove_file(directory.join("request")).map_err(|_| Error::StorageUnavailable)?;
         assert!(check_s08_fence_files(&directory).is_err());
         Ok(())
@@ -2136,7 +2262,11 @@ mod startup_pending_tests {
         foreign.native.head = [95; 32];
         foreign.native.parent = foreign.native.head;
         let foreign = signed_statement(&pair, foreign, 10, false)?;
-        assert!(pending.check_uncommitted_parent(&work, &pair, &foreign).is_err());
+        assert!(
+            pending
+                .check_uncommitted_parent(&work, &pair, &foreign)
+                .is_err()
+        );
         assert!(!current_nam_sender(
             &Path::new(pndr_mailbox::pndr_s28_grant::WALLET_W04_W05_S08_ROOT).join("q/send")
         ));
@@ -2178,13 +2308,25 @@ mod startup_pending_tests {
         pending.statement = Some(statement);
         pending.check_uncommitted_parent(&work, &pair, &fence)?;
         pending.statement.as_mut().ok_or(Error::Invalid)?.generation -= 1;
-        assert!(pending.check_uncommitted_parent(&work, &pair, &fence).is_err());
+        assert!(
+            pending
+                .check_uncommitted_parent(&work, &pair, &fence)
+                .is_err()
+        );
         pending.statement = None;
         pending.binding.public_record[0] ^= 1;
-        assert!(pending.check_uncommitted_parent(&work, &pair, &fence).is_err());
+        assert!(
+            pending
+                .check_uncommitted_parent(&work, &pair, &fence)
+                .is_err()
+        );
         pending.binding.public_record[0] ^= 1;
         pending.binding.private_manifest = fence.statement.native.private_manifest;
-        assert!(pending.check_uncommitted_parent(&work, &pair, &fence).is_err());
+        assert!(
+            pending
+                .check_uncommitted_parent(&work, &pair, &fence)
+                .is_err()
+        );
         Ok(())
     }
     #[test]
@@ -5977,7 +6119,8 @@ pub(super) fn discover_current_startup(
     if pending.is_none()
         && driver.sender.pair.capacity == w::Capacity::DposI5LocalV1
         && published_successor_restart_work(&driver.sender.work)
-        && !s08_sender(&driver.sender.work)
+        && (!s08_sender(&driver.sender.work)
+            || (s09_sender(&driver.sender.work) && s08_retained_fences(&driver.sender)?.is_empty()))
     {
         let current = driver.sender.current()?;
         certificate(&driver.sender.pair, &current)?;
@@ -6404,10 +6547,23 @@ pub(super) fn checked_i5_recovered_entries(
 
 fn s08_fence_file_names() -> std::collections::BTreeSet<String> {
     let mut names = i5_fence_file_names();
-    for name in ["publication-request", "next-session", "next-grant-0", "next-grant-1"] {
+    for name in [
+        "publication-request",
+        "next-session",
+        "next-grant-0",
+        "next-grant-1",
+    ] {
         names.remove(name);
     }
-    names.extend(["request", "predecessor", "recovered-writer-0", "recovered-writer-1"].map(str::to_owned));
+    names.extend(
+        [
+            "request",
+            "predecessor",
+            "recovered-writer-0",
+            "recovered-writer-1",
+        ]
+        .map(str::to_owned),
+    );
     names
 }
 
@@ -6419,7 +6575,8 @@ fn check_s08_fence_files(directory: &Path) -> Result<()> {
     for entry in std::fs::read_dir(directory).map_err(|_| Error::StorageUnavailable)? {
         let entry = entry.map_err(|_| Error::StorageUnavailable)?;
         let name = entry.file_name().into_string().map_err(|_| Error::Denied)?;
-        let metadata = std::fs::symlink_metadata(entry.path()).map_err(|_| Error::StorageUnavailable)?;
+        let metadata =
+            std::fs::symlink_metadata(entry.path()).map_err(|_| Error::StorageUnavailable)?;
         l::need(
             expected.contains(&name)
                 && actual.insert(name)
@@ -6448,7 +6605,14 @@ pub(super) fn checked_s08_recovered_entries(
     let current = sender.current()?;
     certificate(&sender.pair, &current)?;
     let (generation, session) = if current.statement.kind == w::FENCE {
-        (current.statement.generation.checked_add(1).ok_or(Error::Invalid)?, current.statement.next_session)
+        (
+            current
+                .statement
+                .generation
+                .checked_add(1)
+                .ok_or(Error::Invalid)?,
+            current.statement.next_session,
+        )
     } else {
         (current.statement.generation, current.statement.session)
     };
@@ -6464,40 +6628,107 @@ pub(super) fn checked_s08_recovered_entries(
         l::need(!installed || !selected)?;
         selected |= installed;
         for index in 0..2 {
-            let raw = l::read(&directory.join(format!("recovered-writer-{index}")), j::CAP_LEN12)?;
+            let raw = l::read(
+                &directory.join(format!("recovered-writer-{index}")),
+                j::CAP_LEN12,
+            )?;
             let service = &sender.services[index];
             let writer = j::Capability12::parse(&raw, &service.enrollment.pin, &sender.m)?;
-            l::need(*writer.fields() == cap_fields(
-                &service.enrollment, j::WRITER, epoch, statement.next_session, statement.next_grants[index],
-            ))?;
+            l::need(
+                *writer.fields()
+                    == cap_fields(
+                        &service.enrollment,
+                        j::WRITER,
+                        epoch,
+                        statement.next_session,
+                        statement.next_grants[index],
+                    ),
+            )?;
             if installed {
-                l::need(service.writer.as_ref().is_some_and(|actual| actual.bytes() == writer.bytes()))?;
+                l::need(
+                    service
+                        .writer
+                        .as_ref()
+                        .is_some_and(|actual| actual.bytes() == writer.bytes()),
+                )?;
             }
         }
         let scope = i5_bare_writer_scope(&sender.pair, &proof)?;
-        for name in [format!("recovered-writer-scope-{epoch}"), format!("writer-scope-{epoch}")] {
+        for name in [
+            format!("recovered-writer-scope-{epoch}"),
+            format!("writer-scope-{epoch}"),
+        ] {
             l::need(l::read(&sender.work.join(&name), 4096)?.as_slice() == scope)?;
             accepted.insert(name);
         }
-        l::need(l::read(&directory.join("statement"), sender.pair.capacity.max_statement())?.as_slice() == checked(statement.encode())?)?;
-        let intent = l::read(&directory.join("intent"), sender.pair.capacity.max_statement())?;
         l::need(
-            checked(checked(w::Intent::parse_for_capacity(&intent, sender.pair.capacity))?.finish(statement.intents))? == *statement
-                && l::read(&directory.join("control-restored"), sender.pair.capacity.max_statement())?.as_slice() == intent.as_slice(),
+            l::read(
+                &directory.join("statement"),
+                sender.pair.capacity.max_statement(),
+            )?
+            .as_slice()
+                == checked(statement.encode())?,
         )?;
-        check_staging_owner(driver, &directory, 4, &[&directory.join("intent"), &directory.join("control")])?;
-        check_staging_owner(driver, &directory, 5, &[&directory.join("control"), &directory.join("control-restored")])?;
-        let control = l::read(&directory.join("control"), control_bytes(sender.pair.capacity) as usize)?;
+        let intent = l::read(
+            &directory.join("intent"),
+            sender.pair.capacity.max_statement(),
+        )?;
+        l::need(
+            checked(
+                checked(w::Intent::parse_for_capacity(&intent, sender.pair.capacity))?
+                    .finish(statement.intents),
+            )? == *statement
+                && l::read(
+                    &directory.join("control-restored"),
+                    sender.pair.capacity.max_statement(),
+                )?
+                .as_slice()
+                    == intent.as_slice(),
+        )?;
+        check_staging_owner(
+            driver,
+            &directory,
+            4,
+            &[&directory.join("intent"), &directory.join("control")],
+        )?;
+        check_staging_owner(
+            driver,
+            &directory,
+            5,
+            &[
+                &directory.join("control"),
+                &directory.join("control-restored"),
+            ],
+        )?;
+        let control = l::read(
+            &directory.join("control"),
+            control_bytes(sender.pair.capacity) as usize,
+        )?;
         let member = decode_association(&statement.intents[domain])?;
-        let receipt = prefix.objects().iter().find(|receipt| a::Association::from_receipt(receipt) == member)
+        let receipt = prefix
+            .objects()
+            .iter()
+            .find(|receipt| a::Association::from_receipt(receipt) == member)
             .ok_or(Error::MissingObject)?;
         receipt.verify_bytes(&control, &sender.m)?;
         l::need(
-            l::read(&directory.join(format!("receipt-{domain}-00")), p::RECEIPT_LEN)?.as_slice() == receipt.bytes()
-                && l::read(&directory.join(format!("request-{domain}-00")), 32)?.as_slice() == receipt.fields().put_request,
+            l::read(
+                &directory.join(format!("receipt-{domain}-00")),
+                p::RECEIPT_LEN,
+            )?
+            .as_slice()
+                == receipt.bytes()
+                && l::read(&directory.join(format!("request-{domain}-00")), 32)?.as_slice()
+                    == receipt.fields().put_request,
         )?;
-        let raw = l::read(&directory.join(format!("protected-{domain}-0")), a::MAX_PROTECTED)?;
-        let protected = prefix.retained_sets().iter().find(|set| set.bytes() == raw.as_slice())
+        let raw = l::read(
+            &directory.join(format!("protected-{domain}-0")),
+            a::MAX_PROTECTED,
+        )?;
+        let protected = prefix
+            .retained_sets()
+            .iter()
+            .find(|set| set.bytes() == raw.as_slice())
             .ok_or(Error::MissingObject)?;
         protected.current_at(now)?;
         let fields = protected.fields();
@@ -6508,24 +6739,140 @@ pub(super) fn checked_s08_recovered_entries(
         let expected = fields.expected_body(&service.enrollment.pin)?;
         let time = l::read(&directory.join(format!("set-time-{domain}-0")), 8)?;
         let mut planned = fields.clone();
-        planned.admitted_at = u64::from_be_bytes(time.as_slice().try_into().map_err(|_| Error::Invalid)?);
+        planned.admitted_at =
+            u64::from_be_bytes(time.as_slice().try_into().map_err(|_| Error::Invalid)?);
         planned.recorded_at = planned.admitted_at;
         planned.charge = a::cost(planned.units, planned.admitted_at, planned.until)?;
-        a::Protected::verify_request_timing(&raw, &service.enrollment.pin, &planned, now, &sender.m)?;
+        a::Protected::verify_request_timing(
+            &raw,
+            &service.enrollment.pin,
+            &planned,
+            now,
+            &sender.m,
+        )?;
         l::need(
             fields.namespace == service.enrollment.namespace
                 && fields.account == service.enrollment.account
                 && fields.policy == service.enrollment.policy
                 && fields.members == [member]
                 && statement.closure[domain].sets.contains(&reference)
-                && l::read(&directory.join(format!("set-{domain}-0")), 32)?.as_slice() == fields.original_request
-                && l::read(&directory.join(format!("expected-{domain}-0")), a::MAX_PROTECTED)?.as_slice() == planned.expected_body(&service.enrollment.pin)?
-                && l::read(&directory.join(format!("expected-actual-{domain}-0")), a::MAX_PROTECTED)?.as_slice() == expected
-                && l::read(&directory.join(format!("protected-response-{domain}-0")), a::MAX_PROTECTED)?.as_slice() == raw.as_slice(),
+                && l::read(&directory.join(format!("set-{domain}-0")), 32)?.as_slice()
+                    == fields.original_request
+                && l::read(
+                    &directory.join(format!("expected-{domain}-0")),
+                    a::MAX_PROTECTED,
+                )?
+                .as_slice()
+                    == planned.expected_body(&service.enrollment.pin)?
+                && l::read(
+                    &directory.join(format!("expected-actual-{domain}-0")),
+                    a::MAX_PROTECTED,
+                )?
+                .as_slice()
+                    == expected
+                && l::read(
+                    &directory.join(format!("protected-response-{domain}-0")),
+                    a::MAX_PROTECTED,
+                )?
+                .as_slice()
+                    == raw.as_slice(),
         )?;
-        accepted.insert(directory.file_name().and_then(|name| name.to_str()).ok_or(Error::Denied)?.to_owned());
+        accepted.insert(
+            directory
+                .file_name()
+                .and_then(|name| name.to_str())
+                .ok_or(Error::Denied)?
+                .to_owned(),
+        );
     }
     l::need(selected)?;
+    Ok(accepted)
+}
+
+/// S09 retains its original singleton RECOVER/FENCE as well as subsequent
+/// device operations. Validate that original against the actual first shared
+/// predecessor and its saved signed writer; current shared selection is checked
+/// independently by checked_s08_recovered_entries below.
+pub(super) fn checked_s09_recovered_entries(
+    driver: &Driver,
+    prefix: &c::VerifiedCatalogPrefix,
+    domain: usize,
+) -> Result<std::collections::BTreeSet<String>> {
+    let sender = &driver.sender;
+    l::need(s09_sender(&sender.work) && domain < 2)?;
+    let mut history = s08_retained_fences(sender)?;
+    if history.is_empty() {
+        return checked_i5_recovered_entries(driver, prefix, domain)
+            .map(|names| names.into_iter().collect());
+    }
+    history.sort_by_key(|(_, before, _)| before.statement.generation);
+    let initial = &history[0].1;
+    certificate(&sender.pair, initial)?;
+    let mut latest = None;
+    let mut count = 0usize;
+    for entry in std::fs::read_dir(&sender.work).map_err(|_| Error::StorageUnavailable)? {
+        let path = entry.map_err(|_| Error::StorageUnavailable)?.path();
+        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+            return Err(Error::Denied);
+        };
+        let Some(serial) = name
+            .strip_prefix("native-")
+            .and_then(|serial| serial.parse::<u64>().ok())
+        else {
+            continue;
+        };
+        count += 1;
+        l::need(
+            count <= w::S28Local::MAX_PUBLICATIONS
+                && serial > 0
+                && serial <= w::S28Local::MAX_PUBLICATIONS as u64,
+        )?;
+        if path
+            .join("committed")
+            .try_exists()
+            .map_err(|_| Error::StorageUnavailable)?
+            && l::read(&path.join("committed"), sender.pair.capacity.max_body())?.as_slice()
+                == initial.encode()?
+        {
+            l::need(latest.replace(path).is_none())?;
+        }
+    }
+    let latest = latest.ok_or(Error::MissingObject)?;
+    let saved = [0, 1].map(|index| -> Result<_> {
+        let service = &sender.services[index];
+        j::Capability12::parse(
+            &l::read(
+                &sender.work.join(format!("recovered-writer-{index}")),
+                j::CAP_LEN12,
+            )?,
+            &service.enrollment.pin,
+            &sender.m,
+        )
+    });
+    let [first, second] = saved;
+    let saved = [first?, second?];
+    let names = check_i5_recovered_entry_files(
+        &sender.work,
+        &latest,
+        &sender.pair,
+        initial,
+        [
+            (&sender.services[0].enrollment, &saved[0]),
+            (&sender.services[1].enrollment, &saved[1]),
+        ],
+        (domain, sender.now()?),
+        (prefix.objects(), prefix.retained_sets()),
+        |path, maximum| {
+            for index in 0..2 {
+                if path == latest.join(format!("writer-{index}")) {
+                    return publication::retained_native_writer(sender, &latest, index);
+                }
+            }
+            l::read(path, maximum)
+        },
+    )?;
+    let mut accepted = checked_s08_recovered_entries(driver, prefix, domain)?;
+    accepted.extend(names);
     Ok(accepted)
 }
 
@@ -6574,10 +6921,17 @@ pub(super) fn saved_fence_writers(
     proof: &w::Committed,
 ) -> Result<[j::Capability12; 2]> {
     if s08_sender(&sender.work) {
-        return s08_saved_fence_writers(sender, proof);
+        let retained = s08_retained_fences(sender)?;
+        if retained
+            .iter()
+            .any(|(_, _, fence)| fence.statement == *proof.statement())
+        {
+            return s08_saved_fence_writers(sender, proof);
+        }
+        l::need(s09_sender(&sender.work))?;
     }
     l::need(
-        s12_same_pair_work(&sender.work)
+        (s12_same_pair_work(&sender.work) || s09_sender(&sender.work))
             && sender.s13.is_none()
             && proof.statement().kind == w::FENCE
             && proof.statement().pair == checked(sender.pair.identity())?
@@ -7210,12 +7564,14 @@ pub(super) fn discover_s12_pending_current(driver: &mut Driver) -> Result<Vec<u8
     pending.check_uncommitted_parent(&driver.sender.work, &driver.sender.pair, &current)?;
     l::need(proof.statement().kind == w::FENCE)?;
     if !s08_sender(&driver.sender.work) {
-        l::need(l::read(
+        l::need(
+            l::read(
                 &driver.sender.work.join("fence/committed"),
                 driver.sender.pair.capacity.max_body(),
             )?
             .as_slice()
-                == current.encode()?)?;
+                == current.encode()?,
+        )?;
     }
     let expected = saved_fence_writers(&driver.sender, &proof)?;
     l::need(

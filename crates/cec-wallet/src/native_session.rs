@@ -86,10 +86,14 @@ mod shared_host;
 #[path = "native_shared_writer.rs"]
 pub(crate) mod shared_writer;
 #[cfg(feature = "pndr-local-network-candidate")]
+pub use shared_host::SharedWriterHandoff;
+#[cfg(feature = "pndr-local-network-candidate")]
 pub use shared_host::{
     SharedWriterCoordinator, SharedWriterEndpoint, SharedWriterHolder, SharedWriterRelationship,
     SharedWriterRestore, SharedWriterRuntime,
 };
+#[cfg(feature = "pndr-local-network-candidate")]
+pub use shared_writer::SharedWriterStatus;
 
 #[path = "native_recovery_inventory.rs"]
 mod recovery_inventory;

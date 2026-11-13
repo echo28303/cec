@@ -472,6 +472,169 @@ pub struct RecoveredMasterWallet {
     id: Id,
 }
 impl RecoveredMasterWallet {
+    /// Acquire genuine recovered original-side custody. This does not enroll a
+    /// relationship, select an epoch, or revive the old installation's grant.
+    pub fn shared_writer_endpoint(
+        &self,
+        checker: &OfflineChecker,
+    ) -> Result<crate::native_session::SharedWriterEndpoint> {
+        self.lifecycle.check_pending()?;
+        let binding = self
+            .wallet
+            .shared_endpoint_binding(&self.session, checker)?;
+        Ok(crate::native_session::SharedWriterEndpoint(
+            crate::native_session::shared_writer::Endpoint::recovered(binding),
+        ))
+    }
+
+    pub(crate) fn check_shared_endpoint(
+        &self,
+        endpoint: &crate::native_session::shared_writer::Endpoint,
+    ) -> Result<()> {
+        self.lifecycle.check_pending()?;
+        self.wallet.check_shared_endpoint(&self.session, endpoint)
+    }
+
+    pub(crate) fn prepare_shared_return(
+        &self,
+        request: &OwnerRestoreRequest,
+        operation: Id,
+        generation: u64,
+    ) -> Result<crate::protected_setup::PendingSharedOwner> {
+        self.lifecycle.check_pending()?;
+        self.wallet
+            .prepare_shared_return(&self.session, request, operation, generation)
+    }
+
+    /// Reconcile the exact retained dispatch after a missing reply. No new
+    /// operation, dispatch, FENCE or actor is created by this method.
+    #[allow(clippy::too_many_arguments)]
+    pub fn reconcile_shared_handoff(
+        &mut self,
+        source: &crate::native_session::SharedWriterEndpoint,
+        destination: &crate::native_session::SharedWriterEndpoint,
+        relationship: &crate::native_session::SharedWriterRelationship,
+        pair: &cec_core::pndr_publication::Pair,
+        socket: &Path,
+        operation: Id,
+        deadline: Instant,
+    ) -> Result<()> {
+        self.lifecycle.check_pending()?;
+        self.wallet.reconcile_shared_handoff(
+            &self.session,
+            &source.0,
+            &destination.0,
+            &relationship.0,
+            pair,
+            socket,
+            operation,
+            deadline,
+        )
+    }
+
+    pub(crate) fn take_shared_handoff(
+        &mut self,
+        endpoint: &crate::native_session::shared_writer::Endpoint,
+        relationship: &crate::native_session::shared_writer::Relationship,
+    ) -> Result<(
+        crate::pndr_owner_runtime::OwnerRuntimeHandle,
+        Arc<crate::interactive_authority::InteractiveAuthority>,
+        Session,
+    )> {
+        self.lifecycle.check_pending()?;
+        self.wallet
+            .take_shared_handoff(&self.session, endpoint, relationship)
+    }
+
+    pub fn preview_shared_enrollment(
+        &self,
+        endpoint: &crate::native_session::SharedWriterEndpoint,
+        relationship: &crate::native_session::SharedWriterRelationship,
+    ) -> Result<ActionPreview> {
+        self.lifecycle.check_pending()?;
+        self.wallet
+            .preview_shared_enrollment(&self.session, &endpoint.0, &relationship.0)
+    }
+
+    /// Fresh local authentication approves this exact sensitive enrollment only.
+    pub fn authorize_shared_enrollment(
+        &self,
+        current: Credential<'_>,
+        preview: &ActionPreview,
+    ) -> Result<crate::interactive_authority::WireAuthorization> {
+        self.lifecycle.check_pending()?;
+        self.wallet
+            .authorize_shared_enrollment(&self.master, current, &self.session, preview)
+    }
+
+    pub fn enroll_shared_relationship(
+        &self,
+        endpoint: &crate::native_session::SharedWriterEndpoint,
+        relationship: &crate::native_session::SharedWriterRelationship,
+        authorization: &crate::interactive_authority::WireAuthorization,
+    ) -> Result<()> {
+        self.lifecycle.check_pending()?;
+        self.wallet.enroll_shared_relationship(
+            &self.session,
+            &endpoint.0,
+            &relationship.0,
+            authorization,
+        )
+    }
+
+    pub fn select_shared_writer(
+        &mut self,
+        endpoint: crate::native_session::SharedWriterEndpoint,
+        relationship: crate::native_session::SharedWriterRelationship,
+        coordinator: crate::native_session::SharedWriterCoordinator,
+    ) -> Result<()> {
+        self.lifecycle.check_pending()?;
+        self.wallet
+            .select_shared_writer(&self.session, endpoint.0, relationship.0, coordinator.0)
+    }
+
+    /// Normal readiness reconciles the exact retained transition, then previews
+    /// the existing recovered Start policy against the real destination census.
+    pub fn recovered_shared_start_preview(
+        &mut self,
+        genesis: Arc<cec_abci::genesis::ApplicationGenesis>,
+        pause_first: bool,
+        deadline: Instant,
+    ) -> Result<MasterStart> {
+        self.lifecycle.check_pending()?;
+        self.wallet
+            .shared_start_preview(&self.session, genesis, pause_first, deadline)
+            .map(MasterStart)
+    }
+
+    pub fn start_shared_writer(
+        &mut self,
+        action: MasterStart,
+        authorization: &crate::interactive_authority::WireAuthorization,
+        genesis: Arc<cec_abci::genesis::ApplicationGenesis>,
+        deadline: Instant,
+    ) -> Result<()> {
+        self.lifecycle.check_pending()?;
+        self.wallet.start_shared_recovered(
+            &self.session,
+            action.0,
+            authorization,
+            genesis,
+            deadline,
+        )
+    }
+
+    pub fn stop_shared_writer(&mut self) -> Result<Option<OwnerRuntimeReport>> {
+        self.lifecycle.check_pending()?;
+        self.wallet.stop_shared_writer(&self.session)
+    }
+
+    /// No I/O or provider work: this is a hint for the last acquired cut only.
+    pub fn shared_writer_observation(&self) -> Result<crate::native_session::SharedWriterStatus> {
+        self.lifecycle.check_pending()?;
+        self.wallet.shared_writer_status(&self.session)
+    }
+
     #[cfg(test)]
     pub(crate) fn test_backend_start_refused(
         &mut self,

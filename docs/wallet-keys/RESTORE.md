@@ -202,3 +202,27 @@ Simplification: reuse the existing package, kit checker/materializer, guarded
 restore, native replay and sole owner actor. The added boundaries are selected
 account identity and finite staged service routing; there is no second recovery
 engine, mutable imported allocator or separate workflow journal.
+
+## W06–W10 S09 recovered writer use
+
+Recovered account custody and account writer authority remain separate. The
+Linux/password host can acquire the genuine recovered endpoint, explicitly
+enroll it with an independently authenticated spending import, and reopen the
+retained relationship on subsequent use. The existing shared coordinator handles
+both recovered holder and recovered destination directions. A recovered
+`SelectedOwner` substitute is never constructed.
+
+`RecoveredMasterWallet::recovered_shared_start_preview` obtains or reconciles
+technical readiness, then previews the existing recovered Start policy against
+the actual history, writer and complete owning census. Fresh local Start consent
+is still required; readiness never issues financial Continue. Paused sources,
+pending originals/reservations and incomplete or unknown work refuse handoff.
+Lock/configuration changes invalidate admission and late publication without
+rolling back an already committed technical transition.
+
+Cold use reopens the original local enrollment and selected handoff operation.
+It must authenticate current provider state without a new FENCE or Catalog
+allocation. Metadata synchronization, saved-copy postponement and Known Access
+rows do not grant or gate account writer readiness. See the
+[backend contract](W06-W10-BACKEND.md) and scoped S09 report for actual executed
+platform/method coverage; imported-account general recovery remains separate.

@@ -191,7 +191,7 @@ pub(crate) trait Backend: Send + 'static {
         feature = "pndr-local-network-candidate",
         target_os = "linux"
     ))]
-    fn shared_writer_lane_idle(&self) -> bool {
+    fn shared_writer_lane_idle(&mut self) -> bool {
         false
     }
     #[cfg(all(
@@ -626,7 +626,7 @@ impl RuntimeActor {
         target_os = "linux"
     ))]
     pub(crate) fn shutdown_for_writer_handoff<T: Send + 'static>(
-        self,
+        mut self,
         handoff: impl FnOnce(crate::native_session::shared_writer::Source) -> crate::Result<T>
         + Send
         + 'static,
@@ -643,10 +643,16 @@ impl RuntimeActor {
             *slot = Some(Box::new(move |source| {
                 let _ = reply.send(source.and_then(handoff));
             }));
-            self.request_stop();
+            // Stop admission immediately. Only the orderly handoff retains its
+            // source lifecycle session until the bounded callback has checked
+            // it; external Lock/configuration revocation remains immediate.
+            self.stopping.store(true, Ordering::Release);
         }
         let report = self
-            .shutdown()
+            .thread
+            .take()
+            .ok_or(crate::WalletError::RecoveryGuarded)?
+            .join()
             .map_err(|_| crate::WalletError::RecoveryGuarded)?;
         report
             .result
@@ -979,7 +985,7 @@ fn run<B: Backend>(
         feature = "pndr-local-network-candidate",
         target_os = "linux"
     ))]
-    let snapshot_handoff_lane = |backend: &B, proof_jobs: usize, network_jobs: usize| {
+    let snapshot_handoff_lane = |backend: &mut B, proof_jobs: usize, network_jobs: usize| {
         writer_handoff.lock().is_ok_and(|request| {
             request.is_some()
                 && proof_jobs == 0
@@ -1021,7 +1027,7 @@ fn run<B: Backend>(
                     // backend's selected keys instead of waiting for a new unlock.
                     #[cfg(all(feature = "wallet-accounts-candidate", feature = "pndr-local-network-candidate", target_os = "linux"))]
                     {
-                        writer_idle = Some(snapshot_handoff_lane(&backend, proof_outstanding, network_outstanding));
+                        writer_idle = Some(snapshot_handoff_lane(&mut backend, proof_outstanding, network_outstanding));
                     }
                     backend.cancel_all_durable(DeferReason::Stopping)?;
                     cancellation_done = true;
@@ -1037,6 +1043,10 @@ fn run<B: Backend>(
                 let mut progressed = false;
                 for (queue, lane) in [(&emergency, 2u8), (&control, 1), (&normal, 0)] {
                     if let Ok(message) = queue.try_recv() {
+                        if stopping.load(Ordering::Acquire) {
+                            reply(message, RuntimeResponse::refused(ResponseCode::RuntimeRefused));
+                            break 'actor;
+                        }
                         progressed = true;
                         match lane {
                             2 => increment(&mut stats.emergency_commands)?,
@@ -1066,7 +1076,7 @@ fn run<B: Backend>(
                             // real backend has durably deferred its pending work.
                             #[cfg(all(feature = "wallet-accounts-candidate", feature = "pndr-local-network-candidate", target_os = "linux"))]
                             {
-                                writer_idle = Some(snapshot_handoff_lane(&backend, proof_outstanding, network_outstanding));
+                                writer_idle = Some(snapshot_handoff_lane(&mut backend, proof_outstanding, network_outstanding));
                             }
                             match backend.cancel_all_durable(DeferReason::Stopping) {
                                 Ok(()) => {
@@ -1124,10 +1134,14 @@ fn run<B: Backend>(
                             eprintln!("NAM_PAYMENTS_CONTACT_TRACE stage=execute_begin kind={kind} normal_commands={}", stats.normal_commands);
                             std::time::Instant::now()
                         });
+                        if stopping.load(Ordering::Acquire) {
+                            reply(message, RuntimeResponse::refused(ResponseCode::RuntimeRefused));
+                            break 'actor;
+                        }
                         backend.set_authorization(message.authorization.clone());
                         match safe_execute(&mut backend, command.clone()) {
                             Ok(mut response) => {
-                                if authority.as_ref().is_some_and(|gate| {
+                                if stopping.load(Ordering::Acquire) || authority.as_ref().is_some_and(|gate| {
                                     gate.check_wire(message.authorization.as_ref()).is_err()
                                 }) {
                                     backend.undelivered_private(&command);
@@ -1276,6 +1290,13 @@ fn run<B: Backend>(
                                     &workers,
                                 )?;
                             }
+                            if stopping.load(Ordering::Acquire) {
+                                let ticket = match job {
+                                    WorkJob::Proof { ticket, .. } | WorkJob::Network { ticket, .. } => ticket,
+                                };
+                                backend.defer(ticket, DeferReason::Stopping)?;
+                                break 'actor;
+                            }
                             progressed = true;
                             let (ticket, accepted) = match job {
                                 WorkJob::Proof { ticket, job } if pool == Pool::Proof => {
@@ -1361,17 +1382,38 @@ fn run<B: Backend>(
     // Completion sends never block. At most eight selected jobs can exist, so
     // the separately reserved 16-slot queue cannot deadlock worker joining when
     // the actor stops consuming results. Unapplied work stays durably deferred.
-    if let Some(gate) = &authority {
-        gate.revoke();
-    }
     stopping.store(true, Ordering::Release);
+    let orderly_handoff = {
+        #[cfg(all(
+            feature = "wallet-accounts-candidate",
+            feature = "pndr-local-network-candidate",
+            target_os = "linux"
+        ))]
+        {
+            writer_handoff.lock().is_ok_and(|request| request.is_some())
+        }
+        #[cfg(not(all(
+            feature = "wallet-accounts-candidate",
+            feature = "pndr-local-network-candidate",
+            target_os = "linux"
+        )))]
+        {
+            false
+        }
+    };
+    if !orderly_handoff {
+        if let Some(gate) = &authority {
+            gate.revoke();
+        }
+    }
     #[cfg(all(
         feature = "wallet-accounts-candidate",
         feature = "pndr-local-network-candidate",
         target_os = "linux"
     ))]
-    let writer_idle = writer_idle
-        .unwrap_or_else(|| snapshot_handoff_lane(&backend, proof_outstanding, network_outstanding));
+    let writer_idle = writer_idle.unwrap_or_else(|| {
+        snapshot_handoff_lane(&mut backend, proof_outstanding, network_outstanding)
+    });
     let cancelled = if cancellation_done {
         Ok(())
     } else {
@@ -1417,8 +1459,11 @@ fn run<B: Backend>(
                 .take();
             if let Some(handoff) = request {
                 let source = if writer_idle {
-                    backend.shared_writer_source()
+                    backend.shared_writer_source().inspect_err(|_| {
+                        eprintln!("PNDR_SHARED_WRITER_REFUSED stage=SOURCE_FINAL_CENSUS")
+                    })
                 } else {
+                    eprintln!("PNDR_SHARED_WRITER_REFUSED stage=SOURCE_NOT_QUIESCENT");
                     Err(crate::WalletError::RecoveryGuarded)
                 };
                 handoff(source);
@@ -1429,6 +1474,13 @@ fn run<B: Backend>(
     } else {
         result
     };
+    // Queues/server are closed and all workers are joined before the callback.
+    // Whether it succeeded, refused, or panicked, no source grant survives it.
+    if orderly_handoff {
+        if let Some(gate) = &authority {
+            gate.revoke();
+        }
+    }
     #[cfg(test)]
     if std::env::var_os("CEC_W04_W05_S08").is_some() {
         if let Err(error) = &result {
@@ -1734,7 +1786,7 @@ mod shutdown_race_tests {
             feature = "pndr-local-network-candidate",
             target_os = "linux"
         ))]
-        fn shared_writer_lane_idle(&self) -> bool {
+        fn shared_writer_lane_idle(&mut self) -> bool {
             self.handoff
                 .as_ref()
                 .is_some_and(|handoff| !handoff.pending.load(Ordering::SeqCst))
@@ -1752,8 +1804,12 @@ mod shutdown_race_tests {
                 .unwrap()
                 .source_calls
                 .fetch_add(1, Ordering::SeqCst);
-            // This synthetic backend can observe admission, never issue a
-            // financial Source capability.
+            // Orderly shutdown must not revoke this source before its real
+            // callback rechecks lifecycle/CURRENT. No financial Source is
+            // constructed by this component backend.
+            if !self.handoff.as_ref().unwrap().authority.active() {
+                return Err(crate::WalletError::RecoveryGuarded);
+            }
             Err(crate::WalletError::Crypto)
         }
     }
@@ -1781,14 +1837,15 @@ mod shutdown_race_tests {
     ))]
     #[test]
     fn writer_handoff_refuses_pre_cleanup_pending_work_even_when_cleanup_clears_it() {
-        for pending in [true, false] {
+        for (pending, external_lock) in [(true, false), (false, false), (false, true)] {
             let directory = Directory::fresh();
             let authority =
                 crate::interactive_authority::InteractiveAuthority::new([41; 32], true, [42; 32])
                     .unwrap();
-            authority
+            let session = authority
                 .open_session_if(&authority.authentication_stamp().unwrap())
                 .unwrap();
+            let wire = authority.session_wire(&session).unwrap();
             let state = Arc::new(HandoffState {
                 pending: AtomicBool::new(pending),
                 source_calls: AtomicUsize::new(0),
@@ -1815,6 +1872,16 @@ mod shutdown_race_tests {
                 RuntimeActor::start_inner(&directory.socket(), model, |_| Ok(()), Some(probe))
                     .unwrap();
             entering.recv_timeout(SHUTDOWN_TEST_WAIT).unwrap();
+            let (queued_reply, queued_result) = mpsc::sync_channel(1);
+            actor
+                .channels
+                .control
+                .send(ActorMessage {
+                    command: TypedRuntimeCommand::Status,
+                    reply: queued_reply,
+                    authorization: Some(wire),
+                })
+                .unwrap();
             let transferred = Arc::new(AtomicBool::new(false));
             let callback = transferred.clone();
             let stopping = actor.stopping.clone();
@@ -1830,21 +1897,35 @@ mod shutdown_race_tests {
                     assert!(Instant::now() < deadline, "HANDOFF_STOP_NOT_SET");
                     thread::yield_now();
                 }
-                assert!(!state.authority.active());
+                assert!(state.authority.check_session(&session).is_ok());
+                if external_lock {
+                    state.authority.revoke();
+                    assert!(state.authority.check_session(&session).is_err());
+                }
                 cleanup.release.try_send(()).unwrap();
                 shutdown.join().unwrap()
             });
-            match (pending, result) {
-                (true, Err(crate::WalletError::RecoveryGuarded))
-                | (false, Err(crate::WalletError::Crypto)) => (),
-                (_, result) => panic!("UNEXPECTED_HANDOFF_ADMISSION {result:?}"),
+            match (pending, external_lock, result) {
+                (true, _, Err(crate::WalletError::RecoveryGuarded))
+                | (false, true, Err(crate::WalletError::RecoveryGuarded))
+                | (false, false, Err(crate::WalletError::Crypto)) => (),
+                (_, _, result) => panic!("UNEXPECTED_HANDOFF_ADMISSION {result:?}"),
             }
             assert_eq!(
                 state.source_calls.load(Ordering::SeqCst),
                 usize::from(!pending)
             );
             assert!(!state.pending.load(Ordering::SeqCst));
+            assert!(!state.authority.active());
+            assert!(
+                queued_result
+                    .recv_timeout(SHUTDOWN_TEST_WAIT)
+                    .unwrap()
+                    .status
+                    == ResponseStatus::Refused
+            );
             assert!(!transferred.load(Ordering::SeqCst));
+            assert!(!cleanup.jobs.state.lock().unwrap().entered);
             assert_eq!(fs::read(directory.record()).unwrap(), vec![0, 1]);
             directory.check_closed();
         }

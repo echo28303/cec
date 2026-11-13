@@ -302,6 +302,7 @@ impl PinnedArchiveWorker {
             cec_core::pndr_wallet_w06_s06_r2_binding::R4_FINAL.restored,
         ]
         .into_iter()
+        .chain(cec_core::pndr_wallet_w06_s09_binding::ROUTES.map(|route| route.restored))
         .any(|root| destination == Path::new(root))
             || quarantine != destination.join("reconstruction/restored")
             || self.archive_authority_root(private_root) != destination
@@ -354,7 +355,8 @@ impl PinnedArchiveWorker {
             .parent()
             .and_then(Path::parent)
             .ok_or(WalletError::Permissions)?;
-        if !cec_core::pndr_wallet_s08_binding::is_destination(destination)
+        if !(cec_core::pndr_wallet_s08_binding::is_destination(destination)
+            || cec_core::pndr_wallet_w06_s09_binding::is_shared_destination(destination))
             || quarantine != destination.join("reconstruction/restored")
             || self.archive_authority_root(private_root) != destination
             || !self.protected
@@ -564,6 +566,9 @@ impl PinnedArchiveWorker {
                     | crate::pndr_owner_restore::RecoveryProfile::WalletW06W10S06R4Replacement
                     | crate::pndr_owner_restore::RecoveryProfile::WalletW06W10S06R5Final
                     | crate::pndr_owner_restore::RecoveryProfile::WalletW06W10S06R4Final
+                    | crate::pndr_owner_restore::RecoveryProfile::WalletW06W10S09Primary
+                    | crate::pndr_owner_restore::RecoveryProfile::WalletW06W10S09Replacement
+                    | crate::pndr_owner_restore::RecoveryProfile::WalletW06W10S09Final
                     | crate::pndr_owner_restore::RecoveryProfile::WalletW06W10S06 => false,
                     crate::pndr_owner_restore::RecoveryProfile::ReserveP10 => {
                         crate::pndr_owner_restore::p10_imported_guarded_resume(recovery)?

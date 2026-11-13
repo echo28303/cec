@@ -96,7 +96,33 @@ carrier and factor rules are in [selected sharing](SELECTED-ACCOUNT-SHARING.md).
 | `SharedWriterHolder::new`; `SharedWriterRestore::{imported,original}`; `SharedWriterCoordinator::new`; `SharedWriterRuntime::configure` | N | Held authenticated peer/session + dispatch signer; restore request/checkers; native prepare/configure closures; independent worker/profile/transport settings | Opaque holder, pending restore and coordinator; borrowed configuration capability fills retained owner layout/pins and applies existing checks | Internal pending/owner/record types remain private. Prepare receives coordinator-selected operation/predecessor generation. It cannot substitute another owner or bypass exact S08 destination/profile checks. Runtime configuration paths stay native-only. |
 | `NativeWallet::{select_shared_writer,start_shared_writer}` | N | Enrolled endpoint/relationship, coordinator and bounded deadline | Installs selected coordination; existing sole actor starts only after actual readiness | Source actor quiesces only without unresolved monetary/worker/reservation/publication work. Retained operation reconciliation, authenticated writer epoch/FENCE and fresh runtime checks remain required. Unreachable/guarded holder/provider remains guarded. Ordinary commands/client/lifecycle/close continue through `NativeWallet`. |
 
-The shared coordinator is the closed **S08 development** route. It does not supply
+The recovered original-side host adds
+`RecoveredMasterWallet::{shared_writer_endpoint,preview_shared_enrollment,
+authorize_shared_enrollment,enroll_shared_relationship,select_shared_writer,
+recovered_shared_start_preview,start_shared_writer,stop_shared_writer,
+shared_writer_observation}`. `SharedWriterHolder::recovered` carries the actual
+recovered holder; `SharedWriterCoordinator::recovered` prepares the recovered
+destination without a recursive destination mutex callback. Acquire local
+credentials when required by the existing native action; no password or standing
+sensitive grant is stored in the relationship. Initial enrollment is separate
+from normal automatic coordination, and recovered Start policy remains explicit.
+Retain the promoting `StagedRestore` for the promoted owner's full lifetime. Use
+owning configuration's actual socket for clients; the initial recovered owner
+requires `root/r`. Signed self-contact policies must be available before quoting.
+Current writer acquisition verifies the full current certificate and exact held
+authority through both providers; the migration-anchor projection remains a
+separate financial-release check, not a prerequisite for another technical FENCE.
+
+`SharedWriterEndpoint::retained_handoff` and cached `SharedWriterStatus` are hints
+for the last local cut. Render them without I/O; fresh readiness/reconciliation
+must use the owning APIs. `NativeWallet::reconcile_shared_handoff` reconciles the
+exact retained source operation without a new dispatch. A timeout, Busy, stale
+owner or unavailable provider is guarded, never evidence of writer release.
+The source stops admission and checks its full owning census before cleanup and
+again at final handoff admission. Lock/authority loss refuses new admission and
+late publication while retaining already durable effects.
+
+The shared coordinator has closed **S08 and W06–W10 S09 development** routes. It does not supply
 a general authenticated transport between independent production hosts. An added
 transport must preserve the same native endpoint/relationship/dispatch boundary
 and exact protected operation through restart. Native locks conceal projections

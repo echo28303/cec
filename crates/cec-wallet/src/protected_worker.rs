@@ -92,6 +92,7 @@ fn selected_endpoint_scope(endpoint: &Path) -> bool {
         cec_core::pndr_wallet_w06_s06_r2_binding::R4_FINAL.root,
     ]
     .into_iter()
+    .chain(cec_core::pndr_wallet_w06_s09_binding::ROUTES.map(|route| route.root))
     .any(|root| endpoint.as_os_str() == Path::new(root).join("p").as_os_str())
 }
 
@@ -323,13 +324,23 @@ mod workspace_tests {
     use super::*;
     #[test]
     fn w06_r4_endpoint_workspace_selection_is_closed() {
-        for route in cec_core::pndr_wallet_w06_s06_r2_binding::R4_ROUTES.into_iter()
-            .chain(cec_core::pndr_wallet_w06_s06_r2_binding::R5_ROUTES) {
+        for route in cec_core::pndr_wallet_w06_s06_r2_binding::R4_ROUTES
+            .into_iter()
+            .chain(cec_core::pndr_wallet_w06_s06_r2_binding::R5_ROUTES)
+        {
             let root = Path::new(route.root);
             assert!(selected_endpoint_scope(&root.join("p")));
-            assert_eq!(root.join("protected-worker"), Path::new(route.protected_root));
-            for wrong in [root.to_owned(), root.join("q"), root.join("p/child"),
-                PathBuf::from(format!("{}-other/p", route.root)), root.join("c/recovered")] {
+            assert_eq!(
+                root.join("protected-worker"),
+                Path::new(route.protected_root)
+            );
+            for wrong in [
+                root.to_owned(),
+                root.join("q"),
+                root.join("p/child"),
+                PathBuf::from(format!("{}-other/p", route.root)),
+                root.join("c/recovered"),
+            ] {
                 assert!(!selected_endpoint_scope(&wrong));
             }
         }

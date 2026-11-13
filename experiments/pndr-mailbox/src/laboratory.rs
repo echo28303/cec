@@ -95,9 +95,23 @@ pub fn is_wallet_w06_s06_root(path: &Path) -> bool {
             .chain(std::iter::once(
                 &crate::pndr_s28_grant::WALLET_W06_W10_S06_R3_ROOT,
             ))
-            .chain(crate::pndr_s28_grant::WALLET_W06_W10_S06_R4_ROUTES.iter().map(|r| &r.root))
-            .chain(crate::pndr_s28_grant::WALLET_W06_W10_S06_R5_ROUTES.iter().map(|r| &r.root))
+            .chain(
+                crate::pndr_s28_grant::WALLET_W06_W10_S06_R4_ROUTES
+                    .iter()
+                    .map(|r| &r.root),
+            )
+            .chain(
+                crate::pndr_s28_grant::WALLET_W06_W10_S06_R5_ROUTES
+                    .iter()
+                    .map(|r| &r.root),
+            )
             .any(|r| path.as_os_str() == Path::new(r).as_os_str())
+}
+/// Closed S09 routing DATA; real permits/custody/current writer are independent.
+pub fn is_wallet_w06_s09_root(path: &Path) -> bool {
+    crate::pndr_s28_grant::WALLET_W06_W10_S09_ROUTES
+        .into_iter()
+        .any(|route| path.as_os_str() == Path::new(route.root).as_os_str())
 }
 /// Exact original-account setup for the inactive S07-R1 import fixture.
 /// This route carries no recovery takeover or payment authorization.
@@ -161,10 +175,16 @@ fn wallet_local_root(path: &Path) -> Option<&'static Path> {
         crate::pndr_s28_grant::WALLET_W06_W10_S06_R2_ROOTS[0],
         crate::pndr_s28_grant::WALLET_W06_W10_S06_R2_ROOTS[1],
         crate::pndr_s28_grant::WALLET_W06_W10_S06_R3_ROOT,
-    ].into_iter().chain(crate::pndr_s28_grant::WALLET_W06_W10_S06_R4_ROUTES.map(|r| r.root))
-    .chain(crate::pndr_s28_grant::WALLET_W06_W10_S06_R5_ROUTES.map(|r| r.root)) {
+    ]
+    .into_iter()
+    .chain(crate::pndr_s28_grant::WALLET_W06_W10_S06_R4_ROUTES.map(|r| r.root))
+    .chain(crate::pndr_s28_grant::WALLET_W06_W10_S06_R5_ROUTES.map(|r| r.root))
+    .chain(crate::pndr_s28_grant::WALLET_W06_W10_S09_ROUTES.map(|r| r.root))
+    {
         let root = Path::new(base);
-        let local_scope: &[&str] = if is_wallet_s07r1_root(root) {
+        let local_scope: &[&str] = if is_wallet_w06_s09_root(root) {
+            &["a/vault/account", "c/owner", "protected-worker"]
+        } else if is_wallet_s07r1_root(root) {
             &["source/account", "protected-worker"]
         } else if is_wallet_s01b_root(root) {
             &["retained/v/account", "restored/p", "protected-worker"]
@@ -172,12 +192,15 @@ fn wallet_local_root(path: &Path) -> Option<&'static Path> {
             || is_wallet_s10_root(root)
             || is_wallet_s05b_root(root)
             || is_wallet_w06_s06_root(root)
+            || is_wallet_w06_s09_root(root)
         {
             &["a/vault/account", "c/recovered", "protected-worker"]
         } else {
             &["a/account", "b/shared", "a/shared"]
         };
-        if path.as_os_str() == root.as_os_str()
+        if crate::pndr_s28_grant::wallet_w06_s09_shared_destination(path)
+            .is_some_and(|route| root.as_os_str() == Path::new(route.root).as_os_str())
+            || path.as_os_str() == root.as_os_str()
             || ["p", "w/p", "native"]
                 .into_iter()
                 .chain(local_scope.iter().copied())
@@ -200,7 +223,8 @@ fn wallet_local_root(path: &Path) -> Option<&'static Path> {
                 || is_wallet_s10_root(root)
                 || is_wallet_s05b_root(root)
                 || is_wallet_s07r1_root(root)
-                || is_wallet_w06_s06_root(root))
+                || is_wallet_w06_s06_root(root)
+                || is_wallet_w06_s09_root(root))
                 && path.as_os_str() == root.join("catalog-provider-enrollment").as_os_str())
             || is_wallet_s01b_provider_file(path, root)
         {
@@ -266,6 +290,7 @@ pub fn is_current_same_pair_recovery_root(path: &Path) -> bool {
         || is_wallet_s10_root(path)
         || is_wallet_s05b_root(path)
         || is_wallet_w06_s06_root(path)
+        || is_wallet_w06_s09_root(path)
 }
 
 pub fn is_dpos_p6_root(path: &Path) -> bool {
@@ -306,6 +331,7 @@ pub fn uses_dpos_local_capacity(path: &Path) -> bool {
         || is_wallet_s05b_root(path)
         || is_wallet_s07r1_root(path)
         || is_wallet_w06_s06_root(path)
+        || is_wallet_w06_s09_root(path)
         || is_wallet_s08_root(path)
         || is_swaps_local_root(path)
         || is_dpos_i5_root(path)
@@ -603,6 +629,7 @@ fn is_wallet_s01b_channel(path: &Path) -> bool {
     .into_iter()
     .chain(crate::pndr_s28_grant::WALLET_W06_W10_S06_R4_ROUTES.map(|r| r.root))
     .chain(crate::pndr_s28_grant::WALLET_W06_W10_S06_R5_ROUTES.map(|r| r.root))
+    .chain(crate::pndr_s28_grant::WALLET_W06_W10_S09_ROUTES.map(|r| r.root))
     .map(Path::new)
     .find(|root| root.exists());
     let Some(fixture) = fixture else {
@@ -2166,48 +2193,114 @@ mod current_local_policy_tests {
         std::fs::remove_dir_all(parent).unwrap();
     }
     #[test]
+    fn w06_s09_setup_and_current_writer_routes_remain_closed() {
+        for route in crate::pndr_s28_grant::WALLET_W06_W10_S09_ROUTES {
+            let root = Path::new(route.root);
+            assert!(is_wallet_w06_s09_root(root));
+            assert!(uses_dpos_local_capacity(root));
+            assert!(is_current_same_pair_recovery_root(root));
+            let shared =
+                Path::new(route.import_root).with_file_name(format!("shared-{}", "12".repeat(32)));
+            for accepted in [
+                root.to_owned(),
+                root.join("p/send"),
+                root.join("protected-worker/input-0"),
+                Path::new(route.owner).to_owned(),
+                Path::new(route.restored).to_owned(),
+                shared,
+            ] {
+                assert_eq!(wallet_local_root(&accepted), Some(root));
+            }
+            for wrong in [
+                root.join("c/recovered"),
+                root.join("q/send"),
+                root.join("b/shared"),
+                root.join("p/./send"),
+                Path::new(route.import_root).with_file_name("shared-not-an-operation"),
+            ] {
+                assert!(wallet_local_root(&wrong).is_none(), "{}", wrong.display());
+            }
+            assert!(!is_wallet_w06_s06_root(root));
+            assert!(!is_wallet_s08_root(root));
+            assert!(!is_wallet_w06_s09_root(&root.join(".")));
+        }
+    }
+    #[test]
     fn s07r1_setup_routes_are_exact_and_do_not_admit_restore_scope() {
         let root = Path::new(crate::pndr_s28_grant::WALLET_W06_W10_S07R1_ROOT);
         assert!(is_wallet_s07r1_root(root));
         assert!(uses_dpos_local_capacity(root));
         assert!(!is_current_same_pair_recovery_root(root));
-        for suffix in ["p/send", "w/p/original", "source/account/original",
-            "protected-worker/backend", "native/pndr-local-authorization.json",
-            "catalog-provider-enrollment"] {
+        for suffix in [
+            "p/send",
+            "w/p/original",
+            "source/account/original",
+            "protected-worker/backend",
+            "native/pndr-local-authorization.json",
+            "catalog-provider-enrollment",
+        ] {
             let path = root.join(suffix);
             assert_eq!(current_local_root(&path).as_deref(), Some(root), "{suffix}");
             assert!(is_s28_capacity_path(&path));
         }
-        for suffix in ["source/account-other/original", "unused-restored/original",
-            "c/recovered/original", "q/send", "protected-worker-other/backend",
-            "p/../q/send", "p//send"] {
+        for suffix in [
+            "source/account-other/original",
+            "unused-restored/original",
+            "c/recovered/original",
+            "q/send",
+            "protected-worker-other/backend",
+            "p/../q/send",
+            "p//send",
+        ] {
             assert!(current_local_root(&root.join(suffix)).is_none(), "{suffix}");
         }
-        assert!(!is_wallet_s07r1_root(&PathBuf::from(format!("{}-other", root.display()))));
+        assert!(!is_wallet_s07r1_root(&PathBuf::from(format!(
+            "{}-other",
+            root.display()
+        ))));
     }
     #[test]
     fn w06_r4_routes_select_exact_native_protected_and_recovered_scopes() {
-        for route in crate::pndr_s28_grant::WALLET_W06_W10_S06_R4_ROUTES.into_iter()
-            .chain(crate::pndr_s28_grant::WALLET_W06_W10_S06_R5_ROUTES) {
+        for route in crate::pndr_s28_grant::WALLET_W06_W10_S06_R4_ROUTES
+            .into_iter()
+            .chain(crate::pndr_s28_grant::WALLET_W06_W10_S06_R5_ROUTES)
+        {
             let root = Path::new(route.root);
             assert!(is_wallet_w06_s06_root(root));
             assert!(uses_dpos_local_capacity(root));
             assert!(!is_dpos_s06_root(root));
-            for suffix in ["p/send", "w/p/original", "a/vault/account/original",
-                "c/recovered/owner/original", "protected-worker/backend",
-                "native/pndr-local-authorization.json", "catalog-provider-enrollment"] {
+            for suffix in [
+                "p/send",
+                "w/p/original",
+                "a/vault/account/original",
+                "c/recovered/owner/original",
+                "protected-worker/backend",
+                "native/pndr-local-authorization.json",
+                "catalog-provider-enrollment",
+            ] {
                 let path = root.join(suffix);
                 assert_eq!(current_local_root(&path).as_deref(), Some(root), "{suffix}");
                 assert!(is_s28_capacity_path(&path));
             }
-            for suffix in ["q/send", "r/sa", "a/vault/account-other", "c/recovered-other",
-                "protected-worker-other/backend", "p/./send", "p/../q/send", "p//send"] {
+            for suffix in [
+                "q/send",
+                "r/sa",
+                "a/vault/account-other",
+                "c/recovered-other",
+                "protected-worker-other/backend",
+                "p/./send",
+                "p/../q/send",
+                "p//send",
+            ] {
                 let path = root.join(suffix);
                 assert!(current_local_root(&path).is_none(), "{suffix}");
                 assert!(!is_s28_capacity_path(&path));
             }
-            for wrong in [root.join("child"), PathBuf::from(format!("{}-other", route.root)),
-                root.parent().unwrap().join("w6s11")] {
+            for wrong in [
+                root.join("child"),
+                PathBuf::from(format!("{}-other", route.root)),
+                root.parent().unwrap().join("w6s11"),
+            ] {
                 assert!(!is_wallet_w06_s06_root(&wrong));
                 assert!(current_local_root(&wrong.join("p/send")).is_none());
             }

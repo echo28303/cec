@@ -11,6 +11,14 @@ The maintained [native caller contract](GUI-HANDOFF.md) owns current methods,
 feature gates, lifecycle and exact effects; owning specifications retain formats.
 This document defines current and later consumers and their missing joins. S01 adds no codec, persistence format, migration or financial admission.
 
+S09 connects protected Linux/password recovered Derived custody to the existing
+writer coordinator and native lifecycle. Its bounded execution is **PARTIAL**:
+C → spending import B → recovered C, exact signed lost-reply reconciliation and
+both stale-owner refusals passed. Usable current-C quote/healthy close,
+unavailable-provider refusal and source-isolated cold reopening remain incomplete;
+see support `reports/CEC-W06-W10/S09/SUMMARY.md`. This does not complete whole-wallet
+recovery or authorize S10/public activation.
+
 ## Reuse map and implementation ownership
 
 The trusted native host owns selection, credentials, lifecycle and exact consent.
@@ -26,7 +34,7 @@ the named boundary only when its missing behavior is selected.
 | S05 original-master/per-account restore | [CatalogOpening::preview_owner_restore, MasterOwnerSelection and recovered stages](../../crates/cec-wallet/src/native_catalog_owner.rs), [restore](RESTORE.md), [Catalog continuity](CATALOG-CONTINUITY.md) | [S09][w04-s09] executed original-master recovery, allocation 7, covered Derived-owner Restore/FENCE, explicit Start, quote and cold reopen. S05 owns resumable job/per-account progress, uncovered dependencies and deliberate pause; imported-account financial activation is not established by that result. |
 | S06 original pending operations | [RuntimeClient / RetainedCommand](../../crates/cec-wallet/src/runtime_client.rs), [original-operation semantics](GUI-HANDOFF.md#actionable-failures-and-original-operation-ownership) | Existing retain/load/query_original and specific continue_original_contact_payment/continue_original_swap/staking continuations own request identity and effects. S06 owns a scoped review/eligible-action projection, using original journals rather than a new financial journal. Historical S08 lost-reply evidence retains its original scope. |
 | S07 fixed-role exchange / Known Access | [native_session_exchange](../../crates/cec-wallet/src/native_session_exchange.rs), [paired_exchange](../../crates/cec-wallet/src/paired_exchange.rs), [protected exchange records](../../crates/cec-wallet/src/native_exchange_records.rs) | [S07][w04-s07] executed all three inactive exchange kinds and interrupted reconciliation. Adopt the protocol; S07 adds the bounded authenticated Known Access projection described below. |
-| S09 writer/recovery composition | [SharedWriterCoordinator and opaque host adapters](../../crates/cec-wallet/src/native_shared_host.rs), [native_shared_writer](../../crates/cec-wallet/src/native_shared_writer.rs), [protected_shared_owner](../../crates/cec-wallet/src/protected_shared_owner.rs) | [S08][w04-s08] executed A→B→A and two genuine self-payments; S11 exposes normal-library construction. Adopt existing writer exclusion and exact FENCE; S09 owns only the missing recovered-account/host-prompt composition and its focused evidence. |
+| S09 writer/recovery composition | [SharedWriterCoordinator and opaque host adapters](../../crates/cec-wallet/src/native_shared_host.rs), [native_shared_writer](../../crates/cec-wallet/src/native_shared_writer.rs), [protected_shared_owner](../../crates/cec-wallet/src/protected_shared_owner.rs) | [S08][w04-s08] executed A→B→A and two genuine self-payments; S11 exposes normal-library construction. Adopt existing writer exclusion and exact FENCE; S09 connects genuine recovered custody to the same holder/destination protocol and normal host; its focused report owns actual execution evidence. |
 | S10 Create/Restore/Add; S11 network routing | [AccountBinding/AccountContext and AllocatedAccount](../../crates/cec-wallet/src/wallet_accounts.rs), [accounts](ACCOUNTS.md), [NativeWallet opening](../../crates/cec-wallet/src/native_session_open.rs) | Existing setup/restore and the S11 caller pattern are foundations, not complete W06–W10 orchestration. S10 owns stable setup progress and postponed portable-copy verification; S11 owns immediate visible switching among independently configured networks while retained operations keep their original routes. |
 | Conditional S12–S14 receiving/enrollment/launch; final S15 handoff | [DevV1 derivation](DERIVATION.md), [P8 trust](../dpos-s07-p8-client-trust.md), [P9 continuity](../dpos-s07-p9-client-continuity.md), [normal-library example](../../crates/cec-wallet/examples/native_backend_handoff.rs) | Development derivation and verification primitives may be reused within their actual scope. S12–S14 need reviewed permanent namespace, destination-control, trust and delivery/recovery contracts. S15 consumes the ordinary-host pattern after the selected joins exist; constructing the example is not executing those joins. |
 
@@ -117,26 +125,46 @@ the cold dependency correction. Combined selected S07 evidence passes at its
 Linux/native scope. This does not qualify payments, whole-wallet recovery,
 physical QR scanning, other platforms or writer activation.
 
-**S09 — ADOPT the writer protocol; NEEDS_LATER_JOIN for recovered-account and
-normal-host composition.** The `snapshot_handoff_lane` closure in
-`runtime_actor.rs`, backend `shared_writer_lane_idle/shared_writer_source` and
-native quiescence retain the
-stopped source and pending obligations. Existing `Coordinator::ready` and retained
-`Operation` reconcile the exact original request; `DeviceFenceRequest` and
-`PendingSharedOwner::restore` bind predecessor, destination and successor.
-Timeout/offline status/local locks never release the remote writer.
+**S09 — recovered-account/native-host composition of the existing protocol.**
+`RecoveredMasterWallet::shared_writer_endpoint` binds the actual restored
+Derived account, original material/full context and new destination custody.
+It does not construct a `SelectedOwner` or inherit the former installation's
+relationship. `preview_shared_enrollment`, fresh local
+`authorize_shared_enrollment` and `enroll_shared_relationship` approve the exact
+C/B relationship separately on C and the existing spending import B.
+`SharedWriterRelationship::reopen` then authenticates that retained enrollment.
 
-`native_shared_writer::NativeWallet::start_shared` explicitly excludes
-`recovered` and `recovery_only` wallets. This is a concrete recovered-account
-automatic-readiness join for later selection, not a reason to build another
-writer protocol. `CatalogLifecycle` already follows the opaque recovered-master
-stages; S11 executed its rebinding check. Remaining joins are actual ordinary-host
-provider/FENCE/financial composition, shared-factory hardware/passkey prompts,
-the recovered-master passkey bridge and source-package method acquisition.
-S11's external password/custody check executed; its new shared/recovered
-hardware/provider/financial branches remain construction-only.
-Catalog currentness/writability never grants per-account financial writer
-authority. Historical S08 A→B→A and S09 Catalog/recovery evidence stay separate.
+The closed `SharedWriterHolder::recovered` adapter supplies the real recovered
+holder. `SharedWriterCoordinator::recovered` prepares a recovered destination
+through its own owner; its request callback supplies operational inputs without
+reentering the destination mutex. `select_shared_writer` configures ordinary
+account use, and `recovered_shared_start_preview` coordinates/reconciles its
+exact operation before the separate recovered Start policy/approval. Normal use
+has no active-device selection ceremony. `start_shared_writer` runs the existing
+sole actor only after the owning history/writer/complete-inventory checkpoint.
+Local authentication, deliberate Pause and financial consent remain independent.
+No financial Continue is part of readiness.
+
+`runtime_actor::snapshot_handoff_lane` checks the owning complete census before
+cleanup; `shared_writer_source` checks it again after current-history refresh at
+handoff admission. Unknown/incomplete domains, original reservations and pending
+work refuse without being cleared. Source runtime extraction uses a bounded
+peer try-lock and releases the peer mutex before actor shutdown or callbacks;
+source and destination lifecycle authorities are checked before dispatch.
+Existing `Operation`, `DeviceFenceRequest` and `PendingSharedOwner::restore`
+retain the exact predecessor, destination and successor across reply loss.
+`reconcile_shared_handoff` queries the retained original without dispatching
+another FENCE. `retained_handoff` and `shared_writer_observation` are safe local
+hints, never provider currentness or writer grants.
+
+Supported execution is bounded Linux/password on the closed S09 routes. Viewing,
+metadata-only/inactive FullWallet and recovery-only custody do not become
+financial writers. The original S08 route and unsupported hardware/passkey,
+remote transport and imported-account general recovery keep their separate
+limits. Catalog allocation authority, metadata v2, FullWallet v3 and original
+import/allocation receipts remain separate from account handoffs. See the
+[scoped S09 report](https://github.com/echo28303/cec-support/blob/codex/w06-w10/reports/CEC-W06-W10/S09/SUMMARY.md)
+for actual execution and missing evidence; the APIs alone do not establish PASS.
 
 ## Dependencies, inherited limits and next boundary
 
@@ -357,8 +385,8 @@ This reuses one personal-record engine and the existing protected candidate/
 selection primitive. It removes the obsolete whole-prefix representation without
 adding fallback, automatic migration, a watcher, hosted service or parallel
 financial journal. New metadata does not rewrite frozen financial terms,
-reservations, recipient validation or payment consent. S09 writer/recovered-host
-composition and public activation remain separately authorized work.
+reservations, recipient validation or payment consent. S09 supplies its separately
+authenticated recovered-writer composition; public activation remains unselected.
 
 ## S03 explicit saved copies
 

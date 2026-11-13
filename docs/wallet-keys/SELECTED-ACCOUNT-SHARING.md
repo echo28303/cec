@@ -123,3 +123,25 @@ The implementation targets the bounded Linux native host and signed S08
 profile. Its execution report records which handoff, payment and interruption
 cases have been verified. Physical-device transport and writable root and
 Catalog recovery are outside this slice.
+
+
+## W06–W10 S09 recovered installation
+
+A recovered Derived account remains Derived while its new installation obtains
+its own checked custody commitment. The host acquires its endpoint through
+`RecoveredMasterWallet::shared_writer_endpoint`, explicitly enrolls the exact
+relationship on both endpoints, and reopens that relationship on later use.
+Matching roots, metadata membership and a spending-import receipt do not enroll
+an installation. The existing writer protocol coordinates a recovered holder
+and a recovered destination using the same exact signed operations and sole
+financial actor. The recovered destination still requires its explicit local
+Start policy and current complete-inventory checkpoint.
+
+The holder's pre-cleanup census and final writer-locked check reject pending or
+unknown work. Reply loss retains the original operation for reconciliation;
+unavailable providers, local Busy or stale selections do not free the writer.
+Account handoffs do not allocate Catalog accounts, change import receipts or
+copy personal records. Current-owner cold use reopens the retained operation
+without another enrollment or FENCE. See [the backend contract](W06-W10-BACKEND.md)
+and the scoped S09 report for actual supported Linux/password evidence; hardware,
+remote-device transport, imported-account general recovery and S10 are separate.

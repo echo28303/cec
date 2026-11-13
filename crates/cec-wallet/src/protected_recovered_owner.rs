@@ -74,7 +74,10 @@ fn recovery_profile(directory: &Path) -> Result<crate::pndr_owner_restore::Recov
     let profile = RecoveryProfile::from_destination(directory)?;
     if matches!(
         profile,
-        RecoveryProfile::WalletW04W05S09
+        RecoveryProfile::WalletW06W10S09Primary
+            | RecoveryProfile::WalletW06W10S09Replacement
+            | RecoveryProfile::WalletW06W10S09Final
+            | RecoveryProfile::WalletW04W05S09
             | RecoveryProfile::WalletW04W05S10
             | RecoveryProfile::WalletW06W10S05b
             | RecoveryProfile::WalletW06W10S06R2Primary
@@ -428,6 +431,7 @@ impl PendingRecoveredOwner {
             epoch,
             binding: self.binding,
             start_admitted: None,
+            wrapping: self.wrapping,
         };
         owner.check_ready()?;
         Ok(owner)
@@ -514,11 +518,116 @@ fn retain_runtime_lock(directory: &Path, records: &SelectedRecordKey) -> Result<
     )
 }
 
+pub(crate) fn current_services(
+    custody: &dyn ProtectedRuntimeCustody,
+    report: &OwnerRestoreReport,
+    trust: &crate::pndr_recovery_kit::KitTrust,
+    config: &OwnerRuntimeConfig,
+    genesis: std::sync::Arc<cec_abci::genesis::ApplicationGenesis>,
+) -> Result<(crate::pndr_owner_services::PndrOwnerServices, File)> {
+    custody.check_config(config)?;
+    let original = trust.original;
+    let context = genesis.ledger().context();
+    if original[..128]
+        != [
+            context.network,
+            context.config,
+            context.profile,
+            genesis.ledger().genesis_hash(),
+        ]
+        .concat()
+    {
+        return Err(WalletError::Network);
+    }
+    config
+        .engine_genesis
+        .private_bytes(32 * 1024 * 1024)
+        .map_err(|_| WalletError::Artifact)?;
+    let settings = &config.services;
+    for (pin, max) in [
+        (&settings.original, 160),
+        (&settings.enrollment, 16384),
+        (&settings.receive_enrollment, 16384),
+        (&settings.writer_context, 40),
+        (&settings.recovery_backend, 234),
+        (&settings.sender_key_cipher, 65536),
+        (&settings.discovery_original, 4096),
+        (&settings.discovery_key_cipher, 65536),
+    ] {
+        custody.read_pin(pin, max)?;
+    }
+    let lease = custody.setup_lease()?;
+    let worker = |pin: &PinnedFile| pin.worker().map_err(|_| WalletError::Artifact);
+    let recipients = settings
+        .recipients
+        .iter()
+        .map(|(route, recipient)| {
+            let route: Id = hex::decode(route)
+                .map_err(|_| WalletError::Artifact)?
+                .try_into()
+                .map_err(|_| WalletError::Artifact)?;
+            custody.read_pin(&recipient.enrollment, 16384)?;
+            custody.read_pin(&recipient.key_cipher, 65536)?;
+            Ok((
+                route,
+                crate::pndr_owner_services::RecipientServiceConfig {
+                    enrollment: recipient.enrollment.path.clone(),
+                    key_cipher: recipient.key_cipher.path.clone(),
+                },
+            ))
+        })
+        .collect::<Result<_>>()?;
+    let services = crate::pndr_owner_services::PndrOwnerServices::new_protected(
+        crate::pndr_owner_services::OwnerServiceConfig {
+            current_local_plan: None,
+            replacement_bootstrap: None,
+            archive_codec: settings.archive_codec.into(),
+            owner_root: custody.directory().to_owned(),
+            original: settings.original.path.clone(),
+            receive_enrollment: settings.receive_enrollment.path.clone(),
+            recovery_backend: settings.recovery_backend.path.clone(),
+            endpoint_root: settings.endpoint_root.clone(),
+            writer_context: settings.writer_context.path.clone(),
+            clock: settings.clock.clone(),
+            recipients,
+            sender_key_cipher: settings.sender_key_cipher.path.clone(),
+            discovery_original: settings.discovery_original.path.clone(),
+            discovery_key_cipher: settings.discovery_key_cipher.path.clone(),
+            archive_worker: worker(&settings.archive_worker)?,
+            archive_verifier: worker(&settings.archive_verifier)?,
+            envelope_worker: worker(&settings.envelope_worker)?,
+            provider_worker: worker(&settings.provider_worker)?,
+            current_discovery_worker: settings
+                .current_discovery_worker
+                .as_ref()
+                .map(worker)
+                .transpose()?,
+            directory_floor: None,
+            history_helper: crate::pndr_owner_services::WorkerPin {
+                path: config.history_helper.path.as_path().into(),
+                sha256: config
+                    .history_helper
+                    .worker()
+                    .map_err(|_| WalletError::Artifact)?
+                    .sha256,
+            },
+            engine_genesis: config.engine_genesis.path.as_path().into(),
+            history_blocks: report.history_cache.clone(),
+            public_pages: report.public_pages.clone(),
+            required_until: settings.required_until,
+        },
+        genesis.clone(),
+        custody.service_custody(settings)?,
+    )?;
+    Ok((services, lease))
+}
+
 pub(crate) struct RecoveredOwner {
     report: OwnerRestoreReport,
     records: SelectedRecordKey,
     binding: Id,
     start_admitted: Option<crate::native_session_recovered_master::StartAdmission>,
+    wrapping: x25519::Identity,
     clock: PathBuf,
     selected: SelectedRecoveryAccount,
     summary: FactorSummary,
@@ -527,7 +636,138 @@ pub(crate) struct RecoveredOwner {
     epoch: [u8; 40],
 }
 
+/// Checked original-side endpoint. Only genuine recovered custody can issue it.
+pub(crate) struct SharedRecoveredBinding {
+    pub(crate) commitment: Id,
+    pub(crate) records: SelectedRecordKey,
+    pub(crate) directory: PathBuf,
+    pub(crate) identity: cec_wallet_catalog::ImportedIdentity,
+    pub(crate) material: Id,
+    pub(crate) original: [u8; 160],
+    pub(crate) association: Id,
+}
+
 impl RecoveredOwner {
+    fn shared_commitment(&self) -> Result<Id> {
+        self.check_ready()?;
+        let mut h = Sha256::new();
+        h.update(b"CEC-W06-S09-RECOVERED-CUSTODY-v1\0");
+        h.update(self.records.vault_id());
+        h.update(self.binding);
+        h.update(
+            serde_json::to_vec(self.selected.allocation()).map_err(|_| WalletError::Artifact)?,
+        );
+        h.update(self.epoch);
+        Ok(h.finalize().into())
+    }
+
+    pub(crate) fn check_shared_endpoint(
+        &self,
+        endpoint: &crate::native_session::shared_writer::Endpoint,
+    ) -> Result<()> {
+        if !endpoint.matches(
+            self.shared_commitment()?,
+            &self.records,
+            self.records.root(),
+        ) {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn shared_binding(
+        &self,
+        checker: &crate::wallet_recovery_package::OfflineChecker,
+    ) -> Result<SharedRecoveredBinding> {
+        let commitment = self.shared_commitment()?;
+        self.selected
+            .with_original_material(|leaf, summary, kit, card| {
+                let c = summary.native_context;
+                let capture = crate::selected_spending::SelectedSpending::from_custody(
+                    leaf,
+                    Zeroizing::new(kit.to_vec()),
+                    Zeroizing::new(card.to_vec()),
+                    ExpectedKitAccount {
+                        owner: summary.owner,
+                        network: c[0],
+                        config: c[1],
+                        profile: c[2],
+                        genesis: c[3],
+                        association: summary.association,
+                    },
+                    summary.trust.clone(),
+                    checker,
+                )?;
+                Ok(SharedRecoveredBinding {
+                    commitment,
+                    records: self.records.clone(),
+                    directory: self.records.root().to_owned(),
+                    identity: capture.identity(),
+                    material: capture.authority_digest(),
+                    original: summary.trust.original,
+                    association: summary.association,
+                })
+            })
+    }
+
+    /// Reuse the authenticated original factors with this destination's wrapping;
+    /// the original recovery selection remains untouched through later returns.
+    pub(crate) fn prepare_shared_return(
+        &self,
+        request: &OwnerRestoreRequest,
+        operation: Id,
+        predecessor_generation: u64,
+    ) -> Result<crate::protected_setup::PendingSharedOwner> {
+        use age::secrecy::ExposeSecret;
+        let base =
+            cec_core::pndr_wallet_w06_s09_binding::shared_base_for_recovered(self.records.root())
+                .ok_or(WalletError::RecoveryGuarded)?;
+        self.check_ready()?;
+        if request.kit.trust != self.summary.trust
+            || !matches!(
+                request.kit.factor,
+                crate::pndr_recovery_kit::RecoveryFactor::SoftwareRecoveryKitV1
+            )
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        self.selected
+            .with_original_material(|leaf, summary, kit, card| {
+                let c = summary.native_context;
+                let inputs = SoftwareRecoveryKitV1::materialize_recovered_original(
+                    &summary.trust,
+                    &ExpectedKitAccount {
+                        owner: summary.owner,
+                        network: c[0],
+                        config: c[1],
+                        profile: c[2],
+                        genesis: c[3],
+                        association: summary.association,
+                    },
+                    kit,
+                    card,
+                    &request.kit.worker,
+                )?;
+                let mut h = Sha256::new();
+                h.update(b"CEC-W06-S09-RECOVERED-SHARED-KEY-v1\0");
+                h.update(self.wrapping.to_string().expose_secret().as_bytes());
+                let local_key = Zeroizing::new(<Id>::from(h.finalize()));
+                crate::protected_setup::PendingSharedOwner::new_recovered(
+                    operation,
+                    self.shared_commitment()?,
+                    self.records.vault_id(),
+                    summary.association,
+                    &summary.trust,
+                    leaf,
+                    self.wrapping.clone(),
+                    &local_key,
+                    inputs,
+                    base,
+                    predecessor_generation,
+                )
+            })
+    }
+
     pub(crate) fn binding(&self) -> Id {
         self.binding
     }
@@ -576,109 +816,6 @@ impl RecoveredOwner {
         })
     }
 
-    fn current_services(
-        &self,
-        config: &OwnerRuntimeConfig,
-        genesis: std::sync::Arc<cec_abci::genesis::ApplicationGenesis>,
-    ) -> Result<(crate::pndr_owner_services::PndrOwnerServices, File)> {
-        self.check_config(config)?;
-        let original = self.summary.trust.original;
-        let context = genesis.ledger().context();
-        if original[..128]
-            != [
-                context.network,
-                context.config,
-                context.profile,
-                genesis.ledger().genesis_hash(),
-            ]
-            .concat()
-        {
-            return Err(WalletError::Network);
-        }
-        config
-            .engine_genesis
-            .private_bytes(32 * 1024 * 1024)
-            .map_err(|_| WalletError::Artifact)?;
-        let settings = &config.services;
-        for (pin, max) in [
-            (&settings.original, 160),
-            (&settings.enrollment, 16384),
-            (&settings.receive_enrollment, 16384),
-            (&settings.writer_context, 40),
-            (&settings.recovery_backend, 234),
-            (&settings.sender_key_cipher, 65536),
-            (&settings.discovery_original, 4096),
-            (&settings.discovery_key_cipher, 65536),
-        ] {
-            self.read_pin(pin, max)?;
-        }
-        let lease = self.setup_lease()?;
-        let report = &self.report;
-        let worker = |pin: &PinnedFile| pin.worker().map_err(|_| WalletError::Artifact);
-        let recipients = settings
-            .recipients
-            .iter()
-            .map(|(route, recipient)| {
-                let route: Id = hex::decode(route)
-                    .map_err(|_| WalletError::Artifact)?
-                    .try_into()
-                    .map_err(|_| WalletError::Artifact)?;
-                self.read_pin(&recipient.enrollment, 16384)?;
-                self.read_pin(&recipient.key_cipher, 65536)?;
-                Ok((
-                    route,
-                    crate::pndr_owner_services::RecipientServiceConfig {
-                        enrollment: recipient.enrollment.path.clone(),
-                        key_cipher: recipient.key_cipher.path.clone(),
-                    },
-                ))
-            })
-            .collect::<Result<_>>()?;
-        let services = crate::pndr_owner_services::PndrOwnerServices::new_protected(
-            crate::pndr_owner_services::OwnerServiceConfig {
-                current_local_plan: None,
-                replacement_bootstrap: None,
-                archive_codec: settings.archive_codec.into(),
-                owner_root: self.directory().to_owned(),
-                original: settings.original.path.clone(),
-                receive_enrollment: settings.receive_enrollment.path.clone(),
-                recovery_backend: settings.recovery_backend.path.clone(),
-                endpoint_root: settings.endpoint_root.clone(),
-                writer_context: settings.writer_context.path.clone(),
-                clock: settings.clock.clone(),
-                recipients,
-                sender_key_cipher: settings.sender_key_cipher.path.clone(),
-                discovery_original: settings.discovery_original.path.clone(),
-                discovery_key_cipher: settings.discovery_key_cipher.path.clone(),
-                archive_worker: worker(&settings.archive_worker)?,
-                archive_verifier: worker(&settings.archive_verifier)?,
-                envelope_worker: worker(&settings.envelope_worker)?,
-                provider_worker: worker(&settings.provider_worker)?,
-                current_discovery_worker: settings
-                    .current_discovery_worker
-                    .as_ref()
-                    .map(worker)
-                    .transpose()?,
-                directory_floor: None,
-                history_helper: crate::pndr_owner_services::WorkerPin {
-                    path: config.history_helper.path.as_path().into(),
-                    sha256: config
-                        .history_helper
-                        .worker()
-                        .map_err(|_| WalletError::Artifact)?
-                        .sha256,
-                },
-                engine_genesis: config.engine_genesis.path.as_path().into(),
-                history_blocks: report.history_cache.clone(),
-                public_pages: report.public_pages.clone(),
-                required_until: settings.required_until,
-            },
-            genesis.clone(),
-            self.service_custody(settings)?,
-        )?;
-        Ok((services, lease))
-    }
-
     /// Check the actual protected service routes/capacity before retaining a
     /// payment. This holds destination custody but opens no financial wallet.
     pub(crate) fn preflight_proposed_payment(
@@ -691,7 +828,8 @@ impl RecoveredOwner {
         sender: &crate::pndr_send_contact::CheckedReceivingPolicy,
         planned_changes: usize,
     ) -> Result<crate::pndr_owner_services::WorkflowCapacityPreflight> {
-        let (services, _lease) = self.current_services(config, genesis)?;
+        let (services, _lease) =
+            current_services(self, &self.report, &self.summary.trust, config, genesis)?;
         let result = services.preflight_proposed_payment(
             command,
             request,
@@ -711,7 +849,13 @@ impl RecoveredOwner {
         genesis: std::sync::Arc<cec_abci::genesis::ApplicationGenesis>,
         deadline: Instant,
     ) -> Result<crate::CurrentWallet> {
-        let (services, lease) = self.current_services(config, genesis.clone())?;
+        let (services, lease) = current_services(
+            self,
+            &self.report,
+            &self.summary.trust,
+            config,
+            genesis.clone(),
+        )?;
         let report = &self.report;
         let (mut wallet, view) = services.reopen_published(
             &report.indexed_wallet,

@@ -5322,7 +5322,8 @@ fn s09_protected_authority_scope(path: &Path) -> bool {
         || path == Path::new(s05b::OWNER_ROOT)
         || path == Path::new(s05b::RESTORED_OWNER_ROOT)
         || path == Path::new(s05b::RUN_ROOT).join("p")
-        || path.as_os_str() == Path::new(cec_core::pndr_wallet_s07r1_binding::OWNER_ROOT).as_os_str()
+        || path.as_os_str()
+            == Path::new(cec_core::pndr_wallet_s07r1_binding::OWNER_ROOT).as_os_str()
         || path.as_os_str()
             == Path::new(cec_core::pndr_wallet_s07r1_binding::RUN_ROOT)
                 .join("p")
@@ -5331,6 +5332,7 @@ fn s09_protected_authority_scope(path: &Path) -> bool {
         || path == Path::new(w06_s06::RESTORED_OWNER_ROOT)
         || path == Path::new(w06_s06::RUN_ROOT).join("p")
         || cec_core::pndr_wallet_w06_s06_r2_binding::is_authority_root(path)
+        || cec_core::pndr_wallet_w06_s09_binding::is_authority_root(path)
 }
 
 /// Select only the maintained local contexts. A root selects candidate DATA;
@@ -5399,7 +5401,8 @@ fn s28_archive_run(path: &Path) -> Result<std::path::PathBuf> {
         "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S30/check-b-absent-02",
         "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S30/check-r2-01",
     ]
-    .into_iter().chain(cec_core::pndr_swaps_s04_binding::ROOTS)
+    .into_iter().chain(cec_core::pndr_wallet_w06_s09_binding::ROUTES.map(|route| route.root))
+        .chain(cec_core::pndr_swaps_s04_binding::ROOTS)
         .chain(cec_core::pndr_swaps_s05_binding::ROOTS)
         .chain(cec_core::pndr_swaps_s06_binding::ROOTS)
         .chain(cec_core::pndr_swaps_s08_binding::ROOTS)
@@ -5470,6 +5473,7 @@ fn s28_archive_roles(run: &Path, recovering: bool) -> &'static [&'static str] {
         || cec_core::pndr_wallet_s07r1_binding::is_fixture_root(run)
         || cec_core::pndr_wallet_w06_s06_binding::is_fixture_root(run)
         || cec_core::pndr_wallet_w06_s06_r2_binding::is_fixture_root(run)
+        || cec_core::pndr_wallet_w06_s09_binding::is_fixture_root(run)
     {
         &["p"]
     } else if recovering {
@@ -6866,6 +6870,43 @@ fn same_pair_i5_archive_keeps_original_provider_authority() {
 #[cfg(all(test, feature = "pndr-send-candidate"))]
 mod protected_worker_tests {
     use super::*;
+    #[test]
+    fn w06_s09_protected_routes_keep_original_recovered_and_operation_scopes_exact() {
+        use cec_core::pndr_wallet_w06_s09_binding as binding;
+        for route in binding::ROUTES {
+            let run = Path::new(route.root);
+            let shared = binding::operation_destination(route.import_root, [1; 32], 2).unwrap();
+            for accepted in [
+                Path::new(route.owner).to_owned(),
+                Path::new(route.restored).to_owned(),
+                run.join("p"),
+                shared.clone(),
+            ] {
+                assert!(s09_protected_authority_scope(&accepted));
+                assert_eq!(s28_archive_run(&accepted).unwrap(), run);
+                assert_eq!(
+                    local_archive_capacity(&accepted).unwrap(),
+                    cec_core::pndr_publication::Capacity::DposI5LocalV1
+                );
+            }
+            for refused in [
+                run.to_owned(),
+                run.join("q"),
+                run.join("p/child"),
+                run.join("p/./"),
+                shared.join("child"),
+                shared.join("."),
+                Path::new(route.import_root).to_owned(),
+                Path::new(route.protected_root).to_owned(),
+            ] {
+                assert!(
+                    !s09_protected_authority_scope(&refused),
+                    "{}",
+                    refused.display()
+                );
+            }
+        }
+    }
     #[test]
     fn s07r1_protected_original_scope_excludes_restore_and_neighboring_paths() {
         use cec_core::pndr_wallet_s07r1_binding as route;

@@ -940,3 +940,65 @@ overrun; all selected processes stopped. The interrupted original outer selector
 remains FAIL; successful same-original supplements do not rewrite it. Only w6s8
 was funded. Whole-wallet recovery remains PARTIAL, old w6s3/w6s5 unresolved, S07
 not started. Full owning evidence is in support FOLLOWUP-04.
+
+### W06–W10 S09 recovered writer selection
+
+The S09 packet selects only the fresh closed `.local/w9c1` purpose and conditional
+`.local/w9c2`/`.local/w9c3` setup replacements before any selected shared-handoff
+intent or possible dispatch. One 7200-action/600-cleanup monotonic clock covers
+all live attempts, corrections and continuations. A retained shared intent
+closes replacement; exact-original reconciliation stays on that original root,
+predecessor, successor and deadline. Earlier wallet fixtures and their unused
+slots are never execution inputs.
+
+Use the ordinary-library `recovered_shared_writer` consumer without
+`local-fault-tests`, with the separate unit-only S09 setup and subprocess
+preflight. Finish route, bootstrap, format and worker checks before the live
+clock, then select immutable matching caller, verifier, archive, coordinator and
+history objects. Reuse compatible public helpers with their original compilation
+provenance. The selected profile authenticates 12000 ms and five-block epochs;
+H1/H2 are sufficient for the no-payment witness, so join the finite signer after
+that prefix. Do not import S06's monetary-tail floor or extend independently
+bound startup, restore, service, quote, height or trust limits.
+
+The live witness is recovered C → spending import B → recovered C, one durable
+lost handoff reply, exact reconciliation, stale-owner refusal, a nonzero quote
+and C-only cold reopening at the same operation/epoch. Confirm, payment proofs,
+submission, financial Continue and historical-run execution remain unselected.
+Keep the failed child outcome even when its same-original continuation succeeds.
+Release every parent Vault lease before the cold child and include the actual
+nested bwrap/ldd/private-tmp dependencies. The scoped S09 report records actual
+execution, timings and remaining gaps; this runbook does not itself claim PASS.
+
+For a corrected S09 caller/launcher, reuse its already frozen role objects and
+record their original compilation origins. Compare the complete original
+consumed-source map and identify the exact caller-only difference. Do not import
+unchanged roles again from shared mutable Cargo outputs: another checkout may
+have overwritten both executable bytes and dep-info. A shortened local source
+closure is not evidence of compatibility. Coordinate publication while outputs
+are stable, freeze once, and keep subsequent selections on those immutable
+objects; reject an incoherent reselection before services.
+
+S09 caller details: keep each `StagedRestore` alive until every owner/wallet it
+promoted is closed; dropping staging revokes its Catalog lifecycle. Use the
+socket returned by owning `configure_runtime` (the initial recovered owner
+requires `root/r`), rather than an invented caller path. Keep failed socket-bound
+requests/receipts/locks intact. A usable quote needs authenticated current receive
+and change contact policies; the final caller can verify the signed public bundles
+through ordinary native approval, while a cold process must reuse its retained
+policies without source credentials.
+
+The history helper's 3600-second limit is per process, including its maintained
+retained-history restart; it supplies immutable public DATA only. Bound any such
+restart by the original shared action cutoff, and preserve separate actual
+provider/trust/height limits. No signing history or grant is renewed by restarting
+that helper. Price only genuinely unfinished stages after an authenticated handoff
+cut; never lower a still-required tail or renew the shared clock to admit a run.
+
+The executed S09 result is PARTIAL: the genuine recovered C → B → C cycle,
+exact lost-reply reconciliation and both stale-owner refusals are demonstrated.
+The quote failed for missing fixture contact policies; its caller correction is
+compiled, while usable quote/returned-C healthy close, unavailable-authority and
+source-isolated cold acceptance remain unexecuted. The final current-C-only tail
+refused before launch under its recorded 720-second remaining-stage plan. Retain
+current C at generation 4 and all failed evidence; no S10 work is implied.

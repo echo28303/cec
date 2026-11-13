@@ -1222,7 +1222,7 @@ fn staged_route_count_allowed(root: &Path, count: usize) -> bool {
         || l::is_wallet_s08_root(root)
         || ((l::is_wallet_s09_root(root)
             || (l::is_wallet_s05b_root(root) || l::is_wallet_s07r1_root(root))
-            || l::is_wallet_w06_s06_root(root))
+            || (l::is_wallet_w06_s06_root(root) || l::is_wallet_w06_s09_root(root)))
             || l::is_wallet_s10_root(root))
     {
         // Stage-1 initialization retains its original self delivery route.
@@ -1249,7 +1249,7 @@ pub(super) fn initialize_staged(
         || l::is_wallet_s08_root(&root)
         || ((l::is_wallet_s09_root(&root)
             || (l::is_wallet_s05b_root(&root) || l::is_wallet_s07r1_root(&root))
-            || l::is_wallet_w06_s06_root(&root))
+            || (l::is_wallet_w06_s06_root(&root) || l::is_wallet_w06_s09_root(&root)))
             || l::is_wallet_s10_root(&root))
     {
         super::wallet_s01b::admission(&root)?;

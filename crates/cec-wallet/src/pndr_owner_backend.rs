@@ -7499,8 +7499,31 @@ impl Backend for PndrOwnerBackend {
         feature = "pndr-local-network-candidate",
         target_os = "linux"
     ))]
-    fn shared_writer_lane_idle(&self) -> bool {
-        !self.frozen() && self.pending_request.is_none() && self.request_work.is_none()
+    fn shared_writer_lane_idle(&mut self) -> bool {
+        // Snapshot before cancellation, while the actual writer still owns
+        // the encrypted originals. Shutdown cannot turn pending work into
+        // handoff permission by tidying an in-memory queue.
+        let eligible = !self.frozen()
+            && !self.policy.paused
+            && self.pending_request.is_none()
+            && self.request_work.is_none();
+        if !eligible {
+            eprintln!(
+                "PNDR_SHARED_WRITER_REFUSED stage=SOURCE_PRE_CLEANUP paused={} frozen={} pending_request={} request_work={}",
+                self.policy.paused,
+                self.frozen(),
+                self.pending_request.is_some(),
+                self.request_work.is_some()
+            );
+            return false;
+        }
+        recovered_start_checkpoint(
+            &mut self.wallet.store,
+            &mut self.view,
+            self.contact.own_root,
+        )
+        .inspect_err(|_| eprintln!("PNDR_SHARED_WRITER_REFUSED stage=SOURCE_PRE_CLEANUP_CENSUS"))
+        .is_ok()
     }
 
     #[cfg(all(
@@ -7512,6 +7535,7 @@ impl Backend for PndrOwnerBackend {
         let (status, _, _) = self.wallet.runtime_status()?;
         if self.services.record_key().is_none()
             || self.frozen()
+            || self.policy.paused
             || self.pending_request.is_some()
             || status.active_ordinary != 0
             || status.synchronizing
@@ -7520,10 +7544,35 @@ impl Backend for PndrOwnerBackend {
             || !self.wallet.store.inspection_locks()?.is_empty()
             || !self.wallet.store.runtime_job_active(None, 1)?.is_empty()
         {
+            eprintln!(
+                "PNDR_SHARED_WRITER_REFUSED stage=SOURCE_FINAL_FLAGS records={} frozen={} paused={} pending_request={} active_ordinary={} synchronizing={} seed_only={} contradiction={}",
+                self.services.record_key().is_some(),
+                self.frozen(),
+                self.policy.paused,
+                self.pending_request.is_some(),
+                status.active_ordinary,
+                status.synchronizing,
+                status.seed_only_guard,
+                status.contradiction_guard
+            );
             return Err(WalletError::RecoveryGuarded);
         }
-        self.wallet.store.check_native_writable()?;
-        self.wallet.refresh_view(&mut self.view)?;
+        self.wallet
+            .store
+            .check_native_writable()
+            .inspect_err(|_| eprintln!("PNDR_SHARED_WRITER_REFUSED stage=SOURCE_WRITABLE"))?;
+        self.wallet
+            .refresh_view(&mut self.view)
+            .inspect_err(|_| eprintln!("PNDR_SHARED_WRITER_REFUSED stage=SOURCE_REFRESH"))?;
+        // Handoff consumes the same complete owning inventory as recovered
+        // Start. Empty visible queues or zero counters cannot hide an unknown
+        // domain or incomplete original; terminal history remains eligible.
+        recovered_start_checkpoint(
+            &mut self.wallet.store,
+            &mut self.view,
+            self.contact.own_root,
+        )
+        .inspect_err(|_| eprintln!("PNDR_SHARED_WRITER_REFUSED stage=SOURCE_INVENTORY"))?;
         let owner = crate::nam_owner_from_seed(
             self.wallet
                 .store
@@ -7534,11 +7583,16 @@ impl Backend for PndrOwnerBackend {
         )?;
         let head = self.wallet.store.joint_head()?;
         head.check_successor_handoff_source()
+            .inspect_err(|_| eprintln!("PNDR_SHARED_WRITER_REFUSED stage=SOURCE_JOINT_HEAD"))
             .map_err(|_| WalletError::RecoveryGuarded)?;
         let (authority, pair, predecessor) = self
             .services
-            .checked_retained_writer(self.view.selection_hash())?;
+            .checked_retained_writer(self.view.selection_hash())
+            .inspect_err(|_| {
+                eprintln!("PNDR_SHARED_WRITER_REFUSED stage=SOURCE_RETAINED_WRITER")
+            })?;
         if predecessor.statement().native.public_record != self.view.public_record_hash() {
+            eprintln!("PNDR_SHARED_WRITER_REFUSED stage=SOURCE_PUBLIC_RECORD");
             return Err(WalletError::RecoveryGuarded);
         }
         Ok(crate::native_session::shared_writer::Source::from_quiesced(

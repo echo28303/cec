@@ -41,6 +41,7 @@ pub(crate) struct RecoveredStart {
     pause_first: bool,
     checkpoint: Id,
     observation_only: bool,
+    shared_binding: Option<Id>,
 }
 impl RecoveredStart {
     pub(crate) fn paused(&self) -> bool {
@@ -65,7 +66,10 @@ pub(crate) struct NativeRecoveredWallet {
     owner: Option<RecoveredOwner>,
     authority: Arc<InteractiveAuthority>,
     runtime: Option<OwnerRuntimeHandle>,
+    shared_writer: Option<crate::native_session::shared_writer::SelectedUse>,
+    shared_ready: Option<crate::native_session::shared_writer::Ready>,
     protected: bool,
+    shared_password_authenticated: bool,
     last_operation_acquisition: std::sync::Mutex<
         Option<crate::native_session_operation_review::RecoveredOperationAcquisition>,
     >,
@@ -191,6 +195,11 @@ impl NativeOwnerRestore {
                 ),
             ]
             .into_iter()
+            .chain(
+                cec_core::pndr_wallet_w06_s09_binding::ROUTES
+                    .into_iter()
+                    .map(|route| (route.restored, route.root)),
+            )
             .any(|(destination, root)| {
                 request.destination == Path::new(destination)
                     && request.coordinator == Path::new(root).join("p/c.sock")
@@ -440,6 +449,358 @@ fn publish_operation_review(
 }
 
 impl NativeRecoveredWallet {
+    fn require_shared_method(&self) -> Result<()> {
+        if !self.protected || !self.shared_password_authenticated {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn shared_endpoint_binding(
+        &self,
+        session: &Session,
+        checker: &crate::wallet_recovery_package::OfflineChecker,
+    ) -> Result<crate::protected_recovered_owner::SharedRecoveredBinding> {
+        self.require_shared_method()?;
+        let binding = self.selected(session)?.shared_binding(checker)?;
+        self.authority
+            .publish_session(session, || binding)
+            .map_err(refused)
+    }
+
+    pub(crate) fn check_shared_endpoint(
+        &self,
+        session: &Session,
+        endpoint: &crate::native_session::shared_writer::Endpoint,
+    ) -> Result<()> {
+        self.require_shared_method()?;
+        self.selected(session)?.check_shared_endpoint(endpoint)
+    }
+
+    pub(crate) fn prepare_shared_return(
+        &self,
+        session: &Session,
+        request: &OwnerRestoreRequest,
+        operation: Id,
+        generation: u64,
+    ) -> Result<crate::protected_setup::PendingSharedOwner> {
+        self.require_shared_method()?;
+        self.selected(session)?
+            .prepare_shared_return(request, operation, generation)
+    }
+
+    pub(crate) fn preview_shared_enrollment(
+        &self,
+        session: &Session,
+        endpoint: &crate::native_session::shared_writer::Endpoint,
+        relationship: &crate::native_session::shared_writer::Relationship,
+    ) -> Result<ActionPreview> {
+        self.check_shared_endpoint(session, endpoint)?;
+        relationship.check_endpoint(endpoint)?;
+        self.authority
+            .preview_local(
+                session,
+                LocalAction::SharedWriterEnrollment,
+                &relationship.id(),
+            )
+            .map_err(refused)
+    }
+
+    pub(crate) fn authorize_shared_enrollment(
+        &self,
+        master: &ProtectedMasterRecovery,
+        current: Credential<'_>,
+        session: &Session,
+        preview: &ActionPreview,
+    ) -> Result<WireAuthorization> {
+        self.require_shared_method()?;
+        if !matches!(&current, Credential::Password { .. }) {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        let owner = self.selected(session)?;
+        master.check_owner_custody(owner.records(), owner.binding())?;
+        self.authority
+            .pending_sensitive_deadline(session, preview)
+            .map_err(refused)?;
+        master.authenticate(current)?;
+        self.authority
+            .approve_sensitive_authenticated(session, preview)
+            .map_err(refused)
+    }
+
+    pub(crate) fn enroll_shared_relationship(
+        &self,
+        session: &Session,
+        endpoint: &crate::native_session::shared_writer::Endpoint,
+        relationship: &crate::native_session::shared_writer::Relationship,
+        authorization: &WireAuthorization,
+    ) -> Result<()> {
+        self.check_shared_endpoint(session, endpoint)?;
+        relationship.check_endpoint(endpoint)?;
+        self.authority
+            .consume_local(
+                authorization,
+                LocalAction::SharedWriterEnrollment,
+                &relationship.id(),
+            )
+            .map_err(refused)?;
+        relationship.retain_enrollment(endpoint)
+    }
+
+    pub(crate) fn select_shared_writer(
+        &mut self,
+        session: &Session,
+        endpoint: crate::native_session::shared_writer::Endpoint,
+        relationship: crate::native_session::shared_writer::Relationship,
+        coordinator: crate::native_session::shared_writer::Coordinator,
+    ) -> Result<()> {
+        self.check_shared_endpoint(session, &endpoint)?;
+        if self.runtime.is_some() || self.shared_writer.is_some() {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        self.shared_writer = Some(crate::native_session::shared_writer::SelectedUse::new(
+            endpoint,
+            relationship,
+            coordinator,
+        )?);
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn reconcile_shared_handoff(
+        &mut self,
+        session: &Session,
+        source: &crate::native_session::shared_writer::Endpoint,
+        destination: &crate::native_session::shared_writer::Endpoint,
+        relationship: &crate::native_session::shared_writer::Relationship,
+        pair: &cec_core::pndr_publication::Pair,
+        socket: &Path,
+        operation: Id,
+        deadline: Instant,
+    ) -> Result<()> {
+        self.check_shared_endpoint(session, source)?;
+        if self.runtime.is_some() {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        let keyring = match self.shared_writer.as_ref() {
+            Some(shared) => shared
+                .current_owner_keyring()
+                .ok_or(WalletError::RecoveryGuarded)?,
+            None => &self.selected(session)?.report().keyring,
+        };
+        crate::native_session::shared_writer::Operation::reopen(
+            destination,
+            relationship,
+            pair,
+            operation,
+        )?
+        .reconcile_source(
+            source,
+            destination,
+            relationship,
+            pair,
+            socket,
+            keyring,
+            deadline,
+        )
+    }
+
+    pub(crate) fn take_shared_handoff(
+        &mut self,
+        session: &Session,
+        endpoint: &crate::native_session::shared_writer::Endpoint,
+        relationship: &crate::native_session::shared_writer::Relationship,
+    ) -> Result<(OwnerRuntimeHandle, Arc<InteractiveAuthority>, Session)> {
+        self.check_shared_endpoint(session, endpoint)?;
+        relationship.enrolled(endpoint)?;
+        if self
+            .shared_writer
+            .as_ref()
+            .is_some_and(|shared| !shared.matches(endpoint))
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        let runtime = self.runtime.take().ok_or(WalletError::RecoveryGuarded)?;
+        if let Some(shared) = self.shared_writer.as_mut() {
+            shared.stopped();
+        }
+        Ok((runtime, self.authority.clone(), session.clone()))
+    }
+
+    /// Technical readiness may reconcile a retained FENCE, but explicit recovered
+    /// Start policy is still required before constructing its financial actor.
+    pub(crate) fn shared_start_preview(
+        &mut self,
+        session: &Session,
+        genesis: Arc<cec_abci::genesis::ApplicationGenesis>,
+        pause_first: bool,
+        deadline: Instant,
+    ) -> Result<RecoveredStart> {
+        self.selected(session)?;
+        if self.runtime.is_some() {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        let ready = self
+            .shared_writer
+            .as_mut()
+            .ok_or(WalletError::RecoveryGuarded)?
+            .prepare_recovered(
+                deadline,
+                &self.authority,
+                session,
+                self.owner.as_ref().ok_or(WalletError::RecoveryGuarded)?,
+            )?;
+        let mut current = ready
+            .owner
+            .open_current(&ready.config, genesis.clone(), deadline)?;
+        let contact = ready.owner.contact_root();
+        let checkpoint =
+            recovered_checkpoint(&mut current.wallet.store, &mut current.view, contact, false)?;
+        let (paused, generation) = crate::pndr_owner_backend::read_owner_policy(
+            &mut current.wallet.store,
+            genesis.ledger().context().network,
+            genesis.ledger().genesis_hash(),
+            contact,
+        )?;
+        let mut h = Sha256::new();
+        h.update(b"CEC-W06-S09-RECOVERED-SHARED-START-v1\0");
+        h.update(ready.binding);
+        h.update(checkpoint);
+        h.update(generation.to_le_bytes());
+        h.update([u8::from(paused), u8::from(pause_first)]);
+        let binding: Id = h.finalize().into();
+        let approval = self
+            .authority
+            .preview_local(session, LocalAction::RecoveryStart, &binding)
+            .map_err(refused)?;
+        let action = self
+            .authority
+            .publish_session(session, || RecoveredStart {
+                session: session.clone(),
+                approval,
+                binding,
+                paused,
+                generation,
+                pause_first,
+                checkpoint,
+                observation_only: false,
+                shared_binding: Some(ready.binding),
+            })
+            .map_err(refused)?;
+        self.shared_ready = Some(ready);
+        Ok(action)
+    }
+
+    pub(crate) fn start_shared_recovered(
+        &mut self,
+        session: &Session,
+        action: RecoveredStart,
+        authorization: &WireAuthorization,
+        genesis: Arc<cec_abci::genesis::ApplicationGenesis>,
+        deadline: Instant,
+    ) -> Result<()> {
+        self.selected(session)?;
+        self.authority
+            .check_session(&action.session)
+            .map_err(refused)?;
+        if self.runtime.is_some() || action.observation_only {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        let mut ready = self
+            .shared_ready
+            .take()
+            .ok_or(WalletError::RecoveryGuarded)?;
+        if action.shared_binding != Some(ready.binding) {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        let mut current = ready
+            .owner
+            .open_current(&ready.config, genesis.clone(), deadline)?;
+        let network = genesis.ledger().context().network;
+        let hash = genesis.ledger().genesis_hash();
+        let contact = ready.owner.contact_root();
+        if crate::pndr_owner_backend::read_owner_policy(
+            &mut current.wallet.store,
+            network,
+            hash,
+            contact,
+        )? != (action.paused, action.generation)
+            || recovered_checkpoint(&mut current.wallet.store, &mut current.view, contact, false)?
+                != action.checkpoint
+        {
+            return Err(WalletError::JournalRollback);
+        }
+        self.authority
+            .consume_local(authorization, LocalAction::RecoveryStart, &action.binding)
+            .map_err(refused)?;
+        if action.pause_first {
+            crate::pndr_owner_backend::set_owner_paused(
+                &mut current.wallet.store,
+                network,
+                hash,
+                contact,
+                action.generation,
+                true,
+            )?;
+        }
+        let checkpoint =
+            recovered_checkpoint(&mut current.wallet.store, &mut current.view, contact, false)?;
+        drop(current);
+        ready.owner.admit_recovered_start(StartAdmission {
+            checkpoint,
+            observation_only: false,
+        })?;
+        let handle = OwnerRuntimeHandle::start_protected(
+            ready.config,
+            &ready.owner,
+            deadline,
+            self.authority.clone(),
+        );
+        ready.owner.revoke_recovered_start();
+        let handle = handle.map_err(refused)?;
+        if self.authority.check_session(session).is_err() {
+            let _ = handle.stop();
+            return Err(WalletError::RecoveryGuarded);
+        }
+        self.shared_writer
+            .as_mut()
+            .ok_or(WalletError::RecoveryGuarded)?
+            .retain_owner(ready.owner);
+        self.runtime = Some(handle);
+        Ok(())
+    }
+
+    pub(crate) fn stop_shared_writer(
+        &mut self,
+        session: &Session,
+    ) -> Result<Option<OwnerRuntimeReport>> {
+        self.selected(session)?;
+        let result = self
+            .runtime
+            .take()
+            .map(|runtime| runtime.stop().map_err(refused))
+            .transpose();
+        self.shared_ready = None;
+        if let Some(shared) = self.shared_writer.as_mut() {
+            shared.stopped();
+        }
+        result
+    }
+
+    pub(crate) fn shared_writer_status(
+        &self,
+        session: &Session,
+    ) -> Result<crate::native_session::shared_writer::SharedWriterStatus> {
+        self.authority
+            .publish_session_cached(session, || {
+                self.shared_writer.as_ref().map_or(
+                    crate::native_session::shared_writer::SharedWriterStatus::Inactive,
+                    |shared| shared.status(),
+                )
+            })
+            .map_err(refused)
+    }
+
     pub(crate) fn publish_start_policy(
         &self,
         session: &Session,
@@ -479,6 +840,7 @@ impl NativeRecoveredWallet {
         current: Credential<'_>,
         mut owner: RecoveredOwner,
     ) -> Result<(Self, Session)> {
+        let shared_password_authenticated = matches!(&current, Credential::Password { .. });
         master.authenticate(current)?;
         master.check_owner_custody(owner.records(), owner.binding())?;
         owner.revoke_recovered_start();
@@ -499,7 +861,10 @@ impl NativeRecoveredWallet {
                 owner: Some(owner),
                 authority,
                 runtime: None,
+                shared_writer: None,
+                shared_ready: None,
                 protected,
+                shared_password_authenticated,
                 last_operation_acquisition: std::sync::Mutex::new(None),
             },
             session,
@@ -609,6 +974,7 @@ impl NativeRecoveredWallet {
                 pause_first,
                 checkpoint,
                 observation_only,
+                shared_binding: None,
             })
             .map_err(refused)
     }
@@ -662,7 +1028,8 @@ impl NativeRecoveredWallet {
         genesis: Arc<cec_abci::genesis::ApplicationGenesis>,
         deadline: Instant,
     ) -> Result<()> {
-        if self.runtime.is_some() {
+        if self.runtime.is_some() || action.shared_binding.is_some() || self.shared_writer.is_some()
+        {
             return Err(WalletError::RecoveryGuarded);
         }
         self.authority
@@ -822,7 +1189,10 @@ impl NativeRecoveredWallet {
         RuntimeClient::open_protected_managed(
             socket,
             state,
-            selected.records().clone(),
+            match self.shared_writer.as_ref() {
+                Some(shared) => shared.records()?.clone(),
+                None => selected.records().clone(),
+            },
             self.authority.clone(),
             session.clone(),
         )
@@ -982,6 +1352,8 @@ impl NativeRecoveredWallet {
             .take()
             .map(|r| r.stop().map_err(refused))
             .transpose();
+        self.shared_ready = None;
+        self.shared_writer = None;
         self.owner = None;
         result
     }

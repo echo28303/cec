@@ -44,10 +44,10 @@ pub mod native_passkey;
 pub mod native_restore_staging;
 #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
 pub mod native_session;
-#[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
-pub(crate) mod native_session_recovered_master;
 #[cfg(feature = "pndr-send-candidate")]
 pub mod native_session_operation_review;
+#[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
+pub(crate) mod native_session_recovered_master;
 #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
 pub mod paired_exchange;
 #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
@@ -213,14 +213,34 @@ mod wallet_w06_w10_s05b_native;
     feature = "pndr-local-network-candidate",
     target_os = "linux"
 ))]
-mod wallet_w06_w10_s06_native;
-#[cfg(all(test, feature = "wallet-accounts-candidate", feature = "pndr-local-network-candidate", target_os = "linux"))]
 mod wallet_w06_w10_s06_checkpoint;
-#[cfg(all(test, feature = "wallet-accounts-candidate", feature = "pndr-local-network-candidate", target_os = "linux"))]
+#[cfg(all(
+    test,
+    feature = "wallet-accounts-candidate",
+    feature = "pndr-local-network-candidate",
+    target_os = "linux"
+))]
 mod wallet_w06_w10_s06_checkpoint_tests;
-#[cfg(all(test, feature = "wallet-accounts-candidate", feature = "pndr-local-network-candidate", target_os = "linux"))]
+#[cfg(all(
+    test,
+    feature = "wallet-accounts-candidate",
+    feature = "pndr-local-network-candidate",
+    target_os = "linux"
+))]
 mod wallet_w06_w10_s06_fee;
-#[cfg(all(test,feature="wallet-accounts-candidate",feature="pndr-local-network-candidate",target_os="linux"))]
+#[cfg(all(
+    test,
+    feature = "wallet-accounts-candidate",
+    feature = "pndr-local-network-candidate",
+    target_os = "linux"
+))]
+mod wallet_w06_w10_s06_native;
+#[cfg(all(
+    test,
+    feature = "wallet-accounts-candidate",
+    feature = "pndr-local-network-candidate",
+    target_os = "linux"
+))]
 mod wallet_w06_w10_s06_r2_preflight;
 
 pub mod current_wallet;
@@ -435,3 +455,19 @@ mod tests;
     target_os = "linux"
 ))]
 mod wallet_w06_w10_s07r1_fixture;
+
+#[cfg(all(
+    test,
+    feature = "wallet-accounts-candidate",
+    feature = "pndr-local-network-candidate",
+    target_os = "linux"
+))]
+mod wallet_w06_w10_s09_fixture;
+#[cfg(all(
+    test,
+    feature = "wallet-accounts-candidate",
+    feature = "pndr-local-network-candidate",
+    feature = "local-fault-tests",
+    target_os = "linux"
+))]
+mod wallet_w06_w10_s09_preflight;

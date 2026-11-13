@@ -477,7 +477,15 @@ fn bootstrap_binding_matches(
     binding.command_kind == 3 && binding.parent == [0; 32] && binding.head == head
 }
 
+fn is_shared_destination(path: &Path) -> bool {
+    cec_core::pndr_wallet_s08_binding::is_destination(path)
+        || cec_core::pndr_wallet_w06_s09_binding::is_shared_destination(path)
+}
+
 fn is_recovered_master(restored: &Path) -> bool {
+    if cec_core::pndr_wallet_w06_s09_binding::for_destination(restored).is_some() {
+        return true;
+    }
     restored == Path::new(cec_core::pndr_wallet_s09_binding::RESTORED_OWNER_ROOT)
         || restored == Path::new(cec_core::pndr_wallet_s10_binding::RESTORED_OWNER_ROOT)
         || restored == Path::new(cec_core::pndr_wallet_s05b_binding::RESTORED_OWNER_ROOT)
@@ -488,7 +496,7 @@ fn is_recovered_master(restored: &Path) -> bool {
 fn restored_service_inputs(restored: &Path) -> PathBuf {
     if is_recovered_master(restored)
         || restored == Path::new(cec_core::pndr_wallet_s01b_binding::RESTORED_OWNER_ROOT)
-        || cec_core::pndr_wallet_s08_binding::is_destination(restored)
+        || is_shared_destination(restored)
     {
         restored.join("owner")
     } else {
@@ -506,7 +514,7 @@ fn protected_restore_fence_path(
     owner: &Path,
 ) -> Option<PathBuf> {
     let restored = recovery_same_pair_restore_layout(original, endpoint, writer, owner)?;
-    (is_recovered_master(&restored) || cec_core::pndr_wallet_s08_binding::is_destination(&restored))
+    (is_recovered_master(&restored) || is_shared_destination(&restored))
         .then(|| restored.join("same-pair-fence"))
 }
 
@@ -540,7 +548,10 @@ fn recovered_public_fence_uses_validated_root_for_nested_inputs_and_runtime() {
 }
 
 fn original_discovery_endpoint(restored: &Path) -> Result<Option<PathBuf>> {
-    if cec_core::pndr_wallet_s08_binding::is_destination(restored) {
+    if let Some(root) = cec_core::pndr_wallet_w06_s09_binding::shared_run_root(restored) {
+        return Ok(Some(root.join("p")));
+    }
+    if is_shared_destination(restored) {
         return Ok(Some(
             Path::new(cec_core::pndr_wallet_s08_binding::RUN_ROOT).join("p"),
         ));
@@ -2026,6 +2037,9 @@ impl PndrOwnerServices {
                                     | cec_core::pndr_wallet_w06_s06_r2_binding::R4_REPLACEMENT_SCHEMA
                                     | cec_core::pndr_wallet_w06_s06_r2_binding::R5_FINAL_SCHEMA
                                     | cec_core::pndr_wallet_w06_s06_r2_binding::R4_FINAL_SCHEMA
+                                    | cec_core::pndr_wallet_w06_s09_binding::PRIMARY_SCHEMA
+                                    | cec_core::pndr_wallet_w06_s09_binding::REPLACEMENT_SCHEMA
+                                    | cec_core::pndr_wallet_w06_s09_binding::FINAL_SCHEMA
                             )
                         )
                     })
@@ -2055,7 +2069,7 @@ impl PndrOwnerServices {
                     is_recovered_master(&path)
                         || path
                             == Path::new(cec_core::pndr_wallet_s01b_binding::RESTORED_OWNER_ROOT)
-                        || cec_core::pndr_wallet_s08_binding::is_destination(&path)
+                        || is_shared_destination(&path)
                 });
                 if owner.endpoint_root != self.config.endpoint_root || (!source && !restored) {
                     return Err(WalletError::RecoveryGuarded);
@@ -2751,19 +2765,18 @@ impl PndrOwnerServices {
                 &restored_service_inputs(&restored).join("history-trust"),
                 crate::pndr_owner_restore::MAX_HISTORY_SOURCE_BYTES,
             )?;
-            let (helper_path, helper_sha256) =
-                if cec_core::pndr_wallet_s08_binding::is_destination(&restored) {
-                    let saved = crate::pndr_owner_restore::decode_protected_wallet_history(
-                        &raw_history,
-                        &original.0,
-                    )?;
-                    (saved.history_helper_path, saved.history_helper_sha256_hex)
-                } else {
-                    let saved =
-                        crate::pndr_owner_restore::RecoveryProfile::from_destination(&restored)?
-                            .history(&raw_history, &original.0)?;
-                    (saved.history_helper_path, saved.history_helper_sha256_hex)
-                };
+            let (helper_path, helper_sha256) = if is_shared_destination(&restored) {
+                let saved = crate::pndr_owner_restore::decode_protected_wallet_history(
+                    &raw_history,
+                    &original.0,
+                )?;
+                (saved.history_helper_path, saved.history_helper_sha256_hex)
+            } else {
+                let saved =
+                    crate::pndr_owner_restore::RecoveryProfile::from_destination(&restored)?
+                        .history(&raw_history, &original.0)?;
+                (saved.history_helper_path, saved.history_helper_sha256_hex)
+            };
             if self.config.history_helper.path != helper_path
                 || hex::encode(self.config.history_helper.sha256) != helper_sha256
             {
@@ -2805,6 +2818,7 @@ impl PndrOwnerServices {
             || cec_core::pndr_wallet_s07r1_binding::is_fixture_root(Path::new(run_root))
             || cec_core::pndr_wallet_w06_s06_binding::is_fixture_root(Path::new(run_root))
             || cec_core::pndr_wallet_w06_s06_r2_binding::is_fixture_root(Path::new(run_root))
+            || cec_core::pndr_wallet_w06_s09_binding::is_fixture_root(Path::new(run_root))
             || cec_core::pndr_wallet_s01b_binding::is_fixture_root(Path::new(run_root))
         {
             Path::new(run_root).join("provider-setup-plan-p")
@@ -4816,12 +4830,12 @@ impl PndrOwnerServices {
         )
         .map_err(|_| WalletError::RecoveryGuarded)?;
         let statement = committed.statement();
-        retained_publication_binding(
-            statement,
-            authority.generation(),
-            authority.session(),
-            authority.successor_anchor(),
-        )?;
+        // A same-pair device FENCE can be the current writer certificate even
+        // without a migration anchor. Handoff needs that exact current owner,
+        // not the original command binding projected for financial release.
+        // escape_context verifies the full certificate, effective writer epoch,
+        // exact native head and fresh agreement from both selected providers;
+        // comparing identities also binds it to the certificate retained here.
         if authority
             .escape_context(selected)
             .map_err(|_| WalletError::RecoveryGuarded)?
@@ -5457,7 +5471,11 @@ impl PndrOwnerServices {
             .local_pndr_authorization()
             .ok_or(WalletError::Network)?;
         let manifest = permit.manifest();
-        if manifest["schema_version"] != cec_core::pndr_wallet_s08_binding::AUTHORIZATION_SCHEMA
+        if manifest["schema_version"]
+            .as_str()
+            .and_then(cec_core::pndr_wallet_w06_s09_binding::for_authorization)
+            .is_none()
+            && manifest["schema_version"] != cec_core::pndr_wallet_s08_binding::AUTHORIZATION_SCHEMA
             && manifest["schema_version"]
                 != cec_core::pndr_wallet_w06_s06_binding::AUTHORIZATION_SCHEMA
             && manifest["schema_version"]
@@ -5666,7 +5684,7 @@ impl PndrOwnerServices {
                                 == Path::new(
                                     cec_core::pndr_wallet_s01b_binding::RESTORED_OWNER_ROOT,
                                 )
-                            || cec_core::pndr_wallet_s08_binding::is_destination(&restored)
+                            || is_shared_destination(&restored)
                         {
                             // Read the selected encrypted original history input;
                             // no legacy original-inputs directory is mounted.
@@ -5678,20 +5696,19 @@ impl PndrOwnerServices {
                                 crate::pndr_owner_restore::MAX_HISTORY_SOURCE_BYTES,
                             )?;
                             let original = self.original()?;
-                            let history =
-                                if cec_core::pndr_wallet_s08_binding::is_destination(&restored) {
-                                    crate::pndr_owner_restore::decode_protected_wallet_history(
-                                        &raw_history,
-                                        &original.0,
-                                    )?
-                                    .history
-                                } else {
-                                    crate::pndr_owner_restore::RecoveryProfile::from_destination(
-                                        &restored,
-                                    )?
-                                    .history(&raw_history, &original.0)?
-                                    .history
-                                };
+                            let history = if is_shared_destination(&restored) {
+                                crate::pndr_owner_restore::decode_protected_wallet_history(
+                                    &raw_history,
+                                    &original.0,
+                                )?
+                                .history
+                            } else {
+                                crate::pndr_owner_restore::RecoveryProfile::from_destination(
+                                    &restored,
+                                )?
+                                .history(&raw_history, &original.0)?
+                                .history
+                            };
                             let config = crate::runtime_history::HistoryConfig {
                                 address: history.source.address,
                                 private_network: None,
@@ -7805,6 +7822,13 @@ pub(crate) fn recovery_same_pair_restore_layout(
     writer: &Path,
     owner_root: &Path,
 ) -> Option<PathBuf> {
+    if cec_core::pndr_wallet_w06_s09_binding::shared_run_root(owner_root)
+        .is_some_and(|root| endpoint == root.join("p"))
+        && original == owner_root.join("owner/original")
+        && writer == owner_root.join("writer-context")
+    {
+        return Some(owner_root.to_path_buf());
+    }
     if cec_core::pndr_wallet_s08_binding::is_destination(owner_root)
         && original == owner_root.join("owner/original")
         && writer == owner_root.join("writer-context")
@@ -7813,6 +7837,9 @@ pub(crate) fn recovery_same_pair_restore_layout(
         return Some(owner_root.to_path_buf());
     }
     for profile in [
+        crate::pndr_owner_restore::RecoveryProfile::WalletW06W10S09Primary,
+        crate::pndr_owner_restore::RecoveryProfile::WalletW06W10S09Replacement,
+        crate::pndr_owner_restore::RecoveryProfile::WalletW06W10S09Final,
         crate::pndr_owner_restore::RecoveryProfile::WalletW06W10S06,
         crate::pndr_owner_restore::RecoveryProfile::WalletW06W10S06R2Primary,
         crate::pndr_owner_restore::RecoveryProfile::WalletW06W10S06R2Replacement,

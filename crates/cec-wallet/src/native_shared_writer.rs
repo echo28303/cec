@@ -22,6 +22,19 @@ use std::{
 };
 
 pub(crate) const INCOMPLETE: &str = "shared-account-handoff-incomplete";
+
+/// Safe observation of the most recent native coordination attempt. This is a
+/// hint at its observed cut, never a writable-owner capability.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SharedWriterStatus {
+    Inactive,
+    Current,
+    Busy,
+    AuthorityUnavailable,
+    OriginalPending,
+    Locked,
+    Refused,
+}
 const RELATION_BYTES: usize = 4096;
 const INTENT_BYTES: usize = 8 * 1024 * 1024;
 
@@ -34,11 +47,10 @@ fn require(ok: bool) -> Result<()> {
 }
 
 fn start_stage<T>(name: &'static str, outcome: Result<T>) -> Result<T> {
+    // Closed stage/error labels contain no private request, record, or factor.
+    // Keep refusal diagnostics available to an ordinary native caller too.
     outcome.inspect_err(|error| {
-        #[cfg(test)]
-        eprintln!("S08_SHARED_START stage={name} class={error}");
-        #[cfg(not(test))]
-        let _ = (name, error);
+        eprintln!("PNDR_SHARED_WRITER_REFUSED stage={name} class={error}");
     })
 }
 
@@ -52,6 +64,22 @@ fn digest(domain: &[u8], fields: &[&[u8]]) -> Id {
     h.finalize().into()
 }
 
+fn enrolled_dispatch_key(manifest: &serde_json::Value, endpoint_root: &Path) -> Result<Id> {
+    let schema = manifest["schema_version"]
+        .as_str()
+        .ok_or(WalletError::RecoveryGuarded)?;
+    if schema == cec_core::pndr_wallet_s08_binding::AUTHORIZATION_SCHEMA {
+        require(endpoint_root == Path::new(cec_core::pndr_wallet_s08_binding::RUN_ROOT).join("p"))?;
+        return cec_core::pndr_wallet_s08_binding::dispatch_key(&manifest["pndr_binding"])
+            .map_err(refused);
+    }
+    let route = cec_core::pndr_wallet_w06_s09_binding::for_authorization(schema)
+        .ok_or(WalletError::RecoveryGuarded)?;
+    require(endpoint_root == Path::new(route.root).join("p"))?;
+    cec_core::pndr_wallet_w06_s09_binding::verify_manifest(manifest).map_err(refused)?;
+    cec_core::pndr_wallet_w06_s09_binding::dispatch_key(&manifest["pndr_binding"]).map_err(refused)
+}
+
 #[derive(Clone)]
 pub(crate) struct Endpoint {
     custody: Id,
@@ -60,6 +88,7 @@ pub(crate) struct Endpoint {
     original: Id,
     association: Id,
     derived: bool,
+    recovered: bool,
     root: PathBuf,
     records: SelectedRecordKey,
 }
@@ -87,6 +116,7 @@ impl Endpoint {
             original: Sha256::digest(capture.restore_trust().original).into(),
             association: original.association,
             derived: true,
+            recovered: false,
             root: selected.directory().to_owned(),
             records: selected.records().clone(),
         })
@@ -100,9 +130,36 @@ impl Endpoint {
             original: Sha256::digest(binding.original).into(),
             association: binding.association,
             derived: false,
+            recovered: false,
             root: binding.directory,
             records: binding.records,
         }
+    }
+
+    /// Only a genuinely checked recovered owner can issue this original-side
+    /// endpoint. Its logical ancestry is unchanged; its local custody is new.
+    pub(crate) fn recovered(
+        binding: crate::protected_recovered_owner::SharedRecoveredBinding,
+    ) -> Self {
+        Self {
+            custody: binding.commitment,
+            identity: binding.identity,
+            material: binding.material,
+            original: Sha256::digest(binding.original).into(),
+            association: binding.association,
+            derived: true,
+            recovered: true,
+            root: binding.directory,
+            records: binding.records,
+        }
+    }
+
+    pub(crate) fn matches(&self, custody: Id, records: &SelectedRecordKey, root: &Path) -> bool {
+        self.recovered
+            && self.derived
+            && self.custody == custody
+            && self.records.vault_id() == records.vault_id()
+            && self.root == root
     }
 
     fn directory(&self) -> Result<PathBuf> {
@@ -150,7 +207,7 @@ impl Endpoint {
             .transpose()
     }
 
-    fn latest_incoming(&self) -> Result<Option<(u64, Id)>> {
+    pub(crate) fn latest_incoming(&self) -> Result<Option<(u64, Id)>> {
         let path = self.directory()?.join("incoming-latest");
         records::read_selected_protected(&path, 40, &self.records)
             .map_err(refused)?
@@ -260,11 +317,11 @@ impl Relationship {
         Ok(relationship)
     }
 
-    fn bytes(&self) -> Result<Vec<u8>> {
+    pub(crate) fn bytes(&self) -> Result<Vec<u8>> {
         serde_json::to_vec(self).map_err(refused)
     }
 
-    fn id(&self) -> Id {
+    pub(crate) fn id(&self) -> Id {
         digest(
             b"CEC-S08-SHARED-WRITER-RELATIONSHIP-v1",
             &[
@@ -279,7 +336,7 @@ impl Relationship {
         )
     }
 
-    fn check_endpoint(&self, endpoint: &Endpoint) -> Result<()> {
+    pub(crate) fn check_endpoint(&self, endpoint: &Endpoint) -> Result<()> {
         require(
             self.identity == endpoint.identity
                 && self.material == endpoint.material
@@ -294,11 +351,20 @@ impl Relationship {
         )
     }
 
-    fn enrolled(&self, endpoint: &Endpoint) -> Result<()> {
+    pub(crate) fn enrolled(&self, endpoint: &Endpoint) -> Result<()> {
         self.check_endpoint(endpoint)?;
         require(
             endpoint.read(&endpoint.directory()?.join("relationship"), RELATION_BYTES)?
                 == self.bytes()?,
+        )
+    }
+
+    pub(crate) fn retain_enrollment(&self, endpoint: &Endpoint) -> Result<()> {
+        self.check_endpoint(endpoint)?;
+        endpoint.retain(
+            &endpoint.directory()?.join("relationship"),
+            &self.bytes()?,
+            RELATION_BYTES,
         )
     }
 }
@@ -310,6 +376,7 @@ impl NativeWallet {
         endpoint: &Endpoint,
     ) -> Result<()> {
         self.authority.check_session(session).map_err(refused)?;
+        require(!endpoint.recovered)?;
         require(self.vault_id == endpoint.records.vault_id())?;
         if endpoint.derived {
             require(self.selected(session)?.interaction_scope() == endpoint.custody)?;
@@ -353,11 +420,7 @@ impl NativeWallet {
                 &relationship.id(),
             )
             .map_err(refused)?;
-        endpoint.retain(
-            &endpoint.directory()?.join("relationship"),
-            &relationship.bytes()?,
-            RELATION_BYTES,
-        )
+        relationship.retain_enrollment(endpoint)
     }
 
     pub(crate) fn use_shared_writer(
@@ -370,12 +433,7 @@ impl NativeWallet {
         self.check_shared_endpoint(session, &endpoint)?;
         relationship.enrolled(&endpoint)?;
         require(self.shared_writer.is_none() && self.runtime.is_none())?;
-        self.shared_writer = Some(SelectedUse {
-            endpoint,
-            relationship,
-            coordinator,
-            owner: None,
-        });
+        self.shared_writer = Some(SelectedUse::new(endpoint, relationship, coordinator)?);
         Ok(())
     }
 
@@ -405,13 +463,22 @@ impl NativeWallet {
         Ok(())
     }
 
-    pub(crate) fn quiesce_shared_writer<T: Send + 'static>(
+    pub(crate) fn shared_writer_status(&self, session: &Session) -> SharedWriterStatus {
+        self.authority
+            .publish_session_cached(session, || {
+                self.shared_writer
+                    .as_ref()
+                    .map_or(SharedWriterStatus::Inactive, SelectedUse::status)
+            })
+            .unwrap_or(SharedWriterStatus::Locked)
+    }
+
+    fn take_shared_handoff(
         &mut self,
         session: &Session,
         endpoint: &Endpoint,
         relationship: &Relationship,
-        handoff: impl FnOnce(Source) -> Result<T> + Send + 'static,
-    ) -> Result<T> {
+    ) -> Result<(OwnerRuntimeHandle, Arc<InteractiveAuthority>, Session)> {
         self.check_shared_endpoint(session, endpoint)?;
         relationship.enrolled(endpoint)?;
         if let Some(shared) = &self.shared_writer {
@@ -419,10 +486,11 @@ impl NativeWallet {
         } else {
             require(endpoint.derived)?;
         }
-        self.runtime
-            .take()
-            .ok_or(WalletError::RecoveryGuarded)?
-            .stop_for_writer_handoff(handoff)
+        let runtime = self.runtime.take().ok_or(WalletError::RecoveryGuarded)?;
+        if let Some(shared) = &mut self.shared_writer {
+            shared.stopped();
+        }
+        Ok((runtime, self.authority.clone(), session.clone()))
     }
 }
 
@@ -430,11 +498,15 @@ pub(crate) struct UseAdmission {
     authority: Arc<InteractiveAuthority>,
     session: Session,
     destination: Id,
+    source: Option<(Arc<InteractiveAuthority>, Session)>,
 }
 
 impl UseAdmission {
     fn check(&self, destination: &Endpoint) -> Result<()> {
         require(self.destination == destination.custody)?;
+        if let Some((authority, session)) = &self.source {
+            authority.check_session(session).map_err(refused)?;
+        }
         self.authority.check_session(&self.session).map_err(refused)
     }
 }
@@ -443,9 +515,14 @@ impl UseAdmission {
 /// endpoint and signing key are retained native capabilities. The host
 /// supplies local custody opening and runtime pins only.
 pub(crate) struct LocalHolder {
-    wallet: Arc<Mutex<(NativeWallet, Session)>>,
+    wallet: HeldWallet,
     endpoint: Endpoint,
     dispatch: SigningKey,
+}
+
+enum HeldWallet {
+    Ordinary(std::sync::Weak<Mutex<(NativeWallet, Session)>>),
+    Recovered(std::sync::Weak<Mutex<crate::native_catalog::RecoveredMasterWallet>>),
 }
 
 impl LocalHolder {
@@ -455,23 +532,68 @@ impl LocalHolder {
         dispatch: SigningKey,
     ) -> Self {
         Self {
-            wallet,
+            wallet: HeldWallet::Ordinary(Arc::downgrade(&wallet)),
             endpoint,
             dispatch,
+        }
+    }
+
+    pub(crate) fn recovered(
+        wallet: Arc<Mutex<crate::native_catalog::RecoveredMasterWallet>>,
+        endpoint: Endpoint,
+        dispatch: SigningKey,
+    ) -> Self {
+        Self {
+            wallet: HeldWallet::Recovered(Arc::downgrade(&wallet)),
+            endpoint,
+            dispatch,
+        }
+    }
+
+    /// Extract only the existing actor. Neither host mutex is retained while
+    /// its writer-locked census, shutdown or reciprocal callback runs.
+    fn take_runtime(
+        &self,
+        relationship: &Relationship,
+    ) -> Result<(OwnerRuntimeHandle, Arc<InteractiveAuthority>, Session)> {
+        match &self.wallet {
+            HeldWallet::Ordinary(wallet) => {
+                let wallet = wallet.upgrade().ok_or(WalletError::RecoveryGuarded)?;
+                let mut held = wallet.try_lock().map_err(|error| match error {
+                    std::sync::TryLockError::WouldBlock => WalletError::Busy,
+                    std::sync::TryLockError::Poisoned(_) => WalletError::RecoveryGuarded,
+                })?;
+                let (wallet, session) = &mut *held;
+                wallet.take_shared_handoff(session, &self.endpoint, relationship)
+            }
+            HeldWallet::Recovered(wallet) => {
+                let wallet = wallet.upgrade().ok_or(WalletError::RecoveryGuarded)?;
+                let mut held = wallet.try_lock().map_err(|error| match error {
+                    std::sync::TryLockError::WouldBlock => WalletError::Busy,
+                    std::sync::TryLockError::Poisoned(_) => WalletError::RecoveryGuarded,
+                })?;
+                held.take_shared_handoff(&self.endpoint, relationship)
+            }
         }
     }
 }
 
 type PrepareRestore =
     dyn FnMut(Id, u64) -> Result<(PendingSharedOwner, OwnerRestoreRequest)> + Send;
+type PrepareRecovered = dyn FnMut(Id, u64) -> Result<OwnerRestoreRequest> + Send;
+enum Preparation {
+    Original(Box<PrepareRestore>),
+    Recovered(Box<PrepareRecovered>),
+}
 type ConfigureRuntime = dyn FnMut(&SharedOwner) -> Result<OwnerRuntimeConfig> + Send;
 
 pub(crate) struct Coordinator {
     pair: Pair,
     socket: PathBuf,
     holder: Option<LocalHolder>,
-    prepare: Box<PrepareRestore>,
+    prepare: Preparation,
     configure: Box<ConfigureRuntime>,
+    status: SharedWriterStatus,
     #[cfg(test)]
     lose_reply: bool,
 }
@@ -490,10 +612,48 @@ impl Coordinator {
             pair,
             socket,
             holder,
-            prepare: Box::new(prepare),
+            prepare: Preparation::Original(Box::new(prepare)),
             configure: Box::new(configure),
+            status: SharedWriterStatus::Inactive,
             #[cfg(test)]
             lose_reply: false,
+        }
+    }
+
+    pub(crate) fn recovered(
+        pair: Pair,
+        socket: PathBuf,
+        holder: Option<LocalHolder>,
+        request: impl FnMut(Id, u64) -> Result<OwnerRestoreRequest> + Send + 'static,
+        configure: impl FnMut(&SharedOwner) -> Result<OwnerRuntimeConfig> + Send + 'static,
+    ) -> Self {
+        Self {
+            pair,
+            socket,
+            holder,
+            prepare: Preparation::Recovered(Box::new(request)),
+            configure: Box::new(configure),
+            status: SharedWriterStatus::Inactive,
+            #[cfg(test)]
+            lose_reply: false,
+        }
+    }
+
+    fn prepare_restore(
+        &mut self,
+        operation: Id,
+        generation: u64,
+        owner: Option<&crate::protected_recovered_owner::RecoveredOwner>,
+    ) -> Result<(PendingSharedOwner, OwnerRestoreRequest)> {
+        match (&mut self.prepare, owner) {
+            (Preparation::Original(prepare), None) => prepare(operation, generation),
+            (Preparation::Recovered(request), Some(owner)) => {
+                let mut request = request(operation, generation)?;
+                let pending = owner.prepare_shared_return(&request, operation, generation)?;
+                request.destination = pending.directory().to_owned();
+                Ok((pending, request))
+            }
+            _ => Err(WalletError::RecoveryGuarded),
         }
     }
 
@@ -528,12 +688,16 @@ impl Coordinator {
         &mut self,
         destination: &Endpoint,
         relationship: &Relationship,
-        admission: UseAdmission,
+        mut admission: UseAdmission,
         deadline: Instant,
+        recovered: Option<&crate::protected_recovered_owner::RecoveredOwner>,
     ) -> Result<Ready> {
         // This signed observation selects a route. Only the held actor and the
         // restored runtime's fresh dual-provider checks confer writability.
         let current = start_stage("CURRENT_EPOCH", self.current_epoch(deadline));
+        if current.is_err() {
+            self.status = SharedWriterStatus::AuthorityUnavailable;
+        }
         let selected = match current {
             Ok((generation, _)) => generation
                 .checked_sub(1)
@@ -545,6 +709,7 @@ impl Coordinator {
                 .map(|(_, operation)| operation),
         };
         if let Some(original) = selected {
+            self.status = SharedWriterStatus::OriginalPending;
             let operation = start_stage(
                 "RETAINED_OPERATION",
                 Operation::reopen(destination, relationship, &self.pair, original),
@@ -566,7 +731,7 @@ impl Coordinator {
             // retained original. It has no source dispatch path.
             let (pending, restore) = start_stage(
                 "RETAINED_PREPARE",
-                (self.prepare)(original, request.generation),
+                self.prepare_restore(original, request.generation, recovered),
             )?;
             return operation.restore(
                 destination,
@@ -580,11 +745,28 @@ impl Coordinator {
             );
         }
         let (generation, _) = current?;
+        admission.check(destination)?;
+        // Contention is resolved before selecting or wrapping any new local
+        // operation. The peer mutex is released as soon as its actual actor is
+        // extracted; no reciprocal callback runs under either host lock.
         let holder = self.holder.as_ref().ok_or(WalletError::RecoveryGuarded)?;
+        let (runtime, authority, session) =
+            holder.take_runtime(relationship).inspect_err(|error| {
+                self.status = if matches!(error, WalletError::Busy) {
+                    SharedWriterStatus::Busy
+                } else {
+                    SharedWriterStatus::Refused
+                };
+            })?;
+        let source_for_actor = holder.endpoint.clone();
+        let signer = holder.dispatch.clone();
         let original = destination
             .retained_incoming(generation)?
             .map_or_else(random, Ok)?;
-        let (pending, restore) = (self.prepare)(original, generation)?;
+        let (pending, restore) = start_stage(
+            "NEW_PREPARE",
+            self.prepare_restore(original, generation, recovered),
+        )?;
         require(
             pending.binding() == destination.custody
                 && pending.operation() == original
@@ -592,17 +774,15 @@ impl Coordinator {
                 && pending.directory() == restore.destination.as_path(),
         )?;
         admission.check(destination)?;
-        let source = holder.endpoint.clone();
-        let source_for_actor = source.clone();
         let target = destination.clone();
         let relation = relationship.clone();
-        let signer = holder.dispatch.clone();
         #[cfg(test)]
         let lose_reply = std::mem::take(&mut self.lose_reply);
-        let operation = {
-            let mut holder = holder.wallet.try_lock().map_err(refused)?;
-            let (wallet, session) = &mut *holder;
-            wallet.quiesce_shared_writer(session, &source, relationship, move |quiesced| {
+        admission.source = Some((authority, session));
+        self.status = SharedWriterStatus::OriginalPending;
+        let operation = start_stage(
+            "SOURCE_HANDOFF",
+            runtime.stop_for_writer_handoff(move |quiesced| {
                 #[cfg(test)]
                 if lose_reply {
                     return quiesced.transfer_losing_reply(
@@ -624,17 +804,28 @@ impl Coordinator {
                     &admission,
                     deadline,
                 )
-            })?
-        };
-        operation.restore(
-            destination,
-            relationship,
-            &self.pair,
-            &self.socket,
-            pending,
-            restore,
-            |owner| (self.configure)(owner),
-            deadline,
+            }),
+        )
+        .inspect_err(|_| {
+            // A refused quiescence/admission is not an original operation.
+            // This private observation controls only the cached host hint.
+            self.status = match destination.retained_incoming(generation) {
+                Ok(Some(_)) => SharedWriterStatus::OriginalPending,
+                _ => SharedWriterStatus::Refused,
+            };
+        })?;
+        start_stage(
+            "DESTINATION_RESTORE",
+            operation.restore(
+                destination,
+                relationship,
+                &self.pair,
+                &self.socket,
+                pending,
+                restore,
+                |owner| (self.configure)(owner),
+                deadline,
+            ),
         )
     }
 }
@@ -647,9 +838,9 @@ pub(crate) struct SelectedUse {
 }
 
 pub(crate) struct Ready {
-    owner: SharedOwner,
-    config: OwnerRuntimeConfig,
-    binding: Id,
+    pub(crate) owner: SharedOwner,
+    pub(crate) config: OwnerRuntimeConfig,
+    pub(crate) binding: Id,
 }
 
 #[cfg(test)]
@@ -676,23 +867,90 @@ impl NativeWallet {
 }
 
 impl SelectedUse {
-    pub(super) fn start(
+    pub(crate) fn new(
+        endpoint: Endpoint,
+        relationship: Relationship,
+        coordinator: Coordinator,
+    ) -> Result<Self> {
+        relationship.enrolled(&endpoint)?;
+        Ok(Self {
+            endpoint,
+            relationship,
+            coordinator,
+            owner: None,
+        })
+    }
+
+    pub(crate) fn status(&self) -> SharedWriterStatus {
+        self.coordinator.status
+    }
+
+    pub(crate) fn matches(&self, endpoint: &Endpoint) -> bool {
+        self.endpoint.custody == endpoint.custody && self.owner.is_some()
+    }
+
+    pub(crate) fn retain_owner(&mut self, owner: SharedOwner) {
+        self.owner = Some(owner);
+        self.coordinator.status = SharedWriterStatus::Current;
+    }
+
+    pub(crate) fn stopped(&mut self) {
+        self.coordinator.status = SharedWriterStatus::Inactive;
+    }
+
+    pub(crate) fn current_owner_keyring(&self) -> Option<&Path> {
+        self.owner
+            .as_ref()
+            .map(|owner| owner.report().keyring.as_path())
+    }
+
+    /// Establish the exact coordinator-selected custody; the owning native
+    /// wallet still performs its own runtime/start admission before publishing.
+    pub(crate) fn prepare(
         &mut self,
         deadline: Instant,
         authority: &Arc<InteractiveAuthority>,
         session: &Session,
-    ) -> Result<OwnerRuntimeHandle> {
+    ) -> Result<Ready> {
+        self.prepare_inner(deadline, authority, session, None)
+    }
+
+    pub(crate) fn prepare_recovered(
+        &mut self,
+        deadline: Instant,
+        authority: &Arc<InteractiveAuthority>,
+        session: &Session,
+        owner: &crate::protected_recovered_owner::RecoveredOwner,
+    ) -> Result<Ready> {
+        owner.check_shared_endpoint(&self.endpoint)?;
+        self.prepare_inner(deadline, authority, session, Some(owner))
+    }
+
+    fn prepare_inner(
+        &mut self,
+        deadline: Instant,
+        authority: &Arc<InteractiveAuthority>,
+        session: &Session,
+        recovered: Option<&crate::protected_recovered_owner::RecoveredOwner>,
+    ) -> Result<Ready> {
+        self.coordinator.status = SharedWriterStatus::Refused;
         start_stage("RELATIONSHIP", self.relationship.enrolled(&self.endpoint))?;
         start_stage("DEADLINE", require(Instant::now() < deadline))?;
         let admission = UseAdmission {
             authority: authority.clone(),
             session: session.clone(),
             destination: self.endpoint.custody,
+            source: None,
         };
         let ready = start_stage(
             "COORDINATOR_READY",
-            self.coordinator
-                .ready(&self.endpoint, &self.relationship, admission, deadline),
+            self.coordinator.ready(
+                &self.endpoint,
+                &self.relationship,
+                admission,
+                deadline,
+                recovered,
+            ),
         )?;
         start_stage(
             "READY_BINDING",
@@ -702,6 +960,16 @@ impl SelectedUse {
             "SESSION_AFTER_READY",
             authority.check_session(session).map_err(refused),
         )?;
+        Ok(ready)
+    }
+
+    pub(super) fn start(
+        &mut self,
+        deadline: Instant,
+        authority: &Arc<InteractiveAuthority>,
+        session: &Session,
+    ) -> Result<OwnerRuntimeHandle> {
+        let ready = self.prepare(deadline, authority, session)?;
         let handle = OwnerRuntimeHandle::start_protected(
             ready.config,
             &ready.owner,
@@ -713,11 +981,11 @@ impl SelectedUse {
             eprintln!("S08_SHARED_START stage=RUNTIME_START class={error}");
             refused(error)
         })?;
-        self.owner = Some(ready.owner);
+        self.retain_owner(ready.owner);
         Ok(handle)
     }
 
-    pub(super) fn records(&self) -> Result<&SelectedRecordKey> {
+    pub(crate) fn records(&self) -> Result<&SelectedRecordKey> {
         self.owner
             .as_ref()
             .map(SharedOwner::records)
@@ -764,13 +1032,10 @@ impl Source {
             .local_pndr_authorization()
             .ok_or(WalletError::RecoveryGuarded)?;
         let dispatch_key =
-            cec_core::pndr_wallet_s08_binding::dispatch_key(&permit.manifest()["pndr_binding"])
-                .map_err(refused)?;
+            enrolled_dispatch_key(permit.manifest(), &self.services.config.endpoint_root)?;
         let original: Id = Sha256::digest(self.pair.original).into();
         require(
-            permit.manifest()["schema_version"].as_str()
-                == Some(cec_core::pndr_wallet_s08_binding::AUTHORIZATION_SCHEMA)
-                && dispatch_key == relationship.coordinator
+            dispatch_key == relationship.coordinator
                 && endpoint.records.vault_id()
                     == self
                         .services
@@ -838,10 +1103,13 @@ impl Source {
         deadline: Instant,
         lose_reply: bool,
     ) -> Result<Operation> {
-        admission.check(destination)?;
-        self.check_relationship(relationship, source)?;
-        relationship.enrolled(source)?;
-        relationship.enrolled(destination)?;
+        start_stage("SOURCE_ADMISSION", admission.check(destination))?;
+        start_stage(
+            "SOURCE_RELATIONSHIP",
+            self.check_relationship(relationship, source),
+        )?;
+        start_stage("SOURCE_ENROLLED", relationship.enrolled(source))?;
+        start_stage("DESTINATION_ENROLLED", relationship.enrolled(destination))?;
         require(
             source.derived != destination.derived
                 && dispatch.verifying_key().to_bytes() == relationship.coordinator,

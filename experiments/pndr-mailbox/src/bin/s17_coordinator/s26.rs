@@ -208,7 +208,7 @@ pub(super) fn rebind(driver: &mut Driver, body: &[u8]) -> Result<Vec<u8>> {
         l::is_wallet_s01b_root(&root)
             || (l::is_wallet_s09_root(&root)
                 || l::is_wallet_s05b_root(&root)
-                || l::is_wallet_w06_s06_root(&root))
+                || (l::is_wallet_w06_s06_root(&root) || l::is_wallet_w06_s09_root(&root)))
             || l::is_wallet_s10_root(&root)
     }) {
         normalized = super::wallet_s01b::rebind_inputs(driver, body)?;

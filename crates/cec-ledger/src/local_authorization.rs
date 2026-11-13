@@ -513,7 +513,16 @@ impl LocalPndrAuthorization {
                 && descriptor::hex_id(&m["local_profile_hex"])?
                     == cec_core::pndr_s28_capacity::SwapsS04Local::identity()
         } else if descriptor.dpos_s06_local() {
-            let schema = if cec_core::pndr_wallet_s10_binding::verify(&m["pndr_binding"]).is_ok() {
+            let schema = if let Some(route) = m["schema_version"]
+                .as_str()
+                .and_then(cec_core::pndr_wallet_w06_s09_binding::for_authorization)
+            {
+                cec_core::pndr_wallet_w06_s09_binding::verify_manifest(&serde_json::Value::Object(
+                    m.clone(),
+                ))
+                .map_err(|_| LedgerError::Descriptor)?;
+                route.authorization
+            } else if cec_core::pndr_wallet_s10_binding::verify(&m["pndr_binding"]).is_ok() {
                 cec_core::pndr_wallet_s10_binding::AUTHORIZATION_SCHEMA
             } else if cec_core::pndr_wallet_w06_s06_r2_binding::verify(&m["pndr_binding"]).is_ok() {
                 cec_core::pndr_wallet_w06_s06_r2_binding::ROUTES

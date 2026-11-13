@@ -810,7 +810,7 @@ pub(super) fn i5_recovery_inputs(driver: &Driver) -> Result<Option<[PathBuf; 3]>
             || (l::is_wallet_s09_root(root)
                 || l::is_wallet_s05b_root(root)
                 || l::is_wallet_s07r1_root(root)
-                || l::is_wallet_w06_s06_root(root))
+                || (l::is_wallet_w06_s06_root(root) || l::is_wallet_w06_s09_root(root)))
             || l::is_wallet_s10_root(root)
     }) {
         super::wallet_s01b::admission(&root)?;
@@ -1228,9 +1228,15 @@ fn checked_stages(
                 })
             });
         let s08 = l::current_local_root(&driver.sender.work)
-            .is_some_and(|root| l::is_wallet_s08_root(&root));
+            .is_some_and(|root| l::is_wallet_s08_root(&root) || l::is_wallet_w06_s09_root(&root));
+        let s09 = l::current_local_root(&driver.sender.work)
+            .is_some_and(|root| l::is_wallet_w06_s09_root(&root));
         let s08_recovered = if successor && s08 {
-            Some(s19::checked_s08_recovered_entries(driver, prefix, domain)?)
+            Some(if s09 {
+                s19::checked_s09_recovered_entries(driver, prefix, domain)?
+            } else {
+                s19::checked_s08_recovered_entries(driver, prefix, domain)?
+            })
         } else {
             None
         };

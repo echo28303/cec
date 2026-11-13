@@ -136,6 +136,10 @@ impl ProtectedSetup {
                 identity
             }
         };
+        let destination = cec_core::pndr_wallet_w06_s09_binding::ROUTES
+            .into_iter()
+            .find(|route| self.directory == Path::new(route.root).join("b/vault"))
+            .map_or(profile::IMPORT_ROOT, |route| route.import_root);
         PendingSharedOwner::new(
             operation,
             binding.commitment,
@@ -146,7 +150,7 @@ impl ProtectedSetup {
             wrapping,
             &binding.epoch_key,
             inputs,
-            profile::IMPORT_ROOT,
+            destination,
             predecessor_generation,
         )
     }
@@ -210,6 +214,7 @@ pub(crate) struct PendingSharedOwner {
     inputs: ProtectedKitInputs,
     directory: PathBuf,
     predecessor_generation: u64,
+    recovered: bool,
 }
 
 impl PendingSharedOwner {
@@ -247,9 +252,48 @@ impl PendingSharedOwner {
             record_key,
             inputs,
             directory: profile::operation_destination(directory, operation, predecessor_generation)
+                .or_else(|_| {
+                    cec_core::pndr_wallet_w06_s09_binding::operation_destination(
+                        directory,
+                        operation,
+                        predecessor_generation,
+                    )
+                })
                 .map_err(|_| WalletError::RecoveryGuarded)?,
+            recovered: false,
             predecessor_generation,
         })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new_recovered(
+        operation: Id,
+        binding: Id,
+        vault: Id,
+        association: Id,
+        trust: &KitTrust,
+        leaf: &Id,
+        wrapping: x25519::Identity,
+        local_key: &Id,
+        inputs: ProtectedKitInputs,
+        directory: &'static str,
+        predecessor_generation: u64,
+    ) -> Result<Self> {
+        let mut pending = Self::new(
+            operation,
+            binding,
+            vault,
+            association,
+            trust,
+            leaf,
+            wrapping,
+            local_key,
+            inputs,
+            directory,
+            predecessor_generation,
+        )?;
+        pending.recovered = true;
+        Ok(pending)
     }
 
     pub(crate) fn binding(&self) -> Id {
@@ -390,6 +434,8 @@ impl PendingSharedOwner {
             inner,
             backend,
             epoch,
+            recovered: self.recovered,
+            start_admitted: None,
         };
         owner.check_ready()?;
         Ok(owner)
@@ -501,9 +547,72 @@ pub(crate) struct SharedOwner {
     inner: x25519::Identity,
     backend: OriginalBackendCredential,
     epoch: [u8; 40],
+    recovered: bool,
+    start_admitted: Option<crate::native_session_recovered_master::StartAdmission>,
 }
 
 impl SharedOwner {
+    pub(crate) fn contact_root(&self) -> Id {
+        self.trust.receive_root
+    }
+    pub(crate) fn admit_recovered_start(
+        &mut self,
+        admission: crate::native_session_recovered_master::StartAdmission,
+    ) -> Result<()> {
+        if !self.recovered {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        self.start_admitted = Some(admission);
+        Ok(())
+    }
+    pub(crate) fn revoke_recovered_start(&mut self) {
+        self.start_admitted = None;
+    }
+
+    pub(crate) fn open_current(
+        &self,
+        config: &OwnerRuntimeConfig,
+        genesis: std::sync::Arc<cec_abci::genesis::ApplicationGenesis>,
+        deadline: Instant,
+    ) -> Result<crate::CurrentWallet> {
+        let (services, lease) = crate::protected_recovered_owner::current_services(
+            self,
+            &self.report,
+            &self.trust,
+            config,
+            genesis.clone(),
+        )?;
+        let report = &self.report;
+        let (mut wallet, view) = services.reopen_published(
+            &report.indexed_wallet,
+            &report.keyring,
+            self.trust.original[128..]
+                .try_into()
+                .map_err(|_| WalletError::Artifact)?,
+            Some(deadline),
+        )?;
+        self.check_ready()?;
+        check_store(&mut wallet.store, &self.leaf, &self.trust)?;
+        drop(lease);
+        Ok(crate::CurrentWallet {
+            wallet,
+            view,
+            genesis: genesis.clone(),
+            config: crate::cli::Config {
+                wallet_dir: report
+                    .indexed_wallet
+                    .parent()
+                    .ok_or(WalletError::Artifact)?
+                    .into(),
+                api_address: "127.0.0.1:1".parse().map_err(|_| WalletError::Artifact)?,
+                native_observer: config.history_helper.path.as_path().into(),
+                engine_genesis_file: config.engine_genesis.path.as_path().into(),
+                history_cache: report.history_cache.clone(),
+                public_pages_v2: Some(report.public_pages.clone()),
+            },
+        })
+    }
+
     pub(crate) fn records(&self) -> &SelectedRecordKey {
         &self.records
     }
@@ -595,7 +704,13 @@ impl SharedOwner {
 
     fn check_services(&self, settings: &ServiceSettings) -> Result<()> {
         let report = &self.report;
-        if settings.endpoint_root != Path::new(profile::RUN_ROOT).join("p")
+        let run_root = if profile::is_destination(self.directory()) {
+            PathBuf::from(profile::RUN_ROOT)
+        } else {
+            cec_core::pndr_wallet_w06_s09_binding::shared_run_root(self.directory())
+                .ok_or(WalletError::RecoveryGuarded)?
+        };
+        if settings.endpoint_root != run_root.join("p")
             || settings.enrollment.path != settings.endpoint_root.join("enrollment")
             || settings.original.path != report.original_inputs.join("original")
             || settings.receive_enrollment.path != report.original_inputs.join("enrollment")
@@ -721,6 +836,38 @@ impl ProtectedRuntimeCustody for SharedOwner {
             records: self.records.clone(),
             encrypted_paths,
         })
+    }
+
+    fn recovered_start_admitted(&self) -> bool {
+        !self.recovered || self.start_admitted.is_some()
+    }
+    fn recovered_observation_only(&self) -> bool {
+        self.start_admitted
+            .as_ref()
+            .is_some_and(|a| a.observation_only())
+    }
+    fn check_effect_capable_start(
+        &self,
+        store: &mut WalletStore,
+        view: &mut cec_abci::incremental::VerifiedIncremental,
+        contact: Id,
+    ) -> Result<()> {
+        if !self.recovered {
+            return Ok(());
+        }
+        if contact != self.contact_root() {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        check_store(store, &self.leaf, &self.trust)?;
+        let checkpoint = if self.recovered_observation_only() {
+            crate::pndr_owner_backend::recovered_observation_checkpoint(store, view, contact)?
+        } else {
+            crate::pndr_owner_backend::recovered_start_checkpoint(store, view, contact)?
+        };
+        if self.start_admitted.as_ref().map(|a| a.checkpoint()) != Some(checkpoint) {
+            return Err(WalletError::JournalRollback);
+        }
+        Ok(())
     }
 
     fn shared_writer_epoch(&self) -> Option<[u8; 40]> {

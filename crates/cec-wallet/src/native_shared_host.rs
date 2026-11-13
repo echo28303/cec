@@ -16,12 +16,31 @@ use std::sync::Mutex;
 /// Authenticated local custody for one selected spending identity. No private
 /// record key or factor material is exposed by this handle.
 #[derive(Clone)]
-pub struct SharedWriterEndpoint(shared_writer::Endpoint);
+pub struct SharedWriterEndpoint(pub(crate) shared_writer::Endpoint);
+
+/// The exact local incoming intent retained by the owning coordinator. It is a
+/// local observation and confers no current-provider or financial authority.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SharedWriterHandoff {
+    pub predecessor_generation: u64,
+    pub operation: Id,
+}
+
+impl SharedWriterEndpoint {
+    pub fn retained_handoff(&self) -> Result<Option<SharedWriterHandoff>> {
+        self.0.latest_incoming().map(|value| {
+            value.map(|(predecessor_generation, operation)| SharedWriterHandoff {
+                predecessor_generation,
+                operation,
+            })
+        })
+    }
+}
 
 /// Exact pairing of the original and imported custody plus independently chosen
 /// coordinator verification key. Each side separately approves enrollment.
 #[derive(Clone)]
-pub struct SharedWriterRelationship(shared_writer::Relationship);
+pub struct SharedWriterRelationship(pub(crate) shared_writer::Relationship);
 
 impl SharedWriterRelationship {
     pub fn pair(
@@ -55,6 +74,22 @@ impl SharedWriterHolder {
             wallet, endpoint.0, dispatch,
         )))
     }
+
+    /// Bind the actual recovered native owner. Its checked local custody stays
+    /// distinct from both the old installation and an inactive spending import.
+    pub fn recovered(
+        wallet: Arc<Mutex<crate::native_catalog::RecoveredMasterWallet>>,
+        endpoint: SharedWriterEndpoint,
+        dispatch: SigningKey,
+    ) -> Result<Self> {
+        wallet
+            .lock()
+            .map_err(refused)?
+            .check_shared_endpoint(&endpoint.0)?;
+        Ok(Self(shared_writer::LocalHolder::recovered(
+            wallet, endpoint.0, dispatch,
+        )))
+    }
 }
 
 /// Checked preparation for one coordinator-selected operation and predecessor
@@ -65,6 +100,19 @@ pub struct SharedWriterRestore {
 }
 
 impl SharedWriterRestore {
+    /// Prepare this recovered installation as the original-side destination.
+    /// Its owner rechecks the authenticated recovery selection and original
+    /// material; no former installation's SelectedOwner is constructed.
+    pub fn recovered(
+        wallet: &crate::native_catalog::RecoveredMasterWallet,
+        mut request: OwnerRestoreRequest,
+        operation: Id,
+        predecessor_generation: u64,
+    ) -> Result<Self> {
+        let pending = wallet.prepare_shared_return(&request, operation, predecessor_generation)?;
+        request.destination = pending.directory().to_owned();
+        Ok(Self { pending, request })
+    }
     /// Reopen the original inactive import under its actual local credential.
     /// The existing preparation chooses its admitted operation destination.
     #[allow(clippy::too_many_arguments)]
@@ -147,9 +195,30 @@ impl SharedWriterRuntime<'_> {
 
 /// Existing coordinator with opaque preparation/configuration callbacks. It
 /// retains original operations, refusal, FENCE and uncertain-reply behavior.
-pub struct SharedWriterCoordinator(shared_writer::Coordinator);
+pub struct SharedWriterCoordinator(pub(crate) shared_writer::Coordinator);
 
 impl SharedWriterCoordinator {
+    /// Recovered destination preparation borrows its actual native owner inside
+    /// readiness. The request callback supplies operational inputs only, so it
+    /// never needs to reenter the destination's host mutex or retain a password.
+    pub fn recovered(
+        pair: Pair,
+        socket: PathBuf,
+        holder: Option<SharedWriterHolder>,
+        request: impl FnMut(Id, u64) -> Result<OwnerRestoreRequest> + Send + 'static,
+        mut configure: impl FnMut(&SharedWriterRuntime<'_>) -> Result<OwnerRuntimeConfig>
+        + Send
+        + 'static,
+    ) -> Self {
+        Self(shared_writer::Coordinator::recovered(
+            pair,
+            socket,
+            holder.map(|holder| holder.0),
+            request,
+            move |owner| configure(&SharedWriterRuntime(owner)),
+        ))
+    }
+
     pub fn new(
         pair: Pair,
         socket: PathBuf,
@@ -173,6 +242,46 @@ impl SharedWriterCoordinator {
 }
 
 impl NativeWallet {
+    /// Reconcile the exact retained source intent after an uncertain handoff.
+    /// It cannot issue a new FENCE, select an owner or resume financial work.
+    #[allow(clippy::too_many_arguments)]
+    pub fn reconcile_shared_handoff(
+        &self,
+        session: &Session,
+        source: &SharedWriterEndpoint,
+        destination: &SharedWriterEndpoint,
+        relationship: &SharedWriterRelationship,
+        pair: &Pair,
+        socket: &Path,
+        operation: Id,
+        deadline: Instant,
+    ) -> Result<()> {
+        self.check_shared_endpoint(session, &source.0)?;
+        if self.runtime.is_some() {
+            return Err(WalletError::Busy);
+        }
+        let keyring = match &self.shared_writer {
+            Some(shared) => shared
+                .current_owner_keyring()
+                .ok_or(WalletError::RecoveryGuarded)?
+                .to_owned(),
+            None => self.selected(session)?.financial_keyring(),
+        };
+        let retained =
+            shared_writer::Operation::reopen(&destination.0, &relationship.0, pair, operation)?;
+        self.authority.check_session(session).map_err(refused)?;
+        retained.reconcile_source(
+            &source.0,
+            &destination.0,
+            &relationship.0,
+            pair,
+            socket,
+            &keyring,
+            deadline,
+        )?;
+        self.authority.check_session(session).map_err(refused)
+    }
+
     /// Capture the authenticated original selection without revealing its leaf.
     pub fn shared_writer_source(
         &self,
@@ -249,5 +358,14 @@ impl NativeWallet {
     /// Continue ordinary commands/client/lifecycle/close through NativeWallet.
     pub fn start_shared_writer(&mut self, session: &Session, deadline: Instant) -> Result<()> {
         self.start_shared(session, deadline)
+    }
+
+    /// Pure projection of the latest attempt. Acquire new evidence with the
+    /// normal start/readiness path; rendering this value performs no work.
+    pub fn shared_writer_observation(
+        &self,
+        session: &Session,
+    ) -> shared_writer::SharedWriterStatus {
+        self.shared_writer_status(session)
     }
 }

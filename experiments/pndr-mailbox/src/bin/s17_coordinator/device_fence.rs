@@ -6,12 +6,42 @@ const ACTIVE: &str = "active-device-fence";
 const DIRECTORY_PREFIX: &str = "device-fence-";
 
 pub(super) fn root(driver: &Driver) -> Option<PathBuf> {
-    l::current_local_root(&driver.sender.work)
-        .filter(|root| l::is_wallet_s08_root(root) && driver.sender.work == root.join("p/send"))
+    l::current_local_root(&driver.sender.work).filter(|root| {
+        (l::is_wallet_s08_root(root) || l::is_wallet_w06_s09_root(root))
+            && driver.sender.work == root.join("p/send")
+    })
 }
 
 pub(super) fn check_admission(driver: &Driver, operation: u8) -> Result<()> {
-    check_operation(operation, present(&driver.sender.work.join(ACTIVE))?)
+    let pending = present(&driver.sender.work.join(ACTIVE))?;
+    if matches!(operation, 33 | 36)
+        && root(driver).is_some_and(|root| l::is_wallet_w06_s09_root(&root))
+    {
+        // Initial explicit original-account recovery remains owned by s26.
+        // Once ANY device operation exists, including a completed/uncertain
+        // original, this route cannot rebind or take over the shared writer.
+        return check_initial_recovery_lane(&driver.sender.work, pending);
+    }
+    check_operation(operation, pending)
+}
+
+fn check_initial_recovery_lane(work: &Path, pending: bool) -> Result<()> {
+    if pending {
+        return Err(Error::Busy);
+    }
+    pndr_mailbox::private_root(work)?;
+    let mut count = 0usize;
+    for entry in std::fs::read_dir(work).map_err(|_| Error::StorageUnavailable)? {
+        count = count.checked_add(1).ok_or(Error::Busy)?;
+        // The existing publication/operation bounds own this finite inventory.
+        l::need(count <= 4 * w::S28Local::MAX_PUBLICATIONS + 256)?;
+        let entry = entry.map_err(|_| Error::StorageUnavailable)?;
+        let name = entry.file_name().into_string().map_err(|_| Error::Denied)?;
+        if name.starts_with(DIRECTORY_PREFIX) {
+            return Err(Error::Busy);
+        }
+    }
+    Ok(())
 }
 
 fn check_operation(operation: u8, pending: bool) -> Result<()> {
@@ -29,17 +59,21 @@ fn present(path: &Path) -> Result<bool> {
     path.try_exists().map_err(|_| Error::StorageUnavailable)
 }
 
-fn key(root: &Path) -> Result<p::Id> {
+pub(super) fn key(root: &Path) -> Result<p::Id> {
     use std::os::unix::fs::MetadataExt;
 
-    l::need(l::is_wallet_s08_root(root))?;
+    l::need(l::is_wallet_s08_root(root) || l::is_wallet_w06_s09_root(root))?;
     wallet_s01b::admission(root)?;
     let directory = root.join("native");
     pndr_mailbox::private_root(&directory)?;
     let mut file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
-        .open(directory.join("s08-dispatch-key"))
+        .open(directory.join(if l::is_wallet_w06_s09_root(root) {
+            "s09-dispatch-key"
+        } else {
+            "s08-dispatch-key"
+        }))
         .map_err(|_| Error::Denied)?;
     let metadata = file.metadata().map_err(|_| Error::Denied)?;
     l::need(
@@ -423,6 +457,12 @@ pub(super) fn restart(driver: &mut Driver) -> Result<bool> {
             l::need(selected.replace((directory, fence)).is_none())?;
         }
     }
+    if selected.is_none() && l::is_wallet_w06_s09_root(&root) {
+        // Initial original-account recovery belongs to the existing singleton
+        // I5 validator. No device selection is invented for it. The caller
+        // immediately authenticates that full owning inventory on this route.
+        return Ok(false);
+    }
     let (directory, fence) = selected.ok_or(Error::Denied)?;
     // When a later PUBLISH is current, the observed suffix still proves
     // ancestry from the exact signed FENCE rather than a matching DATA epoch.
@@ -435,6 +475,45 @@ pub(super) fn restart(driver: &mut Driver) -> Result<bool> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn initial_s09_recovery_refuses_every_retained_device_operation_even_after_reply() -> Result<()>
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        let work = std::env::temp_dir().join(format!(
+            "cec-s09-initial-recovery-{}-{}",
+            std::process::id(),
+            hex_id(&l::random()?)
+        ));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&work)
+            .map_err(|_| Error::StorageUnavailable)?;
+        let result = (|| {
+            check_initial_recovery_lane(&work, false)?;
+            assert_eq!(check_initial_recovery_lane(&work, true), Err(Error::Busy));
+            for name in [
+                format!("device-fence-{}", hex_id(&[1; 32])),
+                "device-fence-incomplete".into(),
+            ] {
+                let path = work.join(name);
+                std::fs::DirBuilder::new()
+                    .mode(0o700)
+                    .create(&path)
+                    .map_err(|_| Error::StorageUnavailable)?;
+                // A completed row and an incomplete row both keep the recovery
+                // lane closed even while ACTIVE is absent.
+                assert_eq!(check_initial_recovery_lane(&work, false), Err(Error::Busy));
+                std::fs::remove_dir(path).map_err(|_| Error::StorageUnavailable)?;
+            }
+            for operation in [33, 36] {
+                assert!(check_operation(operation, false).is_err());
+                assert!(check_operation(operation, true).is_err());
+            }
+            Ok(())
+        })();
+        let _ = std::fs::remove_dir_all(work);
+        result
+    }
     #[test]
     fn ordinary_use_admits_own_receive_evidence_and_preserves_handoff_guard() {
         assert_eq!(check_operation(44, false), Ok(()));
