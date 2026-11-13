@@ -153,9 +153,11 @@ query result is not a fresh profile check.
 Core and the restored owner share a private user/PID namespace so the unchanged
 Core executable/configuration/RPC verifier can inspect its declared service.
 Original Bob/Carol state and host process-root aliases remain hidden. The
-declared host coordinator is outside that PID namespace: only the exact S08
-`r2/q/c.sock` endpoint admits kernel peer PID zero, with matching UID and all
-pinned-parent/socket and authenticated native-authority checks retained.
+declared host coordinators are outside that PID namespace. DIAG5 aligns the
+transport with the receiving mounts: only exact S08 `r2/p/c.sock`, `r2/q/c.sock`
+and `r2/r/c.sock` admit kernel peer PID zero, with matching UID and all
+pinned-parent/socket and authenticated native-authority checks retained. The
+owner-client/Stop policy remains separate and requires a visible positive PID.
 
 The two resident idle ticks measured 30.279 and 24.073 seconds. At the retained
 Core height, each made 913 CLI calls; unchanged tick two appended zero journal
@@ -1240,3 +1242,36 @@ expected committed count16. Its expected count17 passed in a read-only source
 overlay using identical production code. The one-line test correction is committed
 after execution; selected runtime bytes remain bound to their original NS6 build
 commit. This does not alter or re-adopt any artifact, clock or retained record.
+
+
+### S08-DIAG5: isolated receiving coordinator transport correction
+
+DIAG5 reproduced the q-only `owner_peer_credentials_allowed` mismatch through
+`connect_owner_nonblocking` with genuine ancestor dummy listeners and a private
+PID/user namespace. Alice p and Carol r refused `Permissions` after kernel connect
+and before application dispatch; Bob q succeeded. Corrected exact p/q/r coordinator
+paths pass; an unselected ancestor endpoint still refuses with no request bytes.
+Historical NS6 peer credentials were not captured: this is topology reproduction,
+not a recovered historical credential sample or live wallet acceptance.
+
+Reuse the existing `pndr_transport::tests::s08_ancestor_peer_connects_only_the_dummy_selected_socket_in_private_pid_namespace`
+and long-logical-path fixtures. Both original source/main `.local` trees and host
+process-root aliases must remain hidden; only independent private scratch may be
+mounted at the selected logical names. Do not run a retained endpoint probe.
+Relevant checks are the transport group, `local_socket::tests` and endpoint-authority
+file refusals, using Cargo16 and compatible caches. Dummy op2 replies establish
+framing only. Signed enrollment/currentness, private modes, canonical/no-follow
+paths, pinned inodes, deadlines and the distinct owner-client/Stop guards remain.
+The old p PID-zero refusal intentionally becomes positive; wrong UID/negative PID,
+other roots/roles/leaves, provider sockets and alias refusals remain negative.
+
+The maintained S08 report owns baseline/corrected timings and provenance. Provider
+terminal class7 means `StorageUnavailable`; retained append metadata cannot prove
+terminal-event/teardown causality or corruption. No original journal/DB repair,
+service/wallet restart, receiving publication, artifact adoption, payment, proof,
+reconstruction, successor ordinal or live allowance follows from DIAG5. NS6 remains
+closed. Reuse DIAG4 composition/Stop, DIAG3 provider, DIAG2 archive, Bob H5477 and
+H5477/H5478 replay evidence where unchanged; do not repeat them for this boundary.
+
+Simplification: extend the existing production predicate and disposable fixture;
+no proxy, selectable peer-policy flag, second validator or new test framework.

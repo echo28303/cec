@@ -315,17 +315,21 @@ fn owner_peer_credentials(stream: &UnixStream) -> Result<OwnerPeerCredentials> {
 }
 #[cfg(target_os = "linux")]
 fn owner_peer_credentials_allowed(endpoint: &Path, owner: u32, pid: i32, uid: u32) -> bool {
-    // S08's source-denied replacement is in a private PID namespace while its
-    // explicitly declared original coordinator stays in the ancestor namespace.
-    // Linux reports that real kernel-authenticated peer as PID zero, not a
-    // visible positive PID. This one source-bound endpoint admits that meaning;
-    // UID, pinned private parent/socket inode and signed enrollment/currentness
-    // checks remain mandatory. No package or caller flag can select this case.
+    // S08's source-denied Bob replacement and original Alice/Carol receiving
+    // clients share a private PID namespace. Their explicitly mounted p/q/r
+    // coordinators stay in its ancestor, so SO_PEERCRED reports PID zero.
+    // Keep this exception at those exact source-bound coordinator paths only.
+    // UID, private pinned parent/socket and signed enrollment/currentness checks
+    // remain mandatory. This does not change owner-client/Stop peer policy.
     uid == owner
         && (pid > 0
             || pid == 0
-                && endpoint
-                    == Path::new(cec_core::pndr_swaps_s08_binding::RUN_ROOT).join("q/c.sock"))
+                && ["p/c.sock", "q/c.sock", "r/c.sock"].iter().any(|tail| {
+                    endpoint.as_os_str()
+                        == Path::new(cec_core::pndr_swaps_s08_binding::RUN_ROOT)
+                            .join(tail)
+                            .as_os_str()
+                }))
 }
 #[cfg(target_os = "linux")]
 fn check_owner_peer(stream: &UnixStream, owner: u32, endpoint: &Path) -> Result<()> {
@@ -941,32 +945,37 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn s08_ancestor_peer_credentials_keep_uid_and_exact_endpoint_scope() {
-        let selected = Path::new(cec_core::pndr_swaps_s08_binding::RUN_ROOT).join("q/c.sock");
+        let root = Path::new(cec_core::pndr_swaps_s08_binding::RUN_ROOT);
         let owner = 1000;
-        assert!(owner_peer_credentials_allowed(&selected, owner, 123, owner));
-        assert!(owner_peer_credentials_allowed(&selected, owner, 0, owner));
+        // The old p refusal is intentionally corrected for receiving topology;
+        // other roots, roles, leaves and provider endpoints remain excluded.
+        for tail in ["p/c.sock", "q/c.sock", "r/c.sock"] {
+            let selected = root.join(tail);
+            assert!(owner_peer_credentials_allowed(&selected, owner, 123, owner));
+            assert!(owner_peer_credentials_allowed(&selected, owner, 0, owner));
+            for pid in [-1, 0, 123] {
+                assert!(!owner_peer_credentials_allowed(
+                    &selected,
+                    owner,
+                    pid,
+                    owner + 1
+                ));
+            }
+            assert!(!owner_peer_credentials_allowed(&selected, owner, -1, owner));
+        }
         for crossed in [
-            selected.with_file_name("other.sock"),
-            selected
-                .parent()
-                .unwrap()
-                .parent()
-                .unwrap()
-                .join("p/c.sock"),
+            root.join("p/other.sock"),
+            root.join("s/c.sock"),
+            root.join("p/m.sock"),
+            root.join("p/sa/m.sock"),
+            root.join("p/./c.sock"),
+            root.join("p/../q/c.sock"),
+            root.join("../r3/p/c.sock"),
             Path::new(cec_core::pndr_swaps_s07_binding::RUN_ROOT).join("q/c.sock"),
         ] {
             assert!(!owner_peer_credentials_allowed(&crossed, owner, 0, owner));
             assert!(owner_peer_credentials_allowed(&crossed, owner, 123, owner));
         }
-        for pid in [-1, 0, 123] {
-            assert!(!owner_peer_credentials_allowed(
-                &selected,
-                owner,
-                pid,
-                owner + 1
-            ));
-        }
-        assert!(!owner_peer_credentials_allowed(&selected, owner, -1, owner));
     }
 
     #[cfg(target_os = "linux")]
@@ -975,31 +984,82 @@ mod tests {
         const CHILD: &str = "CEC_S08_DUMMY_SOCKET_CHILD";
         const SELECTOR: &str = "pndr_transport::tests::s08_ancestor_peer_connects_only_the_dummy_selected_socket_in_private_pid_namespace";
         let fixture = Path::new(cec_core::pndr_swaps_s08_binding::RUN_ROOT);
-        let endpoint = fixture.join("q/c.sock");
+        // All three mounted coordinators support the selected private-PID clients.
+        const RECEIVING_SUPPORTED: bool = true;
         if std::env::var_os(CHILD).is_some() {
-            // Only a scratch directory is mounted at this logical name. Both
-            // real .local trees and host /proc are hidden in this child.
-            let (_, before) = checked_endpoint(&endpoint).unwrap();
-            let mut stream = connect_owner_nonblocking(&endpoint).unwrap();
-            let credentials = owner_peer_credentials(&stream).unwrap();
-            assert_eq!(credentials.pid, 0);
-            assert_eq!(credentials.uid, before.uid());
+            // Only independent scratch is mounted at these logical names.
+            // No original wallet, service, socket or host process root is visible.
             assert_eq!(
-                check_owner_peer(&stream, before.uid() + 1, &endpoint),
-                Err(Error::Permissions)
+                fs::read_dir("/proc")
+                    .unwrap()
+                    .filter_map(|e| e.ok())
+                    .filter(|e| e.file_name().to_string_lossy().parse::<u32>().is_ok())
+                    .count(),
+                1
             );
-            assert_eq!(
-                check_owner_peer(
-                    &stream,
-                    before.uid(),
-                    &endpoint.with_file_name("crossed.sock")
-                ),
-                Err(Error::Permissions)
-            );
-            stream.write_all(b"selected ancestor peer").unwrap();
+            for role in ["p", "r", "q", "unselected"] {
+                let started = Instant::now();
+                let endpoint = fixture.join(role).join("c.sock");
+                let (pinned, before) = checked_endpoint(&endpoint).unwrap();
+                assert_eq!(before.mode() & 0o777, 0o600);
+                let parent = fs::metadata(endpoint.parent().unwrap()).unwrap();
+                assert_eq!(parent.mode() & 0o777, 0o700);
+                assert_eq!(parent.uid(), before.uid());
+                // Observe genuine credentials even when production policy refuses.
+                let sample = UnixStream::connect(pinned.kernel_path()).unwrap();
+                let credentials = owner_peer_credentials(&sample).unwrap();
+                assert_eq!(credentials.pid, 0);
+                assert_eq!(credentials.uid, before.uid());
+                assert_eq!(credentials.uid, fs::metadata("/proc/self").unwrap().uid());
+                assert_eq!(
+                    check_owner_peer(&sample, before.uid() + 1, &endpoint),
+                    Err(Error::Permissions)
+                );
+                assert_eq!(
+                    check_owner_peer(
+                        &sample,
+                        before.uid(),
+                        &endpoint.with_file_name("crossed.sock")
+                    ),
+                    Err(Error::Permissions)
+                );
+                let allowed = role == "q" || RECEIVING_SUPPORTED && matches!(role, "p" | "r");
+                assert_eq!(
+                    check_owner_peer(&sample, before.uid(), &endpoint).is_ok(),
+                    allowed
+                );
+                drop(sample); // No application bytes on this credential sample.
+                match connect_owner_nonblocking(&endpoint) {
+                    Ok(stream) => {
+                        assert!(allowed);
+                        // Framing DATA only; no enrollment or publication is forged.
+                        assert_eq!(
+                            selected_exchange(
+                                stream,
+                                2,
+                                &[],
+                                Instant::now() + Duration::from_secs(2)
+                            )
+                            .unwrap(),
+                            b"dummy transport DATA"
+                        );
+                    }
+                    Err(error) => {
+                        assert!(!allowed);
+                        assert_eq!(error, Error::Permissions);
+                    }
+                }
+                let (_, after) = checked_endpoint(&endpoint).unwrap();
+                check_endpoint_identity(&before, &after).unwrap();
+                pinned.check_current().unwrap();
+                println!("S08_DUMMY_PEER role={role} pid={} uid={} gid={} parent_mode=0700 socket_mode=0600 inode_stable=true allowed={allowed} elapsed_us={}",
+                    credentials.pid, credentials.uid, credentials.gid, started.elapsed().as_micros());
+            }
             println!(
-                "S08_DUMMY_ANCESTOR_PEER_PASS pid=0 uid_checked=true selected_socket_checked=true"
+                "S08_DUMMY_UID_MAP {}",
+                fs::read_to_string("/proc/self/uid_map").unwrap().trim()
             );
+            println!("S08_DUMMY_ANCESTOR_PEER_PASS");
             return;
         }
         let root = std::env::temp_dir().canonicalize().unwrap().join(format!(
@@ -1015,15 +1075,49 @@ mod tests {
             }
         }
         let scratch = NamespaceScratch(root);
-        let q = scratch.0.join("q");
-        fs::DirBuilder::new().mode(0o700).create(&q).unwrap();
-        let dummy = q.join("c.sock");
-        let pinned = cec_core::local_socket::PinnedSocketPath::new(&dummy).unwrap();
-        let listener = UnixListener::bind(pinned.kernel_path()).unwrap();
-        fs::set_permissions(&dummy, fs::Permissions::from_mode(0o600)).unwrap();
-        listener.set_nonblocking(true).unwrap();
-        // The host owns only this dummy listener. The child sees no real q
-        // socket, original wallet, chain, Core, provider or host process root.
+        let mut peers = Vec::new();
+        for role in ["p", "r", "q", "unselected"] {
+            let directory = scratch.0.join(role);
+            fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&directory)
+                .unwrap();
+            let dummy = directory.join("c.sock");
+            let pinned = cec_core::local_socket::PinnedSocketPath::new(&dummy).unwrap();
+            let listener = UnixListener::bind(pinned.kernel_path()).unwrap();
+            fs::set_permissions(&dummy, fs::Permissions::from_mode(0o600)).unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let allowed = role == "q" || RECEIVING_SUPPORTED && matches!(role, "p" | "r");
+            peers.push(std::thread::spawn(move || {
+                let deadline = Instant::now() + Duration::from_secs(15);
+                for connection in 0..2 {
+                    let mut stream = loop {
+                        match listener.accept() {
+                            Ok((stream, _)) => break stream,
+                            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                                assert!(Instant::now() < deadline, "dummy accept deadline");
+                                std::thread::sleep(Duration::from_millis(1));
+                            }
+                            Err(e) => panic!("dummy accept: {e}"),
+                        }
+                    };
+                    stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+                    stream.set_write_timeout(Some(Duration::from_secs(2))).unwrap();
+                    let mut body = Vec::new();
+                    stream.read_to_end(&mut body).unwrap();
+                    if connection == 1 && allowed {
+                        assert_eq!(body, [REQUEST, &[2], &0u64.to_be_bytes()].concat());
+                        let reply = b"dummy transport DATA";
+                        stream.write_all(&[RESPONSE, &[0], &(reply.len() as u64).to_be_bytes(), reply].concat()).unwrap();
+                    } else {
+                        assert!(body.is_empty(), "refused/sample connection dispatched bytes");
+                    }
+                }
+                assert!(matches!(listener.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock));
+                pinned.check_current().unwrap();
+            }));
+        }
+        // Ancestor listeners remain alive while the source-denied child connects.
         let source_local = fixture.ancestors().nth(3).unwrap();
         assert_eq!(source_local.file_name().unwrap(), ".local");
         let main_local = Path::new("/media/echo/WD4TB1/privacy_coin/cec/.local");
@@ -1089,16 +1183,12 @@ mod tests {
             "dummy socket namespace component failed: {}",
             String::from_utf8_lossy(&output.stderr)
         );
-        assert!(String::from_utf8_lossy(&output.stdout).contains("S08_DUMMY_ANCESTOR_PEER_PASS"));
-        let (mut stream, _) = listener.accept().unwrap();
-        stream
-            .set_read_timeout(Some(Duration::from_secs(1)))
-            .unwrap();
-        let mut body = Vec::new();
-        stream.read_to_end(&mut body).unwrap();
-        assert_eq!(body, b"selected ancestor peer");
-        assert!(matches!(listener.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock));
-        pinned.check_current().unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(stdout.contains("S08_DUMMY_ANCESTOR_PEER_PASS"));
+        print!("{stdout}");
+        for peer in peers {
+            peer.join().unwrap();
+        }
     }
 
     #[test]
