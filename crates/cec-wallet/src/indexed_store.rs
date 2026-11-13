@@ -2818,8 +2818,7 @@ impl IndexedStore {
         root: Option<Reference>,
         metadata: Zeroizing<Vec<u8>>,
     ) -> Result<Zeroizing<Vec<u8>>> {
-        #[cfg(test)]
-        OBSERVATION_ARCHIVE_BUILDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        record_observation_archive_build();
         let _timing = HistoryTiming::new("ARCHIVE_WORK");
         let head = self.joint_head()?;
         let lease = head.protected_read_lease().map_err(joint_error)?;
@@ -8918,14 +8917,33 @@ pub(crate) fn history_failure(stage: &'static str, error: &WalletError) {
     let _ = (stage, error);
 }
 
-// Qualification-only work accounting at the actual archive constructor. This
-// is never consulted for authority and counts attempted work, including failure.
-#[cfg(test)]
-static OBSERVATION_ARCHIVE_BUILDS: std::sync::atomic::AtomicU64 =
-    std::sync::atomic::AtomicU64::new(0);
-#[cfg(test)]
+// Calling-thread work accounting at both synchronous private archive constructors.
+// This attributes work to the observation without conflating unrelated wallets on
+// other threads. Counts attempted work, including failure; establishes no authority.
+std::thread_local! {
+    static OBSERVATION_ARCHIVE_BUILDS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+pub(crate) fn record_observation_archive_build() {
+    OBSERVATION_ARCHIVE_BUILDS.with(|count| count.set(count.get().saturating_add(1)));
+}
 pub(crate) fn observation_archive_build_count() -> u64 {
-    OBSERVATION_ARCHIVE_BUILDS.load(std::sync::atomic::Ordering::Relaxed)
+    OBSERVATION_ARCHIVE_BUILDS.with(std::cell::Cell::get)
+}
+
+#[cfg(test)]
+#[test]
+fn observation_archive_work_excludes_other_wallet_threads() {
+    let before = observation_archive_build_count();
+    std::thread::spawn(|| {
+        assert_eq!(observation_archive_build_count(), 0);
+        record_observation_archive_build();
+        assert_eq!(observation_archive_build_count(), 1);
+    })
+    .join()
+    .unwrap();
+    assert_eq!(observation_archive_build_count(), before);
+    record_observation_archive_build();
+    assert_eq!(observation_archive_build_count(), before + 1);
 }
 
 pub(crate) struct HistoryTiming {

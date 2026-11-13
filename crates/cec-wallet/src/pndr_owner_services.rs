@@ -185,14 +185,14 @@ pub(crate) struct OwnerServiceConfig {
     pub(crate) current_local_plan: Option<crate::pndr_owner_runtime::PinnedFile>,
 }
 
-// The extra allowance is a proposed, closed NS8-R1 selection. Existing clocks
-// and other profiles retain their original 60-second helper contract.
+// The selected NS8-R1 and OBS2 Bob readers share the bounded 120-second
+// watchdog. Other selections retain their original 60-second helper contract.
 fn publication_archive_budget(
     ordinal: Option<u8>,
     owner_root: &Path,
     action_deadline: Option<Instant>,
 ) -> Result<(u64, Option<Instant>)> {
-    if ordinal != Some(20) {
+    if !matches!(ordinal, Some(20 | 21)) {
         return Ok((60, None));
     }
     if owner_root != Path::new(cec_core::pndr_swaps_s08_binding::RESTORED_OWNER_ROOT) {
@@ -4224,7 +4224,7 @@ impl PndrOwnerServices {
         let operational =
             crate::pndr_owner_backend::claim_continuation::load_selected_operational_runtime()?;
         let action_deadline = match &operational {
-            Some(selected) if selected.paths.ordinal == 20 => {
+            Some(selected) if matches!(selected.paths.ordinal, 20 | 21) => {
                 let extension = self
                     .genesis
                     .operational_extension()
@@ -7825,19 +7825,21 @@ fn operational_reader_config_requires_enrolled_primary_and_mandatory_current_aud
 fn ns8_r1_archive_budget_requires_exact_bob_and_live_action_cap() {
     let bob = Path::new(cec_core::pndr_swaps_s08_binding::RESTORED_OWNER_ROOT);
     let end = Instant::now() + Duration::from_secs(300);
-    for ordinal in [None, Some(1), Some(14), Some(18), Some(19)] {
+    for ordinal in [None, Some(1), Some(14), Some(18), Some(19), Some(22)] {
         assert_eq!(
             publication_archive_budget(ordinal, bob, None).unwrap(),
             (60, None)
         );
     }
-    assert_eq!(
-        publication_archive_budget(Some(20), bob, Some(end)).unwrap(),
-        (120, Some(end))
-    );
-    assert!(publication_archive_budget(Some(20), bob, None).is_err());
-    assert!(publication_archive_budget(Some(20), bob, Some(Instant::now())).is_err());
-    assert!(
-        publication_archive_budget(Some(20), Path::new("/different-owner"), Some(end)).is_err()
-    );
+    for ordinal in [Some(20), Some(21)] {
+        assert_eq!(
+            publication_archive_budget(ordinal, bob, Some(end)).unwrap(),
+            (120, Some(end))
+        );
+        assert!(publication_archive_budget(ordinal, bob, None).is_err());
+        assert!(publication_archive_budget(ordinal, bob, Some(Instant::now())).is_err());
+        assert!(
+            publication_archive_budget(ordinal, Path::new("/different-owner"), Some(end)).is_err()
+        );
+    }
 }

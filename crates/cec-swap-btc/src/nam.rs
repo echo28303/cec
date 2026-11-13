@@ -2150,6 +2150,26 @@ impl LocalNamAdapter {
             .external_clock_lag
             .checked_add(self.terms.timing.clock_uncertainty)
             .ok_or(cec_swap_core::Error::Deadline)?;
+        // All ages/margins use exactly the supplied native upper sample.
+        // This emits DATA only and introduces no second clock/RPC observation.
+        eprintln!(
+            "SWAP_BTC_FRESHNESS latest_upper_seconds={} observed_seconds={} tip_seconds={} mtp_seconds={} tip_age_s={} mtp_age_s={} observation_age_s={} tip_margin_s={} mtp_margin_s={} lifetime_margin_s={:?}",
+            latest,
+            observation.observed_at,
+            observation.checked_tip_time,
+            observation.checked_head_time,
+            latest.saturating_sub(observation.checked_tip_time),
+            latest.saturating_sub(observation.checked_head_time),
+            latest.saturating_sub(observation.observed_at),
+            i128::from(self.recovery.selected.maximum_tip_age)
+                - (i128::from(latest) - i128::from(observation.checked_tip_time)),
+            i128::from(mtp_limit)
+                - (i128::from(latest) - i128::from(observation.checked_head_time)),
+            observation
+                .observed_at
+                .checked_add(self.terms.timing.max_observation_age)
+                .map(|end| i128::from(end) - i128::from(latest)),
+        );
         if observation.checked_tip_time > latest
             || observation.checked_head_time > latest
             || latest.saturating_sub(observation.checked_tip_time)

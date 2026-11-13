@@ -299,6 +299,51 @@ mod tests {
         );
     }
     #[test]
+    fn public_observation_download_is_one_finite_turn_with_successor() {
+        let server = Server::new(MAX_TURN + 10, 32, false);
+        let cache = root();
+        let config = history_config(&server, cache.clone());
+        let target = download_p10_observation(
+            &config,
+            0,
+            Arc::new(AtomicBool::new(false)),
+            Instant::now() + Duration::from_secs(30),
+        )
+        .ok()
+        .unwrap();
+        assert_eq!(target, MAX_TURN - 1);
+        assert_eq!(
+            *server.requested.lock().unwrap(),
+            (1..=MAX_TURN).collect::<Vec<_>>()
+        );
+        assert!(cache.join(format!("block-{}.json", target + 1)).is_file());
+        assert!(cache.join(format!("commit-{}.json", target + 1)).is_file());
+        assert!(!cache.join(format!("block-{}.json", target + 2)).exists());
+        drop(server);
+        fs::remove_dir_all(cache).unwrap();
+
+        // A source at the protected base cannot provide H+1. Refuse without
+        // inventing a target or extending the source into a second turn.
+        let server = Server::new(7, 32, false);
+        let cache = root();
+        let config = history_config(&server, cache.clone());
+        let failure = download_p10_observation(
+            &config,
+            7,
+            Arc::new(AtomicBool::new(false)),
+            Instant::now() + Duration::from_secs(5),
+        )
+        .err()
+        .unwrap();
+        assert_eq!(failure.error, HistoryError::Evidence);
+        assert_eq!(failure.work.requests_attempted, 1);
+        assert_eq!(failure.work.files_written, 0);
+        assert_eq!(*server.requested.lock().unwrap(), vec![8]);
+        drop(server);
+        fs::remove_dir_all(cache).unwrap();
+    }
+
+    #[test]
     fn no_change_download_writes_zero_files() {
         let server = Server::new(8192, 32, false);
         let result = download(&history_config(&server, root()), 8192, 1)

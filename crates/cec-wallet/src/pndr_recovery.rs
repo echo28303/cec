@@ -340,6 +340,7 @@ fn export_joint_staged(
     path: &Path,
     stage: &mut &'static str,
 ) -> Result<JointDescriptor> {
+    crate::indexed_store::record_observation_archive_build();
     *stage = "ENSURE_COMMITTED";
     store.ensure_committed()?;
     *stage = "CAPTURE_JOINT";

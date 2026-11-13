@@ -1745,3 +1745,55 @@ private archive builds, paired audits, provider publications and native selectio
 The ordinary selected reference still performed one of each publication/build/
 selection and both complete helper audits. Those small-fixture times are real work;
 the injected freshness samples remain virtual and establish no original forecast.
+
+### S08-OBS2: one original public observation and accounting closeout
+
+The submitted v0.10.0 instruction selects only unused ordinal21/r24/v18 after
+closed ordinal20/r23. Its 7200-second outer cap contains at most6600 action
+seconds and600 cleanup seconds, starting immediately before the first original
+service launch after preparation. Native6144/monitor6143,14 total handovers,
+capacity and signed service/freshness bounds remain stricter independent limits.
+Historical stopped H5848 leaves295 nominal monitor blocks, not7200 usable seconds.
+
+The old full-private-archive benchmark gate is superseded for this public route.
+Measure original public restore/download/replay/H+1 and Bitcoin work within the
+same single authorized observation. Reuse OBS1's genuine/reference/refusal evidence
+and unchanged NS9 late-refresh evidence; check changed runtime/download/control
+joins only. Neither the old277.610s archive subtotal nor fixture11.426s predicts
+original performance. Known authority or capacity failure still blocks startup.
+
+Select actual SDK, ordinary wallet and native compiled closures with the current
+lockfile. Preserve the enrolled primary and each reused role's true origin,
+including DIAG3 provider, DIAG4 mounts, DIAG5 transport/Stop and DIAG2 archive reuse.
+The managed wallet-test late scheduling channel uses real original clocks and
+identity; it does not select ComponentClock or grant financial Ready/release.
+
+The exact original Bob Abort may have one new current admission with a distinct
+durable attempt record; preserve its original UNKNOWN request/receipt. Authenticate
+and reuse an existing exact completion first. At most two increasing public targets
+share the same parent and unchanged protected base. Each turn reserves signed H+1
+inside2048 downloaded heights, so at most2047 target blocks advance. H's timestamp
+and exact Fund/approval/C/N/winner and final both-chain checks remain authoritative.
+Normal owner opening/audits and client/external journal persistence remain required.
+Do not run wrapper history advancement or a full archive publication solely for
+this observation. Actual target work and before/after protected identities must
+show zero archive builds, complete helper audits, provider archive publications
+and native selections; public cache/COW work is reported separately.
+The original enrolled history address needs the finite OBS2 public source bridge
+after removing the fixed-prefix wrapper. It forwards only checkpoint and native
+validator DATA from the selected original native API, captures exact responses,
+and shares the admitted command's parent. The original helper, trust record and
+protected-base verifier remain unchanged; the bridge supplies no trusted verdict.
+
+Only the late decision after initial native verification may conditionally invoke
+the existing six-block helper once, after durable consumption/readback. Preserve
+both r22/r23 records; target2 cannot renew the decision. No legacy early refresh,
+background mining, original mocktime, financial command or reconstruction is allowed.
+Reuse NS7 receiving/native1039/29/29 accounting and NS4 signed H5477/H5478 replay.
+The current public target, protected base and historical financial cut are distinct.
+
+Capture authenticated Bob Stop/terminal, actual provider lifecycle and native safe
+cleanup before whole-journey PASS. On a conclusive refusal preserve the exact stage
+and durable state, finish offline reporting/topic publication and stop. No automatic
+redispatch, new slot, renewal, main merge or S09. The maintained S08 report records
+the actual outcome, all six timing categories and unsupported values as UNMEASURED.

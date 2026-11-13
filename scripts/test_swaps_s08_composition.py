@@ -781,7 +781,7 @@ class CheckedNs4LabTests(unittest.TestCase):
         with mock.patch.object(lab,'s28_node_selection_json',side_effect=RuntimeError('NS6_SELECTION_REACHED')):
             with self.assertRaisesRegex(RuntimeError,'NS6_SELECTION_REACHED'):
                 run.select_s08_operational_extension(path,'ab'*32)
-        for name in ('r20','r20-ready','r22-checked'):
+        for name in ('r20','r20-ready','r25-checked'):
             with self.subTest(name=name),mock.patch.object(lab,'s28_node_selection_json') as loading:
                 with self.assertRaisesRegex(lab.LabError,'SELECTION_PATH'):
                     run.select_s08_operational_extension(s.ROOT/f's08-operational-extension-selection-{name}.json','ab'*32)
@@ -801,7 +801,7 @@ class CheckedNs4LabTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError,'NS7_SELECTION_REACHED'):
                 run.select_s08_operational_extension(path,'ab'*32)
             loading.assert_called_once_with(path,'ab'*32)
-        for name in ('r21','r21-ready','r22-checked'):
+        for name in ('r21','r21-ready','r25-checked'):
             with self.subTest(name=name),mock.patch.object(lab,'s28_node_selection_json') as loading:
                 with self.assertRaisesRegex(lab.LabError,'SELECTION_PATH'):
                     run.select_s08_operational_extension(s.ROOT/f's08-operational-extension-selection-{name}.json','ab'*32)

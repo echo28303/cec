@@ -767,6 +767,68 @@ pub(crate) fn late_abort_schedule_request(
 // unchanged source is refused; this never redispatches a command or financial job.
 const ABORT_OBSERVATION_SELECTIONS: usize = 2;
 
+// Snapshots own only public identities and attempted-work counters. The lease
+// remains authoritative; these measurements also refuse accidental old-path work.
+#[derive(serde::Serialize)]
+struct AbortPublicEffects {
+    height: u64,
+    generation: u64,
+    selection_sha256_hex: String,
+    public_record_sha256_hex: String,
+    private_archive_builds: u64,
+    joint_work: cec_abci::joint_head::Work,
+}
+impl AbortPublicEffects {
+    fn capture(wallet: &crate::wallet_v2::WalletV2) -> Result<Self> {
+        let head = wallet.store.joint_head()?;
+        Ok(Self {
+            height: head.replay_height().map_err(|_| WalletError::History)?,
+            generation: head.generation().map_err(|_| WalletError::History)?,
+            selection_sha256_hex: hex::encode(
+                head.selection_hash().map_err(|_| WalletError::History)?,
+            ),
+            public_record_sha256_hex: hex::encode(
+                head.public_record_hash()
+                    .map_err(|_| WalletError::History)?,
+            ),
+            private_archive_builds: crate::indexed_store::observation_archive_build_count(),
+            joint_work: head.work(),
+        })
+    }
+    fn check(
+        &self,
+        wallet: &crate::wallet_v2::WalletV2,
+        attempt: usize,
+        stage: &str,
+    ) -> Result<()> {
+        let after = Self::capture(wallet)?;
+        let unchanged = self.height == after.height
+            && self.generation == after.generation
+            && self.selection_sha256_hex == after.selection_sha256_hex
+            && self.public_record_sha256_hex == after.public_record_sha256_hex
+            && self.private_archive_builds == after.private_archive_builds
+            && self.joint_work.archive_verification_calls
+                == after.joint_work.archive_verification_calls
+            && self.joint_work.provider_archive_publications
+                == after.joint_work.provider_archive_publications
+            && self.joint_work.native_joint_head_selections
+                == after.joint_work.native_joint_head_selections;
+        eprintln!(
+            "SWAP_ABORT_PUBLIC stage=Effects evidence={}",
+            serde_json::json!({
+                "attempt":attempt,"boundary":stage,"before":self,"after":after,"unchanged":unchanged,
+                "archive_build_scope":"calling thread; both synchronous constructors",
+                "joint_work_scope":"exact protected owner head"
+            })
+        );
+        if unchanged {
+            Ok(())
+        } else {
+            Err(WalletError::History)
+        }
+    }
+}
+
 pub(crate) fn observe_bitcoin_abort(
     wallet: &mut crate::wallet_v2::WalletV2,
     trade: &TradeData,
@@ -788,8 +850,12 @@ pub(crate) fn observe_bitcoin_abort(
         if wallet.store.swap_approval(&trade.approval)? != trade.approval_data() {
             return Err(WalletError::History);
         }
+        let effects = AbortPublicEffects::capture(wallet)?;
         let started = Instant::now();
-        let mut observed = fetch(wallet, deadline)?;
+        let fetched = fetch(wallet, deadline);
+        // Include failed downloads/replays in the same measured effect scope.
+        effects.check(wallet, attempt + 1, "FetchReturn")?;
+        let mut observed = fetched?;
         let cursor = (
             observed.height(),
             observed
@@ -818,16 +884,19 @@ pub(crate) fn observe_bitcoin_abort(
             let provenance = serde_json::json!({
                 "kind":"unselected_public_suffix",
                 "protected_base_height":observed.source_height(),
+                "protected_base_generation":effects.generation,
                 "protected_base_state_hash_hex":hex::encode(observed.source_app_hash()),
                 "protected_base_selection_sha256_hex":hex::encode(observed.source_selection_hash()),
                 "protected_base_public_record_sha256_hex":hex::encode(observed.source_public_record_hash()),
                 "observed_target_height":observed.height(),
+                "observed_target_consensus_seconds":cursor.1,
                 "observed_target_block_hash_hex":hex::encode(target_block),
                 "observed_target_state_hash_hex":hex::encode(observed.app_hash()),
                 "signed_successor_height":observed.successor_height(),
                 "signed_successor_block_hash_hex":hex::encode(observed.successor_block_hash()),
                 "selected_into_wallet":false
             });
+            eprintln!("SWAP_ABORT_PUBLIC stage=Identity evidence={provenance}");
             let verify_started = Instant::now();
             let native = match clock.verify_public(&mut observed, approved, funding, trade) {
                 Ok(native) => native,
@@ -867,6 +936,8 @@ pub(crate) fn observe_bitcoin_abort(
             started.elapsed().as_micros(),
             matches!(&operation, Ok(Ok(_)))
         );
+        effects.check(wallet, attempt + 1, "TargetReturn")?;
+        observed.check_current().map_err(|_| WalletError::History)?;
         match operation? {
             Ok(result) if Instant::now() < deadline => return Ok(result),
             Ok(_) => return Err(WalletError::History),

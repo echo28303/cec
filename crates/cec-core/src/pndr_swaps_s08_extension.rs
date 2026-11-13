@@ -166,6 +166,27 @@ pub const CONTACT_NS8_R1_CHECKPOINT_BLOCK_HEX: &str =
     "5316c5f8c341236a47fd98904d7125f9979514ef7a86f1a0337bcd036c323af4";
 pub const CONTACT_NS8_R1_CHECKPOINT_STATE_HEX: &str =
     "c399586352354a0879d76643f94f06a3b3575db565d22d7347b94bb740e49587";
+/// One OBS2 adoption/observation window after the closed ordinal-20 lease.
+/// This time/artifact selection never adds a financial grant.
+pub const CLOCK_CONTACT_OBS2_SCHEMA: &str = "cec-swaps-s08-operational-extension-clock-v18";
+pub const CONTACT_OBS2_TIME_OWNER_FILE: &str = "s08-intake-only-time-artifact-successor-r24.json";
+pub const CONTACT_OBS2_TIME_OWNER_SHA256: &str =
+    "112731ccd0c881a054e6dc06055fb5c5acb8d4e77dd61d96f88c1977585bb05a";
+pub const CONTACT_OBS2_CONFIRMED_TRANSFER_SHA256: &str =
+    "b8da696da80e8bf3b296b55dd1f0a66c6093483b29437b5378de3c68e8217592";
+pub const CONTACT_OBS2_PREDECESSOR_CLOCK_SHA256: &str =
+    "608af244c6d3b0ed12462c4f95b93de33f79b7443bb52d55694c5137a9d9c1cf";
+pub const CONTACT_OBS2_PREDECESSOR_SELECTION_SHA256: &str =
+    "cdd49cf1633368fcedb352a59a753dd86435d2353cb8dffa62f202d35a52e253";
+pub const CONTACT_OBS2_PREDECESSOR_CLEANUP_FILE: &str = "cleanup-1794592487498766408.json";
+pub const CONTACT_OBS2_PREDECESSOR_CLEANUP_SHA256: &str =
+    "b89a417558434b2202ce4ecba4a83cb239afe1d80294e67b7bba22b4ed4bc26d";
+pub const CONTACT_OBS2_AFTER_UNIX: u64 = 1794592487;
+pub const CONTACT_OBS2_CHECKPOINT_HEIGHT: u64 = 5848;
+pub const CONTACT_OBS2_CHECKPOINT_BLOCK_HEX: &str =
+    "9e3f0b31208fac5b78bc8aa703c8acd67ec18cb731c477961616d6b4db6bda5c";
+pub const CONTACT_OBS2_CHECKPOINT_STATE_HEX: &str =
+    "346a20eca64cab2c683342dc74d1c8f4e0fc066492fb4025698bcb7a6c6a1a0b";
 pub const CONTACT_NS3_TIME_OWNER_FILE: &str =
     "s08-original-transfer-time-artifact-successor-r17.json";
 pub const CONTACT_NS3_TIME_OWNER_SHA256: &str =
@@ -341,7 +362,7 @@ impl OperationalExecutionPaths {
         }
     }
     pub fn for_ordinal(ordinal: u8) -> Result<Self> {
-        if !(1..=20).contains(&ordinal) {
+        if !(1..=21).contains(&ordinal) {
             return Err(Error::InvalidAuthorization);
         }
         let revision = ordinal + 3;
@@ -350,7 +371,9 @@ impl OperationalExecutionPaths {
             // Initial r17/r18 artifacts remain frozen after prestart refusals.
             // Each exact correction keeps its original clock and financial
             // lineage; no retained writer had started on the rejected route.
-            selection: if ordinal == 20 {
+            selection: if ordinal == 21 {
+                "s08-operational-extension-selection-r24-checked.json".into()
+            } else if ordinal == 20 {
                 "s08-operational-extension-selection-r23-checked.json".into()
             } else if ordinal == 19 {
                 "s08-operational-extension-selection-r22-checked.json".into()
@@ -367,7 +390,9 @@ impl OperationalExecutionPaths {
             } else {
                 format!("s08-operational-extension-selection-r{revision}.json")
             },
-            roles: if ordinal == 20 {
+            roles: if ordinal == 21 {
+                "s08-operational-extension-roles-r24-checked.json".into()
+            } else if ordinal == 20 {
                 "s08-operational-extension-roles-r23-checked.json".into()
             } else if ordinal == 19 {
                 "s08-operational-extension-roles-r22-checked.json".into()
@@ -385,7 +410,9 @@ impl OperationalExecutionPaths {
                 format!("s08-operational-extension-roles-r{revision}.json")
             },
             clock: format!("s08-operational-extension-started-r{revision}.json"),
-            reader_adoption: if ordinal == 20 {
+            reader_adoption: if ordinal == 21 {
+                "s08-operational-extension-reader-adoption-r24-checked.json".into()
+            } else if ordinal == 20 {
                 "s08-operational-extension-reader-adoption-r23-checked.json".into()
             } else if ordinal == 19 {
                 "s08-operational-extension-reader-adoption-r22-checked.json".into()
@@ -406,7 +433,9 @@ impl OperationalExecutionPaths {
             },
             query: format!("s08-operational-extension-query-r{revision}.json"),
             pin: format!("swap-s08-operational-effect-lease-r{revision}.json"),
-            time_owner: if ordinal == 20 {
+            time_owner: if ordinal == 21 {
+                CONTACT_OBS2_TIME_OWNER_FILE.to_owned()
+            } else if ordinal == 20 {
                 CONTACT_NS8_R1_TIME_OWNER_FILE.to_owned()
             } else if ordinal == 19 {
                 CONTACT_NS8_TIME_OWNER_FILE.to_owned()
@@ -465,7 +494,7 @@ impl OperationalExecutionPaths {
         if path == std::path::Path::new(RUN_ROOT).join(&corrected.selection) {
             return Ok(corrected);
         }
-        (1..=20)
+        (1..=21)
             .find_map(|n| {
                 let p = Self::for_ordinal(n).ok()?;
                 (path == std::path::Path::new(RUN_ROOT).join(&p.selection)).then_some(p)
@@ -1041,6 +1070,7 @@ impl VerifiedOperationalExtension {
         let run4 = v["schema"] == CLOCK_RUN4_SCHEMA;
         let run5 = v["schema"] == CLOCK_RUN5_SCHEMA;
         let further = v["schema"] == CLOCK_FURTHER_SCHEMA;
+        let contact_obs2 = v["schema"] == CLOCK_CONTACT_OBS2_SCHEMA;
         let contact_ns8_r1 = v["schema"] == CLOCK_CONTACT_NS8_R1_SCHEMA;
         let contact_ns8 = v["schema"] == CLOCK_CONTACT_NS8_SCHEMA;
         let contact_ns7 = v["schema"] == CLOCK_CONTACT_NS7_SCHEMA;
@@ -1059,7 +1089,8 @@ impl VerifiedOperationalExtension {
             || contact_ns6
             || contact_ns7
             || contact_ns8
-            || contact_ns8_r1;
+            || contact_ns8_r1
+            || contact_obs2;
         if (run5 || further || contact) != self.is_successor()
             || (self.is_tail_successor() && !(further || contact))
             || (contact && !self.is_tail_successor())
@@ -1104,6 +1135,7 @@ impl VerifiedOperationalExtension {
             || contact_ns7
             || contact_ns8
             || contact_ns8_r1
+            || contact_obs2
         {
             fields.extend([
                 "failed_clock_sha256",
@@ -1112,7 +1144,13 @@ impl VerifiedOperationalExtension {
                 "original_preparation_receipt_sha256",
             ]);
         }
-        if contact_ns4 || contact_ns5 || contact_ns6 || contact_ns7 || contact_ns8 || contact_ns8_r1
+        if contact_ns4
+            || contact_ns5
+            || contact_ns6
+            || contact_ns7
+            || contact_ns8
+            || contact_ns8_r1
+            || contact_obs2
         {
             fields.push("confirmed_transfer_sha256");
         }
@@ -1150,7 +1188,9 @@ impl VerifiedOperationalExtension {
         }
         let (ordinal, height, block, state) = if contact {
             if n("run_ordinal")?
-                != if contact_ns8_r1 {
+                != if contact_obs2 {
+                    21
+                } else if contact_ns8_r1 {
                     20
                 } else if contact_ns8 {
                     19
@@ -1172,7 +1212,9 @@ impl VerifiedOperationalExtension {
                     11
                 }
                 || v["time_owner_decision_sha256"]
-                    != if contact_ns8_r1 {
+                    != if contact_obs2 {
+                        CONTACT_OBS2_TIME_OWNER_SHA256
+                    } else if contact_ns8_r1 {
                         CONTACT_NS8_R1_TIME_OWNER_SHA256
                     } else if contact_ns8 {
                         CONTACT_NS8_TIME_OWNER_SHA256
@@ -1298,8 +1340,23 @@ impl VerifiedOperationalExtension {
                         || n("checkpoint_height")? != CONTACT_NS8_R1_CHECKPOINT_HEIGHT
                         || v["checkpoint_block_hash_hex"] != CONTACT_NS8_R1_CHECKPOINT_BLOCK_HEX
                         || v["checkpoint_state_hash_hex"] != CONTACT_NS8_R1_CHECKPOINT_STATE_HEX))
+                || (contact_obs2
+                    && (v["failed_clock_sha256"] != CONTACT_OBS2_PREDECESSOR_CLOCK_SHA256
+                        || v["failed_selection_sha256"]
+                            != CONTACT_OBS2_PREDECESSOR_SELECTION_SHA256
+                        || v["failed_cleanup_sha256"] != CONTACT_OBS2_PREDECESSOR_CLEANUP_SHA256
+                        || v["original_preparation_receipt_sha256"]
+                            != CONTACT_PREPARATION_RECEIPT_SHA256
+                        || v["confirmed_transfer_sha256"]
+                            != CONTACT_OBS2_CONFIRMED_TRANSFER_SHA256
+                        || n("start_unix")? <= CONTACT_OBS2_AFTER_UNIX
+                        || n("checkpoint_height")? != CONTACT_OBS2_CHECKPOINT_HEIGHT
+                        || v["checkpoint_block_hash_hex"] != CONTACT_OBS2_CHECKPOINT_BLOCK_HEX
+                        || v["checkpoint_state_hash_hex"] != CONTACT_OBS2_CHECKPOINT_STATE_HEX))
                 || v["predecessor_clock_sha256"]
-                    != if contact_ns8_r1 {
+                    != if contact_obs2 {
+                        CONTACT_OBS2_PREDECESSOR_CLOCK_SHA256
+                    } else if contact_ns8_r1 {
                         CONTACT_NS8_R1_PREDECESSOR_CLOCK_SHA256
                     } else if contact_ns8 {
                         CONTACT_NS8_PREDECESSOR_CLOCK_SHA256
@@ -1325,7 +1382,9 @@ impl VerifiedOperationalExtension {
                 return Err(Error::InvalidAuthorization);
             }
             (
-                if contact_ns8_r1 {
+                if contact_obs2 {
+                    21
+                } else if contact_ns8_r1 {
                     20
                 } else if contact_ns8 {
                     19
@@ -1500,6 +1559,12 @@ fn installed_effect_predecessor_matches(
                 && hex::encode(binding.master_authorization_sha256) == CONTACT_MASTER_SHA256
                 && hex::encode(previous_clock_sha256) == CONTACT_PREDECESSOR_CLOCK_SHA256
         }
+        (21, Some(previous)) => {
+            previous.run_ordinal == 20
+                && hex::encode(previous.master_authorization_sha256) == CONTACT_MASTER_SHA256
+                && previous.master_authorization_sha256 == binding.master_authorization_sha256
+                && hex::encode(previous_clock_sha256) == CONTACT_OBS2_PREDECESSOR_CLOCK_SHA256
+        }
         (20, Some(previous)) => {
             previous.run_ordinal == 19
                 && hex::encode(previous.master_authorization_sha256) == CONTACT_MASTER_SHA256
@@ -1623,7 +1688,7 @@ impl VerifiedOperationalClock {
         if hex::encode(self.permit) == TAIL_SUCCESSOR_PERMIT_DIGEST_HEX
             && self
                 .effect_lease
-                .is_some_and(|b| (9..=20).contains(&b.run_ordinal))
+                .is_some_and(|b| (9..=21).contains(&b.run_ordinal))
         {
             TAIL_MONITOR_MAX_HEIGHT
         } else if hex::encode(self.permit) == SUCCESSOR_PERMIT_DIGEST_HEX
@@ -1865,7 +1930,7 @@ impl VerifiedReaderAdoption {
         use std::path::Path;
         let root = Path::new(RUN_ROOT);
         let paths = OperationalExecutionPaths::selected()?;
-        if !(5..=20).contains(&paths.ordinal) {
+        if !(5..=21).contains(&paths.ordinal) {
             return Err(Error::InvalidAuthorization);
         }
         let selection_path = root.join(&paths.selection);
@@ -2151,7 +2216,7 @@ mod tests {
         );
         assert_eq!(paths.time_owner, CONTACT_SUCCESSOR_TIME_OWNER_FILE);
         assert_eq!(paths.permit_file(), tail.permit_filename());
-        assert!(OperationalExecutionPaths::for_ordinal(21).is_err());
+        assert!(OperationalExecutionPaths::for_ordinal(22).is_err());
     }
     #[test]
     fn ns2_time_artifact_successor_requires_actual_installed_lease_and_stopped_checkpoint() {
@@ -2277,7 +2342,7 @@ mod tests {
         );
         assert_eq!(paths.time_owner, CONTACT_NS2_TIME_OWNER_FILE);
         assert_eq!(paths.permit_file(), tail.permit_filename());
-        assert!(OperationalExecutionPaths::for_ordinal(21).is_err());
+        assert!(OperationalExecutionPaths::for_ordinal(22).is_err());
     }
     #[test]
     fn ns3_time_artifact_successor_requires_actual_installed_lease_and_stopped_checkpoint() {
@@ -2442,7 +2507,7 @@ mod tests {
         }
         assert_eq!(paths.time_owner, CONTACT_NS3_TIME_OWNER_FILE);
         assert_eq!(paths.permit_file(), tail.permit_filename());
-        assert!(OperationalExecutionPaths::for_ordinal(21).is_err());
+        assert!(OperationalExecutionPaths::for_ordinal(22).is_err());
     }
     #[test]
     fn ns4_clock_is_one_receive_only_successor_of_the_installed_ns3_lease() {
@@ -2564,7 +2629,7 @@ mod tests {
             .ordinal,
             15
         );
-        assert!(OperationalExecutionPaths::for_ordinal(21).is_err());
+        assert!(OperationalExecutionPaths::for_ordinal(22).is_err());
         for refused in [
             "s08-operational-extension-selection-r18.json",
             "s08-operational-extension-selection-r18-ready.json",
@@ -2698,7 +2763,7 @@ mod tests {
             .ordinal,
             16
         );
-        assert!(OperationalExecutionPaths::for_ordinal(21).is_err());
+        assert!(OperationalExecutionPaths::for_ordinal(22).is_err());
         for refused in [
             "s08-operational-extension-selection-r19-copy.json",
             "s08-operational-extension-selection-r19-ready.json",
@@ -2832,7 +2897,7 @@ mod tests {
             .ordinal,
             17
         );
-        assert!(OperationalExecutionPaths::for_ordinal(21).is_err());
+        assert!(OperationalExecutionPaths::for_ordinal(22).is_err());
         for refused in [
             "s08-operational-extension-selection-r20.json",
             "s08-operational-extension-selection-r20-ready.json",
@@ -2966,7 +3031,7 @@ mod tests {
             .ordinal,
             18
         );
-        assert!(OperationalExecutionPaths::for_ordinal(21).is_err());
+        assert!(OperationalExecutionPaths::for_ordinal(22).is_err());
         for refused in [
             "s08-operational-extension-selection-r21.json",
             "s08-operational-extension-selection-r21-ready.json",
@@ -3100,7 +3165,7 @@ mod tests {
             .ordinal,
             19
         );
-        assert!(OperationalExecutionPaths::for_ordinal(21).is_err());
+        assert!(OperationalExecutionPaths::for_ordinal(22).is_err());
         for refused in [
             "s08-operational-extension-selection-r22.json",
             "s08-operational-extension-selection-r22-ready.json",
@@ -3234,11 +3299,145 @@ mod tests {
             .ordinal,
             20
         );
-        assert!(OperationalExecutionPaths::for_ordinal(21).is_err());
+        assert!(OperationalExecutionPaths::for_ordinal(22).is_err());
         for refused in [
             "s08-operational-extension-selection-r23.json",
             "s08-operational-extension-selection-r23-ready.json",
             "s08-operational-extension-selection-r23-checked-copy.json",
+        ] {
+            assert!(
+                OperationalExecutionPaths::from_selection(
+                    &std::path::Path::new(RUN_ROOT).join(refused)
+                )
+                .is_err()
+            );
+        }
+    }
+    #[test]
+    fn obs2_clock_is_one_external_only_successor_of_the_closed_ns8_r1_lease() {
+        let tail =
+            VerifiedOperationalExtension::verify(&approved_tail_successor_permit_bytes().unwrap())
+                .unwrap();
+        let selection = [122; 32];
+        let start = CONTACT_OBS2_AFTER_UNIX + 1;
+        let wire = serde_json::json!({
+            "schema":CLOCK_CONTACT_OBS2_SCHEMA,"root":RUN_ROOT,"owner_decision_sha256":DECISION_SHA256,
+            "time_owner_decision_sha256":CONTACT_OBS2_TIME_OWNER_SHA256,"selection_sha256":hex::encode(selection),
+            "permit_sha256":hex::encode(tail.permit_sha256()),"boot_id":"obs2-data-only",
+            "started_monotonic_ns":1u64,"action_deadline_monotonic_ns":6_600_000_000_001u64,
+            "deadline_monotonic_ns":7_200_000_000_001u64,"start_unix":start,
+            "action_deadline_unix":start+6600,"deadline_unix":start+7200,
+            "budget_seconds":7200,"cleanup_reserve_seconds":600,"master_authorization_sha256":CONTACT_MASTER_SHA256,
+            "run_ordinal":21,"predecessor_clock_sha256":CONTACT_OBS2_PREDECESSOR_CLOCK_SHA256,
+            "failed_clock_sha256":CONTACT_OBS2_PREDECESSOR_CLOCK_SHA256,
+            "failed_selection_sha256":CONTACT_OBS2_PREDECESSOR_SELECTION_SHA256,
+            "failed_cleanup_sha256":CONTACT_OBS2_PREDECESSOR_CLEANUP_SHA256,
+            "original_preparation_receipt_sha256":CONTACT_PREPARATION_RECEIPT_SHA256,
+            "confirmed_transfer_sha256":CONTACT_OBS2_CONFIRMED_TRANSFER_SHA256,
+            "checkpoint_height":CONTACT_OBS2_CHECKPOINT_HEIGHT,
+            "checkpoint_block_hash_hex":CONTACT_OBS2_CHECKPOINT_BLOCK_HEX,
+            "checkpoint_state_hash_hex":CONTACT_OBS2_CHECKPOINT_STATE_HEX
+        });
+        let clock = tail
+            .verify_clock_binding(&cj::encode(&wire).unwrap(), selection)
+            .unwrap();
+        assert_eq!(clock.monitor_max_height(), 6143);
+        assert_eq!((tail.max_native_height(), MAX_HANDOVERS), (6144, 14));
+        assert!(clock.check_live(&tail).is_err());
+        let binding = clock.effect_lease().unwrap();
+        let mut prior = binding;
+        prior.run_ordinal = 20;
+        assert!(installed_effect_predecessor_matches(
+            binding,
+            Some(prior),
+            id(CONTACT_OBS2_PREDECESSOR_CLOCK_SHA256).unwrap()
+        ));
+        prior.run_ordinal = 14;
+        assert!(!installed_effect_predecessor_matches(
+            binding,
+            Some(prior),
+            id(CONTACT_OBS2_PREDECESSOR_CLOCK_SHA256).unwrap()
+        ));
+        for (field, value) in [
+            ("run_ordinal", serde_json::json!(22)),
+            ("schema", serde_json::json!(CLOCK_CONTACT_NS3_SCHEMA)),
+            (
+                "time_owner_decision_sha256",
+                serde_json::json!(CONTACT_NS3_TIME_OWNER_SHA256),
+            ),
+            (
+                "master_authorization_sha256",
+                serde_json::json!(CONTACT_OBS2_TIME_OWNER_SHA256),
+            ),
+            (
+                "predecessor_clock_sha256",
+                serde_json::json!(CONTACT_NS3_FAILED_CLOCK_SHA256),
+            ),
+            ("failed_clock_sha256", serde_json::json!("aa".repeat(32))),
+            (
+                "failed_selection_sha256",
+                serde_json::json!("aa".repeat(32)),
+            ),
+            ("failed_cleanup_sha256", serde_json::json!("aa".repeat(32))),
+            (
+                "confirmed_transfer_sha256",
+                serde_json::json!("aa".repeat(32)),
+            ),
+            (
+                "checkpoint_height",
+                serde_json::json!(CONTACT_OBS2_CHECKPOINT_HEIGHT - 1),
+            ),
+            (
+                "checkpoint_state_hash_hex",
+                serde_json::json!("aa".repeat(32)),
+            ),
+            ("budget_seconds", serde_json::json!(10800)),
+        ] {
+            let mut crossed = wire.clone();
+            crossed[field] = value;
+            assert!(
+                tail.verify_clock_binding(&cj::encode(&crossed).unwrap(), selection)
+                    .is_err(),
+                "{field}"
+            );
+        }
+        let mut missing = wire.clone();
+        missing
+            .as_object_mut()
+            .unwrap()
+            .remove("confirmed_transfer_sha256");
+        assert!(
+            tail.verify_clock_binding(&cj::encode(&missing).unwrap(), selection)
+                .is_err()
+        );
+        let paths = OperationalExecutionPaths::for_ordinal(21).unwrap();
+        assert_eq!(
+            paths.selection,
+            "s08-operational-extension-selection-r24-checked.json"
+        );
+        assert_eq!(
+            paths.roles,
+            "s08-operational-extension-roles-r24-checked.json"
+        );
+        assert_eq!(
+            paths.reader_adoption,
+            "s08-operational-extension-reader-adoption-r24-checked.json"
+        );
+        assert_eq!(paths.clock, "s08-operational-extension-started-r24.json");
+        assert_eq!(paths.time_owner, CONTACT_OBS2_TIME_OWNER_FILE);
+        assert_eq!(
+            OperationalExecutionPaths::from_selection(
+                &std::path::Path::new(RUN_ROOT).join(&paths.selection)
+            )
+            .unwrap()
+            .ordinal,
+            21
+        );
+        assert!(OperationalExecutionPaths::for_ordinal(22).is_err());
+        for refused in [
+            "s08-operational-extension-selection-r24.json",
+            "s08-operational-extension-selection-r24-ready.json",
+            "s08-operational-extension-selection-r24-checked-copy.json",
         ] {
             assert!(
                 OperationalExecutionPaths::from_selection(
@@ -3420,7 +3619,7 @@ mod tests {
             );
             prior = next;
         }
-        assert!(OperationalExecutionPaths::for_ordinal(21).is_err());
+        assert!(OperationalExecutionPaths::for_ordinal(22).is_err());
         assert!(
             OperationalExecutionPaths::from_selection(std::path::Path::new(
                 "/tmp/s08-operational-extension-selection-r9.json"

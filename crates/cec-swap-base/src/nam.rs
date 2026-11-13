@@ -2660,7 +2660,7 @@ impl FreshnessSample<'_> {
             .zip(self.observed.checked_add(self.elapsed))
             .map(|(wall, monotonic)| wall.max(monotonic));
         eprintln!(
-            "SWAP_NATIVE_FRESHNESS stage={stage:?} first_refusal={:?} native_age_s={:?} observation_age_s={:?} future_s={:?} elapsed_ceil_s={} max_age_s={} native_lag_s={} uncertainty_s={}",
+            "SWAP_NATIVE_FRESHNESS stage={stage:?} first_refusal={:?} native_age_s={:?} observation_age_s={:?} future_s={:?} elapsed_ceil_s={} max_age_s={} native_lag_s={} uncertainty_s={} native_consensus_seconds={} observed_seconds={} wall_seconds={} latest_upper_seconds={:?}",
             verdict.as_ref().err(),
             latest.map(|v| v.saturating_sub(self.native_time)),
             latest.map(|v| v.saturating_sub(self.observed)),
@@ -2669,6 +2669,10 @@ impl FreshnessSample<'_> {
             self.timing.max_observation_age,
             self.timing.native_clock_lag,
             self.timing.clock_uncertainty,
+            self.native_time,
+            self.observed,
+            self.wall,
+            latest,
         );
     }
 }

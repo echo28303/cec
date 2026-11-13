@@ -478,10 +478,7 @@ pub(crate) fn observe_with(
     let fetched = fetch(from, deadline);
     lease.check_current().map_err(|_| WalletError::History)?;
     let target = fetched?;
-    if Instant::now() >= deadline
-        || target < from
-        || target - from > crate::runtime_history::MAX_TURN
-    {
+    if Instant::now() >= deadline || !observation_target_in_turn(from, target) {
         return Err(WalletError::History);
     }
     eprintln!(
@@ -539,7 +536,45 @@ pub(crate) fn observe_with(
         successor.proof_checks,
         successor.authorization_checks
     );
+    let aggregate = |rows: &[cec_ledger::page_store::Work]| {
+        serde_json::json!({
+            "object_reads":rows.iter().map(|w| w.object_reads).sum::<u64>(),
+            "object_writes":rows.iter().map(|w| w.object_writes).sum::<u64>(),
+            "bytes_read":rows.iter().map(|w| w.bytes_read).sum::<u64>(),
+            "bytes_written":rows.iter().map(|w| w.bytes_written).sum::<u64>(),
+            "syncs":rows.iter().map(|w| w.syncs).sum::<u64>()
+        })
+    };
+    eprintln!(
+        "SWAP_ABORT_PUBLIC stage=PublicCow evidence={}",
+        serde_json::json!({
+            "from_height":from,"target_height":target,"successor_height":observed.successor_height(),
+            "target_indexes":aggregate(&observed.index_work()),
+            "successor_indexes":aggregate(observed.successor_index_work()),
+            "target_evidence":aggregate(&[observed.evidence_work()]),
+            "successor_evidence":aggregate(&[observed.successor_evidence_work()]),
+            "scope":"public page-store logical work; excludes captured inputs and download cache"
+        })
+    );
+    observed.check_current().map_err(|_| WalletError::History)?;
     Ok(observed)
+}
+
+fn observation_target_in_turn(from: u64, target: u64) -> bool {
+    target
+        .checked_sub(from)
+        .is_some_and(|delta| delta < crate::runtime_history::MAX_TURN)
+        && target.checked_add(1).is_some()
+}
+
+#[cfg(test)]
+#[test]
+fn public_observation_turn_reserves_signed_successor() {
+    assert!(observation_target_in_turn(7, 7));
+    assert!(observation_target_in_turn(7, 7 + 2047));
+    assert!(!observation_target_in_turn(7, 7 + 2048));
+    assert!(!observation_target_in_turn(7, 6));
+    assert!(!observation_target_in_turn(u64::MAX, u64::MAX));
 }
 
 pub(crate) fn advance_until(
