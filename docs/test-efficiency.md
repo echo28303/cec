@@ -1017,3 +1017,11 @@ come from retained measurements and explicit uncertainty, never the superseded
 4100-second whole-payment forecast. Component tests, actual cutoff/Stop and
 selected-reader checks precede the sole live window. The support S08 report
 records their actual scope and the final acceptance result.
+
+The first NS4 Journey preflight refused before any clock or retained service:
+its full signed replay result exceeded a metadata-only1 MiB pin bound. The
+checked preparation uses the existing64 MiB capture bound for that replay only.
+`r18-checked` selection/roles/adoption/stopped records bind the fixed prestart
+correction and preserve the rejected unsuffixed records. The same absent
+`started-r18.json`, owner instruction and consumed financial lineage remain;
+this correction supplies no additional time, reconstruction or financial grant.

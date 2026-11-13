@@ -1412,11 +1412,12 @@ class Run:
                 and self._s04_application_selection is None and self._nam_supply_controller is None,
                 "S08_EXTENSION_SELECTION_SCOPE")
         path = Path(path)
-        revision = re.fullmatch(r"s08-operational-extension-selection-r(8|9|1[0-8])(-store-corrected|-ready)?\.json", path.name)
+        revision = re.fullmatch(r"s08-operational-extension-selection-r(8|9|1[0-8])(-store-corrected|-ready|-checked)?\.json", path.name)
         require(path.parent == root and revision is not None
-                and ((revision[1] != "17" and revision[2] is None)
+                and ((revision[1] not in ("17", "18") and revision[2] is None)
                      or (revision[1] == "15" and revision[2] == "-store-corrected")
-                     or (revision[1] == "17" and revision[2] == "-ready"))
+                     or (revision[1] == "17" and revision[2] == "-ready")
+                     or (revision[1] == "18" and revision[2] == "-checked"))
                 and type(expected_sha256) is str and re.fullmatch(r"[0-9a-f]{64}", expected_sha256),
                 "S08_EXTENSION_SELECTION_PATH")
         value = s28_node_selection_json(path, expected_sha256)
@@ -1602,8 +1603,10 @@ class Run:
             for name in ("failed_performance", "prior_closeout", "original_request", "original_result",
                          "original_inputs", "original_outcome_evidence"):
                 pin(authority[name], 1048576)
-            for name in ("bob_snapshot", "bob_audit", "signed_replay"):
+            for name in ("bob_snapshot", "bob_audit"):
                 pin(authority["shared_cut"][name], 1048576)
+            # Signed DATA exports use the maintained 64 MiB capture ceiling.
+            pin(authority["shared_cut"]["signed_replay"], 64 * 1024 * 1024)
             previous = read_json(root / fixed["failed_clock"][0], 16384)
             cleanup = read_json(root / fixed["failed_cleanup"][0], 1048576)
             require(previous.get("run_ordinal") == 14
@@ -1623,9 +1626,47 @@ class Run:
             metadata = roles.get("_build_metadata", {})
             require(metadata.get("original_transfer_successor") == authority_pin,
                     "S08_NS4_SELECTED_AUTHORITY_METADATA")
+            correction_pin = {"path": str(root / "s08-ns4-checked-prestart-artifact-correction.json"),
+                              "sha256_hex": "1c1565ae5c736eca9b0fd15744328ce75b6972f6ca37a8513f34963b4d5da48c"}
+            require(metadata.get("ns4_prestart_correction") == correction_pin,
+                    "S08_NS4_SELECTED_PRESTART_CORRECTION")
+            correction = read_json(pin(correction_pin, 131072), 131072)
+            require(correction.get("schema") == "cec-swaps-s08-ns4-prestart-artifact-correction-v1"
+                    and correction.get("root") == str(root) and correction.get("task") == "S08-NS4"
+                    and correction.get("goal_sha256") == authority["goal_sha256"]
+                    and correction.get("financial_master_sha256") == authority["financial_master_sha256"]
+                    and correction.get("prospective_authority") == authority_pin
+                    and correction.get("clock") == str(root / "s08-operational-extension-started-r18.json")
+                    and correction.get("clock_started") is False and correction.get("retained_services_started") is False
+                    and correction.get("maximum_corrections") == 1
+                    and correction.get("no_additional_time") is True
+                    and correction.get("no_additional_reconstruction") is True
+                    and correction.get("no_additional_financial_permissions") is True
+                    and correction.get("preserve_all_prior_records") is True
+                    and correction.get("failure_stage") == "IMMUTABLE_REPLAY_PIN_SIZE_BEFORE_CLOCK"
+                    and correction.get("original_source_head") == "17267e9012817c84a80c16430e0c38bee65404ca"
+                    and correction.get("original_source_head") != value["source_head"]
+                    and correction.get("corrected_selection") == str(path)
+                    and correction.get("corrected_roles") == str(roles_path)
+                    and correction.get("corrected_reader_adoption") == str(root / "s08-operational-extension-reader-adoption-r18-checked.json")
+                    and correction.get("corrected_stopped") == str(root / "s08-operational-extension-stopped-state-r18-checked.json"),
+                    "S08_NS4_EXACT_PRESTART_CORRECTION")
+            correction_files = {
+                "failed_selection": root / "s08-operational-extension-selection-r18.json",
+                "failed_roles": root / "s08-operational-extension-roles-r18.json",
+                "failed_reader_adoption": root / "s08-operational-extension-reader-adoption-r18.json",
+                "failed_stopped": root / "s08-operational-extension-stopped-state-r18.json",
+                "failed_stderr": root.parent / "ns4/actual-journey-preflight.stderr",
+                "original_preflight": root.parent / "ns4/rejected-preflight-source.py",
+                "original_financial_master": root / "s08-original-transfer-owner-amendment-r14.json",
+            }
+            for name, target in correction_files.items():
+                require(pin(correction[name], 1048576) == target, "S08_NS4_PRESTART_HISTORY_PATH")
+            require(correction["original_financial_master"]["sha256_hex"] == authority["financial_master_sha256"],
+                    "S08_NS4_PRESTART_FINANCIAL_MASTER")
             adopted_path = pin(metadata.get("reader_adoption"), 16384)
-            stopped_path = root / "s08-operational-extension-stopped-state-r18.json"
-            require(adopted_path == root / "s08-operational-extension-reader-adoption-r18.json"
+            stopped_path = root / "s08-operational-extension-stopped-state-r18-checked.json"
+            require(adopted_path == root / "s08-operational-extension-reader-adoption-r18-checked.json"
                     and digest(stopped_path) == value["stopped_reconciliation_sha256"]
                     and read_json(stopped_path, 1048576).get("installed_clock_sha256") == authority["predecessor_clock_sha256"],
                     "S08_NS4_SELECTED_DEPENDENT_PATHS")
@@ -1732,6 +1773,8 @@ class Run:
             clock_name = "s08-operational-extension-started-r15.json"
         elif selected["path"].name == "s08-operational-extension-selection-r17-ready.json":
             clock_name = "s08-operational-extension-started-r17.json"
+        elif selected["path"].name == "s08-operational-extension-selection-r18-checked.json":
+            clock_name = "s08-operational-extension-started-r18.json"
         return {"CEC_SWAPS_S08_OPERATIONAL_EXTENSION": selected["value"]["permit"]["path"],
                 "CEC_SWAPS_S08_OPERATIONAL_EXTENSION_SELECTION": str(selected["path"]),
                 "CEC_SWAPS_S08_OPERATIONAL_EXTENSION_CLOCK": str(root / clock_name)}

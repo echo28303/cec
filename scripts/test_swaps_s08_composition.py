@@ -102,14 +102,17 @@ class CompositionTests(unittest.TestCase):
                    CEC_SWAPS_S08_OWNER='1', CEC_SWAPS_S08_LABEL='native-payout',
                    CEC_NAM_PHASE_DEADLINE_NS=str(clock['action_deadline_monotonic_ns']),
                    **s.operational_environment())
-        if ordinal==15:env.update(CEC_SWAPS_S08_OWNER='0',CEC_SWAPS_S08_LABEL='native-onward-received')
+        if ordinal==15:
+            env.update(CEC_SWAPS_S08_OWNER='0',CEC_SWAPS_S08_LABEL='native-onward-received')
+            selection['ns4_prestart_correction']=dict(path=str(self.root/s.OPERATIONAL_NS4_PRESTART_CORRECTION),
+                sha256_hex=s.OPERATIONAL_NS4_PRESTART_CORRECTION_SHA)
         if ordinal==14:selection['ns3_prestart_correction']=dict(path=str(self.root/s.OPERATIONAL_NS3_PRESTART_CORRECTION),
             sha256_hex=s.OPERATIONAL_NS3_PRESTART_CORRECTION_SHA)
         # Only expensive retained metadata authentication is substituted. The
         # real selected-run router, finite clock and both env consumers execute.
         with mock.patch.object(s, 'operational_selection', return_value=selected), mock.patch.object(
                 s, 'operational_time_owner', return_value=clock['time_owner_decision_sha256']), mock.patch.object(
-                s, 'completed_operational_claim'), mock.patch.object(s, 'ns3_prestart_artifact_correction'):
+                s, 'completed_operational_claim'), mock.patch.object(s, 'ns3_prestart_artifact_correction'), mock.patch.object(s,'ns4_prestart_artifact_correction'):
             yield selection, dict(env=env, timeout=5), clock
 
     def exchange(self, selection, request, ready=False):
@@ -583,7 +586,7 @@ class CheckedNs3LabTests(unittest.TestCase):
                      's08-operational-extension-selection-r17-final.json',
                      's08-operational-extension-selection-r17-store-corrected.json',
                      's08-operational-extension-selection-r16-checked.json',
-                     's08-operational-extension-selection-r18-checked.json'):
+                     's08-operational-extension-selection-r18.json'):
             with self.subTest(name=name), mock.patch.object(lab, 's28_node_selection_json') as loading:
                 with self.assertRaisesRegex(lab.LabError, 'S08_EXTENSION_SELECTION_PATH'):
                     run.select_s08_operational_extension(s.ROOT/name, 'ab'*32)
@@ -646,12 +649,12 @@ class CheckedNs3LabTests(unittest.TestCase):
 
 
 class CheckedNs4LabTests(unittest.TestCase):
-    def test_actual_lab_unsuffixed_ns4_route_and_original_clock(self):
+    def test_actual_lab_checked_ns4_route_and_original_clock(self):
         s=controller();lab=s.module('s08_ns4_lab',s.C/'scripts/cec-lab')
         run=object.__new__(lab.Run);run.path=s.ROOT/'native';run._swaps_s08=True
         for name in ('_context','runtime_selection','_s28_node_selection','_p7_node_selection',
                      '_s04_application_selection','_nam_supply_controller'):setattr(run,name,None)
-        path=s.ROOT/'s08-operational-extension-selection-r18.json'
+        path=s.ROOT/'s08-operational-extension-selection-r18-checked.json'
         with mock.patch.object(lab,'s28_node_selection_json',side_effect=RuntimeError('NS4_SELECTION_REACHED')) as load:
             with self.assertRaisesRegex(RuntimeError,'NS4_SELECTION_REACHED'):
                 run.select_s08_operational_extension(path,'ab'*32)
@@ -660,6 +663,48 @@ class CheckedNs4LabTests(unittest.TestCase):
             value=dict(permit=dict(path=str(s.ROOT/'s08-operational-extension-tail-permit.json'))))
         with mock.patch.object(lab,'digest',return_value='ab'*32):env=run.s08_operational_environment()
         self.assertEqual(env['CEC_SWAPS_S08_OPERATIONAL_EXTENSION_CLOCK'],str(s.ROOT/'s08-operational-extension-started-r18.json'))
+
+    def test_ns4_fixed_prestart_correction_preserves_rejected_packet_and_one_clock(self):
+        s=controller();s.select_further_operational_run(15);s.select_operational_tail()
+        with tempfile.TemporaryDirectory() as directory:
+            s.ROOT=Path(directory)
+            def pin(name):
+                path=s.ROOT/name;path.write_bytes(s.base.encoded(dict(retained=name)))
+                return dict(path=str(path),sha256_hex=s.sha(path))
+            value=dict(schema='cec-swaps-s08-ns4-prestart-artifact-correction-v1',task='S08-NS4',root=str(s.ROOT),
+                goal_sha256=s.OPERATIONAL_NS4_GOAL_SHA,financial_master_sha256=s.OPERATIONAL_TRANSFER_MASTER_SHA,
+                clock=str(s.ROOT/s.OPERATIONAL_CLOCK),clock_started=False,retained_services_started=False,
+                no_additional_time=True,no_additional_reconstruction=True,no_additional_financial_permissions=True,
+                preserve_all_prior_records=True,failure_stage='IMMUTABLE_REPLAY_PIN_SIZE_BEFORE_CLOCK',
+                corrected_selection=str(s.ROOT/s.OPERATIONAL_SELECTION),corrected_roles=str(s.ROOT/s.OPERATIONAL_ROLES),
+                corrected_reader_adoption=str(s.ROOT/s.OPERATIONAL_READER_ADOPTION),corrected_stopped=str(s.ROOT/s.OPERATIONAL_STOPPED),
+                failed_selection=pin('s08-operational-extension-selection-r18.json'),
+                failed_roles=pin('s08-operational-extension-roles-r18.json'),
+                failed_reader_adoption=pin('s08-operational-extension-reader-adoption-r18.json'),
+                failed_stopped=pin('s08-operational-extension-stopped-state-r18.json'),
+                failed_stderr=pin('preflight.stderr'),original_preflight=pin('preflight.json'),
+                prospective_authority=pin(s.OPERATIONAL_NS4_OWNER),original_financial_master=pin(s.OPERATIONAL_TRANSFER_MASTER))
+            s.OPERATIONAL_NS4_OWNER_SHA=value['prospective_authority']['sha256_hex']
+            s.OPERATIONAL_TRANSFER_MASTER_SHA=value['original_financial_master']['sha256_hex']
+            value['financial_master_sha256']=s.OPERATIONAL_TRANSFER_MASTER_SHA
+            path=s.ROOT/s.OPERATIONAL_NS4_PRESTART_CORRECTION
+            def selected(record):
+                path.write_bytes(s.base.encoded(record));s.OPERATIONAL_NS4_PRESTART_CORRECTION_SHA=s.sha(path)
+            selected(value)
+            checked=s.ns4_prestart_artifact_correction(require_unstarted=True)
+            self.assertEqual(checked['clock'],str(s.ROOT/'s08-operational-extension-started-r18.json'))
+            for field,new in (('clock_started',True),('no_additional_time',False),
+                    ('corrected_selection',str(s.ROOT/'s08-operational-extension-selection-r18.json')),
+                    ('corrected_stopped',str(s.ROOT/'s08-operational-extension-stopped-state-r18.json'))):
+                with self.subTest(field=field):
+                    selected(dict(value,**{field:new}))
+                    with self.assertRaisesRegex(RuntimeError,'EXACT_PRESTART_CORRECTION'):s.ns4_prestart_artifact_correction()
+            selected(value)
+            (s.ROOT/s.OPERATIONAL_CLOCK).write_bytes(b'original started clock')
+            with self.assertRaisesRegex(RuntimeError,'CLOCK_NOT_STARTED'):s.ns4_prestart_artifact_correction(require_unstarted=True)
+            (s.ROOT/s.OPERATIONAL_CLOCK).unlink()
+            (s.ROOT/'s08-operational-extension-selection-r18.json').write_bytes(b'changed failed packet')
+            with self.assertRaisesRegex(RuntimeError,'PIN_CHANGED'):s.ns4_prestart_artifact_correction()
 
     @unittest.skipUnless(os.environ.get('CEC_S08_NS4_CHECKED_PREFLIGHT')=='1',
         'explicit frozen NS4 artifacts not selected: actual offline Journey preflight NOT_RUN')
