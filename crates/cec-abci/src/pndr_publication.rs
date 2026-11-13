@@ -310,7 +310,7 @@ fn check_operational_effect_clock(
     };
     let clock = clock.ok_or(Error::Guarded)?;
     let lease = clock.effect_lease().ok_or(Error::Guarded)?;
-    if !(5..=19).contains(&lease.run_ordinal)
+    if !(5..=20).contains(&lease.run_ordinal)
         || (lease.run_ordinal == 5
             && hex::encode(lease.predecessor_clock_sha256)
                 != cec_core::pndr_swaps_s08_extension::RUN5_PREDECESSOR_CLOCK_SHA256)
@@ -336,7 +336,7 @@ fn check_operational_effect_clock(
     let selected_clock = read_operational_effect_file(&root.join(&paths.clock), 16384)?;
     if matches!(
         lease.run_ordinal,
-        11 | 12 | 13 | 14 | 15 | 16 | 17 | 18 | 19
+        11 | 12 | 13 | 14 | 15 | 16 | 17 | 18 | 19 | 20
     ) {
         let amendment = read_operational_effect_file(
             &root.join(cec_core::pndr_swaps_s08_extension::CONTACT_MASTER_FILE),
@@ -348,10 +348,15 @@ fn check_operational_effect_clock(
             return Err(Error::Guarded);
         }
     }
-    if matches!(lease.run_ordinal, 12 | 13 | 14 | 15 | 16 | 17 | 18 | 19) {
+    if matches!(
+        lease.run_ordinal,
+        12 | 13 | 14 | 15 | 16 | 17 | 18 | 19 | 20
+    ) {
         let time_owner = read_operational_effect_file(&root.join(&paths.time_owner), 131072)?;
         if hex::encode(Sha256::digest(&time_owner))
-            != if lease.run_ordinal == 19 {
+            != if lease.run_ordinal == 20 {
+                cec_core::pndr_swaps_s08_extension::CONTACT_NS8_R1_TIME_OWNER_SHA256
+            } else if lease.run_ordinal == 19 {
                 cec_core::pndr_swaps_s08_extension::CONTACT_NS8_TIME_OWNER_SHA256
             } else if lease.run_ordinal == 18 {
                 cec_core::pndr_swaps_s08_extension::CONTACT_NS7_TIME_OWNER_SHA256
@@ -1615,12 +1620,15 @@ mod tests {
                 Path::new(RUN_ROOT).join(e::CONTACT_MASTER_FILE)
             );
             let master = read_operational_effect_file(Path::new(&owner_path), 131072).unwrap();
+            let ns8_r1 = std::env::var_os("CEC_SWAPS_S08_NS8_R1_PREFLIGHT").is_some();
             let ns8 = std::env::var_os("CEC_SWAPS_S08_NS8_PREFLIGHT").is_some();
             let ns7 = std::env::var_os("CEC_SWAPS_S08_NS7_PREFLIGHT").is_some();
             let ns6 = std::env::var_os("CEC_SWAPS_S08_NS6_PREFLIGHT").is_some();
             let ns5 = std::env::var_os("CEC_SWAPS_S08_NS5_PREFLIGHT").is_some();
             let ns4 = std::env::var_os("CEC_SWAPS_S08_NS4_PREFLIGHT").is_some();
-            let paths = e::OperationalExecutionPaths::for_ordinal(if ns8 {
+            let paths = e::OperationalExecutionPaths::for_ordinal(if ns8_r1 {
+                20
+            } else if ns8 {
                 19
             } else if ns7 {
                 18
@@ -1891,6 +1899,47 @@ mod tests {
                 }
                 ns3["run_ordinal"] = 19.into();
                 ns3["checkpoint_height"] = e::CONTACT_NS8_CHECKPOINT_HEIGHT.into();
+            }
+            if ns8_r1 {
+                for (key, field) in [
+                    ("schema", e::CLOCK_CONTACT_NS8_R1_SCHEMA),
+                    (
+                        "time_owner_decision_sha256",
+                        e::CONTACT_NS8_R1_TIME_OWNER_SHA256,
+                    ),
+                    (
+                        "predecessor_clock_sha256",
+                        e::CONTACT_NS8_R1_PREDECESSOR_CLOCK_SHA256,
+                    ),
+                    (
+                        "failed_clock_sha256",
+                        e::CONTACT_NS8_R1_PREDECESSOR_CLOCK_SHA256,
+                    ),
+                    (
+                        "failed_selection_sha256",
+                        e::CONTACT_NS8_R1_PREDECESSOR_SELECTION_SHA256,
+                    ),
+                    (
+                        "failed_cleanup_sha256",
+                        e::CONTACT_NS8_R1_PREDECESSOR_CLEANUP_SHA256,
+                    ),
+                    (
+                        "confirmed_transfer_sha256",
+                        e::CONTACT_NS8_R1_CONFIRMED_TRANSFER_SHA256,
+                    ),
+                    (
+                        "checkpoint_block_hash_hex",
+                        e::CONTACT_NS8_R1_CHECKPOINT_BLOCK_HEX,
+                    ),
+                    (
+                        "checkpoint_state_hash_hex",
+                        e::CONTACT_NS8_R1_CHECKPOINT_STATE_HEX,
+                    ),
+                ] {
+                    ns3[key] = field.into();
+                }
+                ns3["run_ordinal"] = 20.into();
+                ns3["checkpoint_height"] = e::CONTACT_NS8_R1_CHECKPOINT_HEIGHT.into();
             }
             let raw = cec_core::cj::encode(&ns3).unwrap();
             let clock = permit.verify_live_clock(&raw, selection_id).unwrap();

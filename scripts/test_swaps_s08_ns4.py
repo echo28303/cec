@@ -467,7 +467,7 @@ class IntakeOnlyTests(unittest.TestCase):
             return SimpleNamespace(returncode=0,stdout=output.encode())
         def refresh():
             nonlocal refreshed
-            marker=s.read(root/'s08-intake-core-freshness-r22.used')
+            marker=s.read(root/f's08-intake-core-freshness-r{s.OPERATIONAL_RUN_ORDINAL+3}.used')
             self.assertEqual(marker['before']['hash'],'ab'*32)
             self.assertNotIn('difficulty',marker['before'])
             events.append('durable-before-refresh');refreshed=True
@@ -593,6 +593,95 @@ class IntakeOnlyTests(unittest.TestCase):
                     if change is None:current.require_ns8_final_terminal(journey)
                     else:
                         with self.assertRaises(RuntimeError):current.require_ns8_final_terminal(journey)
+
+
+    def test_original_abort_pointer_collected_exactly_and_crossed_records_refused(self):
+        import json
+        for change in (None,'request','receipt','pointer'):
+            with self.subTest(change=change),tempfile.TemporaryDirectory() as directory:
+                s=controller(19);s.ROOT=Path(directory)/'host';s.ROOT.mkdir()
+                tree=Path(directory)/'guest';(tree/'requests').mkdir(parents=True);(s.ROOT/'requests').mkdir()
+                state=s.ROOT/'restored/bob/owner/client';state.mkdir(parents=True)
+                local_id='11'*16;raw=local_id.encode()
+                request=dict(schema='cec-swaps-s08-command-v1',label='final-external-bob',owner=1,
+                    operation=dict(op='external',trade_id_hex=s.C1_TRADE,operation=dict(operation='abort')),drop_native_ack=False)
+                typed=dict(schema='cec-wallet-runtime-ipc-v1',command=dict(command='swap',operation=request['operation']))
+                digest=s.base.hashlib.sha256(json.dumps(typed,separators=(',',':')).encode()).hexdigest()
+                command=dict(schema='cec-wallet-runtime-client-request-v1',local_request_id=local_id,
+                    socket_path_sha256_hex='22'*32,request_sha256_hex=digest,request=typed)
+                receipt=dict(schema='cec-wallet-runtime-client-receipt-v1',local_request_id=local_id,
+                    request_sha256_hex=digest,phase='delivery_attempted_unknown',response=dict(status='unknown'))
+                if change=='request':request['operation']['operation']['operation']='status'
+                if change=='receipt':receipt['local_request_id']='33'*16
+                if change=='pointer':raw=b'bad'
+                (tree/'requests/final-external-bob.retained').write_bytes(raw)
+                (s.ROOT/'requests/final-external-bob.json').write_bytes(s.base.encoded(request))
+                command_path=state/f'{local_id}.request.json';receipt_path=state/f'{local_id}.receipt.json'
+                command_path.write_text(json.dumps(command,separators=(',',':')))
+                receipt_path.write_bytes(s.base.encoded(receipt));before=(command_path.read_bytes(),receipt_path.read_bytes())
+                if change is None:
+                    result=s.collect_original_abort_retained(tree)
+                    self.assertEqual(result['local_request_id'],local_id)
+                    self.assertEqual((s.ROOT/'requests/final-external-bob.retained').read_bytes(),raw)
+                    self.assertEqual((command_path.read_bytes(),receipt_path.read_bytes()),before)
+                    self.assertEqual(s.collect_original_abort_retained(tree),result)
+                else:
+                    with self.assertRaises(RuntimeError):s.collect_original_abort_retained(tree)
+                    self.assertFalse((s.ROOT/'requests/final-external-bob.retained').exists())
+
+
+    def test_ns8_r1_finite_successor_preserves_closed_ns8(self):
+        s=controller(20)
+        self.assertEqual(s.OPERATIONAL_CLOCK,'s08-operational-extension-started-r23.json')
+        self.assertEqual(s.operational_clock_schema(),'cec-swaps-s08-operational-extension-clock-v17')
+        self.assertEqual(s.operational_installed_clock_sha(),s.OPERATIONAL_NS8_R1_PREDECESSOR_SHA)
+        self.assertEqual(s.OPERATIONAL_NS8_R1_CHECKPOINT['checkpoint_height'],5783)
+        self.assertEqual(s.intake_lifecycle_label(),'ns8-r1')
+        with self.assertRaisesRegex(RuntimeError,'EXACT_SLOT'):s.select_further_operational_run(21)
+        with self.assertRaisesRegex(RuntimeError,'COMPLETED_RECEIVING_DISPATCH_FORBIDDEN'):
+            s.require_intake_only_phase('snapshot',dict(CEC_SWAPS_S08_OWNER='0',CEC_SWAPS_S08_LABEL='native-onward-received'))
+
+    def prior_ns8_freshness_fixture(self,s,root,setup):
+        def put(name,value):
+            path=root/name;path.write_bytes(s.base.encoded(value));return dict(path=str(path),sha256_hex=s.sha(path))
+        request=dict(schema='cec-swaps-s08-command-v1',label='final-external-bob',owner=1,
+            operation=dict(op='external',trade_id_hex=s.C1_TRADE,operation=dict(operation='abort')),drop_native_ack=False)
+        (root/'requests/final-external-bob.json').write_bytes(s.base.encoded(request))
+        now=int(s.time.time());before=dict(schema='cec-swaps-s08-core-freshness-header-v1',hash='ef'*32,height=94,time=now-800,mediantime=now-800)
+        after=dict(schema='cec-swaps-s08-core-freshness-header-v1',hash='ab'*32,height=100,time=now-400,mediantime=now-400)
+        common=dict(before=before,core_context_sha256=s.base.hashlib.sha256(s.base.encoded(setup)).hexdigest(),fixture_blocks=6,
+            run_ordinal=19,request_sha256=s.sha(root/'requests/final-external-bob.json'),selected_clock_sha256=s.OPERATIONAL_NS8_R1_PREDECESSOR_SHA,
+            selection_sha256=s.OPERATIONAL_NS8_R1_SELECTION_SHA,prior_closeout_sha256='12'*32)
+        used=put('s08-intake-core-freshness-r22.used',dict(schema='cec-swaps-s08-intake-core-freshness-used-v2',**common))
+        result=put('s08-intake-core-freshness-r22.json',dict(schema='cec-swaps-s08-intake-core-freshness-v2',**common,after=after,
+            consumed_record_sha256=used['sha256_hex'],scope='ORIGINAL_TRADE_READ_ONLY_ABORT_DEPENDENCY',transaction_signing=False,transaction_broadcast=False,mocktime=False))
+        closeout=put('closed-ns8.json',dict(ordinal=19,attempt_closed=True,clock=dict(sha256_hex=s.OPERATIONAL_NS8_R1_PREDECESSOR_SHA),
+            selection=dict(sha256_hex=s.OPERATIONAL_NS8_R1_SELECTION_SHA),freshness=dict(state='CONSUMED_WITH_VALIDATED_AFTER',actual_invocations=1,
+                actual_blocks=6,marker=used,result=result)))
+        return dict(task='S08-NS8-R1',authorized_run_ordinal=20,additional_freshness_invocations_maximum=1,paired_helper_seconds=120,
+            prior_freshness_consumption=used,prior_freshness_result=result,prior_closeout=closeout,reused_ns7=dict(closeout=dict(sha256_hex='12'*32)))
+
+    def test_ns8_r1_validates_prior_consumed_after_before_new_conditional_refresh(self):
+        for missing in (False,True):
+            with self.subTest(missing=missing),tempfile.TemporaryDirectory() as directory:
+                s=controller(20);root=Path(directory);current,btc,rpc,events,_=self.ns8_freshness_fixture(s,root)
+                current.intake_authority=self.prior_ns8_freshness_fixture(s,root,current.core.validate.return_value)
+                prior_bytes=(root/'s08-intake-core-freshness-r22.used').read_bytes()
+                if missing:(root/'s08-intake-core-freshness-r22.json').unlink()
+                def original_ancestry(command,**options):
+                    result=rpc(command,**options)
+                    if command[-1]=='getblockhash' and options['input']==b'94\n':result.stdout=('"'+'ef'*32+'"').encode()
+                    return result
+                with mock.patch.object(btc.subprocess,'run',side_effect=original_ancestry),mock.patch.object(s,'ns8_completed_owner_evidence',return_value={}):
+                    if missing:
+                        with self.assertRaises((RuntimeError,FileNotFoundError)):
+                            current.external('final-external-bob',1,s.C1_TRADE,dict(operation='abort'))
+                        current.core.refresh.assert_not_called();current.command.assert_not_called()
+                    else:
+                        self.assertEqual(current.external('final-external-bob',1,s.C1_TRADE,dict(operation='abort')),'observed')
+                        current.core.refresh.assert_called_once()
+                        self.assertEqual(s.read(root/'s08-intake-core-freshness-r23.used')['run_ordinal'],20)
+                self.assertEqual((root/'s08-intake-core-freshness-r22.used').read_bytes(),prior_bytes)
 
 
 if __name__=='__main__':unittest.main()

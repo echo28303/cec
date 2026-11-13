@@ -1992,6 +1992,70 @@ impl RuntimeClient {
         }
     }
 
+    /// Explicitly repeat only the informational Abort read represented by an
+    /// already attempted immutable request. This is a current observation, not
+    /// recovery of a lost reply. The original UNKNOWN receipt stays unchanged.
+    #[cfg(feature = "pndr-send-candidate")]
+    pub fn reobserve_retained_swap_abort(
+        &self,
+        retained: &RetainedCommand,
+        expected_trade: &str,
+    ) -> Result<RuntimeResponse> {
+        let current = self.load(retained.local_request_id())?;
+        if current.request_sha256_hex() != retained.request_sha256_hex() {
+            return Err(ClientError::Context);
+        }
+        let TypedRuntimeCommand::Swap {
+            operation:
+                crate::swap_owner::Command::External {
+                    trade_id_hex,
+                    operation: crate::swap_owner::ExternalCommand::Abort,
+                },
+        } = &current.record.request.command
+        else {
+            return Err(ClientError::Invalid);
+        };
+        if trade_id_hex != expected_trade
+            || !cec_api::id(expected_trade).is_ok_and(|id| id != [0; 32])
+        {
+            return Err(ClientError::Context);
+        }
+        let receipt: ReceiptRecord = serde_json::from_slice(&read_private_file(
+            &self.receipt_path(current.local_request_id())?,
+            RECORD_BYTES,
+        )?)
+        .map_err(|_| ClientError::Invalid)?;
+        if receipt.schema != RECEIPT_SCHEMA
+            || receipt.local_request_id != current.local_request_id()
+            || receipt.request_sha256_hex != current.request_sha256_hex()
+            || !matches!(receipt.phase, ReceiptPhase::DeliveryAttemptedUnknown)
+            || receipt.response.status != ResponseStatus::Unknown
+        {
+            return Err(ClientError::Context);
+        }
+        let response = runtime_ipc::call(&self.socket, current.record.request.command)
+            .map_err(|_| ClientError::UnknownQueryOriginal)?;
+        if response.command_id.is_some()
+            || response.contact_payment.is_some()
+            || response.payload.is_some()
+            || response.received_spendability.is_some()
+            || response.staking.is_some()
+            || matches!(response.status, ResponseStatus::Accepted)
+        {
+            return Err(ClientError::Context);
+        }
+        if response.status == ResponseStatus::Observed
+            && (response.error_code.is_some()
+                || response.swap.as_ref().is_none_or(|swap| {
+                    swap["trade_id_hex"].as_str() != Some(expected_trade)
+                        || swap["abort_observation"]["financial_effects"] != false
+                }))
+        {
+            return Err(ClientError::Context);
+        }
+        Ok(response)
+    }
+
     /// Explicit continuation of an original attempted financial swap command.
     /// The durable request/receipt authenticate local continuity as DATA; only
     /// the owner actor can authenticate native outcome and authorize release.
@@ -2698,6 +2762,192 @@ mod tests {
         assert!(matches!(
             reopened.continue_original_swap(&same),
             Err(ClientError::Context)
+        ));
+    }
+
+    #[cfg(feature = "pndr-send-candidate")]
+    #[test]
+    fn retained_abort_current_observation_preserves_original_unknown_and_request() {
+        use crate::swap_owner::{Command, ExternalCommand};
+        for reopen in [false, true] {
+            let fixture = Fixture::new();
+            let client = fixture.client();
+            let trade = "33".repeat(32);
+            let retained = client
+                .retain_swap(Command::External {
+                    trade_id_hex: trade.clone(),
+                    operation: ExternalCommand::Abort,
+                })
+                .unwrap();
+            assert!(client.deliver_once(&retained).unwrap().status == ResponseStatus::Unknown);
+            let request_before = fs::read(client.request_file(&retained).unwrap()).unwrap();
+            let receipt_before = fs::read(client.receipt_file(&retained).unwrap()).unwrap();
+            let id = retained.local_request_id().to_owned();
+            let client = if reopen { fixture.client() } else { client };
+            let same = client.load(&id).unwrap();
+            assert!(matches!(
+                client.query_original(&same),
+                Err(ClientError::Invalid)
+            ));
+            let (channels, inbox) = runtime_ipc::bounded_actor_channels();
+            let _server = UnixServer::bind(&fixture.socket(), channels).unwrap();
+            let expected = trade.clone();
+            let actor = std::thread::spawn(move || {
+                let read = inbox.normal.recv_timeout(Duration::from_secs(2)).unwrap();
+                assert!(matches!(read.command, TypedRuntimeCommand::Swap {
+                    operation: Command::External {trade_id_hex, operation: ExternalCommand::Abort}
+                } if trade_id_hex == expected));
+                let mut response = RuntimeResponse::new(ResponseStatus::Observed);
+                response.swap = Some(serde_json::json!({"trade_id_hex":expected,
+                    "abort_observation":{"financial_effects":false,"decision":"native_resolved"}}));
+                read.reply.send(response).unwrap();
+                assert!(
+                    inbox
+                        .normal
+                        .recv_timeout(Duration::from_millis(100))
+                        .is_err()
+                );
+            });
+            assert!(
+                client
+                    .reobserve_retained_swap_abort(&same, &trade)
+                    .unwrap()
+                    .status
+                    == ResponseStatus::Observed
+            );
+            actor.join().unwrap();
+            assert_eq!(same.local_request_id(), id);
+            assert_eq!(
+                fs::read(client.request_file(&same).unwrap()).unwrap(),
+                request_before
+            );
+            assert_eq!(
+                fs::read(client.receipt_file(&same).unwrap()).unwrap(),
+                receipt_before
+            );
+            assert!(matches!(
+                client.deliver_once(&same),
+                Err(ClientError::AlreadyAttempted)
+            ));
+        }
+    }
+
+    #[cfg(feature = "pndr-send-candidate")]
+    #[test]
+    fn retained_abort_explicit_read_on_same_live_actor_preserves_unknown() {
+        use crate::swap_owner::{Command, ExternalCommand};
+        let fixture = Fixture::new();
+        let client = fixture.client();
+        let trade = "33".repeat(32);
+        let retained = client
+            .retain_swap(Command::External {
+                trade_id_hex: trade.clone(),
+                operation: ExternalCommand::Abort,
+            })
+            .unwrap();
+        let (channels, inbox) = runtime_ipc::bounded_actor_channels();
+        let _server = UnixServer::bind(&fixture.socket(), channels).unwrap();
+        let expected = trade.clone();
+        let actor = std::thread::spawn(move || {
+            for initial in [true, false] {
+                let read = inbox.normal.recv_timeout(Duration::from_secs(2)).unwrap();
+                assert!(matches!(read.command,TypedRuntimeCommand::Swap {
+                    operation:Command::External {trade_id_hex,operation:ExternalCommand::Abort}
+                } if trade_id_hex==expected));
+                let mut response = RuntimeResponse::new(if initial {
+                    ResponseStatus::Unknown
+                } else {
+                    ResponseStatus::Observed
+                });
+                if !initial {
+                    response.swap = Some(serde_json::json!({"trade_id_hex":expected,
+                    "abort_observation":{"financial_effects":false}}));
+                }
+                read.reply.send(response).unwrap();
+            }
+            assert!(
+                inbox
+                    .normal
+                    .recv_timeout(Duration::from_millis(100))
+                    .is_err()
+            );
+        });
+        assert!(client.deliver_once(&retained).unwrap().status == ResponseStatus::Unknown);
+        let before = fs::read(client.receipt_file(&retained).unwrap()).unwrap();
+        assert!(
+            client
+                .reobserve_retained_swap_abort(&retained, &trade)
+                .unwrap()
+                .status
+                == ResponseStatus::Observed
+        );
+        assert_eq!(
+            fs::read(client.receipt_file(&retained).unwrap()).unwrap(),
+            before
+        );
+        actor.join().unwrap();
+    }
+
+    #[cfg(feature = "pndr-send-candidate")]
+    #[test]
+    fn retained_abort_reobservation_refuses_other_commands_trade_and_receipt() {
+        use crate::swap_owner::{Command, ExternalCommand};
+        let fixture = Fixture::new();
+        let client = fixture.client();
+        let trade = "33".repeat(32);
+        for operation in [
+            Command::Fund {
+                command_id: "01".repeat(16),
+                approval_id_hex: "11".repeat(32),
+                claimant_root_hex: "22".repeat(32),
+                fee: 1,
+            },
+            Command::Continue {
+                command_id: "02".repeat(16),
+            },
+            Command::External {
+                trade_id_hex: trade.clone(),
+                operation: ExternalCommand::Status,
+            },
+            Command::External {
+                trade_id_hex: trade.clone(),
+                operation: ExternalCommand::Observe,
+            },
+        ] {
+            let retained = client.retain_swap(operation).unwrap();
+            assert!(matches!(
+                client.reobserve_retained_swap_abort(&retained, &trade),
+                Err(ClientError::Invalid)
+            ));
+            assert!(!client.receipt_file(&retained).unwrap().exists());
+        }
+        let retained = client
+            .retain_swap(Command::External {
+                trade_id_hex: trade.clone(),
+                operation: ExternalCommand::Abort,
+            })
+            .unwrap();
+        assert!(
+            client
+                .reobserve_retained_swap_abort(&retained, &trade)
+                .is_err()
+        );
+        assert!(client.deliver_once(&retained).unwrap().status == ResponseStatus::Unknown);
+        assert!(matches!(
+            client.reobserve_retained_swap_abort(&retained, &"44".repeat(32)),
+            Err(ClientError::Context)
+        ));
+        let path = client.receipt_file(&retained).unwrap();
+        let mut receipt: ReceiptRecord = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        receipt.request_sha256_hex = "ff".repeat(32);
+        fs::write(&path, encode(&receipt).unwrap()).unwrap();
+        assert!(matches!(
+            client.reobserve_retained_swap_abort(&retained, &trade),
+            Err(ClientError::Context)
+        ));
+        assert!(matches!(
+            client.query_original(&retained),
+            Err(ClientError::Invalid)
         ));
     }
 

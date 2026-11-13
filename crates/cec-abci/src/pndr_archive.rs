@@ -32,6 +32,7 @@ pub struct Verifier {
     reader_adoption: Option<cec_core::pndr_swaps_s08_extension::VerifiedReaderAdoption>,
     root: PathBuf,
     seconds: u64,
+    deadline_limit: Option<Instant>,
     supplemental: Option<Box<Verifier>>,
 }
 impl Verifier {
@@ -79,8 +80,18 @@ impl Verifier {
             reader_adoption: None,
             root: private_root.to_path_buf(),
             seconds,
+            deadline_limit: None,
             supplemental: None,
         })
+    }
+    /// Bound a specifically selected execution by its original absolute action
+    /// cutoff. Repeated limits may shorten it, never restart or extend it.
+    pub fn with_deadline_limit(mut self, deadline: Instant) -> Self {
+        self.deadline_limit = Some(
+            self.deadline_limit
+                .map_or(deadline, |old| old.min(deadline)),
+        );
+        self
     }
     /// Require one additional pinned auditor without replacing the enrolled
     /// executable or its identity. Both actual helpers must accept identical
@@ -185,9 +196,28 @@ impl Verifier {
             .supplemental
             .as_ref()
             .map_or(self.seconds, |extra| self.seconds.min(extra.seconds));
-        let deadline = Instant::now()
+        let now = Instant::now();
+        let mut deadline = now
             .checked_add(Duration::from_secs(seconds))
             .ok_or(Error::Protocol)?;
+        let limit = self
+            .deadline_limit
+            .into_iter()
+            .chain(
+                self.supplemental
+                    .as_ref()
+                    .and_then(|extra| extra.deadline_limit),
+            )
+            .min();
+        if let Some(limit) = limit {
+            deadline = deadline.min(limit);
+            if let Some(parent) = crate::pndr_transport::current_request_deadline() {
+                deadline = deadline.min(parent);
+            }
+        }
+        if deadline <= now {
+            return Err(Error::Guarded);
+        }
         let primary = if self.reader_adoption.is_some() {
             self.verify_parallel_before(
                 self.supplemental.as_deref().ok_or(Error::Protocol)?,
@@ -799,6 +829,51 @@ mod tests {
         }
     }
     #[test]
+    fn selected_absolute_helper_cap_preserves_timeout_and_expired_refusal() {
+        let root = Scratch::new();
+        let end = Instant::now() + Duration::from_millis(200);
+        let verifier = root
+            .helper("bounded", 0, 700)
+            .with_deadline_limit(end)
+            .with_deadline_limit(end + Duration::from_secs(10));
+        assert_eq!(verifier.deadline_limit, Some(end));
+        assert!(matches!(verify(&verifier), Err(Error::Guarded)));
+        let statuses = fs::read_dir(&root.0)
+            .unwrap()
+            .filter_map(|row| {
+                let path = row.unwrap().path();
+                path.extension()
+                    .is_some_and(|v| v == "status")
+                    .then_some(path)
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(statuses.len(), 1);
+        assert!(
+            fs::read_to_string(&statuses[0])
+                .unwrap()
+                .contains("timeout=true")
+        );
+        let root = Scratch::new();
+        let expired = root
+            .helper("expired-cap", 0, 0)
+            .with_deadline_limit(Instant::now());
+        assert!(matches!(verify(&expired), Err(Error::Guarded)));
+        assert!(!root.0.join("expired-cap.ran").exists());
+    }
+    #[test]
+    fn selected_helper_cap_honors_earlier_request_without_changing_ordinary_budget() {
+        let root = Scratch::new();
+        let ordinary = root.helper("ordinary", 0, 0);
+        let _request = crate::pndr_transport::request_deadline_scope(Instant::now());
+        // Historical/default selection retains its existing independent budget.
+        assert!(verify(&ordinary).is_ok());
+        let capped = root
+            .helper("capped", 0, 0)
+            .with_deadline_limit(Instant::now() + Duration::from_secs(10));
+        assert!(matches!(verify(&capped), Err(Error::Guarded)));
+        assert!(!root.0.join("capped.ran").exists());
+    }
+    #[test]
     fn final_reader_revalidation_cannot_return_after_shared_deadline() {
         let mut checked = false;
         let result = final_reader_check(Instant::now() + Duration::from_millis(1), || {
@@ -941,10 +1016,23 @@ mod genuine_reader_adoption_tests {
     #[test]
     #[ignore = "requires explicit private archive request, immutable helper and fresh scratch paths"]
     fn archive_component_pair() {
+        run_archive_component_pair(60);
+    }
+    /// Proposed NS8-R1 allowance measurement over one explicitly pinned failed
+    /// immutable input. No live selection, current wallet or writer is opened.
+    #[test]
+    #[ignore = "requires exact failed NS8 request/helper hashes and fresh private scratch; DATA only"]
+    fn ns8_r1_archive_component_pair_120() {
+        run_archive_component_pair(120);
+    }
+    fn run_archive_component_pair(seconds: u64) {
         let input = PrivateInput(read_private(
             &opted_in_file("CEC_ARCHIVE_COMPONENT_REQUEST"),
             MAX_ARCHIVE as u64 + 65536,
         ));
+        if seconds == 120 {
+            expect_file_digest("CEC_ARCHIVE_COMPONENT_REQUEST_SHA256", &input.0);
+        }
         let mut at = 0;
         assert!(take(&input.0, &mut at, INPUT.len()) == INPUT);
         let original = take(&input.0, &mut at, 160).try_into().unwrap();
@@ -965,11 +1053,17 @@ mod genuine_reader_adoption_tests {
             fs::DirBuilder::new().mode(0o700).create(path).unwrap();
         }
         let helper = opted_in_file("CEC_ARCHIVE_COMPONENT_HELPER");
-        let helper_hash = digest(&read_private(&helper, 2 * 1024 * 1024 * 1024));
-        let primary = Verifier::pin(&helper, helper_hash, &primary_root, 60).unwrap();
-        let supplemental = Verifier::pin(&helper, helper_hash, &supplemental_root, 60).unwrap();
+        let helper_bytes = read_private(&helper, 2 * 1024 * 1024 * 1024);
+        if seconds == 120 {
+            expect_file_digest("CEC_ARCHIVE_COMPONENT_HELPER_SHA256", &helper_bytes);
+        }
+        let helper_hash = digest(&helper_bytes);
+        drop(helper_bytes);
+        let primary = Verifier::pin(&helper, helper_hash, &primary_root, seconds).unwrap();
+        let supplemental =
+            Verifier::pin(&helper, helper_hash, &supplemental_root, seconds).unwrap();
         let started = Instant::now();
-        let deadline = started + Duration::from_secs(60);
+        let deadline = started + Duration::from_secs(seconds);
         let checked = primary.verify_parallel_before(
             &supplemental,
             original,
@@ -1057,7 +1151,7 @@ mod genuine_reader_adoption_tests {
 
         let root = Path::new(RUN_ROOT);
         let paths = OperationalExecutionPaths::selected().unwrap();
-        assert!(matches!(paths.ordinal, 14 | 15 | 16 | 17 | 18 | 19));
+        assert!(matches!(paths.ordinal, 14 | 15 | 16 | 17 | 18 | 19 | 20));
         let permit_raw = read_private(&root.join(paths.permit_file()), 16384);
         let permit = VerifiedOperationalExtension::verify(&permit_raw).unwrap();
         let adoption = VerifiedReaderAdoption::verify(

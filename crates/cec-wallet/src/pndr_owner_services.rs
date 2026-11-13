@@ -185,6 +185,25 @@ pub(crate) struct OwnerServiceConfig {
     pub(crate) current_local_plan: Option<crate::pndr_owner_runtime::PinnedFile>,
 }
 
+// The extra allowance is a proposed, closed NS8-R1 selection. Existing clocks
+// and other profiles retain their original 60-second helper contract.
+fn publication_archive_budget(
+    ordinal: Option<u8>,
+    owner_root: &Path,
+    action_deadline: Option<Instant>,
+) -> Result<(u64, Option<Instant>)> {
+    if ordinal != Some(20) {
+        return Ok((60, None));
+    }
+    if owner_root != Path::new(cec_core::pndr_swaps_s08_binding::RESTORED_OWNER_ROOT) {
+        return Err(WalletError::RecoveryGuarded);
+    }
+    let deadline = action_deadline
+        .filter(|end| *end > Instant::now())
+        .ok_or(WalletError::RecoveryGuarded)?;
+    Ok((120, Some(deadline)))
+}
+
 pub(crate) struct PndrOwnerServices {
     pub(crate) config: OwnerServiceConfig,
     pub(crate) genesis: Arc<ApplicationGenesis>,
@@ -4202,6 +4221,30 @@ impl PndrOwnerServices {
         if writer.len() != 40 {
             return Err(WalletError::Artifact);
         }
+        let operational =
+            crate::pndr_owner_backend::claim_continuation::load_selected_operational_runtime()?;
+        let action_deadline = match &operational {
+            Some(selected) if selected.paths.ordinal == 20 => {
+                let extension = self
+                    .genesis
+                    .operational_extension()
+                    .ok_or(WalletError::RecoveryGuarded)?;
+                if selected.permit.identity() != extension.identity()
+                    || self.reader_adoption.as_ref().is_none_or(|adoption| {
+                        adoption.permit_identity() != selected.permit.identity()
+                    })
+                {
+                    return Err(WalletError::RecoveryGuarded);
+                }
+                Some(selected.action_deadline()?)
+            }
+            _ => None,
+        };
+        let (archive_seconds, archive_deadline) = publication_archive_budget(
+            operational.as_ref().map(|selected| selected.paths.ordinal),
+            &self.config.owner_root,
+            action_deadline,
+        )?;
         let verifier_root = workspace(&self.config.owner_root, "publication-verifier")?;
         let actual_primary = if self.reader_adoption.is_some() {
             self.supplemental_archive_verifier
@@ -4214,18 +4257,26 @@ impl PndrOwnerServices {
             &actual_primary.path,
             actual_primary.sha256,
             &verifier_root,
-            60,
+            archive_seconds,
         )
         .map_err(|_| WalletError::RecoveryGuarded)?;
         if let Some(extra) = &self.supplemental_archive_verifier {
             let root = workspace(&self.config.owner_root, "publication-supplemental-verifier")?;
-            let extra = cec_abci::pndr_archive::Verifier::pin(&extra.path, extra.sha256, &root, 60)
-                .map_err(|_| WalletError::RecoveryGuarded)?;
+            let extra = cec_abci::pndr_archive::Verifier::pin(
+                &extra.path,
+                extra.sha256,
+                &root,
+                archive_seconds,
+            )
+            .map_err(|_| WalletError::RecoveryGuarded)?;
             verifier = match &self.reader_adoption {
                 Some(adoption) => verifier.with_reader_adoption(extra, adoption.clone()),
                 None => verifier.with_supplemental(extra),
             }
             .map_err(|_| WalletError::RecoveryGuarded)?;
+        }
+        if let Some(deadline) = archive_deadline {
+            verifier = verifier.with_deadline_limit(deadline);
         }
         let verifier = Arc::new(verifier);
         let transport = Arc::new(
@@ -4260,19 +4311,17 @@ impl PndrOwnerServices {
             }
         }
         .map_err(|_| WalletError::RecoveryGuarded)?;
-        let authority =
-            match crate::pndr_owner_backend::claim_continuation::load_selected_operational_runtime(
-            )? {
-                Some(selected) => {
-                    // Expired activation stays readable as historical DATA.
-                    // Authority refuses every new effect without a live clock.
-                    let live_clock = selected
-                        .clock
-                        .filter(|clock| clock.check_live(&selected.permit).is_ok());
-                    let pair = authority
-                        .pair_identity()
-                        .map_err(|_| WalletError::RecoveryGuarded)?;
-                    let authority = if pair == selected.permit.publication_pair_identity() {
+        let authority = match operational {
+            Some(selected) => {
+                // Expired activation stays readable as historical DATA.
+                // Authority refuses every new effect without a live clock.
+                let live_clock = selected
+                    .clock
+                    .filter(|clock| clock.check_live(&selected.permit).is_ok());
+                let pair = authority
+                    .pair_identity()
+                    .map_err(|_| WalletError::RecoveryGuarded)?;
+                let authority = if pair == selected.permit.publication_pair_identity() {
                         authority.with_operational_extension(selected.permit)
                     } else {
                         let participant = cec_core::pndr_swaps_s08_extension::VerifiedOperationalTailParticipant::verify(
@@ -4280,15 +4329,15 @@ impl PndrOwnerServices {
                         ).map_err(|_| WalletError::RecoveryGuarded)?;
                         authority.with_operational_tail_participant(selected.permit, participant)
                     }.map_err(|_| WalletError::RecoveryGuarded)?;
-                    match live_clock {
-                        Some(clock) => authority
-                            .with_operational_effect_clock(clock)
-                            .map_err(|_| WalletError::RecoveryGuarded)?,
-                        None => authority,
-                    }
+                match live_clock {
+                    Some(clock) => authority
+                        .with_operational_effect_clock(clock)
+                        .map_err(|_| WalletError::RecoveryGuarded)?,
+                    None => authority,
                 }
-                None => authority,
-            };
+            }
+            None => authority,
+        };
         Ok(Arc::new(authority))
     }
 
@@ -7732,4 +7781,26 @@ fn operational_reader_config_requires_enrolled_primary_and_mandatory_current_aud
     assert!(reader_adoption_pins(&adoption, &permit, reader, reader).is_err());
     assert!(reader_adoption_pins(&adoption, &permit, enrolled, [4; 32]).is_err());
     assert!(reader_adoption_pins(&adoption, &permit, [4; 32], reader).is_err());
+}
+
+#[cfg(test)]
+#[test]
+fn ns8_r1_archive_budget_requires_exact_bob_and_live_action_cap() {
+    let bob = Path::new(cec_core::pndr_swaps_s08_binding::RESTORED_OWNER_ROOT);
+    let end = Instant::now() + Duration::from_secs(300);
+    for ordinal in [None, Some(1), Some(14), Some(18), Some(19)] {
+        assert_eq!(
+            publication_archive_budget(ordinal, bob, None).unwrap(),
+            (60, None)
+        );
+    }
+    assert_eq!(
+        publication_archive_budget(Some(20), bob, Some(end)).unwrap(),
+        (120, Some(end))
+    );
+    assert!(publication_archive_budget(Some(20), bob, None).is_err());
+    assert!(publication_archive_budget(Some(20), bob, Some(Instant::now())).is_err());
+    assert!(
+        publication_archive_budget(Some(20), Path::new("/different-owner"), Some(end)).is_err()
+    );
 }

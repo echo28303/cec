@@ -40,6 +40,21 @@ pub(crate) struct SelectedOperationalRuntime {
     clock_selection_sha256: Id,
 }
 impl SelectedOperationalRuntime {
+    /// A conservative local Instant for the authenticated action cutoff. This
+    /// does not renew the clock or provide financial authority.
+    pub(crate) fn action_deadline(&self) -> Result<Instant> {
+        let clock = self.clock.as_ref().ok_or(WalletError::RecoveryGuarded)?;
+        clock
+            .check_live(&self.permit)
+            .map_err(|_| WalletError::RecoveryGuarded)?;
+        let wire: serde_json::Value =
+            serde_json::from_slice(clock.canonical_bytes()).map_err(|_| WalletError::Artifact)?;
+        let end = wire["action_deadline_monotonic_ns"]
+            .as_u64()
+            .ok_or(WalletError::RecoveryGuarded)?;
+        let instant = Instant::now();
+        original_deadline(end, monotonic_ns()?, instant)
+    }
     pub(crate) fn is_effect_lease(&self) -> bool {
         self.paths.ordinal >= 2
     }
@@ -120,7 +135,7 @@ pub(crate) fn load_selected_operational_runtime() -> Result<Option<SelectedOpera
         return Ok(None);
     }
     let paths = OperationalExecutionPaths::selected().map_err(|_| WalletError::RecoveryGuarded)?;
-    require(paths.ordinal == 1 || (5..=19).contains(&paths.ordinal))?;
+    require(paths.ordinal == 1 || (5..=20).contains(&paths.ordinal))?;
     for (name, file) in [
         (names[0].0, paths.permit_file().to_owned()),
         (names[1].0, paths.selection.clone()),
@@ -137,16 +152,21 @@ fn load_operational_runtime_files(
     let root = Path::new(RUN_ROOT);
     let paths = OperationalExecutionPaths::from_selection(&root.join(selection_file))
         .map_err(|_| WalletError::RecoveryGuarded)?;
-    if matches!(paths.ordinal, 11 | 12 | 13 | 14 | 15 | 16 | 17 | 18 | 19) {
+    if matches!(
+        paths.ordinal,
+        11 | 12 | 13 | 14 | 15 | 16 | 17 | 18 | 19 | 20
+    ) {
         let (_, amendment) =
             private_pin(root.join(cec_core::pndr_swaps_s08_extension::CONTACT_MASTER_FILE))?;
         require(digest(&amendment) == cec_core::pndr_swaps_s08_extension::CONTACT_MASTER_SHA256)?;
     }
-    if matches!(paths.ordinal, 12 | 13 | 14 | 15 | 16 | 17 | 18 | 19) {
+    if matches!(paths.ordinal, 12 | 13 | 14 | 15 | 16 | 17 | 18 | 19 | 20) {
         let (_, time_owner) = private_pin(root.join(&paths.time_owner))?;
         require(
             digest(&time_owner)
-                == if paths.ordinal == 19 {
+                == if paths.ordinal == 20 {
+                    cec_core::pndr_swaps_s08_extension::CONTACT_NS8_R1_TIME_OWNER_SHA256
+                } else if paths.ordinal == 19 {
                     cec_core::pndr_swaps_s08_extension::CONTACT_NS8_TIME_OWNER_SHA256
                 } else if paths.ordinal == 18 {
                     cec_core::pndr_swaps_s08_extension::CONTACT_NS7_TIME_OWNER_SHA256

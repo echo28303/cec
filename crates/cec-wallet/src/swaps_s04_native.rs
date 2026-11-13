@@ -485,6 +485,19 @@ impl Run {
         // Escrow discovery opens the original role-1 receive namespace. Other
         // Swap commands keep the sender/change configuration for their outbox.
         let change = !matches!(&operation, Swap::ImportEscrow { .. });
+        let abort_reobservation_trade = if self.swaps_s08_journey()
+            && self.root == Path::new(cec_core::pndr_swaps_s08_binding::RUN_ROOT)
+            && request.owner == 1 && request.label == "final-external-bob"
+            && !request.drop_native_ack && request.original_label.is_none()
+        {
+            self.genesis.operational_extension().and_then(|extension| {
+                let expected = hex::encode(extension.original_claim().trade);
+                matches!(&operation, Swap::External {
+                    trade_id_hex,
+                    operation: crate::swap_owner::ExternalCommand::Abort,
+                } if trade_id_hex == &expected).then_some(expected)
+            })
+        } else { None };
         let command = TypedRuntimeCommand::Swap { operation };
         let mut native_observation = None;
         let outcome = self.actor_until_with_recovery(request.owner, target, change,
@@ -504,8 +517,11 @@ impl Run {
                 let receipt = ck(client.receipt_file(&retained), "S04_RECEIPT_PATH")?;
                 // Reopen and status are query-only. A separate explicit Continue
                 // operation must name the original command to reconcile effects.
+                let current_abort_observation = retained_before && abort_reobservation_trade.is_some();
                 let response = if continuation {
                     client.continue_original_swap(&retained)
+                } else if retained_before && abort_reobservation_trade.is_some() {
+                    client.reobserve_retained_swap_abort(&retained, abort_reobservation_trade.as_deref().unwrap())
                 } else if receipt.exists() || retained_before {
                     client.query_original(&retained)
                 } else { client.deliver_once(&retained) };
@@ -546,11 +562,19 @@ impl Run {
                     }
                     if completed {
                         if response.swap.is_none() {response.swap=swap.clone();}
-                        return save(&output, &json!({"schema":format!("cec-swaps-{}-command-result-v1", self.swaps_slice()),"request_sha256":request_hash,
-                            "local_request_id":retained.local_request_id(),"command_request_sha256":retained.request_sha256_hex(),"response":response}));
+                        let mut result = json!({"schema":format!("cec-swaps-{}-command-result-v1", self.swaps_slice()),"request_sha256":request_hash,
+                            "local_request_id":retained.local_request_id(),"command_request_sha256":retained.request_sha256_hex(),"response":response});
+                        if current_abort_observation {
+                            result["observation_scope"] = json!("CURRENT_READ_OF_RETAINED_ORIGINAL_ABORT_REQUEST_ORIGINAL_REPLY_REMAINS_UNKNOWN");
+                        }
+                        return save(&output, &result);
                     }
                     need(!actor.is_finished(), "S04_ORIGINAL_COMMAND_PARENT")?;
                     std::thread::sleep(Duration::from_millis(100));
+                    // An explicit authorized reopening may observe the same
+                    // retained Abort once. This actor never reissues after an
+                    // unknown first delivery or unknown current observation.
+                    need(abort_reobservation_trade.is_none(), "S08_ORIGINAL_ABORT_OBSERVATION_PENDING")?;
                     let queried = client.query_original(&retained);
                     // The deliberate post-HTTP cut can stop the actor while
                     // this read-only query is in flight. Preserve its actual

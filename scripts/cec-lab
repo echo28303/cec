@@ -1412,12 +1412,12 @@ class Run:
                 and self._s04_application_selection is None and self._nam_supply_controller is None,
                 "S08_EXTENSION_SELECTION_SCOPE")
         path = Path(path)
-        revision = re.fullmatch(r"s08-operational-extension-selection-r(8|9|1[0-9]|20|21|22)(-store-corrected|-ready|-checked)?\.json", path.name)
+        revision = re.fullmatch(r"s08-operational-extension-selection-r(8|9|1[0-9]|20|21|22|23)(-store-corrected|-ready|-checked)?\.json", path.name)
         require(path.parent == root and revision is not None
-                and ((revision[1] not in ("17", "18", "19", "20", "21", "22") and revision[2] is None)
+                and ((revision[1] not in ("17", "18", "19", "20", "21", "22", "23") and revision[2] is None)
                      or (revision[1] == "15" and revision[2] == "-store-corrected")
                      or (revision[1] == "17" and revision[2] == "-ready")
-                     or (revision[1] in ("18", "19", "20", "21", "22") and revision[2] == "-checked"))
+                     or (revision[1] in ("18", "19", "20", "21", "22", "23") and revision[2] == "-checked"))
                 and type(expected_sha256) is str and re.fullmatch(r"[0-9a-f]{64}", expected_sha256),
                 "S08_EXTENSION_SELECTION_PATH")
         value = s28_node_selection_json(path, expected_sha256)
@@ -1458,7 +1458,7 @@ class Run:
                 "S08_EXTENSION_ROLE_BINDINGS")
         host = s08_operational_host_execution(roles, value, digest(ROOT / "scripts/cec-lab"))
         effective = {"node": value["node"], "generator": value["generator"], "driver": host["driver"]}
-        if int(revision[1]) in (14, 15, 16, 17, 18, 19, 20, 21, 22):
+        if int(revision[1]) in (14, 15, 16, 17, 18, 19, 20, 21, 22, 23):
             pin({"path": str(root / "s08-original-transfer-owner-amendment-r14.json"),
                  "sha256_hex": "4c78f2ae6261755bf5618cf68955eeeebc6d25646bdb218de227d863169c813b"}, 131072)
         if int(revision[1]) == 15:
@@ -1562,8 +1562,9 @@ class Run:
                     and adoption.get("scope") == "READER_IMPLEMENTATION_ONLY_FOR_APPROVED_EXTENSION"
                     and adoption.get("authority_basis") == "EXISTING_STANDING_COMPLETION_GRANT_AND_APPROVED_OPERATIONAL_EXTENSION",
                     "S08_NS3_CHECKED_READER_ADOPTION")
-        if int(revision[1]) in (18, 19, 20, 21, 22):
-            ns8 = revision[1] == "22"
+        if int(revision[1]) in (18, 19, 20, 21, 22, 23):
+            ns8_r1 = revision[1] == "23"
+            ns8 = revision[1] == "22" or ns8_r1
             ns7 = revision[1] == "21"
             ns6 = revision[1] == "20"
             ns5 = revision[1] == "19"
@@ -1572,12 +1573,12 @@ class Run:
             # This closed receive-only successor retains the consumed NS3
             # financial master as DATA; it grants no payment or proof quota.
             authority_pin = {"path": str(root / f"s08-intake-only-time-artifact-successor-r{revision[1]}.json"),
-                             "sha256_hex": ("497887b6c6b67bfe3893a2d5f7ed1c4c79e767ee43e71bc0be78678588513f1c" if ns8 else "29a2dec563031fc8c4649767a1ffc7a48c9e60f25918f0a0fcd2251e17aeec76" if ns7 else "3c34714fea5afb21f34f1b1c3a1233aa3e20ef6e435261c2b2582f1b29f58d6a" if ns6 else "704a7bf80fa6c3bb73e61d6ec33f2000007d78dfee98a6f553fac43e24505359" if ns5
+                             "sha256_hex": ("2e03f4df0c7fa8106c472065f02d1148858e2fc87cada16ffe1c274f28259a78" if ns8_r1 else "497887b6c6b67bfe3893a2d5f7ed1c4c79e767ee43e71bc0be78678588513f1c" if ns8 else "29a2dec563031fc8c4649767a1ffc7a48c9e60f25918f0a0fcd2251e17aeec76" if ns7 else "3c34714fea5afb21f34f1b1c3a1233aa3e20ef6e435261c2b2582f1b29f58d6a" if ns6 else "704a7bf80fa6c3bb73e61d6ec33f2000007d78dfee98a6f553fac43e24505359" if ns5
                                             else "a00479e6650e5c00b1f06f8f6d1be572311f02ff474bbd83e4d5f9057662f5ed")}
             authority = read_json(pin(authority_pin, 131072), 131072)
             require(authority.get("schema") == "cec-swaps-s08-intake-only-time-artifact-successor-v1"
-                    and authority.get("root") == str(root) and authority.get("task") == ("S08-NS8" if ns8 else "S08-NS7" if ns7 else "S08-NS6" if ns6 else "S08-NS5" if ns5 else "S08-NS4")
-                    and authority.get("authorized_run_ordinal") == (19 if ns8 else 18 if ns7 else 17 if ns6 else 16 if ns5 else 15) and authority.get("maximum_runs") == 1
+                    and authority.get("root") == str(root) and authority.get("task") == ("S08-NS8-R1" if ns8_r1 else "S08-NS8" if ns8 else "S08-NS7" if ns7 else "S08-NS6" if ns6 else "S08-NS5" if ns5 else "S08-NS4")
+                    and authority.get("authorized_run_ordinal") == (20 if ns8_r1 else 19 if ns8 else 18 if ns7 else 17 if ns6 else 16 if ns5 else 15) and authority.get("maximum_runs") == 1
                     and tuple(authority.get(key) for key in ("new_financial_permissions",
                         "new_reconstruction_attempts", "new_monetary_proof_jobs")) == (0, 0, 0)
                     and authority.get("financial_master_sha256") == "4c78f2ae6261755bf5618cf68955eeeebc6d25646bdb218de227d863169c813b"
@@ -1587,9 +1588,11 @@ class Run:
                     and authority.get("original_owner_command") == "a6a0443b3d4a5619071227d2dd45687e"
                     and authority.get("original_native_command") == "ec00acd69fd5df4ecb2a19f691da54f41fb418eb946357f68e43323c2fae39ab"
                     and authority.get("original_preparation_sha256") == "f595332ee3f8dc5ff218dd20ec46f14e345128bdc0c6317b53bfd64953f7b811"
-                    and authority.get("predecessor_clock_sha256") == ("dab70b03efe1ab0599042ef8be1d79ebf53e4ff2241ffb8d8e6ac54bcfb7725d" if ns8 else "b1956b3af5fa581e9fae4cca2caaaaae493d0ef5abebd25792557aef786363a4" if ns7 else "38797f684e1763d2cac1dd763d3e09e99ce0c06256c54ff368e3449f4e175868" if ns6 else "52378ae18faa7f0c748c45c2d3d5d95e2cb09499d0304e3b66d3d473fe0d9ff9" if ns5
+                    and authority.get("predecessor_clock_sha256") == ("39edc79d7eab23b2d8c35e6b21886c824800cc077887971a254943327c945502" if ns8_r1 else "dab70b03efe1ab0599042ef8be1d79ebf53e4ff2241ffb8d8e6ac54bcfb7725d" if ns8 else "b1956b3af5fa581e9fae4cca2caaaaae493d0ef5abebd25792557aef786363a4" if ns7 else "38797f684e1763d2cac1dd763d3e09e99ce0c06256c54ff368e3449f4e175868" if ns6 else "52378ae18faa7f0c748c45c2d3d5d95e2cb09499d0304e3b66d3d473fe0d9ff9" if ns5
                         else "a67c8d01fb6385a2e758d8cb26b502859b76dfe69c8167a7715e31cb3ac37a37")
-                    and authority.get("checkpoint") == ({"checkpoint_height": 5733,
+                    and authority.get("checkpoint") == ({"checkpoint_height": 5783,
+                        "checkpoint_block_hash_hex": "5316c5f8c341236a47fd98904d7125f9979514ef7a86f1a0337bcd036c323af4",
+                        "checkpoint_state_hash_hex": "c399586352354a0879d76643f94f06a3b3575db565d22d7347b94bb740e49587"} if ns8_r1 else {"checkpoint_height": 5733,
                         "checkpoint_block_hash_hex": "b91139c821bc2fd8683ecfb7f1b09a0777914dfe01a9199013bb47dc91f99957",
                         "checkpoint_state_hash_hex": "d5ab060e25ddd6f4043a8b6c887617bdae4541f0bcde1a53e0dfe1a8a6c6fee2"} if ns8 else {"checkpoint_height": 5641,
                         "checkpoint_block_hash_hex": "c5dbafbe02bda3303f2663237aa654d38b900d688d694e39f445d361796e208b",
@@ -1638,6 +1641,17 @@ class Run:
                 require(authority.get("external_only") is True, "S08_NS8_EXTERNAL_ONLY")
                 for item in authority["reused_ns7"].values():
                     pin(item, 1048576)
+            if ns8_r1:
+                fixed.update({
+                    "failed_clock": ("s08-operational-extension-started-r22.json", "39edc79d7eab23b2d8c35e6b21886c824800cc077887971a254943327c945502"),
+                    "failed_selection": ("s08-operational-extension-selection-r22-checked.json", "7f1c665ec1650100b49f2d2b5d8f6a3de874aa7ef390a9b93febac001242864e"),
+                    "failed_cleanup": ("cleanup-1794588336455143560.json", "5bb8fdb68dd4595b9c1a08c99ff76264d2608471c5082b6612ad302abfd13004"),
+                })
+                require(authority.get("paired_helper_seconds") == 120
+                        and authority.get("additional_freshness_invocations_maximum") == 1,
+                        "S08_NS8_R1_FIXED_HELPER_AND_FRESHNESS_BOUNDS")
+                for name in ("prior_freshness_consumption", "prior_freshness_result"):
+                    pin(authority[name], 1048576)
             for name, (leaf, identity) in fixed.items():
                 require(authority.get(name) == {"path": str(root / leaf), "sha256_hex": identity},
                         "S08_NS4_FIXED_HISTORY")
@@ -1651,7 +1665,7 @@ class Run:
             pin(authority["shared_cut"]["signed_replay"], 64 * 1024 * 1024)
             previous = read_json(root / fixed["failed_clock"][0], 16384)
             cleanup = read_json(root / fixed["failed_cleanup"][0], 1048576)
-            require(previous.get("run_ordinal") == (18 if ns8 else 17 if ns7 else 16 if ns6 else 15 if ns5 else 14)
+            require(previous.get("run_ordinal") == (19 if ns8_r1 else 18 if ns8 else 17 if ns7 else 16 if ns6 else 15 if ns5 else 14)
                     and previous.get("selection_sha256") == fixed["failed_selection"][1]
                     and previous.get("master_authorization_sha256") == authority["financial_master_sha256"]
                     and cleanup.get("native_stop_complete") is True and cleanup.get("cleanup_overrun_seconds") == 0,
@@ -1732,7 +1746,7 @@ class Run:
                 for name in ("provider_diagnosis", "stopped_checkpoint"):
                     pin(authority[name], 1048576)
                 checkpoint = read_json(Path(authority["stopped_checkpoint"]["path"]), 1048576)
-                require(checkpoint.get("status") == "PASS" and checkpoint.get("checkpoint_height") == (5733 if ns8 else 5641 if ns7 else 5623 if ns6 else 5599)
+                require(checkpoint.get("status") == "PASS" and checkpoint.get("checkpoint_height") == (5783 if ns8_r1 else 5733 if ns8 else 5641 if ns7 else 5623 if ns6 else 5599)
                         and checkpoint.get("checkpoint_block_hash") == authority["checkpoint"]["checkpoint_block_hash_hex"]
                         and checkpoint.get("checkpoint_state_hash") == authority["checkpoint"]["checkpoint_state_hash_hex"],
                         "S08_NS5_SIGNED_STOPPED_CHECKPOINT")
@@ -1770,7 +1784,7 @@ class Run:
                     "S08_STORE_CORRECTED_ARTIFACT_SELECTION")
             for name in ("prospective_authority", "original_clock", "original_selection", "failed_cleanup", "original_amendment", "original_preparation"):
                 pin(correction[name], 1048576)
-        if int(revision[1]) in (13, 14, 15, 16, 17, 18, 19, 20, 21, 22):
+        if int(revision[1]) in (13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23):
             build = roles.get("_build_metadata", {}).get("native_observer_build")
             build_path = pin(build, 262144)
             require(build_path == root / "s08-native-observer-tail-build.json"
@@ -1847,6 +1861,8 @@ class Run:
             clock_name = "s08-operational-extension-started-r17.json"
         elif selected["path"].name == "s08-operational-extension-selection-r18-checked.json":
             clock_name = "s08-operational-extension-started-r18.json"
+        elif selected["path"].name == "s08-operational-extension-selection-r23-checked.json":
+            clock_name = "s08-operational-extension-started-r23.json"
         elif selected["path"].name == "s08-operational-extension-selection-r22-checked.json":
             clock_name = "s08-operational-extension-started-r22.json"
         elif selected["path"].name == "s08-operational-extension-selection-r21-checked.json":

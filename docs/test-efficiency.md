@@ -1389,3 +1389,43 @@ Simplification: drop completed Alice/Carol execution and their forecast allocati
 reuse the existing controller, accountant, strict encoder and finite selection
 paths. Actual execution status and all six timing categories belong in the matching
 support S08 SUMMARY; historical failures, clocks and role origins remain retained.
+
+
+NS8 ordinal19/r22 is **closed** after Bob's exact read-only observation failed at
+`S04_QUERY_ORIGINAL`. Opening/audits passed104.320s. The streamed trace then records
+an archive `PERSISTENCE` refusal while installing history5477→5750 (delta273),
+followed by `MISSING_OR_STALE_OPERATION_JOURNAL`. `ARCHIVE_WORK` took41.772s;
+`scoped=false, remaining_ms=0` means no scoped request deadline was present, not
+proof of deadline exhaustion. Preserve the exact command and any uncertain history;
+no journal corruption or precise underlying cause is established by these labels.
+
+The Decimal-safe one-use refresh passed: durable BEFORE, exactly one real six-block
+invocation481→487, authenticated common ancestor, fresh AFTER and readback. Its
+consumption remains permanent. Bob produced a healthy stopped terminal with
+proof0/network0/no worker failures or unfinished workers; the command itself failed.
+Providers exited0, native Stop passed4.334s, cleanup6.046s had zero overrun, and the
+final stopped public checkpoint isH5783. The maintained external accountant and
+whole-journey join were NOT_RUN after their Abort prerequisite refused. NS7 receiving/
+native and NS4 signed replay remain reusable PASS at their original scopes.
+
+The owner's subsequent instruction permits making a concrete fix and one additional
+run attempt. This does not reopen r22, replenish monetary/reconstruction authority,
+change signed policy/height/handover/service limits, or qualify the missing external
+accounting. Record any further selected authority and outcome separately.
+
+Subsequent offline diagnosis identified both archive helper processes timing out
+at59.961/59.962 seconds, with zero descriptor output, on the same retained63,301,764
+byte input. This establishes a helper timeout; it does not establish archive
+corruption. Separately, the client rejected informational Abort in its financial
+`query_original` path before IPC. The original local request and UNKNOWN receipt
+remain immutable. The explicit additional attempt may reobserve that exact Abort
+once; a new UNKNOWN result stops without automatic redispatch.
+
+The proposed S08-NS8-R1 ordinal20/r23/v17 implementation keeps all earlier clocks
+closed and financial grants restricted to11–14. Its selected Bob archive pair has
+a proposed120-second shared limit, bounded by the authenticated action deadline
+and any earlier request deadline; other selections retain60. Live use of this
+changed limit and any additional conditional six-block refresh require the owner's
+specific approval. Candidate compilation and disposable immutable-input checks
+create no live clock or new financial permission. Reuse the same maintained
+verifier and accountant; preserve the successful r22 BEFORE/AFTER pair permanently.
