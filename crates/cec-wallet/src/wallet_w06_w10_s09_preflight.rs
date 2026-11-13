@@ -16,8 +16,8 @@ fn selected_route() -> binding::Route {
     let root = std::env::var_os("CEC_S09_ROOT").expect("selected exact S09 root");
     binding::for_root(Path::new(&root)).expect("exact closed S09 preflight route")
 }
-fn selected_schema(_: binding::Route) -> &'static str {
-    "cec-wallet-w06-w10-s09-artifacts-v1"
+fn selected_schema(route: binding::Route) -> &'static str {
+    binding::artifact_schema(Path::new(route.root)).unwrap()
 }
 
 fn private_directory(path: &Path, root: &Path) {
@@ -555,6 +555,16 @@ fn actual_coordinator_bootstrap_preflight() {
         );
         let before = request(2, &[]).unwrap();
         assert_eq!(before, publication);
+        if binding::is_r2_root(root) {
+            receiver_endpoint_component(
+                root,
+                route,
+                &roles,
+                &original,
+                candidate.custody_bytes(),
+                &kit,
+            );
+        }
         let rebind_body = |original: &[u8]| {
             let mut body = b"PNDRW09REBIND\x01".to_vec();
             for value in [original, candidate.custody_bytes(), kit.as_slice()] {
@@ -614,5 +624,367 @@ fn actual_coordinator_bootstrap_preflight() {
     assert!(!root.join("a/vault/CURRENT").exists() && !root.join("c/vault").exists());
     eprintln!(
         "CEC_W06_W10_S09_COORDINATOR_PREFLIGHT staged_setup=PASS protected_provider_bootstrap=PASS catalog_export=PASS synthetic_native_publications=1 initial_recovery_fences=1 recovery_requests=2 exact_recovery_replay=PASS crossed_original_rebind=REFUSED healthy_close=PASS chain=NOT_RUN financial_wallet=NOT_RUN"
+    );
+}
+
+/// Genuine disposable signed service arrangement; only the allowlisted reduced
+/// authority crosses into the source-denied process. No wallet/genesis exists.
+fn receiver_endpoint_component(
+    root: &Path,
+    route: binding::Route,
+    roles: &std::collections::BTreeMap<String, crate::wallet_w04_w05_s01b_native::Role>,
+    original: &Original,
+    backend: &[u8],
+    kit: &[u8],
+) {
+    use sha2::{Digest, Sha256};
+    use std::{
+        io::Write,
+        os::unix::fs::OpenOptionsExt,
+        process::{Command, Stdio},
+    };
+    let component = root.join("r2-endpoint-component");
+    private_directory(&component, root);
+    let write = |name: &str, raw: &[u8]| {
+        let mut output = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(component.join(name))
+            .unwrap();
+        output.write_all(raw).unwrap();
+        output.sync_all().unwrap();
+    };
+    let enrollment = fs::read(root.join("p/enrollment")).unwrap();
+    let a = zeroize::Zeroizing::new(fs::read(root.join("p/sa/config")).unwrap());
+    let b = zeroize::Zeroizing::new(fs::read(root.join("p/sb/config")).unwrap());
+    let evidence = zeroize::Zeroizing::new(
+        cec_core::pndr_s28_grant::project_dpos_receiver_endpoint_evidence(
+            &original.0,
+            &enrollment,
+            kit,
+            [&a, &b],
+            &fs::read(root.join("p/own-receive-enrollment")).unwrap(),
+            [
+                &fs::read(root.join("p/ra/config")).unwrap(),
+                &fs::read(root.join("p/rb/config")).unwrap(),
+            ],
+        )
+        .unwrap(),
+    );
+    write("evidence", &evidence);
+    let mut expected = original.0.to_vec();
+    expected.extend(Sha256::digest(kit));
+    expected.extend(Sha256::digest(&enrollment));
+    expected.extend(Sha256::digest(&*evidence));
+    write("expectations", &expected);
+    write("original", &original.0);
+    write("backend", backend);
+    write(
+        "discovery-scopes",
+        &fs::read(root.join("p/own-receive-original")).unwrap(),
+    );
+    write(
+        "own-receive-enrollment",
+        &fs::read(root.join("p/own-receive-enrollment")).unwrap(),
+    );
+    write("roles", &serde_json::to_vec(roles).unwrap());
+    // Child workspace belongs to the legitimate original authority, but contains
+    // no vault/source kit/config/provider database.
+    let authority = Path::new(route.owner);
+    private_directory(authority, root);
+    let run = |outage: bool| {
+        let mut command = Command::new("/usr/bin/bwrap");
+        command.args([
+            "--unshare-user",
+            "--unshare-pid",
+            "--unshare-ipc",
+            "--die-with-parent",
+            "--new-session",
+            "--cap-drop",
+            "ALL",
+            "--bind",
+            "/",
+            "/",
+            "--proc",
+            "/proc",
+            // Nested capability dropping cannot reuse the parent's device
+            // mounts. Bind only the two public devices needed by subprocess
+            // stdio and cryptography, matching the real C-only cold child.
+            "--dev-bind",
+            "/dev/null",
+            "/dev/null",
+            "--dev-bind",
+            "/dev/urandom",
+            "/dev/urandom",
+            "--tmpfs",
+            "/tmp",
+            "--tmpfs",
+            "/dev/shm",
+        ]);
+        command.arg("--tmpfs").arg(root);
+        for name in ["p", "p/sa", "p/sb", "p/ra", "p/rb"] {
+            command
+                .args(["--perms", "0700", "--dir"])
+                .arg(root.join(name));
+        }
+        for name in ["p/c.sock", "p/sb/m.sock", "p/ra/m.sock", "p/rb/m.sock"] {
+            let path = root.join(name);
+            command.arg("--ro-bind").arg(&path).arg(&path);
+        }
+        if !outage {
+            let path = root.join("p/sa/m.sock");
+            command.arg("--ro-bind").arg(&path).arg(&path);
+        }
+        command
+            .args(["--perms", "0700", "--dir"])
+            .arg(authority.parent().unwrap());
+        command.arg("--bind").arg(authority).arg(authority);
+        command
+            .args(["--tmpfs", "/inputs", "--ro-bind"])
+            .arg(&component)
+            .arg("/inputs/component");
+        command
+            .args(["--remount-ro", "/", "--"])
+            .arg(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "wallet_w06_w10_s09_preflight::receiver_endpoint_source_denied_child",
+                "--ignored",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env("CEC_S09_EVIDENCE_PREFLIGHT", "1")
+            .env("CEC_S09_EVIDENCE_OUTAGE", if outage { "1" } else { "0" })
+            .stdin(Stdio::null());
+        let output = command.output().unwrap();
+        let prefix = if outage { "outage" } else { "valid" };
+        write(&format!("{prefix}.stdout"), &output.stdout);
+        write(&format!("{prefix}.stderr"), &output.stderr);
+        assert!(
+            output.status.success(),
+            "source-denied actual endpoint/archive component failed; private diagnostics retained"
+        );
+    };
+    run(false);
+    let socket = root.join("p/sa/m.sock");
+    let hidden = root.join("p/sa/r2-preflight-withheld.sock");
+    fs::rename(&socket, &hidden).unwrap();
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(true)));
+    fs::rename(&hidden, &socket).unwrap();
+    if let Err(error) = result {
+        std::panic::resume_unwind(error);
+    }
+    eprintln!(
+        "CEC_S09_R2_ENDPOINT_COMPONENT valid_source_denied_transport=PASS actual_tag9_archive_seal_open=PASS live_provider_outage=REFUSED source_kit_configs_wallet=ABSENT chain_wallet=NOT_RUN"
+    );
+}
+
+#[test]
+#[ignore = "only no-funded R2 source-denied authority component"]
+fn receiver_endpoint_source_denied_child() {
+    use cec_abci::pndr_publication::{Floor, Transport};
+    use cec_core::pndr_s28_grant as grant;
+    use std::{os::unix::fs::OpenOptionsExt, sync::Arc};
+    assert_eq!(
+        std::env::var("CEC_S09_EVIDENCE_PREFLIGHT").as_deref(),
+        Ok("1")
+    );
+    let route = selected_route();
+    let root = Path::new(route.root);
+    for denied in [
+        "p/original-recovery-kit",
+        "p/sa/config",
+        "p/sb/config",
+        "p/sa/db",
+        "p/sb/db",
+        "a/vault/CURRENT",
+        "native",
+        "w",
+    ] {
+        assert!(
+            !root.join(denied).exists(),
+            "source-only dependency visible"
+        );
+    }
+    let input = Path::new("/inputs/component");
+    let bytes: Arc<[u8]> = Arc::from(fs::read(input.join("evidence")).unwrap());
+    let raw = zeroize::Zeroizing::new(fs::read(input.join("expectations")).unwrap());
+    assert_eq!(raw.len(), 256);
+    let expected = grant::ReceiverEndpointExpectations {
+        original: raw[..160].try_into().unwrap(),
+        original_kit_digest: raw[160..192].try_into().unwrap(),
+        enrollment_digest: raw[192..224].try_into().unwrap(),
+        evidence_digest: raw[224..256].try_into().unwrap(),
+    };
+    grant::verify_dpos_receiver_endpoint_evidence(&bytes, &expected).unwrap();
+    let evidence = crate::receiver_endpoint::Evidence {
+        bytes: bytes.clone(),
+        expected: expected.clone(),
+    };
+    let capacity = cec_core::pndr_publication::Capacity::DposI5LocalV1;
+    let transport =
+        cec_abci::pndr_transport::UnixTransport::new_for_capacity_with_receiver_evidence(
+            &root.join("p/c.sock"),
+            capacity,
+            cec_abci::pndr_transport::ArchiveCodec::DposI5LocalV1,
+            bytes,
+            expected,
+        )
+        .unwrap();
+    assert!(!root.join("p/enrollment").exists());
+    let enrollment = evidence.enrollment().unwrap();
+    let enrollment = enrollment.strip_prefix(b"PNDRS17EN\x01").unwrap();
+    let length = u32::from_be_bytes(enrollment[..4].try_into().unwrap()) as usize;
+    let pair = cec_core::pndr_publication::Pair::parse_any(&enrollment[4..4 + length]).unwrap();
+    let challenge = [0x73; 32];
+    let observations = transport.observe(challenge, [Floor::genesis(&pair).unwrap(); 2]);
+    let outage = std::env::var("CEC_S09_EVIDENCE_OUTAGE").unwrap() == "1";
+    if outage {
+        assert!(
+            observations.iter().any(Result::is_err),
+            "valid static evidence cannot hide unavailable required provider"
+        );
+        return;
+    }
+    for (domain, observation) in observations.into_iter().enumerate() {
+        let observation = observation.unwrap();
+        let snapshot = cec_core::pndr_publication::Snapshot::verify(
+            &observation.snapshot,
+            &pair,
+            challenge,
+            domain as u8,
+        )
+        .unwrap();
+        assert!(snapshot.fields().ready);
+    }
+    let raw: serde_json::Value =
+        serde_json::from_slice(&fs::read(input.join("roles")).unwrap()).unwrap();
+    let role = &raw["archive"];
+    let pin: cec_core::Id = hex::decode(role["sha256_hex"].as_str().unwrap())
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let original = Original(
+        fs::read(input.join("original"))
+            .unwrap()
+            .try_into()
+            .unwrap(),
+    );
+    let credential =
+        OriginalBackendCredential::from_custody(&fs::read(input.join("backend")).unwrap()).unwrap();
+    let authority = Path::new(route.owner);
+    let archive_path = Path::new(role["path"].as_str().unwrap());
+    assert_eq!(
+        <[u8; 32]>::from(sha2::Sha256::digest(fs::read(archive_path).unwrap())),
+        pin,
+        "R2 source-denied archive executable hash mismatch before pin_protected"
+    );
+    let archive_file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(archive_path)
+        .unwrap();
+    if let Err(error) = cec_abci::pndr_archive::pinned_runtime_libraries(&archive_file) {
+        use std::os::fd::AsRawFd;
+        let output = std::process::Command::new("/usr/bin/ldd")
+            .env_clear()
+            .arg(format!(
+                "/proc/{}/fd/{}",
+                std::process::id(),
+                archive_file.as_raw_fd()
+            ))
+            .output()
+            .unwrap();
+        crate::wallet_w04_w05_s01b_native::write(
+            &authority.join("archive-runtime-ldd.stdout"),
+            &output.stdout,
+        );
+        crate::wallet_w04_w05_s01b_native::write(
+            &authority.join("archive-runtime-ldd.stderr"),
+            &output.stderr,
+        );
+        crate::wallet_w04_w05_s01b_native::save(
+            &authority.join("archive-runtime-ldd-status.json"),
+            &serde_json::json!({"stage":"PINNED_RUNTIME_LIBRARIES", "helper_error":format!("{error:?}"), "status":output.status.code()}),
+        );
+        panic!(
+            "R2 source-denied pinned runtime libraries refused before pin_protected; private bounded ldd diagnostics retained: {error:?}"
+        );
+    }
+    let worker = PinnedArchiveWorker::pin_protected(archive_path, pin, authority)
+        .unwrap()
+        .select_protected_backend(credential)
+        .unwrap()
+        .select_receiver_endpoint_evidence(evidence.clone())
+        .unwrap();
+    let absent_backend = root.join("absent-source-backend");
+    let mut plain = b"PNDRPUBI\x04".to_vec();
+    plain.extend(capacity.identity());
+    plain.extend(b"R2 real isolated owner control primitive; not a publication intent");
+    let cipher = worker
+        .protect_owner_record_for_capacity(&original, &absent_backend, &plain, authority, capacity)
+        .unwrap();
+    let reopened = worker
+        .open_owner_record_for_capacity(&original, &absent_backend, &cipher, authority, capacity)
+        .unwrap();
+    assert_eq!(reopened.as_slice(), plain.as_slice());
+    assert!(!absent_backend.exists());
+    // The independently held receiver scopes pass through the changed mailbox
+    // worker input as well as the archive boundary above.
+    let role = &raw["current_discovery"];
+    let discovery = Path::new(role["path"].as_str().unwrap());
+    use sha2::{Digest, Sha256};
+    assert_eq!(
+        hex::encode(Sha256::digest(fs::read(discovery).unwrap())),
+        role["sha256_hex"]
+    );
+    let blob = |target: &mut Vec<u8>, value: &[u8]| {
+        target.extend((value.len() as u32).to_be_bytes());
+        target.extend(value);
+    };
+    let own_input = Path::new(route.restored).join("owner/receive-discovery");
+    let objects = authority.join("discovery-objects");
+    let mut request = b"PNDRS17D\x01".to_vec();
+    request.push(3);
+    blob(&mut request, own_input.as_os_str().as_encoded_bytes());
+    blob(&mut request, objects.as_os_str().as_encoded_bytes());
+    request.extend(b"PNDRW09DR1");
+    blob(&mut request, &evidence.expectations_bytes());
+    blob(&mut request, &evidence.bytes);
+    blob(
+        &mut request,
+        &fs::read(input.join("own-receive-enrollment")).unwrap(),
+    );
+    blob(
+        &mut request,
+        &fs::read(input.join("discovery-scopes")).unwrap(),
+    );
+    let path = authority.join("discovery-request");
+    crate::wallet_w04_w05_s01b_native::write(&path, &request);
+    let outcome = std::process::Command::new(discovery)
+        .arg(&path)
+        .output()
+        .unwrap();
+    crate::wallet_w04_w05_s01b_native::write(&authority.join("discovery.stdout"), &outcome.stdout);
+    crate::wallet_w04_w05_s01b_native::write(&authority.join("discovery.stderr"), &outcome.stderr);
+    assert!(
+        outcome.status.success(),
+        "source-denied real current_discovery worker failed"
+    );
+    let objects = zeroize::Zeroizing::new(fs::read(objects).unwrap());
+    let mut decoded = crate::wallet_store::pndr_recovery::Decoder::new(&objects);
+    assert!(decoded.take(10).unwrap() == b"PNDRS17RD\x02");
+    for _domain in 0..2 {
+        // Each genuine receive catalog contains the one key object enrolled
+        // above. The worker checked its signed receipt and physical GET; this
+        // component checks exact returned content and count for both copies.
+        assert_eq!(u16::from_be_bytes(decoded.array().unwrap()), 1);
+        decoded.take(140).unwrap();
+        assert!(decoded.blob(65536).unwrap() == [0x41; 96]);
+    }
+    decoded.end().unwrap();
+    eprintln!(
+        "CEC_S09_R2_SOURCE_DENIED actual_transport_observation=PASS tag9_seal_open=PASS actual_discovery_two_key_objects=PASS forbidden_files=ABSENT"
     );
 }

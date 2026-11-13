@@ -1,0 +1,274 @@
+//! Destination-protected adjunct for the explicit S09-R2 recovery route.
+//! Acquisition owns the full signed source check; reopen never reads its files.
+use crate::{Result, WalletError, protected_records::SelectedRecordKey};
+use cec_core::{Id, pndr_s28_grant as grant};
+use sha2::{Digest, Sha256};
+use std::{path::Path, sync::Arc};
+use zeroize::Zeroizing;
+
+pub(crate) const NAME: &str = "receiver-endpoint-evidence";
+pub(crate) const MAX: usize = 128 * 1024;
+const MAGIC: &[u8; 8] = b"CECRXE01";
+#[derive(Clone)]
+pub(crate) struct Evidence {
+    pub(crate) bytes: Arc<[u8]>,
+    pub(crate) expected: grant::ReceiverEndpointExpectations,
+}
+pub(crate) fn selected(path: &Path) -> bool {
+    cec_core::pndr_wallet_w06_s09_binding::R2_ROUTES
+        .into_iter()
+        .any(|route| {
+            path == Path::new(route.restored)
+                || (path.starts_with(route.root)
+                    && cec_core::pndr_wallet_w06_s09_binding::is_shared_destination(path))
+        })
+}
+
+impl Evidence {
+    pub(crate) fn verify(&self) -> Result<()> {
+        grant::verify_dpos_receiver_endpoint_evidence(&self.bytes, &self.expected)
+            .map(|_| ())
+            .map_err(|_| WalletError::RecoveryGuarded)
+    }
+    pub(crate) fn enrollment(&self) -> Result<&[u8]> {
+        self.verify()?;
+        Ok(grant::parse_dpos_receiver_endpoint_evidence(&self.bytes)
+            .map_err(|_| WalletError::RecoveryGuarded)?
+            .enrollment)
+    }
+    pub(crate) fn expectations_bytes(&self) -> Vec<u8> {
+        let mut bytes = self.expected.original.to_vec();
+        bytes.extend(self.expected.original_kit_digest);
+        bytes.extend(self.expected.enrollment_digest);
+        bytes.extend(self.expected.evidence_digest);
+        bytes
+    }
+    fn encode(&self) -> Zeroizing<Vec<u8>> {
+        let mut bytes = Zeroizing::new(MAGIC.to_vec());
+        bytes.extend(self.expectations_bytes());
+        bytes.extend((self.bytes.len() as u32).to_be_bytes());
+        bytes.extend(self.bytes.as_ref());
+        bytes
+    }
+    fn decode(raw: &[u8]) -> Result<Self> {
+        if raw.len() < 268 || &raw[..8] != MAGIC || raw.len() > MAX {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        let id = |at| -> Result<Id> {
+            raw[at..at + 32]
+                .try_into()
+                .map_err(|_| WalletError::Artifact)
+        };
+        let expected = grant::ReceiverEndpointExpectations {
+            original: raw[8..168].try_into().map_err(|_| WalletError::Artifact)?,
+            original_kit_digest: id(168)?,
+            enrollment_digest: id(200)?,
+            evidence_digest: id(232)?,
+        };
+        let len = u32::from_be_bytes(
+            raw[264..268]
+                .try_into()
+                .map_err(|_| WalletError::Artifact)?,
+        ) as usize;
+        if raw.len() != 268 + len {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        let evidence = Self {
+            bytes: Arc::from(&raw[268..]),
+            expected,
+        };
+        evidence.verify()?;
+        Ok(evidence)
+    }
+    pub(crate) fn retain(&self, records: &SelectedRecordKey) -> Result<()> {
+        self.verify()?;
+        let raw = self.encode();
+        retain_exact_record(records, &raw)
+    }
+}
+fn retain_exact_record(records: &SelectedRecordKey, raw: &[u8]) -> Result<()> {
+    crate::private_authority_store::accept_protected(
+        &records.root().join(NAME),
+        raw,
+        MAX,
+        records,
+        |prior| {
+            if prior.is_some_and(|prior| prior != raw) {
+                return Err(std::io::Error::other("RECEIVER_ENDPOINT_CHANGED"));
+            }
+            Ok(())
+        },
+    )
+    .map_err(|_| WalletError::RecoveryGuarded)
+}
+/// Called only by authenticated native recovery after original kit extraction.
+/// Completion absence is not permission to reconstruct a lost accepted adjunct.
+pub(crate) fn acquire_or_reopen(
+    records: &SelectedRecordKey,
+    original: &[u8; 160],
+    kit: &[u8],
+    endpoint: &Path,
+    completed: bool,
+) -> Result<Option<Evidence>> {
+    if !selected(records.root()) {
+        return Ok(None);
+    }
+    match reopen(records, original, kit) {
+        Ok(Some(evidence)) => return Ok(Some(evidence)),
+        Ok(None) if !completed => (),
+        Err(_)
+            if !completed
+                && records
+                    .root()
+                    .join(NAME)
+                    .with_extension("authority-stage")
+                    .exists() =>
+        {
+            ()
+        }
+        _ => return Err(WalletError::RecoveryGuarded),
+    }
+    // Only the installer can reconstruct the deterministic original candidate.
+    // retain() compares both selected and pending authenticated bytes exactly;
+    // ordinary readers and every completed selection keep refusing pending state.
+    let read = |name: &str| crate::secret_store::read_private(&endpoint.join(name), 16384);
+    let enrollment = Zeroizing::new(read("enrollment")?);
+    let a = Zeroizing::new(read("sa/config")?);
+    let b = Zeroizing::new(read("sb/config")?);
+    let own = Zeroizing::new(read("own-receive-enrollment")?);
+    let ra = Zeroizing::new(read("ra/config")?);
+    let rb = Zeroizing::new(read("rb/config")?);
+    let raw = grant::project_dpos_receiver_endpoint_evidence(
+        original,
+        &enrollment,
+        kit,
+        [&a, &b],
+        &own,
+        [&ra, &rb],
+    )
+    .map_err(|_| WalletError::RecoveryGuarded)?;
+    let evidence = Evidence {
+        expected: grant::ReceiverEndpointExpectations {
+            original: *original,
+            original_kit_digest: Sha256::digest(kit).into(),
+            enrollment_digest: Sha256::digest(&*enrollment).into(),
+            evidence_digest: Sha256::digest(&raw).into(),
+        },
+        bytes: Arc::from(raw),
+    };
+    evidence.verify()?;
+    Ok(Some(evidence))
+}
+pub(crate) fn reopen_custody(records: &SelectedRecordKey, original_digest: Id) -> Result<Evidence> {
+    let raw = crate::private_authority_store::read_selected_protected(
+        &records.root().join(NAME),
+        MAX,
+        records,
+    )
+    .map_err(|_| WalletError::RecoveryGuarded)?
+    .ok_or(WalletError::RecoveryGuarded)?;
+    let raw = Zeroizing::new(raw);
+    let evidence = Evidence::decode(&raw)?;
+    if <Id>::from(Sha256::digest(evidence.expected.original)) != original_digest {
+        return Err(WalletError::RecoveryGuarded);
+    }
+    Ok(evidence)
+}
+pub(crate) fn reopen(
+    records: &SelectedRecordKey,
+    original: &[u8; 160],
+    kit: &[u8],
+) -> Result<Option<Evidence>> {
+    let raw = crate::private_authority_store::read_selected_protected(
+        &records.root().join(NAME),
+        MAX,
+        records,
+    )
+    .map_err(|_| WalletError::RecoveryGuarded)?;
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let raw = Zeroizing::new(raw);
+    let evidence = Evidence::decode(&raw)?;
+    if evidence.expected.original != *original
+        || evidence.expected.original_kit_digest != <Id>::from(Sha256::digest(kit))
+    {
+        return Err(WalletError::RecoveryGuarded);
+    }
+    Ok(Some(evidence))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{fs, os::unix::fs::PermissionsExt};
+    #[test]
+    fn encrypted_adjunct_pending_selection_reconciles_exact_original_only() {
+        let root = std::env::temp_dir().join(format!(
+            "cec-endpoint-record-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir(&root).unwrap();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+        let records =
+            SelectedRecordKey::from_persisted([11; 32], [12; 32], [13; 32], [14; 32], &root)
+                .unwrap();
+        let path = root.join(NAME);
+        // Persistence-only interruption: the authenticated envelope is staged
+        // but not selected. No static-evidence validity is asserted here.
+        let original = b"one retained endpoint adjunct original";
+        let sealed = records
+            .seal(
+                &path,
+                crate::protected_records::RecordPurpose::Authority,
+                original,
+                MAX,
+            )
+            .unwrap();
+        fs::write(path.with_extension("authority-lock"), b"").unwrap();
+        fs::set_permissions(
+            path.with_extension("authority-lock"),
+            fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
+        fs::write(path.with_extension("authority-stage"), &sealed).unwrap();
+        fs::set_permissions(
+            path.with_extension("authority-stage"),
+            fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
+        assert!(
+            crate::private_authority_store::read_selected_protected(&path, MAX, &records).is_err()
+        );
+        assert!(retain_exact_record(&records, b"different candidate").is_err());
+        assert_eq!(
+            fs::read(path.with_extension("authority-stage")).unwrap(),
+            sealed
+        );
+        retain_exact_record(&records, original).unwrap();
+        assert!(!path.with_extension("authority-stage").exists());
+        let selected_cipher = fs::read(&path).unwrap();
+        assert_ne!(selected_cipher, original);
+        let reopened =
+            crate::private_authority_store::read_selected_protected(&path, MAX, &records)
+                .unwrap()
+                .unwrap();
+        assert_eq!(reopened, original);
+        retain_exact_record(&records, original).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), selected_cipher);
+        assert!(retain_exact_record(&records, b"replacement").is_err());
+        let crossed =
+            SelectedRecordKey::from_persisted([11; 32], [15; 32], [13; 32], [14; 32], &root)
+                .unwrap();
+        assert!(
+            crate::private_authority_store::read_selected_protected(&path, MAX, &crossed).is_err()
+        );
+        drop(crossed);
+        drop(records);
+        fs::remove_dir_all(root).unwrap();
+    }
+}

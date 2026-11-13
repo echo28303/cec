@@ -118,6 +118,8 @@ pub(crate) mod protected_recovered_owner;
 pub mod protected_setup;
 #[cfg(feature = "pndr-send-candidate")]
 mod protected_worker;
+#[cfg(feature = "pndr-send-candidate")]
+mod receiver_endpoint;
 mod runtime_actor;
 pub mod runtime_client;
 mod runtime_history;

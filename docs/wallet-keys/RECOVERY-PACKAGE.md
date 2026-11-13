@@ -635,3 +635,43 @@ missing originals remain a guarded dependency. Its owning census distinguishes
 completed supported history from unfinished obligations without deleting either.
 No portable format, captured policy, factor coverage or restore-job exposure
 semantics change. See [S06 caller contract](GUI-HANDOFF.md#s06-recovered-original-review-caller).
+
+
+## S09-R2 receiver endpoint adjunct
+
+The explicitly selected DPoS R2 recovery route adds destination-owned protected
+`receiver-endpoint-evidence` beside the owning recovery/shared selection. It does
+not change FullWallet-v3, personal metadata-v2, schema-3 approvals, CECW07F2, or the
+eight-role selected-spending kit. A legacy FullWallet does not itself contain this
+adjunct. Native initial recovery must acquire it while the original service
+arrangement is available; completed selections with a missing adjunct refuse.
+No historical installation or capture is converted by this route.
+
+Acquisition validates the original account's full network/config/proof-profile/
+genesis identity, the original kit and enrollment, both original provider config
+commitments and all signed grants. The finite private `PNDRW09EV1` representation
+contains the legitimately recovered service-recovery material, exact enrollment,
+two `PNDRW09CF1` archive projections and the own-receive enrollment plus two
+`PNDRW09RF1` receive projections. Archive projections retain the signed base,
+enrollment and journal READ/RECOVERY; receive projections retain their one-PUT
+base, enrollment and journal READ. They omit unrestricted journal WRITER,
+receive-journal RECOVERY, provider seeds and unrelated state. Bounded object PUT/funding material already held by the
+account remains private. The representation is not public configuration.
+
+The endpoint evidence is at most 65,536 bytes, each config at most 16,384 and
+each signed base at most 8,192, with canonical framing and no trailing data.
+The protected `CECRXE01` record retains independent original/kit/enrollment and
+reduced-evidence commitments. Reopening checks these commitments and revalidates
+the retained signed structures; it never reacquires missing authority from a
+source filesystem. Ordinary readers reject undecided candidates. Installation
+reconciliation owns the exact original pending bytes. Static evidence establishes
+no present writer, provider availability, remaining funding or payment consent.
+Current dual-provider agreement, history/audit/input checks, FENCE exclusion and
+transport UID/socket/inode/deadline limits remain separate requirements.
+
+The native owner passes explicit bounded evidence through transport, archive
+protection and the pinned archive subprocess. Worker plaintext belongs only in
+bounded private scratch. A renderer receives no scoped grants. C-only cold use
+must authenticate its own custody and keep its real staging lifecycle guard until
+all owners close. See the scoped S09 `FOLLOWUP-02.md` for execution results and
+limits; implementing this route alone does not establish cold acceptance.

@@ -959,19 +959,183 @@ fn authenticate_current_delivery_original(kit: &Path, scopes: &[OriginalReadScop
     }
 }
 
-fn current_original_request(raw: &[u8]) -> Result<(PathBuf, PathBuf)> {
+// The extension is confined to the two explicitly selected receiver routes.
+// The path selects a destination only; its encrypted record is authenticated by
+// the native owner, and the worker receives bounded scoped bytes explicitly.
+fn receiver_discovery_route(kit: &Path) -> Option<(PathBuf, bool)> {
+    use std::path::Component;
+    if !kit.is_absolute()
+        || kit.components().collect::<PathBuf>().as_os_str() != kit.as_os_str()
+        || kit
+            .components()
+            .any(|part| matches!(part, Component::CurDir | Component::ParentDir))
+    {
+        return None;
+    }
+    let receive = match kit.file_name()?.to_str()? {
+        "receive-discovery" => true,
+        "change-discovery" => false,
+        _ => return None,
+    };
+    let inputs = kit.parent()?;
+    if inputs.file_name()? != "owner" {
+        return None;
+    }
+    let owner = inputs.parent()?;
+    pndr_mailbox::pndr_s28_grant::WALLET_W06_W10_S09_R2_ROUTES
+        .into_iter()
+        .find_map(|route| {
+            let selected = Path::new(route.root);
+            let shared = [route.import_root, route.return_root]
+                .into_iter()
+                .any(|base| owner.parent() == Path::new(base).parent())
+                && owner
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| {
+                        name.strip_prefix("shared-").is_some_and(|operation| {
+                            operation.len() == 64
+                                && operation.bytes().all(|byte| {
+                                    byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)
+                                })
+                                && operation.bytes().any(|byte| byte != b'0')
+                        })
+                    });
+            (owner == Path::new(route.restored) || shared).then(|| (selected.join("p"), receive))
+        })
+}
+
+struct ReceiverDiscoveryEvidence<'a> {
+    expected: pndr_mailbox::pndr_s28_grant::ReceiverEndpointExpectations,
+    evidence: &'a [u8],
+    own_enrollment: &'a [u8],
+    discovery: &'a [u8],
+}
+
+fn current_original_request(
+    raw: &[u8],
+) -> Result<(PathBuf, PathBuf, Option<ReceiverDiscoveryEvidence<'_>>)> {
     let mut request = l::Cursor::new(raw);
     request.tag(b"PNDRS17D\x01")?;
     l::need(request.byte()? == 3)?;
-    let kit = request.path()?;
+    // The new shared owner record is outside the historical reader's path
+    // grammar. Decode bounded DATA first, then select only its exact R2 route;
+    // every historical request keeps the original laboratory guard.
+    let kit = PathBuf::from(std::str::from_utf8(request.blob(1000)?).map_err(|_| Error::Invalid)?);
+    let selected_receiver = receiver_discovery_route(&kit);
+    let run = if let Some((endpoint_root, _)) = &selected_receiver {
+        endpoint_root.parent().ok_or(Error::Denied)?.to_path_buf()
+    } else {
+        l::inside(&kit)?;
+        l::current_local_root(&kit).ok_or(Error::Denied)?
+    };
     let output = request.path()?;
-    request.end()?;
-    let run = l::current_local_root(&kit).ok_or(Error::Denied)?;
     l::need(
         l::is_current_local_owner_root(&run)
             && l::current_local_root(&output).as_ref() == Some(&run),
     )?;
-    Ok((kit, output))
+    let receiver = if selected_receiver.is_some() {
+        request.tag(b"PNDRW09DR1")?;
+        let expected = request.blob(256)?;
+        l::need(expected.len() == 256)?;
+        let expected = pndr_mailbox::pndr_s28_grant::ReceiverEndpointExpectations {
+            original: expected[..160].try_into().map_err(|_| Error::Invalid)?,
+            original_kit_digest: expected[160..192].try_into().map_err(|_| Error::Invalid)?,
+            enrollment_digest: expected[192..224].try_into().map_err(|_| Error::Invalid)?,
+            evidence_digest: expected[224..256].try_into().map_err(|_| Error::Invalid)?,
+        };
+        Some(ReceiverDiscoveryEvidence {
+            expected,
+            evidence: request.blob(128 * 1024)?,
+            own_enrollment: request.blob(16384)?,
+            discovery: request.blob(4096)?,
+        })
+    } else {
+        None
+    };
+    // Historical request grammar remains exact EOF. A receiver cannot fall
+    // back to source paths when any adjunct field is missing or malformed.
+    request.end()?;
+    Ok((kit, output, receiver))
+}
+
+fn authenticate_receiver_original(
+    kit: &Path,
+    scopes: &[OriginalReadScope],
+    receiver: &ReceiverDiscoveryEvidence<'_>,
+) -> Result<()> {
+    use pndr_mailbox::pndr_s28_grant as grant;
+    let (root, receive) = receiver_discovery_route(kit).ok_or(Error::Denied)?;
+    grant::verify_dpos_receiver_endpoint_evidence(receiver.evidence, &receiver.expected)
+        .map_err(|_| Error::Denied)?;
+    let evidence = grant::parse_dpos_receiver_endpoint_evidence(receiver.evidence)
+        .map_err(|_| Error::Denied)?;
+    l::need(receiver.own_enrollment == evidence.own_receive_enrollment && scopes.len() == 2)?;
+    let capacity = w::Capacity::DposI5LocalV1;
+    imported_original_context(
+        &receiver.expected.original,
+        receiver.own_enrollment,
+        evidence.enrollment,
+        capacity,
+    )?;
+    let mut main = l::Cursor::new(evidence.enrollment);
+    main.tag(b"PNDRS17EN\x01")?;
+    let sender_bytes = main.blob(4096)?;
+    let sender = checked(w::Pair::parse_for_capacity(sender_bytes, capacity))?;
+    checked(w::Pair::parse_for_capacity(main.blob(4096)?, capacity))?;
+    let mut sending = Vec::new();
+    for _ in 0..2 {
+        original_reference(&mut main)?;
+        sending.push(original_reference(&mut main)?);
+    }
+    main.end()?;
+    let mut own = l::Cursor::new(receiver.own_enrollment);
+    own.tag(b"PNDRS17EN\x01")?;
+    l::need(own.blob(4096)? == sender_bytes)?;
+    let receiving = checked(w::Pair::parse_for_capacity(own.blob(4096)?, capacity))?;
+    l::need(receiving.original == sender.original)?;
+    let mut namespaces = std::collections::BTreeSet::new();
+    for reference in &sending {
+        l::need(namespaces.insert(reference.0[4]))?;
+    }
+    let metrics = Metrics::default();
+    for domain in 0..2 {
+        let receive_reference = original_reference(&mut own)?;
+        let sender_reference = original_reference(&mut own)?;
+        let e = &scopes[domain].enrollment;
+        let provider = &sender.domains[domain];
+        l::need(
+            sender_reference == sending[domain]
+                && receive_reference.0[3] == sender_reference.0[3]
+                && namespaces.insert(receive_reference.0[4])
+                && receiving.domains[domain].service == provider.service
+                && receiving.domains[domain].key == provider.key
+                && *e.pin().network() == sender.original[..32]
+                && *e.pin().service() == provider.service
+                && *e.pin().public_key() == provider.key
+                && e.read().grant().capacity == capacity
+                && e.generation() == 1,
+        )?;
+        let (reference, service) = if receive {
+            (receive_reference, ["ra", "rb"][domain])
+        } else {
+            (sender_reference, ["sa", "sb"][domain])
+        };
+        l::need(
+            scopes[domain].endpoint.as_os_str() == root.join(service).join("m.sock").as_os_str()
+                && original_reference_matches(&reference.0, reference.1, e),
+        )?;
+        if receive {
+            let config =
+                grant::parse_dpos_receiver_receive_config(evidence.own_receive_configs[domain])
+                    .map_err(|_| Error::Denied)?;
+            let enrolled = j::Enrollment::parse(config.enrollment, e.pin(), &metrics)?;
+            let read = j::Capability12::parse(config.read, e.pin(), &metrics)?;
+            l::need(enrolled.identity(&metrics) == receiving.domains[domain].enrollment)?;
+            l::s30_original_funding_policy(config.base, e, &enrolled, &read)?;
+        }
+    }
+    own.end()
 }
 
 fn retrieve_current_original_domain(scope: &OriginalReadScope) -> Result<Zeroizing<Vec<u8>>> {
@@ -1025,13 +1189,24 @@ fn retrieve_current_original_domain(scope: &OriginalReadScope) -> Result<Zeroizi
 /// Current original READ authority only. Authentication of both complete scopes
 /// precedes network access, and no result exists until both verified copies do.
 pub(super) fn retrieve_current_original(raw: &[u8]) -> Result<()> {
-    let (kit, output) = current_original_request(raw)?;
-    let raw = l::read(&kit, 4096)?;
-    let (capacity, scopes) = parse_original_scopes(&raw)?;
-    authenticate_current_delivery_original(&kit, &scopes)?;
+    let (kit, output, receiver) = current_original_request(raw)?;
+    let file;
+    let discovery = if let Some(receiver) = &receiver {
+        receiver.discovery
+    } else {
+        file = l::read(&kit, 4096)?;
+        &file
+    };
+    let (capacity, scopes) = parse_original_scopes(discovery)?;
+    if let Some(receiver) = &receiver {
+        l::need(capacity == w::Capacity::DposI5LocalV1)?;
+        authenticate_receiver_original(&kit, &scopes, receiver)?;
+    } else {
+        authenticate_current_delivery_original(&kit, &scopes)?;
+    }
     let mut out = Zeroizing::new(original_response_tag(capacity).to_vec());
-    for scope in scopes {
-        let domain = retrieve_current_original_domain(&scope)?;
+    for scope in &scopes {
+        let domain = retrieve_current_original_domain(scope)?;
         l::need(
             out.len()
                 .checked_add(domain.len())
@@ -1039,12 +1214,99 @@ pub(super) fn retrieve_current_original(raw: &[u8]) -> Result<()> {
         )?;
         out.extend_from_slice(&domain);
     }
+    if let Some(receiver) = &receiver {
+        authenticate_receiver_original(&kit, &scopes, receiver)?;
+    }
     l::write(&output, &out)
 }
 
 #[cfg(test)]
 mod original_scope_tests {
     use super::*;
+
+    #[test]
+    fn r2_receiver_discovery_extension_is_exact_bounded_and_has_no_legacy_fallback() -> Result<()> {
+        for route in pndr_mailbox::pndr_s28_grant::WALLET_W06_W10_S09_R2_ROUTES {
+            let root = Path::new(route.root);
+            let restored = Path::new(route.restored);
+            let shared_b = root.join(format!("b/shared-{}", "01".repeat(32)));
+            let shared_c = root.join(format!("c/shared-{}", "02".repeat(32)));
+            for owner in [restored, shared_b.as_path(), shared_c.as_path()] {
+                for (name, receive) in [("receive-discovery", true), ("change-discovery", false)] {
+                    let kit = owner.join("owner").join(name);
+                    assert_eq!(
+                        receiver_discovery_route(&kit),
+                        Some((root.join("p"), receive))
+                    );
+                    let mut legacy = b"PNDRS17D\x01\x03".to_vec();
+                    path_blob(&mut legacy, &kit)?;
+                    path_blob(
+                        &mut legacy,
+                        &root.join("protected-worker/component/objects"),
+                    )?;
+                    assert!(current_original_request(&legacy).is_err());
+                    let mut request = legacy.clone();
+                    request.extend(b"PNDRW09DR1");
+                    for bytes in [&[0; 256][..], b"evidence", b"own", b"discovery"] {
+                        l::blob(&mut request, bytes)?;
+                    }
+                    assert!(current_original_request(&request)?.2.is_some());
+                    // Parsing DATA alone never authenticates even a canonical
+                    // selected path; the exact evidence check precedes all I/O.
+                    assert!(retrieve_current_original(&request).is_err());
+                    for length in [legacy.len(), request.len() - 1] {
+                        assert!(current_original_request(&request[..length]).is_err());
+                    }
+                    request.push(0);
+                    assert!(current_original_request(&request).is_err());
+                }
+            }
+            let own = root.join("c/owner/owner/receive-discovery");
+            for invalid in [
+                root.join("p/own-receive-original"),
+                root.join("c/owner/original-inputs/receive-discovery"),
+                root.join(format!(
+                    "c/shared-{}/other/receive-discovery",
+                    "01".repeat(32)
+                )),
+                root.join("b/shared-0101/owner/receive-discovery"),
+                root.join(format!(
+                    "c/shared-{}/owner/receive-discovery",
+                    "00".repeat(32)
+                )),
+                root.join("c/shared-01/owner/receive-discovery"),
+                PathBuf::from(format!(
+                    "{}/./receive-discovery",
+                    own.parent().unwrap().display()
+                )),
+                PathBuf::from(format!(
+                    "{}/../owner/receive-discovery",
+                    own.parent().unwrap().display()
+                )),
+            ] {
+                assert!(receiver_discovery_route(&invalid).is_none());
+            }
+            let mut oversized = b"PNDRS17D\x01\x03".to_vec();
+            path_blob(&mut oversized, &own)?;
+            path_blob(
+                &mut oversized,
+                &root.join("protected-worker/component/objects"),
+            )?;
+            oversized.extend(b"PNDRW09DR1");
+            l::blob(&mut oversized, &[0; 256])?;
+            oversized.extend((128u32 * 1024 + 1).to_be_bytes());
+            assert!(current_original_request(&oversized).is_err());
+        }
+        let old = Path::new(pndr_mailbox::pndr_s28_grant::WALLET_W06_W10_S09_ROUTES[0].root);
+        assert!(receiver_discovery_route(&old.join("c/owner/owner/receive-discovery")).is_none());
+        let mut legacy = b"PNDRS17D\x01\x03".to_vec();
+        path_blob(&mut legacy, &old.join("p/own-receive-original"))?;
+        path_blob(&mut legacy, &old.join("protected-worker/component/objects"))?;
+        assert!(current_original_request(&legacy)?.2.is_none());
+        legacy.extend(b"PNDRW09DR1");
+        assert!(current_original_request(&legacy).is_err());
+        Ok(())
+    }
     #[test]
     fn w03_imported_discovery_requires_exact_attempt_owner_and_original_input_leaf() {
         for selected in pndr_mailbox::pndr_s28_grant::WALLET_W03_S07_ROOTS {

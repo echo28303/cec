@@ -120,6 +120,7 @@ fn protected_roots() -> impl Iterator<Item = &'static str> {
 }
 const S28_LOCAL_TAG: &[u8] = b"PNDRS17A\x06";
 const DPOS_I5_TAG: &[u8] = b"PNDRS17A\x07";
+const RECEIVER_TAG: &[u8] = b"PNDRS17A\x09";
 const IN_PROCESS_TAG: &[u8] = b"PNDRS17A\x08";
 static COMPONENT: std::sync::OnceLock<pndr_private::in_process_scope::ComponentScope> =
     std::sync::OnceLock::new();
@@ -421,7 +422,11 @@ fn run(raw: &[u8]) -> Result<u8> {
     };
     let tag = r.take(TAG.len())?;
     need(
-        tag == TAG || tag == S28_LOCAL_TAG || tag == DPOS_I5_TAG || tag == IN_PROCESS_TAG,
+        tag == TAG
+            || tag == S28_LOCAL_TAG
+            || tag == DPOS_I5_TAG
+            || tag == IN_PROCESS_TAG
+            || tag == RECEIVER_TAG,
         Error::Encoding,
     )?;
     if tag == IN_PROCESS_TAG {
@@ -436,7 +441,7 @@ fn run(raw: &[u8]) -> Result<u8> {
     } else {
         need(COMPONENT.get().is_none(), Error::Permission)?;
     }
-    let i5 = tag == DPOS_I5_TAG || tag == IN_PROCESS_TAG;
+    let i5 = tag == DPOS_I5_TAG || tag == IN_PROCESS_TAG || tag == RECEIVER_TAG;
     let capacity = if i5 {
         pndr_private::s28_capacity::DposI5Local::identity()
     } else {
@@ -488,7 +493,16 @@ fn run(raw: &[u8]) -> Result<u8> {
     }
     // S28 binds the maintained current enrollment to its actual signed kit and
     // configurations. A request tag/root name cannot widen parser authority.
-    let local_authority = if local {
+    let receiver_authority = if tag == RECEIVER_TAG {
+        need(matches!(role, 4 | 5), Error::Permission)?;
+        let evidence = r.path()?;
+        let expected = r.path()?;
+        s28_scope(&[&original_path, &backend_path, &evidence, &expected])?;
+        Some((evidence, expected))
+    } else {
+        None
+    };
+    let local_authority = if local && tag != RECEIVER_TAG {
         let path = r.path()?;
         let kit = r.path()?;
         let config_a = r.path()?;
@@ -513,6 +527,23 @@ fn run(raw: &[u8]) -> Result<u8> {
         )?;
     }
     let e = enrollment(&original_bytes)?;
+    if let Some((evidence, expected)) = receiver_authority {
+        let evidence = read(&evidence, 128 * 1024)?;
+        let expected = read(&expected, 256)?;
+        need(expected.len() == 256, Error::Encoding)?;
+        let expectations = pndr_private::s28_grant::ReceiverEndpointExpectations {
+            original: expected[..160].try_into().map_err(|_| Error::Encoding)?,
+            original_kit_digest: expected[160..192].try_into().map_err(|_| Error::Encoding)?,
+            enrollment_digest: expected[192..224].try_into().map_err(|_| Error::Encoding)?,
+            evidence_digest: expected[224..256].try_into().map_err(|_| Error::Encoding)?,
+        };
+        need(
+            expectations.original.as_slice() == original_bytes.as_slice(),
+            Error::Context,
+        )?;
+        pndr_private::s28_grant::verify_dpos_receiver_endpoint_evidence(&evidence, &expectations)
+            .map_err(|_| Error::Context)?;
+    }
     if role == 1 {
         r.end()?;
         absent(&backend_path)?;

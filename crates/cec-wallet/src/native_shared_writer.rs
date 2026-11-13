@@ -154,6 +154,26 @@ impl Endpoint {
         }
     }
 
+    /// Recover static pair coordinates only from this genuinely recovered
+    /// installation's protected adjunct. This creates no current-writer grant.
+    pub(crate) fn receiver_pair(&self) -> Result<Pair> {
+        require(
+            self.recovered
+                && self.derived
+                && self.root == self.records.root()
+                && crate::receiver_endpoint::selected(&self.root),
+        )?;
+        let evidence = crate::receiver_endpoint::reopen_custody(&self.records, self.original)?;
+        evidence.verify()?;
+        let (pair, _, _) = crate::pndr_send_protection::enrollment_context(evidence.enrollment()?)
+            .map_err(refused)?;
+        require(
+            pair.original == evidence.expected.original
+                && pair.capacity == pndr_publication::Capacity::DposI5LocalV1,
+        )?;
+        Ok(pair)
+    }
+
     pub(crate) fn matches(&self, custody: Id, records: &SelectedRecordKey, root: &Path) -> bool {
         self.recovered
             && self.derived
@@ -662,15 +682,30 @@ impl Coordinator {
         self.lose_reply = true;
     }
 
-    fn current_epoch(&self, deadline: Instant) -> Result<(u64, Id)> {
+    fn current_epoch(&self, destination: &Endpoint, deadline: Instant) -> Result<(u64, Id)> {
         let _budget = cec_abci::pndr_transport::request_deadline_scope(deadline);
-        let transport =
+        let transport = if destination.recovered
+            && crate::receiver_endpoint::selected(destination.records.root())
+        {
+            let evidence = crate::receiver_endpoint::reopen_custody(
+                &destination.records,
+                destination.original,
+            )?;
+            cec_abci::pndr_transport::UnixTransport::new_for_capacity_with_receiver_evidence(
+                &self.socket,
+                self.pair.capacity,
+                cec_abci::pndr_transport::ArchiveCodec::DposI5LocalV1,
+                evidence.bytes,
+                evidence.expected,
+            )
+        } else {
             cec_abci::pndr_transport::UnixTransport::new_for_capacity_with_archive_codec(
                 &self.socket,
                 self.pair.capacity,
                 cec_abci::pndr_transport::ArchiveCodec::DposI5LocalV1,
             )
-            .map_err(refused)?;
+        }
+        .map_err(refused)?;
         let raw = transport.current_publication().map_err(refused)?;
         let statement =
             pndr_publication::Statement::parse_for_capacity(&raw.statement, self.pair.capacity)
@@ -694,7 +729,7 @@ impl Coordinator {
     ) -> Result<Ready> {
         // This signed observation selects a route. Only the held actor and the
         // restored runtime's fresh dual-provider checks confer writability.
-        let current = start_stage("CURRENT_EPOCH", self.current_epoch(deadline));
+        let current = start_stage("CURRENT_EPOCH", self.current_epoch(destination, deadline));
         if current.is_err() {
             self.status = SharedWriterStatus::AuthorityUnavailable;
         }
@@ -1306,11 +1341,22 @@ impl Operation {
         let request = self.verify(relationship, destination, pair)?;
         let previous = pndr_owner_restore::committed(&self.previous, pair)?;
         let _budget = crate::pndr_send_protection::coordinator_request_scope(deadline);
-        let raw = crate::pndr_send_protection::coordinator_request_for_capacity(
+        let evidence = if destination.recovered
+            && crate::receiver_endpoint::selected(destination.records.root())
+        {
+            Some(crate::receiver_endpoint::reopen_custody(
+                &destination.records,
+                destination.original,
+            )?)
+        } else {
+            None
+        };
+        let raw = crate::pndr_send_protection::coordinator_request_with_receiver_evidence(
             socket,
             mode,
             &self.signed,
             pair.capacity,
+            evidence.as_ref(),
         )
         .map_err(|_| WalletError::PersistenceUncertain)?;
         let fence = pndr_owner_restore::committed(&raw, pair)?;

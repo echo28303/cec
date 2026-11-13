@@ -850,3 +850,54 @@ matching CEC certificates, H3/H4 replay, fee1 and actual5/994 outputs; fresh
 normal-library terminal/lost-reply and cold queries recover the same transaction
 without another effect. Whole-wallet recovery stays PARTIAL and historical
 UNKNOWN originals stay unresolved; see support S06/FOLLOWUP-04.md.
+
+
+## S09-R2 receiver-owned static endpoint authority
+
+The selected Linux/password S09-R2 witness passed in `.local/w9r2b`: genuine
+C2→B3→C4, required-provider refusal/restoration and a fresh source-isolated C4
+Start/readiness/amount-5 fee-1 quote/healthy close on the same return operation.
+The original failed outer results remain retained. Whole-wallet recovery stays
+PARTIAL; the scoped support follow-up owns the exact evidence and publication.
+
+The new R2 route separates static authority acquisition from current writer and
+service checks. `project_dpos_receiver_endpoint_evidence` validates the complete
+original arrangement before reducing rights;
+`verify_dpos_receiver_endpoint_evidence` revalidates the bounded signed evidence
+against expectations retained under authenticated receiver custody.
+`UnixTransport::new_for_capacity_with_receiver_evidence` carries that authority
+explicitly without a source-filesystem fallback.
+`SharedWriterCoordinator::recovered_from_endpoint` constructs the opaque native
+coordinator from authenticated receiver custody, so a cold caller needs no
+source enrollment-file mount or public grant getter.
+
+Native recovered-owner and shared-destination restoration acquire and protect
+`receiver-endpoint-evidence` before entering the restore engine. Reopening the
+same completed operation requires its existing adjunct. The original account,
+kit, enrollment and evidence commitments are bound by the selected record key;
+ordinary consumers refuse pending installation and completed missing/corrupt
+records. Exact-original installation reconciliation uses the existing protected
+authority-store primitives, rather than another journal.
+
+Actual archive operations use private worker tag `PNDRS17A` version9. Current
+mailbox discovery uses the role3 `PNDRS17D` request with an exact `PNDRW09DR1`
+trailer carrying independently bound evidence and owning scoped metadata. The
+worker admits only the exact R2 recovered or B/C shared-operation `owner` paths;
+historical request grammars remain exact. Both workers revalidate their inputs
+in private scratch. Source/provider configs, source kits and receiver plaintext
+are never renderer inputs.
+
+The [recovery contract](RECOVERY-PACKAGE.md#s09-r2-receiver-endpoint-adjunct)
+describes formats, bounds and rights. This local adjunct is separately required;
+unchanged FullWallet-v3 bytes do not gain it implicitly. Live dual-provider
+agreement, FENCE/current epoch, history, complete audits, eligible inputs,
+capacity, socket/UID/inode and deadline checks retain their own boundaries.
+Static evidence grants no current writer, provider availability or payment
+permission. The scoped support `S09/FOLLOWUP-02.md` records actual execution and
+closure; predecessor PARTIAL/FAIL/UNKNOWN cuts remain unchanged.
+
+Simplification: the new receiver route removes repeated source-layout reads and
+reuses the complete static validators plus the existing protected-selection
+store. Historical acquisition/reader paths remain because their signed bindings
+and retained evidence are explicitly preserved. No generic capability framework
+or new financial engine is introduced.

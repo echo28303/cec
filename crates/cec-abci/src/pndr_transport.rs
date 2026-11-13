@@ -496,6 +496,10 @@ pub struct UnixTransport {
     capacity: Capacity,
     archive_codec: ArchiveCodec,
     in_process: Option<std::sync::Arc<InProcessEndpoint>>,
+    receiver_evidence: Option<(
+        std::sync::Arc<[u8]>,
+        cec_core::pndr_s28_grant::ReceiverEndpointExpectations,
+    )>,
 }
 impl UnixTransport {
     pub fn new_for_capacity_with_archive_codec(
@@ -523,7 +527,54 @@ impl UnixTransport {
             capacity,
             archive_codec,
             in_process,
+            receiver_evidence: None,
         })
+    }
+    /// Explicit receiver-owned static authority for the finite current DPoS
+    /// route. The expectations must originate in the owning authenticated
+    /// custody record. There is no source-file fallback or in-process override;
+    /// current service replies and all socket checks remain mandatory.
+    pub fn new_for_capacity_with_receiver_evidence(
+        endpoint: &Path,
+        capacity: Capacity,
+        archive_codec: ArchiveCodec,
+        evidence: std::sync::Arc<[u8]>,
+        expectations: cec_core::pndr_s28_grant::ReceiverEndpointExpectations,
+    ) -> Result<Self> {
+        if capacity != Capacity::DposI5LocalV1
+            || archive_codec != ArchiveCodec::DposI5LocalV1
+            || !cec_core::pndr_s28_grant::WALLET_W06_W10_S09_R2_ROUTES
+                .iter()
+                .any(|route| endpoint == Path::new(route.root).join("p/c.sock"))
+        {
+            return Err(Error::Guarded);
+        }
+        validate_endpoint(endpoint)?;
+        cec_core::pndr_s28_grant::verify_dpos_receiver_endpoint_evidence(&evidence, &expectations)
+            .map_err(|_| Error::Guarded)?;
+        Ok(Self {
+            endpoint: endpoint.to_path_buf(),
+            capacity,
+            archive_codec,
+            in_process: None,
+            receiver_evidence: Some((evidence, expectations)),
+        })
+    }
+    fn check_static_authority(&self) -> Result<()> {
+        if let Some((evidence, expectations)) = &self.receiver_evidence {
+            cec_core::pndr_s28_grant::verify_dpos_receiver_endpoint_evidence(
+                evidence,
+                expectations,
+            )
+            .map_err(|_| Error::Guarded)?;
+        } else {
+            cec_core::pndr_s28_grant::verify_local_endpoint_files(
+                &self.endpoint,
+                self.capacity.identity(),
+            )
+            .map_err(|_| Error::Guarded)?;
+        }
+        Ok(())
     }
     fn request(&self, op: u8, body: &[u8]) -> Result<Vec<u8>> {
         if let Some(endpoint) = &self.in_process {
@@ -538,11 +589,7 @@ impl UnixTransport {
         if body.len() > MAX_REQUEST {
             return Err(Error::Protocol);
         }
-        cec_core::pndr_s28_grant::verify_local_endpoint_files(
-            &self.endpoint,
-            self.capacity.identity(),
-        )
-        .map_err(|_| Error::Guarded)?;
+        self.check_static_authority()?;
         let maximum = if op == 24 {
             cec_core::pndr_publication::S28Local::MAX_INVENTORY_BYTES
         } else {

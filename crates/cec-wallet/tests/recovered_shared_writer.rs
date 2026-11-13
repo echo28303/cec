@@ -652,59 +652,93 @@ fn c_coordinator(
     holder: Option<SharedWriterHolder>,
     socket: &Path,
 ) -> SharedWriterCoordinator {
+    c_coordinator_selected(fixture, card, template, holder, socket, None)
+}
+fn c_coordinator_selected(
+    fixture: &Fixture,
+    card: &KitTrust,
+    template: &Value,
+    holder: Option<SharedWriterHolder>,
+    socket: &Path,
+    endpoint: Option<&SharedWriterEndpoint>,
+) -> SharedWriterCoordinator {
     let roles = fixture.roles.clone();
     let card = card.clone();
     let template = template.clone();
     let socket = socket.to_owned();
-    SharedWriterCoordinator::recovered(
-        pair(),
-        root().join("p/c.sock"),
-        holder,
-        move |operation, generation| {
-            let path = root().join(format!(
-                "c/return-preparation-{}.json",
-                hex::encode(operation)
-            ));
-            let selected = json!({"operation":operation,"predecessor_generation":generation});
-            match fs::read(&path) {
-                Ok(raw) => {
-                    let original: Value = serde_json::from_slice(&raw)
-                        .map_err(|_| cec_wallet::WalletError::RecoveryGuarded)?;
-                    if original != selected {
-                        return Err(cec_wallet::WalletError::RecoveryGuarded);
-                    }
+    let prepare = move |operation: Id, generation: u64| {
+        let path = root().join(format!(
+            "c/return-preparation-{}.json",
+            hex::encode(operation)
+        ));
+        let selected = json!({"operation":operation,"predecessor_generation":generation});
+        match fs::read(&path) {
+            Ok(raw) => {
+                let original: Value = serde_json::from_slice(&raw)
+                    .map_err(|_| cec_wallet::WalletError::RecoveryGuarded)?;
+                if original != selected {
+                    return Err(cec_wallet::WalletError::RecoveryGuarded);
                 }
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                    save(&path, &selected)
-                }
-                Err(_) => return Err(cec_wallet::WalletError::RecoveryGuarded),
             }
-            let fixture = Fixture {
-                root: root(),
-                source_id: [0; 32],
-                source_command: [0; 16],
-                required_until: card.required_until,
-                roles: roles.clone(),
-            };
-            Ok(restore_request(
-                &fixture,
-                &card,
-                binding::for_root(&root()).unwrap().return_root.into(),
-            ))
-        },
-        move |owner| {
-            let mut config = owner.configure(configuration(&template, &socket))?;
-            config.services.recipients.clear();
-            config.services.recipients.insert(
-                config.services.discovery_key_cipher.sha256_hex.clone(),
-                cec_wallet::pndr_owner_runtime::RecipientServiceSettings {
-                    enrollment: config.services.receive_enrollment.clone(),
-                    key_cipher: config.services.discovery_key_cipher.clone(),
-                },
-            );
-            Ok(config)
-        },
-    )
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => save(&path, &selected),
+            Err(_) => return Err(cec_wallet::WalletError::RecoveryGuarded),
+        }
+        let fixture = Fixture {
+            root: root(),
+            source_id: [0; 32],
+            source_command: [0; 16],
+            required_until: card.required_until,
+            roles: roles.clone(),
+        };
+        Ok(restore_request(
+            &fixture,
+            &card,
+            binding::for_root(&root()).unwrap().return_root.into(),
+        ))
+    };
+    let configure = move |owner: &cec_wallet::native_session::SharedWriterRuntime<'_>| {
+        let mut config = owner.configure(configuration(&template, &socket))?;
+        config.services.recipients.clear();
+        config.services.recipients.insert(
+            config.services.discovery_key_cipher.sha256_hex.clone(),
+            cec_wallet::pndr_owner_runtime::RecipientServiceSettings {
+                enrollment: config.services.receive_enrollment.clone(),
+                key_cipher: config.services.discovery_key_cipher.clone(),
+            },
+        );
+        if binding::is_r2_root(&root()) {
+            let readiness =
+                owner.recovery_readiness(&config, genesis(&crate::fixture()), deadline())?;
+            assert_eq!(readiness.verified_height, 2);
+            assert_eq!(readiness.writer_generation, 4);
+            assert_eq!(readiness.eligible_native_notes, 1);
+            assert_eq!(readiness.eligible_native_amount, 1000);
+            assert!(readiness.obligations_complete_and_empty);
+            let name = socket.file_name().unwrap().to_str().unwrap();
+            let path = root().join(format!("c/r2-{name}-readiness.json"));
+            if !path.exists() {
+                save(&path, &readiness);
+            }
+        }
+        Ok(config)
+    };
+    match endpoint {
+        Some(endpoint) => SharedWriterCoordinator::recovered_from_endpoint(
+            endpoint,
+            root().join("p/c.sock"),
+            holder,
+            prepare,
+            configure,
+        )
+        .unwrap(),
+        None => SharedWriterCoordinator::recovered(
+            pair(),
+            root().join("p/c.sock"),
+            holder,
+            prepare,
+            configure,
+        ),
+    }
 }
 fn healthy(report: &cec_wallet::pndr_owner_runtime::OwnerRuntimeReport) {
     assert!(matches!(
@@ -780,7 +814,35 @@ fn catalog_files() -> BTreeMap<String, String> {
     );
     values
 }
+fn r2_resume_attempt() -> Option<String> {
+    match std::env::var("CEC_S09_R2_ATTEMPT") {
+        Ok(value) => {
+            assert_eq!(root(), PathBuf::from(binding::R2_REPLACEMENT.root));
+            assert!((2..=4).contains(&value.len()) && value.bytes().all(|b| b.is_ascii_digit()));
+            Some(value)
+        }
+        Err(std::env::VarError::NotPresent) => None,
+        Err(_) => panic!("invalid R2 same-original attempt"),
+    }
+}
+fn r2_evidence_path(relative: &str) -> PathBuf {
+    let original = root().join(relative);
+    match r2_resume_attempt() {
+        Some(attempt) => original.with_file_name(format!(
+            "r2-resume-{attempt}-{}",
+            original.file_name().unwrap().to_str().unwrap()
+        )),
+        None => original,
+    }
+}
 fn resume_enrolled() -> bool {
+    if let Ok(value) = std::env::var("CEC_S09_R2_RESUME_ENROLLED") {
+        assert_eq!(value, "1");
+        assert_eq!(root(), PathBuf::from(binding::R2_REPLACEMENT.root));
+        assert_eq!(std::env::var("CEC_S09_R2").as_deref(), Ok("1"));
+        assert!(r2_resume_attempt().is_some());
+        return true;
+    }
     match std::env::var("CEC_S09_RESUME_ENROLLED") {
         Ok(value) => {
             assert_eq!(value, "1");
@@ -1487,16 +1549,123 @@ fn lost_handoff_child() {
 }
 
 #[test]
+#[ignore = "fresh R2 only; one real lost handoff reply without Pause/Resume"]
+fn r2_lost_handoff_child() {
+    assert_eq!(std::env::var("CEC_S09_R2").as_deref(), Ok("1"));
+    assert!(binding::is_r2_root(&root()));
+    let started = Instant::now();
+    let fixture = fixture();
+    let card = original_trust();
+    let template: Value =
+        serde_json::from_slice(&fs::read(root().join("c/runtime-template.json")).unwrap()).unwrap();
+    let epoch_before = signed_epoch();
+    let (handoff_staged, owner) = reopen_c(&fixture);
+    let config = owner
+        .configure_runtime(configuration(&template, &root().join("c.sock")))
+        .unwrap();
+    let mut recovered = owner.open(current(&password("c"))).unwrap();
+    let c_endpoint = recovered
+        .shared_writer_endpoint(&checker(&fixture))
+        .unwrap();
+    let relationship = SharedWriterRelationship::reopen(&c_endpoint).unwrap();
+    start_c(&mut recovered, config, &fixture);
+    let holder = Arc::new(Mutex::new(recovered));
+    let (mut b, session) = open_b();
+    let endpoint = acquire_b_endpoint(&b, &session, &expected(), &fixture);
+    let imported_holder =
+        SharedWriterHolder::recovered(holder.clone(), c_endpoint, signer()).unwrap();
+    b.select_shared_writer(
+        &session,
+        endpoint.clone(),
+        relationship,
+        b_coordinator(
+            &fixture,
+            &card,
+            &template,
+            Some(imported_holder),
+            &root().join("b.sock"),
+        ),
+    )
+    .unwrap();
+    // A second ordinary readiness request reaches current provider observation
+    // while the actual source host is occupied. It must return bounded Busy,
+    // preserving the sole actor and the signed provider generation.
+    let occupied = holder.lock().unwrap();
+    let contender = std::thread::spawn(move || {
+        let result = b.start_shared_writer(&session, deadline());
+        (b, session, result)
+    });
+    let (mut b, session, busy) = contender.join().unwrap();
+    assert!(matches!(busy, Err(cec_wallet::WalletError::Busy)));
+    assert_eq!(signed_epoch(), epoch_before);
+    assert!(endpoint.retained_handoff().unwrap().is_none());
+    drop(occupied);
+    save(
+        &root().join("c/contention-refusal.json"),
+        &json!({"actual_holder_busy":true,"same_generation":epoch_before.0,"selected_handoff":false,"source_actor_preserved":true}),
+    );
+    stage("current-holder-busy-refused", started);
+    let proxy = LostReplyProxy::start();
+    let result = b.start_shared_writer(&session, deadline());
+    drop(proxy);
+    stage("real-C-to-B-signed-reply-discarded", started);
+    assert!(
+        result.is_err(),
+        "reply suppression must remain an uncertain native outcome"
+    );
+    let handoff = endpoint
+        .retained_handoff()
+        .unwrap()
+        .expect("original handoff retained before dispatch");
+    let epoch = signed_epoch();
+    assert_eq!(epoch.0, handoff.predecessor_generation + 1);
+    save(
+        &root().join("b/lost-child-result.json"),
+        &json!({"operation":handoff.operation,"predecessor_generation":handoff.predecessor_generation,"successor_generation":epoch.0,"successor_session":epoch.1,"reply_lost":true,"prior_pause_lock_evidence_reused":true,"actual_holder_busy":true,"explicit_resume":0,"native_result":"FAIL_UNKNOWN","original_retained":true}),
+    );
+    b.close().unwrap();
+    Arc::try_unwrap(holder)
+        .ok()
+        .unwrap()
+        .into_inner()
+        .unwrap()
+        .close()
+        .unwrap();
+    drop(handoff_staged);
+    panic!("S09-R2 selected durable lost reply: exact original retained for parent reconciliation");
+}
+
+#[test]
 #[ignore = "only the frozen S09 parent; no standalone historical execution"]
 fn genuine_recovered_writer_journey() {
+    if binding::is_r2_root(&root()) {
+        assert_eq!(std::env::var("CEC_S09_R2").as_deref(), Ok("1"));
+        for flag in [
+            "CEC_S09_RESUME_ENROLLED",
+            "CEC_S09_RESUME_AFTER_PAUSE",
+            "CEC_S09_TECHNICAL_RESUME_CORRECTION",
+            "CEC_S09_NATIVE_SOCKET_CORRECTION",
+            "CEC_S09_RESUME_RETURN",
+            "CEC_S09_RESUME_CURRENT_C",
+            "CEC_S09_R1",
+        ] {
+            assert!(
+                std::env::var_os(flag).is_none(),
+                "fresh R2 cannot select historical continuation/control"
+            );
+        }
+    }
     let selected_shared_handoff_entered = std::sync::atomic::AtomicBool::new(false);
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         run_recovered_writer_journey(&selected_shared_handoff_entered)
     }));
     if let Err(error) = result {
+        if binding::is_r2_root(&root()) {
+            record_r2_monetary_absence();
+        }
         if !selected_shared_handoff_entered.load(std::sync::atomic::Ordering::Acquire) {
             save(
-                &root().join(if resume_enrolled() {
+                &r2_evidence_path(if resume_enrolled() {
                     "c/enrolled-continuation-handoff-never-entered.json"
                 } else {
                     "handoff-never-entered.json"
@@ -1589,6 +1758,13 @@ fn initial_enrollment(
     recovered.close().unwrap();
     b.close().unwrap();
     drop(staged);
+    if binding::is_r2_root(&root()) {
+        run_cold_child_selected("r2_initial_source_denied_child", None);
+        stage(
+            "same-fixture-source-denied-worker-closure-before-handoff",
+            started,
+        );
+    }
     (
         expected,
         card,
@@ -1651,6 +1827,25 @@ fn reopen_enrolled(
     recovered.close().unwrap();
     b.close().unwrap();
     drop(enrolled_staged);
+    if binding::is_r2_root(&root()) {
+        assert_eq!(readiness["writer_generation"], 2);
+        let epoch = signed_epoch();
+        assert_eq!(epoch.0, 2);
+        let catalog = catalog_files();
+        save(
+            &r2_evidence_path("c/enrolled-resume-entry.json"),
+            &json!({"writer_generation":epoch.0,"writer_session":epoch.1,
+            "initial_recovery_operation":RECOVERY_OPERATION,"catalog_and_import":catalog,"reopened_existing_endpoint_enrollments":2,
+            "new_fence":0,"new_enrollment":0,"new_allocation":0,"new_recovery":0}),
+        );
+        run_cold_child_selected("r2_initial_source_denied_child", None);
+        assert_eq!(signed_epoch(), epoch);
+        assert_eq!(catalog_files(), catalog);
+        stage(
+            "same-original-source-denied-closure-before-first-handoff",
+            started,
+        );
+    }
     stage(
         "same-original-enrollment-and-initial-selection-reopened",
         started,
@@ -1886,7 +2081,11 @@ fn run_recovered_writer_journey(selected_shared_handoff_entered: &std::sync::ato
             let output = Command::new(std::env::current_exe().unwrap())
                 .args([
                     "--exact",
-                    "lost_handoff_child",
+                    if binding::is_r2_root(&root()) {
+                        "r2_lost_handoff_child"
+                    } else {
+                        "lost_handoff_child"
+                    },
                     "--ignored",
                     "--nocapture",
                     "--test-threads=1",
@@ -2085,9 +2284,19 @@ fn run_recovered_writer_journey(selected_shared_handoff_entered: &std::sync::ato
     let client = recovered
         .client(&root().join("return.sock"), &client_path)
         .unwrap();
-    let contact_imports = quote(&recovered, &client, &card, true);
+    let contact_imports = if binding::is_r2_root(&root()) {
+        let output = root().join("c/r2-warm");
+        mkdir(&output);
+        r1_quote(&recovered, &client, &card, &client_path, &output, true)
+    } else {
+        quote(&recovered, &client, &card, true)
+    };
     drop(client);
-    healthy(&recovered.stop_shared_writer().unwrap().unwrap());
+    let warm_report = recovered.stop_shared_writer().unwrap().unwrap();
+    if binding::is_r2_root(&root()) {
+        save(&root().join("c/r2-warm-actor-report.json"), &warm_report);
+    }
+    healthy(&warm_report);
     stage("current-C-quote-and-healthy-close", started);
     let closed = recovered.close().unwrap();
     assert!(closed.is_none());
@@ -2112,7 +2321,13 @@ fn run_recovered_writer_journey(selected_shared_handoff_entered: &std::sync::ato
                 ),
             )
             .unwrap();
-        let hidden = UnavailableAccountCoordinator::hide();
+        let coordinator_inode = {
+            use std::os::unix::fs::MetadataExt;
+            fs::metadata(root().join("p/c.sock")).unwrap().ino()
+        };
+        let hidden_coordinator =
+            (!binding::is_r2_root(&root())).then(UnavailableAccountCoordinator::hide);
+        let hidden_provider = binding::is_r2_root(&root()).then(UnavailableRequiredProvider::hide);
         assert!(
             unavailable
                 .recovered_shared_start_preview(genesis(&fixture), false, deadline())
@@ -2120,13 +2335,21 @@ fn run_recovered_writer_journey(selected_shared_handoff_entered: &std::sync::ato
             "unavailable current account-writer authority cannot start a recovered destination"
         );
         assert_eq!(endpoint.retained_handoff().unwrap().unwrap(), final_handoff);
-        drop(hidden);
+        drop(hidden_provider);
+        drop(hidden_coordinator);
+        {
+            use std::os::unix::fs::MetadataExt;
+            assert_eq!(
+                fs::metadata(root().join("p/c.sock")).unwrap().ino(),
+                coordinator_inode
+            );
+        }
         assert_eq!(signed_epoch(), epoch_c);
         assert!(unavailable.close().unwrap().is_none());
         drop(unavailable_staged);
         save(
             &root().join("c/unavailable-refusal.json"),
-            &json!({"account_coordinator_unavailable_refused":true,"same_generation":epoch_c.0,"same_operation":final_handoff.operation,"new_actor":false,"new_fence":0}),
+            &json!({"account_coordinator_unavailable_refused":!binding::is_r2_root(&root()),"required_provider_unavailable_refused":binding::is_r2_root(&root()),"same_generation":epoch_c.0,"same_operation":final_handoff.operation,"new_actor":false,"new_fence":0}),
         );
     }
     stage("unavailable-account-writer-authority-refused", started);
@@ -2137,6 +2360,56 @@ fn run_recovered_writer_journey(selected_shared_handoff_entered: &std::sync::ato
     );
     drop(c_endpoint);
     drop(relationship);
+    if binding::is_r2_root(&root()) {
+        assert_eq!(
+            std::env::var("CEC_S09_COLD_GUARD_SECONDS").as_deref(),
+            Ok("900")
+        );
+        assert!(
+            deadline().saturating_duration_since(Instant::now()) >= Duration::from_secs(900),
+            "remaining shared R2 action budget cannot fit the recorded cold suffix"
+        );
+    }
+    if binding::is_r2_root(&root()) {
+        let selected = binding::operation_destination(
+            binding::for_root(&root()).unwrap().return_root,
+            final_handoff.operation,
+            final_handoff.predecessor_generation,
+        )
+        .unwrap();
+        let original = selected.join("receiver-endpoint-evidence");
+        let withheld = selected.join("receiver-endpoint-evidence.r2-withheld");
+        assert!(original.is_file() && !withheld.exists());
+        let retained_digest = Sha256::digest(fs::read(&original).unwrap());
+        let output = root().join("c/r2-missing-evidence");
+        mkdir(&output);
+        fs::rename(&original, &withheld).unwrap();
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            run_cold_child_selected("r2_missing_endpoint_evidence_child", Some(&output))
+        }));
+        let unexpected_recreation = original.exists();
+        if unexpected_recreation {
+            fs::rename(
+                &original,
+                selected.join("receiver-endpoint-evidence.r2-unexpected"),
+            )
+            .unwrap();
+        }
+        fs::rename(&withheld, &original).unwrap();
+        assert!(
+            !unexpected_recreation,
+            "missing evidence cannot be reconstructed from source"
+        );
+        assert_eq!(
+            Sha256::digest(fs::read(&original).unwrap()),
+            retained_digest,
+            "only the exactly retained disposable original may be restored"
+        );
+        if let Err(error) = result {
+            std::panic::resume_unwind(error);
+        }
+        assert_eq!(signed_epoch(), epoch_c);
+    }
     run_cold_child();
     stage("source-isolated-C-cold-reopen-quote-and-close", started);
     assert_eq!(signed_epoch(), epoch_c);
@@ -2146,14 +2419,32 @@ fn run_recovered_writer_journey(selected_shared_handoff_entered: &std::sync::ato
     }
     save(
         &root().join("S09-result.json"),
-        &json!({"result":"PASS","elapsed_ms":started.elapsed().as_millis(),"initial_recovery_operation":RECOVERY_OPERATION,"initial_writer_generation":epoch_initial.0,"first_handoff_operation":operation,"first_handoff_generation":epoch_b.0,"return_operation":final_handoff.operation,"final_writer_generation":epoch_c.0,"one_lost_reply":true,"exact_reconciliation":1,"shared_commits":2,"cold_reuses_same_epoch":true,"stale_C_refused":true,"stale_B_refused":true,"sole_runtime_lease":true,"manual_lock_refused":true,"account_coordinator_unavailable_refused":true,"catalog_unchanged":true,"quotes":2,"new_contact_verifications":contact_imports,"same_current_C_continuation":current_c_continuation,"initial_eligible_native_notes":initial_eligible_notes,"initial_eligible_native_amount":initial_eligible_amount.to_string(),"same_original_enrolled_continuation":resume_enrolled(),"same_original_return_continuation":return_continuation,"payment_confirm":0,"payment_proofs":0,"payment_submissions":0,"payment_transactions":0,"fees":0,"financial_continue":0}),
+        &json!({"result":"PASS","elapsed_ms":started.elapsed().as_millis(),"initial_recovery_operation":RECOVERY_OPERATION,"initial_writer_generation":epoch_initial.0,"first_handoff_operation":operation,"first_handoff_generation":epoch_b.0,"return_operation":final_handoff.operation,"final_writer_generation":epoch_c.0,"one_lost_reply":true,"exact_reconciliation":1,"shared_commits":2,"cold_reuses_same_epoch":true,"stale_C_refused":true,"stale_B_refused":true,"sole_runtime_lease":true,"manual_lock_refused":!binding::is_r2_root(&root()),"prior_pause_lock_evidence_reused":binding::is_r2_root(&root()),"account_coordinator_unavailable_refused":!binding::is_r2_root(&root()),"required_provider_unavailable_refused":binding::is_r2_root(&root()),"catalog_unchanged":true,"quotes":2,"new_contact_verifications":contact_imports,"same_current_C_continuation":current_c_continuation,"initial_eligible_native_notes":initial_eligible_notes,"initial_eligible_native_amount":initial_eligible_amount.to_string(),"same_original_enrolled_continuation":resume_enrolled(),"same_original_return_continuation":return_continuation,"payment_confirm":0,"payment_proofs":0,"payment_submissions":0,"payment_transactions":0,"fees":0,"financial_continue":0}),
     );
 }
 
+fn cold_actor_socket() -> PathBuf {
+    if binding::is_r2_root(&root()) {
+        root().join("c/cold.sock")
+    } else {
+        root().join("cold.sock")
+    }
+}
 fn run_cold_child() {
     run_cold_child_selected("cold_recovered_writer_child", None);
 }
 fn run_cold_child_selected(selector: &str, output_path: Option<&Path>) {
+    let continuation_output =
+        output_path
+            .is_none()
+            .then(r2_resume_attempt)
+            .flatten()
+            .map(|attempt| {
+                let path = root().join(format!("c/r2-resume-{attempt}-{selector}"));
+                mkdir(&path);
+                path
+            });
+    let output_path = output_path.or(continuation_output.as_deref());
     let executable = std::env::current_exe().unwrap();
     let mut command = Command::new("/usr/bin/bwrap");
     command.args([
@@ -2183,6 +2474,9 @@ fn run_cold_child_selected(selector: &str, output_path: Option<&Path>) {
     // Rebuild the logical fixture view from C custody and explicit public
     // dependencies. No original wallet, service DB, setup staging or caller
     // credential remains reachable through a forgotten sibling directory.
+    if binding::is_r2_root(&root()) {
+        command.args(["--perms", "0700"]);
+    }
     command.arg("--tmpfs").arg(root());
     command
         .arg("--bind")
@@ -2192,7 +2486,23 @@ fn run_cold_child_selected(selector: &str, output_path: Option<&Path>) {
         let path = root().join(name);
         command.arg("--ro-bind").arg(&path).arg(&path);
     }
-    for name in ["native", "p", "p/sa", "p/sb", "p/ra", "p/rb", "check"] {
+    for name in ["native", "check"] {
+        command
+            .args(["--perms", "0700", "--dir"])
+            .arg(root().join(name));
+    }
+    if binding::is_r2_root(&root()) {
+        // Production discovery owns temporary private work below the selected
+        // endpoint. Give it bounded fresh scratch, with no source p directory.
+        command
+            .args(["--size", "134217728", "--perms", "0700", "--tmpfs"])
+            .arg(root().join("p"));
+    } else {
+        command
+            .args(["--perms", "0700", "--dir"])
+            .arg(root().join("p"));
+    }
+    for name in ["p/sa", "p/sb", "p/ra", "p/rb"] {
         command
             .args(["--perms", "0700", "--dir"])
             .arg(root().join(name));
@@ -2209,6 +2519,9 @@ fn run_cold_child_selected(selector: &str, output_path: Option<&Path>) {
         "p/ra/m.sock",
         "p/rb/m.sock",
     ] {
+        if name == "p/enrollment" && binding::is_r2_root(&root()) {
+            continue;
+        }
         let path = root().join(name);
         command.arg("--ro-bind").arg(&path).arg(&path);
     }
@@ -2224,6 +2537,7 @@ fn run_cold_child_selected(selector: &str, output_path: Option<&Path>) {
             "--test-threads=1",
         ])
         .env("CEC_S09_COLD", "1")
+        .env("CEC_S09_COLD_SELECTOR", selector)
         .stdin(Stdio::null());
     unsafe {
         command.pre_exec(|| {
@@ -2258,7 +2572,14 @@ fn cold_recovered_writer_child() {
         serde_json::from_slice(&fs::read(root().join("c/runtime-template.json")).unwrap()).unwrap();
     let expected: Value =
         serde_json::from_slice(&fs::read(root().join("c/cold-expected.json")).unwrap()).unwrap();
-    let epoch = signed_epoch();
+    let epoch: (u64, Id) = if binding::is_r2_root(&root()) {
+        (
+            expected["generation"].as_u64().unwrap(),
+            serde_json::from_value(expected["session"].clone()).unwrap(),
+        )
+    } else {
+        signed_epoch()
+    };
     assert_eq!(epoch.0, expected["generation"].as_u64().unwrap());
     assert_eq!(
         epoch.1,
@@ -2279,7 +2600,14 @@ fn cold_recovered_writer_child() {
         .select_shared_writer(
             endpoint.clone(),
             relationship,
-            c_coordinator(&fixture, &card, &template, None, &root().join("cold.sock")),
+            c_coordinator_selected(
+                &fixture,
+                &card,
+                &template,
+                None,
+                &cold_actor_socket(),
+                binding::is_r2_root(&root()).then_some(&endpoint),
+            ),
         )
         .unwrap();
     start_shared_c(&mut recovered, &fixture);
@@ -2291,12 +2619,28 @@ fn cold_recovered_writer_child() {
     .unwrap()
     .join("cold-client");
     mkdir(&state);
-    let client = recovered.client(&root().join("cold.sock"), &state).unwrap();
-    assert_eq!(quote(&recovered, &client, &card, false), 0);
+    let client = recovered.client(&cold_actor_socket(), &state).unwrap();
+    if binding::is_r2_root(&root()) {
+        let output = root().join("c/r2-cold");
+        mkdir(&output);
+        assert_eq!(
+            r1_quote(&recovered, &client, &card, &state, &output, false),
+            0
+        );
+    } else {
+        assert_eq!(quote(&recovered, &client, &card, false), 0);
+    }
     drop(client);
-    healthy(&recovered.close().unwrap().unwrap());
+    let report = recovered.close().unwrap().unwrap();
+    if binding::is_r2_root(&root()) {
+        save(&root().join("c/r2-cold-actor-report.json"), &report);
+    }
+    healthy(&report);
     stage("cold-current-C-reopen-quote-healthy-close", started);
-    assert_eq!(signed_epoch(), epoch);
+    if !binding::is_r2_root(&root()) {
+        assert_eq!(signed_epoch(), epoch);
+    }
+    assert_eq!(retained.predecessor_generation + 1, epoch.0);
     assert_eq!(endpoint.retained_handoff().unwrap().unwrap(), retained);
     save(
         &root().join("c/cold-result.json"),
@@ -2859,6 +3203,64 @@ fn current_c_verification_cold_child() {
 }
 
 fn assert_cold_namespace() {
+    if binding::is_r2_root(&root()) {
+        let endpoint = root().join("p");
+        let metadata = fs::symlink_metadata(&endpoint).unwrap();
+        assert!(metadata.is_dir() && !metadata.file_type().is_symlink());
+        assert_eq!(metadata.permissions().mode() & 0o7777, 0o700);
+        assert_eq!(std::os::unix::fs::MetadataExt::uid(&metadata), unsafe {
+            libc::geteuid()
+        });
+        let encoded = std::ffi::CString::new(endpoint.as_os_str().as_encoded_bytes()).unwrap();
+        let mut filesystem: libc::statfs = unsafe { std::mem::zeroed() };
+        assert_eq!(
+            unsafe { libc::statfs(encoded.as_ptr(), &mut filesystem) },
+            0
+        );
+        assert_eq!(
+            filesystem.f_type, 0x01021994,
+            "cold endpoint scratch must be tmpfs"
+        );
+        let maximum_bytes = (filesystem.f_blocks as u64)
+            .checked_mul(filesystem.f_bsize as u64)
+            .unwrap();
+        assert!(
+            maximum_bytes > 0 && maximum_bytes <= 134217728,
+            "cold endpoint tmpfs exceeds selected 128MiB bound"
+        );
+        let probe = endpoint.join(".r2-private-write-probe");
+        let mut file = fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(&probe)
+            .unwrap();
+        file.write_all(b"private endpoint scratch write control")
+            .unwrap();
+        file.sync_all().unwrap();
+        drop(file);
+        fs::remove_file(&probe).unwrap();
+        let selector = std::env::var("CEC_S09_COLD_SELECTOR").unwrap();
+        assert!(
+            [
+                "r2_initial_source_denied_child",
+                "r2_missing_endpoint_evidence_child",
+                "cold_recovered_writer_child"
+            ]
+            .contains(&selector.as_str())
+        );
+        save(
+            &r2_evidence_path(&format!("c/r2-cold-mount-{selector}.json")),
+            &json!({
+                "endpoint_scratch":"fresh private tmpfs", "endpoint_mode":"0700", "endpoint_maximum_bytes":maximum_bytes,
+                "endpoint_write_control":true,"source_endpoint_directory_bound":false,"actor_socket":"c/cold.sock",
+                "writable_custody":["c"],"unlock":["/inputs/c"],
+                "public_files":["fixture.json","clock","native/public","native/profile","native/pndr-local-authorization.json","native/history-trust"],
+                "service_sockets":["p/c.sock","p/sa/m.sock","p/sb/m.sock","p/ra/m.sock","p/rb/m.sock"],
+                "source_enrollment_configs_databases_kit":false
+            }),
+        );
+    }
     assert!(!root().join("a/vault").exists() && !root().join("b/vault").exists());
     assert!(
         !Path::new("/inputs/a").exists()
@@ -2892,12 +3294,165 @@ fn assert_cold_namespace() {
     let public_p: BTreeSet<_> = fs::read_dir(root().join("p"))
         .unwrap()
         .map(|entry| entry.unwrap().file_name())
-        .collect();
+        .collect::<BTreeSet<_>>();
     assert_eq!(
         public_p,
-        ["enrollment", "c.sock", "sa", "sb", "ra", "rb"]
-            .map(std::ffi::OsString::from)
-            .into_iter()
-            .collect()
+        if binding::is_r2_root(&root()) {
+            assert!(!root().join("p/enrollment").exists());
+            ["c.sock", "sa", "sb", "ra", "rb"]
+                .into_iter()
+                .map(std::ffi::OsString::from)
+                .collect::<BTreeSet<_>>()
+        } else {
+            ["enrollment", "c.sock", "sa", "sb", "ra", "rb"]
+                .into_iter()
+                .map(std::ffi::OsString::from)
+                .collect::<BTreeSet<_>>()
+        }
+    );
+}
+
+#[test]
+#[ignore = "fresh R2 same-fixture closure before first shared handoff"]
+fn r2_initial_source_denied_child() {
+    assert_eq!(std::env::var("CEC_S09_R2").as_deref(), Ok("1"));
+    assert_cold_namespace();
+    let started = Instant::now();
+    let fixture = fixture();
+    let (staging, owner) = reopen_c(&fixture);
+    let template: Value =
+        serde_json::from_slice(&fs::read(root().join("c/runtime-template.json")).unwrap()).unwrap();
+    let config = owner
+        .configure_runtime(configuration(
+            &template,
+            &root().join("initial-closure.sock"),
+        ))
+        .unwrap();
+    let readiness = owner
+        .recovery_readiness(&config, genesis(&fixture), deadline())
+        .unwrap();
+    assert_eq!(readiness.verified_height, 2);
+    assert_eq!(readiness.writer_generation, 2);
+    assert_eq!(readiness.eligible_native_notes, 1);
+    assert_eq!(readiness.eligible_native_amount, 1000);
+    assert!(readiness.obligations_complete_and_empty);
+    let recovered = owner.open(current(&password("c"))).unwrap();
+    let endpoint = recovered
+        .shared_writer_endpoint(&checker(&fixture))
+        .unwrap();
+    assert!(endpoint.retained_handoff().unwrap().is_none());
+    assert!(recovered.close().unwrap().is_none());
+    drop(endpoint);
+    drop(staging);
+    save(
+        &r2_evidence_path("c/r2-initial-source-denied.json"),
+        &json!({"result":"PASS", "writer_generation":2,"verified_height":2,"eligible_native_amount":"1000", "obligations_complete_and_empty":true,"new_fence":0,"new_enrollment":0,"new_actor":0,"elapsed_ms":started.elapsed().as_millis()}),
+    );
+}
+
+/// The owning consumer has no monetary command constructor/callsite. Reconcile
+/// that closed API graph with every actually retained IPC request before granting
+/// the independent-fixture selector any affirmative no-dispatch evidence.
+fn record_r2_monetary_absence() {
+    fn inspect(directory: &Path, count: &mut u64) {
+        for entry in fs::read_dir(directory).unwrap() {
+            let entry = entry.unwrap();
+            let kind = entry.file_type().unwrap();
+            assert!(!kind.is_symlink(), "no-dispatch audit refuses aliases");
+            if kind.is_dir() {
+                inspect(&entry.path(), count);
+            } else if kind.is_file()
+                && entry
+                    .file_name()
+                    .to_str()
+                    .is_some_and(|n| n.ends_with(".request.json"))
+            {
+                let value: Value =
+                    serde_json::from_slice(&fs::read(entry.path()).unwrap()).unwrap();
+                let command = &value["command"];
+                let name = command["command"]
+                    .as_str()
+                    .or_else(|| command.as_str())
+                    .unwrap();
+                match name {
+                    "status" | "command_status" | "stop" => {}
+                    "contact_payment" => {
+                        let operation = command["operation"]["operation"].as_str().unwrap();
+                        assert!(
+                            ["contact", "verify_contact", "quote"].contains(&operation),
+                            "prohibited or uncertain monetary command prevents replacement"
+                        );
+                    }
+                    _ => panic!("unselected command prevents independent fixture replacement"),
+                }
+                *count += 1;
+            }
+        }
+    }
+    let mut requests = 0;
+    inspect(&root().join("b"), &mut requests);
+    inspect(&root().join("c"), &mut requests);
+    save(
+        &r2_evidence_path("monetary-absence.json"),
+        &json!({
+            "schema":"cec-s09-r2-owning-no-monetary-v1",
+            "source":"recovered_shared_writer::run_recovered_writer_journey",
+            "owning_api_graph":"R2 native restore/shared writer/Start and contact/quote only",
+            "retained_requests_checked":requests,"confirm":0,"intent":0,"reservation":0,
+            "proof":0,"submission":0,"possible_monetary_dispatch":false
+        }),
+    );
+}
+
+#[test]
+#[ignore = "fresh R2 C-only missing protected adjunct refusal"]
+fn r2_missing_endpoint_evidence_child() {
+    assert_eq!(std::env::var("CEC_S09_R2").as_deref(), Ok("1"));
+    assert_cold_namespace();
+    let fixture = fixture();
+    let (staging, owner) = reopen_c(&fixture);
+    let mut recovered = owner.open(current(&password("c"))).unwrap();
+    let endpoint = recovered
+        .shared_writer_endpoint(&checker(&fixture))
+        .unwrap();
+    let relationship = SharedWriterRelationship::reopen(&endpoint).unwrap();
+    let retained = endpoint.retained_handoff().unwrap().unwrap();
+    let selected = binding::operation_destination(
+        binding::for_root(&root()).unwrap().return_root,
+        retained.operation,
+        retained.predecessor_generation,
+    )
+    .unwrap();
+    assert!(!selected.join("receiver-endpoint-evidence").exists());
+    let template: Value =
+        serde_json::from_slice(&fs::read(root().join("c/runtime-template.json")).unwrap()).unwrap();
+    recovered
+        .select_shared_writer(
+            endpoint.clone(),
+            relationship,
+            c_coordinator_selected(
+                &fixture,
+                &original_trust(),
+                &template,
+                None,
+                &root().join("missing.sock"),
+                Some(&endpoint),
+            ),
+        )
+        .unwrap();
+    assert!(
+        recovered
+            .recovered_shared_start_preview(genesis(&fixture), false, deadline())
+            .is_err(),
+        "missing completed receiver evidence must refuse before Start without source fallback"
+    );
+    assert_eq!(endpoint.retained_handoff().unwrap().unwrap(), retained);
+    assert!(recovered.close().unwrap().is_none());
+    drop(endpoint);
+    drop(staging);
+    save(
+        &root().join("c/r2-missing-evidence/result.json"),
+        &json!({"result":"PASS", "missing_evidence_refused":true,
+        "operation":retained.operation,"new_actor":0,"new_fence":0,"source_fallback":false}),
     );
 }

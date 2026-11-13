@@ -199,6 +199,9 @@ impl SharedWriterRuntime<'_> {
         config.open_mode = crate::pndr_owner_runtime::OpenMode::Published;
         config.services.original = owner.pin(&inputs.join("original"), 160)?;
         config.services.receive_enrollment = owner.pin(&inputs.join("enrollment"), 16384)?;
+        if crate::receiver_endpoint::selected(owner.directory()) {
+            config.services.enrollment = config.services.receive_enrollment.clone();
+        }
         config.services.recovery_backend = owner.pin(&inputs.join("software-backend"), 234)?;
         config.services.writer_context = owner.pin(&report.writer_context, 40)?;
         config.services.sender_key_cipher = owner.pin(&inputs.join("change-key-cipher"), 65536)?;
@@ -234,6 +237,20 @@ impl SharedWriterCoordinator {
             request,
             move |owner| configure(&SharedWriterRuntime(owner)),
         ))
+    }
+
+    /// Construct a recovered coordinator from the authenticated destination's
+    /// protected endpoint adjunct, without source account metadata. Current
+    /// provider, lifecycle and Start checks remain in ordinary admission.
+    pub fn recovered_from_endpoint(
+        endpoint: &SharedWriterEndpoint,
+        socket: PathBuf,
+        holder: Option<SharedWriterHolder>,
+        request: impl FnMut(Id, u64) -> Result<OwnerRestoreRequest> + Send + 'static,
+        configure: impl FnMut(&SharedWriterRuntime<'_>) -> Result<OwnerRuntimeConfig> + Send + 'static,
+    ) -> Result<Self> {
+        let pair = endpoint.0.receiver_pair()?;
+        Ok(Self::recovered(pair, socket, holder, request, configure))
     }
 
     pub fn new(

@@ -85,6 +85,17 @@ fn prepare_and_run_recovered_writer() {
     }));
     if let Err(error) = result {
         if !consumer_started.load(std::sync::atomic::Ordering::Acquire) {
+            if binding::is_r2_root(&root()) {
+                base::save(
+                    &root().join("monetary-absence.json"),
+                    &json!({
+                        "schema":"cec-s09-r2-owning-no-monetary-v1", "source":"wallet_w06_w10_s09_fixture::run_fixture",
+                        "consumer_started":false,"confirm":0,"intent":0,"reservation":0,"proof":0,
+                        "submission":0,"possible_monetary_dispatch":false,
+                        "reason":"owning setup callsite never entered the ordinary-library consumer; fixture has only original setup/protection/recovery-package exports"
+                    }),
+                );
+            }
             base::save(
                 &root().join("handoff-never-entered.json"),
                 &json!({"schema":"cec-s09-owning-no-handoff-v1","consumer_started":false,"source":"wallet_w06_w10_s09_fixture::run_fixture","reason":"normal-library shared-writer consumer callsite was never entered"}),
@@ -117,7 +128,7 @@ fn run_fixture(consumer_started: &std::sync::atomic::AtomicBool) {
     )
     .unwrap();
     let fixture = NativeFixture::build_w06_s09(
-        base::selected_roles("cec-wallet-w06-w10-s09-artifacts-v1"),
+        base::selected_roles(binding::artifact_schema(&root).unwrap()),
         vault.public_owner().unwrap(),
         route,
     );

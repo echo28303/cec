@@ -172,7 +172,7 @@ macro_rules! w06_s09_route {
         }
     };
 }
-pub const WALLET_W06_W10_S09_ROUTES: [WalletW06S09Route; 3] = [
+pub const WALLET_W06_W10_S09_ROUTES: [WalletW06S09Route; 5] = [
     w06_s09_route!(
         "/media/echo/WD4TB1/privacy_coin/cec_subagents/w06-w10/cec/.local/w9c1",
         "primary"
@@ -185,7 +185,17 @@ pub const WALLET_W06_W10_S09_ROUTES: [WalletW06S09Route; 3] = [
         "/media/echo/WD4TB1/privacy_coin/cec_subagents/w06-w10/cec/.local/w9c3",
         "final"
     ),
+    w06_s09_route!(
+        "/media/echo/WD4TB1/privacy_coin/cec_subagents/w06-w10/cec/.local/w9r2a",
+        "r2-primary"
+    ),
+    w06_s09_route!(
+        "/media/echo/WD4TB1/privacy_coin/cec_subagents/w06-w10/cec/.local/w9r2b",
+        "r2-replacement"
+    ),
 ];
+pub const WALLET_W06_W10_S09_R2_ROUTES: [WalletW06S09Route; 2] =
+    [WALLET_W06_W10_S09_ROUTES[3], WALLET_W06_W10_S09_ROUTES[4]];
 /// Exact current S09 operation directory. This DATA predicate does not
 /// authenticate operation enrollment or provider currentness.
 pub fn wallet_w06_s09_shared_destination(path: &std::path::Path) -> Option<WalletW06S09Route> {
@@ -682,7 +692,17 @@ fn config_enrollment(base: &[u8], enrolled: &[u8], c: &Cat<'_>) -> Result<()> {
 // Independently extract the exact public base fields, then run the same
 // current S28 policy, namespace and signed grant checks used by original configs.
 fn projected_base(base: &[u8], enrolled: &[u8]) -> Result<()> {
+    projected_base_for_capacity(base, enrolled, L::identity(), 3)
+}
+fn projected_base_for_capacity(
+    base: &[u8],
+    enrolled: &[u8],
+    capacity: Id,
+    put_count: usize,
+) -> Result<()> {
+    need(capacity == L::identity() || capacity == DposI5Local::identity())?;
     let mut c = enrollment_context(enrolled)?;
+    c.capacity = capacity;
     let mut r = R::new(base);
     r.tag(b"PNDRS11N\x01")?;
     let namespace = r.blob(8192)?;
@@ -690,18 +710,25 @@ fn projected_base(base: &[u8], enrolled: &[u8]) -> Result<()> {
     let cat = r.blob(8192)?;
     r.end()?;
     let mut namespace = R::new(namespace);
-    namespace.tag(b"PNDRS09N\x03")?;
+    namespace.tag(if capacity == DposI5Local::identity() {
+        b"PNDRS09N\x04"
+    } else {
+        b"PNDRS09N\x03"
+    })?;
     namespace.take(4 * 32 + 4 + 8)?;
-    need(namespace.byte()? == 4)?;
-    let puts = [
-        namespace.take(226)?,
-        namespace.take(226)?,
-        namespace.take(226)?,
-    ];
+    need(namespace.byte()? as usize == put_count + 1)?;
+    let mut puts = Vec::with_capacity(put_count);
+    for _ in 0..put_count {
+        puts.push(namespace.take(226)?);
+    }
     c.read = namespace.take(226)?;
     namespace.end()?;
     let mut funding = R::new(funding);
-    funding.tag(b"PNDRS10F\x04")?;
+    funding.tag(if capacity == DposI5Local::identity() {
+        b"PNDRS10F\x05"
+    } else {
+        b"PNDRS10F\x04"
+    })?;
     funding.take(3 * 32 + 16 * 8)?;
     let count = funding.byte()? as usize;
     need((3..=8).contains(&count))?;
@@ -791,15 +818,423 @@ pub fn project_s30_archive_config(raw: &[u8]) -> Result<Vec<u8>> {
     parse_s30_archive_config(&out)?;
     Ok(out)
 }
+/// Custody-bound expectations retained at the validated acquisition boundary.
+/// In particular `evidence_digest` is loaded from an authenticated protected
+/// record, never learned from the untrusted evidence being verified. The digest
+/// retains the full-config/WRITER validation fact after rights attenuation.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct ReceiverEndpointExpectations {
+    pub original: [u8; 160],
+    pub original_kit_digest: Id,
+    pub enrollment_digest: Id,
+    pub evidence_digest: Id,
+}
+/// Borrowed private evidence. None of these bytes installs an endpoint route or
+/// grants mutable writer authority. READ/RECOVERY and bounded object grants are
+/// bearer rights, so this representation deliberately does not implement Debug.
+pub struct ReceiverEndpointEvidence<'a> {
+    pub enrollment: &'a [u8],
+    pub original_kit: &'a [u8],
+    pub configs: [&'a [u8]; 2],
+    pub own_receive_enrollment: &'a [u8],
+    pub own_receive_configs: [&'a [u8]; 2],
+}
+const RECEIVER_EVIDENCE_MAX: usize = 65536;
+fn parse_dpos_receiver_config(raw: &[u8]) -> Result<S30ArchiveConfig<'_>> {
+    need(raw.len() <= 16384)?;
+    let mut r = R::new(raw);
+    r.tag(b"PNDRW09CF1")?;
+    let base = r.blob(8192)?;
+    let enrollment = r.take(444)?;
+    let read = r.take(370)?;
+    let recovery = r.take(370)?;
+    r.end()?;
+    let mut context = enrollment_context(enrollment)?;
+    context.capacity = DposI5Local::identity();
+    config_enrollment(base, enrollment, &context)?;
+    projected_base_for_capacity(base, enrollment, context.capacity, 3)?;
+    journal_cap(read, &context, enrollment, 1)?;
+    journal_cap(recovery, &context, enrollment, 3)?;
+    Ok(S30ArchiveConfig {
+        base,
+        enrollment,
+        read,
+        recovery,
+    })
+}
+fn project_dpos_receiver_config(raw: &[u8]) -> Result<Vec<u8>> {
+    need(raw.len() <= 16384)?;
+    let mut r = R::new(raw);
+    r.tag(b"PNDRJ12F\x01")?;
+    let base = r.blob(8192)?;
+    let journal = r.blob(16384)?;
+    r.end()?;
+    need(journal.len() == 444 + 3 * 370)?;
+    let enrollment = &journal[..444];
+    let mut context = enrollment_context(enrollment)?;
+    context.capacity = DposI5Local::identity();
+    config_enrollment(base, enrollment, &context)?;
+    projected_base_for_capacity(base, enrollment, context.capacity, 3)?;
+    for (index, right) in [2, 1, 3].into_iter().enumerate() {
+        journal_cap(
+            &journal[444 + index * 370..444 + (index + 1) * 370],
+            &context,
+            enrollment,
+            right,
+        )?;
+    }
+    let mut out = b"PNDRW09CF1".to_vec();
+    out.extend((base.len() as u32).to_be_bytes());
+    out.extend(base);
+    out.extend(enrollment);
+    out.extend(&journal[444 + 370..]);
+    parse_dpos_receiver_config(&out)?;
+    Ok(out)
+}
+/// Own-receive projection carries only scoped journal READ, in addition to the
+/// one-PUT delivery base and original enrollment. No writer or recovery right.
+pub struct ReceiverReceiveConfig<'a> {
+    pub base: &'a [u8],
+    pub enrollment: &'a [u8],
+    pub read: &'a [u8],
+}
+fn receive_context<'a>(base: &'a [u8], enrollment: &'a [u8]) -> Result<Cat<'a>> {
+    let mut context = enrollment_context(enrollment)?;
+    context.capacity = DposI5Local::identity();
+    let mut r = R::new(base);
+    r.tag(b"PNDRS11N\x01")?;
+    let namespace = r.blob(8192)?;
+    r.blob(8192)?;
+    let catalog = r.blob(8192)?;
+    r.end()?;
+    need(namespace.len() >= 226)?;
+    context.read = &namespace[namespace.len() - 226..];
+    let mut catalog = R::new(catalog);
+    catalog.tag(b"PNDRS11F\x01")?;
+    context.catalog = catalog.id()?;
+    context.max = catalog.u64()?;
+    catalog.u64()?;
+    context.discover = catalog.take(243)?;
+    catalog.end()?;
+    Ok(context)
+}
+// Match the existing funded-service reader's distinct-grant, stage and complete
+// right-set obligations. The own-receive namespace has exactly one PUT stage.
+fn receive_funding_links(base: &[u8], c: &Cat<'_>) -> Result<()> {
+    let mut r = R::new(base);
+    r.tag(b"PNDRS11N\x01")?;
+    let namespace = r.blob(8192)?;
+    let funding = r.blob(8192)?;
+    r.blob(8192)?;
+    r.end()?;
+    let mut namespace = R::new(namespace);
+    namespace.tag(b"PNDRS09N\x04")?;
+    namespace.take(4 * 32 + 4 + 8)?;
+    need(namespace.byte()? == 2)?;
+    let put = namespace.take(226)?;
+    cap(put, c, 1)?;
+    let put_id: Id = put[9 + 3 * 32..9 + 4 * 32]
+        .try_into()
+        .map_err(|_| Error::Encoding)?;
+    namespace.take(226)?;
+    namespace.end()?;
+    let mut funding = R::new(funding);
+    funding.tag(b"PNDRS10F\x05")?;
+    funding.take(3 * 32 + 16 * 8)?;
+    need(funding.byte()? == 3)?;
+    let mut ids = std::collections::BTreeSet::new();
+    let mut rights = std::collections::BTreeSet::new();
+    for _ in 0..3 {
+        let raw = funding.take(338)?;
+        permission(raw, c)?;
+        let mut grant = R::new(&raw[9..274]);
+        grant.take(3 * 32)?;
+        let id = grant.id()?;
+        grant.take(2 * 32)?;
+        let stage = grant.id()?;
+        grant.id()?;
+        need(grant.u64()? == 1)?;
+        let right = grant.byte()?;
+        grant.end()?;
+        need(ids.insert(id) && stage == put_id && (right != 1 || id == stage))?;
+        rights.insert(right);
+    }
+    funding.end()?;
+    need(rights == std::collections::BTreeSet::from([1, 2, 3]))
+}
+/// Bounded DATA parser; use only after the enclosing evidence's independent
+/// custody expectations have been checked for authority.
+pub fn parse_dpos_receiver_receive_config(raw: &[u8]) -> Result<ReceiverReceiveConfig<'_>> {
+    need(raw.len() <= 16384)?;
+    let mut r = R::new(raw);
+    r.tag(b"PNDRW09RF1")?;
+    let base = r.blob(8192)?;
+    let enrollment = r.take(444)?;
+    let read = r.take(370)?;
+    r.end()?;
+    let context = receive_context(base, enrollment)?;
+    config_enrollment(base, enrollment, &context)?;
+    projected_base_for_capacity(base, enrollment, context.capacity, 1)?;
+    receive_funding_links(base, &context)?;
+    journal_cap(read, &context, enrollment, 1)?;
+    Ok(ReceiverReceiveConfig {
+        base,
+        enrollment,
+        read,
+    })
+}
+fn project_dpos_receiver_receive_config(raw: &[u8]) -> Result<Vec<u8>> {
+    need(raw.len() <= 16384)?;
+    let mut r = R::new(raw);
+    r.tag(b"PNDRJ12F\x01")?;
+    let base = r.blob(8192)?;
+    let journal = r.blob(16384)?;
+    r.end()?;
+    need(journal.len() == 444 + 3 * 370)?;
+    let context = receive_context(base, &journal[..444])?;
+    config_enrollment(base, &journal[..444], &context)?;
+    projected_base_for_capacity(base, &journal[..444], context.capacity, 1)?;
+    receive_funding_links(base, &context)?;
+    for (index, right) in [2, 1, 3].into_iter().enumerate() {
+        journal_cap(
+            &journal[444 + index * 370..444 + (index + 1) * 370],
+            &context,
+            &journal[..444],
+            right,
+        )?;
+    }
+    let mut out = b"PNDRW09RF1".to_vec();
+    out.extend((base.len() as u32).to_be_bytes());
+    out.extend(base);
+    out.extend(&journal[..444]);
+    out.extend(&journal[444 + 370..444 + 2 * 370]);
+    parse_dpos_receiver_receive_config(&out)?;
+    Ok(out)
+}
+fn verify_dpos_own_receive_authority(
+    original: &[u8; 160],
+    main_enrollment: &[u8],
+    own_enrollment: &[u8],
+    configs: [&[u8]; 2],
+    projected: bool,
+) -> Result<()> {
+    need(main_enrollment.len() <= 16384 && own_enrollment.len() <= 16384)?;
+    let capacity = DposI5Local::identity();
+    let mut main = R::new(main_enrollment);
+    main.tag(b"PNDRS17EN\x01")?;
+    let sender_bytes = main.blob(4096)?;
+    let sender = pair(sender_bytes, capacity)?;
+    pair(main.blob(4096)?, capacity)?;
+    need(sender.original == *original)?;
+    let mut sender_refs = Vec::with_capacity(2);
+    let mut namespaces = std::collections::BTreeSet::new();
+    for _ in 0..2 {
+        main.take(9 * 32 + 8)?;
+        let reference = main.take(9 * 32 + 8)?;
+        namespaces.insert(reference[4 * 32..5 * 32].to_vec());
+        sender_refs.push(reference);
+    }
+    main.end()?;
+    need(namespaces.len() == 2)?;
+    let mut own = R::new(own_enrollment);
+    own.tag(b"PNDRS17EN\x01")?;
+    need(own.blob(4096)? == sender_bytes)?;
+    let receiving = pair(own.blob(4096)?, capacity)?;
+    need(receiving.original == sender.original)?;
+    let mut enrollments = std::collections::BTreeSet::new();
+    for domain in sender.domains {
+        enrollments.insert(domain.enrollment);
+    }
+    for domain in 0..2 {
+        let own_reference = own.take(9 * 32 + 8)?;
+        need(own.take(9 * 32 + 8)? == sender_refs[domain])?;
+        let failure: Id = sender_refs[domain][3 * 32..4 * 32]
+            .try_into()
+            .map_err(|_| Error::Encoding)?;
+        let receiving_domain = receiving.domains[domain];
+        need(
+            receiving_domain.service == sender.domains[domain].service
+                && receiving_domain.key == sender.domains[domain].key
+                && enrollments.insert(receiving_domain.enrollment),
+        )?;
+        let (base, enrolled, read) = if projected {
+            let config = parse_dpos_receiver_receive_config(configs[domain])?;
+            (config.base, config.enrollment, config.read)
+        } else {
+            let mut r = R::new(configs[domain]);
+            need(configs[domain].len() <= 16384)?;
+            r.tag(b"PNDRJ12F\x01")?;
+            let base = r.blob(8192)?;
+            let journal = r.blob(16384)?;
+            r.end()?;
+            need(journal.len() == 444 + 3 * 370)?;
+            (base, &journal[..444], &journal[444 + 370..444 + 2 * 370])
+        };
+        let mut context = receive_context(base, enrolled)?;
+        need(
+            context.network == original[..32]
+                && context.key == receiving_domain.key
+                && hash_typed(b"CEC-PNDR-S12E-HASH\x01", 1, enrolled)
+                    == receiving_domain.enrollment
+                && namespaces.insert(context.namespace.to_vec()),
+        )?;
+        context.config = if projected {
+            own_reference[8 * 32..9 * 32]
+                .try_into()
+                .map_err(|_| Error::Encoding)?
+        } else {
+            sha(configs[domain])
+        };
+        reference(&mut R::new(own_reference), &context, failure)?;
+        config_enrollment(base, enrolled, &context)?;
+        projected_base_for_capacity(base, enrolled, capacity, 1)?;
+        receive_funding_links(base, &context)?;
+        journal_cap(read, &context, enrolled, 1)?;
+        if !projected {
+            // The reduced bytes retain only READ. Check original WRITER and
+            // RECOVERY at acquisition before custody pins the projected digest.
+            project_dpos_receiver_receive_config(configs[domain])?;
+        }
+    }
+    own.end()
+}
+
+/// Parse bounded DATA only. Authority requires the independent protected
+/// expectations and `verify_dpos_receiver_endpoint_evidence` below.
+pub fn parse_dpos_receiver_endpoint_evidence(raw: &[u8]) -> Result<ReceiverEndpointEvidence<'_>> {
+    need(raw.len() <= RECEIVER_EVIDENCE_MAX)?;
+    let mut r = R::new(raw);
+    r.tag(b"PNDRW09EV1")?;
+    need(r.id()? == DposI5Local::identity())?;
+    let enrollment = r.blob(16384)?;
+    let original_kit = r.blob(16384)?;
+    let configs = [r.blob(16384)?, r.blob(16384)?];
+    let own_receive_enrollment = r.blob(16384)?;
+    let own_receive_configs = [r.blob(16384)?, r.blob(16384)?];
+    r.end()?;
+    // Exact allowlisted containers reject trailing seeds, a third grant, and
+    // historical S30 projections before any provider use.
+    for config in configs {
+        parse_dpos_receiver_config(config)?;
+    }
+    for config in own_receive_configs {
+        parse_dpos_receiver_receive_config(config)?;
+    }
+    Ok(ReceiverEndpointEvidence {
+        enrollment,
+        original_kit,
+        configs,
+        own_receive_enrollment,
+        own_receive_configs,
+    })
+}
+/// Native acquisition from reviewed service inputs. First prove the complete
+/// original authority, including SHA256 of each full config and its original
+/// WRITER signature; only then remove WRITER bytes. The caller MUST atomically
+/// protect SHA256(result), original, kit and enrollment digests in its selected
+/// custody record before advertising this adjunct as recoverable.
+pub fn project_dpos_receiver_endpoint_evidence(
+    original: &[u8; 160],
+    enrollment: &[u8],
+    original_kit: &[u8],
+    configs: [&[u8]; 2],
+    own_receive_enrollment: &[u8],
+    own_receive_configs: [&[u8]; 2],
+) -> Result<Vec<u8>> {
+    verify_local_archive_authority(
+        original,
+        enrollment,
+        original_kit,
+        configs,
+        DposI5Local::identity(),
+    )?;
+    verify_dpos_own_receive_authority(
+        original,
+        enrollment,
+        own_receive_enrollment,
+        own_receive_configs,
+        false,
+    )?;
+    let projected = [
+        project_dpos_receiver_config(configs[0])?,
+        project_dpos_receiver_config(configs[1])?,
+    ];
+    let receive_projected = [
+        project_dpos_receiver_receive_config(own_receive_configs[0])?,
+        project_dpos_receiver_receive_config(own_receive_configs[1])?,
+    ];
+    let mut out = b"PNDRW09EV1".to_vec();
+    out.extend(DposI5Local::identity());
+    for bytes in [
+        enrollment,
+        original_kit,
+        projected[0].as_slice(),
+        projected[1].as_slice(),
+        own_receive_enrollment,
+        receive_projected[0].as_slice(),
+        receive_projected[1].as_slice(),
+    ] {
+        out.extend((bytes.len() as u32).to_be_bytes());
+        out.extend(bytes);
+    }
+    let expected = ReceiverEndpointExpectations {
+        original: *original,
+        original_kit_digest: sha(original_kit),
+        enrollment_digest: sha(enrollment),
+        evidence_digest: sha(&out),
+    };
+    verify_dpos_receiver_endpoint_evidence(&out, &expected)?;
+    Ok(out)
+}
+/// Cold validation. Acquisition provenance is independently authenticated by
+/// the owning protected record; the original signed enrollment, exact grants,
+/// base hash, context, provider/failure-domain pair and finite policy are then
+/// revalidated here. This establishes no live service or current writer fact.
+pub fn verify_dpos_receiver_endpoint_evidence(
+    raw: &[u8],
+    expected: &ReceiverEndpointExpectations,
+) -> Result<AuthoritySummary> {
+    need(raw.len() <= RECEIVER_EVIDENCE_MAX && sha(raw) == expected.evidence_digest)?;
+    let evidence = parse_dpos_receiver_endpoint_evidence(raw)?;
+    need(
+        sha(evidence.enrollment) == expected.enrollment_digest
+            && sha(evidence.original_kit) == expected.original_kit_digest,
+    )?;
+    verify_dpos_own_receive_authority(
+        &expected.original,
+        evidence.enrollment,
+        evidence.own_receive_enrollment,
+        evidence.own_receive_configs,
+        true,
+    )?;
+    verify_local_archive_authority_inner(
+        &expected.original,
+        evidence.enrollment,
+        evidence.original_kit,
+        evidence.configs,
+        DposI5Local::identity(),
+        true,
+    )
+}
+
 fn config(
     raw: &[u8],
     c: &Cat<'_>,
     enrolled: &[u8],
     puts: &[&[u8]],
     funded: &[&[u8]],
+    receiver_projection: bool,
 ) -> Result<[u64; 16]> {
     need(raw.len() <= 16384)?;
-    let base = if raw.starts_with(b"PNDRS30CF1") {
+    let base = if raw.starts_with(b"PNDRW09CF1") {
+        need(receiver_projection && c.capacity == DposI5Local::identity())?;
+        let projected = parse_dpos_receiver_config(raw)?;
+        need(projected.enrollment == enrolled)?;
+        config_enrollment(projected.base, enrolled, c)?;
+        journal_cap(projected.read, c, enrolled, 1)?;
+        journal_cap(projected.recovery, c, enrolled, 3)?;
+        projected.base
+    } else if raw.starts_with(b"PNDRS30CF1") {
         need(c.capacity == L::identity())?;
         let projected = parse_s30_archive_config(raw)?;
         need(projected.enrollment == enrolled)?;
@@ -845,7 +1280,11 @@ fn config_base(base: &[u8], c: &Cat<'_>, puts: &[&[u8]], funded: &[&[u8]]) -> Re
     need(
         r.id()? == c.capacity && r.id()? == c.network && r.id()? == c.namespace && r.id()? == c.key,
     )?;
-    need(r.u32()? == L::NAMESPACE_OBJECTS && r.u64()? == L::NAMESPACE_BYTES && r.byte()? == 4)?;
+    need(
+        r.u32()? == L::NAMESPACE_OBJECTS
+            && r.u64()? == L::NAMESPACE_BYTES
+            && r.byte()? as usize == puts.len() + 1,
+    )?;
     for expected in puts.iter().copied().chain(std::iter::once(c.read)) {
         need(r.take(226)? == expected)?;
         cap(expected, c, if expected == c.read { 2 } else { 1 })?;
@@ -910,6 +1349,23 @@ pub fn verify_local_archive_authority(
     configs: [&[u8]; 2],
     expected_capacity: Id,
 ) -> Result<AuthoritySummary> {
+    verify_local_archive_authority_inner(
+        original,
+        current_enrollment,
+        original_kit,
+        configs,
+        expected_capacity,
+        false,
+    )
+}
+fn verify_local_archive_authority_inner(
+    original: &[u8; 160],
+    current_enrollment: &[u8],
+    original_kit: &[u8],
+    configs: [&[u8]; 2],
+    expected_capacity: Id,
+    receiver_projection: bool,
+) -> Result<AuthoritySummary> {
     need(expected_capacity == L::identity() || expected_capacity == DposI5Local::identity())?;
     need(current_enrollment.len() <= 16384 && original_kit.len() <= 16384)?;
     let mut intended = R::new(current_enrollment);
@@ -960,7 +1416,14 @@ pub fn verify_local_archive_authority(
             permission(p, &s)?;
             funded.push(p);
         }
-        policies[domain] = config(configs[domain], &s, enrolled, &puts, &funded)?;
+        policies[domain] = config(
+            configs[domain],
+            &s,
+            enrolled,
+            &puts,
+            &funded,
+            receiver_projection,
+        )?;
         kit.blob(1000)?;
         let recipient = catalog(
             &mut kit,
@@ -1963,16 +2426,29 @@ mod tests {
         assert!(policy_numbers(0).is_err());
         assert!(policy_numbers(u64::MAX).is_err());
     }
-    #[test]
-    fn s30_projection_retains_signed_original_base_and_excludes_writer() {
+    // Genuine signed finite config, shared by the historical S30 and explicit
+    // DPoS evidence checks. Only profile-specific version bytes differ.
+    fn signed_config_fixture(
+        capacity: Id,
+        seed: u8,
+        namespace_id: u8,
+    ) -> (Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>) {
+        signed_config_fixture_for_purpose(capacity, seed, namespace_id, false)
+    }
+    fn signed_config_fixture_for_purpose(
+        capacity: Id,
+        seed: u8,
+        namespace_id: u8,
+        delivery: bool,
+    ) -> (Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>) {
         use ed25519_dalek::{Signer, SigningKey};
-        let signer = SigningKey::from_bytes(&[93; 32]);
+        let signer = SigningKey::from_bytes(&[seed; 32]);
         let key = signer.verifying_key().to_bytes();
         let network = [1; 32];
-        let namespace = [2; 32];
-        let account = [4; 32];
-        let policy = [5; 32];
-        let catalog = [6; 32];
+        let namespace = [namespace_id; 32];
+        let account = [namespace_id.wrapping_add(40); 32];
+        let policy = [namespace_id.wrapping_add(41); 32];
+        let catalog = [namespace_id.wrapping_add(42); 32];
         let lane = [7; 32];
         let signed = |mut body: Vec<u8>, prefix: &[u8]| {
             let mut message = prefix.to_vec();
@@ -1987,7 +2463,11 @@ mod tests {
             out.extend(bytes);
         };
         let object_cap = |right: u8, grant: Id| {
-            let mut raw = b"PNDRS09C\x03".to_vec();
+            let mut raw = if capacity == DposI5Local::identity() {
+                b"PNDRS09C\x04".to_vec()
+            } else {
+                b"PNDRS09C\x03".to_vec()
+            };
             for id in [network, service(key), namespace, grant] {
                 raw.extend(id);
             }
@@ -1998,19 +2478,27 @@ mod tests {
             raw.extend(1u64.to_be_bytes());
             signed(raw, b"CEC-PNDR-S09-AUTH\x01")
         };
-        let puts = [
-            object_cap(1, [20; 32]),
-            object_cap(1, [21; 32]),
-            object_cap(1, [22; 32]),
-        ];
+        let puts: Vec<_> = if delivery {
+            vec![object_cap(1, [20; 32])]
+        } else {
+            vec![
+                object_cap(1, [20; 32]),
+                object_cap(1, [21; 32]),
+                object_cap(1, [22; 32]),
+            ]
+        };
         let read = object_cap(2, [23; 32]);
-        let mut ns = b"PNDRS09N\x03".to_vec();
-        for id in [L::identity(), network, namespace, key] {
+        let mut ns = if capacity == DposI5Local::identity() {
+            b"PNDRS09N\x04".to_vec()
+        } else {
+            b"PNDRS09N\x03".to_vec()
+        };
+        for id in [capacity, network, namespace, key] {
             ns.extend(id);
         }
         ns.extend(L::NAMESPACE_OBJECTS.to_be_bytes());
         ns.extend(L::NAMESPACE_BYTES.to_be_bytes());
-        ns.push(4);
+        ns.push((puts.len() + 1) as u8);
         for cap in puts.iter().chain(std::iter::once(&read)) {
             ns.extend(cap);
         }
@@ -2022,8 +2510,12 @@ mod tests {
         discover.extend([1, 8]);
         let discover = signed(discover, b"CEC-PNDR-S11-AUTH\x01");
         let n = policy_numbers(100).unwrap();
-        let mut funding = b"PNDRS10F\x04".to_vec();
-        for id in [L::identity(), account, policy] {
+        let mut funding = if capacity == DposI5Local::identity() {
+            b"PNDRS10F\x05".to_vec()
+        } else {
+            b"PNDRS10F\x04".to_vec()
+        };
+        for id in [capacity, account, policy] {
             funding.extend(id);
         }
         for number in n {
@@ -2036,16 +2528,24 @@ mod tests {
                 network,
                 service(key),
                 namespace,
-                [30 + index; 32],
+                if delivery && index == 0 {
+                    [20; 32]
+                } else {
+                    [30 + index; 32]
+                },
                 account,
                 policy,
-                [40 + index; 32],
-                [0; 32],
+                if delivery { [20; 32] } else { [40 + index; 32] },
+                if delivery && index == 2 {
+                    [50; 32]
+                } else {
+                    [0; 32]
+                },
             ] {
                 permission.extend(id);
             }
             permission.extend(1u64.to_be_bytes());
-            permission.push(1);
+            permission.push(if delivery { index + 1 } else { 1 });
             funding.extend(signed(permission, b"CEC-PNDR-S10-AUTH\x01"));
         }
         let mut cat = b"PNDRS11F\x01".to_vec();
@@ -2058,8 +2558,12 @@ mod tests {
         for part in [&ns, &funding, &cat] {
             blob(&mut base, part);
         }
-        let mut binding = b"CEC-PNDR-S28-LOCAL-SERVICE-CONFIG-v1\0".to_vec();
-        binding.extend(L::identity());
+        let mut binding = if capacity == DposI5Local::identity() {
+            b"CEC-PNDR-DPOS-I5-LOCAL-SERVICE-CONFIG-v1\0".to_vec()
+        } else {
+            b"CEC-PNDR-S28-LOCAL-SERVICE-CONFIG-v1\0".to_vec()
+        };
+        binding.extend(capacity);
         for id in [namespace, account, policy, lane] {
             binding.extend(id);
         }
@@ -2119,6 +2623,11 @@ mod tests {
         let mut raw = b"PNDRJ12F\x01".to_vec();
         blob(&mut raw, &base);
         blob(&mut raw, &journal);
+        (raw, base, enrollment, writer)
+    }
+    #[test]
+    fn s30_projection_retains_signed_original_base_and_excludes_writer() {
+        let (mut raw, base, enrollment, writer) = signed_config_fixture(L::identity(), 93, 2);
         let projected = project_s30_archive_config(&raw).unwrap();
         assert_eq!(projected.len(), 10 + 4 + base.len() + 444 + 2 * 370);
         let parsed = parse_s30_archive_config(&projected).unwrap();
@@ -2136,6 +2645,320 @@ mod tests {
         assert!(parse_s30_archive_config(&bad).is_err());
         raw.extend([99; 32]);
         assert!(project_s30_archive_config(&raw).is_err());
+    }
+
+    fn fixture_blob(out: &mut Vec<u8>, bytes: &[u8]) {
+        out.extend((bytes.len() as u32).to_be_bytes());
+        out.extend(bytes);
+    }
+    fn fixture_config_parts(raw: &[u8]) -> (&[u8], &[u8], &[u8], &[u8], &[u8]) {
+        let mut r = R::new(raw);
+        r.tag(b"PNDRJ12F\x01").unwrap();
+        let base = r.blob(8192).unwrap();
+        let journal = r.blob(8192).unwrap();
+        r.end().unwrap();
+        let mut r = R::new(base);
+        r.tag(b"PNDRS11N\x01").unwrap();
+        let namespace = r.blob(8192).unwrap();
+        let funding = r.blob(8192).unwrap();
+        let cat = r.blob(8192).unwrap();
+        r.end().unwrap();
+        (base, journal, namespace, funding, cat)
+    }
+    fn fixture_catalog_bytes(raw: &[u8]) -> Vec<u8> {
+        let (_, journal, namespace, _, cat) = fixture_config_parts(raw);
+        let mut out = Vec::new();
+        out.extend(&journal[9..41]); // network
+        out.extend(&journal[73..137]); // key, namespace
+        out.extend(&cat[9..41]); // catalog
+        out.extend(sha(raw)); // original full config commitment
+        out.extend(&journal[137..201]); // account, policy
+        out.extend(&cat[41..49]); // maximum events
+        out.extend(1u64.to_be_bytes());
+        out.extend(&cat[57..]); // signed discover
+        out.extend(&namespace[namespace.len() - 226..]);
+        out
+    }
+    fn fixture_reference(out: &mut Vec<u8>, raw: &[u8], failure: Id) {
+        let catalog_bytes = fixture_catalog_bytes(raw);
+        let key: Id = catalog_bytes[32..64].try_into().unwrap();
+        out.extend(&catalog_bytes[..32]);
+        out.extend(service(key));
+        out.extend(key);
+        out.extend(failure);
+        for index in [2, 5, 6, 3, 4] {
+            out.extend(&catalog_bytes[index * 32..(index + 1) * 32]);
+        }
+        out.extend(&catalog_bytes[7 * 32..7 * 32 + 8]);
+    }
+    fn signed_endpoint_fixture() -> (
+        [u8; 160],
+        Vec<u8>,
+        Vec<u8>,
+        [Vec<u8>; 2],
+        [Vec<u8>; 2],
+        Vec<u8>,
+        [Vec<u8>; 2],
+        [Vec<u8>; 2],
+    ) {
+        let capacity = DposI5Local::identity();
+        let first = signed_config_fixture(capacity, 93, 2);
+        let second = signed_config_fixture(capacity, 94, 3);
+        let configs = [first.0, second.0];
+        let writers = [first.3, second.3];
+        let recipients = [
+            signed_config_fixture(capacity, 93, 4).0,
+            signed_config_fixture(capacity, 94, 5).0,
+        ];
+        let own_first = signed_config_fixture_for_purpose(capacity, 93, 6, true);
+        let own_second = signed_config_fixture_for_purpose(capacity, 94, 7, true);
+        let own_configs = [own_first.0, own_second.0];
+        let own_writers = [own_first.3, own_second.3];
+        let mut original = [8; 160];
+        original[..32].copy_from_slice(&[1; 32]);
+        let make_pair = |configs: &[Vec<u8>; 2], recipient: bool| {
+            let mut out = b"PNDRPUBP\x04".to_vec();
+            out.extend(capacity);
+            let mut context = original;
+            if recipient {
+                context[128..].fill(9);
+            }
+            out.extend(context);
+            for raw in configs {
+                let (_, journal, _, _, _) = fixture_config_parts(raw);
+                out.extend(&journal[41..105]); // service, key
+                out.extend(hash_typed(b"CEC-PNDR-S12E-HASH\x01", 1, &journal[..444]));
+            }
+            out
+        };
+        let sender = make_pair(&configs, false);
+        let recipient = make_pair(&recipients, true);
+        let mut kit = b"PNDRS19SK\x01".to_vec();
+        let mut enrollment = b"PNDRS17EN\x01".to_vec();
+        for out in [&mut kit, &mut enrollment] {
+            fixture_blob(out, &sender);
+            fixture_blob(out, &recipient);
+        }
+        for domain in 0..2 {
+            let failure = [70 + domain as u8; 32];
+            kit.extend(failure);
+            fixture_blob(&mut kit, b"local-routing-data");
+            kit.extend(fixture_catalog_bytes(&configs[domain]));
+            let (_, journal, namespace, funding, _) = fixture_config_parts(&configs[domain]);
+            kit.extend(&journal[..444]);
+            kit.extend(&journal[444 + 370..]); // READ and RECOVERY, never WRITER
+            kit.push(3);
+            let grants = 9 + 4 * 32 + 4 + 8 + 1;
+            kit.extend(&namespace[grants..grants + 3 * 226]);
+            let funded = 9 + 3 * 32 + 16 * 8;
+            kit.extend(&funding[funded..]); // count + exact signed funding grants
+            fixture_blob(&mut kit, b"local-recipient-routing-data");
+            kit.extend(fixture_catalog_bytes(&recipients[domain]));
+            let (_, _, namespace, funding, _) = fixture_config_parts(&recipients[domain]);
+            kit.extend(&namespace[grants..grants + 226]);
+            kit.extend(&funding[funded + 1..funded + 1 + 2 * 338]);
+            fixture_reference(&mut enrollment, &recipients[domain], failure);
+            fixture_reference(&mut enrollment, &configs[domain], failure);
+        }
+        let own_pair = make_pair(&own_configs, false);
+        let mut own_enrollment = b"PNDRS17EN\x01".to_vec();
+        fixture_blob(&mut own_enrollment, &sender);
+        fixture_blob(&mut own_enrollment, &own_pair);
+        for domain in 0..2 {
+            let failure = [70 + domain as u8; 32];
+            fixture_reference(&mut own_enrollment, &own_configs[domain], failure);
+            fixture_reference(&mut own_enrollment, &configs[domain], failure);
+        }
+        (
+            original,
+            enrollment,
+            kit,
+            configs,
+            writers,
+            own_enrollment,
+            own_configs,
+            own_writers,
+        )
+    }
+    fn fixture_expectations(
+        original: [u8; 160],
+        enrollment: &[u8],
+        kit: &[u8],
+        evidence: &[u8],
+    ) -> ReceiverEndpointExpectations {
+        ReceiverEndpointExpectations {
+            original,
+            original_kit_digest: sha(kit),
+            enrollment_digest: sha(enrollment),
+            evidence_digest: sha(evidence),
+        }
+    }
+    #[test]
+    fn dpos_receiver_evidence_revalidates_signed_arrangement_without_writer_or_source_files() {
+        let (original, enrollment, kit, configs, writers, own_enrollment, own_configs, own_writers) =
+            signed_endpoint_fixture();
+        let complete = verify_local_archive_authority(
+            &original,
+            &enrollment,
+            &kit,
+            [&configs[0], &configs[1]],
+            DposI5Local::identity(),
+        )
+        .unwrap();
+        let evidence = project_dpos_receiver_endpoint_evidence(
+            &original,
+            &enrollment,
+            &kit,
+            [&configs[0], &configs[1]],
+            &own_enrollment,
+            [&own_configs[0], &own_configs[1]],
+        )
+        .unwrap();
+        // This fixture uses no filesystem at all; the inputs to cold verification
+        // are exactly the independently retained expectations and reduced bytes.
+        let expected = fixture_expectations(original, &enrollment, &kit, &evidence);
+        let cold = verify_dpos_receiver_endpoint_evidence(&evidence, &expected).unwrap();
+        assert_eq!(cold.prepaid, complete.prepaid);
+        assert_eq!(cold.max_funded_until, complete.max_funded_until);
+        for writer in writers.into_iter().chain(own_writers) {
+            assert!(!evidence.windows(writer.len()).any(|bytes| bytes == writer));
+        }
+        let parsed = parse_dpos_receiver_endpoint_evidence(&evidence).unwrap();
+        assert_eq!(parsed.own_receive_enrollment, own_enrollment);
+        for config in parsed.own_receive_configs {
+            assert!(parse_dpos_receiver_receive_config(config).is_ok());
+        }
+        assert_eq!(parsed.enrollment, enrollment);
+        assert_eq!(parsed.original_kit, kit);
+        // Projection is accepted only through the independent-expectation path.
+        assert!(
+            verify_local_archive_authority(
+                &original,
+                &enrollment,
+                &kit,
+                parsed.configs,
+                DposI5Local::identity()
+            )
+            .is_err()
+        );
+        for raw in parsed.configs {
+            assert!(parse_s30_archive_config(raw).is_err());
+        }
+        assert!(project_s30_archive_config(&configs[0]).is_err());
+    }
+    #[test]
+    fn dpos_receiver_evidence_refuses_crossed_custody_tamper_versions_and_writer_rights() {
+        let (original, enrollment, kit, configs, writers, own_enrollment, own_configs, own_writers) =
+            signed_endpoint_fixture();
+        let evidence = project_dpos_receiver_endpoint_evidence(
+            &original,
+            &enrollment,
+            &kit,
+            [&configs[0], &configs[1]],
+            &own_enrollment,
+            [&own_configs[0], &own_configs[1]],
+        )
+        .unwrap();
+        let expected = fixture_expectations(original, &enrollment, &kit, &evidence);
+        for field in 0..4 {
+            let mut crossed = expected;
+            match field {
+                0 => crossed.original[64] ^= 1, // proof/profile context
+                1 => crossed.original_kit_digest[0] ^= 1,
+                2 => crossed.enrollment_digest[0] ^= 1,
+                _ => crossed.evidence_digest[0] ^= 1,
+            }
+            assert!(verify_dpos_receiver_endpoint_evidence(&evidence, &crossed).is_err());
+        }
+        for offset in [0, 9, 10, 42, evidence.len() - 1] {
+            let mut tampered = evidence.clone();
+            tampered[offset] ^= 1;
+            assert!(verify_dpos_receiver_endpoint_evidence(&tampered, &expected).is_err());
+        }
+        for length in [0, 10, evidence.len() / 2, evidence.len() - 1] {
+            assert!(
+                verify_dpos_receiver_endpoint_evidence(&evidence[..length], &expected).is_err()
+            );
+        }
+        let mut trailing = evidence.clone();
+        trailing.extend(&writers[0]);
+        assert!(parse_dpos_receiver_endpoint_evidence(&trailing).is_err());
+        let parsed = parse_dpos_receiver_endpoint_evidence(&evidence).unwrap();
+        let mut config = parsed.configs[0].to_vec();
+        let read_start = config.len() - 2 * 370;
+        config[read_start..read_start + 370].copy_from_slice(&writers[0]);
+        assert!(parse_dpos_receiver_config(&config).is_err());
+        let mut receive = parsed.own_receive_configs[0].to_vec();
+        let receive_read_start = receive.len() - 370;
+        receive[receive_read_start..].copy_from_slice(&own_writers[0]);
+        assert!(parse_dpos_receiver_receive_config(&receive).is_err());
+        assert!(
+            verify_dpos_own_receive_authority(
+                &original,
+                &enrollment,
+                &own_enrollment,
+                [parsed.own_receive_configs[1], parsed.own_receive_configs[0]],
+                true,
+            )
+            .is_err()
+        );
+        assert!(
+            verify_dpos_own_receive_authority(
+                &original,
+                &enrollment,
+                &own_enrollment[..own_enrollment.len() - 1],
+                parsed.own_receive_configs,
+                true,
+            )
+            .is_err()
+        );
+        let mut crossed_domain = own_enrollment.clone();
+        // Sender and receiving Pair each have 393 bytes; cross a receive
+        // failure-domain reference while retaining genuine signed grants.
+        let first_receive_ref = 9 + 2 * (4 + 393);
+        crossed_domain[first_receive_ref + 3 * 32] ^= 1;
+        assert!(
+            verify_dpos_own_receive_authority(
+                &original,
+                &enrollment,
+                &crossed_domain,
+                parsed.own_receive_configs,
+                true,
+            )
+            .is_err()
+        );
+        config = parsed.configs[0].to_vec();
+        config[..10].copy_from_slice(b"PNDRS30CF1");
+        assert!(parse_dpos_receiver_config(&config).is_err());
+        let mut wrong_capacity = evidence.clone();
+        wrong_capacity[10..42].copy_from_slice(&L::identity());
+        assert!(parse_dpos_receiver_endpoint_evidence(&wrong_capacity).is_err());
+        // Acquisition cannot attenuate an unvalidated full configuration: its
+        // original commitment and exact signature must both have passed first.
+        let mut changed_config = configs[0].clone();
+        *changed_config.last_mut().unwrap() ^= 1;
+        assert!(
+            project_dpos_receiver_endpoint_evidence(
+                &original,
+                &enrollment,
+                &kit,
+                [&changed_config, &configs[1]],
+                &own_enrollment,
+                [&own_configs[0], &own_configs[1]],
+            )
+            .is_err()
+        );
+        assert!(
+            project_dpos_receiver_endpoint_evidence(
+                &original,
+                &enrollment,
+                &kit,
+                [&configs[0], &configs[0]],
+                &own_enrollment,
+                [&own_configs[0], &own_configs[1]],
+            )
+            .is_err()
+        );
     }
 
     #[test]

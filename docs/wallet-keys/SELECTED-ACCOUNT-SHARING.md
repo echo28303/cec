@@ -145,3 +145,14 @@ copy personal records. Current-owner cold use reopens the retained operation
 without another enrollment or FENCE. See [the backend contract](W06-W10-BACKEND.md)
 and the scoped S09 report for actual supported Linux/password evidence; hardware,
 remote-device transport, imported-account general recovery and S10 are separate.
+
+
+S09-R2's separately selected receiver route retains the
+[protected endpoint adjunct](RECOVERY-PACKAGE.md#s09-r2-receiver-endpoint-adjunct)
+before an accepted recovery or shared destination advertises its cold
+prerequisites. It binds the original account and provider arrangement, rather
+than granting a writer from endpoint enrollment alone. Reopening an existing
+relationship still authenticates the current exact operation/epoch and both
+providers. The adjunct neither replaces FENCE nor authorizes a new enrollment,
+allocation or payment during cold use. Historical S09 endpoints retain their
+original bytes and evidence scope.

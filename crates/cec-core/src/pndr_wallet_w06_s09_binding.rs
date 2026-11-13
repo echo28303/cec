@@ -1,4 +1,4 @@
-//! Three closed S09 recovered-writer fixture purposes. Paths select DATA only;
+//! Closed historical S09 and independent R2 recovered-writer fixture purposes. Paths select DATA only;
 //! current enrollment, custody, history, FENCE and dispatch checks remain owning.
 pub use crate::pndr_s28_grant::WalletW06S09Route as Route;
 use crate::{Error, Result, pndr_p6_binding};
@@ -6,10 +6,27 @@ pub use pndr_p6_binding::{Binding, ROLES, abi};
 use serde_json::Value;
 use std::path::{Component, Path, PathBuf};
 
-pub const ROUTES: [Route; 3] = crate::pndr_s28_grant::WALLET_W06_W10_S09_ROUTES;
+pub const ROUTES: [Route; 5] = crate::pndr_s28_grant::WALLET_W06_W10_S09_ROUTES;
 pub const PRIMARY: Route = ROUTES[0];
 pub const REPLACEMENT: Route = ROUTES[1];
 pub const FINAL: Route = ROUTES[2];
+pub const R2_PRIMARY: Route = ROUTES[3];
+pub const R2_REPLACEMENT: Route = ROUTES[4];
+pub const R2_ROUTES: [Route; 2] = [R2_PRIMARY, R2_REPLACEMENT];
+pub fn is_r2_root(root: &Path) -> bool {
+    R2_ROUTES
+        .into_iter()
+        .any(|route| root == Path::new(route.root))
+}
+pub fn artifact_schema(root: &Path) -> Option<&'static str> {
+    for_root(root).map(|_| {
+        if is_r2_root(root) {
+            "cec-wallet-w06-w10-s09-r2-artifacts-v1"
+        } else {
+            "cec-wallet-w06-w10-s09-artifacts-v1"
+        }
+    })
+}
 pub const PRIMARY_PROFILE: &str = PRIMARY.profile;
 pub const REPLACEMENT_PROFILE: &str = REPLACEMENT.profile;
 pub const FINAL_PROFILE: &str = FINAL.profile;
@@ -22,6 +39,14 @@ pub const FINAL_SCHEMA: &str = FINAL.schema;
 pub const PRIMARY_HISTORY_SCHEMA: &str = PRIMARY.history_schema;
 pub const REPLACEMENT_HISTORY_SCHEMA: &str = REPLACEMENT.history_schema;
 pub const FINAL_HISTORY_SCHEMA: &str = FINAL.history_schema;
+pub const R2_PRIMARY_PROFILE: &str = R2_PRIMARY.profile;
+pub const R2_PRIMARY_AUTHORIZATION_SCHEMA: &str = R2_PRIMARY.authorization;
+pub const R2_PRIMARY_SCHEMA: &str = R2_PRIMARY.schema;
+pub const R2_PRIMARY_HISTORY_SCHEMA: &str = R2_PRIMARY.history_schema;
+pub const R2_REPLACEMENT_PROFILE: &str = R2_REPLACEMENT.profile;
+pub const R2_REPLACEMENT_AUTHORIZATION_SCHEMA: &str = R2_REPLACEMENT.authorization;
+pub const R2_REPLACEMENT_SCHEMA: &str = R2_REPLACEMENT.schema;
+pub const R2_REPLACEMENT_HISTORY_SCHEMA: &str = R2_REPLACEMENT.history_schema;
 
 fn exact(path: &Path) -> bool {
     path.is_absolute()

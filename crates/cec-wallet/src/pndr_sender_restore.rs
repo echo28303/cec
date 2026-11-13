@@ -569,6 +569,8 @@ impl PinnedArchiveWorker {
                     | crate::pndr_owner_restore::RecoveryProfile::WalletW06W10S09Primary
                     | crate::pndr_owner_restore::RecoveryProfile::WalletW06W10S09Replacement
                     | crate::pndr_owner_restore::RecoveryProfile::WalletW06W10S09Final
+                    | crate::pndr_owner_restore::RecoveryProfile::WalletW06W10S09R2Primary
+                    | crate::pndr_owner_restore::RecoveryProfile::WalletW06W10S09R2Replacement
                     | crate::pndr_owner_restore::RecoveryProfile::WalletW06W10S06 => false,
                     crate::pndr_owner_restore::RecoveryProfile::ReserveP10 => {
                         crate::pndr_owner_restore::p10_imported_guarded_resume(recovery)?

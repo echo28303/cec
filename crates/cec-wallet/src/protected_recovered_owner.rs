@@ -77,6 +77,8 @@ fn recovery_profile(directory: &Path) -> Result<crate::pndr_owner_restore::Recov
         RecoveryProfile::WalletW06W10S09Primary
             | RecoveryProfile::WalletW06W10S09Replacement
             | RecoveryProfile::WalletW06W10S09Final
+            | RecoveryProfile::WalletW06W10S09R2Primary
+            | RecoveryProfile::WalletW06W10S09R2Replacement
             | RecoveryProfile::WalletW04W05S09
             | RecoveryProfile::WalletW04W05S10
             | RecoveryProfile::WalletW06W10S05b
@@ -369,6 +371,24 @@ impl PendingRecoveredOwner {
             &inputs.path().join("software-backend"),
             234,
         )?)?;
+        let completed = crate::pndr_owner_restore::shared_restore_finished(&request.destination)?;
+        let service_kit = Zeroizing::new(crate::secret_store::read_private(
+            &inputs.path().join("service-recovery"),
+            16384,
+        )?);
+        let endpoint_evidence = crate::receiver_endpoint::acquire_or_reopen(
+            &self.records,
+            &summary.trust.original,
+            &service_kit,
+            request
+                .coordinator
+                .parent()
+                .ok_or(WalletError::Permissions)?,
+            completed,
+        )?;
+        if let Some(evidence) = &endpoint_evidence {
+            evidence.retain(&self.records)?;
+        }
         let directory = request.destination.clone();
         let clock = request.clock.clone();
         let report = if crate::pndr_owner_restore::shared_restore_finished(&directory).inspect_err(
@@ -391,6 +411,9 @@ impl PendingRecoveredOwner {
                 &backend,
                 &mut |store| check_store(store, &self.selected),
                 &mut |report| {
+                    if let Some(evidence) = &endpoint_evidence {
+                        evidence.retain(&self.records)?;
+                    }
                     retain_runtime_lock(&directory, &self.records)?;
                     let saved = Selection {
                         operation: self.operation,
@@ -913,6 +936,9 @@ impl RecoveredOwner {
         c.open_mode = crate::pndr_owner_runtime::OpenMode::Published;
         c.services.original = pin(r.original_inputs.join("original"), 160)?;
         c.services.receive_enrollment = pin(r.original_inputs.join("enrollment"), 16384)?;
+        if crate::receiver_endpoint::selected(self.records.root()) {
+            c.services.enrollment = c.services.receive_enrollment.clone();
+        }
         c.services.recovery_backend = pin(r.original_inputs.join("software-backend"), 234)?;
         c.services.writer_context = pin(r.writer_context.clone(), 40)?;
         c.services.sender_key_cipher = pin(r.original_inputs.join("change-key-cipher"), 65536)?;
@@ -1004,7 +1030,12 @@ impl RecoveredOwner {
     fn check_services(&self, settings: &ServiceSettings) -> Result<()> {
         let report = &self.report;
         if settings.endpoint_root != recovery_profile(self.directory())?.run_root().join("p")
-            || settings.enrollment.path != settings.endpoint_root.join("enrollment")
+            || settings.enrollment.path
+                != if crate::receiver_endpoint::selected(self.records.root()) {
+                    report.original_inputs.join("enrollment")
+                } else {
+                    settings.endpoint_root.join("enrollment")
+                }
             || settings.original.path != report.original_inputs.join("original")
             || settings.receive_enrollment.path != report.original_inputs.join("enrollment")
             || settings.recovery_backend.path != report.original_inputs.join("software-backend")

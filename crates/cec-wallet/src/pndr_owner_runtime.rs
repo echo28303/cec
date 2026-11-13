@@ -138,6 +138,8 @@ fn local_api_endpoint(
                     | cec_core::pndr_wallet_w06_s09_binding::PRIMARY_AUTHORIZATION_SCHEMA
                     | cec_core::pndr_wallet_w06_s09_binding::REPLACEMENT_AUTHORIZATION_SCHEMA
                     | cec_core::pndr_wallet_w06_s09_binding::FINAL_AUTHORIZATION_SCHEMA
+                    | cec_core::pndr_wallet_w06_s09_binding::R2_PRIMARY_AUTHORIZATION_SCHEMA
+                    | cec_core::pndr_wallet_w06_s09_binding::R2_REPLACEMENT_AUTHORIZATION_SCHEMA
                     | "cec-dpos-s05-p6-local-network-authorization-v1"
                     | "cec-dpos-s05-p7-local-network-authorization-v1"
                     | "cec-dpos-s05-p9-local-network-authorization-v1"
@@ -940,7 +942,9 @@ fn protected_wallet_binding(
         Some(
             cec_core::pndr_wallet_w06_s09_binding::PRIMARY_AUTHORIZATION_SCHEMA
             | cec_core::pndr_wallet_w06_s09_binding::REPLACEMENT_AUTHORIZATION_SCHEMA
-            | cec_core::pndr_wallet_w06_s09_binding::FINAL_AUTHORIZATION_SCHEMA,
+            | cec_core::pndr_wallet_w06_s09_binding::FINAL_AUTHORIZATION_SCHEMA
+            | cec_core::pndr_wallet_w06_s09_binding::R2_PRIMARY_AUTHORIZATION_SCHEMA
+            | cec_core::pndr_wallet_w06_s09_binding::R2_REPLACEMENT_AUTHORIZATION_SCHEMA,
         ) => cec_core::pndr_wallet_w06_s09_binding::verify_manifest(manifest),
         Some("cec-wallet-w04-w05-s01b-local-network-authorization-v1") => {
             cec_core::pndr_wallet_s01b_binding::verify(&manifest["pndr_binding"])
@@ -1402,6 +1406,8 @@ fn check_runtime_writer_context(
                         | cec_core::pndr_wallet_w06_s09_binding::PRIMARY_AUTHORIZATION_SCHEMA
                         | cec_core::pndr_wallet_w06_s09_binding::REPLACEMENT_AUTHORIZATION_SCHEMA
                         | cec_core::pndr_wallet_w06_s09_binding::FINAL_AUTHORIZATION_SCHEMA
+                        | cec_core::pndr_wallet_w06_s09_binding::R2_PRIMARY_AUTHORIZATION_SCHEMA
+                        | cec_core::pndr_wallet_w06_s09_binding::R2_REPLACEMENT_AUTHORIZATION_SCHEMA
                 )
             )
         {
@@ -1885,6 +1891,8 @@ impl OwnerRuntimeHandle {
                             | cec_core::pndr_wallet_w06_s09_binding::PRIMARY_AUTHORIZATION_SCHEMA
                             | cec_core::pndr_wallet_w06_s09_binding::REPLACEMENT_AUTHORIZATION_SCHEMA
                             | cec_core::pndr_wallet_w06_s09_binding::FINAL_AUTHORIZATION_SCHEMA
+                            | cec_core::pndr_wallet_w06_s09_binding::R2_PRIMARY_AUTHORIZATION_SCHEMA
+                            | cec_core::pndr_wallet_w06_s09_binding::R2_REPLACEMENT_AUTHORIZATION_SCHEMA
                     )
                 ) {
                     ApplicationGenesis::load_dpos_s06_local_with_cancel
@@ -2097,7 +2105,16 @@ impl OwnerRuntimeHandle {
                 .is_some_and(|restored| {
                     service.receive_enrollment.path == restored.join("original-inputs/enrollment")
                 });
-        if service.enrollment.path != service.endpoint_root.join("enrollment")
+        let receiver_enrollment = protected
+            .and_then(|selected| selected.restored_inputs())
+            .is_some_and(|inputs| {
+                crate::receiver_endpoint::selected(&config.owner_root)
+                    && inputs == config.owner_root.join("owner")
+                    && service.enrollment.path == inputs.join("enrollment")
+                    && service.receive_enrollment.path == inputs.join("enrollment")
+            });
+        if (!receiver_enrollment
+            && service.enrollment.path != service.endpoint_root.join("enrollment"))
             || (!restored_receive
                 && service.receive_enrollment.path
                     != service.endpoint_root.join("own-receive-enrollment"))
@@ -2142,6 +2159,8 @@ impl OwnerRuntimeHandle {
                             | cec_core::pndr_wallet_w06_s09_binding::PRIMARY_AUTHORIZATION_SCHEMA
                             | cec_core::pndr_wallet_w06_s09_binding::REPLACEMENT_AUTHORIZATION_SCHEMA
                             | cec_core::pndr_wallet_w06_s09_binding::FINAL_AUTHORIZATION_SCHEMA
+                            | cec_core::pndr_wallet_w06_s09_binding::R2_PRIMARY_AUTHORIZATION_SCHEMA
+                            | cec_core::pndr_wallet_w06_s09_binding::R2_REPLACEMENT_AUTHORIZATION_SCHEMA
                     )
                 )
             }) {

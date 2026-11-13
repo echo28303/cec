@@ -738,6 +738,7 @@ struct RecipientProtectionSource {
     until: u64,
     floors: [Option<(u64, Id)>; 4],
     contact_references: [EnrolledContactReferences; 2],
+    receiver_evidence: Option<crate::receiver_endpoint::Evidence>,
 }
 impl RecipientProtectionSource {
     fn enrolled(
@@ -775,6 +776,7 @@ impl RecipientProtectionSource {
             until,
             floors: [None; 4],
             contact_references: [recipient_refs, sender_refs],
+            receiver_evidence: None,
         })
     }
 }
@@ -793,16 +795,23 @@ impl ProtectionSource for RecipientProtectionSource {
         }
         let request = challenges.concat();
         let response = if self.routed {
-            coordinator_route_request(
+            coordinator_route_request_with_receiver_evidence(
                 &self.endpoint,
                 self.route,
                 self.obligation.command,
                 21,
                 &request,
                 self.pair.capacity,
+                self.receiver_evidence.as_ref(),
             )
         } else {
-            coordinator_request_for_capacity(&self.endpoint, 21, &request, self.pair.capacity)
+            coordinator_request_with_receiver_evidence(
+                &self.endpoint,
+                21,
+                &request,
+                self.pair.capacity,
+                self.receiver_evidence.as_ref(),
+            )
         };
         let raw = response.inspect_err(|_error| {
             #[cfg(test)]
@@ -931,6 +940,18 @@ pub(crate) struct SocketProtectionSource {
     obligation: Obligation,
 }
 impl SocketProtectionSource {
+    pub(crate) fn with_receiver_endpoint_evidence(
+        mut self,
+        evidence: Option<crate::receiver_endpoint::Evidence>,
+    ) -> crate::Result<Self> {
+        if let Some(evidence) = &evidence {
+            evidence.verify()?;
+        }
+        for source in &mut self.sources {
+            source.receiver_evidence = evidence.clone();
+        }
+        Ok(self)
+    }
     #[cfg(test)]
     pub(crate) fn test_obligation(&self) -> &Obligation {
         &self.obligation
@@ -1050,11 +1071,12 @@ impl ProtectionSource for SocketProtectionSource {
         }
         // Volatile registration gives the shared writer enough exact route
         // information to repeat current coverage authentication at ESCAPE.
-        let response = coordinator_request_for_capacity(
+        let response = coordinator_request_with_receiver_evidence(
             &self.sources[0].endpoint,
             46,
             &registration,
             first.pair.capacity,
+            self.sources[0].receiver_evidence.as_ref(),
         )
         .inspect_err(|_error| {
             #[cfg(test)]
@@ -1085,6 +1107,19 @@ pub(crate) fn coordinator_route_request(
     body: &[u8],
     capacity: Capacity,
 ) -> Result<Vec<u8>> {
+    coordinator_route_request_with_receiver_evidence(
+        endpoint, route, command, op, body, capacity, None,
+    )
+}
+pub(crate) fn coordinator_route_request_with_receiver_evidence(
+    endpoint: &std::path::Path,
+    route: Id,
+    command: Id,
+    op: u8,
+    body: &[u8],
+    capacity: Capacity,
+    evidence: Option<&crate::receiver_endpoint::Evidence>,
+) -> Result<Vec<u8>> {
     if !matches!(op, 21 | 34 | 35) {
         return Err(Error::Authority);
     }
@@ -1097,7 +1132,7 @@ pub(crate) fn coordinator_route_request(
         request.extend(command);
     }
     request.extend(body);
-    coordinator_request_for_capacity(endpoint, 45, &request, capacity)
+    coordinator_request_with_receiver_evidence(endpoint, 45, &request, capacity, evidence)
 }
 
 struct EvidenceReader<'a> {
@@ -1276,7 +1311,18 @@ pub(crate) fn coordinator_request_for_capacity(
     body: &[u8],
     capacity: Capacity,
 ) -> Result<Vec<u8>> {
-    use cec_core::pndr_publication::device_fence::{DeviceFenceRequest, OPERATION, RECONCILE_OPERATION};
+    coordinator_request_with_receiver_evidence(endpoint, op, body, capacity, None)
+}
+pub(crate) fn coordinator_request_with_receiver_evidence(
+    endpoint: &std::path::Path,
+    op: u8,
+    body: &[u8],
+    capacity: Capacity,
+    evidence: Option<&crate::receiver_endpoint::Evidence>,
+) -> Result<Vec<u8>> {
+    use cec_core::pndr_publication::device_fence::{
+        DeviceFenceRequest, OPERATION, RECONCILE_OPERATION,
+    };
     let device_fence = matches!(op, OPERATION | RECONCILE_OPERATION);
     if device_fence
         && (capacity != Capacity::DposI5LocalV1 || body.len() != DeviceFenceRequest::SIGNED_BYTES)
@@ -1320,27 +1366,35 @@ pub(crate) fn coordinator_request_for_capacity(
     ) {
         return result.map_err(|_| Error::Authority);
     }
-    if capacity == Capacity::DposI5LocalV1 {
-        cec_abci::pndr_transport::UnixTransport::new_for_capacity_with_archive_codec(
+    if let Some(evidence) = evidence {
+        cec_abci::pndr_transport::UnixTransport::new_for_capacity_with_receiver_evidence(
             endpoint,
             capacity,
             cec_abci::pndr_transport::ArchiveCodec::DposI5LocalV1,
+            evidence.bytes.clone(),
+            evidence.expected,
         )
+        .map_err(|_| Error::Authority)?;
     } else {
         cec_abci::pndr_transport::UnixTransport::new_for_capacity_with_archive_codec(
             endpoint,
             capacity,
-            cec_abci::pndr_transport::ArchiveCodec::S28LocalV1,
+            if capacity == Capacity::DposI5LocalV1 {
+                cec_abci::pndr_transport::ArchiveCodec::DposI5LocalV1
+            } else {
+                cec_abci::pndr_transport::ArchiveCodec::S28LocalV1
+            },
         )
-    }
-    .map_err(|_| Error::Authority)?;
-    {
+        .map_err(|_| Error::Authority)?;
         crate::wallet_store::pndr_recovery::verify_s28_endpoint_authority(endpoint)
             .map_err(|_| Error::Authority)?;
     }
     if device_fence {
-        let deadline = std::time::Instant::now().checked_add(timeout).ok_or(Error::Authority)?;
-        let deadline = coordinator_parent_deadline().map_or(deadline, |parent| parent.min(deadline));
+        let deadline = std::time::Instant::now()
+            .checked_add(timeout)
+            .ok_or(Error::Authority)?;
+        let deadline =
+            coordinator_parent_deadline().map_or(deadline, |parent| parent.min(deadline));
         let budget = coordinator_budget_until(deadline)?;
         let stream = cec_abci::pndr_transport::connect_owner_nonblocking(endpoint)
             .map_err(|_| Error::Authority)?;
@@ -1468,7 +1522,10 @@ fn coordinator_timeout(op: u8, capacity: Capacity) -> std::time::Duration {
     // Keep the established finite native-publication budget.
     std::time::Duration::from_secs(if capacity == Capacity::S28LocalV1 && op == 43 {
         7200
-    } else if matches!(op, 18 | 21 | 32 | 34 | 35 | 40 | 44 | OPERATION | RECONCILE_OPERATION) {
+    } else if matches!(
+        op,
+        18 | 21 | 32 | 34 | 35 | 40 | 44 | OPERATION | RECONCILE_OPERATION
+    ) {
         600
     } else {
         120

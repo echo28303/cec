@@ -3649,6 +3649,7 @@ pub(crate) struct PinnedArchiveWorker {
     custody_marker: Option<Id>,
     runtime_files: std::collections::BTreeMap<std::path::PathBuf, std::sync::Arc<File>>,
     component: Option<cec_core::pndr_in_process::ComponentScope>,
+    receiver_evidence: Option<crate::receiver_endpoint::Evidence>,
 }
 #[cfg(feature = "pndr-send-candidate")]
 impl PinnedArchiveWorker {
@@ -3688,6 +3689,7 @@ impl PinnedArchiveWorker {
         Ok(Self {
             executable,
             component: None,
+            receiver_evidence: None,
             protected: false,
             original_check_only: false,
             credential: None,
@@ -3736,6 +3738,17 @@ impl PinnedArchiveWorker {
         worker.protected = true;
         worker.authority_root = Some(authority_root.to_path_buf());
         Ok(worker)
+    }
+    pub(crate) fn select_receiver_endpoint_evidence(
+        mut self,
+        evidence: crate::receiver_endpoint::Evidence,
+    ) -> Result<Self> {
+        if !self.protected || self.original_check_only || self.receiver_evidence.is_some() {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        evidence.verify()?;
+        self.receiver_evidence = Some(evidence);
+        Ok(self)
     }
     pub(crate) fn select_protected_backend(
         mut self,
@@ -3924,6 +3937,22 @@ impl PinnedArchiveWorker {
         Ok(worker)
     }
 
+    fn verify_archive_authority(
+        &self,
+        path: &Path,
+        original: &Original,
+        capacity: cec_core::pndr_publication::Capacity,
+    ) -> Result<()> {
+        if let Some(evidence) = &self.receiver_evidence {
+            if evidence.expected.original != original.0
+                || capacity != cec_core::pndr_publication::Capacity::DposI5LocalV1
+            {
+                return Err(WalletError::RecoveryGuarded);
+            }
+            return evidence.verify();
+        }
+        self.archive_authority(path, original, capacity).map(|_| ())
+    }
     fn archive_authority(
         &self,
         path: &Path,
@@ -4033,7 +4062,33 @@ impl PinnedArchiveWorker {
             }
         }
         let mut selected_paths = Vec::new();
-        if matches!(tag, b"PNDRS17A\x06" | b"PNDRS17A\x07") {
+        let receiver_route = tag == b"PNDRS17A\x07" && self.receiver_evidence.is_some();
+        let tag = if receiver_route {
+            b"PNDRS17A\x09".as_slice()
+        } else {
+            tag
+        };
+        if receiver_route {
+            if !matches!(role, 4 | 5) || !self.protected {
+                return Err(WalletError::RecoveryGuarded);
+            }
+            let evidence = self
+                .receiver_evidence
+                .as_ref()
+                .ok_or(WalletError::RecoveryGuarded)?;
+            evidence.verify()?;
+            let original = crate::secret_store::read_private(paths[0], 160)?;
+            if original.as_slice() != evidence.expected.original {
+                return Err(WalletError::RecoveryGuarded);
+            }
+            selected_paths.extend_from_slice(&supplied_paths[..2]);
+            let evidence_path = root.join(format!("receiver-evidence-{role}"));
+            let expectation_path = root.join(format!("receiver-expectations-{role}"));
+            self.write_private(&evidence_path, &evidence.bytes)?;
+            self.write_private(&expectation_path, &evidence.expectations_bytes())?;
+            selected_paths.extend([evidence_path, expectation_path]);
+            selected_paths.extend_from_slice(&supplied_paths[2..]);
+        } else if matches!(tag, b"PNDRS17A\x06" | b"PNDRS17A\x07") {
             if !matches!(role, 2..=5) || paths.len() < 2 {
                 return Err(WalletError::Artifact);
             }
@@ -4198,7 +4253,7 @@ impl PinnedArchiveWorker {
             .stdin(Stdio::null())
             .stdout(stdout)
             .stderr(stderr);
-        let output_limit = if matches!(tag, b"PNDRS17A\x06" | b"PNDRS17A\x07") {
+        let output_limit = if matches!(tag, b"PNDRS17A\x06" | b"PNDRS17A\x07" | b"PNDRS17A\x09") {
             cec_core::pndr_publication::S28Local::SEALED_ARCHIVE_BYTES
         } else {
             2 * 1024 * 1024
@@ -4390,7 +4445,7 @@ impl PinnedArchiveWorker {
         let limit = match capacity {
             cec_core::pndr_publication::Capacity::S28LocalV1
             | cec_core::pndr_publication::Capacity::DposI5LocalV1 => {
-                self.archive_authority(private_root, original, capacity)?;
+                self.verify_archive_authority(private_root, original, capacity)?;
                 cec_core::pndr_publication::S28Local::CONTROL_PLAINTEXT_BYTES
             }
         };
@@ -4452,7 +4507,7 @@ impl PinnedArchiveWorker {
         capacity: cec_core::pndr_publication::Capacity,
     ) -> Result<Zeroizing<Vec<u8>>> {
         {
-            self.archive_authority(private_root, original, capacity)?;
+            self.verify_archive_authority(private_root, original, capacity)?;
         }
         if cipher.is_empty() || cipher.len() > capacity.max_object() {
             return Err(WalletError::Limit);
@@ -4676,7 +4731,7 @@ impl PinnedArchiveWorker {
         let chunk_bytes = archive_chunk_bytes(capacity);
         let part_limit = stream_limit.div_ceil(chunk_bytes);
         {
-            self.archive_authority(private_root, original, capacity)?;
+            self.verify_archive_authority(private_root, original, capacity)?;
         }
         if selected.is_some_and(|native| {
             !matches!(native.command_kind, 1 | 2 | 3)
@@ -4846,7 +4901,7 @@ impl PinnedArchiveWorker {
         let chunk_bytes = archive_chunk_bytes(capacity);
         let part_limit = stream_limit.div_ceil(chunk_bytes);
         {
-            self.archive_authority(private_root, original, capacity)?;
+            self.verify_archive_authority(private_root, original, capacity)?;
         }
         if capsule.is_empty()
             || capsule.len() > 5623

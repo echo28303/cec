@@ -376,6 +376,23 @@ impl PendingSharedOwner {
         drop(backend_bytes);
         let certificate: Id = Sha256::digest(decision.certificate).into();
         let clock = request.clock.clone();
+        let service_kit = Zeroizing::new(crate::secret_store::read_private(
+            &self.inputs.path().join("service-recovery"),
+            16384,
+        )?);
+        let endpoint_evidence = crate::receiver_endpoint::acquire_or_reopen(
+            &records,
+            &self.trust.original,
+            &service_kit,
+            request
+                .coordinator
+                .parent()
+                .ok_or(WalletError::Permissions)?,
+            crate::pndr_owner_restore::shared_restore_finished(&self.directory)?,
+        )?;
+        if let Some(evidence) = &endpoint_evidence {
+            evidence.retain(&records)?;
+        }
         let path = self.directory.join(READY);
         let completed = if crate::pndr_owner_restore::shared_restore_finished(&self.directory)? {
             read_record(&records, &path, MAX_READY)?
@@ -404,6 +421,9 @@ impl PendingSharedOwner {
                 decision,
                 &mut |store| check_store(store, &self.leaf, &self.trust),
                 &mut |report| {
+                    if let Some(evidence) = &endpoint_evidence {
+                        evidence.retain(&records)?;
+                    }
                     retain_runtime_lock(&self.directory, &records)?;
                     let bytes = serde_json::to_vec(&SharedSelection {
                         operation: self.operation,
@@ -711,7 +731,12 @@ impl SharedOwner {
                 .ok_or(WalletError::RecoveryGuarded)?
         };
         if settings.endpoint_root != run_root.join("p")
-            || settings.enrollment.path != settings.endpoint_root.join("enrollment")
+            || settings.enrollment.path
+                != if crate::receiver_endpoint::selected(self.records.root()) {
+                    report.original_inputs.join("enrollment")
+                } else {
+                    settings.endpoint_root.join("enrollment")
+                }
             || settings.original.path != report.original_inputs.join("original")
             || settings.receive_enrollment.path != report.original_inputs.join("enrollment")
             || settings.recovery_backend.path != report.original_inputs.join("software-backend")

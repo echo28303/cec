@@ -1040,3 +1040,52 @@ design must preserve all grant/config/signature checks and qualify compatible
 workers under separately selected scope. The single allowance is closed with
 PARTIAL/BLOCKED evidence; the launcher refuses its closure record. No cold retry,
 worker repin, new allowance or S10 follows this result.
+
+
+### W06–W10 S09-R2 receiver evidence and fresh qualification
+
+`scripts/wallet-w06-w10-s09-r2.py` selects only fresh `.local/w9r2a`, then
+conditionally an independent diagnosed `.local/w9r2b`. It does not reopen R1,
+repin w9c3, resolve historical UNKNOWNs, or authorize S10. A second fixture needs
+a tested correction, stopped predecessor processes and affirmative owning
+no-monetary-dispatch evidence; technical effects in the first remain retained.
+One shared `.local/s09-r2-verification` clock starts immediately before the first
+integrated setup: 7200 action seconds and 600 reserved cleanup. Later builds,
+diagnosis and replacements consume that clock. Entry requires the recorded 2400
+seconds; the final missing-evidence/positive C-only tail requires 900. These
+prospective guards cannot be lowered after launch and do not extend service,
+quote, height, trust or native deadlines.
+
+Finish full static acquisition/attenuation, exact protected selection and actual
+archive/discovery worker interfaces before launching. The no-wallet nested
+bwrap/ldd/tmpfs probe and source-denied real transport/archive/discovery component
+must pass on the selected immutable roles. A constructor or path-only ldd probe
+cannot establish the worker boundary: use the real pinning and cryptographic
+operation. Retain failed component results and diagnose the first failing seam.
+Freeze each successful compiler executable immediately with its consumed-source
+map before another Cargo invocation can replace shared outputs. Preserve source-
+including private/mailbox locks and actual reused helper compilation origins.
+A stale shared dependency variant may need a targeted current-source rebuild;
+unchanged source timestamps can be refreshed without deleting caches or claiming
+that the prior incompatible output was qualified.
+
+The receiver owns a protected adjunct containing bounded signed static evidence,
+not raw provider configs or journal WRITER. Acquisition checks the complete
+original config commitments; cold checks protected independent expectations and
+retained signatures. Real current provider agreement, full fresh audits, input
+eligibility, capacity/accounting, FENCE exclusion, socket/UID/inode checks and WAL
+durability remain. Native protected original inputs use the actual `owner` leaf;
+workers must not invent an `original-inputs` alias or widen general path scopes.
+With nested capabilities dropped, bind the exact public `/dev/null` and
+`/dev/urandom` devices explicitly; inherited device mounts can refuse stdio
+opens before ldd or a worker can start. Keep the staging lifecycle guard until
+every promoted owner has closed, and drop
+all parent Vault/runtime leases before C-only children.
+
+The fresh zero-payment witness is C2→B3→C4, one exact lost handoff reply,
+current readiness/input 1000, native amount 5/quoted fee 1 quote, real required-
+provider refusal/restoration, then missing-adjunct refusal and healthy C-only
+cold reopen on the same return. R2 starts no technical Resume; old unchanged
+Pause/Lock/Busy/census evidence retains its original scope. See support
+`reports/CEC-W06-W10/S09/FOLLOWUP-02.md` for actual results, timings and limits;
+this runbook entry is not an independent execution grant or acceptance claim.
