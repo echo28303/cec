@@ -347,6 +347,9 @@ This task needs no builds, native campaign, push or deployment.
 Rebuilding can produce different bytes. Retained manifests and reports stay in
 place, but retired binaries may no longer support exact historical replay.
 
+For lean future builds, follow the [artifact guide](../crates/cec-lab/ARTIFACTS.md#publish-and-select).
+Cleanup must not strip or rewrite retained executables through any alias.
+
 This cleanup permits only the bounded binary, disposable-fixture, redundant
 public-alias, explicitly listed Cargo-output/cache and subagent executable
 scopes, and exact LLWR retirement selections above. It does not authorize

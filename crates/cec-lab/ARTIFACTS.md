@@ -16,10 +16,33 @@ Object names alone are never integrity evidence.
 
 ## Publish and select
 
-Use coordinated stable compiler outputs, with no concurrent Cargo writer. Keep
-the existing release profile. Import copies bytes into independent storage before
-sharing; it never links mutable compiler outputs. Rebuilding an output cannot
-change a previously published object. Publication uses a private temporary file,
+Use coordinated stable compiler outputs, with no concurrent Cargo writer. The
+current workspace release profile uses `debug = 0` and `strip = "debuginfo"` for
+new outputs. Keep the existing task-specific `--release` command and shared Cargo
+cache; no additional profile or build tree is needed. These defaults apply to
+checkouts containing the updated `Cargo.toml`, including new worktrees. Existing
+unmodified worktrees keep their own configuration.
+
+For a single diagnostic build, use the following command shape with the same
+reviewed package, target, feature and target-directory options in place of
+`TASK_OPTIONS`:
+
+```sh
+CARGO_PROFILE_RELEASE_DEBUG=1 CARGO_PROFILE_RELEASE_STRIP=none \
+  CARGO_BUILD_JOBS=16 cargo build -j 16 --release TASK_OPTIONS
+```
+
+To make an explicitly selected new lean build from an existing unmodified
+worktree, use the same command with `CARGO_PROFILE_RELEASE_DEBUG=0` and
+`CARGO_PROFILE_RELEASE_STRIP=debuginfo`. These are per-command overrides; do not
+change global environment/configuration or rewrite the retained worktree's
+profile just to build a new artifact. Keep actual Cargo JSON profile records,
+command options and explicit overrides with the selected output's provenance.
+Current defaults cannot establish an old or externally supplied binary's settings.
+
+Import copies bytes into independent storage before sharing; it never links
+mutable compiler outputs. Rebuilding an output cannot change a previously
+published object. Publication uses a private temporary file,
 hash/readback checks, fsync, and no-overwrite atomic link. Existing objects must
 verify before reuse. Publication and materialization share `writer.lock`.
 
@@ -231,9 +254,11 @@ an incomplete process census reports an unknown active total. Pressure never
 triggers automatic deletion. Keep useful warm caches and do not use routine
 `cargo clean` as deduplication.
 
-The inspected development node has about 490 MB of DWARF sections in a 515 MB
-executable. A separately designated future development build with less debug
-information, or separately retained debug symbols, could substantially reduce
-new unique-version storage. No retained executable was stripped and the current
-qualified release profile remains unchanged. Different build configurations
-require new bindings and separate benchmark results.
+The lean release default reduces debug-data growth in future unique versions;
+it does not reclaim existing frozen objects. Compiler stripping applies while
+producing a new output, before publication and hashing. Never strip or replace a
+retained object through any alias. Diagnostic overrides and lean builds both
+produce their own artifact identities and provenance. Historical native bindings
+and qualification remain scoped to their original exact bytes; new builds do not
+renew them. Artifact retirement still needs a separate reference/use review and
+owner-approved scope; this profile change adds no automatic collection.

@@ -16,4 +16,7 @@ thiserror = "=2.0.17"
 hex = "=0.4.3"
 
 [profile.release]
-debug = 1
+# Keep routinely frozen release artifacts small. Opt into diagnostic symbols per
+# command; see crates/cec-lab/ARTIFACTS.md before publishing a new build.
+debug = 0
+strip = "debuginfo"

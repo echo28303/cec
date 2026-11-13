@@ -51,6 +51,28 @@ at a time, reuse unaffected evidence and distinguish component timings from
 whole-journey claims. The [verification and runtime rules](../AGENTS.md#4-use-the-smallest-meaningful-verification)
 and the standing **16 Cargo build jobs per build** remain in force.
 
+## Lean release artifacts
+
+Current main's ordinary task-specific `--release` commands use `debug = 0` and
+`strip = "debuginfo"`. Reuse the existing compatible Cargo target/cache and keep
+`CARGO_BUILD_JOBS=16` with Cargo's `-j 16`; no extra profile or build tree is needed.
+Only checkouts containing the updated `Cargo.toml` inherit this default.
+
+For one diagnostic build, set `CARGO_PROFILE_RELEASE_DEBUG=1` and
+`CARGO_PROFILE_RELEASE_STRIP=none` on the same Cargo command. An explicitly chosen
+new lean build in an existing unmodified worktree can instead prepend
+`CARGO_PROFILE_RELEASE_DEBUG=0 CARGO_PROFILE_RELEASE_STRIP=debuginfo`. Keep these
+overrides per command, preserving global configuration and retained checkout
+profiles. Record the actual Cargo JSON profile, command options and overrides;
+do not infer an old or external executable's settings from current defaults.
+
+New outputs require new artifact identities and matching source/profile bindings.
+Existing frozen executables, native qualification and private state stay bound to
+their original bytes. Do not strip retained binaries in place or relabel them as
+new builds. The [artifact guide](../crates/cec-lab/ARTIFACTS.md) covers publication
+and diagnostic commands. This reduces future growth; existing artifact retirement
+still requires its own reference/use review and authorized cleanup scope.
+
 ## PageStore publication file count
 
 Successful `cec-ledger` PageStore writes retain one immutable canonical hash-named
