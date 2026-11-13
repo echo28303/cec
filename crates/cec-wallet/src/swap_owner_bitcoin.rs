@@ -497,7 +497,7 @@ impl PndrOwnerBackend {
                 let native = native.as_ref().ok_or(WalletError::History)?;
                 let external = adapter.observe_abort().map_err(external_boundary_error)?;
                 native
-                    .check_observation(approved.intent().terms)
+                    .check_abort_observation(approved.intent().terms)
                     .map_err(external_boundary_error)?;
                 let consumed = native
                     .current_consumption()

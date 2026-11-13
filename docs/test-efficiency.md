@@ -1473,3 +1473,60 @@ signed H5477/H5478 replay remain excluded. Exact original Bitcoin principal/fees
 change/reserve accounting and the final evidence joins are still required.
 All owned services stopped; useful scoped fixes and the matching report are the
 closeout. No automatic retry, new allowance, main merge, S09 or activation follows.
+
+### S08-DIAG6: native freshness attribution, offline only
+
+DIAG6 is **S08_FRESHNESS_DIAGNOSIS_ONLY**, not component readiness or financial
+acceptance. It creates no next ordinal, clock, lease, refresh, proof, original
+Abort dispatch or retained-service permission. NS8/R1 remain closed; both refresh
+consumptions and the original UNKNOWN receipt remain permanent.
+
+`NativeFunding` now emits one closed `SWAP_NATIVE_FRESHNESS` row per evaluated
+freshness check. `InitialVerification`, `AbortPostExternal` and
+`CurrentConsumption` distinguish the three Bitcoin owner sites; `Observation`
+and `Funding` retain other existing callers. The row derives native age,
+observation age, future offset and elapsed ceiling from the **same wall/monotonic
+sample used for the verdict**. It contains no request/trade identifiers, keys,
+openings or arbitrary error strings. `first_refusal` reports the first failure
+in the original evaluation order: wall/elapsed/expiry overflow, then observation
+lifetime, future native time, native clock lag. Overflow remains `Deadline`;
+the three freshness predicates remain public `SWAP_STALE_OBSERVATION`. `None`
+means that sample passed, not that the surrounding operation succeeded.
+
+No freshness policy, native/BTC ordering, proof/approval/selection check, full
+audit, parent deadline or retry behavior changed. The separate consumption check
+remains: time can cross the strict lifetime boundary after the post-external
+check. There was no demonstrated redundant immutable traversal safe to remove
+from these distinct trust boundaries. Consolidating the policy into one sampled
+calculation removes diagnostic ambiguity without adding a second verifier.
+
+Retained successful archive outputs bind Bob's actual stopped selection to
+H5798/generation140, consensus time1794591846.864743284, rather than H5848 or the
+old H5477 accounting cut. Both output hashes and bindings were checked; prior
+full signed audits were reused. The primary status file's completion mtime is
+1794592258.450047793. With no subsequent wall rollback this implies initial
+policy native lag at least414s (integer seconds plus2 uncertainty), exceeding
+300 by at least114s. **This is a conditional chronology bound, not a captured
+production clock sample or proof of the historical failing call-site.** Exact
+issuance, elapsed, wall and first refusal remain UNESTABLISHED. Bilateral original
+terms signatures independently verify age300/lag300/uncertainty2; modified timing
+refuses signature verification.
+
+Focused deterministic tests cover each predicate below/equal/above, initial
+signed-data aging versus subsequent observation aging, monotonic ceiling,
+rollback, all checked overflows and first-refusal precedence. They do not mint
+`NativeFunding` or establish authenticated owner composition. The existing short
+S03 signed corpus lacks the matching approval/protected owner selection; C2's
+structural native context cannot substitute. Original owner/replay/archive
+campaigns were not rerun to fill that gap.
+
+The missing component is an actual protected `OpenedJointHead`/read lease and
+`VerifiedIncremental` with matching genuine funded terms/C/N and recorded BTC
+inputs, exercising history installation, issuance and both final caller checks.
+Only a demonstrated sequence obtaining new authenticated evidence under the same
+parent, with both chains revalidated, can justify an ordering/resampling change.
+Changed context/view/selection/winner, stale/unavailable sources, external tip
+changes and deadline/no-progress refusal still need that composition. Do not
+renew an old timestamp, add an unbounded catch-up loop or call arithmetic tests
+owner integration. The matching S08 SUMMARY records exact checks, margins and
+unchanged six historical durations. Successful live-tail fit remains unmeasured.

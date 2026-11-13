@@ -2,11 +2,11 @@
 //! Private attempts and possible disclosure share the existing encrypted journal.
 use crate::{local_rpc::LocalRpc, *};
 use cec_swap_core::{
-    nam_intent::{ApprovedNativeIntent, native_intent},
+    nam_intent::{native_intent, ApprovedNativeIntent},
     nam_terms::{self as nam, ExpectedTerms, NativeContext, SignedTerms},
     store::{EncryptedJournal, JournalCheckpoint, PortableJournal},
 };
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use std::{
     path::Path,
     time::{Instant, SystemTime, UNIX_EPOCH},
@@ -59,8 +59,8 @@ fn at(h: Hash) -> Value {
 /// range, or an exact JSON u64. Floating point is never an accepted fee source.
 pub mod wei {
     use serde::{
-        Deserializer, Serializer,
         de::{self, Visitor},
+        Deserializer, Serializer,
     };
     pub fn serialize<S: Serializer>(value: &u128, serializer: S) -> Result<S::Ok, S::Error> {
         serializer.serialize_str(&value.to_string())
@@ -2081,7 +2081,7 @@ impl<'a> NativeFunding<'a> {
             observed: now()?,
             issued: Instant::now(),
         };
-        result.check_observation(intent.terms)?;
+        result.check_observation_at(intent.terms, ObservationStage::InitialVerification)?;
         Ok(result)
     }
     pub fn terms_digest(&self) -> Hash {
@@ -2099,7 +2099,7 @@ impl<'a> NativeFunding<'a> {
     pub fn native_time(&self) -> u64 {
         self.native_time
     }
-    fn observation(&self) -> Result<(u64, Option<Hash>)> {
+    fn observation(&self, stage: ObservationStage) -> Result<(u64, Option<Hash>)> {
         let mut view = self.view.borrow_mut();
         if view.height() != self.height {
             return Err(cec_swap_core::Error::Observation);
@@ -2108,40 +2108,143 @@ impl<'a> NativeFunding<'a> {
             .spend(&self.consumption.bytes())
             .map_err(|_| cec_swap_core::Error::Observation)?;
         drop(view);
-        let elapsed = self.issued.elapsed();
-        let elapsed = elapsed
-            .as_secs()
-            .saturating_add(u64::from(elapsed.subsec_nanos() != 0));
+        let elapsed = elapsed_seconds(self.issued.elapsed());
         let latest = observation_latest(
             self.native_time,
             self.observed,
             elapsed,
             self.approval.timing(),
             now()?,
+            stage,
         )?;
         Ok((latest, consumed))
     }
     /// Fresh authenticated observation is distinct from permission to introduce
     /// new funding risk. Quote expiry cannot suppress protective observation.
     pub fn check_observation(&self, terms: Hash) -> Result<()> {
+        self.check_observation_at(terms, ObservationStage::Observation)
+    }
+    /// The owner's final join after Bitcoin reconciliation/preimage work.
+    /// Attribution only: this uses the same policy and clock sample as every
+    /// native observation, and does not renew the borrowed observation.
+    pub fn check_abort_observation(&self, terms: Hash) -> Result<()> {
+        self.check_observation_at(terms, ObservationStage::AbortPostExternal)
+    }
+    fn check_observation_at(&self, terms: Hash, stage: ObservationStage) -> Result<()> {
         if terms != self.terms_digest() {
             return Err(cec_swap_core::Error::Terms);
         }
-        self.observation().map(|_| ())
+        self.observation(stage).map(|_| ())
     }
     pub fn current_consumption(&self) -> Result<Option<Hash>> {
-        Ok(self.observation()?.1)
+        Ok(self.observation(ObservationStage::CurrentConsumption)?.1)
     }
     pub fn check_funding_time(&self, terms: Hash) -> Result<()> {
         if terms != self.terms_digest() {
             return Err(cec_swap_core::Error::Terms);
         }
-        let (latest, consumed) = self.observation()?;
+        let (latest, consumed) = self.observation(ObservationStage::Funding)?;
         if consumed.is_some() {
             return Err(cec_swap_core::Error::Observation);
         }
         self.approval
             .check_new_funding(self.approval.intent(), latest)
+    }
+}
+
+// Closed internal diagnostics. Never include terms, request/trade identities,
+// selected commitments, private evidence or arbitrary error text in these rows.
+#[derive(Clone, Copy, Debug)]
+enum ObservationStage {
+    InitialVerification,
+    Observation,
+    AbortPostExternal,
+    CurrentConsumption,
+    Funding,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FreshnessRefusal {
+    WallOverflow,
+    ElapsedOverflow,
+    ExpiryOverflow,
+    ObservationLifetime,
+    FutureNativeTime,
+    NativeClockLag,
+}
+impl FreshnessRefusal {
+    fn error(self) -> cec_swap_core::Error {
+        match self {
+            Self::WallOverflow | Self::ElapsedOverflow | Self::ExpiryOverflow => {
+                cec_swap_core::Error::Deadline
+            }
+            _ => cec_swap_core::Error::Stale,
+        }
+    }
+}
+
+fn elapsed_seconds(elapsed: std::time::Duration) -> u64 {
+    elapsed
+        .as_secs()
+        .saturating_add(u64::from(elapsed.subsec_nanos() != 0))
+}
+
+struct FreshnessSample<'a> {
+    native_time: u64,
+    observed: u64,
+    elapsed: u64,
+    timing: &'a nam::Timing,
+    wall: u64,
+}
+impl FreshnessSample<'_> {
+    // Single policy implementation, preserving the original short-circuit order.
+    // A refusal reports the FIRST failed predicate, not all potential failures.
+    fn latest(&self) -> std::result::Result<u64, FreshnessRefusal> {
+        let wall_upper = self
+            .wall
+            .checked_add(self.timing.clock_uncertainty)
+            .ok_or(FreshnessRefusal::WallOverflow)?;
+        let latest = wall_upper.max(
+            self.observed
+                .checked_add(self.elapsed)
+                .ok_or(FreshnessRefusal::ElapsedOverflow)?,
+        );
+        let expiry = self
+            .observed
+            .checked_add(self.timing.max_observation_age)
+            .ok_or(FreshnessRefusal::ExpiryOverflow)?;
+        if latest >= expiry {
+            return Err(FreshnessRefusal::ObservationLifetime);
+        }
+        if self.native_time > wall_upper {
+            return Err(FreshnessRefusal::FutureNativeTime);
+        }
+        if latest.saturating_sub(self.native_time) > self.timing.native_clock_lag {
+            return Err(FreshnessRefusal::NativeClockLag);
+        }
+        Ok(latest)
+    }
+
+    fn record(
+        &self,
+        stage: ObservationStage,
+        verdict: &std::result::Result<u64, FreshnessRefusal>,
+    ) {
+        // Derived only from this evaluated sample: no second wall/monotonic read.
+        // Option values preserve overflow as unavailable rather than saturation.
+        let wall_upper = self.wall.checked_add(self.timing.clock_uncertainty);
+        let latest = wall_upper
+            .zip(self.observed.checked_add(self.elapsed))
+            .map(|(wall, monotonic)| wall.max(monotonic));
+        eprintln!(
+            "SWAP_NATIVE_FRESHNESS stage={stage:?} first_refusal={:?} native_age_s={:?} observation_age_s={:?} future_s={:?} elapsed_ceil_s={} max_age_s={} native_lag_s={} uncertainty_s={}",
+            verdict.as_ref().err(),
+            latest.map(|v| v.saturating_sub(self.native_time)),
+            latest.map(|v| v.saturating_sub(self.observed)),
+            wall_upper.map(|v| self.native_time.saturating_sub(v)),
+            self.elapsed, self.timing.max_observation_age,
+            self.timing.native_clock_lag, self.timing.clock_uncertainty,
+        );
     }
 }
 
@@ -2151,28 +2254,18 @@ fn observation_latest(
     elapsed: u64,
     timing: &nam::Timing,
     wall: u64,
+    stage: ObservationStage,
 ) -> Result<u64> {
-    let latest = wall
-        .checked_add(timing.clock_uncertainty)
-        .ok_or(cec_swap_core::Error::Deadline)?
-        .max(
-            observed
-                .checked_add(elapsed)
-                .ok_or(cec_swap_core::Error::Deadline)?,
-        );
-    if latest
-        >= observed
-            .checked_add(timing.max_observation_age)
-            .ok_or(cec_swap_core::Error::Deadline)?
-        || native_time
-            > wall
-                .checked_add(timing.clock_uncertainty)
-                .ok_or(cec_swap_core::Error::Deadline)?
-        || latest.saturating_sub(native_time) > timing.native_clock_lag
-    {
-        return Err(cec_swap_core::Error::Stale);
-    }
-    Ok(latest)
+    let sample = FreshnessSample {
+        native_time,
+        observed,
+        elapsed,
+        timing,
+        wall,
+    };
+    let verdict = sample.latest();
+    sample.record(stage, &verdict);
+    verdict.map_err(FreshnessRefusal::error)
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -2999,11 +3092,210 @@ mod tests {
         let (_, terms) = selected_terms();
         // Original quote expired at100. Authenticated-observation freshness at
         //110 can still diagnose protective state; it cannot authorize funding.
-        let latest = observation_latest(110, 110, 0, &terms.timing, 110).unwrap();
+        let latest = observation_latest(
+            110,
+            110,
+            0,
+            &terms.timing,
+            110,
+            ObservationStage::Observation,
+        )
+        .unwrap();
         assert_eq!(latest, 111);
         assert!(terms.check_negotiation_time(latest).is_err());
-        assert!(observation_latest(110, 110, 60, &terms.timing, 110).is_err());
+        assert!(observation_latest(
+            110,
+            110,
+            60,
+            &terms.timing,
+            110,
+            ObservationStage::Observation
+        )
+        .is_err());
     }
+    // These deterministic policy tests deliberately do not fabricate NativeFunding
+    // or claim protected-owner integration. NativeFunding still requires genuine
+    // authenticated history, funding proof, approval and current selected lease.
+    #[test]
+    fn freshness_predicates_preserve_below_equal_above_boundaries() {
+        let (_, terms) = selected_terms();
+        let mut timing = terms.timing;
+        timing.max_observation_age = 300;
+        timing.native_clock_lag = 300;
+        timing.clock_uncertainty = 2;
+        let check = |native_time, observed, elapsed, wall| {
+            FreshnessSample {
+                native_time,
+                observed,
+                elapsed,
+                timing: &timing,
+                wall,
+            }
+            .latest()
+        };
+        // Lifetime equality refuses, whereas native lag and future-time equality pass.
+        assert_eq!(check(1_000, 1_000, 299, 1_000), Ok(1_299));
+        assert_eq!(
+            check(1_000, 1_000, 300, 1_000),
+            Err(FreshnessRefusal::ObservationLifetime)
+        );
+        assert_eq!(
+            check(1_000, 1_000, 301, 1_000),
+            Err(FreshnessRefusal::ObservationLifetime)
+        );
+        assert_eq!(check(703, 1_000, 0, 1_000), Ok(1_002));
+        assert_eq!(check(702, 1_000, 0, 1_000), Ok(1_002));
+        assert_eq!(
+            check(701, 1_000, 0, 1_000),
+            Err(FreshnessRefusal::NativeClockLag)
+        );
+        assert_eq!(check(1_001, 1_000, 0, 1_000), Ok(1_002));
+        assert_eq!(check(1_002, 1_000, 0, 1_000), Ok(1_002));
+        assert_eq!(
+            check(1_003, 1_000, 0, 1_000),
+            Err(FreshnessRefusal::FutureNativeTime)
+        );
+    }
+
+    #[test]
+    fn freshness_initial_aging_and_post_external_aging_are_distinct_samples() {
+        let (_, terms) = selected_terms();
+        let mut timing = terms.timing;
+        timing.max_observation_age = 300;
+        timing.native_clock_lag = 300;
+        timing.clock_uncertainty = 2;
+        // Virtual installation takes 299s: a newly issued observation is only
+        // 2s old by policy, but its unchanged signed header is already 301s old.
+        let installed = FreshnessSample {
+            native_time: 1_000,
+            observed: 1_299,
+            elapsed: 0,
+            timing: &timing,
+            wall: 1_299,
+        };
+        assert_eq!(installed.latest(), Err(FreshnessRefusal::NativeClockLag));
+        let initial = FreshnessSample {
+            native_time: 1_000,
+            observed: 1_000,
+            elapsed: 0,
+            timing: &timing,
+            wall: 1_000,
+        };
+        assert_eq!(initial.latest(), Ok(1_002));
+        let external = FreshnessSample {
+            elapsed: 298,
+            wall: 1_298,
+            ..initial
+        };
+        assert_eq!(
+            external.latest(),
+            Err(FreshnessRefusal::ObservationLifetime)
+        );
+        // Reissuing on the same old view must not turn stale source DATA fresh.
+        let reissued = FreshnessSample {
+            observed: 1_299,
+            elapsed: 0,
+            wall: 1_299,
+            ..external
+        };
+        assert_eq!(reissued.latest(), Err(FreshnessRefusal::NativeClockLag));
+        // Separate consumption sample can cross equality after the prior join.
+        let before = FreshnessSample {
+            elapsed: 297,
+            wall: 1_297,
+            ..reissued
+        };
+        let before = FreshnessSample {
+            observed: 1_000,
+            ..before
+        };
+        assert_eq!(before.latest(), Ok(1_299));
+        let after = FreshnessSample {
+            elapsed: 298,
+            wall: 1_298,
+            ..before
+        };
+        assert_eq!(after.latest(), Err(FreshnessRefusal::ObservationLifetime));
+    }
+
+    #[test]
+    fn freshness_ceil_rollback_overflow_and_first_refusal_are_preserved() {
+        use std::time::Duration;
+        assert_eq!(elapsed_seconds(Duration::ZERO), 0);
+        assert_eq!(elapsed_seconds(Duration::from_nanos(1)), 1);
+        assert_eq!(elapsed_seconds(Duration::from_secs(299)), 299);
+        assert_eq!(elapsed_seconds(Duration::new(299, 1)), 300);
+        assert_eq!(elapsed_seconds(Duration::MAX), u64::MAX);
+        let (_, terms) = selected_terms();
+        let mut timing = terms.timing;
+        timing.max_observation_age = 300;
+        timing.native_clock_lag = 300;
+        timing.clock_uncertainty = 2;
+        let sample = FreshnessSample {
+            native_time: 1_000,
+            observed: 1_000,
+            elapsed: 299,
+            timing: &timing,
+            wall: 999,
+        };
+        assert_eq!(sample.latest(), Ok(1_299));
+        let rollback = FreshnessSample {
+            wall: 997,
+            ..sample
+        };
+        assert_eq!(rollback.latest(), Err(FreshnessRefusal::FutureNativeTime));
+        let expired = FreshnessSample {
+            elapsed: 300,
+            ..rollback
+        };
+        assert_eq!(expired.latest(), Err(FreshnessRefusal::ObservationLifetime));
+        let wall_overflow = FreshnessSample {
+            wall: u64::MAX,
+            ..expired
+        };
+        assert_eq!(wall_overflow.latest(), Err(FreshnessRefusal::WallOverflow));
+        let elapsed_overflow = FreshnessSample {
+            elapsed: u64::MAX,
+            ..expired
+        };
+        assert_eq!(
+            elapsed_overflow.latest(),
+            Err(FreshnessRefusal::ElapsedOverflow)
+        );
+        let expiry_overflow = FreshnessSample {
+            observed: u64::MAX - 299,
+            elapsed: 0,
+            ..expired
+        };
+        assert_eq!(
+            expiry_overflow.latest(),
+            Err(FreshnessRefusal::ExpiryOverflow)
+        );
+        for reason in [
+            FreshnessRefusal::WallOverflow,
+            FreshnessRefusal::ElapsedOverflow,
+            FreshnessRefusal::ExpiryOverflow,
+        ] {
+            assert!(matches!(reason.error(), cec_swap_core::Error::Deadline));
+        }
+        for reason in [
+            FreshnessRefusal::ObservationLifetime,
+            FreshnessRefusal::FutureNativeTime,
+            FreshnessRefusal::NativeClockLag,
+        ] {
+            assert!(matches!(reason.error(), cec_swap_core::Error::Stale));
+        }
+        // Formatting a diagnostic consumes no new time and cannot change verdict.
+        expiry_overflow.record(
+            ObservationStage::CurrentConsumption,
+            &expiry_overflow.latest(),
+        );
+        assert_eq!(
+            expiry_overflow.latest(),
+            Err(FreshnessRefusal::ExpiryOverflow)
+        );
+    }
+
     #[test]
     fn aggregate_budget_counts_nonce_max_failed_gas_and_removed_receipt() {
         let mut attempts = vec![attempt(0, 5), attempt(0, 8), attempt(1, 3)];
