@@ -1,6 +1,7 @@
 //! Current NAM closed local ETH/direct-token boundary. No Agreement conversion.
 //! Private attempts and possible disclosure share the existing encrypted journal.
 use crate::{local_rpc::LocalRpc, *};
+use cec_abci::observer::{ConsensusTime, NetworkDescriptor, PublicPaymentRow};
 use cec_swap_core::{
     nam_intent::{ApprovedNativeIntent, native_intent},
     nam_terms::{self as nam, ExpectedTerms, NativeContext, SignedTerms},
@@ -2074,7 +2075,7 @@ macro_rules! funding_view_method {
     };
 }
 impl FundingProofView<'_> {
-    fn network_descriptor(&self) -> &cec_ledger::descriptor::NetworkDescriptor {
+    fn network_descriptor(&self) -> &NetworkDescriptor {
         match self {
             Self::Selected(v) => v.network_descriptor(),
             Self::Observed(v) => v.network_descriptor(),
@@ -2092,13 +2093,13 @@ impl FundingProofView<'_> {
             Self::Observed(v) => v.height(),
         }
     }
-    fn consensus_time(&self) -> Option<cec_core::block_context::ConsensusTime> {
+    fn consensus_time(&self) -> Option<ConsensusTime> {
         match self {
             Self::Selected(v) => v.consensus_time(),
             Self::Observed(v) => v.consensus_time(),
         }
     }
-    funding_view_method!(payment, std::result::Result<cec_ledger::paged_state::PublicPaymentRow, cec_abci::observer::ReplayError>, index: u64);
+    funding_view_method!(payment, std::result::Result<PublicPaymentRow, cec_abci::observer::ReplayError>, index: u64);
     funding_view_method!(commitment, std::result::Result<Hash, cec_abci::observer::ReplayError>, position: u64);
     funding_view_method!(applied, std::result::Result<Option<(u64,u32)>, cec_abci::observer::ReplayError>, id: &Hash);
 }

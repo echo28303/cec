@@ -4,11 +4,11 @@ use crate::{
     genesis::{ApplicationGenesis, decode_hex},
     native::{DEFAULT_NATIVE_WAIT, NativeError, NativeProcess, VerifierPinWork},
 };
-use cec_core::{
-    Id,
-    block_context::{BlockContext, ConsensusTime},
-};
+use cec_core::{Id, block_context::BlockContext};
+// Constituent DATA types returned by the authenticated native views.
+pub use cec_core::block_context::ConsensusTime;
 use cec_ledger::{Ledger, NativeBlockInput, NativePower, staking::ObservedEvidence};
+pub use cec_ledger::{descriptor::NetworkDescriptor, paged_state::PublicPaymentRow};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},

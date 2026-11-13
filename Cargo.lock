@@ -794,8 +794,6 @@ name = "cec-swap-base"
 version = "0.1.0"
 dependencies = [
  "cec-abci",
- "cec-core",
- "cec-ledger",
  "cec-nam",
  "cec-swap-core",
  "ed25519-dalek",

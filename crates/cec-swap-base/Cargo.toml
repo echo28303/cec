@@ -15,14 +15,12 @@ cec-swap-core = { path = "../cec-swap-core", optional = true }
 
 cec-abci = { path = "../cec-abci", optional = true }
 cec-nam = { path = "../cec-nam", optional = true }
-cec-core = { path = "../cec-core", optional = true }
-cec-ledger = { path = "../cec-ledger", optional = true }
 
 secp256k1 = { version = "=0.29.1", features = ["recovery"], optional = true }
 
 [features]
 local-fault-tests = ["engine-boundary", "cec-abci/local-fault-tests"]
-engine-boundary = ["dep:cec-swap-core", "dep:secp256k1", "dep:cec-abci", "dep:cec-nam", "dep:cec-core", "dep:cec-ledger"]
+engine-boundary = ["dep:cec-swap-core", "dep:secp256k1", "dep:cec-abci", "dep:cec-nam"]
 
 [[example]]
 name = "nam_local_component"
