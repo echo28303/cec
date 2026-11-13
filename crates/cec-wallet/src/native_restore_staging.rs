@@ -77,6 +77,9 @@ impl RestoreExpectations {
             ciphertext_len,
         })
     }
+    pub(crate) fn setup_intended(&self) -> &IntendedCapture {
+        &self.intended
+    }
     /// Native private transport only; full trust records are never a UI DTO.
     pub fn encode(&self) -> Result<Vec<u8>> {
         let raw = serde_json::to_vec(&ExpectationsRecord {
@@ -144,10 +147,10 @@ impl RestoreLifecycle {
         }
         Ok(revoked)
     }
-    fn check(&self) -> Result<()> {
+    pub(crate) fn check(&self) -> Result<()> {
         require(!self.shared.lock().map_err(guarded)?.revoked)
     }
-    fn publish<T>(&self, work: impl FnOnce() -> T) -> Result<T> {
+    pub(crate) fn publish<T>(&self, work: impl FnOnce() -> T) -> Result<T> {
         let life = self.shared.lock().map_err(guarded)?;
         require(!life.revoked)?;
         Ok(work())
@@ -323,6 +326,25 @@ impl RestorePreview {
     }
 }
 impl RestoreOpening {
+    pub(crate) fn open_password_for_setup(
+        self,
+        slot: [u8; 16],
+        password: &[u8],
+        checker: &OfflineChecker,
+        helpers: &cec_disclosure::account_view::PinnedHelpers,
+        setup: Id,
+    ) -> Result<StagedRestore> {
+        self.check()?;
+        InactiveMasterRecovery::resume_onboarding(
+            &self.directory,
+            self.id,
+            self.operation,
+            Credential::Password { slot, password },
+            setup,
+            &|| self.check(),
+        )?;
+        self.open_password(slot, password, checker, helpers)
+    }
     /// Fresh destination authentication; no saved package, package password or
     /// original installation is needed after successful custody selection.
     pub fn open_password(
@@ -466,6 +488,19 @@ impl StagedRestore {
     }
     pub fn lifecycle_handle(&self) -> RestoreLifecycle {
         self.life.clone()
+    }
+    pub(crate) fn onboarding_anchor(&self) -> Result<Option<Id>> {
+        self.life.check()?;
+        self.custody.onboarding_anchor()
+    }
+    pub(crate) fn anchor_onboarding(&mut self, current: Credential<'_>, setup: Id) -> Result<()> {
+        let life = self.life.clone();
+        life.publish(|| self.custody.anchor_onboarding(current, setup, &|| Ok(())))??;
+        self.life.check()
+    }
+    pub(crate) fn onboarding_records(&self) -> Result<crate::protected_records::SelectedRecordKey> {
+        self.life.check()?;
+        self.custody.onboarding_records()
     }
     /// Native Catalog composition uses this only inside a separately registered
     /// opening. Exact destination authentication does not consent to RECOVER.

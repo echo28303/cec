@@ -83,6 +83,10 @@ pub struct ExchangeImportAction {
     offered: ExchangePreview,
 }
 impl ExchangeImportAction {
+    /// Exact original paired request; contains no peer credential.
+    pub fn request_id(&self) -> Id {
+        self.request_id
+    }
     pub fn confirmation(&self) -> &PairingConfirmation {
         &self.confirmation
     }
@@ -346,6 +350,82 @@ impl NativeWallet {
             .publish_session(session, || {
                 self.exchange.lock().map_err(refused)?.take();
                 Ok(())
+            })
+            .map_err(refused)?
+    }
+    /// Setup-only correlation remains under the existing receiving owner.
+    /// Restart returns that same encrypted peer identity within its original
+    /// expiry; a missing retained initialized record never generates another.
+    pub(crate) fn create_exchange_request_for_setup(
+        &self,
+        session: &Session,
+        kind: ExchangeKind,
+        current: Credential<'_>,
+        setup: Id,
+        expected: Option<Id>,
+    ) -> Result<PairingRequest> {
+        require(setup != [0; 32])?;
+        let custody = self.exchange_custody(session, &current)?;
+        let records = self.exchange_records(&custody)?;
+        let record = if let Some(record) = records.setup_receive(setup)? {
+            record
+        } else {
+            require(expected.is_none())?;
+            self.available_exchange()?;
+            let identity = x25519::Identity::generate();
+            let request = PairingRequest::new(kind, &identity, unix_now()?).map_err(refused)?;
+            let record = ReceiveRecord {
+                request,
+                identity,
+                destination: custody.import_destination()?,
+                scope: custody.exchange_import_scope()?,
+            };
+            records.retain_setup_receive(setup, &record)?;
+            record
+        };
+        require(
+            record.request.kind == kind
+                && record.destination == custody.import_destination()?
+                && record.scope == custody.exchange_import_scope()?
+                && expected.is_none_or(|id| id == record.request.request_id),
+        )?;
+        let remaining = record.request.remaining(unix_now()?).map_err(refused)?;
+        let request = record.request.clone();
+        let already_live = {
+            let live = self.exchange.lock().map_err(refused)?;
+            if let Some(live) = live.as_ref() {
+                require(
+                    live.id == request.request_id
+                        && live.deadline > Instant::now()
+                        && matches!(live.role, LiveRole::Receive(_)),
+                )?;
+                true
+            } else {
+                false
+            }
+        };
+        if already_live {
+            return self
+                .authority
+                .publish_session(session, || {
+                    self.require_live_exchange(request.request_id, true)?;
+                    Ok(request)
+                })
+                .map_err(refused)?;
+        }
+        let live_receive = records.retain_live_receive(record)?;
+        let deadline = Instant::now() + remaining;
+        self.authority
+            .publish_session(session, || {
+                let mut live = self.exchange.lock().map_err(refused)?;
+                require(live.is_none() && deadline > Instant::now())?;
+                *live = Some(LivePairing::start(
+                    &self.exchange,
+                    request.request_id,
+                    deadline,
+                    LiveRole::Receive(Arc::new(live_receive)),
+                )?);
+                Ok(request)
             })
             .map_err(refused)?
     }

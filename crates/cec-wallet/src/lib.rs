@@ -40,6 +40,12 @@ pub mod native_desktop_lifecycle;
 #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
 pub mod native_hardware;
 #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
+pub mod native_network;
+#[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
+pub mod native_network_input;
+#[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
+pub mod pregenesis_development;
+#[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
 pub mod native_passkey;
 #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
 pub mod native_restore_staging;
@@ -49,6 +55,8 @@ pub mod native_session;
 pub mod native_session_operation_review;
 #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
 pub(crate) mod native_session_recovered_master;
+#[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
+pub mod native_setup;
 #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
 pub mod paired_exchange;
 #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
@@ -474,3 +482,19 @@ mod wallet_w06_w10_s09_fixture;
     target_os = "linux"
 ))]
 mod wallet_w06_w10_s09_preflight;
+
+#[cfg(all(
+    test,
+    feature = "wallet-accounts-candidate",
+    feature = "pndr-local-network-candidate",
+    feature = "local-fault-tests",
+    target_os = "linux"
+))]
+mod wallet_w06_w10_s10_fixture;
+#[cfg(all(
+    test,
+    feature = "wallet-accounts-candidate",
+    feature = "local-fault-tests",
+    target_os = "linux"
+))]
+mod wallet_w06_w10_s10_preflight;

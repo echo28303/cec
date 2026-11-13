@@ -595,6 +595,37 @@ impl InteractiveAuthority {
             self.personal_import_digest(binding),
         )
     }
+    // S11 approves only the checked local preparation. This domain is neither
+    // a payment grant nor a serializable routing capability.
+    fn network_preparation_digest(&self, binding: &[u8; 32]) -> [u8; 32] {
+        let mut h = Sha256::new();
+        h.update(b"CEC-W06-W10-NETWORK-PREPARATION-v1\0");
+        h.update(self.scope);
+        h.update(binding);
+        h.finalize().into()
+    }
+    pub(crate) fn preview_network_preparation(
+        &self,
+        session: &Session,
+        binding: &[u8; 32],
+    ) -> Result<ActionPreview> {
+        self.preview_exact(
+            session,
+            ActionClass::Ordinary,
+            self.network_preparation_digest(binding),
+        )
+    }
+    pub(crate) fn consume_network_preparation(
+        &self,
+        wire: &WireAuthorization,
+        binding: &[u8; 32],
+    ) -> Result<()> {
+        self.consume(
+            Some(wire),
+            ActionClass::Ordinary,
+            self.network_preparation_digest(binding),
+        )
+    }
     fn preview_exact(
         &self,
         session: &Session,

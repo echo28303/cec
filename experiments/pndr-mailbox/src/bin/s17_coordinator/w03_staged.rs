@@ -7,11 +7,14 @@ const ROUTE: &[u8] = b"PNDRW03ROUTE\x01";
 pub(super) fn is_root(root: &Path) -> bool {
     if l::is_wallet_s01b_root(root)
         || l::is_wallet_s08_root(root)
-        || ((l::is_dpos_b06_root(root)
-            || l::is_wallet_s09_root(root)
-            || (l::is_wallet_s05b_root(root) || l::is_wallet_s07r1_root(root))
-            || (l::is_wallet_w06_s06_root(root) || l::is_wallet_w06_s09_root(root)))
-            || l::is_wallet_s10_root(root))
+        || l::is_dpos_b06_root(root)
+        || l::is_wallet_s09_root(root)
+        || l::is_wallet_s05b_root(root)
+        || l::is_wallet_s07r1_root(root)
+        || l::is_wallet_w06_s06_root(root)
+        || l::is_wallet_w06_s09_root(root)
+        || l::is_wallet_w06_s10_root(root)
+        || l::is_wallet_s10_root(root)
     {
         return true;
     }
@@ -53,11 +56,14 @@ impl Selection {
                 && (1..=2).contains(&count),
         )?;
         let protected = l::is_wallet_s01b_root(&root)
-            || ((l::is_dpos_b06_root(&root)
-                || l::is_wallet_s09_root(&root)
-                || (l::is_wallet_s05b_root(&root) || l::is_wallet_s07r1_root(&root))
-                || (l::is_wallet_w06_s06_root(&root) || l::is_wallet_w06_s09_root(&root)))
-                || l::is_wallet_s10_root(&root))
+            || l::is_dpos_b06_root(&root)
+            || l::is_wallet_s09_root(&root)
+            || l::is_wallet_s05b_root(&root)
+            || l::is_wallet_s07r1_root(&root)
+            || l::is_wallet_w06_s06_root(&root)
+            || l::is_wallet_w06_s09_root(&root)
+            || l::is_wallet_w06_s10_root(&root)
+            || l::is_wallet_s10_root(&root)
             || s08;
         if protected {
             super::super::wallet_s01b::admission(&root)?;
@@ -228,9 +234,12 @@ fn exports_initial_catalog_providers(root: &Path, mode: u8) -> bool {
     mode == 1
         && (l::is_dpos_b06_root(root)
             || l::is_wallet_s09_root(root)
-            || (l::is_wallet_s05b_root(root) || l::is_wallet_s07r1_root(root))
-            || l::is_wallet_s10_root(root)
-            || (l::is_wallet_w06_s06_root(root) || l::is_wallet_w06_s09_root(root)))
+            || l::is_wallet_s05b_root(root)
+            || l::is_wallet_s07r1_root(root)
+            || l::is_wallet_w06_s06_root(root)
+            || l::is_wallet_w06_s09_root(root)
+            || l::is_wallet_w06_s10_root(root)
+            || l::is_wallet_s10_root(root))
 }
 
 fn initialize(
@@ -892,6 +901,7 @@ fn provider_only_readiness_authenticates_all_fixed_scopes_without_owner_or_issue
 #[test]
 fn initial_catalog_provider_export_selects_exact_protected_routes() {
     for root in [
+        pndr_mailbox::pndr_s28_grant::DPOS_B06_ROOT,
         pndr_mailbox::pndr_s28_grant::WALLET_W04_W05_S09_ROOT,
         pndr_mailbox::pndr_s28_grant::WALLET_W04_W05_S10_ROOT,
         pndr_mailbox::pndr_s28_grant::WALLET_W06_W10_S05B_ROOT,
@@ -905,6 +915,7 @@ fn initial_catalog_provider_export_selects_exact_protected_routes() {
     .chain(pndr_mailbox::pndr_s28_grant::WALLET_W06_W10_S06_R4_ROUTES.map(|r| r.root))
     .chain(pndr_mailbox::pndr_s28_grant::WALLET_W06_W10_S06_R5_ROUTES.map(|r| r.root))
     .chain(pndr_mailbox::pndr_s28_grant::WALLET_W06_W10_S09_ROUTES.map(|r| r.root))
+    .chain(pndr_mailbox::pndr_s28_grant::WALLET_W06_W10_S10_ROUTES.map(|r| r.root))
     {
         let root = Path::new(root);
         assert!(exports_initial_catalog_providers(root, 1));

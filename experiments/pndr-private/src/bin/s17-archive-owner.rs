@@ -101,6 +101,7 @@ fn local_roots() -> impl Iterator<Item = &'static str> {
         .chain(pndr_private::s28_grant::WALLET_W06_W10_S06_R4_ROUTES.map(|r| r.protected_root))
         .chain(pndr_private::s28_grant::WALLET_W06_W10_S06_R5_ROUTES.map(|r| r.protected_root))
         .chain(pndr_private::s28_grant::WALLET_W06_W10_S09_ROUTES.map(|r| r.protected_root))
+        .chain(pndr_private::s28_grant::WALLET_W06_W10_S10_ROUTES.map(|r| r.protected_root))
 }
 fn protected_roots() -> impl Iterator<Item = &'static str> {
     [
@@ -119,6 +120,7 @@ fn protected_roots() -> impl Iterator<Item = &'static str> {
     .chain(pndr_private::s28_grant::WALLET_W06_W10_S06_R4_ROUTES.map(|r| r.protected_root))
     .chain(pndr_private::s28_grant::WALLET_W06_W10_S06_R5_ROUTES.map(|r| r.protected_root))
     .chain(pndr_private::s28_grant::WALLET_W06_W10_S09_ROUTES.map(|r| r.protected_root))
+    .chain(pndr_private::s28_grant::WALLET_W06_W10_S10_ROUTES.map(|r| r.protected_root))
 }
 const S28_LOCAL_TAG: &[u8] = b"PNDRS17A\x06";
 const DPOS_I5_TAG: &[u8] = b"PNDRS17A\x07";
@@ -1130,6 +1132,36 @@ mod tests {
         assert!(matches!(run(&request(S28_LOCAL_TAG)), Err(Error::Context)));
     }
 
+    #[test]
+    fn s10_translated_routes_keep_exact_protected_scope_and_codec() {
+        for route in pndr_private::s28_grant::WALLET_W06_W10_S10_ROUTES {
+            let root = Path::new(route.protected_root);
+            assert_eq!(root.parent(), Some(Path::new(route.root)));
+            assert!(local_roots().any(|candidate| candidate == route.protected_root));
+            assert!(protected_roots().any(|candidate| candidate == route.protected_root));
+            let original = root.join("input-0");
+            let backend = root.join("input-1");
+            assert!(s28_scope(&[&original, &backend, &root.join("operation-0")]).is_ok());
+            for wrong in [
+                PathBuf::from(format!("{}-other/input-0", route.protected_root)),
+                root.join("../protected-worker/input-0"),
+                Path::new(route.owner).join("original"),
+            ] {
+                assert!(inside(&wrong).is_err());
+                assert!(s28_scope(&[&original, &wrong]).is_err());
+            }
+            let mut request = DPOS_I5_TAG.to_vec();
+            request.push(2);
+            for path in [&original, &backend] {
+                let raw = path.as_os_str().as_encoded_bytes();
+                request.extend((raw.len() as u32).to_be_bytes());
+                request.extend(raw);
+            }
+            assert!(matches!(run(&request), Err(Error::Encoding)));
+            request[..DPOS_I5_TAG.len()].copy_from_slice(S28_LOCAL_TAG);
+            assert!(matches!(run(&request), Err(Error::Context)));
+        }
+    }
     #[test]
     fn s07r1_translated_route_uses_exact_protected_scope() {
         let root = Path::new(S07R1_PROTECTED_ROOT);

@@ -95,6 +95,79 @@ room. New bundle identities use fresh encryption. Raw retained exports and live
 sync enablement stay outside portable FullWallet; handled-bundle facts remain in
 the backed-up snapshot.
 
+## W06–W10 S11 local network view
+
+`network-view-v1` is a local `CECREC01` XChaCha20-Poly1305 envelope under
+`RecordPurpose::NetworkView` (`native-network-view-v1`). HKDF-SHA256 derives a separate
+key from authenticated Catalog custody with vault-ID salt and
+`CEC-S11-LOCAL-NETWORK-VIEW-KEY-v1` plus NUL. AEAD binds directory, path, original
+wallet/root scope, purpose and maximum encoded size. The optional custody
+`network_view_initialized` anchor binds the exact initial snapshot; an initialized
+missing/corrupt/foreign record is refused without creating an empty replacement.
+
+The closed canonical v1 JSON envelope retains original scope, initial digest,
+revision/parent, bounded original operation IDs, semantic-intent and exact
+parent/body request digests, and a base64
+body. The body is closed canonical v1 JSON containing exact selected descriptor
+ID/full context, explicit testnet visibility and private draft records. Each draft
+binds stable ID, revision/parent, authenticated custody/wallet/origin/owner/original
+allocation receipt digest/backend/full context, exact input rows and existing
+payment-leg fields, memo, request ID and fee. No live grant, password, signing
+secret or financial outcome is serialized.
+
+Limits: eight installed descriptors and eight retained draft/selection contexts,
+16 drafts, 64 KiB encoded fields per draft, and the existing
+`cec_nam::note::OUTPUTS` row bound (seven). The storage body is at most 768 KiB;
+the actual complete encoded envelope, including base64/history, is at most 1 MiB,
+so the aggregate bound may refuse before the raw-body bound. At most 256 original
+local mutation records are retained. Exhaustion refuses before candidate mutation;
+there is no truncation, eviction or implicit reset. These are local development
+limits, not permanent protocol capacity claims.
+
+`network-view-v1-lock` is a stable private exclusion file. The owning helper
+publishes and syncs `network-view-v1-candidate`, verifies exact original bytes,
+then renames/selects and syncs the selection/directory. A pending original blocks
+ordinary reads and new mutations. `open_saved(..., Some(original))` authenticates
+fresh custody and reconciles only that exact candidate. Same-original retries
+match the recorded command intent. Replaying a completed original returns the
+latest selected snapshot without overwriting later edits or selections; retrying
+a pending candidate still requires its exact original parent/body. Changed inputs
+and stale conflicting parents refuse. Complete copied-history rollback has no
+independent anchor in S11.
+
+`RuntimeClient` retains its original request/receipt/context formats. The new
+private `{local_request_id}.route.json` uses its existing protected runtime-record
+key/purpose and closed `cec-wallet-original-route-v1` schema, with immutable full account binding,
+socket hash and exact request identity. It is written before a new retained
+Confirm DATA request and reconciled with that same command. Old originals missing
+the adjunct remain guarded; no migration, backfill, response copy or new financial
+journal is introduced.
+
+Selection/drafts are installation-local and intentionally outside personal-v2
+sync and FullWallet-v3. Existing approval3, CECW07F2, inactive-payload2,
+PNDRW09EV1 and CECRXE01 are unchanged. Their recovery coverage does not expand.
+
+## W06–W10 S12 development pre-genesis DATA
+
+The Linux `wallet-accounts-candidate` `pregenesis_development` model uses the exact
+[closed development grammar](wallet-keys/PREGENESIS-RECEIVING.md#development-model-and-exact-format):
+32-byte magic (ASCII `CEC-PREGENESIS-DEVELOPMENT-ONLY` plus NUL), u16-LE grammar 1,
+u8 purpose 1, fixed nonzero IDs/versions, canonical nonzero NAM destination and
+explicit optional program-scoped participation. Encoded length is 300 bytes absent
+participation or 332 present, with a 4096-byte decoder ceiling and exact EOF.
+Unknown purpose/version/tags, zero IDs, noncanonical fields, truncation/trailing
+data and crossed permanent scope refuse. The commitment is SHA-256 over
+`CEC-PREGENESIS-DEVELOPMENT-COMMITMENT-v1` plus NUL and all canonical bytes.
+
+There is no persistence, mutable enrollment, public import/export, migration or
+operational authority. `DevelopmentDescription::validate` compares independent
+synthetic expectations and yields only non-enrollable DATA with control, launch
+and financial readiness unestablished. The full field table, APIs and G1–G7
+permanent gates are owned by the draft. Existing DevV1, full runtime contexts,
+FullWallet v3, S08 six-family sync, S11 local records, PNDRW09EV1 and CECRXE01
+retain their bytes and recovery coverage. No enrollment/launch backup join is
+implied; whole-wallet recovery remains PARTIAL.
+
 ## W06–W10 S03 local copy records
 
 Local `saved-copy-records-v1` uses `CECREC01` purpose `saved-copy-records-v1`,
@@ -777,3 +850,43 @@ unknown or incomplete rows refuse; no migration, reset or approval reconstructio
 exists. FullWallet v3, schema-3 and CECW07F2 remain unchanged, including their
 whole-custody rollback limitation. See the
 [S06 caller contract](wallet-keys/GUI-HANDOFF.md#s06-recovered-original-review-caller).
+
+## W06–W10 S10 local onboarding records
+
+Onboarding adds local purpose/version-1 intent and reference records; it adds no
+portable wallet format. Personal metadata v2, FullWallet v3, approval schema3,
+`CECW07F2`, inactive payload2 and the separate receiver endpoint adjunct retain
+their existing meanings and versions.
+
+A bounded private locator records the selected Create/Restore/Add purpose,
+unpredictable setup identity, original destination/protection and operation
+association before dependent effects. Before custody this is nonsecret intent,
+not authenticated wallet authority. It contains no root, password or live grant.
+Create never precreates the ProtectedSetup destination to hold the locator.
+An attempted Create reopens the original custody; absence, corruption or ambiguity
+cannot fall back to another root. A custody anchor binds the intent once custody
+exists; initialized missing records refuse rather than silently recreate state.
+The optional local anchor in inactive custody retains schema2 and changes no
+portable FullWallet bytes. Its interrupted update reconciles only that exact
+setup intent and original staging operation.
+
+Protected setup revisions reuse the `CECREC01` authenticated envelope under the
+separate `native-setup-v1` purpose. Bounded canonical records retain original
+references, full context, pending uncertainty, pause and advisory decisions.
+At most 64 revisions of 16 KiB each are retained; no revision is pruned.
+Candidates and selected digest markers preserve exact local reconciliation;
+there is no atomic transaction with Catalog, protection, exchange or staging
+stores and no independent whole-history rollback anchor. Owning receipts and
+validators remain authoritative for completion; the setup record stores no
+caller-supplied completion boolean. S03 remains the saved/verified portable-copy
+owner. A staged advisory cannot manufacture a Saved or Verified result.
+The paired exchange owner additionally retains one encrypted setup-bound receive
+identity and its immutable intent marker outside the Known Access evidence-name
+namespace. Retries recover that exact pairing within its original expiry; a
+missing initialized private record refuses instead of generating another peer.
+
+The local format is private and path/custody bound. Copying these files is not a
+portable Restore, independent receiver endpoint evidence, current writer or
+financial authorization. Refer to the [native caller contract](wallet-keys/GUI-HANDOFF.md#w06w10-s10-setup-composition)
+and [S10 coordinator](../crates/cec-wallet/src/native_setup.rs) for the selected
+adapters and lifecycle ownership.

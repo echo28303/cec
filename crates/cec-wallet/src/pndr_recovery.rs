@@ -5392,6 +5392,7 @@ fn s09_protected_authority_scope(path: &Path) -> bool {
         || path == Path::new(w06_s06::RUN_ROOT).join("p")
         || cec_core::pndr_wallet_w06_s06_r2_binding::is_authority_root(path)
         || cec_core::pndr_wallet_w06_s09_binding::is_authority_root(path)
+        || cec_core::pndr_wallet_w06_s10_binding::is_authority_root(path)
 }
 
 /// Select only the maintained local contexts. A root selects candidate DATA;
@@ -5470,6 +5471,7 @@ fn s28_archive_run(path: &Path) -> Result<std::path::PathBuf> {
         "/media/echo/WD4TB1/privacy_coin/cec/.local/CEC-PNDR/S30/check-r2-01",
     ]
     .into_iter().chain(cec_core::pndr_wallet_w06_s09_binding::ROUTES.map(|route| route.root))
+        .chain(cec_core::pndr_wallet_w06_s10_binding::ROUTES.map(|route| route.root))
         .chain(cec_core::pndr_swaps_s04_binding::ROOTS)
         .chain(cec_core::pndr_swaps_s05_binding::ROOTS)
         .chain(cec_core::pndr_swaps_s06_binding::ROOTS)
@@ -5540,6 +5542,7 @@ fn s28_archive_roles(run: &Path, recovering: bool) -> &'static [&'static str] {
         || cec_core::pndr_wallet_s09_binding::is_fixture_root(run)
         || cec_core::pndr_wallet_s10_binding::is_fixture_root(run)
         || cec_core::pndr_wallet_s05b_binding::is_fixture_root(run)
+        || cec_core::pndr_wallet_w06_s10_binding::is_fixture_root(run)
         || cec_core::pndr_wallet_s07r1_binding::is_fixture_root(run)
         || cec_core::pndr_wallet_w06_s06_binding::is_fixture_root(run)
         || cec_core::pndr_wallet_w06_s06_r2_binding::is_fixture_root(run)
@@ -7011,6 +7014,42 @@ mod protected_worker_tests {
                     refused.display()
                 );
             }
+        }
+    }
+    #[test]
+    fn s10_protected_original_scope_refuses_restore_and_neighbors() {
+        for route in cec_core::pndr_wallet_w06_s10_binding::ROUTES {
+            let root = Path::new(route.root);
+            for accepted in [std::path::PathBuf::from(route.owner), root.join("p")] {
+                assert!(s09_protected_authority_scope(&accepted));
+                assert_eq!(s28_archive_run(&accepted).unwrap(), root);
+                assert_eq!(
+                    local_archive_capacity(&accepted).unwrap(),
+                    cec_core::pndr_publication::Capacity::DposI5LocalV1
+                );
+            }
+            for denied in [
+                std::path::PathBuf::from(route.restored),
+                root.to_owned(),
+                root.join("source"),
+                root.join("source/account/child"),
+                root.join("p/child"),
+                root.join("source/./account"),
+                root.join("q"),
+                std::path::PathBuf::from(route.protected_root),
+            ] {
+                assert!(
+                    !s09_protected_authority_scope(&denied),
+                    "{}",
+                    denied.display()
+                );
+            }
+            assert!(
+                s28_archive_run(&std::path::PathBuf::from(format!("{}-other/p", route.root)))
+                    .is_err()
+            );
+            assert_eq!(s28_archive_roles(root, false), &["p"]);
+            assert_eq!(s28_archive_roles(root, true), &["p"]);
         }
     }
     #[test]

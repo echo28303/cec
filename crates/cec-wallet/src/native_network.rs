@@ -1,0 +1,847 @@
+//! Local network presentation and private drafts. Installed descriptors are
+//! trusted host DATA; they never authenticate a chain or start a wallet actor.
+use crate::interactive_authority::{
+    ActionPreview, InteractiveAuthority, Session, WireAuthorization,
+};
+use crate::native_network_input::{self as input, BatchObservation, InputRoute, SignedInput};
+use crate::native_session::NativeWallet;
+use crate::pndr_api::{Command, PaymentLeg};
+use crate::protected_records::SelectedRecordKey;
+use crate::protected_setup::{
+    Credential, ProtectedSetup,
+    network_store::{NetworkSnapshot, NetworkStore},
+};
+use crate::runtime_client::{OriginalCommandRoute, RuntimeClient};
+use crate::runtime_ipc::TypedRuntimeCommand;
+use crate::wallet_accounts::{AccountBinding, AccountContext};
+use crate::{Id, Result, WalletError};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+
+#[cfg(test)]
+#[path = "native_network_tests.rs"]
+mod tests;
+
+pub const MAX_NETWORKS: usize = 8;
+pub const MAX_DRAFTS: usize = 16;
+pub const MAX_DRAFT_BYTES: usize = 64 * 1024;
+
+fn require(ok: bool) -> Result<()> {
+    if ok {
+        Ok(())
+    } else {
+        Err(WalletError::RecoveryGuarded)
+    }
+}
+fn refused<T>(_: T) -> WalletError {
+    WalletError::RecoveryGuarded
+}
+fn encode<T: Serialize>(v: &T) -> Result<Vec<u8>> {
+    serde_json::to_vec(v).map_err(refused)
+}
+fn hash(bytes: &[u8]) -> Id {
+    Sha256::digest(bytes).into()
+}
+fn random() -> Result<Id> {
+    crate::wallet_recovery_package::portable::random_package_id()
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Context {
+    network: Id,
+    configuration: Id,
+    profile: Id,
+    genesis: Id,
+}
+impl From<AccountContext> for Context {
+    fn from(c: AccountContext) -> Self {
+        Self {
+            network: c.network,
+            configuration: c.configuration,
+            profile: c.profile,
+            genesis: c.genesis,
+        }
+    }
+}
+impl From<Context> for AccountContext {
+    fn from(c: Context) -> Self {
+        Self {
+            network: c.network,
+            configuration: c.configuration,
+            profile: c.profile,
+            genesis: c.genesis,
+        }
+    }
+}
+fn context_valid(c: AccountContext) -> bool {
+    [c.network, c.configuration, c.profile, c.genesis]
+        .iter()
+        .all(|x| *x != [0; 32])
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NetworkKind {
+    Mainnet,
+    Testnet,
+}
+/// Supplied by independently selected release configuration, never decoded input.
+#[derive(Clone)]
+pub struct InstalledNetwork {
+    pub id: Id,
+    pub label: String,
+    pub context: AccountContext,
+    pub kind: NetworkKind,
+    pub enabled: bool,
+    pub release_qualified: bool,
+}
+#[derive(Clone, Copy)]
+pub enum ReleaseDefault {
+    Production { mainnet: Id },
+    PublicTestnet { testnet: Id },
+}
+pub struct NetworkConfiguration {
+    installed: Vec<InstalledNetwork>,
+    default: Id,
+}
+impl NetworkConfiguration {
+    pub fn new(installed: Vec<InstalledNetwork>, release: ReleaseDefault) -> Result<Self> {
+        require(!installed.is_empty() && installed.len() <= MAX_NETWORKS)?;
+        for (i, n) in installed.iter().enumerate() {
+            require(
+                n.id != [0; 32]
+                    && context_valid(n.context)
+                    && !n.label.is_empty()
+                    && n.label.len() <= 64
+                    && !n.label.chars().any(char::is_control),
+            )?;
+            require(
+                installed[..i]
+                    .iter()
+                    .all(|p| p.id != n.id && p.context != n.context),
+            )?;
+        }
+        let (default, kind) = match release {
+            ReleaseDefault::Production { mainnet } => (mainnet, NetworkKind::Mainnet),
+            ReleaseDefault::PublicTestnet { testnet } => (testnet, NetworkKind::Testnet),
+        };
+        require(
+            installed
+                .iter()
+                .any(|n| n.id == default && n.kind == kind && n.enabled && n.release_qualified),
+        )?;
+        Ok(Self { installed, default })
+    }
+    fn default_selection(&self) -> Selection {
+        let n = self
+            .installed
+            .iter()
+            .find(|n| n.id == self.default)
+            .expect("checked configuration");
+        Selection {
+            id: n.id,
+            context: n.context.into(),
+        }
+    }
+}
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Selection {
+    id: Id,
+    context: Context,
+}
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AccountIdentity {
+    custody: Id,
+    wallet: Id,
+    origin: Id,
+    owner: Id,
+    allocation: Id,
+    backend: cec_wallet_catalog::BackendReference,
+    context: Context,
+}
+/// Authenticated local allocation plus independently configured operating tuple.
+/// Not financial readiness or a selected operational account capability.
+pub struct AccountRoute {
+    identity: AccountIdentity,
+    key: SelectedRecordKey,
+    current: Arc<dyn Fn() -> bool + Send + Sync>,
+}
+impl AccountRoute {
+    pub fn authenticate(custody: &ProtectedSetup, binding: &AccountBinding) -> Result<Self> {
+        let b = custody.network_account_binding(binding)?;
+        Ok(Self {
+            identity: AccountIdentity {
+                custody: b.custody,
+                wallet: b.wallet,
+                origin: b.origin,
+                owner: b.owner,
+                allocation: b.allocation,
+                backend: b.backend,
+                context: b.context.into(),
+            },
+            key: b.key,
+            current: b.current,
+        })
+    }
+    pub fn context(&self) -> AccountContext {
+        self.identity.context.into()
+    }
+    fn digest(&self) -> Result<Id> {
+        Ok(hash(&encode(&self.identity)?))
+    }
+    fn binding(&self) -> AccountBinding {
+        AccountBinding {
+            backend: self.identity.backend.clone(),
+            context: self.context(),
+        }
+    }
+    fn check(&self) -> Result<()> {
+        require((self.current)())
+    }
+    fn check_wallet(&self, wallet: &NativeWallet, session: &Session) -> Result<()> {
+        self.check()?;
+        require(wallet.directory == self.key.root() && wallet.vault_id == self.identity.custody)?;
+        wallet.authority.check_session(session).map_err(refused)
+    }
+}
+/// Private unapproved input, retaining exact original rows and user terms.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DraftRow {
+    pub input: Vec<u8>,
+    pub payment: PaymentLeg,
+}
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DraftFields {
+    pub rows: Vec<DraftRow>,
+    pub memo: String,
+    pub request_id: Option<String>,
+    pub fee: u64,
+}
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Draft {
+    id: Id,
+    revision: Id,
+    parent: Option<Id>,
+    account: AccountIdentity,
+    fields: DraftFields,
+}
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct State {
+    version: u8,
+    selected: Selection,
+    testnet_enabled: bool,
+    drafts: Vec<Draft>,
+}
+impl State {
+    fn validate(&self) -> Result<()> {
+        require(
+            self.version == 1
+                && context_valid(self.selected.context.into())
+                && self.selected.id != [0; 32]
+                && self.drafts.len() <= MAX_DRAFTS,
+        )?;
+        let mut contexts = vec![self.selected.context];
+        for (i, d) in self.drafts.iter().enumerate() {
+            require(
+                d.id != [0; 32]
+                    && d.revision != [0; 32]
+                    && d.parent != Some(d.revision)
+                    && self.drafts[..i].iter().all(|p| p.id != d.id)
+                    && context_valid(d.account.context.into())
+                    && encode(&d.fields)?.len() <= MAX_DRAFT_BYTES
+                    && d.fields.rows.len() <= input::MAX_INPUT_ROWS,
+            )?;
+            if !contexts.contains(&d.account.context) {
+                contexts.push(d.account.context);
+            }
+        }
+        require(contexts.len() <= MAX_NETWORKS)
+    }
+}
+/// Allowlisted renderer projection, with unavailable retained selection explicit.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NetworkChoice {
+    pub id: Id,
+    pub label: String,
+    pub selectable: bool,
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NetworkView {
+    pub selected: Id,
+    pub available: bool,
+    pub generation: u64,
+    pub testnet_enabled: bool,
+    pub choices: Vec<NetworkChoice>,
+    pub account_facts_loading: bool,
+    pub imported_routes_supported: bool,
+}
+/// Opaque publication token, not approval or writer authority.
+#[derive(Clone)]
+pub struct ViewToken {
+    instance: Id,
+    generation: u64,
+    selection: Selection,
+}
+pub struct DraftView {
+    pub id: Id,
+    pub revision: Id,
+    pub parent: Option<Id>,
+    pub fields: DraftFields,
+}
+pub struct BatchPreparation {
+    token: ViewToken,
+    draft: Id,
+    revision: Id,
+    binding: Id,
+    account: AccountIdentity,
+    preview: ActionPreview,
+    authority: Arc<InteractiveAuthority>,
+    session: Session,
+}
+impl BatchPreparation {
+    pub fn authorization_preview(&self) -> &ActionPreview {
+        &self.preview
+    }
+}
+/// A consumed local preparation, deliberately carrying no financial grant.
+pub struct PreparedBatch {
+    quote_request: Command,
+}
+impl PreparedBatch {
+    pub fn quote_request(&self) -> &Command {
+        &self.quote_request
+    }
+}
+
+pub struct NativeNetwork {
+    store: NetworkStore,
+    snapshot: NetworkSnapshot,
+    state: State,
+    configuration: NetworkConfiguration,
+    instance: Id,
+    generation: u64,
+    directory: PathBuf,
+    vault: Id,
+    native: Option<(Arc<InteractiveAuthority>, Session)>,
+    uncertain: bool,
+}
+impl NativeNetwork {
+    /// Authenticate/initialize local DATA first, then open a fresh method session
+    /// and attach it. No actor, provider or account initialization is performed.
+    pub fn open(
+        custody: &mut ProtectedSetup,
+        current: Credential<'_>,
+        configuration: NetworkConfiguration,
+    ) -> Result<Self> {
+        Self::open_inner(custody, current, configuration, None)
+    }
+    /// Fresh authentication and exact-operation reconciliation after a local
+    /// candidate/selection interruption. This cannot reset missing state.
+    pub fn open_saved(
+        directory: &Path,
+        vault: Id,
+        current: Credential<'_>,
+        configuration: NetworkConfiguration,
+        original: Option<Id>,
+    ) -> Result<Self> {
+        let mut custody = ProtectedSetup::open_network_view_custody(
+            directory,
+            vault,
+            borrow_credential(&current),
+        )?;
+        Self::open_inner(&mut custody, current, configuration, original)
+    }
+    fn open_inner(
+        custody: &mut ProtectedSetup,
+        current: Credential<'_>,
+        configuration: NetworkConfiguration,
+        original: Option<Id>,
+    ) -> Result<Self> {
+        let selected = configuration.default_selection();
+        let testnet_enabled = configuration
+            .installed
+            .iter()
+            .any(|n| n.id == selected.id && n.kind == NetworkKind::Testnet);
+        let initial = State {
+            version: 1,
+            selected,
+            testnet_enabled,
+            drafts: Vec::new(),
+        };
+        let store = custody.open_network_view(current, &encode(&initial)?)?;
+        if let Some(original) = original {
+            require(store.reconcile(original)?.is_some())?;
+        }
+        let snapshot = store.snapshot()?;
+        let state: State = serde_json::from_slice(snapshot.bytes()).map_err(refused)?;
+        state.validate()?;
+        require(encode(&state)? == snapshot.bytes())?;
+        let key = custody.exchange_record_key()?;
+        Ok(Self {
+            store,
+            snapshot,
+            state,
+            configuration,
+            instance: random()?,
+            generation: 0,
+            directory: key.root().to_owned(),
+            vault: key.vault_id(),
+            native: None,
+            uncertain: false,
+        })
+    }
+    pub fn attach_native(&mut self, wallet: &NativeWallet, session: &Session) -> Result<()> {
+        require(
+            self.native.is_none()
+                && wallet.directory == self.directory
+                && wallet.vault_id == self.vault,
+        )?;
+        wallet.authority.check_session(session).map_err(refused)?;
+        self.native = Some((wallet.authority.clone(), session.clone()));
+        self.sample_current()
+    }
+    fn native(&self) -> Result<&(Arc<InteractiveAuthority>, Session)> {
+        self.native.as_ref().ok_or(WalletError::RecoveryGuarded)
+    }
+    /// Explicit host acquisition. Pure cached rendering never polls CURRENT.
+    pub fn sample_current(&self) -> Result<()> {
+        require(!self.uncertain)?;
+        let (a, s) = self.native()?;
+        a.check_session(s).map_err(refused)?;
+        require((self.store.current())())
+    }
+    fn selectable(&self, n: &InstalledNetwork) -> bool {
+        n.enabled
+            && n.release_qualified
+            && (n.kind != NetworkKind::Testnet || self.state.testnet_enabled)
+    }
+    fn selected(&self) -> Option<&InstalledNetwork> {
+        self.configuration.installed.iter().find(|n| {
+            n.id == self.state.selected.id
+                && Context::from(n.context) == self.state.selected.context
+                && self.selectable(n)
+        })
+    }
+    pub fn cached_view(&self) -> Result<NetworkView> {
+        require(!self.uncertain)?;
+        let (a, s) = self.native()?;
+        a.publish_session_cached(s, || NetworkView {
+            selected: self.state.selected.id,
+            available: self.selected().is_some(),
+            generation: self.generation,
+            testnet_enabled: self.state.testnet_enabled,
+            choices: self
+                .configuration
+                .installed
+                .iter()
+                .filter(|n| n.kind != NetworkKind::Testnet || self.state.testnet_enabled)
+                .map(|n| NetworkChoice {
+                    id: n.id,
+                    label: n.label.clone(),
+                    selectable: self.selectable(n),
+                })
+                .collect(),
+            account_facts_loading: true,
+            imported_routes_supported: false,
+        })
+        .map_err(refused)
+    }
+    pub fn token(&self) -> Result<ViewToken> {
+        self.sample_current()?;
+        require(self.selected().is_some())?;
+        Ok(ViewToken {
+            instance: self.instance,
+            generation: self.generation,
+            selection: self.state.selected.clone(),
+        })
+    }
+    fn token_matches(&self, token: &ViewToken) -> Result<()> {
+        require(
+            token.instance == self.instance
+                && token.generation == self.generation
+                && token.selection == self.state.selected
+                && self.selected().is_some(),
+        )
+    }
+    /// Rechecks CURRENT and lifecycle at publication. The closure must not
+    /// reenter native authority or mutate routing; it only publishes acquired data.
+    pub fn publish<T>(&self, token: &ViewToken, publish: impl FnOnce() -> T) -> Result<T> {
+        self.sample_current()?;
+        self.token_matches(token)?;
+        let (a, s) = self.native()?;
+        a.publish_session(s, publish).map_err(refused)
+    }
+    fn replay(&mut self, operation: Id, intent: Id) -> Result<bool> {
+        self.sample_current()?;
+        self.uncertain = true;
+        let replay = self.store.retry_intent(operation, intent)?;
+        if let Some(snapshot) = replay {
+            self.state = serde_json::from_slice(snapshot.bytes()).map_err(refused)?;
+            self.state.validate()?;
+            self.snapshot = snapshot;
+            self.generation = self.generation.checked_add(1).ok_or(WalletError::Limit)?;
+            self.uncertain = false;
+            self.sample_current()?;
+            Ok(true)
+        } else {
+            self.uncertain = false;
+            Ok(false)
+        }
+    }
+    fn update(&mut self, operation: Id, intent: Id, state: State) -> Result<()> {
+        self.sample_current()?;
+        if self.replay(operation, intent)? {
+            return Ok(());
+        }
+        state.validate()?;
+        let next_generation = self.generation.checked_add(1).ok_or(WalletError::Limit)?;
+        // Invalidate outstanding publications even if the local commit becomes
+        // uncertain. Reopening reconciles that exact candidate; no reset occurs.
+        self.generation = next_generation;
+        let bytes = encode(&state)?;
+        // A failed publication may already be durable. Conceal cached DATA
+        // until fresh authentication reconciles the same original operation.
+        self.uncertain = true;
+        self.snapshot =
+            self.store
+                .update_intent(operation, self.snapshot.digest(), intent, &bytes)?;
+        self.state = serde_json::from_slice(self.snapshot.bytes()).map_err(refused)?;
+        self.state.validate()?;
+        self.uncertain = false;
+        self.sample_current()
+    }
+    pub fn select(&mut self, operation: Id, network: Id) -> Result<()> {
+        self.sample_current()?;
+        let n = self
+            .configuration
+            .installed
+            .iter()
+            .find(|n| n.id == network && self.selectable(n))
+            .ok_or(WalletError::Network)?;
+        let mut state = self.state.clone();
+        state.selected = Selection {
+            id: n.id,
+            context: n.context.into(),
+        };
+        let intent = hash(&encode(&("selection-v1", &state.selected))?);
+        self.update(operation, intent, state)
+    }
+    pub fn enable_testnet(&mut self, operation: Id, enabled: bool) -> Result<()> {
+        let mut state = self.state.clone();
+        state.testnet_enabled = enabled;
+        let intent = hash(&encode(&("testnet-visibility-v1", enabled))?);
+        self.update(operation, intent, state)
+    }
+    /// Replacing host configuration preserves selected tuple and every draft.
+    /// A same-ID replacement with another genesis becomes unavailable.
+    pub fn replace_configuration(&mut self, configuration: NetworkConfiguration) -> Result<()> {
+        self.sample_current()?;
+        self.generation = self.generation.checked_add(1).ok_or(WalletError::Limit)?;
+        self.configuration = configuration;
+        Ok(())
+    }
+    pub fn edit_draft(
+        &mut self,
+        token: &ViewToken,
+        account: &AccountRoute,
+        id: Id,
+        parent: Option<Id>,
+        revision: Id,
+        fields: DraftFields,
+    ) -> Result<()> {
+        self.sample_current()?;
+        self.token_matches(token)?;
+        account.check()?;
+        require(
+            account.identity.context == self.state.selected.context
+                && id != [0; 32]
+                && revision != [0; 32],
+        )?;
+        let intent = hash(&encode(&(
+            "draft-edit-v1",
+            &account.identity,
+            id,
+            parent,
+            revision,
+            &fields,
+        ))?);
+        if self.replay(revision, intent)? {
+            return Ok(());
+        }
+        let mut state = self.state.clone();
+        if let Some(old) = state.drafts.iter_mut().find(|d| d.id == id) {
+            require(old.account == account.identity)?;
+            if old.revision == revision {
+                return require(old.parent == parent && old.fields == fields);
+            }
+            require(parent == Some(old.revision))?;
+            *old = Draft {
+                id,
+                revision,
+                parent,
+                account: account.identity.clone(),
+                fields,
+            };
+        } else {
+            require(parent.is_none())?;
+            state.drafts.push(Draft {
+                id,
+                revision,
+                parent,
+                account: account.identity.clone(),
+                fields,
+            });
+        }
+        self.update(revision, intent, state)
+    }
+    pub fn draft(&self, token: &ViewToken, account: &AccountRoute, id: Id) -> Result<DraftView> {
+        self.publish(token, || ())?;
+        require(account.identity.context == self.state.selected.context)?;
+        let d = self
+            .state
+            .drafts
+            .iter()
+            .find(|d| d.id == id && d.account == account.identity)
+            .ok_or(WalletError::RecoveryGuarded)?;
+        let (a, s) = self.native()?;
+        a.publish_session_cached(s, || DraftView {
+            id: d.id,
+            revision: d.revision,
+            parent: d.parent,
+            fields: d.fields.clone(),
+        })
+        .map_err(refused)
+    }
+    fn input_routes(&self) -> Vec<InputRoute> {
+        self.configuration
+            .installed
+            .iter()
+            .map(|n| InputRoute {
+                id: n.id,
+                context: n.context,
+                enabled: self.selectable(n),
+            })
+            .collect()
+    }
+    pub fn inspect_inputs(
+        &self,
+        token: &ViewToken,
+        inputs: &[SignedInput<'_>],
+        trusted_now: u64,
+    ) -> Result<BatchObservation> {
+        self.sample_current()?;
+        self.token_matches(token)?;
+        let result = input::validate_batch(
+            &self.input_routes(),
+            &self.state.selected.context.into(),
+            inputs,
+            trusted_now,
+        )?;
+        self.publish(token, || result)
+    }
+    fn checked_draft(
+        &self,
+        token: &ViewToken,
+        account: &AccountRoute,
+        id: Id,
+        revision: Id,
+        inputs: &[SignedInput<'_>],
+        trusted_now: u64,
+    ) -> Result<Command> {
+        self.sample_current()?;
+        self.token_matches(token)?;
+        account.check()?;
+        let d = self
+            .state
+            .drafts
+            .iter()
+            .find(|d| d.id == id && d.revision == revision && d.account == account.identity)
+            .ok_or(WalletError::RecoveryGuarded)?;
+        require(
+            d.account.context == self.state.selected.context && inputs.len() == d.fields.rows.len(),
+        )?;
+        require(
+            inputs
+                .iter()
+                .zip(&d.fields.rows)
+                .all(|(i, row)| i.raw_input_bytes() == row.input),
+        )?;
+        require(
+            self.inspect_inputs(token, inputs, trusted_now)?
+                .all_valid_for_selected(),
+        )?;
+        require(inputs.iter().zip(&d.fields.rows).all(|(i, row)| {
+            i.matches_payment(&row.payment, d.fields.request_id.as_deref(), &d.fields.memo)
+        }))?;
+        let command = Command::Quote {
+            legs: d.fields.rows.iter().map(|r| r.payment.clone()).collect(),
+            memo: d.fields.memo.clone(),
+            request_id: d.fields.request_id.clone(),
+            fee: d.fields.fee,
+        };
+        require(command.valid())?;
+        Ok(command)
+    }
+    /// All rows are freshly validated before ordinary local approval is offered.
+    pub fn prepare_batch(
+        &self,
+        token: &ViewToken,
+        account: &AccountRoute,
+        id: Id,
+        revision: Id,
+        inputs: &[SignedInput<'_>],
+        trusted_now: u64,
+        wallet: &NativeWallet,
+        session: &Session,
+    ) -> Result<BatchPreparation> {
+        account.check_wallet(wallet, session)?;
+        let command = self.checked_draft(token, account, id, revision, inputs, trusted_now)?;
+        let binding = hash(&encode(&(
+            self.instance,
+            self.generation,
+            id,
+            revision,
+            account.digest()?,
+            &command,
+        ))?);
+        let preview = wallet
+            .authority
+            .preview_network_preparation(session, &binding)
+            .map_err(refused)?;
+        self.publish(token, || BatchPreparation {
+            token: token.clone(),
+            draft: id,
+            revision,
+            binding,
+            account: account.identity.clone(),
+            preview,
+            authority: wallet.authority.clone(),
+            session: session.clone(),
+        })
+    }
+    /// Revalidate at consumption (including expiry); this ends at local
+    /// preparation. The ordinary runtime quote/Confirm flow still owns consent.
+    pub fn approve_batch(
+        &self,
+        prepared: BatchPreparation,
+        account: &AccountRoute,
+        inputs: &[SignedInput<'_>],
+        trusted_now: u64,
+        approval: &WireAuthorization,
+    ) -> Result<PreparedBatch> {
+        require(prepared.account == account.identity)?;
+        let command = self.checked_draft(
+            &prepared.token,
+            account,
+            prepared.draft,
+            prepared.revision,
+            inputs,
+            trusted_now,
+        )?;
+        prepared
+            .authority
+            .check_preview_authorization(&prepared.session, &prepared.preview, approval)
+            .map_err(refused)?;
+        prepared
+            .authority
+            .consume_network_preparation(approval, &prepared.binding)
+            .map_err(refused)?;
+        self.publish(&prepared.token, || PreparedBatch {
+            quote_request: command,
+        })
+    }
+    /// Retains NOT_DISPATCHED contact Confirm DATA using the actual client codec.
+    /// Full account and socket route are pinned before the request is retained.
+    pub fn retain_original(
+        &self,
+        token: &ViewToken,
+        account: &AccountRoute,
+        socket: &Path,
+        state_directory: &Path,
+        command: TypedRuntimeCommand,
+    ) -> Result<OriginalCommandRoute> {
+        self.sample_current()?;
+        self.token_matches(token)?;
+        account.check()?;
+        require(account.identity.context == self.state.selected.context)?;
+        let client = Arc::new(
+            RuntimeClient::open_protected(socket, state_directory, account.key.clone())
+                .map_err(refused)?,
+        );
+        let (a, s) = self.native()?;
+        client
+            .retain_bound(&account.binding(), account.digest()?, command)
+            .map_err(refused)?
+            .guard_observation(a.clone(), s.clone())
+            .map_err(refused)
+    }
+    /// Exact original discovery is independent of the visible network. Missing
+    /// full-context adjuncts remain guarded; selection cannot backfill them.
+    pub fn open_original(
+        &self,
+        account: &AccountRoute,
+        socket: &Path,
+        state_directory: &Path,
+        id: &str,
+    ) -> Result<OriginalCommandRoute> {
+        self.sample_current()?;
+        account.check()?;
+        let client = Arc::new(
+            RuntimeClient::open_protected(socket, state_directory, account.key.clone())
+                .map_err(refused)?,
+        );
+        let (a, s) = self.native()?;
+        client
+            .load_original_route(&account.binding(), account.digest()?, id)
+            .map_err(refused)?
+            .guard_observation(a.clone(), s.clone())
+            .map_err(refused)
+    }
+}
+macro_rules! redact { ($($t:ty),*) => {$ (impl std::fmt::Debug for $t {fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result {f.write_str(concat!(stringify!($t),"([REDACTED])"))}})*}; }
+redact!(
+    InstalledNetwork,
+    NetworkConfiguration,
+    AccountRoute,
+    DraftRow,
+    DraftFields,
+    DraftView,
+    ViewToken,
+    BatchPreparation,
+    PreparedBatch,
+    NativeNetwork
+);
+
+fn borrow_credential<'a>(credential: &'a Credential<'a>) -> Credential<'a> {
+    match credential {
+        Credential::Password { slot, password } => Credential::Password {
+            slot: *slot,
+            password,
+        },
+        Credential::Hardware {
+            operation_id,
+            material,
+        } => Credential::Hardware {
+            operation_id: *operation_id,
+            material,
+        },
+        Credential::Passkey {
+            operation_id,
+            material,
+        } => Credential::Passkey {
+            operation_id: *operation_id,
+            material,
+        },
+        Credential::Unprotected => Credential::Unprotected,
+    }
+}

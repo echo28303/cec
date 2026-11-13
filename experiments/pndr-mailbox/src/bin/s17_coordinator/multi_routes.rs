@@ -1182,13 +1182,25 @@ mod tests {
 
     #[test]
     fn staged_s01b_admits_only_the_original_self_route_count() {
-        let root = Path::new(pndr_mailbox::pndr_s28_grant::WALLET_W04_W05_S01B_ROOT);
-        assert!(staged_route_count_allowed(root, 1));
-        for count in [0, 2, 3] {
-            assert!(!staged_route_count_allowed(root, count));
+        for root in [
+            pndr_mailbox::pndr_s28_grant::WALLET_W04_W05_S01B_ROOT,
+            pndr_mailbox::pndr_s28_grant::DPOS_B06_ROOT,
+        ]
+        .into_iter()
+        .chain(pndr_mailbox::pndr_s28_grant::WALLET_W06_W10_S10_ROUTES.map(|r| r.root))
+        {
+            let root = Path::new(root);
+            assert!(staged_route_count_allowed(root, 1));
+            for count in [0, 2, 3] {
+                assert!(!staged_route_count_allowed(root, count));
+            }
+            for neighbor in [
+                root.join("child"),
+                PathBuf::from(format!("{}-other", root.display())),
+            ] {
+                assert!(!staged_route_count_allowed(&neighbor, 1));
+            }
         }
-        let neighbor = PathBuf::from(format!("{}-other", root.display()));
-        assert!(!staged_route_count_allowed(&neighbor, 1));
         for legacy in pndr_mailbox::pndr_s28_grant::WALLET_W03_S07_ROOTS
             .iter()
             .chain(pndr_mailbox::pndr_s28_grant::WALLET_W03_S08_ROOTS.iter())
@@ -1226,6 +1238,7 @@ fn staged_route_count_allowed(root: &Path, count: usize) -> bool {
         || l::is_wallet_s07r1_root(root)
         || l::is_wallet_w06_s06_root(root)
         || l::is_wallet_w06_s09_root(root)
+        || l::is_wallet_w06_s10_root(root)
         || l::is_wallet_s10_root(root)
     {
         // Stage-1 initialization retains its original self delivery route.
@@ -1256,6 +1269,7 @@ pub(super) fn initialize_staged(
         || l::is_wallet_s07r1_root(&root)
         || l::is_wallet_w06_s06_root(&root)
         || l::is_wallet_w06_s09_root(&root)
+        || l::is_wallet_w06_s10_root(&root)
         || l::is_wallet_s10_root(&root)
     {
         super::wallet_s01b::admission(&root)?;

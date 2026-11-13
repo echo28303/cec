@@ -569,6 +569,8 @@ impl LocalPndrAuthorization {
                     .authorization
             } else if cec_core::pndr_wallet_w06_s06_binding::verify(&m["pndr_binding"]).is_ok() {
                 cec_core::pndr_wallet_w06_s06_binding::AUTHORIZATION_SCHEMA
+            } else if cec_core::pndr_wallet_w06_s10_binding::verify(&m["pndr_binding"]).is_ok() {
+                cec_core::pndr_wallet_w06_s10_binding::AUTHORIZATION_SCHEMA
             } else if cec_core::pndr_wallet_s07r1_binding::verify(&m["pndr_binding"]).is_ok() {
                 cec_core::pndr_wallet_s07r1_binding::AUTHORIZATION_SCHEMA
             } else if cec_core::pndr_wallet_s05b_binding::verify(&m["pndr_binding"]).is_ok() {

@@ -29,6 +29,8 @@ pub(crate) mod backup_policy;
 mod catalog_continuity;
 #[path = "protected_copy_records.rs"]
 pub(crate) mod copies;
+#[path = "native_network_store.rs"]
+pub(crate) mod network_store;
 #[path = "protected_owner.rs"]
 mod owner;
 #[path = "protected_personal_records.rs"]
@@ -300,6 +302,10 @@ struct Payload {
     copy_records_initialized: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     backup_policy_initialized: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    network_view_initialized: Option<Id>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    onboarding: Option<Id>,
 }
 impl Drop for Payload {
     fn drop(&mut self) {
@@ -404,6 +410,8 @@ fn validate_payload_transition(old: &Payload, new: &Payload, phase: &[u8]) -> Re
         || old.personal_records_initialized != new.personal_records_initialized
         || old.copy_records_initialized != new.copy_records_initialized
         || old.backup_policy_initialized != new.backup_policy_initialized
+        || old.network_view_initialized != new.network_view_initialized
+        || old.onboarding != new.onboarding
     {
         return Err(WalletError::RecoveryGuarded);
     }
@@ -1122,6 +1130,8 @@ impl ProtectedSetup {
             personal_records_initialized: false,
             copy_records_initialized: false,
             backup_policy_initialized: false,
+            network_view_initialized: None,
+            onboarding: None,
         };
         let protection = match protection {
             Protection::Unprotected => vault::Protection::Unprotected,
@@ -1276,6 +1286,119 @@ impl ProtectedSetup {
         .map_err(|_| WalletError::RecoveryGuarded)
     }
 
+    pub(crate) fn open_onboarding(
+        directory: &Path,
+        id: Id,
+        current: Credential<'_>,
+        intent: Id,
+        allocation: Id,
+        namespace: Id,
+        label: Id,
+    ) -> Result<Self> {
+        setup::private_directory(directory)?;
+        require_marker(directory, id)?;
+        let vault_directory = directory.join(VAULT_DIRECTORY);
+        let vault = if !crate::wallet_recovery_package::files::exists(
+            &vault_directory.join("CURRENT"),
+        )? {
+            // The only root-only prefix eligible for continuation is the actual
+            // original create candidate, before any Catalog allocation/effects.
+            vault::Vault::resume_created_original(&vault_directory,id,current.unlock(),|raw| {
+                let data:Payload=serde_json::from_slice(raw).map_err(|_|vault::Error::Invalid)?;
+                let valid=matches!(&data.allocation.action,Action::Allocate{version:DerivationVersion::DevV1,namespace:original,label:name}
+                    if *original==namespace&&<Id>::from(Sha256::digest(name.as_bytes()))==label);
+                if data.version!=1||data.vault_id!=id||data.location!=location(directory)||data.root==[0;32]||data.catalog_key==[0;32]
+                    ||data.allocation.request_id!=allocation||!valid||data.catalog_phase!=CatalogPhase::NeverCreated
+                    ||data.allocation_receipt.is_some()||data.material.is_some()||data.onboarding.is_some() {return Err(vault::Error::Invalid)}
+                Ok(())
+            }).map_err(vault_error)?
+        } else {
+            vault::Vault::open_for_initialization_resume(&vault_directory, id, current.unlock())
+                .map_err(vault_error)?
+        };
+        let mut this = Self {
+            directory: directory.into(),
+            id,
+            vault,
+        };
+        if crate::wallet_recovery_package::files::exists(
+            &directory.join(VAULT_DIRECTORY).join("CANDIDATE"),
+        )? {
+            let data = this.load()?;
+            if let Some(anchor) = data.onboarding {
+                if anchor != intent {
+                    return Err(WalletError::RecoveryGuarded);
+                }
+                // Only the original owning initialization transition may be
+                // selected. Its validator retains root/key/allocation/context.
+                drop(this);
+                return Self::resume_initialization(directory, id, current);
+            }
+            let mutation =
+                payload_mutation(id, data.allocation.request_id, b"onboarding-initialized-v1");
+            let generation = this.vault.generation();
+            this.vault
+                .resume_payload(mutation, generation, current.unlock(), |old, new| {
+                    let mut old: Payload =
+                        serde_json::from_slice(old).map_err(|_| vault::Error::Invalid)?;
+                    let new: Payload =
+                        serde_json::from_slice(new).map_err(|_| vault::Error::Invalid)?;
+                    if old.onboarding.is_some() || new.onboarding != Some(intent) {
+                        return Err(vault::Error::Invalid);
+                    }
+                    old.onboarding = Some(intent);
+                    if encode(&old).map_err(|_| vault::Error::Invalid)?.as_slice()
+                        != encode(&new).map_err(|_| vault::Error::Invalid)?.as_slice()
+                    {
+                        return Err(vault::Error::Invalid);
+                    }
+                    Ok(())
+                })
+                .map_err(vault_error)?;
+        }
+        this.load()?;
+        Ok(this)
+    }
+    // The setup anchor binds only a coordinator intent, never another root or
+    // engine. Missing setup records after anchoring cannot initialize a new one.
+    pub(crate) fn onboarding_anchor(&self) -> Result<Option<Id>> {
+        Ok(self.load()?.onboarding)
+    }
+    pub(crate) fn anchor_onboarding(&mut self, current: &Credential<'_>, intent: Id) -> Result<()> {
+        self.vault
+            .authenticate_current(current.unlock())
+            .map_err(vault_error)?;
+        let mut data = self.load()?;
+        if let Some(saved) = data.onboarding {
+            if saved != intent {
+                return Err(WalletError::RecoveryGuarded);
+            }
+            return Ok(());
+        }
+        data.onboarding = Some(intent);
+        self.save(&data, current, b"onboarding-initialized-v1")
+    }
+    pub(crate) fn check_onboarding_create(
+        &self,
+        allocation: Id,
+        namespace: Id,
+        label: Id,
+    ) -> Result<()> {
+        let data = self.load()?;
+        match &data.allocation.action {
+            Action::Allocate {
+                version: DerivationVersion::DevV1,
+                namespace: original,
+                label: name,
+            } if data.allocation.request_id == allocation
+                && *original == namespace
+                && <Id>::from(Sha256::digest(name.as_bytes())) == label =>
+            {
+                Ok(())
+            }
+            _ => Err(WalletError::RecoveryGuarded),
+        }
+    }
     pub fn generation(&self) -> u64 {
         self.vault.generation()
     }
