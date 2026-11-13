@@ -1762,7 +1762,15 @@ and unchanged NS9 late-refresh evidence; check changed runtime/download/control
 joins only. Neither the old277.610s archive subtotal nor fixture11.426s predicts
 original performance. Known authority or capacity failure still blocks startup.
 
-Select actual SDK, ordinary wallet and native compiled closures with the current
+Before building, check that the original enrolled helper, primary verifier and
+fixed worker objects still exist at their exact pins. Historical manifests alone
+do not preserve executable bytes after binary retirement; missing pins block
+adoption without starting the original clock. Keep the workspace lock byte-identical
+to the original profile's `Cargo.lock`: NAM proof identity includes that lock.
+OBS1's two incidental swap-base dependencies were removed using existing ABCI type
+reexports, preserving the original proof identity without changing signed pins.
+
+Select actual SDK, ordinary wallet and native compiled closures with that exact
 lockfile. Preserve the enrolled primary and each reused role's true origin,
 including DIAG3 provider, DIAG4 mounts, DIAG5 transport/Stop and DIAG2 archive reuse.
 The managed wallet-test late scheduling channel uses real original clocks and
