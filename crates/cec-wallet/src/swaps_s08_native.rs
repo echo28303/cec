@@ -1318,3 +1318,180 @@ fn native_swaps_s08_phase() {
     assert!(result.is_ok(), "SWAPS_S08_PHASE_FAILED");
     println!("SWAPS_S08_PHASE_PASS");
 }
+
+// Offline retained-input diagnosis only. The caller supplies a read-only,
+// endpoint-masked namespace; this never enters the owner runtime or wallet.
+#[test]
+#[ignore = "requires isolated retained immutable inputs"]
+fn diag4_original_configuration() {
+    assert_eq!(std::env::var("CEC_DIAG4_OFFLINE").as_deref(), Ok("1"));
+    // This test executable is deliberately not adopted by the retained selection.
+    // Authenticate immutable inputs with the production loaders; never bypass
+    // Run::load's actual-SDK guard or claim current runtime adoption.
+    let root = selected_root().unwrap();
+    let raw: Value = serde_json::from_slice(
+        &read(
+            &root.join("s08-native-onward-received-owner-0-config.json"),
+            65536,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let config: OwnerRuntimeConfig = serde_json::from_value(raw.clone()).unwrap();
+    let selected =
+        crate::pndr_owner_backend::claim_continuation::load_selected_operational_runtime()
+            .unwrap()
+            .unwrap();
+    let profile = cec_abci::cli::NamProfileFiles::load(&config.profile_directory).unwrap();
+    let crate::pndr_owner_runtime::ReleaseSettings::Local { authorization, .. } = &config.release
+    else {
+        panic!("DIAG4_LOCAL");
+    };
+    let genesis = ApplicationGenesis::load_swaps_s08_local_with_cancel(
+        &config.history_helper.worker().unwrap().path,
+        &config.engine_genesis.path,
+        hash(&config.engine_genesis.sha256_hex).unwrap(),
+        hash(&config.expected.config_hex).unwrap(),
+        profile.artifacts(),
+        profile.trust(),
+        &authorization.private_bytes(262144).unwrap(),
+        Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        Instant::now() + Duration::from_secs(90),
+    )
+    .unwrap()
+    .with_operational_extension(selected.permit.clone())
+    .unwrap();
+    let roles: Value =
+        serde_json::from_slice(&read(&selected.roles_path(), 262144).unwrap()).unwrap();
+    let native = root.join("native");
+    let mut input: Value =
+        serde_json::from_slice(&read(&root.join("runtime.json"), 65536).unwrap()).unwrap();
+    select_current_discovery_input(&root, &native, &mut input, &roles).unwrap();
+    let manifest =
+        serde_json::from_slice(&read(&native.join("manifest.json"), 262144).unwrap()).unwrap();
+    let run = Run {
+        engine: config.engine_genesis.path.clone(),
+        root,
+        genesis: Arc::new(genesis),
+        roles,
+        input,
+        manifest,
+        native,
+    };
+    let owner = std::env::var("CEC_SWAPS_S08_OWNER")
+        .unwrap()
+        .parse::<usize>()
+        .unwrap();
+    assert!(matches!(owner, 0 | 1 | 2));
+    let target = raw["history_target"].as_u64().unwrap();
+    let mut candidate = run.config(owner, target, owner == 1).unwrap();
+    run.s08_receive_only_actor_config(owner, &mut candidate)
+        .unwrap();
+    if owner == 0 {
+        assert!(candidate == raw, "DIAG4_EXACT_CAPTURE_BUILDER");
+    }
+    let check = |value: Value| {
+        let config: OwnerRuntimeConfig = serde_json::from_value(value).unwrap();
+        crate::pndr_owner_runtime::preflight_receiving_configuration(
+            &config,
+            run.genesis.clone(),
+            run.supplemental_verifier().unwrap(),
+        )
+    };
+    let before = cec_abci::pndr_call_metrics::snapshot();
+    let result = if owner == 0 {
+        crate::pndr_owner_runtime::preflight_receiving_configuration(
+            &config,
+            run.genesis.clone(),
+            run.supplemental_verifier().unwrap(),
+        )
+    } else {
+        check(candidate.clone())
+    };
+    if std::env::var_os("CEC_DIAG4_BASELINE").is_none() {
+        assert!(result.is_ok(), "DIAG4_CORRECTED_COMPOSITION");
+        let output = PathBuf::from(std::env::var_os("CEC_DIAG4_OUTPUT").unwrap());
+        save(
+            &output.join(format!("owner-{owner}-candidate.json")),
+            &candidate,
+        )
+        .unwrap();
+        for (name, changed) in [
+            ("outgoing", {
+                let mut v = candidate.clone();
+                v["receive_only"] = json!(false);
+                v
+            }),
+            ("recovery_continuation", {
+                let mut v = candidate.clone();
+                v["swap_claim_continuation"] = v["engine_genesis"].clone();
+                v
+            }),
+            ("crossed_context", {
+                let mut v = candidate.clone();
+                v["expected"]["network_hex"] = json!("00".repeat(32));
+                v
+            }),
+            ("missing_escrow", {
+                let mut v = candidate.clone();
+                v["escrow_worker"] = Value::Null;
+                v
+            }),
+            ("crossed_worker", {
+                let mut v = candidate.clone();
+                v["contact_history_worker"]["sha256_hex"] = json!("00".repeat(32));
+                v
+            }),
+            ("crossed_owner", {
+                let mut v = candidate.clone();
+                let other = run
+                    .config(if owner == 0 { 2 } else { 0 }, target, false)
+                    .unwrap();
+                v["services"]["receive_enrollment"] =
+                    other["services"]["receive_enrollment"].clone();
+                v
+            }),
+        ] {
+            assert!(check(changed).is_err(), "DIAG4_REFUSAL_{name}");
+            eprintln!("DIAG4_REFUSAL owner={owner} case={name} status=PASS");
+        }
+        assert!(
+            crate::pndr_owner_runtime::preflight_receiving_configuration(
+                &serde_json::from_value(candidate.clone()).unwrap(),
+                run.genesis.clone(),
+                None
+            )
+            .is_err()
+        );
+        if owner == 1 {
+            let mut missing_abort = candidate.clone();
+            missing_abort["receive_only_external_abort_trade_hex"] = Value::Null;
+            assert!(
+                check(missing_abort).is_err(),
+                "DIAG4_BOB_EXACT_ABORT_REQUIRED"
+            );
+        }
+        let mut missing = candidate.clone();
+        missing["services"]
+            .as_object_mut()
+            .unwrap()
+            .remove("original");
+        assert!(serde_json::from_value::<OwnerRuntimeConfig>(missing).is_err());
+        eprintln!("DIAG4_REFUSAL owner={owner} case=missing_original_or_supplemental status=PASS");
+    }
+    let delta = cec_abci::pndr_call_metrics::snapshot().delta_since(before);
+    assert_eq!(delta.coordinator_calls, 0, "DIAG4_NO_PROVIDER_IPC");
+    assert_eq!(delta.discovery_worker_calls, 0, "DIAG4_NO_DISCOVERY_WORKER");
+    eprintln!(
+        "DIAG4_COMPOSITION owner={owner} composed_ok={}",
+        result.is_ok()
+    );
+    if std::env::var("CEC_DIAG4_BASELINE").as_deref() == Ok("1") {
+        assert!(matches!(
+            result,
+            Err(crate::pndr_owner_runtime::Error::Configuration)
+        ));
+    } else {
+        assert!(result.is_ok(), "DIAG4_CORRECTED_COMPOSITION");
+    }
+}

@@ -2056,6 +2056,21 @@ def replace_view(path,data):
     temporary.chmod(0o600);os.replace(temporary,path)
 
 
+# Immutable original-owner inputs consumed by the shared production service
+# constructor. Keep archive authority alongside enrollment in the receiving view.
+ORIGINAL_RECEIVING_LOCAL_INPUTS = (
+    'enrollment','own-receive-enrollment','own-receive-original',
+    'writer-context','original-recovery-kit',
+    'sa/config','sb/config','ra/config','rb/config','routes',
+)
+
+
+def original_receiving_local_mounts(mount):
+    for actor in ('p','r'):
+        for name in ORIGINAL_RECEIVING_LOCAL_INPUTS:
+            mount(ROOT/actor/name)
+
+
 def service_mounts(roles,query_only=False):
     """A chain service view contains no original actor or driver private state."""
     view = ROOT/'core/service-view'
@@ -2253,11 +2268,10 @@ def service_mounts(roles,query_only=False):
         # Alice and Carol use their existing protected owners, in the same
         # private namespace as their authenticated control connection.
         mount(ROOT/'provider-setup-plan');mount(ROOT/'funding-origin');mount(ROOT/'history')
+        original_receiving_local_mounts(mount)
         for actor in ('p','r'):
             mount(ROOT/'w'/actor,writable=True)
-            for name in ('c.sock','enrollment','own-receive-enrollment','own-receive-original',
-                         'writer-context','sa/config','sb/config','ra/config','rb/config','routes'):
-                mount(ROOT/actor/name,writable=name.endswith('.sock'))
+            mount(ROOT/actor/'c.sock',writable=True)
             for provider in ('sa','sb','ra','rb'):mount(ROOT/actor/provider/'m.sock',writable=True)
     # The supervisor receives only a pin of the selected fixture executable;
     # commands are phase/owner scoped below and cannot execute arbitrary code.

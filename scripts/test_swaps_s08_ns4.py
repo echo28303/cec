@@ -18,6 +18,16 @@ def controller(ordinal=15):
 
 
 class IntakeOnlyTests(unittest.TestCase):
+    def test_original_receiving_mounts_include_owner_archive_authority_read_only(self):
+        s=controller(16)
+        mounts=[]
+        s.original_receiving_local_mounts(lambda path, **options: mounts.append((path,options)))
+        for actor in ('p','r'):
+            self.assertIn((s.ROOT/actor/'original-recovery-kit',{}),mounts)
+            self.assertIn((s.ROOT/actor/'own-receive-enrollment',{}),mounts)
+        self.assertTrue(all(not options and not str(path).endswith('.sock') for path,options in mounts))
+
+
     def fixture(self,s,root):
         s.ROOT=root
         def save(name,value):

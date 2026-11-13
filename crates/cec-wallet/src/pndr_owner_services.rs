@@ -2456,7 +2456,10 @@ impl PndrOwnerServices {
             {
                 return Err(WalletError::Network);
             }
-            self.check_selected_service_worker_pins(&binding)?;
+            self.check_selected_service_worker_pins(&binding)
+                .inspect_err(|error| {
+                    eprintln!("PNDR_OWNER_CONFIG stage=SERVICE_WORKER_PINS class={error}");
+                })?;
             // The separate restored capacity check authenticates imported kit,
             // original grants and actual FENCE/current writer. No old owner path
             // is reopened, and this service selection grants no financial proof.
@@ -2527,6 +2530,7 @@ impl PndrOwnerServices {
                 .as_ref()
                 .is_none_or(|plan| plan.path != expected_plan)
         {
+            eprintln!("PNDR_OWNER_CONFIG stage=ORIGINAL_SERVICE_LAYOUT reason=OWNER_BINDING");
             return Err(WalletError::Network);
         }
         let secrets = read(&selected.owner_root.join("setup-secrets"), 224)?;
@@ -2553,13 +2557,17 @@ impl PndrOwnerServices {
                 &expected_context,
             )
             .map_err(|_| WalletError::Network)?;
-        self.check_selected_service_worker_pins(&binding)?;
+        self.check_selected_service_worker_pins(&binding)
+            .inspect_err(|error| {
+                eprintln!("PNDR_OWNER_CONFIG stage=SERVICE_WORKER_PINS class={error}");
+            })?;
         let enrollment = self.original_enrollment()?;
         let (pair, _, _) = guarded(protection::enrollment_context(&enrollment))?;
         if pair.capacity.identity() != binding.capacity || pair.original != original.0 {
             return Err(WalletError::Network);
         }
-        let kit = read(&selected.endpoint_root.join("original-recovery-kit"), 16384)?;
+        let kit = read(&selected.endpoint_root.join("original-recovery-kit"), 16384)
+            .inspect_err(|error| eprintln!("PNDR_OWNER_CONFIG stage=ORIGINAL_ARCHIVE_AUTHORITY reason=RECOVERY_KIT_READ class={error}"))?;
         let a = read(&selected.endpoint_root.join("sa/config"), 16384)?;
         let b = read(&selected.endpoint_root.join("sb/config"), 16384)?;
         cec_core::pndr_s28_grant::verify_local_archive_authority(
@@ -2731,11 +2739,14 @@ impl PndrOwnerServices {
             || own_sender.original != original.0
             || own_recipient.original != original.0
         {
+            eprintln!("PNDR_OWNER_CONFIG stage=ENROLLMENT_JOIN reason=ORIGINAL_PAIR");
             return Err(WalletError::Network);
         }
         if services.config.current_discovery_worker.is_some()
             && services.config.replacement_bootstrap.is_none()
-            && !services.current_nam_own_receive()?
+            && !services.current_nam_own_receive().inspect_err(|error| {
+                eprintln!("PNDR_OWNER_CONFIG stage=OWN_RECEIVE class={error}");
+            })?
         {
             return Err(WalletError::Request);
         }

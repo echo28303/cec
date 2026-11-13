@@ -1129,3 +1129,46 @@ though its wall deadline had unused time. Preserve the exact failed snapshot and
 retained state; no restart, new allowance or runtime correction follows this
 result. Signed stopped H5623 is distinct from reused accounting H5477/H5478.
 The support S08 SUMMARY records actual durations, cleanup and remaining gates.
+
+### S08-DIAG4: original receiving configuration, offline only
+
+NS5's exact Alice config is the saved **service-view** copy, not the older
+similarly named top-level file. Its production path reaches
+`PndrOwnerServices::check_selected_original_services`, then reads the selected
+owner's `original-recovery-kit` before verifying local archive authority. The
+NS5 p/r namespace omitted that immutable input. The resulting `WALLET_IO_ERROR`
+was mapped by service construction to `PNDR_OWNER_CONFIGURATION`; expiry,
+provider corruption and missing financial permission were not that refusal.
+
+`original_receiving_local_mounts` now supplies each original owner's own kit
+read-only alongside its enrollment and provider configurations. It does not
+change the original kit, share Bob's identity, enable an outgoing operation or
+relax archive-authority verification. Closed internal stage/reason attribution
+identifies the failing boundary without logging private values or paths.
+
+The test-only `preflight_receiving_configuration` shares production's mode checks
+and after-genesis constructor composition: runtime worker/pin conversion,
+owner/context/enrollment checks, service construction, supplemental reader
+attachment and local release selection. Production calls the same composition
+at its original position, with setup leases and all later wallet/current-authority
+checks retained. The offline check creates no lease, wallet, actor or transport.
+Its caller must authenticate genesis with the real immutable loader and isolate
+all retained data read-only, mask original filesystem endpoints, and isolate
+network/PID/proc aliases. A new diagnostic executable is not an adopted SDK;
+`Run::load`'s actual-executable check remains intact.
+
+The receiving paths are original Alice and Carol. The separate exact Bob Abort
+uses `config(1, target, true)`: its change route has no discovery worker, so this
+constructor does not enter capacity IPC. Offline admission requires the fixed
+restored layout, explicit matching original trade and no discovery/plan/bootstrap
+or continuation capability. A Bob receiving snapshot is a different route and
+is not admitted by this offline boundary. No constructor result is serialized as
+authority or used to skip startup validation.
+
+DIAG4 grants no service restart, receiving publication, live adoption, clock,
+proof, reconstruction, Continue or payment. Full archive audits, normal wallet
+reopen/reconciliation, current service authority, receiving/protection/eligibility,
+Carol's accounting join and Bob's live Abort remain unevaluated here. Reuse the
+confirmed Transfer, consumed reconstruction, provider adoption, Bob snapshot,
+Stop evidence and H5477/H5478 replay. The maintained support report records the
+component checks separately from historical NS5 timing; no new allowance follows.
