@@ -967,3 +967,38 @@ financial handover can pause signing indefinitely; partial retained reservations
 can prevent a competing refund.
 The S04 evidence is reused at its original pins. S05 does not repeat the
 original-kit/FENCE campaign or authorize S06 or public activation.
+
+
+### Informational Bitcoin Abort public history (S08-OBS1)
+
+`OwnerActor::bitcoin_swap_command(External::Abort)` uses
+`observe_bitcoin_abort` and `PndrOwnerServices::observe_swaps_history`. The latter
+captures an `ObservationLease` from the normal current protected owner and calls
+the existing incremental native observer/evaluator. The private origin seal binds
+that exact replay start, wallet, selected head, public record and context. Recovery
+or bootstrap DATA cannot mint this capability. Lease checks bracket verification,
+rooted queries and final return, including failures.
+
+The unselected result requires the target H result to match the genuinely signed
+H+1 application hash through the same native verifier. H+1 is authentication
+evidence, not a later observed timestamp. `ObservedIncremental` and
+`NativeAbortObservation` expose no selected-view, funding, signing or publication
+conversion. They share the exact existing Fund proof/context and signed freshness
+checks; the owner rechecks the retained approval/trade and exact Fund/C/N and
+returns the authenticated consumption winner with explicit base/target provenance.
+
+Each command permits at most two bounded public targets, with strictly increasing
+height and consensus seconds on resampling and one unchanged absolute parent.
+The downloader captures one finite turn including signed successor evidence; it
+never loops to chase a remote tip. Initial, post-Bitcoin and consumption samples
+retain signed300/300/2, exact Bitcoin tip checks and the final both-chain age join.
+The dormant one-use late Bitcoin decision remains shared by both targets.
+
+Public captured inputs and COW objects may be written. Normal owner opening,
+request/result persistence and external observation journals remain required.
+Refreshing this informational view performs no private recovery-archive build,
+paired archive audit, provider archive publication or native joint-head selection.
+Fund/sign/submit/Claim/Refund, receiving and ordinary private/protected advancement
+continue using `NativeFunding` and their existing recovery/publication obligations.
+An uncertain protected base still refuses. This component repair grants no original
+S08 adoption, clock, request admission, refresh or financial authority.

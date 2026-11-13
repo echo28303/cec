@@ -722,6 +722,14 @@ pub struct Work {
     /// Failed content open/read/write/sync operations. Bytes after a failed OS
     /// operation are unknown; this flag/counter forbids claiming complete bytes.
     pub failed_io_operations: u64,
+    /// Actual full archive-verifier invocations (each owns its configured pair
+    /// of independent auditors), including attempts that later refuse.
+    #[cfg(feature = "local-fault-tests")]
+    pub archive_verification_calls: u64,
+    /// Successful current-head replacements that change the public native head.
+    /// Counted at rename, even when a later durability/currentness check fails.
+    #[cfg(feature = "local-fault-tests")]
+    pub native_joint_head_selections: u64,
 }
 #[derive(Default)]
 struct WorkCounters {
@@ -736,6 +744,10 @@ struct WorkCounters {
     file_syncs: AtomicU64,
     directory_syncs: AtomicU64,
     failed_io_operations: AtomicU64,
+    #[cfg(feature = "local-fault-tests")]
+    archive_verification_calls: AtomicU64,
+    #[cfg(feature = "local-fault-tests")]
+    native_joint_head_selections: AtomicU64,
 }
 fn count(counter: &AtomicU64, amount: u64) {
     let _ = counter.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
@@ -756,6 +768,10 @@ impl WorkCounters {
             file_syncs: self.file_syncs.load(Ordering::Relaxed),
             directory_syncs: self.directory_syncs.load(Ordering::Relaxed),
             failed_io_operations: self.failed_io_operations.load(Ordering::Relaxed),
+            #[cfg(feature = "local-fault-tests")]
+            archive_verification_calls: self.archive_verification_calls.load(Ordering::Relaxed),
+            #[cfg(feature = "local-fault-tests")]
+            native_joint_head_selections: self.native_joint_head_selections.load(Ordering::Relaxed),
         }
     }
     fn io<T>(&self, result: std::io::Result<T>) -> Result<T> {
@@ -1139,6 +1155,8 @@ impl OpenedJointHead {
                 .take(257)
                 .read_to_end(&mut identity)
                 .map_err(|_| Error::Io)?;
+            #[cfg(feature = "local-fault-tests")]
+            count(&self._lock.work.archive_verification_calls, 1);
             let result = authority
                 .verify_archive(
                     binding.clone(),
@@ -2515,6 +2533,8 @@ impl OpenedJointHead {
                 .take(257)
                 .read_to_end(&mut identity)
                 .map_err(|_| Error::Io)?;
+            #[cfg(feature = "local-fault-tests")]
+            count(&self._lock.work.archive_verification_calls, 1);
             let result = authority
                 .verify_archive(
                     prepared.binding.clone(),
@@ -2726,6 +2746,10 @@ impl OpenedJointHead {
             let _timing = PublicationTiming::new("LOCAL_SELECTION");
             self.check_new_publication_effect()?;
             fs::rename(&temporary, self.keyring.join("current-head")).map_err(|_| Error::Io)?;
+            #[cfg(feature = "local-fault-tests")]
+            if binding.command_kind == 2 {
+                count(&self._lock.work.native_joint_head_selections, 1);
+            }
             if let Some(p) = &permit {
                 p.materialized(
                     retained_bytes + encoded.len() as i64 - self.selected_bytes.len() as i64,

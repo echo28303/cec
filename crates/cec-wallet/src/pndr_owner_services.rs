@@ -5349,6 +5349,39 @@ impl PndrOwnerServices {
         view: &mut VerifiedIncremental,
         deadline: Instant,
     ) -> Result<u64> {
+        let tip = self.download_swaps_history(view.height(), deadline, false)?;
+        self.advance_downloaded_history(wallet, view, tip, deadline)?;
+        Ok(view.height())
+    }
+
+    /// The informational Abort route only verifies a public suffix. Financial
+    /// callers above retain their normal durable selected-history path.
+    pub(crate) fn observe_swaps_history(
+        &self,
+        wallet: &WalletV2,
+        deadline: Instant,
+    ) -> Result<cec_abci::incremental::ObservedIncremental> {
+        self.config.history_helper.open()?;
+        pndr_import_history::observe_with(
+            wallet,
+            &self.genesis,
+            &HistoryPaths {
+                helper: &self.config.history_helper.path,
+                engine_genesis: &self.config.engine_genesis,
+                blocks: &self.config.history_blocks,
+                pages: &self.config.public_pages,
+            },
+            deadline,
+            |from, parent| self.download_swaps_history(from, parent, true),
+        )
+    }
+
+    fn download_swaps_history(
+        &self,
+        from: u64,
+        deadline: Instant,
+        observation_only: bool,
+    ) -> Result<u64> {
         let descriptor = self.genesis.ledger().descriptor();
         if !descriptor.swaps_local() || !self.check_selected_original_services()? {
             return Err(WalletError::Network);
@@ -5399,15 +5432,19 @@ impl PndrOwnerServices {
             cache: self.config.history_blocks.clone(),
             request_timeout: Duration::from_secs(30),
         };
-        let tip = crate::runtime_history::download_p10_snapshot(
+        let download = if observation_only {
+            crate::runtime_history::download_p10_observation
+        } else {
+            crate::runtime_history::download_p10_snapshot
+        };
+        let tip = download(
             &history,
-            view.height(),
+            from,
             Arc::new(std::sync::atomic::AtomicBool::new(false)),
             deadline,
         )
         .map_err(|_| WalletError::History)?;
-        self.advance_downloaded_history(wallet, view, tip, deadline)?;
-        Ok(view.height())
+        Ok(tip)
     }
 
     /// Restore has already fetched its original-source snapshot into the bound

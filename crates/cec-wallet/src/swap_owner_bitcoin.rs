@@ -367,17 +367,12 @@ impl PndrOwnerBackend {
             let services = &self.services;
             Some(observe_bitcoin_abort(
                 &mut self.wallet,
-                &mut self.view,
                 trade,
                 &approved,
                 funding,
                 &mut adapter,
                 deadline,
-                |wallet, view, deadline| {
-                    services
-                        .refresh_swaps_history(wallet, view, deadline)
-                        .map(|_| ())
-                },
+                |wallet, deadline| services.observe_swaps_history(wallet, deadline),
                 &AbortClock::default(),
             )?)
         } else {
@@ -682,6 +677,26 @@ impl AbortClock {
         };
         run().ok_or(cec_swap_core::Error::Deadline)
     }
+    fn verify_public<'a>(
+        &self,
+        view: &'a mut cec_abci::incremental::ObservedIncremental,
+        approved: &ApprovedNativeIntent,
+        funding: Id,
+        trade: &TradeData,
+    ) -> cec_swap_core::Result<cec_swap_base::nam::NativeAbortObservation<'a>> {
+        let c = cec_nam::note::FieldBytes::new(trade.escrow)
+            .map_err(|_| cec_swap_core::Error::Terms)?;
+        let n = cec_nam::note::FieldBytes::new(trade.consumption)
+            .map_err(|_| cec_swap_core::Error::Terms)?;
+        #[cfg(feature = "local-fault-tests")]
+        if let Some(clock) = &self.component {
+            return cec_swap_base::nam::NativeAbortObservation::verify_component(
+                view, approved, funding, c, n, clock,
+            );
+        }
+        cec_swap_base::nam::NativeAbortObservation::verify(view, approved, funding, c, n)
+    }
+    #[cfg(test)]
     fn verify<'a>(
         &self,
         view: &'a mut VerifiedIncremental,
@@ -754,6 +769,119 @@ const ABORT_OBSERVATION_SELECTIONS: usize = 2;
 
 pub(crate) fn observe_bitcoin_abort(
     wallet: &mut crate::wallet_v2::WalletV2,
+    trade: &TradeData,
+    approved: &ApprovedNativeIntent,
+    funding: Id,
+    adapter: &mut cec_swap_btc::nam::LocalNamAdapter,
+    deadline: Instant,
+    mut fetch: impl FnMut(
+        &crate::wallet_v2::WalletV2,
+        Instant,
+    ) -> Result<cec_abci::incremental::ObservedIncremental>,
+    clock: &AbortClock,
+) -> Result<serde_json::Value> {
+    let mut stale_cursor = None;
+    for attempt in 0..ABORT_OBSERVATION_SELECTIONS {
+        if Instant::now() >= deadline {
+            return Err(WalletError::History);
+        }
+        if wallet.store.swap_approval(&trade.approval)? != trade.approval_data() {
+            return Err(WalletError::History);
+        }
+        let started = Instant::now();
+        let mut observed = fetch(wallet, deadline)?;
+        let cursor = (
+            observed.height(),
+            observed
+                .consensus_time()
+                .ok_or(WalletError::History)?
+                .seconds,
+        );
+        let operation = (|| -> Result<cec_swap_core::Result<serde_json::Value>> {
+            observed.check_current().map_err(|_| WalletError::History)?;
+            let actual =
+                crate::swap_owner::native_context_for_descriptor(observed.network_descriptor())?;
+            let (checked, _) = trade.restore(&actual, wallet.nam_owner()?.bytes())?;
+            if checked.intent() != approved.intent() {
+                return Err(WalletError::History);
+            }
+            if stale_cursor.is_some_and(|(height, time)| cursor.0 <= height || cursor.1 <= time) {
+                return Ok(Err(cec_swap_core::Error::Stale));
+            }
+            if Instant::now() >= deadline {
+                return Err(WalletError::History);
+            }
+            let target_block = observed
+                .authenticated_native_cursor()
+                .map_err(|_| WalletError::History)?
+                .0;
+            let provenance = serde_json::json!({
+                "kind":"unselected_public_suffix",
+                "protected_base_height":observed.source_height(),
+                "protected_base_state_hash_hex":hex::encode(observed.source_app_hash()),
+                "protected_base_selection_sha256_hex":hex::encode(observed.source_selection_hash()),
+                "protected_base_public_record_sha256_hex":hex::encode(observed.source_public_record_hash()),
+                "observed_target_height":observed.height(),
+                "observed_target_block_hash_hex":hex::encode(target_block),
+                "observed_target_state_hash_hex":hex::encode(observed.app_hash()),
+                "signed_successor_height":observed.successor_height(),
+                "signed_successor_block_hash_hex":hex::encode(observed.successor_block_hash()),
+                "selected_into_wallet":false
+            });
+            let verify_started = Instant::now();
+            let native = match clock.verify_public(&mut observed, approved, funding, trade) {
+                Ok(native) => native,
+                Err(error) => return Ok(Err(error)),
+            };
+            eprintln!(
+                "SWAP_ABORT_PUBLIC stage=FundChecks elapsed_us={} proof_checks={}",
+                verify_started.elapsed().as_micros(),
+                native.funding_proof_checks()
+            );
+            Ok(finish_bitcoin_abort(
+                AbortNative::Public(native),
+                cursor.0,
+                trade,
+                approved,
+                adapter,
+                deadline,
+                clock,
+            )
+            .map(|mut result| {
+                result["native_observation_provenance"] = provenance;
+                result
+            }))
+        })();
+        // Recheck even after a refusing Bitcoin/native operation. Public replay
+        // must never outlive the exact private/public owner base it was minted on.
+        observed.check_current().map_err(|_| WalletError::History)?;
+        if wallet.store.swap_approval(&trade.approval)? != trade.approval_data() {
+            return Err(WalletError::History);
+        }
+        observed.check_current().map_err(|_| WalletError::History)?;
+        eprintln!(
+            "SWAP_ABORT_PUBLIC stage=Target attempt={} native_height={} native_consensus_seconds={} elapsed_us={} ok={}",
+            attempt + 1,
+            cursor.0,
+            cursor.1,
+            started.elapsed().as_micros(),
+            matches!(&operation, Ok(Ok(_)))
+        );
+        match operation? {
+            Ok(result) if Instant::now() < deadline => return Ok(result),
+            Ok(_) => return Err(WalletError::History),
+            Err(cec_swap_core::Error::Stale) if attempt + 1 < ABORT_OBSERVATION_SELECTIONS => {
+                stale_cursor = Some(cursor)
+            }
+            Err(error) => return Err(external_boundary_error(error)),
+        }
+    }
+    Err(external_boundary_error(cec_swap_core::Error::Stale))
+}
+
+#[cfg(test)]
+pub(crate) fn observe_bitcoin_abort_selected_sequence(
+    wallet: &mut crate::wallet_v2::WalletV2,
     view: &mut VerifiedIncremental,
     trade: &TradeData,
     approved: &ApprovedNativeIntent,
@@ -816,8 +944,47 @@ pub(crate) fn observe_bitcoin_abort(
     Err(external_boundary_error(cec_swap_core::Error::Stale))
 }
 
+// A closed local enum factors final observation checks without exposing a
+// trusted-source trait or allowing informational evidence into financial APIs.
+enum AbortNative<'a> {
+    Public(cec_swap_base::nam::NativeAbortObservation<'a>),
+    #[cfg(test)]
+    Selected(cec_swap_base::nam::NativeFunding<'a>),
+}
+impl AbortNative<'_> {
+    fn transaction(&self) -> Id {
+        match self {
+            Self::Public(v) => v.transaction(),
+            #[cfg(test)]
+            Self::Selected(v) => v.transaction(),
+        }
+    }
+    fn native_time(&self) -> u64 {
+        match self {
+            Self::Public(v) => v.native_time(),
+            #[cfg(test)]
+            Self::Selected(v) => v.native_time(),
+        }
+    }
+    fn check_abort_observation(&self, terms: Id) -> cec_swap_core::Result<()> {
+        match self {
+            Self::Public(v) => v.check_abort_observation(terms),
+            #[cfg(test)]
+            Self::Selected(v) => v.check_abort_observation(terms),
+        }
+    }
+    fn current_consumption_with_latest(&self) -> cec_swap_core::Result<(u64, Option<Id>)> {
+        match self {
+            Self::Public(v) => v.current_consumption_with_latest(),
+            #[cfg(test)]
+            Self::Selected(v) => v.current_consumption_with_latest(),
+        }
+    }
+}
+
 /// The original single-selection caller, shared by the finite production
 /// sequence and the delayed-baseline regression. No parallel test algorithm.
+#[cfg(test)]
 pub(crate) fn observe_bitcoin_abort_selected(
     view: &mut VerifiedIncremental,
     trade: &TradeData,
@@ -832,6 +999,28 @@ pub(crate) fn observe_bitcoin_abort_selected(
     }
     let native_height = view.height();
     let native = clock.verify(view, approved, funding, trade)?;
+    finish_bitcoin_abort(
+        AbortNative::Selected(native),
+        native_height,
+        trade,
+        approved,
+        adapter,
+        deadline,
+        clock,
+    )
+}
+
+fn finish_bitcoin_abort(
+    native: AbortNative<'_>,
+    native_height: u64,
+    trade: &TradeData,
+    approved: &ApprovedNativeIntent,
+    adapter: &mut cec_swap_btc::nam::LocalNamAdapter,
+    deadline: Instant,
+    clock: &AbortClock,
+) -> cec_swap_core::Result<serde_json::Value> {
+    #[cfg(not(test))]
+    let _ = clock;
     #[cfg(test)]
     if let Some(mut delay) = clock.after_native_verify.borrow_mut().take() {
         delay();
@@ -858,12 +1047,17 @@ pub(crate) fn observe_bitcoin_abort_selected(
     if Instant::now() >= deadline {
         return Err(cec_swap_core::Error::Deadline);
     }
+    let final_started = Instant::now();
     native.check_abort_observation(approved.intent().terms)?;
     let (latest, consumed) = native.current_consumption_with_latest()?;
     adapter.check_abort_observation_age(&external, latest)?;
     if Instant::now() >= deadline {
         return Err(cec_swap_core::Error::Deadline);
     }
+    eprintln!(
+        "SWAP_ABORT_PUBLIC stage=FinalJoin elapsed_us={}",
+        final_started.elapsed().as_micros()
+    );
     let decision = bitcoin_abort_decision(consumed.is_some(), &external);
     Ok(serde_json::json!({
         "decision":decision,

@@ -452,6 +452,96 @@ fn replay_error_class(error: &cec_abci::observer::ReplayError) -> &'static str {
 /// Selected-tail progression retains the caller's original absolute deadline.
 /// Each turn selects a genuine verified prefix through the existing coherent
 /// update; failure never turns a partial prefix into completion of the target.
+/// Authenticate public DATA under a held exact protected base. The callback
+/// supplies only an untrusted finite target; the existing observer/evaluator
+/// verifies every suffix byte. No private staging/selection/publication occurs.
+pub(crate) fn observe_with(
+    wallet: &WalletV2,
+    genesis: &ApplicationGenesis,
+    paths: &HistoryPaths<'_>,
+    deadline: Instant,
+    fetch: impl FnOnce(u64, Instant) -> Result<u64>,
+) -> Result<incremental::ObservedIncremental> {
+    if Instant::now() >= deadline {
+        return Err(WalletError::History);
+    }
+    let began = Instant::now();
+    let (start, lease) =
+        incremental::begin_observation_suffix(genesis, wallet.store.joint_head()?, paths.pages)
+            .map_err(|_| WalletError::History)?;
+    let from = lease.source_height();
+    eprintln!(
+        "SWAP_ABORT_PUBLIC stage=Base elapsed_us={} from={from}",
+        began.elapsed().as_micros()
+    );
+    let began = Instant::now();
+    let fetched = fetch(from, deadline);
+    lease.check_current().map_err(|_| WalletError::History)?;
+    let target = fetched?;
+    if Instant::now() >= deadline
+        || target < from
+        || target - from > crate::runtime_history::MAX_TURN
+    {
+        return Err(WalletError::History);
+    }
+    eprintln!(
+        "SWAP_ABORT_PUBLIC stage=Fetch elapsed_us={} from={from} target={target}",
+        began.elapsed().as_micros()
+    );
+    let began = Instant::now();
+    let replay = start.replay_with_cancel(
+        genesis,
+        paths.pages,
+        paths.helper,
+        paths.engine_genesis,
+        paths.blocks,
+        target,
+        Arc::new(AtomicBool::new(false)),
+        deadline,
+    );
+    // A failed or cancelled worker does not excuse a changed source lease.
+    lease.check_current().map_err(|_| WalletError::History)?;
+    let completed = replay.map_err(|_| WalletError::History)?;
+    let work = completed.work();
+    eprintln!(
+        "SWAP_ABORT_PUBLIC stage=Replay elapsed_us={} blocks={} native_files={} native_bytes={} proof_checks={} authorization_checks={} history_counters_complete={}",
+        began.elapsed().as_micros(),
+        target - from,
+        work.native_files,
+        work.native_bytes,
+        work.proof_checks,
+        work.authorization_checks,
+        work.history_counters_complete
+    );
+    if Instant::now() >= deadline {
+        return Err(WalletError::History);
+    }
+    let began = Instant::now();
+    let observed = completed
+        .observe_after_successor(
+            lease,
+            genesis,
+            paths.pages,
+            paths.helper,
+            paths.engine_genesis,
+            paths.blocks,
+            Arc::new(AtomicBool::new(false)),
+            deadline,
+        )
+        .map_err(|_| WalletError::History)?;
+    let successor = observed.successor_work();
+    eprintln!(
+        "SWAP_ABORT_PUBLIC stage=SignedSuccessor elapsed_us={} height={} native_files={} native_bytes={} proof_checks={} authorization_checks={}",
+        began.elapsed().as_micros(),
+        observed.successor_height(),
+        successor.native_files,
+        successor.native_bytes,
+        successor.proof_checks,
+        successor.authorization_checks
+    );
+    Ok(observed)
+}
+
 pub(crate) fn advance_until(
     wallet: &mut WalletV2,
     genesis: &ApplicationGenesis,

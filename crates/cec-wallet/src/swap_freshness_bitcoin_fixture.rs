@@ -2,11 +2,15 @@
 //! process because `LocalNamAdapter::check_identity` authenticates its executable,
 //! argv, config and descriptor wallet. No fake process/opaque capability or RPC
 //! result substitutes for that boundary. All blocks/coins below are fixture setup;
-//! the observation lane never signs or broadcasts a trade transaction.
+//! the observation lane never signs or broadcasts a trade transaction. OBS1 uses
+//! an explicit funded setup lane with fresh real Fund/Claim attempts beforehand.
 use cec_swap_btc::{
-    Cursor, Escrow, SoftwareSigner,
+    Cursor, Escrow, FundingCoin, SoftwareSigner,
     bitcoin::{self, hashes::Hash, secp256k1::SecretKey},
-    nam::{LocalNamAdapter, SelectedLocalPolicy},
+    nam::{
+        ExternalAbortState, ExternalAction, FeeClass, LocalNamAdapter, NativeFunding,
+        SelectedLocalPolicy,
+    },
     rpc::CoreRpc,
 };
 use cec_swap_core::nam_terms::{
@@ -69,6 +73,7 @@ impl OwnedCore {
                 | "listdescriptors"
                 | "createwallet"
                 | "getnewaddress"
+                | "sendtoaddress"
                 | "setmocktime"
                 | "generatetoaddress"
                 | "stop"
@@ -98,7 +103,7 @@ impl OwnedCore {
             .arg(method)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .spawn()?;
         let mut write = || -> Result<()> {
             let mut input = child.stdin.take().ok_or("fixture CLI stdin unavailable")?;
@@ -114,7 +119,35 @@ impl OwnedCore {
         }
         let output = child.wait_with_output()?;
         if !output.status.success() {
-            return Err("fixture CLI request failed".into());
+            // A closed method, exit/RPC codes and a fixed class are sufficient
+            // for setup diagnosis. Never return Core stderr, arguments, wallet
+            // descriptors, destinations or other response contents in logs.
+            let diagnostic = String::from_utf8_lossy(&output.stderr);
+            let mut lines = diagnostic.lines();
+            let rpc_code = lines
+                .find(|line| line.trim() == "error code:")
+                .and_then(|_| lines.next())
+                .and_then(|line| line.trim().parse::<i64>().ok());
+            let class = if diagnostic.contains("Fee estimation failed")
+                || diagnostic.contains("fallbackfee")
+            {
+                "fee_estimation_unavailable"
+            } else if diagnostic.contains("Insufficient funds") {
+                "insufficient_fixture_funds"
+            } else if diagnostic.contains("Could not connect")
+                || diagnostic.contains("couldn't connect")
+            {
+                "fixture_rpc_unavailable"
+            } else if diagnostic.contains("Loading block index") {
+                "fixture_rpc_initializing"
+            } else {
+                "unclassified"
+            };
+            return Err(format!(
+                "fixture CLI method={method} exit={:?} rpc_code={rpc_code:?} class={class}",
+                output.status.code()
+            )
+            .into());
         }
         if output.stdout.iter().all(u8::is_ascii_whitespace) {
             return Ok(Value::Null);
@@ -159,13 +192,37 @@ pub(super) struct BitcoinFixture {
     claim_key: Zeroizing<[u8; 32]>,
     refund_key: Zeroizing<[u8; 32]>,
     mining_address: String,
+    funded_coins: Option<FundedCoins>,
+}
+
+struct FundedCoins {
+    funding: FundingCoin,
+    claim: FundingCoin,
+    refund: FundingCoin,
+}
+
+/// Setup-only public/accounting evidence; no secret, signing authority or native
+/// view is returned. The two independent adapters retain their own journals.
+pub(super) struct FundedClaimedFixture {
+    pub(super) fund_attempt: [u8; 32],
+    pub(super) claim_attempt: [u8; 32],
+    pub(super) funding_transaction: [u8; 32],
+    pub(super) claim_transaction: [u8; 32],
+    pub(super) evidence: Value,
 }
 impl BitcoinFixture {
     /// `root` must not exist. Binary paths must be selected explicitly by the
     /// sandbox launcher; no original runtime/manifest/datadir is discovered.
     /// `source_time` is the new fixture's mock time only, never host/original time.
     pub(super) fn new(root: &Path, source_time: u64) -> Result<Self> {
-        if source_time < 1_700_000_000 || source_time > u32::MAX as u64 - 20_000 {
+        if source_time < 1_700_000_000 {
+            return Err("DIAG6 fixture timestamp outside supported range".into());
+        }
+        Self::new_inner(root, source_time)
+    }
+
+    fn new_inner(root: &Path, source_time: u64) -> Result<Self> {
+        if source_time < 1_700_000_000 - 112 || source_time > u32::MAX as u64 - 20_000 {
             return Err("DIAG6 fixture timestamp outside supported range".into());
         }
         let bitcoind = PathBuf::from(
@@ -181,8 +238,10 @@ impl BitcoinFixture {
         let root = root.canonicalize()?;
         let datadir = root.join("core");
         fs::DirBuilder::new().mode(0o700).create(&datadir)?;
+        // Fresh isolated coinbase-only chains have no fee estimates. Pin the
+        // setup-wallet fallback to the already selected 1 sat/vbyte relay rate.
         private_file(&datadir.join("bitcoin.conf"))?.write_all(
-            b"regtest=1\nserver=1\ntxindex=1\nlisten=0\ndiscover=0\ndnsseed=0\ndustrelayfee=0.00003000\nminrelaytxfee=0.00001000\nincrementalrelayfee=0.00001000\n[regtest]\nconnect=0\n",
+            b"regtest=1\nserver=1\ntxindex=1\nfallbackfee=0.00001000\nlisten=0\ndiscover=0\ndnsseed=0\ndustrelayfee=0.00003000\nminrelaytxfee=0.00001000\nincrementalrelayfee=0.00001000\n[regtest]\nconnect=0\n",
         )?;
         // Select an unused loopback RPC port before spawning our one daemon.
         let probe = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
@@ -220,6 +279,10 @@ impl BitcoinFixture {
             }
             thread::sleep(Duration::from_millis(100));
         }
+        // Descriptor birthdays must precede these synthetic blocks. Creating
+        // the wallet at host time and only then moving Core to fixture time can
+        // make the wallet ignore every coinbase as older than its descriptors.
+        core.setup_call("setmocktime", &[(source_time - 11).to_string()], None)?;
         let wallet = "diag6-component".to_owned();
         core.setup_call("createwallet", &[wallet.clone()], None)?;
         let mining_address = core
@@ -329,6 +392,267 @@ impl BitcoinFixture {
             claim_key,
             refund_key,
             mining_address,
+            funded_coins: None,
+        })
+    }
+
+    /// Opt-in OBS1 setup: mature only fresh fixture coins, then pay the exact
+    /// signer-owned scripts before approval pins the policy. The original DIAG6
+    /// constructor and its NoFunding workload remain unchanged.
+    pub(super) fn new_funded(root: &Path, source_time: u64) -> Result<Self> {
+        let started = Instant::now();
+        if source_time < 1_700_000_000 {
+            return Err("OBS1 fixture timestamp outside supported range".into());
+        }
+        let mut fixture = Self::new_inner(
+            root,
+            source_time
+                .checked_sub(112)
+                .ok_or("fixture time underflow")?,
+        )?;
+        for offset in 0..100 {
+            fixture.mine_suffix(source_time - 111 + offset)?;
+        }
+        let anchor_info = fixture.rpc.call("getblockchaininfo", &[], None)?;
+        fixture.policy.anchor = Cursor {
+            height: u32::try_from(anchor_info["blocks"].as_u64().ok_or("height missing")?)?,
+            hash: bitcoin::BlockHash::from_str(
+                anchor_info["bestblockhash"].as_str().ok_or("tip missing")?,
+            )?,
+        };
+        let refund_script = fixture.policy.refund_script()?;
+        let claim_script = fixture.policy.claim_script()?;
+        let mut parents = Vec::new();
+        for (script, btc) in [
+            (&refund_script, "0.00200000"),
+            (&claim_script, "0.00050000"),
+            (&refund_script, "0.00050000"),
+        ] {
+            let address = bitcoin::Address::from_script(script, bitcoin::Network::Regtest)?;
+            let txid = fixture.core.setup_call(
+                "sendtoaddress",
+                &[address.to_string(), btc.into()],
+                Some(&fixture.policy.wallet),
+            )?;
+            parents.push(
+                txid.as_str()
+                    .ok_or("fixture setup txid missing")?
+                    .to_owned(),
+            );
+        }
+        // H113 contains all three setup payments. Twelve final blocks give a
+        // coherent fresh MTP; the observation scan starts at the H112 anchor.
+        for offset in 0..12 {
+            fixture.mine_suffix(source_time - 11 + offset)?;
+        }
+        let coin = |id: &str, script: &bitcoin::ScriptBuf, sats: u64| -> Result<FundingCoin> {
+            let raw = fixture
+                .rpc
+                .call("getrawtransaction", &[id.into(), "false".into()], None)?;
+            let parent: bitcoin::Transaction = bitcoin::consensus::deserialize(&hex::decode(
+                raw.as_str().ok_or("fixture parent bytes missing")?,
+            )?)?;
+            let matches: Vec<_> = parent
+                .output
+                .iter()
+                .enumerate()
+                .filter(|(_, output)| {
+                    output.script_pubkey == *script && output.value.to_sat() == sats
+                })
+                .collect();
+            if matches.len() != 1 {
+                return Err("fixture setup parent output mismatch".into());
+            }
+            let vout = u32::try_from(matches[0].0)?;
+            Ok(FundingCoin { parent, vout })
+        };
+        let funding = coin(&parents[0], &refund_script, 200_000)?;
+        let claim = coin(&parents[1], &claim_script, 50_000)?;
+        let refund = coin(&parents[2], &refund_script, 50_000)?;
+        fixture.policy.claim_fee_reserve = claim.outpoint();
+        fixture.policy.refund_fee_reserve = refund.outpoint();
+        fixture.funded_coins = Some(FundedCoins {
+            funding,
+            claim,
+            refund,
+        });
+        LocalNamAdapter::verify_selected_service(&fixture.rpc, &fixture.policy)?;
+        private_file(&fixture.root.join("funded-coins-setup.json"))?.write_all(
+            &serde_json::to_vec(&json!({
+                "scope":"fresh OBS1 fixture setup; no original state",
+                "elapsed_seconds":started.elapsed().as_secs_f64(),
+                "coinbase_blocks":fixture.setup_blocks,
+                "setup_payments":3,"anchor_height":fixture.policy.anchor.height,
+                "tip_height":fixture.setup_blocks,"source_time":fixture.source_time,
+                "funding_input_sats":200000,"claim_reserve_sats":50000,
+                "refund_reserve_sats":50000,"trade_attempts":0
+            }))?,
+        )?;
+        Ok(fixture)
+    }
+
+    /// Use the ordinary financial authority only during fresh fixture setup.
+    /// `native` must be a genuine protected selected, funded, UNCONSUMED native
+    /// view. No replay/observation result is accepted as funding authority here.
+    /// The external-contributor journal retains exactly one original Fund attempt.
+    pub(super) fn fund_and_claim(
+        &mut self,
+        external: &mut LocalNamAdapter,
+        native_contributor: &mut LocalNamAdapter,
+        native: &NativeFunding<'_>,
+    ) -> Result<FundedClaimedFixture> {
+        let started = Instant::now();
+        let rpc_before = cec_swap_btc::rpc::metrics_snapshot();
+        let coins = self
+            .funded_coins
+            .as_ref()
+            .ok_or("funded constructor required")?;
+        let funding_coin = coins.funding.clone();
+        let claim_coin = coins.claim.clone();
+        let refund_coin = coins.refund.clone();
+        if !external.attempt_ids().is_empty() || !native_contributor.attempt_ids().is_empty() {
+            return Err("fresh fixture adapters required".into());
+        }
+        let fund_attempt = external.prepare(
+            ExternalAction::Fund {
+                inputs: vec![funding_coin.clone()],
+                change_script: self.policy.refund_script()?,
+                fee_sats: 1_000,
+            },
+            Some(native),
+        )?;
+        let funding_transaction = external.sign_original(fund_attempt, None, Some(native))?;
+        if external.submit_original(fund_attempt, Some(native))? != funding_transaction {
+            return Err("fixture Fund dispatch mismatch".into());
+        }
+        self.mine_suffix(self.source_time)?;
+        let fund = external
+            .query_original(fund_attempt)?
+            .ok_or("Fund not canonical")?;
+        if fund.transaction != funding_transaction || fund.paid != 1_000 {
+            return Err("fixture Fund accounting mismatch".into());
+        }
+        let funding = native_contributor.track_funding(funding_transaction)?;
+        let raw = &funding.transaction;
+        if raw.input.len() != 1
+            || raw.input[0].previous_output != funding_coin.outpoint()
+            || raw.output.len() != 2
+            || raw.output[0].value.to_sat() != 100_000
+            || raw.output[0].script_pubkey != self.policy.escrow.script_pubkey()?
+            || raw.output[1].value.to_sat() != 99_000
+            || raw.output[1].script_pubkey != self.policy.refund_script()?
+        {
+            return Err("fixture Fund principal/change mismatch".into());
+        }
+        let claim_attempt = native_contributor.prepare(
+            ExternalAction::Claim {
+                fee_coin: claim_coin.clone(),
+                fee_sats: 1_000,
+            },
+            Some(native),
+        )?;
+        let claim_transaction =
+            native_contributor.sign_original(claim_attempt, Some(&[42; 32]), Some(native))?;
+        if native_contributor.submit_original(claim_attempt, Some(native))? != claim_transaction {
+            return Err("fixture Claim dispatch mismatch".into());
+        }
+        self.mine_suffix(self.source_time)?;
+        let claim = native_contributor
+            .query_original(claim_attempt)?
+            .ok_or("Claim not canonical")?;
+        let delivered = external.verify_delivery(claim_transaction, FeeClass::Claim)?;
+        if claim.transaction != claim_transaction
+            || claim.paid != 1_000
+            || delivered.principal_sats != 100_000
+            || delivered.paid != 1_000
+            || delivered.path != Some(cec_swap_btc::Path::Claim)
+        {
+            return Err("fixture Claim delivery mismatch".into());
+        }
+        let claim_raw = self.rpc.call(
+            "getrawtransaction",
+            &[
+                bitcoin::Txid::from_byte_array(claim_transaction).to_string(),
+                "false".into(),
+            ],
+            None,
+        )?;
+        let claim_raw: bitcoin::Transaction = bitcoin::consensus::deserialize(&hex::decode(
+            claim_raw.as_str().ok_or("Claim bytes missing")?,
+        )?)?;
+        let claim_script = self.policy.claim_script()?;
+        if claim_raw.output.len() != 2
+            || claim_raw.output[0].value.to_sat() != 100_000
+            || claim_raw.output[1].value.to_sat() != 49_000
+            || claim_raw
+                .output
+                .iter()
+                .any(|o| o.script_pubkey != claim_script)
+            || claim_raw.input.len() != 2
+            || claim_raw.input[0].previous_output != funding.outpoint
+            || claim_raw.input[1].previous_output != claim_coin.outpoint()
+        {
+            return Err("fixture Claim principal/change mismatch".into());
+        }
+        let reserve = self.rpc.call(
+            "gettxout",
+            &[
+                refund_coin.outpoint().txid.to_string(),
+                refund_coin.vout.to_string(),
+                "true".into(),
+            ],
+            None,
+        )?;
+        if reserve.is_null() || refund_coin.output()?.value.to_sat() != 50_000 {
+            return Err("fixture refund reserve consumed".into());
+        }
+        let observed = external.observe_abort()?;
+        external.check_abort_observation(&observed)?;
+        if observed.state != ExternalAbortState::Claimed
+            || external.attempt_ids() != vec![fund_attempt]
+            || native_contributor.attempt_ids() != vec![claim_attempt]
+        {
+            return Err("fixture retained Fund/Claim winner mismatch".into());
+        }
+        let funding_accounting = external.accounting(FeeClass::Funding)?;
+        let claim_accounting = native_contributor.accounting(FeeClass::Claim)?;
+        let refund_accounting = external.accounting(FeeClass::Refund)?;
+        if funding_accounting.canonical_paid != 1_000
+            || funding_accounting.unresolved_reserved != 0
+            || claim_accounting.canonical_paid != 1_000
+            || claim_accounting.unresolved_reserved != 0
+            || refund_accounting.canonical_paid != 0
+            || refund_accounting.unresolved_reserved != 0
+        {
+            return Err("fixture fee reservation mismatch".into());
+        }
+        let evidence = json!({
+            "scope":"fresh genuine financial fixture setup; no original operation",
+            "elapsed_seconds":started.elapsed().as_secs_f64(),
+            "rpc":cec_swap_btc::rpc::metrics_snapshot().delta_since(rpc_before),
+            "fund_attempt":hex::encode(fund_attempt),"claim_attempt":hex::encode(claim_attempt),
+            "funding_transaction":hex::encode(funding_transaction),
+            "claim_transaction":hex::encode(claim_transaction),
+            "retained_external_fund_attempts":1,"retained_native_claim_attempts":1,
+            "funding_principal_sats":100000,"funding_fee_sats":1000,
+            "funding_change_sats":99000,"claim_principal_sats":100000,
+            "claim_fee_sats":1000,"claim_fee_change_sats":49000,
+            "unspent_refund_reserve_sats":50000,
+            "funding_accounting":funding_accounting,"claim_accounting":claim_accounting,
+            "refund_accounting":refund_accounting,"observed":observed,
+            "funding_bytes":bitcoin::consensus::serialize(raw).len(),
+            "claim_bytes":bitcoin::consensus::serialize(&claim_raw).len(),
+            "setup_trade_signatures":2,"setup_trade_submissions":2,
+            "setup_confirmation_blocks":2
+        });
+        private_file(&self.root.join("funded-claimed-setup.json"))?
+            .write_all(&serde_json::to_vec(&evidence)?)?;
+        Ok(FundedClaimedFixture {
+            fund_attempt,
+            claim_attempt,
+            funding_transaction,
+            claim_transaction,
+            evidence,
         })
     }
 
@@ -344,6 +668,11 @@ impl BitcoinFixture {
         };
         terms.external_atoms = 100_000;
         terms.external_minimum = 100_000;
+        if self.funded_coins.is_some() {
+            terms.fees.external_funding.ceiling = 1_000;
+            terms.fees.external_claim.ceiling = 1_000;
+            terms.fees.external_refund.ceiling = 1_000;
+        }
         terms.hashlock = self.policy.escrow.hash;
         terms.beneficiaries.external_claim =
             ExternalDestination::BitcoinScript(self.policy.claim_script()?.into_bytes());

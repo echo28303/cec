@@ -21,7 +21,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", required=True, type=Path)
     parser.add_argument("--tools", required=True, type=Path)
-    parser.add_argument("--late-schedule-only", action="store_true")
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--late-schedule-only", action="store_true")
+    modes.add_argument("--observation-only", action="store_true",
+                       help="OBS1 genuine funded/claimed read-only native observation")
     parser.add_argument("--mask-repository", required=True, action="append", type=Path,
                         help="support repository; repeat for any other retained repository")
     args = parser.parse_args()
@@ -62,7 +65,7 @@ def main():
                 '/usr/sbin/ip link set lo up && exec "$@"', "diag6", str(binary),
                 "wallet_store::swap_owner_store::tests::freshness_component::genuine_protected_abort_freshness",
                 "--exact", "--ignored", "--nocapture", "--test-threads=1"]
-    if args.late_schedule_only:
+    if args.late_schedule_only or args.observation_only:
         # Keep the exact masking/tool setup; replace only the inner test driver
         # with the production Python executor and its nonfinancial socket lane.
         position=command.index("diag6")+1
@@ -72,7 +75,9 @@ def main():
                    "CEC_DIAG6_COMPONENT_ROOT": "/tmp/cec-diag6-component/case"}
     environment.update({"CEC_DIAG6_" + key: "/tmp/cec-diag6-tools/" + name
                         for key, name in names.items()})
-    receipt = {"budget_seconds": 900, "masked": sorted(masks),
+    if args.observation_only:
+        environment["CEC_OBS1_COMPONENT"] = "1"
+    receipt = {"budget_seconds": 900, "observation_only": args.observation_only, "masked": sorted(masks),
                "executables": {str(path): hashlib.sha256(path.read_bytes()).hexdigest()
                                for path in executables}}
     started = time.monotonic()

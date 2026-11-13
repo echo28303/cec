@@ -17,10 +17,45 @@ use std::{
 };
 use zeroize::Zeroizing;
 
+#[path = "swap_freshness_observation_component.rs"]
+mod observation;
+
+// Capture Instant before reading CLOCK_MONOTONIC so conversion is conservative:
+// the Rust deadline can be slightly earlier, never later than Python's exact
+// one absolute parent. No setup/target/late-Core phase renews that parent.
+fn observation_parent_deadline() -> Instant {
+    let parent: u64 = std::env::var("CEC_NAM_PHASE_DEADLINE_NS")
+        .unwrap()
+        .parse()
+        .unwrap();
+    let captured = Instant::now();
+    let mut sample: libc::timespec = unsafe { std::mem::zeroed() };
+    assert_eq!(
+        unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut sample) },
+        0
+    );
+    let seconds = u64::try_from(sample.tv_sec).unwrap();
+    let nanos = u64::try_from(sample.tv_nsec).unwrap();
+    let now = seconds
+        .checked_mul(1_000_000_000)
+        .unwrap()
+        .checked_add(nanos)
+        .unwrap();
+    captured
+        .checked_add(Duration::from_nanos(
+            parent
+                .checked_sub(now)
+                .expect("OBS1 parent expired before fixture"),
+        ))
+        .unwrap()
+}
+
 #[test]
 #[ignore = "fresh disposable signed/protected native + genuine isolated Core component"]
 fn genuine_protected_abort_freshness() {
     let fixture_started = Instant::now();
+    let observation_only = std::env::var_os("CEC_OBS1_COMPONENT").is_some();
+    let observation_parent = observation_only.then(observation_parent_deadline);
     let root = PathBuf::from(
         std::env::var_os("CEC_DIAG6_COMPONENT_ROOT").expect("explicit unique disposable root"),
     );
@@ -30,7 +65,12 @@ fn genuine_protected_abort_freshness() {
     let observer = PathBuf::from(std::env::var_os("CEC_DIAG6_OBSERVER").unwrap());
     let mut seed = [0; 32];
     rand_core::OsRng.fill_bytes(&mut seed);
-    let mut btc = BitcoinFixture::new(&root.join("bitcoin"), GENESIS_SECONDS + 36).unwrap();
+    let mut btc = if observation_only {
+        BitcoinFixture::new_funded(&root.join("bitcoin"), GENESIS_SECONDS + 36)
+    } else {
+        BitcoinFixture::new(&root.join("bitcoin"), GENESIS_SECONDS + 36)
+    }
+    .unwrap();
     let mut native = NativeFixture::new(
         &root.join("native-source"),
         &driver,
@@ -56,7 +96,10 @@ fn genuine_protected_abort_freshness() {
                 artifacts,
                 trust,
                 Arc::new(AtomicBool::new(false)),
-                Instant::now() + Duration::from_secs(120),
+                observation_parent.map_or_else(
+                    || Instant::now() + Duration::from_secs(120),
+                    |parent| parent.min(Instant::now() + Duration::from_secs(120)),
+                ),
             )
             .unwrap()
         },
@@ -80,7 +123,7 @@ fn genuine_protected_abort_freshness() {
         blocks: &native.history,
         pages: &pages,
     };
-    let deadline = Instant::now() + Duration::from_secs(180);
+    let deadline = observation_parent.unwrap_or_else(|| Instant::now() + Duration::from_secs(180));
     let setup = Instant::now();
     let owner_setup_started = Instant::now();
     let (mut wallet, mut view) = pndr_import_history::create_fresh_local_network_until(
@@ -186,6 +229,27 @@ fn genuine_protected_abort_freshness() {
     eprintln!(
         "DIAG6_COMPONENT case=ProtectedOwnerSetup elapsed_seconds={owner_setup_seconds} bilateral_setup_signatures=4"
     );
+    if observation_only {
+        observation::run(
+            wallet,
+            view,
+            native,
+            btc,
+            publication,
+            approval,
+            trade,
+            spare_approval,
+            adapter,
+            actual,
+            clock,
+            root,
+            pages,
+            deadline,
+            fixture_setup_seconds,
+            owner_setup_seconds,
+        );
+        return;
+    }
     // H3 was sampled at virtual T+36. Complete the genuine protected Fund/Claim
     // catch-up, including full archive/provider selection, while a virtual414s
     // delay models the long installation observed in the retained lifecycle.
@@ -310,7 +374,7 @@ fn genuine_protected_abort_freshness() {
         };
         let mut selections = 0;
         let started = Instant::now();
-        let result = bitcoin::observe_bitcoin_abort(
+        let result = bitcoin::observe_bitcoin_abort_selected_sequence(
             &mut wallet,
             &mut view,
             &trade,
@@ -352,7 +416,7 @@ fn genuine_protected_abort_freshness() {
     let mut fetches = 0;
     eprintln!("DIAG6_COMPONENT case=CorrectedInitial begin=true");
     let corrected_started = Instant::now();
-    let result = bitcoin::observe_bitcoin_abort(
+    let result = bitcoin::observe_bitcoin_abort_selected_sequence(
         &mut wallet,
         &mut view,
         &trade,
@@ -421,7 +485,7 @@ fn genuine_protected_abort_freshness() {
     };
     eprintln!("DIAG6_COMPONENT case=CorrectedExternal begin=true");
     let external_aged_started = Instant::now();
-    let external_aged = bitcoin::observe_bitcoin_abort(
+    let external_aged = bitcoin::observe_bitcoin_abort_selected_sequence(
         &mut wallet,
         &mut view,
         &trade,
@@ -511,7 +575,7 @@ fn genuine_protected_abort_freshness() {
     let selected_before = view.selection_hash();
     let mut calls = 0;
     assert!(
-        bitcoin::observe_bitcoin_abort(
+        bitcoin::observe_bitcoin_abort_selected_sequence(
             &mut wallet,
             &mut view,
             &trade,
@@ -530,7 +594,7 @@ fn genuine_protected_abort_freshness() {
     assert_eq!(calls, 0);
     refusals.push("expired_parent_before_work");
     assert!(
-        bitcoin::observe_bitcoin_abort(
+        bitcoin::observe_bitcoin_abort_selected_sequence(
             &mut wallet,
             &mut view,
             &trade,
@@ -561,7 +625,7 @@ fn genuine_protected_abort_freshness() {
             _ => unreachable!(),
         }
         assert!(
-            bitcoin::observe_bitcoin_abort(
+            bitcoin::observe_bitcoin_abort_selected_sequence(
                 &mut wallet,
                 &mut view,
                 &bad,
@@ -762,7 +826,7 @@ fn genuine_protected_abort_freshness() {
     clock.advance_seconds(300).unwrap();
     let mut no_progress = 0;
     assert!(
-        bitcoin::observe_bitcoin_abort(
+        bitcoin::observe_bitcoin_abort_selected_sequence(
             &mut wallet,
             &mut view,
             &trade,

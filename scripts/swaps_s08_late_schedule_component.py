@@ -18,7 +18,8 @@ def main():
     assert root==Path('/tmp/cec-diag6-component/case') and not root.exists()
     s.ROOT=root.parent
     s.SELECTOR='wallet_store::swap_owner_store::tests::freshness_component::genuine_protected_abort_freshness'
-    deadline=time.monotonic_ns()+600*10**9
+    budget=180 if os.environ.get("CEC_OBS1_COMPONENT") else 600
+    deadline=time.monotonic_ns()+budget*10**9
     scope=dict(schema='cec-swaps-s08-late-abort-fixture-v1',run_ordinal=0,
         request_path=str(root/'requests/final-external-bob.json'),
         selected_clock_sha256='11'*32,selection_sha256='22'*32,
@@ -48,7 +49,7 @@ def main():
                 self.rpc('generatetoaddress',[1,self.descriptor()['mining_address']])
     core=Core()
     env=dict(os.environ,CEC_DIAG6_LATE_SCHEDULE_ONLY='1',CEC_NAM_PHASE_DEADLINE_NS=str(deadline))
-    result=s.execute_bounded_wallet(dict(path=sys.argv[1]),env,[],600,late_schedule=scope,core=core)
+    result=s.execute_bounded_wallet(dict(path=sys.argv[1]),env,[],budget,late_schedule=scope,core=core)
     sys.stdout.buffer.write(s.base64.b64decode(result['stdout']))
     sys.stderr.buffer.write(s.base64.b64decode(result['stderr']))
     assert result['code']==0 and core.invocations==1
@@ -57,7 +58,10 @@ def main():
     assert after['after']['height']==used['before']['height']+6
     assert core.fixture_wall_time()-used['before']['time']>300
     assert core.fixture_wall_time()-after['after']['mediantime']<=302
-    print('S08_LATE_ABORT_GENUINE_SCHEDULE_PASS selections=2 refresh_invocations=1 virtual_preparation_delay_seconds=414')
+    if os.environ.get("CEC_OBS1_COMPONENT"):
+        print(f'OBS1_LATE_ABORT_GENUINE_SCHEDULE_PASS selections=2 refresh_invocations=1 parent_deadline_monotonic_ns={deadline} parent_budget_seconds={budget}')
+    else:
+        print('S08_LATE_ABORT_GENUINE_SCHEDULE_PASS selections=2 refresh_invocations=1 virtual_preparation_delay_seconds=414')
     return 0
 
 

@@ -477,6 +477,34 @@ pub(crate) fn download_p10_snapshot(
     download_snapshot_with_pairs(config, after, cancel, deadline, CachePairs::P10Retained)
 }
 
+/// One public observation target only. Its untrusted target is bounded before
+/// downloading; unlike wallet catch-up this never loops through a distant tip.
+pub(crate) fn download_p10_observation(
+    config: &HistoryConfig,
+    after: u64,
+    cancel: Arc<AtomicBool>,
+    deadline: Instant,
+) -> Result<u64, HistoryFailure> {
+    let result = download_suffix_with_pairs(
+        config,
+        after,
+        MAX_TURN,
+        cancel,
+        deadline,
+        None,
+        CachePairs::P10Retained,
+    )?;
+    // The final fetched block authenticates its predecessor's application
+    // result. It is verification evidence, not a third observation target.
+    if result.target_height <= after {
+        return Err(HistoryFailure {
+            error: HistoryError::Evidence,
+            work: result.work,
+        });
+    }
+    Ok(result.target_height - 1)
+}
+
 #[derive(Clone, Copy)]
 enum CachePairs {
     Strict,

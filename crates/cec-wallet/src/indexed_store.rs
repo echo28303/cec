@@ -2818,6 +2818,8 @@ impl IndexedStore {
         root: Option<Reference>,
         metadata: Zeroizing<Vec<u8>>,
     ) -> Result<Zeroizing<Vec<u8>>> {
+        #[cfg(test)]
+        OBSERVATION_ARCHIVE_BUILDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let _timing = HistoryTiming::new("ARCHIVE_WORK");
         let head = self.joint_head()?;
         let lease = head.protected_read_lease().map_err(joint_error)?;
@@ -8914,6 +8916,16 @@ pub(crate) fn history_failure(stage: &'static str, error: &WalletError) {
         all(test, feature = "pndr-send-candidate")
     )))]
     let _ = (stage, error);
+}
+
+// Qualification-only work accounting at the actual archive constructor. This
+// is never consulted for authority and counts attempted work, including failure.
+#[cfg(test)]
+static OBSERVATION_ARCHIVE_BUILDS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+#[cfg(test)]
+pub(crate) fn observation_archive_build_count() -> u64 {
+    OBSERVATION_ARCHIVE_BUILDS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 pub(crate) struct HistoryTiming {

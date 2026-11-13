@@ -1695,3 +1695,53 @@ preserved; the focused retry used unchanged Rust bytes. Six fresh setup proofs
 across both attempts remain separate from zero original proofs. All owned fixture
 services stopped. Exact stage/overlap/bytes and all six historical durations are
 in the maintained support report; the A01 original readiness blocker remains.
+
+### S08-OBS1: verify public Abort history without a private archive refresh
+
+Informational Bitcoin Abort now uses `PndrOwnerServices::observe_swaps_history`
+and the shared owner `observe_bitcoin_abort`. The protected base stays selected;
+`begin_observation_suffix` holds its exact current lease and the existing native
+observer/evaluator verifies the bounded public suffix. The mandatory
+`observe_after_successor` also verifies H+1 and its application hash/parent before
+issuing H's unselected observation. H+1 does not supply a newer observed time.
+No public trusted-source trait, selected-view conversion or alternative consensus
+verifier is involved. Financial/receiving paths keep their existing protected
+selection, complete audits and publication obligations.
+
+This removes full private-archive size from each informational refresh by
+construction. Public capture/COW writes, exact external journals, ordinary owner
+opening/audits and request/result persistence remain. Measure them separately.
+The public downloader uses one bounded turn including successor evidence, with
+at most two targets, strict height and signed-time progress and one parent.
+Signed300/300/2, final both-chain checks, the one-use late Core decision and
+normal60s/selected original120s archive watchdogs remain unchanged.
+
+Use the existing `scripts/swaps_s08_freshness_component.py --observation-only`
+mode with explicit compatible executables and repository masks. It reuses the
+DIAG6 genuine native/protected fixture, adds actual funded/claimed Bitcoin with a
+retained Fund attempt, and compares the new result with a monotonic ordinary
+selected reference. The OBS1 native/Core action parent is the same absolute180s
+from before setup; legacy component modes keep their historical bounds. The
+component clock is sealed to the authless, nonadmitted12-second/five-block profile;
+virtual delays are never original performance or freshness evidence.
+
+For fresh Core coin setup, set fixture mock time **before** creating its wallet so
+the descriptor birthday covers mined blocks. Supply a deliberate setup fee on the
+fresh chain. After a fixture setup failure, diagnose that boundary first: the
+Core-only birthday/maturity check and the cheap retained-Abort UNKNOWN helper
+avoid repeating monetary setup merely to debug RPC or IPC inputs. Keep failed
+scratch and count all fresh setup effects separately from observation effects.
+
+The maintained S08 SUMMARY contains the filled measurement return, work counts,
+refusals, actual compiled identities and remaining original adoption boundary.
+The historical277.610s archive-path subtotal is not an implementation gate or a
+promised saving. S08-OBS1 selects no original service, owner open, Abort, refresh,
+clock, ordinal21 or runtime artifact adoption. NS7 receiving/native accounting and
+NS4 signed replay remain reused historical evidence, not new execution.
+
+OBS1's focused genuine composition passed in152.202s under that parent. Its two
+public targets took11.426s together and each recorded zero observation-driven
+private archive builds, paired audits, provider publications and native selections.
+The ordinary selected reference still performed one of each publication/build/
+selection and both complete helper audits. Those small-fixture times are real work;
+the injected freshness samples remain virtual and establish no original forecast.
