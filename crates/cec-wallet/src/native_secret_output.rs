@@ -18,9 +18,13 @@ const MAX_OUTPUTS: usize = 16;
 /// Trusted host adapter. Calls must be finite, nonblocking and must not call the
 /// authority recursively. Bytes belong only in native reveal/clipboard storage.
 /// Implementations must not log them or forward them to ordinary UI messages.
+/// Audit output supplies its canonical key; onboarding receiving output supplies
+/// the authenticated signed receiving bundle. The trusted host must conceal
+/// receiving reveals on Lock and close their operation when the screen ends;
+/// they are not audit-key handles and are not enrolled in the audit-key map.
 pub trait NativeSecretSink: Send + Sync {
-    fn reveal(&self, operation: Id, canonical_audit_key: &[u8]) -> std::result::Result<(), ()>;
-    fn copy(&self, operation: Id, canonical_audit_key: &[u8]) -> std::result::Result<(), ()>;
+    fn reveal(&self, operation: Id, native_private_bytes: &[u8]) -> std::result::Result<(), ()>;
+    fn copy(&self, operation: Id, native_private_bytes: &[u8]) -> std::result::Result<(), ()>;
     fn close_reveal(&self, operation: Id);
     /// Compare current ownership/content first. Never clear newer unrelated data.
     fn clear_copy_if_current(&self, operation: Id);

@@ -38,7 +38,7 @@ pub(super) fn admission(root: &Path) -> Result<()> {
             || l::is_wallet_s08_root(root)
             || (l::is_wallet_s09_root(root)
                 || l::is_wallet_s05b_root(root)
-                || l::is_wallet_s07r1_root(root)
+                || (l::is_wallet_s07r1_root(root) || l::is_wallet_w06_s10_root(root))
                 || (l::is_wallet_w06_s06_root(root) || l::is_wallet_w06_s09_root(root)))
             || l::is_wallet_s10_root(root),
     )?;
@@ -79,7 +79,10 @@ pub(super) fn worker(driver: &Driver, role: u8, paths: &[&Path]) -> Result<Worke
     let root = l::current_local_root(&driver.sender.work).ok_or(Error::Denied)?;
     admission(&root)?;
     let selected_workspace = root.join("protected-worker");
-    let workspace = if (l::is_wallet_w06_s06_root(&root) || l::is_wallet_w06_s09_root(&root)) {
+    let workspace = if (l::is_wallet_w06_s06_root(&root)
+        || l::is_wallet_w06_s09_root(&root)
+        || l::is_wallet_w06_s10_root(&root))
+    {
         selected_workspace.to_str().ok_or(Error::Denied)?
     } else if l::is_wallet_s07r1_root(&root) {
         S07R1_WORKSPACE

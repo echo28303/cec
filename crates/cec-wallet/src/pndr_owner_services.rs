@@ -2061,6 +2061,7 @@ impl PndrOwnerServices {
                                     | cec_core::pndr_wallet_s10_binding::SCHEMA
                                     | cec_core::pndr_wallet_s05b_binding::SCHEMA
                                     | cec_core::pndr_wallet_s07r1_binding::SCHEMA
+                                    | cec_core::pndr_wallet_w06_s10_binding::SCHEMA
                                     | cec_core::pndr_wallet_w06_s06_binding::SCHEMA
                                     | cec_core::pndr_wallet_w06_s06_r2_binding::PRIMARY_SCHEMA
                                     | cec_core::pndr_wallet_w06_s06_r2_binding::REPLACEMENT_SCHEMA
@@ -2856,6 +2857,7 @@ impl PndrOwnerServices {
             || cec_core::pndr_wallet_s10_binding::is_fixture_root(Path::new(run_root))
             || cec_core::pndr_wallet_s05b_binding::is_fixture_root(Path::new(run_root))
             || cec_core::pndr_wallet_s07r1_binding::is_fixture_root(Path::new(run_root))
+            || cec_core::pndr_wallet_w06_s10_binding::is_fixture_root(Path::new(run_root))
             || cec_core::pndr_wallet_w06_s06_binding::is_fixture_root(Path::new(run_root))
             || cec_core::pndr_wallet_w06_s06_r2_binding::is_fixture_root(Path::new(run_root))
             || cec_core::pndr_wallet_w06_s09_binding::is_fixture_root(Path::new(run_root))

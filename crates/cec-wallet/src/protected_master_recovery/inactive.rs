@@ -71,6 +71,8 @@ struct InactivePayload {
     exposed: bool,
     acquisition: u8,
     personal_records_initialized: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    onboarding: Option<Id>,
 }
 impl Drop for InactivePayload {
     fn drop(&mut self) {
@@ -130,6 +132,14 @@ fn read_intent(directory: &Path, id: Id) -> Result<(Intent, Id)> {
             && intent.inode == metadata.ino(),
     )?;
     Ok((intent, hash(&raw)))
+}
+fn onboarding_mutation(intent: Id, id: Id, setup: Id) -> Id {
+    let mut hash = Sha256::new();
+    hash.update(b"CEC-S10-STAGED-SETUP-ANCHOR-v1\0");
+    hash.update(intent);
+    hash.update(id);
+    hash.update(setup);
+    hash.finalize().into()
 }
 fn records(directory: &Path, id: Id, data: &InactivePayload) -> Result<SelectedRecordKey> {
     SelectedRecordKey::from_persisted(data.record_key, id, data.lineage, data.intent, directory)
@@ -260,6 +270,7 @@ impl InactiveMasterRecovery {
             exposed: false,
             acquisition: 0,
             personal_records_initialized: false,
+            onboarding: None,
         };
         let encoded = Zeroizing::new(serde_json::to_vec(&data).map_err(refused)?);
         // Intent precedes original ciphertext. A prefix without a recoverable Vault
@@ -327,6 +338,7 @@ impl InactiveMasterRecovery {
                             && !data.exposed
                             && data.acquisition == 0
                             && !data.personal_records_initialized
+                            && data.onboarding.is_none()
                             && data.root == *material.root()
                             && data.key == *material.key()
                             && data.lineage == material.lineage()?,
@@ -691,6 +703,88 @@ impl InactiveMasterRecovery {
         check()?;
         Ok(store)
     }
+    pub(crate) fn onboarding_anchor(&self) -> Result<Option<Id>> {
+        Ok(self.load()?.onboarding)
+    }
+    pub(crate) fn anchor_onboarding(
+        &mut self,
+        current: Credential<'_>,
+        setup: Id,
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<()> {
+        self.vault
+            .authenticate_current(unlock(&current))
+            .map_err(vault_error)?;
+        let mut data = self.load()?;
+        if let Some(original) = data.onboarding {
+            require(original == setup)?;
+            return check();
+        }
+        require(setup != [0; 32])?;
+        data.onboarding = Some(setup);
+        let encoded = Zeroizing::new(serde_json::to_vec(&data).map_err(refused)?);
+        check()?;
+        let mutation = onboarding_mutation(data.intent, self.id, setup);
+        self.vault
+            .apply(
+                mutation,
+                self.vault.generation(),
+                unlock(&current),
+                vault::Change::Payload(&encoded),
+            )
+            .map_err(vault_error)?;
+        check()
+    }
+    pub(crate) fn resume_onboarding(
+        directory: &Path,
+        id: Id,
+        operation: Id,
+        current: Credential<'_>,
+        setup: Id,
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<()> {
+        let (intent, digest) = read_intent(directory, id)?;
+        require(intent.operation == operation)?;
+        require(matches!(&current,Credential::Password{slot,..} if *slot==intent.slot))?;
+        check()?;
+        let mut vault = vault::Vault::open_for_initialization_resume(
+            &directory.join(VAULT_DIRECTORY),
+            id,
+            unlock(&current),
+        )
+        .map_err(vault_error)?;
+        let data: InactivePayload = serde_json::from_slice(vault.payload()).map_err(refused)?;
+        require(
+            data.schema == 2 && data.intent == digest && data.onboarding.is_none_or(|v| v == setup),
+        )?;
+        if files::exists(&directory.join(VAULT_DIRECTORY).join("CANDIDATE"))? {
+            require(data.onboarding.is_none())?;
+            let mutation = onboarding_mutation(digest, id, setup);
+            let generation = vault.generation();
+            vault
+                .resume_payload(mutation, generation, unlock(&current), |old, new| {
+                    let mut old: InactivePayload =
+                        serde_json::from_slice(old).map_err(|_| vault::Error::Invalid)?;
+                    let new: InactivePayload =
+                        serde_json::from_slice(new).map_err(|_| vault::Error::Invalid)?;
+                    if old.onboarding.is_some() || new.onboarding != Some(setup) {
+                        return Err(vault::Error::Invalid);
+                    }
+                    old.onboarding = Some(setup);
+                    if serde_json::to_vec(&old).map_err(|_| vault::Error::Invalid)?
+                        != serde_json::to_vec(&new).map_err(|_| vault::Error::Invalid)?
+                    {
+                        return Err(vault::Error::Invalid);
+                    }
+                    check().map_err(|_| vault::Error::Authentication)
+                })
+                .map_err(vault_error)?;
+        }
+        check()
+    }
+    pub(crate) fn onboarding_records(&self) -> Result<SelectedRecordKey> {
+        records(&self.directory, self.id, &self.load()?)
+    }
     pub(crate) fn generation(&self) -> u64 {
         self.vault.generation()
     }
@@ -741,6 +835,7 @@ impl InactiveMasterRecovery {
                                 && before.record_key == after.record_key
                                 && before.personal_records_initialized
                                     == after.personal_records_initialized
+                                && before.onboarding == after.onboarding
                                 && before.acquisition <= 3
                                 && after.acquisition == acquisition
                                 && after.paused == paused

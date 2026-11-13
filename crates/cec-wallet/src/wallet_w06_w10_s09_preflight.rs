@@ -37,14 +37,13 @@ fn private_directory(path: &Path, root: &Path) {
 // The protected API above uses IN_PROCESS_TAG. The coordinator's bootstrap
 // instead invokes the executable at translated protected-worker paths, where
 // the archive executable owns a separate closed scope and PID/mount guards.
-fn translated_archive_subprocess(
-    route: binding::Route,
+pub(crate) fn translated_archive_subprocess(
+    root: &Path,
     archive: &crate::pndr_recovery_kit::ArchiveWorkerPin,
     original: &Original,
 ) {
     use sha2::{Digest, Sha256};
     use std::{io::Write, os::unix::fs::OpenOptionsExt, process::Command};
-    let root = Path::new(route.root);
     let workspace = root.join("protected-worker");
     private_directory(&workspace, root);
     let write = |name: &str, value: &[u8]| {
@@ -90,6 +89,12 @@ fn translated_archive_subprocess(
             "/proc",
             "--dev",
             "/dev",
+            "--ro-bind",
+            "/dev/null",
+            "/dev/null",
+            "--ro-bind",
+            "/dev/urandom",
+            "/dev/urandom",
             "--tmpfs",
             "/tmp",
         ]);
@@ -360,7 +365,7 @@ fn actual_guarded_worker_preflight() {
         );
         assert!(!forbidden_backend.exists());
     }
-    translated_archive_subprocess(route, &archive, &original);
+    translated_archive_subprocess(root, &archive, &original);
     assert!(!root.join("native").exists());
     assert!(!root.join("a/vault/CURRENT").exists());
     assert!(!root.join("c/vault/CURRENT").exists());
@@ -372,6 +377,27 @@ fn actual_guarded_worker_preflight() {
 #[test]
 #[ignore = "selected frozen S09 coordinator and archive on disposable isolated tmpfs"]
 fn actual_coordinator_bootstrap_preflight() {
+    assert_eq!(
+        std::env::var("CEC_W06_W10_S09_PREFLIGHT").as_deref(),
+        Ok("1")
+    );
+    let route = selected_route();
+    coordinator_bootstrap_preflight(
+        Path::new(route.root),
+        Path::new(route.owner),
+        selected_schema(route),
+        Some(route),
+    );
+}
+
+/// The setup-only mode returns after the real original service kit/catalog
+/// export. It dispatches no synthetic publication, rebind or recovery FENCE.
+pub(crate) fn coordinator_bootstrap_preflight(
+    root: &Path,
+    authority: &Path,
+    schema: &str,
+    recovery_route: Option<binding::Route>,
+) {
     use sha2::{Digest, Sha256};
     use std::{
         io::Write,
@@ -379,19 +405,13 @@ fn actual_coordinator_bootstrap_preflight() {
         process::{Command, Stdio},
         time::{Duration, Instant},
     };
-    assert_eq!(
-        std::env::var("CEC_W06_W10_S09_PREFLIGHT").as_deref(),
-        Ok("1")
-    );
-    let route = selected_route();
-    let root = Path::new(route.root);
     crate::protected_worker::require_tmpfs(root).unwrap();
     assert!(
         !root.join("native").exists()
             && !root.join("a/vault").exists()
             && !root.join("c/vault").exists()
     );
-    let roles = selected_roles(selected_schema(route));
+    let roles = selected_roles(schema);
     let archive = roles["archive"].archive();
     let write = |path: &Path, raw: &[u8]| {
         let mut file = fs::OpenOptions::new()
@@ -407,7 +427,6 @@ fn actual_coordinator_bootstrap_preflight() {
     for (index, field) in original.0.chunks_mut(32).enumerate() {
         field.fill(index as u8 + 1);
     }
-    let authority = Path::new(route.owner);
     private_directory(authority, root);
     let worker =
         PinnedArchiveWorker::pin_protected(&archive.path, archive.sha256, authority).unwrap();
@@ -426,15 +445,17 @@ fn actual_coordinator_bootstrap_preflight() {
         write(&root.join(name), &112u64.to_be_bytes());
     }
     private_directory(&root.join("native"), root);
-    let key = ed25519_dalek::SigningKey::from_bytes(&[0x39; 32])
-        .verifying_key()
-        .to_bytes();
-    write(&root.join("native/s09-dispatch-key"), &key);
-    fs::set_permissions(
-        root.join("native/s09-dispatch-key"),
-        fs::Permissions::from_mode(0o400),
-    )
-    .unwrap();
+    if recovery_route.is_some() {
+        let key = ed25519_dalek::SigningKey::from_bytes(&[0x39; 32])
+            .verifying_key()
+            .to_bytes();
+        write(&root.join("native/s09-dispatch-key"), &key);
+        fs::set_permissions(
+            root.join("native/s09-dispatch-key"),
+            fs::Permissions::from_mode(0o400),
+        )
+        .unwrap();
+    }
     let mut plan = b"PNDRW03STAGE\x01".to_vec();
     plan.push(1);
     for path in [root, &root.join("clock"), &archive.path] {
@@ -501,6 +522,11 @@ fn actual_coordinator_bootstrap_preflight() {
         let pair =
             cec_core::pndr_publication::Pair::parse_any(&enrollment[4..4 + pair_length]).unwrap();
         assert_eq!(pair.original, original.0);
+        let Some(route) = recovery_route else {
+            assert!(!root.join("p/restore-inputs").exists());
+            assert!(!root.join("p/send/active-device-fence").exists());
+            return;
+        };
         let blob = |target: &mut Vec<u8>, bytes: &[u8]| {
             target.extend(u32::try_from(bytes.len()).unwrap().to_be_bytes());
             target.extend(bytes);
@@ -622,9 +648,15 @@ fn actual_coordinator_bootstrap_preflight() {
         std::panic::resume_unwind(error);
     }
     assert!(!root.join("a/vault/CURRENT").exists() && !root.join("c/vault").exists());
-    eprintln!(
-        "CEC_W06_W10_S09_COORDINATOR_PREFLIGHT staged_setup=PASS protected_provider_bootstrap=PASS catalog_export=PASS synthetic_native_publications=1 initial_recovery_fences=1 recovery_requests=2 exact_recovery_replay=PASS crossed_original_rebind=REFUSED healthy_close=PASS chain=NOT_RUN financial_wallet=NOT_RUN"
-    );
+    if recovery_route.is_some() {
+        eprintln!(
+            "CEC_W06_W10_S09_COORDINATOR_PREFLIGHT staged_setup=PASS protected_provider_bootstrap=PASS catalog_export=PASS synthetic_native_publications=1 initial_recovery_fences=1 recovery_requests=2 exact_recovery_replay=PASS crossed_original_rebind=REFUSED healthy_close=PASS chain=NOT_RUN financial_wallet=NOT_RUN"
+        );
+    } else {
+        eprintln!(
+            "CEC_W06_W10_S10_COORDINATOR_PREFLIGHT staged_setup=PASS protected_provider_bootstrap=PASS catalog_export=PASS synthetic_native_publications=0 recovery_fences=0 healthy_close=PASS chain=NOT_RUN financial_wallet=NOT_RUN"
+        );
+    }
 }
 
 /// Genuine disposable signed service arrangement; only the allowlisted reduced

@@ -12,14 +12,15 @@ feature gates, lifecycle and exact effects; owning specifications retain formats
 This document defines current and later consumers and their missing joins. S01 adds no codec, persistence format, migration or financial admission.
 
 S09 connects protected Linux/password recovered Derived custody to the existing
-writer coordinator and native lifecycle. Its bounded execution is **PARTIAL**:
-C → spending import B → recovered C, exact signed lost-reply reconciliation and
-both stale-owner refusals passed. S09-R1 subsequently demonstrated the current-C
-quote/healthy close and genuine unavailable-provider refusal. Source-isolated
-cold reopening remains BLOCKED by endpoint/config authority dependencies;
-see support `reports/CEC-W06-W10/S09/SUMMARY.md` and its appended
-`FOLLOWUP-01.md`. This does not complete whole-wallet
-recovery or authorize S10/public activation.
+writer coordinator and native lifecycle. S09-R2 is **PASS at its selected
+Linux/password scope**: recovered C2 → spending import B3 → recovered C4,
+exact lost-reply reconciliation, current readiness/quote, required-provider
+refusal/restoration and source-denied C-only cold reopening. Its receiver-owned
+`PNDRW09EV1` / `CECRXE01` endpoint evidence remains a separately required local
+adjunct, not part of FullWallet v3. See support
+`reports/CEC-W06-W10/S09/FOLLOWUP-02.md`. Earlier `SUMMARY.md` and `FOLLOWUP-01.md`
+retain their PARTIAL/BLOCKED outcomes and historical UNKNOWNs. Whole-wallet
+recovery remains **PARTIAL**; this result grants no public activation.
 
 ## Reuse map and implementation ownership
 
@@ -901,3 +902,36 @@ reuses the complete static validators plus the existing protected-selection
 store. Historical acquisition/reader paths remain because their signed bindings
 and retained evidence are explicitly preserved. No generic capability framework
 or new financial engine is introduced.
+
+## S10 resumable setup adapter
+
+[`native_setup::NativeSetup`](../../crates/cec-wallet/src/native_setup.rs) composes
+existing owning APIs with one private purpose-bound intent and protected local
+reference history. `SetupIntent::{create,restore,add}` keeps the selected route;
+`begin/open` never guesses purpose from untrusted material. `create_root` persists
+an attempt before invoking ProtectedSetup once and authenticates that original
+on retry. `allocate_initial` returns the owning original receipt;
+`advance_create` performs at most one already-selected initialization/enrollment
+turn, respecting durable pause. `initialize/enroll/protect/save_recovery/receiving`
+retain the original allocation, full context and mandatory protection/kit checks. Root-only local
+bootstrap may be ContextPending; network initialization requires the actual
+final authenticated tuple.
+
+`restore_saved/resume_saved/open_restore` use actual saved current FullWallet
+validation and S05A destination staging. The returned `SetupRestore` retains
+`StagedRestore`, including its actual lifecycle and covered/missing/unknown
+progress. `add_request/add_preview/add_reconcile/add_confirm` use intended-peer
+pairing, exact fixed role, encrypted carrier and owning inactive import receipt.
+Neither route installs a current allocator, activates a writer or overwrites an
+independent receiver root. A wallet-wide capture retains its contained scopes.
+
+Explicit acquisition owns I/O and CURRENT checks. `progress` is cached, bounded
+and revocable; setup pause persists and does not issue financial Resume.
+`postpone/refresh_copies` consume S03's owning facts. Portable verification is
+advisory; mandatory original kit/card, PNDR protection and separately required
+receiver endpoint evidence retain their own trust boundaries. Optional next
+advice dispatches nothing. No second wallet engine, generic wizard, portable
+format, financial journal or network-switching implementation is introduced.
+See the [local format contract](../current-data-formats.md#w06w10-s10-local-onboarding-records),
+[caller contract](GUI-HANDOFF.md#w06w10-s10-setup-composition) and support
+`reports/CEC-W06-W10/S10/SUMMARY.md` for actual checks and remaining acceptance.

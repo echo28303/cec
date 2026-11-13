@@ -113,6 +113,12 @@ pub fn is_wallet_w06_s09_root(path: &Path) -> bool {
         .into_iter()
         .any(|route| path.as_os_str() == Path::new(route.root).as_os_str())
 }
+/// Exact unfunded onboarding setup routing, without recovery or writer admission.
+pub fn is_wallet_w06_s10_root(path: &Path) -> bool {
+    crate::pndr_s28_grant::WALLET_W06_W10_S10_ROUTES
+        .into_iter()
+        .any(|route| path.as_os_str() == Path::new(route.root).as_os_str())
+}
 /// Exact original-account setup for the inactive S07-R1 import fixture.
 /// This route carries no recovery takeover or payment authorization.
 pub fn is_wallet_s07r1_root(path: &Path) -> bool {
@@ -180,11 +186,12 @@ fn wallet_local_root(path: &Path) -> Option<&'static Path> {
     .chain(crate::pndr_s28_grant::WALLET_W06_W10_S06_R4_ROUTES.map(|r| r.root))
     .chain(crate::pndr_s28_grant::WALLET_W06_W10_S06_R5_ROUTES.map(|r| r.root))
     .chain(crate::pndr_s28_grant::WALLET_W06_W10_S09_ROUTES.map(|r| r.root))
+    .chain(crate::pndr_s28_grant::WALLET_W06_W10_S10_ROUTES.map(|r| r.root))
     {
         let root = Path::new(base);
         let local_scope: &[&str] = if is_wallet_w06_s09_root(root) {
             &["a/vault/account", "c/owner", "protected-worker"]
-        } else if is_wallet_s07r1_root(root) {
+        } else if is_wallet_s07r1_root(root) || is_wallet_w06_s10_root(root) {
             &["source/account", "protected-worker"]
         } else if is_wallet_s01b_root(root) {
             &["retained/v/account", "restored/p", "protected-worker"]
@@ -222,6 +229,7 @@ fn wallet_local_root(path: &Path) -> Option<&'static Path> {
             || ((is_wallet_s09_root(root)
                 || is_wallet_s10_root(root)
                 || is_wallet_s05b_root(root)
+                || is_wallet_w06_s10_root(root)
                 || is_wallet_s07r1_root(root)
                 || is_wallet_w06_s06_root(root)
                 || is_wallet_w06_s09_root(root))
@@ -329,6 +337,7 @@ pub fn uses_dpos_local_capacity(path: &Path) -> bool {
         || is_wallet_s09_root(path)
         || is_wallet_s10_root(path)
         || is_wallet_s05b_root(path)
+        || is_wallet_w06_s10_root(path)
         || is_wallet_s07r1_root(path)
         || is_wallet_w06_s06_root(path)
         || is_wallet_w06_s09_root(path)
@@ -630,6 +639,7 @@ fn is_wallet_s01b_channel(path: &Path) -> bool {
     .chain(crate::pndr_s28_grant::WALLET_W06_W10_S06_R4_ROUTES.map(|r| r.root))
     .chain(crate::pndr_s28_grant::WALLET_W06_W10_S06_R5_ROUTES.map(|r| r.root))
     .chain(crate::pndr_s28_grant::WALLET_W06_W10_S09_ROUTES.map(|r| r.root))
+    .chain(crate::pndr_s28_grant::WALLET_W06_W10_S10_ROUTES.map(|r| r.root))
     .map(Path::new)
     .find(|root| root.exists());
     let Some(fixture) = fixture else {
@@ -2223,6 +2233,38 @@ mod current_local_policy_tests {
             assert!(!is_wallet_w06_s06_root(root));
             assert!(!is_wallet_s08_root(root));
             assert!(!is_wallet_w06_s09_root(&root.join(".")));
+        }
+    }
+    #[test]
+    fn s10_setup_routes_are_exact_without_recovery_scope() {
+        for route in crate::pndr_s28_grant::WALLET_W06_W10_S10_ROUTES {
+            let root = Path::new(route.root);
+            assert!(is_wallet_w06_s10_root(root));
+            assert!(uses_dpos_local_capacity(root));
+            assert!(!is_current_same_pair_recovery_root(root));
+            for tail in [
+                "p/send",
+                "source/account/original",
+                "protected-worker/input-0",
+                "native/pndr-local-authorization.json",
+                "catalog-provider-enrollment",
+            ] {
+                let path = root.join(tail);
+                assert_eq!(current_local_root(&path).as_deref(), Some(root), "{tail}");
+                assert!(is_s28_capacity_path(&path));
+            }
+            for tail in [
+                "unused-restored/original",
+                "source/account-other/original",
+                "q/send",
+                "protected-worker-other/input-0",
+                "p/./send",
+                "p/../p/send",
+            ] {
+                assert!(current_local_root(&root.join(tail)).is_none(), "{tail}");
+            }
+            assert!(!is_wallet_w06_s10_root(&root.join(".")));
+            assert!(!is_wallet_w06_s09_root(root));
         }
     }
     #[test]

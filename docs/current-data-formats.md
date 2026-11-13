@@ -777,3 +777,43 @@ unknown or incomplete rows refuse; no migration, reset or approval reconstructio
 exists. FullWallet v3, schema-3 and CECW07F2 remain unchanged, including their
 whole-custody rollback limitation. See the
 [S06 caller contract](wallet-keys/GUI-HANDOFF.md#s06-recovered-original-review-caller).
+
+## W06–W10 S10 local onboarding records
+
+Onboarding adds local purpose/version-1 intent and reference records; it adds no
+portable wallet format. Personal metadata v2, FullWallet v3, approval schema3,
+`CECW07F2`, inactive payload2 and the separate receiver endpoint adjunct retain
+their existing meanings and versions.
+
+A bounded private locator records the selected Create/Restore/Add purpose,
+unpredictable setup identity, original destination/protection and operation
+association before dependent effects. Before custody this is nonsecret intent,
+not authenticated wallet authority. It contains no root, password or live grant.
+Create never precreates the ProtectedSetup destination to hold the locator.
+An attempted Create reopens the original custody; absence, corruption or ambiguity
+cannot fall back to another root. A custody anchor binds the intent once custody
+exists; initialized missing records refuse rather than silently recreate state.
+The optional local anchor in inactive custody retains schema2 and changes no
+portable FullWallet bytes. Its interrupted update reconciles only that exact
+setup intent and original staging operation.
+
+Protected setup revisions reuse the `CECREC01` authenticated envelope under the
+separate `native-setup-v1` purpose. Bounded canonical records retain original
+references, full context, pending uncertainty, pause and advisory decisions.
+At most 64 revisions of 16 KiB each are retained; no revision is pruned.
+Candidates and selected digest markers preserve exact local reconciliation;
+there is no atomic transaction with Catalog, protection, exchange or staging
+stores and no independent whole-history rollback anchor. Owning receipts and
+validators remain authoritative for completion; the setup record stores no
+caller-supplied completion boolean. S03 remains the saved/verified portable-copy
+owner. A staged advisory cannot manufacture a Saved or Verified result.
+The paired exchange owner additionally retains one encrypted setup-bound receive
+identity and its immutable intent marker outside the Known Access evidence-name
+namespace. Retries recover that exact pairing within its original expiry; a
+missing initialized private record refuses instead of generating another peer.
+
+The local format is private and path/custody bound. Copying these files is not a
+portable Restore, independent receiver endpoint evidence, current writer or
+financial authorization. Refer to the [native caller contract](wallet-keys/GUI-HANDOFF.md#w06w10-s10-setup-composition)
+and [S10 coordinator](../crates/cec-wallet/src/native_setup.rs) for the selected
+adapters and lifecycle ownership.

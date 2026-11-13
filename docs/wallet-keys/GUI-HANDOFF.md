@@ -923,3 +923,45 @@ roles and the separately built normal consumer before invoking it; `--check-only
 verifies source/role/isolation inputs without starting setup. Failed outputs are
 retained, and a possibly admitted operation must retain/reconcile its original.
 This fixture grants no payment, Restore/FENCE, writer handoff or S08 execution.
+
+## W06–W10 S10 setup composition
+
+Create, saved FullWallet Restore and Add from another device are distinct selected
+purposes. Keep their original setup identity, destination protection, allocation
+or import lineage and complete immutable network/configuration/profile/genesis
+context. Recognition is advice only: it cannot choose a role, authenticate a
+sender or establish its own trust anchor. A label edit belongs to the existing
+Catalog/personal owner and cannot replace committed allocation bytes.
+
+The setup coordinator composes the existing custody and native owners. Custody,
+original recovery enrollment/protection, receiving readiness, portable-copy choice,
+inactive material and later financial readiness are separate facts. Completing
+local setup grants no writer or financial authority. Restore retains the actual
+`StagedRestore` lifecycle owner; Add preserves the independent receiver root and
+imports through the paired exchange owner without allocating a derived account.
+A current FullWallet does not implicitly contain the separately protected
+`PNDRW09EV1` / `CECRXE01` receiver endpoint adjunct.
+
+Persist intent before dependent effects and reconcile the original owning request
+when a reply or setup-record publication is lost. An unavailable query or a
+missing initialized record cannot restart Create. There is no cross-store atomic
+commit guarantee. Setup pause is durable and distinct from financial Pause/Resume;
+a host turn cannot clear it, unlock custody or replay sensitive consent. Recheck
+current access and lifecycle before publishing private results. Cached progress
+is a pure view of authenticated facts at their recorded cut; explicit acquisition
+owns I/O and may report unavailable dependencies without converting them to zero.
+
+Portable FullWallet-copy verification may be explicitly Postponed. S03 owns saved
+and verified facts; the setup surface cannot invent those facts or impose a new
+ordinary receiving/spending prerequisite. Setup `Saved`/`Verified` advice means
+at least one owning saved/verified copy observation at its original capture,
+not verified coverage of the latest wallet. Use S03's per-copy view for exact
+capture, generation, personal scope, failure and last-success facts. Mandatory original kit/card semantic
+CheckKit, PNDR protection, current history, factors, endpoint evidence and writer
+safeguards retain their own gates. Use the actual receiving sink only after those
+owning checks. An optional next-action suggestion dispatches nothing and grants
+no public enrollment, acquisition, swap or payment authority. Visible network
+switching is S11 and is outside this setup contract.
+
+The S10 report in support `reports/CEC-W06-W10/S10/SUMMARY.md` records actual
+fresh integration, reused component evidence and any incomplete acceptance.

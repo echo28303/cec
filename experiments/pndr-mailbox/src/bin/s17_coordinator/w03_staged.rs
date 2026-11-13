@@ -8,7 +8,8 @@ pub(super) fn is_root(root: &Path) -> bool {
     if l::is_wallet_s01b_root(root)
         || l::is_wallet_s08_root(root)
         || ((l::is_wallet_s09_root(root)
-            || (l::is_wallet_s05b_root(root) || l::is_wallet_s07r1_root(root))
+            || (l::is_wallet_s05b_root(root)
+                || (l::is_wallet_s07r1_root(root) || l::is_wallet_w06_s10_root(root)))
             || (l::is_wallet_w06_s06_root(root) || l::is_wallet_w06_s09_root(root)))
             || l::is_wallet_s10_root(root))
     {
@@ -53,7 +54,8 @@ impl Selection {
         )?;
         let protected = l::is_wallet_s01b_root(&root)
             || ((l::is_wallet_s09_root(&root)
-                || (l::is_wallet_s05b_root(&root) || l::is_wallet_s07r1_root(&root))
+                || (l::is_wallet_s05b_root(&root)
+                    || (l::is_wallet_s07r1_root(&root) || l::is_wallet_w06_s10_root(&root)))
                 || (l::is_wallet_w06_s06_root(&root) || l::is_wallet_w06_s09_root(&root)))
                 || l::is_wallet_s10_root(&root))
             || s08;
@@ -225,7 +227,8 @@ fn original_plan(s: &Selection, n: usize, owner: &Owner, imported: bool) -> Resu
 fn exports_initial_catalog_providers(root: &Path, mode: u8) -> bool {
     mode == 1
         && (l::is_wallet_s09_root(root)
-            || (l::is_wallet_s05b_root(root) || l::is_wallet_s07r1_root(root))
+            || (l::is_wallet_s05b_root(root)
+                || (l::is_wallet_s07r1_root(root) || l::is_wallet_w06_s10_root(root)))
             || l::is_wallet_s10_root(root)
             || (l::is_wallet_w06_s06_root(root) || l::is_wallet_w06_s09_root(root)))
 }
@@ -902,6 +905,7 @@ fn initial_catalog_provider_export_selects_exact_protected_routes() {
     .chain(pndr_mailbox::pndr_s28_grant::WALLET_W06_W10_S06_R4_ROUTES.map(|r| r.root))
     .chain(pndr_mailbox::pndr_s28_grant::WALLET_W06_W10_S06_R5_ROUTES.map(|r| r.root))
     .chain(pndr_mailbox::pndr_s28_grant::WALLET_W06_W10_S09_ROUTES.map(|r| r.root))
+    .chain(pndr_mailbox::pndr_s28_grant::WALLET_W06_W10_S10_ROUTES.map(|r| r.root))
     {
         let root = Path::new(root);
         assert!(exports_initial_catalog_providers(root, 1));

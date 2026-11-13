@@ -178,6 +178,49 @@ impl ExchangeRecords<'_> {
             .map_err(refused)
     }
 
+    // One setup-bound original pairing identity. This is an owning encrypted
+    // receive record, not a second setup or a new wire/package format.
+    pub(super) fn setup_receive(&self, setup: Id) -> Result<Option<ReceiveRecord>> {
+        let path = self
+            .directory
+            .join(format!(".setup-exchange-{}-receive", hex::encode(setup)));
+        let marker = self
+            .directory
+            .join(format!(".setup-exchange-{}-intent", hex::encode(setup)));
+        if !files::exists(&path)? {
+            if files::exists(&marker)? {
+                return Err(WalletError::PersistenceUncertain);
+            }
+            return Ok(None);
+        }
+        require(files::exists(&marker)?)?;
+        let raw = self.read(&path, REQUEST_MAX)?;
+        let mut reader = Reader(&raw);
+        let request = PairingRequest::from_qr(reader.text(704)?).map_err(refused)?;
+        let record = ReceiveRecord::decode(request.request_id, &raw)?;
+        let original = self.read(&marker, 32)?;
+        require(original.as_slice() == record.request.commitment())?;
+        Ok(Some(record))
+    }
+    pub(super) fn retain_setup_receive(&self, setup: Id, record: &ReceiveRecord) -> Result<()> {
+        // The original identity exists in memory but is not published outside
+        // the owner until both immutable records are durable. An interrupted
+        // prefix with missing private key refuses; it cannot mint another peer.
+        self.retain(
+            &self
+                .directory
+                .join(format!(".setup-exchange-{}-intent", hex::encode(setup))),
+            &record.request.commitment(),
+            32,
+        )?;
+        self.retain(
+            &self
+                .directory
+                .join(format!(".setup-exchange-{}-receive", hex::encode(setup))),
+            &record.encode()?,
+            REQUEST_MAX,
+        )
+    }
     pub(super) fn retain_live_receive(&self, record: ReceiveRecord) -> Result<LiveReceive> {
         let scratch = files::Scratch::new(self.directory)?;
         let records = ExchangeRecords {

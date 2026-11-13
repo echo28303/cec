@@ -1089,3 +1089,41 @@ cold reopen on the same return. R2 starts no technical Resume; old unchanged
 Pause/Lock/Busy/census evidence retains its original scope. See support
 `reports/CEC-W06-W10/S09/FOLLOWUP-02.md` for actual results, timings and limits;
 this runbook entry is not an independent execution grant or acceptance claim.
+
+### W06–W10 S10 onboarding selection
+
+The S10 packet selects new resumable Create / inactive Restore / paired Add,
+not continuation of any S06, S09 or W04/W05 S10 run. The exact fresh technical
+roots are `.local/w10a` and, only after a diagnosed/tested fixture defect,
+affirmative zero-monetary evidence and complete predecessor shutdown,
+independent `.local/w10b`. A replacement cannot satisfy same-original restart.
+Keep the original root/Catalog/allocation and technical requests through any
+lost-result reconciliation. Never retry uncertain creation by generating a new
+root or clearing a custody prefix.
+
+Finish builds, closed native/translated worker routes and component checks
+before the first integrated service or signed bootstrap. The S10 launcher consumes one shared clock under `.local/s10-verification`:
+3600 action seconds plus 300 reserved cleanup seconds, including diagnosis,
+later builds and both attempts. In this witness the same clock starts
+conservatively before the disposable coordinator service preflight and is reused
+unchanged by the first integrated launch; the archive-only component and builds
+precede it.
+Price the actual remaining protection/reconciliation/receiving/Restore/Add/cold
+tail before admission. Preserve underlying service, trust and signing limits;
+keep a finite owner across a child interruption and join every owned service.
+New compatible profiles authenticate both 12000-ms blocks and five-block epochs.
+
+The fresh receiving assertion must precede saving/verifying the optional portable
+FullWallet copy and retain explicit S03 Postponed. Original kit/card semantic
+CheckKit and PNDR protection are mandatory independent prerequisites. Receiving
+must use the actual protected owning export, with the same route refusing absent
+mandatory protection. Stop preparation services before inactive Restore/Add
+cold checks, release parent Vault leases, retain the real staging lifecycle, and
+reuse the public nested bwrap/ldd/device/private-tmp closure. Source credentials,
+provider configs and signer secrets do not belong in destination-only cold scope.
+
+No funding transfer, financial runtime, payment Confirm/proof/submission/fee,
+financial Continue/Resume, Catalog RECOVER, account Restore/FENCE or writer
+handoff is selected. S10 completion supplies no authority for S11 or public
+activation. Actual results belong in support `reports/CEC-W06-W10/S10/SUMMARY.md`;
+this runbook selection is not a runtime success claim.

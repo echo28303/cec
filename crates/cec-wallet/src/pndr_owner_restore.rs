@@ -7368,6 +7368,8 @@ pub const WALLET_W06_S06_HISTORY_SOURCE_SCHEMA: &str = "cec-wallet-w06-w10-s06-h
 pub const WALLET_S05B_HISTORY_SOURCE_SCHEMA: &str = "cec-wallet-w06-w10-s05b-history-source-v1";
 /// Original setup material only: this profile appoints no Restore destination.
 pub const WALLET_S07R1_HISTORY_SOURCE_SCHEMA: &str = "cec-wallet-w06-w10-s07r1-history-source-v1";
+pub const WALLET_W06_S10_HISTORY_SOURCE_SCHEMA: &str =
+    cec_core::pndr_wallet_w06_s10_binding::HISTORY_SCHEMA;
 pub const WALLET_S10_HISTORY_SOURCE_SCHEMA: &str =
     "cec-pndr-original-wallet-w04-w05-s10-history-source-v1";
 pub const WALLET_S09_HISTORY_SOURCE_SCHEMA: &str =
@@ -7433,6 +7435,22 @@ pub(crate) fn decode_protected_wallet_history(
             cec_core::pndr_wallet_w06_s06_binding::PROFILE,
             cec_core::pndr_wallet_w06_s06_binding::verify,
         )?,
+        WALLET_W06_S10_HISTORY_SOURCE_SCHEMA => {
+            let route = cec_core::pndr_wallet_w06_s10_binding::for_profile(&value.history.profile)
+                .ok_or(WalletError::Network)?;
+            let checked = cec_core::pndr_wallet_w06_s10_binding::verify(&value.binding)
+                .map_err(|_| WalletError::Network)?;
+            if checked.owners[0].owner_root != Path::new(route.owner) {
+                return Err(WalletError::Network);
+            }
+            validate_original_pair_history(
+                &value,
+                original,
+                WALLET_W06_S10_HISTORY_SOURCE_SCHEMA,
+                route.profile,
+                cec_core::pndr_wallet_w06_s10_binding::verify,
+            )?;
+        }
         WALLET_S07R1_HISTORY_SOURCE_SCHEMA => validate_original_pair_history(
             &value,
             original,
@@ -7891,6 +7909,7 @@ impl CurrentHistorySourceV2 {
             || schema["schema"] == WALLET_W06_S06_R2_HISTORY_SOURCE_SCHEMA
             || schema["schema"] == WALLET_W06_S06_HISTORY_SOURCE_SCHEMA
             || schema["schema"] == WALLET_S05B_HISTORY_SOURCE_SCHEMA
+            || schema["schema"] == WALLET_W06_S10_HISTORY_SOURCE_SCHEMA
             || schema["schema"] == WALLET_S07R1_HISTORY_SOURCE_SCHEMA
             || schema["schema"] == WALLET_S10_HISTORY_SOURCE_SCHEMA
             || schema["schema"] == WALLET_S09_HISTORY_SOURCE_SCHEMA
@@ -7927,6 +7946,8 @@ impl CurrentHistorySourceV2 {
                 | "wallet-w04-w05-s09-local-v1"
                 | "wallet-w04-w05-s10-local-v1"
                 | "wallet-w06-w10-s05b-local-v1"
+                | cec_core::pndr_wallet_w06_s10_binding::PRIMARY_PROFILE
+                | cec_core::pndr_wallet_w06_s10_binding::REPLACEMENT_PROFILE
                 | cec_core::pndr_wallet_s07r1_binding::PROFILE
                 | "wallet-w06-w10-s06-local-v1"
                 | cec_core::pndr_wallet_w06_s06_r2_binding::PRIMARY_PROFILE
@@ -8005,6 +8026,8 @@ impl CurrentHistorySourceV2 {
                     | "wallet-w04-w05-s09-local-v1"
                     | "wallet-w04-w05-s10-local-v1"
                     | "wallet-w06-w10-s05b-local-v1"
+                    | cec_core::pndr_wallet_w06_s10_binding::PRIMARY_PROFILE
+                    | cec_core::pndr_wallet_w06_s10_binding::REPLACEMENT_PROFILE
                     | cec_core::pndr_wallet_s07r1_binding::PROFILE
                     | "wallet-w06-w10-s06-local-v1"
                     | cec_core::pndr_wallet_w06_s06_r2_binding::PRIMARY_PROFILE
@@ -8051,6 +8074,7 @@ impl CurrentHistorySourceV2 {
         let wallet_s09 = cec_core::pndr_wallet_w06_s09_binding::for_profile(&self.profile);
         let wallet_w06_s06 = self.profile == cec_core::pndr_wallet_w06_s06_binding::PROFILE;
         let wallet_s05b = self.profile == cec_core::pndr_wallet_s05b_binding::PROFILE;
+        let wallet_w06_s10 = cec_core::pndr_wallet_w06_s10_binding::for_profile(&self.profile);
         let wallet_s07r1 = self.profile == cec_core::pndr_wallet_s07r1_binding::PROFILE;
         let wallet_s10 = self.profile == cec_core::pndr_wallet_s10_binding::PROFILE;
         let s09 = self.profile == cec_core::pndr_wallet_s09_binding::PROFILE;
@@ -8071,6 +8095,8 @@ impl CurrentHistorySourceV2 {
             route.authorization
         } else if wallet_w06_s06 {
             cec_core::pndr_wallet_w06_s06_binding::AUTHORIZATION_SCHEMA
+        } else if wallet_w06_s10.is_some() {
+            cec_core::pndr_wallet_w06_s10_binding::AUTHORIZATION_SCHEMA
         } else if wallet_s07r1 {
             cec_core::pndr_wallet_s07r1_binding::AUTHORIZATION_SCHEMA
         } else if wallet_s05b {
@@ -8132,6 +8158,7 @@ impl CurrentHistorySourceV2 {
                         || wallet_s09.is_some()
                         || wallet_w06_s06
                         || wallet_s05b
+                        || wallet_w06_s10.is_some()
                         || wallet_s07r1
                         || swaps_s04
                         || swaps_s05
@@ -8161,6 +8188,12 @@ impl CurrentHistorySourceV2 {
         } else if wallet_w06_s06 {
             cec_core::pndr_wallet_w06_s06_binding::verify(&permit["pndr_binding"])
                 .map_err(|_| WalletError::Network)?;
+        } else if let Some(route) = wallet_w06_s10 {
+            let checked = cec_core::pndr_wallet_w06_s10_binding::verify(&permit["pndr_binding"])
+                .map_err(|_| WalletError::Network)?;
+            if checked.owners[0].owner_root != Path::new(route.owner) {
+                return Err(WalletError::Network);
+            }
         } else if wallet_s07r1 {
             cec_core::pndr_wallet_s07r1_binding::verify(&permit["pndr_binding"])
                 .map_err(|_| WalletError::Network)?;
