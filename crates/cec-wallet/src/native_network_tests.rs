@@ -1,0 +1,271 @@
+//! Focused owning tests for native grants across the real selector and the
+//! selector/store candidate cut. All contexts are explicit local test DATA.
+use super::*;
+use crate::protected_setup::{Credential, Protection};
+use std::{
+    fs,
+    os::unix::fs::DirBuilderExt,
+    path::{Path, PathBuf},
+};
+const SLOT: [u8; 16] = [73; 16];
+fn current() -> Credential<'static> {
+    Credential::Password {
+        slot: SLOT,
+        password: b"S11 internal fresh protection",
+    }
+}
+fn random() -> Id {
+    crate::wallet_recovery_package::portable::random_package_id().unwrap()
+}
+fn mkdir(path: &Path) {
+    fs::DirBuilder::new().mode(0o700).create(path).unwrap();
+}
+fn binding(tag: u8) -> AccountBinding {
+    let context = AccountContext {
+        network: [tag; 32],
+        configuration: [tag + 1; 32],
+        profile: [tag + 2; 32],
+        genesis: [tag + 3; 32],
+    };
+    AccountBinding {
+        backend: cec_wallet_catalog::BackendReference {
+            opaque_id: [tag + 4; 32],
+            version: 1,
+            genesis: context.genesis,
+            configuration: context.configuration,
+            profile: context.profile,
+        },
+        context,
+    }
+}
+fn configuration() -> NetworkConfiguration {
+    NetworkConfiguration::new(
+        vec![
+            InstalledNetwork {
+                id: [1; 32],
+                label: "local A".into(),
+                context: binding(10).context,
+                kind: NetworkKind::Mainnet,
+                enabled: true,
+                release_qualified: true,
+            },
+            InstalledNetwork {
+                id: [2; 32],
+                label: "local B".into(),
+                context: binding(20).context,
+                kind: NetworkKind::Testnet,
+                enabled: true,
+                release_qualified: true,
+            },
+        ],
+        ReleaseDefault::Production { mainnet: [1; 32] },
+    )
+    .unwrap()
+}
+struct Fixture {
+    root: PathBuf,
+    directory: PathBuf,
+    vault: Id,
+}
+impl Fixture {
+    fn new() -> (Self, ProtectedSetup) {
+        let root = std::env::temp_dir().join(format!(
+            "cec-s11-native-{}-{}",
+            std::process::id(),
+            hex::encode(random())
+        ));
+        mkdir(&root);
+        let directory = root.join("custody");
+        let vault = random();
+        let mut custody = ProtectedSetup::create(
+            &directory,
+            vault,
+            Protection::Password {
+                slot: SLOT,
+                password: b"S11 internal fresh protection",
+            },
+            random(),
+            random(),
+            "S11 local",
+        )
+        .unwrap();
+        custody.allocate_initial_catalog(current()).unwrap();
+        (
+            Self {
+                root,
+                directory,
+                vault,
+            },
+            custody,
+        )
+    }
+}
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        if !std::thread::panicking() {
+            fs::remove_dir_all(&self.root).unwrap();
+        }
+    }
+}
+#[test]
+fn real_selection_preserves_original_native_grant_and_lock_revokes() {
+    let (fixture, mut custody) = Fixture::new();
+    let mut network = NativeNetwork::open(&mut custody, current(), configuration()).unwrap();
+    drop(custody);
+    let (mut wallet, session) = NativeWallet::begin_open(&fixture.directory, fixture.vault)
+        .unwrap()
+        .open_methods(current())
+        .unwrap();
+    network.attach_native(&wallet, &session).unwrap();
+    let enable = random();
+    network.enable_testnet(enable, true).unwrap();
+    let selected = fs::read(fixture.directory.join("network-view-v1")).unwrap();
+    network.enable_testnet(enable, true).unwrap();
+    assert_eq!(
+        fs::read(fixture.directory.join("network-view-v1")).unwrap(),
+        selected
+    );
+    let stale = network.token().unwrap();
+    // Existing internal managed-client harness issues A's exact runtime grant
+    // before this closure, observes a Query only, and performs genuine revoke.
+    crate::runtime_client::test_network_route_grants(|| {
+        let select = random();
+        network.select(select, [2; 32]).unwrap();
+        let selected = fs::read(fixture.directory.join("network-view-v1")).unwrap();
+        network.select(select, [2; 32]).unwrap();
+        assert_eq!(
+            fs::read(fixture.directory.join("network-view-v1")).unwrap(),
+            selected
+        );
+        assert_eq!(network.cached_view().unwrap().selected, [2; 32]);
+        assert!(network.publish(&stale, || ()).is_err());
+        network.select(random(), [1; 32]).unwrap();
+        assert!(network.publish(&stale, || ()).is_err());
+        let newer = fs::read(fixture.directory.join("network-view-v1")).unwrap();
+        network.select(select, [2; 32]).unwrap();
+        assert_eq!(network.cached_view().unwrap().selected, [1; 32]);
+        assert_eq!(
+            fs::read(fixture.directory.join("network-view-v1")).unwrap(),
+            newer
+        );
+    });
+    let fresh = network.token().unwrap();
+    wallet.lock().unwrap();
+    assert!(network.publish(&fresh, || ()).is_err());
+}
+fn draft(text: &str) -> DraftFields {
+    DraftFields {
+        rows: vec![],
+        memo: text.into(),
+        request_id: None,
+        fee: 1,
+    }
+}
+#[test]
+fn selection_candidate_cut_reopens_only_exact_original_and_keeps_both_drafts() {
+    let (fixture, mut custody) = Fixture::new();
+    let mut network = NativeNetwork::open(&mut custody, current(), configuration()).unwrap();
+    let account_a = AccountRoute::authenticate(&custody, &binding(10)).unwrap();
+    let account_b = AccountRoute::authenticate(&custody, &binding(20)).unwrap();
+    drop(custody);
+    let (mut wallet, session) = NativeWallet::begin_open(&fixture.directory, fixture.vault)
+        .unwrap()
+        .open_methods(current())
+        .unwrap();
+    network.attach_native(&wallet, &session).unwrap();
+    network.enable_testnet(random(), true).unwrap();
+    network
+        .edit_draft(
+            &network.token().unwrap(),
+            &account_a,
+            [31; 32],
+            None,
+            [32; 32],
+            draft("S11 A private draft"),
+        )
+        .unwrap();
+    network.select(random(), [2; 32]).unwrap();
+    network
+        .edit_draft(
+            &network.token().unwrap(),
+            &account_b,
+            [41; 32],
+            None,
+            [42; 32],
+            draft("S11 B private draft"),
+        )
+        .unwrap();
+    network.select(random(), [1; 32]).unwrap();
+    let selected_path = fixture.directory.join("network-view-v1");
+    let old = fs::read(&selected_path).unwrap();
+    let operation = random();
+    crate::protected_setup::network_store::fail_after_next_candidate();
+    assert!(matches!(
+        network.select(operation, [2; 32]),
+        Err(WalletError::PersistenceUncertain)
+    ));
+    assert_eq!(fs::read(&selected_path).unwrap(), old);
+    assert!(network.cached_view().is_err());
+    assert!(network.token().is_err());
+    let pending_path = fixture.directory.join("network-view-v1-candidate");
+    let pending = fs::read(&pending_path).unwrap();
+    assert!(serde_json::from_slice::<serde_json::Value>(&pending).is_err());
+    wallet.lock().unwrap();
+    drop(wallet);
+    drop(network);
+    drop(account_a);
+    drop(account_b);
+    assert!(
+        NativeNetwork::open_saved(
+            &fixture.directory,
+            fixture.vault,
+            current(),
+            configuration(),
+            None
+        )
+        .is_err()
+    );
+    assert!(
+        NativeNetwork::open_saved(
+            &fixture.directory,
+            fixture.vault,
+            current(),
+            configuration(),
+            Some(random())
+        )
+        .is_err()
+    );
+    assert_eq!(fs::read(&pending_path).unwrap(), pending);
+    assert_eq!(fs::read(&selected_path).unwrap(), old);
+    let mut network = NativeNetwork::open_saved(
+        &fixture.directory,
+        fixture.vault,
+        current(),
+        configuration(),
+        Some(operation),
+    )
+    .unwrap();
+    assert!(!pending_path.exists());
+    let custody = ProtectedSetup::open(&fixture.directory, fixture.vault, current()).unwrap();
+    let account_a = AccountRoute::authenticate(&custody, &binding(10)).unwrap();
+    let account_b = AccountRoute::authenticate(&custody, &binding(20)).unwrap();
+    drop(custody);
+    let (mut wallet, session) = NativeWallet::begin_open(&fixture.directory, fixture.vault)
+        .unwrap()
+        .open_methods(current())
+        .unwrap();
+    network.attach_native(&wallet, &session).unwrap();
+    assert_eq!(network.cached_view().unwrap().selected, [2; 32]);
+    let b = network
+        .draft(&network.token().unwrap(), &account_b, [41; 32])
+        .unwrap();
+    assert_eq!(b.revision, [42; 32]);
+    assert_eq!(b.fields.memo, "S11 B private draft");
+    network.select(random(), [1; 32]).unwrap();
+    let a = network
+        .draft(&network.token().unwrap(), &account_a, [31; 32])
+        .unwrap();
+    assert_eq!(a.revision, [32; 32]);
+    assert_eq!(a.fields.memo, "S11 A private draft");
+    wallet.lock().unwrap();
+}

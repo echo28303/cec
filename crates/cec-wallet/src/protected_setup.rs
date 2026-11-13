@@ -29,6 +29,8 @@ pub(crate) mod backup_policy;
 mod catalog_continuity;
 #[path = "protected_copy_records.rs"]
 pub(crate) mod copies;
+#[path = "native_network_store.rs"]
+pub(crate) mod network_store;
 #[path = "protected_owner.rs"]
 mod owner;
 #[path = "protected_personal_records.rs"]
@@ -301,6 +303,8 @@ struct Payload {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     backup_policy_initialized: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    network_view_initialized: Option<Id>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     onboarding: Option<Id>,
 }
 impl Drop for Payload {
@@ -406,6 +410,7 @@ fn validate_payload_transition(old: &Payload, new: &Payload, phase: &[u8]) -> Re
         || old.personal_records_initialized != new.personal_records_initialized
         || old.copy_records_initialized != new.copy_records_initialized
         || old.backup_policy_initialized != new.backup_policy_initialized
+        || old.network_view_initialized != new.network_view_initialized
         || old.onboarding != new.onboarding
     {
         return Err(WalletError::RecoveryGuarded);
@@ -1125,6 +1130,7 @@ impl ProtectedSetup {
             personal_records_initialized: false,
             copy_records_initialized: false,
             backup_policy_initialized: false,
+            network_view_initialized: None,
             onboarding: None,
         };
         let protection = match protection {

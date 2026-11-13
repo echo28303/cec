@@ -965,3 +965,61 @@ switching is S11 and is outside this setup contract.
 
 The S10 report in support `reports/CEC-W06-W10/S10/SUMMARY.md` records actual
 fresh integration, reused component evidence and any incomplete acceptance.
+
+## W06–W10 S11 network view and routing
+
+Use normal `wallet-accounts-candidate,pndr-local-network-candidate` features on
+Linux. `native_network` is the trusted native caller; descriptors, account handles,
+passwords, input trust and runtime endpoints never come from renderer JSON.
+
+1. Select independent `InstalledNetwork` descriptors and a qualified
+   `ReleaseDefault`; construct `NetworkConfiguration`. Open the installation's
+   authenticated allocated custody and `NativeNetwork::open`. Then open a fresh
+   `NativeWallet::begin_open(...).open_methods(...)` session and `attach_native`.
+   This local method session starts no actor and supplies no financial readiness.
+2. Authenticate each account's actual custody with `AccountRoute::authenticate`.
+   Save those opaque handles in native code; no synthetic root/receipt dictionary
+   replaces the Catalog check. Initial derived allocations are supported; imports
+   remain explicitly unsupported. A separate account custody is allowed but must
+   be authenticated independently. The installation session owns saved private
+   drafts; the specific account session owns its approvals.
+3. Explicitly `enable_testnet` when appropriate, then `select(operation, id)`.
+   Retain the operation ID across uncertain writes. No service readiness or
+   financial callback is called. `cached_view` exposes convenient choices and
+   unavailable selection, including in Simple mode; it does no I/O. Account facts
+   remain loading until explicitly acquired by their existing owner.
+   Retrying a completed operation acknowledges its original intent and preserves
+   later selected state; use a new operation ID for a new deliberate selection.
+4. Capture a fresh `token` before asynchronous acquisition. Publish only through
+   `publish(token, ...)`; its closure must not reenter native authority. Tokens
+   cannot be reused after A→B→A, draft edits, config/visibility changes or Lock.
+   Call `sample_current` before presenting cached facts, and deliver lifecycle
+   events to the installation session and all open account sessions. A pure cache
+   cannot detect an external CURRENT change that the host has not sampled.
+5. `edit_draft(token, account, id, parent, revision, fields)` is an explicit edit.
+   Keep every original row on mismatches. `inspect_inputs` yields bounded advice;
+   only an explicit route selection followed by fresh validation can proceed.
+   `prepare_batch` joins exact stored input bytes/payment terms and complete batch
+   validation to the owning account wallet/session. Obtain ordinary
+   `NativeWallet::approve` for its preview; `approve_batch` rechecks validation,
+   context, revision, token, session and expiry, then consumes this local approval.
+   `PreparedBatch::quote_request` is DATA for the existing quote flow, not a
+   payment grant. No batch method dispatches even one row.
+6. Retain/open original routes through `retain_original`/`open_original` with
+   their exact account, state directory and socket. Route handles own their
+   original clients independently of visible selection. Never copy request files,
+   derive an endpoint from a page or backfill an old missing route. Offline S11
+   retention is NOT_DISPATCHED DATA. Managed-original adapters retain their
+   existing pre-IPC session/grant checks and query-versus-Continue distinction.
+7. After local write uncertainty, close and use `open_saved` with fresh custody
+   authentication and the exact original operation ID. Then attach a fresh native
+   session. No live consent survives; no alternate empty store or regenerated
+   account is a continuation. Unsupported/missing/corrupt state remains guarded.
+
+The [backend contract](W06-W10-BACKEND.md#w06w10-s11-local-network-routing)
+defines installed-descriptor trust, input restrictions, lifecycle scope and
+local-only recovery limits. Debug/status omit private draft bodies, contexts,
+endpoints and credentials. Host-owned acquired private values must be concealed
+on Lock. Existing setup jobs keep their own immutable purpose/context; network
+selection never advances or resumes them. S11 actual results are recorded only
+in support `reports/CEC-W06-W10/S11/SUMMARY.md`.

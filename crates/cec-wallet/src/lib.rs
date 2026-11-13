@@ -39,6 +39,10 @@ pub mod native_desktop_lifecycle;
 #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
 pub mod native_hardware;
 #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
+pub mod native_network;
+#[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
+pub mod native_network_input;
+#[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
 pub mod native_passkey;
 #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
 pub mod native_restore_staging;

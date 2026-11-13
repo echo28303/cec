@@ -95,6 +95,58 @@ room. New bundle identities use fresh encryption. Raw retained exports and live
 sync enablement stay outside portable FullWallet; handled-bundle facts remain in
 the backed-up snapshot.
 
+## W06–W10 S11 local network view
+
+`network-view-v1` is a local `CECREC01` XChaCha20-Poly1305 envelope under
+`RecordPurpose::NetworkView` (`native-network-view-v1`). HKDF-SHA256 derives a separate
+key from authenticated Catalog custody with vault-ID salt and
+`CEC-S11-LOCAL-NETWORK-VIEW-KEY-v1` plus NUL. AEAD binds directory, path, original
+wallet/root scope, purpose and maximum encoded size. The optional custody
+`network_view_initialized` anchor binds the exact initial snapshot; an initialized
+missing/corrupt/foreign record is refused without creating an empty replacement.
+
+The closed canonical v1 JSON envelope retains original scope, initial digest,
+revision/parent, bounded original operation IDs, semantic-intent and exact
+parent/body request digests, and a base64
+body. The body is closed canonical v1 JSON containing exact selected descriptor
+ID/full context, explicit testnet visibility and private draft records. Each draft
+binds stable ID, revision/parent, authenticated custody/wallet/origin/owner/original
+allocation receipt digest/backend/full context, exact input rows and existing
+payment-leg fields, memo, request ID and fee. No live grant, password, signing
+secret or financial outcome is serialized.
+
+Limits: eight installed descriptors and eight retained draft/selection contexts,
+16 drafts, 64 KiB encoded fields per draft, and the existing
+`cec_nam::note::OUTPUTS` row bound (seven). The storage body is at most 768 KiB;
+the actual complete encoded envelope, including base64/history, is at most 1 MiB,
+so the aggregate bound may refuse before the raw-body bound. At most 256 original
+local mutation records are retained. Exhaustion refuses before candidate mutation;
+there is no truncation, eviction or implicit reset. These are local development
+limits, not permanent protocol capacity claims.
+
+`network-view-v1-lock` is a stable private exclusion file. The owning helper
+publishes and syncs `network-view-v1-candidate`, verifies exact original bytes,
+then renames/selects and syncs the selection/directory. A pending original blocks
+ordinary reads and new mutations. `open_saved(..., Some(original))` authenticates
+fresh custody and reconciles only that exact candidate. Same-original retries
+match the recorded command intent. Replaying a completed original returns the
+latest selected snapshot without overwriting later edits or selections; retrying
+a pending candidate still requires its exact original parent/body. Changed inputs
+and stale conflicting parents refuse. Complete copied-history rollback has no
+independent anchor in S11.
+
+`RuntimeClient` retains its original request/receipt/context formats. The new
+private `{local_request_id}.route.json` uses its existing protected runtime-record
+key/purpose and closed `cec-wallet-original-route-v1` schema, with immutable full account binding,
+socket hash and exact request identity. It is written before a new retained
+Confirm DATA request and reconciled with that same command. Old originals missing
+the adjunct remain guarded; no migration, backfill, response copy or new financial
+journal is introduced.
+
+Selection/drafts are installation-local and intentionally outside personal-v2
+sync and FullWallet-v3. Existing approval3, CECW07F2, inactive-payload2,
+PNDRW09EV1 and CECRXE01 are unchanged. Their recovery coverage does not expand.
+
 ## W06–W10 S03 local copy records
 
 Local `saved-copy-records-v1` uses `CECREC01` purpose `saved-copy-records-v1`,

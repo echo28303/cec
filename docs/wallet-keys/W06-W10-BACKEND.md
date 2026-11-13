@@ -935,3 +935,78 @@ format, financial journal or network-switching implementation is introduced.
 See the [local format contract](../current-data-formats.md#w06w10-s10-local-onboarding-records),
 [caller contract](GUI-HANDOFF.md#w06w10-s10-setup-composition) and support
 `reports/CEC-W06-W10/S10/SUMMARY.md` for actual checks and remaining acceptance.
+
+## W06–W10 S11 local network routing
+
+`native_network::NativeNetwork` separates release-recognized installed descriptors,
+the visible full-context selection, and immutable authenticated account/original
+routes. `NetworkConfiguration::new` requires one independently qualified release
+default. Production starts on its configured mainnet; a public-testnet release
+starts on its configured testnet. These are host configuration DATA rules, not
+evidence that either public network exists. Production testnet visibility requires
+explicit `enable_testnet`; subsequent `select` is available in Simple mode.
+
+The installation chooses one password/hardware/passkey protected custody for its
+local view store. `open` authenticates that custody, and `attach_native` binds a
+fresh ordinary native session opened after initialization. The installation
+session owns private saved-DATA visibility; separately authenticated account
+sessions own approval. Hosts deliver Lock to the installation lifecycle as well
+as their open account lifecycles. `sample_current` explicitly acquires local
+CURRENT checks; `cached_view` performs no I/O. `publish` rechecks CURRENT and live
+session with a native instance/generation token. A→B→A, edits, visibility/config
+changes, failed publication and Lock invalidate stale callbacks. Selection never
+starts/stops an owner or releases a financial lock. Target account facts stay
+loading until a separate owning acquisition.
+
+`AccountRoute::authenticate` verifies the actual original Catalog allocation
+under its original custody and retains wallet, origin, owner, receipt digest,
+backend and full network/configuration/profile/genesis. Accounts in one
+installation may have separate custody; the host authenticates each explicitly.
+The current adapter supports original initial derived allocations. Imported or
+other account adapters remain guarded and the safe view exposes that gap.
+Local configuration before operational initialization is not chain/provider or
+writer authority. Existing backend conflicts refuse. Derivation namespace never
+substitutes for context. A configured replacement genesis leaves prior selection
+unavailable and retains every draft and original; explicit reselection is needed.
+Removing/disabling the selected testnet also leaves it unavailable without fallback.
+
+`edit_draft` retains exact rows, ordinary payment legs, memo/request/fee, stable ID,
+parent revision and full account identity. Network switches are not edits. An
+incoming input has no automatic draft mutation. `inspect_inputs`, `prepare_batch`
+and `approve_batch` reuse owning receiving and typed signed-request validators,
+independent intended contact/payer/delivery context, exact signed terms and
+ordinary Quote leg/count rules. Validation repeats after selection and again at
+approval consumption, including expiry. Mixed/invalid rows refuse the whole
+preparation without changing any row. The resulting `PreparedBatch` is only a
+local checked quote request; financial quote/Confirm authorization remains with
+the existing owner. No signed input grants installation or execution authority.
+
+Supported inputs are existing signed receiving bundles and typed signed payment
+requests bound to those bundles. Bare keys remain context-unestablished; unsupported
+outer QR/link encodings refuse. Bare rotated receiving bundles still need the
+owning retained contact history and are not accepted by this read-only adapter.
+Recognized-other suggestions require real verification and never select/enable
+a route. Unknown tuples, same-ID obsolete genesis, disabled descriptors, changed
+terms and wrong-purpose/expired/forged inputs cannot become approved work.
+
+`retain_original` stores a NOT_DISPATCHED contact Confirm DATA original through
+the real RuntimeClient codec. Its encrypted immutable route is selected before
+the request; exact retries reconcile it. `open_original` requires that existing
+adjunct and cannot backfill historical clients from the selected view. An
+`OriginalCommandRoute` retains its original client, full account binding, socket
+hash, command and request hash. Resolution checks the proposed client before IPC,
+delivery lock or receipt writes. Offline retained DATA has no managed actor
+authority. Existing managed-original query/delivery adapters retain native grant
+checks; changing the view neither transfers nor revokes the underlying grant.
+The observation handle also checks the installation lifecycle before private reads.
+
+The purpose-bound encrypted store reuses existing candidate/selection/fsync
+primitives and stable local writer exclusion; it is not another wallet journal.
+Uncertain publication conceals old cached state until `open_saved` authenticates
+and reconciles the exact original operation. Missing initialized, corrupt,
+foreign, conflicting-parent or unknown-format state refuses without reset.
+See [local format limits](../current-data-formats.md#w06w10-s11-local-network-view)
+and [caller sequence](GUI-HANDOFF.md#w06w10-s11-network-view-and-routing).
+Drafts/selection are local only, outside personal sync and FullWallet; cold open
+restores DATA, never approval. Whole-wallet recovery remains PARTIAL. No S12
+enrollment, public activation or permanent namespace is supplied.
