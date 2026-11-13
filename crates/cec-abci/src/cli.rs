@@ -141,6 +141,9 @@ impl NamProfileFiles {
                     cec_ledger::descriptor::MAX_DESCRIPTOR_BYTES,
                 )?;
                 let load = match permit.get("schema_version").and_then(|v| v.as_str()) {
+                    Some(cec_core::pndr_dpos_b06_binding::AUTHORIZATION_SCHEMA) => {
+                        ApplicationGenesis::load_dpos_b06_local_with_cancel
+                    }
                     Some("cec-swaps-s08-local-network-authorization-v1") => {
                         ApplicationGenesis::load_swaps_s08_local_with_cancel
                     }

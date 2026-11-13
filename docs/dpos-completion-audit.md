@@ -3,8 +3,10 @@
 2026-11-11 UTC. Accepted post-S13-P1 cut: source `9f3a6971c6890e8e495aa4d5346de53eb16af6cb`;
 support `5925776d8eb3225c8bb32be779dbf155f3daa57d`, both `codex/dpos`.
 
-Current B05 progress: [partial implementation and retained stopped reconciliation](dpos-b05-evidence-clocks-terminal.md).
-B05 is not closed; **7 backend + 4 testnet** remain.
+Current progress (2026-11-13 UTC): B05 is closed at its retained scope.
+[B06-F1](dpos-b06-operational-trust.md) is PASS at the selected local financial and
+recovered-wallet scope. **5 backend + 4 testnet** remain. D04 is OPEN.
+The original A01 cut and dated progress below remain historical records.
 
 DPoS has substantial working accounting, real ownership proofs, native financial
 and recovery journeys, signed offline current-policy integrations, guarded native
@@ -854,3 +856,58 @@ The failed initial fixture is retained. All owned helper groups are reaped; no
 live validator/provider campaign, old B03/B05 reopening, monetary effect, coverage
 rewrite or main change occurred. D02/D03/PR01-H stay unchanged; D04 stays OPEN.
 Stop before other outcomes, qualification, activation or exceptional repair.
+
+## 2026-11-13 UTC — B06-F1 actual financial admission (in progress)
+
+B06 remains **PARTIAL; 6 backend + 4 additional testnet outcomes remain**. The
+exact checked B06 local route now spans the protected loader, owner/actor,
+provider/API/writer and recovered/FENCE consumers, preserving the unadmitted
+component and historical profiles. The same fresh retained fixture completed
+normal Prepare, proof and protection. Actual approval-to-dispatch and asynchronous
+worker expiry controls passed; original Submit reached a real write-time expiry
+refusal and remains UNKNOWN with its duties retained. No acceptance receipt or
+post-effect reply loss has been established; recovered Start is still outstanding.
+
+Continuation10 stopped before sending: the actual local API financial writer
+requires its genuine authority handover/install after the native roster transition.
+Native freshness alone cannot supply that readiness; no ready flag was bypassed.
+Continuation11 then completed that genuine four-report/four-ACK handover and actual
+normal local Submit. Reply loss, same-actor real expiry, original UNKNOWN/result
+retention and lifecycle revocation passed. The later collector used a current
+roster for an older receipt and failed before inclusion; its historical-authority
+resolver is being corrected without repeating finance. Actual recovered Start
+remains outstanding; no full B06 PASS is claimed.
+The corrected collector then verified historical receipt authorities, included the
+same original at H12 with signed H13 and completed native source confirmation.
+Source Pause correctly refused missing interactive approval before dispatch; its
+same retained command will receive fresh consent before the recovery-only tail.
+
+The affected review corrected a restoration gap by moving B06 submission barriers
+into the existing authenticated private archive. Focused archive/consent/legacy
+continuation checks passed. Stopped audit02 authenticated complete original wallet
+and four writer histories with no original financial duty/effect; it grants no
+retry authority. All prior failures, signing decisions, original SUMMARY/coverage,
+B03/B05 and concurrent S09 are preserved. Current details and eventual closeout:
+[B06 operational contract](dpos-b06-operational-trust.md) and
+[FOLLOWUP-01](https://github.com/echo28303/cec-support/blob/codex/dpos/reports/CEC-DPoS/B06/FOLLOWUP-01.md).
+D04 stays OPEN. No later outcome, live validator campaign or activation is selected.
+
+
+### 2026-11-13 UTC — B06-F1 completed
+
+B06 is PASS at its selected local scope. The ordinary protected NativeWallet/managed
+actor completed genuine Prepare, proof/protection and one local Submit; real actor
+expiry/reply loss preserved the original UNKNOWN, locks and archived one-use slot.
+H12 scripted inclusion/signed H13 and accounting were verified. Genuine saved-kit,
+current-writer/FENCE restoration and actual recovered Start passed with independent
+H14/F13 trust, no-trust/expired refusal, refresh-revoked consent, exact original
+lookup/barriers and lifecycle cleanup. Original signing decisions were preserved;
+only one required empty successorH14 was added. The final successful native test was
+recollected after a collector-only marker defect without rerunning any effect.
+
+**5 backend + 4 additional testnet outcomes remain. D04 stays OPEN.** Original A01
+coverage and B06 SUMMARY, B03/B05 state, main refs and independent S09 work remain
+unchanged by B06. Whole X01, native/public consensus, mature withdrawal, full B04,
+qualification and activation were not selected. See the maintained
+[B06 contract](dpos-b06-operational-trust.md) and
+[FOLLOWUP-01](https://github.com/echo28303/cec-support/blob/codex/dpos/reports/CEC-DPoS/B06/FOLLOWUP-01.md).

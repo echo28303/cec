@@ -555,6 +555,64 @@ impl NativePrefix {
     pub(crate) fn app_version(&self) -> u64 {
         self.app_version
     }
+    /// Bounded canonical prefix DATA joined to its immutable replay record.
+    /// Only the protected selector and the genesis-aware restore below can
+    /// authorize its use; archived DATA alone never constructs a replay seal.
+    pub(crate) fn validate_b06_retained_data(
+        &self,
+        data: &crate::joint_head::RetainedReplay,
+    ) -> Result<(), ReplayError> {
+        if self.schema != "cec-native-rotation-prefix-v1"
+            || !self.current_powers.is_empty()
+            || !self.next_powers.is_empty()
+            || self.current_powers != data.current_powers
+            || self.next_powers != data.next_powers
+            || (self.height == 0
+                && (!self.block_hash_hex.is_empty()
+                    || self.part_set_total != 0
+                    || !self.part_set_hash_hex.is_empty()))
+            || self.height != data.height
+            || self.height > i64::MAX as u64
+            || self.engine_genesis_sha()? != data.engine_genesis_sha
+            || self.chain_id != data.chain_id
+            || self.chain_id.is_empty()
+            || self.chain_id.len() > 128
+            || self.validators_hash()? != data.validators_hash
+            || self.next_validators_hash()? != data.next_validators_hash
+            || self.consensus_hash()? != data.consensus_hash
+            || self.block_version != data.block_version
+            || self.app_version != data.app_version
+            || self.block_hash()? != data.block_hash
+            || self.part_set_total != data.part_set_total
+            || self.part_set_hash()? != data.part_set_hash
+            || self.time_seconds != data.time_seconds
+            || self.time_nanos != data.time_nanos
+            || self.time_nanos >= 1_000_000_000
+            || !(-62_135_596_800..=253_402_300_799).contains(&self.time_seconds)
+            || self.result_hash()? != data.result_hash
+        {
+            return Err(ReplayError::Evidence);
+        }
+        let current = keyed_native(&self.current_validators, 32)?;
+        let next = keyed_native(&self.next_validators, 32)?;
+        let previous = keyed_native(&self.previous_validators, 32)?;
+        let used = self
+            .rotation_used_keys_hex
+            .iter()
+            .map(|key| id(key))
+            .collect::<Result<Vec<_>, _>>()?;
+        if !(4..=192).contains(&used.len())
+            || used.windows(2).any(|w| w[0] >= w[1])
+            || current
+                .iter()
+                .chain(&next)
+                .chain(&previous)
+                .any(|p| !used.contains(&p.consensus))
+        {
+            return Err(ReplayError::Evidence);
+        }
+        Ok(())
+    }
     pub(crate) fn from_protected(
         head: &crate::joint_head::OpenedJointHead,
         genesis: &ApplicationGenesis,
@@ -568,7 +626,26 @@ impl NativePrefix {
         data: &crate::joint_head::RetainedReplay,
         genesis: &ApplicationGenesis,
     ) -> Result<Self, ReplayError> {
-        if genesis.native_power_mode() == NativePowerMode::S08Rotation
+        if genesis.ledger().descriptor().dpos_b06_local() {
+            if !genesis.ledger().descriptor().network_admission_allowed()
+                || genesis.native_power_mode() != NativePowerMode::S08Rotation
+                || data.context.network != genesis.ledger().context().network
+                || data.context.config != genesis.ledger().context().config
+                || data.context.profile != genesis.ledger().context().profile
+                || data.context.genesis != genesis.ledger().genesis_hash()
+            {
+                return Err(ReplayError::Evidence);
+            }
+            let prefix = data
+                .b06_keyed_prefix
+                .as_ref()
+                .ok_or(ReplayError::Evidence)?;
+            prefix.validate_b06_retained_data(data)?;
+            prefix.validate(genesis)?;
+            return Ok(prefix.clone());
+        }
+        if data.b06_keyed_prefix.is_some()
+            || genesis.native_power_mode() == NativePowerMode::S08Rotation
             || genesis
                 .ledger()
                 .descriptor()

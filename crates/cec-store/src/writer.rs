@@ -159,6 +159,42 @@ pub struct WriterStatus {
     pub active_verifications: usize,
     pub queued_verifications: usize,
 }
+/// Historical DATA from this writer's complete replayed private journal.
+/// Counts include delivered and retired decisions; no signature bytes, current
+/// emission permission, signing capability or retry authority are returned.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HistoricalPaymentDuties {
+    pub ordinary_intents: u64,
+    pub ordinary_unsigned_intents: u64,
+    pub ordinary_votes: u64,
+    pub financial_continuations: u64,
+    pub financial_unsigned_continuations: u64,
+    pub financial_votes: u64,
+    pub outbox_rows: u64,
+    pub pending_outbox_rows: u64,
+    pub reservation_history_rows: u64,
+    pub authority_reservation_history_rows: u64,
+    pub active_reservation_rows: u64,
+    pub local_reservation: bool,
+    pub financial_dependency: bool,
+}
+impl HistoricalPaymentDuties {
+    pub fn has_duty(&self) -> bool {
+        self.ordinary_intents != 0
+            || self.ordinary_unsigned_intents != 0
+            || self.ordinary_votes != 0
+            || self.financial_continuations != 0
+            || self.financial_unsigned_continuations != 0
+            || self.financial_votes != 0
+            || self.outbox_rows != 0
+            || self.pending_outbox_rows != 0
+            || self.reservation_history_rows != 0
+            || self.authority_reservation_history_rows != 0
+            || self.active_reservation_rows != 0
+            || self.local_reservation
+            || self.financial_dependency
+    }
+}
 pub const PAYMENT_BACKLOG_SCHEMA: &str = "cec-local-payment-backlog-v2";
 pub const PAYMENT_BACKLOG_SCOPE: &str = "local_retained_cec_payments";
 pub const PAYMENT_BACKLOG_LIMIT: u64 = 64;
@@ -634,6 +670,13 @@ impl EnrolledWriterAdmission {
         Ok(state)
     }
 }
+/// Native-owned, process-local B06 authority checked under the original writer
+/// lock. Implementations must not call back into this writer or accept saved
+/// observation DATA as authority. Nothing serializes or survives a reopen.
+pub trait B06FinancialAuthority: Send + Sync {
+    fn check(&self, ledger: &Ledger) -> Result<(), StoreError>;
+}
+
 struct Inner {
     store: Store,
     guard: Guard,
@@ -643,6 +686,7 @@ struct Inner {
     metrics: Arc<PerformanceMetrics>,
     failed: bool,
     resources: WriterResourceLimits,
+    b06_authority: Option<Arc<dyn B06FinancialAuthority>>,
     #[cfg(test)]
     fault: Option<crate::tests::Fault>,
 }
@@ -2321,6 +2365,15 @@ impl Inner {
         }
         Ok(())
     }
+    fn check_b06_financial_authority(&self) -> Result<(), StoreError> {
+        if self.state.ledger.descriptor().dpos_b06_local() {
+            self.b06_authority
+                .as_ref()
+                .ok_or(StoreError::FastPathDisabled)?
+                .check(&self.state.ledger)?;
+        }
+        Ok(())
+    }
     fn check_operational_clock(&self) -> Result<(), StoreError> {
         #[cfg(test)]
         if let Some((extension, clock)) = &self.state.emission_clock_probe {
@@ -2415,6 +2468,22 @@ impl Inner {
                 .ok_or(StoreError::Integrity)?
                 .check_live(extension)?;
         }
+        // No new B06 intent may become durable after validation consumed its
+        // authority. Signed/receipt/delivery records below retain completed
+        // original effects even if freshness expires after the signature.
+        if matches!(
+            &event,
+            Event::Reserve(_)
+                | Event::Publish { .. }
+                | Event::ConditionalPublish { .. }
+                | Event::Continue { .. }
+                | Event::FinancialSeal(_)
+                | Event::FinancialInstall(_)
+                | Event::FinancialRelease(_)
+                | Event::FinancialJoin(_)
+        ) {
+            self.check_b06_financial_authority()?;
+        }
         let result = (|| {
             #[cfg(test)]
             self.hit(crate::tests::Point::BeforePrepare)?;
@@ -2505,6 +2574,7 @@ impl Inner {
         if let Some(old) = self.state.votes.get(&(phase, tx)).cloned() {
             #[cfg(test)]
             self.hit(crate::tests::Point::BeforeReturn)?;
+            self.check_b06_financial_authority()?;
             return Ok(VoteOutcome::Vote(old));
         }
         if !self.state.intents.contains(&(phase, tx)) {
@@ -2532,6 +2602,7 @@ impl Inner {
         #[cfg(test)]
         self.hit(crate::tests::Point::BeforeSign)?;
         self.check_operational_clock()?;
+        self.check_b06_financial_authority()?;
         let vote = Vote {
             phase,
             tx,
@@ -2546,6 +2617,7 @@ impl Inner {
         }
         #[cfg(test)]
         self.hit(crate::tests::Point::BeforeReturn)?;
+        self.check_b06_financial_authority()?;
         Ok(VoteOutcome::Vote(
             self.state
                 .votes
@@ -2567,6 +2639,24 @@ impl Inner {
     }
 }
 impl DurableWriter {
+    /// Bind only after the native host has independently admitted this exact
+    /// B06 selection. A reopened writer is unbound until fresh verification.
+    pub fn bind_b06_financial_authority(
+        &self,
+        authority: Arc<dyn B06FinancialAuthority>,
+    ) -> Result<(), StoreError> {
+        let mut g = self.lock()?;
+        if !g.state.ledger.descriptor().dpos_b06_local()
+            || !g.state.ledger.descriptor().network_admission_allowed()
+            || g.b06_authority.is_some()
+        {
+            return Err(StoreError::Configuration);
+        }
+        authority.check(&g.state.ledger)?;
+        g.b06_authority = Some(authority);
+        Ok(())
+    }
+
     #[cfg(test)]
     pub(crate) fn publication_index_snapshot(&self) -> Vec<(Id, Vec<(usize, usize, u64)>)> {
         self.inner.lock().unwrap().publications.snapshot()
@@ -2720,6 +2810,7 @@ impl DurableWriter {
                 metrics: Arc::clone(&metrics),
                 failed: false,
                 resources,
+                b06_authority: None,
                 #[cfg(test)]
                 fault: None,
             }),
@@ -2960,6 +3051,7 @@ impl DurableWriter {
                 metrics: Arc::clone(&metrics),
                 failed: false,
                 resources,
+                b06_authority: None,
                 #[cfg(test)]
                 fault: None,
             }),
@@ -3426,6 +3518,7 @@ impl DurableWriter {
     /// Offline evaluation does not authorize reservation, signing or relaying.
     fn require_network_admission(&self) -> Result<(), StoreError> {
         let g = self.lock()?;
+        g.check_b06_financial_authority()?;
         if g.state.terminal_fenced() {
             return Err(StoreError::SigningHalted);
         }
@@ -3985,6 +4078,139 @@ impl DurableWriter {
         }
         g.store.get(family, key)
     }
+    /// Read exact historical duty knowledge without an emission check. Absence
+    /// is established from retained authenticated state, never from a refusal to
+    /// emit a current vote. Integrity/read failures remain errors, not zeroes.
+    /// This method does not sign, persist, recover an intent or expose a vote.
+    pub fn historical_payment_duties(&self, tx: Id) -> Result<HistoricalPaymentDuties, StoreError> {
+        let g = self.lock()?;
+        if g.failed || g.state.integrity_halt {
+            return Err(StoreError::SigningHalted);
+        }
+        let count = |n: usize| u64::try_from(n).map_err(|_| StoreError::Limit);
+        let mut result = HistoricalPaymentDuties::default();
+        for key @ (_, id) in &g.state.intents {
+            if *id == tx {
+                result.ordinary_intents += 1;
+                if !g.state.votes.contains_key(key) {
+                    result.ordinary_unsigned_intents += 1;
+                }
+            }
+        }
+        for key @ (_, id) in &g.state.unsigned_intents {
+            if *id == tx && (!g.state.intents.contains(key) || g.state.votes.contains_key(key)) {
+                return Err(StoreError::Integrity);
+            }
+        }
+        for ((phase, id), pending) in &g.state.votes {
+            if *id != tx {
+                continue;
+            }
+            if pending.vote.phase != *phase
+                || pending.vote.tx != tx
+                || !g.state.intents.contains(&(*phase, tx))
+                || g.state.outbox.get(&pending.id) != Some(pending)
+                || g.state.financial.outbox.contains_key(&pending.id)
+            {
+                return Err(StoreError::Integrity);
+            }
+            result.ordinary_votes += 1;
+        }
+        for key @ (_, id, _) in &g.state.financial.continuations {
+            if *id == tx {
+                result.financial_continuations += 1;
+                if !g.state.financial.votes.contains_key(key) {
+                    result.financial_unsigned_continuations += 1;
+                }
+            }
+        }
+        for ((phase, id, authority), pending) in &g.state.financial.votes {
+            if *id != tx {
+                continue;
+            }
+            if pending.vote.phase != *phase
+                || pending.vote.tx != tx
+                || !g
+                    .state
+                    .financial
+                    .continuations
+                    .contains(&(*phase, tx, *authority))
+                || g.state.outbox.get(&pending.id) != Some(pending)
+                || g.state.financial.outbox.get(&pending.id) != Some(authority)
+            {
+                return Err(StoreError::Integrity);
+            }
+            result.financial_votes += 1;
+        }
+        for (id, authority) in &g.state.financial.outbox {
+            let pending = g.state.outbox.get(id).ok_or(StoreError::Integrity)?;
+            if pending.vote.tx == tx
+                && g.state
+                    .financial
+                    .votes
+                    .get(&(pending.vote.phase, tx, *authority))
+                    != Some(pending)
+            {
+                return Err(StoreError::Integrity);
+            }
+        }
+        for (id, pending) in &g.state.outbox {
+            if pending.vote.tx != tx {
+                continue;
+            }
+            if pending.id != *id {
+                return Err(StoreError::Integrity);
+            }
+            let owner = if let Some(authority) = g.state.financial.outbox.get(id) {
+                g.state
+                    .financial
+                    .votes
+                    .get(&(pending.vote.phase, tx, *authority))
+            } else {
+                g.state.votes.get(&(pending.vote.phase, tx))
+            };
+            if owner != Some(pending) {
+                return Err(StoreError::Integrity);
+            }
+            result.outbox_rows += 1;
+            if g.state.pending_outbox.contains(id) {
+                result.pending_outbox_rows += 1;
+            }
+        }
+        for id in &g.state.pending_outbox {
+            let pending = g.state.outbox.get(id).ok_or(StoreError::Integrity)?;
+            if pending.vote.tx == tx && pending.delivered {
+                return Err(StoreError::Integrity);
+            }
+        }
+        result.reservation_history_rows = count(
+            g.state
+                .local
+                .reserve_history()
+                .values()
+                .filter(|id| **id == tx)
+                .count(),
+        )?;
+        result.authority_reservation_history_rows = count(
+            g.state
+                .local
+                .authority_reserve_history()
+                .values()
+                .filter(|id| **id == tx)
+                .count(),
+        )?;
+        result.active_reservation_rows = count(
+            g.state
+                .local
+                .active_reservations()
+                .values()
+                .filter(|id| **id == tx)
+                .count(),
+        )?;
+        result.local_reservation = g.state.local.has_reservation(&tx);
+        result.financial_dependency = g.state.financial.historical_dependency(tx);
+        Ok(result)
+    }
     /// Retrieve at most 64 retained variants by transaction identity. Votes are
     /// returned only after their complete signature/outbox durable transition.
     pub fn artifacts(
@@ -4477,6 +4703,19 @@ mod authority_signing_tests {
             );
             assert!(!guard.state.vote_permitted(Phase::Reserve, a_id));
             drop(guard);
+            let before = writer.status().unwrap();
+            let historical = writer.historical_payment_duties(a_id).unwrap();
+            assert!(historical.has_duty());
+            assert_eq!(historical.ordinary_intents, 1);
+            assert_eq!(historical.ordinary_votes, u64::from(signed));
+            assert_eq!(historical.ordinary_unsigned_intents, u64::from(!signed));
+            assert_eq!(writer.status().unwrap(), before);
+            assert!(
+                !writer
+                    .historical_payment_duties([0xab; 32])
+                    .unwrap()
+                    .has_duty()
+            );
             drop(writer);
         }
         fs::remove_dir_all(root).unwrap();

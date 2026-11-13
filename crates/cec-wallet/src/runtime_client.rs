@@ -279,6 +279,56 @@ fn staking_submission_observation(
     response: &RuntimeResponse,
     plan: &str,
 ) -> Result<(String, String, bool)> {
+    let value = response.staking.as_ref().ok_or(ClientError::Context)?;
+    if response.schema != runtime_ipc::SCHEMA
+        || response.command_id.is_some()
+        || response.payload.is_some()
+        || response.received_spendability.is_some()
+        || response.contact_payment.is_some()
+        || response.status != ResponseStatus::Observed
+        || response.error_code.is_some()
+        || !crate::dpos_owner::retained_plan_observation(value, plan)
+    {
+        return Err(ClientError::Context);
+    }
+    let transaction = value["transaction"]
+        .as_str()
+        .filter(|s| staking_identity(s))
+        .ok_or(ClientError::Context)?;
+    let candidate = value["candidate_sha256"]
+        .as_str()
+        .filter(|s| staking_identity(s))
+        .ok_or(ClientError::Context)?;
+    let reply = &value["submission_reply"];
+    if reply["plan"] != plan
+        || reply["transaction"] != transaction
+        || reply["candidate_sha256"] != candidate
+    {
+        return Err(ClientError::Context);
+    }
+    let status = reply["submission"]["status"]
+        .as_str()
+        .ok_or(ClientError::Context)?;
+    if !matches!(
+        status,
+        "UNKNOWN" | "PENDING_UNKNOWN" | "CHECKPOINTED" | "FINAL_NOT_YET_SPENDABLE"
+    ) {
+        return Err(ClientError::Context);
+    }
+    Ok((
+        transaction.into(),
+        candidate.into(),
+        !value["confirmed"].is_null()
+            || status != "UNKNOWN"
+            || !value["submission_continuation"].is_null(),
+    ))
+}
+
+#[cfg(feature = "pndr-local-network-candidate")]
+fn legacy_staking_submission_observation(
+    response: &RuntimeResponse,
+    plan: &str,
+) -> Result<(String, String, bool)> {
     let row = staking_submission_row(response, plan)?;
     let transaction = row["tx"]
         .as_str()
@@ -2279,6 +2329,24 @@ impl RuntimeClient {
                 validate_confirmation_observation_response(plan, &response)?;
                 return Ok(response);
             }
+            if let crate::dpos_owner::Command::Prove { plan }
+            | crate::dpos_owner::Command::Submit { plan }
+            | crate::dpos_owner::Command::LookupPlan { plan } = operation
+            {
+                let response = self
+                    .call_runtime(TypedRuntimeCommand::Staking {
+                        operation: crate::dpos_owner::Command::LookupPlan { plan: plan.clone() },
+                    })
+                    .map_err(|_| ClientError::UnknownQueryOriginal)?;
+                if response.status == ResponseStatus::Observed
+                    && !response.staking.as_ref().is_some_and(|value| {
+                        crate::dpos_owner::retained_plan_observation(value, plan)
+                    })
+                {
+                    return Err(ClientError::Invalid);
+                }
+                return Ok(response);
+            }
             // The encrypted owner's retained plans/candidates answer uncertainty.
             // Query never repeats preparation, proof dispatch or submission.
             return self
@@ -2573,12 +2641,12 @@ impl RuntimeClient {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
             Err(_) => return Err(ClientError::Io),
         };
-        let observed = self.query_original(&current)?;
+        let observed = self.staking_status()?;
         if observed.status == ResponseStatus::Unknown {
             return Ok(observed);
         }
         let (transaction, candidate_sha256, terminal) =
-            staking_submission_observation(&observed, expected_plan)?;
+            legacy_staking_submission_observation(&observed, expected_plan)?;
         if transaction != expected_transaction || candidate_sha256 != expected_candidate_sha256 {
             return Err(ClientError::Context);
         }
@@ -2639,12 +2707,12 @@ impl RuntimeClient {
             // only be observed; never turn a create-new collision into dispatch.
             if let Ok(existing) = self.read_record(&path, RECORD_BYTES) {
                 if existing == bytes {
-                    let observed = self.query_original(&current)?;
+                    let observed = self.staking_status()?;
                     if observed.status == ResponseStatus::Unknown {
                         return Ok(observed);
                     }
                     let (tx, candidate, _) =
-                        staking_submission_observation(&observed, expected_plan)?;
+                        legacy_staking_submission_observation(&observed, expected_plan)?;
                     return if tx == binding.transaction && candidate == binding.candidate_sha256 {
                         Ok(observed)
                     } else {
@@ -2672,6 +2740,259 @@ impl RuntimeClient {
                 v.as_object().is_none_or(|fields| fields.len() != 2)
                     || v["plan"].as_str() != Some(plan.as_str())
                     || v["submission"] != "QUEUED"
+            }))
+        {
+            return Err(ClientError::Context);
+        }
+        Ok(response)
+    }
+
+    /// Build the exact command for native preview and fresh owner approval.
+    #[cfg(feature = "pndr-local-network-candidate")]
+    pub fn original_staking_submission_continuation_command(
+        &self,
+        retained: &RetainedCommand,
+        correction_id: &str,
+        expected_plan: &str,
+        expected_transaction: &str,
+        expected_candidate_sha256: &str,
+    ) -> Result<TypedRuntimeCommand> {
+        let current = self.load(retained.local_request_id())?;
+        if current.request_sha256_hex() != retained.request_sha256_hex()
+            || !matches!(current.command(), TypedRuntimeCommand::Staking { operation: crate::dpos_owner::Command::Submit { plan } } if plan == expected_plan)
+            || ![
+                correction_id,
+                expected_plan,
+                expected_transaction,
+                expected_candidate_sha256,
+            ]
+            .into_iter()
+            .all(staking_identity)
+        {
+            return Err(ClientError::Context);
+        }
+        Ok(TypedRuntimeCommand::Staking {
+            operation: crate::dpos_owner::Command::ContinueSubmission {
+                plan: expected_plan.into(),
+                original_request_sha256: current.request_sha256_hex().into(),
+                transaction: expected_transaction.into(),
+                candidate_sha256: expected_candidate_sha256.into(),
+                correction_id: correction_id.into(),
+            },
+        })
+    }
+
+    /// Exact fresh consent is mandatory for the managed native route.
+    #[cfg(feature = "pndr-local-network-candidate")]
+    pub fn continue_original_staking_submission_authorized(
+        &self,
+        retained: &RetainedCommand,
+        correction_id: &str,
+        expected_plan: &str,
+        expected_transaction: &str,
+        expected_candidate_sha256: &str,
+        authorization: &WireAuthorization,
+    ) -> Result<RuntimeResponse> {
+        self.continue_original_staking_submission_inner(
+            retained,
+            correction_id,
+            expected_plan,
+            expected_transaction,
+            expected_candidate_sha256,
+            Some(authorization),
+        )
+    }
+
+    #[cfg(feature = "pndr-local-network-candidate")]
+    fn continue_original_staking_submission_inner(
+        &self,
+        retained: &RetainedCommand,
+        correction_id: &str,
+        expected_plan: &str,
+        expected_transaction: &str,
+        expected_candidate_sha256: &str,
+        authorization: Option<&WireAuthorization>,
+    ) -> Result<RuntimeResponse> {
+        if ![
+            correction_id,
+            expected_plan,
+            expected_transaction,
+            expected_candidate_sha256,
+        ]
+        .into_iter()
+        .all(staking_identity)
+        {
+            return Err(ClientError::Invalid);
+        }
+        let current = self.load(retained.local_request_id())?;
+        if current.request_sha256_hex() != retained.request_sha256_hex() {
+            return Err(ClientError::Context);
+        }
+        let TypedRuntimeCommand::Staking {
+            operation: crate::dpos_owner::Command::Submit { plan },
+        } = &current.record.request.command
+        else {
+            return Err(ClientError::Invalid);
+        };
+        // The caller's independently bound candidate selection must agree with
+        // the original request, not merely with a self-consistent retained pair.
+        if plan != expected_plan {
+            return Err(ClientError::Context);
+        }
+        let request_raw = self.read_record(
+            &self.request_path(current.local_request_id())?,
+            RECORD_BYTES,
+        )?;
+        if request_raw != encode(&current.record)? {
+            return Err(ClientError::Context);
+        }
+        let receipt_raw = self.read_record(
+            &self.receipt_path(current.local_request_id())?,
+            RECORD_BYTES,
+        )?;
+        let receipt: ReceiptRecord =
+            serde_json::from_slice(&receipt_raw).map_err(|_| ClientError::Invalid)?;
+        let response = &receipt.response;
+        let ack = response
+            .staking
+            .as_ref()
+            .and_then(|v| v.as_object())
+            .ok_or(ClientError::Context)?;
+        if receipt.schema != RECEIPT_SCHEMA
+            || receipt.local_request_id != current.local_request_id()
+            || receipt.request_sha256_hex != current.request_sha256_hex()
+            || !matches!(receipt.phase, ReceiptPhase::ReplyObserved)
+            || response.schema != runtime_ipc::SCHEMA
+            || !matches!(
+                response.status,
+                ResponseStatus::Accepted | ResponseStatus::Observed
+            )
+            || response.error_code.is_some()
+            || response.command_id.is_some()
+            || response.payload.is_some()
+            || response.received_spendability.is_some()
+            || response.contact_payment.is_some()
+            || ack.len() != 2
+            || ack.get("plan").and_then(|v| v.as_str()) != Some(plan.as_str())
+            || ack.get("submission").and_then(|v| v.as_str()) != Some("QUEUED")
+        {
+            return Err(ClientError::Context);
+        }
+        let path = self.state.join(format!(
+            "{}.staking-submission-correction.json",
+            current.local_request_id()
+        ));
+        let marker = match fs::symlink_metadata(&path) {
+            Ok(_) => {
+                let saved: StakingSubmissionCorrection =
+                    serde_json::from_slice(&self.read_record(&path, RECORD_BYTES)?)
+                        .map_err(|_| ClientError::Invalid)?;
+                if saved.schema != "cec-wallet-staking-submission-correction-v1"
+                    || !staking_identity(&saved.correction_id)
+                    || saved.local_request_id != current.local_request_id()
+                    || saved.socket_path_sha256_hex != self.socket_hash
+                    || saved.request_sha256_hex != current.request_sha256_hex()
+                    || saved.request_record_sha256_hex != hash(&request_raw)
+                    || saved.receipt_sha256_hex != hash(&receipt_raw)
+                    || saved.plan != *plan
+                    || saved.transaction != expected_transaction
+                    || saved.candidate_sha256 != expected_candidate_sha256
+                {
+                    return Err(ClientError::Context);
+                }
+                Some(saved)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(_) => return Err(ClientError::Io),
+        };
+        let observed = self.query_original(&current)?;
+        if observed.status == ResponseStatus::Unknown {
+            return Ok(observed);
+        }
+        let (transaction, candidate_sha256, terminal) =
+            staking_submission_observation(&observed, expected_plan)?;
+        if transaction != expected_transaction || candidate_sha256 != expected_candidate_sha256 {
+            return Err(ClientError::Context);
+        }
+        if let Some(saved) = &marker {
+            if saved.transaction != transaction || saved.candidate_sha256 != candidate_sha256 {
+                return Err(ClientError::Context);
+            }
+            return Ok(observed);
+        }
+        if terminal {
+            return Ok(observed);
+        }
+        let command = self.original_staking_submission_continuation_command(
+            &current,
+            correction_id,
+            expected_plan,
+            expected_transaction,
+            expected_candidate_sha256,
+        )?;
+        self.check_delivery_authorization(&command, authorization)?;
+        if self.read_record(
+            &self.request_path(current.local_request_id())?,
+            RECORD_BYTES,
+        )? != request_raw
+            || self.read_record(
+                &self.receipt_path(current.local_request_id())?,
+                RECORD_BYTES,
+            )? != receipt_raw
+        {
+            return Err(ClientError::Context);
+        }
+        let binding = StakingSubmissionCorrection {
+            schema: "cec-wallet-staking-submission-correction-v1".into(),
+            correction_id: correction_id.into(),
+            local_request_id: current.local_request_id().into(),
+            socket_path_sha256_hex: self.socket_hash.clone(),
+            request_sha256_hex: current.request_sha256_hex().into(),
+            request_record_sha256_hex: hash(&request_raw),
+            receipt_sha256_hex: hash(&receipt_raw),
+            plan: plan.clone(),
+            transaction,
+            candidate_sha256,
+        };
+        let bytes = encode(&binding)?;
+        self.reserve_public_metadata(&path, bytes.len() as u64, 1)?;
+        if let Err(error) = self.new_record(&path, &bytes) {
+            // Another caller may have consumed the same single attempt. It may
+            // only be observed; never turn a create-new collision into dispatch.
+            if let Ok(existing) = self.read_record(&path, RECORD_BYTES) {
+                if existing == bytes {
+                    let observed = self.query_original(&current)?;
+                    if observed.status == ResponseStatus::Unknown {
+                        return Ok(observed);
+                    }
+                    let (tx, candidate, _) =
+                        staking_submission_observation(&observed, expected_plan)?;
+                    return if tx == binding.transaction && candidate == binding.candidate_sha256 {
+                        Ok(observed)
+                    } else {
+                        Err(ClientError::Context)
+                    };
+                }
+                return Err(ClientError::Context);
+            }
+            return Err(error);
+        }
+        let response = self
+            .managed_call(command, authorization)
+            .map_err(|_| ClientError::UnknownQueryOriginal)?;
+        if matches!(
+            response.status,
+            ResponseStatus::Accepted | ResponseStatus::Observed
+        ) && (response.error_code.is_some()
+            || response.command_id.is_some()
+            || response.payload.is_some()
+            || response.received_spendability.is_some()
+            || response.contact_payment.is_some()
+            || response.staking.as_ref().is_none_or(|v| {
+                !crate::dpos_owner::retained_plan_observation(v, plan)
+                    && (v.as_object().is_none_or(|fields| fields.len() != 2)
+                        || v["plan"].as_str() != Some(plan.as_str())
+                        || v["submission"] != "QUEUED")
             }))
         {
             return Err(ClientError::Context);
@@ -4827,6 +5148,195 @@ mod tests {
     }
 
     #[cfg(feature = "pndr-local-network-candidate")]
+    fn b06_submission_observation() -> RuntimeResponse {
+        let mut response = RuntimeResponse::new(ResponseStatus::Observed);
+        response.staking = Some(serde_json::json!({
+            "schema":"cec-dpos-retained-plan-v1","freshness":"retained","audited":true,
+            "plan":"a1".repeat(32),"proof_started":true,"transaction":"b2".repeat(32),
+            "candidate_sha256":"c3".repeat(32),"confirmed":null,"submission_continuation":null,
+            "submission_storage":{"original":"archived","continuation_result":"absent"},
+            "submission_reply":{"plan":"a1".repeat(32),"transaction":"b2".repeat(32),
+                "candidate_sha256":"c3".repeat(32),"submission":{"status":"UNKNOWN",
+                    "observation":"TRANSPORT_UNCERTAIN","api_code":"UNAVAILABLE"}}
+        }));
+        response
+    }
+
+    // This is a client/IPC contract regression, not evidence of native payment.
+    #[cfg(feature = "pndr-local-network-candidate")]
+    #[test]
+    fn b06_original_submission_uses_current_lookup_and_consumes_only_one_client_attempt() {
+        let (fixture, client, retained) = original_submission_fixture();
+        let request_before = fs::read(client.request_file(&retained).unwrap()).unwrap();
+        let receipt_before = fs::read(client.receipt_file(&retained).unwrap()).unwrap();
+        let request_hash = retained.request_sha256_hex().to_owned();
+        let (channels, inbox) = runtime_ipc::bounded_actor_channels();
+        let _server = UnixServer::bind(&fixture.socket(), channels).unwrap();
+        let peer = std::thread::spawn(move || {
+            for first in [true, false] {
+                let message = inbox.normal.recv_timeout(Duration::from_secs(2)).unwrap();
+                assert!(matches!(&message.command, TypedRuntimeCommand::Staking {
+                    operation: crate::dpos_owner::Command::LookupPlan { plan }
+                } if plan == &"a1".repeat(32)));
+                message.reply.send(b06_submission_observation()).unwrap();
+                if first {
+                    let message = inbox.normal.recv_timeout(Duration::from_secs(2)).unwrap();
+                    assert!(matches!(&message.command, TypedRuntimeCommand::Staking {
+                        operation: crate::dpos_owner::Command::ContinueSubmission {
+                            plan, original_request_sha256, transaction, candidate_sha256, correction_id,
+                        }
+                    } if plan == &"a1".repeat(32) && original_request_sha256 == &request_hash
+                        && transaction == &"b2".repeat(32) && candidate_sha256 == &"c3".repeat(32)
+                        && correction_id == &"d4".repeat(32)));
+                    message.reply.send(unknown(None)).unwrap();
+                }
+            }
+            assert!(
+                inbox
+                    .normal
+                    .recv_timeout(Duration::from_millis(100))
+                    .is_err()
+            );
+        });
+        assert!(
+            client
+                .continue_original_staking_submission_inner(
+                    &retained,
+                    &"d4".repeat(32),
+                    &"a1".repeat(32),
+                    &"b2".repeat(32),
+                    &"c3".repeat(32),
+                    None
+                )
+                .unwrap()
+                .status
+                == ResponseStatus::Unknown
+        );
+        let reopened = fixture.client();
+        assert!(
+            reopened
+                .continue_original_staking_submission_inner(
+                    &retained,
+                    &"e5".repeat(32),
+                    &"a1".repeat(32),
+                    &"b2".repeat(32),
+                    &"c3".repeat(32),
+                    None
+                )
+                .unwrap()
+                .status
+                == ResponseStatus::Observed
+        );
+        peer.join().unwrap();
+        assert_eq!(
+            fs::read(client.request_file(&retained).unwrap()).unwrap(),
+            request_before
+        );
+        assert_eq!(
+            fs::read(client.receipt_file(&retained).unwrap()).unwrap(),
+            receipt_before
+        );
+    }
+
+    #[cfg(feature = "pndr-local-network-candidate")]
+    #[test]
+    fn b06_submission_continuation_requires_its_exact_fresh_native_grant() {
+        let (_fixture, mut client, retained) = original_submission_fixture();
+        let authority = InteractiveAuthority::new([81; 32], true, [82; 32]).unwrap();
+        let session = authority
+            .open_session_if(&authority.authentication_stamp().unwrap())
+            .unwrap();
+        client.managed = Some(ManagedSession {
+            authority: authority.clone(),
+            session: session.clone(),
+            identity: [83; 32],
+        });
+        let command = client
+            .original_staking_submission_continuation_command(
+                &retained,
+                &"d4".repeat(32),
+                &"a1".repeat(32),
+                &"b2".repeat(32),
+                &"c3".repeat(32),
+            )
+            .unwrap();
+        assert!(crate::native_chain_trust::requires_current(&command));
+        assert!(matches!(
+            client.check_delivery_authorization(&command, None),
+            Err(ClientError::Authorization)
+        ));
+        let original_preview = authority
+            .preview_runtime(&session, retained.command())
+            .unwrap();
+        let original_grant = authority
+            .approve_ordinary(&session, &original_preview)
+            .unwrap();
+        assert!(matches!(
+            client.check_delivery_authorization(&command, Some(&original_grant)),
+            Err(ClientError::Authorization)
+        ));
+        let preview = authority.preview_runtime(&session, &command).unwrap();
+        let grant = authority.approve_ordinary(&session, &preview).unwrap();
+        assert!(
+            client
+                .check_delivery_authorization(&command, Some(&grant))
+                .is_ok()
+        );
+        let changed = client
+            .original_staking_submission_continuation_command(
+                &retained,
+                &"e5".repeat(32),
+                &"a1".repeat(32),
+                &"b2".repeat(32),
+                &"c3".repeat(32),
+            )
+            .unwrap();
+        assert!(matches!(
+            client.check_delivery_authorization(&changed, Some(&grant)),
+            Err(ClientError::Authorization)
+        ));
+        authority.revoke();
+        assert!(
+            client
+                .check_delivery_authorization(&command, Some(&grant))
+                .is_err()
+        );
+    }
+
+    #[cfg(feature = "pndr-local-network-candidate")]
+    #[test]
+    fn b06_submission_pending_or_consumed_original_is_observation_only() {
+        let plan = "a1".repeat(32);
+        let original = b06_submission_observation();
+        assert!(!staking_submission_observation(&original, &plan).unwrap().2);
+        for status in ["PENDING_UNKNOWN", "CHECKPOINTED", "FINAL_NOT_YET_SPENDABLE"] {
+            let mut observed = original.clone();
+            observed.staking.as_mut().unwrap()["submission_reply"]["submission"]["status"] =
+                serde_json::json!(status);
+            assert!(staking_submission_observation(&observed, &plan).unwrap().2);
+        }
+        let mut consumed = original.clone();
+        consumed.staking.as_mut().unwrap()["submission_continuation"] = serde_json::json!({
+            "binding":{"plan":plan,"transaction":"b2".repeat(32),"candidate_sha256":"c3".repeat(32),
+                "original_request_sha256":"d4".repeat(32),"correction_id":"e5".repeat(32),"original_intent_sha256":"f6".repeat(32)},
+            "result":null
+        });
+        consumed.staking.as_mut().unwrap()["submission_storage"]["continuation_result"] =
+            serde_json::json!("pending");
+        assert!(staking_submission_observation(&consumed, &plan).unwrap().2);
+        assert_eq!(
+            consumed.staking.as_ref().unwrap()["submission_reply"],
+            original.staking.as_ref().unwrap()["submission_reply"]
+        );
+        let mut wrong = original.clone();
+        wrong.staking.as_mut().unwrap()["submission_reply"]["candidate_sha256"] =
+            serde_json::json!("e5".repeat(32));
+        assert!(staking_submission_observation(&wrong, &plan).is_err());
+        // Legacy Status shape is not current single-original audit DATA.
+        assert!(staking_submission_observation(&submission_status(), &plan).is_err());
+    }
+
+    #[cfg(feature = "pndr-local-network-candidate")]
     fn submission_status() -> RuntimeResponse {
         let mut response = RuntimeResponse::new(ResponseStatus::Observed);
         response.staking = Some(
@@ -6059,6 +6569,51 @@ mod tests {
 
     #[cfg(feature = "pndr-local-network-candidate")]
     #[test]
+    fn staking_query_original_observes_only_exact_retained_plan() {
+        let fixture = Fixture::new();
+        let client = fixture.client();
+        let plan = "a1".repeat(32);
+        let retained = client
+            .retain(TypedRuntimeCommand::Staking {
+                operation: crate::dpos_owner::Command::Submit { plan: plan.clone() },
+            })
+            .unwrap();
+        let before = fs::read(client.request_file(&retained).unwrap()).unwrap();
+        let (channels, inbox) = runtime_ipc::bounded_actor_channels();
+        let server = UnixServer::bind(&client.socket, channels).unwrap();
+        let peer = std::thread::spawn(move || {
+            for crossed in [false, true] {
+                let message = inbox.normal.recv_timeout(Duration::from_secs(2)).unwrap();
+                assert!(matches!(&message.command, TypedRuntimeCommand::Staking {
+                    operation: crate::dpos_owner::Command::LookupPlan { plan },
+                } if plan == &"a1".repeat(32)));
+                let mut response = RuntimeResponse::new(ResponseStatus::Observed);
+                response.staking = Some(serde_json::json!({
+                    "schema":"cec-dpos-retained-plan-v1", "freshness":"retained", "audited":true,
+                    "plan":if crossed { "b2".repeat(32) } else { "a1".repeat(32) },
+                    "proof_started":true, "transaction":null, "candidate_sha256":null,
+                    "submission_reply":null, "submission_continuation":null, "confirmed":null,
+                }));
+                message.reply.try_send(response).unwrap();
+            }
+            assert!(inbox.normal.try_recv().is_err());
+        });
+        assert!(client.query_original(&retained).unwrap().status == ResponseStatus::Observed);
+        assert!(matches!(
+            client.query_original(&retained),
+            Err(ClientError::Invalid)
+        ));
+        assert_eq!(
+            fs::read(client.request_file(&retained).unwrap()).unwrap(),
+            before
+        );
+        assert!(!client.receipt_file(&retained).unwrap().exists());
+        peer.join().unwrap();
+        drop(server);
+    }
+
+    #[cfg(feature = "pndr-local-network-candidate")]
+    #[test]
     fn staking_status_polls_only_the_same_read_without_retaining_actions() {
         let fixture = Fixture::new();
         let client = fixture.client();
@@ -6089,6 +6644,10 @@ mod tests {
                 if phase == 0 {
                     assert!(matches!(message.command, TypedRuntimeCommand::Staking {
                         operation: crate::dpos_owner::Command::Submit { ref plan },
+                    } if plan == &"a1".repeat(32)));
+                } else if phase == 1 {
+                    assert!(matches!(message.command, TypedRuntimeCommand::Staking {
+                        operation: crate::dpos_owner::Command::LookupPlan { ref plan },
                     } if plan == &"a1".repeat(32)));
                 } else {
                     assert!(matches!(

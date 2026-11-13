@@ -372,6 +372,67 @@ struct Pending {
     protection: Option<ProtectionJob>,
     initial_observed: bool,
 }
+#[cfg(test)]
+struct B06ProofCompletionHold {
+    plan: Id,
+    entered: std::sync::mpsc::SyncSender<(Id, Id)>,
+    release: std::sync::mpsc::Receiver<()>,
+}
+#[cfg(test)]
+static B06_PROOF_COMPLETION_HOLD: std::sync::Mutex<Option<B06ProofCompletionHold>> =
+    std::sync::Mutex::new(None);
+
+/// Private, exact-plan synchronization for the actual production actor path.
+#[cfg(test)]
+pub(crate) fn test_hold_b06_proof_completion(
+    plan: Id,
+) -> Result<(
+    std::sync::mpsc::Receiver<(Id, Id)>,
+    std::sync::mpsc::SyncSender<()>,
+)> {
+    if plan == [0; 32] {
+        return Err(WalletError::Request);
+    }
+    let (entered, observe) = std::sync::mpsc::sync_channel(1);
+    let (release, released) = std::sync::mpsc::sync_channel(1);
+    let mut slot = B06_PROOF_COMPLETION_HOLD
+        .lock()
+        .map_err(|_| WalletError::RecoveryGuarded)?;
+    if slot.is_some() {
+        return Err(WalletError::RecoveryGuarded);
+    }
+    *slot = Some(B06ProofCompletionHold {
+        plan,
+        entered,
+        release: released,
+    });
+    Ok((observe, release))
+}
+#[cfg(test)]
+fn test_wait_b06_proof_completion(plan: Id, candidate: Id) -> Result<()> {
+    let hold = {
+        let mut slot = B06_PROOF_COMPLETION_HOLD
+            .lock()
+            .map_err(|_| WalletError::RecoveryGuarded)?;
+        if slot.as_ref().is_some_and(|hold| hold.plan == plan) {
+            slot.take()
+        } else {
+            None
+        }
+    };
+    if let Some(hold) = hold {
+        // No trust or service writer mutex is held while the harness advances
+        // only its private clock. The exact real proof is already retained.
+        hold.entered
+            .try_send((plan, candidate))
+            .map_err(|_| WalletError::RecoveryGuarded)?;
+        hold.release
+            .recv_timeout(Duration::from_secs(30))
+            .map_err(|_| WalletError::RecoveryGuarded)?;
+    }
+    Ok(())
+}
+
 /// Exact selected chain generation captured by the owning actor. This is not
 /// serializable and never originates in an IPC authorization or observation DTO.
 #[derive(Clone)]
@@ -384,6 +445,59 @@ pub(crate) struct ChainDispatch {
     epoch: u64,
 }
 impl ChainDispatch {
+    pub(crate) fn capture_startup(
+        gate: Arc<crate::interactive_authority::InteractiveAuthority>,
+        genesis: Arc<cec_abci::genesis::ApplicationGenesis>,
+    ) -> Result<Self> {
+        let epoch = gate
+            .chain_epoch()
+            .map_err(|_| WalletError::RecoveryGuarded)?;
+        gate.check_chain_epoch(epoch)
+            .map_err(|_| WalletError::RecoveryGuarded)?;
+        let (height, state_hash, root) = gate
+            .chain_trust()
+            .map_err(|_| WalletError::RecoveryGuarded)?
+            .ok_or(WalletError::RecoveryGuarded)?
+            .startup_snapshot(&genesis)
+            .map_err(|_| WalletError::RecoveryGuarded)?;
+        let chain = Self {
+            gate,
+            genesis,
+            height,
+            state_hash,
+            root,
+            epoch,
+        };
+        chain.check()?;
+        Ok(chain)
+    }
+    pub(crate) fn height(&self) -> u64 {
+        self.height
+    }
+    pub(crate) fn check_selected_view(&self, view: &VerifiedIncremental) -> Result<()> {
+        self.check()?;
+        if (view.height(), view.state_hash(), view.root())
+            != (self.height, self.state_hash, self.root)
+        {
+            return Err(WalletError::History);
+        }
+        self.check()
+    }
+    pub(crate) fn check_completed(
+        &self,
+        completed: &cec_abci::incremental::CompletedReplay,
+    ) -> Result<()> {
+        self.check()?;
+        if completed.height() != self.height
+            || completed.app_hash() != self.state_hash
+            || completed.root() != self.root
+            || completed.context() != self.genesis.ledger().context()
+            || completed.genesis_hash() != self.genesis.ledger().genesis_hash()
+        {
+            return Err(WalletError::History);
+        }
+        self.check()
+    }
     pub(crate) fn check(&self) -> Result<()> {
         self.gate
             .check_chain_epoch(self.epoch)
@@ -488,6 +602,8 @@ pub(crate) struct PndrOwnerBackend {
     // Process-local generation of admitted queued effects. Fresh chain trust
     // cannot revive their old approval; restart retains original durable duties.
     chain_work_epoch: Option<u64>,
+    #[cfg(feature = "pndr-local-network-candidate")]
+    staking_reconciled: Option<(Id, u64)>,
     // Selected before actor construction; cannot be cleared by IPC or Resume.
     recovered_observation: bool,
     recovered_original: Option<[u8; 16]>,
@@ -1463,6 +1579,9 @@ fn recovered_checkpoint(
         return Err(WalletError::History);
     }
     let policy = owner_policy_id(context.network, context.genesis, contact);
+    if view.network_descriptor().dpos_b06_local() {
+        crate::dpos_owner::audit_b06_submission_recovery(store)?;
+    }
     read_owner_policy(store, view.context().network, view.genesis_hash(), contact)?;
     // Enumerate before auditing: unknown/nonempty domains are guarded, never
     // interpreted by a fallback or allowed to enqueue during startup.
@@ -1567,6 +1686,19 @@ impl PndrOwnerBackend {
     ) -> Result<Self> {
         if let Some(custody) = custody {
             custody.check_effect_capable_start(&mut wallet.store, &mut view, contact.own_root)?;
+            if config
+                .staking_genesis
+                .ledger()
+                .descriptor()
+                .dpos_b06_local()
+                && wallet
+                    .store
+                    .joint_head()?
+                    .keyring_directory()
+                    .starts_with(cec_core::pndr_dpos_b06_binding::RESTORED_OWNER_ROOT)
+            {
+                crate::dpos_owner::audit_b06_submission_recovery(&mut wallet.store)?;
+            }
         }
         let observation_only =
             custody.is_some_and(|selected| selected.recovered_observation_only());
@@ -1613,7 +1745,8 @@ impl PndrOwnerBackend {
             || config.staking_genesis.ledger().descriptor().bytes()
                 != services.genesis().ledger().descriptor().bytes()
             || config.staking_config.is_some()
-                != services.genesis().ledger().descriptor().dpos_s06_local()
+                != (services.genesis().ledger().descriptor().dpos_s06_local()
+                    || services.genesis().ledger().descriptor().dpos_b06_local())
             || config.requests.as_ref().is_some_and(|requests| {
                 requests.config.incoming_floor.network != contact.context.network
             })
@@ -1694,6 +1827,8 @@ impl PndrOwnerBackend {
         Ok(Self {
             authority: None,
             chain_work_epoch: None,
+            #[cfg(feature = "pndr-local-network-candidate")]
+            staking_reconciled: None,
             recovered_observation: false,
             recovered_original: None,
             recovered_tail: None,
@@ -3110,26 +3245,60 @@ impl PndrOwnerBackend {
             #[cfg(feature = "pndr-local-network-candidate")]
             TypedRuntimeCommand::Staking { operation } => {
                 if !operation.valid()
-                    || !self
+                    || !(self
                         .services
                         .genesis()
                         .ledger()
                         .descriptor()
                         .dpos_s06_local()
+                        || self
+                            .services
+                            .genesis()
+                            .ledger()
+                            .descriptor()
+                            .dpos_b06_local())
                 {
                     return Err(WalletError::Network);
                 }
+                let same_queued = match &operation {
+                    crate::dpos_owner::Command::Prove { plan } => self
+                        .staking_proof
+                        .as_ref()
+                        .is_some_and(|(id, _)| full_id(plan).ok() == Some(*id)),
+                    crate::dpos_owner::Command::Submit { plan } => self
+                        .staking_submit
+                        .as_ref()
+                        .is_some_and(|(id, _)| full_id(plan).ok() == Some(*id)),
+                    _ => false,
+                };
+                if same_queued && !self.policy.paused {
+                    let mut response = RuntimeResponse::new(ResponseStatus::Accepted);
+                    response.staking = Some(serde_json::json!({"original_queued":true}));
+                    return Ok(response);
+                }
+                let lookup = matches!(
+                    &operation,
+                    crate::dpos_owner::Command::LookupAdopt { .. }
+                        | crate::dpos_owner::Command::LookupDeposit { .. }
+                        | crate::dpos_owner::Command::LookupPreparation { .. }
+                        | crate::dpos_owner::Command::LookupConfirmation { .. }
+                        | crate::dpos_owner::Command::LookupPlan { .. }
+                );
                 if !matches!(&operation, crate::dpos_owner::Command::Status)
+                    && !lookup
                     && (self.frozen() || self.policy.paused)
                 {
                     return Err(WalletError::Busy);
                 }
+                let chain = if lookup { None } else { self.chain_dispatch()? };
                 let config = self
                     .config
                     .staking_config
                     .as_ref()
                     .ok_or(WalletError::Network)?;
                 let mut owner = crate::dpos_owner::DposOwnerContext {
+                    retained_lookup: lookup,
+                    chain,
                     wallet: &mut self.wallet,
                     view: &mut self.view,
                     config,
@@ -3173,8 +3342,52 @@ impl PndrOwnerBackend {
                         response.status = ResponseStatus::Accepted;
                         serde_json::json!({"plan":plan,"submission":"QUEUED"})
                     }
+                    operation @ crate::dpos_owner::Command::ContinueSubmission { .. } => {
+                        let crate::dpos_owner::Command::ContinueSubmission { plan, .. } =
+                            &operation
+                        else {
+                            unreachable!()
+                        };
+                        let identity = full_id(plan)?;
+                        if let Some(job) = owner.prepare_submission_continuation(
+                            &operation,
+                            &self.services,
+                            self.config.observation_deadline,
+                            match &self.config.release {
+                                ReleaseTarget::Local { selection, .. } => selection.native_ready(),
+                                _ => None,
+                            },
+                        )? {
+                            self.staking_submit = Some((identity, job));
+                            response.status = ResponseStatus::Accepted;
+                            serde_json::json!({"plan":plan,"submission":"QUEUED"})
+                        } else {
+                            owner.command(
+                                crate::dpos_owner::Command::LookupPlan { plan: plan.clone() },
+                                &self.services,
+                            )?
+                        }
+                    }
                     operation => owner.command(operation, &self.services)?,
                 });
+                if lookup {
+                    self.staking_reconciled = None;
+                    if let (Ok(Some(chain)), Some(value)) =
+                        (self.chain_dispatch(), &response.staking)
+                    {
+                        if value["audited"] == true
+                            && (value["retained"] == true
+                                || (value["schema"] == "cec-dpos-retained-plan-v1"
+                                    && value["freshness"] == "retained"))
+                        {
+                            if let Some(plan) =
+                                value["plan"].as_str().and_then(|plan| full_id(plan).ok())
+                            {
+                                self.staking_reconciled = Some((plan, chain.epoch));
+                            }
+                        }
+                    }
+                }
                 Ok(response)
             }
             TypedRuntimeCommand::CommandStatus { command_id } => {
@@ -6145,6 +6358,23 @@ impl PndrOwnerBackend {
         Ok(Some(chain))
     }
     pub(crate) fn check_chain_start(&self) -> Result<()> {
+        if self
+            .config
+            .staking_genesis
+            .ledger()
+            .descriptor()
+            .dpos_b06_local()
+        {
+            if self
+                .config
+                .observation_deadline
+                .is_none_or(|end| Instant::now() >= end)
+            {
+                return Err(WalletError::RecoveryGuarded);
+            }
+            self.services
+                .read_record(&self.services.config.writer_context, 40)?;
+        }
         self.chain_dispatch().map(|_| ())
     }
     fn chain_work_pending(&mut self) -> bool {
@@ -6158,15 +6388,62 @@ impl PndrOwnerBackend {
             || self.control_jobs.active_plan().is_some()
             || self.snapshot_jobs.active_plan().is_some()
     }
-    fn stage_chain_work(&mut self) -> Result<()> {
+    fn stage_chain_work(&mut self, command: &TypedRuntimeCommand) -> Result<()> {
         let Some(chain) = self.chain_dispatch()? else {
             return Ok(());
         };
-        // Only a new exact command at a quiescent boundary can select the new
-        // epoch. Existing queued originals stay guarded after renewal/restore.
-        if self.chain_work_epoch != Some(chain.epoch) && self.chain_work_pending() {
-            return Err(WalletError::RecoveryGuarded);
+        // Renewal alone cannot revive queued work. Exact fresh user consent
+        // may reselect only a previously audited original in this new epoch.
+        if self.chain_work_epoch != Some(chain.epoch) {
+            #[cfg(feature = "pndr-local-network-candidate")]
+            if let TypedRuntimeCommand::Staking { operation } = command {
+                let continuation = match operation {
+                    crate::dpos_owner::Command::Prove { plan }
+                    | crate::dpos_owner::Command::Submit { plan }
+                    | crate::dpos_owner::Command::ContinueSubmission { plan, .. } => {
+                        Some(full_id(plan)?)
+                    }
+                    _ => None,
+                };
+                if let Some(plan) = continuation.filter(|_| self.chain_work_epoch.is_some()) {
+                    if self.staking_reconciled != Some((plan, chain.epoch))
+                        || self.pending.is_some()
+                        || self.inflight.is_some()
+                        || self.pending_request.is_some()
+                        || self.request_work.is_some()
+                        || self.staking_inflight.is_some()
+                        || self.control_jobs.active_plan().is_some()
+                        || self.snapshot_jobs.active_plan().is_some()
+                        || self.staking_proof.as_ref().is_some_and(|(id, _)| {
+                            *id != plan
+                                || !matches!(operation, crate::dpos_owner::Command::Prove { .. })
+                        })
+                        || self.staking_submit.as_ref().is_some_and(|(id, _)| {
+                            *id != plan
+                                || !matches!(
+                                    operation,
+                                    crate::dpos_owner::Command::Submit { .. }
+                                        | crate::dpos_owner::Command::ContinueSubmission { .. }
+                                )
+                        })
+                    {
+                        return Err(WalletError::RecoveryGuarded);
+                    }
+                    self.staking_reconciled = None;
+                    // Retire old scan requests; no unrelated lane inherits the
+                    // new command's consent or the freshly selected epoch.
+                    self.discover_requested = false;
+                    self.request_discover_requested = false;
+                    self.discovery_counts = None;
+                    self.chain_work_epoch = Some(chain.epoch);
+                    return Ok(());
+                }
+            }
+            if self.chain_work_pending() {
+                return Err(WalletError::RecoveryGuarded);
+            }
         }
+        let _ = command;
         self.chain_work_epoch = Some(chain.epoch);
         Ok(())
     }
@@ -6395,10 +6672,11 @@ impl Backend for PndrOwnerBackend {
                 crate::interactive_authority::ActionClass::Ordinary
                     | crate::interactive_authority::ActionClass::Sensitive
             )
-            && self.stage_chain_work().is_err()
+            && self.stage_chain_work(&request.command).is_err()
         {
             return Ok(RuntimeResponse::refused(ResponseCode::ChainTrustGuarded));
         }
+        let requires_current = crate::native_chain_trust::requires_current(&request.command);
         let result = self.commands(request.command);
         if recovery_targeted && result.is_err() {
             // A refused attempt on the authorized command also exhausts the
@@ -6418,6 +6696,9 @@ impl Backend for PndrOwnerBackend {
             refreshed.is_ok()
         );
         refreshed.map_err(|error| terminal_backend_error("execute_after_refresh", &error))?;
+        if self.current_chain_selected() && requires_current && self.chain_dispatch().is_err() {
+            return Ok(RuntimeResponse::refused(ResponseCode::ChainTrustGuarded));
+        }
         match result {
             Ok(response) => Ok(response),
             Err(error) => {
@@ -7205,6 +7486,81 @@ impl Backend for PndrOwnerBackend {
         ticket: JobTicket,
         result: WorkerResult<Self::ProofResult, Self::NetworkResult>,
     ) -> std::result::Result<Apply, ActorError> {
+        // Detached results are facts about the original, not new authority.
+        // Retain receipts/UNKNOWN and completed proof bytes even if chain trust
+        // or lifecycle permission expired while a worker was waiting.
+        #[cfg(feature = "pndr-local-network-candidate")]
+        let result = match result {
+            WorkerResult::Network(Ok(OwnerNetworkResult::StakingSubmitted(result))) => {
+                if ticket.scope != TicketScope::Durable || result.plan != ticket.id {
+                    return Ok(Apply::StaleRetained);
+                }
+                let config = self
+                    .config
+                    .staking_config
+                    .as_ref()
+                    .ok_or(ActorError::Backend)?;
+                crate::dpos_owner::DposOwnerContext {
+                    retained_lookup: false,
+                    chain: None,
+                    wallet: &mut self.wallet,
+                    view: &mut self.view,
+                    config,
+                    genesis: &self.config.staking_genesis,
+                }
+                .record_submission_observation(result)
+                .map_err(|error| {
+                    terminal_backend_error("staking_submission_observation", &error)
+                })?;
+                if self
+                    .inflight
+                    .is_some_and(|(expected, _)| expected == ticket)
+                {
+                    self.inflight = None;
+                    self.staking_inflight = None;
+                }
+                return Ok(Apply::Applied);
+            }
+            WorkerResult::Proof(Ok(OwnerProofResult::Staking(result))) => {
+                if ticket.scope != TicketScope::Durable || result.plan != ticket.id {
+                    return Ok(Apply::StaleRetained);
+                }
+                let config = self
+                    .config
+                    .staking_config
+                    .as_ref()
+                    .ok_or(ActorError::Backend)?;
+                crate::dpos_owner::DposOwnerContext {
+                    retained_lookup: false,
+                    chain: None,
+                    wallet: &mut self.wallet,
+                    view: &mut self.view,
+                    config,
+                    genesis: &self.config.staking_genesis,
+                }
+                .retain_proof_observation(&result)
+                .map_err(|error| terminal_backend_error("staking_proof_observation", &error))?;
+                #[cfg(test)]
+                if self
+                    .config
+                    .staking_genesis
+                    .ledger()
+                    .descriptor()
+                    .dpos_b06_local()
+                    && self.inflight == Some((ticket, Pool::Proof))
+                    && self.staking_inflight == Some(ticket.id)
+                {
+                    let candidate = result.candidate_sha256().map_err(|error| {
+                        terminal_backend_error("staking_proof_identity", &error)
+                    })?;
+                    test_wait_b06_proof_completion(result.plan, candidate).map_err(|error| {
+                        terminal_backend_error("staking_proof_completion_hold", &error)
+                    })?;
+                }
+                WorkerResult::Proof(Ok(OwnerProofResult::Staking(result)))
+            }
+            other => other,
+        };
         if self.authority.as_ref().is_some_and(|gate| !gate.active()) {
             self.cancel_all_durable(DeferReason::Stopping)?;
             return Ok(Apply::StaleRetained);
@@ -7254,33 +7610,18 @@ impl Backend for PndrOwnerBackend {
             self.staking_inflight = None;
             return Ok(Apply::DeferredRetained);
         }
+        if self.current_chain_selected()
+            && !matches!(self.chain_dispatch(), Ok(Some(chain)) if self.chain_work_epoch == Some(chain.epoch))
+        {
+            self.staking_inflight = None;
+            return Ok(Apply::DeferredRetained);
+        }
         let request_work = self.request_work.take();
         let applied = match result {
             WorkerResult::Proof(Ok(
                 OwnerProofResult::Control(_) | OwnerProofResult::Snapshot(_),
             )) => {
                 return Ok(Apply::StaleRetained);
-            }
-            #[cfg(feature = "pndr-local-network-candidate")]
-            WorkerResult::Network(Ok(OwnerNetworkResult::StakingSubmitted(result))) => {
-                if self.staking_inflight != Some(ticket.id) || result.plan != ticket.id {
-                    return Ok(Apply::StaleRetained);
-                }
-                self.staking_inflight = None;
-                (|| -> Result<()> {
-                    let config = self
-                        .config
-                        .staking_config
-                        .as_ref()
-                        .ok_or(WalletError::Network)?;
-                    crate::dpos_owner::DposOwnerContext {
-                        wallet: &mut self.wallet,
-                        view: &mut self.view,
-                        config,
-                        genesis: &self.config.staking_genesis,
-                    }
-                    .record_submission(result)
-                })()
             }
             WorkerResult::Network(Ok(OwnerNetworkResult::Request { command, result })) => {
                 let matches = match (request_work, command) {
@@ -7340,12 +7681,15 @@ impl Backend for PndrOwnerBackend {
                 }
                 self.staking_inflight = None;
                 (|| -> Result<()> {
+                    let chain = self.chain_dispatch()?;
                     let config = self
                         .config
                         .staking_config
                         .as_ref()
                         .ok_or(WalletError::Network)?;
                     crate::dpos_owner::DposOwnerContext {
+                        retained_lookup: false,
+                        chain,
                         wallet: &mut self.wallet,
                         view: &mut self.view,
                         config,
@@ -7643,6 +7987,11 @@ impl Backend for PndrOwnerBackend {
             refreshed.is_ok()
         );
         refreshed.map_err(|_| ActorError::Backend)?;
+        if self.current_chain_selected()
+            && !matches!(self.chain_dispatch(), Ok(Some(chain)) if self.chain_work_epoch == Some(chain.epoch))
+        {
+            return Ok(Apply::DeferredRetained);
+        }
         match applied {
             Ok(()) => Ok(Apply::Applied),
             Err(error) => {

@@ -371,6 +371,7 @@ async fn networks(
                 expected_node_id: configs[i].engine_node_id.clone(),
             },
             ready: AtomicBool::new(true),
+            b06_financial: None,
             // Two bounded verification slots let actual exact handlers overlap;
             // collector capacity stays one throughout this fixture.
             workers: Arc::new(Semaphore::new(if i == 0 { 2 } else { 1 })),

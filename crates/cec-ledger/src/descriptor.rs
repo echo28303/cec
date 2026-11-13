@@ -36,6 +36,7 @@ pub struct NetworkDescriptor {
     raw: Vec<u8>,
     pub(crate) native_genesis_sha: Option<Id>,
     swap_settlement: bool,
+    dpos_b06_local: bool,
     genesis: Arc<Genesis>,
     artifacts: Arc<Artifacts>,
     policy: ResourcePolicy,
@@ -101,8 +102,10 @@ impl NetworkDescriptor {
             swap_core || swaps_s04 || swaps_s05 || swaps_s06 || swaps_s08 || swaps_s07;
         let core_handover = swap_core || v["schema_version"] == "cec-network-dpos-s05-p4-core-v1";
         let core_reserve = v["schema_version"] == "cec-network-dpos-s05-p8-core-v1";
-        let authority_continuity =
-            v["schema_version"] == "cec-network-dpos-b03-authority-continuity-local-v1";
+        let dpos_b06_local =
+            v["schema_version"] == cec_core::pndr_dpos_b06_binding::DESCRIPTOR_SCHEMA;
+        let authority_continuity = dpos_b06_local
+            || v["schema_version"] == "cec-network-dpos-b03-authority-continuity-local-v1";
         let live_registry = authority_continuity
             || v["schema_version"] == "cec-network-dpos-b02-live-registry-core-v1";
         let core_entry = v["schema_version"] == "cec-network-dpos-s06-entry-core-v1";
@@ -509,6 +512,7 @@ impl NetworkDescriptor {
             raw: raw.to_vec(),
             native_genesis_sha: None,
             swap_settlement,
+            dpos_b06_local,
             genesis: Arc::new(genesis.clone()),
             artifacts,
             policy,
@@ -698,6 +702,10 @@ impl NetworkDescriptor {
         self.staking.is_some_and(|c| {
             c.local_profile == cec_core::pndr_s28_capacity::SwapsS04Local::identity()
         })
+    }
+    /// Exact fresh B06 variant; admission additionally requires its checked permit.
+    pub fn dpos_b06_local(&self) -> bool {
+        self.dpos_b06_local
     }
     pub fn dpos_s06_local(&self) -> bool {
         self.staking.is_some_and(|c| {

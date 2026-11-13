@@ -1,11 +1,12 @@
 # B06 operational trust and native wallet admission
 
-2026-11-13 UTC. **PARTIAL; 6 backend + 4 additional testnet outcomes remain.**
-The native host now consumes genuine current-profile sealed trust for current
-chain observations. Caller/actor dispatch guards are implemented and compile,
-but the existing financial runtime does not admit this current profile. Actual
-selected-wallet prepare/submit, admitted managed-actor expiry and recovered Start
-remain unverified. This does not close B06 or whole X01. D04 remains OPEN.
+2026-11-13 UTC. **PASS at the selected B06 local scope; 5 backend + 4 additional
+testnet outcomes remain.** The trusted native host, normal financial caller and
+genuine recovered Start have adequate valid/refusal evidence. The original
+operation retains UNKNOWN, its consumed slot and archived result across expiry,
+reply loss, restoration and lifecycle changes. Chain trust, checked local admission,
+financial readiness and user consent remain separate. D04 stays OPEN; whole X01,
+public-native consensus and activation are outside this result.
 
 ## Native inputs and the narrow X01 contract
 
@@ -80,7 +81,7 @@ than resetting. Old P9 exact staged-guard recovery remains the maintained recove
 mechanism. Local settings, historical inspection, allowed exact-original queries,
 pause and cleanup retain their independent permissions.
 
-## Financial and recovered caller wiring — implementation, not acceptance
+## Original B06 financial and recovered boundary — historical evidence
 
 The selected current backend requires the same native authority and exact genesis,
 F/state-hash/root snapshot. Managed delivery, IPC, actor execution, queued worker
@@ -117,7 +118,7 @@ unrelated downstream refusal was counted as positive trust admission/payment.
 A concrete supported current-profile caller/admission join and genuine valid
 prepare/submit/restore controls remain necessary before B06 can close.
 
-## Reached evidence and limits
+## Original B06 reached evidence and limits — historical
 
 The external ordinary-library test
 `crates/cec-wallet/tests/dpos_b06_native_trust.rs` links normal wallet code with
@@ -156,3 +157,117 @@ payment, financial proof, financial submission, live validator or PNDR campaign
 was performed. B03/B05 instances, pending cuts, coverage and historical reports
 remain untouched. See [B06 summary](https://github.com/echo28303/cec-support/blob/codex/dpos/reports/CEC-DPoS/B06/SUMMARY.md)
 for executed artifact identities, failures, review corrections and publication.
+
+## F1 follow-up — admitted local financial integration
+
+The F1 implementation adds one fresh local route under
+`.local/dpos-b06-f1/financial-01`. The matched descriptor
+`cec-network-dpos-b06-f1-local-v1`, authorization
+`cec-dpos-b06-f1-local-network-authorization-v1` and binding
+`cec-dpos-b06-f1-binding-v1` retain the existing authority-continuity economic
+profile, 12000-ms blocks, five-block epochs and five-day trust. No S06 identity is
+substituted. `dpos_b06_local()` identifies this exact descriptor; financial
+admission still requires its checked local permit. The original current component
+descriptor remains unadmitted. This follow-up supersedes the implementation-gap
+description above only; the original B06 results and failures remain historical.
+
+The permit joins the authenticated genesis, descriptor, configuration, resource
+policy and node identities to one protected `vault/account`, the intended
+`recovered/account`, endpoint `p` and the existing fixed worker roles and pins.
+The exact loader, backend, owner-history, provider and recovery consumers share
+that selection. Crossed historical permits, foreign roots, incompatible workers
+and missing selection refuse. `ClientTrustProfile::B06Local` additionally requires
+this checked admission and genuine independently pinned replay. Chain freshness
+cannot appoint a provider, account or writer; the permit cannot replace freshness
+or user consent. Historical `CurrentDpos` and `S07` trust dispatch stay distinct.
+
+| Input owner | Required check | Actual consumer | Refusal boundary |
+| --- | --- | --- | --- |
+| Trusted native host: full genesis/local permit | Exact B06 descriptor, authorization, configuration, resources and roots | Loader, runtime, backend and owner-history dispatch | Missing or crossed selection cannot admit the component profile |
+| Protected account/catalog | Original account/session, backend and fixed worker/context bindings | NativeWallet opening and provider/worker connection | Foreign account, endpoint or worker refuses before authority |
+| Independent native pin/continuity | Digest before parsing, complete F/F+1 replay, five-day freshness and durable floors | Chain display, actor startup, prepare and effect dispatch | Stale, conflicting, rewound or backwards-time input grants nothing |
+| User | Exact current preview, approval and queue epoch | Managed client/IPC and financial actor | Refresh cannot revive an old approval or queued generation |
+| Authenticated saved material/current writer | Kit, policy, FENCE, exclusive writer and surviving independent continuity | Real recovered handle and Start | Backup assertions cannot create continuity or live trust |
+
+The normal Node financial snapshot mode opens the original durable CEC writer,
+real peer transport, API and receipt collectors. Its typed native configuration
+selects an immutable `independent-pin-H.json` with a separately expected height
+and digest. A process-local `ClientTrust` verifies F/signed F+1 with `SystemClock`
+and compares the exact original writer state and context. Startup uses the native
+parent's remaining bounded verification allowance. This mode opens no ABCI
+listener, starts no live Comet synchronization and submits no consensus entries;
+health reports `consensus_ready=false` and identifies signed-history readiness.
+Financial acceptance, receipt publication and confirmed inclusion remain separate
+claims.
+
+A transient native callback is mandatory for B06 financial writer authority after
+every create/open. The Node binds only its checked selection. The writer invokes
+it after proof validation before durable intent, immediately before signing and
+at current vote emission, including cached votes and continuation signatures.
+The callback checks the passed locked ledger without reacquiring the writer lock.
+Signed-effect records remain durable before a late expiry refusal; existing
+receipt lookup, UNKNOWN, reservations, locks and exact-original reconciliation
+obligations are preserved. No serialized flag restores this authority.
+
+The native wallet's existing durable continuity remains the single accepted-fork
+and time-floor owner. The Node adds no continuity database. Recovered Start still
+requires authenticated saved material, surviving independent continuity,
+FENCE/current-writer checks, fresh trust, policy and consent; backup assertions
+cannot authorize Create or restore live authority.
+The selected B06 recovery is the original-vault SavedKit route. The authenticated
+source custody selects the exact destination/coordinator pair; native consent
+captures the destination identity. A retained authenticated marker-only setup root
+continues the same not-yet-started reconstruction without resetting custody.
+Imported/journal states retain their normal resume checks. B06 independent master
+recovery remains refused, and historical master recovery keeps its safeguards.
+
+**F1 financial acceptance: PASS at the selected local scope.** An ordinary linked
+NativeWallet caller completed real Prepare, proof/protection and one actual local
+Submit. Real actor expiry, post-effect reply loss with original UNKNOWN and
+consumed-slot retention, H12 scripted inclusion authenticated by H13, zero-fee
+accounting and source confirmation passed. Actual saved-kit/current-writer recovery
+and recovered Start then passed under fresh H14/F13 trust. No-trust and expired
+Start refuse; refresh retires old consent. Original UNKNOWN, consumed continuation
+slot and result are archived byte-exact, and duplicate submissions acquire no jobs.
+**Full B06 PASS leaves 5 backend + 4 additional testnet outcomes.** Public-native
+consensus, public activation and later outcomes remain unselected.
+
+B06 uses the existing checked publication transport with the remaining inherited
+parent deadline inside its unchanged600-second ceiling. Historical constructors
+retain their original admission floors. Completed recovery opens the exact
+reconstructed keyring under a permanent same-Authority ReadOnlyOpen restriction,
+checks clean private/history duties and audits the genuine store/view before
+issuing the restored selection. It does not rerun history publication. New private
+page roots are0700; existing loose directory metadata still refuses.
+
+The live coordinator is a separate launch artifact from the seven enrolled workers.
+Its exact B06 restart join verifies the signed FENCE, both saved successor credentials
+and scopes, and the original staged parent/archive/request. It preserves old writer
+captures and adopts existing authority without minting another FENCE. Original worker
+pins, kit, permit and protection context remain unchanged.
+
+Recovery24's actual native test passed all assertions in103.90 seconds
+(106.615 seconds including runtime startup/cleanup). The original H12 action remains
+a single actual local submission; H13 authenticates its scripted inclusion. One
+empty H14, created with retained complete signing custody after completed recovery,
+authenticates recovered state13. All original50 decision files remain byte-identical;
+only the zero-sign rejoin and H14 add four files. Production time stays SystemClock;
+only the final private expiry control uses the existing test seam and retains its
+future floor. No wallet timer policy changed.
+
+The ordinary financial caller and private expiry/recovered integration retain distinct
+actual compilation origins. Recovery24's successful exit and exact final result were
+recollected read-only after a stdout-marker collector bug; no runtime, signer or
+financial operation was rerun. Owned processes and sockets were reaped, and private
+custody/decisions/continuity remain retained. The complete failures, checks, role
+provenance and publication are in
+[FOLLOWUP-01](https://github.com/echo28303/cec-support/blob/codex/dpos/reports/CEC-DPoS/B06/FOLLOWUP-01.md).
+
+The B06 same-original correction consumes one archived continuation slot after
+fresh exact consent. The real submission job queries the exact remote original
+before sending: pending, completed, unavailable or malformed status prevents a
+send. An empty UNKNOWN status does not supply authority; local admission, native
+trust, custody and the approved archived slot remain mandatory. LookupPlan may
+project validated encrypted late sidecar DATA when publication was refused, and
+`submission_storage` distinguishes that DATA from an archived result. Queries do
+not write an archive or turn a missing restored sidecar into clean eligibility.

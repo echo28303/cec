@@ -1138,7 +1138,20 @@ impl NativeWallet {
             return Err(WalletError::RecoveryGuarded);
         }
         let selected = self.selected(session)?;
-        let mut current = selected.open_current(request, env, settings, deadline)?;
+        let (mut current, _native_use) = if env.genesis.ledger().descriptor().dpos_b06_local() {
+            selected.restored_open_current_guarded(
+                request,
+                env,
+                settings,
+                deadline,
+                self.authority.clone(),
+            )?
+        } else {
+            (
+                selected.open_current(request, env, settings, deadline)?,
+                None,
+            )
+        };
         let context = env.genesis.ledger().context();
         // The engine keys local policy by its receiving contact root, not by
         // the distinct financial-note owner derived from the account seed.
@@ -1189,7 +1202,20 @@ impl NativeWallet {
             .check_session(&action.session)
             .map_err(refused)?;
         let selected = self.selected(session)?;
-        let mut current = selected.open_current(request, env, settings, deadline)?;
+        let (mut current, native_use) = if env.genesis.ledger().descriptor().dpos_b06_local() {
+            selected.restored_open_current_guarded(
+                request,
+                env,
+                settings,
+                deadline,
+                self.authority.clone(),
+            )?
+        } else {
+            (
+                selected.open_current(request, env, settings, deadline)?,
+                None,
+            )
+        };
         let context = env.genesis.ledger().context();
         let genesis = env.genesis.ledger().genesis_hash();
         let owner = selected.secrets()[128..160]
@@ -1207,6 +1233,11 @@ impl NativeWallet {
         self.authority
             .consume_local(authorization, LocalAction::RecoveryStart, &action.binding)
             .map_err(refused)?;
+        if let Some(scope) = &native_use {
+            // Exact Start consent precedes activation/import and the optional
+            // policy publication. Preview retains only the read-only opener.
+            scope.join(&mut current)?;
+        }
         if action.pause_first {
             crate::pndr_owner_backend::set_owner_paused(
                 &mut current.wallet.store,
@@ -1217,7 +1248,11 @@ impl NativeWallet {
                 true,
             )?;
         }
+        if let Some(scope) = &native_use {
+            scope.check(&current)?;
+        }
         drop(current);
+        drop(native_use);
         let config = self.selected(session)?.configure_restored(config)?;
         self.start_selected(session, config, deadline)
     }

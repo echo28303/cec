@@ -196,7 +196,17 @@ fn admitted_deadline(budget: Duration) -> Result<Instant> {
     Ok(deadline)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DeadlineMode {
+    Legacy,
+    CheckedB06Publication,
+}
+
+#[cfg(test)]
 fn admitted_s28_deadline(op: u8) -> Result<Instant> {
+    admitted_s28_deadline_mode(op, DeadlineMode::Legacy)
+}
+fn admitted_s28_deadline_mode(op: u8, mode: DeadlineMode) -> Result<Instant> {
     let budget = s28_request_budget(op);
     let admitted = match (op, current_request_deadline()) {
         // The allowance is an upper bound, not a minimum observation/ESCAPE
@@ -204,6 +214,11 @@ fn admitted_s28_deadline(op: u8) -> Result<Instant> {
         // Keep the exact parent as the whole-exchange deadline when shorter;
         // unavailable reads grant nothing; a lost ESCAPE reply stays unknown.
         (1 | 2 | 17, Some(parent)) => Instant::now()
+            .checked_add(budget)
+            .map(|deadline| deadline.min(parent))
+            .filter(|deadline| *deadline > Instant::now())
+            .ok_or(Error::Unavailable),
+        (3, Some(parent)) if mode == DeadlineMode::CheckedB06Publication => Instant::now()
             .checked_add(budget)
             .map(|deadline| deadline.min(parent))
             .filter(|deadline| *deadline > Instant::now())
@@ -495,6 +510,7 @@ pub struct UnixTransport {
     endpoint: PathBuf,
     capacity: Capacity,
     archive_codec: ArchiveCodec,
+    deadline_mode: DeadlineMode,
     in_process: Option<std::sync::Arc<InProcessEndpoint>>,
 }
 impl UnixTransport {
@@ -522,8 +538,48 @@ impl UnixTransport {
             endpoint: endpoint.to_path_buf(),
             capacity,
             archive_codec,
+            deadline_mode: DeadlineMode::Legacy,
             in_process,
         })
+    }
+    /// B06's explicitly checked local route may spend the remaining inherited
+    /// parent on publication, within the unchanged 600-second maximum. This
+    /// changes only a client resource bound; it grants no financial authority.
+    #[cfg(feature = "pndr-local-network-candidate")]
+    pub fn new_b06_for_capacity_with_archive_codec(
+        endpoint: &Path,
+        capacity: Capacity,
+        archive_codec: ArchiveCodec,
+        genesis: &crate::genesis::ApplicationGenesis,
+    ) -> Result<Self> {
+        let descriptor = genesis.ledger().descriptor();
+        if !descriptor.dpos_b06_local()
+            || !descriptor.network_admission_allowed()
+            || capacity != Capacity::DposI5LocalV1
+            || archive_codec != ArchiveCodec::DposI5LocalV1
+        {
+            return Err(Error::Guarded);
+        }
+        let permit = descriptor
+            .local_pndr_authorization()
+            .ok_or(Error::Guarded)?;
+        if permit.manifest()["schema_version"]
+            != cec_core::pndr_dpos_b06_binding::AUTHORIZATION_SCHEMA
+        {
+            return Err(Error::Guarded);
+        }
+        let binding = cec_core::pndr_dpos_b06_binding::verify(&permit.manifest()["pndr_binding"])
+            .map_err(|_| Error::Guarded)?;
+        if binding.capacity != capacity.identity()
+            || binding.owners.len() != 1
+            || endpoint.as_os_str() != binding.owners[0].endpoint_root.join("c.sock").as_os_str()
+        {
+            return Err(Error::Guarded);
+        }
+        let mut transport =
+            Self::new_for_capacity_with_archive_codec(endpoint, capacity, archive_codec)?;
+        transport.deadline_mode = DeadlineMode::CheckedB06Publication;
+        Ok(transport)
     }
     fn request(&self, op: u8, body: &[u8]) -> Result<Vec<u8>> {
         if let Some(endpoint) = &self.in_process {
@@ -532,7 +588,12 @@ impl UnixTransport {
             } else {
                 self.capacity.max_body()
             };
-            return endpoint.request(op, body, maximum, admitted_s28_deadline(op)?);
+            return endpoint.request(
+                op,
+                body,
+                maximum,
+                admitted_s28_deadline_mode(op, self.deadline_mode)?,
+            );
         }
         validate_endpoint(&self.endpoint)?;
         if body.len() > MAX_REQUEST {
@@ -548,14 +609,22 @@ impl UnixTransport {
         } else {
             self.capacity.max_body()
         };
-        let deadline = admitted_s28_deadline(op)?;
+        let deadline = admitted_s28_deadline_mode(op, self.deadline_mode)?;
         let stream = connect_owner_nonblocking(&self.endpoint).inspect_err(|error| {
             let _ = writeln!(
                 std::io::stderr().lock(),
                 "PNDR_NATIVE_TRANSPORT_REFUSAL op={op} phase=CONNECT error={error:?} dispatched=false",
             );
         })?;
-        selected_exchange_bounded(stream, op, body, deadline, maximum, true)
+        selected_exchange_bounded(
+            stream,
+            op,
+            body,
+            deadline,
+            maximum,
+            true,
+            self.deadline_mode,
+        )
     }
 }
 #[cfg(test)]
@@ -565,7 +634,15 @@ fn selected_exchange(
     body: &[u8],
     deadline: Instant,
 ) -> Result<Vec<u8>> {
-    selected_exchange_bounded(stream, op, body, deadline, MAX_RESPONSE, false)
+    selected_exchange_bounded(
+        stream,
+        op,
+        body,
+        deadline,
+        MAX_RESPONSE,
+        false,
+        DeadlineMode::Legacy,
+    )
 }
 fn selected_exchange_io_failure(
     op: u8,
@@ -591,12 +668,16 @@ fn selected_exchange_bounded(
     deadline: Instant,
     maximum: usize,
     diagnose_status: bool,
+    deadline_mode: DeadlineMode,
 ) -> Result<Vec<u8>> {
     let started = Instant::now();
     // Connection/setup can consume the last of an admitted shortened parent.
     // Refuse before any request bytes; later reads stay unavailable and a lost
     // ESCAPE decision stays unknown under the existing classification below.
-    if matches!(op, 1 | 2 | 17) && started >= deadline {
+    if (matches!(op, 1 | 2 | 17)
+        || (op == 3 && deadline_mode == DeadlineMode::CheckedB06Publication))
+        && started >= deadline
+    {
         let _ = writeln!(
             std::io::stderr().lock(),
             "PNDR_NATIVE_TRANSPORT_REFUSAL op={op} phase=BEFORE_WRITE error=Unavailable dispatched=false",
@@ -1248,6 +1329,138 @@ mod tests {
             let unscoped = admitted_s28_deadline(op).unwrap();
             assert!(unscoped >= before + budget && unscoped <= Instant::now() + budget);
         }
+    }
+
+    #[test]
+    fn checked_b06_publication_short_parent_keeps_legacy_floors_and_original_ceiling() {
+        for op in 0..=u8::MAX {
+            let parent = Instant::now() + Duration::from_secs(2);
+            let _scope = request_deadline_scope(parent);
+            let legacy = admitted_s28_deadline(op);
+            let checked = admitted_s28_deadline_mode(op, DeadlineMode::CheckedB06Publication);
+            assert_eq!(
+                legacy,
+                if matches!(op, 1 | 2 | 17) {
+                    Ok(parent)
+                } else {
+                    Err(Error::Unavailable)
+                }
+            );
+            assert_eq!(
+                checked,
+                if matches!(op, 1 | 2 | 3 | 17) {
+                    Ok(parent)
+                } else {
+                    Err(Error::Unavailable)
+                }
+            );
+            let _cannot_widen = request_deadline_scope(parent + Duration::from_secs(1000));
+            assert_eq!(current_request_deadline(), Some(parent));
+            assert_eq!(
+                admitted_s28_deadline_mode(3, DeadlineMode::CheckedB06Publication),
+                Ok(parent)
+            );
+        }
+        let before = Instant::now();
+        let unscoped = admitted_s28_deadline_mode(3, DeadlineMode::CheckedB06Publication).unwrap();
+        assert!(
+            unscoped >= before + Duration::from_secs(600)
+                && unscoped <= Instant::now() + Duration::from_secs(600)
+        );
+        let _expired = request_deadline_scope(Instant::now() - Duration::from_millis(1));
+        assert_eq!(
+            admitted_s28_deadline_mode(3, DeadlineMode::CheckedB06Publication),
+            Err(Error::Unavailable)
+        );
+    }
+
+    #[test]
+    fn checked_b06_publication_short_parent_completes_only_exact_reply() {
+        let (client, mut server) = UnixStream::pair().unwrap();
+        let peer = std::thread::spawn(move || {
+            server
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let mut request = Vec::new();
+            server.read_to_end(&mut request).unwrap();
+            assert_eq!(
+                request,
+                [REQUEST, &[3], &4u64.to_be_bytes(), b"DATA"].concat()
+            );
+            server.write_all(RESPONSE).unwrap();
+            server.write_all(&[0]).unwrap();
+            server.write_all(&5u64.to_be_bytes()).unwrap();
+            server.write_all(b"reply").unwrap();
+        });
+        let parent = Instant::now() + Duration::from_secs(2);
+        let _scope = request_deadline_scope(parent);
+        assert_eq!(admitted_s28_deadline(3), Err(Error::Unavailable));
+        let deadline = admitted_s28_deadline_mode(3, DeadlineMode::CheckedB06Publication).unwrap();
+        assert_eq!(deadline, parent);
+        assert_eq!(
+            selected_exchange_bounded(
+                client,
+                3,
+                b"DATA",
+                deadline,
+                MAX_RESPONSE,
+                false,
+                DeadlineMode::CheckedB06Publication
+            )
+            .unwrap(),
+            b"reply"
+        );
+        peer.join().unwrap();
+        assert_eq!(current_request_deadline(), Some(parent));
+    }
+
+    #[test]
+    fn checked_b06_publication_expiry_before_write_sends_nothing_and_lost_reply_is_unknown() {
+        let (client, mut server) = UnixStream::pair().unwrap();
+        server
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .unwrap();
+        assert_eq!(
+            selected_exchange_bounded(
+                client,
+                3,
+                b"DATA",
+                Instant::now() - Duration::from_millis(1),
+                MAX_RESPONSE,
+                false,
+                DeadlineMode::CheckedB06Publication
+            ),
+            Err(Error::Unavailable)
+        );
+        let mut received = Vec::new();
+        server.read_to_end(&mut received).unwrap();
+        assert!(received.is_empty());
+        let (client, mut server) = UnixStream::pair().unwrap();
+        let peer = std::thread::spawn(move || {
+            server
+                .set_read_timeout(Some(Duration::from_secs(1)))
+                .unwrap();
+            let mut request = Vec::new();
+            server.read_to_end(&mut request).unwrap();
+            assert_eq!(
+                request,
+                [REQUEST, &[3], &4u64.to_be_bytes(), b"DATA"].concat()
+            );
+            // Complete request received, reply deliberately absent.
+        });
+        assert_eq!(
+            selected_exchange_bounded(
+                client,
+                3,
+                b"DATA",
+                Instant::now() + Duration::from_secs(1),
+                MAX_RESPONSE,
+                false,
+                DeadlineMode::CheckedB06Publication
+            ),
+            Err(Error::UnknownDecision)
+        );
+        peer.join().unwrap();
     }
 
     #[test]

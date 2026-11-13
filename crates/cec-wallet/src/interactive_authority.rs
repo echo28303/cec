@@ -1077,7 +1077,8 @@ pub(crate) fn classify(command: &TypedRuntimeCommand) -> ActionClass {
                 C::Status
                 | C::LookupDeposit { .. }
                 | C::LookupAdopt { .. }
-                | C::LookupConfirmation { .. } => Read,
+                | C::LookupConfirmation { .. }
+                | C::LookupPlan { .. } => Read,
                 C::LookupPreparation { original } => match classify(&T::Staking {
                     operation: *original.clone(),
                 }) {
@@ -1105,6 +1106,7 @@ pub(crate) fn classify(command: &TypedRuntimeCommand) -> ActionClass {
                 | C::Prove { .. }
                 | C::Check { .. }
                 | C::Submit { .. }
+                | C::ContinueSubmission { .. }
                 | C::Confirm { .. }
                 | C::Sync { .. } => Ordinary,
             }

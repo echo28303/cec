@@ -478,7 +478,8 @@ fn bootstrap_binding_matches(
 }
 
 fn is_recovered_master(restored: &Path) -> bool {
-    restored == Path::new(cec_core::pndr_wallet_s09_binding::RESTORED_OWNER_ROOT)
+    restored == Path::new(cec_core::pndr_dpos_b06_binding::RESTORED_OWNER_ROOT)
+        || restored == Path::new(cec_core::pndr_wallet_s09_binding::RESTORED_OWNER_ROOT)
         || restored == Path::new(cec_core::pndr_wallet_s10_binding::RESTORED_OWNER_ROOT)
         || restored == Path::new(cec_core::pndr_wallet_s05b_binding::RESTORED_OWNER_ROOT)
         || restored == Path::new(cec_core::pndr_wallet_w06_s06_binding::RESTORED_OWNER_ROOT)
@@ -2009,7 +2010,8 @@ impl PndrOwnerServices {
                         matches!(
                             permit.manifest()["pndr_binding"]["schema_version"].as_str(),
                             Some(
-                                cec_core::pndr_wallet_s01b_binding::SCHEMA
+                                cec_core::pndr_dpos_b06_binding::SCHEMA
+                                    | cec_core::pndr_wallet_s01b_binding::SCHEMA
                                     | cec_core::pndr_wallet_s02_binding::SCHEMA
                                     | cec_core::pndr_wallet_s08_binding::SCHEMA
                                     | cec_core::pndr_wallet_s09_binding::SCHEMA
@@ -2038,8 +2040,11 @@ impl PndrOwnerServices {
                     .descriptor()
                     .local_pndr_authorization()
                     .ok_or(WalletError::Network)?;
-                let binding =
+                let binding = if self.genesis.ledger().descriptor().dpos_b06_local() {
+                    cec_core::pndr_dpos_b06_binding::verify(&permit.manifest()["pndr_binding"])
+                } else {
                     cec_core::pndr_dpos_s06_binding::verify(&permit.manifest()["pndr_binding"])
+                }
                         .map_err(|_| WalletError::Network)?;
                 let owner = binding.owners.first().ok_or(WalletError::Network)?;
                 let source = self.config.owner_root == owner.owner_root
@@ -2198,7 +2203,10 @@ impl PndrOwnerServices {
         wallet.store.check_native_writable()?;
         wallet.store.audit_dpos_owner()?;
         let row = wallet.store.dpos_plan(&plan)?;
-        if row.fee == 0 && !self.genesis.ledger().descriptor().dpos_s06_local() {
+        if row.fee == 0
+            && !(self.genesis.ledger().descriptor().dpos_s06_local()
+                || self.genesis.ledger().descriptor().dpos_b06_local())
+        {
             return Err(WalletError::Request);
         }
         let retained = wallet
@@ -2259,7 +2267,8 @@ impl PndrOwnerServices {
         const GENERATIONS: u64 = 2 * S28Local::MAX_SEND_GENERATIONS;
         const HISTORY_BYTES: u64 = 32 * 1024 * 1024;
         if !(self.genesis.ledger().descriptor().dpos_reserve_capture()
-            || self.genesis.ledger().descriptor().dpos_s06_local())
+            || self.genesis.ledger().descriptor().dpos_s06_local()
+            || self.genesis.ledger().descriptor().dpos_b06_local())
             || !self.check_selected_original_services()?
             || command == [0; 32]
         {
@@ -2441,7 +2450,9 @@ impl PndrOwnerServices {
             capacity_stage_started.elapsed().as_millis()
         );
         let mut hash = Sha256::new();
-        if self.genesis.ledger().descriptor().dpos_s06_local() {
+        if self.genesis.ledger().descriptor().dpos_b06_local() {
+            hash.update(b"CEC-DPOS-B06-F1-ORIGINAL-COMPLETION-v1\0");
+        } else if self.genesis.ledger().descriptor().dpos_s06_local() {
             hash.update(b"CEC-DPOS-S06-ORIGINAL-COMPLETION-v1\0");
         } else {
             hash.update(b"CEC-DPOS-S05-P9-ORIGINAL-COMPLETION-v1\0");
@@ -2597,6 +2608,7 @@ impl PndrOwnerServices {
         let s10 = value["schema_version"] == "cec-network-nam-s10-local-v1";
         let s12 = value["schema_version"] == "cec-network-nam-s12-local-v1";
         let s06 = value["schema_version"] == "cec-network-dpos-s06-local-v3";
+        let b06 = descriptor.dpos_b06_local();
         let swaps_s04 = value["schema_version"] == "cec-network-swaps-s04-local-v1";
         let swaps_s05 = value["schema_version"] == "cec-network-swaps-s05-local-v1";
         let swaps_s08 = value["schema_version"] == "cec-network-swaps-s08-local-v1";
@@ -2610,6 +2622,7 @@ impl PndrOwnerServices {
             || p11
             || s12
             || s06
+            || b06
             || swaps_s04
             || swaps_s05
             || swaps_s06
@@ -2644,6 +2657,8 @@ impl PndrOwnerServices {
             cec_core::pndr_swaps_s05_binding::verify(&permit.manifest()["pndr_binding"])
         } else if swaps_s04 {
             cec_core::pndr_swaps_s04_binding::verify(&permit.manifest()["pndr_binding"])
+        } else if b06 {
+            cec_core::pndr_dpos_b06_binding::verify(&permit.manifest()["pndr_binding"])
         } else if s06 {
             cec_core::pndr_dpos_s06_binding::verify(&permit.manifest()["pndr_binding"])
         } else if s12 {
@@ -2690,6 +2705,11 @@ impl PndrOwnerServices {
             s10_root
         } else if swaps_s04 {
             if !cec_core::pndr_swaps_s04_binding::is_fixture_root(Path::new(s10_root)) {
+                return Err(WalletError::Network);
+            }
+            s10_root
+        } else if b06 {
+            if !cec_core::pndr_dpos_b06_binding::is_fixture_root(Path::new(s10_root)) {
                 return Err(WalletError::Network);
             }
             s10_root
@@ -2798,6 +2818,7 @@ impl PndrOwnerServices {
         .concat();
         let s08 = cec_core::pndr_wallet_s08_binding::is_fixture_root(Path::new(run_root));
         let expected_plan = if s08
+            || cec_core::pndr_dpos_b06_binding::is_fixture_root(Path::new(run_root))
             || cec_core::pndr_wallet_s09_binding::is_fixture_root(Path::new(run_root))
             || cec_core::pndr_wallet_s10_binding::is_fixture_root(Path::new(run_root))
             || cec_core::pndr_wallet_s05b_binding::is_fixture_root(Path::new(run_root))
@@ -3479,6 +3500,7 @@ impl PndrOwnerServices {
                 || descriptor.dpos_share_recovery()
                 || descriptor.nam_s12_local()
                 || descriptor.dpos_s06_local()
+                || descriptor.dpos_b06_local()
                 || descriptor.swaps_local();
             if !recovery {
                 self.check_dpos_i5_profile()?;
@@ -4678,14 +4700,31 @@ impl PndrOwnerServices {
             .map_err(|_| WalletError::RecoveryGuarded)?;
         }
         let verifier = Arc::new(verifier);
-        let transport = Arc::new(
+        #[cfg(feature = "pndr-local-network-candidate")]
+        let transport = if self.genesis.ledger().descriptor().dpos_b06_local() {
+            // The current-local capacity path above authenticated the
+            // original selected owner/services. The constructor repeats
+            // only its exact B06 permit/endpoint resource-bound selection.
+            UnixTransport::new_b06_for_capacity_with_archive_codec(
+                &self.config.endpoint_root.join("c.sock"),
+                pair.capacity,
+                self.config.archive_codec,
+                &self.genesis,
+            )
+        } else {
             UnixTransport::new_for_capacity_with_archive_codec(
                 &self.config.endpoint_root.join("c.sock"),
                 pair.capacity,
                 self.config.archive_codec,
             )
-            .map_err(|_| WalletError::RecoveryGuarded)?,
+        };
+        #[cfg(not(feature = "pndr-local-network-candidate"))]
+        let transport = UnixTransport::new_for_capacity_with_archive_codec(
+            &self.config.endpoint_root.join("c.sock"),
+            pair.capacity,
+            self.config.archive_codec,
         );
+        let transport = Arc::new(transport.map_err(|_| WalletError::RecoveryGuarded)?);
         let generation =
             u64::from_be_bytes(writer[..8].try_into().map_err(|_| WalletError::Artifact)?);
         let session = writer[8..].try_into().map_err(|_| WalletError::Artifact)?;
@@ -5344,6 +5383,39 @@ impl PndrOwnerServices {
         wallet: Id,
         deadline: Option<Instant>,
     ) -> Result<(WalletV2, VerifiedIncremental)> {
+        self.reopen_published_inner(indexed, keyring, wallet, deadline, None)
+            .map(|(opened, _)| opened)
+    }
+
+    #[cfg(feature = "pndr-local-network-candidate")]
+    pub(crate) fn reopen_b06_for_start(
+        self: &Arc<Self>,
+        indexed: &Path,
+        keyring: &Path,
+        wallet: Id,
+        deadline: Instant,
+        chain: crate::pndr_owner_backend::ChainDispatch,
+    ) -> Result<(
+        (WalletV2, VerifiedIncremental),
+        cec_abci::pndr_publication::B06NativeUseGuard,
+    )> {
+        let check = self.b06_startup_check(chain, deadline)?;
+        let (opened, guard) =
+            self.reopen_published_inner(indexed, keyring, wallet, Some(deadline), Some(check))?;
+        Ok((opened, guard.ok_or(WalletError::RecoveryGuarded)?))
+    }
+
+    fn reopen_published_inner(
+        &self,
+        indexed: &Path,
+        keyring: &Path,
+        wallet: Id,
+        deadline: Option<Instant>,
+        native_check: Option<Arc<dyn Fn() -> cec_abci::pndr_publication::Result<()> + Send + Sync>>,
+    ) -> Result<(
+        (WalletV2, VerifiedIncremental),
+        Option<cec_abci::pndr_publication::B06NativeUseGuard>,
+    )> {
         let _scope = match deadline {
             Some(deadline) => {
                 if Instant::now() >= deadline {
@@ -5357,6 +5429,17 @@ impl PndrOwnerServices {
         authority
             .check_retained_epoch(keyring)
             .map_err(|_| WalletError::RecoveryGuarded)?;
+        // Install before any opener can resume retained private/history WAL.
+        // ReadOnlyOpen permits observation but refuses every effect until the
+        // actual clean opened head activates this same native-owned scope.
+        let native_use = native_check
+            .as_ref()
+            .map(|check| {
+                authority
+                    .set_b06_native_use_guard(&self.genesis, keyring, wallet, check.clone())
+                    .map_err(|_| WalletError::RecoveryGuarded)
+            })
+            .transpose()?;
         // new() already pinned this startup's actual helper bytes. Reuse its
         // trusted paths; no caller-supplied replay verdict or new timeout exists.
         let paths = HistoryPaths {
@@ -5365,9 +5448,9 @@ impl PndrOwnerServices {
             blocks: &self.config.history_blocks,
             pages: &self.config.public_pages,
         };
-        if let Some(selected) = &self.protected {
+        let opened = if let Some(selected) = &self.protected {
             let deadline = deadline.unwrap_or_else(|| Instant::now() + Duration::from_secs(600));
-            return pndr_import_history::reopen_publication_with_history_until_with_identity(
+            pndr_import_history::reopen_publication_with_history_until_with_identity(
                 indexed,
                 keyring,
                 wallet,
@@ -5376,27 +5459,138 @@ impl PndrOwnerServices {
                 authority,
                 deadline,
                 &selected.financial_identity,
-            );
+            )
+        } else {
+            match deadline {
+                Some(deadline) => pndr_import_history::reopen_publication_with_history_until(
+                    indexed,
+                    keyring,
+                    wallet,
+                    &self.genesis,
+                    &paths,
+                    authority,
+                    deadline,
+                ),
+                None => pndr_import_history::reopen_publication_with_history(
+                    indexed,
+                    keyring,
+                    wallet,
+                    &self.genesis,
+                    &paths,
+                    authority,
+                ),
+            }
+        }?;
+        if let Some(check) = native_check {
+            check().map_err(|_| WalletError::RecoveryGuarded)?;
         }
-        match deadline {
-            Some(deadline) => pndr_import_history::reopen_publication_with_history_until(
-                indexed,
-                keyring,
-                wallet,
-                &self.genesis,
-                &paths,
-                authority,
-                deadline,
-            ),
-            None => pndr_import_history::reopen_publication_with_history(
-                indexed,
-                keyring,
-                wallet,
-                &self.genesis,
-                &paths,
-                authority,
-            ),
+        Ok((opened, native_use))
+    }
+
+    #[cfg(feature = "pndr-local-network-candidate")]
+    fn b06_startup_check(
+        self: &Arc<Self>,
+        chain: crate::pndr_owner_backend::ChainDispatch,
+        deadline: Instant,
+    ) -> Result<Arc<dyn Fn() -> cec_abci::pndr_publication::Result<()> + Send + Sync>> {
+        let descriptor = self.genesis.ledger().descriptor();
+        if !descriptor.dpos_b06_local()
+            || !descriptor.network_admission_allowed()
+            || self.protected.is_none()
+            || self.pinned_writer.is_none()
+            || !self.current_local_capacity()?
+        {
+            return Err(WalletError::RecoveryGuarded);
         }
+        let permit = descriptor
+            .local_pndr_authorization()
+            .ok_or(WalletError::Network)?;
+        if permit.manifest()["schema_version"]
+            != cec_core::pndr_dpos_b06_binding::AUTHORIZATION_SCHEMA
+        {
+            return Err(WalletError::Network);
+        }
+        cec_core::pndr_dpos_b06_binding::verify(&permit.manifest()["pndr_binding"])
+            .map_err(|_| WalletError::Network)?;
+        let services = self.clone();
+        let check = Arc::new(move || {
+            let result = (|| -> Result<()> {
+                if Instant::now() >= deadline {
+                    return Err(WalletError::RecoveryGuarded);
+                }
+                chain.check()?;
+                services.read_record(&services.config.writer_context, 40)?;
+                chain.check()
+            })();
+            result.map_err(|_| cec_abci::pndr_publication::Error::Guarded)
+        });
+        check().map_err(|_| WalletError::RecoveryGuarded)?;
+        Ok(check)
+    }
+
+    /// Join the selected owner history to this session's sealed native F before
+    /// starting its actor. No caller-supplied height selects this target.
+    #[cfg(feature = "pndr-local-network-candidate")]
+    pub(crate) fn advance_b06_startup_history(
+        self: &Arc<Self>,
+        wallet: &mut WalletV2,
+        view: &mut VerifiedIncremental,
+        chain: crate::pndr_owner_backend::ChainDispatch,
+        deadline: Instant,
+        native_use: &cec_abci::pndr_publication::B06NativeUseGuard,
+    ) -> Result<()> {
+        let check = self.b06_startup_check(chain.clone(), deadline)?;
+        check().map_err(|_| WalletError::RecoveryGuarded)?;
+        wallet
+            .store
+            .joint_head()?
+            .activate_b06_native_use_guard(native_use)
+            .map_err(|_| WalletError::RecoveryGuarded)?;
+        if view.height() > chain.height() {
+            return Err(WalletError::History);
+        }
+        if view.height() == chain.height() {
+            chain.check_selected_view(view)?;
+            return check().map_err(|_| WalletError::RecoveryGuarded);
+        }
+        // Keep the existing bounded importer turn; no intermediate prefix is
+        // installed in place of the exact independently trusted native F.
+        if chain.height() - view.height() > crate::runtime_history::MAX_TURN {
+            return Err(WalletError::History);
+        }
+        let _deadline = cec_abci::pndr_transport::request_deadline_scope(deadline);
+        let publication = wallet
+            .store
+            .joint_head()?
+            .publication_authority()
+            .ok_or(WalletError::RecoveryGuarded)?;
+        publication
+            .check_retained_epoch(wallet.store.joint_head()?.keyring_directory())
+            .map_err(|_| WalletError::RecoveryGuarded)?;
+        self.config.history_helper.open()?;
+        let advanced = pndr_import_history::advance_until_checked(
+            wallet,
+            &self.genesis,
+            &HistoryPaths {
+                helper: &self.config.history_helper.path,
+                engine_genesis: &self.config.engine_genesis,
+                blocks: &self.config.history_blocks,
+                pages: &self.config.public_pages,
+            },
+            chain.height(),
+            deadline,
+            &|completed| chain.check_completed(completed),
+        )?;
+        // Keep the guard alive through the asynchronous return and final exact
+        // selected-snapshot check. Failure leaves existing publication WAL and
+        // recovery duties intact; no actor or new payment is started.
+        if Instant::now() >= deadline {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        self.read_record(&self.config.writer_context, 40)?;
+        chain.check_selected_view(&advanced)?;
+        *view = advanced;
+        Ok(())
     }
 
     /// This only activates independently replayed history. The target height is
@@ -5650,6 +5844,7 @@ impl PndrOwnerServices {
                 }
                 if self.genesis.ledger().descriptor().nam_s12_local()
                     || self.genesis.ledger().descriptor().dpos_s06_local()
+                    || self.genesis.ledger().descriptor().dpos_b06_local()
                     || self.genesis.ledger().descriptor().swaps_local()
                 {
                     let restored = recovery_same_pair_restore_layout(
@@ -7811,6 +8006,7 @@ pub(crate) fn recovery_same_pair_restore_layout(
         return Some(owner_root.to_path_buf());
     }
     for profile in [
+        crate::pndr_owner_restore::RecoveryProfile::DposB06,
         crate::pndr_owner_restore::RecoveryProfile::WalletW06W10S06,
         crate::pndr_owner_restore::RecoveryProfile::WalletW06W10S06R2Primary,
         crate::pndr_owner_restore::RecoveryProfile::WalletW06W10S06R2Replacement,

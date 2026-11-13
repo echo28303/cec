@@ -127,6 +127,57 @@ pub(crate) enum DeferReason {
 /// Cancellation defers durable work; it never releases a monetary lock.
 /// execute must only perform bounded durable intent/queries, never proving or
 /// network waits. Backend operations and native jobs must terminate in finite time.
+#[cfg(all(test, feature = "pndr-local-network-candidate"))]
+static B06_DISPATCH_HOLD: std::sync::Mutex<
+    Option<(
+        String,
+        std::sync::mpsc::SyncSender<()>,
+        std::sync::mpsc::Receiver<()>,
+    )>,
+> = std::sync::Mutex::new(None);
+/// Private exact-original queue barrier, after real IPC/client admission and
+/// before the production actor's use-time checks. A lost harness fails closed.
+#[cfg(all(test, feature = "pndr-local-network-candidate"))]
+pub(crate) fn test_hold_b06_actor_dispatch(
+    plan: &str,
+) -> (
+    std::sync::mpsc::Receiver<()>,
+    std::sync::mpsc::SyncSender<()>,
+) {
+    let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel(1);
+    let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
+    let mut slot = B06_DISPATCH_HOLD.lock().unwrap();
+    assert!(slot.is_none());
+    *slot = Some((plan.to_owned(), entered_tx, release_rx));
+    (entered_rx, release_tx)
+}
+#[cfg(all(test, feature = "pndr-local-network-candidate"))]
+fn test_b06_dispatch_ready(command: &TypedRuntimeCommand) -> bool {
+    let plan = match command {
+        TypedRuntimeCommand::Staking {
+            operation:
+                crate::dpos_owner::Command::Prove { plan }
+                | crate::dpos_owner::Command::Submit { plan }
+                | crate::dpos_owner::Command::ContinueSubmission { plan, .. },
+        } => plan,
+        _ => return true,
+    };
+    let selected = {
+        let mut slot = B06_DISPATCH_HOLD.lock().unwrap();
+        if slot
+            .as_ref()
+            .is_some_and(|(expected, _, _)| expected == plan)
+        {
+            slot.take()
+        } else {
+            None
+        }
+    };
+    selected.is_none_or(|(_, entered, release)| {
+        entered.send(()).is_ok() && release.recv_timeout(Duration::from_secs(30)).is_ok()
+    })
+}
+
 /// Persisted pause/policy must also gate select_work after every process restart.
 /// Rust proof threads cannot be forcibly killed by this actor. Panic payloads
 /// must be secret-safe under the caller's existing process panic-hook policy.
@@ -1083,6 +1134,11 @@ fn run<B: Backend>(
                                 }
                             }
                             break;
+                        }
+                        #[cfg(all(test,feature="pndr-local-network-candidate"))]
+                        if !test_b06_dispatch_ready(&command) {
+                            reply(message,RuntimeResponse::refused(ResponseCode::ChainTrustGuarded));
+                            continue;
                         }
                         if authority.as_ref().is_some_and(|gate| gate.check_chain(&command).is_err()) {
                             late_observation = None;

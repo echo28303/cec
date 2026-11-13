@@ -177,6 +177,56 @@ fn fixture_from_base(
     operational: Option<&OperationalEntryFixtureKeys<'_>>,
     initial_rates: Option<(u32, u32)>,
 ) -> (Fixture, gp::Plan) {
+    fixture_from_base_with_sign_sink(
+        public,
+        commissioned,
+        scale,
+        selector_extra,
+        selected_policy,
+        base,
+        native_keys,
+        liquid_owner,
+        operational,
+        initial_rates,
+        None,
+    )
+}
+/// F1 only: retain each exact signing request before signing, and its completed
+/// signature before incorporating it into any genesis/partition object.
+pub(crate) fn fixture_with_operational_entry_keys_and_sign_sink(
+    public: &[Id; 4],
+    artifacts: Arc<Artifacts>,
+    native: &[SigningKey; 4],
+    keys: &OperationalEntryFixtureKeys<'_>,
+    sink: &mut dyn FnMut(&str, Id, &[u8], Option<&[u8]>),
+) -> (Fixture, gp::Plan) {
+    fixture_from_base_with_sign_sink(
+        public,
+        false,
+        1,
+        false,
+        None,
+        Fixture::new_with_artifacts(public[0], artifacts),
+        Some(native),
+        None,
+        Some(keys),
+        None,
+        Some(sink),
+    )
+}
+fn fixture_from_base_with_sign_sink(
+    public: &[Id; 4],
+    commissioned: bool,
+    scale: u64,
+    selector_extra: bool,
+    selected_policy: Option<ResourcePolicy>,
+    base: Fixture,
+    native_keys: Option<&[SigningKey; 4]>,
+    liquid_owner: Option<FieldBytes>,
+    operational: Option<&OperationalEntryFixtureKeys<'_>>,
+    initial_rates: Option<(u32, u32)>,
+    mut sign_sink: Option<&mut dyn FnMut(&str, Id, &[u8], Option<&[u8]>)>,
+) -> (Fixture, gp::Plan) {
     // Reuse proof material, but construct the required 150T public / 50T
     // PeerLync allocation classes before applying the staking partition.
     let original = base.genesis.allocations();
@@ -322,13 +372,30 @@ fn fixture_from_base(
             paused: false,
             retired: false,
         };
+        let mut sign = |purpose: &str, key: &SigningKey, message: Id| {
+            let public = key.verifying_key().to_bytes();
+            if let Some(sink) = sign_sink.as_mut() {
+                sink(purpose, public, &message, None);
+            }
+            let signature = key.sign(&message).to_bytes();
+            if let Some(sink) = sign_sink.as_mut() {
+                sink(purpose, public, &message, Some(&signature));
+            }
+            signature
+        };
+        let admin_signature = sign(
+            &format!("operator-admin-{i}"),
+            operator,
+            registration.admin_message(context).unwrap(),
+        );
+        let consensus_pop = sign(
+            &format!("consensus-pop-{i}"),
+            &consensus,
+            registration.pop_message(context).unwrap(),
+        );
         plan.registrations.push(gp::SignedRegistration {
-            admin_signature: operator
-                .sign(&registration.admin_message(context).unwrap())
-                .to_bytes(),
-            consensus_pop: consensus
-                .sign(&registration.pop_message(context).unwrap())
-                .to_bytes(),
+            admin_signature,
+            consensus_pop,
             registration,
         });
     }
@@ -366,20 +433,37 @@ fn fixture_from_base(
                 })
                 .collect(),
         };
+        let message = instruction.message(context).unwrap();
+        let public_owner = FieldBytes::from_field(note::owner(secret.field()).unwrap()).bytes();
+        let purpose = format!("owner-proof-{ordinal}");
+        if let Some(sink) = sign_sink.as_mut() {
+            sink(&purpose, public_owner, &message, None);
+        }
+        let evidence = owners.prove(secret.field(), message).unwrap();
+        if let Some(sink) = sign_sink.as_mut() {
+            sink(&purpose, public_owner, &message, Some(&evidence.proof));
+        }
         plan.instructions.push(gp::SignedInstruction {
-            evidence: owners
-                .prove(secret.field(), instruction.message(context).unwrap())
-                .unwrap(),
+            evidence,
             instruction,
         });
     }
-    plan.finalizer_signature = finalizer
-        .sign(
-            &plan
-                .manifest_message(state, base.artifacts.identity(), policy.id().unwrap())
-                .unwrap(),
-        )
-        .to_bytes();
+    let final_message = plan
+        .manifest_message(state, base.artifacts.identity(), policy.id().unwrap())
+        .unwrap();
+    let final_public = finalizer.verifying_key().to_bytes();
+    if let Some(sink) = sign_sink.as_mut() {
+        sink("genesis-finalizer", final_public, &final_message, None);
+    }
+    plan.finalizer_signature = finalizer.sign(&final_message).to_bytes();
+    if let Some(sink) = sign_sink.as_mut() {
+        sink(
+            "genesis-finalizer",
+            final_public,
+            &final_message,
+            Some(&plan.finalizer_signature),
+        );
+    }
     let bootstrap = state.bootstrap().encode().unwrap();
     let registry = supply::encode_registry(state.native(), state.tokens()).unwrap();
     let allocations = supply::encode_allocations(state.allocations()).unwrap();
@@ -405,15 +489,14 @@ fn fixture_from_base(
             .zip(public)
             .enumerate()
             .map(|(i, (p, key))| {
-                json!({
-                    "cec_public_key_hex":hex::encode(key),
-                    "comet_public_key_hex":hex::encode(p.registration.consensus),
-                    "transport_peer_id":if operational.is_some() {
-                        Keypair::generate_ed25519()
-                    } else {
-                        Keypair::ed25519_from_bytes([131+i as u8;32]).unwrap()
-                    }.public().to_peer_id().to_string()
-                })
+                let transport = if operational.is_some() { Keypair::generate_ed25519() }
+                    else { Keypair::ed25519_from_bytes([131+i as u8;32]).unwrap() };
+                if let Some(sink) = sign_sink.as_mut() {
+                    sink(&format!("transport-key-{i}"), transport.public().try_into_ed25519().unwrap().to_bytes(),
+                        &transport.to_protobuf_encoding().unwrap(), None);
+                }
+                json!({"cec_public_key_hex":hex::encode(key),"comet_public_key_hex":hex::encode(p.registration.consensus),
+                    "transport_peer_id":transport.public().to_peer_id().to_string()})
             })
             .collect::<Vec<_>>()
     );

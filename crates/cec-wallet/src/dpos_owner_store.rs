@@ -1321,6 +1321,25 @@ impl WalletStore {
         plan: &PlanData,
         candidate: &cec_nam::operation::Candidate,
     ) -> Result<()> {
+        self.dpos_retain_candidate_inner(plan, candidate, None)
+    }
+    /// The fresh B06 candidate and authenticated never-submitted marker select
+    /// together. Reobserving an old candidate cannot manufacture this marker.
+    pub(crate) fn dpos_retain_candidate_b06(
+        &mut self,
+        plan: &PlanData,
+        candidate: &cec_nam::operation::Candidate,
+        marker_id: Id,
+        marker: &[u8],
+    ) -> Result<()> {
+        self.dpos_retain_candidate_inner(plan, candidate, Some((marker_id, marker)))
+    }
+    fn dpos_retain_candidate_inner(
+        &mut self,
+        plan: &PlanData,
+        candidate: &cec_nam::operation::Candidate,
+        marker: Option<(Id, &[u8])>,
+    ) -> Result<()> {
         let retained = self.dpos_plan(&plan.id)?;
         plan.check_candidate(candidate)?;
         let statement = retained.public()?;
@@ -1333,6 +1352,16 @@ impl WalletStore {
         let bytes = candidate.encode().map_err(|_| WalletError::Artifact)?;
         let tx = candidate.identity().map_err(|_| WalletError::Artifact)?;
         if let Some(old) = self.dpos_candidate(&plan.id)? {
+            if let Some((id, bytes)) = marker {
+                if self
+                    .b06_submission_record(id)?
+                    .as_ref()
+                    .map(|raw| raw.as_slice())
+                    != Some(bytes)
+                {
+                    return Err(WalletError::RecoveryGuarded);
+                }
+            }
             return if old
                 == (CandidateData {
                     id: tx,
@@ -1359,6 +1388,12 @@ impl WalletStore {
                 confirmed: None,
             },
         )?;
+        if let Some((id, bytes)) = marker {
+            if bytes.len() > 64 * 1024 || self.b06_submission_record(id)?.is_some() {
+                return Err(WalletError::RecoveryGuarded);
+            }
+            batch.current(current_key(b"b06-submit/", &id)?, &cec_api::encode(bytes))?;
+        }
         self.commit(batch)
     }
     pub(crate) fn dpos_confirm_rows(
@@ -2355,6 +2390,74 @@ mod target_capacity_tests {
             final_operation_failure: None,
             intent_reservation_failure: None,
         }
+    }
+
+    /// Storage atomicity only. Syntactic candidate DATA has no monetary proof.
+    #[test]
+    fn b06_fresh_candidate_and_unused_fence_are_atomic_without_legacy_retrofit() {
+        let root = crate::tests::scratch();
+        let mut store = move_capacity_store(&root.join("b06-candidate-fence"));
+        let context = cec_nam::operation::Context {
+            bootstrap: [1; 32],
+            genesis: [2; 32],
+            proof: [3; 32],
+            policy: [4; 32],
+        };
+        let mut witness = move_capacity_adoption(45);
+        witness.statement.nam_context = context.identity();
+        let p = plan(&witness);
+        store.dpos_reserve(&p).unwrap();
+        store.dpos_begin_proof(p.id).unwrap();
+        let candidate = cec_nam::operation::Candidate {
+            body: p.candidate_body(&context).unwrap(),
+            proof: vec![1],
+            signature: None,
+        };
+        let generation = store.engine.generation();
+        let marker_id = [61; 32];
+        let marker = b"caller-owned unused marker DATA";
+        store
+            .dpos_retain_candidate_b06(&p, &candidate, marker_id, marker)
+            .unwrap();
+        assert_eq!(store.engine.generation(), generation + 1);
+        assert_eq!(
+            store
+                .b06_submission_record(marker_id)
+                .unwrap()
+                .unwrap()
+                .as_slice(),
+            marker
+        );
+        assert!(store.dpos_candidate(&p.id).unwrap().is_some());
+        // The maintained financial-row auditor accepts the retained opaque KV;
+        // no Plan/Status/Candidate codec or owning namespace was changed.
+        store.audit_dpos_owner().unwrap();
+        let generation = store.engine.generation();
+        assert!(
+            store
+                .dpos_retain_candidate_b06(&p, &candidate, marker_id, b"replacement marker")
+                .is_err()
+        );
+        assert_eq!(store.engine.generation(), generation);
+        let mut witness = move_capacity_adoption(46);
+        witness.statement.nam_context = context.identity();
+        let old = plan(&witness);
+        store.dpos_reserve(&old).unwrap();
+        store.dpos_begin_proof(old.id).unwrap();
+        let candidate = cec_nam::operation::Candidate {
+            body: old.candidate_body(&context).unwrap(),
+            proof: vec![1],
+            signature: None,
+        };
+        store.dpos_retain_candidate(&old, &candidate).unwrap();
+        let generation = store.engine.generation();
+        assert!(
+            store
+                .dpos_retain_candidate_b06(&old, &candidate, [62; 32], marker)
+                .is_err()
+        );
+        assert!(store.b06_submission_record([62; 32]).unwrap().is_none());
+        assert_eq!(store.engine.generation(), generation);
     }
 
     fn move_capacity_adoption(source: u8) -> Witness {

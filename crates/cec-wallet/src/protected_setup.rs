@@ -2365,3 +2365,7 @@ mod native_hardware_tests;
 #[cfg(all(test, feature = "pndr-local-network-candidate"))]
 #[path = "protected_setup_passkey_tests.rs"]
 mod passkey_tests;
+
+#[cfg(all(test, target_os = "linux", feature = "wallet-accounts-candidate", feature = "pndr-local-network-candidate"))]
+#[path = "dpos_b06_f1_native.rs"]
+mod dpos_b06_f1_native;

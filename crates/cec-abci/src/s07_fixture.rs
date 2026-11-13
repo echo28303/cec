@@ -1,6 +1,6 @@
 //! Test-only driver for the fresh-key signed S07 COMPONENT fixture.
 //! Included directly by owning test modules; this is not a production API.
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use std::{
     fs,
     io::{BufRead, BufReader, Write},
@@ -59,7 +59,10 @@ impl<'a> BlockRequest<'a> {
             ("next_validators", self.next_validators),
         ] {
             if let Some(rows) = rows {
-                request[name]=json!(rows.iter().map(|p|json!({"consensus_key_hex":hex::encode(p.consensus),"power":p.power})).collect::<Vec<_>>());
+                request[name] = json!(rows
+                    .iter()
+                    .map(|p| json!({"consensus_key_hex":hex::encode(p.consensus),"power":p.power}))
+                    .collect::<Vec<_>>());
             }
         }
         if let Some(powers) = self.current_powers {
@@ -94,6 +97,8 @@ pub struct Driver {
     output: BufReader<ChildStdout>,
     diagnostics: fs::File,
     retained: Option<(std::path::PathBuf, u64)>,
+    reconciled_b06_zero_sign_request: bool,
+    reconciled_b06_h11_zero_sign_request: bool,
 }
 impl Driver {
     pub fn new(binary: &Path, root: &Path) -> Self {
@@ -157,6 +162,442 @@ impl Driver {
         }
         let mut driver = Self::spawn(binary, root, &format!("{}s", timeout.as_secs()));
         driver.retained = Some((decisions, 3));
+        driver
+    }
+    /// The B06 pre-initialization continuation owns the SAME complete original
+    /// init/H1/H2 history. The new operation restores context without signing.
+    pub fn with_b06_pre_init_continuation(binary: &Path, root: &Path, timeout: Duration) -> Self {
+        assert_eq!(
+            root,
+            Path::new(cec_core::pndr_dpos_b06_binding::RUN_ROOT).join("native/public")
+        );
+        Self::with_retained_continuation(binary, root, timeout)
+    }
+    /// Exact B06 initialized/pre-enrollment cut. The prior H2 restore signed
+    /// nothing; its completed request and response remain part of the history.
+    pub fn with_b06_pre_enrollment_continuation(
+        binary: &Path,
+        root: &Path,
+        timeout: Duration,
+    ) -> Self {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            root,
+            Path::new(cec_core::pndr_dpos_b06_binding::RUN_ROOT).join("native/public")
+        );
+        assert!(timeout.as_secs() > 0 && timeout.subsec_nanos() == 0);
+        let decisions = root.parent().unwrap().join("driver-decisions");
+        for directory in [root, decisions.as_path()] {
+            let m = fs::symlink_metadata(directory).unwrap();
+            assert!(m.is_dir() && !m.file_type().is_symlink());
+            assert_eq!(m.permissions().mode() & 0o777, 0o700);
+        }
+        assert_eq!(fs::read_dir(&decisions).unwrap().count(), 8);
+        for (sequence, operation) in ["init", "block", "block", "resume_b06_f1_h2"]
+            .into_iter()
+            .enumerate()
+        {
+            for kind in ["request", "response"] {
+                let path = decisions.join(format!("{sequence:04}-{kind}.json"));
+                let m = fs::symlink_metadata(&path).unwrap();
+                assert!(m.is_file() && !m.file_type().is_symlink());
+                assert_eq!(m.permissions().mode() & 0o777, 0o600);
+                let v: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+                assert_eq!(v["op"], operation);
+                if sequence == 3 && kind == "response" {
+                    assert_eq!(v["new_signatures"], 0);
+                    assert_eq!(v["height"], 2);
+                }
+            }
+        }
+        let mut driver = Self::spawn(binary, root, &format!("{}s", timeout.as_secs()));
+        driver.retained = Some((decisions, 4));
+        driver
+    }
+    /// Exact B06 enrolled/pre-protection cut. Both prior H2 restores signed
+    /// nothing; its completed request and response remain part of the history.
+    pub fn with_b06_pre_protection_continuation(
+        binary: &Path,
+        root: &Path,
+        timeout: Duration,
+    ) -> Self {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            root,
+            Path::new(cec_core::pndr_dpos_b06_binding::RUN_ROOT).join("native/public")
+        );
+        assert!(timeout.as_secs() > 0 && timeout.subsec_nanos() == 0);
+        let decisions = root.parent().unwrap().join("driver-decisions");
+        for directory in [root, decisions.as_path()] {
+            let m = fs::symlink_metadata(directory).unwrap();
+            assert!(m.is_dir() && !m.file_type().is_symlink());
+            assert_eq!(m.permissions().mode() & 0o777, 0o700);
+        }
+        assert_eq!(fs::read_dir(&decisions).unwrap().count(), 10);
+        for (sequence, operation) in [
+            "init",
+            "block",
+            "block",
+            "resume_b06_f1_h2",
+            "resume_b06_f1_pre_enrollment_h2",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            for kind in ["request", "response"] {
+                let path = decisions.join(format!("{sequence:04}-{kind}.json"));
+                let m = fs::symlink_metadata(&path).unwrap();
+                assert!(m.is_file() && !m.file_type().is_symlink());
+                assert_eq!(m.permissions().mode() & 0o777, 0o600);
+                let v: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+                assert_eq!(v["op"], operation);
+                if sequence >= 3 && kind == "response" {
+                    assert_eq!(v["new_signatures"], 0);
+                    assert_eq!(v["height"], 2);
+                }
+            }
+        }
+        let mut driver = Self::spawn(binary, root, &format!("{}s", timeout.as_secs()));
+        driver.retained = Some((decisions, 5));
+        driver
+    }
+    /// Exact B06 retained first-protection cut. Three prior H2 restores signed
+    /// nothing; its completed request and response remain part of the history.
+    pub fn with_b06_first_protection_continuation(
+        binary: &Path,
+        root: &Path,
+        timeout: Duration,
+    ) -> Self {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            root,
+            Path::new(cec_core::pndr_dpos_b06_binding::RUN_ROOT).join("native/public")
+        );
+        assert!(timeout.as_secs() > 0 && timeout.subsec_nanos() == 0);
+        let decisions = root.parent().unwrap().join("driver-decisions");
+        for directory in [root, decisions.as_path()] {
+            let m = fs::symlink_metadata(directory).unwrap();
+            assert!(m.is_dir() && !m.file_type().is_symlink());
+            assert_eq!(m.permissions().mode() & 0o777, 0o700);
+        }
+        assert_eq!(fs::read_dir(&decisions).unwrap().count(), 12);
+        for (sequence, operation) in [
+            "init",
+            "block",
+            "block",
+            "resume_b06_f1_h2",
+            "resume_b06_f1_pre_enrollment_h2",
+            "resume_b06_f1_pre_protection_h2",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            for kind in ["request", "response"] {
+                let path = decisions.join(format!("{sequence:04}-{kind}.json"));
+                let m = fs::symlink_metadata(&path).unwrap();
+                assert!(m.is_file() && !m.file_type().is_symlink());
+                assert_eq!(m.permissions().mode() & 0o777, 0o600);
+                let v: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+                assert_eq!(v["op"], operation);
+                if sequence >= 3 && kind == "response" {
+                    assert_eq!(v["new_signatures"], 0);
+                    assert_eq!(v["height"], 2);
+                }
+            }
+        }
+        let mut driver = Self::spawn(binary, root, &format!("{}s", timeout.as_secs()));
+        driver.retained = Some((decisions, 6));
+        driver
+    }
+    /// Exact B06 retained guarded-bootstrap cut. Four prior H2 restores signed
+    /// nothing; its completed request and response remain part of the history.
+    pub fn with_b06_guarded_bootstrap_continuation(
+        binary: &Path,
+        root: &Path,
+        timeout: Duration,
+    ) -> Self {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            root,
+            Path::new(cec_core::pndr_dpos_b06_binding::RUN_ROOT).join("native/public")
+        );
+        assert!(timeout.as_secs() > 0 && timeout.subsec_nanos() == 0);
+        let decisions = root.parent().unwrap().join("driver-decisions");
+        for directory in [root, decisions.as_path()] {
+            let m = fs::symlink_metadata(directory).unwrap();
+            assert!(m.is_dir() && !m.file_type().is_symlink());
+            assert_eq!(m.permissions().mode() & 0o777, 0o700);
+        }
+        assert_eq!(fs::read_dir(&decisions).unwrap().count(), 14);
+        for (sequence, operation) in [
+            "init",
+            "block",
+            "block",
+            "resume_b06_f1_h2",
+            "resume_b06_f1_pre_enrollment_h2",
+            "resume_b06_f1_pre_protection_h2",
+            "resume_b06_f1_first_protection_h2",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            for kind in ["request", "response"] {
+                let path = decisions.join(format!("{sequence:04}-{kind}.json"));
+                let m = fs::symlink_metadata(&path).unwrap();
+                assert!(m.is_file() && !m.file_type().is_symlink());
+                assert_eq!(m.permissions().mode() & 0o777, 0o600);
+                let v: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+                assert_eq!(v["op"], operation);
+                if sequence >= 3 && kind == "response" {
+                    assert_eq!(v["new_signatures"], 0);
+                    assert_eq!(v["height"], 2);
+                }
+            }
+        }
+        let mut driver = Self::spawn(binary, root, &format!("{}s", timeout.as_secs()));
+        driver.retained = Some((decisions, 7));
+        driver
+    }
+    /// Exact B06 saved before-prepare H3 cut. Five prior H2 restores signed
+    /// nothing; its completed request and response remain part of the history.
+    pub fn with_b06_before_prepare_continuation(
+        binary: &Path,
+        root: &Path,
+        timeout: Duration,
+    ) -> Self {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            root,
+            Path::new(cec_core::pndr_dpos_b06_binding::RUN_ROOT).join("native/public")
+        );
+        assert!(timeout.as_secs() > 0 && timeout.subsec_nanos() == 0);
+        let decisions = root.parent().unwrap().join("driver-decisions");
+        for directory in [root, decisions.as_path()] {
+            let m = fs::symlink_metadata(directory).unwrap();
+            assert!(m.is_dir() && !m.file_type().is_symlink());
+            assert_eq!(m.permissions().mode() & 0o777, 0o700);
+        }
+        assert_eq!(fs::read_dir(&decisions).unwrap().count(), 18);
+        for (sequence, operation) in [
+            "init",
+            "block",
+            "block",
+            "resume_b06_f1_h2",
+            "resume_b06_f1_pre_enrollment_h2",
+            "resume_b06_f1_pre_protection_h2",
+            "resume_b06_f1_first_protection_h2",
+            "resume_b06_f1_guarded_bootstrap_h2",
+            "block",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            for kind in ["request", "response"] {
+                let path = decisions.join(format!("{sequence:04}-{kind}.json"));
+                let m = fs::symlink_metadata(&path).unwrap();
+                assert!(m.is_file() && !m.file_type().is_symlink());
+                assert_eq!(m.permissions().mode() & 0o777, 0o600);
+                let v: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+                assert_eq!(v["op"], operation);
+                if (3..=7).contains(&sequence) && kind == "response" {
+                    assert_eq!(v["new_signatures"], 0);
+                    assert_eq!(v["height"], 2);
+                }
+            }
+        }
+        let mut driver = Self::spawn(binary, root, &format!("{}s", timeout.as_secs()));
+        driver.retained = Some((decisions, 9));
+        driver
+    }
+    /// Exact B06 stopped H5 after normal Prepare and queue-expiry. The sole
+    /// next duty is a zero-sign rejoin; append is permitted only after that reply.
+    pub fn with_b06_before_worker_completion_continuation(
+        binary: &Path,
+        root: &Path,
+        timeout: Duration,
+        reconcile_original_request: bool,
+        after_history_collector: bool,
+        before_submit_continuation: bool,
+        after_unconsumed_submit10: bool,
+        effectful_tail11: bool,
+        reconcile_h11_request22: bool,
+        completed_h13: bool,
+    ) -> Self {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            root,
+            Path::new(cec_core::pndr_dpos_b06_binding::RUN_ROOT).join("native/public")
+        );
+        assert!(timeout.as_secs() > 0 && timeout.subsec_nanos() == 0);
+        let decisions = root.parent().unwrap().join("driver-decisions");
+        for directory in [root, decisions.as_path()] {
+            let m = fs::symlink_metadata(directory).unwrap();
+            assert!(m.is_dir() && !m.file_type().is_symlink());
+            assert_eq!(m.permissions().mode() & 0o777, 0o700);
+        }
+        assert_eq!(
+            fs::read_dir(&decisions).unwrap().count(),
+            if completed_h13 {
+                assert!(
+                    effectful_tail11
+                        && !reconcile_h11_request22
+                        && !reconcile_original_request
+                        && !after_unconsumed_submit10
+                );
+                50
+            } else if effectful_tail11 {
+                44 + usize::from(reconcile_h11_request22)
+            } else if after_unconsumed_submit10 {
+                38
+            } else if before_submit_continuation {
+                34
+            } else if after_history_collector {
+                28
+            } else {
+                24 + usize::from(reconcile_original_request)
+            }
+        );
+        let mut operations = vec![
+            "init",
+            "block",
+            "block",
+            "resume_b06_f1_h2",
+            "resume_b06_f1_pre_enrollment_h2",
+            "resume_b06_f1_pre_protection_h2",
+            "resume_b06_f1_first_protection_h2",
+            "resume_b06_f1_guarded_bootstrap_h2",
+            "block",
+            "resume_b06_f1_before_prepare_h3",
+            "block",
+            "block",
+        ];
+        if after_history_collector || before_submit_continuation {
+            assert!(!reconcile_original_request);
+            operations.extend(["resume_b06_f1_before_worker_completion_h5", "block"]);
+        }
+        if before_submit_continuation {
+            operations.extend(["resume_b06_f1_after_history_collector_h6", "block", "block"]);
+        }
+        if after_unconsumed_submit10 || effectful_tail11 {
+            assert!(before_submit_continuation);
+            operations.extend(["resume_b06_f1_before_submit_continuation_h8", "block"]);
+        }
+        if effectful_tail11 {
+            assert!(!after_unconsumed_submit10);
+            operations.extend([
+                "resume_b06_f1_before_submit_continuation_h9",
+                "block",
+                "block",
+            ]);
+        }
+        if completed_h13 {
+            operations.extend(["resume_b06_f1_effectful_tail_h11", "block", "block"]);
+        }
+        for (sequence, operation) in operations.into_iter().enumerate() {
+            for kind in ["request", "response"] {
+                let path = decisions.join(format!("{sequence:04}-{kind}.json"));
+                let m = fs::symlink_metadata(&path).unwrap();
+                assert!(m.is_file() && !m.file_type().is_symlink());
+                assert_eq!(m.permissions().mode() & 0o777, 0o600);
+                let value: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+                assert_eq!(value["op"], operation);
+                if ((3..=7).contains(&sequence)
+                    || sequence == 9
+                    || sequence == 12
+                    || sequence == 14
+                    || sequence == 17
+                    || sequence == 19
+                    || sequence == 22)
+                    && kind == "response"
+                {
+                    assert_eq!(value["new_signatures"], 0);
+                    assert_eq!(
+                        value["height"],
+                        if sequence == 22 {
+                            11
+                        } else if sequence == 19 {
+                            9
+                        } else if sequence == 17 {
+                            8
+                        } else if sequence == 14 {
+                            6
+                        } else if sequence == 12 {
+                            5
+                        } else if sequence == 9 {
+                            3
+                        } else {
+                            2
+                        }
+                    );
+                }
+                if [1, 2, 8, 10, 11, 13, 15, 16, 18, 20, 21, 23, 24].contains(&sequence) {
+                    assert_eq!(
+                        value["height"],
+                        match sequence {
+                            8 => 3,
+                            10 => 4,
+                            11 => 5,
+                            13 => 6,
+                            15 => 7,
+                            16 => 8,
+                            18 => 9,
+                            20 => 10,
+                            21 => 11,
+                            23 => 12,
+                            24 => 13,
+                            n => n,
+                        }
+                    );
+                }
+            }
+        }
+        let mut driver = Self::spawn(binary, root, &format!("{}s", timeout.as_secs()));
+        if reconcile_original_request {
+            let path = decisions.join("0012-request.json");
+            let m = fs::symlink_metadata(&path).unwrap();
+            assert!(m.is_file() && !m.file_type().is_symlink());
+            assert_eq!(m.permissions().mode() & 0o777, 0o600);
+            assert!(!decisions.join("0012-response.json").exists());
+            let request: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+            assert_eq!(request["op"], "resume_b06_f1_before_worker_completion_h5");
+            assert_eq!(
+                request["purpose"],
+                "same-prepared-original-before-worker-completion"
+            );
+        }
+        driver.retained = Some((
+            decisions,
+            if completed_h13 {
+                25
+            } else if effectful_tail11 {
+                22
+            } else if after_unconsumed_submit10 {
+                19
+            } else if before_submit_continuation {
+                17
+            } else if after_history_collector {
+                14
+            } else {
+                12
+            },
+        ));
+        if reconcile_h11_request22 {
+            assert!(effectful_tail11 && !reconcile_original_request && !after_unconsumed_submit10);
+            let decisions = &driver.retained.as_ref().unwrap().0;
+            let path = decisions.join("0022-request.json");
+            let metadata = fs::symlink_metadata(&path).unwrap();
+            assert!(metadata.is_file() && !metadata.file_type().is_symlink());
+            assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
+            assert!(!decisions.join("0022-response.json").exists());
+            let pending: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            assert_eq!(pending["op"], "resume_b06_f1_effectful_tail_h11");
+            assert_eq!(
+                pending["purpose"],
+                "same-accepted-original09-after-tail12-height-fix"
+            );
+        }
+        driver.reconciled_b06_h11_zero_sign_request = reconcile_h11_request22;
+        driver.reconciled_b06_zero_sign_request = reconcile_original_request;
         driver
     }
     /// The exact diagnosed F1 timing H6 cut: init,H1,H2,resume,H3,H4,
@@ -254,11 +695,50 @@ impl Driver {
             },
             child,
             retained: None,
+            reconciled_b06_zero_sign_request: false,
+            reconciled_b06_h11_zero_sign_request: false,
         }
     }
     pub fn call(&mut self, request: Value) -> Value {
         let sequence = self.retained.as_ref().map_or(0, |(_, sequence)| *sequence);
-        self.retain(sequence, "request", &request);
+        if self.reconciled_b06_h11_zero_sign_request {
+            // This sole retained request is read-only and originally failed
+            // before its first response. Never generalize this to a signing op.
+            assert!(!self.reconciled_b06_zero_sign_request);
+            assert_eq!(sequence, 22);
+            assert_eq!(request["op"], "resume_b06_f1_effectful_tail_h11");
+            assert_eq!(
+                request["purpose"],
+                "same-accepted-original09-after-tail12-height-fix"
+            );
+            let (directory, _) = self.retained.as_ref().unwrap();
+            assert!(!directory.join("0022-response.json").exists());
+            let mut canonical = serde_json::to_vec(&request).unwrap();
+            canonical.push(b'\n');
+            assert_eq!(
+                fs::read(directory.join("0022-request.json")).unwrap(),
+                canonical
+            );
+        } else if self.reconciled_b06_zero_sign_request {
+            // Only the failed H5 read-only zero-sign join may reuse an existing
+            // intent. No signing operation or different sequence can use this.
+            assert_eq!(sequence, 12);
+            assert_eq!(request["op"], "resume_b06_f1_before_worker_completion_h5");
+            assert_eq!(
+                request["purpose"],
+                "same-prepared-original-before-worker-completion"
+            );
+            let (directory, _) = self.retained.as_ref().unwrap();
+            assert!(!directory.join("0012-response.json").exists());
+            let mut canonical = serde_json::to_vec(&request).unwrap();
+            canonical.push(b'\n');
+            assert_eq!(
+                fs::read(directory.join("0012-request.json")).unwrap(),
+                canonical
+            );
+        } else {
+            self.retain(sequence, "request", &request);
+        }
         serde_json::to_writer(&mut self.input, &request).unwrap();
         self.input.write_all(b"\n").unwrap();
         self.input.flush().unwrap();
@@ -273,6 +753,8 @@ impl Driver {
             if let Some(raw) = line.strip_prefix("S07:") {
                 let response = serde_json::from_str(raw).unwrap();
                 self.retain(sequence, "response", &response);
+                self.reconciled_b06_zero_sign_request = false;
+                self.reconciled_b06_h11_zero_sign_request = false;
                 if let Some((_, sequence)) = &mut self.retained {
                     *sequence += 1;
                 }
@@ -312,8 +794,8 @@ impl PublicRpc {
             io::Read,
             net::TcpListener,
             sync::{
-                Arc,
                 atomic::{AtomicBool, Ordering},
+                Arc,
             },
         };
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();

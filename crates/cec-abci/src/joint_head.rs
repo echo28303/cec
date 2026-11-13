@@ -147,6 +147,8 @@ fn namespaces() -> Vec<&'static str> {
 #[serde(deny_unknown_fields)]
 struct ReplayRecord {
     version: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    b06_keyed_prefix: Option<crate::observer::NativePrefix>,
     context: Context,
     wallet: Hash,
     height: u64,
@@ -176,22 +178,70 @@ struct ReplayRecord {
     public_history: Hash,
 }
 impl ReplayRecord {
+    fn retained_data(&self) -> ProtectedReplayData {
+        ProtectedReplayData {
+            b06_keyed_prefix: self.b06_keyed_prefix.clone(),
+            context: self.context.clone(),
+            wallet: self.wallet,
+            height: self.height,
+            engine_genesis_sha: self.engine_genesis_sha,
+            chain_id: self.chain_id.clone(),
+            validators_hash: self.validators_hash,
+            current_powers: self.current_powers.clone(),
+            next_powers: self.next_powers.clone(),
+            next_validators_hash: self.next_validators_hash,
+            consensus_hash: self.consensus_hash,
+            block_version: self.block_version,
+            app_version: self.app_version,
+            block_hash: self.native_block_hash,
+            part_set_total: self.native_part_set_total,
+            part_set_hash: self.native_part_set_hash,
+            time_seconds: self.header_time_seconds,
+            time_nanos: self.header_time_nanos,
+            result_hash: self.results_hash,
+            header_previous_app_hash: self.header_previous_app_hash,
+            app_hash: self.app_hash,
+            paged_descriptor: self.paged_descriptor.clone(),
+            paged_descriptor_sha: self.paged_descriptor_sha,
+            block_evidence_descriptor: self.block_evidence_descriptor.clone(),
+            public_history: self.public_history,
+            state_roots: self
+                .state_roots
+                .iter()
+                .map(|r| (r.namespace.clone(), r.root, r.count))
+                .collect(),
+        }
+    }
     fn validate(&self) -> Result<()> {
-        if self.version != 6
-            || self.current_powers.is_empty()
-            || self.current_powers.len() > 1024
-            || self.current_powers.len() != self.next_powers.len()
+        let valid_power_encoding = match self.version {
+            6 => {
+                self.b06_keyed_prefix.is_none()
+                    && !self.current_powers.is_empty()
+                    && self.current_powers.len() <= 1024
+                    && self.current_powers.len() == self.next_powers.len()
+                    && [&self.current_powers, &self.next_powers]
+                        .iter()
+                        .all(|powers| {
+                            powers.iter().any(|power| *power != 0)
+                                && powers
+                                    .iter()
+                                    .try_fold(0u64, |sum, power| sum.checked_add(*power))
+                                    .is_some_and(|sum| sum <= i64::MAX as u64 / 8)
+                        })
+            }
+            7 => self.b06_keyed_prefix.as_ref().is_some_and(|prefix| {
+                self.public_kind == 2
+                    && self.current_powers.is_empty()
+                    && self.next_powers.is_empty()
+                    && prefix
+                        .validate_b06_retained_data(&self.retained_data())
+                        .is_ok()
+            }),
+            _ => false,
+        };
+        if !valid_power_encoding
             || self.validators_hash == [0; 32]
             || self.next_validators_hash == [0; 32]
-            || [&self.current_powers, &self.next_powers]
-                .iter()
-                .any(|powers| {
-                    powers.iter().all(|power| *power == 0)
-                        || powers
-                            .iter()
-                            .try_fold(0u64, |sum, power| sum.checked_add(*power))
-                            .is_none_or(|sum| sum > i64::MAX as u64 / 8)
-                })
             || self.height > i64::MAX as u64
             || self.chain_id.is_empty()
             || self.chain_id.len() > 128
@@ -674,6 +724,7 @@ struct PrivateCandidate {
 /// Serializing this value cannot recreate OpenedJointHead or ReplayCandidate.
 #[derive(Clone, Debug)]
 pub(crate) struct ProtectedReplayData {
+    pub(crate) b06_keyed_prefix: Option<crate::observer::NativePrefix>,
     pub(crate) context: Context,
     pub(crate) wallet: Hash,
     pub(crate) height: u64,
@@ -1149,6 +1200,60 @@ impl OpenedJointHead {
         }
     }
 
+    /// Convenience for an already opened, clean selected head. Normal startup
+    /// installs the same guard on Authority before opening, then activates it
+    /// with the method below after authenticating the exact selected target.
+    pub fn set_b06_native_use_guard(
+        &self,
+        genesis: &crate::genesis::ApplicationGenesis,
+        check: Arc<dyn Fn() -> crate::pndr_publication::Result<()> + Send + Sync>,
+    ) -> Result<crate::pndr_publication::B06NativeUseGuard> {
+        self.check_current()?;
+        let authority = match &self.publication {
+            PublicationMode::Enrolled(authority) | PublicationMode::Recovering(authority) => {
+                authority
+            }
+            _ => return Err(Error::Poisoned),
+        };
+        authority
+            .check_native_context(&self.expected_context, self.expected_wallet)
+            .map_err(publication_error)?;
+        let guard = authority
+            .set_b06_native_use_guard(genesis, &self.keyring, self.expected_wallet, check)
+            .map_err(publication_error)?;
+        self.activate_b06_native_use_guard(&guard)?;
+        Ok(guard)
+    }
+
+    /// ReadOnlyOpen cannot send, resume or materialize a retained WAL. Only this
+    /// exact clean v7 B06 head may promote its own token to checked import.
+    /// Pending private/history duties remain untouched and require a separately
+    /// checked continuation rather than automatic startup replay.
+    pub fn activate_b06_native_use_guard(
+        &self,
+        guard: &crate::pndr_publication::B06NativeUseGuard,
+    ) -> Result<()> {
+        self.check_current()?;
+        let selected_b06 = matches!(&self.selected, Selected::Joint(_, record)
+            if record.version == 7 && record.b06_keyed_prefix.is_some());
+        if !selected_b06 || !guard.matches_keyring_wallet(&self.keyring, self.expected_wallet) {
+            return Err(Error::Foreign);
+        }
+        self.require_no_pending_private_publication()?;
+        let authority = match &self.publication {
+            PublicationMode::Enrolled(authority) | PublicationMode::Recovering(authority) => {
+                authority
+            }
+            _ => return Err(Error::Poisoned),
+        };
+        authority
+            .check_native_context(&self.expected_context, self.expected_wallet)
+            .map_err(publication_error)?;
+        authority
+            .activate_b06_native_use_guard(guard)
+            .map_err(publication_error)
+    }
+
     pub fn publication_budget(&self) -> Option<cec_ledger::page_store::PublicationBudget> {
         self.publication_budget.clone()
     }
@@ -1340,7 +1445,26 @@ impl OpenedJointHead {
             result
         })?;
         self.check_current()?;
+        if matches!(self.publication, PublicationMode::Guarded) {
+            let exact_b06 = matches!(&self.selected, Selected::Joint(_, record)
+                if record.version == 7 && record.b06_keyed_prefix.is_some());
+            if exact_b06 {
+                match authority
+                    .reconcile_b06_initial(&self.keyring, &binding)
+                    .map_err(publication_error)?
+                {
+                    crate::pndr_publication::B06InitialReconciliation::Committed => {
+                        return self.activate_publication(authority);
+                    }
+                    crate::pndr_publication::B06InitialReconciliation::Virgin => (),
+                }
+            }
+        }
         self.mark_recovery_guarded()?;
+        // On guarded B06 continuation this can follow only two fresh signed
+        // virgin observations. The exact same binding/archive reaches the
+        // coordinator's retained-request path; provider PREPARE atomically
+        // rechecks parent, original epoch and pending state after that query.
         authority
             .publish(&binding, &token)
             .map_err(publication_error)?;
@@ -1771,37 +1895,7 @@ impl OpenedJointHead {
             Selected::Joint(_, r) => r,
             _ => return Err(Error::InitializationRequired),
         };
-        Ok(ProtectedReplayData {
-            context: r.context.clone(),
-            wallet: r.wallet,
-            height: r.height,
-            engine_genesis_sha: r.engine_genesis_sha,
-            chain_id: r.chain_id.clone(),
-            validators_hash: r.validators_hash,
-            current_powers: r.current_powers.clone(),
-            next_powers: r.next_powers.clone(),
-            next_validators_hash: r.next_validators_hash,
-            consensus_hash: r.consensus_hash,
-            block_version: r.block_version,
-            app_version: r.app_version,
-            block_hash: r.native_block_hash,
-            part_set_total: r.native_part_set_total,
-            part_set_hash: r.native_part_set_hash,
-            time_seconds: r.header_time_seconds,
-            time_nanos: r.header_time_nanos,
-            result_hash: r.results_hash,
-            header_previous_app_hash: r.header_previous_app_hash,
-            app_hash: r.app_hash,
-            paged_descriptor: r.paged_descriptor.clone(),
-            paged_descriptor_sha: r.paged_descriptor_sha,
-            block_evidence_descriptor: r.block_evidence_descriptor.clone(),
-            public_history: r.public_history,
-            state_roots: r
-                .state_roots
-                .iter()
-                .map(|r| (r.namespace.clone(), r.root, r.count))
-                .collect(),
-        })
+        Ok(r.retained_data())
     }
 
     /// Mint a read lease from this actual validated protected selection. This
@@ -2158,8 +2252,10 @@ impl OpenedJointHead {
             root: evidence.commitment(),
             count: evidence.count(),
         });
+        let b06_keyed_prefix = completed.b06_keyed_prefix();
         let record = ReplayRecord {
-            version: 6,
+            version: if b06_keyed_prefix.is_some() { 7 } else { 6 },
+            b06_keyed_prefix,
             context,
             wallet: self.expected_wallet,
             height: prefix.height(),
@@ -3008,6 +3104,7 @@ fn decode_selection(bytes: &[u8], context: &Context, wallet: Hash) -> Result<Sel
     // Record loaded and validated from its exact immutable hash by open().
     let placeholder = ReplayRecord {
         version: 6,
+        b06_keyed_prefix: None,
         context: context.clone(),
         wallet,
         height: 0,
@@ -3237,6 +3334,10 @@ fn durable_new(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
     Ok(())
 }
 
+#[cfg(all(test, feature = "pndr-local-network-candidate"))]
+#[path = "joint_head_b06_tests.rs"]
+mod b06_tests;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3443,6 +3544,7 @@ mod tests {
         let closure = closure(opened, &objects);
         let record = ReplayRecord {
             version: 6,
+            b06_keyed_prefix: None,
             context: opened.expected_context.clone(),
             wallet: opened.expected_wallet,
             height,

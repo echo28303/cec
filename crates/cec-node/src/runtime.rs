@@ -1,5 +1,6 @@
-//! Local process assembly. All signing remains unavailable until the native
-//! engine is synchronized with this writer's committed state.
+//! Local process assembly. Ordinary signing requires native-engine synchronization.
+//! The exact B06 financial snapshot service instead freshly verifies signed
+//! F/F+1 history against the original writer and exposes no consensus service.
 use crate::{
     Node, anchor_sync, collector, engine::Engine, error, metrics::Metrics, peer, publication,
 };
@@ -40,6 +41,10 @@ pub struct Config {
     /// Explicit local S18 opt-in. Absent for every ordinary production config.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pndr_local_authorization: Option<PathBuf>,
+    /// Exact B06 financial service over freshly authenticated signed history.
+    /// No native engine, consensus callback or extra continuity store is selected.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dpos_b06_financial_history: Option<crate::B06FinancialHistory>,
     /// The exact closed S08 native-entry fixture. This enables no client API.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub dpos_operational_entry: bool,
@@ -495,6 +500,18 @@ where
     App: cec_abci::NativeApplication,
     Wrap: FnOnce(CecApplication) -> App,
 {
+    // The native parent supplies only its remaining finite startup allowance.
+    // Carry one deadline through genesis loading, writer replay and history work.
+    let b06_verification_deadline = config
+        .dpos_b06_financial_history
+        .as_ref()
+        .map(|selected| {
+            if !(100..=60_000).contains(&selected.verification_budget_ms) {
+                return Err(Code::WrongProfile);
+            }
+            Ok(Instant::now() + Duration::from_millis(selected.verification_budget_ms))
+        })
+        .transpose()?;
     // Fail before opening durable state if an explicitly selected private API
     // backend cannot be created safely. There is no TCP fallback on failure.
     if let Some(path) = &config.private_api_unix {
@@ -502,6 +519,12 @@ where
     }
     let profile = NamProfileFiles::load(&config.profile_dir).map_err(|_| Code::SafetyHalt)?;
     let genesis = load_admitted_genesis(&config, &profile)?;
+    if config.dpos_b06_financial_history.is_some() != genesis.ledger().descriptor().dpos_b06_local()
+        || config.dpos_b06_financial_history.is_some()
+            && (create || !genesis.ledger().descriptor().network_admission_allowed())
+    {
+        return Err(Code::WrongProfile);
+    }
     #[cfg(feature = "pndr-local-network-candidate")]
     let operational_launch = crate::local_authorization::operational_launch(&config, &genesis)?;
     if create && genesis.operational_extension().is_some() {
@@ -572,14 +595,20 @@ where
         node_id: config.engine_node_id.clone(),
     };
     let sync_readers = readers.clone();
-    let sync_control = tokio::time::timeout(
-        Duration::from_secs(2),
-        storage_read(readers.clone(), move || {
-            anchor_sync::control::Client::open(&sync_directory, sync_context, sync_readers)
-        }),
-    )
-    .await
-    .map_err(|_| Code::Unavailable)??;
+    let sync_control = if config.dpos_b06_financial_history.is_some() {
+        None
+    } else {
+        Some(
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                storage_read(readers.clone(), move || {
+                    anchor_sync::control::Client::open(&sync_directory, sync_context, sync_readers)
+                }),
+            )
+            .await
+            .map_err(|_| Code::Unavailable)??,
+        )
+    };
     let writer_config = WriterConfig {
         database: config.database.clone(),
         identity: config.identity.clone(),
@@ -674,56 +703,89 @@ where
     {
         return Err(Code::WrongNetwork);
     }
-    let application = assemble_application(&config, writer.clone(), genesis.clone())?;
-    let limits = TransportLimits {
-        max_frame_bytes: genesis.transport_frame_bytes(),
-        ..Default::default()
+    let b06_financial = if config.dpos_b06_financial_history.is_some() {
+        let selected = Arc::new(crate::b06_local::Selection::open(
+            &config,
+            &genesis,
+            &writer,
+            b06_verification_deadline.ok_or(Code::WrongProfile)?,
+        )?);
+        writer
+            .bind_b06_financial_authority(selected.clone())
+            .map_err(error::store)?;
+        Some(selected)
+    } else {
+        None
     };
-    let abci = config.abci_address;
-    let observed_application = application.clone();
-    let application = wrap(application);
-    std::thread::Builder::new()
-        .name("cec-abci".into())
-        .spawn(move || {
-            if serve_loopback_with_limits(abci, application, limits).is_err() {
-                eprintln!("ABCI_TRANSPORT_FAILURE");
-                std::process::exit(78);
-            }
-        })
-        .map_err(|_| Code::Unavailable)?;
+    let observed_application = if b06_financial.is_none() {
+        let application = assemble_application(&config, writer.clone(), genesis.clone())?;
+        let limits = TransportLimits {
+            max_frame_bytes: genesis.transport_frame_bytes(),
+            ..Default::default()
+        };
+        let abci = config.abci_address;
+        let observed_application = application.clone();
+        let application = wrap(application);
+        std::thread::Builder::new()
+            .name("cec-abci".into())
+            .spawn(move || {
+                if serve_loopback_with_limits(abci, application, limits).is_err() {
+                    eprintln!("ABCI_TRANSPORT_FAILURE");
+                    std::process::exit(78);
+                }
+            })
+            .map_err(|_| Code::Unavailable)?;
+        Some(observed_application)
+    } else {
+        None
+    };
     let engine = Engine {
         address: config.engine_rpc,
         max_response: engine_response_bytes,
         expected_chain_id: genesis.ledger().chain_id(),
         expected_node_id: config.engine_node_id.clone(),
     };
-    tokio::time::timeout(Duration::from_secs(90), async {
-        loop {
-            if synchronized(&engine, &writer, &observed_application, readers.clone()).await
-                && let Ok(status) = sync_control.status(None, Duration::from_secs(2)).await
-                && let Some(height) = status.usable_height()
-            {
-                let observed = writer.clone();
-                if let Ok(Ok((head, _))) = tokio::time::timeout(
-                    Duration::from_secs(2),
-                    storage_read(readers.clone(), move || {
-                        observed
-                            .committed_anchor_membership(&[])
-                            .map_err(error::store)
-                    }),
+    if let Some(selected) = &b06_financial {
+        selected.check(&writer)?;
+    } else {
+        tokio::time::timeout(Duration::from_secs(90), async {
+            loop {
+                if synchronized(
+                    &engine,
+                    &writer,
+                    observed_application.as_ref().unwrap(),
+                    readers.clone(),
                 )
                 .await
-                    && head.height == height
-                    && status.app_hash == hex::encode(head.state_hash)
+                    && let Ok(status) = sync_control
+                        .as_ref()
+                        .unwrap()
+                        .status(None, Duration::from_secs(2))
+                        .await
+                    && let Some(height) = status.usable_height()
                 {
-                    break;
+                    let observed = writer.clone();
+                    if let Ok(Ok((head, _))) = tokio::time::timeout(
+                        Duration::from_secs(2),
+                        storage_read(readers.clone(), move || {
+                            observed
+                                .committed_anchor_membership(&[])
+                                .map_err(error::store)
+                        }),
+                    )
+                    .await
+                        && head.height == height
+                        && status.app_hash == hex::encode(head.state_hash)
+                    {
+                        break;
+                    }
                 }
+                tokio::time::sleep(Duration::from_millis(100)).await;
             }
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-    })
-    .await
-    .map_err(|_| Code::NotReady)?;
+        })
+        .await
+        .map_err(|_| Code::NotReady)?;
+    }
     let mut network = fixed::start_with_publish_reference(
         key,
         NetworkConfig {
@@ -739,14 +801,16 @@ where
     .map_err(error::network)?;
     let admission =
         crate::admission::Registry::new(&descriptor, config.max_pending, config.collector_workers)?;
-    let coordinator = anchor_sync::Coordinator::new(
-        shared_sync.clone(),
-        sync_control.clone(),
-        writer.clone(),
-        readers.clone(),
-        config.anchor_sync.sources.clone(),
-        genesis.ledger().chain_id(),
-    );
+    let coordinator = sync_control.as_ref().map(|control| {
+        anchor_sync::Coordinator::new(
+            shared_sync.clone(),
+            control.clone(),
+            writer.clone(),
+            readers.clone(),
+            config.anchor_sync.sources.clone(),
+            genesis.ledger().chain_id(),
+        )
+    });
     let node = Arc::new(Node {
         writer,
         genesis,
@@ -756,6 +820,7 @@ where
         network: network.handle.clone(),
         engine,
         ready: AtomicBool::new(true),
+        b06_financial,
         workers: Arc::new(Semaphore::new(config.verification_workers)),
         readers,
         fee_collectors: Arc::new(Semaphore::new(1)),
@@ -829,10 +894,22 @@ where
     let mut tasks = tokio::task::JoinSet::new();
     let mut collectors = tokio::task::JoinSet::new();
     let publication_relay = tokio::spawn(publication::run(node.clone()));
-    let anchor_coordinator = tokio::spawn(coordinator.run());
+    let anchor_coordinator = coordinator.map(|coordinator| tokio::spawn(coordinator.run()));
     let monitor_node = node.clone();
     let monitor = tokio::spawn(async move {
         loop {
+            if let Some(selected) = &monitor_node.b06_financial {
+                let ready = selected.check(&monitor_node.writer).is_ok();
+                let _ = monitor_node.set_ready(ready);
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                continue;
+            }
+            let sync_control = sync_control
+                .as_ref()
+                .expect("normal native synchronization");
+            let observed_application = observed_application
+                .as_ref()
+                .expect("normal ABCI application");
             let recovery = monitor_node.anchor_sync.admission.recovery_token();
             let barrier = if recovery.is_some() || monitor_node.descriptor.dpos_reward_only() {
                 sync_control.status(None, Duration::from_secs(2)).await.ok()
@@ -842,7 +919,7 @@ where
             let ready = synchronized(
                 &monitor_node.engine,
                 &monitor_node.writer,
-                &observed_application,
+                observed_application,
                 monitor_node.readers.clone(),
             )
             .await;
@@ -896,7 +973,8 @@ where
         // Only independently committed IDs leave this retry cache.
         let mut attempts = BTreeMap::<cec_core::Id, (u8, Instant)>::new();
         loop {
-            if relay_node.ready.load(Ordering::Acquire)
+            if relay_node.b06_financial.is_none()
+                && relay_node.ready.load(Ordering::Acquire)
                 && !relay_node.descriptor.dpos_reward_only()
                 && relay_node.descriptor.network_admission_allowed()
             {
@@ -951,7 +1029,7 @@ where
     });
     println!(
         "{}",
-        serde_json::json!({"status":"READY","api_address":api.as_ref().map(|server| server.address),"private_api_unix_enabled":private_api.is_some(),"config_hash_hex":hex::encode(node.context.config),"mode":"cec"})
+        serde_json::json!({"status":"READY","api_address":api.as_ref().map(|server| server.address),"private_api_unix_enabled":private_api.is_some(),"config_hash_hex":hex::encode(node.context.config),"mode":if node.b06_financial.is_some(){"b06-local-financial-snapshot"}else{"cec"},"consensus_ready":node.b06_financial.is_none()})
     );
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
         .map_err(|_| Code::Unavailable)?;
@@ -999,8 +1077,10 @@ where
     }
     node.set_ready(false)?;
     node.anchor_sync.close();
-    anchor_coordinator.abort();
-    let _ = anchor_coordinator.await;
+    if let Some(anchor_coordinator) = anchor_coordinator {
+        anchor_coordinator.abort();
+        let _ = anchor_coordinator.await;
+    }
     publication_relay.abort();
     let _ = publication_relay.await;
     relay.abort();

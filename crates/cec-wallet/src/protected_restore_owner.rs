@@ -15,6 +15,39 @@ const LOCK_FILE: &str = "owner-runtime.lock";
 const SELECTION_MAX: usize = 4096;
 const LOCK_MAX: usize = 128;
 
+/// One native-owned SavedKit opening. It cannot be serialized or reconstructed
+/// from a report. Preview only drops it; exact Start consent precedes join().
+pub(crate) struct RestoredStartScope {
+    guard: cec_abci::pndr_publication::B06NativeUseGuard,
+    services: std::sync::Arc<crate::pndr_owner_services::PndrOwnerServices>,
+    chain: crate::pndr_owner_backend::ChainDispatch,
+    deadline: Instant,
+}
+impl RestoredStartScope {
+    pub(crate) fn join(&self, current: &mut crate::CurrentWallet) -> Result<()> {
+        #[cfg(feature = "pndr-local-network-candidate")]
+        self.services.advance_b06_startup_history(
+            &mut current.wallet,
+            &mut current.view,
+            self.chain.clone(),
+            self.deadline,
+            &self.guard,
+        )?;
+        #[cfg(not(feature = "pndr-local-network-candidate"))]
+        return Err(WalletError::RecoveryGuarded);
+        #[cfg(feature = "pndr-local-network-candidate")]
+        self.check(current)
+    }
+    pub(crate) fn check(&self, current: &crate::CurrentWallet) -> Result<()> {
+        if Instant::now() >= self.deadline {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        self.services
+            .read_record(&self.services.config.writer_context, 40)?;
+        self.chain.check_selected_view(&current.view)
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RestoredSelection {
@@ -34,8 +67,23 @@ struct RuntimeLock {
     device: u64,
     inode: u64,
 }
-fn destination() -> &'static Path {
-    Path::new(cec_core::pndr_wallet_s01b_binding::RESTORED_OWNER_ROOT)
+fn selected_restore_paths(owner: &Path) -> Result<(&'static Path, &'static Path)> {
+    use cec_core::{pndr_dpos_b06_binding as b06, pndr_wallet_s01b_binding as s01b};
+    if owner == Path::new(s01b::OWNER_ROOT) || owner == Path::new(s01b::RESTORED_OWNER_ROOT) {
+        Ok((
+            Path::new(s01b::RUN_ROOT),
+            Path::new(s01b::RESTORED_OWNER_ROOT),
+        ))
+    } else if owner == Path::new(b06::OWNER_ROOT) || owner == Path::new(b06::RESTORED_OWNER_ROOT) {
+        // SelectedOwner's authenticated allocation/context owns this root.
+        // The checked runtime/history permit separately binds its B06 context.
+        Ok((
+            Path::new(b06::RUN_ROOT),
+            Path::new(b06::RESTORED_OWNER_ROOT),
+        ))
+    } else {
+        Err(WalletError::RecoveryGuarded)
+    }
 }
 fn record_read(records: &SelectedRecordKey, path: &Path, max: usize) -> Result<Zeroizing<Vec<u8>>> {
     crate::private_authority_store::read_selected_protected(path, max, records)
@@ -52,8 +100,7 @@ fn retain_record(records: &SelectedRecordKey, path: &Path, bytes: &[u8], max: us
     })
     .map_err(|_| WalletError::RecoveryGuarded)
 }
-fn report_layout(report: &OwnerRestoreReport) -> Result<()> {
-    let dest = destination();
+fn report_layout(report: &OwnerRestoreReport, dest: &Path) -> Result<()> {
     if report.destination != dest
         || report.original_inputs != dest.join("owner")
         || report.indexed_wallet != dest.join("reconstruction/restored/data")
@@ -85,8 +132,8 @@ fn report_layout(report: &OwnerRestoreReport) -> Result<()> {
     }
     Ok(())
 }
-fn lock_file(create: bool) -> Result<File> {
-    let path = destination().join(LOCK_FILE);
+fn lock_file(create: bool, destination: &Path) -> Result<File> {
+    let path = destination.join(LOCK_FILE);
     let file = OpenOptions::new()
         .read(true)
         .write(true)
@@ -126,9 +173,10 @@ impl SelectedOwner {
         destination_records: SelectedRecordKey,
         resume_existing: bool,
     ) -> Result<Self> {
+        let (_, destination) = selected_restore_paths(&self.directory)?;
         if self.restored.is_some()
             || !self.enrolled
-            || request.destination != destination()
+            || request.destination != destination
             || !self.records.same_account_scope(&destination_records)
             || destination_records.vault_id() != self.vault_id
         {
@@ -143,25 +191,25 @@ impl SelectedOwner {
                 resume_existing,
             )
         })?;
-        report_layout(&report)?;
+        report_layout(&report, destination)?;
         // No runtime lock or selection is created until the real engine has
         // fenced, audited, closed and normally reopened the original account.
-        let lock_path = destination().join(LOCK_FILE);
+        let lock_path = destination.join(LOCK_FILE);
         let retained_lock = match fs::symlink_metadata(&lock_path) {
-            Ok(_) => lock_file(false)?,
+            Ok(_) => lock_file(false, destination)?,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 for suffix in [
                     LOCK_RECORD.to_owned(),
                     format!("{LOCK_RECORD}.authority-stage"),
                     format!("{LOCK_RECORD}.authority-lock"),
                 ] {
-                    if fs::symlink_metadata(destination().join(suffix)).is_ok() {
+                    if fs::symlink_metadata(destination.join(suffix)).is_ok() {
                         return Err(WalletError::RecoveryGuarded);
                     }
                 }
-                let file = lock_file(true)?;
+                let file = lock_file(true, destination)?;
                 file.sync_all().map_err(|_| WalletError::Io)?;
-                File::open(destination())
+                File::open(destination)
                     .and_then(|f| f.sync_all())
                     .map_err(|_| WalletError::Io)?;
                 file
@@ -172,7 +220,7 @@ impl SelectedOwner {
             .map_err(|_| WalletError::Artifact)?;
         retain_record(
             &destination_records,
-            &destination().join(LOCK_RECORD),
+            &destination.join(LOCK_RECORD),
             &lock,
             LOCK_MAX,
         )?;
@@ -189,17 +237,17 @@ impl SelectedOwner {
         };
         retain_record(
             &destination_records,
-            &destination().join("setup-secrets"),
+            &destination.join("setup-secrets"),
             &self.secrets,
             224,
         )?;
         retain_record(
             &destination_records,
-            &destination().join(SELECTION),
+            &destination.join(SELECTION),
             &serde_json::to_vec(&selection).map_err(|_| WalletError::Artifact)?,
             SELECTION_MAX,
         )?;
-        self.directory = destination().into();
+        self.directory = destination.into();
         self.records = destination_records;
         self.restored = Some(report);
         self.restored_check_ready()?;
@@ -215,8 +263,9 @@ impl SelectedOwner {
         dest: &Path,
         records: SelectedRecordKey,
     ) -> Result<Self> {
+        let (_, destination) = selected_restore_paths(&self.directory)?;
         if self.restored.is_some()
-            || dest != destination()
+            || dest != destination
             || !self.enrolled
             || !self.records.same_account_scope(&records)
             || records.vault_id() != self.vault_id
@@ -252,7 +301,7 @@ impl SelectedOwner {
             disk_reopened: true,
             history_policy: "STRICT_EXACT_RETAINED_TRANSCRIPTS",
         };
-        report_layout(&report)?;
+        report_layout(&report, destination)?;
         self.directory = dest.into();
         self.records = records;
         self.restored = Some(report);
@@ -263,8 +312,9 @@ impl SelectedOwner {
     }
 
     pub(crate) fn restored_check_ready(&self) -> Result<()> {
+        let (_, destination) = selected_restore_paths(&self.directory)?;
         let report = self.restored.as_ref().ok_or(WalletError::RecoveryGuarded)?;
-        report_layout(report)?;
+        report_layout(report, destination)?;
         if self.directory != report.destination || !self.enrolled {
             return Err(WalletError::RecoveryGuarded);
         }
@@ -326,7 +376,8 @@ impl SelectedOwner {
 
     pub(crate) fn restored_setup_lease(&self) -> Result<File> {
         self.restored_check_ready()?;
-        let lease = lock_file(false)?;
+        let (_, destination) = selected_restore_paths(&self.directory)?;
+        let lease = lock_file(false, destination)?;
         let retained: RuntimeLock =
             serde_json::from_slice(&self.read(&self.directory.join(LOCK_RECORD), LOCK_MAX)?)
                 .map_err(|_| WalletError::Artifact)?;
@@ -371,7 +422,7 @@ impl SelectedOwner {
 
     fn check_restored_services(&self, s: &ServiceSettings) -> Result<()> {
         let r = self.restored.as_ref().ok_or(WalletError::RecoveryGuarded)?;
-        if s.endpoint_root != Path::new(cec_core::pndr_wallet_s01b_binding::RUN_ROOT).join("p")
+        if s.endpoint_root != selected_restore_paths(&self.directory)?.0.join("p")
             || s.original.path != r.original_inputs.join("original")
             || s.receive_enrollment.path != r.original_inputs.join("enrollment")
             || s.recovery_backend.path != r.original_inputs.join("software-backend")
@@ -408,7 +459,7 @@ impl SelectedOwner {
             return Err(WalletError::RecoveryGuarded);
         }
         self.check_restored_services(&c.services)?;
-        if c.socket != Path::new(cec_core::pndr_wallet_s01b_binding::RUN_ROOT).join("r") {
+        if c.socket != selected_restore_paths(&self.directory)?.0.join("r") {
             return Err(WalletError::RecoveryGuarded);
         }
         crate::protected_worker::require_tmpfs(c.socket.parent().ok_or(WalletError::Permissions)?)?;
@@ -422,6 +473,37 @@ impl SelectedOwner {
         settings: &ServiceSettings,
         deadline: Instant,
     ) -> Result<crate::CurrentWallet> {
+        self.restored_open_current_inner(request, env, settings, deadline, None)
+            .map(|(current, _)| current)
+    }
+
+    /// The selected SavedKit route opens DATA under a native ReadOnlyOpen
+    /// restriction. Its Start caller retains this token through policy checks;
+    /// only the normal runtime later performs the exact sealed-F history join.
+    pub(crate) fn restored_open_current_guarded(
+        &self,
+        request: &setup::CreateWallet,
+        env: &setup::SetupEnvironment<'_>,
+        settings: &ServiceSettings,
+        deadline: Instant,
+        authority: std::sync::Arc<crate::interactive_authority::InteractiveAuthority>,
+    ) -> Result<(crate::CurrentWallet, Option<RestoredStartScope>)> {
+        if !env.genesis.ledger().descriptor().dpos_b06_local() {
+            return self
+                .restored_open_current(request, env, settings, deadline)
+                .map(|current| (current, None));
+        }
+        self.restored_open_current_inner(request, env, settings, deadline, Some(authority))
+    }
+
+    fn restored_open_current_inner(
+        &self,
+        request: &setup::CreateWallet,
+        env: &setup::SetupEnvironment<'_>,
+        settings: &ServiceSettings,
+        deadline: Instant,
+        authority: Option<std::sync::Arc<crate::interactive_authority::InteractiveAuthority>>,
+    ) -> Result<(crate::CurrentWallet, Option<RestoredStartScope>)> {
         // The original exact setup request still binds the selected leaf and
         // public helper/genesis pins. Restoring creates no new setup intent.
         if <Id>::from(Sha256::digest(setup::protected_request_bytes(
@@ -507,34 +589,87 @@ impl SelectedOwner {
             env.genesis.clone(),
             self.restored_service_custody(settings)?,
         )?;
-        let (mut wallet, view) = services.reopen_published(
+        let services = if env.genesis.ledger().descriptor().dpos_b06_local() {
+            // restored_check_ready authenticated these exact bytes against the
+            // retained original FENCE, not a caller-selected epoch.
+            let epoch: [u8; 40] = self
+                .read(&report.writer_context, 40)?
+                .as_slice()
+                .try_into()
+                .map_err(|_| WalletError::Artifact)?;
+            services.with_pinned_writer(epoch)?
+        } else {
+            services
+        };
+        let services = std::sync::Arc::new(services);
+        let wallet_id = self.original.0[128..]
+            .try_into()
+            .map_err(|_| WalletError::Artifact)?;
+        #[allow(unused_mut)]
+        let mut native_use: Option<RestoredStartScope> = None;
+        #[cfg(feature = "pndr-local-network-candidate")]
+        let opened = if let Some(authority) = authority {
+            let chain = crate::pndr_owner_backend::ChainDispatch::capture_startup(
+                authority,
+                env.genesis.clone(),
+            )?;
+            let (opened, guard) = services.reopen_b06_for_start(
+                &report.indexed_wallet,
+                &report.keyring,
+                wallet_id,
+                deadline,
+                chain.clone(),
+            )?;
+            native_use = Some(RestoredStartScope {
+                guard,
+                services: services.clone(),
+                chain,
+                deadline,
+            });
+            Ok(opened)
+        } else {
+            services.reopen_published(
+                &report.indexed_wallet,
+                &report.keyring,
+                wallet_id,
+                Some(deadline),
+            )
+        };
+        #[cfg(not(feature = "pndr-local-network-candidate"))]
+        if authority.is_some() {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        #[cfg(not(feature = "pndr-local-network-candidate"))]
+        let opened = services.reopen_published(
             &report.indexed_wallet,
             &report.keyring,
-            self.original.0[128..]
-                .try_into()
-                .map_err(|_| WalletError::Artifact)?,
+            wallet_id,
             Some(deadline),
-        )?;
+        );
+        let (mut wallet, view) = opened?;
         self.restored_check_ready()?;
         self.check_store(&mut wallet.store)?;
         drop(lease);
-        Ok(crate::CurrentWallet {
-            wallet,
-            view,
-            genesis: env.genesis.clone(),
-            config: crate::cli::Config {
-                wallet_dir: report
-                    .indexed_wallet
-                    .parent()
-                    .ok_or(WalletError::Artifact)?
-                    .into(),
-                api_address: "127.0.0.1:1".parse().map_err(|_| WalletError::Artifact)?,
-                native_observer: env.history_helper.into(),
-                engine_genesis_file: env.engine_genesis.into(),
-                history_cache: report.history_cache.clone(),
-                public_pages_v2: Some(report.public_pages.clone()),
+        Ok((
+            crate::CurrentWallet {
+                wallet,
+                view,
+                genesis: env.genesis.clone(),
+                config: crate::cli::Config {
+                    wallet_dir: report
+                        .indexed_wallet
+                        .parent()
+                        .ok_or(WalletError::Artifact)?
+                        .into(),
+                    api_address: "127.0.0.1:1".parse().map_err(|_| WalletError::Artifact)?,
+                    native_observer: env.history_helper.into(),
+                    engine_genesis_file: env.engine_genesis.into(),
+                    history_cache: report.history_cache.clone(),
+                    public_pages_v2: Some(report.public_pages.clone()),
+                },
             },
-        })
+            native_use,
+        ))
     }
 
     /// Adapt an existing pinned launch configuration to the actual restored
@@ -558,7 +693,7 @@ impl SelectedOwner {
         c.keyring_directory = r.keyring.clone();
         c.public_pages = r.public_pages.clone();
         c.history_blocks = r.history_cache.clone();
-        c.socket = Path::new(cec_core::pndr_wallet_s01b_binding::RUN_ROOT).join("r");
+        c.socket = selected_restore_paths(&self.directory)?.0.join("r");
         c.open_mode = crate::pndr_owner_runtime::OpenMode::Published;
         c.services.original = pin(r.original_inputs.join("original"), 160)?;
         c.services.receive_enrollment = pin(r.original_inputs.join("enrollment"), 16384)?;

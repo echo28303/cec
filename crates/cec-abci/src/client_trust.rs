@@ -15,13 +15,15 @@ use std::{
 
 pub const TRUST_SECONDS: i64 = 432_000;
 
-/// Consumer dispatch is explicit. S07 keeps its historical component binding;
-/// CurrentDpos selects only the current authority-continuity profile. Neither
-/// permits public network admission or another staking/financial profile.
+/// Consumer dispatch is explicit. S07 and CurrentDpos keep their unadmitted
+/// component bindings. B06Local additionally requires its exact fresh descriptor
+/// and checked local runtime permit; freshness never creates that permit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ClientTrustProfile {
     S07,
     CurrentDpos,
+    /// Exact new local descriptor plus its independently checked runtime permit.
+    B06Local,
 }
 impl ClientTrustProfile {
     fn check(self, ledger: &cec_ledger::Ledger) -> Result<()> {
@@ -36,13 +38,20 @@ impl ClientTrustProfile {
             // Genesis/native replay independently authenticate that identity
             // and cadence; this does not override their admission checks.
             Self::CurrentDpos => {
-                ledger.descriptor().dpos_authority_continuity()
+                !ledger.descriptor().dpos_b06_local()
+                    && ledger.descriptor().dpos_authority_continuity()
+                    && config.local_profile == cec_ledger::staking::authority_continuity_profile()
+                    && config.epoch_blocks() == 5
+            }
+            Self::B06Local => {
+                ledger.descriptor().dpos_b06_local()
+                    && ledger.descriptor().dpos_authority_continuity()
                     && config.local_profile == cec_ledger::staking::authority_continuity_profile()
                     && config.epoch_blocks() == 5
             }
         };
         if !selected
-            || ledger.descriptor().network_admission_allowed()
+            || ledger.descriptor().network_admission_allowed() != matches!(self, Self::B06Local)
             || config.trust_seconds != TRUST_SECONDS as u64
         {
             return Err(ClientTrustError::Context);
@@ -312,6 +321,40 @@ impl ClientTrust {
             deadline,
         )
     }
+    /// Process-local B06 service observation. Runtime admission and the caller's
+    /// independent pin remain mandatory; this creates no durable continuity owner.
+    pub fn bootstrap_b06_local(
+        genesis: &ApplicationGenesis,
+        helper: &Path,
+        engine: &Path,
+        blocks: &Path,
+        pin: IndependentHeaderPin,
+        clock: &mut impl ClientClock,
+        deadline: Instant,
+    ) -> Result<Self> {
+        Self::bootstrap_profile(
+            ClientTrustProfile::B06Local,
+            genesis,
+            helper,
+            engine,
+            blocks,
+            pin,
+            clock,
+            deadline,
+        )
+    }
+    /// Inspect freshly verified state with live clock checks on both sides.
+    /// The returned DATA cannot authorize a later asynchronous operation.
+    pub fn with_current<T>(
+        &mut self,
+        clock: &mut impl ClientClock,
+        read: impl FnOnce(&cec_ledger::Ledger) -> T,
+    ) -> Result<T> {
+        self.observe(clock)?;
+        let data = read(self.replay.ledger());
+        self.observe(clock)?;
+        Ok(data)
+    }
     fn bootstrap_profile(
         profile: ClientTrustProfile,
         genesis: &ApplicationGenesis,
@@ -401,11 +444,15 @@ impl ClientTrust {
         Ok(CurrentObservation {
             schema: match self.profile {
                 ClientTrustProfile::S07 => "cec-s07-current-client-observation-v2",
-                ClientTrustProfile::CurrentDpos => "cec-b06-current-client-observation-v1",
+                ClientTrustProfile::CurrentDpos | ClientTrustProfile::B06Local => {
+                    "cec-b06-current-client-observation-v1"
+                }
             },
             status: match self.profile {
                 ClientTrustProfile::S07 => "S07_CLIENT_TRUST_VALID_AT_CHECKED_TIME",
-                ClientTrustProfile::CurrentDpos => "B06_CLIENT_TRUST_VALID_AT_CHECKED_TIME",
+                ClientTrustProfile::CurrentDpos | ClientTrustProfile::B06Local => {
+                    "B06_CLIENT_TRUST_VALID_AT_CHECKED_TIME"
+                }
             },
             chain_id: self.identity.chain_id.clone(),
             engine_genesis_sha256: hex::encode(self.identity.engine_genesis_sha256),

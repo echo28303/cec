@@ -99,6 +99,7 @@ enum ObserverProfile {
     S08OperationalEntry,
     B01NativeLifecycle,
     B03AuthorityContinuity,
+    B06Local,
     SwapsS04,
     SwapsS08,
     SwapsS07,
@@ -584,6 +585,75 @@ impl ApplicationGenesis {
             15,
         )
     }
+    /// Exact fresh B06 permit over the current authority-continuity profile.
+    /// Neither current history nor a historical local permit grants this selection.
+    #[cfg(feature = "pndr-local-network-candidate")]
+    pub fn load_dpos_b06_local(
+        helper: &Path,
+        engine_genesis: &Path,
+        expected_engine_sha256: Id,
+        expected_config_hash: Id,
+        artifacts: Arc<Artifacts>,
+        trusted: &InitializationTrust,
+        authorization: &[u8],
+    ) -> Result<Self, BootstrapError> {
+        Self::load_dpos_b06_local_with_cancel(
+            helper,
+            engine_genesis,
+            expected_engine_sha256,
+            expected_config_hash,
+            artifacts,
+            trusted,
+            authorization,
+            Arc::new(AtomicBool::new(false)),
+            Instant::now() + crate::native::DEFAULT_NATIVE_WAIT,
+        )
+    }
+    #[cfg(feature = "pndr-local-network-candidate")]
+    pub fn load_dpos_b06_local_with_cancel(
+        helper: &Path,
+        engine_genesis: &Path,
+        expected_engine_sha256: Id,
+        expected_config_hash: Id,
+        artifacts: Arc<Artifacts>,
+        trusted: &InitializationTrust,
+        authorization: &[u8],
+        cancel: Arc<AtomicBool>,
+        deadline: Instant,
+    ) -> Result<Self, BootstrapError> {
+        let mut genesis = Self::load_nam_with_observer(
+            helper,
+            engine_genesis,
+            expected_engine_sha256,
+            expected_config_hash,
+            artifacts,
+            trusted,
+            cancel.clone(),
+            deadline,
+            ObserverProfile::B06Local,
+        )?;
+        check_control(&cancel, deadline)?;
+        genesis
+            .ledger
+            .authorize_dpos_b06_local(authorization, expected_engine_sha256)?;
+        // Every B06 observer/fixture begins with the exact retained signed
+        // history source. This authenticates each native input; it supplies no
+        // current-time or financial signing authority.
+        let history =
+            Path::new(cec_core::pndr_dpos_b06_binding::RUN_ROOT).join("native/public/blocks");
+        let verifier = cec_ledger::evidence_verifier::EvidenceVerifier::from_pinned(
+            genesis
+                .native_executable()
+                .ok_or(BootstrapError::Contract)?,
+            engine_genesis,
+            &history,
+            expected_engine_sha256,
+        )?;
+        genesis.ledger.bind_evidence_verifier(Arc::new(verifier))?;
+        check_control(&cancel, deadline)?;
+        Ok(genesis)
+    }
+
     /// A separate, descriptor-bound local permit selects S06 native financial admission. An
     /// ordinary NAM authorization can never open this unfinished public profile.
     #[cfg(feature = "pndr-local-network-candidate")]
@@ -1466,8 +1536,11 @@ impl ApplicationGenesis {
         engine_genesis: &Path,
         blocks: &Path,
     ) -> Result<(Self, Arc<cec_ledger::evidence_verifier::EvidenceVerifier>), BootstrapError> {
-        if !self.ledger.descriptor().dpos_s07_core()
-            || self.ledger.descriptor().network_admission_allowed()
+        let descriptor = self.ledger.descriptor();
+        let admitted_b06 = descriptor.dpos_b06_local() && descriptor.network_admission_allowed();
+        if !descriptor.dpos_s07_core()
+            || descriptor.dpos_b06_local() && !admitted_b06
+            || descriptor.network_admission_allowed() && !admitted_b06
         {
             return Err(BootstrapError::Contract);
         }
@@ -1674,6 +1747,9 @@ impl ApplicationGenesis {
             ObserverProfile::B01NativeLifecycle => {
                 NativeExecutable::pin_native_lifecycle_controlled(helper, cancel.clone(), deadline)?
             }
+            ObserverProfile::B06Local => {
+                NativeExecutable::pin_b06_local_controlled(helper, cancel.clone(), deadline)?
+            }
             ObserverProfile::B03AuthorityContinuity => {
                 NativeExecutable::pin_authority_continuity_controlled(
                     helper,
@@ -1743,6 +1819,7 @@ impl ApplicationGenesis {
                     | ObserverProfile::S08OperationalEntry
                     | ObserverProfile::B01NativeLifecycle
                     | ObserverProfile::B03AuthorityContinuity
+                    | ObserverProfile::B06Local
             ) != ledger.descriptor().dpos_s07_core()
             || matches!(observer, ObserverProfile::S08)
                 != ledger
@@ -1786,8 +1863,11 @@ impl ApplicationGenesis {
         {
             return Err(BootstrapError::Contract);
         }
-        if matches!(observer, ObserverProfile::B03AuthorityContinuity)
-            != ledger.descriptor().dpos_authority_continuity()
+        if matches!(
+            observer,
+            ObserverProfile::B03AuthorityContinuity | ObserverProfile::B06Local
+        ) != ledger.descriptor().dpos_authority_continuity()
+            || matches!(observer, ObserverProfile::B06Local) != ledger.descriptor().dpos_b06_local()
         {
             return Err(BootstrapError::Contract);
         }

@@ -99,21 +99,53 @@ impl NativeTrustInput {
 
 /// Wall time owns freshness. Monotonic elapsed time prevents a held/slow wall
 /// clock from laundering expiry within this session; no OS time is changed.
+#[cfg(test)]
+thread_local! {
+    static BOOTSTRAP_TIME: std::cell::Cell<Option<ConsensusTime>> = const { std::cell::Cell::new(None) };
+}
+/// Deterministic COMPONENT seam at the existing native clock boundary. Scoped
+/// to the invoking test thread; a normal linked caller cannot select this input.
+#[cfg(test)]
+pub(crate) fn test_bootstrap_clock<T>(time: ConsensusTime, work: impl FnOnce() -> T) -> T {
+    time.validate().expect("valid test native time");
+    struct Reset(Option<ConsensusTime>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            BOOTSTRAP_TIME.with(|t| t.set(self.0));
+        }
+    }
+    let old = BOOTSTRAP_TIME.with(|t| t.replace(Some(time)));
+    let _reset = Reset(old);
+    work()
+}
 struct NativeClock {
     origin: Option<(ConsensusTime, Instant)>,
     last_wall: Option<ConsensusTime>,
+    #[cfg(test)]
+    test_time: Option<ConsensusTime>,
 }
 impl NativeClock {
     fn new() -> Self {
         Self {
             origin: None,
             last_wall: None,
+            #[cfg(test)]
+            test_time: BOOTSTRAP_TIME.with(|t| t.get()),
         }
     }
 }
 impl ClientClock for NativeClock {
     fn now(&mut self) -> std::result::Result<ConsensusTime, ClientTrustError> {
+        #[cfg(not(test))]
         let wall = SystemClock.now()?;
+        #[cfg(test)]
+        let wall = match self.test_time {
+            Some(time) => {
+                time.validate().map_err(|_| ClientTrustError::Clock)?;
+                time
+            }
+            None => SystemClock.now()?,
+        };
         if self.last_wall.is_some_and(|old| wall < old) {
             return Err(ClientTrustError::ClockRollback);
         }
@@ -145,6 +177,23 @@ pub(crate) struct NativeChainTrust {
     live: Mutex<Live>,
 }
 impl NativeChainTrust {
+    /// Private actor/component seam only. Production has no caller-supplied time.
+    /// Removing an override never resets last_wall or a durable guard floor: the
+    /// ordinary clock must have caught up or its next use refuses rollback.
+    #[cfg(test)]
+    pub(crate) fn set_test_time(&self, time: Option<ConsensusTime>) -> Result<()> {
+        if let Some(time) = time {
+            time.validate().map_err(|_| ClientTrustError::Clock)?;
+        }
+        let mut live = self.live.lock().map_err(|_| NativeTrustError::Required)?;
+        if let (Some(time), Some(last)) = (time, live.clock.last_wall) {
+            if time < last {
+                return Err(ClientTrustError::ClockRollback.into());
+            }
+        }
+        live.clock.test_time = time;
+        Ok(())
+    }
     pub(crate) fn bootstrap(
         genesis: Arc<ApplicationGenesis>,
         input: &NativeTrustInput,
@@ -152,8 +201,13 @@ impl NativeChainTrust {
     ) -> Result<Arc<Self>> {
         let pin = input.pin()?; // independent digest comparison precedes history access
         let mut clock = NativeClock::new();
+        let profile = if genesis.ledger().descriptor().dpos_b06_local() {
+            ClientTrustProfile::B06Local
+        } else {
+            ClientTrustProfile::CurrentDpos
+        };
         let trust = GuardedClientTrust::bootstrap(
-            ClientTrustProfile::CurrentDpos,
+            profile,
             &genesis,
             &input.helper,
             &input.engine,
@@ -175,6 +229,16 @@ impl NativeChainTrust {
         let mut live = self.live.lock().map_err(|_| NativeTrustError::Required)?;
         let Live { trust, clock } = &mut *live;
         Ok(trust.observe(clock)?)
+    }
+    /// Read the exact live native target inside the sealed trust boundary.
+    /// This private tuple never comes from a serialized observation or an RPC.
+    pub(crate) fn startup_snapshot(&self, genesis: &ApplicationGenesis) -> Result<(u64, Id, Id)> {
+        let mut live = self.live.lock().map_err(|_| NativeTrustError::Required)?;
+        let Live { trust, clock } = &mut *live;
+        trust.matches_genesis(genesis)?;
+        Ok(trust.with_current(clock, |ledger| {
+            (ledger.height(), ledger.state_hash(), ledger.root())
+        })?)
     }
     pub(crate) fn check_snapshot(
         &self,
@@ -253,7 +317,8 @@ pub(crate) fn requires_current(command: &crate::runtime_ipc::TypedRuntimeCommand
                 crate::dpos_owner::Command::LookupDeposit { .. }
                 | crate::dpos_owner::Command::LookupAdopt { .. }
                 | crate::dpos_owner::Command::LookupPreparation { .. }
-                | crate::dpos_owner::Command::LookupConfirmation { .. },
+                | crate::dpos_owner::Command::LookupConfirmation { .. }
+                | crate::dpos_owner::Command::LookupPlan { .. },
         } => false,
         _ => true,
     }

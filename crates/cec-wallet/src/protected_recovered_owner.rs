@@ -74,7 +74,8 @@ fn recovery_profile(directory: &Path) -> Result<crate::pndr_owner_restore::Recov
     let profile = RecoveryProfile::from_destination(directory)?;
     if matches!(
         profile,
-        RecoveryProfile::WalletW04W05S09
+        RecoveryProfile::DposB06
+            | RecoveryProfile::WalletW04W05S09
             | RecoveryProfile::WalletW04W05S10
             | RecoveryProfile::WalletW06W10S05b
             | RecoveryProfile::WalletW06W10S06R2Primary
@@ -727,6 +728,11 @@ impl RecoveredOwner {
         genesis: std::sync::Arc<cec_abci::genesis::ApplicationGenesis>,
         deadline: Instant,
     ) -> Result<crate::CurrentWallet> {
+        // The checked B06 route is the selected original SavedKit owner. This
+        // independent master-catalog opener has no B06 native startup scope.
+        if genesis.ledger().descriptor().dpos_b06_local() {
+            return Err(WalletError::RecoveryGuarded);
+        }
         let (services, lease) = self.current_services(config, genesis.clone())?;
         let report = &self.report;
         let (mut wallet, view) = services.reopen_published(

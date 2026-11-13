@@ -92,13 +92,16 @@ const ROOTS: [&str; 36] = [
 // The new route family is shared with native routing; every worker boundary
 // still validates its own path scope, isolation and authenticated capacity.
 fn local_roots() -> impl Iterator<Item = &'static str> {
-    ROOTS.into_iter().chain(
+    ROOTS.into_iter()
+        .chain([pndr_private::s28_grant::DPOS_B06_PROTECTED_WORKER_ROOT])
+        .chain(
         pndr_private::s28_grant::WALLET_W06_W10_S06_R4_ROUTES.map(|r| r.protected_root),
     ).chain(pndr_private::s28_grant::WALLET_W06_W10_S06_R5_ROUTES.map(|r| r.protected_root))
 }
 fn protected_roots() -> impl Iterator<Item = &'static str> {
     [
         PROTECTED_ROOT, S09_PROTECTED_ROOT, S10_PROTECTED_ROOT,
+        pndr_private::s28_grant::DPOS_B06_PROTECTED_WORKER_ROOT,
         S05B_PROTECTED_ROOT, W06_S06_PROTECTED_ROOT,
         W06_S06_R2_PRIMARY_PROTECTED_ROOT, W06_S06_R2_REPLACEMENT_PROTECTED_ROOT,
         W06_S06_R3_PROTECTED_ROOT,
@@ -744,6 +747,24 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn b06_archive_scope_is_only_its_isolated_worker_directory() {
+        let root = Path::new(pndr_private::s28_grant::DPOS_B06_PROTECTED_WORKER_ROOT);
+        let original = root.join("input-0");
+        let backend = root.join("input-1");
+        assert!(inside(&original).is_ok());
+        assert!(s28_scope(&[&original, &backend]).is_ok());
+        assert!(protected_roots().any(|selected| Path::new(selected) == root));
+        for foreign in [
+            Path::new(pndr_private::s28_grant::DPOS_B06_ROOT).join("vault/account/original"),
+            PathBuf::from(format!("{}-other/input-0", root.display())),
+            root.parent().unwrap().parent().unwrap().join("financial-02/protected-worker/input-0"),
+        ] {
+            assert!(inside(&foreign).is_err());
+            assert!(s28_scope(&[&original, &foreign]).is_err());
+        }
+    }
+
     #[test]
     fn w03_s06_offline_route_only_opens_original_factors_within_one_root() {
         let root = Path::new(WALLET_W03_S06_ROOT);
