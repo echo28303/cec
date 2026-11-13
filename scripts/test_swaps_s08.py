@@ -18,6 +18,56 @@ spec.loader.exec_module(journey)
 
 class S08ControllerTests(unittest.TestCase):
 
+    def test_historical_subprocess_absence_distinguishes_leaders_from_reused_tids(self):
+        with mock.patch.object(journey.Path,'read_text',side_effect=FileNotFoundError):
+            self.assertTrue(journey.historical_owned_process_absent(661218))
+        for status,absent in [
+            ('Name:\tThreadPoolForeg\nTgid:\t661180\nPid:\t661218\n',True),
+            ('Name:\tcurrent-process\nTgid:\t661218\nPid:\t661218\n',False),
+        ]:
+            with self.subTest(status=status),mock.patch.object(journey.Path,'read_text',return_value=status):
+                self.assertEqual(journey.historical_owned_process_absent(661218),absent)
+        self.assertFalse(journey.historical_owned_process_absent(os.getpid()))
+
+    def test_historical_subprocess_identity_and_read_errors_fail_closed(self):
+        for status in ['','Pid: 661218\n','Tgid: 661180\n','Pid: wrong\nTgid: 661180\n',
+                       'Pid: 661219\nTgid: 661180\n','Pid: 661218\nTgid: 1\n',
+                       'Pid: 661218\nTgid: -3\n','Pid: 661218\nTgid: 999999999999\n',
+                       'Pid: 0661218\nTgid: 661180\n','Pid: 661218\nTgid: 661180\nPid: 661218\n']:
+            with self.subTest(status=status),mock.patch.object(journey.Path,'read_text',return_value=status):
+                self.assertFalse(journey.historical_owned_process_absent(661218))
+        for error in [PermissionError('private proc'),OSError('failed read'),UnicodeError('invalid proc bytes')]:
+            with self.subTest(error=type(error).__name__),mock.patch.object(journey.Path,'read_text',side_effect=error):
+                self.assertFalse(journey.historical_owned_process_absent(661218))
+        for pid in (True,False,1,0,-1,'661218',2**31):
+            with self.subTest(pid=pid),mock.patch.object(journey.Path,'read_text',side_effect=AssertionError('invalid PID read')):
+                self.assertFalse(journey.historical_owned_process_absent(pid))
+
+    def test_c2r_stopped_inventory_accepts_only_reused_nonleader_and_keeps_socket_guard(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory)
+            def put(name,value):
+                path=root/name;path.parent.mkdir(parents=True,exist_ok=True);path.write_bytes(journey.base.encoded(value))
+            put('native/processes.json',dict(processes=[dict(pid=8000000+n,terminal='STOPPED_PIDFD_EXIT_OBSERVED') for n in range(152)]))
+            put('historical-cleanup.json',dict(scope='S08-C1',success=False,native_stop_complete=True,cleanup_overrun_seconds=0,
+                owned_children=[dict(pid=661218,actual_exit=0)]))
+            put(journey.C2R_FINAL_STATE,dict(stopped=dict(cleanup_file='historical-cleanup.json',
+                cleanup_sha256=journey.sha(root/'historical-cleanup.json'),native_records=152,closed_ports=[]),all_recorded_owned_pids_absent=[661218]))
+            original_read=Path.read_text
+            for tgid in (661180,661218):
+                def proc_status(path,*args,**options):
+                    if path==Path('/proc/661218/status'):return f'Name:\tThreadPoolForeg\nTgid:\t{tgid}\nPid:\t661218\n'
+                    if str(path).startswith('/proc/'):raise FileNotFoundError(str(path))
+                    return original_read(path,*args,**options)
+                with mock.patch.object(journey.Path,'read_text',autospec=True,side_effect=proc_status):
+                    if tgid==661180:self.assertIn(661218,journey.c2r_stopped(root)['absent_pids'])
+                    else:
+                        with self.assertRaisesRegex(RuntimeError,'CURRENT_PROCESS_SOCKET_OWNERSHIP'):journey.c2r_stopped(root)
+            socket_path=root/'core/service-view/root/owner-1.sock';socket_path.parent.mkdir(parents=True);socket_path.touch()
+            with mock.patch.object(journey,'historical_owned_process_absent',return_value=True):
+                with self.assertRaisesRegex(RuntimeError,'CURRENT_PROCESS_SOCKET_OWNERSHIP'):journey.c2r_stopped(root)
+
+
 
     def test_operational_executable_reuses_checked_image_and_rechecks_replacement(self):
         with tempfile.TemporaryDirectory() as directory, mock.patch.dict(journey._OPERATIONAL_EXECUTABLE_IMAGES, clear=True):

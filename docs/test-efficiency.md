@@ -1431,3 +1431,11 @@ is not a signed service-lifetime extension; all service/action limits remain.
 Candidate compilation and disposable immutable-input checks create no live clock
 or new financial permission. Reuse the same maintained
 verifier and accountant; preserve the successful r22 BEFORE/AFTER pair permanently.
+
+Stopped S08 subprocess inventories distinguish a historical process leader from
+an unrelated reused kernel thread ID: absence or an exact valid nonleader identity
+proves the old subprocess is gone. Current leaders, malformed identity and read
+errors still refuse; recorded exits, sockets and listeners remain checked. This
+replaces duplicate negative /proc existence predicates without touching live
+process identity, effect deadlines or termination. Native binaries are unchanged
+by this controller-only correction; keep their actual prior compilation origin.

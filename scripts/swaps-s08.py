@@ -959,7 +959,7 @@ def original_transfer_startup_correction(pin,require_unused=True):
          and len(cleanup['owned_children'])==1
          and cleanup['owned_children'][0]['label']=='s08-validate-profile'
          and cleanup['owned_children'][0]['actual_exit']==0 and cleanup['owned_children'][0]['actual_signal'] is None
-         and not Path('/proc',str(cleanup['owned_children'][0]['pid'])).exists()
+         and historical_owned_process_absent(cleanup['owned_children'][0]['pid'])
          and sha(ROOT/'native/processes.json')==stopped['process_records_sha256'],
          'S08_TRANSFER_STARTUP_STOPPED_BEFORE_NATIVE_AND_ACTOR')
     need(native_stop['operation']=='stop' and native_stop['success'] is True
@@ -1980,6 +1980,24 @@ def validate_operational_journal_images(receipt):
              and image==operational_journal_image(ROOT/name),'S08_OPERATIONAL_JOURNAL_FILE_IMAGE_CHANGED')
 
 
+def historical_owned_process_absent(pid):
+    """Stopped subprocess IDs name leaders, not subsequently reused task IDs."""
+    if type(pid) is not int or not 1<pid<=0x7fffffff:return False
+    try:status=Path('/proc',str(pid),'status').read_text()
+    except FileNotFoundError:return True
+    except (OSError,UnicodeError):return False
+    identity={}
+    for line in status.splitlines():
+        if not line.startswith(('Pid:','Tgid:')):continue
+        match=re.fullmatch(r'(Pid|Tgid):\s*([1-9][0-9]{0,9})\s*',line)
+        if match is None or match[1] in identity:return False
+        identity[match[1]]=int(match[2])
+    # A real/current leader is deliberately still refused, even if its start
+    # time differs. Only a valid nonleader proves it is not the old subprocess.
+    return (set(identity)=={'Pid','Tgid'} and identity['Pid']==pid
+            and 1<identity['Tgid']<=0x7fffffff and identity['Tgid']!=pid)
+
+
 def operational_stopped(receipt_name=None):
     if receipt_name is None:receipt_name=OPERATIONAL_STOPPED
     need(receipt_name in (OPERATIONAL_STOPPED,OPERATIONAL_PROBE_STOPPED)
@@ -1998,7 +2016,7 @@ def operational_stopped(receipt_name=None):
          and receipt['native_records'] == current['native_records']
          and receipt['process_records_sha256'] == sha(ROOT/'native/processes.json')
          and receipt['closed_ports'] == current['closed_ports']
-         and all(type(pid) is int and pid>1 and not Path('/proc',str(pid)).exists() for pid in pids)
+         and all(type(pid) is int and pid>1 and historical_owned_process_absent(pid) for pid in pids)
          and sha(ROOT/receipt['cleanup_file']) == receipt['cleanup_sha256']
          and cleanup['native_stop_complete'] is True and cleanup['cleanup_overrun_seconds'] == 0,
          'S08_OPERATIONAL_CURRENT_STOPPED_INVENTORY')
@@ -3463,7 +3481,7 @@ def preterms_failure_context(root,plan):
     need(len(processes) == 8 and all(row.get('terminal') == 'STOPPED_PIDFD_EXIT_OBSERVED' for row in processes),
          'S08_PRETERMS_ORIGINAL_EIGHT_SERVICES_STOPPED')
     pids={row['pid'] for row in processes}|{row['pid'] for row in cleanup['owned_children']}
-    need(all(not Path('/proc',str(pid)).exists() for pid in pids),'S08_PRETERMS_ORIGINAL_PROCESSES_ABSENT')
+    need(all(historical_owned_process_absent(pid) for pid in pids),'S08_PRETERMS_ORIGINAL_PROCESSES_ABSENT')
     # Bind the selected owner heads and retained native signing histories. No
     # source state is copied, reset, reprotected or silently reinitialized.
     files=['controller-parent.json','runtime.json','artifact-bindings.json','native/manifest.json',
@@ -3551,7 +3569,7 @@ def bob_route_failure_context(root,plan):
     processes=read(root/'native/processes.json')['processes']
     need(len(processes) == 16 and all(row.get('terminal') == 'STOPPED_PIDFD_EXIT_OBSERVED' for row in processes),
          'S08_BOB_ROUTE_ORIGINAL_AND_CONTINUED_SERVICES_STOPPED')
-    need(all(not Path('/proc',str(pid)).exists() for pid in
+    need(all(historical_owned_process_absent(pid) for pid in
          ({row['pid'] for row in processes}|{row['pid'] for row in cleanup['owned_children']})),
          'S08_BOB_ROUTE_OWNED_PROCESSES_ABSENT')
     files=list(first['context']['retained_files'])+[PRETERMS_CORRECTION,PRETERMS_CONSUMED,BOB_ROUTE_CLEANUP,
@@ -3639,7 +3657,7 @@ def core_launch_failure_context(root,plan):
          'S08_EXACT_CORE_NAMESPACE_START_FAILURE')
     processes=read(root/'native/processes.json')['processes']
     need(len(processes) == 24 and all(row.get('terminal') == 'STOPPED_PIDFD_EXIT_OBSERVED' for row in processes)
-         and all(not Path('/proc',str(pid)).exists() for pid in
+         and all(historical_owned_process_absent(pid) for pid in
              ({row['pid'] for row in processes}|{row['pid'] for row in cleanup['owned_children']})),
          'S08_CORE_LAUNCH_ALL_ORIGINAL_SERVICES_STOPPED')
     files=list(preceding['context']['retained_files'])+[BOB_ROUTE_CORRECTION,BOB_ROUTE_CONSUMED,CORE_LAUNCH_CLEANUP,
@@ -3662,7 +3680,7 @@ def core_launch_failure_context(root,plan):
     need(check['status'] == check_cleanup['status'] == 'PASS' and check['relative_socket_actual_startup'] is True
          and check['original_datadir_and_descriptor'] is True and check['no_native_services_or_financial_commands'] is True
          and check['unchanged_genesis'] == read(root/'core/setup.json')['genesis']
-         and check_cleanup['overrun_seconds'] == 0 and all(row['actual_exit'] == 0 and not Path('/proc',str(row['pid'])).exists()
+         and check_cleanup['overrun_seconds'] == 0 and all(row['actual_exit'] == 0 and historical_owned_process_absent(row['pid'])
              for row in check_cleanup['owned_children']),'S08_CORE_LAUNCH_ACTUAL_ISOLATED_CHECK_REQUIRED')
     return dict(schema='cec-swaps-s08-prefund-core-socket-context-v1',root=str(root),original_parent=parent,
         retained_files=retained,retained_baseline_height=21,original_approvals_reused=True,original_signed_clocks_reused=True,
@@ -3729,7 +3747,7 @@ def core_executor_failure_context(root,plan):
     need(cleanup['native_stop_complete'] is True and cleanup['success'] is False and cleanup['cleanup_overrun_seconds'] == 0
          and cleanup['original_parent_deadline_ns'] == parent['deadline_monotonic_ns'] and len(processes) == 32
          and all(row.get('terminal') == 'STOPPED_PIDFD_EXIT_OBSERVED' for row in processes)
-         and all(not Path('/proc',str(pid)).exists() for pid in
+         and all(historical_owned_process_absent(pid) for pid in
              ({row['pid'] for row in processes}|{row['pid'] for row in cleanup['owned_children']})),
          'S08_CORE_EXECUTOR_ORIGINAL_SERVICES_STOPPED')
     files=list(preceding['context']['retained_files'])+[CORE_LAUNCH_CORRECTION,CORE_LAUNCH_CONSUMED,CORE_EXECUTOR_CLEANUP,
@@ -3747,7 +3765,7 @@ def core_executor_failure_context(root,plan):
     need(check['status'] == 'PASS' and check['real_core_process_and_configuration_verified'] is True
          and check['original_bob_and_carol_private_sources_denied'] is True and check['process_root_aliases_denied'] is True
          and stopped_check['status'] == 'PASS' and stopped_check['overrun_seconds'] == 0
-         and all(row['actual_exit'] == 0 and not Path('/proc',str(row['pid'])).exists() for row in stopped_check['owned_children']),
+         and all(row['actual_exit'] == 0 and historical_owned_process_absent(row['pid']) for row in stopped_check['owned_children']),
          'S08_CORE_EXECUTOR_ACTUAL_PRODUCTION_PREFLIGHT_REQUIRED')
     return dict(schema='cec-swaps-s08-prefund-core-executor-context-v1',root=str(root),original_parent=parent,retained_files=retained,
         isolated_production_preflight={str(checked):sha(checked),str(stopped):sha(stopped)},original_approvals_and_signed_clocks_reused=True,native_fund_request_created=False)
@@ -3851,7 +3869,7 @@ def funded_monitor_failure_context(root,plan):
     need(cleanup['native_stop_complete'] is True and cleanup['success'] is False and cleanup['cleanup_overrun_seconds'] == 0
          and cleanup['original_parent_deadline_ns'] == parent['deadline_monotonic_ns'] and len(processes) == 40
          and all(row.get('terminal') == 'STOPPED_PIDFD_EXIT_OBSERVED' for row in processes)
-         and all(not Path('/proc',str(pid)).exists() for pid in
+         and all(historical_owned_process_absent(pid) for pid in
              ({row['pid'] for row in processes}|{row['pid'] for row in cleanup['owned_children']})),
          'S08_FUNDED_ALL_ORIGINAL_SERVICES_STOPPED')
     files=list(preceding['context']['retained_files'])+[CORE_EXECUTOR_CORRECTION,CORE_EXECUTOR_CONSUMED,FUNDED_MONITOR_CLEANUP,
@@ -4027,7 +4045,7 @@ def post_import_failure_context(root,plan):
     need(cleanup['native_stop_complete'] is True and cleanup['success'] is False and cleanup['cleanup_overrun_seconds'] == 0
          and cleanup['original_parent_deadline_ns'] == parent['deadline_monotonic_ns'] and len(processes) == 48
          and all(row.get('terminal') == 'STOPPED_PIDFD_EXIT_OBSERVED' for row in processes)
-         and all(not Path('/proc',str(pid)).exists() for pid in
+         and all(historical_owned_process_absent(pid) for pid in
              ({row['pid'] for row in processes}|{row['pid'] for row in cleanup['owned_children']})),
          'S08_POSTIMPORT_ORIGINAL_SERVICES_STOPPED')
     # Do not consult the vanished original Bob/Carol sources or secret-bearing
@@ -4140,7 +4158,7 @@ def post_activation_failure_context(root,plan,startup=False):
     need(cleanup['native_stop_complete'] is True and cleanup['success'] is False and cleanup['cleanup_overrun_seconds']==0
          and cleanup['original_parent_deadline_ns']==parent['deadline_monotonic_ns'] and len(processes)==(64 if startup else 56)
          and all(row.get('terminal')=='STOPPED_PIDFD_EXIT_OBSERVED' for row in processes)
-         and all(not Path('/proc',str(pid)).exists() for pid in ({r['pid'] for r in processes}|{r['pid'] for r in cleanup['owned_children']})),
+         and all(historical_owned_process_absent(pid) for pid in ({r['pid'] for r in processes}|{r['pid'] for r in cleanup['owned_children']})),
          'S08_POSTACTIVATION_SERVICES_STOPPED')
     files=['controller-parent.json','runtime.json','artifact-bindings.json','native/manifest.json','native/processes.json',
         POST_IMPORT_CORRECTION,POST_IMPORT_CONSUMED,cleanup_name,'monitor-deferred-stop.json',receipt,
@@ -4607,7 +4625,7 @@ def unit3_stopped(retry=False):
             if row['scope']==('S08-UNIT3-AMENDMENT' if retry else 'S08-UNIT2-QUERY_ONLY'):candidates.append((row['cleanup_finished_monotonic_ns'],path,row))
     need(candidates and inventory['status']=='PASS' and inventory['retained_files_unchanged'] is True
          and inventory['owner_endpoints_absent'] is True and result['native_records']>=inventory['native_records']
-         and all(type(pid) is int and pid>1 and not Path('/proc',str(pid)).exists() for pid in pids),'S08_UNIT3_CURRENT_ALL_OWNED_PROCESSES_STOPPED')
+         and all(type(pid) is int and pid>1 and historical_owned_process_absent(pid) for pid in pids),'S08_UNIT3_CURRENT_ALL_OWNED_PROCESSES_STOPPED')
     _,path,cleanup=max(candidates,key=lambda item:item[0]);parent=read(ROOT/(UNIT3_SUPPLEMENT if retry else UNIT2_SUPPLEMENT))
     need(cleanup['native_stop_complete'] is True and cleanup['success'] is False and cleanup['cleanup_overrun_seconds']==0
          and cleanup['original_parent_deadline_ns']==parent['deadline_monotonic_ns'],'S08_UNIT3_NORMAL_STOP_SAME_SELECTED_PARENT')
@@ -4972,7 +4990,7 @@ def unit4_retry_stopped():
         row=read(path)
         if row.get('scope')=='S08-UNIT4-CONTINUATION':
             candidates.append((row['cleanup_finished_monotonic_ns'],path,row));pids.update(child['pid'] for child in row['owned_children'])
-    need(candidates and all(type(pid) is int and pid>1 and not Path('/proc',str(pid)).exists() for pid in pids),'S08_UNIT4_RETRY_ALL_CURRENT_PROCESSES_STOPPED')
+    need(candidates and all(type(pid) is int and pid>1 and historical_owned_process_absent(pid) for pid in pids),'S08_UNIT4_RETRY_ALL_CURRENT_PROCESSES_STOPPED')
     _,path,cleanup=max(candidates,key=lambda item:item[0])
     need(cleanup['native_stop_complete'] is True and cleanup['success'] is False and cleanup['cleanup_overrun_seconds']==0
          and cleanup['original_parent_deadline_ns']==parent['deadline_monotonic_ns'],'S08_UNIT4_RETRY_NORMAL_STOP_SAME_CLOCK')
@@ -5093,7 +5111,7 @@ def unit4_completion_stopped():
     need(record['schema']=='cec-swaps-s08-unit4-retry-stopped-v1' and record['status']=='PASS' and record['retained_files_unchanged'] is True
          and record['unit4_grant_consumption']=='NOT_REACHED_QUERY_SAVE_FAILED' and record['unit4_metadata_actor']=='NOT_STARTED_NO_REPORT_INVENTED'
          and record['owner_endpoints_absent'] is True and record['native_records']==result['native_records'] and record['closed_ports']==result['closed_ports']
-         and all(type(pid) is int and pid>1 and not Path('/proc',str(pid)).exists() for pid in pids)
+         and all(type(pid) is int and pid>1 and historical_owned_process_absent(pid) for pid in pids)
          and cleanup['native_stop_complete'] is True and cleanup['success'] is False and cleanup['cleanup_overrun_seconds']==0
          and cleanup['original_parent_deadline_ns']==old['deadline_monotonic_ns'] and sha(ROOT/record['cleanup_file'])==record['cleanup_sha256'],
          'S08_UNIT4_COMPLETION_CURRENT_STOPPED_NO_CLOCK_RENEWAL')
@@ -5240,7 +5258,7 @@ def retained_execution_stopped():
          and record['selection_sha256']==sha(ROOT/RETAINED_COMPLETION_SELECTION) and record['supplement_sha256']==sha(ROOT/RETAINED_COMPLETION_SUPPLEMENT)
          and record['retained_files_unchanged'] is True and record['owner_endpoints_absent'] is True
          and record['native_records']==result['native_records'] and record['closed_ports']==result['closed_ports']
-         and all(type(pid) is int and pid>1 and not Path('/proc',str(pid)).exists() for pid in pids)
+         and all(type(pid) is int and pid>1 and historical_owned_process_absent(pid) for pid in pids)
          and cleanup['native_stop_complete'] is True and cleanup['success'] is False and cleanup['cleanup_overrun_seconds']==0
          and cleanup['original_parent_deadline_ns']==parent['deadline_monotonic_ns'] and sha(ROOT/record['cleanup_file'])==record['cleanup_sha256'],
          'S08_RETAINED_EXECUTION_CURRENT_NORMAL_STOP')
@@ -5491,7 +5509,7 @@ def protected_readiness_startup_stopped(selected):
          and receipt['process_records_sha256'] == sha(ROOT/'native/processes.json')
          and receipt['closed_ports'] == live_check['closed_ports']
          and set(live_check['absent_pids']) <= pids
-         and all(type(pid) is int and pid > 1 and not Path('/proc',str(pid)).exists() for pid in pids)
+         and all(type(pid) is int and pid > 1 and historical_owned_process_absent(pid) for pid in pids)
          and sorted(row['pid'] for row in failed_nodes) == sorted(receipt['startup_node_pids'])
          and all(row['kind'] == 'node' and row['terminal'] == 'STOPPED_PIDFD_EXIT_OBSERVED' for row in failed_nodes)
          and sorted(row['operator'] for row in failed_nodes) == ['v000','v001','v002','v003'],
@@ -5754,7 +5772,7 @@ def protected_release_startup_stopped(previous):
          and stopped['native_records'] == previous['context']['stopped']['native_records']+4
          and stopped['process_records_sha256'] == sha(ROOT/'native/processes.json')
          and stopped['closed_ports'] == current['closed_ports']
-         and all(type(pid) is int and pid > 1 and not Path('/proc',str(pid)).exists() for pid in pids)
+         and all(type(pid) is int and pid > 1 and historical_owned_process_absent(pid) for pid in pids)
          and sorted(row['pid'] for row in nodes) == sorted(stopped['startup_node_pids'])
          and all(row['kind'] == 'node' and row['terminal'] == 'STOPPED_PIDFD_EXIT_OBSERVED' for row in nodes)
          and sorted(row['operator'] for row in nodes) == ['v000','v001','v002','v003'], 'S08_RELEASE_EXECUTION_CURRENT_NODE_ONLY_STOP')
@@ -5783,7 +5801,7 @@ def protected_handover_time_startup_stopped():
          and sorted(row['pid'] for row in rows[-4:]) == sorted(receipt['startup_node_pids'])
          and sorted(row['operator'] for row in rows[-4:]) == ['v000','v001','v002','v003']
          and all(row['kind'] == 'node' and row.get('terminal') for row in rows[-4:])
-         and all(type(pid) is int and pid > 1 and not Path('/proc',str(pid)).exists() for pid in pids),
+         and all(type(pid) is int and pid > 1 and historical_owned_process_absent(pid) for pid in pids),
          'S08_HANDOVER_TIME_STARTUP_NODE_ONLY_STOP')
     cleanup=read(ROOT/receipt['cleanup_file']);stop=read(ROOT/receipt['stop_file'])
     need(sha(ROOT/receipt['cleanup_file']) == receipt['cleanup_sha256'] and sha(ROOT/receipt['stop_file']) == receipt['stop_sha256']
@@ -5858,7 +5876,7 @@ def protected_handover_time_stopped():
          and stopped['retained_files_unchanged'] is True and stopped['retained_files_checked'] == len(previous['context']['retained_files'])
          and stopped['process_records_sha256'] == sha(ROOT/'native/processes.json')
          and stopped['native_records'] == current['native_records'] and stopped['closed_ports'] == current['closed_ports']
-         and all(type(pid) is int and pid > 1 and not Path('/proc',str(pid)).exists() for pid in pids)
+         and all(type(pid) is int and pid > 1 and historical_owned_process_absent(pid) for pid in pids)
          and sha(ROOT/stopped['cleanup_file']) == stopped['cleanup_sha256'] and sha(ROOT/stopped['stop_file']) == stopped['stop_sha256']
          and cleanup['native_stop_complete'] is True and cleanup['success'] is False and cleanup['cleanup_overrun_seconds'] == 0
          and cleanup['original_parent_deadline_ns'] == clock['deadline_monotonic_ns']
@@ -5955,7 +5973,7 @@ def protected_handover_stopped():
          and stopped['retained_files_checked'] == len(previous['context']['retained_files'])
          and stopped['process_records_sha256'] == sha(ROOT/'native/processes.json')
          and stopped['native_records'] == current['native_records'] and stopped['closed_ports'] == current['closed_ports']
-         and all(type(pid) is int and pid > 1 and not Path('/proc',str(pid)).exists() for pid in pids)
+         and all(type(pid) is int and pid > 1 and historical_owned_process_absent(pid) for pid in pids)
          and sha(ROOT/stopped['cleanup_file']) == stopped['cleanup_sha256'] and sha(ROOT/stopped['stop_file']) == stopped['stop_sha256']
          and cleanup['native_stop_complete'] is True and cleanup['success'] is False and cleanup['cleanup_overrun_seconds'] == 0
          and cleanup['original_parent_deadline_ns'] == clock['deadline_monotonic_ns']
@@ -6255,7 +6273,7 @@ def protected_claim_stopped(readiness=False,release=False,execution=False,handov
          and stopped['clock_sha256'] == sha(ROOT/clock_file)
          and stopped['process_records_sha256'] == sha(ROOT/'native/processes.json')
          and stopped['native_records'] == result['native_records'] and stopped['closed_ports'] == result['closed_ports']
-         and all(type(pid) is int and pid > 1 and not Path('/proc', str(pid)).exists() for pid in pids)
+         and all(type(pid) is int and pid > 1 and historical_owned_process_absent(pid) for pid in pids)
          and cleanup['native_stop_complete'] is True and cleanup['success'] is False and cleanup['cleanup_overrun_seconds'] == 0
          and cleanup['original_parent_deadline_ns'] == parent['deadline_monotonic_ns']
          and stopped['cleanup_sha256'] == sha(ROOT/stopped['cleanup_file']), 'S08_PROTECTED_CURRENT_STOPPED_INVENTORY')
@@ -6577,7 +6595,7 @@ def unit4_postproof_stopped():
          and record['retained_files_unchanged'] is True and record['owner_endpoints_absent'] is True
          and record['native_records']==result['native_records'] and record['closed_ports']==result['closed_ports']
          and record['selection_sha256']==sha(ROOT/UNIT4_COMPLETION_SELECTION) and record['supplement_sha256']==sha(ROOT/UNIT4_COMPLETION_SUPPLEMENT)
-         and all(type(pid) is int and pid>1 and not Path('/proc',str(pid)).exists() for pid in pids)
+         and all(type(pid) is int and pid>1 and historical_owned_process_absent(pid) for pid in pids)
          and cleanup['native_stop_complete'] is True and cleanup['success'] is False and cleanup['cleanup_overrun_seconds']==0
          and cleanup['original_parent_deadline_ns']==parent['deadline_monotonic_ns'] and sha(ROOT/record['cleanup_file'])==record['cleanup_sha256'],
          'S08_POSTPROOF_ALL_CURRENT_OWNED_PROCESSES_STOPPED')
@@ -6744,7 +6762,7 @@ def startup_reissue_stopped(retry=False):
         if value.get('scope')=='S08-C2R-STARTUP-REISSUE':
             future.append((value['cleanup_finished_monotonic_ns'],path,value))
             children.update(row['pid'] for row in value['owned_children'])
-    need(all(not Path('/proc',str(pid)).exists() for pid in children),'S08_STARTUP_REISSUE_CURRENT_CHILDREN_STOPPED')
+    need(all(historical_owned_process_absent(pid) for pid in children),'S08_STARTUP_REISSUE_CURRENT_CHILDREN_STOPPED')
     if retry:
         need(future,'S08_STARTUP_REISSUE_RETRY_NORMAL_STOP_REQUIRED')
         _,path,value=max(future,key=lambda row:row[0])
@@ -6962,7 +6980,7 @@ def c2r_stopped(root,initial=True):
     for path in root.glob('cleanup-*.json'):
         record=read(path)
         if record.get('scope')=='S08-C2R':pids.update(row['pid'] for row in record['owned_children'])
-    need(all(type(pid) is int and pid>1 and not Path('/proc',str(pid)).exists() for pid in pids)
+    need(all(type(pid) is int and pid>1 and historical_owned_process_absent(pid) for pid in pids)
          and all(not os.path.lexists(root/'core/service-view/root'/name) for name in ('owner-1.sock','owner-1.sock.control')),
          'S08_C2R_CURRENT_PROCESS_SOCKET_OWNERSHIP')
     ports=final['stopped']['closed_ports']
@@ -7260,7 +7278,7 @@ def c2_stopped(root,initial=True):
         need(cleanup['original_parent_deadline_ns']==read(root/C2_SUPPLEMENT)['deadline_monotonic_ns'],
              'S08_C2_RETRY_SAME_PARENT')
     pids=sorted({row['pid'] for row in rows}|{row['pid'] for row in cleanup['owned_children']})
-    need(all(type(pid) is int and pid>1 and not Path('/proc',str(pid)).exists() for pid in pids)
+    need(all(type(pid) is int and pid>1 and historical_owned_process_absent(pid) for pid in pids)
          and all(not os.path.lexists(root/'core/service-view/root'/name) for name in ('owner-1.sock','owner-1.sock.control')),
          'S08_C2_CURRENT_PROCESS_SOCKET_OWNERSHIP')
     # Independently probe every exact previously owned listener before startup.
@@ -7504,7 +7522,7 @@ def c1_preproof_stopped(root):
          and cleanup['cleanup_overrun_seconds']==0 and cleanup['original_parent_deadline_ns']==read(root/C1_SUPPLEMENT)['deadline_monotonic_ns'],
          'S08_C1_PREPROOF_STOPPED_96')
     pids=sorted({row['pid'] for row in rows}|{row['pid'] for row in cleanup['owned_children']})
-    need(all(type(pid) is int and pid>1 and not Path('/proc',str(pid)).exists() for pid in pids)
+    need(all(type(pid) is int and pid>1 and historical_owned_process_absent(pid) for pid in pids)
          and all(not os.path.lexists(root/'core/service-view/root'/name) for name in ('owner-1.sock','owner-1.sock.control')),
          'S08_C1_PREPROOF_CURRENT_STOPPED')
     return dict(native_records=96,absent_pids=pids,cleanup_sha256=sha(root/C1_PREPROOF_CLEANUP),
@@ -7630,7 +7648,7 @@ def c1_authority_stopped(root):
          and cleanup['cleanup_overrun_seconds']==0 and cleanup['original_parent_deadline_ns']==parent['deadline_monotonic_ns'],
          'S08_C1_AUTHORITY_STOPPED_88')
     pids=sorted({row['pid'] for row in rows}|{row['pid'] for row in cleanup['owned_children']})
-    need(all(type(pid) is int and pid>1 and not Path('/proc',str(pid)).exists() for pid in pids)
+    need(all(type(pid) is int and pid>1 and historical_owned_process_absent(pid) for pid in pids)
          and all(not os.path.lexists(root/'core/service-view/root'/name) for name in ('owner-1.sock','owner-1.sock.control')),
          'S08_C1_AUTHORITY_CURRENT_STOPPED')
     return dict(native_records=88,absent_pids=pids,cleanup_sha256=sha(root/C1_AUTHORITY_CLEANUP),
@@ -7770,7 +7788,7 @@ def c1_execution_stopped(root):
          and len(rows)==80 and all(row.get('terminal')=='STOPPED_PIDFD_EXIT_OBSERVED' for row in rows),
          'S08_C1_EXECUTION_FINAL_80_PROCESS_CLEANUP')
     pids=sorted({row['pid'] for row in rows}|{row['pid'] for row in cleanup['owned_children']})
-    need(all(type(pid) is int and pid>1 and not Path('/proc',str(pid)).exists() for pid in pids),
+    need(all(type(pid) is int and pid>1 and historical_owned_process_absent(pid) for pid in pids),
          'S08_C1_EXECUTION_CURRENT_STOPPED')
     sockets=[]
     for name in ('owner-1.sock','owner-1.sock.control'):
@@ -7901,7 +7919,7 @@ def c1_stopped(root):
          and cleanup['native_stop_complete'] is True and cleanup['cleanup_overrun_seconds']==0,
          'S08_C1_FINAL_72_PROCESS_CLEANUP')
     pids=sorted({r['pid'] for r in rows}|{r['pid'] for r in cleanup['owned_children']})
-    need(all(type(pid) is int and pid>1 and not Path('/proc',str(pid)).exists() for pid in pids),
+    need(all(type(pid) is int and pid>1 and historical_owned_process_absent(pid) for pid in pids),
          'S08_C1_CURRENT_STOPPED_PROCESS_CHECK')
     sockets=read(root/'monitor-final-stale-sockets-cleanup.json')
     need(sockets['status']=='PASS' and sockets['process_cleanup']==C1_CLEANUP
@@ -8075,7 +8093,7 @@ def retry_c1(selected):
     need(cleanup['native_stop_complete'] is True and cleanup['success'] is False and cleanup['cleanup_overrun_seconds']==0
          and cleanup['original_parent_deadline_ns']==value['deadline_monotonic_ns']
          and len(rows)>=72 and all(r.get('terminal')=='STOPPED_PIDFD_EXIT_OBSERVED' for r in rows)
-         and all(not Path('/proc',str(pid)).exists() for pid in ({r['pid'] for r in rows}|{r['pid'] for r in cleanup['owned_children']})),
+         and all(historical_owned_process_absent(pid) for pid in ({r['pid'] for r in rows}|{r['pid'] for r in cleanup['owned_children']})),
          'S08_C1_RETRY_CURRENT_STOPPED_STATE')
     # One explicit retry per completed stop. Reconciliation is a fresh read-only
     # owner phase before activation/tick; the same marker and grant are reused.
