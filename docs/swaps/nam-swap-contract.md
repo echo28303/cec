@@ -971,7 +971,7 @@ original-kit/FENCE campaign or authorize S06 or public activation.
 
 ### Informational Bitcoin Abort public history (S08-OBS1)
 
-`OwnerActor::bitcoin_swap_command(External::Abort)` uses
+`PndrOwnerBackend::bitcoin_swap_command(External::Abort)` uses
 `observe_bitcoin_abort` and `PndrOwnerServices::observe_swaps_history`. The latter
 captures an `ObservationLease` from the normal current protected owner and calls
 the existing incremental native observer/evaluator. The private origin seal binds
