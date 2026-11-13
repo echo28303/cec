@@ -1111,3 +1111,12 @@ key and fixture sequence were corrected before retained services. The first
 unused reader-adoption sidecar remains frozen. The corrected build selects only
 `reader-adoption-r19-store-fixed.json`; r19 selection/roles and its single absent
 clock retain their original names. This offline correction grants no new window.
+
+The actual NS5 SDK rehearsal also caught a retained-helper qualification range
+ending at15. Extend that qualified observer selector through16 and cover both
+receiving slots in its existing role-crossing regression. The new checked
+selection/roles/stopped/adoption files use `r19-checked`; rejected unsuffixed and
+Store-fixed packets remain retained. The owner instruction and absent
+`started-r19.json` remain unchanged. A public signed-checkpoint receipt's group
+write permission was removed (0664→0644), with unchanged pinned bytes; no provider
+metadata or runtime database/journal was normalized.

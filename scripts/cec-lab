@@ -1414,10 +1414,10 @@ class Run:
         path = Path(path)
         revision = re.fullmatch(r"s08-operational-extension-selection-r(8|9|1[0-9])(-store-corrected|-ready|-checked)?\.json", path.name)
         require(path.parent == root and revision is not None
-                and ((revision[1] not in ("17", "18") and revision[2] is None)
+                and ((revision[1] not in ("17", "18", "19") and revision[2] is None)
                      or (revision[1] == "15" and revision[2] == "-store-corrected")
                      or (revision[1] == "17" and revision[2] == "-ready")
-                     or (revision[1] == "18" and revision[2] == "-checked"))
+                     or (revision[1] in ("18", "19") and revision[2] == "-checked"))
                 and type(expected_sha256) is str and re.fullmatch(r"[0-9a-f]{64}", expected_sha256),
                 "S08_EXTENSION_SELECTION_PATH")
         value = s28_node_selection_json(path, expected_sha256)
@@ -1564,8 +1564,8 @@ class Run:
                     "S08_NS3_CHECKED_READER_ADOPTION")
         if int(revision[1]) in (18, 19):
             ns5 = revision[1] == "19"
-            suffix = "r19" if ns5 else "r18-checked"
-            adoption_suffix = "r19-store-fixed" if ns5 else suffix
+            suffix = "r19-checked" if ns5 else "r18-checked"
+            adoption_suffix = suffix
             # This closed receive-only successor retains the consumed NS3
             # financial master as DATA; it grants no payment or proof quota.
             authority_pin = {"path": str(root / f"s08-intake-only-time-artifact-successor-r{revision[1]}.json"),
@@ -1803,6 +1803,8 @@ class Run:
             clock_name = "s08-operational-extension-started-r17.json"
         elif selected["path"].name == "s08-operational-extension-selection-r18-checked.json":
             clock_name = "s08-operational-extension-started-r18.json"
+        elif selected["path"].name == "s08-operational-extension-selection-r19-checked.json":
+            clock_name = "s08-operational-extension-started-r19.json"
         return {"CEC_SWAPS_S08_OPERATIONAL_EXTENSION": selected["value"]["permit"]["path"],
                 "CEC_SWAPS_S08_OPERATIONAL_EXTENSION_SELECTION": str(selected["path"]),
                 "CEC_SWAPS_S08_OPERATIONAL_EXTENSION_CLOCK": str(root / clock_name)}

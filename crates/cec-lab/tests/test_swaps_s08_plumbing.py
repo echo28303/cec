@@ -52,7 +52,7 @@ class SwapsS08Startup(unittest.TestCase):
         run._swaps_s08 = True
         run._context = run.runtime_selection = run._s28_node_selection = None
         run._p7_node_selection = run._s04_application_selection = run._nam_supply_controller = None
-        selected = RUN.parent / 's08-operational-extension-selection-r19.json'
+        selected = RUN.parent / 's08-operational-extension-selection-r19-checked.json'
         # Stop at the DATA loader: path admission must not open a service or
         # accept another suffix/slot before any selection bytes are considered.
         with patch.object(lab, 's28_node_selection_json', side_effect=lab.LabError('SELECTED_DATA_BOUNDARY')) as loader:

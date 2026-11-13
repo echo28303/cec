@@ -3896,7 +3896,7 @@ fn check_swaps_s08_operational_retained_roles(
         serde_json::from_slice(tail_observer_lock),
         "S08_TAIL_OBSERVER_LOCK",
     )?;
-    let tail_helper = ((10..=15).any(|ordinal| {
+    let tail_helper = ((10..=16).any(|ordinal| {
         cec_core::pndr_swaps_s08_extension::OperationalExecutionPaths::for_ordinal(ordinal)
             .is_ok_and(|paths| {
                 selected["roles"]["path"].as_str() == root.join(paths.roles).to_str()
@@ -4032,6 +4032,14 @@ fn swaps_s08_operational_retained_roles_accepts_actual_runtime_shape() {
     );
     assert!(check_swaps_s08_operational_retained_roles(&original, &r15, &ns3).is_ok());
     assert!(check_swaps_s08_operational_retained_roles(&original, &crossed, &ns3).is_err());
+    for ordinal in [15, 16] {
+        let mut receiving = r15_selection.clone();
+        receiving["roles"]["path"] = json!(root.join(
+            cec_core::pndr_swaps_s08_extension::OperationalExecutionPaths::for_ordinal(ordinal)
+                .unwrap().roles));
+        assert!(check_swaps_s08_operational_retained_roles(&original, &r15, &receiving).is_ok());
+        assert!(check_swaps_s08_operational_retained_roles(&original, &crossed, &receiving).is_err());
+    }
     let mut obsolete = ns3.clone();
     obsolete["roles"]["path"] = json!(root.join("s08-operational-extension-roles-r17.json"));
     assert!(check_swaps_s08_operational_retained_roles(&original, &r15, &obsolete).is_err());

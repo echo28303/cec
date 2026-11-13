@@ -191,7 +191,10 @@ def select_further_operational_run(ordinal):
             OPERATIONAL_STOPPED='s08-operational-extension-stopped-state-r17-ready.json'
         if ordinal==16:
             OPERATIONAL_TIME_OWNER=OPERATIONAL_NS5_OWNER
-            OPERATIONAL_READER_ADOPTION='s08-operational-extension-reader-adoption-r19-store-fixed.json'
+            OPERATIONAL_SELECTION='s08-operational-extension-selection-r19-checked.json'
+            OPERATIONAL_ROLES='s08-operational-extension-roles-r19-checked.json'
+            OPERATIONAL_STOPPED='s08-operational-extension-stopped-state-r19-checked.json'
+            OPERATIONAL_READER_ADOPTION='s08-operational-extension-reader-adoption-r19-checked.json'
         if ordinal==15:
             OPERATIONAL_TIME_OWNER=OPERATIONAL_NS4_OWNER
             OPERATIONAL_SELECTION='s08-operational-extension-selection-r18-checked.json'
@@ -359,7 +362,7 @@ if _selected_environment:
     _selection_match=re.fullmatch(re.escape(str(ROOT))+r'/s08-operational-extension-selection-r(9|1[0-6])\.json',_selected_environment)
     if _selection_match:select_further_operational_run(int(_selection_match[1])-3)
     if _selected_environment==str(ROOT/'s08-operational-extension-selection-r17-ready.json'):select_further_operational_run(14)
-    if _selected_environment==str(ROOT/'s08-operational-extension-selection-r19.json'):select_further_operational_run(16)
+    if _selected_environment==str(ROOT/'s08-operational-extension-selection-r19-checked.json'):select_further_operational_run(16)
     if _selected_environment==str(ROOT/'s08-operational-extension-selection-r18-checked.json'):select_further_operational_run(15)
     if _selected_environment==str(ROOT/'s08-operational-extension-selection-r15-store-corrected.json'):
         select_further_operational_run(12);select_operational_store_correction()
