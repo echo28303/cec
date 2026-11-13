@@ -14,9 +14,11 @@ This document defines current and later consumers and their missing joins. S01 a
 S09 connects protected Linux/password recovered Derived custody to the existing
 writer coordinator and native lifecycle. Its bounded execution is **PARTIAL**:
 C → spending import B → recovered C, exact signed lost-reply reconciliation and
-both stale-owner refusals passed. Usable current-C quote/healthy close,
-unavailable-provider refusal and source-isolated cold reopening remain incomplete;
-see support `reports/CEC-W06-W10/S09/SUMMARY.md`. This does not complete whole-wallet
+both stale-owner refusals passed. S09-R1 subsequently demonstrated the current-C
+quote/healthy close and genuine unavailable-provider refusal. Source-isolated
+cold reopening remains BLOCKED by endpoint/config authority dependencies;
+see support `reports/CEC-W06-W10/S09/SUMMARY.md` and its appended
+`FOLLOWUP-01.md`. This does not complete whole-wallet
 recovery or authorize S10/public activation.
 
 ## Reuse map and implementation ownership
@@ -165,6 +167,23 @@ limits. Catalog allocation authority, metadata v2, FullWallet v3 and original
 import/allocation receipts remain separate from account handoffs. See the
 [scoped S09 report](https://github.com/echo28303/cec-support/blob/codex/w06-w10/reports/CEC-W06-W10/S09/SUMMARY.md)
 for actual execution and missing evidence; the APIs alone do not establish PASS.
+
+S09-R1 adds a current-C-only supplement over the retained return operation.
+`SharedWriterRuntime::recovery_readiness` reuses the recovered-owner checkpoint
+and eligible-input counting logic for an admitted current shared owner, without
+starting a runtime or granting Start. The normal Contact read returns
+`ContactAbsent` only after a successful owning read finds no explicit trust row;
+existing rows still require authenticated current policies, and read errors
+remain errors. This removes the caller's unsafe inference from a generic refusal
+to contact absence. Exact retained VerifyContact originals and uncertainty remain
+separate from payment consent. The appended support report
+`reports/CEC-W06-W10/S09/FOLLOWUP-01.md` owns fresh execution results; the original
+summary and failed attempts remain historical evidence.
+The cold process cannot authenticate its current endpoint without the source
+kit/provider configurations required by the retained transport, protection and
+archive-worker graph. Those dependencies were kept outside the namespace; no
+guard was bypassed and no worker was repinned. Receiver-owned authority evidence
+and compatible worker support are a later design/qualification dependency.
 
 ## Dependencies, inherited limits and next boundary
 

@@ -873,6 +873,11 @@ pub struct RequestView {
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "result", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Response {
+    /// Owning authenticated lookup found no explicit trust record for this root.
+    /// A failed policy read or unavailable runtime is never this result.
+    ContactAbsent {
+        root_hex: String,
+    },
     Contact {
         contact: ContactView,
     },
@@ -916,6 +921,9 @@ impl Response {
     pub fn valid_for(&self, command: &Command) -> bool {
         self.valid()
             && match (self, command) {
+                (Self::ContactAbsent { root_hex: observed }, Command::Contact { root_hex }) => {
+                    observed == root_hex
+                }
                 (
                     Self::Contact { contact },
                     Command::Contact { root_hex } | Command::VerifyContact { root_hex, .. },
@@ -1073,6 +1081,7 @@ impl Response {
     }
     pub fn valid(&self) -> bool {
         match self {
+            Self::ContactAbsent { root_hex } => hex_id(root_hex, 64),
             Self::Contact { contact: c } => {
                 hex_id(&c.root_hex, 64)
                     && !c.label.is_empty()
@@ -1141,6 +1150,35 @@ pub fn generic_notification() -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn contact_absence_is_exact_read_data_never_a_verification_result() {
+        let root_hex = "11".repeat(32);
+        let absent = Response::ContactAbsent {
+            root_hex: root_hex.clone(),
+        };
+        assert!(absent.valid_for(&Command::Contact {
+            root_hex: root_hex.clone()
+        }));
+        assert!(!absent.valid_for(&Command::Contact {
+            root_hex: "22".repeat(32)
+        }));
+        assert!(!absent.valid_for(&Command::VerifyContact {
+            root_hex: root_hex.clone(),
+            label: "original".into(),
+            history_b64: vec![]
+        }));
+        assert!(!absent.valid_for(&Command::Query {
+            command_id: "33".repeat(16)
+        }));
+        assert!(
+            !Response::ContactAbsent {
+                root_hex: "11".into()
+            }
+            .valid()
+        );
+        let bytes = serde_json::to_vec(&absent).unwrap();
+        assert!(serde_json::from_slice::<Response>(&bytes).unwrap().valid());
+    }
     #[test]
     fn projection_does_not_promote_unprotected_or_uncertain_payment() {
         assert!(

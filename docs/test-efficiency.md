@@ -1002,3 +1002,41 @@ compiled, while usable quote/returned-C healthy close, unavailable-authority and
 source-isolated cold acceptance remain unexecuted. The final current-C-only tail
 refused before launch under its recorded 720-second remaining-stage plan. Retain
 current C at generation 4 and all failed evidence; no S10 work is implied.
+
+The separately selected S09-R1 follow-up uses
+`scripts/wallet-w06-w10-s09-r1.py` and the ordinary-library
+`current_c_verification_tail` selector. It cannot enter setup or either handoff.
+Its one new 2400-action/300-cleanup allowance is recorded under
+`.local/s09-r1-verification`, bound to the original w9c3 backing, clock, stopped
+failure, role selection and return operation. The original expired clock remains
+unchanged. Preparation and a no-wallet nested dependency probe precede the new
+allowance; service startup, diagnosis and retries consume it. A cold-only suffix
+requires saved successful warm/provider evidence and its own prospective suffix
+budget within that same allowance. No protocol horizon, signed history or worker
+pin is renewed. This entry documents the selected follow-up mechanism, not a
+standing grant to reopen another historical run.
+
+The current-C caller distinguishes an authenticated `ContactAbsent` response
+from a failed, invalid or unavailable Contact observation. Only actual absence
+permits retaining the exact original signed self-policy verification; attempted
+or uncertain originals are preserved instead of reissued. Shared current-writer
+readiness reuses the recovered-owner checkpoint and eligible-input observation;
+it starts no actor and grants no Start. Save actual actor reports before health
+assertions, restore a withheld provider socket, and release all parent custody
+leases before the C-only cold child. Append follow-up evidence to
+`reports/CEC-W06-W10/S09/FOLLOWUP-01.md`; preserve the original PARTIAL summary.
+
+S09-R1 executed the warm generation-4/H2/input1000 quote and healthy close,
+then a genuine required-provider refusal with restored-current control. Both
+VerifyContact delivery receipts remain UNKNOWN; authenticated Contact reads
+established the stored policies without reissuing either original. Cold failed
+before opening C: the current transport's constructor/every-request guard and
+independent wallet/archive authority checks require the source recovery kit and
+provider configurations excluded from that namespace. C has no supported
+receiver-owned replacement for these checks in the retained worker graph.
+Do not fix this by mounting source custody, copying/aliasing provider configs,
+accepting enrollment alone, or bypassing the guard. A future isolated-authority
+design must preserve all grant/config/signature checks and qualify compatible
+workers under separately selected scope. The single allowance is closed with
+PARTIAL/BLOCKED evidence; the launcher refuses its closure record. No cold retry,
+worker repin, new allowance or S10 follows this result.

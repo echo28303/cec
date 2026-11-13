@@ -3176,12 +3176,15 @@ impl PndrOwnerBackend {
                         if self.frozen() {
                             return Err(WalletError::Busy);
                         }
-                        let contact = self.contact.contact(&mut self.wallet, &root_hex, now)?;
-                        self.response(
-                            ResponseStatus::Observed,
-                            Response::Contact { contact },
-                            None,
-                        )
+                        let observed =
+                            match self
+                                .contact
+                                .lookup_contact(&mut self.wallet, &root_hex, now)?
+                            {
+                                Some(contact) => Response::Contact { contact },
+                                None => Response::ContactAbsent { root_hex },
+                            };
+                        self.response(ResponseStatus::Observed, observed, None)
                     }
                     Command::Estimate {
                         legs,
@@ -7728,4 +7731,55 @@ mod recovered_payment_scope_tests {
         assert!(operation.valid());
         assert!(!recovered_payment_supported(&operation));
     }
+}
+
+/// Reuse the same owning checkpoint and eligible-input observation for original
+/// recovered and already selected shared owners. No actor or grant is created.
+pub(crate) fn recovery_readiness_observation(
+    wallet: &mut crate::wallet_v2::WalletV2,
+    view: &mut cec_abci::incremental::VerifiedIncremental,
+    contact: Id,
+    writer_generation: u64,
+    deadline: Instant,
+) -> Result<crate::native_catalog::RecoveryReadiness> {
+    crate::pndr_owner_backend::recovered_start_checkpoint(&mut wallet.store, view, contact)?;
+    let mut after = None;
+    let mut eligible_native_notes = 0u64;
+    let mut eligible_native_amount = 0u128;
+    loop {
+        if Instant::now() >= deadline {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        let notes = wallet.store.nam_notes(after, 32)?;
+        if notes.is_empty() {
+            break;
+        }
+        after = notes.last().map(|n| n.nullifier);
+        for note in notes {
+            let opening = note.opening()?;
+            if opening.asset == cec_nam::note::NATIVE {
+                if view
+                    .spend(&note.nullifier)
+                    .map_err(|_| WalletError::History)?
+                    .is_some()
+                {
+                    continue;
+                }
+                wallet.pndr_eligible(view, note.nullifier)?;
+                eligible_native_notes = eligible_native_notes
+                    .checked_add(1)
+                    .ok_or(WalletError::Limit)?;
+                eligible_native_amount = eligible_native_amount
+                    .checked_add(u128::from(opening.amount))
+                    .ok_or(WalletError::Limit)?;
+            }
+        }
+    }
+    Ok(crate::native_catalog::RecoveryReadiness {
+        verified_height: view.height(),
+        writer_generation,
+        eligible_native_notes,
+        eligible_native_amount,
+        obligations_complete_and_empty: true,
+    })
 }

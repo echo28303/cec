@@ -488,7 +488,12 @@ fn quote(
         (card.change_root, "change-bundle"),
     ] {
         let root_hex = hex::encode(root_id);
-        if !matches!(client.contact_payment(pndr_api::Command::Contact { root_hex: root_hex.clone() }), Ok(pndr_api::Response::Contact { contact }) if contact.root_hex == root_hex)
+        let observation = client
+            .contact_payment(pndr_api::Command::Contact {
+                root_hex: root_hex.clone(),
+            })
+            .unwrap();
+        if matches!(&observation, pndr_api::Response::ContactAbsent { root_hex: absent } if absent == &root_hex)
         {
             assert!(
                 allow_contact_import,
@@ -2146,6 +2151,9 @@ fn run_recovered_writer_journey(selected_shared_handoff_entered: &std::sync::ato
 }
 
 fn run_cold_child() {
+    run_cold_child_selected("cold_recovered_writer_child", None);
+}
+fn run_cold_child_selected(selector: &str, output_path: Option<&Path>) {
     let executable = std::env::current_exe().unwrap();
     let mut command = Command::new("/usr/bin/bwrap");
     command.args([
@@ -2210,7 +2218,7 @@ fn run_cold_child() {
         .arg(executable)
         .args([
             "--exact",
-            "cold_recovered_writer_child",
+            selector,
             "--ignored",
             "--nocapture",
             "--test-threads=1",
@@ -2226,8 +2234,13 @@ fn run_cold_child() {
         });
     }
     let output = command.output().unwrap();
-    fs::write(root().join("c/cold.stdout"), &output.stdout).unwrap();
-    fs::write(root().join("c/cold.stderr"), &output.stderr).unwrap();
+    if let Some(path) = output_path {
+        save_private_bytes(&path.join("cold.stdout"), &output.stdout);
+        save_private_bytes(&path.join("cold.stderr"), &output.stderr);
+    } else {
+        save_private_bytes(&root().join("c/cold.stdout"), &output.stdout);
+        save_private_bytes(&root().join("c/cold.stderr"), &output.stderr);
+    }
     assert!(
         output.status.success(),
         "S09 source-isolated cold child failed"
@@ -2238,47 +2251,7 @@ fn run_cold_child() {
 fn cold_recovered_writer_child() {
     let started = Instant::now();
     assert_eq!(std::env::var("CEC_S09_COLD").as_deref(), Ok("1"));
-    assert!(!root().join("a/vault").exists() && !root().join("b/vault").exists());
-    assert!(
-        !Path::new("/inputs/a").exists()
-            && !Path::new("/inputs/b").exists()
-            && !Path::new("/inputs/package").exists()
-            && !Path::new("/inputs/companion").exists()
-    );
-    assert!(!root().join("native/s09-dispatch-seed").exists());
-    for denied in [
-        "w",
-        "protected-worker",
-        "services.plan",
-        "runtime-captures",
-        "public-retained",
-        "recovery",
-        "p/sa/config",
-        "p/sb/config",
-        "p/ra/config",
-        "p/rb/config",
-        "p/sa/db",
-        "p/sb/db",
-        "p/ra/db",
-        "p/rb/db",
-        "p/original-recovery-kit",
-    ] {
-        assert!(
-            !root().join(denied).exists(),
-            "cold source-private path remained visible"
-        );
-    }
-    let public_p: BTreeSet<_> = fs::read_dir(root().join("p"))
-        .unwrap()
-        .map(|entry| entry.unwrap().file_name())
-        .collect();
-    assert_eq!(
-        public_p,
-        ["enrollment", "c.sock", "sa", "sb", "ra", "rb"]
-            .map(std::ffi::OsString::from)
-            .into_iter()
-            .collect()
-    );
+    assert_cold_namespace();
     let fixture = fixture();
     let card = original_trust();
     let template: Value =
@@ -2349,4 +2322,582 @@ fn retained_staged_lifecycle_owns_reopened_native_owner() {
         "dropping staged custody must revoke its bound Catalog lifecycle"
     );
     drop(owner);
+}
+
+const RETURN_OPERATION_HEX: &str =
+    "410b7fb11af89d2fbf32aead46135a15dfda9901edd065f25d9d5bc002d9e33e";
+fn r1_operation() -> Id {
+    hex::decode(RETURN_OPERATION_HEX)
+        .unwrap()
+        .try_into()
+        .unwrap()
+}
+fn r1_output() -> PathBuf {
+    let attempt = std::env::var("CEC_S09_R1_ATTEMPT").unwrap();
+    assert!(attempt.len() == 2 && attempt.bytes().all(|b| b.is_ascii_digit()));
+    root().join("c/s09-r1").join(format!("attempt-{attempt}"))
+}
+fn r1_coordinator(
+    selected_fixture: &Fixture,
+    card: &KitTrust,
+    template: &Value,
+    socket: &Path,
+) -> SharedWriterCoordinator {
+    let roles = selected_fixture.roles.clone();
+    let card = card.clone();
+    let template = template.clone();
+    let socket = socket.to_owned();
+    SharedWriterCoordinator::recovered(
+        pair(),
+        root().join("p/c.sock"),
+        None,
+        move |operation, generation| {
+            // This selector can reopen only the completed original C4 return.
+            // There is no holder, dispatch key, new preparation or callback.
+            if operation != r1_operation() || generation != 3 {
+                return Err(cec_wallet::WalletError::RecoveryGuarded);
+            }
+            let path = root().join(format!(
+                "c/return-preparation-{}.json",
+                hex::encode(operation)
+            ));
+            let original: Value = serde_json::from_slice(
+                &fs::read(path).map_err(|_| cec_wallet::WalletError::RecoveryGuarded)?,
+            )
+            .map_err(|_| cec_wallet::WalletError::RecoveryGuarded)?;
+            if original != json!({"operation":operation,"predecessor_generation":generation}) {
+                return Err(cec_wallet::WalletError::RecoveryGuarded);
+            }
+            let fixture = Fixture {
+                root: root(),
+                source_id: [0; 32],
+                source_command: [0; 16],
+                required_until: card.required_until,
+                roles: roles.clone(),
+            };
+            Ok(restore_request(
+                &fixture,
+                &card,
+                binding::for_root(&root()).unwrap().return_root.into(),
+            ))
+        },
+        move |owner| {
+            let mut config = owner.configure(configuration(&template, &socket))?;
+            config.services.recipients.clear();
+            config.services.recipients.insert(
+                config.services.discovery_key_cipher.sha256_hex.clone(),
+                cec_wallet::pndr_owner_runtime::RecipientServiceSettings {
+                    enrollment: config.services.receive_enrollment.clone(),
+                    key_cipher: config.services.discovery_key_cipher.clone(),
+                },
+            );
+            let role = if socket == root().join("cold.sock") {
+                "cold"
+            } else if socket == root().join("return.sock") {
+                "warm"
+            } else {
+                "unavailable"
+            };
+            let readiness = owner.recovery_readiness(&config, genesis(&fixture()), deadline())?;
+            save(
+                &r1_output().join(format!("{role}-readiness.json")),
+                &readiness,
+            );
+            assert_eq!(readiness.verified_height, 2);
+            assert_eq!(readiness.writer_generation, 4);
+            assert_eq!(readiness.eligible_native_notes, 1);
+            assert_eq!(readiness.eligible_native_amount, 1000);
+            assert!(readiness.obligations_complete_and_empty);
+            Ok(config)
+        },
+    )
+}
+fn r1_quote(
+    wallet: &RecoveredMasterWallet,
+    client: &cec_wallet::runtime_client::RuntimeClient,
+    card: &KitTrust,
+    state: &Path,
+    output: &Path,
+    allow_import: bool,
+) -> u64 {
+    use cec_wallet::runtime_ipc::TypedRuntimeCommand;
+    let mut imported = 0;
+    for (root_id, name) in [(card.receive_root, "receive"), (card.change_root, "change")] {
+        let root_hex = hex::encode(root_id);
+        let observed = client.contact_payment(pndr_api::Command::Contact {
+            root_hex: root_hex.clone(),
+        });
+        match observed {
+            Ok(pndr_api::Response::Contact { contact }) if contact.root_hex == root_hex => {
+                save(&output.join(format!("contact-{name}.json")), &contact);
+                continue;
+            }
+            Ok(pndr_api::Response::ContactAbsent { root_hex: absent }) if absent == root_hex => {}
+            other => panic!(
+                "contact observation unavailable/invalid, never absence: {}",
+                match other {
+                    Err(error) => error.to_string(),
+                    _ => "wrong response".into(),
+                }
+            ),
+        }
+        assert!(allow_import, "cold contact imports are disabled");
+        let raw = fs::read(root().join(format!("recovery/{name}-bundle"))).unwrap();
+        let length = cec_crypto::pndr_contacts::BUNDLE_BODY_LEN;
+        assert_eq!(raw.len(), length + 64);
+        assert_eq!(&raw[..11], b"PNDRS08B\x02\0\x01");
+        assert_eq!(&raw[11..43], &root_id);
+        let g = genesis(&fixture());
+        let context = g.ledger().context();
+        assert_eq!(
+            &raw[43..171],
+            [
+                context.network.as_slice(),
+                context.config.as_slice(),
+                context.profile.as_slice(),
+                g.ledger().genesis_hash().as_slice()
+            ]
+            .concat()
+        );
+        cec_crypto::pndr_contacts::ContactPublicKey::parse(root_id)
+            .unwrap()
+            .verify_bundle(&raw[..length], raw[length..].try_into().unwrap())
+            .unwrap();
+        let command = TypedRuntimeCommand::ContactPayment {
+            operation: pndr_api::Command::VerifyContact {
+                root_hex: root_hex.clone(),
+                label: "S09 original recovered account".into(),
+                history_b64: vec![cec_api::encode(&raw)],
+            },
+        };
+        let mut originals = Vec::new();
+        for entry in fs::read_dir(state).unwrap() {
+            let entry = entry.unwrap();
+            let name = entry.file_name();
+            let Some(id) = name
+                .to_str()
+                .and_then(|name| name.strip_suffix(".request.json"))
+            else {
+                continue;
+            };
+            let retained = client.load(id).unwrap();
+            if matches!(retained.command(), TypedRuntimeCommand::ContactPayment { operation:pndr_api::Command::VerifyContact { root_hex: original, .. }} if original==&root_hex)
+            {
+                assert!(
+                    serde_json::to_value(retained.command()).unwrap()
+                        == serde_json::to_value(&command).unwrap(),
+                    "retained contact original must not be replaced"
+                );
+                originals.push(retained);
+            }
+        }
+        assert!(
+            originals.len() <= 1,
+            "multiple original contact verifications require reconciliation"
+        );
+        let retained = originals
+            .pop()
+            .unwrap_or_else(|| client.retain(command).unwrap());
+        save(
+            &output.join(format!("verify-{name}-original.json")),
+            &json!({"local_request_id":retained.local_request_id(),"request_sha256":retained.request_sha256_hex()}),
+        );
+        let attempted = state
+            .join(format!("{}.delivery.lock", retained.local_request_id()))
+            .exists()
+            || client.receipt_file(&retained).unwrap().exists();
+        assert!(
+            !attempted,
+            "original contact verification remains uncertain or refused; Contact lookup did not establish completion; never reissue it"
+        );
+        let preview = wallet.preview_command(retained.command()).unwrap();
+        let approval = wallet.approve(&preview).unwrap();
+        let delivered = client
+            .deliver_once_authorized(&retained, &approval)
+            .unwrap();
+        save(
+            &output.join(format!("verify-{name}-reply.json")),
+            &delivered,
+        );
+        // A lost/UNKNOWN result is reconciled by this same owning root lookup.
+        // No second mutation is retained or delivered.
+        let contact = client
+            .contact_payment(pndr_api::Command::Contact {
+                root_hex: root_hex.clone(),
+            })
+            .unwrap();
+        assert!(
+            matches!(&contact,pndr_api::Response::Contact {contact} if contact.root_hex==root_hex)
+        );
+        save(&output.join(format!("contact-{name}.json")), &contact);
+        imported += 1;
+    }
+    let response = client
+        .contact_payment(pndr_api::Command::Quote {
+            legs: vec![PaymentLeg {
+                root_hex: hex::encode(card.receive_root),
+                asset_hex: hex::encode(cec_nam::note::NATIVE),
+                amount: 5,
+            }],
+            fee: 1,
+            memo: "S09 writer readiness only".into(),
+            request_id: None,
+        })
+        .unwrap();
+    save(&output.join("quote.json"), &response);
+    let pndr_api::Response::Quote { quote } = response else {
+        panic!("ordinary nonzero quote required")
+    };
+    assert!(quote.valid());
+    assert_eq!(quote.payments().len(), 1);
+    assert_eq!(quote.payments()[0].amount, 5);
+    assert_eq!(quote.fee, 1);
+    let g = genesis(&fixture());
+    let context = g.ledger().context();
+    assert_eq!(quote.network_hex, hex::encode(context.network));
+    assert_eq!(quote.config_hex, hex::encode(context.config));
+    assert_eq!(quote.profile_hex, hex::encode(context.profile));
+    assert_eq!(quote.genesis_hex, hex::encode(g.ledger().genesis_hash()));
+    imported
+}
+struct UnavailableRequiredProvider {
+    original: PathBuf,
+    withheld: PathBuf,
+}
+impl UnavailableRequiredProvider {
+    fn hide() -> Self {
+        let original = root().join("p/sa/m.sock");
+        let withheld = root().join("p/sa/s09-r1-withheld.sock");
+        assert!(!withheld.exists());
+        fs::rename(&original, &withheld).unwrap();
+        Self { original, withheld }
+    }
+}
+impl Drop for UnavailableRequiredProvider {
+    fn drop(&mut self) {
+        assert!(
+            !self.original.exists(),
+            "outage cannot recreate provider authority"
+        );
+        fs::rename(&self.withheld, &self.original).unwrap();
+    }
+}
+#[test]
+#[ignore = "only the separately bound retained w9c3 S09-R1 supplement"]
+fn current_c_verification_tail() {
+    assert_eq!(std::env::var("CEC_S09_R1").as_deref(), Ok("1"));
+    assert_eq!(
+        root(),
+        PathBuf::from("/media/echo/WD4TB1/privacy_coin/cec_subagents/w06-w10/cec/.local/w9c3")
+    );
+    for key in [
+        "CEC_S09_PREPARE",
+        "CEC_S09_RESUME_ENROLLED",
+        "CEC_S09_RESUME_RETURN",
+        "CEC_S09_RESUME_CURRENT_C",
+        "CEC_S09_LOST_CHILD",
+    ] {
+        assert!(std::env::var_os(key).is_none());
+    }
+    let phase = std::env::var("CEC_S09_R1_PHASE").unwrap();
+    assert!(phase == "full" || phase == "provider-cold" || phase == "cold");
+    let started = Instant::now();
+    let fixture = fixture();
+    let card = original_trust();
+    let template: Value =
+        serde_json::from_slice(&fs::read(root().join("c/runtime-template.json")).unwrap()).unwrap();
+    let base = root().join("c/s09-r1");
+    if !base.exists() {
+        mkdir(&base);
+    }
+    let output = r1_output();
+    mkdir(&output);
+    let before: Value =
+        serde_json::from_slice(&fs::read(root().join("c/handoff-before.json")).unwrap()).unwrap();
+    let catalog_before: BTreeMap<String, String> =
+        serde_json::from_value(before["catalog"].clone()).unwrap();
+    assert_eq!(catalog_files(), catalog_before);
+    let controls = prior_control_attempt_files();
+    let epoch = signed_epoch();
+    assert_eq!(epoch.0, 4);
+    save(
+        &output.join("admitted-original.json"),
+        &json!({"operation":r1_operation(),"predecessor_generation":3,"generation":epoch.0,"session":epoch.1,"catalog":catalog_before,"controls":controls}),
+    );
+    let mut imports = 0;
+    if phase == "full" {
+        let (staging, owner) = reopen_c(&fixture);
+        let progress = staging.progress().unwrap();
+        assert_eq!(progress.rows.len(), 2);
+        assert!(matches!(
+            progress.rows[1].material,
+            cec_wallet::native_restore_staging::RestoreMaterial::Missing
+        ));
+        let mut recovered = owner.open(current(&password("c"))).unwrap();
+        let endpoint = recovered
+            .shared_writer_endpoint(&checker(&fixture))
+            .unwrap();
+        let relation = SharedWriterRelationship::reopen(&endpoint).unwrap();
+        let retained = endpoint.retained_handoff().unwrap().unwrap();
+        assert_eq!(retained.operation, r1_operation());
+        assert_eq!(retained.predecessor_generation, 3);
+        recovered
+            .select_shared_writer(
+                endpoint.clone(),
+                relation.clone(),
+                r1_coordinator(&fixture, &card, &template, &root().join("return.sock")),
+            )
+            .unwrap();
+        start_shared_c(&mut recovered, &fixture);
+        assert_eq!(signed_epoch(), epoch);
+        let state = binding::operation_destination(
+            binding::for_root(&root()).unwrap().return_root,
+            retained.operation,
+            retained.predecessor_generation,
+        )
+        .unwrap()
+        .join("runtime-client");
+        assert!(state.is_dir(), "exact retained client state required");
+        let client = recovered
+            .client(&root().join("return.sock"), &state)
+            .unwrap();
+        imports = r1_quote(&recovered, &client, &card, &state, &output, true);
+        drop(client);
+        let report = recovered.stop_shared_writer().unwrap().unwrap();
+        save(&output.join("warm-actor-report.json"), &report);
+        healthy(&report);
+        save(
+            &output.join("warm-result.json"),
+            &json!({"result":"PASS","operation":r1_operation(),"generation":epoch.0,"session":epoch.1,"contact_verifications":imports}),
+        );
+        assert!(recovered.close().unwrap().is_none());
+        drop(endpoint);
+        drop(relation);
+        drop(staging);
+        stage("R1-current-C-quote-healthy-close", started);
+    } else {
+        assert!(
+            fs::read_dir(&base)
+                .unwrap()
+                .filter_map(|entry| {
+                    let path = entry.ok()?.path().join("warm-result.json");
+                    fs::read(path)
+                        .ok()
+                        .and_then(|raw| serde_json::from_slice::<Value>(&raw).ok())
+                })
+                .any(|v| v["result"] == "PASS"
+                    && v["operation"] == json!(r1_operation())
+                    && v["generation"] == json!(epoch.0)
+                    && v["session"] == json!(epoch.1)),
+            "suffix requires successful warm quote/close at the same original epoch"
+        );
+    }
+    if phase != "cold" {
+        let (staging, owner) = reopen_c(&fixture);
+        let mut unavailable = owner.open(current(&password("c"))).unwrap();
+        let endpoint = unavailable
+            .shared_writer_endpoint(&checker(&fixture))
+            .unwrap();
+        let retained = endpoint.retained_handoff().unwrap().unwrap();
+        assert_eq!(retained.operation, r1_operation());
+        assert_eq!(retained.predecessor_generation, 3);
+        let relation = SharedWriterRelationship::reopen(&endpoint).unwrap();
+        unavailable
+            .select_shared_writer(
+                endpoint.clone(),
+                relation,
+                r1_coordinator(
+                    &fixture,
+                    &card,
+                    &template,
+                    &root().join("r1-unavailable.sock"),
+                ),
+            )
+            .unwrap();
+        use std::os::unix::fs::MetadataExt;
+        let coordinator_inode = fs::metadata(root().join("p/c.sock")).unwrap().ino();
+        let hidden = UnavailableRequiredProvider::hide();
+        let refused =
+            unavailable.recovered_shared_start_preview(genesis(&fixture), false, deadline());
+        let error = refused
+            .err()
+            .expect("required provider outage must refuse native readiness");
+        assert_eq!(endpoint.retained_handoff().unwrap().unwrap(), retained);
+        drop(hidden);
+        // A connect-and-drop probe is malformed native framing and can retire
+        // this finite server. Instead prove the same coordinator socket serves
+        // a valid authenticated read after restoring the original provider.
+        assert_eq!(
+            fs::metadata(root().join("p/c.sock")).unwrap().ino(),
+            coordinator_inode
+        );
+        assert_eq!(signed_epoch(), epoch);
+        save(
+            &output.join("provider-refusal.json"),
+            &json!({"result":"PASS","withheld":"p/sa/m.sock","coordinator_same_socket_and_restored_current":true,"stage":"recovered_shared_start_preview","error":error.to_string(),"actor_started":false,"operation":retained.operation,"generation":epoch.0,"session":epoch.1}),
+        );
+        assert!(unavailable.close().unwrap().is_none());
+        drop(endpoint);
+        drop(staging);
+        save(
+            &base.join(format!(
+                "warm-and-provider-pass-{}.json",
+                std::env::var("CEC_S09_R1_ATTEMPT").unwrap()
+            )),
+            &json!({"operation":r1_operation(),"generation":epoch.0,"session":epoch.1}),
+        );
+        stage(
+            "R1-unavailable-required-provider-refused-and-restored",
+            started,
+        );
+    } else {
+        let expected = json!({"operation":r1_operation(),"generation":epoch.0,"session":epoch.1});
+        assert!(
+            fs::read_dir(&base)
+                .unwrap()
+                .filter_map(|entry| {
+                    let path = entry.unwrap().path();
+                    path.file_name()?
+                        .to_str()?
+                        .starts_with("warm-and-provider-pass-")
+                        .then_some(path)
+                })
+                .any(
+                    |path| serde_json::from_slice::<Value>(&fs::read(path).unwrap()).unwrap()
+                        == expected
+                ),
+            "cold retry requires completed warm/provider evidence at this exact original epoch"
+        );
+    }
+
+    save(
+        &output.join("cold-expected.json"),
+        &json!({"generation":epoch.0,"session":epoch.1,"operation":r1_operation(),"predecessor_generation":3}),
+    );
+    run_r1_cold_child(&output);
+    assert_eq!(signed_epoch(), epoch);
+    assert_eq!(catalog_files(), catalog_before);
+    assert_eq!(prior_control_attempt_files(), controls);
+    save(
+        &output.join("result.json"),
+        &json!({"result":"PASS","phase":phase,"operation":r1_operation(),"generation":epoch.0,"session":epoch.1,"contact_verifications":imports,"new_fence":0,"new_enrollment":0,"new_allocation":0,"new_recovery":0,"bootstrap_signatures":0,"payment_confirm":0,"payment_proofs":0,"payment_submissions":0,"payment_transactions":0,"fees":0,"financial_continue":0,"catalog_import_personal_uncovered_and_controls_preserved":true,"elapsed_ms":started.elapsed().as_millis()}),
+    );
+}
+fn run_r1_cold_child(output: &Path) {
+    // Reuse the tested source-isolation construction, selecting the R1 child
+    // and append-only outputs. No parent owner, endpoint or Vault lease survives.
+    run_cold_child_selected("current_c_verification_cold_child", Some(output));
+}
+#[test]
+#[ignore = "only the C-only S09-R1 cold namespace"]
+fn current_c_verification_cold_child() {
+    assert_eq!(std::env::var("CEC_S09_R1").as_deref(), Ok("1"));
+    assert_cold_namespace();
+    let output = r1_output();
+    let fixture = fixture();
+    let card = original_trust();
+    let template: Value =
+        serde_json::from_slice(&fs::read(root().join("c/runtime-template.json")).unwrap()).unwrap();
+    let expected: Value =
+        serde_json::from_slice(&fs::read(output.join("cold-expected.json")).unwrap()).unwrap();
+    let epoch = signed_epoch();
+    assert_eq!(epoch.0, 4);
+    assert_eq!(serde_json::to_value(epoch.1).unwrap(), expected["session"]);
+    let (staging, owner) = reopen_c(&fixture);
+    let progress = staging.progress().unwrap();
+    assert_eq!(progress.rows.len(), 2);
+    assert!(matches!(
+        progress.rows[1].material,
+        cec_wallet::native_restore_staging::RestoreMaterial::Missing
+    ));
+    let mut recovered = owner.open(current(&password("c"))).unwrap();
+    let endpoint = recovered
+        .shared_writer_endpoint(&checker(&fixture))
+        .unwrap();
+    let retained = endpoint.retained_handoff().unwrap().unwrap();
+    assert_eq!(retained.operation, r1_operation());
+    assert_eq!(retained.predecessor_generation, 3);
+    let relation = SharedWriterRelationship::reopen(&endpoint).unwrap();
+    recovered
+        .select_shared_writer(
+            endpoint.clone(),
+            relation,
+            r1_coordinator(&fixture, &card, &template, &root().join("cold.sock")),
+        )
+        .unwrap();
+    start_shared_c(&mut recovered, &fixture);
+    let state = binding::operation_destination(
+        binding::for_root(&root()).unwrap().return_root,
+        retained.operation,
+        retained.predecessor_generation,
+    )
+    .unwrap()
+    .join("cold-client");
+    if !state.exists() {
+        mkdir(&state);
+    }
+    let client = recovered.client(&root().join("cold.sock"), &state).unwrap();
+    let cold = output.join("cold");
+    mkdir(&cold);
+    assert_eq!(
+        r1_quote(&recovered, &client, &card, &state, &cold, false),
+        0
+    );
+    drop(client);
+    let report = recovered.stop_shared_writer().unwrap().unwrap();
+    save(&cold.join("actor-report.json"), &report);
+    healthy(&report);
+    assert!(recovered.close().unwrap().is_none());
+    assert_eq!(signed_epoch(), epoch);
+    assert_eq!(endpoint.retained_handoff().unwrap().unwrap(), retained);
+    drop(endpoint);
+    drop(staging);
+    save(
+        &cold.join("result.json"),
+        &json!({"result":"PASS","operation":retained.operation,"generation":epoch.0,"session":epoch.1,"contact_verifications":0,"healthy_close":true,"new_fence":0,"new_enrollment":0,"new_allocation":0,"proof_jobs":0,"network_jobs":0}),
+    );
+}
+
+fn assert_cold_namespace() {
+    assert!(!root().join("a/vault").exists() && !root().join("b/vault").exists());
+    assert!(
+        !Path::new("/inputs/a").exists()
+            && !Path::new("/inputs/b").exists()
+            && !Path::new("/inputs/package").exists()
+            && !Path::new("/inputs/companion").exists()
+    );
+    assert!(!root().join("native/s09-dispatch-seed").exists());
+    for denied in [
+        "w",
+        "protected-worker",
+        "services.plan",
+        "runtime-captures",
+        "public-retained",
+        "recovery",
+        "p/sa/config",
+        "p/sb/config",
+        "p/ra/config",
+        "p/rb/config",
+        "p/sa/db",
+        "p/sb/db",
+        "p/ra/db",
+        "p/rb/db",
+        "p/original-recovery-kit",
+    ] {
+        assert!(
+            !root().join(denied).exists(),
+            "cold source-private path remained visible"
+        );
+    }
+    let public_p: BTreeSet<_> = fs::read_dir(root().join("p"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert_eq!(
+        public_p,
+        ["enrollment", "c.sock", "sa", "sb", "ra", "rb"]
+            .map(std::ffi::OsString::from)
+            .into_iter()
+            .collect()
+    );
 }

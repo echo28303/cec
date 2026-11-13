@@ -48,6 +48,69 @@ pub(crate) fn payment_memo(quote: &Quote) -> Result<Vec<u8>> {
 mod tests {
     use super::*;
     #[test]
+    fn authenticated_contact_lookup_distinguishes_absence_from_corrupt_present_records() {
+        use crate::wallet_store::{self, Admission, BindingData, CompletionBudget, Metadata};
+        use std::os::unix::fs::PermissionsExt;
+        let root = [11; 32];
+        let scratch = crate::tests::scratch();
+        let executable = scratch.join("unused-contact-worker");
+        let bytes = b"#!/bin/false\n";
+        std::fs::write(&executable, bytes).unwrap();
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let runtime = ContactRuntime {
+            own_root: root,
+            change_root: [12; 32],
+            context: RequestContext {
+                network: [1; 32],
+                config: [3; 32],
+                profile: [2; 32],
+                genesis: [4; 32],
+            },
+            worker: PinnedContactWorker::pin(&executable, Sha256::digest(bytes).into()).unwrap(),
+        };
+        let metadata: Metadata = serde_json::from_value(serde_json::json!({
+            "schema": wallet_store::DOMAIN,
+            "seed": vec![0u8; 32],
+            "network": vec![1u8; 32],
+            "profile": vec![2u8; 32],
+            "binding": BindingData { config: [3; 32], genesis: [4; 32] },
+            "seed_only_guard": false,
+            "contradiction_guard": false,
+            "contradiction": null,
+            "observed_floor": null,
+            "private_floor": null,
+            "operation_count": 0,
+            "receipt_count": 0,
+            "event_count": 0,
+            "intent_count": 0,
+            "public_scan_count": 0,
+            "active_ordinary": 0,
+            "admission": Admission { ordinary_active: 4 },
+            "completion": CompletionBudget::default()
+        }))
+        .unwrap();
+        let metadata =
+            serde_json::to_vec(&serde_json::json!({"schema":wallet_store::DOMAIN,"data":metadata}))
+                .unwrap();
+        let current = crate::indexed_store::CurrentIndexKey::new(
+            &[b"s25-contact/".as_slice(), &root].concat(),
+        )
+        .unwrap();
+        for (rows,absent) in [
+            (vec![(b"p/unrelated".to_vec(),vec![1])],true),
+            (vec![(current.as_bytes().to_vec(),b"corrupt-present-contact".to_vec())],false),
+            (vec![(current.as_bytes().to_vec(),serde_json::to_vec(&serde_json::json!({"schema":wallet_store::DOMAIN,"data":{"root":root,"label":"retained but missing immutable trust evidence"}})).unwrap())],false),
+        ] {
+            let (directory,engine)=crate::indexed_store::tests::workflow_audit_snapshot(metadata.clone(),[12;32],[13;32],rows);
+            let store=wallet_store::pndr_recovery::retained_projection_store(engine).unwrap();
+            let mut wallet=WalletV2::from_store(store);
+            let result=runtime.lookup_contact(&mut wallet,&hex::encode(root),150);
+            if absent {assert!(matches!(result,Ok(None)));} else {assert!(result.is_err());}
+            drop(wallet);std::fs::remove_dir_all(directory).unwrap();
+        }
+        std::fs::remove_dir_all(scratch).unwrap();
+    }
+    #[test]
     fn quote_identity_binds_exact_asset_amount_fee_recipient_and_context() {
         let mut quote = Quote {
             legs: vec![crate::pndr_api::QuoteLeg {
@@ -187,18 +250,29 @@ impl ContactRuntime {
         root_hex: &str,
         now: u64,
     ) -> Result<ContactView> {
+        self.lookup_contact(wallet, root_hex, now)?
+            .ok_or(WalletError::RecoveryGuarded)
+    }
+    /// Absence is established only by a successful authenticated owning read.
+    /// Existing records still require current policy authentication; malformed,
+    /// conflicting, expired and unavailable observations propagate their error.
+    pub(crate) fn lookup_contact(
+        &self,
+        wallet: &mut WalletV2,
+        root_hex: &str,
+        now: u64,
+    ) -> Result<Option<ContactView>> {
         let root = id(root_hex)?;
-        let trusted = wallet
-            .store
-            .pndr_workflow_contact(&root)?
-            .ok_or(WalletError::RecoveryGuarded)?;
+        let Some(trusted) = wallet.store.pndr_workflow_contact(&root)? else {
+            return Ok(None);
+        };
         let policy = self.selected(
             wallet,
             root,
             if root == self.change_root { 2 } else { 1 },
             now,
         )?;
-        Ok(contact_view(&policy, &trusted.label))
+        Ok(Some(contact_view(&policy, &trusted.label)))
     }
     fn check_request(
         &self,

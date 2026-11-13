@@ -331,53 +331,13 @@ impl RecoveredMasterOwner {
     ) -> Result<RecoveryReadiness> {
         self.lifecycle.check_pending()?;
         let mut observed = self.owner.open_current(config, genesis, deadline)?;
-        crate::pndr_owner_backend::recovered_start_checkpoint(
-            &mut observed.wallet.store,
+        let result = crate::pndr_owner_backend::recovery_readiness_observation(
+            &mut observed.wallet,
             &mut observed.view,
             self.owner.contact_root(),
+            self.owner.report().writer_generation,
+            deadline,
         )?;
-        let mut after = None;
-        let mut eligible_native_notes = 0u64;
-        let mut eligible_native_amount = 0u128;
-        loop {
-            if Instant::now() >= deadline {
-                return Err(WalletError::RecoveryGuarded);
-            }
-            let notes = observed.wallet.store.nam_notes(after, 32)?;
-            if notes.is_empty() {
-                break;
-            }
-            after = notes.last().map(|n| n.nullifier);
-            for note in notes {
-                let opening = note.opening()?;
-                if opening.asset == cec_nam::note::NATIVE {
-                    if observed
-                        .view
-                        .spend(&note.nullifier)
-                        .map_err(|_| WalletError::History)?
-                        .is_some()
-                    {
-                        continue;
-                    }
-                    observed
-                        .wallet
-                        .pndr_eligible(&mut observed.view, note.nullifier)?;
-                    eligible_native_notes = eligible_native_notes
-                        .checked_add(1)
-                        .ok_or(WalletError::Limit)?;
-                    eligible_native_amount = eligible_native_amount
-                        .checked_add(u128::from(opening.amount))
-                        .ok_or(WalletError::Limit)?;
-                }
-            }
-        }
-        let result = RecoveryReadiness {
-            verified_height: observed.view.height(),
-            writer_generation: self.owner.report().writer_generation,
-            eligible_native_notes,
-            eligible_native_amount,
-            obligations_complete_and_empty: true,
-        };
         self.lifecycle.publish_pending(|| {
             if !(self.master.configuration_check()?)() {
                 return Err(WalletError::RecoveryGuarded);

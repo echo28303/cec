@@ -162,6 +162,23 @@ impl SharedWriterRestore {
 pub struct SharedWriterRuntime<'a>(&'a SharedOwner);
 
 impl SharedWriterRuntime<'_> {
+    /// Observe this exact admitted owner's current writer/history, complete
+    /// inventory and eligible inputs without constructing another actor or grant.
+    pub fn recovery_readiness(
+        &self,
+        config: &OwnerRuntimeConfig,
+        genesis: Arc<cec_abci::genesis::ApplicationGenesis>,
+        deadline: Instant,
+    ) -> Result<crate::native_catalog::RecoveryReadiness> {
+        let mut observed = self.0.open_current(config, genesis, deadline)?;
+        crate::pndr_owner_backend::recovery_readiness_observation(
+            &mut observed.wallet,
+            &mut observed.view,
+            self.0.contact_root(),
+            self.0.report().writer_generation,
+            deadline,
+        )
+    }
     /// Supply independent worker/profile/transport/runtime settings. Replace only
     /// the owner-owned restored layout and encrypted-input pins, then enforce the
     /// existing readiness, exact development profile and service checks.
