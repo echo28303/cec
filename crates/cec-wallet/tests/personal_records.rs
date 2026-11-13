@@ -209,6 +209,8 @@ fn normal_library_personal_records_are_durable_private_and_non_authoritative() {
     let original_request = fs::read(&request_file).unwrap();
     let initial = wallet.personal_records(&session, &records).unwrap();
     assert_eq!(initial.summary.live_records, 5);
+    assert_eq!(initial.summary.version, 2);
+    assert_eq!(initial.summary.conflicts, 0);
     assert_eq!(
         wallet
             .mutate_personal_records(&session, &records, &requests[2])

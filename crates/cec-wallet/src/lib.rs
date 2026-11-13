@@ -52,6 +52,8 @@ pub mod native_session_operation_review;
 pub mod paired_exchange;
 #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
 pub mod personal_records;
+#[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
+pub mod personal_sync;
 #[cfg(feature = "pndr-send-candidate")]
 pub mod pndr_api;
 #[cfg(feature = "pndr-recovery-candidate")]
@@ -315,6 +317,9 @@ pub enum WalletError {
     RecoveryGuarded,
     #[error("PERSONAL_RECORD_CONFLICT")]
     PersonalConflict,
+    /// A bounded personal history is missing authenticated causal ancestry.
+    #[error("PERSONAL_RECORD_DEPENDENCY_INCOMPLETE")]
+    PersonalDependency,
     #[error("TERMINAL_OR_SUPERSEDED_OPERATION")]
     TerminalOperation,
 }

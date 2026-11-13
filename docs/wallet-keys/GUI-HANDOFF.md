@@ -415,6 +415,52 @@ DTOs on revocation. Contacts/templates remain advisory data; create a later
 payment through owning destination/context validation and fresh exact consent.
 See the [S02 backend contract](W06-W10-BACKEND.md#s02-protected-personal-records-and-backup-composition).
 
+
+## S08 personal-sync caller
+
+Start with an independently authenticated original `PersonalRecords` capability.
+Call `NativeWallet::preview_personal_sync`, approve its exact
+`authorization_preview` through the ordinary native consent path, then call
+`enable_personal_sync`. The returned opaque `personal_sync::PersonalSync` belongs
+to that live custody/lifecycle; backup opening and Known Access do not enable it.
+The metadata-only S05A route is `StagedRestore::open_personal_sync(current, confirm)`.
+Its native callback receives exact `StagedPersonalSyncConsent` (scope, captured cut,
+six categories) after destination authentication. Return consent only for that
+shown purpose. It promotes no financial writer or Catalog allocator; captured
+progress/conflict count and mutable sync acquisition remain distinct.
+
+Use `export_file(bundle_id, path)` for a new manual encrypted file and
+`retry_export` for that same retained original. Export retains encrypted bytes
+and selects their exact fact in the same bounded namespace as imported facts
+(128 total). Retry reconciles both; a selected fact with missing original bytes
+refuses rather than regenerating encryption. Keep original bundle IDs after
+uncertainty; do not substitute another ID to evade a retained result.
+`preview_file(path)` authenticates a file without selecting it. Inspect its
+content-free summary/conflict count and deliberately call `apply(&preview)` for
+the precise destination cut. A foreign endpoint or changed cut refuses. File
+publication/readback, destination application and remote receipt are separate
+facts. No automatic delivery or network service is included.
+
+`acquire` explicitly loads authorized current records/conflict details using
+flattened `PersonalConflictView` heads (`PersonalRecordView`), with no raw owning
+receipt/account structures in the native projection.
+`cached` is pure display of that acquired cut; it does no I/O, helper, KDF or
+persistence and cannot independently discover an external CURRENT change. Forward
+lifecycle changes and conceal copied content after Lock. `mutate` keeps existing
+exact-parent semantics. `resolve(PersonalResolution)` binds the full sorted
+current competing-head set and intended permitted result; stale head sets refuse.
+A conflicted record has no silently selected value/revision. Show the explicit
+conflict and acquire alternatives through the private detail boundary before use.
+Deletion remains terminal: even a retained competing edit cannot resurrect its ID.
+
+Only WalletLabel, Contact, Annotation, Note, Category and Template synchronize.
+Preferences stay local and remain in backups; no security/enrollment/financial
+policy is transported. Contacts/templates supply advisory data, never destination
+verification or approval. Fresh payment validation/consent remains mandatory.
+The same-wallet group secret proves no unique device identity or remote revocation.
+See the [backend contract](W06-W10-BACKEND.md#s08-manual-personal-record-synchronization)
+and [finite formats](../current-data-formats.md).
+
 ## S01 native recovery inventory caller
 
 On Linux with `wallet-accounts-candidate,pndr-local-network-candidate`, use the

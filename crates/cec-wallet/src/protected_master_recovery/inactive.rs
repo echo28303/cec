@@ -70,6 +70,7 @@ struct InactivePayload {
     paused: bool,
     exposed: bool,
     acquisition: u8,
+    personal_records_initialized: bool,
 }
 impl Drop for InactivePayload {
     fn drop(&mut self) {
@@ -154,7 +155,7 @@ pub(super) fn authenticate_promoted_parent(
     require(vault.is_protected().map_err(vault_error)?)?;
     let data: InactivePayload = serde_json::from_slice(vault.payload()).map_err(refused)?;
     require(
-        data.schema == 1
+        data.schema == 2
             && data.intent == origin.intent
             && !data.paused
             && data.acquisition <= 3
@@ -249,7 +250,7 @@ impl InactiveMasterRecovery {
         };
         let intent_bytes = serde_json::to_vec(&intent).map_err(refused)?;
         let data = InactivePayload {
-            schema: 1,
+            schema: 2,
             intent: hash(&intent_bytes),
             root: *material.root(),
             key: *material.key(),
@@ -258,6 +259,7 @@ impl InactiveMasterRecovery {
             paused: false,
             exposed: false,
             acquisition: 0,
+            personal_records_initialized: false,
         };
         let encoded = Zeroizing::new(serde_json::to_vec(&data).map_err(refused)?);
         // Intent precedes original ciphertext. A prefix without a recoverable Vault
@@ -319,11 +321,12 @@ impl InactiveMasterRecovery {
                 let validate = || -> Result<()> {
                     let data: InactivePayload = serde_json::from_slice(bytes).map_err(refused)?;
                     require(
-                        data.schema == 1
+                        data.schema == 2
                             && data.intent == intent_digest
                             && !data.paused
                             && !data.exposed
                             && data.acquisition == 0
+                            && !data.personal_records_initialized
                             && data.root == *material.root()
                             && data.key == *material.key()
                             && data.lineage == material.lineage()?,
@@ -370,15 +373,20 @@ impl InactiveMasterRecovery {
         checker: &OfflineChecker,
         helpers: &cec_disclosure::account_view::PinnedHelpers,
         check: &dyn Fn() -> Result<()>,
+        publish: &dyn Fn(&mut dyn FnMut() -> Result<()>) -> Result<()>,
     ) -> Result<Self> {
         let (intent, intent_digest) = read_intent(directory, id)?;
         require(intent.operation == operation)?;
         require(matches!(&credential,Credential::Password{slot,..} if *slot==intent.slot))?;
         check()?;
-        let vault = vault::Vault::open(&directory.join(VAULT_DIRECTORY), id, unlock(&credential))
-            .map_err(vault_error)?;
+        let mut vault = vault::Vault::open_for_initialization_resume(
+            &directory.join(VAULT_DIRECTORY),
+            id,
+            unlock(&credential),
+        )
+        .map_err(vault_error)?;
         let data: InactivePayload = serde_json::from_slice(vault.payload()).map_err(refused)?;
-        require(data.schema == 1 && data.intent == intent_digest)?;
+        require(data.schema == 2 && data.intent == intent_digest)?;
         let saved = files::read(
             &directory.join(BODY),
             MAX_BODY + crate::protected_records::OVERHEAD,
@@ -406,6 +414,77 @@ impl InactiveMasterRecovery {
             checker,
             helpers,
         )?;
+        // Only the exact deterministic metadata-initialization candidate may
+        // continue here. Pending policy writes keep their existing explicit
+        // owner; they cannot be selected under this initialization identity.
+        if files::exists(&directory.join(VAULT_DIRECTORY).join("CANDIDATE"))? {
+            require(!data.personal_records_initialized)?;
+            let key = {
+                let mut local = Zeroizing::new([0; 32]);
+                hkdf::Hkdf::<Sha256>::new(Some(&id), &data.record_key)
+                    .expand(b"CEC-S08-STAGED-PERSONAL-LOCAL-v1\0", local.as_mut())
+                    .map_err(refused)?;
+                SelectedRecordKey::from_persisted(
+                    *local,
+                    id,
+                    material.summary().catalog.scope.wallet_id,
+                    material.summary().catalog.scope.root_ref,
+                    directory,
+                )
+                .map_err(refused)?
+            };
+            let path = directory.join("personal-records-v1");
+            let saved = files::read(
+                &path,
+                crate::personal_records::MAX_SNAPSHOT_BYTES + crate::protected_records::OVERHEAD,
+            )?;
+            let raw = key
+                .open(
+                    &path,
+                    RecordPurpose::PersonalRecords,
+                    &saved,
+                    crate::personal_records::MAX_SNAPSHOT_BYTES,
+                )
+                .map_err(refused)?;
+            require(
+                crate::personal_records::PersonalSnapshot::decode(
+                    &raw,
+                    material.summary().catalog.scope,
+                )? == material.personal()?,
+            )?;
+            let mut request = Sha256::new();
+            request.update(b"CEC-S08-STAGED-PERSONAL-INITIALIZATION-v1\0");
+            request.update(data.intent);
+            request.update(id);
+            let request: Id = request.finalize().into();
+            publish(&mut || {
+                vault
+                    .resume_payload(
+                        request,
+                        vault.generation(),
+                        unlock(&credential),
+                        |old, new| {
+                            let mut old: InactivePayload =
+                                serde_json::from_slice(old).map_err(|_| vault::Error::Invalid)?;
+                            let new: InactivePayload =
+                                serde_json::from_slice(new).map_err(|_| vault::Error::Invalid)?;
+                            if old.personal_records_initialized || !new.personal_records_initialized
+                            {
+                                return Err(vault::Error::Invalid);
+                            }
+                            old.personal_records_initialized = true;
+                            if serde_json::to_vec(&old).map_err(|_| vault::Error::Invalid)?
+                                != serde_json::to_vec(&new).map_err(|_| vault::Error::Invalid)?
+                            {
+                                return Err(vault::Error::Invalid);
+                            }
+                            Ok(())
+                        },
+                    )
+                    .map_err(vault_error)?;
+                Ok(())
+            })?;
+        }
         let custody = Self {
             directory: directory.into(),
             id,
@@ -422,7 +501,7 @@ impl InactiveMasterRecovery {
         let data: InactivePayload =
             serde_json::from_slice(self.vault.payload()).map_err(refused)?;
         require(
-            data.schema == 1
+            data.schema == 2
                 && data.acquisition <= 3
                 && data.intent == digest
                 && data.record_key != [0; 32]
@@ -491,6 +570,127 @@ impl InactiveMasterRecovery {
         check()?;
         Ok((destination, self.id, material, origin))
     }
+    /// Rewrap mutable personal metadata under destination-only custody. The
+    /// captured FullWallet and its root/Catalog lineage remain immutable; this
+    /// does not create setup, allocation, writer or financial recovery authority.
+    pub(crate) fn personal_store(
+        &mut self,
+        current: Credential<'_>,
+        check: &dyn Fn() -> Result<()>,
+        confirm: impl FnOnce() -> bool,
+        publish: &dyn Fn(&mut dyn FnMut() -> Result<()>) -> Result<()>,
+    ) -> Result<crate::protected_setup::personal::PersonalStore> {
+        use crate::protected_setup::personal::{PersonalStore, portable_sync_key};
+        check()?;
+        self.vault
+            .authenticate_current(unlock(&current))
+            .map_err(vault_error)?;
+        let mut data = self.load()?;
+        require(!data.paused)?;
+        require(confirm())?;
+        check()?;
+        let scope = self.material.summary().catalog.scope;
+        let mut local_key = Zeroizing::new([0; 32]);
+        hkdf::Hkdf::<Sha256>::new(Some(&self.id), &data.record_key)
+            .expand(b"CEC-S08-STAGED-PERSONAL-LOCAL-v1\0", local_key.as_mut())
+            .map_err(refused)?;
+        let key = SelectedRecordKey::from_persisted(
+            *local_key,
+            self.id,
+            scope.wallet_id,
+            scope.root_ref,
+            &self.directory,
+        )
+        .map_err(refused)?;
+        let decoded = recovery::wire::decode_current(self.material.raw())?;
+        let captured = cec_wallet_catalog::ImportedSnapshot::from_bytes(
+            &decoded.derived.checkpoint,
+            &StorageKey::from_bytes(data.key),
+            scope,
+            Some(&self.material.summary().catalog),
+        )
+        .map_err(refused)?;
+        let derived = self
+            .material
+            .intended()
+            .accounts
+            .iter()
+            .map(|account| {
+                (
+                    account.allocation.clone(),
+                    cec_wallet_catalog::ImportedIdentity {
+                        owner: account.expected.owner,
+                        network: account.expected.network,
+                        configuration: account.expected.config,
+                        profile: account.expected.profile,
+                        genesis: account.expected.genesis,
+                    },
+                )
+            })
+            .collect();
+        let sync_key = portable_sync_key(&data.root, &data.key, scope)?;
+        // Initialization can be reconciled only against the exact immutable
+        // capture. The selected Vault bit makes later absence fail closed.
+        if !data.personal_records_initialized {
+            let lock = self.directory.join("setup.lock");
+            match std::fs::symlink_metadata(&lock) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    files::publish_new(&lock, b"")?
+                }
+                Ok(_) => {}
+                Err(_) => return Err(WalletError::Io),
+            }
+            let initial = PersonalStore::from_captured(
+                key.clone(),
+                scope,
+                captured,
+                derived,
+                self.vault.configuration_check().map_err(vault_error)?,
+                sync_key,
+            )?;
+            check()?;
+            let initial_snapshot = self.material.personal()?;
+            data.personal_records_initialized = true;
+            let mut request = Sha256::new();
+            request.update(b"CEC-S08-STAGED-PERSONAL-INITIALIZATION-v1\0");
+            request.update(data.intent);
+            request.update(self.id);
+            let request: Id = request.finalize().into();
+            let encoded = Zeroizing::new(serde_json::to_vec(&data).map_err(refused)?);
+            check()?;
+            publish(&mut || {
+                initial.initialize_captured(&initial_snapshot)?;
+                self.vault
+                    .apply(
+                        request,
+                        self.vault.generation(),
+                        unlock(&current),
+                        vault::Change::Payload(&encoded),
+                    )
+                    .map_err(vault_error)?;
+                Ok(())
+            })?;
+            // The old configuration callback was invalidated by selection.
+            let store =
+                initial.with_configuration(self.vault.configuration_check().map_err(vault_error)?);
+            store.validate_open(&|| check())?;
+            check()?;
+            return Ok(store);
+        }
+        let store = PersonalStore::from_captured(
+            key,
+            scope,
+            captured,
+            derived,
+            self.vault.configuration_check().map_err(vault_error)?,
+            sync_key,
+        )?;
+        // Authenticate presence and all captured-reference joins before issuing
+        // the capability. A pending exact original remains for its own retry.
+        store.validate_open(&|| check())?;
+        check()?;
+        Ok(store)
+    }
     pub(crate) fn generation(&self) -> u64 {
         self.vault.generation()
     }
@@ -531,14 +731,16 @@ impl InactiveMasterRecovery {
                         let after: InactivePayload =
                             serde_json::from_slice(new).map_err(refused)?;
                         require(
-                            before.schema == 1
-                                && after.schema == 1
+                            before.schema == 2
+                                && after.schema == 2
                                 && before.intent == digest
                                 && after.intent == digest
                                 && before.root == after.root
                                 && before.key == after.key
                                 && before.lineage == after.lineage
                                 && before.record_key == after.record_key
+                                && before.personal_records_initialized
+                                    == after.personal_records_initialized
                                 && before.acquisition <= 3
                                 && after.acquisition == acquisition
                                 && after.paused == paused
@@ -842,7 +1044,8 @@ pub(crate) fn exercise_original_candidate(
             credential(),
             checker,
             helpers,
-            &|| Ok(())
+            &|| Ok(()),
+            &|work| work(),
         )
         .is_err()
     );
@@ -882,6 +1085,7 @@ pub(crate) fn exercise_original_candidate(
         checker,
         helpers,
         &|| Ok(()),
+        &|work| work(),
     )
     .unwrap();
     let facts = reopened.facts().unwrap();
@@ -917,7 +1121,8 @@ pub(crate) fn exercise_original_candidate(
             credential(),
             checker,
             helpers,
-            &|| Ok(())
+            &|| Ok(()),
+            &|work| work(),
         )
         .is_err()
     );
@@ -935,7 +1140,8 @@ pub(crate) fn exercise_original_candidate(
             credential(),
             checker,
             helpers,
-            &|| Ok(())
+            &|| Ok(()),
+            &|work| work(),
         )
         .is_err()
     );

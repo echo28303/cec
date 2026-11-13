@@ -577,6 +577,13 @@ fn s02_current_full_wallet_requires_scoped_snapshot_and_refuses_v2() {
             .intended()
             .is_err()
     );
+    let mut old_personal = intended.clone();
+    old_personal.personal.as_mut().unwrap().snapshot.version = 1;
+    assert!(
+        records::IntendedRecord::new(&old_personal)
+            .intended()
+            .is_err()
+    );
     let mut foreign = intended.clone();
     foreign.personal.as_mut().unwrap().scope.wallet_id[0] ^= 1;
     assert!(records::IntendedRecord::new(&foreign).intended().is_err());

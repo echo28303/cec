@@ -284,6 +284,8 @@ fn valid_personal(
     scope: cec_wallet_catalog::Scope,
 ) -> bool {
     personal.is_some_and(|p| {
-        p.scope == scope && p.snapshot.version == 1 && p.snapshot.digest != [0; 32]
+        p.scope == scope
+            && p.snapshot.version == crate::personal_records::PERSONAL_SNAPSHOT_VERSION
+            && p.snapshot.digest != [0; 32]
     })
 }

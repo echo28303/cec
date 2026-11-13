@@ -2,7 +2,8 @@
 
 S00 established the integration contract. S01 adds the bounded native recovery
 inventory; S02 adds protected personal records and FullWallet composition; S03 adds
-private verified saved-copy records; S04 adds bounded authorized revisions below. The inspected
+private verified saved-copy records; S04 adds bounded authorized revisions; S08
+adds manual encrypted same-original-wallet metadata synchronization below. The inspected
 2026-11-11 foundation is source `9570354146a6b469a4d8e74d90f436e475cb73b6`,
 support `0ebcd581679c09e22ed3b19905a90a196c17790c`. It includes delivered W04/W05
 source `2da7b34a00fa56cd8248771de09c88ba264c2d25` and its [S11 handoff][w04-s11].
@@ -20,7 +21,7 @@ the named boundary only when its missing behavior is selected.
 | Consumer | Existing owner / source | Reused evidence and exact remaining work |
 | --- | --- | --- |
 | S01 recovery coverage | [NativeCatalog::inventory](../../crates/cec-wallet/src/native_catalog.rs), [complete recovery-set adapters](../../crates/cec-wallet/src/native_catalog_recovery_set.rs), [wallet_recovery_package](../../crates/cec-wallet/src/wallet_recovery_package.rs), [wallet_replacement::InventoryEntry/InventoryProvenance](../../crates/cec-wallet/src/wallet_replacement.rs) | S01 implements [NativeWallet recovery inventory](../../crates/cec-wallet/src/native_recovery_inventory.rs) over authenticated local custody/Catalog and opaque capture/package results. [W04/W05 S06][w04-s06] and [S09][w04-s09] retain their original financial/Catalog scopes. Replacement caller declarations are not authenticated coverage; service/financial readiness remains unestablished without its owner. |
-| S02 personal records; S08 synchronization | [personal records](../../crates/cec-wallet/src/personal_records.rs), [native adapter](../../crates/cec-wallet/src/native_personal_records.rs), [master custody](../../crates/cec-wallet/src/protected_personal_records.rs) | S02 implements bounded protected local records, exact revisions/tombstones, default FullWallet composition, inactive saved-file opening and deliberate same-original-wallet metadata application. Account labels remain Catalog-owned. S08 transport, membership and distributed conflict handling remain later work. |
+| S02 personal records; S08 synchronization | [personal records](../../crates/cec-wallet/src/personal_records.rs), [native adapter](../../crates/cec-wallet/src/native_personal_records.rs), [master custody](../../crates/cec-wallet/src/protected_personal_records.rs) | S02 supplies protected records and current FullWallet composition. S08 adds bounded causal conflicts/resolutions, terminal tombstones and an explicitly consented encrypted-file route for authenticated same-original custody, including metadata-only inactive staging. Catalog remains the account-label owner; no financial writer is activated. |
 | S03 saved copies; S04 revisions | [NativeWallet::{prepare_composed_recovery,resume_composed_recovery,export_composed_recovery}](../../crates/cec-wallet/src/native_session_portable.rs), [recovery package](RECOVERY-PACKAGE.md) | [S05][w04-s05]/[S06][w04-s06] demonstrate protected saved-file opening and inactive imports within their method/input scope. S03 implements explicit per-location saved/opened observations and private durable copy records; financial restoration remains separate; S05A adds inactive v3 destination custody below. S04 implements the narrow [standing revision policy](#s04-authorized-automatic-revisions) and lineage. One-use export approval is not standing policy. |
 | S05 original-master/per-account restore | [CatalogOpening::preview_owner_restore, MasterOwnerSelection and recovered stages](../../crates/cec-wallet/src/native_catalog_owner.rs), [restore](RESTORE.md), [Catalog continuity](CATALOG-CONTINUITY.md) | [S09][w04-s09] executed original-master recovery, allocation 7, covered Derived-owner Restore/FENCE, explicit Start, quote and cold reopen. S05 owns resumable job/per-account progress, uncovered dependencies and deliberate pause; imported-account financial activation is not established by that result. |
 | S06 original pending operations | [RuntimeClient / RetainedCommand](../../crates/cec-wallet/src/runtime_client.rs), [original-operation semantics](GUI-HANDOFF.md#actionable-failures-and-original-operation-ownership) | Existing retain/load/query_original and specific continue_original_contact_payment/continue_original_swap/staking continuations own request identity and effects. S06 owns a scoped review/eligible-action projection, using original journals rather than a new financial journal. Historical S08 lost-reply evidence retains its original scope. |
@@ -256,13 +257,19 @@ openings. Contacts and templates never supply verification, credentials, roles,
 standing consent or payment approval. A later payment validates its destination
 and full context afresh and retains its own exact terms and approval.
 
-One bounded ordered revision prefix supplies exact-parent mutation, exact request
-idempotence and terminal tombstones. A changed original request, stale parent,
-retarget or conflicting whole snapshot returns `PERSONAL_RECORD_CONFLICT` without
-overwriting selection. A deleted ID requires a fresh ID for a new record. Import
-accepts an exact equal or extending prefix only, preserving local newer values
-and tombstones. There is no merge engine, second financial journal or sync service.
+S08 replaces the ordered revision prefix with bounded per-record causal history.
+Local edits still require an exact selected parent and immutable target. Concurrent
+allowed edits retain all alternatives, with no automatic winner; independent
+records still merge. A deliberate resolution binds the exact observed heads.
+Replayed consumed branches do not reopen the conflict. Deletion is terminal for
+the stable ID, including delete-versus-concurrent-edit conflicts; deliberate
+recreation needs a fresh ID. Unknown ancestry and unavailable authenticated
+account evidence refuse/defer without guessed parents or fabricated Catalog rows.
+
+Exact whole-backup application remains a separate approved recovery action; it
+must extend the selected history rather than invoking sync merge implicitly.
 Snapshot, count and text bounds are in the [format registry](../current-data-formats.md).
+Overflow preserves the selected complete state; no history is silently evicted.
 Deletion does not erase older encrypted backups or guarantee forensic erasure.
 
 The store derives its dedicated key inside authenticated master custody using
@@ -274,7 +281,7 @@ has no independent freshness anchor in this local design.
 
 Current FullWallet v3 includes a portable canonical snapshot by default. Capture,
 preview/intended records, exact approval, source recheck and saved-file validation
-bind the same private original scope, revision/counts and digest. Empty is an
+bind the same private original scope, complete causal history/counts and digest. Empty is an
 explicit authenticated snapshot. Local path-bound record ciphertext and keys never
 enter the portable body. Existing original/imported financial validators remain
 required. SelectedSpending and SelectedViewing contain no snapshot or master key.
@@ -299,6 +306,59 @@ the last facts/cuts with a gap. Display remains pure and returns no record conte
 paths, receipts, trust cards, credentials or raw packages. Direct private record
 reads return only explicit selected metadata fields; Debug and errors conceal
 content. The trusted host must discard/conceal copied content on revocation.
+
+
+## S08 manual personal-record synchronization
+
+`NativeWallet::{preview_personal_sync,enable_personal_sync}` use authenticated
+original-master personal custody and exact native opt-in. A separately unlocked
+S05A staged destination uses `StagedRestore::open_personal_sync` and exact
+`StagedPersonalSyncConsent` over its retained original root/Catalog scope. Its
+captured Catalog supplies reference evidence only; unavailable new accounts remain
+dependencies. The mutable local
+personal store is independently rewrapped at the destination. Original capture,
+restore progress and all financial authority remain owned by their existing paths.
+A saved-file opening, Known Access row, matching account ID or shared Household
+account alone cannot enroll. Each cold session requires fresh local consent.
+
+`PersonalSync` is the one manual-file endpoint over `PersonalStore`.
+`export_file` retains original encrypted bytes, then selects their exact
+ID/digest fact through the protected candidate/selection before saved-file
+publication/readback. Imported and exported facts share the snapshot's existing
+128-fact namespace. `retry_export` reconciles those exact bytes and fact after
+uncertainty or later edits; a selected fact with missing original bytes refuses
+rather than generating a replacement nonce. No second journal/manifest is added. `preview_file` authenticates the whole bounded file, all included history
+and immutable scopes, then binds the actual destination cut. `apply` selects that
+exact candidate or reconciles its original. A stale preview refuses; opening a
+file alone changes no metadata. Independent records merge while concurrent
+alternatives remain explicit. `resolve` binds all observed heads. `acquire`
+intentionally reads protected state; `cached` only projects the acquired cut with
+a pure lifecycle check. The host samples CURRENT at acquisition/publication and
+conceals copied details after Lock; cached rendering does not poll external files.
+
+The allowlist is WalletLabel, Contact, Annotation, Note, Category and Template.
+Every Preference ancestor, deletion and resolution stays local/backup-only.
+Catalog account labels, security settings, credentials, access roles, standing
+approvals, W10 enrollment, financial/signing material and native paths are absent
+from this carrier. FullWallet backup includes the complete v2 personal history,
+including unresolved alternatives, resolved ancestry, tombstones and local
+Preferences. Strict backup application remains distinct from causal merge.
+
+The transport key is purpose-separated HKDF-SHA256 inside authenticated root and
+Catalog-key custody, with original scope bound to the derivation. It is neither a
+local path key nor a financial account key/password. File authentication proves
+membership in the same-wallet secret group; it provides no device identity,
+remote receipt, exclusive ownership, revocation or rollback anchor. A successful
+export proves a saved local file. The [format registry](../current-data-formats.md)
+owns crypto domains and finite limits. Complete rollback of all local protected
+history remains outside detection without an independent freshness source.
+
+This reuses one personal-record engine and the existing protected candidate/
+selection primitive. It removes the obsolete whole-prefix representation without
+adding fallback, automatic migration, a watcher, hosted service or parallel
+financial journal. New metadata does not rewrite frozen financial terms,
+reservations, recipient validation or payment consent. S09 writer/recovered-host
+composition and public activation remain separately authorized work.
 
 ## S03 explicit saved copies
 

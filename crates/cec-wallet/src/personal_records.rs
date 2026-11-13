@@ -1,5 +1,5 @@
 //! Bounded private metadata. Values are display data, never financial authority.
-//! The complete local revision prefix is retained; conflicts refuse atomically.
+//! Bounded causal history retains alternatives, resolutions and terminal deletions.
 use crate::{Result, WalletError};
 use cec_core::Id;
 use cec_wallet_catalog::{ImportReceipt, ImportedIdentity, Receipt, Scope};
@@ -14,7 +14,9 @@ pub const MAX_RECORDS: usize = 128;
 pub const MAX_REVISIONS: usize = 512;
 pub const MAX_TEXT_BYTES: usize = 4096;
 const MAX_RECORD_BYTES: usize = 16 * 1024;
-const PURPOSE: &str = "CEC-W06-PERSONAL-SNAPSHOT-v1";
+pub const MAX_APPLIED_BUNDLES: usize = 128;
+pub const PERSONAL_SNAPSHOT_VERSION: u16 = 2;
+const PURPOSE: &str = "CEC-W06-PERSONAL-SNAPSHOT-v2";
 
 fn refused<T>() -> Result<T> {
     Err(WalletError::RecoveryGuarded)
@@ -104,11 +106,29 @@ pub struct PersonalMutation {
     /// None selects a durable deletion tombstone.
     pub value: Option<PersonalValue>,
 }
+/// Explicit resolution of precisely the currently observed competing heads.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PersonalResolution {
+    pub request_id: Id,
+    pub record_id: Id,
+    pub expected_heads: Vec<Id>,
+    pub value: Option<PersonalValue>,
+}
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Revision {
     revision: Id,
     mutation: PersonalMutation,
+    /// Empty for an ordinary single-parent event; complete consumed heads for
+    /// a resolution. Original request/parent bytes are never rewritten.
+    resolved_heads: Vec<Id>,
+}
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AppliedBundle {
+    bundle_id: Id,
+    digest: Id,
 }
 #[derive(Clone, PartialEq, Eq, Serialize)]
 pub struct PersonalSnapshot {
@@ -117,6 +137,7 @@ pub struct PersonalSnapshot {
     scope: Scope,
     generation: u64,
     revisions: Vec<Revision>,
+    applied_bundles: Vec<AppliedBundle>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -126,13 +147,41 @@ struct SnapshotInput {
     scope: Scope,
     generation: u64,
     revisions: Vec<Revision>,
+    applied_bundles: Vec<AppliedBundle>,
 }
-/// Explicit caller-visible selected values. Debug always conceals user content.
+// Nested FullWallet and sync bodies deserialize through this same v2 owner.
+// Historical v1 bytes are refused rather than silently converted.
+impl<'de> Deserialize<'de> for PersonalSnapshot {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        let input = SnapshotInput::deserialize(deserializer)?;
+        let this = Self {
+            purpose: input.purpose,
+            version: input.version,
+            scope: input.scope,
+            generation: input.generation,
+            revisions: input.revisions,
+            applied_bundles: input.applied_bundles,
+        };
+        this.validate(this.scope)
+            .map_err(|_| serde::de::Error::custom("invalid personal snapshot"))?;
+        Ok(this)
+    }
+}
+/// A conflicted record deliberately has no selected value or selected revision.
+/// Call `conflicts` to acquire its alternatives through the detail boundary.
 #[derive(Clone, PartialEq, Eq)]
 pub struct PersonalRecord {
     pub id: Id,
     pub revision: Id,
     pub value: Option<PersonalValue>,
+    pub conflicted: bool,
+}
+#[derive(Clone, PartialEq, Eq)]
+pub struct PersonalConflict {
+    pub record_id: Id,
+    pub heads: Vec<PersonalRecord>,
 }
 /// Content-free summary safe for approval and recovery inventory projections.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -142,6 +191,7 @@ pub struct PersonalSummary {
     pub generation: u64,
     pub live_records: u32,
     pub tombstones: u32,
+    pub conflicts: u32,
     pub digest: Id,
 }
 macro_rules! redacted {
@@ -159,6 +209,8 @@ redacted!(
     PersonalMutation,
     PersonalSnapshot,
     PersonalRecord,
+    PersonalResolution,
+    PersonalConflict,
     ContactProvenance,
     Appearance
 );
@@ -329,6 +381,23 @@ fn valid_categories(ids: &[Id]) -> bool {
         && !ids.contains(&[0; 32])
         && ids.iter().collect::<BTreeSet<_>>().len() == ids.len()
 }
+impl Revision {
+    fn parents(&self) -> Vec<Id> {
+        if self.resolved_heads.is_empty() {
+            self.mutation.expected_parent.into_iter().collect()
+        } else {
+            self.resolved_heads.clone()
+        }
+    }
+    fn identity(scope: Scope, mutation: &PersonalMutation, heads: &[Id]) -> Result<Id> {
+        let mut hash = Sha256::new();
+        hash.update(b"CEC-W06-PERSONAL-REVISION-v2\0");
+        hash.update(scope.wallet_id);
+        hash.update(scope.root_ref);
+        hash.update(serde_json::to_vec(&(mutation, heads)).map_err(|_| WalletError::Artifact)?);
+        Ok(hash.finalize().into())
+    }
+}
 impl PersonalSnapshot {
     pub(crate) fn empty(scope: Scope) -> Result<Self> {
         if scope.wallet_id == [0; 32] || scope.root_ref == [0; 32] {
@@ -336,10 +405,11 @@ impl PersonalSnapshot {
         }
         Ok(Self {
             purpose: PURPOSE.into(),
-            version: 1,
+            version: PERSONAL_SNAPSHOT_VERSION,
             scope,
             generation: 0,
             revisions: Vec::new(),
+            applied_bundles: Vec::new(),
         })
     }
     pub(crate) fn decode(bytes: &[u8], expected: Scope) -> Result<Self> {
@@ -354,6 +424,7 @@ impl PersonalSnapshot {
             scope: input.scope,
             generation: input.generation,
             revisions: input.revisions,
+            applied_bundles: input.applied_bundles,
         };
         this.validate(expected)?;
         if this.canonical_bytes()?.as_slice() != bytes {
@@ -369,36 +440,79 @@ impl PersonalSnapshot {
         Ok(bytes)
     }
     pub fn commitment(&self) -> Id {
-        // This type is constructible only through bounded checked paths.
         let bytes = serde_json::to_vec(self).expect("personal snapshot serialization");
         let mut hash = Sha256::new();
-        hash.update(b"CEC-W06-PERSONAL-COMMITMENT-v1\0");
+        hash.update(b"CEC-W06-PERSONAL-COMMITMENT-v2\0");
         hash.update(bytes);
         hash.finalize().into()
     }
+    fn heads(&self) -> BTreeMap<Id, Vec<&Revision>> {
+        let consumed: BTreeSet<Id> = self.revisions.iter().flat_map(Revision::parents).collect();
+        let mut heads: BTreeMap<Id, Vec<&Revision>> = BTreeMap::new();
+        for event in &self.revisions {
+            if !consumed.contains(&event.revision) {
+                heads
+                    .entry(event.mutation.record_id)
+                    .or_default()
+                    .push(event);
+            }
+        }
+        for values in heads.values_mut() {
+            values.sort_by_key(|e| e.revision);
+        }
+        heads
+    }
+    fn record(event: &Revision) -> PersonalRecord {
+        PersonalRecord {
+            id: event.mutation.record_id,
+            revision: event.revision,
+            value: event.mutation.value.clone(),
+            conflicted: false,
+        }
+    }
     pub fn summary(&self) -> PersonalSummary {
         let records = self.records();
+        let tombstones: BTreeSet<Id> = self
+            .revisions
+            .iter()
+            .filter(|r| r.mutation.value.is_none())
+            .map(|r| r.mutation.record_id)
+            .collect();
         PersonalSummary {
             version: self.version,
             generation: self.generation,
             live_records: records.iter().filter(|r| r.value.is_some()).count() as u32,
-            tombstones: records.iter().filter(|r| r.value.is_none()).count() as u32,
+            tombstones: tombstones.len() as u32,
+            conflicts: records.iter().filter(|r| r.conflicted).count() as u32,
             digest: self.commitment(),
         }
     }
     pub fn records(&self) -> Vec<PersonalRecord> {
-        let mut records = BTreeMap::new();
-        for r in &self.revisions {
-            records.insert(
-                r.mutation.record_id,
-                PersonalRecord {
-                    id: r.mutation.record_id,
-                    revision: r.revision,
-                    value: r.mutation.value.clone(),
-                },
-            );
-        }
-        records.into_values().collect()
+        self.heads()
+            .into_iter()
+            .map(|(id, heads)| {
+                if heads.len() == 1 {
+                    Self::record(heads[0])
+                } else {
+                    PersonalRecord {
+                        id,
+                        revision: [0; 32],
+                        value: None,
+                        conflicted: true,
+                    }
+                }
+            })
+            .collect()
+    }
+    pub fn conflicts(&self) -> Vec<PersonalConflict> {
+        self.heads()
+            .into_iter()
+            .filter(|(_, heads)| heads.len() > 1)
+            .map(|(record_id, heads)| PersonalConflict {
+                record_id,
+                heads: heads.into_iter().map(Self::record).collect(),
+            })
+            .collect()
     }
     pub(crate) fn values(&self) -> impl Iterator<Item = &PersonalValue> {
         self.revisions
@@ -408,101 +522,304 @@ impl PersonalSnapshot {
     pub(crate) fn scope(&self) -> Scope {
         self.scope
     }
+    // Deterministic topological order means receiving the same valid event set
+    // in either order produces the same semantics and canonical snapshot.
+    fn ordered(events: Vec<Revision>) -> Result<Vec<Revision>> {
+        if events.len() > MAX_REVISIONS
+            || events
+                .iter()
+                .any(|event| event.resolved_heads.len() > MAX_REVISIONS)
+        {
+            return Err(WalletError::Limit);
+        }
+        let mut pending = BTreeMap::new();
+        for event in events {
+            if pending.insert(event.revision, event).is_some() {
+                return refused();
+            }
+        }
+        let mut seen = BTreeSet::new();
+        let mut ordered = Vec::new();
+        while !pending.is_empty() {
+            let ready = pending
+                .iter()
+                .find(|(_, e)| e.parents().iter().all(|p| seen.contains(p)))
+                .map(|(id, _)| *id)
+                .ok_or(WalletError::PersonalDependency)?;
+            let event = pending.remove(&ready).ok_or(WalletError::Artifact)?;
+            seen.insert(ready);
+            ordered.push(event);
+        }
+        Ok(ordered)
+    }
+    fn normalized(mut self) -> Result<Self> {
+        self.revisions = Self::ordered(self.revisions)?;
+        self.applied_bundles.sort_by_key(|b| b.bundle_id);
+        self.generation = (self.revisions.len() + self.applied_bundles.len()) as u64;
+        self.validate(self.scope)?;
+        self.canonical_bytes()?;
+        Ok(self)
+    }
     pub(crate) fn validate(&self, expected: Scope) -> Result<()> {
         if self.purpose != PURPOSE
-            || self.version != 1
+            || self.version != PERSONAL_SNAPSHOT_VERSION
             || self.scope != expected
-            || self.generation != self.revisions.len() as u64
-            || self.revisions.len() > MAX_REVISIONS
+            || self.scope.wallet_id == [0; 32]
+            || self.scope.root_ref == [0; 32]
+            || self.generation != (self.revisions.len() + self.applied_bundles.len()) as u64
         {
             return refused();
         }
-        let mut built = Self::empty(expected)?;
-        for r in &self.revisions {
-            let next = built.successor(&r.mutation)?;
-            if next.revisions.len() != built.revisions.len() + 1 || next.revisions.last() != Some(r)
+        if self.revisions.len() > MAX_REVISIONS || self.applied_bundles.len() > MAX_APPLIED_BUNDLES
+        {
+            return Err(WalletError::Limit);
+        }
+        if Self::ordered(self.revisions.clone())? != self.revisions {
+            return refused();
+        }
+        let mut seen: BTreeMap<Id, &Revision> = BTreeMap::new();
+        let mut requests = BTreeSet::new();
+        let mut originals: BTreeMap<Id, &PersonalValue> = BTreeMap::new();
+        let mut ancestors: BTreeMap<Id, BTreeSet<Id>> = BTreeMap::new();
+        for event in &self.revisions {
+            let m = &event.mutation;
+            if m.record_id == [0; 32]
+                || m.request_id == [0; 32]
+                || m.expected_parent == Some([0; 32])
+                || !requests.insert(m.request_id)
+                || event.revision != Revision::identity(self.scope, m, &event.resolved_heads)?
             {
                 return refused();
             }
-            built = next;
+            if let Some(value) = &m.value {
+                value.validate(self.scope)?;
+            }
+            let parents = event.parents();
+            if !event.resolved_heads.is_empty()
+                && (m.expected_parent.is_some()
+                    || parents.len() < 2
+                    || parents.windows(2).any(|w| w[0] >= w[1]))
+            {
+                return refused();
+            }
+            let mut ancestry = BTreeSet::new();
+            for parent in &parents {
+                let prior = seen.get(parent).ok_or(WalletError::PersonalDependency)?;
+                if prior.mutation.record_id != m.record_id {
+                    return refused();
+                }
+                let prior_ancestors = ancestors.get(parent).ok_or(WalletError::Artifact)?;
+                if parents.iter().any(|other| prior_ancestors.contains(other)) {
+                    return refused();
+                }
+                if m.value.is_some()
+                    && (prior.mutation.value.is_none()
+                        || prior_ancestors
+                            .iter()
+                            .any(|id| seen[id].mutation.value.is_none()))
+                {
+                    return Err(WalletError::PersonalConflict);
+                }
+                ancestry.extend(prior_ancestors);
+                ancestry.insert(*parent);
+            }
+            if parents.is_empty() {
+                let value = m.value.as_ref().ok_or(WalletError::PersonalConflict)?;
+                if originals.insert(m.record_id, value).is_some() {
+                    return Err(WalletError::PersonalConflict);
+                }
+            } else {
+                let original = originals
+                    .get(&m.record_id)
+                    .ok_or(WalletError::PersonalDependency)?;
+                if m.value
+                    .as_ref()
+                    .is_some_and(|new| !same_target(original, new))
+                {
+                    return Err(WalletError::PersonalConflict);
+                }
+            }
+            ancestors.insert(event.revision, ancestry);
+            seen.insert(event.revision, event);
         }
+        if originals.len() > MAX_RECORDS {
+            return Err(WalletError::Limit);
+        }
+        let mut last = None;
+        for bundle in &self.applied_bundles {
+            if bundle.bundle_id == [0; 32]
+                || bundle.digest == [0; 32]
+                || last.is_some_and(|prior| prior >= bundle.bundle_id)
+            {
+                return refused();
+            }
+            last = Some(bundle.bundle_id);
+        }
+        self.canonical_bytes()?;
         Ok(())
     }
     pub(crate) fn successor(&self, mutation: &PersonalMutation) -> Result<Self> {
-        if mutation.record_id == [0; 32]
-            || mutation.request_id == [0; 32]
-            || mutation.expected_parent == Some([0; 32])
-        {
-            return refused();
-        }
-        if let Some(value) = &mutation.value {
-            value.validate(self.scope)?;
-        }
         if let Some(old) = self
             .revisions
             .iter()
             .find(|r| r.mutation.request_id == mutation.request_id)
         {
-            return if old.mutation == *mutation {
+            return if old.mutation == *mutation && old.resolved_heads.is_empty() {
                 Ok(self.clone())
             } else {
                 Err(WalletError::PersonalConflict)
             };
         }
-        let old = self
-            .revisions
-            .iter()
-            .rev()
-            .find(|r| r.mutation.record_id == mutation.record_id);
-        if old.map(|r| r.revision) != mutation.expected_parent
-            || (old.is_none() && mutation.value.is_none())
+        let heads = self.heads();
+        let current = heads.get(&mutation.record_id);
+        if current.is_some_and(|h| h.len() != 1)
+            || current.map(|h| h[0].revision) != mutation.expected_parent
+            || self
+                .revisions
+                .iter()
+                .any(|r| r.mutation.record_id == mutation.record_id && r.mutation.value.is_none())
         {
             return Err(WalletError::PersonalConflict);
         }
-        // Record kind is stable across revisions, including deletion history.
-        let original_value = self
-            .revisions
-            .iter()
-            .find(|r| r.mutation.record_id == mutation.record_id)
-            .and_then(|r| r.mutation.value.as_ref());
-        // A deleted stable identity is terminal; recreation uses a fresh ID.
-        if old.is_some_and(|r| r.mutation.value.is_none()) {
-            return Err(WalletError::PersonalConflict);
-        }
-        if let (Some(old), Some(new)) = (original_value, mutation.value.as_ref()) {
-            if !same_target(old, new) {
-                return Err(WalletError::PersonalConflict);
-            }
-        }
-        if self.revisions.len() >= MAX_REVISIONS
-            || (old.is_none() && self.records().len() >= MAX_RECORDS)
-        {
-            return Err(WalletError::Limit);
-        }
-        let mut hash = Sha256::new();
-        hash.update(b"CEC-W06-PERSONAL-REVISION-v1\0");
-        hash.update(self.scope.wallet_id);
-        hash.update(self.scope.root_ref);
-        hash.update(serde_json::to_vec(mutation).map_err(|_| WalletError::Artifact)?);
         let mut next = self.clone();
-        next.generation += 1;
         next.revisions.push(Revision {
-            revision: hash.finalize().into(),
+            revision: Revision::identity(self.scope, mutation, &[])?,
             mutation: mutation.clone(),
+            resolved_heads: vec![],
         });
-        next.canonical_bytes()?;
-        Ok(next)
+        next.normalized()
     }
-    /// Conservative atomic import: exact prefix only. No competing branch,
-    /// older cut, tombstone resurrection or wall-clock merge is accepted.
+    pub fn resolve(&self, resolution: &PersonalResolution) -> Result<Self> {
+        let mutation = PersonalMutation {
+            request_id: resolution.request_id,
+            record_id: resolution.record_id,
+            expected_parent: None,
+            value: resolution.value.clone(),
+        };
+        if let Some(old) = self
+            .revisions
+            .iter()
+            .find(|r| r.mutation.request_id == resolution.request_id)
+        {
+            return if old.mutation == mutation && old.resolved_heads == resolution.expected_heads {
+                Ok(self.clone())
+            } else {
+                Err(WalletError::PersonalConflict)
+            };
+        }
+        let heads = self.heads();
+        let expected: Vec<Id> = heads
+            .get(&resolution.record_id)
+            .into_iter()
+            .flatten()
+            .map(|e| e.revision)
+            .collect();
+        if expected.len() < 2
+            || expected != resolution.expected_heads
+            || (resolution.value.is_some()
+                && self.revisions.iter().any(|r| {
+                    r.mutation.record_id == resolution.record_id && r.mutation.value.is_none()
+                }))
+        {
+            return Err(WalletError::PersonalConflict);
+        }
+        let mut next = self.clone();
+        next.revisions.push(Revision {
+            revision: Revision::identity(self.scope, &mutation, &expected)?,
+            mutation,
+            resolved_heads: expected,
+        });
+        next.normalized()
+    }
+    /// Strict recovery admission preserves every selected event and receipt.
+    /// This never unions competing histories or admits an older backup.
     pub(crate) fn accepts(&self, incoming: &Self) -> Result<()> {
         incoming.validate(self.scope)?;
-        if incoming.revisions.len() < self.revisions.len()
-            || incoming.revisions[..self.revisions.len()] != self.revisions
+        if self
+            .revisions
+            .iter()
+            .any(|e| !incoming.revisions.contains(e))
+            || self
+                .applied_bundles
+                .iter()
+                .any(|b| !incoming.applied_bundles.contains(b))
         {
             return Err(WalletError::PersonalConflict);
         }
         Ok(())
+    }
+    /// A transport projection removes the ENTIRE local-only record lineage,
+    /// including its deletions/resolutions. Bundle receipts stay local.
+    pub fn sync_projection(&self) -> Result<Self> {
+        self.validate(self.scope)?;
+        let excluded: BTreeSet<Id> = self
+            .revisions
+            .iter()
+            .filter(|e| matches!(e.mutation.value, Some(PersonalValue::Preference { .. })))
+            .map(|e| e.mutation.record_id)
+            .collect();
+        let mut next = self.clone();
+        next.revisions
+            .retain(|e| !excluded.contains(&e.mutation.record_id));
+        next.applied_bundles.clear();
+        next.normalized()
+    }
+    pub(crate) fn validate_sync(&self) -> Result<()> {
+        self.validate(self.scope)?;
+        if !self.applied_bundles.is_empty()
+            || self
+                .values()
+                .any(|v| matches!(v, PersonalValue::Preference { .. }))
+        {
+            return refused();
+        }
+        Ok(())
+    }
+    /// A retained import or export fact, used only with its exact protected
+    /// original bytes. A fact never reconstructs a missing original carrier.
+    pub(crate) fn bundle_digest(&self, bundle_id: Id) -> Option<Id> {
+        self.applied_bundles
+            .iter()
+            .find(|fact| fact.bundle_id == bundle_id)
+            .map(|fact| fact.digest)
+    }
+    /// Network merge is deliberately separate from strict backup admission.
+    /// Dependency/capacity errors leave the caller's complete state unchanged.
+    pub fn merge_sync(&self, incoming: &Self, bundle_id: Id, digest: Id) -> Result<Self> {
+        self.validate(self.scope)?;
+        incoming.validate_sync()?;
+        if incoming.scope != self.scope || bundle_id == [0; 32] || digest == [0; 32] {
+            return refused();
+        }
+        if let Some(old) = self
+            .applied_bundles
+            .iter()
+            .find(|b| b.bundle_id == bundle_id)
+        {
+            return if old.digest == digest {
+                Ok(self.clone())
+            } else {
+                Err(WalletError::PersonalConflict)
+            };
+        }
+        if self.applied_bundles.len() >= MAX_APPLIED_BUNDLES {
+            return Err(WalletError::Limit);
+        }
+        let mut next = self.clone();
+        for event in &incoming.revisions {
+            if let Some(old) = next.revisions.iter().find(|e| {
+                e.revision == event.revision || e.mutation.request_id == event.mutation.request_id
+            }) {
+                if old != event {
+                    return Err(WalletError::PersonalConflict);
+                }
+            } else {
+                next.revisions.push(event.clone());
+            }
+        }
+        next.applied_bundles
+            .push(AppliedBundle { bundle_id, digest });
+        next.normalized()
     }
 }
 
@@ -608,5 +925,312 @@ mod tests {
                 .is_err()
         );
         assert_eq!(selected.records().len(), MAX_RECORDS);
+    }
+    fn note(request: u8, record: u8, parent: Option<Id>, value: &str) -> PersonalMutation {
+        PersonalMutation {
+            request_id: [request; 32],
+            record_id: [record; 32],
+            expected_parent: parent,
+            value: Some(PersonalValue::Note {
+                account: None,
+                text: value.into(),
+                categories: vec![],
+            }),
+        }
+    }
+    fn deliver(local: &PersonalSnapshot, remote: &PersonalSnapshot, id: u8) -> PersonalSnapshot {
+        let projection = remote.sync_projection().unwrap();
+        local
+            .merge_sync(&projection, [id; 32], projection.commitment())
+            .unwrap()
+    }
+    #[test]
+    fn causal_merge_conflicts_resolution_and_unseen_branches() {
+        let empty = PersonalSnapshot::empty(scope()).unwrap();
+        let initial = empty.successor(&note(10, 11, None, "original")).unwrap();
+        let parent = Some(initial.records()[0].revision);
+        let a = initial.successor(&note(12, 11, parent, "A")).unwrap();
+        let b = initial
+            .successor(&note(13, 11, parent, "B"))
+            .unwrap()
+            .successor(&note(14, 15, None, "independent"))
+            .unwrap();
+        let ab = deliver(&a, &b, 80);
+        let ba = deliver(&b, &a, 81);
+        assert_eq!(ab.records(), ba.records());
+        assert_eq!(ab.conflicts(), ba.conflicts());
+        assert_eq!(ab.summary().conflicts, 1);
+        assert_eq!(ab.summary().live_records, 1);
+        assert!(
+            ab.records()
+                .iter()
+                .find(|r| r.id == [11; 32])
+                .unwrap()
+                .conflicted
+        );
+        let roundtrip = PersonalSnapshot::decode(&ab.canonical_bytes().unwrap(), scope()).unwrap();
+        assert_eq!(roundtrip, ab);
+        let resolution = PersonalResolution {
+            request_id: [16; 32],
+            record_id: [11; 32],
+            expected_heads: ab.conflicts()[0].heads.iter().map(|r| r.revision).collect(),
+            value: note(1, 1, None, "chosen").value,
+        };
+        let resolved = ab.resolve(&resolution).unwrap();
+        assert_eq!(resolved.summary().conflicts, 0);
+        assert_eq!(resolved, resolved.resolve(&resolution).unwrap());
+        let mut stale = resolution.clone();
+        stale.request_id = [17; 32];
+        assert!(resolved.resolve(&stale).is_err());
+        assert_eq!(deliver(&resolved, &a, 82).records(), resolved.records());
+        // An unseen genuine branch remains visible after consuming A and B.
+        let unseen = initial.successor(&note(18, 11, parent, "C")).unwrap();
+        let later = deliver(&resolved, &unseen, 83);
+        assert_eq!(later.conflicts().len(), 1);
+        assert_eq!(later.conflicts()[0].heads.len(), 2);
+        let reversed = deliver(&unseen, &resolved, 84);
+        assert_eq!(later.records(), reversed.records());
+        assert_eq!(later.conflicts(), reversed.conflicts());
+        assert!(a.accepts(&b).is_err());
+        assert!(ab.accepts(&initial).is_err());
+        assert!(initial.accepts(&ab).is_ok());
+    }
+    #[test]
+    fn terminal_delete_conflict_history_and_local_only_projection() {
+        let initial = PersonalSnapshot::empty(scope())
+            .unwrap()
+            .successor(&note(20, 21, None, "initial"))
+            .unwrap();
+        let parent = Some(initial.records()[0].revision);
+        let deletion = PersonalMutation {
+            request_id: [22; 32],
+            record_id: [21; 32],
+            expected_parent: parent,
+            value: None,
+        };
+        let deleted = initial.successor(&deletion).unwrap();
+        assert_eq!(deliver(&deleted, &initial, 85).records(), deleted.records());
+        assert!(
+            deleted
+                .successor(&note(
+                    23,
+                    21,
+                    Some(deleted.records()[0].revision),
+                    "resurrect"
+                ))
+                .is_err()
+        );
+        let edited = initial
+            .successor(&note(24, 21, parent, "concurrent"))
+            .unwrap();
+        let conflict = deliver(&deleted, &edited, 86);
+        assert_eq!(conflict.summary().tombstones, 1);
+        assert_eq!(conflict.summary().conflicts, 1);
+        assert!(conflict.records()[0].value.is_none());
+        let mut resolution = PersonalResolution {
+            request_id: [25; 32],
+            record_id: [21; 32],
+            expected_heads: conflict.conflicts()[0]
+                .heads
+                .iter()
+                .map(|r| r.revision)
+                .collect(),
+            value: note(1, 1, None, "resurrect").value,
+        };
+        assert!(conflict.resolve(&resolution).is_err());
+        resolution.value = None;
+        let resolved = conflict.resolve(&resolution).unwrap();
+        assert_eq!(deliver(&resolved, &edited, 87).summary().conflicts, 0);
+        let preference = PersonalMutation {
+            request_id: [26; 32],
+            record_id: [27; 32],
+            expected_parent: None,
+            value: Some(PersonalValue::Preference {
+                appearance: Appearance::Dark,
+            }),
+        };
+        let local = resolved.successor(&preference).unwrap();
+        let mut preference_delete = preference.clone();
+        preference_delete.request_id = [28; 32];
+        preference_delete.expected_parent = Some(
+            local
+                .records()
+                .iter()
+                .find(|r| r.id == [27; 32])
+                .unwrap()
+                .revision,
+        );
+        preference_delete.value = None;
+        let local = local.successor(&preference_delete).unwrap();
+        let projection = local.sync_projection().unwrap();
+        assert!(
+            projection
+                .revisions
+                .iter()
+                .all(|e| e.mutation.record_id != [27; 32])
+        );
+        assert!(projection.applied_bundles.is_empty());
+        assert!(
+            projection
+                .values()
+                .all(|v| !matches!(v, PersonalValue::Preference { .. }))
+        );
+        assert!(local.validate_sync().is_err());
+        assert_eq!(local.summary().tombstones, 2);
+        assert_eq!(projection.summary().tombstones, 1);
+    }
+    #[test]
+    fn identities_missing_ancestry_and_aggregate_capacity_are_atomic() {
+        let empty = PersonalSnapshot::empty(scope()).unwrap();
+        let original = empty.successor(&note(30, 31, None, "original")).unwrap();
+        let projection = original.sync_projection().unwrap();
+        let admitted = empty.merge_sync(&projection, [90; 32], [91; 32]).unwrap();
+        assert_eq!(
+            admitted,
+            admitted
+                .merge_sync(&projection, [90; 32], [91; 32])
+                .unwrap()
+        );
+        assert!(
+            admitted
+                .merge_sync(&projection, [90; 32], [92; 32])
+                .is_err()
+        );
+        let substitution = empty
+            .successor(&note(30, 31, None, "substitution"))
+            .unwrap();
+        assert!(
+            admitted
+                .merge_sync(&substitution, [93; 32], [94; 32])
+                .is_err()
+        );
+        let parent = Some(original.records()[0].revision);
+        let mut missing = original.successor(&note(32, 31, parent, "next")).unwrap();
+        missing.revisions.remove(0);
+        missing.generation = 1;
+        assert!(matches!(
+            missing.validate(scope()),
+            Err(WalletError::PersonalDependency)
+        ));
+        // Branches count against the SAME 512-event ceiling; no eviction.
+        let mut full = original.clone();
+        for index in 0..MAX_REVISIONS - 1 {
+            let mut id = [100; 32];
+            id[..8].copy_from_slice(&(index as u64).to_le_bytes());
+            let m = PersonalMutation {
+                request_id: id,
+                record_id: [31; 32],
+                expected_parent: parent,
+                value: note(1, 1, None, "branch").value,
+            };
+            full.revisions.push(Revision {
+                revision: Revision::identity(scope(), &m, &[]).unwrap(),
+                mutation: m,
+                resolved_heads: vec![],
+            });
+        }
+        let full = full.normalized().unwrap();
+        assert_eq!(full.conflicts()[0].heads.len(), MAX_REVISIONS - 1);
+        let additional = original
+            .successor(&note(33, 31, parent, "too many"))
+            .unwrap();
+        assert!(matches!(
+            full.merge_sync(&additional, [95; 32], [96; 32]),
+            Err(WalletError::Limit)
+        ));
+        assert_eq!(full.revisions.len(), MAX_REVISIONS);
+        let resolution = PersonalResolution {
+            request_id: [34; 32],
+            record_id: [31; 32],
+            expected_heads: full.conflicts()[0]
+                .heads
+                .iter()
+                .map(|r| r.revision)
+                .collect(),
+            value: None,
+        };
+        assert!(matches!(full.resolve(&resolution), Err(WalletError::Limit)));
+        let mut receipts = empty.clone();
+        for index in 0..MAX_APPLIED_BUNDLES {
+            let mut id = [110; 32];
+            id[..8].copy_from_slice(&(index as u64).to_le_bytes());
+            receipts = receipts.merge_sync(&empty, id, [111; 32]).unwrap();
+        }
+        assert!(matches!(
+            receipts.merge_sync(&empty, [112; 32], [113; 32]),
+            Err(WalletError::Limit)
+        ));
+    }
+    #[test]
+    fn immutable_targets_and_closed_v2_nested_decoder() {
+        let empty = PersonalSnapshot::empty(scope()).unwrap();
+        let mut recipient = [0; 32];
+        recipient[0] = 7;
+        let contact = PersonalMutation {
+            request_id: [120; 32],
+            record_id: [121; 32],
+            expected_parent: None,
+            value: Some(PersonalValue::Contact {
+                name: "private contact".into(),
+                recipient,
+                identity: ImportedIdentity {
+                    owner: [1; 32],
+                    network: [2; 32],
+                    configuration: [3; 32],
+                    profile: [4; 32],
+                    genesis: [5; 32],
+                },
+                provenance: ContactProvenance::UserEntered,
+            }),
+        };
+        let initial = empty.successor(&contact).unwrap();
+        let mut retarget = contact.clone();
+        retarget.request_id = [122; 32];
+        retarget.expected_parent = Some(initial.records()[0].revision);
+        if let Some(PersonalValue::Contact { recipient, .. }) = &mut retarget.value {
+            recipient[0] = 8;
+        }
+        assert!(initial.successor(&retarget).is_err());
+        let mut hostile = initial.clone();
+        hostile.revisions.push(Revision {
+            revision: Revision::identity(scope(), &retarget, &[]).unwrap(),
+            mutation: retarget,
+            resolved_heads: vec![],
+        });
+        hostile.revisions = PersonalSnapshot::ordered(hostile.revisions).unwrap();
+        hostile.generation = 2;
+        assert!(empty.merge_sync(&hostile, [123; 32], [124; 32]).is_err());
+        // Concurrent creations under one already selected stable ID are an
+        // identity collision, never a license to change the original target.
+        let mut duplicate = initial.clone();
+        let mut changed = contact.clone();
+        changed.request_id = [125; 32];
+        if let Some(PersonalValue::Contact { recipient, .. }) = &mut changed.value {
+            recipient[0] = 8;
+        }
+        duplicate.revisions.push(Revision {
+            revision: Revision::identity(scope(), &changed, &[]).unwrap(),
+            mutation: changed,
+            resolved_heads: vec![],
+        });
+        duplicate.revisions = PersonalSnapshot::ordered(duplicate.revisions).unwrap();
+        duplicate.generation = 2;
+        assert!(duplicate.validate(scope()).is_err());
+        let bytes = initial.canonical_bytes().unwrap();
+        assert_eq!(
+            serde_json::from_slice::<PersonalSnapshot>(&bytes).unwrap(),
+            initial
+        );
+        let original = serde_json::to_value(&initial).unwrap();
+        let mut old = original.clone();
+        old["version"] = serde_json::json!(1);
+        assert!(serde_json::from_value::<PersonalSnapshot>(old).is_err());
+        let mut unknown = original.clone();
+        unknown["revisions"][0]["mutation"]["value"]["kind"] =
+            serde_json::json!("SecuritySettings");
+        assert!(serde_json::from_value::<PersonalSnapshot>(unknown).is_err());
+        let mut wrong = original;
+        wrong["purpose"] = serde_json::json!("CEC-W06-PERSONAL-SNAPSHOT-v1");
+        assert!(serde_json::from_value::<PersonalSnapshot>(wrong).is_err());
     }
 }

@@ -88,6 +88,7 @@ pub struct PersonalRecordView {
     pub id: Id,
     pub revision: Id,
     pub value: Option<PersonalValueView>,
+    pub conflicted: bool,
 }
 #[derive(Clone, PartialEq, Eq, serde::Serialize)]
 pub struct PersonalRecordsView {
@@ -149,79 +150,182 @@ fn account(account: &PersonalAccount) -> PersonalAccountView {
         ),
     }
 }
+pub(crate) fn record_view(r: crate::personal_records::PersonalRecord) -> PersonalRecordView {
+    let value = r.value.map(|v| match v {
+        PersonalValue::WalletLabel { label } => PersonalValueView::WalletLabel { label },
+        PersonalValue::Contact {
+            name,
+            recipient,
+            identity,
+            provenance,
+        } => PersonalValueView::Contact {
+            name,
+            recipient,
+            context: PersonalContextView {
+                owner: identity.owner,
+                network: identity.network,
+                configuration: identity.configuration,
+                profile: identity.profile,
+                genesis: identity.genesis,
+            },
+            provenance,
+        },
+        PersonalValue::Annotation {
+            account: a,
+            operation,
+            text,
+            categories,
+        } => PersonalValueView::Annotation {
+            account: account(&a),
+            operation,
+            text,
+            categories,
+        },
+        PersonalValue::Note {
+            account: a,
+            text,
+            categories,
+        } => PersonalValueView::Note {
+            account: a.as_ref().map(account),
+            text,
+            categories,
+        },
+        PersonalValue::Category { name } => PersonalValueView::Category { name },
+        PersonalValue::Template {
+            account: a,
+            payment,
+            contact,
+            memo,
+        } => PersonalValueView::Template {
+            account: account(&a),
+            recipient: payment.root_hex,
+            asset: payment.asset_hex,
+            amount: payment.amount.to_string(),
+            contact,
+            memo,
+        },
+        PersonalValue::Preference { appearance } => PersonalValueView::Preference { appearance },
+    });
+    PersonalRecordView {
+        id: r.id,
+        revision: r.revision,
+        value,
+        conflicted: r.conflicted,
+    }
+}
 pub(crate) fn view(snapshot: &PersonalSnapshot) -> PersonalRecordsView {
     PersonalRecordsView {
         summary: snapshot.summary(),
-        records: snapshot
-            .records()
-            .into_iter()
-            .map(|r| {
-                let value = r.value.map(|v| match v {
-                    PersonalValue::WalletLabel { label } => {
-                        PersonalValueView::WalletLabel { label }
-                    }
-                    PersonalValue::Contact {
-                        name,
-                        recipient,
-                        identity,
-                        provenance,
-                    } => PersonalValueView::Contact {
-                        name,
-                        recipient,
-                        context: PersonalContextView {
-                            owner: identity.owner,
-                            network: identity.network,
-                            configuration: identity.configuration,
-                            profile: identity.profile,
-                            genesis: identity.genesis,
-                        },
-                        provenance,
-                    },
-                    PersonalValue::Annotation {
-                        account: a,
-                        operation,
-                        text,
-                        categories,
-                    } => PersonalValueView::Annotation {
-                        account: account(&a),
-                        operation,
-                        text,
-                        categories,
-                    },
-                    PersonalValue::Note {
-                        account: a,
-                        text,
-                        categories,
-                    } => PersonalValueView::Note {
-                        account: a.as_ref().map(account),
-                        text,
-                        categories,
-                    },
-                    PersonalValue::Category { name } => PersonalValueView::Category { name },
-                    PersonalValue::Template {
-                        account: a,
-                        payment,
-                        contact,
-                        memo,
-                    } => PersonalValueView::Template {
-                        account: account(&a),
-                        recipient: payment.root_hex,
-                        asset: payment.asset_hex,
-                        amount: payment.amount.to_string(),
-                        contact,
-                        memo,
-                    },
-                    PersonalValue::Preference { appearance } => {
-                        PersonalValueView::Preference { appearance }
-                    }
-                });
-                PersonalRecordView {
-                    id: r.id,
-                    revision: r.revision,
-                    value,
-                }
+        records: snapshot.records().into_iter().map(record_view).collect(),
+    }
+}
+
+/// Exact opt-in to the six-family same-original metadata group for this session.
+/// Neither backup opening nor a Known Access row constructs this action.
+pub struct PersonalSyncEnrollment {
+    authority: Arc<InteractiveAuthority>,
+    session: Session,
+    approval: ActionPreview,
+    binding: Id,
+    destination: PersonalSummary,
+}
+impl PersonalSyncEnrollment {
+    pub fn authorization_preview(&self) -> &ActionPreview {
+        &self.approval
+    }
+}
+impl std::fmt::Debug for PersonalSyncEnrollment {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PersonalSyncEnrollment([REDACTED])")
+    }
+}
+struct PersonalSyncLife {
+    authority: Arc<InteractiveAuthority>,
+    session: Session,
+}
+impl crate::personal_sync::SyncLifecycle for PersonalSyncLife {
+    fn check(&self) -> Result<()> {
+        self.authority.check_session(&self.session).map_err(refused)
+    }
+    fn publish(&self, work: &mut dyn FnMut() -> Result<()>) -> Result<()> {
+        self.authority
+            .publish_session(&self.session, work)
+            .map_err(refused)?
+    }
+    fn cached(&self, work: &mut dyn FnMut() -> Result<()>) -> Result<()> {
+        self.authority
+            .publish_session_cached(&self.session, work)
+            .map_err(refused)?
+    }
+}
+impl NativeWallet {
+    pub fn preview_personal_sync(
+        &self,
+        session: &Session,
+        records: &PersonalRecords,
+    ) -> Result<PersonalSyncEnrollment> {
+        self.check_personal(session, records)?;
+        let destination = records
+            .store
+            .snapshot(|| self.check_personal(session, records))?
+            .summary();
+        let mut h = Sha256::new();
+        h.update(b"CEC-W06-PERSONAL-SYNC-ENROLL-v1\0WalletLabel,Contact,Annotation,Note,Category,Template\0");
+        h.update(self.vault_id);
+        h.update(destination.digest);
+        let binding = h.finalize().into();
+        let approval = self
+            .authority
+            .preview_personal_import(session, &binding)
+            .map_err(refused)?;
+        self.authority
+            .publish_session(session, || PersonalSyncEnrollment {
+                authority: self.authority.clone(),
+                session: session.clone(),
+                approval,
+                binding,
+                destination,
             })
-            .collect(),
+            .map_err(refused)
+    }
+    pub fn enable_personal_sync(
+        &self,
+        session: &Session,
+        records: &PersonalRecords,
+        enrollment: &PersonalSyncEnrollment,
+        authorization: &WireAuthorization,
+    ) -> Result<crate::personal_sync::PersonalSync> {
+        self.check_personal(session, records)?;
+        if !Arc::ptr_eq(&self.authority, &enrollment.authority) {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        self.authority
+            .check_session(&enrollment.session)
+            .map_err(refused)?;
+        self.authority
+            .check_preview_authorization(session, &enrollment.approval, authorization)
+            .map_err(refused)?;
+        if records
+            .store
+            .snapshot(|| self.check_personal(session, records))?
+            .summary()
+            != enrollment.destination
+        {
+            return Err(WalletError::PersonalConflict);
+        }
+        self.authority
+            .consume_personal_import(authorization, &enrollment.binding)
+            .map_err(refused)?;
+        let sync = crate::personal_sync::PersonalSync::new(
+            records.store.clone(),
+            Arc::new(PersonalSyncLife {
+                authority: self.authority.clone(),
+                session: session.clone(),
+            }),
+        )?;
+        self.authority
+            .publish_session(session, || sync)
+            .map_err(refused)
     }
 }
 

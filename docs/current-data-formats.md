@@ -5,7 +5,7 @@ obsolete implementations and migrate current callers together. Backward
 compatibility requires an explicit later user request; it is not supplied by a
 fallback, feature flag, alternate executable or silent state conversion.
 
-## W06–W10 S02 personal records and FullWallet composition
+## W06–W10 S02/S08 personal records and FullWallet composition
 
 The current portable FullWallet body is `CECW05RB` version 3. It retains the
 root/Catalog and original/imported factor fields and appends one mandatory
@@ -15,17 +15,38 @@ retain their existing positive-factor contract and establish no personal-record
 coverage. Retained historical packages are unchanged. The outer portable
 `CECW05RP` protector, package methods and financial-factor validators are reused.
 
-The snapshot purpose is `CEC-W06-PERSONAL-SNAPSHOT-v1`, version 1. It binds the
-private original Catalog scope, a bounded ordered revision prefix and exact
-request, stable record, parent and content identities, including tombstones.
-Canonical UTF-8 JSON has one representation, explicit closed variants, complete
-EOF and no unknown fields. Limits are 128 record identities, 512 revisions,
-4096 text bytes, 16 KiB per value and 1 MiB per snapshot. Overflow refuses;
-records and tombstones are never truncated or evicted. A wallet-wide record
-does not acquire an invented financial account or genesis.
+The current nested snapshot purpose is `CEC-W06-PERSONAL-SNAPSHOT-v2`, version 2.
+Nested v1 is unsupported and refuses without conversion or empty-state reset;
+historical packages and stores remain retained. Outer FullWallet v3, schema-3
+intended/approval records and `CECW07F2` keep their versions. Their current
+personal-summary validator requires the owning v2 version.
+
+The snapshot binds private original Catalog scope and deterministic per-record
+causal events: original request ID, stable record ID, immutable target, parent,
+content and the exact heads consumed by a deliberate resolution. It also retains
+original handled-bundle IDs/digests for both imported and exported originals.
+The existing `applied_bundles` field is their shared receipt namespace. Canonical
+UTF-8 JSON has one representation, closed variants, complete EOF and no unknown
+fields. Limits are 128 record identities, 512 total mutation/resolution events,
+128 combined import/export bundle facts, 4096 text bytes, 16 KiB per value and 1 MiB for the
+complete snapshot including history, conflicts and receipts. No branch,
+resolution, tombstone or receipt is truncated/evicted at capacity. A wallet-wide
+record does not acquire an invented financial account or genesis.
+
+Summary includes explicit conflict count as well as live/tombstone counts,
+version, storage generation and exact digest. Live count excludes unresolved
+conflicts; tombstone count covers any stable ID with a terminal deletion, so a
+delete/edit conflict contributes to both tombstone and conflict counts.
+Generation counts local events and retained bundle facts; it is not a globally comparable revision clock. Concurrent
+heads have no automatic winner; deletion stays terminal even if a competing edit
+is retained. A resolution names the complete current sorted head set. Snapshot
+commitments use `CEC-W06-PERSONAL-COMMITMENT-v2` with a terminating NUL. Strict
+whole-backup application requires equal/extending event history; causal sync
+merge is a separate explicitly approved action. Sync projection omits every
+Preference lineage and local handled-bundle facts; backup retains both.
 
 The current independently retained intended/approval records use schema 3 and
-bind the exact personal scope, revision generation, counts and digest, including
+bind the exact personal scope, storage generation, conflict/count summary and digest, including
 authenticated empty snapshots. FullWallet exchange expectations use `CECW07F2`.
 Frozen native continuations retain the exact body and approval; a changed source
 snapshot requires a new admission. Current consumers validate the same snapshot
@@ -43,6 +64,36 @@ uncertain original for exact reconciliation. There is no independent anchor
 against rollback of an entire copied custody/store history. See the
 [backend contract](wallet-keys/W06-W10-BACKEND.md) and
 [recovery contract](wallet-keys/RECOVERY-PACKAGE.md).
+
+
+### S08 encrypted manual-file carrier
+
+The file is `CECPSY01`, a fresh 24-byte nonce and XChaCha20-Poly1305 ciphertext/tag;
+header magic is authenticated as associated data. The encrypted closed envelope
+uses purpose `CEC-W06-PERSONAL-SYNC-FILE-v1`, version 1, the exact ordered six-family
+allowlist, original bundle ID and scoped v2 `PersonalSnapshot`. Private wallet and
+account identifiers remain inside ciphertext. Full bounded read through EOF is
+required; wrong purpose/group/context, unknown schema, excluded family, altered,
+truncated, trailing and oversized input refuse before selection.
+
+HKDF-SHA256 uses private original root as salt, Catalog key as input material and
+`CEC-S08-PERSONAL-SYNC-TRANSPORT-v1` plus terminating NUL and private wallet/root
+scope as info. No account key, password or installation/path key substitutes.
+Same original custody on separately protected endpoints obtains the same metadata
+group key. This authenticates a secret group member rather than a unique device.
+
+Maximum carrier bytes are 1 MiB + 4096 (1,052,672), including nested snapshot,
+envelope and cryptographic overhead. Each local store retains at most 128 exact
+encrypted export originals (at most 128 MiB + 512 KiB total file bytes). The
+snapshot retains at most 128 combined imported/exported ID/digest facts inside
+its 1 MiB bound. Export retains encrypted raw bytes first, then selects the exact
+bundle fact through the existing protected candidate/selection. Retry reconciles
+those same raw bytes and fact. A selected fact with missing original raw refuses;
+it cannot authorize a fresh nonce for that original. No second journal or manifest
+is added. Receipts, branches and tombstones are never automatically pruned to make
+room. New bundle identities use fresh encryption. Raw retained exports and live
+sync enablement stay outside portable FullWallet; handled-bundle facts remain in
+the backed-up snapshot.
 
 ## W06–W10 S03 local copy records
 
@@ -604,7 +655,8 @@ owner. FullWallet v3/schema-3/CECW07F2 and historical financial adoption formats
 are unchanged. There is no fallback conversion or historical reinterpretation.
 Unsupported local schemas/purposes refuse.
 
-The explicit local schema is version 1, purpose `inactive-fullwallet-v3`:
+The strict intent remains schema 1 with purpose `inactive-fullwallet-v3`. S08
+changes the nested protected Vault payload to schema 2:
 
 - `restore-v3-intent`: strict native-only JSON, at most 16 KiB. Binds original
   restore operation, package ID, expected ciphertext digest/length, destination
@@ -619,12 +671,14 @@ The explicit local schema is version 1, purpose `inactive-fullwallet-v3`:
   `5 * MAX_PLAINTEXT + 8 MiB` (323 MiB), accommodating bounded JSON byte encoding
   of the existing at-most-63-MiB body, not a larger portable package. Native
   FullWallet validation retains its own factor/roster/personal bounds.
-- `vault-v1`: existing recovered Vault/CURRENT protection. Its strict schema-1
+- `vault-v1`: existing recovered Vault/CURRENT protection. Its strict schema-2
   small payload contains original root/Catalog key/lineage, captured-record key,
-  exact intent digest, pause, persistent possible-exposure declaration and local
-  acquisition state (`0` not attempted, `1` authenticated, `2` unavailable,
-  `3` coarse refusal). Policy/acquisition mutations reuse Vault generation,
-  original mutation ID, durable candidate and atomic selection.
+  exact intent digest, pause, persistent possible-exposure declaration, required
+  `personal_records_initialized` fact and local acquisition state (`0` not
+  attempted, `1` authenticated, `2` unavailable, `3` coarse refusal). Old schema-1
+  payloads refuse; no default, fallback, migration or reset is supplied.
+  Policy/acquisition mutations reuse Vault generation, original mutation ID,
+  durable candidate and atomic selection.
 
 Ordering is private destination/marker → exact intent → original encrypted
 captured record → recovered Vault ciphertext candidate/readback/selection.
@@ -652,7 +706,16 @@ bounded caller work, suppressed by job pause, with previous authenticated facts
 retained. Only definite local unavailability is retry eligible; coarse errors are
 not reclassified as a precise authentication or corruption diagnosis.
 
-This is captured read-only custody, never current Catalog, financial Restore/FENCE,
+The captured body and its personal-history projection remain immutable.
+`StagedRestore::open_personal_sync` separately authenticates destination protection
+and exact `StagedPersonalSyncConsent` for the six-family metadata purpose. Its
+mutable store uses the same PersonalStore engine with a destination-local key
+under `CEC-S08-STAGED-PERSONAL-LOCAL-v1` (terminating NUL), derived from the retained
+record key with destination vault ID as salt. Initialization selects its required
+Vault fact; missing initialized records subsequently refuse rather than reset.
+Captured account receipts validate references without constructing a live Catalog.
+Pure progress includes captured conflict count; mutable sync state is acquired
+through the separate endpoint. This grants no current Catalog, financial Restore/FENCE,
 owner start, enabled backup policy or continuation authority. Missing pending
 inventory remains unestablished. Whole-root exposure remains independent. Complete
 rollback of all local custody/history lacks an independent anchor. S05B retains

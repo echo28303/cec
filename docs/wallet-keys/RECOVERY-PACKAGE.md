@@ -149,8 +149,14 @@ Native composed capture checks its 16-import bound before opening material.
 
 Personal records are included by default, even when the authenticated cut is
 empty. Capture, intended preview, exact approval, source recheck, saved bytes and
-owning validation bind the same scope/revision/counts/digest. All existing required
-financial recovery material and validators remain required. Native local record
+owning validation bind the same scope/history/counts/digest. The current nested
+personal snapshot is explicit v2: backup preserves unresolved alternatives,
+resolutions, tombstones, causal ancestry and original handled import/export
+bundle receipts,
+including local-only Preferences. Old nested v1 refuses without migration; outer
+FullWallet v3, schema-3 approvals and CECW07F2 remain unchanged. Local live sync
+consent is not restored from the backup. All existing required financial recovery
+material and validators remain required. Native local record
 ciphertext is path-bound; the portable body carries canonical snapshot content
 under the existing package encryption, never local record keys, paths or slots.
 
@@ -158,8 +164,9 @@ Actual saved-file opening returns an inactive authenticated snapshot. The native
 `preview_personal_application`/`apply_personal_records` adapter requires separately
 authenticated custody of the same original wallet and exact destination/snapshot
 consent. It rewraps under that destination's protection and atomically refuses
-conflicting or stale imports before destructive writes. A local newer value or
-tombstone cannot be rewound by an old backup. Application does not install a
+conflicting or stale imports before destructive writes. This exact recovery
+application does not implicitly perform the separately consented S08 causal sync
+merge. A local newer value or tombstone cannot be rewound by an old backup. Application does not install a
 Catalog writer, financial owner, provider authority or FENCE result. The existing
 complete-set/original-master and selected portable financial adapters explicitly
 refuse metadata-bearing bodies until their separate composition is selected.
@@ -567,8 +574,14 @@ places the original root/Catalog key and complete captured body under fresh
 explicit password protection. Destination-only reopen revalidates the captured
 Catalog with the original key, root binding, imported rights/full contexts and
 personal revision/tombstone data. There is no source installation or package
-credential dependency after local selection. Metadata access remains captured and
-read-only; known uncovered siblings and unknown later scope remain explicit.
+credential dependency after local selection. The captured metadata remains
+immutable; known uncovered siblings and unknown later scope remain explicit.
+S08 adds `StagedRestore::open_personal_sync` with current destination unlock and
+exact `StagedPersonalSyncConsent` for six allowed families. It rewraps a separate
+mutable personal store using captured account evidence, without changing the
+original capture or restore progress. The nested protected inactive Vault payload
+is schema 2 with a required initialization fact; schema 1 refuses without fallback,
+migration or reset. No live sync consent is recovered from a backup.
 
 S05A custody alone grants no financial master adoption. The legacy
 `ValidatedMasterMaterial` personal guard and `stage_adoption` Current requirements

@@ -341,6 +341,12 @@ impl RestoreOpening {
             checker,
             helpers,
             &|| self.check(),
+            &|work| {
+                self.life.publish(|| {
+                    require(Instant::now() < self.deadline)?;
+                    work()
+                })?
+            },
         )?;
         self.check()?;
         self.completed = true;
@@ -384,6 +390,7 @@ pub struct RestoreProgress {
     pub personal_generation: u64,
     pub personal_live_records: u32,
     pub personal_tombstones: u32,
+    pub personal_conflicts: u32,
     pub paused: bool,
     pub exposure: ExposureState,
     pub activation_pending: bool,
@@ -394,7 +401,69 @@ pub struct RestoreProgress {
     pub retry_eligible: bool,
     pub recovery: Option<RestoreRecoveryObservation>,
 }
+/// Exact native-only metadata enrollment. A positive answer applies only to
+/// this authenticated opening, not a backup-restored or unattended grant.
+pub struct StagedPersonalSyncConsent {
+    pub scope: cec_wallet_catalog::Scope,
+    pub captured: crate::personal_records::PersonalSummary,
+    pub categories: [&'static str; 6],
+}
+redacted!(StagedPersonalSyncConsent);
+struct StagedSyncLifecycle {
+    life: RestoreLifecycle,
+    configuration: Arc<dyn Fn() -> bool + Send + Sync>,
+}
+impl crate::personal_sync::SyncLifecycle for StagedSyncLifecycle {
+    fn check(&self) -> Result<()> {
+        self.life.check()?;
+        require((self.configuration)())
+    }
+    fn publish(&self, work: &mut dyn FnMut() -> Result<()>) -> Result<()> {
+        self.life.publish(|| {
+            require((self.configuration)())?;
+            work()
+        })?
+    }
+    fn cached(&self, work: &mut dyn FnMut() -> Result<()>) -> Result<()> {
+        self.life.publish(work)?
+    }
+}
 impl StagedRestore {
+    /// Authenticate destination custody, confirm the closed metadata purpose,
+    /// and issue the same PersonalStore engine used by a NativeWallet. The
+    /// original capture and restore progress never become mutable sync state.
+    pub fn open_personal_sync(
+        &mut self,
+        current: Credential<'_>,
+        confirm: impl FnOnce(&StagedPersonalSyncConsent) -> bool,
+    ) -> Result<crate::personal_sync::PersonalSync> {
+        self.life.check()?;
+        let consent = StagedPersonalSyncConsent {
+            scope: self.custody.material().summary().catalog.scope,
+            captured: self.custody.material().personal()?.summary(),
+            categories: [
+                "WalletLabel",
+                "Contact",
+                "Annotation",
+                "Note",
+                "Category",
+                "Template",
+            ],
+        };
+        let life = self.life.clone();
+        let store = self.custody.personal_store(
+            current,
+            &|| life.check(),
+            || confirm(&consent),
+            &|work| life.publish(work)?,
+        )?;
+        let capability = Arc::new(StagedSyncLifecycle {
+            life: self.life.clone(),
+            configuration: store.configuration_check(),
+        });
+        let endpoint = crate::personal_sync::PersonalSync::new(store, capability)?;
+        self.life.publish(|| endpoint)
+    }
     pub fn lifecycle_handle(&self) -> RestoreLifecycle {
         self.life.clone()
     }
@@ -538,6 +607,7 @@ impl StagedRestore {
             personal_generation: personal.generation,
             personal_live_records: personal.live_records,
             personal_tombstones: personal.tombstones,
+            personal_conflicts: personal.conflicts,
             paused: facts.paused,
             exposure: if facts.exposure_declared {
                 ExposureState::UserDeclaredPossible

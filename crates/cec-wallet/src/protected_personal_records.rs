@@ -3,7 +3,8 @@
 //! an interruption reconciles only those exact original snapshot bytes.
 use super::*;
 use crate::personal_records::{
-    MAX_SNAPSHOT_BYTES, PersonalAccount, PersonalMutation, PersonalSnapshot, PersonalValue,
+    MAX_SNAPSHOT_BYTES, PersonalAccount, PersonalMutation, PersonalResolution, PersonalSnapshot,
+    PersonalValue,
 };
 use crate::protected_records::{OVERHEAD, RecordPurpose, SelectedRecordKey};
 use crate::wallet_recovery_package::files;
@@ -14,6 +15,7 @@ const CANDIDATE: &str = "personal-records-v1-candidate";
 
 /// Native-issued master-metadata capability. No key, source path, root or raw
 /// package serialization is exposed. Every call reopens authenticated files.
+#[derive(Clone)]
 pub struct PersonalStore {
     key: SelectedRecordKey,
     scope: Scope,
@@ -21,6 +23,9 @@ pub struct PersonalStore {
     catalog_floor: Option<Expectation>,
     derived: Vec<(Receipt, cec_wallet_catalog::ImportedIdentity)>,
     configuration: Arc<dyn Fn() -> bool + Send + Sync>,
+    captured: Option<Arc<cec_wallet_catalog::ImportedSnapshot>>,
+    sync_key: Zeroizing<Id>,
+    sync_lifecycle: Option<Arc<dyn crate::personal_sync::SyncLifecycle>>,
 }
 impl std::fmt::Debug for PersonalStore {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -260,10 +265,113 @@ impl ProtectedSetup {
             catalog_floor: data.catalog_expected.clone(),
             derived,
             configuration: self.configuration_check()?,
+            captured: None,
+            sync_key: portable_sync_key(&data.root, &data.catalog_key, data.allocation.scope)?,
+            sync_lifecycle: None,
         })
     }
 }
+/// Stable metadata-only group secret; neither the path-bound local key nor an
+/// account key can substitute. Only authenticated owning custody calls this.
+pub(crate) fn portable_sync_key(
+    root: &Id,
+    catalog_key: &Id,
+    scope: Scope,
+) -> Result<Zeroizing<Id>> {
+    let mut info = b"CEC-S08-PERSONAL-SYNC-TRANSPORT-v1\0".to_vec();
+    info.extend(scope.wallet_id);
+    info.extend(scope.root_ref);
+    let mut key = Zeroizing::new([0; 32]);
+    hkdf::Hkdf::<Sha256>::new(Some(root), catalog_key)
+        .expand(&info, key.as_mut())
+        .map_err(|_| refused())?;
+    Ok(key)
+}
 impl PersonalStore {
+    pub(crate) fn scope(&self) -> Scope {
+        self.scope
+    }
+    pub(crate) fn sync_key(&self) -> Zeroizing<Id> {
+        self.sync_key.clone()
+    }
+    pub(crate) fn configuration_check(&self) -> Arc<dyn Fn() -> bool + Send + Sync> {
+        self.configuration.clone()
+    }
+    pub(crate) fn with_sync_lifecycle(
+        mut self,
+        life: Arc<dyn crate::personal_sync::SyncLifecycle>,
+    ) -> Self {
+        self.sync_lifecycle = Some(life);
+        self
+    }
+    pub(crate) fn with_configuration(
+        mut self,
+        configuration: Arc<dyn Fn() -> bool + Send + Sync>,
+    ) -> Self {
+        self.configuration = configuration;
+        self
+    }
+    /// The authenticated immutable checkpoint supplies only reference evidence.
+    /// This constructor creates no Catalog, allocation, writer or live account.
+    pub(crate) fn from_captured(
+        key: SelectedRecordKey,
+        scope: Scope,
+        captured: cec_wallet_catalog::ImportedSnapshot,
+        derived: Vec<(Receipt, cec_wallet_catalog::ImportedIdentity)>,
+        configuration: Arc<dyn Fn() -> bool + Send + Sync>,
+        sync_key: Zeroizing<Id>,
+    ) -> Result<Self> {
+        if captured.identity().map_err(catalog_error)?.scope != scope {
+            return Err(refused());
+        }
+        Ok(Self {
+            key,
+            scope,
+            catalog_key: Zeroizing::new([0; 32]),
+            catalog_floor: None,
+            derived,
+            configuration,
+            captured: Some(Arc::new(captured)),
+            sync_key,
+            sync_lifecycle: None,
+        })
+    }
+    /// Initialize the destination from its exact captured history. A selected
+    /// mutable store is never copied from source or reinterpreted as a capture.
+    pub(crate) fn initialize_captured(&self, captured: &PersonalSnapshot) -> Result<()> {
+        captured.validate(self.scope)?;
+        let _lease = self.lease()?;
+        if !absent(&self.key.root().join(CANDIDATE))? {
+            return Err(WalletError::PersistenceUncertain);
+        }
+        let path = self.key.root().join(SELECTED);
+        if absent(&path)? {
+            let encrypted = self
+                .key
+                .seal(
+                    &path,
+                    RecordPurpose::PersonalRecords,
+                    &captured.canonical_bytes()?,
+                    MAX_SNAPSHOT_BYTES,
+                )
+                .map_err(|_| refused())?;
+            setup::write_new(&path, &encrypted)?;
+        } else if self.read(false)? != *captured {
+            return Err(refused());
+        }
+        sync_selected(self.key.root())
+    }
+    pub(crate) fn validate_open(&self, admit: &impl Fn() -> Result<()>) -> Result<()> {
+        self.check(admit)?;
+        let catalog = self.catalog()?;
+        let _lease = self.lease()?;
+        let snapshot = self.read(true)?;
+        for value in snapshot.values() {
+            self.value(value, &catalog)?;
+        }
+        self.pending()?;
+        self.check(admit)
+    }
     fn check(&self, admit: &impl Fn() -> Result<()>) -> Result<()> {
         admit()?;
         if !(self.configuration)() {
@@ -338,26 +446,37 @@ impl PersonalStore {
         self.check(&admit)?;
         Ok(snapshot)
     }
-    fn catalog(&self) -> Result<Catalog> {
+    fn catalog(&self) -> Result<Option<Catalog>> {
+        if self.captured.is_some() {
+            return Ok(None);
+        }
         Catalog::open(
             &self.key.root().join("catalog"),
             StorageKey::from_bytes(*self.catalog_key),
             self.scope,
             self.catalog_floor.as_ref(),
         )
+        .map(Some)
         .map_err(catalog_error)
     }
-    fn account(&self, account: &PersonalAccount, catalog: &Catalog) -> Result<()> {
+    fn account(&self, account: &PersonalAccount, catalog: &Option<Catalog>) -> Result<()> {
         account.validate(self.scope)?;
         match account {
             PersonalAccount::Derived {
                 allocation,
                 identity,
             } => {
-                if catalog
-                    .lookup_request(allocation.command.request_id)
-                    .map_err(catalog_error)?
-                    != Some(allocation)
+                let receipt_matches = if let Some(captured) = &self.captured {
+                    captured.allocation_receipt(allocation.path) == Some(allocation)
+                } else {
+                    catalog
+                        .as_ref()
+                        .ok_or_else(refused)?
+                        .lookup_request(allocation.command.request_id)
+                        .map_err(catalog_error)?
+                        == Some(allocation)
+                };
+                if !receipt_matches
                     || !self
                         .derived
                         .iter()
@@ -365,9 +484,16 @@ impl PersonalStore {
                 {
                     return Err(refused());
                 }
-                let row = catalog
-                    .accounts()
-                    .map_err(catalog_error)?
+                let accounts = if let Some(captured) = &self.captured {
+                    captured.accounts()
+                } else {
+                    catalog
+                        .as_ref()
+                        .ok_or_else(refused)?
+                        .accounts()
+                        .map_err(catalog_error)?
+                };
+                let row = accounts
                     .iter()
                     .find(|row| row.path == allocation.path)
                     .ok_or_else(refused)?;
@@ -380,18 +506,25 @@ impl PersonalStore {
                 }
             }
             PersonalAccount::Imported { receipt } => {
-                if catalog
-                    .lookup_import_request(receipt.command.request_id)
-                    .map_err(catalog_error)?
-                    != Some(receipt)
-                {
+                let matches = if let Some(captured) = &self.captured {
+                    captured.lookup_import_request(receipt.command.request_id) == Some(receipt)
+                } else {
+                    catalog
+                        .as_ref()
+                        .ok_or_else(refused)?
+                        .lookup_import_request(receipt.command.request_id)
+                        .map_err(catalog_error)?
+                        == Some(receipt)
+                };
+                if !matches {
+                    // Captured custody cannot authenticate a newer Catalog row.
                     return Err(refused());
                 }
             }
         }
         Ok(())
     }
-    fn value(&self, value: &PersonalValue, catalog: &Catalog) -> Result<()> {
+    fn value(&self, value: &PersonalValue, catalog: &Option<Catalog>) -> Result<()> {
         value.validate(self.scope)?;
         match value {
             PersonalValue::Annotation { account, .. } | PersonalValue::Template { account, .. } => {
@@ -437,6 +570,164 @@ impl PersonalStore {
         self.publish(&old, snapshot, &admit)?;
         Ok(snapshot.clone())
     }
+    /// Network merge remains distinct from strict backup snapshot application.
+    pub(crate) fn prepare_merge(
+        &self,
+        incoming: &PersonalSnapshot,
+        bundle: Id,
+        digest: Id,
+        admit: impl Fn() -> Result<()>,
+    ) -> Result<(PersonalSnapshot, PersonalSnapshot)> {
+        self.check(&admit)?;
+        let catalog = self.catalog()?;
+        let _lease = self.lease()?;
+        let old = self.read(true)?;
+        let candidate = old.merge_sync(incoming, bundle, digest)?;
+        for value in candidate.values() {
+            self.value(value, &catalog)?;
+        }
+        if self.pending()?.is_some_and(|pending| pending != candidate) {
+            return Err(WalletError::PersistenceUncertain);
+        }
+        self.check(&admit)?;
+        Ok((old, candidate))
+    }
+    /// Recheck the exact preview cut under the same lock as final selection.
+    pub(crate) fn select_merge(
+        &self,
+        expected: &PersonalSnapshot,
+        candidate: &PersonalSnapshot,
+        admit: impl Fn() -> Result<()>,
+    ) -> Result<PersonalSnapshot> {
+        self.check(&admit)?;
+        candidate.validate(self.scope)?;
+        let catalog = self.catalog()?;
+        let _lease = self.lease()?;
+        let old = self.read(true)?;
+        if old != *expected && old != *candidate {
+            return Err(WalletError::PersonalConflict);
+        }
+        for value in candidate.values() {
+            self.value(value, &catalog)?;
+        }
+        self.publish(&old, candidate, &admit)?;
+        Ok(candidate.clone())
+    }
+    pub(crate) fn resolve(
+        &self,
+        resolution: &PersonalResolution,
+        admit: impl Fn() -> Result<()>,
+    ) -> Result<PersonalSnapshot> {
+        self.check(&admit)?;
+        let catalog = self.catalog()?;
+        let _lease = self.lease()?;
+        let old = self.read(true)?;
+        let candidate = old.resolve(resolution)?;
+        for value in candidate.values() {
+            self.value(value, &catalog)?;
+        }
+        self.publish(&old, &candidate, &admit)?;
+        Ok(candidate)
+    }
+    fn export_path(&self, bundle: Id) -> Result<PathBuf> {
+        if bundle == [0; 32] {
+            return Err(refused());
+        }
+        Ok(self
+            .key
+            .root()
+            .join("personal-sync-exports-v1")
+            .join(hex::encode(bundle)))
+    }
+    pub(crate) fn retained_export(&self, bundle: Id) -> Result<Option<Zeroizing<Vec<u8>>>> {
+        self.check(&|| Ok(()))?;
+        let _lease = self.lease()?;
+        let old = self.read(true)?;
+        let pending = self.pending()?;
+        let known = old
+            .bundle_digest(bundle)
+            .or_else(|| pending.as_ref().and_then(|p| p.bundle_digest(bundle)));
+        let path = self.export_path(bundle)?;
+        if absent(path.parent().ok_or_else(refused)?)? || absent(&path)? {
+            // The selected/pending fact is not permission to recreate a missing
+            // original under a fresh nonce, including after reply loss.
+            if known.is_some() {
+                return Err(WalletError::PersistenceUncertain);
+            }
+            return Ok(None);
+        }
+        setup::private_directory(path.parent().ok_or_else(refused)?)?;
+        let bytes = files::read(&path, crate::personal_sync::MAX_CARRIER_BYTES)?;
+        let digest: Id = Sha256::digest(&bytes).into();
+        if known.is_some_and(|known| known != digest) {
+            return Err(WalletError::PersonalConflict);
+        }
+        self.check(&|| Ok(()))?;
+        Ok(Some(bytes))
+    }
+    pub(crate) fn retain_export(
+        &self,
+        bundle: Id,
+        bytes: &[u8],
+        admit: impl Fn() -> Result<()>,
+    ) -> Result<Zeroizing<Vec<u8>>> {
+        self.check(&admit)?;
+        if bytes.len() > crate::personal_sync::MAX_CARRIER_BYTES {
+            return Err(WalletError::Limit);
+        }
+        let _lease = self.lease()?;
+        let old = self.read(true)?;
+        let digest: Id = Sha256::digest(bytes).into();
+        let candidate = old.merge_sync(&old.sync_projection()?, bundle, digest)?;
+        if self.pending()?.is_some_and(|pending| pending != candidate) {
+            return Err(WalletError::PersistenceUncertain);
+        }
+        let path = self.export_path(bundle)?;
+        let parent = path.parent().ok_or_else(refused)?;
+        if absent(parent)? {
+            if old.bundle_digest(bundle).is_some() {
+                return Err(WalletError::PersistenceUncertain);
+            }
+            setup::new_directory(parent)?;
+        }
+        setup::private_directory(parent)?;
+        if !absent(&path)? {
+            let saved = files::read(&path, crate::personal_sync::MAX_CARRIER_BYTES)?;
+            if saved.as_slice() != bytes {
+                return Err(WalletError::PersonalConflict);
+            }
+        } else {
+            if old.bundle_digest(bundle).is_some() {
+                return Err(WalletError::PersistenceUncertain);
+            }
+            // Finite retained originals; the shared selected bundle-fact bound
+            // also covers imports. No admitted uncertain original is evicted.
+            let mut count = 0usize;
+            for entry in fs::read_dir(parent).map_err(|_| WalletError::Io)? {
+                let entry = entry.map_err(|_| WalletError::Io)?;
+                count += 1;
+                if count >= 128 {
+                    return Err(WalletError::Limit);
+                }
+                let name = entry.file_name();
+                let name = name.to_str().ok_or_else(refused)?;
+                if name.len() != 64 || hex::decode(name).map_err(|_| refused())?.len() != 32 {
+                    return Err(refused());
+                }
+            }
+            self.check(&admit)?;
+            files::publish_new(&path, bytes)?;
+        }
+        let saved = files::read(&path, crate::personal_sync::MAX_CARRIER_BYTES)?;
+        if saved.as_slice() != bytes {
+            return Err(WalletError::PersistenceUncertain);
+        }
+        // Original bytes precede one authenticated candidate/selection. A
+        // retained file without its receipt can only reconcile those bytes.
+        self.publish(&old, &candidate, &admit)?;
+        self.check(&admit)?;
+        Ok(saved)
+    }
     fn publish(
         &self,
         old: &PersonalSnapshot,
@@ -480,17 +771,29 @@ impl PersonalStore {
         // Current revocation/configuration is checked after candidate durability
         // and immediately before the single atomic selection.
         self.check(admit)?;
-        if !absent(&stage)? {
-            files::read(&stage, MAX_SNAPSHOT_BYTES + OVERHEAD)?;
-            OpenOptions::new()
-                .read(true)
-                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-                .open(&stage)
-                .and_then(|f| f.sync_all())
-                .map_err(|_| WalletError::Io)?;
-            fs::rename(&stage, &path).map_err(|_| WalletError::PersistenceUncertain)?;
+        let mut select = || -> Result<()> {
+            // The lifecycle publication lock spans the last CURRENT sample and
+            // the actual atomic selection; Lock cannot win in the gap.
+            if self.read(true)? != *old {
+                return Err(WalletError::PersonalConflict);
+            }
+            if !absent(&stage)? {
+                files::read(&stage, MAX_SNAPSHOT_BYTES + OVERHEAD)?;
+                OpenOptions::new()
+                    .read(true)
+                    .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                    .open(&stage)
+                    .and_then(|f| f.sync_all())
+                    .map_err(|_| WalletError::Io)?;
+                fs::rename(&stage, &path).map_err(|_| WalletError::PersistenceUncertain)?;
+            }
+            sync_selected(self.key.root()).map_err(|_| WalletError::PersistenceUncertain)
+        };
+        if let Some(life) = &self.sync_lifecycle {
+            life.publish(&mut select)?;
+        } else {
+            select()?;
         }
-        sync_selected(self.key.root()).map_err(|_| WalletError::PersistenceUncertain)?;
         #[cfg(test)]
         if FAIL_AFTER_SELECTION.with(|f| f.replace(false)) {
             return Err(WalletError::PersistenceUncertain);
@@ -613,6 +916,141 @@ mod tests {
                 .is_err()
         );
         assert_eq!(fs::read(&candidate_path).unwrap(), unrelated);
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn sync_merge_reconciles_exact_retained_candidate_after_reopen() {
+        let root = std::env::temp_dir().join(format!(
+            "cec-sync-candidate-{}-{}",
+            std::process::id(),
+            hex::encode(random().unwrap())
+        ));
+        crate::secret_store::create_private_dir(&root).unwrap();
+        let directory = root.join("custody");
+        let mut custody = ProtectedSetup::create(
+            &directory,
+            [8; 32],
+            Protection::Password {
+                slot: [1; 16],
+                password: b"s02-disposable",
+            },
+            [9; 32],
+            [3; 32],
+            "initial",
+        )
+        .unwrap();
+        custody.allocate_initial_catalog(credential()).unwrap();
+        let store = custody.open_personal_records(credential()).unwrap();
+        let common = store
+            .mutate(
+                &PersonalMutation {
+                    request_id: [41; 32],
+                    record_id: [42; 32],
+                    expected_parent: None,
+                    value: Some(PersonalValue::Note {
+                        account: None,
+                        text: "local".into(),
+                        categories: vec![],
+                    }),
+                },
+                || Ok(()),
+            )
+            .unwrap();
+        let incoming = common
+            .successor(&PersonalMutation {
+                request_id: [43; 32],
+                record_id: [44; 32],
+                expected_parent: None,
+                value: Some(PersonalValue::Category {
+                    name: "remote".into(),
+                }),
+            })
+            .unwrap()
+            .sync_projection()
+            .unwrap();
+        let (base, candidate) = store
+            .prepare_merge(&incoming, [45; 32], [46; 32], || Ok(()))
+            .unwrap();
+        let selected = fs::read(directory.join(SELECTED)).unwrap();
+        FAIL_AFTER_CANDIDATE.with(|f| f.set(true));
+        assert!(matches!(
+            store.select_merge(&base, &candidate, || Ok(())),
+            Err(WalletError::PersistenceUncertain)
+        ));
+        let retained = fs::read(directory.join(CANDIDATE)).unwrap();
+        assert_eq!(fs::read(directory.join(SELECTED)).unwrap(), selected);
+        assert!(store.snapshot(|| Ok(())).is_err());
+        assert!(
+            store
+                .prepare_merge(&incoming, [47; 32], [46; 32], || Ok(()))
+                .is_err()
+        );
+        assert_eq!(fs::read(directory.join(CANDIDATE)).unwrap(), retained);
+        drop(store);
+        drop(custody);
+        let mut custody =
+            ProtectedSetup::open_personal_records_custody(&directory, [8; 32], credential())
+                .unwrap();
+        let store = custody.open_personal_records(credential()).unwrap();
+        store.validate_open(&|| Ok(())).unwrap();
+        let (base, retry) = store
+            .prepare_merge(&incoming, [45; 32], [46; 32], || Ok(()))
+            .unwrap();
+        assert_eq!(retry, candidate);
+        let merged = store.select_merge(&base, &retry, || Ok(())).unwrap();
+        assert_eq!(merged.summary().live_records, 2);
+        assert_eq!(fs::read(directory.join(SELECTED)).unwrap(), retained);
+        let (base, duplicate) = store
+            .prepare_merge(&incoming, [45; 32], [46; 32], || Ok(()))
+            .unwrap();
+        assert_eq!(base, duplicate);
+        store.select_merge(&base, &duplicate, || Ok(())).unwrap();
+        assert_eq!(fs::read(directory.join(SELECTED)).unwrap(), retained);
+        assert!(
+            store
+                .prepare_merge(&incoming, [45; 32], [48; 32], || Ok(()))
+                .is_err()
+        );
+        assert_eq!(fs::read(directory.join(SELECTED)).unwrap(), retained);
+        // Export originals and their receipt share the same atomic snapshot.
+        let raw = store
+            .key
+            .seal(
+                &directory.join("private-component-carrier"),
+                RecordPurpose::RecoveryArtifact,
+                b"retained component bytes",
+                1024,
+            )
+            .unwrap();
+        FAIL_AFTER_CANDIDATE.with(|f| f.set(true));
+        assert!(store.retain_export([49; 32], &raw, || Ok(())).is_err());
+        assert_eq!(
+            store.retained_export([49; 32]).unwrap().unwrap().as_slice(),
+            raw.as_slice()
+        );
+        let pending = fs::read(directory.join(CANDIDATE)).unwrap();
+        let exact = store.retain_export([49; 32], &raw, || Ok(())).unwrap();
+        assert_eq!(exact.as_slice(), raw.as_slice());
+        assert_eq!(fs::read(directory.join(SELECTED)).unwrap(), pending);
+        assert_eq!(
+            store
+                .retain_export([49; 32], &raw, || Ok(()))
+                .unwrap()
+                .as_slice(),
+            raw.as_slice()
+        );
+        fs::remove_file(store.export_path([49; 32]).unwrap()).unwrap();
+        assert!(matches!(
+            store.retained_export([49; 32]),
+            Err(WalletError::PersistenceUncertain)
+        ));
+        assert!(matches!(
+            store.retain_export([49; 32], &raw, || Ok(())),
+            Err(WalletError::PersistenceUncertain)
+        ));
+        assert_eq!(fs::read(directory.join(SELECTED)).unwrap(), pending);
+        drop(store);
+        drop(custody);
         fs::remove_dir_all(root).unwrap();
     }
     #[test]
