@@ -163,3 +163,18 @@ An import cannot consume a derived index, fabricate ancestry or overwrite a
 local account. The imported terminal leaf stays in wallet-private custody;
 `NamAccountSeed` does not gain a public raw constructor. See
 [selected sharing](SELECTED-ACCOUNT-SHARING.md).
+
+
+## Pre-genesis description boundary
+
+The [S12 development receiving draft](PREGENESIS-RECEIVING.md) binds a synthetic
+intended domain/derivation-contract association and exact public destination as
+static DATA. It changes none of the DevV1 bytes, namespaces, leaf APIs or vectors
+above. No permanent namespace or alternate public derivation is assigned. The
+intended domain precedes the destination; independently authenticated final launch
+later binds the accepted description to the actual nonzero full runtime tuple.
+Deriving a destination from the genesis that embeds it is circular; a zero/fake
+genesis cannot stand in for missing launch identity. G1 requires reviewed permanent
+derivation/discovery and incompatible-transition policy before durable public
+enrollment. Description consistency is neither destination control nor launch
+authentication; S12 creates no root, account, proof or enrollment capability.

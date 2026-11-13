@@ -147,6 +147,27 @@ Selection/drafts are installation-local and intentionally outside personal-v2
 sync and FullWallet-v3. Existing approval3, CECW07F2, inactive-payload2,
 PNDRW09EV1 and CECRXE01 are unchanged. Their recovery coverage does not expand.
 
+## W06–W10 S12 development pre-genesis DATA
+
+The Linux `wallet-accounts-candidate` `pregenesis_development` model uses the exact
+[closed development grammar](wallet-keys/PREGENESIS-RECEIVING.md#development-model-and-exact-format):
+32-byte magic (ASCII `CEC-PREGENESIS-DEVELOPMENT-ONLY` plus NUL), u16-LE grammar 1,
+u8 purpose 1, fixed nonzero IDs/versions, canonical nonzero NAM destination and
+explicit optional program-scoped participation. Encoded length is 300 bytes absent
+participation or 332 present, with a 4096-byte decoder ceiling and exact EOF.
+Unknown purpose/version/tags, zero IDs, noncanonical fields, truncation/trailing
+data and crossed permanent scope refuse. The commitment is SHA-256 over
+`CEC-PREGENESIS-DEVELOPMENT-COMMITMENT-v1` plus NUL and all canonical bytes.
+
+There is no persistence, mutable enrollment, public import/export, migration or
+operational authority. `DevelopmentDescription::validate` compares independent
+synthetic expectations and yields only non-enrollable DATA with control, launch
+and financial readiness unestablished. The full field table, APIs and G1–G7
+permanent gates are owned by the draft. Existing DevV1, full runtime contexts,
+FullWallet v3, S08 six-family sync, S11 local records, PNDRW09EV1 and CECRXE01
+retain their bytes and recovery coverage. No enrollment/launch backup join is
+implied; whole-wallet recovery remains PARTIAL.
+
 ## W06–W10 S03 local copy records
 
 Local `saved-copy-records-v1` uses `CECREC01` purpose `saved-copy-records-v1`,

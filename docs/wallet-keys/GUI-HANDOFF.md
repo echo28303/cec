@@ -1023,3 +1023,25 @@ endpoints and credentials. Host-owned acquired private values must be concealed
 on Lock. Existing setup jobs keep their own immutable purpose/context; network
 selection never advances or resumes them. S11 actual results are recorded only
 in support `reports/CEC-W06-W10/S11/SUMMARY.md`.
+
+
+## W06–W10 S12 pre-genesis development DATA
+
+Use the [pre-genesis draft](PREGENESIS-RECEIVING.md#development-model-and-exact-format)
+for the Linux `wallet-accounts-candidate` static development API and exact bytes.
+A trusted normal-library consumer constructs independent synthetic
+`DevelopmentExpectations`; `DevelopmentDescription::decode` yields untrusted DATA,
+and `validate` checks the complete expected binding. A consistent result reports
+non-enrollable, control/launch/financial status unestablished. Display it only as a
+development description; no ReadyToReceive, enrollment receipt, launch-recognized
+state, installed network or account route follows. No setup/submission hook exists.
+
+Future UI must preserve brief explicit authorization and decline, the original
+request/consent/destination and purpose-limited association, with no allocation
+promise or automatic switch/unlock/spend. The draft defines the future transcript,
+operator visibility, protected-material exclusions, independent enrollment versus
+launch expectations and required recovery survivors. Its G1–G7 register leaves
+permanent decisions OPEN and public execution DISABLED. S13 control/trust/delivery
+and S14 launch/allocation remain conditional; S12 implements neither. Existing
+ordinary receiving, S11 full-context and saved-kit/protection guards remain owned
+by their existing callers. Whole-wallet recovery remains PARTIAL.

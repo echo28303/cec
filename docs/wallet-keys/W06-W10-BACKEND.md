@@ -39,7 +39,7 @@ the named boundary only when its missing behavior is selected.
 | S07 fixed-role exchange / Known Access | [native_session_exchange](../../crates/cec-wallet/src/native_session_exchange.rs), [paired_exchange](../../crates/cec-wallet/src/paired_exchange.rs), [protected exchange records](../../crates/cec-wallet/src/native_exchange_records.rs) | [S07][w04-s07] executed all three inactive exchange kinds and interrupted reconciliation. Adopt the protocol; S07 adds the bounded authenticated Known Access projection described below. |
 | S09 writer/recovery composition | [SharedWriterCoordinator and opaque host adapters](../../crates/cec-wallet/src/native_shared_host.rs), [native_shared_writer](../../crates/cec-wallet/src/native_shared_writer.rs), [protected_shared_owner](../../crates/cec-wallet/src/protected_shared_owner.rs) | [S08][w04-s08] executed A→B→A and two genuine self-payments; S11 exposes normal-library construction. Adopt existing writer exclusion and exact FENCE; S09 connects genuine recovered custody to the same holder/destination protocol and normal host; its focused report owns actual execution evidence. |
 | S10 Create/Restore/Add; S11 network routing | [AccountBinding/AccountContext and AllocatedAccount](../../crates/cec-wallet/src/wallet_accounts.rs), [accounts](ACCOUNTS.md), [NativeWallet opening](../../crates/cec-wallet/src/native_session_open.rs) | Existing setup/restore and the S11 caller pattern are foundations, not complete W06–W10 orchestration. S10 owns stable setup progress and postponed portable-copy verification; S11 owns immediate visible switching among independently configured networks while retained operations keep their original routes. |
-| Conditional S12–S14 receiving/enrollment/launch; final S15 handoff | [DevV1 derivation](DERIVATION.md), [P8 trust](../dpos-s07-p8-client-trust.md), [P9 continuity](../dpos-s07-p9-client-continuity.md), [normal-library example](../../crates/cec-wallet/examples/native_backend_handoff.rs) | Development derivation and verification primitives may be reused within their actual scope. S12–S14 need reviewed permanent namespace, destination-control, trust and delivery/recovery contracts. S15 consumes the ordinary-host pattern after the selected joins exist; constructing the example is not executing those joins. |
+| S12 development contract; conditional S13–S14 enrollment/launch; final S15 handoff | [Pre-genesis draft and gates](PREGENESIS-RECEIVING.md), [DevV1 derivation](DERIVATION.md), [P8 trust](../dpos-s07-p8-client-trust.md), [P9 continuity](../dpos-s07-p9-client-continuity.md), [normal-library example](../../crates/cec-wallet/examples/native_backend_handoff.rs) | S12 adds only a bounded static development description and consistency validator; control/enrollment/launch/readiness remain unestablished. S13–S14 need the draft’s explicit G1–G7 prerequisites, including real destination control, independent trust and delivery/recovery composition. S15 consumes the ordinary-host pattern after the selected joins exist; constructing the example is not executing those joins. |
 
 ## Identity and validation boundaries
 
@@ -85,7 +85,7 @@ The table specifies required meaning, not new field names or storage formats.
 | Writer/recovery composition · S09 | Existing relationship, account/context, exact original request, FENCE/successor and pending obligations; separate Catalog continuity references when allocation is involved. Existing coordinator/journals validate authority; no second handoff record or manual active-device selector is required. |
 | Create/Restore/Add · S10 | Stable setup identity/purpose, original wallet/account/origin, applicable derivation, independently expected runtime tuple and retained stages. Record portable-copy verification explicitly, including postponed state. Resume the original setup without regenerating a root on uncertainty. Financial protection/readiness remains required. |
 | Network view/drafts · S11 | Independently recognized configured network and explicit route; each draft/approval/operation retains its original account/full context. Switching the visible view cannot mutate, dispatch or retarget unfinished work. No payload-directed network installation or destination conversion; mixed batches retain their original scopes until explicitly corrected. |
-| Pre-genesis receiving · conditional S12 | Reviewed purpose/version and stable intended-network/derivation/enrollment domain, destination commitment and original recovery/delivery dependencies. Represent the pre-launch stage explicitly, without a fabricated/zero final genesis, circular derivation, DevV1 promotion or public root fingerprint. |
+| Pre-genesis receiving · S12 development DATA | [Draft contract](PREGENESIS-RECEIVING.md): development-only purpose/version and stable intended-network/derivation/enrollment domain, destination commitment and original recovery/delivery dependencies. Represent the pre-launch stage explicitly, without a fabricated/zero final genesis, circular derivation, DevV1 promotion or public root fingerprint. |
 | Enrollment request/receipt · conditional S13 | Program/version, intended domain, exact destination commitment/original request, narrow consent and independently authenticated enrollment authority/acceptance. A receipt establishes neither allocation nor eligibility/launch authority. Public enrollment remains disabled. |
 | Launch/allocation observation · conditional S14 | Authenticate an explicit link from the intended domain to the actual network/configuration/profile/genesis; retain original enrollment/destination references and allocation/retrieval cut. Reports/self-signed descriptions cannot appoint a trust root. Missing evidence is not authenticated zero/absence; observation grants no spending consent. |
 
@@ -1010,3 +1010,31 @@ and [caller sequence](GUI-HANDOFF.md#w06w10-s11-network-view-and-routing).
 Drafts/selection are local only, outside personal sync and FullWallet; cold open
 restores DATA, never approval. Whole-wallet recovery remains PARTIAL. No S12
 enrollment, public activation or permanent namespace is supplied.
+
+
+## S12 pre-genesis development description
+
+The [maintained receiving/control/trust draft](PREGENESIS-RECEIVING.md) separates
+intended domain, approved destination/delivery description and later independently
+authenticated full runtime context. The Linux `wallet-accounts-candidate`
+[`pregenesis_development`](../../crates/cec-wallet/src/pregenesis_development.rs)
+module admits one closed synthetic development object (300/332 bytes; decoder cap
+4096), a domain-separated commitment and comparison against independent fixture
+expectations. This is DATA consistency only: non-enrollable and control, launch
+and financial readiness unestablished. It has no runtime/network/account-route
+conversion, persistence, public submission or control-proof implementation.
+
+The draft owns the exact grammar, future consent/control transcript, field
+visibility, G1–G7 owners/closure triggers, and no-initial-claim-fee missed-launch
+recovery dependencies. Existing `pndr_control` requires a committed selected output
+and cannot prove an unfunded destination by relabeling it. S13 genuine control and
+usable development trust/delivery mechanisms remain conditional; S14 also requires
+independent launch/allocation/private-delivery composition. Permanent enrollment
+is DISABLED; S12 selects neither successor. FullWallet v3, the S08 six-family sync
+and local-only S11 records do not gain enrollment/launch recovery coverage. Whole-
+wallet recovery remains PARTIAL, with S09 endpoint evidence separately required.
+
+Simplification: one immutable description supplies the development contract
+without speculative enrollment stores, negotiation or caller-set verifier flags.
+The support `reports/CEC-W06-W10/S12/SUMMARY.md` records actual checks and result;
+its development result does not revise historical failures or UNKNOWNs.
