@@ -824,6 +824,7 @@ fn operational_effect_lease_key(
         15 => Ok(b"swaps-s08-operational-effect-lease-15"),
         16 => Ok(b"swaps-s08-operational-effect-lease-16"),
         17 => Ok(b"swaps-s08-operational-effect-lease-17"),
+        18 => Ok(b"swaps-s08-operational-effect-lease-18"),
         _ => Err(StoreError::Integrity),
     }
 }
