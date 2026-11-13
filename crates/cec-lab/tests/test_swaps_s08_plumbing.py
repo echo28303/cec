@@ -59,7 +59,7 @@ class SwapsS08Startup(unittest.TestCase):
             with self.assertRaisesRegex(lab.LabError, 'SELECTED_DATA_BOUNDARY'):
                 run.select_s08_operational_extension(selected, 'a' * 64)
             loader.assert_called_once_with(selected, 'a' * 64)
-            for name in ('s08-operational-extension-selection-r19-checked.json',
+            for name in ('s08-operational-extension-selection-r19.json',
                          's08-operational-extension-selection-r19-ready.json',
                          's08-operational-extension-selection-r20.json'):
                 with self.assertRaisesRegex(lab.LabError, 'S08_EXTENSION_SELECTION_PATH'):

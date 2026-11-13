@@ -1120,3 +1120,12 @@ Store-fixed packets remain retained. The owner instruction and absent
 `started-r19.json` remain unchanged. A public signed-checkpoint receipt's group
 write permission was removed (0664→0644), with unchanged pinned bytes; no provider
 metadata or runtime database/journal was normalized.
+
+NS5's sole live attempt ended conclusively at Alice owner0 start,
+`ACTOR_START / PNDR_OWNER_CONFIGURATION`, after native/provider startup passed.
+No receiving actor was accepted, so its monetary-worker terminal counters are
+NOT_RUN; older NS2/NS3 unknowns stay unchanged. The selected clock is closed even
+though its wall deadline had unused time. Preserve the exact failed snapshot and
+retained state; no restart, new allowance or runtime correction follows this
+result. Signed stopped H5623 is distinct from reused accounting H5477/H5478.
+The support S08 SUMMARY records actual durations, cleanup and remaining gates.
