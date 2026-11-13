@@ -5012,7 +5012,7 @@ mod operational_effect_lease_tests {
         drop(guard);
         drop(store);
         let (guard, ()) = Guard::open_checked(&guard_path, |g| {
-            if g.public_key != public || g.committed_seq != 16 || g.committed_hash != current_hash {
+            if g.public_key != public || g.committed_seq != 17 || g.committed_hash != current_hash {
                 return Err(StoreError::Integrity);
             }
             Ok(())

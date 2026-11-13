@@ -1221,3 +1221,22 @@ Simplification: extend the existing finite intake/record/reader path and reuse
 completed financial, provider and replay work. No renewal framework, extra
 financial capability or parallel validator is added. The maintained support S08
 report owns actual execution results and remaining NOT_RUN/PARTIAL boundaries.
+
+NS6's sole live attempt is now **closed** after Alice's normal receiving startup
+reached `REOPEN_PUBLISHED / MISSING_OR_STALE_OPERATION_JOURNAL`, with inner
+`OPEN_PUBLICATION / PERMISSIONS` and native op2 `CONNECT Permissions`,
+`dispatched=false`. Preserve `ACTOR_START / PNDR_OWNER_WALLET_OPEN`, the exact
+snapshot-12 capture and original durable state. No actor was accepted; no new
+receipt/protection/reopen/eligibility, Carol observation or final accounting was
+established. Do not recheck or reuse its unused clock. Native/provider startup
+passed179.373/184.327 seconds; native Stop passed5.104 seconds and signed stopped
+H5641 is distinct from accounting H5477/H5478. All owned services/endpoints are
+stopped, with zero cleanup overrun. Provider terminal exit1/class7 is retained;
+healthy provider terminal completion is not claimed. The current support report
+contains full timings, exact artifact identities and the preserved acceptance gap.
+
+The NS6 Store fixture appended the correct seventeenth lease but retained a stale
+expected committed count16. Its expected count17 passed in a read-only source
+overlay using identical production code. The one-line test correction is committed
+after execution; selected runtime bytes remain bound to their original NS6 build
+commit. This does not alter or re-adopt any artifact, clock or retained record.
