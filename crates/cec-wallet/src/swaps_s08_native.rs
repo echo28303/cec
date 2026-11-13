@@ -46,10 +46,10 @@ impl Run {
             cec_core::pndr_swaps_s08_extension::OperationalExecutionPaths::selected(),
             "S08_RECEIVE_ONLY_SELECTED_PATHS",
         )?;
-        if !matches!(selected.ordinal, 15 | 16) {
+        if !matches!(selected.ordinal, 15 | 16 | 17) {
             return Ok(());
         }
-        // All NS4/NS5 actors are receiving-only, including the optional missing
+        // All NS4/NS5/NS6 actors are receiving-only, including the optional missing
         // Bob accounting observation. The original Claim is a DATA binding.
         config["receive_only"] = json!(true);
         if phase == "command" {
@@ -1342,6 +1342,11 @@ fn diag4_original_configuration() {
         crate::pndr_owner_backend::claim_continuation::load_selected_operational_runtime()
             .unwrap()
             .unwrap();
+    let ns6 = std::env::var("CEC_SWAPS_S08_NS6_PREFLIGHT").as_deref() == Ok("1");
+    assert_eq!(ns6, selected.paths.ordinal == 17, "NS6_EXACT_SELECTED_SLOT");
+    if ns6 {
+        assert!(std::env::var_os("CEC_DIAG4_BASELINE").is_none());
+    }
     let profile = cec_abci::cli::NamProfileFiles::load(&config.profile_directory).unwrap();
     let crate::pndr_owner_runtime::ReleaseSettings::Local { authorization, .. } = &config.release
     else {
@@ -1388,7 +1393,14 @@ fn diag4_original_configuration() {
     run.s08_receive_only_actor_config(owner, &mut candidate)
         .unwrap();
     if owner == 0 {
-        assert!(candidate == raw, "DIAG4_EXACT_CAPTURE_BUILDER");
+        if ns6 {
+            // New selected workers may differ; original owner/context and
+            // service inputs still match the immutable DIAG4 capture.
+            assert_eq!(candidate["expected"], raw["expected"], "NS6_ORIGINAL_CONTEXT");
+            assert_eq!(candidate["services"], raw["services"], "NS6_ORIGINAL_SERVICES");
+        } else {
+            assert!(candidate == raw, "DIAG4_EXACT_CAPTURE_BUILDER");
+        }
     }
     let check = |value: Value| {
         let config: OwnerRuntimeConfig = serde_json::from_value(value).unwrap();
@@ -1399,7 +1411,7 @@ fn diag4_original_configuration() {
         )
     };
     let before = cec_abci::pndr_call_metrics::snapshot();
-    let result = if owner == 0 {
+    let result = if owner == 0 && !ns6 {
         crate::pndr_owner_runtime::preflight_receiving_configuration(
             &config,
             run.genesis.clone(),
@@ -1416,6 +1428,15 @@ fn diag4_original_configuration() {
             &candidate,
         )
         .unwrap();
+        if ns6 {
+            // Reuse unchanged DIAG4 refusals; this route exercises only the
+            // three newly selected positive compositions, without authority.
+            let delta = cec_abci::pndr_call_metrics::snapshot().delta_since(before);
+            assert_eq!(delta.coordinator_calls, 0, "NS6_NO_PROVIDER_IPC");
+            assert_eq!(delta.discovery_worker_calls, 0, "NS6_NO_DISCOVERY_WORKER");
+            eprintln!("NS6_COMPOSITION owner={owner} composed_ok=true");
+            return;
+        }
         for (name, changed) in [
             ("outgoing", {
                 let mut v = candidate.clone();

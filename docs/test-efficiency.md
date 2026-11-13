@@ -1172,3 +1172,52 @@ Carol's accounting join and Bob's live Abort remain unevaluated here. Reuse the
 confirmed Transfer, consumed reconstruction, provider adoption, Bob snapshot,
 Stop evidence and H5477/H5478 replay. The maintained support report records the
 component checks separately from historical NS5 timing; no new allowance follows.
+
+### S08-NS6: corrected receiving namespace and final accounting
+
+The submitted closeout v0.6.0 goal selects exactly one prospective ordinal17/r20,
+clock v14, through `prepare-intake-only-successor` and
+`resume-intake-only-successor --run-ordinal 17`. The checked selection, roles,
+reader-adoption and stopped-state paths use `r20-checked`; the sole clock is
+`started-r20.json`. Its actual predecessor is NS5 ordinal16/r19 and signed stopped
+H5623. Preserve that closed attempt and every older clock. The new window has
+6600 action seconds and600 cleanup seconds, starts immediately before retained
+services after offline preparation/review/artifact checks, and cannot renew.
+
+Use DIAG4's `original_receiving_local_mounts` in the selected runtime and shared
+`compose_after_genesis`: each original Alice/Carol receives only her own immutable
+kit/enrollment/configuration inputs read-only. Keep receiving state and IPC
+separate. Check the actual selected three-role composition: Alice0 receiving,
+Carol2 observation and Bob1 exact restored CHANGE-route Abort. The offline positive
+checks own no wallet/service authority; normal startup retains full locked archive
+and wallet audits and all current authority, capacity and publication checks.
+Rebuild only invalidated selected roles, retaining honest compilation origins;
+DIAG4's diagnostic executable is not the selected live SDK. Reuse the already
+live-verified corrected provider/current-discovery bytes and unchanged DIAG4
+refusal/Stop evidence, Bob's H5477 snapshot and signed H5477/H5478 replay.
+
+The confirmed original Transfer and consumed reconstruction are immutable DATA.
+Ordinal17 has no financial recovery grant, outgoing Continue, new monetary proof,
+payment, reconstruction or swap. Complete only Alice output0/39 receipt,
+protection, normal durable reopen/eligibility, Carol's matching observation and
+native1039/29/29 plus original external accounting. Historical financial cut5477
+is separate from current live receiving/publication authority. Never rewind a
+wallet or invoke payment recovery when evidence is absent. One conditional
+six-block real regtest refresh is scoped solely to the exact original read-only
+Bob Abort after request validation and actual tip/MTP staleness; no external
+transaction signing/broadcast or timing change is permitted.
+
+The starting forecast remains5030 action seconds plus600 cleanup, with uncertain
+Alice1800/Carol1500 allocations. At H5623,520 monitor blocks nominally provide6240
+seconds; live height,14 TOTAL handovers, capacity and signed service/policy limits
+can impose a tighter cutoff. Remove only conclusively completed work from remaining
+forecasts. Collect the six existing duration categories, separate receiving work
+from completed Transfer/reused replay, and require authenticated active-owner Stop
+and terminal evidence for every started actor. A conclusive refusal closes this
+attempt; retain its exact stage/inner error/durable state and finish immutable
+reporting/publication without another live retry or closed-clock check.
+
+Simplification: extend the existing finite intake/record/reader path and reuse
+completed financial, provider and replay work. No renewal framework, extra
+financial capability or parallel validator is added. The maintained support S08
+report owns actual execution results and remaining NOT_RUN/PARTIAL boundaries.

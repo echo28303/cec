@@ -3640,7 +3640,7 @@ fn swaps_s08_operational_selection(
         "S08_EXTENSION_FINITE_SELECTION",
     )?;
     need(
-        (5..=16).contains(&paths.ordinal),
+        (5..=17).contains(&paths.ordinal),
         "S08_EXTENSION_FINITE_SLOT",
     )?;
     need(
@@ -3752,7 +3752,7 @@ fn sdk_worker_role(
     if name == "helper"
         && cec_core::pndr_swaps_s08_binding::is_fixture_root(root)
         && operational
-            .is_some_and(|paths| matches!(paths.ordinal, 10 | 11 | 12 | 13 | 14 | 15 | 16))
+            .is_some_and(|paths| matches!(paths.ordinal, 10 | 11 | 12 | 13 | 14 | 15 | 16 | 17))
     {
         original_swaps_s08_history_helper(native, manifest, original_roles)
     } else {
@@ -3896,7 +3896,7 @@ fn check_swaps_s08_operational_retained_roles(
         serde_json::from_slice(tail_observer_lock),
         "S08_TAIL_OBSERVER_LOCK",
     )?;
-    let tail_helper = ((10..=16).any(|ordinal| {
+    let tail_helper = ((10..=17).any(|ordinal| {
         cec_core::pndr_swaps_s08_extension::OperationalExecutionPaths::for_ordinal(ordinal)
             .is_ok_and(|paths| {
                 selected["roles"]["path"].as_str() == root.join(paths.roles).to_str()
@@ -4032,13 +4032,19 @@ fn swaps_s08_operational_retained_roles_accepts_actual_runtime_shape() {
     );
     assert!(check_swaps_s08_operational_retained_roles(&original, &r15, &ns3).is_ok());
     assert!(check_swaps_s08_operational_retained_roles(&original, &crossed, &ns3).is_err());
-    for ordinal in [15, 16] {
+    for ordinal in [15, 16, 17] {
         let mut receiving = r15_selection.clone();
-        receiving["roles"]["path"] = json!(root.join(
-            cec_core::pndr_swaps_s08_extension::OperationalExecutionPaths::for_ordinal(ordinal)
-                .unwrap().roles));
+        receiving["roles"]["path"] = json!(
+            root.join(
+                cec_core::pndr_swaps_s08_extension::OperationalExecutionPaths::for_ordinal(ordinal)
+                    .unwrap()
+                    .roles
+            )
+        );
         assert!(check_swaps_s08_operational_retained_roles(&original, &r15, &receiving).is_ok());
-        assert!(check_swaps_s08_operational_retained_roles(&original, &crossed, &receiving).is_err());
+        assert!(
+            check_swaps_s08_operational_retained_roles(&original, &crossed, &receiving).is_err()
+        );
     }
     let mut obsolete = ns3.clone();
     obsolete["roles"]["path"] = json!(root.join("s08-operational-extension-roles-r17.json"));
@@ -4791,7 +4797,7 @@ fn select_swaps_s08_operational_workers(root: &Path, roles: &mut Value) -> Check
             "S08_TAIL_OBSERVER_SLOT",
         )?
         .ordinal,
-        10 | 11 | 12 | 13 | 14 | 15 | 16
+        10 | 11 | 12 | 13 | 14 | 15 | 16 | 17
     ) {
         need(extension.is_tail_successor(), "S08_TAIL_OBSERVER_PERMIT")?;
         let build: PinnedFile = ck(
@@ -5702,7 +5708,7 @@ impl Run {
         if run.swaps_s08_journey()
             && operational
                 .as_ref()
-                .is_some_and(|paths| matches!(paths.ordinal, 10 | 11 | 12 | 13 | 14 | 15 | 16))
+                .is_some_and(|paths| matches!(paths.ordinal, 10 | 11 | 12 | 13 | 14 | 15 | 16 | 17))
             && std::env::var("CEC_SWAPS_S08_PHASE").as_deref() == Ok("validate-profile")
             && run.root.join("original-owner-offline.json").exists()
         {

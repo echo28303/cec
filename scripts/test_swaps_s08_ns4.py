@@ -207,5 +207,85 @@ class IntakeOnlyTests(unittest.TestCase):
         self.assertEqual(s.operational_selected_bounds(),(6144,6143))
         with self.assertRaisesRegex(RuntimeError,'EXACT_SLOT'):s.select_further_operational_run(17)
 
+    def test_ns6_finite_successor_keeps_consumed_original_and_stopped_checkpoint(self):
+        s=controller(17)
+        self.assertEqual(s.OPERATIONAL_SELECTION,'s08-operational-extension-selection-r20-checked.json')
+        self.assertEqual(s.OPERATIONAL_CLOCK,'s08-operational-extension-started-r20.json')
+        self.assertEqual(s.operational_clock_schema(),'cec-swaps-s08-operational-extension-clock-v14')
+        self.assertEqual(s.operational_successor_clock_fields()['confirmed_transfer_sha256'],s.NS4_TRANSFER)
+        self.assertEqual(s.operational_installed_clock_sha(),s.OPERATIONAL_NS6_PREDECESSOR_SHA)
+        self.assertEqual(s.OPERATIONAL_TIME_OWNER,s.OPERATIONAL_NS6_OWNER)
+        self.assertEqual(s.OPERATIONAL_NS6_CHECKPOINT['checkpoint_height'],5623)
+        with self.assertRaisesRegex(RuntimeError,'EXACT_SLOT'):s.select_further_operational_run(18)
+
+    def test_ns6_failed_phase_keeps_terminal_reports_and_unknown_absence(self):
+        for reported in (False,True):
+            with self.subTest(reported=reported),tempfile.TemporaryDirectory() as directory:
+                s=controller(17);s.ROOT=Path(directory)
+                current=s.IntakeOnlyJourney.__new__(s.IntakeOnlyJourney)
+                current.intake_phases=[];current.intake_actor_reports=[]
+                def failed(*args,**options):
+                    if reported:
+                        (s.ROOT/'s08-native-onward-received-owner-0-attempt-2-actor.json').write_bytes(s.base.encoded(dict(
+                            outcome='failed',terminal_error='receiving_refused',proof_jobs_started=0,
+                            network_jobs_started=2,unfinished_workers=0,worker_failures=0)))
+                    raise RuntimeError('ORIGINAL_INTAKE_REFUSAL')
+                with mock.patch.object(s.Journey,'step',side_effect=failed):
+                    with self.assertRaisesRegex(RuntimeError,'ORIGINAL_INTAKE_REFUSAL'):
+                        current.step('snapshot',5477,CEC_SWAPS_S08_OWNER='0',CEC_SWAPS_S08_LABEL='native-onward-received')
+                evidence=s.read(s.ROOT/'s08-intake-only-phase-evidence-r20.json')
+                self.assertEqual(evidence['phases'][0]['phase_status'],'FAILED_OR_REFUSED')
+                self.assertEqual(evidence['phases'][0]['terminal_report_status'],'FAIL' if reported else 'UNKNOWN')
+                self.assertEqual(len(evidence['actor_reports']),int(reported))
+                if reported:self.assertEqual(evidence['actor_reports'][0]['terminal_error'],'receiving_refused')
+
+    def test_ns6_refresh_consumed_before_call_and_never_retried(self):
+        with tempfile.TemporaryDirectory() as directory:
+            s=controller(17);s.ROOT=Path(directory);(s.ROOT/'requests').mkdir()
+            timing=dict(external_clock_lag=300,clock_uncertainty=2)
+            (s.ROOT/'requests/terms.json').write_bytes(s.base.encoded(dict(timing=timing)))
+            (s.ROOT/'trade.json').write_bytes(s.base.encoded(dict(terms=dict(timing=timing))))
+            now=int(s.time.time());before=dict(height=100,time=now-400,mediantime=now-400)
+            current=s.IntakeOnlyJourney.__new__(s.IntakeOnlyJourney);current.core=mock.Mock()
+            current.core.validate.return_value=dict(policy=dict(maximum_tip_age=300))
+            current.core.rpc.side_effect=lambda method,*args:'before' if method=='getbestblockhash' else before
+            def refuse():
+                self.assertTrue((s.ROOT/'s08-intake-core-freshness-r20.used').exists())
+                raise RuntimeError('REFRESH_REPLY_LOST')
+            current.core.refresh.side_effect=refuse
+            current.require_operational_headroom=mock.Mock()
+            with mock.patch.object(current,'command') as command:
+                with self.assertRaisesRegex(RuntimeError,'EXACT_EXTERNAL_OBSERVATION'):
+                    current.external('final-external-bob',1,s.C1_TRADE,dict(operation='refund'))
+                current.core.refresh.assert_not_called()
+                for error in (RuntimeError,FileExistsError):
+                    with self.assertRaises(error):
+                        current.external('final-external-bob',1,s.C1_TRADE,dict(operation='abort'))
+                current.core.refresh.assert_called_once();command.assert_not_called()
+
+    def test_ns6_stage_reserves_and_cleanup_remain_in_height_gate(self):
+        s=controller(17);current=s.IntakeOnlyJourney.__new__(s.IntakeOnlyJourney)
+        forecast=dict(startup_seconds=770,alice_intake_reopen_seconds=1800,carol_observation_seconds=1500,
+            accounting_seconds=600,corpus_export_seconds=300,shutdown_seconds=60,total_seconds=5030)
+        current.intake_completed_stages=set()
+        current.operational_extension=object.__new__(s.VerifiedOperationalExtension)
+        current.total_deadline_ns=7200*10**9
+        current.native_height_bounds=lambda:(6144,6143)
+        current.height=lambda:5623
+        records={s.OPERATIONAL_CLOCK:{},'clock-origin.json':dict(unix_seconds=0),'limits.json':dict(funded_seconds=10000)}
+        with mock.patch.object(s,'intake_only_successor_authority',return_value=dict(remaining_intake_forecast=forecast)), \
+             mock.patch.object(s,'read',side_effect=lambda path:records[Path(path).name]), \
+             mock.patch.object(s,'validate_operational_clock',return_value=(7200*10**9,6600*10**9)), \
+             mock.patch.object(s,'operational_checkpoint',return_value=s.OPERATIONAL_NS6_CHECKPOINT), \
+             mock.patch.object(s.time,'monotonic_ns',return_value=0),mock.patch.object(s.time,'time',return_value=0):
+            self.assertEqual(current.operational_tail_seconds(True),5030)
+            self.assertEqual(current.operational_tail_seconds(),4260)
+            current.require_operational_headroom(startup=True)
+            current.height=lambda:5750  # Tail alone fits; full tail + cleanup does not.
+            with self.assertRaisesRegex(RuntimeError,'HEIGHT_HEADROOM'):current.require_operational_headroom()
+            current.intake_completed_stages.add('alice_intake_reopen_seconds')
+            self.assertEqual(current.operational_tail_seconds(),2460)
+            current.require_operational_headroom()
+
 
 if __name__=='__main__':unittest.main()

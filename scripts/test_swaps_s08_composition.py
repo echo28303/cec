@@ -83,7 +83,7 @@ class CompositionTests(unittest.TestCase):
                      owner_decision_sha256=selected['owner_decision_sha256'],
                      selection_sha256=s.sha(self.root/s.OPERATIONAL_SELECTION),
                      permit_sha256=selected['permit']['sha256_hex'],
-                     time_owner_decision_sha256=(s.OPERATIONAL_NS5_OWNER_SHA if ordinal==16 else s.OPERATIONAL_NS4_OWNER_SHA if ordinal==15 else s.OPERATIONAL_NS3_OWNER_SHA if ordinal==14 else s.OPERATIONAL_NS2_OWNER_SHA),
+                     time_owner_decision_sha256=(s.OPERATIONAL_NS6_OWNER_SHA if ordinal==17 else s.OPERATIONAL_NS5_OWNER_SHA if ordinal==16 else s.OPERATIONAL_NS4_OWNER_SHA if ordinal==15 else s.OPERATIONAL_NS3_OWNER_SHA if ordinal==14 else s.OPERATIONAL_NS2_OWNER_SHA),
                      master_authorization_sha256=s.OPERATIONAL_MASTER_SHA, run_ordinal=ordinal,
                      predecessor_clock_sha256=s.operational_installed_clock_sha(),
                      boot_id=Path('/proc/sys/kernel/random/boot_id').read_text().strip(),
@@ -102,7 +102,7 @@ class CompositionTests(unittest.TestCase):
                    CEC_SWAPS_S08_OWNER='1', CEC_SWAPS_S08_LABEL='native-payout',
                    CEC_NAM_PHASE_DEADLINE_NS=str(clock['action_deadline_monotonic_ns']),
                    **s.operational_environment())
-        if ordinal in (15,16):
+        if ordinal in (15,16,17):
             env.update(CEC_SWAPS_S08_OWNER='0',CEC_SWAPS_S08_LABEL='native-onward-received')
         if ordinal==15:
             selection['ns4_prestart_correction']=dict(path=str(self.root/s.OPERATIONAL_NS4_PRESTART_CORRECTION),
@@ -290,6 +290,44 @@ class CompositionTests(unittest.TestCase):
                     s.execute_wallet_request(selection,bad,[])
             with self.assertRaisesRegex(RuntimeError,'CURRENT_FINITE_CLOCK'):
                 s.validate_operational_clock(dict(clock,confirmed_transfer_sha256='00'*32))
+
+    def test_actual_ns6_clock_broker_guest_receiving_and_exact_abort_only(self):
+        with self.operational(17) as (selection,request,clock):
+            s=self.s08
+            self.assertEqual(clock['schema'],'cec-swaps-s08-operational-extension-clock-v14')
+            self.assertEqual(s.OPERATIONAL_TIME_OWNER,s.OPERATIONAL_NS6_OWNER)
+            s.validate_operational_clock(clock)
+            for owner,label in (('0','native-onward-received'),('2','final-carol')):
+                receiving=copy.deepcopy(request)
+                receiving['env'].update(CEC_SWAPS_S08_OWNER=owner,CEC_SWAPS_S08_LABEL=label)
+                self.assertEqual(self.exchange(selection,receiving)['env']['CEC_SWAPS_S08_ACTOR_OWNER'],owner)
+            abort=self.write('requests/final-external-bob.json',dict(schema='cec-swaps-s08-command-v1',
+                label='final-external-bob',owner=1,operation=dict(op='external',trade_id_hex=s.C1_TRADE,
+                    operation=dict(operation='abort'))))
+            command=copy.deepcopy(request)
+            command['env'].pop('CEC_SWAPS_S08_OWNER');command['env'].pop('CEC_SWAPS_S08_LABEL')
+            command['env'].update(CEC_SWAPS_S08_PHASE='command',CEC_SWAPS_S08_REQUEST=str(abort))
+            self.assertEqual(self.exchange(selection,command)['env']['CEC_SWAPS_S08_ACTOR_OWNER'],'1')
+            for name in ('transfer','operational-extension-continue','unit4-recovery-continue','monitor-tick'):
+                bad=copy.deepcopy(request);bad['env']['CEC_SWAPS_S08_PHASE']=name
+                self.refuse_at_broker(selection,bad,'NS4_OUTGOING_PHASE_FORBIDDEN')
+                with self.assertRaisesRegex(RuntimeError,'NS4_OUTGOING_PHASE_FORBIDDEN'):
+                    s.execute_wallet_request(selection,bad,[])
+            for field,value in (('schema','cec-swaps-s08-operational-extension-clock-v13'),
+                                ('confirmed_transfer_sha256','00'*32),('predecessor_clock_sha256',s.OPERATIONAL_NS5_PREDECESSOR_SHA)):
+                with self.subTest(field=field),self.assertRaisesRegex(RuntimeError,'CURRENT_FINITE_CLOCK'):
+                    s.validate_operational_clock(dict(clock,**{field:value}))
+
+    def test_real_cli_selects_only_closed_ns6_class(self):
+        s=self.s08;old_base_root=s.base.ROOT
+        try:
+            with mock.patch.object(s.sys,'argv',['swaps-s08.py','resume-intake-only-successor',
+                    '--root',str(self.root),'--run-ordinal','17']),mock.patch.object(s,'IntakeOnlyJourney') as launch, \
+                    mock.patch.object(s,'Journey') as outgoing:
+                s.main()
+            launch.assert_called_once_with(operational=True);outgoing.assert_not_called()
+            self.assertEqual(s.OPERATIONAL_TIME_OWNER,s.OPERATIONAL_NS6_OWNER)
+        finally:s.base.ROOT=old_base_root
 
     def test_real_cli_selects_only_closed_ns4_class(self):
         s=self.s08;old_base_root=s.base.ROOT
@@ -680,6 +718,25 @@ class CheckedNs4LabTests(unittest.TestCase):
             value=dict(permit=dict(path=str(s.ROOT/'s08-operational-extension-tail-permit.json'))))
         with mock.patch.object(lab,'digest',return_value='ab'*32):env=run.s08_operational_environment()
         self.assertEqual(env['CEC_SWAPS_S08_OPERATIONAL_EXTENSION_CLOCK'],str(s.ROOT/'s08-operational-extension-started-r18.json'))
+
+    def test_actual_lab_ns6_checked_path_and_single_clock(self):
+        s=controller();lab=s.module('s08_ns6_lab',s.C/'scripts/cec-lab')
+        run=object.__new__(lab.Run);run.path=s.ROOT/'native';run._swaps_s08=True
+        for name in ('_context','runtime_selection','_s28_node_selection','_p7_node_selection',
+                     '_s04_application_selection','_nam_supply_controller'):setattr(run,name,None)
+        path=s.ROOT/'s08-operational-extension-selection-r20-checked.json'
+        with mock.patch.object(lab,'s28_node_selection_json',side_effect=RuntimeError('NS6_SELECTION_REACHED')):
+            with self.assertRaisesRegex(RuntimeError,'NS6_SELECTION_REACHED'):
+                run.select_s08_operational_extension(path,'ab'*32)
+        for name in ('r20','r20-ready','r21-checked'):
+            with self.subTest(name=name),mock.patch.object(lab,'s28_node_selection_json') as loading:
+                with self.assertRaisesRegex(lab.LabError,'SELECTION_PATH'):
+                    run.select_s08_operational_extension(s.ROOT/f's08-operational-extension-selection-{name}.json','ab'*32)
+                loading.assert_not_called()
+        run._s08_operational_selection=dict(path=path,sha256='ab'*32,
+            value=dict(permit=dict(path=str(s.ROOT/'s08-operational-extension-tail-permit.json'))))
+        with mock.patch.object(lab,'digest',return_value='ab'*32):env=run.s08_operational_environment()
+        self.assertEqual(env['CEC_SWAPS_S08_OPERATIONAL_EXTENSION_CLOCK'],str(s.ROOT/'s08-operational-extension-started-r20.json'))
 
     def test_ns4_fixed_prestart_correction_preserves_rejected_packet_and_one_clock(self):
         s=controller();s.select_further_operational_run(15);s.select_operational_tail()

@@ -6954,6 +6954,33 @@ pub(crate) mod tests {
                 .bind(binding.clone(), authority.clone())
                 .is_err()
         );
+        // NS6 supplies receiving/publication time only. Even an otherwise
+        // valid successor clock cannot bind a new financial recovery grant.
+        let mut ns6_wire = ns3_wire.clone();
+        ns6_wire["schema"] = CLOCK_CONTACT_NS6_SCHEMA.into();
+        ns6_wire["run_ordinal"] = 17.into();
+        ns6_wire["time_owner_decision_sha256"] = CONTACT_NS6_TIME_OWNER_SHA256.into();
+        ns6_wire["predecessor_clock_sha256"] = CONTACT_NS6_PREDECESSOR_CLOCK_SHA256.into();
+        ns6_wire["failed_clock_sha256"] = CONTACT_NS6_PREDECESSOR_CLOCK_SHA256.into();
+        ns6_wire["failed_selection_sha256"] = CONTACT_NS6_PREDECESSOR_SELECTION_SHA256.into();
+        ns6_wire["failed_cleanup_sha256"] = CONTACT_NS6_PREDECESSOR_CLEANUP_SHA256.into();
+        ns6_wire["confirmed_transfer_sha256"] = CONTACT_NS6_CONFIRMED_TRANSFER_SHA256.into();
+        ns6_wire["checkpoint_height"] = CONTACT_NS6_CHECKPOINT_HEIGHT.into();
+        ns6_wire["checkpoint_block_hash_hex"] = CONTACT_NS6_CHECKPOINT_BLOCK_HEX.into();
+        ns6_wire["checkpoint_state_hash_hex"] = CONTACT_NS6_CHECKPOINT_STATE_HEX.into();
+        // The core DATA reader accepts it independently of financial lineage.
+        let ns6_raw = cec_core::cj::encode(&ns6_wire).unwrap();
+        VerifiedOperationalExtension::verify(&approved_tail_successor_permit_bytes().unwrap())
+            .unwrap()
+            .verify_clock_binding(&ns6_raw, ns3_request.selection_sha256)
+            .unwrap();
+        let mut ns6_request = ns3_request.clone();
+        ns6_request.clock = ns6_raw;
+        assert!(
+            ns6_request
+                .bind(binding.clone(), authority.clone())
+                .is_err()
+        );
         let ns3_consumed = ContactTransferRecoveryConsumed { grant: ns3.clone() };
         for earlier in [&grant, &successor, &ns2, &ns3] {
             assert!(check_contact_recovery_unused(Some(&ns3_consumed), &binding, earlier).is_err());

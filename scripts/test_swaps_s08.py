@@ -128,7 +128,7 @@ class S08ControllerTests(unittest.TestCase):
                         pending_transition_id_hex=None, pending_transition_b64=None,
                         effective_authority_hex=authority)
         for refusal,extended,window_height in ((None,False,12),('member',False,12),('reference',False,12),('authority',False,12),
-                ('legacy_height',False,4097),('extended',True,4102),('extension_height',True,4609),
+                ('legacy_height',False,4097),('extended',True,4102),('extension_height',True,5121),
                 ('legacy_manifest_height',False,12),('extension_manifest_height',True,4102),
                 ('missing_extension',True,4102),('mismatched_extension',True,4102)):
             with self.subTest(refusal=refusal), tempfile.TemporaryDirectory() as directory:
@@ -180,7 +180,7 @@ class S08ControllerTests(unittest.TestCase):
                         if refusal == 'member': value['target_members'][0]['cec_key_hex'] = 'ff'*32
                         if refusal == 'reference': value['target_authority']['effective_height'] = 1
                         if refusal == 'legacy_manifest_height':value['target_authority']['effective_height']=4097
-                        if refusal == 'extension_manifest_height':value['target_authority']['effective_height']=4610
+                        if refusal == 'extension_manifest_height':value['target_authority']['effective_height']=5122
                     else:
                         self.assertEqual(request, dict(operation='completion', manifest_hex=raw['manifest'].hex(),
                                                        acks_hex=[a.hex() for a in acks]))
