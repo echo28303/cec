@@ -307,6 +307,8 @@ pub struct LocalNamAdapter {
     journal: EncryptedJournal,
     committed_payload: [u8; 32],
     recovery: Recovery,
+    #[cfg(feature = "local-fault-tests")]
+    component_clock: Option<cec_swap_base::nam::ComponentClock>,
 }
 /// Stable descriptor identity excludes mutable derivation cursors and balances.
 pub fn wallet_descriptor_digest(value: &Value) -> EngineResult<Digest32> {
@@ -326,6 +328,18 @@ pub fn wallet_descriptor_digest(value: &Value) -> EngineResult<Digest32> {
     ))
 }
 impl LocalNamAdapter {
+    #[cfg(feature = "local-fault-tests")]
+    pub fn set_component_clock(
+        &mut self,
+        clock: cec_swap_base::nam::ComponentClock,
+    ) -> EngineResult<()> {
+        if !clock.matches_native(&self.terms.context) {
+            return Err(cec_swap_core::Error::Terms);
+        }
+        self.component_clock = Some(clock);
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn create(
         rpc: CoreRpc,
@@ -376,6 +390,8 @@ impl LocalNamAdapter {
                 &serde_json::to_vec(&recovery).map_err(|_| cec_swap_core::Error::State)?,
             ),
             recovery,
+            #[cfg(feature = "local-fault-tests")]
+            component_clock: None,
         })
     }
     #[allow(clippy::too_many_arguments)]
@@ -424,6 +440,8 @@ impl LocalNamAdapter {
             journal,
             committed_payload: hash(&payload),
             recovery,
+            #[cfg(feature = "local-fault-tests")]
+            component_clock: None,
         })
     }
     /// Validate the complete portable history and its original retained approval
@@ -527,6 +545,8 @@ impl LocalNamAdapter {
             journal,
             committed_payload: hash(&bytes),
             recovery,
+            #[cfg(feature = "local-fault-tests")]
+            component_clock: None,
         };
         adapter.commit()?;
         Ok(adapter)
@@ -704,6 +724,10 @@ impl LocalNamAdapter {
         Ok(())
     }
     fn checked_tip(&self) -> EngineResult<(Cursor, u64, u64)> {
+        self.checked_tip_with_time()
+            .map(|(tip, mtp, current, _)| (tip, mtp, current))
+    }
+    fn checked_tip_with_time(&self) -> EngineResult<(Cursor, u64, u64, u64)> {
         Self::check_identity(
             &self.rpc,
             self.recovery
@@ -723,6 +747,13 @@ impl LocalNamAdapter {
         let timestamp = header["time"].as_u64().ok_or_else(state)?;
         let mtp = header["mediantime"].as_u64().ok_or_else(state)?;
         let current = now()?;
+        #[cfg(feature = "local-fault-tests")]
+        let current = self
+            .component_clock
+            .as_ref()
+            .map(|clock| clock.sample().map(|sample| sample.0))
+            .transpose()?
+            .unwrap_or(current);
         let timing = &self.terms.timing;
         if timestamp > current.saturating_add(timing.clock_uncertainty)
             || current.saturating_sub(timestamp) > self.recovery.selected.maximum_tip_age
@@ -738,7 +769,7 @@ impl LocalNamAdapter {
             return Err(state());
         }
         self.same_tip(&tip)?;
-        Ok((tip, mtp, current))
+        Ok((tip, mtp, current, timestamp))
     }
     fn same_tip(&self, tip: &Cursor) -> EngineResult<()> {
         if blockhash(&self.call("getbestblockhash", &[])?)? != tip.hash {
@@ -1980,7 +2011,7 @@ impl LocalNamAdapter {
             self.same_tip(&tip)?;
         }
         self.scan_preimages()?;
-        let (tip, mtp, current) = self.checked_tip()?;
+        let (tip, mtp, current, timestamp) = self.checked_tip_with_time()?;
         let result = if let Some(f) = self.recovery.funding.clone() {
             if let Some((funding_bytes, current_block)) =
                 self.find_canonical(f.outpoint.txid, &tip)?
@@ -2077,9 +2108,64 @@ impl LocalNamAdapter {
             state: result,
             observed_at: current,
             checked_head_time: mtp,
+            checked_tip_time: timestamp,
             head: tip,
             possibly_exposed: self.possibly_exposed(),
         })
+    }
+    /// Recheck the original observation's exact chain tip at the final join.
+    /// This cannot turn an earlier state scan into an observation of a new tip.
+    pub fn check_abort_observation(
+        &self,
+        observation: &ExternalAbortObservation,
+    ) -> EngineResult<()> {
+        let (tip, mtp, current, timestamp) = self.checked_tip_with_time()?;
+        if tip != observation.head
+            || mtp != observation.checked_head_time
+            || timestamp != observation.checked_tip_time
+        {
+            return Err(state());
+        }
+        let latest = current
+            .checked_add(self.terms.timing.clock_uncertainty)
+            .ok_or(cec_swap_core::Error::Deadline)?;
+        self.check_abort_observation_age(observation, latest)
+    }
+    /// Join against the final native guard's exact sampled upper time. No later
+    /// clock read is substituted for that verdict and no RPC work ages native.
+    pub fn check_abort_observation_age(
+        &self,
+        observation: &ExternalAbortObservation,
+        latest: u64,
+    ) -> EngineResult<()> {
+        if observation.terms != self.terms_digest() {
+            return Err(cec_swap_core::Error::Terms);
+        }
+        // The final native upper sample also bounds the age of the external
+        // signed/header DATA. A young observation stamp cannot refresh an old
+        // Bitcoin tip/MTP. Keep the existing > equality and separate error class.
+        let mtp_limit = self
+            .terms
+            .timing
+            .external_clock_lag
+            .checked_add(self.terms.timing.clock_uncertainty)
+            .ok_or(cec_swap_core::Error::Deadline)?;
+        if observation.checked_tip_time > latest
+            || observation.checked_head_time > latest
+            || latest.saturating_sub(observation.checked_tip_time)
+                > self.recovery.selected.maximum_tip_age
+            || latest.saturating_sub(observation.checked_head_time) > mtp_limit
+        {
+            return Err(state());
+        }
+        let expiry = observation
+            .observed_at
+            .checked_add(self.terms.timing.max_observation_age)
+            .ok_or(cec_swap_core::Error::Deadline)?;
+        if latest >= expiry {
+            return Err(cec_swap_core::Error::Stale);
+        }
+        Ok(())
     }
     pub fn terms_digest(&self) -> Digest32 {
         self.recovery.terms
@@ -2131,6 +2217,7 @@ pub struct ExternalAbortObservation {
     pub state: ExternalAbortState,
     pub observed_at: u64,
     pub checked_head_time: u64,
+    pub checked_tip_time: u64,
     pub head: Cursor,
     pub possibly_exposed: bool,
 }

@@ -1474,7 +1474,7 @@ change/reserve accounting and the final evidence joins are still required.
 All owned services stopped; useful scoped fixes and the matching report are the
 closeout. No automatic retry, new allowance, main merge, S09 or activation follows.
 
-### S08-DIAG6: native freshness attribution, offline only
+### Preserved S08-DIAG6 v0.1: native freshness attribution, offline only
 
 DIAG6 is **S08_FRESHNESS_DIAGNOSIS_ONLY**, not component readiness or financial
 acceptance. It creates no next ordinal, clock, lease, refresh, proof, original
@@ -1530,3 +1530,108 @@ changes and deadline/no-progress refusal still need that composition. Do not
 renew an old timestamp, add an unbounded catch-up loop or call arithmetic tests
 owner integration. The matching S08 SUMMARY records exact checks, margins and
 unchanged six historical durations. Successful live-tail fit remains unmeasured.
+
+### S08-DIAG6 v0.2: bounded protected-owner freshness composition
+
+The disposable component demonstrates **S08_NATIVE_OBSERVATION_COMPONENT_READY**;
+original S08 financial acceptance remains **NOT_ACHIEVED**. The historical exact
+refusal sample/site remains UNESTABLISHED and the conditional >=414s inference
+above is unchanged. This section supersedes v0.1's missing-component status only.
+It grants no original service, wallet, endpoint, clock, refresh, Abort/Continue,
+artifact adoption, main merge or S09 authority.
+
+`bitcoin_swap_command(Abort)` now uses the shared `observe_bitcoin_abort` sequence.
+Protected history preparation can age its target before `NativeFunding` issuance.
+On a freshness refusal, select at most one genuinely newer authenticated suffix:
+**two source selections total**, the same absolute parent deadline, and strictly
+increasing height AND consensus seconds. No progress, other verification failure,
+or exhausted parent refuses. Adapter/trade/approved intent/funding/C/N stay bound;
+the command is never redispatched. After real Bitcoin observation and tip checking,
+the native post-external and consumption checks remain distinct. Bitcoin tip time,
+MTP and observation age are rechecked against the **same latest sample** returned
+by final native consumption. This avoids accepting external evidence that aged
+while a native suffix was installed. The signed300/300/2 policy, normal60s archive
+watchdog, separately selected original120s watchdog and parent are unchanged.
+
+Simplification: reuse the existing protected refresh/replay/publication and adapter
+validators; factor the owner observation sequence once rather than implementing
+another test algorithm. Do not skip independent audits or cache mutable authority.
+The actual measured final protected suffixes were10.478s and12.870s in this small
+fixture; neither a suffix nor publication is assumed cheap.
+
+The ignored wallet test
+`wallet_store::swap_owner_store::tests::freshness_component::genuine_protected_abort_freshness`
+uses fresh signed bilateral approvals, three real monetary proofs/certified entries,
+64 real signed blocks, authenticated12000ms/five-block epochs, an actual protected
+WalletV2/OpenedJointHead/read lease/VerifiedIncremental and two independent complete
+archive-reader child audits for each of six publications. Its extra descriptor
+`cec-network-swaps-freshness-component-v1` is fault-test-only, authenticated into
+the normal bindings, and **never admitted**. The component clock requires an actual
+protected view with precisely this descriptor/context. It cannot attach to an
+original S08 descriptor or authorize public admission. Native corpus transport and
+wall/elapsed advancement are test seams; proof/signature/replay/storage checks run.
+Real Core28.1 supplies coherent raw blocks/coinbases/headers/parents/Merkle and
+chain identity through the normal adapter. External state is NoFunding: there is
+no escrow-spend/witness/Bitcoin settlement qualification. A framed local bridge
+uses real provider Stores/WAL/protection/publication; its age-envelope roundtrip
+is a fixture substitute for the coordinator recovery codec, not portable recovery.
+
+Build the ordinary wallet test with compatible caches/toolchains and16 Cargo jobs:
+
+```sh
+CARGO_BUILD_JOBS=16 cargo test -j16 --release --offline --locked \
+  -p cec-wallet -p cec-lab -p cec-swap-base \
+  --features cec-lab/pndr-local-network-candidate,cec-wallet/local-fault-tests \
+  --lib --no-run --message-format=json
+```
+
+Select the wallet executable from that invocation's `compiler-artifact` JSON, not
+an arbitrary matching shared-target filename. The fixture also needs these explicit
+executables in one private directory: `signed-fixture`, `observer`, `provider`,
+`archive-verifier`, `supplemental-verifier`, `bitcoind`, `bitcoin-cli`. Build the Go
+test driver from `swaps_fixture_test.go` and its existing base/S07 helper dependencies;
+its entrypoint is `TestS08FreshnessSignedSwapFixture`. Preserve the old S03 driver.
+Use the normal S08 fixed-four observer lock, **not** the retained operational-tail
+observer. Build `pndr-archive-verifier` and the distinct
+`swap_freshness_archive_verifier` example with the same wallet/lab feature selection.
+Both execute the production complete reader; the normal distinct-reader pin gate
+remains active. Build `experiments/pndr-mailbox`'s `swap_freshness_provider` example
+with `s13-coordinator`, its own unchanged lock and compatible cached native RocksDB
+archive. Keeping this bridge a standalone example avoids changing the root's exact
+zeroize1.9.0 to the mailbox's1.9.1. Do not copy keys, datadirs or active state.
+
+Run only with current explicit disposable-fixture authority, masking **all** source
+and support worktrees' `.local` trees, private configuration, host `/proc` and
+network. The maintained launcher accepts already selected executables:
+
+```sh
+python3 scripts/swaps_s08_freshness_component.py \
+  --binary /absolute/path/to/selected-wallet-test \
+  --tools /absolute/private/directory/of/fixture-executables \
+  --mask-repository /absolute/path/to/matching-support-worktree
+```
+
+It uses read-only host mounts, fresh private PID/network namespaces and loopback,
+a new `/tmp` fixture, and a900s outer watchdog. It records private executable hashes,
+stdout/stderr and exit status; it does not build or create a retained allowance.
+The signed-driver budget is360s, Core readiness60s/index30s/stop10s, archive helpers
+retain60s, and owner observations share one180s fixture parent. Normal completion
+stops/reaps Core, signer and provider; private-PID teardown also contains failures.
+Keep useful private captures; never stage them. The runner itself was syntax/help
+checked after the successful component, not used to claim another full execution.
+
+The successful composition took123.529s total: fixture setup63.378s, owner
+setup6.068s, full protected H1→H3 catch-up5.436s, baseline refusal0.321s,
+corrected initial11.641s and corrected external-aging14.138s. Virtual414s and300s
+delays are additional policy advances, **not** measured work or real wall changes.
+All three native caller samples after each correction had age8s and observation
+age2s (lag/lifetime margins292s/298s). The tighter external final sample had tip-age
+margin4s and MTP margin1s; another virtual2s correctly refused external MTP while
+native remained fresh. Fifteen relevant refusal/invariant cases, protected/journal reopen,
+no new observation monetary proof/trade dispatch, and a bounded independent review
+passed. The existing three DIAG6 boundary tests, quote test, three retained-Abort
+identity/no-redispatch tests and original-parent deadline test also passed on the
+final compiled source. See the maintained S08 SUMMARY for counts,
+nonadditive stage timings, exact scope and the remaining original-live boundary.
+Do not extrapolate these sub-megabyte archives to the original63,301,764-byte archive
+or promise a fit within the historical295 monitor blocks.

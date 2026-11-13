@@ -17,4 +17,5 @@ ed25519-dalek = { version = "=3.0.0", default-features = false, features = ["fas
 cec-swap-base = { path = "../cec-swap-base", optional = true, features = ["engine-boundary"] }
 
 [features]
+local-fault-tests = ["cec-swap-base/local-fault-tests"]
 engine-boundary = ["dep:cec-swap-base"]

@@ -1971,6 +1971,82 @@ fn accounting(attempts: &[Attempt], class: FeeClass, ceiling: u128) -> Result<Ac
     })
 }
 
+/// Deterministic time for an explicitly authless, non-admitted signed component.
+/// No serialized clock or original local grant can construct this test seam.
+#[cfg(feature = "local-fault-tests")]
+#[derive(Clone)]
+pub struct ComponentClock {
+    native: nam::NativeContext,
+    descriptor: Hash,
+    sample: std::sync::Arc<std::sync::Mutex<(u64, std::time::Duration)>>,
+}
+#[cfg(feature = "local-fault-tests")]
+impl ComponentClock {
+    pub fn new(view: &cec_abci::incremental::VerifiedIncremental, wall: u64) -> Result<Self> {
+        view.selected_native_anchor()
+            .map_err(|_| cec_swap_core::Error::Observation)?;
+        let d = view.network_descriptor();
+        if !d.swaps_freshness_component() || d.network_admission_allowed() {
+            return Err(cec_swap_core::Error::Terms);
+        }
+        let n = d.nam_context();
+        let native = nam::NativeContext {
+            nam: nam::NamContext {
+                bootstrap: n.bootstrap,
+                genesis: n.genesis,
+                proof: n.proof,
+                policy: n.policy,
+            },
+            network: d.network_id(),
+            configuration: d.configuration_id(),
+            suite: 1,
+            profile: d.profile_id(),
+            engine_genesis: d.native_genesis_sha().ok_or(cec_swap_core::Error::Terms)?,
+        };
+        Ok(Self {
+            native,
+            descriptor: hash(d.bytes()),
+            sample: std::sync::Arc::new(std::sync::Mutex::new((wall, std::time::Duration::ZERO))),
+        })
+    }
+    pub fn advance_seconds(&self, seconds: u64) -> Result<()> {
+        let mut sample = self
+            .sample
+            .lock()
+            .map_err(|_| cec_swap_core::Error::State)?;
+        let wall = sample
+            .0
+            .checked_add(seconds)
+            .ok_or(cec_swap_core::Error::Deadline)?;
+        let elapsed = sample
+            .1
+            .checked_add(std::time::Duration::from_secs(seconds))
+            .ok_or(cec_swap_core::Error::Deadline)?;
+        *sample = (wall, elapsed);
+        Ok(())
+    }
+    pub fn sample(&self) -> Result<(u64, std::time::Duration)> {
+        self.sample
+            .lock()
+            .map(|sample| *sample)
+            .map_err(|_| cec_swap_core::Error::State)
+    }
+    pub fn matches_native(&self, native: &nam::NativeContext) -> bool {
+        &self.native == native
+    }
+    fn check_view(&self, view: &cec_abci::incremental::VerifiedIncremental) -> Result<()> {
+        if !view.network_descriptor().swaps_freshness_component()
+            || view.network_descriptor().network_admission_allowed()
+            || hash(view.network_descriptor().bytes()) != self.descriptor
+        {
+            return Err(cec_swap_core::Error::Terms);
+        }
+        view.selected_native_anchor()
+            .map_err(|_| cec_swap_core::Error::Observation)?;
+        Ok(())
+    }
+}
+
 /// Borrowed authenticated native observation. Only real committed proof/history
 /// verification constructs it. No serialized receipt, caller Boolean, digest or
 /// candidate alone can mint external funding authority.
@@ -1984,6 +2060,8 @@ pub struct NativeFunding<'a> {
     native_time: u64,
     observed: u64,
     issued: Instant,
+    #[cfg(feature = "local-fault-tests")]
+    component_clock: Option<(ComponentClock, std::time::Duration)>,
 }
 impl<'a> NativeFunding<'a> {
     pub fn verify(
@@ -1992,6 +2070,43 @@ impl<'a> NativeFunding<'a> {
         transaction: Hash,
         escrow: cec_nam::note::FieldBytes,
         consumption: cec_nam::note::FieldBytes,
+    ) -> Result<Self> {
+        Self::verify_inner(
+            view,
+            approval,
+            transaction,
+            escrow,
+            consumption,
+            #[cfg(feature = "local-fault-tests")]
+            None,
+        )
+    }
+    #[cfg(feature = "local-fault-tests")]
+    pub fn verify_component(
+        view: &'a mut cec_abci::incremental::VerifiedIncremental,
+        approval: &ApprovedNativeIntent,
+        transaction: Hash,
+        escrow: cec_nam::note::FieldBytes,
+        consumption: cec_nam::note::FieldBytes,
+        clock: &ComponentClock,
+    ) -> Result<Self> {
+        clock.check_view(view)?;
+        Self::verify_inner(
+            view,
+            approval,
+            transaction,
+            escrow,
+            consumption,
+            Some(clock.clone()),
+        )
+    }
+    fn verify_inner(
+        view: &'a mut cec_abci::incremental::VerifiedIncremental,
+        approval: &ApprovedNativeIntent,
+        transaction: Hash,
+        escrow: cec_nam::note::FieldBytes,
+        consumption: cec_nam::note::FieldBytes,
+        #[cfg(feature = "local-fault-tests")] clock: Option<ComponentClock>,
     ) -> Result<Self> {
         let descriptor = view.network_descriptor();
         let intent = approval.intent();
@@ -2070,6 +2185,11 @@ impl<'a> NativeFunding<'a> {
         let height = view.height();
         // The approval owns exact signed timing; inspect the retained immutable
         // terms through its independently checked private intent connection.
+        #[cfg(feature = "local-fault-tests")]
+        let component_sample = clock.as_ref().map(ComponentClock::sample).transpose()?;
+        let observed = now()?;
+        #[cfg(feature = "local-fault-tests")]
+        let observed = component_sample.map_or(observed, |sample| sample.0);
         let result = Self {
             view: std::cell::RefCell::new(view),
             approval: approval.clone(),
@@ -2078,8 +2198,10 @@ impl<'a> NativeFunding<'a> {
             consumption,
             height,
             native_time,
-            observed: now()?,
+            observed,
             issued: Instant::now(),
+            #[cfg(feature = "local-fault-tests")]
+            component_clock: clock.zip(component_sample.map(|sample| sample.1)),
         };
         result.check_observation_at(intent.terms, ObservationStage::InitialVerification)?;
         Ok(result)
@@ -2108,13 +2230,27 @@ impl<'a> NativeFunding<'a> {
             .spend(&self.consumption.bytes())
             .map_err(|_| cec_swap_core::Error::Observation)?;
         drop(view);
-        let elapsed = elapsed_seconds(self.issued.elapsed());
+        let elapsed = self.issued.elapsed();
+        let wall = now()?;
+        #[cfg(feature = "local-fault-tests")]
+        let (elapsed, wall) = if let Some((clock, issued)) = &self.component_clock {
+            let (wall, current) = clock.sample()?;
+            (
+                current
+                    .checked_sub(*issued)
+                    .ok_or(cec_swap_core::Error::Deadline)?,
+                wall,
+            )
+        } else {
+            (elapsed, wall)
+        };
+        let elapsed = elapsed_seconds(elapsed);
         let latest = observation_latest(
             self.native_time,
             self.observed,
             elapsed,
             self.approval.timing(),
-            now()?,
+            wall,
             stage,
         )?;
         Ok((latest, consumed))
@@ -2137,7 +2273,12 @@ impl<'a> NativeFunding<'a> {
         self.observation(stage).map(|_| ())
     }
     pub fn current_consumption(&self) -> Result<Option<Hash>> {
-        Ok(self.observation(ObservationStage::CurrentConsumption)?.1)
+        Ok(self.current_consumption_with_latest()?.1)
+    }
+    /// Same protected consumption check and same sampled upper time, for a
+    /// caller joining another chain's observation at this consuming boundary.
+    pub fn current_consumption_with_latest(&self) -> Result<(u64, Option<Hash>)> {
+        self.observation(ObservationStage::CurrentConsumption)
     }
     pub fn check_funding_time(&self, terms: Hash) -> Result<()> {
         if terms != self.terms_digest() {

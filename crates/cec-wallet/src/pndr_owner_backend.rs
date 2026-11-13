@@ -63,7 +63,7 @@ use std::{
 use zeroize::Zeroize;
 
 #[path = "swap_owner_bitcoin.rs"]
-mod bitcoin;
+pub(crate) mod bitcoin;
 #[path = "swap_claim_continuation.rs"]
 pub(crate) mod claim_continuation;
 

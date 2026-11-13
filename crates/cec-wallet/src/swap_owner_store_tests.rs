@@ -2101,3 +2101,10 @@ fn s08_c2r_swap_claim_recovery_consumption_keeps_old_rows_and_requires_exact_ret
     drop(reopened);
     std::fs::remove_dir_all(path).unwrap();
 }
+
+#[cfg(all(
+    feature = "local-fault-tests",
+    feature = "pndr-local-network-candidate"
+))]
+#[path = "swap_freshness_component.rs"]
+mod freshness_component;

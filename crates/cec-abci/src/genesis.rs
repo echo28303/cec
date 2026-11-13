@@ -1257,6 +1257,38 @@ impl ApplicationGenesis {
         )
     }
 
+    /// Disposable signed Swaps fixture loader. This retains the normal native
+    /// observer/genesis validators and deliberately carries no local effect grant.
+    #[cfg(feature = "local-fault-tests")]
+    #[allow(clippy::too_many_arguments)]
+    pub fn load_swaps_freshness_component(
+        helper: &Path,
+        engine_genesis: &Path,
+        expected_engine_sha256: Id,
+        expected_config_hash: Id,
+        artifacts: Arc<Artifacts>,
+        trusted: &InitializationTrust,
+        cancel: Arc<AtomicBool>,
+        deadline: Instant,
+    ) -> Result<Self, BootstrapError> {
+        let genesis = Self::load_nam_with_observer(
+            helper,
+            engine_genesis,
+            expected_engine_sha256,
+            expected_config_hash,
+            artifacts,
+            trusted,
+            cancel,
+            deadline,
+            ObserverProfile::SwapsS08,
+        )?;
+        let descriptor = genesis.ledger().descriptor();
+        if !descriptor.swaps_freshness_component() || descriptor.network_admission_allowed() {
+            return Err(BootstrapError::Contract);
+        }
+        Ok(genesis)
+    }
+
     fn load_nam_with_observer(
         helper: &Path,
         engine_genesis: &Path,

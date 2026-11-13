@@ -286,3 +286,22 @@ pub fn nam_owner_from_seed(seed: &[u8; 32]) -> Result<[u8; 32]> {
 mod proof_pool_tests;
 #[cfg(test)]
 mod tests;
+
+#[cfg(all(
+    test,
+    feature = "local-fault-tests",
+    feature = "pndr-local-network-candidate"
+))]
+mod swap_freshness_bitcoin_fixture;
+#[cfg(all(
+    test,
+    feature = "local-fault-tests",
+    feature = "pndr-local-network-candidate"
+))]
+mod swap_freshness_native_fixture;
+#[cfg(all(
+    test,
+    feature = "local-fault-tests",
+    feature = "pndr-local-network-candidate"
+))]
+mod swap_freshness_publication_fixture;
