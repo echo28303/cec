@@ -2518,6 +2518,7 @@ impl DposOwnerContext<'_> {
             selected,
             parent,
             native_ready,
+            chain_dispatch: None,
         })
     }
     pub(crate) fn record_submission(&mut self, result: DposSubmitResult) -> Result<()> {
@@ -2711,6 +2712,7 @@ pub(crate) struct DposSubmitJob {
     selected: Id,
     parent: Option<std::time::Instant>,
     native_ready: Option<crate::pndr_owner_runtime::NativeReadyHook>,
+    chain_dispatch: Option<crate::pndr_owner_backend::ChainDispatch>,
 }
 pub(crate) struct DposSubmitResult {
     pub(crate) plan: Id,
@@ -2718,6 +2720,13 @@ pub(crate) struct DposSubmitResult {
     response: Value,
 }
 impl DposSubmitJob {
+    pub(crate) fn with_chain_dispatch(
+        mut self,
+        chain: crate::pndr_owner_backend::ChainDispatch,
+    ) -> Self {
+        self.chain_dispatch = Some(chain);
+        self
+    }
     pub(crate) fn run(self) -> Result<DposSubmitResult> {
         let guard = || {
             if self
@@ -2727,6 +2736,11 @@ impl DposSubmitJob {
                 != self.selected
             {
                 return Err(cec_api::Code::Unavailable);
+            }
+            // Provider readiness/head authentication can wait. Recheck the
+            // native chain generation and freshness at the actual write edge.
+            if let Some(chain) = &self.chain_dispatch {
+                chain.check().map_err(|_| cec_api::Code::Unavailable)?;
             }
             // The full head check already challenged both providers after Ready.
             // Do not repeat that observation before opening the same request.

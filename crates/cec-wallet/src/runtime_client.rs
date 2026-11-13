@@ -1556,6 +1556,10 @@ impl RuntimeClient {
             return Ok(());
         }
         managed.check()?;
+        managed
+            .authority
+            .check_chain(command)
+            .map_err(|_| ClientError::Authorization)?;
         match crate::interactive_authority::classify(command) {
             ActionClass::Read => Ok(()),
             ActionClass::Ordinary | ActionClass::Sensitive => {
@@ -1611,8 +1615,13 @@ impl RuntimeClient {
                 &read_wire
             }
         };
+        let chain_command = command.clone();
         let response = runtime_ipc::call_authorized_guarded(&self.socket, command, wire, || {
             guard()?;
+            managed
+                .authority
+                .check_chain(&chain_command)
+                .map_err(|_| runtime_ipc::IpcError::Permissions)?;
             managed
                 .check()
                 .map_err(|_| runtime_ipc::IpcError::Permissions)

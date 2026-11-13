@@ -238,7 +238,198 @@ pub fn guarded_observe(
     guard_path: &Path,
     mode: GuardMode,
 ) -> Result<CurrentObservation> {
-    let identity = ChainIdentity::from_genesis(genesis)?;
+    open_guarded(
+        ClientTrustProfile::S07,
+        genesis,
+        helper,
+        engine,
+        blocks,
+        pin,
+        clock,
+        deadline,
+        guard_path,
+        mode,
+    )
+    .map(|(_, report)| report)
+}
+
+/// Live sealed replay and the existing sole continuity-file ownership. A decoded
+/// record or backup cannot create this object. Ordinary reopening must verify an
+/// independently selected pin again; a missing/corrupt guard never becomes Create.
+pub struct GuardedClientTrust {
+    files: ClientGuardFiles,
+    selected: Record,
+    trust: ClientTrust,
+}
+impl GuardedClientTrust {
+    pub fn bootstrap(
+        profile: ClientTrustProfile,
+        genesis: &ApplicationGenesis,
+        helper: &Path,
+        engine: &Path,
+        blocks: &Path,
+        pin: IndependentHeaderPin,
+        clock: &mut impl ClientClock,
+        deadline: Instant,
+        guard_path: &Path,
+        mode: GuardMode,
+    ) -> Result<Self> {
+        open_guarded(
+            profile, genesis, helper, engine, blocks, pin, clock, deadline, guard_path, mode,
+        )
+        .map(|(trust, _)| trust)
+    }
+
+    /// Compare the full authenticated context without exporting a constructor or
+    /// a cached permission. Freshness still belongs to observe/with_current.
+    pub fn matches_genesis(&self, genesis: &ApplicationGenesis) -> Result<()> {
+        self.trust.same_context(genesis)
+    }
+
+    /// Recheck the live verifier-owned state and commit sampled wall-time
+    /// progress before returning current DATA. Every refusal also retains valid
+    /// sampled progress. File replacement/uncertain selection remains guarded.
+    pub fn observe(&mut self, clock: &mut impl ClientClock) -> Result<CurrentObservation> {
+        let mut monitored = FloorClock {
+            source: clock,
+            floor: Some(self.selected.time_floor),
+            high: None,
+        };
+        let mut report = match self.trust.observe(&mut monitored) {
+            Ok(report) => report,
+            Err(error) => {
+                return refuse(&mut self.files, &mut self.selected, monitored.high, error);
+            }
+        };
+        self.commit_trust(report.evaluated_at)?;
+        // Durability itself may cross expiry. No current result escapes without
+        // this final live check; valid refusal-time progress is kept on failure.
+        if let Err(error) = self.trust.observe(&mut monitored) {
+            return refuse(&mut self.files, &mut self.selected, monitored.high, error);
+        }
+        report.continuity = Some(self.receipt());
+        Ok(report)
+    }
+
+    /// Read the exact verified F snapshot, checking freshness and durable floors
+    /// before and after the projection. This is for read/projection and binding:
+    /// returning DATA grants no reusable spending permission, and callers must
+    /// independently recheck their actual asynchronous dispatch boundary.
+    pub fn with_current<T>(
+        &mut self,
+        clock: &mut impl ClientClock,
+        read: impl FnOnce(&cec_ledger::Ledger) -> T,
+    ) -> Result<T> {
+        self.observe(clock)?;
+        let data = read(self.trust.replay.ledger());
+        self.observe(clock)?;
+        Ok(data)
+    }
+
+    pub fn renew(
+        &mut self,
+        genesis: &ApplicationGenesis,
+        helper: &Path,
+        engine: &Path,
+        blocks: &Path,
+        header_height: u64,
+        clock: &mut impl ClientClock,
+        deadline: Instant,
+    ) -> Result<()> {
+        let mut monitored = FloorClock {
+            source: clock,
+            floor: Some(self.selected.time_floor),
+            high: None,
+        };
+        let result = self.trust.renew(
+            genesis,
+            helper,
+            engine,
+            blocks,
+            header_height,
+            &mut monitored,
+            deadline,
+        );
+        if let Err(error) = result {
+            return refuse(&mut self.files, &mut self.selected, monitored.high, error);
+        }
+        self.commit_trust(monitored.high.ok_or(ClientTrustError::Clock)?)?;
+        self.observe(monitored.source).map(|_| ())
+    }
+
+    pub fn rebootstrap(
+        &mut self,
+        genesis: &ApplicationGenesis,
+        helper: &Path,
+        engine: &Path,
+        blocks: &Path,
+        pin: IndependentHeaderPin,
+        clock: &mut impl ClientClock,
+        deadline: Instant,
+    ) -> Result<()> {
+        let mut monitored = FloorClock {
+            source: clock,
+            floor: Some(self.selected.time_floor),
+            high: None,
+        };
+        let result = self.trust.rebootstrap(
+            genesis,
+            helper,
+            engine,
+            blocks,
+            pin,
+            &mut monitored,
+            deadline,
+        );
+        if let Err(error) = result {
+            return refuse(&mut self.files, &mut self.selected, monitored.high, error);
+        }
+        // Existing accepted fork/context facts constrain the genuine fresh
+        // replay as well as the in-memory trust's own prior anchor.
+        if let Err(error) =
+            self.selected
+                .enforce(&self.trust.identity, &self.trust.replay, self.trust.anchor)
+        {
+            return refuse(&mut self.files, &mut self.selected, monitored.high, error);
+        }
+        self.commit_trust(monitored.high.ok_or(ClientTrustError::Clock)?)?;
+        self.observe(monitored.source).map(|_| ())
+    }
+
+    fn receipt(&self) -> ContinuityReceipt {
+        ContinuityReceipt {
+            schema: "cec-s07-client-continuity-v1",
+            revision: self.selected.revision,
+            durable_time_floor: self.selected.time_floor,
+        }
+    }
+    fn commit_trust(&mut self, floor: ConsensusTime) -> Result<()> {
+        let next = Record::from_trust(&self.trust, self.selected.next_revision()?, floor)?;
+        // Equal facts/time still validate the named files and resync a prior
+        // uncertain acknowledgment; avoid a new revision/fsync on every read.
+        if self.selected.same_facts(&next) && self.selected.time_floor == next.time_floor {
+            self.files.recover_exact(&self.selected.encode()?)?;
+        } else {
+            self.files.select(&next.encode()?)?;
+            self.selected = next;
+        }
+        Ok(())
+    }
+}
+
+fn open_guarded(
+    profile: ClientTrustProfile,
+    genesis: &ApplicationGenesis,
+    helper: &Path,
+    engine: &Path,
+    blocks: &Path,
+    pin: IndependentHeaderPin,
+    clock: &mut impl ClientClock,
+    deadline: Instant,
+    guard_path: &Path,
+    mode: GuardMode,
+) -> Result<(GuardedClientTrust, CurrentObservation)> {
+    let identity = ChainIdentity::from_genesis_for(genesis, profile)?;
     if mode == GuardMode::Create {
         // An existing instance belongs to open/recovery, including its clock
         // frontier. Refuse create before sampling any time for that instance.
@@ -249,7 +440,8 @@ pub fn guarded_observe(
             high: None,
         };
         let verified: Result<(ClientTrust, CurrentObservation, Record)> = (|| {
-            let mut trust = ClientTrust::bootstrap(
+            let mut trust = ClientTrust::bootstrap_profile(
+                profile,
                 genesis,
                 helper,
                 engine,
@@ -339,8 +531,14 @@ pub fn guarded_observe(
         }
         let mut selected = exact.clone();
         files.recover_exact(&selected.encode()?)?;
-        let result =
-            ClientTrust::finish_bootstrap(identity, replay, anchor, before, &mut monitored);
+        let result = ClientTrust::finish_bootstrap(
+            profile,
+            identity,
+            replay,
+            anchor,
+            before,
+            &mut monitored,
+        );
         let trust = match result {
             Ok(value) => value,
             Err(error) => return refuse(&mut files, &mut selected, monitored.high, error),
@@ -357,7 +555,8 @@ pub fn guarded_observe(
         }
         // With no actual stage, exact recovery is a normal fresh verification
         // attempt. Its failures retain valid clock progress like normal open.
-        let result = ClientTrust::bootstrap(
+        let result = ClientTrust::bootstrap_profile(
+            profile,
             genesis,
             helper,
             engine,
@@ -390,7 +589,7 @@ fn finish<C: ClientClock>(
     mut trust: ClientTrust,
     mut report: CurrentObservation,
     clock: &mut FloorClock<'_, C>,
-) -> Result<CurrentObservation> {
+) -> Result<(GuardedClientTrust, CurrentObservation)> {
     // One transient check after durability. Its successful time is not the
     // reported/committed evaluation C and does not trigger another fsync loop.
     if let Err(error) = trust.observe(clock) {
@@ -401,7 +600,14 @@ fn finish<C: ClientClock>(
         revision: selected.revision,
         durable_time_floor: selected.time_floor,
     });
-    Ok(report)
+    Ok((
+        GuardedClientTrust {
+            files,
+            selected,
+            trust,
+        },
+        report,
+    ))
 }
 
 #[cfg(test)]

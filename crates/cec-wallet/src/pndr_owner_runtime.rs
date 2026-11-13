@@ -2376,6 +2376,9 @@ impl OwnerRuntimeHandle {
         if let Some(authority) = authority {
             backend.require_authority(authority);
         }
+        backend
+            .check_chain_start()
+            .map_err(|_| Error::Configuration)?;
         let actor = if let Some(recovery) = recovery {
             // Keep the owner error classification while the actor owns both
             // bound endpoints and the backend's startup-cancellation guard.

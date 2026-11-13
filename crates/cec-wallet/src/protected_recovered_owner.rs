@@ -528,6 +528,22 @@ pub(crate) struct RecoveredOwner {
 }
 
 impl RecoveredOwner {
+    pub(crate) fn check_chain_context(
+        &self,
+        genesis: &cec_abci::genesis::ApplicationGenesis,
+    ) -> Result<()> {
+        self.check_ready()?;
+        let original = self.summary.trust.original;
+        let context = genesis.ledger().context();
+        if original[..32] != context.network
+            || original[32..64] != context.config
+            || original[64..96] != context.profile
+            || original[96..128] != genesis.ledger().genesis_hash()
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        Ok(())
+    }
     pub(crate) fn binding(&self) -> Id {
         self.binding
     }

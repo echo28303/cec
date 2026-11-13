@@ -440,6 +440,49 @@ fn publish_operation_review(
 }
 
 impl NativeRecoveredWallet {
+    pub(crate) fn provision_chain_trust(
+        &self,
+        session: &Session,
+        directory: &Path,
+        genesis: Arc<cec_abci::genesis::ApplicationGenesis>,
+        input: &crate::native_chain_trust::NativeTrustInput,
+        deadline: Instant,
+    ) -> crate::native_chain_trust::Result<()> {
+        self.selected(session)
+            .and_then(|owner| owner.check_chain_context(&genesis))
+            .map_err(|_| crate::native_chain_trust::NativeTrustError::Snapshot)?;
+        crate::native_chain_trust::provision_native_chain(
+            &self.authority,
+            session,
+            directory,
+            true,
+            genesis,
+            input,
+            deadline,
+        )
+    }
+    pub(crate) fn current_chain_observation(
+        &self,
+        session: &Session,
+    ) -> crate::native_chain_trust::Result<cec_abci::client_trust::CurrentObservation> {
+        use crate::native_chain_trust::NativeTrustError as E;
+        self.authority
+            .check_session(session)
+            .map_err(|_| E::Session)?;
+        let report = self
+            .authority
+            .chain_trust()
+            .map_err(|_| E::Session)?
+            .ok_or(E::Required)?
+            .observe();
+        if report.is_err() {
+            let _ = self.authority.retire_chain_grants();
+        }
+        let report = report?;
+        self.authority
+            .publish_session(session, || report)
+            .map_err(|_| E::Session)
+    }
     pub(crate) fn publish_start_policy(
         &self,
         session: &Session,

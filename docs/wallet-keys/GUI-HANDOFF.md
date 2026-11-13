@@ -27,6 +27,22 @@ Authoritative details stay in the [authority inventory](README.md#current-author
 Those contracts own byte encodings and recovery dependencies; this handoff does not
 introduce a migration, fallback reader or replacement format.
 
+## B06 current chain trust join (partial)
+
+The trusted native host can provision exact independent pin expectations through
+`NativeTrustInput`/`NativeWallet::provision_chain_trust`, obtain checked current
+observations and renew/rebootstrap the sealed continuity handle. Production uses
+SystemClock plus private monotonic elapsed time. Custody unlock/reopen, backup
+assertions and renderer reports never recreate chain permission. Recovered-master
+adapters share the retained-guard gate and cannot select Create. Exact consent,
+account/session/CURRENT and the existing timer policy remain unchanged.
+
+The [B06 contract](../dpos-b06-operational-trust.md) records the actual normal-host
+signed-history evidence and the still-missing admitted current-profile financial
+caller. Actor/prepare/submit/recovered Start wiring is not positive runtime
+acceptance; whole X01 and B06 remain partial. Personal/account membership and all
+other independent wallet permissions still require their own existing admission.
+
 ## Native ownership, methods and lifecycle
 
 The table notation **L** means Linux + `wallet-accounts-candidate`, which includes

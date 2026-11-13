@@ -1,0 +1,332 @@
+//! Closed Linux native-host trust input. File parsing is never pin authentication.
+//! The host acquires the expected digest and full genesis independently, before
+//! reading the candidate pin/history. This boundary assumes that host is trusted.
+use cec_abci::{
+    client_trust::{
+        ClientClock, ClientTrustError, ClientTrustProfile, CurrentObservation, GuardMode,
+        GuardedClientTrust, IndependentHeaderPin, SystemClock,
+    },
+    genesis::ApplicationGenesis,
+};
+use cec_core::{Id, block_context::ConsensusTime};
+use sha2::{Digest, Sha256};
+use std::{
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+    time::Instant,
+};
+
+#[derive(Debug, thiserror::Error)]
+pub enum NativeTrustError {
+    #[error("B06_NATIVE_SESSION_REQUIRED")]
+    Session,
+    #[error("B06_INDEPENDENT_EXPECTATION_REQUIRED")]
+    Provisioning,
+    #[error("B06_SELECTED_CHAIN_SNAPSHOT_MISMATCH")]
+    Snapshot,
+    #[error("B06_CHAIN_TRUST_REQUIRED")]
+    Required,
+    #[error(transparent)]
+    Verification(#[from] ClientTrustError),
+}
+pub type Result<T> = std::result::Result<T, NativeTrustError>;
+
+/// Native configuration, never an IPC/renderer DTO. `expected_pin_sha256` and
+/// `acquisition` come from the owner's independent source, not this file or RPC.
+/// The caller also supplies its independently selected full ApplicationGenesis.
+/// Guard path/mode are retained host configuration, outside wallet backup claims.
+pub struct NativeTrustInput {
+    expected_pin_sha256: Id,
+    acquisition: String,
+    pin_file: PathBuf,
+    helper: PathBuf,
+    engine: PathBuf,
+    blocks: PathBuf,
+    pub(crate) guard: PathBuf,
+    pub(crate) mode: GuardMode,
+}
+impl NativeTrustInput {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        expected_pin_sha256: Id,
+        acquisition: String,
+        pin_file: PathBuf,
+        helper: PathBuf,
+        engine: PathBuf,
+        blocks: PathBuf,
+        guard: PathBuf,
+        mode: GuardMode,
+    ) -> Result<Self> {
+        if expected_pin_sha256 == [0; 32]
+            || acquisition.trim().is_empty()
+            || acquisition.len() > 512
+            || !guard.is_absolute()
+        {
+            return Err(NativeTrustError::Provisioning);
+        }
+        Ok(Self {
+            expected_pin_sha256,
+            acquisition,
+            pin_file,
+            helper,
+            engine,
+            blocks,
+            guard,
+            mode,
+        })
+    }
+    fn pin(&self) -> Result<IndependentHeaderPin> {
+        // Maintained O_NOFOLLOW/O_NONBLOCK, owner-only regular-file and
+        // bounded-read checks. No source is authenticated by file permissions.
+        crate::secret_store::private_dir(
+            self.pin_file
+                .parent()
+                .ok_or(NativeTrustError::Provisioning)?,
+        )
+        .map_err(|_| NativeTrustError::Provisioning)?;
+        let raw = crate::secret_store::read_private(&self.pin_file, 4096)
+            .map_err(|_| NativeTrustError::Provisioning)?;
+        let actual: Id = Sha256::digest(&raw).into();
+        if actual != self.expected_pin_sha256 {
+            return Err(NativeTrustError::Provisioning);
+        }
+        Ok(IndependentHeaderPin::from_json(&raw)?)
+    }
+    pub fn acquisition(&self) -> &str {
+        &self.acquisition
+    }
+}
+
+/// Wall time owns freshness. Monotonic elapsed time prevents a held/slow wall
+/// clock from laundering expiry within this session; no OS time is changed.
+struct NativeClock {
+    origin: Option<(ConsensusTime, Instant)>,
+    last_wall: Option<ConsensusTime>,
+}
+impl NativeClock {
+    fn new() -> Self {
+        Self {
+            origin: None,
+            last_wall: None,
+        }
+    }
+}
+impl ClientClock for NativeClock {
+    fn now(&mut self) -> std::result::Result<ConsensusTime, ClientTrustError> {
+        let wall = SystemClock.now()?;
+        if self.last_wall.is_some_and(|old| wall < old) {
+            return Err(ClientTrustError::ClockRollback);
+        }
+        self.last_wall = Some(wall);
+        let (origin, instant) = *self.origin.get_or_insert((wall, Instant::now()));
+        let elapsed = instant.elapsed();
+        let nanos = u64::from(origin.nanos) + u64::from(elapsed.subsec_nanos());
+        let seconds = origin
+            .seconds
+            .checked_add(i64::try_from(elapsed.as_secs()).map_err(|_| ClientTrustError::Clock)?)
+            .and_then(|s| s.checked_add((nanos / 1_000_000_000) as i64))
+            .ok_or(ClientTrustError::Clock)?;
+        let monotonic = ConsensusTime {
+            seconds,
+            nanos: (nanos % 1_000_000_000) as u32,
+        };
+        monotonic.validate().map_err(|_| ClientTrustError::Clock)?;
+        Ok(wall.max(monotonic))
+    }
+}
+struct Live {
+    trust: GuardedClientTrust,
+    clock: NativeClock,
+}
+pub(crate) struct NativeChainTrust {
+    genesis: Arc<ApplicationGenesis>,
+    helper: PathBuf,
+    guard: PathBuf,
+    live: Mutex<Live>,
+}
+impl NativeChainTrust {
+    pub(crate) fn bootstrap(
+        genesis: Arc<ApplicationGenesis>,
+        input: &NativeTrustInput,
+        deadline: Instant,
+    ) -> Result<Arc<Self>> {
+        let pin = input.pin()?; // independent digest comparison precedes history access
+        let mut clock = NativeClock::new();
+        let trust = GuardedClientTrust::bootstrap(
+            ClientTrustProfile::CurrentDpos,
+            &genesis,
+            &input.helper,
+            &input.engine,
+            &input.blocks,
+            pin,
+            &mut clock,
+            deadline,
+            &input.guard,
+            input.mode,
+        )?;
+        Ok(Arc::new(Self {
+            genesis,
+            helper: input.helper.clone(),
+            guard: input.guard.clone(),
+            live: Mutex::new(Live { trust, clock }),
+        }))
+    }
+    pub(crate) fn observe(&self) -> Result<CurrentObservation> {
+        let mut live = self.live.lock().map_err(|_| NativeTrustError::Required)?;
+        let Live { trust, clock } = &mut *live;
+        Ok(trust.observe(clock)?)
+    }
+    pub(crate) fn check_snapshot(
+        &self,
+        genesis: &ApplicationGenesis,
+        height: u64,
+        state: Id,
+        root: Id,
+    ) -> Result<()> {
+        let mut live = self.live.lock().map_err(|_| NativeTrustError::Required)?;
+        let Live { trust, clock } = &mut *live;
+        trust.matches_genesis(genesis)?;
+        let matches = trust.with_current(clock, |ledger| {
+            ledger.height() == height && ledger.state_hash() == state && ledger.root() == root
+        })?;
+        if matches {
+            Ok(())
+        } else {
+            Err(NativeTrustError::Snapshot)
+        }
+    }
+    pub(crate) fn renew(
+        &self,
+        engine: &Path,
+        blocks: &Path,
+        height: u64,
+        deadline: Instant,
+    ) -> Result<()> {
+        let mut live = self.live.lock().map_err(|_| NativeTrustError::Required)?;
+        let Live { trust, clock } = &mut *live;
+        Ok(trust.renew(
+            &self.genesis,
+            &self.helper,
+            engine,
+            blocks,
+            height,
+            clock,
+            deadline,
+        )?)
+    }
+    pub(crate) fn rebootstrap(&self, input: &NativeTrustInput, deadline: Instant) -> Result<()> {
+        let pin = input.pin()?;
+        if input.helper != self.helper || input.guard != self.guard {
+            return Err(NativeTrustError::Provisioning);
+        }
+        let mut live = self.live.lock().map_err(|_| NativeTrustError::Required)?;
+        let Live { trust, clock } = &mut *live;
+        Ok(trust.rebootstrap(
+            &self.genesis,
+            &self.helper,
+            &input.engine,
+            &input.blocks,
+            pin,
+            clock,
+            deadline,
+        )?)
+    }
+}
+/// Chain-dependent current projections/effects need current trust. Only explicit
+/// historical/original lookups, local pause and cleanup may proceed while stale.
+pub(crate) fn requires_current(command: &crate::runtime_ipc::TypedRuntimeCommand) -> bool {
+    use crate::runtime_ipc::TypedRuntimeCommand as T;
+    match command {
+        T::Status | T::Stop | T::Pause | T::CommandStatus { .. } => false,
+        #[cfg(feature = "pndr-send-candidate")]
+        T::ContactPayment {
+            operation:
+                crate::pndr_api::Command::Query { .. } | crate::pndr_api::Command::Activity { .. },
+        } => false,
+        #[cfg(feature = "pndr-send-candidate")]
+        T::RecoveredOperationReview { .. } | T::ControlCancel { .. } | T::SnapshotCancel { .. } => {
+            false
+        }
+        #[cfg(feature = "pndr-local-network-candidate")]
+        T::Staking {
+            operation:
+                crate::dpos_owner::Command::LookupDeposit { .. }
+                | crate::dpos_owner::Command::LookupAdopt { .. }
+                | crate::dpos_owner::Command::LookupPreparation { .. }
+                | crate::dpos_owner::Command::LookupConfirmation { .. },
+        } => false,
+        _ => true,
+    }
+}
+
+/// Pin-path enrollment is only a configuration binding, never a second trust
+/// database. The sole accepted fork/time facts remain in ClientGuardFiles.
+#[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
+pub(crate) fn provision_native_chain(
+    authority: &Arc<crate::interactive_authority::InteractiveAuthority>,
+    session: &crate::interactive_authority::Session,
+    directory: &Path,
+    restored: bool,
+    genesis: Arc<ApplicationGenesis>,
+    input: &NativeTrustInput,
+    deadline: Instant,
+) -> Result<()> {
+    authority
+        .check_session(session)
+        .map_err(|_| NativeTrustError::Session)?;
+    if authority
+        .chain_trust()
+        .map_err(|_| NativeTrustError::Session)?
+        .is_some()
+    {
+        return Err(NativeTrustError::Required); // use renew/rebootstrap, preserving facts
+    }
+    let ledger = genesis.ledger();
+    let binding = serde_json::to_vec(&serde_json::json!({
+        "schema":"cec-b06-native-trust-path-v1", "guard":input.guard,
+        "engine":hex::encode(genesis.engine_sha256()),
+        "genesis":hex::encode(ledger.genesis_hash()),
+        "network":hex::encode(ledger.context().network),
+        "config":hex::encode(ledger.context().config),
+        "profile":hex::encode(ledger.context().profile),
+    }))
+    .map_err(|_| NativeTrustError::Provisioning)?;
+    let path = directory.join("chain-trust-binding");
+    match input.mode {
+        GuardMode::Create => {
+            if restored {
+                return Err(NativeTrustError::Provisioning);
+            }
+            // Validate without mutating enrollment. The exclusive guard itself
+            // is created only after full verification. Existing enrollment,
+            // including a missing guard, cannot become another Create.
+            if std::fs::symlink_metadata(&path).is_ok() {
+                return Err(NativeTrustError::Provisioning);
+            }
+        }
+        GuardMode::Open | GuardMode::Recover => {
+            match std::fs::symlink_metadata(&path) {
+                Err(error) if restored && error.kind() == std::io::ErrorKind::NotFound => {
+                    // Destination custody may have no local path binding, but
+                    // only Open/Recover of surviving independent continuity is
+                    // permitted. Verify it before enrolling the destination.
+                }
+                _ => {
+                    let saved = crate::secret_store::read_private(&path, 4096)
+                        .map_err(|_| NativeTrustError::Provisioning)?;
+                    if saved != binding {
+                        return Err(NativeTrustError::Provisioning);
+                    }
+                }
+            }
+        }
+    }
+    let chain = NativeChainTrust::bootstrap(genesis, input, deadline)?;
+    if input.mode == GuardMode::Create || restored && !path.exists() {
+        crate::secret_store::write_new_sync(&path, &binding)
+            .map_err(|_| NativeTrustError::Provisioning)?;
+    }
+    authority
+        .install_chain(session, chain)
+        .map_err(|_| NativeTrustError::Session)
+}

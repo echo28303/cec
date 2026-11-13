@@ -1084,6 +1084,11 @@ fn run<B: Backend>(
                             }
                             break;
                         }
+                        if authority.as_ref().is_some_and(|gate| gate.check_chain(&command).is_err()) {
+                            late_observation = None;
+                            reply(message, RuntimeResponse::refused(ResponseCode::ChainTrustGuarded));
+                            continue;
+                        }
                         if authority.as_ref().is_some_and(|gate| {
                             message.authorization.as_ref().is_none_or(|wire| {
                                 gate.check_runtime_grant(wire, &command).is_err()
@@ -1127,7 +1132,11 @@ fn run<B: Backend>(
                         backend.set_authorization(message.authorization.clone());
                         match safe_execute(&mut backend, command.clone()) {
                             Ok(mut response) => {
-                                if authority.as_ref().is_some_and(|gate| {
+                                if crate::interactive_authority::classify(&command) == crate::interactive_authority::ActionClass::Read
+                                    && authority.as_ref().is_some_and(|gate| gate.check_chain(&command).is_err()) {
+                                    response = RuntimeResponse::refused(ResponseCode::ChainTrustGuarded);
+                                }
+                                if response.error_code != Some(ResponseCode::ChainTrustGuarded) && authority.as_ref().is_some_and(|gate| {
                                     gate.check_wire(message.authorization.as_ref()).is_err()
                                 }) {
                                     backend.undelivered_private(&command);
@@ -1151,7 +1160,11 @@ fn run<B: Backend>(
                                 if let Some(gate) = &authority {
                                     gate.complete_runtime(message.authorization.as_ref(), &command, &response);
                                 }
-                                let delivery = if let Some(gate) = &authority {
+                                // A primary trust refusal contains no private projection
+                                // and must survive retirement of its expired approval.
+                                let delivery = if response.error_code == Some(ResponseCode::ChainTrustGuarded) {
+                                    message.reply.try_send(response)
+                                } else if let Some(gate) = &authority {
                                     match message.authorization.as_ref() {
                                         Some(wire) => match gate.publish_wire(wire, || message.reply.try_send(response)) {
                                             Ok(delivery) => delivery,

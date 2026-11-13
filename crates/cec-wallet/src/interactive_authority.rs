@@ -143,6 +143,10 @@ pub(crate) struct InteractiveAuthority {
     state: Mutex<State>,
     revocations: Mutex<Vec<Arc<dyn Fn() + Send + Sync>>>,
     configuration_check: Mutex<Option<Arc<dyn Fn() -> bool + Send + Sync>>>,
+    chain: Mutex<(
+        u64,
+        Option<Arc<crate::native_chain_trust::NativeChainTrust>>,
+    )>,
 }
 fn random() -> Result<[u8; 32]> {
     let mut n = [0; 32];
@@ -152,6 +156,93 @@ fn random() -> Result<[u8; 32]> {
     Ok(n)
 }
 impl InteractiveAuthority {
+    pub(crate) fn chain_trust(
+        &self,
+    ) -> Result<Option<Arc<crate::native_chain_trust::NativeChainTrust>>> {
+        Ok(self
+            .chain
+            .lock()
+            .map_err(|_| AuthorityError::Unavailable)?
+            .1
+            .clone())
+    }
+    pub(crate) fn retire_chain_grants(&self) -> Result<()> {
+        // Keep custody unlocked and retain all monetary state. Only ephemeral
+        // preview/approval and queued dispatch generations are retired.
+        let mut state = self.checked_state()?;
+        state.pending.clear();
+        state.private_tokens.clear();
+        let mut chain = self.chain.lock().map_err(|_| AuthorityError::Unavailable)?;
+        chain.0 = chain.0.checked_add(1).ok_or(AuthorityError::Exhausted)?;
+        Ok(())
+    }
+    pub(crate) fn install_chain(
+        &self,
+        session: &Session,
+        trust: Arc<crate::native_chain_trust::NativeChainTrust>,
+    ) -> Result<()> {
+        let mut state = self.checked_state()?;
+        if !self.session_valid(&state, session) {
+            return Err(AuthorityError::Refused);
+        }
+        let mut chain = self.chain.lock().map_err(|_| AuthorityError::Unavailable)?;
+        if chain.1.is_some() {
+            return Err(AuthorityError::Refused);
+        }
+        chain.0 = chain.0.checked_add(1).ok_or(AuthorityError::Exhausted)?;
+        chain.1 = Some(trust);
+        state.pending.clear();
+        state.private_tokens.clear();
+        Ok(())
+    }
+    pub(crate) fn chain_epoch(&self) -> Result<u64> {
+        let chain = self.chain.lock().map_err(|_| AuthorityError::Unavailable)?;
+        if chain.1.is_none() {
+            return Err(AuthorityError::Refused);
+        }
+        Ok(chain.0)
+    }
+    pub(crate) fn check_chain_epoch(&self, epoch: u64) -> Result<()> {
+        if self.chain_epoch()? != epoch || !self.active() {
+            return Err(AuthorityError::Refused);
+        }
+        self.chain_trust()?
+            .ok_or(AuthorityError::Refused)?
+            .observe()
+            .map_err(|_| AuthorityError::Refused)?;
+        Ok(())
+    }
+    pub(crate) fn check_chain(&self, command: &TypedRuntimeCommand) -> Result<()> {
+        if !crate::native_chain_trust::requires_current(command) {
+            return Ok(());
+        }
+        if let Some(chain) = self.chain_trust()? {
+            if chain.observe().is_err() {
+                self.retire_chain_grants()?;
+                return Err(AuthorityError::Refused);
+            }
+        }
+        Ok(())
+    }
+    pub(crate) fn check_chain_snapshot(
+        &self,
+        genesis: &cec_abci::genesis::ApplicationGenesis,
+        height: u64,
+        state: cec_core::Id,
+        root: cec_core::Id,
+    ) -> Result<()> {
+        if !self.active() {
+            return Err(AuthorityError::Refused);
+        }
+        let result = self
+            .chain_trust()?
+            .ok_or(AuthorityError::Refused)?
+            .check_snapshot(genesis, height, state, root);
+        if result.is_err() {
+            self.retire_chain_grants()?;
+        }
+        result.map_err(|_| AuthorityError::Refused)
+    }
     /// One bounded local CURRENT matcher captured from authenticated native
     /// custody. It must never reenter this gate, prompt, perform KDF or network IO.
     pub(crate) fn bind_configuration_check(
@@ -245,6 +336,10 @@ impl InteractiveAuthority {
         s.pending.clear();
         s.private_tokens.clear();
         s.generation = s.generation.saturating_add(1);
+        if let Ok(mut chain) = self.chain.lock() {
+            chain.1 = None;
+            chain.0 = chain.0.saturating_add(1);
+        }
         if let Ok(hooks) = self.revocations.lock() {
             for hook in hooks.iter() {
                 hook();
@@ -311,6 +406,7 @@ impl InteractiveAuthority {
             }),
             revocations: Mutex::new(Vec::new()),
             configuration_check: Mutex::new(None),
+            chain: Mutex::new((0, None)),
         }))
     }
     /// Caller must have just authenticated CURRENT, or established explicit
@@ -641,6 +737,7 @@ impl InteractiveAuthority {
         wire: &WireAuthorization,
         command: &TypedRuntimeCommand,
     ) -> Result<()> {
+        self.check_chain(command)?;
         let class = classify(command);
         let digest = self.digest(command)?;
         let s = self.checked_state()?;
@@ -700,6 +797,7 @@ impl InteractiveAuthority {
         wire: Option<&WireAuthorization>,
         command: &TypedRuntimeCommand,
     ) -> Result<()> {
+        self.check_chain(command)?;
         let class = classify(command);
         if class == ActionClass::Cleanup {
             return Ok(());

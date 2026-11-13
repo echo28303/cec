@@ -26,6 +26,7 @@ pub mod fee_estimator;
 pub mod financial_custody;
 mod indexed_store;
 pub mod interactive_authority;
+pub mod native_chain_trust;
 #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
 mod local_vault;
 #[cfg(all(test, feature = "pndr-local-network-candidate"))]

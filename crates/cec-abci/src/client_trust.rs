@@ -1,5 +1,5 @@
-//! Closed S07 client observations. Independent pins and a trustworthy local clock
-//! are explicit inputs; only native verification + CEC replay creates authority.
+//! Explicit closed-profile client observations. Independent pins and a trustworthy
+//! local clock are inputs; only native verification + CEC replay creates authority.
 use crate::{
     genesis::ApplicationGenesis,
     observer::{BlockEvidence, ReplayError, VerifiedReplay},
@@ -14,6 +14,42 @@ use std::{
 };
 
 pub const TRUST_SECONDS: i64 = 432_000;
+
+/// Consumer dispatch is explicit. S07 keeps its historical component binding;
+/// CurrentDpos selects only the current authority-continuity profile. Neither
+/// permits public network admission or another staking/financial profile.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClientTrustProfile {
+    S07,
+    CurrentDpos,
+}
+impl ClientTrustProfile {
+    fn check(self, ledger: &cec_ledger::Ledger) -> Result<()> {
+        let staking = ledger.staking().ok_or(ClientTrustError::Context)?;
+        let config = staking.config();
+        let selected = match self {
+            Self::S07 => {
+                ledger.descriptor().dpos_s07_core()
+                    && config.local_profile == cec_ledger::staking::s07_profile()
+            }
+            // The exact identity commits to 12000 ms and five-block epochs.
+            // Genesis/native replay independently authenticate that identity
+            // and cadence; this does not override their admission checks.
+            Self::CurrentDpos => {
+                ledger.descriptor().dpos_authority_continuity()
+                    && config.local_profile == cec_ledger::staking::authority_continuity_profile()
+                    && config.epoch_blocks() == 5
+            }
+        };
+        if !selected
+            || ledger.descriptor().network_admission_allowed()
+            || config.trust_seconds != TRUST_SECONDS as u64
+        {
+            return Err(ClientTrustError::Context);
+        }
+        Ok(())
+    }
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum ClientTrustError {
@@ -73,16 +109,14 @@ struct ChainIdentity {
     local_profile: Id,
 }
 impl ChainIdentity {
+    #[cfg(test)]
     fn from_genesis(genesis: &ApplicationGenesis) -> Result<Self> {
+        Self::from_genesis_for(genesis, ClientTrustProfile::S07)
+    }
+    fn from_genesis_for(genesis: &ApplicationGenesis, profile: ClientTrustProfile) -> Result<Self> {
         let ledger = genesis.ledger();
+        profile.check(ledger)?;
         let staking = ledger.staking().ok_or(ClientTrustError::Context)?;
-        if !ledger.descriptor().dpos_s07_core()
-            || ledger.descriptor().network_admission_allowed()
-            || staking.config().local_profile != cec_ledger::staking::s07_profile()
-            || staking.config().trust_seconds != TRUST_SECONDS as u64
-        {
-            return Err(ClientTrustError::Context);
-        }
         Ok(Self {
             chain_id: ledger.chain_id().to_owned(),
             engine_genesis_sha256: genesis.engine_sha256(),
@@ -251,6 +285,7 @@ pub struct CurrentObservation {
 /// Verification happens inside bootstrap/renew/rebootstrap. Restart requires
 /// fresh independent root authentication; durable anti-rollback is not claimed.
 pub struct ClientTrust {
+    profile: ClientTrustProfile,
     identity: ChainIdentity,
     replay: VerifiedReplay,
     anchor: Anchor,
@@ -266,18 +301,40 @@ impl ClientTrust {
         clock: &mut impl ClientClock,
         deadline: Instant,
     ) -> Result<Self> {
-        let identity = ChainIdentity::from_genesis(genesis)?;
+        Self::bootstrap_profile(
+            ClientTrustProfile::S07,
+            genesis,
+            helper,
+            engine,
+            blocks,
+            pin,
+            clock,
+            deadline,
+        )
+    }
+    fn bootstrap_profile(
+        profile: ClientTrustProfile,
+        genesis: &ApplicationGenesis,
+        helper: &Path,
+        engine: &Path,
+        blocks: &Path,
+        pin: IndependentHeaderPin,
+        clock: &mut impl ClientClock,
+        deadline: Instant,
+    ) -> Result<Self> {
+        let identity = ChainIdentity::from_genesis_for(genesis, profile)?;
         if pin.identity != identity {
             return Err(ClientTrustError::Context);
         }
         let before = checked_time(clock.now()?)?;
         let (replay, anchor) = Self::verify_pin(genesis, helper, engine, blocks, &pin, deadline)?;
-        Self::finish_bootstrap(identity, replay, anchor, before, clock)
+        Self::finish_bootstrap(profile, identity, replay, anchor, before, clock)
     }
     // Only internally verified replay/header values reach this helper. P9 exact
     // recovery can select historical constraint DATA first, while current
     // authority still has to pass these unchanged P8 before/after time checks.
     fn finish_bootstrap(
+        profile: ClientTrustProfile,
         identity: ChainIdentity,
         replay: VerifiedReplay,
         anchor: Anchor,
@@ -285,6 +342,7 @@ impl ClientTrust {
         clock: &mut impl ClientClock,
     ) -> Result<Self> {
         let mut trust = Self {
+            profile,
             identity,
             replay,
             anchor,
@@ -326,7 +384,7 @@ impl ClientTrust {
         Ok(now)
     }
     fn same_context(&self, genesis: &ApplicationGenesis) -> Result<()> {
-        if ChainIdentity::from_genesis(genesis)? != self.identity {
+        if ChainIdentity::from_genesis_for(genesis, self.profile)? != self.identity {
             return Err(ClientTrustError::Context);
         }
         Ok(())
@@ -335,20 +393,20 @@ impl ClientTrust {
         // Finish the bounded public projection before the existing use-time
         // sample. A projection failure cannot release a partial observation.
         let ledger = self.replay.ledger();
+        self.profile.check(ledger)?;
         let staking = ledger.staking().ok_or(ClientTrustError::Staking)?;
-        if !ledger.descriptor().dpos_s07_core()
-            || ledger.descriptor().network_admission_allowed()
-            || staking.config().local_profile != cec_ledger::staking::s07_profile()
-            || staking.config().trust_seconds != TRUST_SECONDS as u64
-        {
-            return Err(ClientTrustError::Context);
-        }
         let staking_authorities = staking_observation::project(staking, ledger.height())?;
         let now = self.read_clock(clock)?;
         self.anchor.usable(now)?;
         Ok(CurrentObservation {
-            schema: "cec-s07-current-client-observation-v2",
-            status: "S07_CLIENT_TRUST_VALID_AT_CHECKED_TIME",
+            schema: match self.profile {
+                ClientTrustProfile::S07 => "cec-s07-current-client-observation-v2",
+                ClientTrustProfile::CurrentDpos => "cec-b06-current-client-observation-v1",
+            },
+            status: match self.profile {
+                ClientTrustProfile::S07 => "S07_CLIENT_TRUST_VALID_AT_CHECKED_TIME",
+                ClientTrustProfile::CurrentDpos => "B06_CLIENT_TRUST_VALID_AT_CHECKED_TIME",
+            },
             chain_id: self.identity.chain_id.clone(),
             engine_genesis_sha256: hex::encode(self.identity.engine_genesis_sha256),
             cec_genesis_hash: hex::encode(self.identity.cec_genesis_hash),
@@ -467,7 +525,7 @@ mod guard_store;
 pub use guard_store::ClientGuardError;
 #[path = "client_continuity.rs"]
 mod continuity;
-pub use continuity::{GuardMode, guarded_observe};
+pub use continuity::{GuardMode, GuardedClientTrust, guarded_observe};
 
 #[path = "client_staking_observation.rs"]
 mod staking_observation;

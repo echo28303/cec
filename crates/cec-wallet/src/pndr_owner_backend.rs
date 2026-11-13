@@ -372,7 +372,39 @@ struct Pending {
     protection: Option<ProtectionJob>,
     initial_observed: bool,
 }
+/// Exact selected chain generation captured by the owning actor. This is not
+/// serializable and never originates in an IPC authorization or observation DTO.
+#[derive(Clone)]
+pub(crate) struct ChainDispatch {
+    gate: Arc<crate::interactive_authority::InteractiveAuthority>,
+    genesis: Arc<cec_abci::genesis::ApplicationGenesis>,
+    height: u64,
+    state_hash: Id,
+    root: Id,
+    epoch: u64,
+}
+impl ChainDispatch {
+    pub(crate) fn check(&self) -> Result<()> {
+        self.gate
+            .check_chain_epoch(self.epoch)
+            .and_then(|()| {
+                self.gate.check_chain_snapshot(
+                    &self.genesis,
+                    self.height,
+                    self.state_hash,
+                    self.root,
+                )
+            })
+            .and_then(|()| self.gate.check_chain_epoch(self.epoch))
+            .map_err(|_| WalletError::RecoveryGuarded)
+    }
+}
+
 pub(crate) enum OwnerProofJob {
+    Guarded {
+        chain: ChainDispatch,
+        job: Box<OwnerProofJob>,
+    },
     Control(ControlProofJob),
     Snapshot(SnapshotProofJob),
     Payment {
@@ -414,6 +446,10 @@ impl Drop for SealPart {
     }
 }
 pub(crate) enum OwnerNetworkJob {
+    Guarded {
+        chain: ChainDispatch,
+        job: Box<OwnerNetworkJob>,
+    },
     #[cfg(feature = "pndr-local-network-candidate")]
     StakingSubmit(crate::dpos_owner::DposSubmitJob),
     Protection(ProtectionJob),
@@ -449,6 +485,9 @@ enum RequestWork {
 }
 pub(crate) struct PndrOwnerBackend {
     authority: Option<Arc<crate::interactive_authority::InteractiveAuthority>>,
+    // Process-local generation of admitted queued effects. Fresh chain trust
+    // cannot revive their old approval; restart retains original durable duties.
+    chain_work_epoch: Option<u64>,
     // Selected before actor construction; cannot be cleared by IPC or Resume.
     recovered_observation: bool,
     recovered_original: Option<[u8; 16]>,
@@ -1654,6 +1693,7 @@ impl PndrOwnerBackend {
         // Reopen never infers permission to sign or release from a retained row.
         Ok(Self {
             authority: None,
+            chain_work_epoch: None,
             recovered_observation: false,
             recovered_original: None,
             recovered_tail: None,
@@ -6074,6 +6114,104 @@ impl PndrOwnerBackend {
         Ok(())
     }
 }
+impl PndrOwnerBackend {
+    fn current_chain_selected(&self) -> bool {
+        self.config
+            .staking_genesis
+            .ledger()
+            .descriptor()
+            .dpos_authority_continuity()
+    }
+    fn chain_dispatch(&self) -> Result<Option<ChainDispatch>> {
+        if !self.current_chain_selected() {
+            return Ok(None);
+        }
+        let gate = self
+            .authority
+            .as_ref()
+            .ok_or(WalletError::RecoveryGuarded)?
+            .clone();
+        let chain = ChainDispatch {
+            epoch: gate
+                .chain_epoch()
+                .map_err(|_| WalletError::RecoveryGuarded)?,
+            gate,
+            genesis: self.config.staking_genesis.clone(),
+            height: self.view.height(),
+            state_hash: self.view.state_hash(),
+            root: self.view.root(),
+        };
+        chain.check()?;
+        Ok(Some(chain))
+    }
+    pub(crate) fn check_chain_start(&self) -> Result<()> {
+        self.chain_dispatch().map(|_| ())
+    }
+    fn chain_work_pending(&mut self) -> bool {
+        self.pending.is_some()
+            || self.staking_busy()
+            || self.inflight.is_some()
+            || self.pending_request.is_some()
+            || self.request_work.is_some()
+            || self.discover_requested
+            || self.request_discover_requested
+            || self.control_jobs.active_plan().is_some()
+            || self.snapshot_jobs.active_plan().is_some()
+    }
+    fn stage_chain_work(&mut self) -> Result<()> {
+        let Some(chain) = self.chain_dispatch()? else {
+            return Ok(());
+        };
+        // Only a new exact command at a quiescent boundary can select the new
+        // epoch. Existing queued originals stay guarded after renewal/restore.
+        if self.chain_work_epoch != Some(chain.epoch) && self.chain_work_pending() {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        self.chain_work_epoch = Some(chain.epoch);
+        Ok(())
+    }
+    fn guard_selected_work(
+        &mut self,
+        job: WorkJob<OwnerProofJob, OwnerNetworkJob>,
+        chain: Option<ChainDispatch>,
+    ) -> std::result::Result<Option<WorkJob<OwnerProofJob, OwnerNetworkJob>>, ActorError> {
+        let Some(chain) = chain else {
+            return Ok(Some(job));
+        };
+        if chain.check().is_err() {
+            let ticket = match &job {
+                WorkJob::Proof { ticket, .. } | WorkJob::Network { ticket, .. } => *ticket,
+            };
+            self.defer(ticket, DeferReason::Paused)?;
+            return Ok(None);
+        }
+        Ok(Some(match job {
+            WorkJob::Proof { ticket, job } => WorkJob::Proof {
+                ticket,
+                job: OwnerProofJob::Guarded {
+                    chain,
+                    job: Box::new(job),
+                },
+            },
+            WorkJob::Network { ticket, job } => {
+                #[cfg(feature = "pndr-local-network-candidate")]
+                let job = match job {
+                    OwnerNetworkJob::StakingSubmit(job) => {
+                        OwnerNetworkJob::StakingSubmit(job.with_chain_dispatch(chain.clone()))
+                    }
+                    other => other,
+                };
+                WorkJob::Network {
+                    ticket,
+                    job: OwnerNetworkJob::Guarded {
+                        chain,
+                        job: Box::new(job),
+                    },
+                }
+            }
+        }))
+    }
+}
 impl Backend for PndrOwnerBackend {
     type ProofJob = OwnerProofJob;
     type NetworkJob = OwnerNetworkJob;
@@ -6104,6 +6242,12 @@ impl Backend for PndrOwnerBackend {
         &mut self,
         request: RuntimeRequest,
     ) -> std::result::Result<RuntimeResponse, ActorError> {
+        if self.current_chain_selected()
+            && crate::native_chain_trust::requires_current(&request.command)
+            && self.chain_dispatch().is_err()
+        {
+            return Ok(RuntimeResponse::refused(ResponseCode::ChainTrustGuarded));
+        }
         if self.recovered_observation
             && !self
                 .recovered_observation_command(&request.command)
@@ -6229,6 +6373,14 @@ impl Backend for PndrOwnerBackend {
             }
             return Err(terminal_backend_error("execute_before_refresh", &error));
         }
+        // A wire grant is exact consent, never chain authority. Current-profile
+        // commands must match the selected sealed F snapshot after any wait.
+        if self.current_chain_selected()
+            && crate::native_chain_trust::requires_current(&request.command)
+            && self.chain_dispatch().is_err()
+        {
+            return Ok(RuntimeResponse::refused(ResponseCode::ChainTrustGuarded));
+        }
         // Refresh above may wait on the selected CURRENT service. Consume exact
         // authority only after it returns, immediately before real admission.
         if self.authority.as_ref().is_some_and(|gate| {
@@ -6236,6 +6388,16 @@ impl Backend for PndrOwnerBackend {
                 .is_err()
         }) {
             return Ok(RuntimeResponse::refused(ResponseCode::AuthorityGuarded));
+        }
+        if self.current_chain_selected()
+            && matches!(
+                crate::interactive_authority::classify(&request.command),
+                crate::interactive_authority::ActionClass::Ordinary
+                    | crate::interactive_authority::ActionClass::Sensitive
+            )
+            && self.stage_chain_work().is_err()
+        {
+            return Ok(RuntimeResponse::refused(ResponseCode::ChainTrustGuarded));
         }
         let result = self.commands(request.command);
         if recovery_targeted && result.is_err() {
@@ -6286,6 +6448,18 @@ impl Backend for PndrOwnerBackend {
         &mut self,
         pool: Pool,
     ) -> std::result::Result<Option<WorkJob<Self::ProofJob, Self::NetworkJob>>, ActorError> {
+        // No current permission survives an expiry or selected trust change.
+        // Refusal leaves original operations and their input locks intact.
+        let chain = match self.chain_dispatch() {
+            Ok(chain) => chain,
+            Err(_) => return Ok(None),
+        };
+        if chain
+            .as_ref()
+            .is_some_and(|chain| self.chain_work_epoch != Some(chain.epoch))
+        {
+            return Ok(None);
+        }
         if self.authority.as_ref().is_some_and(|gate| !gate.active()) {
             return Ok(None);
         }
@@ -6325,16 +6499,22 @@ impl Backend for PndrOwnerBackend {
         // policy-generation write, reservation or financial continuation.
         if pool == Pool::Proof && !self.policy.paused {
             if let Some((ticket, job)) = self.snapshot_jobs.take_work() {
-                return Ok(Some(WorkJob::Proof {
-                    ticket,
-                    job: OwnerProofJob::Snapshot(job),
-                }));
+                return self.guard_selected_work(
+                    WorkJob::Proof {
+                        ticket,
+                        job: OwnerProofJob::Snapshot(job),
+                    },
+                    chain,
+                );
             }
             if let Some((ticket, job)) = self.control_jobs.take_work() {
-                return Ok(Some(WorkJob::Proof {
-                    ticket,
-                    job: OwnerProofJob::Control(job),
-                }));
+                return self.guard_selected_work(
+                    WorkJob::Proof {
+                        ticket,
+                        job: OwnerProofJob::Control(job),
+                    },
+                    chain,
+                );
             }
         }
         if self.policy.paused || self.inflight.is_some() {
@@ -6375,10 +6555,13 @@ impl Backend for PndrOwnerBackend {
             if let Some((plan, job)) = self.staking_submit.take() {
                 let ticket = self.ticket(plan, pool).map_err(|_| ActorError::Backend)?;
                 self.staking_inflight = Some(plan);
-                return Ok(Some(WorkJob::Network {
-                    ticket,
-                    job: OwnerNetworkJob::StakingSubmit(job),
-                }));
+                return self.guard_selected_work(
+                    WorkJob::Network {
+                        ticket,
+                        job: OwnerNetworkJob::StakingSubmit(job),
+                    },
+                    chain,
+                );
             }
         }
         if pool == Pool::Proof {
@@ -6386,10 +6569,13 @@ impl Backend for PndrOwnerBackend {
             if let Some((plan, job)) = self.staking_proof.take() {
                 let ticket = self.ticket(plan, pool).map_err(|_| ActorError::Backend)?;
                 self.staking_inflight = Some(plan);
-                return Ok(Some(WorkJob::Proof {
-                    ticket,
-                    job: OwnerProofJob::Staking(job),
-                }));
+                return self.guard_selected_work(
+                    WorkJob::Proof {
+                        ticket,
+                        job: OwnerProofJob::Staking(job),
+                    },
+                    chain,
+                );
             }
             let Some(mut pending) = self.pending.take() else {
                 return Ok(None);
@@ -6659,13 +6845,16 @@ impl Backend for PndrOwnerBackend {
                         self.defer_pending(&error);
                         return Ok(None);
                     }
-                    Ok(Some(WorkJob::Proof {
-                        ticket,
-                        job: OwnerProofJob::Payment {
-                            intent,
-                            crypto: self.config.crypto.clone(),
+                    self.guard_selected_work(
+                        WorkJob::Proof {
+                            ticket,
+                            job: OwnerProofJob::Payment {
+                                intent,
+                                crypto: self.config.crypto.clone(),
+                            },
                         },
-                    }))
+                        chain,
+                    )
                 }
                 Ok(None) => {
                     self.pending = Some(pending);
@@ -6775,10 +6964,13 @@ impl Backend for PndrOwnerBackend {
                         class: "missing_pending_or_job",
                     })?
                     .phase = phase;
-                return Ok(Some(WorkJob::Network {
-                    ticket,
-                    job: OwnerNetworkJob::Protection(job),
-                }));
+                return self.guard_selected_work(
+                    WorkJob::Network {
+                        ticket,
+                        job: OwnerNetworkJob::Protection(job),
+                    },
+                    chain,
+                );
             }
             if pending.phase != Phase::SealReady {
                 return Ok(None);
@@ -6788,14 +6980,17 @@ impl Backend for PndrOwnerBackend {
                 Ok(parts) => {
                     let ticket = self.ticket(id, pool).map_err(|_| ActorError::Backend)?;
                     self.pending.as_mut().ok_or(ActorError::Backend)?.phase = Phase::SealFlight;
-                    Ok(Some(WorkJob::Network {
-                        ticket,
-                        job: OwnerNetworkJob::Seal {
-                            worker: self.config.seal_worker.clone(),
-                            timeout: self.config.seal_timeout,
-                            parts,
+                    self.guard_selected_work(
+                        WorkJob::Network {
+                            ticket,
+                            job: OwnerNetworkJob::Seal {
+                                worker: self.config.seal_worker.clone(),
+                                timeout: self.config.seal_timeout,
+                                parts,
+                            },
                         },
-                    }))
+                        chain,
+                    )
                 }
                 Err(error) => {
                     self.defer_pending(&error);
@@ -6824,13 +7019,16 @@ impl Backend for PndrOwnerBackend {
                         .ticket(request_ticket(&command), pool)
                         .map_err(|_| ActorError::Backend)?;
                     self.request_work = Some(RequestWork::Outgoing(command));
-                    Ok(Some(WorkJob::Network {
-                        ticket,
-                        job: OwnerNetworkJob::Request {
-                            command: Some(command),
-                            job,
+                    self.guard_selected_work(
+                        WorkJob::Network {
+                            ticket,
+                            job: OwnerNetworkJob::Request {
+                                command: Some(command),
+                                job,
+                            },
                         },
-                    }))
+                        chain,
+                    )
                 }
                 Ok(None) => {
                     self.pending_request = None;
@@ -6860,10 +7058,13 @@ impl Backend for PndrOwnerBackend {
                         .map_err(|_| ActorError::Backend)?;
                     self.request_discover_requested = false;
                     self.request_work = Some(RequestWork::Discovery);
-                    Ok(Some(WorkJob::Network {
-                        ticket,
-                        job: OwnerNetworkJob::Request { command: None, job },
-                    }))
+                    self.guard_selected_work(
+                        WorkJob::Network {
+                            ticket,
+                            job: OwnerNetworkJob::Request { command: None, job },
+                        },
+                        chain,
+                    )
                 }
                 Err(_) => {
                     #[cfg(test)]
@@ -6877,19 +7078,26 @@ impl Backend for PndrOwnerBackend {
             let ticket = self
                 .ticket(self.policy_id, pool)
                 .map_err(|_| ActorError::Backend)?;
-            Ok(Some(WorkJob::Network {
-                ticket,
-                job: OwnerNetworkJob::Discover {
-                    services: self.services.clone(),
-                    deadline: self.config.observation_deadline,
+            self.guard_selected_work(
+                WorkJob::Network {
+                    ticket,
+                    job: OwnerNetworkJob::Discover {
+                        services: self.services.clone(),
+                        deadline: self.config.observation_deadline,
+                    },
                 },
-            }))
+                chain,
+            )
         } else {
             Ok(None)
         }
     }
     fn prove(job: Self::ProofJob) -> std::result::Result<Self::ProofResult, WorkerError> {
         match job {
+            OwnerProofJob::Guarded { chain, job } => {
+                chain.check().map_err(|_| WorkerError::Failed)?;
+                Self::prove(*job)
+            }
             OwnerProofJob::Control(job) => job.run().map(OwnerProofResult::Control),
             OwnerProofJob::Snapshot(job) => job.run().map(OwnerProofResult::Snapshot),
             OwnerProofJob::Payment { intent, crypto } => {
@@ -6906,6 +7114,10 @@ impl Backend for PndrOwnerBackend {
     }
     fn network(job: Self::NetworkJob) -> std::result::Result<Self::NetworkResult, WorkerError> {
         match job {
+            OwnerNetworkJob::Guarded { chain, job } => {
+                chain.check().map_err(|_| WorkerError::Failed)?;
+                Self::network(*job)
+            }
             #[cfg(feature = "pndr-local-network-candidate")]
             OwnerNetworkJob::StakingSubmit(job) => job
                 .run()
@@ -7208,7 +7420,8 @@ impl Backend for PndrOwnerBackend {
                         .ok_or(WalletError::Artifact)?
                         .operation
                         .clone();
-                    let monitor_allowed = self.monitor_operation_deadline(&operation).is_ok();
+                    let monitor_allowed = self.monitor_operation_deadline(&operation).is_ok()
+                        && self.chain_dispatch().is_ok();
                     if self.policy.paused || !monitor_allowed {
                         // Keep DATA without selecting or escaping while paused.
                         // Resume must perform another genuine fresh challenge.

@@ -472,6 +472,28 @@ pub struct RecoveredMasterWallet {
     id: Id,
 }
 impl RecoveredMasterWallet {
+    /// Custody restoration has no chain authority. This opens only the native
+    /// host's surviving independent continuity, never Create from backup DATA.
+    pub fn provision_chain_trust(
+        &self,
+        genesis: Arc<cec_abci::genesis::ApplicationGenesis>,
+        input: &crate::native_chain_trust::NativeTrustInput,
+        deadline: Instant,
+    ) -> crate::native_chain_trust::Result<()> {
+        self.lifecycle
+            .check_pending()
+            .map_err(|_| crate::native_chain_trust::NativeTrustError::Session)?;
+        self.wallet
+            .provision_chain_trust(&self.session, &self.directory, genesis, input, deadline)
+    }
+    pub fn current_chain_observation(
+        &self,
+    ) -> crate::native_chain_trust::Result<cec_abci::client_trust::CurrentObservation> {
+        self.lifecycle
+            .check_pending()
+            .map_err(|_| crate::native_chain_trust::NativeTrustError::Session)?;
+        self.wallet.current_chain_observation(&self.session)
+    }
     #[cfg(test)]
     pub(crate) fn test_backend_start_refused(
         &mut self,

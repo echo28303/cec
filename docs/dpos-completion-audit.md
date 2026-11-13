@@ -832,3 +832,25 @@ later cut. No duty is released or future operation implied. See the
 [maintained B05 note](dpos-b05-evidence-clocks-terminal.md) and
 [FOLLOWUP-02](https://github.com/echo28303/cec-support/blob/codex/dpos/reports/CEC-DPoS/B05/FOLLOWUP-02.md).
 Stop before later outcomes, S14, qualification, activation or exceptional repair.
+
+## 2026-11-13 UTC — B06 native trust implementation; caller admission remains partial
+
+B06 is **PARTIAL; 6 backend + 4 additional testnet outcomes remain**. Sealed current
+trust/continuity now joins the normal native host for genuine current F/F+1 display,
+independent expected-pin provisioning, renewal/rebootstrap, reopening and lifecycle
+refusal. Caller/actor/queued-worker/recovered gates compile; one bounded independent
+review's four findings were corrected. The signed offline normal-host check and
+existing password/CURRENT/consent/lifecycle regression pass at their stated scopes.
+
+The actual current authority-continuity financial caller is still not admitted by
+the existing runtime loader, DposS06Local staking dispatch and closed financial
+history policy. Valid prepare/submit and managed-actor/recovered Start expiry
+controls were NOT_RUN. No downstream refusal, mock or compile-only composition
+closes that boundary; no network admission was weakened. See the
+[B06 operational contract](dpos-b06-operational-trust.md) and
+[B06 summary](https://github.com/echo28303/cec-support/blob/codex/dpos/reports/CEC-DPoS/B06/SUMMARY.md).
+
+The failed initial fixture is retained. All owned helper groups are reaped; no
+live validator/provider campaign, old B03/B05 reopening, monetary effect, coverage
+rewrite or main change occurred. D02/D03/PR01-H stay unchanged; D04 stays OPEN.
+Stop before other outcomes, qualification, activation or exceptional repair.
