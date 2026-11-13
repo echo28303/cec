@@ -626,14 +626,55 @@ fn history(root: &Path) -> PathBuf {
     assert!(path.is_dir());
     path
 }
-fn load(root: &Path, helper: &Path, _stopped: bool) -> Arc<ApplicationGenesis> {
+fn output(root: &Path) -> PathBuf {
+    let Some(selected) = std::env::var_os("CEC_B05_OUTPUT") else {
+        assert!(std::env::var_os("CEC_B05_ROLES").is_none());
+        return root.to_path_buf();
+    };
+    let selected = PathBuf::from(selected);
+    let checkout = root.parent().unwrap().parent().unwrap().parent().unwrap();
+    assert_eq!(
+        selected,
+        checkout.join(".local/dpos-b05-f2/continuation-01")
+    );
+    private(&selected, true);
+    let roles = PathBuf::from(std::env::var_os("CEC_B05_ROLES").unwrap());
+    assert_eq!(roles, selected.join("bin"));
+    private(&roles, true);
+    assert_eq!(
+        PathBuf::from(std::env::var_os("CEC_B05_HELPER").unwrap()),
+        roles.join("helper")
+    );
+    selected
+}
+fn phase_output(root: &Path, name: &str) -> PathBuf {
+    assert!(!name.contains('/'));
+    output(root).join(name)
+}
+fn load(root: &Path, helper: &Path, stopped: bool) -> Arc<ApplicationGenesis> {
     let p = read(root.join("public.json"));
     assert_eq!(p["schema"], SCHEMA);
     let genesis = root.join("engine-genesis.json");
     let hash = Sha256::digest(fs::read(&genesis).unwrap()).into();
     let artifacts = Arc::new(Artifacts::derive().unwrap());
-    // These non-serving, stopped phases use exact captured canonical history.
-    // Ordinary running applications retain the independent live RPC verifier.
+    // Only stopped public replay uses the selected file-backed verifier. Effect
+    // phases keep the ordinary live RPC context, deriving a bounded history
+    // dependency only while opening the retained writer below.
+    if std::env::var_os("CEC_B05_OUTPUT").is_some() && !stopped {
+        let network = read(root.join("network.json"));
+        return Arc::new(
+            ApplicationGenesis::load_authority_continuity(
+                helper,
+                &genesis,
+                network["nodes"][0]["rpc"].as_str().unwrap(),
+                hash,
+                id(&p["config_hash_hex"]),
+                artifacts,
+                &trust(&p),
+            )
+            .unwrap(),
+        );
+    }
     Arc::new(
         ApplicationGenesis::load_authority_continuity_component(
             helper,
@@ -648,14 +689,35 @@ fn load(root: &Path, helper: &Path, _stopped: bool) -> Arc<ApplicationGenesis> {
     )
 }
 fn open(root: &Path, genesis: &ApplicationGenesis) -> Vec<DurableWriter> {
-    // load() already binds these stopped phases to the selected history.
-    // Deriving a second replay verifier requires an RPC source and would refuse
-    // this component source. Keep the exact original history binding instead.
-    assert!(genesis.ledger().evidence_history_matches(&history(root)));
+    let replay = if genesis.ledger().evidence_history_matches(&history(root)) {
+        None
+    } else {
+        assert!(std::env::var_os("CEC_B05_OUTPUT").is_some());
+        Some(
+            genesis
+                .ledger()
+                .replay_history_verifier(&history(root))
+                .unwrap(),
+        )
+    };
     (0..4)
         .map(|i| {
-            DurableWriter::open_nam_with_limits(config(root, i), genesis.ledger().clone(), limits())
+            if let Some(replay) = &replay {
+                DurableWriter::open_nam_with_limits_and_replay_history(
+                    config(root, i),
+                    genesis.ledger().clone(),
+                    limits(),
+                    replay,
+                )
                 .unwrap()
+            } else {
+                DurableWriter::open_nam_with_limits(
+                    config(root, i),
+                    genesis.ledger().clone(),
+                    limits(),
+                )
+                .unwrap()
+            }
         })
         .collect()
 }
@@ -750,7 +812,7 @@ fn cuts(root: &Path, writers: &[DurableWriter]) {
             .all(|w| w.financial_handover_status().unwrap().ready)
         {
             save(
-                root.join(format!("cuts-{}.json", current.height())),
+                phase_output(root, &format!("cuts-{}.json", current.height())),
                 &json!({"status":"PASS","completed":done}),
             );
             return;
@@ -859,7 +921,14 @@ fn prepare_realize(root: &Path, ledger: &Ledger) {
     );
     let secret = FieldBytes::new(private_seed(&root.join("owner.secret"))).unwrap();
     if !root.join("realize.candidate").exists() {
+        assert!(
+            !root.join("realize-witness.json").exists()
+                && !root.join("realized.claim").exists()
+                && !root.join("realize.statement").exists(),
+            "incomplete retained Realize intent must be reconciled, never regenerated"
+        );
         let witness = continuation(ledger, state, secret, &reserved, Action::RealizeExit);
+        crate::b05_terminal_tests::retain_witness(&root.join("realize-witness.json"), &witness);
         // Output rho and exact statement must survive a failed proof command;
         // a retry may not silently manufacture a replacement owner intent.
         put(
@@ -879,7 +948,7 @@ fn prepare_realize(root: &Path, ledger: &Ledger) {
     let output = Claim::decode(&fs::read(root.join("realized.claim")).unwrap()).unwrap();
     assert!(state.closure_metadata(&output.metadata).is_err());
     assert!(state.redeemed_metadata(&output.metadata).is_err());
-    retain(root.join("owner-boundary.json"),&serde_json::to_vec(&json!({"status":"PASS_PREMATURE_PAYOUT_REFUSAL",
+    retain(phase_output(root, "owner-boundary.json"),&serde_json::to_vec(&json!({"status":"PASS_PREMATURE_PAYOUT_REFUSAL",
         "height":ledger.height(),"event_R":event.finalized_height,"exit_E":result.effective_height,
         "exit_E_seconds":result.effective_seconds,"exit_E_nanos":result.effective_nanos,
         "liability_deadline":result.liability_deadline,"maturity_seconds":result.metadata.maturity_seconds.to_string(),
@@ -1278,8 +1347,192 @@ fn diagnose_exit(root: &Path, helper: &Path, component: &ApplicationGenesis, aft
         "follow_on_authentication":"NOT_RUN_NO_SIGNED_H2_SELECTED","native_relaunch":"FORBIDDEN_ALLOWANCE_CONSUMED"}),
     );
 }
+// F2 is an observation of the retained original H1, not a repeated handler
+// campaign. The F1 handler receipt owns proposal checks; this check owns actual
+// current writer replay, certificates, pending duties and all four live-context
+// non-serving constructors. No financial or native signing method is called.
+fn retained_readiness(root: &Path, helper: &Path, component: &ApplicationGenesis) {
+    use crate::{NativeApplication, application::CecApplication, native_messages::*};
+    assert_ne!(output(root), root);
+    assert!(root.parent().unwrap().join("native-use.json").is_file());
+    assert_eq!(read(root.join("result.json"))["status"], "FAIL");
+    let public = read(root.join("public.json"));
+    let network = read(root.join("network.json"));
+    let candidate = private_bytes(&root.join("exit.candidate"));
+    let entry = private_bytes(&root.join("exit.entry"));
+    let candidate_hash = hex::encode(Sha256::digest(&candidate));
+    let entry_hash = hex::encode(Sha256::digest(&entry));
+    assert_eq!(
+        candidate_hash,
+        "77d0522ecf14b40005154caa2e7ecffda3a7b3a67f4a111706c617551de713d5"
+    );
+    assert_eq!(
+        entry_hash,
+        "d7266cec554973e9c06adccc0faf6dad5553400aa7e372aca1cf5bea71eee40a"
+    );
+    let certification = read(root.join("exit-certification.json"));
+    assert_eq!(certification["candidate_sha256"], candidate_hash);
+    assert_eq!(certification["entry_sha256"], entry_hash);
+    assert_eq!(certification["height"], 1);
+    assert_eq!(certification["reserve_publish_verified"], true);
+    let exit = Candidate::decode(&candidate).unwrap();
+    let exit_tx = exit.identity().unwrap();
+    assert_eq!(certification["tx_hex"], hex::encode(exit_tx));
+    let adopt = Candidate::decode(&private_bytes(&root.join("adopt.candidate"))).unwrap();
+    let adopt_tx = adopt.identity().unwrap();
+    let replay = VerifiedReplay::replay_until(
+        component,
+        helper,
+        &root.join("engine-genesis.json"),
+        &history(root),
+        1,
+        Instant::now() + Duration::from_secs(240),
+    )
+    .unwrap();
+    let replayed = replay.ledger();
+    assert_eq!(
+        hex::encode(replayed.state_hash()),
+        "3e718cf9694d5cc0f03519be9881cd91899303e87301dc5cac7404b0d4e1de8c"
+    );
+    assert_eq!(
+        replayed
+            .committed_payments()
+            .iter()
+            .filter(|p| *p.payment().tx_id() == adopt_tx)
+            .count(),
+        1
+    );
+    assert!(!replayed.applied().contains_key(&exit_tx));
+    assert!(
+        exit.body
+            .nullifiers
+            .iter()
+            .all(|nf| !replayed.spends().contains_key(&nf.bytes()))
+    );
+    let roster = replayed.cec_roster_at(2).unwrap();
+    let mut reader = cec_core::wire::Reader::new(&entry, 64 * 1024 * 1024).unwrap();
+    let receipt = Receipt::decode_selected(
+        reader.bytes(64 * 1024 * 1024).unwrap(),
+        &replayed.context(),
+        &roster,
+        64 * 1024 * 1024,
+        ReceiptProfile::Nam,
+    )
+    .unwrap();
+    reader.finish().unwrap();
+    assert_eq!(receipt.payment, candidate);
+    let capture = root.join("captures/f1-failure-final");
+    let mut observations = vec![];
+    for slot in 0..4 {
+        let engine_index = public["engine_writer_indices"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .position(|v| v.as_u64() == Some(slot as u64))
+            .unwrap();
+        let engine = root.join(format!("v{engine_index}/engine/config/genesis.json"));
+        let engine_hash = Sha256::digest(fs::read(&engine).unwrap());
+        assert_eq!(
+            engine_hash,
+            Sha256::digest(fs::read(root.join("engine-genesis.json")).unwrap())
+        );
+        let rpc = network["nodes"][engine_index]["rpc"].as_str().unwrap();
+        let live = Arc::new(
+            ApplicationGenesis::load_authority_continuity(
+                helper,
+                &engine,
+                rpc,
+                engine_hash.into(),
+                id(&public["config_hash_hex"]),
+                Arc::new(Artifacts::derive().unwrap()),
+                &trust(&public),
+            )
+            .unwrap(),
+        );
+        let per_slot_history = capture.join(format!("v{engine_index}"));
+        assert_eq!(per_slot_history.canonicalize().unwrap(), per_slot_history);
+        assert!(!live.ledger().evidence_history_matches(&per_slot_history));
+        let opening = live
+            .ledger()
+            .replay_history_verifier(&per_slot_history)
+            .unwrap();
+        let writer = Arc::new(
+            DurableWriter::open_nam_with_limits_and_replay_history(
+                config(root, slot),
+                live.ledger().clone(),
+                limits(),
+                &opening,
+            )
+            .unwrap(),
+        );
+        let before = writer.status().unwrap();
+        let head = writer.committed_head().unwrap();
+        let snapshot = writer.snapshot().unwrap();
+        assert_eq!(head.height, 1);
+        assert_eq!(snapshot.state_hash(), replayed.state_hash());
+        assert_eq!(before.durable_sequence, 11);
+        assert_eq!(before.reserve_count, 2);
+        assert!(!before.signing_halted);
+        assert!(
+            !snapshot.evidence_history_matches(&per_slot_history),
+            "opening history must not replace the live operation source"
+        );
+        let pending = writer.pending_votes().unwrap();
+        let exit_pending = pending
+            .iter()
+            .filter(|v| v.vote.tx == exit_tx)
+            .collect::<Vec<_>>();
+        assert_eq!(exit_pending.len(), 2);
+        assert_eq!(
+            exit_pending
+                .iter()
+                .filter(|v| v.vote.phase == Phase::Reserve)
+                .count(),
+            1
+        );
+        assert_eq!(
+            exit_pending
+                .iter()
+                .filter(|v| v.vote.phase == Phase::Publish)
+                .count(),
+            1
+        );
+        let app = CecApplication::new_dpos_authority_continuity(writer.clone(), live, &engine, rpc)
+            .unwrap();
+        let info = app.info(RequestInfo::default());
+        let query = app.query(RequestQuery {
+            path: "/cec/state".into(),
+            ..Default::default()
+        });
+        assert_eq!(info.last_block_height, 1);
+        assert_eq!(
+            info.last_block_app_hash.as_ref(),
+            &snapshot.state_hash()[..]
+        );
+        assert_eq!(query.code, 0);
+        assert_eq!(app.info(RequestInfo::default()), info);
+        assert_eq!(writer.status().unwrap(), before);
+        assert_eq!(writer.committed_head().unwrap(), head);
+        assert_eq!(writer.pending_votes().unwrap(), pending);
+        observations.push(json!({"financial_slot":slot,"engine_index":engine_index,"height":1,
+            "state_hash_hex":hex::encode(snapshot.state_hash()),"durable_sequence":before.durable_sequence,
+            "reserve_count":before.reserve_count,"pending_original_exit_reserve":1,"pending_original_exit_publish":1,
+            "history":per_slot_history,"ordinary_constructor_info_query":"PASS",
+            "live_rpc_with_bounded_opening_history":true,"state_and_duties_unchanged":true}));
+    }
+    save(
+        phase_output(root, "retained-readiness.json"),
+        &json!({
+        "schema":"cec-b05-f2-retained-readiness-v1","status":"PASS_RETAINED_H1_READY",
+        "root":root,"history":history(root),"candidate_sha256":candidate_hash,"entry_sha256":entry_hash,
+        "adopt_once":true,"exit_absent_unspent":true,"reserve_publish_certificate_verified":true,
+        "writers":observations,"no_services_proofs_signatures_or_financial_effects":true,
+        "signed_H1_authenticates":"S0","local_replayed_S1_compared":true,
+        "follow_on_S1_authentication":"NOT_RUN_NO_SIGNED_H2"}),
+    );
+}
 #[test]
-#[ignore = "one authorized fresh B05 native case; exact root/phase; never starts services"]
+#[ignore = "authorized B05 native phase; exact retained root; never starts services"]
 fn native_phase() {
     let checkout = Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
@@ -1295,19 +1548,39 @@ fn native_phase() {
             .unwrap()
     );
     let phase = std::env::var("CEC_B05_PHASE").unwrap();
+    let out = output(&root);
+    if out != root {
+        assert!(
+            matches!(
+                phase.as_str(),
+                "f2-readiness"
+                    | "anchor"
+                    | "replay"
+                    | "cuts"
+                    | "certify-rotate"
+                    | "prepare-realize"
+                    | "certify-realize"
+            ),
+            "F2 cannot repeat fresh preparation, Adopt or Exit certification"
+        );
+    }
     if phase == "init" {
         initialize(&root);
         return;
     }
     let helper = PathBuf::from(std::env::var_os("CEC_B05_HELPER").unwrap());
-    let stopped = matches!(phase.as_str(), "anchor" | "replay");
+    let stopped = matches!(phase.as_str(), "anchor" | "replay" | "f2-readiness");
     let genesis = load(&root, &helper, stopped);
+    if phase == "f2-readiness" {
+        retained_readiness(&root, &helper, &genesis);
+        return;
+    }
     if phase == "diagnose-exit" || phase == "diagnose-exit-after-fix" {
         diagnose_exit(&root, &helper, &genesis, phase == "diagnose-exit-after-fix");
         return;
     }
     if phase == "anchor" || phase == "replay" {
-        let selection = read(root.join(if phase == "anchor" {
+        let selection = read(out.join(if phase == "anchor" {
             "anchor-request.json"
         } else {
             "selection.json"
@@ -1362,7 +1635,7 @@ fn native_phase() {
         }
         if phase == "anchor" {
             save(
-                root.join(format!("anchor-{height}.json")),
+                out.join(format!("anchor-{height}.json")),
                 &json!({"height":height,
                 "state_hash_hex":hex::encode(ledger.state_hash()),"nonvoting":true}),
             );
@@ -1451,6 +1724,27 @@ fn native_phase() {
             }
             operations.push(json!({"operation":stem,"height":position.0,"index":position.1,"fee":candidate.body.fee,"once":true}));
         }
+        let result = state.result(id(&public["exit_request_hex"])).unwrap();
+        let boundary = read(phase_output(&root, "owner-boundary.json"));
+        assert_eq!(
+            boundary["immutable_result_hex"],
+            hex::encode(result.identity().unwrap())
+        );
+        assert_eq!(boundary["exit_E"], result.effective_height);
+        assert_eq!(boundary["exit_E_seconds"], result.effective_seconds);
+        assert_eq!(boundary["exit_E_nanos"], result.effective_nanos);
+        assert_eq!(boundary["liability_deadline"], result.liability_deadline);
+        assert_eq!(
+            boundary["maturity_seconds"],
+            result.metadata.maturity_seconds.to_string()
+        );
+        assert!(result.effective_height < event.finalized_height);
+        assert_eq!(verdict.verdict.reference_height, 1);
+        assert_eq!(offender.consensus, id(&public["predecessor_hex"]));
+        for other in state.pool_ids().into_iter().filter(|other| *other != pool) {
+            assert!(state.monetary_assessment(other).is_none());
+            assert!(state.serious_event(other).is_none());
+        }
         let realized = Claim::decode(&fs::read(root.join("realized.claim")).unwrap()).unwrap();
         assert!(state.closure_metadata(&realized.metadata).is_err());
         assert!(state.redeemed_metadata(&realized.metadata).is_err());
@@ -1467,11 +1761,15 @@ fn native_phase() {
             assert_eq!(state.funding_record(h).unwrap().fee_atoms, 0);
         }
         save(
-            root.join("replay.json"),
+            out.join("replay.json"),
             &json!({"status":"PASS_SIGNED_NATIVE_OWNER_REPLAY","F":height,"follow_height":follow.height,
             "state_hash_hex":hex::encode(ledger.state_hash()),"operations":operations,"first_event_count":1,
             "old_and_new_keys_tombstoned":true,"premature_payout_refused":true,
+            "evidence_identity_hex":hex::encode(event.evidence),
             "evidence_R":event.finalized_height,"rotation_E":rotations[0].4,"removal_E":event.finalized_height+2,
+            "exit_E":result.effective_height,"exit_E_seconds":result.effective_seconds,"exit_E_nanos":result.effective_nanos,
+            "exit_result_hex":hex::encode(result.identity().unwrap()),"liability_deadline":result.liability_deadline,
+            "maturity_seconds":result.metadata.maturity_seconds.to_string(),"unrelated_pools_uncharged":true,
             "offense_height":verdict.verdict.reference_height,"offense_seconds":verdict.verdict.reference_seconds,
             "offense_nanos":verdict.verdict.reference_nanos,"historical_offender_power":offender.power,
             "historical_attribution_height":offender.attribution_height,

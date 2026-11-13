@@ -809,3 +809,26 @@ held; all owned service groups were reaped. See [B05 notes](dpos-b05-evidence-cl
 and [FOLLOWUP-01](https://github.com/echo28303/cec-support/blob/codex/dpos/reports/CEC-DPoS/B05/FOLLOWUP-01.md).
 B05 remains **PARTIAL; 7 backend + 4 testnet**. D02/D03/PR01-H unchanged, D04 OPEN.
 Stop before later outcomes, S14, qualification, activation or exceptional repair.
+
+## 2026-11-13 UTC — B05-F2 closes the retained native owner/evidence outcome
+
+B05 is PASS at its selected scope; **6 backend + 4 additional testnet outcomes
+remain**. This dated progress supersedes the earlier B05 partial status without
+rewriting the original audit, coverage, B05 SUMMARY/FOLLOWUP-01 or failed attempts.
+D02/D03 and PR01-H are unchanged; D04 exceptional repair stays OPEN.
+
+The SAME native-01 resumes H1 under one separately bound F2 allowance after complete
+private-history replay, four ordinary constructors and one bounded affected-path
+review. Exact original Exit R2, rotation R3/E7, stopped H6 successor handoff,
+predecessor-key evidence R9, genuine owner Realize R10, actual exclusion E11 and
+named F11/signed F12 pass. Strict stopped replay checks unique effects, frozen
+original E/liability/maturity, lawful owner net, Treasury and conservation. The
+window finishes601.796s including cleanup; all43 runtime groups are empty without
+force. Old histories, failures, duties, artifacts and mains remain preserved.
+
+F1's three component cases are reused at their original scopes. Live mature
+withdrawal is NOT_RUN; latest H12 survivors remain financially blocked on their
+later cut. No duty is released or future operation implied. See the
+[maintained B05 note](dpos-b05-evidence-clocks-terminal.md) and
+[FOLLOWUP-02](https://github.com/echo28303/cec-support/blob/codex/dpos/reports/CEC-DPoS/B05/FOLLOWUP-02.md).
+Stop before later outcomes, S14, qualification, activation or exceptional repair.
