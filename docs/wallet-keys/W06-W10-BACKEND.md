@@ -1,15 +1,22 @@
 # W06–W10 backend integration and record scopes
 
-S00 established the integration contract. S01 adds the bounded native recovery
-inventory; S02 adds protected personal records and FullWallet composition; S03 adds
-private verified saved-copy records; S04 adds bounded authorized revisions; S08
-adds manual encrypted same-original-wallet metadata synchronization below. The inspected
-2026-11-11 foundation is source `9570354146a6b469a4d8e74d90f436e475cb73b6`,
-support `0ebcd581679c09e22ed3b19905a90a196c17790c`. It includes delivered W04/W05
-source `2da7b34a00fa56cd8248771de09c88ba264c2d25` and its [S11 handoff][w04-s11].
-The maintained [native caller contract](GUI-HANDOFF.md) owns current methods,
-feature gates, lifecycle and exact effects; owning specifications retain formats.
-This document defines current and later consumers and their missing joins. S01 adds no codec, persistence format, migration or financial admission.
+The S15 foundation handoff reconciles the delivered S01–S11 native adapters and
+S12's development-only description. The inspected predecessor is source
+`dd91a8ae9165e4ade3966c58c148387dc7987f1a`, support
+`c496990e41cdfb288169548a0d7d3a822001f5ad`; these identify the reused evidence
+cut, not a claim that every product decision is complete. The maintained
+[native caller contract](GUI-HANDOFF.md) owns current methods, native/renderer
+boundaries, lifecycle and exact effects. W04/W05 S11 is the older
+[host-construction handoff][w04-s11]; W06–W10 S11 is local network routing.
+
+The [30-decision map](#original-decision-coverage) below is the primary coverage
+register. **S13 and S14 remain DEFERRED / CONDITIONAL_NOT_READY / NOT_STARTED**.
+Whole-wallet recovery remains **PARTIAL**, and public activation is **DISABLED**.
+S15's [ordinary example and lifetime contract](GUI-HANDOFF.md#s15-local-host-composition-and-lifetime)
+are construction evidence for its unexecuted service-backed flows. Its fresh
+local custody/lifecycle/restart check passed, including the separately executed
+fresh authenticated child; the exact selectors and scope are in [S15's report][s15]; it cannot establish financial restoration or receiving
+readiness. No historical private wallet is reopened for this handoff.
 
 S09 connects protected Linux/password recovered Derived custody to the existing
 writer coordinator and native lifecycle. S09-R2 is **PASS at its selected
@@ -26,8 +33,9 @@ recovery remains **PARTIAL**; this result grants no public activation.
 
 The trusted native host owns selection, credentials, lifecycle and exact consent.
 `NativeWallet`, `NativeCatalog` and their opaque adapters retain authority; the
-existing owner actor remains the sole financial engine. Later slice owners extend
-the named boundary only when its missing behavior is selected.
+existing owner actor remains the sole financial engine. The named owners retain
+each boundary; a deferred gap is work only after its explicit reentry trigger is
+selected.
 
 | Consumer | Existing owner / source | Reused evidence and exact remaining work |
 | --- | --- | --- |
@@ -35,11 +43,101 @@ the named boundary only when its missing behavior is selected.
 | S02 personal records; S08 synchronization | [personal records](../../crates/cec-wallet/src/personal_records.rs), [native adapter](../../crates/cec-wallet/src/native_personal_records.rs), [master custody](../../crates/cec-wallet/src/protected_personal_records.rs) | S02 supplies protected records and current FullWallet composition. S08 adds bounded causal conflicts/resolutions, terminal tombstones and an explicitly consented encrypted-file route for authenticated same-original custody, including metadata-only inactive staging. Catalog remains the account-label owner; no financial writer is activated. |
 | S03 saved copies; S04 revisions | [NativeWallet::{prepare_composed_recovery,resume_composed_recovery,export_composed_recovery}](../../crates/cec-wallet/src/native_session_portable.rs), [recovery package](RECOVERY-PACKAGE.md) | [S05][w04-s05]/[S06][w04-s06] demonstrate protected saved-file opening and inactive imports within their method/input scope. S03 implements explicit per-location saved/opened observations and private durable copy records; financial restoration remains separate; S05A adds inactive v3 destination custody below. S04 implements the narrow [standing revision policy](#s04-authorized-automatic-revisions) and lineage. One-use export approval is not standing policy. |
 | S05 original-master/per-account restore | [CatalogOpening::preview_owner_restore, MasterOwnerSelection and recovered stages](../../crates/cec-wallet/src/native_catalog_owner.rs), [restore](RESTORE.md), [Catalog continuity](CATALOG-CONTINUITY.md) | [S09][w04-s09] executed original-master recovery, allocation 7, covered Derived-owner Restore/FENCE, explicit Start, quote and cold reopen. S05 owns resumable job/per-account progress, uncovered dependencies and deliberate pause; imported-account financial activation is not established by that result. |
-| S06 original pending operations | [RuntimeClient / RetainedCommand](../../crates/cec-wallet/src/runtime_client.rs), [original-operation semantics](GUI-HANDOFF.md#actionable-failures-and-original-operation-ownership) | Existing retain/load/query_original and specific continue_original_contact_payment/continue_original_swap/staking continuations own request identity and effects. S06 owns a scoped review/eligible-action projection, using original journals rather than a new financial journal. Historical S08 lost-reply evidence retains its original scope. |
+| S06 original pending operations | [RuntimeClient / RetainedCommand](../../crates/cec-wallet/src/runtime_client.rs), [original-operation semantics](GUI-HANDOFF.md#actionable-failures-and-original-operation-ownership) | Existing retain/load/query_original and specific continue_original_contact_payment/continue_original_swap/staking continuations own request identity and effects. S06 owns a scoped review/eligible-action projection, using original journals rather than a new financial journal. Historical W04/W05 S08 lost-reply evidence retains its original scope. |
 | S07 fixed-role exchange / Known Access | [native_session_exchange](../../crates/cec-wallet/src/native_session_exchange.rs), [paired_exchange](../../crates/cec-wallet/src/paired_exchange.rs), [protected exchange records](../../crates/cec-wallet/src/native_exchange_records.rs) | [S07][w04-s07] executed all three inactive exchange kinds and interrupted reconciliation. Adopt the protocol; S07 adds the bounded authenticated Known Access projection described below. |
-| S09 writer/recovery composition | [SharedWriterCoordinator and opaque host adapters](../../crates/cec-wallet/src/native_shared_host.rs), [native_shared_writer](../../crates/cec-wallet/src/native_shared_writer.rs), [protected_shared_owner](../../crates/cec-wallet/src/protected_shared_owner.rs) | [S08][w04-s08] executed A→B→A and two genuine self-payments; S11 exposes normal-library construction. Adopt existing writer exclusion and exact FENCE; S09 connects genuine recovered custody to the same holder/destination protocol and normal host; its focused report owns actual execution evidence. |
-| S10 Create/Restore/Add; S11 network routing | [AccountBinding/AccountContext and AllocatedAccount](../../crates/cec-wallet/src/wallet_accounts.rs), [accounts](ACCOUNTS.md), [NativeWallet opening](../../crates/cec-wallet/src/native_session_open.rs) | Existing setup/restore and the S11 caller pattern are foundations, not complete W06–W10 orchestration. S10 owns stable setup progress and postponed portable-copy verification; S11 owns immediate visible switching among independently configured networks while retained operations keep their original routes. |
-| S12 development contract; conditional S13–S14 enrollment/launch; final S15 handoff | [Pre-genesis draft and gates](PREGENESIS-RECEIVING.md), [DevV1 derivation](DERIVATION.md), [P8 trust](../dpos-s07-p8-client-trust.md), [P9 continuity](../dpos-s07-p9-client-continuity.md), [normal-library example](../../crates/cec-wallet/examples/native_backend_handoff.rs) | S12 adds only a bounded static development description and consistency validator; control/enrollment/launch/readiness remain unestablished. S13–S14 need the draft’s explicit G1–G7 prerequisites, including real destination control, independent trust and delivery/recovery composition. S15 consumes the ordinary-host pattern after the selected joins exist; constructing the example is not executing those joins. |
+| S09 writer/recovery composition | [SharedWriterCoordinator and opaque host adapters](../../crates/cec-wallet/src/native_shared_host.rs), [native_shared_writer](../../crates/cec-wallet/src/native_shared_writer.rs), [protected_shared_owner](../../crates/cec-wallet/src/protected_shared_owner.rs) | [S08][w04-s08] executed A→B→A and two genuine self-payments; W04/W05 S11 exposes normal-library construction. Adopt existing writer exclusion and exact FENCE; S09 connects genuine recovered custody to the same holder/destination protocol and normal host; its focused report owns actual execution evidence. |
+| S10 Create/Restore/Add; S11 network routing | [AccountBinding/AccountContext and AllocatedAccount](../../crates/cec-wallet/src/wallet_accounts.rs), [accounts](ACCOUNTS.md), [NativeWallet opening](../../crates/cec-wallet/src/native_session_open.rs) | S10 delivers stable setup progress and postponed portable-copy verification at its Linux/password scope. W06–W10 S11 delivers local visible switching among independently configured network DATA while retained operations keep their original routes; imported account routes and public-network qualification remain unestablished. |
+| S12 development contract; conditional S13–S14 enrollment/launch; final S15 handoff | [Pre-genesis draft and gates](PREGENESIS-RECEIVING.md), [DevV1 derivation](DERIVATION.md), [P8 trust](../dpos-s07-p8-client-trust.md), [P9 continuity](../dpos-s07-p9-client-continuity.md), [normal-library example](../../crates/cec-wallet/examples/native_backend_handoff.rs) | S12 adds only a bounded static development description and consistency validator; control/enrollment/launch/readiness remain unestablished. S13–S14 need the draft’s explicit G1–G7 prerequisites, including real destination control, independent trust and delivery/recovery composition. S15 maps the delivered foundation and its local host composition. S13/S14 remain DEFERRED / CONDITIONAL_NOT_READY / NOT_STARTED; constructing service-backed example flows is not executing them. |
+
+## Original decision coverage
+
+These are the original 30 IDs and choice labels, including literal `null` where
+no letter was recorded. Product confirmation is intent, not an implementation or
+test result. `REUSED_RECORDED_SCOPE` refers to the immutable support cut linked
+below; `CONSTRUCTION_ONLY` means an ordinary callable example, not fresh service
+execution. `IMPLEMENTATION_GAP`, `OWNER_DEFERRED`, `REMOVED_BY_OWNER`,
+`CONDITIONAL_NOT_READY` and `NOT_SELECTED` retain their distinct meanings. Fresh
+S15 execution is `FRESH_EXECUTED` only for the local composed path and exact
+selectors in [its report][s15]; no table row inherits a broader PASS.
+
+| ID | Choice | Approved intent | Actual native path | Evidence kind / reference | Precise remaining gap; owner and reentry trigger |
+| --- | --- | --- | --- | --- | --- |
+| W06.01 | A | Device-loss recovery with tested service redundancy and explicit surviving opening material/data | `RestoreOpening` → `StagedRestore` → Catalog recovery → recovered owner; S09 receiver adjunct | REUSED_RECORDED_SCOPE: [S05B][s05b], [S09-R2][s09r2] | Complete-set, all-factor/platform and external/signing-history recovery absent; wallet recovery implementer/reviewer **unassigned**, reopen only for separately selected recovery scope and surviving dependencies. |
+| W06.02 | A | Include financial material and ordinary personal records by default | FullWallet v3 capture; `open_personal_records`; inactive v3 staging | REUSED_RECORDED_SCOPE: [S02][s02], [S05A][s05a], [S08][s08] | FullWallet does not contain separately required PNDRW09EV1/CECRXE01, S11 local records, external history or validator signing history; recovery-format implementer **unassigned**, trigger an approved complete-set contract. |
+| W06.03 | A | Portable encrypted files at user-selected locations; no initial online-backup manager | `prepare/resume/export_composed_recovery`, `register_copy_location` | REUSED_RECORDED_SCOPE: [S03][s03] | Each location needs its own read/open; independent physical survival not established. Host integration owner **unassigned**, trigger selected destination/platform qualification; online management NOT_SELECTED. |
+| W06.04 | A | Verify actual saved bytes and recovery conditions; rehearsal optional | `verify_saved_copy[_with]`, owning saved validator and copy observations | REUSED_RECORDED_SCOPE: [S03][s03], [S04][s04] | Saved/opened is not financially restored or rehearsed; recovery qualification owner **unassigned**, trigger a separately selected rehearsal with complete dependencies. |
+| W06.05 | A | Automatic revisions only within approved scope/destination/protection | `preview/enroll_backup_policy`, explicit `backup_host_turn[_with]`, exact reconciliation | REUSED_RECORDED_SCOPE: [S04][s04] | One directory/password relation, wallet-wide notes and bounded captures only; no own-original financial factors, retention engine or unattended unlock. Backup implementer **unassigned**, trigger explicit expanded policy/retention design; capacity is deferred, never pruned. |
+| W06.06 | `null` | Actionable summary and full coverage/copy/method/dependency/verification detail in Simple mode | `observe/refresh_recovery`, pure `recovery_inventory`, copy/policy owning observations | REUSED_RECORDED_SCOPE: [S01][s01], [S03][s03], [S04][s04] | Inventory does not prove every financial reservation or unseen copy; host owner **unassigned**, trigger selected renderer integration with CURRENT/publication/lifecycle sampling. |
+| W07.01 | A | Goal-based recognition/validation; distinguish Restore, Add, account import and evidence | `SetupIntent::{restore,add}`, `RestoreOpening`, purpose-specific imports | REUSED_RECORDED_SCOPE: [S05A][s05a], [S10][s10] | No generic format guessing or all-format GUI; host/format owner **unassigned**, trigger explicitly selected additional purpose/format and its genuine validator. |
+| W07.02 | A | Independent accounts usable only after own checks; unfinished siblings remain guarded | staged per-account progress, `recovery_readiness`, separate Start | REUSED_RECORDED_SCOPE: [S05B][s05b] | Covered Derived A only; B's missing factors and common dependencies persist. Recovery owner **unassigned**, trigger separately selected imported/additional-account recovery with actual material/current authority. |
+| W07.03 | A | Preserve exposure assessment separately from restored access and scoped response | `StagedRestore::declare_possible_exposure`, recovery inventory, existing replacement owner | REUSED_RECORDED_SCOPE: [S01][s01], [S05A][s05a], [S05B][s05b]; IMPLEMENTATION_GAP / NOT_SELECTED for complete replacement join | Automatic exposure detection and restored-to-replacement composition unqualified; recovery/replacement owner **unassigned**, trigger selected scoped response. Recovery cannot revoke copied keys or clear exposure. |
+| W07.04 | A | Bounded retries/approved fallback preserve verified progress | `recheck_saved`, `resume_saved`, exact Catalog/restore reconciliation and pause | REUSED_RECORDED_SCOPE: [S05A][s05a], [S05B][s05b]; IMPLEMENTATION_GAP for automatic fallback | Local bounded recheck and owning exact retry exist; no general automatic retry/fallback host policy. Restore host owner **unassigned**, trigger selected retry classifier/budget and already-approved-source integration; no new authority/cost. |
+| W07.05 | A | Reconcile old/pending work; explicit review before eligible financial continuation | recovered observation Start, `review_original_contact_payment`, review/grant and exact continuation/query | REUSED_RECORDED_SCOPE: [S06-R5][s06r5]; CONSTRUCTION_ONLY: S15 example | Contact path only; staking/swaps/request-linked work remains guarded. Owning financial implementer **unassigned**, trigger selected family-specific continuation with preserved originals/UNKNOWN; no automatic dispatch. |
+| W07.06 | `null` | Defer emergency/inheritance planning | Ordinary recovery/sharing only; no dedicated API | OWNER_DEFERRED | Todd owns selection; reopen only on explicit dedicated inheritance authorization. No beneficiary directory, death detection or social/threshold transfer. |
+| W08.01 | `null` | Automatic coordination of authorized devices without active-device switch | `SharedWriterCoordinator`, recovered endpoint/holder, existing FENCE and sole actor | REUSED_RECORDED_SCOPE: [S09-R2][s09r2]; CONSTRUCTION_ONLY: ordinary example | Selected Linux/password C2→B3→C4 only; remote/all-factor/general imported recovery unqualified. Writer owner **unassigned**, trigger separately selected supported-route qualification; file locks cannot replace fencing. |
+| W08.02 | `null` | Nearby guided pairing; protected import alternative; remote live pairing deferred | intended-peer `PairingRequest` / native exchange, `NativeSetup::add_*`, protected inactive import | REUSED_RECORDED_SCOPE: [S07][s07], [S07-R1][s07r1], [S10][s10] | Native file/QR-message evidence is not camera/platform qualification. Host/platform owner **unassigned**, trigger selected physical transport; remote enrollment NOT_SELECTED. |
+| W08.03 | `null` | Fixed viewer/spender/FullWallet roles; account sharing excludes parent root | purpose-specific SelectedViewing/SelectedSpending/FullWallet export/import and exact role checks | REUSED_RECORDED_SCOPE: [S07][s07], [S07-R1][s07r1] | Imports inactive; viewing cannot spend, FullWallet root capability is broader than included coverage. Writer activation needs its own selected owner path; writer owner **unassigned**. |
+| W08.04 | `null` | Remove device retirement and renamed equivalents | No Known Access retirement/removal/revocation action; internal Lock/FENCE retained | REMOVED_BY_OWNER | No implementation follow-up. Todd would need to explicitly revise the product decision; list deletion cannot revoke copied authority. |
+| W08.05 | `null` | Same-wallet private labels/contacts/annotations/notes/categories/templates; shared-account wallets stay private | `PersonalSync` over authenticated same-original custody; six-family manual encrypted files | REUSED_RECORDED_SCOPE: [S08][s08] | Catalog account labels are not synced; Preferences/security/roles/approvals stay excluded. Metadata owner **unassigned**, trigger selected account-label join or transport design; no automatic service/delivery or writer transfer. |
+| W08.06 | `null` | Read-only Known Access for recorded pairing/sharing | `acquire_known_access`, publication authorization, pure overview/detail | REUSED_RECORDED_SCOPE: [S07][s07], [S07-R1][s07r1] | Incomplete local exchange knowledge; source delivery unknown, receiver acceptance inactive. Host owner **unassigned**, trigger selected host integration; no liveness, monitoring, exhaustive copies or revocation claim. |
+| W09.01 | `null` | Create, Restore, Add entry points | `SetupIntent::{create,restore,add}`, `NativeSetup`, `SetupRestore` | REUSED_RECORDED_SCOPE: [S10][s10] | Linux/password selected; broader host/platform flows unqualified. Host owner **unassigned**, trigger selected renderer/platform integration while retaining interrupted original. |
+| W09.02 | A | Guided protection/identity/receiving with retained progress | `create_root`, `allocate_initial`, `advance_create`, `protect/save_recovery/receiving` | REUSED_RECORDED_SCOPE: [S10][s10]; FRESH_EXECUTED: [S15][s15], local composition only | After root/allocation, actual stage is `Custody` with `context_pending=true`; `ContextPending` precedes creation. Neither is receiving-ready. Host owner **unassigned**, trigger service-backed host composition only with actual final tuple/kit/PNDR gates; S15 runs no services. |
+| W09.03 | C | Explicit Postponed portable verification permits ordinary receive/spend with reminders/safeguards | `postpone_copy_verification`, `NativeSetup::postpone/refresh_copies`; receive owner independent | REUSED_RECORDED_SCOPE: [S03][s03], [S10][s10]; FRESH_EXECUTED: [S15][s15], local Postponed persistence only | Postponed is not Verified; reminders need host presentation. Host owner **unassigned**, trigger selected UI; mandatory original kit/card, PNDR and writer protection remain required. |
+| W09.04 | `null` | Defaults with optional private names; labels independent of identity | `resupply_creation_label`, personal WalletLabel and Catalog metadata owner | REUSED_RECORDED_SCOPE: [S02][s02], [S08][s08], [S10][s10] | Catalog account labels remain outside S08 transport. Metadata/host owner **unassigned**, trigger selected account-label sync/host presentation, without identity recreation. |
+| W09.05 | A_WITH_OWNER_ADDITION | Home with optional action, including qualified native-asset atomic swaps | `NativeSetup::progress` currently suggests `PrepareReceiving` / `ReviewInactiveDependencies`; existing swap owner is separate | REUSED_RECORDED_SCOPE: [S10][s10] for advice; NOT_SELECTED for live acquisition | Optional swap suggestion interface is missing, and public network/pair/runtime availability is unqualified; setup/swaps/release owner **unassigned**, trigger selected capability-advice interface plus separate qualification and explicit action consent. No automatic trade/tutorial/payment. |
+| W09.06 | A | Resume safe authorized setup after access checks, preserving pauses/identity | `NativeSetup::open/acquire_custody/advance_create`, exact retained candidates | REUSED_RECORDED_SCOPE: [S10][s10]; FRESH_EXECUTED: [S15][s15], local restart only | Host scheduling/other factors unqualified; host owner **unassigned**, trigger selected integration with fresh authentication and actual owner lifetimes. No financial Resume or replayed sensitive grant. |
+| W10.01 | `null` | Mainnet production default; testnet opt-in; qualified testnet release default | `NetworkConfiguration`, `ReleaseDefault`, `enable_testnet/select` | REUSED_RECORDED_SCOPE: [S11][s11], configured DATA only | No public mainnet/testnet qualification; release owner **unassigned**, trigger separately qualified installed release descriptors. Host-supplied qualification DATA is not launch trust. |
+| W10.02 | `null` | Immediate visible switch preserving network drafts/approvals/original operations | `NativeNetwork` selection/generation, `AccountRoute`, immutable `OriginalCommandRoute` | REUSED_RECORDED_SCOPE: [S11][s11], NOT_DISPATCHED originals/query-only authority; FRESH_EXECUTED: [S15][s15], local draft/selection/Lock/reopen only | Imported/other account routes guarded; no new financial multi-network acceptance. Network/financial owner **unassigned**, trigger selected adapter with genuine owning context; switching never retargets an original. |
+| W10.03 | A | Reject wrong network; explicit supported route; reject whole mixed batch | `inspect_inputs/prepare_batch/approve_batch`, signed-input owning validators | REUSED_RECORDED_SCOPE: [S11][s11], local preparation only | Bare keys/unsupported outer encodings and rotated bundles without retained history refuse. Input/host owner **unassigned**, trigger selected encoding/history adapter and genuine validation; no silent switch/conversion/split. |
+| W10.04 | A | Versioned pre-genesis receiving package plus authenticated launch, stable identity | `pregenesis_development::DevelopmentDescription` is non-enrollable DATA only | REUSED_RECORDED_SCOPE: [S12][s12] DATA; CONDITIONAL_NOT_READY: S13/S14 | Operational behavior unmet. Existing [G1–G5 owners/triggers](PREGENESIS-RECEIVING.md#prerequisite-and-decision-register) govern permanent derivation/control/trust/delivery; S13/S14 DEFERRED / NOT_STARTED. |
+| W10.05 | OWNER_REVISED_CONFIRMED | Brief authorization then direct stable destination enrollment and narrow private participation association | No enrollment request/receipt path; S12 description only | IMPLEMENTATION_GAP / CONDITIONAL_NOT_READY: [S12][s12] | Operational behavior unmet; [G1–G3/G5–G7 register](PREGENESIS-RECEIVING.md#prerequisite-and-decision-register) owns policy, implementer assignment and genuine acceptance. S13 DEFERRED / NOT_STARTED; no eligibility/amount/Sybil rule inferred. |
+| W10.06 | A | Authenticate intended launch and discover allocation during authorized operation | No launch observer/allocation/private-delivery composition | IMPLEMENTATION_GAP / CONDITIONAL_NOT_READY: [S12][s12] | Operational behavior unmet; [G4/G5/G7 register](PREGENESIS-RECEIVING.md#prerequisite-and-decision-register) owns authenticated association/current allocation/no-claim-fee recovery and activation. S14 DEFERRED / NOT_STARTED; no switch/spend or not-found=zero. |
+
+## S15 next-plan boundary
+
+The existing [PREGENESIS G1–G7 register](PREGENESIS-RECEIVING.md#prerequisite-and-decision-register)
+is the sole maintained pre-genesis policy/closure register. Its open owners and
+intentionally undecided policy remain unchanged. The decision table identifies
+other missing interfaces/evidence and explicitly unassigned implementation roles;
+none is a new assignment or authorization. Todd must separately select a reentry
+scope before work on those gaps. No future slice, GUI/interview, campaign, review
+appointment, reward/eligibility rule or public activation is scheduled by S15.
+
+Reused cross-branch DPoS and swaps reports below are **inherited last-known
+evidence**, not fresh current closure checks. The two S10 failed outers, S07/R1
+failed cold cuts, S09 failed outers, S06-R5 selected PASS/outer FAIL, historical
+w6s3/w6s5 reservations and later contact/control UNKNOWNs retain their original
+meaning. A fresh local custody child cannot resolve them. Whole-wallet recovery
+stays PARTIAL. Preserve original bytes, locks, signing history and closed allowances.
+
+Current source-checked operational capacities are finite, without tuning or pruning:
+
+- S03 copy records: four captures, 32 locations, 256 operations, 8 MiB per
+  expectation bundle and 64 MiB aggregate plaintext. S04: one exact private
+  directory/password relation, four originals, 16 policy revisions, 64 operations,
+  128 KiB terms, 1 MiB frozen association and 16 MiB aggregate plaintext; bounded
+  calls retain the 120-second deadline. One empty-store base leaves at most three
+  new captures, often fewer. Completion/disable tails are reserved. Exhaustion is
+  `CapacityDeferred`; no automatic retention deletion or unattended unlock exists.
+- S07 Known Access: 512 census entries, 32 rows, 256 MiB cumulative original reads,
+  64 account summaries per row. Bounded summaries expose omitted coverage; scan/read
+  failures preserve the last cut/gap and grant no repair or exhaustive-copy claim.
+- S08: 128 record IDs, 512 events, 4096 text bytes, 16 KiB per value, 1 MiB snapshot,
+  128 combined bundle facts and a 1,052,672-byte carrier. Manual encrypted files only;
+  exhaustion/missing ancestry refuses without evicting branches, facts or tombstones.
+- S10: 16 KiB local references and 64 retained revisions. S11: eight contexts,
+  16 drafts, seven rows per draft, 64 KiB encoded draft fields, 768 KiB raw body,
+  1 MiB encoded aggregate and 256 local mutations. Exhaustion refuses without
+  truncation/reset; S11 selection/drafts/routes are local-only, outside FullWallet
+  and S08. Missing initialized/corrupt state refuses. Cold reopening restores DATA,
+  never a grant, readiness or authenticated network.
+
+Simplification: keep one caller contract, this one decision map and one S15 report;
+reuse the owning stores, validators and predecessor evidence. No parallel facade,
+financial engine, persistence format, fallback/migration or evidence catalogue is
+needed. PNDRW09EV1/CECRXE01 remains a separately required receiver adjunct rather
+than an implicit FullWallet v3 field. No all-wallet, all-factor/platform,
+external-chain, validator-signing-history, testnet-ready or mainnet-ready claim follows.
 
 ## Identity and validation boundaries
 
@@ -180,11 +278,11 @@ to contact absence. Exact retained VerifyContact originals and uncertainty remai
 separate from payment consent. The appended support report
 `reports/CEC-W06-W10/S09/FOLLOWUP-01.md` owns fresh execution results; the original
 summary and failed attempts remain historical evidence.
-The cold process cannot authenticate its current endpoint without the source
-kit/provider configurations required by the retained transport, protection and
-archive-worker graph. Those dependencies were kept outside the namespace; no
-guard was bypassed and no worker was repinned. Receiver-owned authority evidence
-and compatible worker support are a later design/qualification dependency.
+At the S09-R1 cut, the cold process could not authenticate its endpoint without
+source kit/provider configurations; those dependencies were kept outside the
+namespace. The original failure remains unchanged. The later
+[S09-R2 receiver-owned route](#s09-r2-receiver-owned-static-endpoint-authority)
+closes that selected dependency with its own evidence; no R1 failure becomes PASS.
 
 ## Dependencies, inherited limits and next boundary
 
@@ -221,10 +319,13 @@ and compatible worker support are a later design/qualification dependency.
   owner-deferred. Preserve S09 R1/R2, S08 R5 and enrollment uncertainty.
 - **Conditional work stays conditional.** W07.06 inheritance is deferred;
   W08.04 retirement is removed; W09.03 permits postponed portable-copy
-  verification. Permanent S12–S14 namespace/version, unfunded destination control,
+  verification. Permanent namespace/version, unfunded destination control,
   launch trust and allocation/delivery/recovery require reviewed contracts;
   Todd retains later eligibility/metrics/amount decisions. Public enrollment is
-  disabled. W11+ balance/fiat/formatting/transaction UX is outside this plan.
+  disabled. S13/S14 remain DEFERRED / CONDITIONAL_NOT_READY / NOT_STARTED;
+  [G1–G7](PREGENESIS-RECEIVING.md#prerequisite-and-decision-register) retain their
+  existing owners and closure evidence. W11+ balance/fiat/formatting/transaction UX
+  is outside this plan.
 
 ## S01 recovery inventory
 
@@ -456,13 +557,17 @@ native. Revocation denies late publication and leaves durable originals intact.
 `postpone_copy_verification` persists explicit advisory postponement. It creates
 no Verified record and is not consulted by receiving, quote, send, owner start or
 setup admission. Current financial-factor/history/custody checks still govern.
-Current v3 financial adoption and complete-set/master composition remain
-Unsupported, services Unknown, restoration and rehearsal unestablished.
+The current copy view still reports `financial_adoption` and `complete_set` as
+`Unsupported`, service availability `Unknown`, and restored false: verification
+receipts do not establish financial recovery or rehearsal. The separate
+[S05B supported-account path](#s05b-staged-v3-supported-account-recovery) has
+bounded covered-Derived Linux/password recovery evidence; it does not upgrade
+a copy receipt or establish complete-set recovery. Whole-wallet remains PARTIAL.
 Required trust/opening material, continuity-companion/protected-opener joins and
 provider/history dependencies retain their existing owning contracts; a metadata
 opening cannot replace them. Full local custody/history rollback has no external
 anchor. S04 policy was outside S03 and is described below; S05 financial
-orchestration remains later work.
+orchestration is recorded separately in S05A/S05B below.
 
 ## S04 authorized automatic revisions
 
@@ -471,7 +576,7 @@ joins a protected standing policy to the existing FullWallet capture, immutable
 publication and S03 saved-only validator. Its explicit `backup_host_turn` and
 `backup_host_turn_with` are normal-library calls scheduled by the trusted host;
 there is no background loop, autonomous prompt, provider refresh or backup service.
-The [caller sequence](GUI-HANDOFF.md#s04-bounded-backup-policy-caller) preserves
+The [caller sequence](GUI-HANDOFF.md#w06w10-s04-bounded-backup-policy-caller) preserves
 manual export's separate one-use CURRENT authorization.
 
 Enrollment starts from an actual verified S03 base at the exact current Catalog
@@ -548,10 +653,12 @@ attempt, verified predecessor and essential gaps in Simple mode.
 distinguish a known later change from an unavailable/unknown source observation;
 unknown never becomes an empty or current source fact. Paths, context
 fingerprints, factors and private records stay native. FullWallet v3, schema-3
-expectations, `CECW07F2`, outer protection and copy-v1 AAD remain unchanged. Current
-financial adoption/complete-set support remains Unsupported, services Unknown,
-and restoration/rehearsal unestablished. Operational policy is local DATA and is
-never auto-enabled by package import; copied-history rollback has no independent
+expectations, `CECW07F2`, outer protection and copy-v1 AAD remain unchanged. The
+current policy view still reports `financial_adoption` and `complete_set` as
+`Unsupported`; service availability, restoration and rehearsal are not established
+by a revision/policy receipt. Separate S05B/S09-R2 recovery evidence below does
+not promote these copy/policy facts into financial acceptance. Operational policy
+is local DATA and is never auto-enabled by package import; copied-history rollback has no independent
 anchor. There is no pruning or retention scheduler. Follow-up intent remains
 latest three verified revisions, daily points for 30 days and monthly points for
 12 months, preserving pinned and only-required copies; current finite storage
@@ -913,9 +1020,9 @@ an attempt before invoking ProtectedSetup once and authenticates that original
 on retry. `allocate_initial` returns the owning original receipt;
 `advance_create` performs at most one already-selected initialization/enrollment
 turn, respecting durable pause. `initialize/enroll/protect/save_recovery/receiving`
-retain the original allocation, full context and mandatory protection/kit checks. Root-only local
-bootstrap may be ContextPending; network initialization requires the actual
-final authenticated tuple.
+retain the original allocation, full context and mandatory protection/kit checks. Before root creation the stage is `ContextPending`; after local root/allocation
+it is `Custody` with `context_pending=true`. Neither is receiving-ready; network
+initialization requires the actual final authenticated tuple.
 
 `restore_saved/resume_saved/open_restore` use actual saved current FullWallet
 validation and S05A destination staging. The returned `SetupRestore` retains
@@ -1038,3 +1145,19 @@ Simplification: one immutable description supplies the development contract
 without speculative enrollment stores, negotiation or caller-set verifier flags.
 The support `reports/CEC-W06-W10/S12/SUMMARY.md` records actual checks and result;
 its development result does not revise historical failures or UNKNOWNs.
+
+[s01]: https://github.com/echo28303/cec-support/blob/c496990e41cdfb288169548a0d7d3a822001f5ad/reports/CEC-W06-W10/S01/SUMMARY.md
+[s02]: https://github.com/echo28303/cec-support/blob/c496990e41cdfb288169548a0d7d3a822001f5ad/reports/CEC-W06-W10/S02/SUMMARY.md
+[s03]: https://github.com/echo28303/cec-support/blob/c496990e41cdfb288169548a0d7d3a822001f5ad/reports/CEC-W06-W10/S03/SUMMARY.md
+[s04]: https://github.com/echo28303/cec-support/blob/c496990e41cdfb288169548a0d7d3a822001f5ad/reports/CEC-W06-W10/S04/SUMMARY.md
+[s05a]: https://github.com/echo28303/cec-support/blob/c496990e41cdfb288169548a0d7d3a822001f5ad/reports/CEC-W06-W10/S05A/SUMMARY.md
+[s05b]: https://github.com/echo28303/cec-support/blob/c496990e41cdfb288169548a0d7d3a822001f5ad/reports/CEC-W06-W10/S05B/SUMMARY.md
+[s06r5]: https://github.com/echo28303/cec-support/blob/c496990e41cdfb288169548a0d7d3a822001f5ad/reports/CEC-W06-W10/S06/FOLLOWUP-04.md
+[s07]: https://github.com/echo28303/cec-support/blob/c496990e41cdfb288169548a0d7d3a822001f5ad/reports/CEC-W06-W10/S07/SUMMARY.md
+[s07r1]: https://github.com/echo28303/cec-support/blob/c496990e41cdfb288169548a0d7d3a822001f5ad/reports/CEC-W06-W10/S07/FOLLOWUP-01.md
+[s08]: https://github.com/echo28303/cec-support/blob/c496990e41cdfb288169548a0d7d3a822001f5ad/reports/CEC-W06-W10/S08/SUMMARY.md
+[s09r2]: https://github.com/echo28303/cec-support/blob/c496990e41cdfb288169548a0d7d3a822001f5ad/reports/CEC-W06-W10/S09/FOLLOWUP-02.md
+[s10]: https://github.com/echo28303/cec-support/blob/c496990e41cdfb288169548a0d7d3a822001f5ad/reports/CEC-W06-W10/S10/SUMMARY.md
+[s11]: https://github.com/echo28303/cec-support/blob/c496990e41cdfb288169548a0d7d3a822001f5ad/reports/CEC-W06-W10/S11/SUMMARY.md
+[s12]: https://github.com/echo28303/cec-support/blob/c496990e41cdfb288169548a0d7d3a822001f5ad/reports/CEC-W06-W10/S12/SUMMARY.md
+[s15]: https://github.com/echo28303/cec-support/blob/codex/w06-w10/reports/CEC-W06-W10/S15/SUMMARY.md
