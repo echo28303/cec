@@ -2169,3 +2169,16 @@ Stop and old failed parent remain separate from the new Core-only parent; the ne
 grant does not renew old freshness or authorize native restart, Abort, target,
 refresh, receiving, replay, proof or payment. Only an actually successful accountant,
 final joins, terminals and cleanup may publish the final accounting selection.
+
+Slot25 completed on2026-11-14 at14:33:38 UTC with
+`LOCAL_SWAP_MONITOR_AND_RECOVERY_PASS`. The original accountant made16 live RPCs
+in0.019446s (0.019631s checked accounting;0.020351s enclosing stage): Fund and Claim
+each retained1000000sat principal and1000sat fee, with9000/99000sat change;
+the100000sat refund reserve remained unspent. Setup fees were a separate846sat.
+The canonical source tip stayed H505; no new refresh or observation occurred.
+Core startup/validation took0.488796s, authenticated normal shutdown0.072043s,
+and clock through final closed result0.612970s, with no cleanup overrun. The
+maintained NS7/native/NS4 final joins passed after Core stopped. Original24 remains
+failed/closed, installed native remains24/H6008, and26 is unused. Private results
+are in `r2/accounting-continuations/slot-25`, with process/lifecycle receipts in
+`.local/CEC-SWAPS/S08/obs6-continuation/slot-25`; no private evidence is committed.
