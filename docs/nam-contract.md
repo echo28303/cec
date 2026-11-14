@@ -696,3 +696,21 @@ retained conflict authority and separate CEC fees are defined in the maintained
 [swap contract](swaps/nam-swap-contract.md). This is local native settlement;
 public admission, user-facing crosschain execution and wallet recovery remain
 disabled. Displaced standalone escrow statements/proof envelopes refuse.
+
+## Isolated B10-P1 admission grammar
+
+The [B10-P1 contract](dpos-b10-admission-deadline.md) adds profile-selected NAM3:
+explicit `NoExpiration` or inclusive native `ThroughHeight(D)` is part of the
+canonical body intent before proving or administrator authorization. Old supported
+profiles retain NAM2; absence is never converted to NAM3 NoExpiration. The fresh
+P1 capability admits ordinary Transfer and DPoS administration only.
+
+A finite original needs successful native commitment of its exact admission
+permission at H <= D before any private Reserve intent. Queueing, proposal and
+Stage confer no permission. The normal collector submits this entry and returns
+NotReady until exact-original reconciliation observes commitment. Existing signed
+partial duties and late certificates keep their original permission, locks and
+fees after D. Height is a chain coordinate; chain halt stalls the cutoff and
+expiration never authorizes cancellation or input reuse. Local quote/delivery
+clocks remain independent. The public quote's explicit policy is retained through
+Confirm, encrypted request/intent, proof and dispatch; GUI defaults remain X01.

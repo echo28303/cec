@@ -130,6 +130,7 @@ fn retained_reserve_reuse_validates_original_bytes_without_recollection() {
 
 fn quote(fee: u64) -> crate::pndr_api::Quote {
     crate::pndr_api::Quote {
+        admission: None,
         quote_id: "11".repeat(32),
         legs: vec![],
         sender_bundle_id_hex: "22".repeat(32),
@@ -276,6 +277,7 @@ fn dispatch(
         context,
         artifacts,
         fee,
+        admission: None,
         genesis: [2; 32],
         signing_deadline: Some(std::time::Instant::now() + Duration::from_secs(600)),
         supply: Some(approval),
@@ -484,6 +486,7 @@ fn contribution_approval_retains_public_target_own_funding_and_exact_slot() {
             nullifiers: vec![field(2)],
             outputs: vec![field(3)],
             fee: 1,
+            admission: cec_nam::operation::AdmissionPolicy::HistoricalNam2,
             kind: cec_nam::operation::Kind::Transfer,
         },
         proof: vec![1],
@@ -642,6 +645,7 @@ fn contact_result_fixture() -> (ContactProofResultTicket, PndrProofResult) {
             nullifiers: vec![FieldBytes::new(input).unwrap()],
             outputs: vec![output.commitment().unwrap()],
             fee: 1,
+            admission: cec_nam::operation::AdmissionPolicy::HistoricalNam2,
             kind: cec_nam::operation::Kind::Transfer,
         },
         proof: vec![7; cec_nam::operation::MAX_PROOF],

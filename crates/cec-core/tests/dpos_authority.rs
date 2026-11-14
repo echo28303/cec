@@ -179,6 +179,7 @@ fn receipt_resolves_both_original_snapshots_and_ordinary_bytes_remain_untagged()
     };
     let candidate = cec_nam::operation::Candidate {
         body: cec_nam::operation::Body {
+            admission: cec_nam::operation::AdmissionPolicy::HistoricalNam2,
             context: cec_nam::operation::Context {
                 bootstrap: [11; 32],
                 genesis: [12; 32],

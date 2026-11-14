@@ -628,6 +628,7 @@ mod selected_policy_tests {
         };
         let mut c = Candidate {
             body: Body {
+                admission: crate::operation::AdmissionPolicy::HistoricalNam2,
                 context: context.clone(),
                 root: crate::note::FieldBytes::from_field(pasta_curves::Fp::from(0)),
                 nullifiers: vec![],

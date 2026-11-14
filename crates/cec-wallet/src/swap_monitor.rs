@@ -900,6 +900,7 @@ mod tests {
         let row = MonitorData::new(policy(), [19; 32]).unwrap();
         let root = [21; 32];
         let quote = Quote {
+            admission: None,
             quote_id: String::new(),
             legs: vec![QuoteLeg {
                 payment: PaymentLeg {

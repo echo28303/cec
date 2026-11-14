@@ -89,6 +89,7 @@ fn confirmation() -> TypedRuntimeCommand {
     // Offline quote DATA using the maintained Quote and RuntimeRequest validators.
     // These fields claim neither a backend quote response nor settlement.
     let quote = Quote {
+        admission: None,
         quote_id: "22".repeat(32),
         legs: vec![QuoteLeg {
             payment: PaymentLeg {

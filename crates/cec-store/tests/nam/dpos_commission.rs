@@ -45,6 +45,7 @@ fn native(ledger: &Ledger, height: u64) -> NativeBlockInput {
 fn claim_entry(ledger: &Ledger, evidence: &dpos::Evidence, key: &SigningKey) -> Vec<u8> {
     let candidate = Candidate {
         body: cec_nam::operation::Body {
+            admission: cec_nam::operation::AdmissionPolicy::HistoricalNam2,
             context: ledger.descriptor().nam_context().clone(),
             root: FieldBytes::new(ledger.root()).unwrap(),
             nullifiers: evidence.statement.nullifiers.clone(),

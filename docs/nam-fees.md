@@ -30,8 +30,13 @@ inputs[a] + authorized_mint[a]
   = outputs[a] + authorized_burn[a] + (fee if a == CEC else 0)
 ```
 
-The current body grammar is NAM2, with at most three real inputs and seven real
-outputs INCLUDING CEC funding/change. Proof bytes are bounded at65,536 and must
+Supported existing profiles retain NAM2. The isolated
+[B10-P1 capability](dpos-b10-admission-deadline.md) selects NAM3 with an explicit
+proof/authorization-bound first-admission policy; neither grammar is a fallback
+for the other profile. Both have at most three real inputs and seven real
+outputs INCLUDING CEC funding/change. A finite candidate first commits its exact
+admission permission without collecting its fee; only actual monetary settlement
+collects the approved fee once. Proof bytes are bounded at65,536 and must
 be consumed completely by the current verifier. Unsupported old bodies/proofs
 refuse without conversion, reset, a second reader or a legacy profile.
 

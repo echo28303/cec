@@ -1,6 +1,7 @@
 //! Bounded, authenticated multi-pool staking for the separately authorized local profile.
 //! The common ledger owns activation, issuance, fee debit and native note append.
 mod accountant;
+mod admission;
 mod codec;
 mod emergency_removal;
 mod entry;
@@ -97,9 +98,13 @@ impl Config {
     pub fn live_registry(self) -> bool {
         self.local_profile == live_registry_profile() || self.authority_continuity()
     }
+    pub fn admission_deadlines(self) -> bool {
+        self.local_profile == cec_core::pndr_dpos_b10_binding::profile()
+    }
     pub fn authority_continuity(self) -> bool {
         self.local_profile == authority_continuity_profile()
             || self.local_profile == cec_core::pndr_dpos_b08_binding::profile()
+            || self.local_profile == cec_core::pndr_dpos_b10_binding::profile()
     }
     pub fn pr01_h(self) -> bool {
         self.live_registry() || pr01_h_profile(self.local_profile)
@@ -219,6 +224,8 @@ impl Config {
                 .checked_add(MAX_BLOCKS as u64 + 2)
                 .is_none()
             || self.protocol_minimum == 0
+            || (self.admission_deadlines()
+                && self.initial_height != cec_core::pndr_dpos_b10_binding::INITIAL_HEIGHT)
             || (self.local_profile != cec_core::pndr_s28_capacity::DposI5Local::identity()
                 && self.local_profile != commission_core_profile()
                 && !self.pr01_h()
@@ -256,6 +263,9 @@ pub struct State {
     pools: BTreeMap<Id, PoolAccount>,
     live: BTreeMap<Id, LiveCandidate>,
     controls: BTreeMap<Id, ControlReceipt>,
+    // B10 consensus permission rows are part of this canonical state. They are
+    // neither payment applications nor private-writer reservation records.
+    admission_permissions: BTreeMap<Id, u64>,
     commitments: Vec<FieldBytes>,
     spent: BTreeSet<Id>,
     consumed: BTreeSet<Id>,
@@ -504,6 +514,7 @@ impl State {
             pools: accounts,
             live,
             controls: BTreeMap::new(),
+            admission_permissions: BTreeMap::new(),
             commitments: vec![],
             spent: BTreeSet::new(),
             consumed: BTreeSet::new(),
@@ -555,6 +566,9 @@ impl State {
         self.operational_extension.as_ref()
     }
     pub fn max_native_height(&self) -> u64 {
+        if self.config.local_profile == cec_core::pndr_dpos_b10_binding::profile() {
+            return cec_core::pndr_dpos_b10_binding::MAX_NATIVE_HEIGHT;
+        }
         if self.config.local_profile == cec_core::pndr_dpos_b08_binding::profile() {
             return cec_core::pndr_dpos_b08_binding::MAX_NATIVE_HEIGHT;
         }
@@ -639,6 +653,7 @@ impl State {
             .and_then(|n| n.checked_add(self.consumed.len()))
             .and_then(|n| n.checked_add(self.blocks.len()))
             .and_then(|n| n.checked_add(self.controls.len()))
+            .and_then(|n| n.checked_add(self.admission_permissions.len()))
             .and_then(|n| n.checked_add(self.schedules.len()))
             .and_then(|n| n.checked_add(self.history.len()))
             .and_then(|n| n.checked_add(self.evidence.len()))
@@ -982,6 +997,7 @@ impl State {
     }
     fn validate(&self) -> Result<()> {
         self.config.validate()?;
+        self.validate_admission_permissions()?;
         self.validate_live_registry()?;
         self.validate_completion_counters()?;
         if self.in_progress.is_none() && !self.halted_no_eligible {

@@ -50,6 +50,8 @@ pub fn ledger(e: cec_ledger::LedgerError) -> Code {
         E::Spent => Code::AlreadyCheckpointed,
         E::Capacity => Code::CapacityExhausted,
         E::ResourceLimit => Code::Busy,
+        E::AdmissionExpired => Code::InvalidAuthorization,
+        E::AdmissionRequired => Code::NotReady,
         _ => Code::Malformed,
     }
 }

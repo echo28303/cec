@@ -186,6 +186,7 @@ pub struct CheckedEntry {
     pub(crate) fee_group: Option<cec_core::conditional::FeeGroup>,
     pub(crate) admin: Option<CheckedAdmin>,
     pub(crate) payments: Vec<VerifiedPayment>,
+    pub(crate) admission: Option<VerifiedPayment>,
 }
 impl CheckedEntry {
     pub fn entry_id(&self) -> Id {
@@ -257,6 +258,22 @@ impl<'a, V: StateView> Evaluator<'a, V> {
         }
         self.continuity_proposal = true;
         let result = self.evaluate(crypto, height, entries).map(|_| ());
+        self.continuity_proposal = false;
+        result
+    }
+    /// The same advisory fold with this snapshot's already checked entries.
+    /// Discard hypothetical effects; no checkpoint or native token escapes.
+    pub(crate) fn validate_checked_continuity_proposal(
+        &mut self,
+        height: u64,
+        entries: &[Vec<u8>],
+        checked: Vec<Result<CheckedEntry>>,
+    ) -> Result<()> {
+        if !self.descriptor.dpos_authority_continuity() || self.native.is_some() {
+            return Err(LedgerError::UnsupportedKind);
+        }
+        self.continuity_proposal = true;
+        let result = self.evaluate_checked(height, entries, checked).map(|_| ());
         self.continuity_proposal = false;
         result
     }
@@ -492,6 +509,48 @@ impl<'a, V: StateView> Evaluator<'a, V> {
         let mut outer = Reader::new(raw, self.descriptor.limits().max_checkpoint_bytes)?;
         let body = outer.bytes(self.descriptor.limits().max_checkpoint_bytes)?;
         outer.finish()?;
+        if crate::admission::is_body(body) {
+            if !self.descriptor.admission_deadlines_enabled() {
+                return Err(LedgerError::UnsupportedKind);
+            }
+            let raw = crate::admission::decode_body(body)?;
+            let candidate = cec_nam::operation::Candidate::decode(raw).map_err(LedgerError::Nam)?;
+            let cec_nam::operation::AdmissionPolicy::ThroughHeight(deadline) =
+                candidate.body.admission
+            else {
+                return Err(LedgerError::UnsupportedKind);
+            };
+            let height = self
+                .view
+                .summary()
+                .height
+                .checked_add(1)
+                .ok_or(LedgerError::Arithmetic)?;
+            // CheckTx can supply the committed head context, while proposal and
+            // Finalize supply the next block. Neither creates permission here.
+            if height > deadline {
+                return Err(LedgerError::AdmissionExpired);
+            }
+            let id = crate::admission::identity(&candidate)?;
+            if self
+                .view
+                .staking()
+                .ok_or(LedgerError::UnsupportedKind)?
+                .admission_permission(&candidate.identity().map_err(LedgerError::Nam)?)
+                .map_err(LedgerError::Staking)?
+                .is_some()
+            {
+                return Err(LedgerError::Spent);
+            }
+            let payment = self.validate_candidate_inner(crypto, raw)?;
+            return Ok(CheckedEntry {
+                id,
+                fee_group: None,
+                admin: None,
+                payments: vec![],
+                admission: Some(payment),
+            });
+        }
         if self.descriptor.dpos_operational_entry()
             && !cec_nam::dpos::admin::Rotate::is_request(body)
         {
@@ -512,6 +571,7 @@ impl<'a, V: StateView> Evaluator<'a, V> {
                 .check_retirement(&request, self.descriptor.retirement_context(&state))
                 .map_err(LedgerError::Staking)?;
             return Ok(CheckedEntry {
+                admission: None,
                 id: request.identity().map_err(LedgerError::Nam)?,
                 fee_group: None,
                 admin: Some(CheckedAdmin::Retire(checked)),
@@ -529,6 +589,7 @@ impl<'a, V: StateView> Evaluator<'a, V> {
                 )
                 .map_err(LedgerError::Staking)?;
             return Ok(CheckedEntry {
+                admission: None,
                 id: request.identity().map_err(LedgerError::Nam)?,
                 fee_group: None,
                 admin: Some(CheckedAdmin::EmergencyRemove(checked)),
@@ -546,6 +607,7 @@ impl<'a, V: StateView> Evaluator<'a, V> {
                 )
                 .map_err(LedgerError::Staking)?;
             return Ok(CheckedEntry {
+                admission: None,
                 id: request.identity().map_err(LedgerError::Nam)?,
                 fee_group: None,
                 admin: Some(CheckedAdmin::RemoveAfterRotation(checked)),
@@ -565,6 +627,7 @@ impl<'a, V: StateView> Evaluator<'a, V> {
                 .check_rotation(&request, self.descriptor.retirement_context(&state), &keys)
                 .map_err(LedgerError::Staking)?;
             return Ok(CheckedEntry {
+                admission: None,
                 id: request.identity().map_err(LedgerError::Nam)?,
                 fee_group: None,
                 admin: Some(CheckedAdmin::Rotate(checked)),
@@ -575,7 +638,13 @@ impl<'a, V: StateView> Evaluator<'a, V> {
             return self.validate_fee_group(crypto, body);
         }
         let p = self.validate_payment(crypto, raw)?;
+        if let Some(candidate) = p.nam_candidate()
+            && !crate::admission::admitted(self.view, self.descriptor, candidate)?
+        {
+            return Err(LedgerError::AdmissionRequired);
+        }
         Ok(CheckedEntry {
+            admission: None,
             id: *p.tx_id(),
             fee_group: None,
             admin: None,
@@ -668,6 +737,10 @@ impl<'a, V: StateView> Evaluator<'a, V> {
     ) -> Result<Evaluation> {
         let base = self.preflight(height, entries)?;
         let mut deferred_commission = Vec::new();
+        let mut admission_count = self
+            .view
+            .staking()
+            .map_or(0, |s| s.admission_permission_count());
         let mut effects = Overlay {
             fees: base.fees,
             fee_digest: base.fee_digest,
@@ -762,6 +835,25 @@ impl<'a, V: StateView> Evaluator<'a, V> {
             input.update((entry.len() as u32).to_le_bytes());
             input.update(entry);
             let checked = check(self, i, entry)?;
+            if let Some(payment) = &checked.admission {
+                admission_count = admission_count
+                    .checked_add(1)
+                    .ok_or(LedgerError::Arithmetic)?;
+                if admission_count > cec_core::pndr_dpos_b10_binding::MAX_ADMISSION_MARKERS {
+                    return Err(LedgerError::Capacity);
+                }
+                // Proposal checking never installs permission. A non-native
+                // PreparedCheckpoint cannot activate a staking ledger. Native
+                // Stage remains a private overlay until the existing Commit.
+                if native_authenticated {
+                    effects
+                        .staking
+                        .as_mut()
+                        .ok_or(LedgerError::UnsupportedKind)?
+                        .record_admission_permission(*payment.tx_id(), height)
+                        .map_err(LedgerError::Staking)?;
+                }
+            }
             if let Some(admin) = &checked.admin {
                 if !native_authenticated {
                     return Err(LedgerError::UnsupportedKind);

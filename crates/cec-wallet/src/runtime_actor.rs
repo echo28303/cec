@@ -2802,6 +2802,7 @@ mod late_read_tests {
         let mut response = RuntimeResponse::new(ResponseStatus::Observed);
         response.contact_payment = Some(Response::Quote {
             quote: Quote {
+                admission: None,
                 quote_id: "55".repeat(32),
                 legs: legs
                     .iter()

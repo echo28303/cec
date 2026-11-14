@@ -6,7 +6,7 @@ use crate::{
     circuit::{self, Note, Payment, Spend},
     digest,
     note::{self, DEPTH, FieldBytes, INPUTS, OUTPUTS, Opening},
-    operation::{Body, Candidate, Context, Kind},
+    operation::{AdmissionPolicy, Body, Candidate, Context, Kind},
 };
 use ff::{Field, PrimeField};
 use halo2_proofs::{
@@ -229,10 +229,38 @@ impl Prover {
         outputs: &[Opening],
         fee: u64,
     ) -> Result<Vec<u8>> {
+        self.build_with_admission(
+            context,
+            kind,
+            inputs,
+            outputs,
+            fee,
+            AdmissionPolicy::HistoricalNam2,
+        )
+    }
+    /// Select the canonical admission policy before creating the ownership proof.
+    /// Mutating this choice on completed bytes invalidates the proof's intent.
+    pub fn build_with_admission(
+        &self,
+        context: &Context,
+        kind: TransferKind,
+        inputs: Vec<SpendWitness>,
+        outputs: &[Opening],
+        fee: u64,
+        admission: AdmissionPolicy,
+    ) -> Result<Vec<u8>> {
         if context.proof != self.artifacts.identity() {
             return Err(Reject::Artifact);
         }
-        let (body, payment) = prepare(context, kind, inputs, outputs, fee)?;
+        let (body, payment) = prepare_monetary_with_admission(
+            context,
+            kind.kind(),
+            inputs,
+            outputs,
+            fee,
+            None,
+            admission,
+        )?;
         self.prove(body, payment)?.encode()
     }
     /// One joined funded operation. Supply authority is deliberately separate:
@@ -245,6 +273,28 @@ impl Prover {
         outputs: &[Opening],
         fee: u64,
         root: FieldBytes,
+    ) -> Result<Candidate> {
+        self.funded_with_admission(
+            context,
+            kind,
+            inputs,
+            outputs,
+            fee,
+            root,
+            AdmissionPolicy::HistoricalNam2,
+        )
+    }
+    /// Bind the selected policy into both monetary proof intent and the final
+    /// control authorization message, including controls without a note proof.
+    pub fn funded_with_admission(
+        &self,
+        context: &Context,
+        kind: Kind,
+        inputs: Vec<SpendWitness>,
+        outputs: &[Opening],
+        fee: u64,
+        root: FieldBytes,
+        admission: AdmissionPolicy,
     ) -> Result<Candidate> {
         if !matches!(
             kind,
@@ -270,6 +320,7 @@ impl Prover {
                 nullifiers: vec![],
                 outputs: vec![],
                 fee,
+                admission,
                 kind,
             };
             if !inputs.is_empty() || !outputs.is_empty() {
@@ -282,7 +333,15 @@ impl Prover {
                 signature: None,
             });
         }
-        let (body, payment) = prepare_monetary(context, kind, inputs, outputs, fee, Some(root))?;
+        let (body, payment) = prepare_monetary_with_admission(
+            context,
+            kind,
+            inputs,
+            outputs,
+            fee,
+            Some(root),
+            admission,
+        )?;
         self.prove(body, payment)
     }
     /// Bind the actual claim effect and independent liquid CEC funding to one
@@ -295,6 +354,28 @@ impl Prover {
         inputs: Vec<SpendWitness>,
         change: &[Opening],
         fee: u64,
+    ) -> Result<Candidate> {
+        self.fund_claim_with_admission(
+            context,
+            claim_artifacts,
+            witness,
+            inputs,
+            change,
+            fee,
+            AdmissionPolicy::HistoricalNam2,
+        )
+    }
+    /// NAM3 claims require the explicit NoExpiration choice; the claim and any
+    /// independent funding proof both bind the completed canonical intent.
+    pub fn fund_claim_with_admission(
+        &self,
+        context: &Context,
+        claim_artifacts: &crate::dpos::Artifacts,
+        witness: &crate::dpos::Witness,
+        inputs: Vec<SpendWitness>,
+        change: &[Opening],
+        fee: u64,
+        admission: AdmissionPolicy,
     ) -> Result<Candidate> {
         let statement = &witness.statement;
         if context.proof != self.artifacts.identity() || statement.nam_context != context.identity()
@@ -324,18 +405,20 @@ impl Prover {
                 nullifiers,
                 outputs: statement.payout_commitment.into_iter().collect(),
                 fee,
+                admission,
                 kind,
             };
             body.validate()?;
             (body, vec![])
         } else {
-            let (body, mut payment) = prepare_monetary(
+            let (body, mut payment) = prepare_monetary_with_admission(
                 context,
                 kind,
                 inputs,
                 change,
                 fee,
                 Some(statement.native_root),
+                admission,
             )?;
             if principal > 0 {
                 payment.stake_blinding = witness.output_claims()[0].rho.field();
@@ -364,7 +447,28 @@ impl Prover {
         nonce: u64,
         outputs: &[Opening],
     ) -> Result<Candidate> {
-        let (body, payment) = prepare_monetary(
+        self.mint_with_admission(
+            context,
+            root,
+            asset,
+            amount,
+            nonce,
+            outputs,
+            AdmissionPolicy::HistoricalNam2,
+        )
+    }
+    /// NAM3 minting selects NoExpiration; finite user deadlines are unsupported.
+    pub fn mint_with_admission(
+        &self,
+        context: &Context,
+        root: FieldBytes,
+        asset: Id,
+        amount: u128,
+        nonce: u64,
+        outputs: &[Opening],
+        admission: AdmissionPolicy,
+    ) -> Result<Candidate> {
+        let (body, payment) = prepare_monetary_with_admission(
             context,
             Kind::Mint {
                 asset,
@@ -375,6 +479,7 @@ impl Prover {
             outputs,
             0,
             Some(root),
+            admission,
         )?;
         self.prove(body, payment)
     }
@@ -391,7 +496,30 @@ impl Prover {
         outputs: &[Opening],
         fee: u64,
     ) -> Result<Candidate> {
-        let (body, payment) = prepare_monetary(
+        self.burn_with_admission(
+            context,
+            asset,
+            amount,
+            nonce,
+            inputs,
+            outputs,
+            fee,
+            AdmissionPolicy::HistoricalNam2,
+        )
+    }
+    /// NAM3 burning selects NoExpiration; finite user deadlines are unsupported.
+    pub fn burn_with_admission(
+        &self,
+        context: &Context,
+        asset: Id,
+        amount: u128,
+        nonce: u64,
+        inputs: Vec<SpendWitness>,
+        outputs: &[Opening],
+        fee: u64,
+        admission: AdmissionPolicy,
+    ) -> Result<Candidate> {
+        let (body, payment) = prepare_monetary_with_admission(
             context,
             Kind::Burn {
                 asset,
@@ -402,6 +530,7 @@ impl Prover {
             outputs,
             fee,
             None,
+            admission,
         )?;
         self.prove(body, payment)
     }
@@ -429,6 +558,7 @@ impl Prover {
     }
 }
 // Shared constructor mapping, also exercised by generated-output spending tests.
+#[cfg(test)]
 fn prepare(
     context: &Context,
     kind: TransferKind,
@@ -436,15 +566,24 @@ fn prepare(
     outputs: &[Opening],
     fee: u64,
 ) -> Result<(Body, Payment)> {
-    prepare_monetary(context, kind.kind(), inputs, outputs, fee, None)
+    prepare_monetary_with_admission(
+        context,
+        kind.kind(),
+        inputs,
+        outputs,
+        fee,
+        None,
+        AdmissionPolicy::HistoricalNam2,
+    )
 }
-fn prepare_monetary(
+fn prepare_monetary_with_admission(
     context: &Context,
     kind: Kind,
     mut inputs: Vec<SpendWitness>,
     outputs: &[Opening],
     fee: u64,
     mint_root: Option<FieldBytes>,
+    admission: AdmissionPolicy,
 ) -> Result<(Body, Payment)> {
     if inputs.len() > INPUTS || outputs.len() > OUTPUTS {
         return Err(Reject::Shape);
@@ -512,6 +651,7 @@ fn prepare_monetary(
             .map(Opening::commitment)
             .collect::<Result<_>>()?,
         fee,
+        admission,
         kind,
     };
     if let Kind::DposClaim { statement } = &body.kind {
@@ -928,6 +1068,49 @@ impl Verifier {
 mod tests {
     use super::*;
     use halo2_proofs::dev::MockProver;
+    #[test]
+    fn prepared_admission_policy_reaches_monetary_public_inputs() {
+        let secret = Fp::from(7);
+        let owner = FieldBytes::from_field(note::owner(secret).unwrap());
+        let opening = Opening::new(note::NATIVE, 9, owner).unwrap();
+        let tree = NoteTree::new(&[opening.commitment().unwrap()]).unwrap();
+        let input = SpendWitness::new(opening, secret, tree.membership(0).unwrap()).unwrap();
+        let output = Opening::new(note::NATIVE, 8, owner).unwrap();
+        let context = Context {
+            bootstrap: [1; 32],
+            genesis: [2; 32],
+            proof: [3; 32],
+            policy: [4; 32],
+        };
+        let (body, payment) = prepare_monetary_with_admission(
+            &context,
+            Kind::Transfer,
+            vec![input],
+            &[output],
+            1,
+            None,
+            AdmissionPolicy::ThroughHeight(9),
+        )
+        .unwrap();
+        assert_eq!(body.admission, AdmissionPolicy::ThroughHeight(9));
+        assert_eq!(payment.intent, note::asset_limbs(body.intent().unwrap()));
+        let original = statement(&body).unwrap();
+        assert_eq!(payment.public(), original);
+        for admission in [
+            AdmissionPolicy::NoExpiration,
+            AdmissionPolicy::ThroughHeight(10),
+            AdmissionPolicy::HistoricalNam2,
+        ] {
+            let mut changed = body.clone();
+            changed.admission = admission;
+            let public = statement(&changed).unwrap();
+            let offset = 2 + INPUTS + OUTPUTS;
+            assert_ne!(&public[offset..offset + 2], &original[offset..offset + 2]);
+            assert_eq!(&public[..offset], &original[..offset]);
+            assert_eq!(&public[offset + 2..], &original[offset + 2..]);
+            assert_ne!(payment.public(), public);
+        }
+    }
     #[test]
     fn constructed_output_reopens_and_spends_with_current_witness() {
         let sender = Fp::from(7);

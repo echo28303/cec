@@ -679,6 +679,7 @@ mod confirmed_public_export_tests {
                 nullifiers: statement.nullifiers.clone(),
                 outputs: vec![],
                 fee: 0,
+                admission: cec_nam::operation::AdmissionPolicy::HistoricalNam2,
                 kind: Kind::DposClaim {
                     statement: statement.encode().unwrap(),
                 },
@@ -1494,6 +1495,7 @@ fn transfer_query_first_keeps_exact_attempt_and_never_continues_unknown_observat
         amount: 98,
     }];
     let quote = api::Quote {
+        admission: None,
         legs: vec![api::QuoteLeg {
             payment: legs[0].clone(),
             bundle_id_hex: "33".repeat(32),

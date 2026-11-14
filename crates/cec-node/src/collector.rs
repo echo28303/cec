@@ -181,6 +181,9 @@ pub(crate) async fn phase(
     if (phase == Phase::Publish) != rc.is_some() {
         return Err(Code::Malformed);
     }
+    if phase == Phase::Reserve {
+        ensure_reservation_admission(&node, &payment).await?;
+    }
     let mut summary = Diagnostic::new(Some(tx), stage, Origin::Collector, Outcome::Started);
     summary.attempt = Some(attempt);
     summary.verified_votes = Some(0);
@@ -381,6 +384,35 @@ pub(crate) async fn phase(
     summary.code = Some(code);
     node.metrics.diagnostic(summary);
     Err(code)
+}
+
+/// A finite candidate first needs its exact admission committed by consensus.
+/// Broadcast acceptance is only a queue result; the ordinary exact-original
+/// retry must observe the marker in the writer's authenticated committed state.
+pub(crate) async fn ensure_reservation_admission(node: &Arc<Node>, payment: &[u8]) -> Result<()> {
+    let candidate = cec_nam::operation::Candidate::decode(payment).map_err(|_| Code::Malformed)?;
+    if !matches!(
+        candidate.body.admission,
+        cec_nam::operation::AdmissionPolicy::ThroughHeight(_)
+    ) {
+        return Ok(());
+    }
+    let retained = payment.to_vec();
+    let admitted = node
+        .read(move |node| {
+            node.require_ready()?;
+            node.writer
+                .reservation_admitted(&retained)
+                .map_err(error::store)
+        })
+        .await?;
+    if admitted {
+        return Ok(());
+    }
+    let entry = cec_ledger::admission::encode(payment).map_err(error::ledger)?;
+    node.require_ready()?;
+    node.engine.submit(&entry).await?;
+    Err(Code::NotReady)
 }
 pub(crate) async fn publish_receipt(node: Arc<Node>, tx: Id, receipt: Vec<u8>) -> Result<()> {
     let mut retention = Diagnostic::new(

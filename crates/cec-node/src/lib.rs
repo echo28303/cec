@@ -23,6 +23,8 @@ mod service;
 mod work;
 
 #[cfg(test)]
+mod b10_admission_tests;
+#[cfg(test)]
 mod low_disk_tests;
 #[cfg(test)]
 mod p1_native_fault_tests;

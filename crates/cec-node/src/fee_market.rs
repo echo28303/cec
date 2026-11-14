@@ -434,6 +434,7 @@ mod reserve_tests {
         // not a monetary proof or collector/native acceptance assertion.
         let claim = Candidate {
             body: Body {
+                admission: cec_nam::operation::AdmissionPolicy::HistoricalNam2,
                 context,
                 root: field(10),
                 nullifiers: vec![],

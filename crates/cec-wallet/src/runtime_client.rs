@@ -4027,6 +4027,7 @@ mod tests {
     fn route_confirmation(binding: &crate::wallet_accounts::AccountBinding) -> TypedRuntimeCommand {
         use crate::pndr_api::{Command, PaymentLeg, Quote, QuoteLeg, ServiceAllowance};
         let quote = Quote {
+            admission: None,
             quote_id: "22".repeat(32),
             legs: vec![QuoteLeg {
                 payment: PaymentLeg {
@@ -4742,6 +4743,7 @@ mod tests {
         // Historical transport DATA, not a payment or current quote authority.
         // Its old expiry must remain exactly 100 after every saved-reply read.
         let quote = Quote {
+            admission: None,
             quote_id: "11".repeat(32),
             legs: vec![api::QuoteLeg {
                 payment: api::PaymentLeg {
@@ -4898,6 +4900,7 @@ mod tests {
         let fixture = Fixture::new();
         let client = fixture.client();
         let quote = Quote {
+            admission: None,
             legs: vec![crate::pndr_api::QuoteLeg {
                 payment: crate::pndr_api::PaymentLeg {
                     root_hex: "22".repeat(32),
@@ -5028,6 +5031,7 @@ mod tests {
         let fixture = Fixture::new();
         let client = fixture.client();
         let mut quote = Quote {
+            admission: None,
             legs: vec![crate::pndr_api::QuoteLeg {
                 payment: crate::pndr_api::PaymentLeg {
                     root_hex: "22".repeat(32),
@@ -5177,6 +5181,7 @@ mod tests {
             .retain_contact_confirmation(
                 id.clone(),
                 Quote {
+                    admission: None,
                     quote_id: "11".repeat(32),
                     legs: vec![QuoteLeg {
                         payment: PaymentLeg {

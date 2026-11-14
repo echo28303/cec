@@ -2466,6 +2466,7 @@ mod tests {
                 );
             }
             let quote = Quote {
+                admission: None,
                 quote_id: "22".repeat(32),
                 legs: vec![QuoteLeg {
                     payment,

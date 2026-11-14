@@ -867,6 +867,7 @@ fn full_width_powers(
 pub(crate) fn supported_native_staking(staking: &cec_ledger::staking::State) -> bool {
     let profile = staking.config().local_profile;
     profile == cec_core::pndr_dpos_b08_binding::profile()
+        || profile == cec_core::pndr_dpos_b10_binding::profile()
         || profile == cec_ledger::staking::authority_continuity_profile()
         || cec_ledger::staking::pr01_h_profile(profile)
         || profile == cec_ledger::native_context::swap_core_profile()

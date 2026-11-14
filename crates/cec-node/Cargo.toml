@@ -26,8 +26,12 @@ sha2.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
+libc = "=0.2.189"
+ed25519-dalek = { version = "=3.0.0", default-features = false, features = ["fast", "zeroize"] }
+libp2p-identity = { version = "=0.3.0", default-features = false, features = ["peerid", "ed25519", "rand"] }
+tendermint-proto = { version = "=0.40.4", default-features = false }
 rustix = { version = "=1.1.4", features = ["time", "process"] }
-cec-wallet = { path = "../cec-wallet", version = "=0.1.0" }
+cec-wallet = { path = "../cec-wallet", version = "=0.1.0", features = ["pndr-local-network-candidate"] }
 tokio = { version = "=1.53.1", features = ["test-util"] }
 
 [features]

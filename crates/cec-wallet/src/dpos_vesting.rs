@@ -98,6 +98,7 @@ pub fn seal_intent(
         nullifiers: vec![],
         outputs: vec![statement.output],
         fee: 0,
+        admission: cec_nam::operation::AdmissionPolicy::HistoricalNam2,
         kind: Kind::Vesting {
             statement: statement.encode().map_err(|_| WalletError::Artifact)?,
         },

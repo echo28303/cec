@@ -1,5 +1,6 @@
 //! Deterministic, native-verified CEC genesis and checkpoint transitions.
 //! No network, database, clock, local reservations, worker cache or peer fetch.
+pub mod admission;
 pub mod descriptor;
 pub mod evidence_verifier;
 pub mod fee_market;
@@ -83,6 +84,10 @@ use std::{collections::BTreeSet, ops::Index, sync::Arc};
 
 #[derive(Debug, thiserror::Error)]
 pub enum LedgerError {
+    #[error("RESERVATION_ADMISSION_EXPIRED")]
+    AdmissionExpired,
+    #[error("COMMITTED_RESERVATION_ADMISSION_REQUIRED")]
+    AdmissionRequired,
     #[error("EVIDENCE_VERIFIER: {0}")]
     NativeEvidence(#[from] native_verifier::NativeError),
     #[error("NAM_REJECT: {0:?}")]
@@ -938,10 +943,7 @@ impl ProposalCandidates<'_> {
         self.entries = output;
         Ok(self)
     }
-    /// Prepare an ordered subset without independently verifying its entries
-    /// again. Bounds and uniqueness are checked before consuming any entries;
-    /// the complete selected-block preflight and ordered state fold still run.
-    pub fn prepare_selected(self, indices: &[usize]) -> Result<PreparedCheckpoint> {
+    fn selected(self, indices: &[usize]) -> Result<Self> {
         let mut seen = BTreeSet::new();
         for &index in indices {
             if index >= self.entries.len() || !seen.insert(index) {
@@ -954,22 +956,56 @@ impl ProposalCandidates<'_> {
             entries,
         } = self;
         let mut slots: Vec<_> = entries.into_iter().map(Some).collect();
-        let mut raw = Vec::with_capacity(indices.len());
-        let mut checked = Vec::with_capacity(indices.len());
+        let mut selected = Vec::with_capacity(indices.len());
         for &index in indices {
-            let (bytes, result) = slots[index].take().ok_or(LedgerError::Selection)?;
-            raw.push(bytes);
-            checked.push(result);
+            selected.push(slots[index].take().ok_or(LedgerError::Selection)?);
         }
         // Release unselected raw and checked payloads before the final fold and
         // materialization allocations. Selected bytes move into the checkpoint.
         drop(slots);
+        Ok(Self {
+            ledger,
+            block,
+            entries: selected,
+        })
+    }
+
+    /// Prepare an ordered subset without independently verifying its entries
+    /// again. Bounds and uniqueness are checked before consuming any entries;
+    /// the complete selected-block preflight and ordered state fold still run.
+    pub fn prepare_selected(self, indices: &[usize]) -> Result<PreparedCheckpoint> {
+        let Self {
+            ledger,
+            block,
+            entries,
+        } = self.selected(indices)?;
+        let (raw, checked): (Vec<_>, Vec<_>) = entries.into_iter().unzip();
         let mut view = state_view::MemoryView { ledger };
         let evaluation =
             state_view::Evaluator::new(&mut view, ledger.descriptor(), ledger.context())
                 .with_block_context(block)
                 .evaluate_checked(block.height, &raw, checked)?;
         ledger.materialize_checkpoint(raw, evaluation)
+    }
+
+    /// B10 advisory proposal validation, including live admin effects, using
+    /// this batch's immutable checked entries. Return only bytes, never a
+    /// prepared checkpoint or permission that could bypass native Finalize.
+    pub fn validate_continuity_selected(self, indices: &[usize]) -> Result<Vec<Vec<u8>>> {
+        if !self.ledger.descriptor().dpos_b10_local() {
+            return Err(LedgerError::UnsupportedKind);
+        }
+        let Self {
+            ledger,
+            block,
+            entries,
+        } = self.selected(indices)?;
+        let (raw, checked): (Vec<_>, Vec<_>) = entries.into_iter().unzip();
+        let mut view = state_view::MemoryView { ledger };
+        state_view::Evaluator::new(&mut view, ledger.descriptor(), ledger.context())
+            .with_block_context(block)
+            .validate_checked_continuity_proposal(block.height, &raw, checked)?;
+        Ok(raw)
     }
 }
 
@@ -1466,6 +1502,15 @@ impl Ledger {
         let mut reader = Reader::new(raw, self.descriptor.limits().max_checkpoint_bytes)?;
         let body = reader.bytes(self.descriptor.limits().max_checkpoint_bytes)?;
         reader.finish()?;
+        if admission::is_body(body) {
+            if !self.descriptor.admission_deadlines_enabled() {
+                return Err(LedgerError::UnsupportedKind);
+            }
+            let candidate = cec_nam::operation::Candidate::decode(admission::decode_body(body)?)
+                .map_err(LedgerError::Nam)?;
+            self.descriptor.check_payment_kind(&candidate)?;
+            return admission::identity(&candidate);
+        }
         if cec_nam::dpos::admin::Retire::is_request(body) {
             if !self
                 .descriptor

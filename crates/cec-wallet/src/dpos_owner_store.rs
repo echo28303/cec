@@ -305,6 +305,7 @@ impl PlanData {
             nullifiers,
             outputs,
             fee: self.fee,
+            admission: cec_nam::operation::AdmissionPolicy::HistoricalNam2,
             kind: cec_nam::operation::Kind::DposClaim {
                 statement: s.encode().map_err(|_| WalletError::Artifact)?,
             },

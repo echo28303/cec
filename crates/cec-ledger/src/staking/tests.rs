@@ -491,6 +491,7 @@ fn current_context_owner_effect_refusal_and_genuine_adoption() {
     .unwrap();
     let mut candidate = cec_nam::operation::Candidate {
         body: cec_nam::operation::Body {
+            admission: cec_nam::operation::AdmissionPolicy::HistoricalNam2,
             context: ledger.descriptor().nam_context().clone(),
             root: native_root,
             nullifiers: witness.statement.nullifiers.clone(),

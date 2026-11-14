@@ -286,6 +286,7 @@ enum ObserverExecution {
     S08OperationalEntry,
     B01NativeLifecycle,
     B03AuthorityContinuity,
+    B10Admission,
     B09Participation,
 }
 pub struct NativeExecutable {
@@ -422,6 +423,23 @@ impl NativeExecutable {
         }
         Ok(executable)
     }
+    /// Fresh normal B10 helper. Historical and B09 diagnostic pins stay exact.
+    pub fn pin_b10_local_controlled(
+        binary: &Path,
+        cancel: Arc<AtomicBool>,
+        deadline: Instant,
+    ) -> Result<Self, NativeError> {
+        let executable = Self::pin_evidence_controlled(
+            binary,
+            cancel,
+            deadline,
+            include_bytes!("../../../artifacts/abci-observer-b10-lock.json"),
+        )?;
+        if !matches!(executable.execution, ObserverExecution::B10Admission) {
+            return Err(NativeError::BinaryPin);
+        }
+        Ok(executable)
+    }
     /// Fresh B08 helper pin; the historical B03 executable/lock remain unchanged.
     pub fn pin_b08_local_controlled(
         binary: &Path,
@@ -506,6 +524,7 @@ impl NativeExecutable {
             "cec-dpos-s08-operational-entry-v1" => ObserverExecution::S08OperationalEntry,
             "cec-dpos-b01-native-lifecycle-v1" => ObserverExecution::B01NativeLifecycle,
             "cec-dpos-b03-authority-continuity-v1" => ObserverExecution::B03AuthorityContinuity,
+            "cec-dpos-b10-admission-v1" => ObserverExecution::B10Admission,
             "cec-dpos-b09-participation-v1" => ObserverExecution::B09Participation,
             _ => return Err(NativeError::BinaryPin),
         };
@@ -679,7 +698,9 @@ impl NativeExecutable {
     pub fn authority_continuity(&self) -> bool {
         matches!(
             self.execution,
-            ObserverExecution::B03AuthorityContinuity | ObserverExecution::B09Participation
+            ObserverExecution::B03AuthorityContinuity
+                | ObserverExecution::B10Admission
+                | ObserverExecution::B09Participation
         )
     }
     pub fn participation(&self) -> bool {

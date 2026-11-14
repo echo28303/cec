@@ -1,4 +1,4 @@
-//! A single current wire contract. Candidate means syntactically parsed only.
+//! Explicit profile-selected wire contracts. Candidate means syntactically parsed only.
 //! Monetary proof bytes are opaque here: there is no VerifiedEffect constructor.
 use crate::{Id, Reader, Reject, Result, digest, note::FieldBytes, put_bytes, supply};
 use ed25519_dalek::Signature;
@@ -112,6 +112,17 @@ impl Kind {
         )
     }
 }
+/// Owner-authenticated first-reservation admission policy. A height bound is
+/// inclusive and never authorizes cancellation or release of an existing duty.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AdmissionPolicy {
+    /// The unchanged NAM2 grammar for explicitly supported historical profiles.
+    /// This is not an absent-field spelling of NAM3 NoExpiration.
+    HistoricalNam2,
+    NoExpiration,
+    ThroughHeight(u64),
+}
+
 #[derive(Clone, PartialEq, Eq)]
 pub struct Body {
     pub context: Context,
@@ -121,10 +132,11 @@ pub struct Body {
     /// Author-selected order, retained by proof, append and all private locators.
     pub outputs: Vec<FieldBytes>,
     pub fee: u64,
+    pub admission: AdmissionPolicy,
     pub kind: Kind,
 }
 impl Body {
-    /// The sole current grammar: fee-free controls have no fictitious note proof.
+    /// Fee-free controls have no fictitious note proof in either selected grammar.
     pub fn needs_proof(&self) -> bool {
         !matches!(
             self.kind,
@@ -132,6 +144,11 @@ impl Body {
         ) || self.fee != 0
     }
     pub fn validate(&self) -> Result<()> {
+        if let AdmissionPolicy::ThroughHeight(height) = self.admission {
+            if height == 0 || !matches!(self.kind, Kind::Transfer | Kind::DposAdmin { .. }) {
+                return Err(Reject::Shape);
+            }
+        }
         if self.nullifiers.len() > MAX_INPUTS || self.outputs.len() > MAX_OUTPUTS {
             return Err(Reject::Bounds);
         }
@@ -317,7 +334,10 @@ impl Body {
     }
     pub fn encode(&self) -> Result<Vec<u8>> {
         self.validate()?;
-        let mut out = b"NAM2".to_vec();
+        let mut out = match self.admission {
+            AdmissionPolicy::HistoricalNam2 => b"NAM2".to_vec(),
+            AdmissionPolicy::NoExpiration | AdmissionPolicy::ThroughHeight(_) => b"NAM3".to_vec(),
+        };
         out.push(self.kind.tag());
         self.context.put(&mut out);
         out.extend(self.root.bytes());
@@ -330,6 +350,14 @@ impl Body {
             out.extend(c.bytes());
         }
         out.extend(self.fee.to_le_bytes());
+        match self.admission {
+            AdmissionPolicy::HistoricalNam2 => {}
+            AdmissionPolicy::NoExpiration => out.push(0),
+            AdmissionPolicy::ThroughHeight(height) => {
+                out.push(1);
+                out.extend(height.to_le_bytes());
+            }
+        }
         match &self.kind {
             Kind::Transfer => {}
             Kind::DposClaim { statement }
@@ -391,7 +419,8 @@ impl Body {
         Ok(out)
     }
     fn read(r: &mut Reader<'_>) -> Result<Self> {
-        if r.array::<4>()? != *b"NAM2" {
+        let version = r.array::<4>()?;
+        if version != *b"NAM2" && version != *b"NAM3" {
             return Err(Reject::Encoding);
         }
         let tag = r.byte()?;
@@ -417,6 +446,15 @@ impl Body {
             outputs.push(FieldBytes::new(r.array()?)?);
         }
         let fee = r.u64()?;
+        let admission = if version == *b"NAM2" {
+            AdmissionPolicy::HistoricalNam2
+        } else {
+            match r.byte()? {
+                0 => AdmissionPolicy::NoExpiration,
+                1 => AdmissionPolicy::ThroughHeight(r.u64()?),
+                _ => return Err(Reject::Encoding),
+            }
+        };
         let kind = match tag {
             1 => Kind::Transfer,
             2 => Kind::FeeContribution {
@@ -469,6 +507,7 @@ impl Body {
             nullifiers,
             outputs,
             fee,
+            admission,
             kind,
         };
         b.validate()?;
@@ -612,6 +651,7 @@ mod tests {
     fn transfer() -> Candidate {
         Candidate {
             body: Body {
+                admission: AdmissionPolicy::HistoricalNam2,
                 context: ctx(),
                 root: f(2),
                 nullifiers: vec![f(3), f(4), f(5)],
@@ -626,6 +666,176 @@ mod tests {
     fn round(c: &Candidate) {
         let bytes = c.encode().unwrap();
         assert!(Candidate::decode(&bytes).unwrap() == *c);
+        if c.body.admission == AdmissionPolicy::HistoricalNam2 {
+            // Syntax coverage only: a changed policy still requires a new proof
+            // and, for controls, a new authorization before actual admission.
+            let mut current = c.clone();
+            current.body.admission = AdmissionPolicy::NoExpiration;
+            let current_bytes = current.encode().unwrap();
+            assert_eq!(&current_bytes[..4], b"NAM3");
+            assert!(Candidate::decode(&current_bytes).unwrap() == current);
+            assert_ne!(current.body.intent().unwrap(), c.body.intent().unwrap());
+            assert_ne!(current.identity().unwrap(), c.identity().unwrap());
+            assert_ne!(
+                current.authorization_message().unwrap(),
+                c.authorization_message().unwrap()
+            );
+        }
+    }
+    #[test]
+    fn admission_policy_canonical_codec_and_owner_intent() {
+        let historical = transfer();
+        let old_body = historical.body.encode().unwrap();
+        let policy_offset = old_body.len(); // Transfer has no kind-specific tail.
+        assert_eq!(&old_body[..4], b"NAM2");
+        for admission in [
+            AdmissionPolicy::NoExpiration,
+            AdmissionPolicy::ThroughHeight(1),
+            AdmissionPolicy::ThroughHeight(u64::MAX),
+        ] {
+            let mut current = historical.clone();
+            current.body.admission = admission;
+            round(&current);
+            let mut body = current.body.encode().unwrap();
+            assert_eq!(&body[..4], b"NAM3");
+            match admission {
+                AdmissionPolicy::NoExpiration => assert_eq!(&body[policy_offset..], &[0]),
+                AdmissionPolicy::ThroughHeight(height) => {
+                    assert_eq!(body[policy_offset], 1);
+                    assert_eq!(&body[policy_offset + 1..], &height.to_le_bytes());
+                }
+                AdmissionPolicy::HistoricalNam2 => unreachable!(),
+            }
+            body.truncate(policy_offset);
+            body[..4].copy_from_slice(b"NAM2");
+            assert_eq!(body, old_body); // Historical encoding is byte-for-byte unchanged.
+            assert_ne!(
+                current.body.intent().unwrap(),
+                historical.body.intent().unwrap()
+            );
+            assert_ne!(current.identity().unwrap(), historical.identity().unwrap());
+            let mut changed = current.clone();
+            changed.body.admission = AdmissionPolicy::ThroughHeight(2);
+            assert_ne!(
+                changed.body.intent().unwrap(),
+                current.body.intent().unwrap()
+            );
+            assert_ne!(changed.identity().unwrap(), current.identity().unwrap());
+            assert_ne!(
+                changed.authorization_message().unwrap(),
+                current.authorization_message().unwrap()
+            );
+        }
+    }
+    #[test]
+    fn admission_policy_malformed_missing_unknown_and_extended_refuse() {
+        let mut c = transfer();
+        let policy_offset = c.body.encode().unwrap().len();
+        c.body.admission = AdmissionPolicy::ThroughHeight(9);
+        let bytes = c.encode().unwrap();
+        for end in 0..bytes.len() {
+            assert!(
+                Candidate::decode(&bytes[..end]).is_err(),
+                "truncated at {end}"
+            );
+        }
+        for tag in [2, 255] {
+            let mut bad = bytes.clone();
+            bad[policy_offset] = tag;
+            assert!(Candidate::decode(&bad).is_err());
+        }
+        let mut zero = bytes.clone();
+        zero[policy_offset + 1..policy_offset + 9].fill(0);
+        assert!(Candidate::decode(&zero).is_err());
+        c.body.admission = AdmissionPolicy::ThroughHeight(0);
+        assert_eq!(c.encode(), Err(Reject::Shape));
+        let mut extended = bytes.clone();
+        extended.insert(policy_offset + 9, 1); // A ninth bound byte is not a u64.
+        assert!(Candidate::decode(&extended).is_err());
+        let mut trailing = bytes;
+        trailing.push(0);
+        assert!(Candidate::decode(&trailing).is_err());
+        c.body.admission = AdmissionPolicy::NoExpiration;
+        let mut missing = c.encode().unwrap();
+        missing.remove(policy_offset);
+        assert!(Candidate::decode(&missing).is_err());
+        let mut absent = transfer().encode().unwrap();
+        absent[..4].copy_from_slice(b"NAM3");
+        assert!(Candidate::decode(&absent).is_err());
+    }
+    #[test]
+    fn admission_policy_finite_only_transfer_and_dpos_admin() {
+        let mut c = transfer();
+        c.body.admission = AdmissionPolicy::ThroughHeight(9);
+        assert_eq!(c.body.validate(), Ok(()));
+        for kind in [
+            Kind::FeeContribution {
+                target: [1; 32],
+                exclusion: [2; 32],
+            },
+            Kind::Register {
+                asset: [1; 32],
+                precision: 0,
+                policy: supply::SupplyPolicy::LifetimeCap(1),
+                issuer: [2; 32],
+                nonce: 0,
+            },
+            Kind::Mint {
+                asset: [1; 32],
+                amount: 1,
+                nonce: 1,
+            },
+            Kind::Burn {
+                asset: [1; 32],
+                amount: 1,
+                nonce: 1,
+            },
+            Kind::Rotate {
+                asset: [1; 32],
+                new_issuer: [2; 32],
+                nonce: 1,
+            },
+            Kind::NativeReward {
+                eligible_index: 0,
+                amount: 1,
+            },
+            Kind::DposClaim { statement: vec![] },
+            Kind::Swap { statement: vec![] },
+            Kind::Vesting { statement: vec![] },
+        ] {
+            c.body.kind = kind;
+            // The policy guard must refuse before unrelated statement decoding.
+            assert_eq!(c.body.validate(), Err(Reject::Shape));
+        }
+        let request = crate::dpos::admin::ControlRequest {
+            context: crate::dpos::admin::Context {
+                network: [1; 32],
+                genesis: [2; 32],
+                configuration: [3; 32],
+                profile: [4; 32],
+                state_binding: [5; 32],
+            },
+            nam_context: ctx().identity(),
+            pool: [6; 32],
+            request_id: [7; 32],
+            sequence: 1,
+            action: crate::dpos::admin::ControlAction::Pause,
+        };
+        c.body.kind = Kind::DposAdmin {
+            statement: request.encode().unwrap(),
+        };
+        c.body.root = f(0);
+        c.body.nullifiers.clear();
+        c.body.outputs.clear();
+        c.body.fee = 0;
+        c.proof.clear();
+        c.signature = Some([0; 64]);
+        assert_eq!(c.body.validate(), Ok(()));
+        round(&c);
+        let finite_intent = c.body.intent().unwrap();
+        c.body.admission = AdmissionPolicy::NoExpiration;
+        round(&c);
+        assert_ne!(finite_intent, c.body.intent().unwrap());
     }
     #[test]
     fn required_operation_roundtrips() {
@@ -661,6 +871,7 @@ mod tests {
         ] {
             let c = Candidate {
                 body: Body {
+                    admission: AdmissionPolicy::HistoricalNam2,
                     context: ctx(),
                     root: f(0),
                     nullifiers: vec![],
@@ -687,6 +898,7 @@ mod tests {
             let sig = kind.needs_signature().then_some([0; 64]);
             let c = Candidate {
                 body: Body {
+                    admission: AdmissionPolicy::HistoricalNam2,
                     context: ctx(),
                     root: f(1),
                     nullifiers: vec![],
@@ -757,6 +969,7 @@ mod tests {
         let key = SigningKey::from_bytes(&[7; 32]);
         let mut c = Candidate {
             body: Body {
+                admission: AdmissionPolicy::HistoricalNam2,
                 context: ctx(),
                 root: f(2),
                 nullifiers: vec![],
@@ -834,6 +1047,7 @@ mod tests {
         assert!(c.check_registration(&ctx(), record.issuer).is_err());
         let mut reg = Candidate {
             body: Body {
+                admission: AdmissionPolicy::HistoricalNam2,
                 context: ctx(),
                 root: f(0),
                 nullifiers: vec![],
@@ -897,6 +1111,7 @@ mod tests {
         // validity is independently enforced by the maintained proof verifier.
         let mut burn = Candidate {
             body: Body {
+                admission: AdmissionPolicy::HistoricalNam2,
                 context: ctx(),
                 root: f(20),
                 nullifiers: vec![f(21), f(22)],
@@ -1022,6 +1237,7 @@ mod final_boundary_tests {
         let new = SigningKey::from_bytes(&[8; 32]);
         let mut c = Candidate {
             body: Body {
+                admission: AdmissionPolicy::HistoricalNam2,
                 context: context.clone(),
                 root: f(1),
                 nullifiers: vec![],
@@ -1141,6 +1357,7 @@ mod dpos_wire_tests {
         };
         let candidate = Candidate {
             body: Body {
+                admission: AdmissionPolicy::HistoricalNam2,
                 context,
                 root: field(12),
                 nullifiers: statement.nullifiers.clone(),
@@ -1156,6 +1373,12 @@ mod dpos_wire_tests {
         let bytes = candidate.encode().unwrap();
         assert!(bytes.len() <= MAX_CANDIDATE);
         assert!(Candidate::decode(&bytes).unwrap() == candidate);
+        let mut current = candidate.clone();
+        current.body.admission = AdmissionPolicy::NoExpiration;
+        let current_bytes = current.encode().unwrap();
+        assert!(Candidate::decode(&current_bytes).unwrap() == current);
+        current.body.admission = AdmissionPolicy::ThroughHeight(9);
+        assert_eq!(current.encode(), Err(Reject::Shape));
         assert_eq!(candidate.body.outputs.len(), 0); // Claim commitments are not NAM leaves.
         for change in 0..6 {
             let mut bad = candidate.clone();

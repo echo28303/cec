@@ -154,6 +154,7 @@ fn prepared_conditional_terminal_retains_unknown_proof_history_and_releases_only
             fee: 1,
         },
         delivery: Quote {
+            admission: None,
             quote_id: "11".repeat(32),
             legs: vec![],
             sender_bundle_id_hex: "22".repeat(32),
@@ -174,6 +175,7 @@ fn prepared_conditional_terminal_retains_unknown_proof_history_and_releases_only
         .pndr_workflow_confirm_contribution(local, &approval, command)
         .unwrap();
     let request = SendRequestData {
+        admission: None,
         swap: None,
         command,
         local_command: local,

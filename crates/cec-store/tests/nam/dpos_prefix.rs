@@ -67,6 +67,7 @@ fn vote(result: VoteOutcome) -> Vote {
 fn candidate(ledger: &Ledger, proof: &dpos::Evidence) -> Vec<u8> {
     Candidate {
         body: cec_nam::operation::Body {
+            admission: cec_nam::operation::AdmissionPolicy::HistoricalNam2,
             context: ledger.descriptor().nam_context().clone(),
             root: proof.statement.native_root,
             nullifiers: proof.statement.nullifiers.clone(),

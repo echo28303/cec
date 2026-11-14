@@ -9046,6 +9046,7 @@ mod nam_original_sender_binding_tests {
         let (pair, _, raw_selected) = protection::enrollment_context(&selected.enrollment).unwrap();
         assert!(original_refs != raw_selected);
         let mut request = SendRequestData {
+            admission: None,
             swap: None,
             command: [1; 32],
             local_command: [2; 16],

@@ -1695,6 +1695,7 @@ mod operation_review_tests {
         let original = Command::Confirm {
             command_id: command_id.clone(),
             quote: Quote {
+                admission: None,
                 quote_id: "11".repeat(32),
                 legs: vec![QuoteLeg {
                     payment: payment.clone(),

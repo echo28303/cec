@@ -1386,7 +1386,8 @@ impl State {
     }
     fn require_fast_path(&self) -> Result<(), StoreError> {
         if !self.ledger.descriptor().network_admission_allowed()
-            && !self.ledger.descriptor().financial_handover_enabled()
+            && (self.ledger.descriptor().admission_deadlines_enabled()
+                || !self.ledger.descriptor().financial_handover_enabled())
         {
             return Err(StoreError::FastPathDisabled);
         }
@@ -1673,6 +1674,9 @@ impl State {
                     .and_then(|v| v.payment.as_ref())
                     .ok_or(StoreError::Integrity)?;
                 let tx = *payment.tx_id();
+                self.ledger.require_reservation_admission(
+                    payment.nam_candidate().ok_or(StoreError::Configuration)?,
+                )?;
                 let result = if self.p8_completion(payment)? {
                     self.local.reserve_completion(&facts(payment))?
                 } else {
@@ -1709,6 +1713,9 @@ impl State {
                     .and_then(|v| v.payment.as_ref())
                     .ok_or(StoreError::Integrity)?;
                 let tx = *p.tx_id();
+                self.ledger.require_reservation_admission(
+                    p.nam_candidate().ok_or(StoreError::Configuration)?,
+                )?;
                 let cert = checked
                     .and_then(|v| v.reserve.as_ref())
                     .ok_or(StoreError::Integrity)?;
@@ -1745,6 +1752,9 @@ impl State {
                     .and_then(|v| v.reserve.as_ref())
                     .ok_or(StoreError::Integrity)?;
                 let tx = *p.tx_id();
+                self.ledger.require_reservation_admission(
+                    p.nam_candidate().ok_or(StoreError::Configuration)?,
+                )?;
                 // Native inclusion already owns terminal exclusion. Learning
                 // public certificate bytes cannot recreate a signing intent.
                 if !self.ledger.applied().contains_key(&tx) {
@@ -1814,6 +1824,9 @@ impl State {
                     .and_then(|v| v.reserve.as_ref())
                     .ok_or(StoreError::Integrity)?;
                 let tx = *p.tx_id();
+                self.ledger.require_reservation_admission(
+                    p.nam_candidate().ok_or(StoreError::Configuration)?,
+                )?;
                 records.push(Record::new("tx", tx, p.bytes().to_vec()));
                 let rc = reserve.certificate().encode()?;
                 records.push(Record::new("rc", keyed_variant(tx, &rc), rc));
@@ -2019,6 +2032,28 @@ impl State {
                     let mut outer = Reader::new(entry, limits.max_checkpoint_bytes)?;
                     let receipt = outer.bytes(limits.max_frame_bytes)?;
                     outer.finish()?;
+
+                    if cec_ledger::admission::is_body(receipt) {
+                        let raw = cec_ledger::admission::decode_body(receipt)?;
+                        let candidate = cec_nam::operation::Candidate::decode(raw)
+                            .map_err(|_| StoreError::Integrity)?;
+                        let tx = candidate.identity().map_err(|_| StoreError::Integrity)?;
+                        if self
+                            .ledger
+                            .staking()
+                            .ok_or(StoreError::Integrity)?
+                            .admission_permission(&tx)
+                            .map_err(cec_ledger::LedgerError::Staking)?
+                            != Some(*height)
+                        {
+                            return Err(StoreError::Integrity);
+                        }
+                        self.ledger.require_reservation_admission(&candidate)?;
+                        // Exact candidate and native permission remain in the
+                        // authenticated Stage and canonical staking state. A
+                        // permission has no financial RC or payment receipt.
+                        continue;
+                    }
 
                     if cec_nam::dpos::admin::Retire::is_request(receipt) {
                         let request = cec_nam::dpos::admin::Retire::decode(receipt)
@@ -2660,7 +2695,8 @@ impl Inner {
             return Ok(VoteOutcome::SafetyHalt);
         }
         if !self.state.ledger.descriptor().network_admission_allowed()
-            && !self.state.ledger.descriptor().financial_handover_enabled()
+            && (self.state.ledger.descriptor().admission_deadlines_enabled()
+                || !self.state.ledger.descriptor().financial_handover_enabled())
         {
             return Err(StoreError::FastPathDisabled);
         }
@@ -3640,7 +3676,8 @@ impl DurableWriter {
             return Err(StoreError::SigningHalted);
         }
         if !g.state.ledger.descriptor().network_admission_allowed()
-            && !g.state.ledger.descriptor().financial_handover_enabled()
+            && (g.state.ledger.descriptor().admission_deadlines_enabled()
+                || !g.state.ledger.descriptor().financial_handover_enabled())
         {
             return Err(StoreError::FastPathDisabled);
         }
@@ -3657,6 +3694,11 @@ impl DurableWriter {
             return Err(StoreError::Limit);
         }
         Ok(())
+    }
+    /// Read-only collector hint. Only finish_reserve owns the decisive check.
+    pub fn reservation_admitted(&self, payment: &[u8]) -> Result<bool, StoreError> {
+        let g = self.lock()?;
+        Ok(g.state.ledger.reservation_admitted(payment)?)
     }
     pub fn reserve(&self, payment: &[u8]) -> Result<VoteOutcome, StoreError> {
         self.require_network_admission()?;
@@ -3682,6 +3724,9 @@ impl DurableWriter {
         let mut g = self.lock()?;
         validated.check_current(&g.state.ledger, &event)?;
         g.state.require_fast_path()?;
+        g.state
+            .ledger
+            .require_reservation_admission(p.nam_candidate().ok_or(StoreError::Configuration)?)?;
         let mut planned = g.state.local.clone();
         let outcome = if g.state.p8_completion(p)? {
             planned.reserve_completion(&facts(p))?
@@ -4650,6 +4695,7 @@ mod authority_signing_tests {
             let candidate = |new_issuer| {
                 let mut c = Candidate {
                     body: Body {
+                        admission: cec_nam::operation::AdmissionPolicy::HistoricalNam2,
                         context: genesis.context().clone(),
                         root: FieldBytes::new([0; 32]).unwrap(),
                         nullifiers: vec![],

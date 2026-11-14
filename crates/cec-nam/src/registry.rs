@@ -397,6 +397,7 @@ mod live_tests {
         };
         let mut c = Candidate {
             body: Body {
+                admission: crate::operation::AdmissionPolicy::HistoricalNam2,
                 context: registry.context.clone(),
                 root: field(u8::from(!matches!(
                     kind,
@@ -514,6 +515,7 @@ mod native_subsidy_tests {
         let before = registry.encode().unwrap();
         let candidate = Candidate {
             body: Body {
+                admission: crate::operation::AdmissionPolicy::HistoricalNam2,
                 context: registry.context.clone(),
                 root: FieldBytes::from_field(pasta_curves::Fp::from(1)),
                 nullifiers: vec![],

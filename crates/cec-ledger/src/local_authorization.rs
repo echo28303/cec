@@ -28,6 +28,20 @@ fn endpoint(value: &Value) -> Result<SocketAddr> {
 }
 
 impl Ledger {
+    /// Fresh in-process B10 component permit. It authorizes the ordinary locked
+    /// writer only in the exact public context; it grants no native engine run.
+    pub fn authorize_dpos_b10_local(&mut self, raw: &[u8]) -> Result<()> {
+        let authorization = LocalPndrAuthorization::verify_b10(
+            raw,
+            self.descriptor(),
+            self.context().config,
+            self.genesis_hash(),
+            self.height(),
+        )?;
+        Arc::make_mut(&mut self.descriptor).local_authorization = Some(Arc::new(authorization));
+        Ok(())
+    }
+
     /// Exact ordinary B08 service permit, retaining current economics and limits.
     pub fn authorize_dpos_b08_local(
         &mut self,
@@ -441,6 +455,57 @@ impl Ledger {
 }
 
 impl LocalPndrAuthorization {
+    fn verify_b10(
+        raw: &[u8],
+        descriptor: &crate::NetworkDescriptor,
+        config: Id,
+        genesis: Id,
+        height: u64,
+    ) -> Result<Self> {
+        use cec_core::pndr_dpos_b10_binding as b10;
+        let manifest = cj::parse(raw, descriptor::MAX_DESCRIPTOR_BYTES)?;
+        let m = cj::exact_fields(
+            &manifest,
+            &[
+                "schema_version",
+                "run_root",
+                "local_profile_hex",
+                "network_id_hex",
+                "config_hash_hex",
+                "genesis_hash_hex",
+                "proof_profile_id_hex",
+                "genesis_artifact_hex",
+                "resource_policy_id_hex",
+                "descriptor_id_hex",
+            ],
+        )?;
+        if !descriptor.dpos_b10_local()
+            || height != 0
+            || m["schema_version"] != b10::AUTHORIZATION_SCHEMA
+            || descriptor::text(&m["run_root"])? != b10::RUN_ROOT
+            || descriptor::hex_id(&m["local_profile_hex"])? != b10::profile()
+            || descriptor.members().len() != b10::MEMBERS
+            || !descriptor.nam_genesis().partition().is_dpos()
+            || !descriptor.staking_config().is_some_and(|c| {
+                c.local_profile == b10::profile()
+                    && c.initial_height == b10::INITIAL_HEIGHT
+                    && c.epoch_blocks() == b10::EPOCH_BLOCKS
+            })
+            || descriptor::hex_id(&m["network_id_hex"])? != descriptor.network_id()
+            || descriptor::hex_id(&m["config_hash_hex"])? != config
+            || descriptor::hex_id(&m["genesis_hash_hex"])? != genesis
+            || descriptor::hex_id(&m["proof_profile_id_hex"])? != descriptor.profile_id()
+            || descriptor::hex_id(&m["genesis_artifact_hex"])?
+                != descriptor.nam_genesis().artifact_identity()
+            || descriptor::hex_id(&m["resource_policy_id_hex"])? != descriptor.nam_context().policy
+            || descriptor::hex_id(&m["descriptor_id_hex"])?
+                != crate::descriptor_digest(descriptor.bytes())
+        {
+            return Err(LedgerError::Descriptor);
+        }
+        Ok(Self { manifest })
+    }
+
     fn verify(
         raw: &[u8],
         descriptor: &crate::NetworkDescriptor,

@@ -759,7 +759,10 @@ impl State {
             .collect()
     }
     pub(super) fn require_handover(&self) -> Result<(), StoreError> {
-        if !self.ledger.descriptor().financial_handover_enabled() {
+        if !self.ledger.descriptor().financial_handover_enabled()
+            || (self.ledger.descriptor().admission_deadlines_enabled()
+                && !self.ledger.descriptor().network_admission_allowed())
+        {
             return Err(StoreError::FastPathDisabled);
         }
         if self.integrity_halt {
@@ -1487,6 +1490,9 @@ impl State {
             } => {
                 let validated = checked.ok_or(StoreError::Integrity)?;
                 let p = validated.payment.as_ref().ok_or(StoreError::Integrity)?;
+                self.ledger.require_reservation_admission(
+                    p.nam_candidate().ok_or(StoreError::Configuration)?,
+                )?;
                 let tx = *p.tx_id();
                 let key = (*phase, tx, *authority);
                 if Some(*authority) != self.local.authority_tag()
@@ -2268,6 +2274,9 @@ impl DurableWriter {
         let mut g = self.lock()?;
         g.check_operational_clock()?;
         validated.check_current(&g.state.ledger, &event)?;
+        g.state
+            .ledger
+            .require_reservation_admission(p.nam_candidate().ok_or(StoreError::Configuration)?)?;
         if !g
             .state
             .financial

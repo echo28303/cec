@@ -465,6 +465,7 @@ mod tests {
         // common guarded receipt retention owns that check in native execution.
         let candidate = Candidate {
             body: Body {
+                admission: cec_nam::operation::AdmissionPolicy::HistoricalNam2,
                 context: Context {
                     bootstrap: [1; 32],
                     genesis: [2; 32],

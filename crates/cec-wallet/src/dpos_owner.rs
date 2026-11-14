@@ -2617,6 +2617,7 @@ impl DposOwnerContext<'_> {
                 PrepareStage::Funding,
                 (|| {
                     let request = crate::NamPaymentRequest {
+                        admission: None,
                         network: self.view.context().network,
                         legs: vec![],
                         fee,

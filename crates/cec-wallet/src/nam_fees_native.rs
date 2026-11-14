@@ -936,6 +936,7 @@ impl Run {
             vec![]
         };
         let request = crate::NamPaymentRequest {
+            admission: None,
             network: owner.view.context().network,
             legs,
             fee,
@@ -1095,6 +1096,7 @@ impl Run {
             _ => return Err("S12_FUNDING_STAGE".into()),
         };
         let request = crate::NamPaymentRequest {
+            admission: None,
             network: owner.view.context().network,
             legs,
             fee,

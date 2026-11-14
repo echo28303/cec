@@ -951,6 +951,7 @@ fn b04_typed_command_data_roundtrip() {
         amount: 9,
     };
     let quote = api::Quote {
+        admission: None,
         quote_id: "33".repeat(32),
         legs: vec![api::QuoteLeg {
             payment: payment.clone(),

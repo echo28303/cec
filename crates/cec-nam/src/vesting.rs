@@ -289,6 +289,7 @@ impl Artifacts {
             return Err(Reject::Authorization);
         }
         let body = Body {
+            admission: crate::operation::AdmissionPolicy::HistoricalNam2,
             context: context.clone(),
             root,
             nullifiers: vec![],

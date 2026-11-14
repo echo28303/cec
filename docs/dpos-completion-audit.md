@@ -1358,3 +1358,20 @@ jail/unjail stays unimplemented/unclaimed. D04, final public D05 and unresolved
 D07 remain OPEN; preliminary D05, synthetic-only D06, D02/D03, PR01-H and all
 historical approvals retain their existing scope. Mainnet policy requires a later
 explicit decision. Stop after B09-P2; B10 needs its own packet/instruction.
+
+### 2026-11-14 UTC — B10-P1 signed admission and original continuity
+
+**B10-P1 PASS at the demonstrated deadline/continuity component scope.** The
+[maintained contract and evidence](dpos-b10-admission-deadline.md) define explicit
+NAM3 NoExpiration/ThroughHeight admission, authenticated native commitment before
+finite private Reserve, expired fresh refusal, hidden partial/late original
+completion, genuine Transfer/admin binding and once-only signed-history replay.
+The connected original context and read-only final collection passed their
+selected assertions; observed failures and corrections remain in the linked P1
+support summary. No live validator or public-profile qualification is claimed.
+
+**B10 remains incomplete: 1 backend + 4 testnet outcomes remain.** P1 does not
+decrement the count. D04, final public D05 and unresolved D07 stay OPEN. B09's
+approved observation-only scope, original coverage and historical reports are
+preserved. Public admission/activation remain disabled. Stop after P1 publication
+and handback, before B10-P2 or another policy/profile outcome.

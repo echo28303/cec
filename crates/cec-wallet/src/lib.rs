@@ -389,18 +389,81 @@ impl NamPaymentLeg {
         })
     }
 }
+/// Explicit owner choice for the current admission grammar. This is independent
+/// of local quote, delivery, session and proof-worker clocks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(
+    tag = "policy",
+    content = "height",
+    rename_all = "snake_case",
+    deny_unknown_fields
+)]
+pub enum WalletAdmissionPolicy {
+    NoExpiration,
+    ThroughHeight(u64),
+}
+impl WalletAdmissionPolicy {
+    pub(crate) fn valid(self) -> bool {
+        !matches!(self, Self::ThroughHeight(0))
+    }
+    pub(crate) fn native(self) -> cec_nam::operation::AdmissionPolicy {
+        match self {
+            Self::NoExpiration => cec_nam::operation::AdmissionPolicy::NoExpiration,
+            Self::ThroughHeight(height) => {
+                cec_nam::operation::AdmissionPolicy::ThroughHeight(height)
+            }
+        }
+    }
+}
+/// None has only the explicitly supported NAM2 meaning. Descriptor dispatch
+/// refuses that old grammar on B10; it never supplies current no-expiration.
+pub(crate) fn wallet_admission(
+    policy: Option<WalletAdmissionPolicy>,
+) -> cec_nam::operation::AdmissionPolicy {
+    policy.map_or(
+        cec_nam::operation::AdmissionPolicy::HistoricalNam2,
+        WalletAdmissionPolicy::native,
+    )
+}
+pub(crate) fn check_wallet_admission(
+    policy: Option<WalletAdmissionPolicy>,
+    descriptor: &cec_ledger::descriptor::NetworkDescriptor,
+    kind: &cec_nam::operation::Kind,
+) -> Result<()> {
+    if policy.is_some() != descriptor.admission_deadlines_enabled()
+        || policy.is_some_and(|p| !p.valid())
+        || (policy.is_some()
+            && !matches!(
+                kind,
+                cec_nam::operation::Kind::Transfer | cec_nam::operation::Kind::DposAdmin { .. }
+            ))
+    {
+        return Err(WalletError::Request);
+    }
+    Ok(())
+}
 #[derive(Clone)]
 pub struct NamPaymentRequest {
+    pub(crate) admission: Option<WalletAdmissionPolicy>,
     pub(crate) network: Id,
     pub(crate) legs: Vec<NamPaymentLeg>,
     pub(crate) fee: u64,
 }
 impl NamPaymentRequest {
+    /// Select exact current-format terms. Callers must select one on B10.
+    pub fn with_admission_policy(mut self, policy: WalletAdmissionPolicy) -> Result<Self> {
+        if !policy.valid() {
+            return Err(WalletError::Request);
+        }
+        self.admission = Some(policy);
+        Ok(self)
+    }
     pub fn new(network: Id, legs: Vec<NamPaymentLeg>, fee: &str) -> Result<Self> {
         if legs.is_empty() || legs.len() > cec_nam::note::OUTPUTS {
             return Err(WalletError::Request);
         }
         Ok(Self {
+            admission: None,
             network,
             legs,
             fee: cec_nam::amount::Atomic::parse(fee)

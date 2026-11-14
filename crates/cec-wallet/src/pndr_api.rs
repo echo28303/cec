@@ -595,6 +595,8 @@ pub struct QuoteLeg {
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Quote {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub admission: Option<crate::WalletAdmissionPolicy>,
     pub quote_id: String,
     pub legs: Vec<QuoteLeg>,
     pub sender_bundle_id_hex: String,
@@ -612,6 +614,20 @@ pub struct Quote {
     pub service_allowance: ServiceAllowance,
 }
 impl Quote {
+    /// Select an explicit admission policy before normal Confirm approval.
+    /// Recomputing the quote ID binds the chosen height independently of its
+    /// existing local service expiry. No duration or policy is selected here.
+    pub fn with_admission_policy(
+        mut self,
+        policy: crate::WalletAdmissionPolicy,
+    ) -> crate::Result<Self> {
+        if !policy.valid() {
+            return Err(crate::WalletError::Request);
+        }
+        self.admission = Some(policy);
+        self.quote_id = crate::pndr_contact_runtime::digest_quote(&self)?;
+        Ok(self)
+    }
     pub fn payments(&self) -> Vec<PaymentLeg> {
         self.legs.iter().map(|leg| leg.payment.clone()).collect()
     }
@@ -633,6 +649,9 @@ impl Quote {
         ]
         .iter()
         .all(|v| hex_id(v, 64))
+            && self
+                .admission
+                .is_none_or(crate::WalletAdmissionPolicy::valid)
             && self.sender_bundle_generation > 0
             && self.legs.len() <= cec_nam::note::OUTPUTS
             && (self.legs.is_empty() || legs_valid(&self.payments()))
@@ -1429,6 +1448,7 @@ mod tests {
             assert!(decode(&changed).is_err());
         }
         let quote = Quote {
+            admission: None,
             legs: vec![crate::pndr_api::QuoteLeg {
                 payment: crate::pndr_api::PaymentLeg {
                     root_hex: "11".repeat(32),
@@ -1791,6 +1811,7 @@ mod supply_tests {
     #[test]
     fn zero_output_supply_does_not_enable_empty_ordinary_approval() {
         let quote = Quote {
+            admission: None,
             quote_id: "11".repeat(32),
             legs: Vec::new(),
             sender_bundle_id_hex: "22".repeat(32),
