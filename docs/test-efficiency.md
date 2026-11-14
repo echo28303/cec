@@ -1982,3 +1982,36 @@ driver, with16 jobs and the unchanged proof-bound lock; retain exact enrolled
 helpers/workers and the corrected provider's verified compilation origin. The
 maintained S08 report records actual adoption/execution results and all six timings.
 No automatic successor, main merge or S09 follows a conclusive failure.
+
+#### OBS5 actual result: slot23 closed after pending original observation
+
+The sole original r26/v20 execution used controller source
+`15f55ea2e41edb3eb4593e5d693b87fa951ebe54` and compatible compiled-role origin
+`f027363c414a64cc287b6a89776cb9ef173ddd53`. Its one public target fully verified
+H5961/H5962 in66.429788s using H's time and the unchanged H5798/gen140 protected
+base. The four observation-driven work deltas stayed zero. The single conditional
+six-block refresh was durably consumed; old UNKNOWN and r22/r23 consumptions remain.
+Nevertheless the actual original command failed with
+`S08_ORIGINAL_ABORT_OBSERVATION_PENDING`; no completed current Bob result was saved.
+A successful target is not a successful returned observation. The inner cause of
+the pending response is unestablished; no retry or new owner request is permitted.
+
+Collection also refused `S08_MOUNT_INPUT_BACKING_CHANGED`: the pre-command
+`sync_input` replaced the already-bound request with identical bytes but a new
+inode. The offline correction validates and reuses selected immutable mount
+inputs, removing that redundant replacement. A focused production-builder/sync/
+collector-input regression checks repeated sync plus changed source/backing
+refusals. The original failure is preserved; this correction was not run against
+the closed original attempt and does not resolve its pending observation.
+
+Bob's authenticated terminal was healthy with zero proof/network/unfinished jobs.
+The successful-observation gate blocked the Core-only transition and accountant;
+final financial joins are NOT_REACHED. Failure cleanup safely stopped native in
+4.824942s at signed operational H5968, by03:45:57.419 UTC on2026-11-14, with zero
+overrun. There are548 retained native process records, all711 recorded owned PIDs
+absent,14 closed ports and no post-stop native/owner activity. The compact stopped
+checkpoint is signed-header/post-state metadata, not new financial replay.
+All exact host/guest records,179 public responses and the first/secondary causes
+are retained under `.local/CEC-SWAPS/S08/obs5`. The maintained support S08 report
+contains all six timings, service horizons and complete limitations.
+**Slot23/r26/v20 is CONSUMED AND CLOSED. Whole-journey PASS is NOT_ACHIEVED.**

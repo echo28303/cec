@@ -3554,6 +3554,11 @@ class CoreService:
     def sync_input(self,name):
         source = ROOT/name
         need(source.is_file() and not source.is_symlink(),'S08_SELECTED_SERVICE_INPUT')
+        if OPERATIONAL_RUN_ORDINAL in (22,23) and str(name) in (*LATE_ABORT_IMMUTABLE_INPUTS,*LATE_ABORT_APPROVAL_INPUTS):
+            # The selected namespace already binds this exact input. Replacing
+            # even identical bytes changes the backing inode pinned by collection.
+            need(str(name) in mounted_input_roles(self.view),'S08_SELECTED_MOUNT_INPUT')
+            return
         replace_view(self.view/'root'/name,source.read_bytes())
     def collect(self):
         tree = self.view/'root'

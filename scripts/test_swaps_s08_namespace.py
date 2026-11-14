@@ -222,6 +222,44 @@ class ActualNamespaceTests(unittest.TestCase):
             self.assertIn('current first failure',str(cause))
             self.assertNotIn('old closed failure',str(cause))
 
+    def test_selected_request_sync_preserves_bound_identity_and_refuses_changes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory);s=ns4.controller(23);s.ROOT=root
+            authority=fixture(root,s);original_mount=s.late_abort_immutable_mounts
+            def selected_mount(mount):
+                ordinal=s.OPERATIONAL_RUN_ORDINAL;s.OPERATIONAL_RUN_ORDINAL=23
+                try:original_mount(mount,authority)
+                finally:s.OPERATIONAL_RUN_ORDINAL=ordinal
+            # Reuse the production builder; replace unrelated retained authority
+            # setup with fixture DATA, as in the namespace regression below.
+            s.OPERATIONAL_RUN_ORDINAL=5;s.OPERATIONAL_TAIL_ONLY=False
+            s.late_abort_immutable_mounts=selected_mount
+            for name in ('requests/final-external-bob.json','requests/final-external-bob.retained','core/setup.json'):
+                put(root/'core/service-view/root',name,(root/name).read_bytes())
+            tools=type('Tools',(),dict(TOOLS=root/'tools'))()
+            with mock.patch.object(s,'core_module',return_value=tools):
+                _,view=s.service_mounts(dict(wallet_test=dict(path='/usr/bin/true')),static_preflight=True)
+            s.OPERATIONAL_RUN_ORDINAL=23
+            s.intake_only_successor_authority=lambda **_:authority
+            service=s.CoreService.__new__(s.CoreService);service.view=view
+            name=Path('requests/final-external-bob.json');backing=view/'root'/name
+            identity=backing.stat();description=(view/'mounted-inputs.json').read_bytes()
+            for _ in range(2):
+                service.sync_input(name)
+                self.assertIn(str(name),s.mounted_input_roles(view))
+                self.assertEqual(backing.stat(),identity)
+                self.assertEqual((view/'mounted-inputs.json').read_bytes(),description)
+            # Mutable inputs still synchronize, without touching the bound input.
+            put(root,'fixture-mutable.json',dict(fixture='mutable'))
+            service.sync_input(Path('fixture-mutable.json'))
+            self.assertEqual((view/'root/fixture-mutable.json').read_bytes(),(root/'fixture-mutable.json').read_bytes())
+            raw=(root/name).read_bytes();put(root,name,raw+b' ')
+            with self.assertRaisesRegex(RuntimeError,'S08_LATE_ABORT_STATIC_PIN'):
+                service.sync_input(name)
+            put(root,name,raw);s.replace_view(backing,raw)
+            with self.assertRaisesRegex(RuntimeError,'S08_MOUNT_INPUT_BACKING_CHANGED'):
+                service.sync_input(name)
+
     def test_production_builder_both_restrictions_and_real_handler(self):
         for scenario in ('old','fresh','stale','changed','missing','policy','request','scope','expired','output','readonly-output','after','outer-errors'):
             started=time.monotonic()
