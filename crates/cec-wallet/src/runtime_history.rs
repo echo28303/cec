@@ -772,6 +772,62 @@ pub(crate) fn download_p10_snapshot(
     download_snapshot_with_pairs(config, after, cancel, deadline, CachePairs::P10Retained)
 }
 
+/// One public observation target only. Its untrusted target is bounded before
+/// downloading; unlike wallet catch-up this never loops through a distant tip.
+pub(crate) fn download_p10_observation(
+    config: &HistoryConfig,
+    after: u64,
+    cancel: Arc<AtomicBool>,
+    deadline: Instant,
+) -> Result<u64, HistoryFailure> {
+    let began = Instant::now();
+    let downloaded = download_suffix_with_pairs(
+        config,
+        after,
+        MAX_TURN,
+        cancel,
+        deadline,
+        None,
+        CachePairs::P10Retained,
+    );
+    let result = match downloaded {
+        Ok(result) => result,
+        Err(failure) => {
+            eprintln!(
+                "SWAP_ABORT_PUBLIC stage=Download evidence={}",
+                serde_json::json!({
+                    "after_height":after,"elapsed_us":began.elapsed().as_micros(),
+                    "error":failure.error,"work":failure.work
+                })
+            );
+            return Err(failure);
+        }
+    };
+    // The final fetched block authenticates its predecessor's application
+    // result. It is verification evidence, not a third observation target.
+    let target = observation_target(after, result.target_height);
+    eprintln!(
+        "SWAP_ABORT_PUBLIC stage=Download evidence={}",
+        serde_json::json!({
+            "after_height":after,"target_height":target.as_ref().ok(),
+            "signed_successor_height":result.target_height,"observed_tip":result.observed_tip,
+            "elapsed_us":began.elapsed().as_micros(),"error":target.as_ref().err(),"work":result.work
+        })
+    );
+    target.map_err(|error| HistoryFailure {
+        error,
+        work: result.work,
+    })
+}
+
+fn observation_target(after: u64, successor: u64) -> Result<u64, HistoryError> {
+    let downloaded = successor.checked_sub(after).ok_or(HistoryError::Evidence)?;
+    if !(1..=MAX_TURN).contains(&downloaded) {
+        return Err(HistoryError::Evidence);
+    }
+    Ok(successor - 1)
+}
+
 #[derive(Clone, Copy)]
 enum CachePairs {
     Strict,
@@ -3329,6 +3385,18 @@ mod inner_limit_tests {
         drop(acquire(&cfg).unwrap());
         assert_eq!(fs::metadata(cache.join("cache.lock")).unwrap().ino(), inode);
         fs::remove_dir_all(cache).unwrap();
+    }
+
+    #[test]
+    fn public_observation_download_bound_includes_successor() {
+        assert_eq!(observation_target(7, 8), Ok(7));
+        assert_eq!(observation_target(7, 7 + MAX_TURN), Ok(7 + MAX_TURN - 1));
+        assert_eq!(observation_target(7, 7), Err(HistoryError::Evidence));
+        assert_eq!(observation_target(7, 6), Err(HistoryError::Evidence));
+        assert_eq!(
+            observation_target(7, 8 + MAX_TURN),
+            Err(HistoryError::Evidence)
+        );
     }
 
     #[test]

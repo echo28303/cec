@@ -524,6 +524,26 @@ impl VerifiedIncremental {
     pub fn applied(&mut self, id: &Id) -> Result<Option<(u64, u32)>, ReplayError> {
         self.read(|ledger| ledger.applied(id))
     }
+    /// Inclusion DATA for one bounded wallet reconciliation page. All rows
+    /// belong to this immutable public root; both lease edges remain fresh and
+    /// a failed lookup still performs the closing authority check. No result
+    /// authorizes a private mutation without the caller's ordinary inspection.
+    pub fn applied_batch(&mut self, ids: &[Id]) -> Result<Vec<Option<(u64, u32)>>, ReplayError> {
+        if ids.len() > 32 {
+            return Err(ReplayError::Evidence);
+        }
+        self.read(|ledger| {
+            let mut rows = Vec::with_capacity(ids.len());
+            for (index, id) in ids.iter().enumerate() {
+                let row = match ids[..index].iter().position(|previous| previous == id) {
+                    Some(previous) => rows[previous],
+                    None => ledger.applied(id)?,
+                };
+                rows.push(row);
+            }
+            Ok(rows)
+        })
+    }
     pub fn accepted_root(&mut self, root: &Id) -> Result<bool, ReplayError> {
         self.read(|ledger| ledger.accepted_root(root))
     }
@@ -662,6 +682,7 @@ pub fn begin_history_recovery(
     } = restore_public(genesis, &data, directory)?;
     lease.check().map_err(|_| ReplayError::ProtectedState)?;
     let basis = ReplayBasis {
+        observation_origin: None,
         selection_hash: recovery.source_hash(),
         public_record_hash: Some(recovery.source_public()),
         height: ledger.height(),
@@ -682,7 +703,15 @@ pub fn begin_history_recovery(
 /// Read-only public work basis, minted only from a selected protected view.
 /// Moving this value to a worker releases the selected read lease and writer
 /// actor may continue private commits. No Deserialize/Clone/trust constructor.
+struct ObservationOrigin {
+    wallet: Id,
+    // Binds the exact begin call and retained lease, even for independently
+    // opened copies with equal serialized wallet/head identities.
+    seal: Arc<()>,
+}
 struct ReplayBasis {
+    // Only ordinary selected suffix replay can mint a current observation.
+    observation_origin: Option<ObservationOrigin>,
     selection_hash: Id,
     public_record_hash: Option<Id>,
     height: u64,
@@ -770,6 +799,10 @@ pub fn begin_suffix(
         .map_err(|_| ReplayError::ProtectedState)?;
     view.check_current()?;
     let basis = ReplayBasis {
+        observation_origin: Some(ObservationOrigin {
+            wallet: view.lease.wallet_identity(),
+            seal: Arc::new(()),
+        }),
         selection_hash: view.source_selection_hash,
         public_record_hash: Some(public_record_hash),
         height: view.ledger.height(),
@@ -787,6 +820,214 @@ pub fn begin_suffix(
     };
     start.set_publication_budget(head.publication_budget());
     Ok(start)
+}
+
+/// Pins the exact protected owner base while an unselected public worker runs.
+/// This is never a selected view or mutation capability.
+pub struct ObservationLease {
+    lease: ProtectedReadLease,
+    seal: Arc<()>,
+    public_record: Id,
+    source_height: u64,
+    source_app_hash: Id,
+}
+
+/// Start ordinary suffix verification while retaining an independent current
+/// owner lease. Public COW/cache writes are allowed; private selection is not.
+pub fn begin_observation_suffix(
+    genesis: &ApplicationGenesis,
+    head: &OpenedJointHead,
+    directory: &Path,
+) -> Result<(ReplayStart, ObservationLease), ReplayError> {
+    let lease = head
+        .protected_read_lease()
+        .map_err(|_| ReplayError::ProtectedState)?;
+    let start = begin_suffix(genesis, head, directory)?;
+    let binding = ObservationLease {
+        lease,
+        seal: start
+            .basis
+            .observation_origin
+            .as_ref()
+            .ok_or(ReplayError::ProtectedState)?
+            .seal
+            .clone(),
+        public_record: start
+            .basis
+            .public_record_hash
+            .ok_or(ReplayError::ProtectedState)?,
+        source_height: start.basis.height,
+        source_app_hash: start.basis.app_hash,
+    };
+    binding.check_basis(&start.basis)?;
+    Ok((start, binding))
+}
+impl ObservationLease {
+    pub fn check_current(&self) -> Result<(), ReplayError> {
+        self.lease
+            .check_current()
+            .map_err(|_| ReplayError::ProtectedState)
+    }
+    pub fn source_height(&self) -> u64 {
+        self.source_height
+    }
+    pub fn source_app_hash(&self) -> Id {
+        self.source_app_hash
+    }
+    pub fn source_selection_hash(&self) -> Id {
+        self.lease.selection_hash()
+    }
+    pub fn source_public_record_hash(&self) -> Id {
+        self.public_record
+    }
+    pub fn source_wallet_identity(&self) -> Id {
+        self.lease.wallet_identity()
+    }
+    fn check_basis(&self, basis: &ReplayBasis) -> Result<(), ReplayError> {
+        self.lease
+            .check_current()
+            .map_err(|_| ReplayError::ProtectedState)?;
+        let context = self.lease.expected_context();
+        if !basis.observation_origin.as_ref().is_some_and(|origin| {
+            origin.wallet == self.lease.wallet_identity() && Arc::ptr_eq(&origin.seal, &self.seal)
+        }) || basis.selection_hash != self.lease.selection_hash()
+            || basis.public_record_hash != Some(self.public_record)
+            || basis.height != self.source_height
+            || basis.app_hash != self.source_app_hash
+            || basis.context.network != context.network
+            || basis.context.config != context.config
+            || basis.context.profile != context.profile
+            || basis.genesis_hash != context.genesis
+        {
+            return Err(ReplayError::ProtectedState);
+        }
+        Ok(())
+    }
+}
+
+/// Current read-only public suffix, bound to an unchanged protected owner base.
+/// No Clone, Deserialize, selected-view conversion or candidate access exists.
+/// Rooted row queries interpret one immutable completion and check the pinned
+/// owner lease at both edges, including failed reads. Metadata accessors are
+/// provenance DATA; consumers recheck currentness before using/returning it.
+///
+/// The selected and observation types are deliberately distinct:
+/// ```
+/// use cec_abci::incremental::{ObservedIncremental, VerifiedIncremental};
+/// fn selected(view: VerifiedIncremental) -> VerifiedIncremental { view }
+/// fn observed(view: ObservedIncremental) -> ObservedIncremental { view }
+/// ```
+/// ```compile_fail
+/// use cec_abci::incremental::{ObservedIncremental, VerifiedIncremental};
+/// fn promote(view: ObservedIncremental) -> VerifiedIncremental { view.into() }
+/// ```
+pub struct ObservedIncremental {
+    completed: CompletedReplay,
+    binding: ObservationLease,
+    work: ReplayWork,
+    successor_work: ReplayWork,
+    successor_block_hash: Id,
+    successor_ledger_work: cec_ledger::paged_state::PagedLedgerWork,
+    successor_index_work: Vec<page_store::Work>,
+    successor_evidence_work: page_store::Work,
+}
+impl ObservedIncremental {
+    pub fn check_current(&self) -> Result<(), ReplayError> {
+        self.binding.check_basis(&self.completed.basis)
+    }
+    fn read<T>(
+        &mut self,
+        query: impl FnOnce(&mut CompletedReplay) -> Result<T, ReplayError>,
+    ) -> Result<T, ReplayError> {
+        self.check_current()?;
+        let result = query(&mut self.completed);
+        self.check_current()?;
+        result
+    }
+    pub fn source_selection_hash(&self) -> Id {
+        self.completed.source_selection_hash()
+    }
+    pub fn source_public_record_hash(&self) -> Id {
+        self.binding.public_record
+    }
+    pub fn source_height(&self) -> u64 {
+        self.binding.source_height
+    }
+    pub fn source_app_hash(&self) -> Id {
+        self.binding.source_app_hash
+    }
+    pub fn source_wallet_identity(&self) -> Id {
+        self.binding.lease.wallet_identity()
+    }
+    pub fn height(&self) -> u64 {
+        self.completed.height()
+    }
+    pub fn app_hash(&self) -> Id {
+        self.completed.app_hash()
+    }
+    pub fn consensus_time(&self) -> Option<cec_core::block_context::ConsensusTime> {
+        self.completed.consensus_time()
+    }
+    pub fn network_descriptor(&self) -> &cec_ledger::descriptor::NetworkDescriptor {
+        self.completed.network_descriptor()
+    }
+    pub fn payment_count(&self) -> u64 {
+        self.completed.payment_count()
+    }
+    pub fn payment(
+        &mut self,
+        index: u64,
+    ) -> Result<cec_ledger::paged_state::PublicPaymentRow, ReplayError> {
+        self.read(|view| view.payment(index))
+    }
+    pub fn commitment(&mut self, position: u64) -> Result<Id, ReplayError> {
+        self.read(|view| view.commitment(position))
+    }
+    pub fn applied(&mut self, id: &Id) -> Result<Option<(u64, u32)>, ReplayError> {
+        self.read(|view| view.applied(id))
+    }
+    pub fn spend(&mut self, nf: &Id) -> Result<Option<Id>, ReplayError> {
+        self.read(|view| view.spend(nf))
+    }
+    pub fn authenticated_native_cursor(&mut self) -> Result<(Id, Id), ReplayError> {
+        self.read(CompletedReplay::authenticated_native_cursor)
+    }
+    /// Total target-suffix plus signed-successor verification work. Bytes are
+    /// actual helper history reads; executable pin bytes remain separate.
+    pub fn work(&self) -> &ReplayWork {
+        &self.work
+    }
+    pub fn target_work(&self) -> &ReplayWork {
+        self.completed.work()
+    }
+    pub fn successor_work(&self) -> &ReplayWork {
+        &self.successor_work
+    }
+    pub fn successor_height(&self) -> u64 {
+        // Construction checked this addition before verifying the successor.
+        self.height() + 1
+    }
+    pub fn successor_block_hash(&self) -> Id {
+        self.successor_block_hash
+    }
+    pub fn successor_ledger_work(&self) -> cec_ledger::paged_state::PagedLedgerWork {
+        self.successor_ledger_work
+    }
+    pub fn successor_index_work(&self) -> &[page_store::Work] {
+        &self.successor_index_work
+    }
+    pub fn successor_evidence_work(&self) -> page_store::Work {
+        self.successor_evidence_work
+    }
+    pub fn ledger_work(&self) -> cec_ledger::paged_state::PagedLedgerWork {
+        self.completed.ledger_work()
+    }
+    pub fn index_work(&self) -> Vec<page_store::Work> {
+        self.completed.index_work()
+    }
+    pub fn evidence_work(&self) -> page_store::Work {
+        self.completed.evidence_work()
+    }
 }
 
 /// An unselected completed replay. Only the observer can construct this seal;
@@ -809,6 +1050,87 @@ pub struct CompletedReplay {
     history_sources: Vec<(crate::recovery_history::Object, PathBuf)>,
 }
 impl CompletedReplay {
+    /// Authenticate the target post-state with a genuinely signed H+1 header
+    /// using the SAME native observer and evaluator as ordinary replay. H+1 is
+    /// evaluated only in a separate public COW view; the returned observation
+    /// retains H's exact result/time and has no selected-state conversion.
+    /// Recovery/bootstrap completions and mismatched per-start leases refuse.
+    pub fn observe_after_successor(
+        self,
+        binding: ObservationLease,
+        genesis: &ApplicationGenesis,
+        directory: &Path,
+        helper: &Path,
+        engine_genesis_file: &Path,
+        blocks_directory: &Path,
+        cancel: Arc<AtomicBool>,
+        deadline: Instant,
+    ) -> Result<ObservedIncremental, ReplayError> {
+        binding.check_basis(&self.basis)?;
+        let verified = (|| {
+            crate::native::check_control(&cancel, deadline)?;
+            let next = self.height().checked_add(1).ok_or(ReplayError::Evidence)?;
+            let descriptor = PagedStateDescriptor::decode(&self.paged_descriptor)?;
+            let mut ledger = open_from_genesis(directory, genesis, &descriptor)?;
+            ledger.set_publication_budget(self.evidence.publication_budget());
+            let mut evidence = evidence_store(directory, genesis)?;
+            evidence.set_publication_budget(self.evidence.publication_budget());
+            let basis = ReplayBasis {
+                // The discarded successor cannot mint observation authority.
+                observation_origin: None,
+                selection_hash: self.basis.selection_hash,
+                public_record_hash: self.basis.public_record_hash,
+                height: self.height(),
+                app_hash: self.app_hash(),
+                context: self.context(),
+                genesis_hash: self.genesis_hash(),
+            };
+            let mut successor = complete(
+                genesis,
+                directory,
+                helper,
+                engine_genesis_file,
+                blocks_directory,
+                next,
+                basis,
+                ledger,
+                self.prefix.clone(),
+                evidence,
+                self.evidence_root.clone(),
+                self.previous_app_hash,
+                cancel.clone(),
+                deadline,
+            )?;
+            // complete checked this header before applying H+1. Keep the
+            // explicit consuming-boundary equality as part of the closed seal.
+            if successor.height() != next || successor.previous_app_hash != self.app_hash() {
+                return Err(ReplayError::Evidence);
+            }
+            let (successor_block_hash, parent) = successor.authenticated_native_cursor()?;
+            if parent != self.prefix.block_hash()? {
+                return Err(ReplayError::Evidence);
+            }
+            let mut work = self.work.clone();
+            work.add(&successor.work)?;
+            crate::native::check_control(&cancel, deadline)?;
+            Ok((work, successor_block_hash, successor))
+        })();
+        // Invalid/uncertain current bases take precedence on failed work too.
+        binding.check_basis(&self.basis)?;
+        let (work, successor_block_hash, successor) = verified?;
+        let observed = ObservedIncremental {
+            work,
+            successor_block_hash,
+            successor_work: successor.work.clone(),
+            successor_ledger_work: successor.ledger_work(),
+            successor_index_work: successor.index_work(),
+            successor_evidence_work: successor.evidence_work(),
+            completed: self,
+            binding,
+        };
+        observed.check_current()?;
+        Ok(observed)
+    }
     pub fn verify_fee_group_evidence(&mut self, group: &[u8]) -> Result<Id, ReplayError> {
         let descriptor = self.ledger.network_descriptor().clone();
         let context = self.ledger.context();
@@ -1005,14 +1327,15 @@ fn complete(
         .is_some_and(|active| {
             genesis
                 .operational_extension()
-                .map(|selected| selected.identity())
+                .map(|selected| selected.for_state_height(start).identity())
                 != Some(active.identity())
         })
     {
         return Err(ReplayError::Evidence);
     }
-    if let Some(extension) = genesis.operational_extension()
-        && start == extension.anchor().height
+    if let Some(extension) = genesis
+        .operational_extension()
+        .and_then(|e| e.for_activation_height(start))
     {
         let anchor = extension.anchor();
         if prefix.block_hash()? != anchor.block_hash
@@ -1079,7 +1402,10 @@ fn complete(
                 if app_hash != ledger.state_hash() {
                     return Err(ReplayError::Evidence);
                 }
-                if let Some(extension) = genesis.operational_extension() {
+                if let Some(extension) = genesis
+                    .operational_extension()
+                    .and_then(|e| e.for_activation_height(context.height))
+                {
                     let anchor = extension.anchor();
                     if context.height == anchor.height
                         && (context.engine_hash != Some(anchor.block_hash)
@@ -1112,8 +1438,9 @@ fn complete(
                         selected_tree_work_unknown_attempts: ledger
                             .selected_tree_work_unknown_attempts(),
                     })?;
-                if let Some(extension) = genesis.operational_extension()
-                    && ledger.height() == extension.anchor().height
+                if let Some(extension) = genesis
+                    .operational_extension()
+                    .and_then(|e| e.for_activation_height(ledger.height()))
                 {
                     ledger.arm_operational_extension(extension)?;
                 }
@@ -1310,6 +1637,7 @@ pub fn bootstrap_with_cancel_observed(
         .selection_hash()
         .map_err(|_| ReplayError::ProtectedState)?;
     let basis = ReplayBasis {
+        observation_origin: None,
         selection_hash: source_selection_hash,
         public_record_hash: None,
         height: 0,
@@ -1936,6 +2264,7 @@ pub fn recover_joint_with_cancel(
             _ => return Err(ReplayError::ProtectedState),
         }
         let basis = ReplayBasis {
+            observation_origin: None,
             selection_hash: lease.selection_hash(),
             public_record_hash: Some(
                 head.public_record_hash()
@@ -2116,6 +2445,7 @@ fn repair_with_cancel_inner(
         Err(_) => return Err(ReplayError::ProtectedState),
     }
     let basis = ReplayBasis {
+        observation_origin: None,
         selection_hash: lease.selection_hash(),
         public_record_hash: Some(source_public_record),
         height: 0,

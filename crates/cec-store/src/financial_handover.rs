@@ -149,6 +149,8 @@ pub struct FinancialHandoverStatus {
     pub installed: Option<Id>,
     pub reserved_journal_bytes: u64,
     pub max_journal_bytes: u64,
+    pub completed_handovers: u8,
+    pub remaining_handovers: usize,
 }
 /// Public safety knowledge only; no input opening, witness or private journal
 /// record is returned. This query does not learn or install a dependency.
@@ -1913,6 +1915,10 @@ impl DurableWriter {
             installed,
             reserved_journal_bytes: g.state.financial.credit,
             max_journal_bytes: g.resources.max_journal_bytes,
+            completed_handovers: g.state.local.completed_handovers(),
+            remaining_handovers: (g.state.local.installed_transition_allowance() as usize)
+                .checked_sub(g.state.financial.releases.len())
+                .ok_or(StoreError::Integrity)?,
         })
     }
     pub fn handover_transition(&self) -> Result<Transition, StoreError> {

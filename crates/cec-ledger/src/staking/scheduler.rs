@@ -1,4 +1,5 @@
 use super::*;
+use std::borrow::Cow;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EvidenceStatus {
@@ -609,6 +610,7 @@ impl State {
         // Completion debt is enforced after owner operations, not before the
         // exact-fit continuation has a chance to discharge its reserved step.
         next.validate()?;
+        next.inherit_checked_reward_history(self)?;
         *self = next;
         Ok(effects)
     }
@@ -857,8 +859,9 @@ impl State {
             } else {
                 let entries =
                     entry::projection(&next, &next.pools, &next.current, &entry_ids, &ids, height)?;
-                let mut projected = next.clone();
+                let mut projected = Cow::Borrowed(&next);
                 if entries.monetary.is_some() {
+                    let projected = projected.to_mut();
                     projected.monetary = entries.monetary.clone();
                     projected.pools = entries.accounts.clone();
                 }
@@ -1012,6 +1015,7 @@ impl State {
             reward_atoms,
             fee_atoms,
         };
+        next.inherit_checked_reward_history(self)?;
         *self = next;
         Ok(effects)
     }

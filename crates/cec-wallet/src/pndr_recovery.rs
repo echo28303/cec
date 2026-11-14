@@ -93,10 +93,19 @@ fn selected_row_digest(store: &mut WalletStore) -> Result<(Id, Id, u64)> {
     Ok((metadata, rows.finalize().into(), count))
 }
 fn inspection(store: &mut WalletStore, archive: &Path) -> Result<Inspection> {
+    let timer = crate::pndr_archive_verifier::Stage::start("inspection_store_audit");
     store.audit()?;
+    drop(timer);
+    let timer = crate::pndr_archive_verifier::Stage::start("inspection_export_audit");
     audit_export_engine(&mut store.engine)?;
+    drop(timer);
+    let timer = crate::pndr_archive_verifier::Stage::start("inspection_ancestry");
     pndr_native::ancestry(&mut store.engine)?;
+    drop(timer);
+    let timer = crate::pndr_archive_verifier::Stage::start("inspection_row_digest");
     let (metadata, rows, count) = selected_row_digest(store)?;
+    drop(timer);
+    let _timer = crate::pndr_archive_verifier::Stage::start("inspection_archive_hash");
     let mut file = File::open(archive).map_err(|_| WalletError::Io)?;
     let mut hash = Sha256::new();
     let mut b = Zeroizing::new([0; 65536]);
@@ -154,6 +163,15 @@ pub(crate) fn selected_financial_data(store: &mut WalletStore) -> Result<NativeF
 #[cfg(test)]
 pub(crate) fn selected_native_data(store: &mut WalletStore) -> Result<Selection> {
     pndr_native::capture_joint(&mut store.engine)
+}
+/// DATA-only copy-on-write successor of a freshly guarded disposable import.
+#[cfg(all(test, feature = "pndr-send-candidate"))]
+pub(crate) fn fixture_append_guarded_archive_rows(
+    store: &mut WalletStore,
+    rows: Vec<(Vec<u8>, Vec<u8>)>,
+    destination: &Path,
+) -> Result<(Selection, Vec<u8>)> {
+    pndr_native::fixture_append_guarded_archive_rows(&mut store.engine, rows, destination)
 }
 #[cfg(test)]
 pub(crate) fn audit_materialized_parent(
@@ -324,6 +342,7 @@ fn export_joint_staged(
     path: &Path,
     stage: &mut &'static str,
 ) -> Result<JointDescriptor> {
+    crate::indexed_store::record_observation_archive_build();
     *stage = "ENSURE_COMMITTED";
     store.ensure_committed()?;
     *stage = "CAPTURE_JOINT";
@@ -409,23 +428,64 @@ fn equal_inspection(a: &Inspection, b: &Inspection) -> bool {
         && a.row_count == b.row_count
 }
 pub(crate) fn audit_joint_runtime(store: &mut WalletStore) -> Result<()> {
-    audit_joint_keys(store)?;
+    #[cfg(feature = "pndr-send-candidate")]
+    let (context, wallet) = {
+        let head = store.joint_head()?;
+        (
+            head.expected_context().clone(),
+            head.wallet_identity().map_err(|_| WalletError::History)?,
+        )
+    };
+    audit_joint_runtime_data(
+        store,
+        #[cfg(feature = "pndr-send-candidate")]
+        &context,
+        #[cfg(feature = "pndr-send-candidate")]
+        wallet,
+    )
+}
+fn audit_joint_runtime_data(
+    store: &mut WalletStore,
+    #[cfg(feature = "pndr-send-candidate")] context: &cec_abci::joint_head::Context,
+    #[cfg(feature = "pndr-send-candidate")] wallet: Id,
+) -> Result<()> {
+    {
+        let _timer = crate::pndr_archive_verifier::Stage::start("runtime_keys");
+        audit_joint_keys(store)?;
+    }
     #[cfg(feature = "pndr-note-import-candidate")]
-    audit_joint_deliveries(store)?;
-
+    {
+        let _timer = crate::pndr_archive_verifier::Stage::start("runtime_deliveries");
+        audit_joint_deliveries(store)?;
+    }
     if !store.runtime_page(None, 1)?.is_empty() {
         return Err(WalletError::Artifact);
     }
     #[cfg(feature = "pndr-send-candidate")]
-    store.audit_pndr_send()?;
+    {
+        let _timer = crate::pndr_archive_verifier::Stage::start("runtime_send");
+        store.audit_pndr_send()?;
+    }
     #[cfg(feature = "pndr-send-candidate")]
-    store.audit_pndr_contacts()?;
+    {
+        let _timer = crate::pndr_archive_verifier::Stage::start("runtime_contacts");
+        store.audit_pndr_contacts()?;
+    }
     #[cfg(feature = "pndr-send-candidate")]
-    store.audit_pndr_workflow()?;
+    {
+        let _timer = crate::pndr_archive_verifier::Stage::start("runtime_workflow");
+        store.audit_pndr_workflow_data(context, wallet)?;
+    }
     #[cfg(feature = "pndr-send-candidate")]
-    store.audit_dpos_owner()?;
+    {
+        let _timer = crate::pndr_archive_verifier::Stage::start("runtime_dpos");
+        store.audit_dpos_owner()?;
+    }
     #[cfg(feature = "pndr-send-candidate")]
-    store.audit_swap_owner()?;
+    {
+        let _timer = crate::pndr_archive_verifier::Stage::start("runtime_swaps");
+        store.audit_swap_owner()?;
+    }
     Ok(())
 }
 /// Validate the retained S16 domains with the normal archive import. This is a
@@ -584,11 +644,32 @@ pub(crate) fn audit_publication_import_contents(
     source: &cec_abci::joint_head::RootedPrivateSelection,
     bootstrap: bool,
 ) -> Result<()> {
+    let timer = crate::pndr_archive_verifier::Stage::start("publication_store_audit");
     store.audit()?;
+    drop(timer);
+    let timer = crate::pndr_archive_verifier::Stage::start("publication_export_audit");
     audit_export_engine(&mut store.engine)?;
+    drop(timer);
+    let timer = crate::pndr_archive_verifier::Stage::start("publication_parent");
     pndr_native::publication_parent(&mut store.engine, source, bootstrap)?;
+    drop(timer);
+    let timer = crate::pndr_archive_verifier::Stage::start("publication_retention");
     pndr_native::publication_retention(&mut store.engine)?;
+    drop(timer);
+    let timer = crate::pndr_archive_verifier::Stage::start("publication_runtime");
+    #[cfg(feature = "pndr-send-candidate")]
+    {
+        let context = store.joint_head()?.expected_context().clone();
+        let reader = pndr_native::guarded_archive_reader(&mut store.engine, selection)?;
+        let mut data = retained_projection_store(reader)?;
+        audit_joint_runtime_data(&mut data, &context, selection.wallet)?;
+        crate::pndr_archive_verifier::Stage::audit_work(data.engine.archive_audit_work());
+        // DATA reader drops here. No checked fact or authority crosses requests.
+    }
+    #[cfg(not(feature = "pndr-send-candidate"))]
     audit_joint_runtime(store)?;
+    drop(timer);
+    let _timer = crate::pndr_archive_verifier::Stage::start("publication_selection_guard");
     if !pndr_native::capture_joint(&mut store.engine)?.same(selection) {
         return Err(WalletError::JournalRollback);
     }
@@ -2223,7 +2304,8 @@ pub(crate) fn retained_escape_projection_from_data(
     {
         return Err(WalletError::RecoveryGuarded);
     }
-    data.audit_pndr_send()?;
+    // The sole FrozenExport caller already performed audit_publication_candidate,
+    // including the complete send audit on this same immutable reader.
     Ok((
         data.pndr_send_local_state(&operation.native_command)?,
         retained_pending_projection(&mut data, operation.native_command)?,

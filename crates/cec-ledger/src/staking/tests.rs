@@ -2711,14 +2711,138 @@ fn swaps_s08_fast_epoch_snapshot_and_retained_state() {
     let f = build_fixture_count(100_000, true, 4);
     let mut config = f.state.config;
     config.local_profile = cec_core::pndr_s28_capacity::SwapsS08Local::identity();
-    let swaps = State::initialize(&f.state.genesis, &f.trust, config).unwrap();
+    let mut swaps = State::initialize(&f.state.genesis, &f.trust, config).unwrap();
+    // The shared empty-tree root must retain the staking codec's exact relation.
+    let mut empty = FieldBytes::new([0; 32]).unwrap().field();
+    for level in 0..cec_nam::note::DEPTH {
+        empty = cec_nam::note::tree_hash(level, empty, empty);
+    }
+    assert!(swaps.commitments().is_empty());
+    assert_eq!(
+        swaps.root().unwrap().bytes(),
+        FieldBytes::from_field(empty).bytes()
+    );
     assert_eq!(swaps.config().epoch_blocks(), 5);
     assert!(swaps.is_snapshot(5));
     assert!(swaps.is_snapshot(10));
     assert!(!swaps.is_snapshot(6));
     assert_eq!((1..=4096).filter(|h| swaps.is_snapshot(*h)).count(), 819);
-    let restored =
-        State::decode(&swaps.genesis, &f.trust, config, &swaps.encode().unwrap()).unwrap();
+    let initial_receipt = swaps.checked_reward_history.clone();
+    assert!(swaps.checked_reward_history_matches(swaps.encode_with_hash().unwrap().1));
+    assert!(
+        !f.state
+            .checked_reward_history_matches(f.state.state_hash().unwrap())
+    );
+    // Ordinary and epoch transitions retain exact public-codec equivalence,
+    // including nonzero common-ledger reward and fee accounting.
+    for height in 1..=25 {
+        swaps
+            .begin_finalized(height, height, 0, [height as u8 | 1; 32], [99; 32], &[])
+            .unwrap();
+        assert!(swaps.encode_with_hash().is_err());
+        swaps.finish_finalized(height * 100, height % 3).unwrap();
+        let (bytes, hash) = swaps.encode_with_hash().unwrap();
+        assert!(swaps.checked_reward_history_matches(hash));
+        if [4, 5, 25].contains(&height) {
+            assert_eq!(bytes, swaps.encode().unwrap());
+        }
+    }
+    assert!(swaps.monetary.is_none());
+    let before = swaps.clone();
+    let (bytes, hash) = swaps.encode_with_hash().unwrap();
+    assert_eq!(hash, swaps.state_hash().unwrap());
+    assert!(swaps == before);
+    let restored = State::decode(&swaps.genesis, &f.trust, config, &bytes).unwrap();
+    assert_eq!(restored.encode().unwrap(), bytes);
+    assert!(restored.checked_reward_history_matches(hash));
+
+    // A missing or crossed receipt is not authority. A complete old state can
+    // establish a fresh receipt only through the full audit before advancing.
+    for receipt in [codec::CheckedRewardHistory::default(), initial_receipt] {
+        let mut missing = restored.clone();
+        missing.checked_reward_history = receipt;
+        assert!(missing == restored);
+        assert!(!missing.checked_reward_history_matches(hash));
+        assert_eq!(missing.encode_with_hash().unwrap().0, bytes);
+        block(&mut missing, 26, 2_600);
+        let (advanced, advanced_hash) = missing.encode_with_hash().unwrap();
+        assert!(missing.checked_reward_history_matches(advanced_hash));
+        assert_eq!(advanced, missing.encode().unwrap());
+    }
+
+    let mut pending = restored.clone();
+    pending
+        .begin_finalized(26, 26, 0, [27; 32], [99; 32], &[])
+        .unwrap();
+    let mut missing_pending = pending.clone();
+    missing_pending.checked_reward_history = codec::CheckedRewardHistory::default();
+    let mut changed_pending = pending.clone();
+    changed_pending
+        .in_progress
+        .as_mut()
+        .unwrap()
+        .exits
+        .push([7; 32]);
+    let mut owner_append = pending;
+    // COMPONENT DATA mutation of an owner field, not a newly authorized claim.
+    owner_append.commitments.push(scalar(237));
+    for mut changed in [missing_pending, changed_pending, owner_append] {
+        changed.finish_finalized(2_600, 2).unwrap();
+        let (changed_bytes, changed_hash) = changed.encode_with_hash().unwrap();
+        assert!(!changed.checked_reward_history_matches(changed_hash));
+        assert_eq!(changed_bytes, changed.encode().unwrap());
+    }
+
+    // These fields are omitted from the ordinary encoded bytes. They still
+    // invalidate reuse, including the permit omitted through its anchor.
+    let mut crossed_binding = restored.clone();
+    crossed_binding.binding[0] ^= 1;
+    assert!(!crossed_binding.checked_reward_history_matches(hash));
+    assert!(crossed_binding.encode_with_hash().is_err());
+    let mut armed = restored.clone();
+    let permit = cec_core::pndr_swaps_s08_extension::VerifiedOperationalExtension::verify(
+        &cec_core::pndr_swaps_s08_extension::approved_permit_bytes().unwrap(),
+    )
+    .unwrap();
+    assert!(armed.height <= permit.anchor().height);
+    armed.operational_extension = Some(permit);
+    assert!(!armed.checked_reward_history_matches(hash));
+    assert_eq!(armed.encode_with_hash().unwrap().0, bytes);
+    let successor = cec_core::pndr_swaps_s08_extension::VerifiedOperationalExtension::verify(
+        &cec_core::pndr_swaps_s08_extension::approved_successor_permit_bytes().unwrap(),
+    )
+    .unwrap();
+    armed.operational_extension = Some(successor);
+    assert!(!armed.checked_reward_history_matches(hash));
+    assert_eq!(armed.encode_with_hash().unwrap().0, bytes);
+
+    let mut reserve_transient = restored.clone();
+    reserve_transient
+        .transient_reserve_captures
+        .insert([1; 32], ([2; 32], 25, Units::ZERO));
+    let mut move_transient = restored.clone();
+    move_transient
+        .transient_move_flows
+        .insert([1; 32], ([2; 32], [3; 32], Units::ZERO));
+    let mut entry_transient = restored.clone();
+    entry_transient
+        .transient_entry_units
+        .insert([1; 32], ([2; 32], Role::SelfBond, Units::ZERO));
+    for transient in [reserve_transient, move_transient, entry_transient] {
+        assert!(!transient.checked_reward_history_matches(hash));
+        assert!(transient.encode_with_hash().is_err());
+    }
+
+    let mut corrupt = restored.clone();
+    corrupt.blocks.get_mut(&1).unwrap().reward_atoms += 1;
+    assert!(corrupt.encode().is_err());
+    assert!(corrupt.state_hash().is_err());
+    assert!(corrupt.encode_with_hash().is_err());
+    assert!(
+        corrupt
+            .begin_finalized(26, 26, 0, [27; 32], [99; 32], &[])
+            .is_err()
+    );
     assert_eq!(restored.config().epoch_blocks(), 5);
     assert_eq!(restored.is_snapshot(5), swaps.is_snapshot(5));
     config.local_profile =

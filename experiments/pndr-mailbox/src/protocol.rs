@@ -1492,3 +1492,211 @@ pub fn verify_get_batch(
     }
     Ok(out)
 }
+
+// A finite current-local inventory, not a reusable session or authority token.
+// Object frames are provisional until the final complete-audit frame. Each
+// frame keeps the existing object/catalog/publication size limit.
+pub(crate) const INVENTORY_REQUEST: usize =
+    GET_BATCH_FIXED + 32 + super::catalog::HEADER + REQUEST_FIXED + super::publication::HEADER;
+pub(crate) const INVENTORY_FRAME_FIXED: usize = 4 + 9 + 32 + 1;
+pub(crate) const INVENTORY_OBJECT: u8 = 1;
+pub(crate) const INVENTORY_HEAD: u8 = 2;
+pub(crate) const INVENTORY_PAGE: u8 = 3;
+pub(crate) const INVENTORY_TRANSACTION: u8 = 4;
+pub(crate) const INVENTORY_COMPLETE: u8 = 5;
+pub(crate) const INVENTORY_FRAME_MAX: usize = INVENTORY_FRAME_FIXED + 32 + RECEIPT_LEN + MAX_OBJECT;
+
+pub fn startup_inventory_request(
+    enrollment: &super::catalog::Enrollment,
+    publication: &super::journal::Capability12,
+    pair: &super::publication::wire::Pair,
+    query: Id,
+) -> Result<Zeroizing<Vec<u8>>> {
+    if query == [0; 32] || enrollment.read().grant().capacity != pair.capacity {
+        return Err(Error::Invalid);
+    }
+    let mut out = Zeroizing::new(Vec::with_capacity(4 + INVENTORY_REQUEST));
+    out.extend((INVENTORY_REQUEST as u32).to_be_bytes());
+    out.extend(b"PNDRS28Q\x03");
+    out.extend(pair.capacity.identity());
+    out.extend(3u16.to_be_bytes());
+    out.extend(pair.identity().map_err(|_| Error::Invalid)?);
+    out.extend(&super::catalog::request(1, enrollment.discover(), query, &[])?[4..]);
+    out.extend(&request(2, enrollment.read(), query, [0; 32], &[])?[4..]);
+    out.extend(
+        &super::publication::request_for_capacity(
+            super::publication::CURRENT,
+            publication,
+            query,
+            &[],
+            pair.capacity,
+        )?[4..],
+    );
+    Ok(out)
+}
+pub(crate) fn inventory_page_query(query: &Id, offset: u64, metrics: &Metrics) -> Id {
+    let mut bytes = b"PNDRS28-INVENTORY-PAGE\x01".to_vec();
+    bytes.extend(query);
+    bytes.extend(offset.to_be_bytes());
+    hash(&bytes, metrics)
+}
+pub(crate) fn inventory_frame(query: &Id, kind: u8, bytes: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
+    let bound = match kind {
+        INVENTORY_OBJECT => 32 + RECEIPT_LEN + MAX_OBJECT,
+        INVENTORY_HEAD => super::catalog::HEAD_LEN,
+        INVENTORY_PAGE => super::catalog::MAX_RESPONSE11,
+        INVENTORY_TRANSACTION => super::publication::wire::S28Local::MAX_BODY_BYTES,
+        INVENTORY_COMPLETE => 16,
+        _ => return Err(Error::Invalid),
+    };
+    if bytes.len() > bound {
+        return Err(Error::Invalid);
+    }
+    let mut out = Zeroizing::new(Vec::with_capacity(INVENTORY_FRAME_FIXED + bytes.len()));
+    out.extend(((INVENTORY_FRAME_FIXED - 4 + bytes.len()) as u32).to_be_bytes());
+    out.extend(b"PNDRS28R\x03");
+    out.extend(query);
+    out.push(kind);
+    out.extend(bytes);
+    Ok(out)
+}
+pub struct StartupInventory {
+    pub catalog: super::catalog::VerifiedCatalogPrefix,
+    pub fetched: Vec<Vec<u8>>,
+    pub transactions: std::collections::BTreeMap<Id, super::publication::Transaction>,
+    pub payload_bytes: u64,
+}
+/// No result escapes until complete physical/accounting/authority validation.
+/// The callback must return one bounded frame or an error (including EOF).
+pub(crate) fn read_startup_inventory(
+    mut next: impl FnMut() -> Result<Zeroizing<Vec<u8>>>,
+    enrollment: &super::catalog::Enrollment,
+    pair: &super::publication::wire::Pair,
+    query: Id,
+    metrics: &Metrics,
+) -> Result<StartupInventory> {
+    use super::{catalog as c, publication as v};
+    let mut objects = std::collections::BTreeMap::new();
+    let mut transactions = std::collections::BTreeMap::new();
+    let mut payload_bytes = 0u64;
+    let mut verifier: Option<c::Verifier> = None;
+    let mut offset = 0;
+    let mut head_count = 0;
+    let mut phase = 0;
+    loop {
+        let raw = next()?;
+        if raw.len() < INVENTORY_FRAME_FIXED
+            || raw.len() > INVENTORY_FRAME_MAX
+            || u32::from_be_bytes(raw[..4].try_into().unwrap()) as usize != raw.len() - 4
+            || &raw[4..13] != b"PNDRS28R\x03"
+            || raw[13..45] != query
+        {
+            return Err(Error::Invalid);
+        }
+        let body = &raw[INVENTORY_FRAME_FIXED..];
+        match raw[45] {
+            INVENTORY_OBJECT if phase == 0 => {
+                if body.len() < 32 + RECEIPT_LEN
+                    || body.len() > 32 + RECEIPT_LEN + MAX_OBJECT
+                    || objects.len() >= v::wire::S28Local::NAMESPACE_OBJECTS as usize
+                {
+                    return Err(Error::Invalid);
+                }
+                let object: Id = body[..32].try_into().unwrap();
+                let receipt = Receipt::verify(
+                    &body[32..32 + RECEIPT_LEN],
+                    enrollment.pin(),
+                    enrollment.namespace(),
+                    &object,
+                    metrics,
+                )?;
+                let bytes = &body[32 + RECEIPT_LEN..];
+                receipt.verify_bytes(bytes, metrics)?;
+                payload_bytes = payload_bytes
+                    .checked_add(bytes.len() as u64)
+                    .ok_or(Error::Invalid)?;
+                if payload_bytes > v::wire::S28Local::NAMESPACE_BYTES
+                    || objects.insert(object, (receipt, bytes.to_vec())).is_some()
+                {
+                    return Err(Error::Invalid);
+                }
+            }
+            INVENTORY_HEAD if phase == 0 => {
+                let head = c::Head::verify(body, enrollment, &query, metrics)?;
+                head_count = head.count();
+                verifier = Some(
+                    c::Verifier::begin(enrollment.clone(), body, query, None, metrics)
+                        .map_err(|_| Error::Denied)?,
+                );
+                phase = 1;
+            }
+            INVENTORY_PAGE if phase == 1 && offset < head_count => {
+                if body.len() > c::MAX_RESPONSE11 {
+                    return Err(Error::Invalid);
+                }
+                let limit = enrollment.discover().max_page();
+                verifier
+                    .as_mut()
+                    .ok_or(Error::Invalid)?
+                    .accept(
+                        body,
+                        inventory_page_query(&query, offset, metrics),
+                        limit,
+                        metrics,
+                    )
+                    .map_err(|_| Error::Denied)?;
+                offset = (offset + u64::from(limit)).min(head_count);
+            }
+            INVENTORY_TRANSACTION if phase >= 1 && offset == head_count => {
+                if body.len() > pair.capacity.max_body()
+                    || transactions.len() >= pair.capacity.max_transactions()
+                {
+                    return Err(Error::Invalid);
+                }
+                phase = 2;
+                let transaction = v::Transaction::parse(body, pair)?;
+                let id = transaction
+                    .statement
+                    .identity()
+                    .map_err(|_| Error::Invalid)?;
+                if transactions.insert(id, transaction).is_some() {
+                    return Err(Error::Invalid);
+                }
+            }
+            INVENTORY_COMPLETE if phase >= 1 && offset == head_count => {
+                if body.len() != 16
+                    || u32::from_be_bytes(body[..4].try_into().unwrap()) as usize != objects.len()
+                    || u64::from_be_bytes(body[4..12].try_into().unwrap()) != payload_bytes
+                    || u32::from_be_bytes(body[12..].try_into().unwrap()) as usize
+                        != transactions.len()
+                {
+                    return Err(Error::Invalid);
+                }
+                let catalog = verifier
+                    .ok_or(Error::Invalid)?
+                    .finish()
+                    .map_err(|_| Error::Denied)?;
+                if catalog.objects().len() != objects.len() {
+                    return Err(Error::IntegrityFailure);
+                }
+                let mut fetched = Vec::with_capacity(objects.len());
+                for expected in catalog.objects() {
+                    let (actual, bytes) = objects
+                        .remove(&expected.fields().object)
+                        .ok_or(Error::IntegrityFailure)?;
+                    if actual.bytes() != expected.bytes() {
+                        return Err(Error::IntegrityFailure);
+                    }
+                    fetched.push(bytes);
+                }
+                return Ok(StartupInventory {
+                    catalog,
+                    fetched,
+                    transactions,
+                    payload_bytes,
+                });
+            }
+            _ => return Err(Error::Invalid),
+        }
+    }
+}

@@ -37,6 +37,16 @@ pub(crate) const OPERATIONAL_BASE_PIN_SHA256: &str =
 pub(crate) const OPERATIONAL_BASE_QUERY_SHA256: &str =
     "2cb5d0a893deafa36b04f964db150164cf7aa262e4571f343a4b9fcd3a451008";
 const SWAP_OPERATIONAL_EFFECT_LEASE: &[u8] = b"p/swap-operational-effect-lease-run2/";
+const SWAP_OPERATIONAL_EFFECT_LEASE_RUN3: &[u8] = b"p/swap-operational-effect-lease-run3/";
+const SWAP_OPERATIONAL_EFFECT_LEASE_RUN4: &[u8] = b"p/swap-operational-effect-lease-run4/";
+const SWAP_OPERATIONAL_EFFECT_LEASE_RUN5: &[u8] = b"p/swap-operational-effect-lease-run5/";
+const SWAP_OPERATIONAL_FURTHER: [&[u8]; 5] = [
+    b"p/swap-operational-effect-lease-run6/",
+    b"p/swap-operational-effect-lease-run7/",
+    b"p/swap-operational-effect-lease-run8/",
+    b"p/swap-operational-effect-lease-run9/",
+    b"p/swap-operational-effect-lease-run10/",
+];
 const SWAP_OPERATIONAL_COMPLETION: &[u8] = b"p/swap-operational-claim-completion/";
 const SWAP_PROTECTED_RELEASE_COMPLETION: &[u8] = b"p/swap-protected-release-completion/";
 const SWAP_PROTECTED_READINESS_COMPLETION: &[u8] = b"p/swap-protected-readiness-completion/";
@@ -76,6 +86,13 @@ pub(crate) struct WorkflowOperation {
     pub command: [u8; 16],
     pub intent: WorkflowIntent,
     pub native_command: Id,
+}
+/// Immutable facts for one bounded history-reconciliation page. A transaction
+/// here remains pending DATA; inclusion and each mutation need their ordinary
+/// current public/private checks.
+pub(crate) struct WorkflowReconciliationData {
+    pub operation: WorkflowOperation,
+    pub pending_tx: Option<Id>,
 }
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(
@@ -660,8 +677,8 @@ impl OperationalClaimCompletion {
         Ok(())
     }
 }
-/// Run2 changes only the effect interval of an already installed operational
-/// completion. The original row, proof, candidate and consumption slot remain.
+/// An exact run changes only the effect interval of the original completion.
+/// Run 3 is appended separately; an observed Run 2 row is never replaced.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct OperationalEffectLease {
@@ -674,31 +691,237 @@ pub(crate) struct OperationalEffectLease {
     pub predecessor_clock_sha256: Id,
     pub master_authorization_sha256: Id,
     pub run_ordinal: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub predecessor_effect_lease_digest: Option<Id>,
     pub completion: crate::swap_monitor::CompletionGrant,
 }
 impl OperationalEffectLease {
     pub(crate) fn digest(&self) -> Result<Id> {
+        let domain: &[u8] = match self.run_ordinal {
+            2 => b"CEC/SWAP/operational-effect-lease-run2/v1",
+            3 => b"CEC/SWAP/operational-effect-lease-run3/v1",
+            4 => b"CEC/SWAP/operational-effect-lease-run4/v1",
+            5 => b"CEC/SWAP/operational-effect-lease-run5/v1",
+            6..=10 => b"CEC/SWAP/operational-effect-lease-further/v1",
+            _ => return Err(WalletError::History),
+        };
         Ok(cec_nam::digest(
-            b"CEC/SWAP/operational-effect-lease-run2/v1",
+            domain,
             &[&serde_json::to_vec(self).map_err(|_| WalletError::Artifact)?],
         ))
     }
     pub(crate) fn check_base(&self, base: &OperationalClaimCompletion) -> Result<()> {
-        if self.native_command != base.native_command
+        let predecessor_matches = match self.run_ordinal {
+            2 => {
+                self.predecessor_clock_sha256 == base.completion.supplement
+                    && self.predecessor_effect_lease_digest.is_none()
+            }
+            3 | 4 => {
+                hex::encode(self.predecessor_clock_sha256)
+                    == cec_core::pndr_swaps_s08_extension::RUN3_PREDECESSOR_CLOCK_SHA256
+            }
+            5 => {
+                hex::encode(self.predecessor_clock_sha256)
+                    == cec_core::pndr_swaps_s08_extension::RUN5_PREDECESSOR_CLOCK_SHA256
+            }
+            6..=10 => self.predecessor_clock_sha256 != [0; 32],
+            _ => false,
+        };
+        let successor = if (5..=10).contains(&self.run_ordinal) {
+            Some(
+                cec_core::pndr_swaps_s08_extension::VerifiedOperationalExtension::verify(
+                    &cec_core::pndr_swaps_s08_extension::approved_successor_permit_bytes()
+                        .map_err(|_| WalletError::History)?,
+                )
+                .map_err(|_| WalletError::History)?,
+            )
+        } else {
+            None
+        };
+        if successor.as_ref().is_some_and(|p| {
+            p.predecessor().map(|p| p.identity()) != Some(base.operational_extension_identity)
+        }) || self.native_command != base.native_command
             || self.base_operational_completion_digest != base.digest()?
-            || self.operational_extension_identity != base.operational_extension_identity
-            || self.predecessor_clock_sha256 != base.completion.supplement
+            || self.operational_extension_identity
+                != successor
+                    .as_ref()
+                    .map_or(base.operational_extension_identity, |p| p.identity())
+            || !predecessor_matches
             || hex::encode(self.master_authorization_sha256)
-                != "6238f3002190fa2006536d3a7564e21f0b50c131b7ea62a70ab1eff5fc9d2da9"
-            || self.run_ordinal != 2
+                != if self.run_ordinal >= 6 {
+                    cec_core::pndr_swaps_s08_extension::FURTHER_MASTER_SHA256
+                } else {
+                    cec_core::pndr_swaps_s08_extension::EFFECT_MASTER_SHA256
+                }
             || hex::encode(self.base_pin_sha256) != OPERATIONAL_BASE_PIN_SHA256
             || hex::encode(self.base_query_sha256) != OPERATIONAL_BASE_QUERY_SHA256
             || self.execution_selection_sha256 == [0; 32]
-            || self.completion.bounds.max_height != base.completion.bounds.max_height
+            || self.completion.bounds.max_height
+                != successor
+                    .as_ref()
+                    .map_or(base.completion.bounds.max_height, |p| {
+                        p.monitor_max_height()
+                    })
         {
             return Err(WalletError::History);
         }
-        self.completion.check_retained_successor(&base.completion)
+        match successor {
+            Some(p) => self
+                .completion
+                .check_operational_successor(&base.completion, &p),
+            None => self.completion.check_retained_successor(&base.completion),
+        }
+    }
+    /// A missing old row is DATA observed under the same selected snapshot.
+    /// Its later appearance, disappearance or replacement invalidates Run 3.
+    pub(crate) fn check_previous(
+        &self,
+        base: &OperationalClaimCompletion,
+        previous: Option<&Self>,
+    ) -> Result<()> {
+        self.check_base(base)?;
+        if !matches!(self.run_ordinal, 3 | 4)
+            || self.predecessor_effect_lease_digest != previous.map(Self::digest).transpose()?
+        {
+            return Err(WalletError::History);
+        }
+        if let Some(previous) = previous {
+            previous.check_base(base)?;
+            if previous.run_ordinal != 2
+                || previous.completion.supplement != self.predecessor_clock_sha256
+            {
+                return Err(WalletError::History);
+            }
+            self.completion
+                .check_retained_successor(&previous.completion)?;
+        }
+        Ok(())
+    }
+    pub(crate) fn run5_predecessor_digest(run2: Option<&Self>, run4: Option<&Self>) -> Result<Id> {
+        Ok(cec_nam::digest(
+            b"CEC/SWAP/operational-run5-wallet-predecessors/v1",
+            &[&serde_json::to_vec(&(run2, run4)).map_err(|_| WalletError::Artifact)?],
+        ))
+    }
+    pub(crate) fn check_run5_previous(
+        &self,
+        base: &OperationalClaimCompletion,
+        run2: Option<&Self>,
+        run4: Option<&Self>,
+    ) -> Result<()> {
+        self.check_base(base)?;
+        if self.run_ordinal != 5
+            || self.predecessor_effect_lease_digest
+                != Some(Self::run5_predecessor_digest(run2, run4)?)
+        {
+            return Err(WalletError::History);
+        }
+        if let Some(row) = run2 {
+            if row.run_ordinal != 2
+                || hex::encode(row.completion.supplement)
+                    != cec_core::pndr_swaps_s08_extension::RUN4_PREDECESSOR_CLOCK_SHA256
+            {
+                return Err(WalletError::History);
+            }
+            row.check_base(base)?;
+        }
+        if let Some(row) = run4 {
+            if row.run_ordinal != 4 || row.completion.supplement != self.predecessor_clock_sha256 {
+                return Err(WalletError::History);
+            }
+            row.check_previous(base, run2)?;
+        }
+        Ok(())
+    }
+    pub(crate) fn further_predecessor_digest(
+        run2: Option<&Self>,
+        run4: Option<&Self>,
+        run5: Option<&Self>,
+        prior: &[Self],
+    ) -> Result<Id> {
+        Ok(cec_nam::digest(
+            b"CEC/SWAP/operational-further-wallet-predecessors/v1",
+            &[&serde_json::to_vec(&(run2, run4, run5, prior))
+                .map_err(|_| WalletError::Artifact)?],
+        ))
+    }
+    pub(crate) fn check_further_previous(
+        &self,
+        base: &OperationalClaimCompletion,
+        run2: Option<&Self>,
+        run4: Option<&Self>,
+        run5: Option<&Self>,
+        prior: &[Self],
+    ) -> Result<()> {
+        self.check_base(base)?;
+        if !(6..=10).contains(&self.run_ordinal)
+            || prior.len() > 4
+            || self.predecessor_effect_lease_digest
+                != Some(Self::further_predecessor_digest(run2, run4, run5, prior)?)
+        {
+            return Err(WalletError::History);
+        }
+        if let Some(row) = run2 {
+            if row.run_ordinal != 2 {
+                return Err(WalletError::History);
+            }
+            row.check_base(base)?;
+        }
+        if let Some(row) = run4 {
+            if row.run_ordinal != 4 {
+                return Err(WalletError::History);
+            }
+            row.check_previous(base, run2)?;
+        }
+        if let Some(row) = run5 {
+            row.check_run5_previous(base, run2, run4)?;
+            self.completion.check_retained_successor(&row.completion)?;
+        }
+        let mut previous = 5;
+        for (i, row) in prior.iter().enumerate() {
+            if row.run_ordinal <= previous || row.run_ordinal >= self.run_ordinal {
+                return Err(WalletError::History);
+            }
+            row.check_further_previous(base, run2, run4, run5, &prior[..i])?;
+            self.completion.check_retained_successor(&row.completion)?;
+            previous = row.run_ordinal;
+        }
+        Ok(())
+    }
+    pub(crate) fn check_further_collection(
+        base: Option<&OperationalClaimCompletion>,
+        run2: Option<&Self>,
+        run3: Option<&Self>,
+        run4: Option<&Self>,
+        run5: Option<&Self>,
+        rows: &[Self],
+    ) -> Result<()> {
+        if rows.len() > 5 || (!rows.is_empty() && run3.is_some()) {
+            return Err(WalletError::History);
+        }
+        for (i, row) in rows.iter().enumerate() {
+            row.check_further_previous(
+                base.ok_or(WalletError::History)?,
+                run2,
+                run4,
+                run5,
+                &rows[..i],
+            )?;
+        }
+        Ok(())
+    }
+    fn storage_key(&self) -> Result<Vec<u8>> {
+        Ok(key(
+            match self.run_ordinal {
+                2 => SWAP_OPERATIONAL_EFFECT_LEASE,
+                3 => SWAP_OPERATIONAL_EFFECT_LEASE_RUN3,
+                4 => SWAP_OPERATIONAL_EFFECT_LEASE_RUN4,
+                5 => SWAP_OPERATIONAL_EFFECT_LEASE_RUN5,
+                6..=10 => SWAP_OPERATIONAL_FURTHER[(self.run_ordinal - 6) as usize],
+                _ => return Err(WalletError::History),
+            },
+            &self.native_command,
+        ))
     }
     pub(crate) fn check_clock(
         &self,
@@ -728,6 +951,10 @@ pub(crate) struct RetainedSwapReconciliationData {
     pub handover: Option<ProtectedHandoverCompletion>,
     pub operational_completion: Option<OperationalClaimCompletion>,
     pub operational_effect_lease: Option<OperationalEffectLease>,
+    pub operational_effect_lease_run3: Option<OperationalEffectLease>,
+    pub operational_effect_lease_run4: Option<OperationalEffectLease>,
+    pub operational_effect_lease_run5: Option<OperationalEffectLease>,
+    pub operational_further_leases: Vec<OperationalEffectLease>,
     pub operation: WorkflowOperation,
     pub request: super::pndr_send_store::SendRequestData,
     pub intent: IntentData,
@@ -761,9 +988,374 @@ impl SwapClaimRecoveryState {
         Ok(())
     }
 }
+const CONTACT_TRANSFER_RECOVERY: &[u8] = b"p/contact-transfer-proof-recovery/";
+const CONTACT_TRANSFER_RECOVERY_STATE: &[u8] = b"contact-transfer-proof-recovery-state/";
+pub(crate) const CONTACT_TRANSFER_OWNER_DECISION: &str =
+    "4c78f2ae6261755bf5618cf68955eeeebc6d25646bdb218de227d863169c813b";
+pub(crate) struct ContactRecoveryTarget {
+    pub command: [u8; 16],
+    pub native: Id,
+    pub local: [u8; 16],
+    pub input: Id,
+    pub request_sha: Id,
+}
+pub(crate) fn contact_recovery_target(raw: &[u8]) -> Result<ContactRecoveryTarget> {
+    if raw.len() > 65536 || hex::encode(Sha256::digest(raw)) != CONTACT_TRANSFER_OWNER_DECISION {
+        return Err(WalletError::Request);
+    }
+    let value = cec_core::cj::parse_unique(raw, 65536).map_err(|_| WalletError::Request)?;
+    if value["schema"] != "cec-swaps-s08-original-transfer-owner-amendment-v1"
+        || value["root"] != cec_core::pndr_swaps_s08_extension::RUN_ROOT
+        || value["authorized_run_ordinal"] != 11
+        || value["maximum_reconstructions"] != 1
+        || value["no_automatic_reissue"] != true
+        || value["sole_input_atomic"] != 40
+        || value["amount_atomic"] != 39
+        || value["fee_atomic"] != 1
+        || value["change_atomic"] != 0
+        || value["recipient_owner_index"] != 0
+    {
+        return Err(WalletError::Request);
+    }
+    fn id<const N: usize>(value: &serde_json::Value) -> Result<[u8; N]> {
+        let raw = hex::decode(value.as_str().ok_or(WalletError::Request)?)
+            .map_err(|_| WalletError::Request)?;
+        let id: [u8; N] = raw.try_into().map_err(|_| WalletError::Request)?;
+        if id == [0; N] {
+            return Err(WalletError::Request);
+        }
+        Ok(id)
+    }
+    Ok(ContactRecoveryTarget {
+        command: id(&value["original_owner_command"])?,
+        native: id(&value["original_native_command"])?,
+        local: id(&value["original_creation_local_command"])?,
+        input: id(&value["payout_nullifier"])?,
+        request_sha: id(&value["original_confirmation_sha256"])?,
+    })
+}
+fn check_contact_recovery_lookup(
+    command: [u8; 16],
+    native: Id,
+    operation: &WorkflowOperation,
+) -> Result<()> {
+    if operation.command != command || operation.native_command != native {
+        return Err(WalletError::RecoveryGuarded);
+    }
+    Ok(())
+}
+// Shared immutable preparation eligibility. Success is DATA only; current
+// authority, native unspent/witness/locks and atomic consumption remain separate.
+fn check_contact_recovery_scope(
+    target: &ContactRecoveryTarget,
+    operation: &WorkflowOperation,
+    saved: &super::pndr_send_store::SendRequestData,
+    intent: &IntentData,
+    opening: &cec_nam::note::Opening,
+    dispatched: bool,
+) -> Result<()> {
+    let command = operation.command;
+    let native = operation.native_command;
+    let confirm = crate::runtime_ipc::RuntimeRequest {
+        schema: crate::runtime_ipc::SCHEMA.into(),
+        command: crate::runtime_ipc::TypedRuntimeCommand::ContactPayment {
+            operation: crate::pndr_api::Command::Confirm {
+                command_id: hex::encode(operation.command),
+                quote: operation.payment_quote()?.clone(),
+            },
+        },
+    };
+    let confirm_sha: Id =
+        Sha256::digest(serde_json::to_vec(&confirm).map_err(|_| WalletError::Artifact)?).into();
+    if command != target.command
+        || native != target.native
+        || saved.local_command != target.local
+        || confirm_sha != target.request_sha
+        || saved.command != native
+        || intent.id != native
+        || !matches!(&operation.intent, WorkflowIntent::Payment(_))
+        || operation.reserve_only()
+        || saved.kind()? != cec_nam::operation::Kind::Transfer
+        || saved.swap.is_some()
+        || saved.supply.is_some()
+        || saved.contribution.is_some()
+        || saved.reserve_only
+        || !saved.changes.is_empty()
+        || saved.fee != 1
+        || saved.legs.len() != 1
+        || saved.legs[0].asset != cec_nam::note::NATIVE
+        || saved.legs[0].amount != 39
+        || (intent.inputs.len() != 1 || intent.inputs.first() != Some(&target.input))
+        || !saved.matches_intent(&intent)?
+        || opening.asset != cec_nam::note::NATIVE
+        || opening.amount != 40
+        || !dispatched
+    {
+        return Err(WalletError::RecoveryGuarded);
+    }
+    Ok(())
+}
+fn check_contact_recovery_authority(
+    expected: &crate::swap_monitor::RecoveredAuthority,
+    actual: &crate::swap_monitor::RecoveredAuthority,
+) -> Result<()> {
+    if expected != actual
+        || actual.generation != 2
+        || [actual.wallet, actual.pair, actual.session].contains(&[0; 32])
+    {
+        return Err(WalletError::RecoveryGuarded);
+    }
+    Ok(())
+}
+/// Unconsumed owner DATA. Fresh preparation/head are derived inside the actor,
+/// after readiness and current checks; an offline selected head is not reused.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ContactTransferRecoveryRequest {
+    pub owner_amendment: Vec<u8>,
+    pub expected_original_preparation_sha256: Id,
+    pub native_manifest_sha256: Id,
+    pub evidence_sha256: Id,
+    pub failed_actor_sha256: Id,
+    pub recovery_actor_sha256: Id,
+    pub clock: Vec<u8>,
+    pub selection_sha256: Id,
+}
+impl ContactTransferRecoveryRequest {
+    pub(crate) fn matches(&self, operation: &WorkflowOperation) -> Result<bool> {
+        let target = contact_recovery_target(&self.owner_amendment)?;
+        Ok(operation.command == target.command && operation.native_command == target.native)
+    }
+    pub(crate) fn owner_command(&self) -> Result<[u8; 16]> {
+        Ok(contact_recovery_target(&self.owner_amendment)?.command)
+    }
+    pub(crate) fn native_command(&self) -> Result<Id> {
+        Ok(contact_recovery_target(&self.owner_amendment)?.native)
+    }
+    pub(crate) fn bind(
+        &self,
+        binding: OwnerRecoveryBinding,
+        authority: crate::swap_monitor::RecoveredAuthority,
+    ) -> Result<ContactTransferRecoveryGrant> {
+        if self.expected_original_preparation_sha256 == [0; 32]
+            || binding.preparation != self.expected_original_preparation_sha256
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        let target = contact_recovery_target(&self.owner_amendment)?;
+        let grant = ContactTransferRecoveryGrant {
+            base: OwnerAuthorizedProofRecovery {
+                binding,
+                request_sha256: target.request_sha,
+                native_manifest_sha256: self.native_manifest_sha256,
+                owner_decision_sha256: Sha256::digest(&self.owner_amendment).into(),
+                evidence_sha256: self.evidence_sha256,
+                failed_actor_sha256: self.failed_actor_sha256,
+                recovery_actor_sha256: self.recovery_actor_sha256,
+            },
+            local_command: target.local,
+            owner_amendment: self.owner_amendment.clone(),
+            authority,
+            clock: self.clock.clone(),
+            selection_sha256: self.selection_sha256,
+        };
+        grant.validate()?;
+        Ok(grant)
+    }
+}
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ContactTransferRecoveryGrant {
+    pub base: OwnerAuthorizedProofRecovery,
+    pub local_command: [u8; 16],
+    pub owner_amendment: Vec<u8>,
+    pub authority: crate::swap_monitor::RecoveredAuthority,
+    pub clock: Vec<u8>,
+    pub selection_sha256: Id,
+}
+impl ContactTransferRecoveryGrant {
+    fn validate(&self) -> Result<()> {
+        self.base.validate()?;
+        let target = contact_recovery_target(&self.owner_amendment)?;
+        if self.base.binding.command != target.command
+            || self.base.binding.native_command != target.native
+            || self.local_command != target.local
+            || self.base.request_sha256 != target.request_sha
+            || hex::encode(self.base.owner_decision_sha256) != CONTACT_TRANSFER_OWNER_DECISION
+            || self.authority.generation != 2
+            || [
+                self.authority.wallet,
+                self.authority.pair,
+                self.authority.session,
+                self.selection_sha256,
+            ]
+            .contains(&[0; 32])
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        self.checked_clock()?;
+        Ok(())
+    }
+    pub(crate) fn checked_clock(
+        &self,
+    ) -> Result<cec_core::pndr_swaps_s08_extension::VerifiedOperationalClock> {
+        use cec_core::pndr_swaps_s08_extension::{
+            VerifiedOperationalExtension, approved_tail_successor_permit_bytes,
+        };
+        let permit = VerifiedOperationalExtension::verify(
+            &approved_tail_successor_permit_bytes().map_err(|_| WalletError::Artifact)?,
+        )
+        .map_err(|_| WalletError::Artifact)?;
+        let clock = permit
+            .verify_clock_binding(&self.clock, self.selection_sha256)
+            .map_err(|_| WalletError::RecoveryGuarded)?;
+        if clock.effect_lease().is_none_or(|lease| {
+            !matches!(lease.run_ordinal, 11 | 12 | 13 | 14)
+                || hex::encode(lease.master_authorization_sha256) != CONTACT_TRANSFER_OWNER_DECISION
+        }) {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        Ok(clock)
+    }
+    pub(crate) fn check_live(&self) -> Result<()> {
+        use cec_core::pndr_swaps_s08_extension::{
+            VerifiedOperationalExtension, approved_tail_successor_permit_bytes,
+        };
+        let permit = VerifiedOperationalExtension::verify(
+            &approved_tail_successor_permit_bytes().map_err(|_| WalletError::Artifact)?,
+        )
+        .map_err(|_| WalletError::Artifact)?;
+        self.checked_clock()?
+            .check_live(&permit)
+            .map_err(|_| WalletError::RecoveryGuarded)
+    }
+    pub(crate) fn digest(&self) -> Result<Id> {
+        Ok(cec_nam::digest(
+            b"CEC/S08/explicit-contact-transfer-recovery/v1",
+            &[&serde_json::to_vec(self).map_err(|_| WalletError::Artifact)?],
+        ))
+    }
+}
+/// A complete NS3 DATA grant for disposable archive fixtures only. This never
+/// checks/consumes a live slot or constructs the process-local spending permit.
+#[cfg(test)]
+pub(crate) fn contact_ns3_archive_fixture_rows(
+    store: &mut WalletStore,
+    owner: Vec<u8>,
+) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+    use cec_core::pndr_swaps_s08_extension::*;
+    let target = contact_recovery_target(&owner)?;
+    if store.contact_recovery_pair_data(&target.native)?.is_some() {
+        return Err(WalletError::RecoveryGuarded);
+    }
+    let preparation =
+        store.pndr_contact_recovery_preparation(target.command, target.native, &owner)?;
+    if hex::encode(preparation)
+        != "f595332ee3f8dc5ff218dd20ec46f14e345128bdc0c6317b53bfd64953f7b811"
+    {
+        return Err(WalletError::RecoveryGuarded);
+    }
+    let head = store.joint_head()?;
+    let binding = OwnerRecoveryBinding {
+        command: target.command,
+        native_command: target.native,
+        source_head: head.selection_hash().map_err(|_| WalletError::History)?,
+        preparation,
+    };
+    let selection = [11; 32];
+    let start = CONTACT_NS3_AFTER_UNIX + 1;
+    let wire = serde_json::json!({
+        "schema":CLOCK_CONTACT_NS3_SCHEMA,"root":RUN_ROOT,"owner_decision_sha256":DECISION_SHA256,
+        "time_owner_decision_sha256":CONTACT_NS3_TIME_OWNER_SHA256,"selection_sha256":hex::encode(selection),
+        "permit_sha256":hex::encode(VerifiedOperationalExtension::verify(&approved_tail_successor_permit_bytes()
+            .map_err(|_| WalletError::Artifact)?).map_err(|_| WalletError::Artifact)?.permit_sha256()),
+        "boot_id":"disposable-archive-data-only","started_monotonic_ns":1_000_000_000u64,
+        "action_deadline_monotonic_ns":6_601_000_000_000u64,"deadline_monotonic_ns":7_201_000_000_000u64,
+        "start_unix":start,"action_deadline_unix":start+6600,"deadline_unix":start+7200,
+        "budget_seconds":7200,"cleanup_reserve_seconds":600,"master_authorization_sha256":CONTACT_MASTER_SHA256,
+        "run_ordinal":14,"predecessor_clock_sha256":CONTACT_NS3_FAILED_CLOCK_SHA256,
+        "failed_clock_sha256":CONTACT_NS3_FAILED_CLOCK_SHA256,"failed_selection_sha256":CONTACT_NS3_FAILED_SELECTION_SHA256,
+        "failed_cleanup_sha256":CONTACT_NS3_FAILED_CLEANUP_SHA256,"original_preparation_receipt_sha256":CONTACT_PREPARATION_RECEIPT_SHA256,
+        "checkpoint_height":CONTACT_NS3_CHECKPOINT_HEIGHT,"checkpoint_block_hash_hex":CONTACT_NS3_CHECKPOINT_BLOCK_HEX,
+        "checkpoint_state_hash_hex":CONTACT_NS3_CHECKPOINT_STATE_HEX
+    });
+    let request = ContactTransferRecoveryRequest {
+        owner_amendment: owner,
+        expected_original_preparation_sha256: preparation,
+        native_manifest_sha256: [14; 32],
+        evidence_sha256: [15; 32],
+        failed_actor_sha256: [16; 32],
+        recovery_actor_sha256: [17; 32],
+        clock: cec_core::cj::encode(&wire).map_err(|_| WalletError::Artifact)?,
+        selection_sha256: selection,
+    };
+    let grant = request.bind(
+        binding.clone(),
+        crate::swap_monitor::RecoveredAuthority {
+            wallet: head.wallet_identity().map_err(|_| WalletError::History)?,
+            pair: [21; 32],
+            generation: 2,
+            session: [22; 32],
+        },
+    )?;
+    let consumed = ContactTransferRecoveryConsumed { grant };
+    // Readable consumed DATA can never reconstruct a RAM permit, including a
+    // matching new clock/selection or a historical expired row.
+    if check_contact_recovery_unused(Some(&consumed), &binding, &consumed.grant).is_ok() {
+        return Err(WalletError::RecoveryGuarded);
+    }
+    Ok(vec![
+        (
+            key(CONTACT_TRANSFER_RECOVERY, &target.native),
+            encode(&consumed)?.to_vec(),
+        ),
+        (
+            current_key(CONTACT_TRANSFER_RECOVERY_STATE, &target.native)?
+                .as_bytes()
+                .to_vec(),
+            encode(&consumed)?.to_vec(),
+        ),
+    ])
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ContactTransferRecoveryConsumed {
+    pub grant: ContactTransferRecoveryGrant,
+}
+
+fn contact_recovery_join(
+    retained: Option<ContactTransferRecoveryConsumed>,
+    selected: Option<ContactTransferRecoveryConsumed>,
+    native: &Id,
+) -> Result<Option<ContactTransferRecoveryConsumed>> {
+    match (retained, selected) {
+        (None, None) => Ok(None),
+        (Some(row), Some(current)) if row == current => {
+            row.grant.validate()?;
+            if row.grant.base.binding.native_command != *native {
+                return Err(WalletError::History);
+            }
+            Ok(Some(row))
+        }
+        _ => Err(WalletError::History),
+    }
+}
+fn check_contact_recovery_unused(
+    existing: Option<&ContactTransferRecoveryConsumed>,
+    current: &OwnerRecoveryBinding,
+    grant: &ContactTransferRecoveryGrant,
+) -> Result<()> {
+    if existing.is_some() || current != &grant.base.binding {
+        return Err(WalletError::RecoveryGuarded);
+    }
+    Ok(())
+}
+
 enum RecoveryConsumed {
     Administrative(OwnerRecoveryConsumed),
     SwapClaim(SwapClaimRecoveryConsumed),
+    ContactTransfer(ContactTransferRecoveryConsumed),
 }
 /// One selected consumption returns one process-local permit. Neither the
 /// retained row, an ordinary reopen, nor a report can reconstruct this value.
@@ -775,6 +1367,7 @@ impl OwnerRecoveryPermit {
         match &self.consumed {
             RecoveryConsumed::Administrative(row) => &row.grant.binding,
             RecoveryConsumed::SwapClaim(row) => &row.grant.base.binding,
+            RecoveryConsumed::ContactTransfer(row) => &row.grant.base.binding,
         }
     }
     pub(crate) fn owner_command(&self) -> [u8; 16] {
@@ -783,6 +1376,15 @@ impl OwnerRecoveryPermit {
     pub(crate) fn matches(&self, operation: &WorkflowOperation) -> bool {
         self.binding().command == operation.command
             && self.binding().native_command == operation.native_command
+    }
+    pub(crate) fn is_contact_transfer(&self) -> bool {
+        matches!(self.consumed, RecoveryConsumed::ContactTransfer(_))
+    }
+    pub(crate) fn contact_grant(&self) -> Option<&ContactTransferRecoveryGrant> {
+        match &self.consumed {
+            RecoveryConsumed::ContactTransfer(row) => Some(&row.grant),
+            _ => None,
+        }
     }
     pub(crate) fn is_swap_claim(&self) -> bool {
         matches!(self.consumed, RecoveryConsumed::SwapClaim(_))
@@ -1307,6 +1909,235 @@ impl WalletStore {
         }
         Ok(())
     }
+    pub(crate) fn pndr_contact_recovery_preparation(
+        &mut self,
+        command: [u8; 16],
+        native: Id,
+        owner_amendment: &[u8],
+    ) -> Result<Id> {
+        let head = self.joint_head()?;
+        let wallet = head.wallet_identity().map_err(|_| WalletError::History)?;
+        let context = head.expected_context().clone();
+        self.contact_recovery_preparation_data(command, native, owner_amendment, &context, wallet)
+    }
+    fn contact_recovery_preparation_data(
+        &mut self,
+        command: [u8; 16],
+        native: Id,
+        owner_amendment: &[u8],
+        expected: &cec_abci::joint_head::Context,
+        wallet: Id,
+    ) -> Result<Id> {
+        self.ensure_committed()?;
+        self.check_workflow_audit_context(expected)?;
+        let target = contact_recovery_target(owner_amendment)?;
+        let operation = self
+            .pndr_workflow_operation(&command)?
+            .ok_or(WalletError::Artifact)?;
+        let saved = self
+            .pndr_send_request(&native)?
+            .ok_or(WalletError::Artifact)?;
+        let intent = self.intent_data(&native)?;
+        let note = self.nam_note(&target.input)?.ok_or(WalletError::Artifact)?;
+        let opening = note.opening()?;
+        check_contact_recovery_lookup(command, native, &operation)?;
+        check_contact_recovery_scope(
+            &target,
+            &operation,
+            &saved,
+            &intent,
+            &opening,
+            self.pndr_workflow_proof_dispatched(&native)?,
+        )?;
+        let dispatch: ProofDispatch =
+            self.required(current_key(PROOF_DISPATCH, &native)?.as_bytes())?;
+        let raw = encode(&(wallet, expected, operation, saved, intent, dispatch))?;
+        Ok(cec_nam::digest(
+            b"CEC/S08/ContactTransfer/immutable-preparation/v1",
+            &[&raw],
+        ))
+    }
+    pub(crate) fn pndr_contact_recovery_binding(
+        &mut self,
+        command: [u8; 16],
+        native_command: Id,
+        owner_amendment: &[u8],
+    ) -> Result<OwnerRecoveryBinding> {
+        let preparation =
+            self.pndr_contact_recovery_preparation(command, native_command, owner_amendment)?;
+        self.owner_recovery_unsigned(&native_command)?;
+        Ok(OwnerRecoveryBinding {
+            command,
+            native_command,
+            preparation,
+            source_head: self
+                .joint_head()?
+                .selection_hash()
+                .map_err(|_| WalletError::History)?,
+        })
+    }
+    fn contact_recovery_data(
+        &mut self,
+        native: &Id,
+        context: &cec_abci::joint_head::Context,
+        wallet: Id,
+    ) -> Result<Option<ContactTransferRecoveryConsumed>> {
+        let Some(row) = self.contact_recovery_pair_data(native)? else {
+            return Ok(None);
+        };
+        if row.grant.authority.wallet != wallet
+            || self.contact_recovery_preparation_data(
+                row.grant.base.binding.command,
+                *native,
+                &row.grant.owner_amendment,
+                context,
+                wallet,
+            )? != row.grant.base.binding.preparation
+        {
+            return Err(WalletError::History);
+        }
+        Ok(Some(row))
+    }
+    /// The original native-command-keyed retained and selected rows are one
+    /// historical fact. This validates DATA, including the clock's binding,
+    /// without checking elapsed time or constructing a runtime permit.
+    fn contact_recovery_pair_data(
+        &mut self,
+        native: &Id,
+    ) -> Result<Option<ContactTransferRecoveryConsumed>> {
+        let retained = self.optional(&key(CONTACT_TRANSFER_RECOVERY, native))?;
+        let selected =
+            self.optional(current_key(CONTACT_TRANSFER_RECOVERY_STATE, native)?.as_bytes())?;
+        contact_recovery_join(retained, selected, native)
+    }
+    pub(crate) fn pndr_contact_recovery(
+        &mut self,
+        native: &Id,
+    ) -> Result<Option<ContactTransferRecoveryConsumed>> {
+        let head = self.joint_head()?;
+        let wallet = head.wallet_identity().map_err(|_| WalletError::History)?;
+        let context = head.expected_context().clone();
+        self.contact_recovery_data(native, &context, wallet)
+    }
+    pub(crate) fn pndr_contact_recovered_authority(
+        &mut self,
+    ) -> Result<crate::swap_monitor::RecoveredAuthority> {
+        self.check_native_writable()?;
+        let head = self.joint_head()?;
+        let authority = head
+            .publication_authority()
+            .ok_or(WalletError::RecoveryGuarded)?;
+        authority
+            .check_retained_epoch(head.keyring_directory())
+            .map_err(|_| WalletError::RecoveryGuarded)?;
+        let tuple = crate::swap_monitor::RecoveredAuthority {
+            wallet: head.wallet_identity().map_err(|_| WalletError::History)?,
+            pair: authority
+                .pair_identity()
+                .map_err(|_| WalletError::History)?,
+            generation: authority.generation(),
+            session: authority.session(),
+        };
+        if tuple.generation != 2 || [tuple.wallet, tuple.pair, tuple.session].contains(&[0; 32]) {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        Ok(tuple)
+    }
+    fn check_contact_recovery_current(
+        &mut self,
+        grant: &ContactTransferRecoveryGrant,
+    ) -> Result<()> {
+        grant.validate()?;
+        grant.check_live()?;
+        self.check_native_writable()?;
+        let head = self.joint_head()?;
+        let authority = head
+            .publication_authority()
+            .ok_or(WalletError::RecoveryGuarded)?;
+        authority
+            .check_retained_epoch(head.keyring_directory())
+            .map_err(|_| WalletError::RecoveryGuarded)?;
+        let actual = crate::swap_monitor::RecoveredAuthority {
+            wallet: head.wallet_identity().map_err(|_| WalletError::History)?,
+            pair: authority
+                .pair_identity()
+                .map_err(|_| WalletError::History)?,
+            generation: authority.generation(),
+            session: authority.session(),
+        };
+        check_contact_recovery_authority(&grant.authority, &actual)?;
+        let active =
+            crate::pndr_owner_backend::claim_continuation::load_selected_operational_runtime()?
+                .ok_or(WalletError::RecoveryGuarded)?;
+        if !matches!(active.paths.ordinal, 11 | 12 | 13 | 14)
+            || active.clock_selection_digest() != grant.selection_sha256
+            || active
+                .clock
+                .as_ref()
+                .is_none_or(|clock| clock.canonical_bytes() != grant.clock.as_slice())
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        Ok(())
+    }
+    pub(crate) fn pndr_consume_contact_recovery(
+        &mut self,
+        grant: ContactTransferRecoveryGrant,
+    ) -> Result<OwnerRecoveryPermit> {
+        use crate::pndr_owner_backend::{ContactRecoveryStage as Stage, contact_recovery_stage};
+        contact_recovery_stage(Stage::ConsumptionCurrentPrecheck, || {
+            self.check_contact_recovery_current(&grant)
+        })?;
+        let native = grant.base.binding.native_command;
+        let existing = contact_recovery_stage(Stage::ConsumptionOriginalPair, || {
+            self.pndr_contact_recovery(&native)
+        })?;
+        let current = contact_recovery_stage(Stage::ConsumptionImmutableBinding, || {
+            self.pndr_contact_recovery_binding(
+                grant.base.binding.command,
+                native,
+                &grant.owner_amendment,
+            )
+        })?;
+        contact_recovery_stage(Stage::ConsumptionUnused, || {
+            check_contact_recovery_unused(existing.as_ref(), &current, &grant)
+        })?;
+        let result_absent = (|| {
+            let operation = self
+                .pndr_workflow_operation(&grant.base.binding.command)?
+                .ok_or(WalletError::RecoveryGuarded)?;
+            if !matches!(
+                self.pndr_retained_contact_proof_status(&operation, &grant.owner_amendment)?,
+                crate::wallet_v2::pndr_send::ContactRetainedProofStatus::Absent
+            ) {
+                return Err(WalletError::RecoveryGuarded);
+            }
+            Ok(())
+        })();
+        contact_recovery_stage(Stage::ConsumptionResult, || result_absent)?;
+        contact_recovery_stage(Stage::ConsumptionCurrentPrecommit, || {
+            self.check_contact_recovery_current(&grant)
+        })?;
+        let consumed = ContactTransferRecoveryConsumed { grant };
+        let mut batch = self.batch();
+        batch.retained(key(CONTACT_TRANSFER_RECOVERY, &native), &consumed)?;
+        batch.current(
+            current_key(CONTACT_TRANSFER_RECOVERY_STATE, &native)?,
+            &consumed,
+        )?;
+        contact_recovery_stage(Stage::ConsumptionAtomicCommit, || self.commit(batch))?;
+        let readback = self.pndr_contact_recovery(&native).and_then(|row| {
+            if row.as_ref() != Some(&consumed) {
+                return Err(WalletError::PersistenceUncertain);
+            }
+            Ok(())
+        });
+        contact_recovery_stage(Stage::ConsumptionPersistedReadback, || readback)?;
+        Ok(OwnerRecoveryPermit {
+            consumed: RecoveryConsumed::ContactTransfer(consumed),
+        })
+    }
+
     pub(crate) fn pndr_owner_recovery_binding(
         &mut self,
         command: [u8; 16],
@@ -1464,6 +2295,16 @@ impl WalletStore {
             RecoveryConsumed::Administrative(consumed) => {
                 if self
                     .owner_recovery_consumed(&operation.native_command)?
+                    .as_ref()
+                    != Some(consumed)
+                {
+                    return Err(WalletError::RecoveryGuarded);
+                }
+            }
+            RecoveryConsumed::ContactTransfer(consumed) => {
+                self.check_contact_recovery_current(&consumed.grant)?;
+                if self
+                    .pndr_contact_recovery(&operation.native_command)?
                     .as_ref()
                     != Some(consumed)
                 {
@@ -1748,6 +2589,30 @@ impl WalletStore {
             self.swap_operational_completion_rows(&native, handover.as_ref(), retained.as_ref())?;
         let operational_effect_lease =
             self.swap_operational_effect_lease_rows(&native, operational_completion.as_ref())?;
+        let operational_effect_lease_run3 = self.swap_operational_effect_lease_run3_rows(
+            &native,
+            operational_completion.as_ref(),
+            operational_effect_lease.as_ref(),
+        )?;
+        let operational_effect_lease_run4 = self.swap_operational_effect_lease_run4_rows(
+            &native,
+            operational_completion.as_ref(),
+            operational_effect_lease.as_ref(),
+        )?;
+        let operational_effect_lease_run5 = self.swap_operational_effect_lease_run5_rows(
+            &native,
+            operational_completion.as_ref(),
+            operational_effect_lease.as_ref(),
+            operational_effect_lease_run4.as_ref(),
+        )?;
+        let operational_further_leases = self.swap_operational_further_rows(
+            &native,
+            operational_completion.as_ref(),
+            operational_effect_lease.as_ref(),
+            operational_effect_lease_run3.as_ref(),
+            operational_effect_lease_run4.as_ref(),
+            operational_effect_lease_run5.as_ref(),
+        )?;
         let operation = self
             .pndr_workflow_operation(&command)?
             .ok_or(WalletError::History)?;
@@ -1776,6 +2641,10 @@ impl WalletStore {
             handover,
             operational_completion,
             operational_effect_lease,
+            operational_effect_lease_run3,
+            operational_effect_lease_run4,
+            operational_effect_lease_run5,
+            operational_further_leases,
             operation,
             request,
             intent,
@@ -2434,6 +3303,10 @@ impl WalletStore {
     ) -> Result<(
         Option<OperationalClaimCompletion>,
         Option<OperationalEffectLease>,
+        Option<OperationalEffectLease>,
+        Option<OperationalEffectLease>,
+        Option<OperationalEffectLease>,
+        Vec<OperationalEffectLease>,
     )> {
         self.ensure_committed()?;
         if !self.synchronizing()
@@ -2448,7 +3321,25 @@ impl WalletStore {
         }
         let base = self.swap_operational_completion_rows(native, None, None)?;
         let lease = self.swap_operational_effect_lease_rows(native, base.as_ref())?;
-        Ok((base, lease))
+        let run3 =
+            self.swap_operational_effect_lease_run3_rows(native, base.as_ref(), lease.as_ref())?;
+        let run4 =
+            self.swap_operational_effect_lease_run4_rows(native, base.as_ref(), lease.as_ref())?;
+        let run5 = self.swap_operational_effect_lease_run5_rows(
+            native,
+            base.as_ref(),
+            lease.as_ref(),
+            run4.as_ref(),
+        )?;
+        let further = self.swap_operational_further_rows(
+            native,
+            base.as_ref(),
+            lease.as_ref(),
+            run3.as_ref(),
+            run4.as_ref(),
+            run5.as_ref(),
+        )?;
+        Ok((base, lease, run3, run4, run5, further))
     }
     pub(crate) fn pndr_swap_operational_effect_lease(
         &mut self,
@@ -2456,6 +3347,26 @@ impl WalletStore {
     ) -> Result<Option<OperationalEffectLease>> {
         self.pndr_swap_operational_effect_data(native)
             .map(|row| row.1)
+    }
+    pub(crate) fn pndr_swap_operational_effect_lease_run3(
+        &mut self,
+        native: &Id,
+    ) -> Result<Option<OperationalEffectLease>> {
+        self.pndr_swap_operational_effect_data(native)
+            .map(|row| row.2)
+    }
+    pub(crate) fn pndr_swap_operational_effect_lease_run4(
+        &mut self,
+        native: &Id,
+    ) -> Result<Option<OperationalEffectLease>> {
+        self.pndr_swap_operational_effect_data(native)
+            .map(|row| row.3)
+    }
+    pub(crate) fn pndr_swap_operational_effect_lease_run5(
+        &mut self,
+        native: &Id,
+    ) -> Result<Option<OperationalEffectLease>> {
+        self.pndr_swap_operational_effect_data(native).map(|r| r.4)
     }
     fn swap_operational_effect_lease_rows(
         &mut self,
@@ -2472,12 +3383,109 @@ impl WalletStore {
                     .swap_operational_completion_rows(native, None, None)?
                     .ok_or(WalletError::History)?,
             };
-            if row.native_command != *native {
+            if row.native_command != *native || row.run_ordinal != 2 {
                 return Err(WalletError::History);
             }
             row.check_base(&base)?;
         }
         Ok(row)
+    }
+    fn swap_operational_effect_lease_run3_rows(
+        &mut self,
+        native: &Id,
+        base: Option<&OperationalClaimCompletion>,
+        previous: Option<&OperationalEffectLease>,
+    ) -> Result<Option<OperationalEffectLease>> {
+        self.ensure_committed()?;
+        let row: Option<OperationalEffectLease> =
+            self.optional(&key(SWAP_OPERATIONAL_EFFECT_LEASE_RUN3, native))?;
+        if let Some(row) = &row {
+            if row.native_command != *native || row.run_ordinal != 3 {
+                return Err(WalletError::History);
+            }
+            row.check_previous(base.ok_or(WalletError::History)?, previous)?;
+        }
+        Ok(row)
+    }
+    fn swap_operational_effect_lease_run4_rows(
+        &mut self,
+        native: &Id,
+        base: Option<&OperationalClaimCompletion>,
+        previous: Option<&OperationalEffectLease>,
+    ) -> Result<Option<OperationalEffectLease>> {
+        self.ensure_committed()?;
+        let row: Option<OperationalEffectLease> =
+            self.optional(&key(SWAP_OPERATIONAL_EFFECT_LEASE_RUN4, native))?;
+        if let Some(row) = &row {
+            if row.native_command != *native || row.run_ordinal != 4 {
+                return Err(WalletError::History);
+            }
+            if self
+                .optional::<OperationalEffectLease>(&key(
+                    SWAP_OPERATIONAL_EFFECT_LEASE_RUN3,
+                    native,
+                ))?
+                .is_some()
+            {
+                return Err(WalletError::History);
+            }
+            row.check_previous(base.ok_or(WalletError::History)?, previous)?;
+        }
+        Ok(row)
+    }
+    fn swap_operational_effect_lease_run5_rows(
+        &mut self,
+        native: &Id,
+        base: Option<&OperationalClaimCompletion>,
+        run2: Option<&OperationalEffectLease>,
+        run4: Option<&OperationalEffectLease>,
+    ) -> Result<Option<OperationalEffectLease>> {
+        self.ensure_committed()?;
+        let row: Option<OperationalEffectLease> =
+            self.optional(&key(SWAP_OPERATIONAL_EFFECT_LEASE_RUN5, native))?;
+        if let Some(row) = &row {
+            if row.native_command != *native
+                || self
+                    .optional::<OperationalEffectLease>(&key(
+                        SWAP_OPERATIONAL_EFFECT_LEASE_RUN3,
+                        native,
+                    ))?
+                    .is_some()
+            {
+                return Err(WalletError::History);
+            }
+            row.check_run5_previous(base.ok_or(WalletError::History)?, run2, run4)?;
+        }
+        Ok(row)
+    }
+    fn swap_operational_further_rows(
+        &mut self,
+        native: &Id,
+        base: Option<&OperationalClaimCompletion>,
+        run2: Option<&OperationalEffectLease>,
+        run3: Option<&OperationalEffectLease>,
+        run4: Option<&OperationalEffectLease>,
+        run5: Option<&OperationalEffectLease>,
+    ) -> Result<Vec<OperationalEffectLease>> {
+        self.ensure_committed()?;
+        let mut rows = Vec::new();
+        for (i, prefix) in SWAP_OPERATIONAL_FURTHER.iter().enumerate() {
+            if let Some(row) = self.optional::<OperationalEffectLease>(&key(prefix, native))? {
+                if row.native_command != *native || row.run_ordinal != i as u8 + 6 || run3.is_some()
+                {
+                    return Err(WalletError::History);
+                }
+                row.check_further_previous(
+                    base.ok_or(WalletError::History)?,
+                    run2,
+                    run4,
+                    run5,
+                    &rows,
+                )?;
+                rows.push(row);
+            }
+        }
+        Ok(rows)
     }
     pub(crate) fn retain_swap_operational_effect_lease(
         &mut self,
@@ -2486,17 +3494,46 @@ impl WalletStore {
         permit: &cec_core::pndr_swaps_s08_extension::VerifiedOperationalExtension,
         clock: &cec_core::pndr_swaps_s08_extension::VerifiedOperationalClock,
     ) -> Result<bool> {
-        let base = self
-            .pndr_swap_operational_completion(&row.native_command)?
-            .ok_or(WalletError::History)?;
-        row.check_base(&base)?;
+        let (base, previous, run3, run4, run5, further) =
+            self.pndr_swap_operational_effect_data(&row.native_command)?;
+        if !(5..=10).contains(&row.run_ordinal) || run3.is_some() {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        let installed = if row.run_ordinal == 5 {
+            run5.clone()
+        } else {
+            further
+                .iter()
+                .find(|old| old.run_ordinal == row.run_ordinal)
+                .cloned()
+        };
+        let base = base.ok_or(WalletError::History)?;
+        if row.run_ordinal == 5 {
+            row.check_run5_previous(&base, previous.as_ref(), run4.as_ref())?;
+        } else {
+            if further.iter().any(|r| r.run_ordinal > row.run_ordinal) {
+                return Err(WalletError::RecoveryGuarded);
+            }
+            let prior: Vec<_> = further
+                .iter()
+                .filter(|r| r.run_ordinal < row.run_ordinal)
+                .cloned()
+                .collect();
+            row.check_further_previous(
+                &base,
+                previous.as_ref(),
+                run4.as_ref(),
+                run5.as_ref(),
+                &prior,
+            )?;
+        }
         row.check_clock(clock)?;
         clock
             .check_live(permit)
             .map_err(|_| WalletError::RecoveryGuarded)?;
         self.check_operational_completion_with_grant(&base, &row.completion, view, permit)?;
         check_unused_operational_marker()?;
-        if let Some(old) = self.pndr_swap_operational_effect_lease(&row.native_command)? {
+        if let Some(old) = installed {
             return if old == row {
                 Ok(false)
             } else {
@@ -2504,10 +3541,7 @@ impl WalletStore {
             };
         }
         let mut batch = self.batch();
-        batch.retained(
-            key(SWAP_OPERATIONAL_EFFECT_LEASE, &row.native_command),
-            &row,
-        )?;
+        batch.retained(row.storage_key()?, &row)?;
         self.check_native_writable()?;
         self.check_joint_selection(view.selection_hash())?;
         check_unused_operational_marker()?;
@@ -2530,10 +3564,12 @@ impl WalletStore {
         if check_unused_operational_marker().is_err() {
             return Err(WalletError::PersistenceUncertain);
         }
-        if self
-            .pndr_swap_operational_effect_lease(&row.native_command)?
-            .as_ref()
-            != Some(&row)
+        let checked = self.pndr_swap_operational_effect_data(&row.native_command)?;
+        if (if row.run_ordinal == 5 {
+            checked.4.as_ref()
+        } else {
+            checked.5.iter().find(|r| r.run_ordinal == row.run_ordinal)
+        }) != Some(&row)
         {
             return Err(WalletError::PersistenceUncertain);
         }
@@ -2557,9 +3593,13 @@ impl WalletStore {
         permit: &cec_core::pndr_swaps_s08_extension::VerifiedOperationalExtension,
     ) -> Result<RetainedCandidateCompletion> {
         if grant != &row.completion {
-            grant.check_retained_successor(&row.completion)?;
-            if grant.bounds.max_height != row.completion.bounds.max_height {
-                return Err(WalletError::RecoveryGuarded);
+            if permit.is_successor() {
+                grant.check_operational_successor(&row.completion, permit)?;
+            } else {
+                grant.check_retained_successor(&row.completion)?;
+                if grant.bounds.max_height != row.completion.bounds.max_height {
+                    return Err(WalletError::RecoveryGuarded);
+                }
             }
         }
         self.check_native_writable()?;
@@ -2583,7 +3623,7 @@ impl WalletStore {
         let retained = self
             .pndr_swap_retained_candidate_completion(&row.native_command)?
             .ok_or(WalletError::History)?;
-        row.check_snapshot(&previous, permit)?;
+        row.check_snapshot(&previous, permit.predecessor().unwrap_or(permit))?;
         row.check_original(&retained, permit)?;
         // Do not call check_protected_handover_current: its old UNUSED marker
         // is consumed. The new runtime capability owns the distinct one-use gate.
@@ -2772,6 +3812,44 @@ impl WalletStore {
         ));
         let lease =
             self.swap_operational_effect_lease_rows(&old.native_command, operational.as_ref())?;
+        let run3 = self.swap_operational_effect_lease_run3_rows(
+            &old.native_command,
+            operational.as_ref(),
+            lease.as_ref(),
+        )?;
+        let run4 = self.swap_operational_effect_lease_run4_rows(
+            &old.native_command,
+            operational.as_ref(),
+            lease.as_ref(),
+        )?;
+        let run5 = self.swap_operational_effect_lease_run5_rows(
+            &old.native_command,
+            operational.as_ref(),
+            lease.as_ref(),
+            run4.as_ref(),
+        )?;
+        let operational_further_leases = self.swap_operational_further_rows(
+            &old.native_command,
+            operational.as_ref(),
+            lease.as_ref(),
+            run3.as_ref(),
+            run4.as_ref(),
+            run5.as_ref(),
+        )?;
+        if old
+            .operational_effect_lease_run5
+            .as_ref()
+            .is_some_and(|old| run5.as_ref() != Some(old))
+        {
+            return Err(WalletError::History);
+        }
+        if old
+            .operational_effect_lease_run4
+            .as_ref()
+            .is_some_and(|old| run4.as_ref() != Some(old))
+        {
+            return Err(WalletError::History);
+        }
         if old
             .operational_effect_lease
             .as_ref()
@@ -2779,7 +3857,25 @@ impl WalletStore {
         {
             return Err(WalletError::History);
         }
+        if old
+            .operational_effect_lease_run3
+            .as_ref()
+            .is_some_and(|old| run3.as_ref() != Some(old))
+        {
+            return Err(WalletError::History);
+        }
         row.operational_effect_lease = lease;
+        row.operational_effect_lease_run3 = run3;
+        row.operational_effect_lease_run4 = run4;
+        if old
+            .operational_further_leases
+            .iter()
+            .any(|old| !operational_further_leases.contains(old))
+        {
+            return Err(WalletError::History);
+        }
+        row.operational_further_leases = operational_further_leases;
+        row.operational_effect_lease_run5 = run5;
         row.operational_completion = operational;
         row.check(&self.swap_trade(&row.trade)?)?;
         Ok(row)
@@ -2925,24 +4021,43 @@ impl WalletStore {
                 return Err(WalletError::History);
             }
         }
-        let leases = self.engine.prefix(
-            SWAP_OPERATIONAL_EFFECT_LEASE,
-            None,
-            65,
-            indexed_store::MAX_PAGE_BYTES,
-        )?;
-        if leases.next.is_some() || leases.rows.len() > 64 {
-            return Err(WalletError::History);
-        }
-        for (k, raw) in leases.rows {
-            let row: OperationalEffectLease = decode(&raw)?;
-            if k != key(SWAP_OPERATIONAL_EFFECT_LEASE, &row.native_command)
-                || self
-                    .pndr_swap_operational_effect_lease(&row.native_command)?
-                    .as_ref()
-                    != Some(&row)
-            {
+        for (prefix, ordinal) in [
+            (SWAP_OPERATIONAL_EFFECT_LEASE, 2),
+            (SWAP_OPERATIONAL_EFFECT_LEASE_RUN3, 3),
+            (SWAP_OPERATIONAL_EFFECT_LEASE_RUN4, 4),
+            (SWAP_OPERATIONAL_EFFECT_LEASE_RUN5, 5),
+        ]
+        .into_iter()
+        .chain(
+            SWAP_OPERATIONAL_FURTHER
+                .iter()
+                .enumerate()
+                .map(|(i, p)| (*p, i as u8 + 6)),
+        ) {
+            let leases = self
+                .engine
+                .prefix(prefix, None, 65, indexed_store::MAX_PAGE_BYTES)?;
+            if leases.next.is_some() || leases.rows.len() > 64 {
                 return Err(WalletError::History);
+            }
+            for (k, raw) in leases.rows {
+                let row: OperationalEffectLease = decode(&raw)?;
+                let (_, old, run3, run4, run5, further) =
+                    self.pndr_swap_operational_effect_data(&row.native_command)?;
+                let expected = match ordinal {
+                    2 => old,
+                    3 => run3,
+                    4 => run4,
+                    5 => run5,
+                    6..=10 => further.into_iter().find(|r| r.run_ordinal == ordinal),
+                    _ => None,
+                };
+                if row.run_ordinal != ordinal
+                    || k != row.storage_key()?
+                    || expected.as_ref() != Some(&row)
+                {
+                    return Err(WalletError::History);
+                }
             }
         }
         Ok(())
@@ -4101,6 +5216,54 @@ impl WalletStore {
         put(&mut batch, current_key(REQUEST, &value.identity)?, &value)?;
         self.commit(batch)
     }
+    pub(crate) fn pndr_workflow_reconciliation_page(
+        &mut self,
+        after: Option<[u8; 16]>,
+        limit: u16,
+    ) -> Result<Vec<WorkflowReconciliationData>> {
+        self.ensure_committed()?;
+        if limit == 0 || usize::from(limit) > PAGE {
+            return Err(WalletError::Limit);
+        }
+        if !self.synchronizing()
+            && let Some((frozen, context, wallet)) = self.engine.prepare_selected_send_audit()?
+        {
+            let selected = frozen.selection_hash();
+            let generation = frozen.generation();
+            let result = frozen.workflow_reconciliation_page(&context, wallet, after, limit);
+            // A stale or uncertain selection takes precedence even when an
+            // immutable row failed validation. No snapshot survives this call.
+            self.engine
+                .check_selected_send_audit(selected, generation, &context, wallet)?;
+            return result;
+        }
+        self.workflow_reconciliation_rows(after, limit)
+    }
+    fn workflow_reconciliation_rows(
+        &mut self,
+        after: Option<[u8; 16]>,
+        limit: u16,
+    ) -> Result<Vec<WorkflowReconciliationData>> {
+        self.pndr_workflow_operations(after, limit)?
+            .into_iter()
+            .map(|operation| {
+                let pending_tx = match self.pndr_outbox(&operation.native_command)? {
+                    Some(outbox)
+                        if !self.state_data(&outbox.tx)?.is_some_and(|state| {
+                            state.state == super::CurrentState::Checkpointed
+                        }) =>
+                    {
+                        Some(outbox.tx)
+                    }
+                    _ => None,
+                };
+                Ok(WorkflowReconciliationData {
+                    operation,
+                    pending_tx,
+                })
+            })
+            .collect()
+    }
     pub(crate) fn pndr_workflow_operations(
         &mut self,
         after: Option<[u8; 16]>,
@@ -4546,6 +5709,27 @@ impl WalletStore {
     ) -> Result<()> {
         self.ensure_committed()?;
         self.check_workflow_audit_context(expected)?;
+        let page = self.engine.prefix(
+            CONTACT_TRANSFER_RECOVERY,
+            None,
+            2,
+            indexed_store::MAX_PAGE_BYTES,
+        )?;
+        if page.next.is_some() || page.rows.len() > 1 {
+            return Err(WalletError::Limit);
+        }
+        for (key_bytes, raw) in page.rows {
+            let value: ContactTransferRecoveryConsumed = decode(&raw)?;
+            let native = value.grant.base.binding.native_command;
+            if key_bytes != key(CONTACT_TRANSFER_RECOVERY, &native)
+                || self
+                    .contact_recovery_data(&native, expected, wallet)?
+                    .as_ref()
+                    != Some(&value)
+            {
+                return Err(WalletError::History);
+            }
+        }
         for kind in [
             CONTACT,
             OPERATION,
@@ -4560,6 +5744,7 @@ impl WalletStore {
             DISCOVERY,
             PROOF_DISPATCH,
             OWNER_RECOVERY,
+            CONTACT_TRANSFER_RECOVERY_STATE,
         ] {
             let prefix = CurrentIndexKey::new(kind)?;
             let mut cursor = None;
@@ -4672,6 +5857,17 @@ impl WalletStore {
                             || !self.pndr_workflow_proof_dispatched(&value.native_command)?
                         {
                             return Err(WalletError::Artifact);
+                        }
+                    } else if kind == CONTACT_TRANSFER_RECOVERY_STATE {
+                        let value: ContactTransferRecoveryConsumed = decode(&raw)?;
+                        let native = value.grant.base.binding.native_command;
+                        if k != current_key(CONTACT_TRANSFER_RECOVERY_STATE, &native)?.as_bytes()
+                            || self
+                                .contact_recovery_data(&native, expected, wallet)?
+                                .as_ref()
+                                != Some(&value)
+                        {
+                            return Err(WalletError::History);
                         }
                     } else if kind == OWNER_RECOVERY {
                         let value: OwnerRecoveryConsumed = decode(&raw)?;
@@ -4915,6 +6111,18 @@ impl WalletStore {
     }
 }
 
+/// One immutable page, preserving all ordinary operation/outbox/state joins.
+pub(crate) fn workflow_reconciliation_page_data(
+    reader: crate::indexed_store::IndexedStore,
+    context: &cec_abci::joint_head::Context,
+    after: Option<[u8; 16]>,
+    limit: u16,
+) -> Result<Vec<WorkflowReconciliationData>> {
+    let mut data = crate::wallet_store::pndr_recovery::retained_projection_store(reader)?;
+    data.check_workflow_audit_context(context)?;
+    data.workflow_reconciliation_rows(after, limit)
+}
+
 /// Immutable DATA for one SwapClaim permit check, never live authority or a cache.
 pub(crate) fn check_swap_claim_recovery_permit_data(
     reader: crate::indexed_store::IndexedStore,
@@ -5083,21 +6291,58 @@ pub(crate) fn swap_operational_effect_data(
 ) -> Result<(
     Option<OperationalClaimCompletion>,
     Option<OperationalEffectLease>,
+    Option<OperationalEffectLease>,
+    Option<OperationalEffectLease>,
+    Option<OperationalEffectLease>,
+    Vec<OperationalEffectLease>,
 )> {
     let mut data = crate::wallet_store::pndr_recovery::retained_projection_store(reader)?;
     data.check_workflow_audit_context(context)?;
     let base = data.swap_operational_completion_rows(native, None, None)?;
     let lease = data.swap_operational_effect_lease_rows(native, base.as_ref())?;
+    let run3 =
+        data.swap_operational_effect_lease_run3_rows(native, base.as_ref(), lease.as_ref())?;
+    let run4 =
+        data.swap_operational_effect_lease_run4_rows(native, base.as_ref(), lease.as_ref())?;
+    let run5 = data.swap_operational_effect_lease_run5_rows(
+        native,
+        base.as_ref(),
+        lease.as_ref(),
+        run4.as_ref(),
+    )?;
     if base
         .as_ref()
         .is_some_and(|r| r.completion.authority.wallet != wallet)
         || lease
             .as_ref()
             .is_some_and(|r| r.completion.authority.wallet != wallet)
+        || run5
+            .as_ref()
+            .is_some_and(|r| r.completion.authority.wallet != wallet)
+        || run4
+            .as_ref()
+            .is_some_and(|r| r.completion.authority.wallet != wallet)
+        || run3
+            .as_ref()
+            .is_some_and(|r| r.completion.authority.wallet != wallet)
     {
         return Err(WalletError::History);
     }
-    Ok((base, lease))
+    let further = data.swap_operational_further_rows(
+        native,
+        base.as_ref(),
+        lease.as_ref(),
+        run3.as_ref(),
+        run4.as_ref(),
+        run5.as_ref(),
+    )?;
+    if further
+        .iter()
+        .any(|r| r.completion.authority.wallet != wallet)
+    {
+        return Err(WalletError::History);
+    }
+    Ok((base, lease, run3, run4, run5, further))
 }
 fn check_unused_operational_marker() -> Result<()> {
     let path = std::path::Path::new(cec_core::pndr_swaps_s08_binding::RESTORED_OWNER_ROOT)
@@ -5143,6 +6388,930 @@ fn check_unused_handover_marker(view: &cec_abci::incremental::VerifiedIncrementa
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn contact_transfer_recovery_requires_the_pinned_owner_record() {
+        for raw in [
+            b"{}".as_slice(),
+            b"null".as_slice(),
+            b"{\"maximum_reconstructions\":2}".as_slice(),
+        ] {
+            assert!(contact_recovery_target(raw).is_err());
+        }
+    }
+    // This is immutable Transfer preparation DATA only. No signed policy,
+    // current unspent view, publication authority or consumable permit is made.
+    fn contact_scope_fixture() -> (
+        ContactRecoveryTarget,
+        WorkflowOperation,
+        super::super::pndr_send_store::SendRequestData,
+        IntentData,
+        cec_nam::note::Opening,
+    ) {
+        use super::super::pndr_send_store::{RecipientData, SendLegData, SendRequestData};
+        let command = [51; 16];
+        let native = [52; 32];
+        let local = [53; 16];
+        let input = [54; 32];
+        let quote = Quote {
+            quote_id: "55".repeat(32),
+            legs: vec![crate::pndr_api::QuoteLeg {
+                payment: crate::pndr_api::PaymentLeg {
+                    root_hex: "56".repeat(32),
+                    asset_hex: hex::encode(cec_nam::note::NATIVE),
+                    amount: 39,
+                },
+                bundle_id_hex: "57".repeat(32),
+                policy_commitment_hex: "58".repeat(32),
+                bundle_generation: 1,
+            }],
+            sender_bundle_id_hex: "59".repeat(32),
+            sender_policy_commitment_hex: "5a".repeat(32),
+            sender_bundle_generation: 1,
+            network_hex: "5b".repeat(32),
+            config_hex: "5c".repeat(32),
+            profile_hex: "5d".repeat(32),
+            genesis_hex: "5e".repeat(32),
+            fee: 1,
+            memo: String::new(),
+            request_id: None,
+            valid_until: 1000,
+            service_allowance: crate::pndr_api::ServiceAllowance::Covered,
+        };
+        let operation = WorkflowOperation {
+            command,
+            native_command: native,
+            intent: WorkflowIntent::Payment(quote.clone()),
+        };
+        let recipient = RecipientData {
+            policy: vec![0; cec_crypto::pndr_contacts::BUNDLE_BODY_LEN + 64],
+            context: vec![0; cec_crypto::pndr_nd1::INFO_LEN],
+            key: vec![0; 1216],
+            recovery_key: vec![0; 1216],
+            until: 1000,
+            directory: [60; 32],
+            arrangement: [61; 32],
+            receiving_policy: [62; 32],
+            recovery_locator: [63; 32],
+        };
+        let saved = SendRequestData {
+            command: native,
+            local_command: local,
+            legs: vec![SendLegData {
+                asset: cec_nam::note::NATIVE,
+                amount: 39,
+                recipient: recipient.clone(),
+            }],
+            supply: None,
+            contribution: None,
+            swap: None,
+            reserve_only: false,
+            sender_policy: recipient.policy.clone(),
+            change_context: recipient.context.clone(),
+            sender_key: recipient.key.clone(),
+            sender_recovery_key: recipient.recovery_key.clone(),
+            changes: Vec::new(),
+            memo: Vec::new(),
+            fee: 1,
+            checked_at: 100,
+            sender_until: 1000,
+            sender_directory: recipient.directory,
+            sender_arrangement: recipient.arrangement,
+            sender_receiving_policy: recipient.receiving_policy,
+            sender_recovery_locator: recipient.recovery_locator,
+            completion_reserve: 32768,
+        };
+        let intent = IntentData {
+            id: native,
+            snapshot: CursorData {
+                height: 1,
+                state_hash: [64; 32],
+            },
+            anchor: [65; 32],
+            inputs: vec![input],
+            receiver: saved.intent_commitment().unwrap().to_vec(),
+            sequence: 1,
+            witnesses: Vec::new(),
+            selection_hash: [66; 32],
+        };
+        let confirm = crate::runtime_ipc::RuntimeRequest {
+            schema: crate::runtime_ipc::SCHEMA.into(),
+            command: crate::runtime_ipc::TypedRuntimeCommand::ContactPayment {
+                operation: crate::pndr_api::Command::Confirm {
+                    command_id: hex::encode(command),
+                    quote,
+                },
+            },
+        };
+        let target = ContactRecoveryTarget {
+            command,
+            native,
+            local,
+            input,
+            request_sha: Sha256::digest(serde_json::to_vec(&confirm).unwrap()).into(),
+        };
+        let opening = cec_nam::note::Opening::new(
+            cec_nam::note::NATIVE,
+            40,
+            cec_nam::note::FieldBytes::new([1; 32]).unwrap(),
+        )
+        .unwrap();
+        (target, operation, saved, intent, opening)
+    }
+    #[test]
+    fn contact_transfer_preparation_rejects_changed_money_recipient_ids_and_dispatch() {
+        let (target, operation, saved, intent, opening) = contact_scope_fixture();
+        check_contact_recovery_scope(&target, &operation, &saved, &intent, &opening, true).unwrap();
+        check_contact_recovery_lookup(operation.command, operation.native_command, &operation)
+            .unwrap();
+        let mut crossed_command = operation.command;
+        crossed_command[0] ^= 1;
+        let mut crossed_native = operation.native_command;
+        crossed_native[0] ^= 1;
+        assert!(
+            check_contact_recovery_lookup(crossed_command, operation.native_command, &operation)
+                .is_err()
+        );
+        assert!(
+            check_contact_recovery_lookup(operation.command, crossed_native, &operation).is_err()
+        );
+        let original = serde_json::to_vec(&(&operation, &saved, &intent)).unwrap();
+        for fault in 0..11 {
+            let mut operation = operation.clone();
+            let mut saved = saved.clone();
+            let mut intent = intent.clone();
+            let mut opening = opening.clone();
+            let mut dispatched = true;
+            match fault {
+                0 => intent.inputs[0][0] ^= 1,
+                1 => intent.inputs.push([67; 32]),
+                2 => saved.fee = 2,
+                3 => saved.legs[0].amount = 38,
+                4 => saved.changes.push((cec_nam::note::NATIVE, 1)),
+                5 => {
+                    let end = cec_crypto::pndr_contacts::BUNDLE_DELIVERY_GENERATION_OFFSET;
+                    saved.legs[0].recipient.policy[end - 1] ^= 1;
+                }
+                6 => {
+                    let WorkflowIntent::Payment(quote) = &mut operation.intent else {
+                        unreachable!()
+                    };
+                    quote.legs[0].payment.root_hex = "68".repeat(32);
+                }
+                7 => saved.local_command = operation.command,
+                8 => saved.command[0] ^= 1,
+                9 => opening.amount = 41,
+                10 => dispatched = false,
+                _ => unreachable!(),
+            }
+            assert!(
+                check_contact_recovery_scope(
+                    &target, &operation, &saved, &intent, &opening, dispatched
+                )
+                .is_err(),
+                "changed preparation {fault}"
+            );
+        }
+        assert_eq!(
+            original,
+            serde_json::to_vec(&(&operation, &saved, &intent)).unwrap()
+        );
+        let actual = crate::swap_monitor::RecoveredAuthority {
+            wallet: [69; 32],
+            pair: [70; 32],
+            generation: 2,
+            session: [71; 32],
+        };
+        check_contact_recovery_authority(&actual, &actual).unwrap();
+        for fault in 0..4 {
+            let mut stale = actual.clone();
+            match fault {
+                0 => stale.wallet[0] ^= 1,
+                1 => stale.pair[0] ^= 1,
+                2 => stale.generation += 1,
+                3 => stale.session[0] ^= 1,
+                _ => unreachable!(),
+            }
+            assert!(
+                check_contact_recovery_authority(&stale, &actual).is_err(),
+                "stale authority tuple {fault}"
+            );
+        }
+    }
+
+    /// Every corruption is written only into a NEW disposable encrypted tree.
+    /// The production paired reader has no writer/head/actor capability here.
+    fn contact_pair_encrypted_snapshot(
+        native: Id,
+        retained: Option<&ContactTransferRecoveryConsumed>,
+        selected: Option<&ContactTransferRecoveryConsumed>,
+    ) -> Result<Option<ContactTransferRecoveryConsumed>> {
+        let context = cec_abci::joint_head::Context {
+            network: [1; 32],
+            config: [2; 32],
+            profile: [3; 32],
+            genesis: [4; 32],
+        };
+        let metadata = Metadata {
+            schema: DOMAIN.into(),
+            seed: [0; 32],
+            network: context.network,
+            profile: context.profile,
+            binding: Some(BindingData {
+                config: context.config,
+                genesis: context.genesis,
+            }),
+            seed_only_guard: true,
+            contradiction_guard: false,
+            contradiction: None,
+            observed_floor: None,
+            private_floor: None,
+            operation_count: 0,
+            receipt_count: 0,
+            event_count: 0,
+            intent_count: 0,
+            public_scan_count: 0,
+            active_ordinary: 0,
+            admission: Admission { ordinary_active: 4 },
+            completion: CompletionBudget::default(),
+        };
+        let mut rows = vec![(
+            b"p/contact-diagnostic-fixture".to_vec(),
+            encode(&true)?.to_vec(),
+        )];
+        if let Some(row) = retained {
+            rows.push((
+                key(CONTACT_TRANSFER_RECOVERY, &native),
+                encode(row)?.to_vec(),
+            ));
+        }
+        if let Some(row) = selected {
+            rows.push((
+                current_key(CONTACT_TRANSFER_RECOVERY_STATE, &native)?
+                    .as_bytes()
+                    .to_vec(),
+                encode(row)?.to_vec(),
+            ));
+        }
+        let (directory, reader) = indexed_store::tests::workflow_audit_snapshot(
+            encode(&metadata)?.to_vec(),
+            [5; 32],
+            Sha256::digest(serde_json::to_vec(&context).unwrap()).into(),
+            rows,
+        );
+        let mut data = super::super::pndr_recovery::retained_projection_store(reader)?;
+        assert!(matches!(
+            data.check_native_writable(),
+            Err(WalletError::Permissions)
+        ));
+        assert!(data.joint_head().is_err());
+        let before = data.engine.count();
+        let result = data.contact_recovery_pair_data(&native);
+        assert_eq!(data.engine.count(), before);
+        drop(data);
+        std::fs::remove_dir_all(directory).unwrap();
+        result
+    }
+
+    #[test]
+    fn contact_transfer_encrypted_pair_reader_refuses_missing_crossed_and_invalid_rows() {
+        let native = [52; 32];
+        assert!(
+            contact_pair_encrypted_snapshot(native, None, None)
+                .unwrap()
+                .is_none()
+        );
+        // Structurally decoded but unapproved owner DATA must never become a
+        // consumed grant, including when both ciphertext records agree.
+        let invalid = ContactTransferRecoveryConsumed {
+            grant: ContactTransferRecoveryGrant {
+                base: recovery_record().grant,
+                local_command: [53; 16],
+                owner_amendment: b"unapproved fixture DATA".to_vec(),
+                authority: crate::swap_monitor::RecoveredAuthority {
+                    wallet: [54; 32],
+                    pair: [55; 32],
+                    generation: 2,
+                    session: [56; 32],
+                },
+                clock: Vec::new(),
+                selection_sha256: [57; 32],
+            },
+        };
+        assert!(contact_pair_encrypted_snapshot(native, Some(&invalid), None).is_err());
+        assert!(contact_pair_encrypted_snapshot(native, None, Some(&invalid)).is_err());
+        let mut crossed = invalid.clone();
+        crossed.grant.base.binding.preparation[0] ^= 1;
+        assert!(contact_pair_encrypted_snapshot(native, Some(&invalid), Some(&crossed)).is_err());
+        assert!(contact_pair_encrypted_snapshot(native, Some(&invalid), Some(&invalid)).is_err());
+    }
+
+    /// Static owner DATA only. No original wallet, signing material, provider,
+    /// selected-state mutation or real clock record is opened/created here.
+    #[test]
+    #[ignore = "explicit immutable private owner-record metadata path only"]
+    fn contact_transfer_owner_record_binds_distinct_ids_and_clock() {
+        use cec_core::pndr_swaps_s08_extension::*;
+        let path = std::path::PathBuf::from(
+            std::env::var("CEC_SWAPS_S08_CONTACT_OWNER_RECORD").expect("explicit owner metadata"),
+        );
+        assert_eq!(
+            path,
+            std::path::Path::new(RUN_ROOT).join(CONTACT_MASTER_FILE)
+        );
+        let owner = std::fs::read(path).unwrap();
+        let target = contact_recovery_target(&owner).unwrap();
+        assert_ne!(target.command, target.local);
+        let mut mono: libc::timespec = unsafe { std::mem::zeroed() };
+        assert_eq!(
+            unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut mono) },
+            0
+        );
+        let mono = (mono.tv_sec as u64) * 1_000_000_000 + mono.tv_nsec as u64;
+        let unix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let boot = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap();
+        let permit =
+            VerifiedOperationalExtension::verify(&approved_tail_successor_permit_bytes().unwrap())
+                .unwrap();
+        let selection = [11; 32];
+        let wire = serde_json::json!({"schema":CLOCK_CONTACT_SCHEMA,"root":RUN_ROOT,"owner_decision_sha256":DECISION_SHA256,
+            "time_owner_decision_sha256":CONTACT_MASTER_SHA256,"selection_sha256":hex::encode(selection),
+            "permit_sha256":hex::encode(permit.permit_sha256()),"boot_id":boot.trim(),"started_monotonic_ns":mono,
+            "action_deadline_monotonic_ns":mono+6_600_000_000_000u64,"deadline_monotonic_ns":mono+7_200_000_000_000u64,
+            "start_unix":unix,"action_deadline_unix":unix+6600,"deadline_unix":unix+7200,"budget_seconds":7200,"cleanup_reserve_seconds":600,
+            "master_authorization_sha256":CONTACT_MASTER_SHA256,"run_ordinal":11,"predecessor_clock_sha256":CONTACT_PREDECESSOR_CLOCK_SHA256,
+            "checkpoint_height":5000,"checkpoint_block_hash_hex":hex::encode([12;32]),"checkpoint_state_hash_hex":hex::encode([13;32])});
+        let request = ContactTransferRecoveryRequest {
+            owner_amendment: owner.clone(),
+            expected_original_preparation_sha256: [19; 32],
+            native_manifest_sha256: [14; 32],
+            evidence_sha256: [15; 32],
+            failed_actor_sha256: [16; 32],
+            recovery_actor_sha256: [17; 32],
+            clock: cec_core::cj::encode(&wire).unwrap(),
+            selection_sha256: selection,
+        };
+        let binding = OwnerRecoveryBinding {
+            command: target.command,
+            native_command: target.native,
+            source_head: [18; 32],
+            preparation: [19; 32],
+        };
+        let authority = crate::swap_monitor::RecoveredAuthority {
+            wallet: [20; 32],
+            pair: [21; 32],
+            generation: 2,
+            session: [22; 32],
+        };
+        let grant = request.bind(binding.clone(), authority.clone()).unwrap();
+        // Only the mutable selected head may advance; original preparation
+        // remains pinned independently of the current writer's binding.
+        let mut advanced = binding.clone();
+        advanced.source_head[0] ^= 1;
+        let advanced_grant = request.bind(advanced.clone(), authority.clone()).unwrap();
+        assert_eq!(advanced_grant.base.binding.preparation, binding.preparation);
+        assert_eq!(
+            advanced_grant.base.binding.source_head,
+            advanced.source_head
+        );
+        let mut crossed = binding.clone();
+        crossed.preparation[0] ^= 1;
+        assert!(request.bind(crossed, authority.clone()).is_err());
+        let mut missing = request.clone();
+        missing.expected_original_preparation_sha256 = [0; 32];
+        assert!(missing.bind(binding.clone(), authority.clone()).is_err());
+        let mut crossed = request.clone();
+        crossed.expected_original_preparation_sha256[0] ^= 1;
+        assert!(crossed.bind(binding.clone(), authority.clone()).is_err());
+        let mut old_wire = serde_json::to_value(&request).unwrap();
+        old_wire
+            .as_object_mut()
+            .unwrap()
+            .remove("expected_original_preparation_sha256");
+        assert!(serde_json::from_value::<ContactTransferRecoveryRequest>(old_wire).is_err());
+        grant.check_live().unwrap();
+        let encoded = serde_json::to_vec(&grant).unwrap();
+        let restored: ContactTransferRecoveryGrant = serde_json::from_slice(&encoded).unwrap();
+        restored.validate().unwrap();
+        for fault in 0..8 {
+            let mut bad = restored.clone();
+            match fault {
+                0 => bad.base.binding.command[0] ^= 1,
+                1 => bad.base.binding.native_command[0] ^= 1,
+                2 => bad.local_command[0] ^= 1,
+                3 => bad.owner_amendment.push(b' '),
+                4 => bad.authority.generation = 3,
+                5 => bad.selection_sha256[0] ^= 1,
+                6 => bad.base.evidence_sha256 = [0; 32],
+                7 => bad.base.request_sha256[0] ^= 1,
+                _ => unreachable!(),
+            }
+            assert!(bad.validate().is_err(), "crossed owner grant {fault}");
+        }
+        // Paired selected/retained DATA survives reopen; neither readable
+        // history nor an identical grant issues another RAM permit.
+        let consumed = ContactTransferRecoveryConsumed {
+            grant: grant.clone(),
+        };
+        let retained: ContactTransferRecoveryConsumed =
+            serde_json::from_slice(&serde_json::to_vec(&consumed).unwrap()).unwrap();
+        assert!(
+            contact_recovery_join(
+                Some(retained.clone()),
+                Some(consumed.clone()),
+                &target.native
+            )
+            .unwrap()
+            .is_some()
+        );
+        assert!(contact_recovery_join(Some(retained.clone()), None, &target.native).is_err());
+        assert!(contact_recovery_join(None, Some(consumed.clone()), &target.native).is_err());
+        let mut crossed = consumed.clone();
+        crossed.grant.base.binding.preparation[0] ^= 1;
+        assert!(contact_recovery_join(Some(retained), Some(crossed), &target.native).is_err());
+        let (_, _, _, original_intent, _) = contact_scope_fixture();
+        let original_dispatch = ProofDispatch {
+            domain: PROOF_DISPATCH_DOMAIN.into(),
+            command: target.command,
+            native_command: target.native,
+        };
+        let unchanged = serde_json::to_vec(&(&original_intent, &original_dispatch)).unwrap();
+        check_contact_recovery_unused(None, &binding, &grant).unwrap();
+        for repeated in [
+            &grant,
+            &serde_json::from_slice::<ContactTransferRecoveryGrant>(&encoded).unwrap(),
+        ] {
+            assert!(check_contact_recovery_unused(Some(&consumed), &binding, repeated).is_err());
+        }
+        // A time/artifact successor changes execution identity only. It can use
+        // the unused original capability, but an r14 consumption still refuses
+        // it after reopen; selection changes cannot replenish financial quota.
+        let mut successor_wire = wire.clone();
+        successor_wire["schema"] = CLOCK_CONTACT_SUCCESSOR_SCHEMA.into();
+        successor_wire["run_ordinal"] = 12.into();
+        successor_wire["time_owner_decision_sha256"] = CONTACT_SUCCESSOR_TIME_OWNER_SHA256.into();
+        successor_wire["failed_clock_sha256"] = CONTACT_FAILED_CLOCK_SHA256.into();
+        successor_wire["failed_selection_sha256"] = CONTACT_FAILED_SELECTION_SHA256.into();
+        successor_wire["failed_cleanup_sha256"] = CONTACT_FAILED_CLEANUP_SHA256.into();
+        successor_wire["original_preparation_receipt_sha256"] =
+            CONTACT_PREPARATION_RECEIPT_SHA256.into();
+        successor_wire["checkpoint_height"] = 5001.into();
+        successor_wire["checkpoint_block_hash_hex"] =
+            "b081a6c4b1fd44c37d64a815df4962f0ea0a25778b7bcebe48ad8440f902361d".into();
+        successor_wire["checkpoint_state_hash_hex"] =
+            "6b4f98aeacc10bd79fbd3d7f01336da01b5cec1edbd4d09d467b4b805f5d25af".into();
+        let mut successor_request = request.clone();
+        successor_request.clock = cec_core::cj::encode(&successor_wire).unwrap();
+        let successor = successor_request
+            .bind(binding.clone(), authority.clone())
+            .unwrap();
+        successor.check_live().unwrap();
+        assert_eq!(
+            successor.base.owner_decision_sha256,
+            grant.base.owner_decision_sha256
+        );
+        assert!(successor.base.binding == grant.base.binding);
+        check_contact_recovery_unused(None, &binding, &successor).unwrap();
+        let reopened: ContactTransferRecoveryConsumed =
+            serde_json::from_slice(&serde_json::to_vec(&consumed).unwrap()).unwrap();
+        assert!(check_contact_recovery_unused(Some(&reopened), &binding, &successor).is_err());
+        let successor_consumed = ContactTransferRecoveryConsumed {
+            grant: successor.clone(),
+        };
+        assert!(
+            check_contact_recovery_unused(Some(&successor_consumed), &binding, &grant).is_err()
+        );
+        let mut ns2_wire = successor_wire.clone();
+        ns2_wire["schema"] = CLOCK_CONTACT_NS2_SCHEMA.into();
+        ns2_wire["run_ordinal"] = 13.into();
+        ns2_wire["time_owner_decision_sha256"] = CONTACT_NS2_TIME_OWNER_SHA256.into();
+        ns2_wire["predecessor_clock_sha256"] = CONTACT_NS2_FAILED_CLOCK_SHA256.into();
+        ns2_wire["failed_clock_sha256"] = CONTACT_NS2_FAILED_CLOCK_SHA256.into();
+        ns2_wire["failed_selection_sha256"] = CONTACT_NS2_FAILED_SELECTION_SHA256.into();
+        ns2_wire["failed_cleanup_sha256"] = CONTACT_NS2_FAILED_CLEANUP_SHA256.into();
+        ns2_wire["checkpoint_height"] = CONTACT_NS2_CHECKPOINT_HEIGHT.into();
+        ns2_wire["checkpoint_block_hash_hex"] = CONTACT_NS2_CHECKPOINT_BLOCK_HEX.into();
+        ns2_wire["checkpoint_state_hash_hex"] = CONTACT_NS2_CHECKPOINT_STATE_HEX.into();
+        let mut ns2_request = request.clone();
+        ns2_request.clock = cec_core::cj::encode(&ns2_wire).unwrap();
+        let ns2 = ns2_request
+            .bind(binding.clone(), authority.clone())
+            .unwrap();
+        ns2.check_live().unwrap();
+        assert!(ns2.base.binding == grant.base.binding);
+        assert_eq!(
+            ns2.base.owner_decision_sha256,
+            grant.base.owner_decision_sha256
+        );
+        check_contact_recovery_unused(None, &binding, &ns2).unwrap();
+        // Original native-command key owns the one financial quota across all
+        // execution selections, including durable consumptions from either run.
+        assert!(check_contact_recovery_unused(Some(&reopened), &binding, &ns2).is_err());
+        assert!(check_contact_recovery_unused(Some(&successor_consumed), &binding, &ns2).is_err());
+        let ns2_consumed: ContactTransferRecoveryConsumed = serde_json::from_slice(
+            &serde_json::to_vec(&ContactTransferRecoveryConsumed { grant: ns2.clone() }).unwrap(),
+        )
+        .unwrap();
+        for earlier in [&grant, &successor, &ns2] {
+            assert!(check_contact_recovery_unused(Some(&ns2_consumed), &binding, earlier).is_err());
+        }
+        let mut ns3_wire = ns2_wire.clone();
+        ns3_wire["schema"] = CLOCK_CONTACT_NS3_SCHEMA.into();
+        ns3_wire["run_ordinal"] = 14.into();
+        ns3_wire["time_owner_decision_sha256"] = CONTACT_NS3_TIME_OWNER_SHA256.into();
+        ns3_wire["predecessor_clock_sha256"] = CONTACT_NS3_FAILED_CLOCK_SHA256.into();
+        ns3_wire["failed_clock_sha256"] = CONTACT_NS3_FAILED_CLOCK_SHA256.into();
+        ns3_wire["failed_selection_sha256"] = CONTACT_NS3_FAILED_SELECTION_SHA256.into();
+        ns3_wire["failed_cleanup_sha256"] = CONTACT_NS3_FAILED_CLEANUP_SHA256.into();
+        ns3_wire["checkpoint_height"] = CONTACT_NS3_CHECKPOINT_HEIGHT.into();
+        ns3_wire["checkpoint_block_hash_hex"] = CONTACT_NS3_CHECKPOINT_BLOCK_HEX.into();
+        ns3_wire["checkpoint_state_hash_hex"] = CONTACT_NS3_CHECKPOINT_STATE_HEX.into();
+        let mut ns3_request = request.clone();
+        ns3_request.clock = cec_core::cj::encode(&ns3_wire).unwrap();
+        let ns3 = ns3_request
+            .bind(binding.clone(), authority.clone())
+            .unwrap();
+        ns3.check_live().unwrap();
+        assert!(ns3.base.binding == grant.base.binding);
+        assert_eq!(
+            ns3.base.owner_decision_sha256,
+            grant.base.owner_decision_sha256
+        );
+        check_contact_recovery_unused(None, &binding, &ns3).unwrap();
+        for previous in [&reopened, &successor_consumed, &ns2_consumed] {
+            assert!(check_contact_recovery_unused(Some(previous), &binding, &ns3).is_err());
+        }
+        // NS4 supplies receiving/publication time only. Even an otherwise
+        // valid successor clock cannot bind a new financial recovery grant.
+        let mut ns4_wire = ns3_wire.clone();
+        ns4_wire["schema"] = CLOCK_CONTACT_NS4_SCHEMA.into();
+        ns4_wire["run_ordinal"] = 15.into();
+        ns4_wire["time_owner_decision_sha256"] = CONTACT_NS4_TIME_OWNER_SHA256.into();
+        ns4_wire["predecessor_clock_sha256"] = CONTACT_NS4_PREDECESSOR_CLOCK_SHA256.into();
+        ns4_wire["failed_clock_sha256"] = CONTACT_NS4_PREDECESSOR_CLOCK_SHA256.into();
+        ns4_wire["failed_selection_sha256"] = CONTACT_NS4_PREDECESSOR_SELECTION_SHA256.into();
+        ns4_wire["failed_cleanup_sha256"] = CONTACT_NS4_PREDECESSOR_CLEANUP_SHA256.into();
+        ns4_wire["confirmed_transfer_sha256"] = CONTACT_NS4_CONFIRMED_TRANSFER_SHA256.into();
+        ns4_wire["checkpoint_height"] = CONTACT_NS4_CHECKPOINT_HEIGHT.into();
+        ns4_wire["checkpoint_block_hash_hex"] = CONTACT_NS4_CHECKPOINT_BLOCK_HEX.into();
+        ns4_wire["checkpoint_state_hash_hex"] = CONTACT_NS4_CHECKPOINT_STATE_HEX.into();
+        // The core DATA reader accepts it independently of financial lineage.
+        let ns4_raw = cec_core::cj::encode(&ns4_wire).unwrap();
+        VerifiedOperationalExtension::verify(&approved_tail_successor_permit_bytes().unwrap())
+            .unwrap()
+            .verify_clock_binding(&ns4_raw, ns3_request.selection_sha256)
+            .unwrap();
+        let mut ns4_request = ns3_request.clone();
+        ns4_request.clock = ns4_raw;
+        assert!(
+            ns4_request
+                .bind(binding.clone(), authority.clone())
+                .is_err()
+        );
+        // NS5 supplies receiving/publication time only. Even an otherwise
+        // valid successor clock cannot bind a new financial recovery grant.
+        let mut ns5_wire = ns3_wire.clone();
+        ns5_wire["schema"] = CLOCK_CONTACT_NS5_SCHEMA.into();
+        ns5_wire["run_ordinal"] = 16.into();
+        ns5_wire["time_owner_decision_sha256"] = CONTACT_NS5_TIME_OWNER_SHA256.into();
+        ns5_wire["predecessor_clock_sha256"] = CONTACT_NS5_PREDECESSOR_CLOCK_SHA256.into();
+        ns5_wire["failed_clock_sha256"] = CONTACT_NS5_PREDECESSOR_CLOCK_SHA256.into();
+        ns5_wire["failed_selection_sha256"] = CONTACT_NS5_PREDECESSOR_SELECTION_SHA256.into();
+        ns5_wire["failed_cleanup_sha256"] = CONTACT_NS5_PREDECESSOR_CLEANUP_SHA256.into();
+        ns5_wire["confirmed_transfer_sha256"] = CONTACT_NS5_CONFIRMED_TRANSFER_SHA256.into();
+        ns5_wire["checkpoint_height"] = CONTACT_NS5_CHECKPOINT_HEIGHT.into();
+        ns5_wire["checkpoint_block_hash_hex"] = CONTACT_NS5_CHECKPOINT_BLOCK_HEX.into();
+        ns5_wire["checkpoint_state_hash_hex"] = CONTACT_NS5_CHECKPOINT_STATE_HEX.into();
+        // The core DATA reader accepts it independently of financial lineage.
+        let ns5_raw = cec_core::cj::encode(&ns5_wire).unwrap();
+        VerifiedOperationalExtension::verify(&approved_tail_successor_permit_bytes().unwrap())
+            .unwrap()
+            .verify_clock_binding(&ns5_raw, ns3_request.selection_sha256)
+            .unwrap();
+        let mut ns5_request = ns3_request.clone();
+        ns5_request.clock = ns5_raw;
+        assert!(
+            ns5_request
+                .bind(binding.clone(), authority.clone())
+                .is_err()
+        );
+        // NS6 supplies receiving/publication time only. Even an otherwise
+        // valid successor clock cannot bind a new financial recovery grant.
+        let mut ns6_wire = ns3_wire.clone();
+        ns6_wire["schema"] = CLOCK_CONTACT_NS6_SCHEMA.into();
+        ns6_wire["run_ordinal"] = 17.into();
+        ns6_wire["time_owner_decision_sha256"] = CONTACT_NS6_TIME_OWNER_SHA256.into();
+        ns6_wire["predecessor_clock_sha256"] = CONTACT_NS6_PREDECESSOR_CLOCK_SHA256.into();
+        ns6_wire["failed_clock_sha256"] = CONTACT_NS6_PREDECESSOR_CLOCK_SHA256.into();
+        ns6_wire["failed_selection_sha256"] = CONTACT_NS6_PREDECESSOR_SELECTION_SHA256.into();
+        ns6_wire["failed_cleanup_sha256"] = CONTACT_NS6_PREDECESSOR_CLEANUP_SHA256.into();
+        ns6_wire["confirmed_transfer_sha256"] = CONTACT_NS6_CONFIRMED_TRANSFER_SHA256.into();
+        ns6_wire["checkpoint_height"] = CONTACT_NS6_CHECKPOINT_HEIGHT.into();
+        ns6_wire["checkpoint_block_hash_hex"] = CONTACT_NS6_CHECKPOINT_BLOCK_HEX.into();
+        ns6_wire["checkpoint_state_hash_hex"] = CONTACT_NS6_CHECKPOINT_STATE_HEX.into();
+        // The core DATA reader accepts it independently of financial lineage.
+        let ns6_raw = cec_core::cj::encode(&ns6_wire).unwrap();
+        VerifiedOperationalExtension::verify(&approved_tail_successor_permit_bytes().unwrap())
+            .unwrap()
+            .verify_clock_binding(&ns6_raw, ns3_request.selection_sha256)
+            .unwrap();
+        let mut ns6_request = ns3_request.clone();
+        ns6_request.clock = ns6_raw;
+        assert!(
+            ns6_request
+                .bind(binding.clone(), authority.clone())
+                .is_err()
+        );
+        // NS7 supplies receiving/publication time only. Even an otherwise
+        // valid successor clock cannot bind a new financial recovery grant.
+        let mut ns7_wire = ns3_wire.clone();
+        ns7_wire["schema"] = CLOCK_CONTACT_NS7_SCHEMA.into();
+        ns7_wire["run_ordinal"] = 18.into();
+        ns7_wire["time_owner_decision_sha256"] = CONTACT_NS7_TIME_OWNER_SHA256.into();
+        ns7_wire["predecessor_clock_sha256"] = CONTACT_NS7_PREDECESSOR_CLOCK_SHA256.into();
+        ns7_wire["failed_clock_sha256"] = CONTACT_NS7_PREDECESSOR_CLOCK_SHA256.into();
+        ns7_wire["failed_selection_sha256"] = CONTACT_NS7_PREDECESSOR_SELECTION_SHA256.into();
+        ns7_wire["failed_cleanup_sha256"] = CONTACT_NS7_PREDECESSOR_CLEANUP_SHA256.into();
+        ns7_wire["confirmed_transfer_sha256"] = CONTACT_NS7_CONFIRMED_TRANSFER_SHA256.into();
+        ns7_wire["checkpoint_height"] = CONTACT_NS7_CHECKPOINT_HEIGHT.into();
+        ns7_wire["checkpoint_block_hash_hex"] = CONTACT_NS7_CHECKPOINT_BLOCK_HEX.into();
+        ns7_wire["checkpoint_state_hash_hex"] = CONTACT_NS7_CHECKPOINT_STATE_HEX.into();
+        // The core DATA reader accepts it independently of financial lineage.
+        let ns7_raw = cec_core::cj::encode(&ns7_wire).unwrap();
+        VerifiedOperationalExtension::verify(&approved_tail_successor_permit_bytes().unwrap())
+            .unwrap()
+            .verify_clock_binding(&ns7_raw, ns3_request.selection_sha256)
+            .unwrap();
+        let mut ns7_request = ns3_request.clone();
+        ns7_request.clock = ns7_raw;
+        assert!(
+            ns7_request
+                .bind(binding.clone(), authority.clone())
+                .is_err()
+        );
+        // NS8 supplies external-accounting/publication time only. Even an otherwise
+        // valid successor clock cannot bind a new financial recovery grant.
+        let mut ns8_wire = ns3_wire.clone();
+        ns8_wire["schema"] = CLOCK_CONTACT_NS8_SCHEMA.into();
+        ns8_wire["run_ordinal"] = 19.into();
+        ns8_wire["time_owner_decision_sha256"] = CONTACT_NS8_TIME_OWNER_SHA256.into();
+        ns8_wire["predecessor_clock_sha256"] = CONTACT_NS8_PREDECESSOR_CLOCK_SHA256.into();
+        ns8_wire["failed_clock_sha256"] = CONTACT_NS8_PREDECESSOR_CLOCK_SHA256.into();
+        ns8_wire["failed_selection_sha256"] = CONTACT_NS8_PREDECESSOR_SELECTION_SHA256.into();
+        ns8_wire["failed_cleanup_sha256"] = CONTACT_NS8_PREDECESSOR_CLEANUP_SHA256.into();
+        ns8_wire["confirmed_transfer_sha256"] = CONTACT_NS8_CONFIRMED_TRANSFER_SHA256.into();
+        ns8_wire["checkpoint_height"] = CONTACT_NS8_CHECKPOINT_HEIGHT.into();
+        ns8_wire["checkpoint_block_hash_hex"] = CONTACT_NS8_CHECKPOINT_BLOCK_HEX.into();
+        ns8_wire["checkpoint_state_hash_hex"] = CONTACT_NS8_CHECKPOINT_STATE_HEX.into();
+        // The core DATA reader accepts it independently of financial lineage.
+        let ns8_raw = cec_core::cj::encode(&ns8_wire).unwrap();
+        VerifiedOperationalExtension::verify(&approved_tail_successor_permit_bytes().unwrap())
+            .unwrap()
+            .verify_clock_binding(&ns8_raw, ns3_request.selection_sha256)
+            .unwrap();
+        let mut ns8_request = ns3_request.clone();
+        ns8_request.clock = ns8_raw;
+        assert!(
+            ns8_request
+                .bind(binding.clone(), authority.clone())
+                .is_err()
+        );
+        // NS8_R1 supplies external-accounting/publication time only. Even an otherwise
+        // valid successor clock cannot bind a new financial recovery grant.
+        let mut ns8_r1_wire = ns3_wire.clone();
+        ns8_r1_wire["schema"] = CLOCK_CONTACT_NS8_R1_SCHEMA.into();
+        ns8_r1_wire["run_ordinal"] = 20.into();
+        ns8_r1_wire["time_owner_decision_sha256"] = CONTACT_NS8_R1_TIME_OWNER_SHA256.into();
+        ns8_r1_wire["predecessor_clock_sha256"] = CONTACT_NS8_R1_PREDECESSOR_CLOCK_SHA256.into();
+        ns8_r1_wire["failed_clock_sha256"] = CONTACT_NS8_R1_PREDECESSOR_CLOCK_SHA256.into();
+        ns8_r1_wire["failed_selection_sha256"] = CONTACT_NS8_R1_PREDECESSOR_SELECTION_SHA256.into();
+        ns8_r1_wire["failed_cleanup_sha256"] = CONTACT_NS8_R1_PREDECESSOR_CLEANUP_SHA256.into();
+        ns8_r1_wire["confirmed_transfer_sha256"] = CONTACT_NS8_R1_CONFIRMED_TRANSFER_SHA256.into();
+        ns8_r1_wire["checkpoint_height"] = CONTACT_NS8_R1_CHECKPOINT_HEIGHT.into();
+        ns8_r1_wire["checkpoint_block_hash_hex"] = CONTACT_NS8_R1_CHECKPOINT_BLOCK_HEX.into();
+        ns8_r1_wire["checkpoint_state_hash_hex"] = CONTACT_NS8_R1_CHECKPOINT_STATE_HEX.into();
+        // The core DATA reader accepts it independently of financial lineage.
+        let ns8_r1_raw = cec_core::cj::encode(&ns8_r1_wire).unwrap();
+        VerifiedOperationalExtension::verify(&approved_tail_successor_permit_bytes().unwrap())
+            .unwrap()
+            .verify_clock_binding(&ns8_r1_raw, ns3_request.selection_sha256)
+            .unwrap();
+        let mut ns8_r1_request = ns3_request.clone();
+        ns8_r1_request.clock = ns8_r1_raw;
+        assert!(
+            ns8_r1_request
+                .bind(binding.clone(), authority.clone())
+                .is_err()
+        );
+        // OBS2 supplies external-accounting/publication time only. Even an otherwise
+        // valid successor clock cannot bind a new financial recovery grant.
+        let mut obs2_wire = ns3_wire.clone();
+        obs2_wire["schema"] = CLOCK_CONTACT_OBS2_SCHEMA.into();
+        obs2_wire["run_ordinal"] = 21.into();
+        obs2_wire["time_owner_decision_sha256"] = CONTACT_OBS2_TIME_OWNER_SHA256.into();
+        obs2_wire["predecessor_clock_sha256"] = CONTACT_OBS2_PREDECESSOR_CLOCK_SHA256.into();
+        obs2_wire["failed_clock_sha256"] = CONTACT_OBS2_PREDECESSOR_CLOCK_SHA256.into();
+        obs2_wire["failed_selection_sha256"] = CONTACT_OBS2_PREDECESSOR_SELECTION_SHA256.into();
+        obs2_wire["failed_cleanup_sha256"] = CONTACT_OBS2_PREDECESSOR_CLEANUP_SHA256.into();
+        obs2_wire["confirmed_transfer_sha256"] = CONTACT_OBS2_CONFIRMED_TRANSFER_SHA256.into();
+        obs2_wire["checkpoint_height"] = CONTACT_OBS2_CHECKPOINT_HEIGHT.into();
+        obs2_wire["checkpoint_block_hash_hex"] = CONTACT_OBS2_CHECKPOINT_BLOCK_HEX.into();
+        obs2_wire["checkpoint_state_hash_hex"] = CONTACT_OBS2_CHECKPOINT_STATE_HEX.into();
+        // The core DATA reader accepts it independently of financial lineage.
+        let obs2_raw = cec_core::cj::encode(&obs2_wire).unwrap();
+        VerifiedOperationalExtension::verify(&approved_tail_successor_permit_bytes().unwrap())
+            .unwrap()
+            .verify_clock_binding(&obs2_raw, ns3_request.selection_sha256)
+            .unwrap();
+        let mut obs2_request = ns3_request.clone();
+        obs2_request.clock = obs2_raw;
+        assert!(
+            obs2_request
+                .bind(binding.clone(), authority.clone())
+                .is_err()
+        );
+        // OBS3 supplies external-accounting/publication time only. Even an otherwise
+        // valid successor clock cannot bind a new financial recovery grant.
+        let mut obs3_wire = ns3_wire.clone();
+        obs3_wire["schema"] = CLOCK_CONTACT_OBS3_SCHEMA.into();
+        obs3_wire["run_ordinal"] = 22.into();
+        obs3_wire["time_owner_decision_sha256"] = CONTACT_OBS3_TIME_OWNER_SHA256.into();
+        obs3_wire["predecessor_clock_sha256"] = CONTACT_OBS3_PREDECESSOR_CLOCK_SHA256.into();
+        obs3_wire["failed_clock_sha256"] = CONTACT_OBS3_PREDECESSOR_CLOCK_SHA256.into();
+        obs3_wire["failed_selection_sha256"] = CONTACT_OBS3_PREDECESSOR_SELECTION_SHA256.into();
+        obs3_wire["failed_cleanup_sha256"] = CONTACT_OBS3_PREDECESSOR_CLEANUP_SHA256.into();
+        obs3_wire["confirmed_transfer_sha256"] = CONTACT_OBS3_CONFIRMED_TRANSFER_SHA256.into();
+        obs3_wire["checkpoint_height"] = CONTACT_OBS3_CHECKPOINT_HEIGHT.into();
+        obs3_wire["checkpoint_block_hash_hex"] = CONTACT_OBS3_CHECKPOINT_BLOCK_HEX.into();
+        obs3_wire["checkpoint_state_hash_hex"] = CONTACT_OBS3_CHECKPOINT_STATE_HEX.into();
+        // The core DATA reader accepts it independently of financial lineage.
+        let obs3_raw = cec_core::cj::encode(&obs3_wire).unwrap();
+        VerifiedOperationalExtension::verify(&approved_tail_successor_permit_bytes().unwrap())
+            .unwrap()
+            .verify_clock_binding(&obs3_raw, ns3_request.selection_sha256)
+            .unwrap();
+        let mut obs3_request = ns3_request.clone();
+        obs3_request.clock = obs3_raw;
+        assert!(
+            obs3_request
+                .bind(binding.clone(), authority.clone())
+                .is_err()
+        );
+        // OBS5 supplies external-accounting/publication time only. Even an otherwise
+        // valid successor clock cannot bind a new financial recovery grant.
+        let mut obs5_wire = ns3_wire.clone();
+        obs5_wire["schema"] = CLOCK_CONTACT_OBS5_SCHEMA.into();
+        obs5_wire["run_ordinal"] = 23.into();
+        obs5_wire["time_owner_decision_sha256"] = CONTACT_OBS5_TIME_OWNER_SHA256.into();
+        obs5_wire["predecessor_clock_sha256"] = CONTACT_OBS5_PREDECESSOR_CLOCK_SHA256.into();
+        obs5_wire["failed_clock_sha256"] = CONTACT_OBS5_PREDECESSOR_CLOCK_SHA256.into();
+        obs5_wire["failed_selection_sha256"] = CONTACT_OBS5_PREDECESSOR_SELECTION_SHA256.into();
+        obs5_wire["failed_cleanup_sha256"] = CONTACT_OBS5_PREDECESSOR_CLEANUP_SHA256.into();
+        obs5_wire["confirmed_transfer_sha256"] = CONTACT_OBS5_CONFIRMED_TRANSFER_SHA256.into();
+        obs5_wire["checkpoint_height"] = CONTACT_OBS5_CHECKPOINT_HEIGHT.into();
+        obs5_wire["checkpoint_block_hash_hex"] = CONTACT_OBS5_CHECKPOINT_BLOCK_HEX.into();
+        obs5_wire["checkpoint_state_hash_hex"] = CONTACT_OBS5_CHECKPOINT_STATE_HEX.into();
+        // The core DATA reader accepts it independently of financial lineage.
+        let obs5_raw = cec_core::cj::encode(&obs5_wire).unwrap();
+        VerifiedOperationalExtension::verify(&approved_tail_successor_permit_bytes().unwrap())
+            .unwrap()
+            .verify_clock_binding(&obs5_raw, ns3_request.selection_sha256)
+            .unwrap();
+        let mut obs5_request = ns3_request.clone();
+        obs5_request.clock = obs5_raw;
+        assert!(
+            obs5_request
+                .bind(binding.clone(), authority.clone())
+                .is_err()
+        );
+        let ns3_consumed = ContactTransferRecoveryConsumed { grant: ns3.clone() };
+        for earlier in [&grant, &successor, &ns2, &ns3] {
+            assert!(check_contact_recovery_unused(Some(&ns3_consumed), &binding, earlier).is_err());
+        }
+        // Actual encrypted pair/domain reader, including retained static clock
+        // decoding. Equal rows are readable DATA and never issue a new permit.
+        assert!(
+            contact_pair_encrypted_snapshot(
+                target.native,
+                Some(&ns3_consumed),
+                Some(&ns3_consumed)
+            )
+            .unwrap()
+            .as_ref()
+                == Some(&ns3_consumed)
+        );
+        assert!(contact_pair_encrypted_snapshot(target.native, Some(&ns3_consumed), None).is_err());
+        assert!(contact_pair_encrypted_snapshot(target.native, None, Some(&ns3_consumed)).is_err());
+        assert!(
+            contact_pair_encrypted_snapshot(
+                target.native,
+                Some(&ns3_consumed),
+                Some(&ns2_consumed)
+            )
+            .is_err()
+        );
+        for key in [
+            "predecessor_clock_sha256",
+            "failed_clock_sha256",
+            "failed_selection_sha256",
+            "time_owner_decision_sha256",
+            "checkpoint_state_hash_hex",
+        ] {
+            let mut bad = ns3_consumed.clone();
+            let mut clock = ns3_wire.clone();
+            clock[key] = "00".repeat(32).into();
+            bad.grant.clock = cec_core::cj::encode(&clock).unwrap();
+            assert!(
+                contact_pair_encrypted_snapshot(target.native, Some(&bad), Some(&bad)).is_err(),
+                "crossed NS3 {key}"
+            );
+        }
+        let mut crossed_successor = successor.clone();
+        crossed_successor.selection_sha256[0] ^= 1;
+        assert!(crossed_successor.validate().is_err());
+
+        let mut stale_head = binding.clone();
+        stale_head.source_head[0] ^= 1;
+        assert!(check_contact_recovery_unused(None, &stale_head, &grant).is_err());
+        assert_eq!(
+            unchanged,
+            serde_json::to_vec(&(&original_intent, &original_dispatch)).unwrap()
+        );
+
+        // An expired grant stays static history, never live permission.
+        let mut expired = wire.clone();
+        for key in ["start_unix", "action_deadline_unix", "deadline_unix"] {
+            expired[key] = (wire[key].as_u64().unwrap() - 6601).into();
+        }
+        let mut old = grant;
+        old.clock = cec_core::cj::encode(&expired).unwrap();
+        old.validate().unwrap();
+        assert!(old.check_live().is_err());
+        let expired = ContactTransferRecoveryConsumed { grant: old };
+        assert!(
+            contact_pair_encrypted_snapshot(target.native, Some(&expired), Some(&expired))
+                .unwrap()
+                .as_ref()
+                == Some(&expired)
+        );
+        assert!(check_contact_recovery_unused(Some(&expired), &binding, &ns2).is_err());
+        assert!(contact_pair_encrypted_snapshot(target.native, Some(&expired), None).is_err());
+        assert!(contact_pair_encrypted_snapshot(target.native, None, Some(&expired)).is_err());
+        let mut crossed = expired.clone();
+        crossed.grant.base.binding.preparation[0] ^= 1;
+        assert!(
+            contact_pair_encrypted_snapshot(target.native, Some(&expired), Some(&crossed)).is_err()
+        );
+        // Equal rows with a crossed clock selection still fail the genuine
+        // grant's retained clock-binding check; expiry itself is accepted DATA.
+        crossed = expired.clone();
+        crossed.grant.selection_sha256[0] ^= 1;
+        assert!(
+            contact_pair_encrypted_snapshot(target.native, Some(&crossed), Some(&crossed)).is_err()
+        );
+    }
+
+    pub(crate) fn reconciliation_operation_rows(
+        request: &crate::wallet_store::pndr_send_store::SendRequestData,
+    ) -> Vec<(Vec<u8>, Vec<u8>)> {
+        let approval = request.supply.clone().unwrap();
+        let operation = WorkflowOperation {
+            command: request.local_command,
+            native_command: request.command,
+            intent: WorkflowIntent::Supply(approval.clone()),
+        };
+        let mut rows = Vec::new();
+        rows.push((
+            command_key(OPERATION, &operation.command)
+                .unwrap()
+                .as_bytes()
+                .to_vec(),
+            encode(&operation).unwrap().to_vec(),
+        ));
+        rows.push((
+            current_key(NATIVE, &operation.native_command)
+                .unwrap()
+                .as_bytes()
+                .to_vec(),
+            encode(&operation.command).unwrap().to_vec(),
+        ));
+        rows.push((
+            retained_key(&operation).unwrap(),
+            encode(&operation).unwrap().to_vec(),
+        ));
+        rows.push((
+            retained_key(&operation.command).unwrap(),
+            encode(&operation.command).unwrap().to_vec(),
+        ));
+        rows.push((
+            supply_sequence_key(&approval).unwrap(),
+            encode(&operation.native_command).unwrap().to_vec(),
+        ));
+        rows
+    }
     fn operational_completion_data() -> (
         cec_core::pndr_swaps_s08_extension::VerifiedOperationalExtension,
         ProtectedHandoverCompletion,
@@ -5292,6 +7461,7 @@ pub(crate) mod tests {
             .try_into()
             .unwrap(),
             run_ordinal: 2,
+            predecessor_effect_lease_digest: None,
             completion,
         };
         lease.check_base(&base).unwrap();
@@ -5377,6 +7547,7 @@ pub(crate) mod tests {
                 .try_into()
                 .unwrap(),
             run_ordinal: 2,
+            predecessor_effect_lease_digest: None,
             completion,
         };
         lease.check_base(&base).unwrap();
@@ -5392,6 +7563,307 @@ pub(crate) mod tests {
         crossed = lease.clone();
         crossed.predecessor_clock_sha256[0] ^= 1;
         assert!(crossed.check_clock(&clock).is_err());
+    }
+    #[test]
+    fn operational_run3_and_run4_lease_preserve_run2_presence_bytes_and_refusals() {
+        use cec_core::pndr_swaps_s08_extension::*;
+        for ordinal in [3, 4] {
+            let (permit, _, base) = operational_completion_data();
+            let id = |raw: &str| -> Id { hex::decode(raw).unwrap().try_into().unwrap() };
+            let mut previous = OperationalEffectLease {
+                native_command: base.native_command,
+                base_operational_completion_digest: base.digest().unwrap(),
+                base_pin_sha256: id(OPERATIONAL_BASE_PIN_SHA256),
+                base_query_sha256: id(OPERATIONAL_BASE_QUERY_SHA256),
+                operational_extension_identity: permit.identity(),
+                execution_selection_sha256: [24; 32],
+                predecessor_clock_sha256: base.completion.supplement,
+                master_authorization_sha256: id(EFFECT_MASTER_SHA256),
+                run_ordinal: 2,
+                predecessor_effect_lease_digest: None,
+                completion: base.completion.clone(),
+            };
+            previous.completion.supplement = id(RUN3_PREDECESSOR_CLOCK_SHA256);
+            previous.completion.started_monotonic_ns += 10;
+            previous.completion.action_deadline_monotonic_ns += 10;
+            previous.completion.bounds.start_unix += 10;
+            previous.completion.bounds.deadline_unix += 10;
+            previous.check_base(&base).unwrap();
+            let previous_bytes = encode(&previous).unwrap();
+            assert!(
+                !serde_json::to_value(&previous)
+                    .unwrap()
+                    .as_object()
+                    .unwrap()
+                    .contains_key("predecessor_effect_lease_digest")
+            );
+            assert_eq!(
+                previous.digest().unwrap(),
+                cec_nam::digest(
+                    b"CEC/SWAP/operational-effect-lease-run2/v1",
+                    &[&serde_json::to_vec(&previous).unwrap()],
+                )
+            );
+            let selection = [25; 32];
+            let wire = serde_json::json!({
+                "schema":if ordinal == 4 {CLOCK_RUN4_SCHEMA} else {CLOCK_RUN3_SCHEMA},"root":RUN_ROOT,"owner_decision_sha256":DECISION_SHA256,
+                "time_owner_decision_sha256":hex::encode([31;32]),"selection_sha256":hex::encode(selection),
+                "permit_sha256":hex::encode(permit.permit_sha256()),"boot_id":base.completion.boot_id,
+                "started_monotonic_ns":30000000000u64,"action_deadline_monotonic_ns":10230000000000u64,
+                "deadline_monotonic_ns":10830000000000u64,"start_unix":300,"action_deadline_unix":10500,
+                "deadline_unix":11100,"budget_seconds":10800,"cleanup_reserve_seconds":600,
+                "master_authorization_sha256":EFFECT_MASTER_SHA256,"run_ordinal":ordinal,
+                "predecessor_clock_sha256":RUN3_PREDECESSOR_CLOCK_SHA256,
+                "checkpoint_height":RUN3_CHECKPOINT_HEIGHT,"checkpoint_block_hash_hex":RUN3_CHECKPOINT_BLOCK_HEX,
+                "checkpoint_state_hash_hex":RUN3_CHECKPOINT_STATE_HEX
+            });
+            let clock = permit
+                .verify_clock_binding(&serde_json::to_vec(&wire).unwrap(), selection)
+                .unwrap();
+            let mut next = previous.clone();
+            next.run_ordinal = ordinal;
+            next.execution_selection_sha256 = selection;
+            next.predecessor_clock_sha256 = id(RUN3_PREDECESSOR_CLOCK_SHA256);
+            next.predecessor_effect_lease_digest = Some(previous.digest().unwrap());
+            crate::pndr_owner_backend::claim_continuation::stamp_operational_inner_clock(
+                &mut next.completion,
+                &clock,
+                30_000_000_000,
+                300,
+            )
+            .unwrap();
+            next.check_previous(&base, Some(&previous)).unwrap();
+            next.check_clock(&clock).unwrap();
+            assert!(clock.check_live(&permit).is_err());
+            assert!(next.completion.local_remaining().is_none());
+            assert_ne!(previous.storage_key().unwrap(), next.storage_key().unwrap());
+            assert!(next.check_previous(&base, None).is_err());
+            let mut absent = next.clone();
+            absent.predecessor_effect_lease_digest = None;
+            absent.check_previous(&base, None).unwrap();
+            assert!(absent.check_previous(&base, Some(&previous)).is_err());
+            let bytes = encode(&next).unwrap();
+            let reopened: OperationalEffectLease = decode(&bytes).unwrap();
+            reopened.check_previous(&base, Some(&previous)).unwrap();
+            assert!(encode(&previous).unwrap() == previous_bytes);
+            assert!(encode(&reopened).unwrap() == bytes);
+            for field in 0..8 {
+                let mut wrong = next.clone();
+                match field {
+                    0 => wrong.predecessor_effect_lease_digest = Some([0; 32]),
+                    1 => wrong.predecessor_clock_sha256[0] ^= 1,
+                    2 => wrong.run_ordinal = 5,
+                    3 => wrong.completion.request_digest[0] ^= 1,
+                    4 => wrong.completion.intent_digest[0] ^= 1,
+                    5 => wrong.completion.public_preimage_digest[0] ^= 1,
+                    6 => wrong.completion.authority.session[0] ^= 1,
+                    _ => wrong.base_operational_completion_digest[0] ^= 1,
+                }
+                assert!(wrong.check_previous(&base, Some(&previous)).is_err());
+            }
+            let mut crossed = next;
+            crossed.execution_selection_sha256[0] ^= 1;
+            assert!(crossed.check_clock(&clock).is_err());
+        }
+    }
+    #[test]
+    fn run5_lease_binds_run2_and_optional_run4_without_rewriting_either() {
+        use cec_core::pndr_swaps_s08_extension::*;
+        let (_, _, base) = operational_completion_data();
+        let id = |s: &str| -> Id { hex::decode(s).unwrap().try_into().unwrap() };
+        let permit =
+            VerifiedOperationalExtension::verify(&approved_successor_permit_bytes().unwrap())
+                .unwrap();
+        let mut run2 = OperationalEffectLease {
+            native_command: base.native_command,
+            base_operational_completion_digest: base.digest().unwrap(),
+            base_pin_sha256: id(OPERATIONAL_BASE_PIN_SHA256),
+            base_query_sha256: id(OPERATIONAL_BASE_QUERY_SHA256),
+            operational_extension_identity: base.operational_extension_identity,
+            execution_selection_sha256: [24; 32],
+            predecessor_clock_sha256: base.completion.supplement,
+            master_authorization_sha256: id(EFFECT_MASTER_SHA256),
+            run_ordinal: 2,
+            predecessor_effect_lease_digest: None,
+            completion: base.completion.clone(),
+        };
+        run2.completion.supplement = id(RUN4_PREDECESSOR_CLOCK_SHA256);
+        run2.completion.started_monotonic_ns += 10;
+        run2.completion.action_deadline_monotonic_ns += 10;
+        run2.completion.bounds.start_unix += 10;
+        run2.completion.bounds.deadline_unix += 10;
+        let mut run4 = run2.clone();
+        run4.run_ordinal = 4;
+        run4.predecessor_clock_sha256 = run2.completion.supplement;
+        run4.predecessor_effect_lease_digest = Some(run2.digest().unwrap());
+        run4.completion.supplement = id(RUN5_PREDECESSOR_CLOCK_SHA256);
+        run4.completion.started_monotonic_ns += 10;
+        run4.completion.action_deadline_monotonic_ns += 10;
+        run4.completion.bounds.start_unix += 10;
+        run4.completion.bounds.deadline_unix += 10;
+        run4.check_previous(&base, Some(&run2)).unwrap();
+        let old2 = encode(&run2).unwrap();
+        let old4 = encode(&run4).unwrap();
+        let selection = [25; 32];
+        let wire = serde_json::json!({"schema":CLOCK_RUN5_SCHEMA,"root":RUN_ROOT,"owner_decision_sha256":DECISION_SHA256,
+            "time_owner_decision_sha256":hex::encode([31;32]),"selection_sha256":hex::encode(selection),"permit_sha256":hex::encode(permit.permit_sha256()),
+            "boot_id":base.completion.boot_id,"started_monotonic_ns":30_000_000_000u64,"action_deadline_monotonic_ns":10_230_000_000_000u64,
+            "deadline_monotonic_ns":10_830_000_000_000u64,"start_unix":300,"action_deadline_unix":10500,"deadline_unix":11100,
+            "budget_seconds":10800,"cleanup_reserve_seconds":600,"master_authorization_sha256":EFFECT_MASTER_SHA256,"run_ordinal":5,
+            "predecessor_clock_sha256":RUN5_PREDECESSOR_CLOCK_SHA256,"checkpoint_height":RUN5_CHECKPOINT_HEIGHT,
+            "checkpoint_block_hash_hex":RUN5_CHECKPOINT_BLOCK_HEX,"checkpoint_state_hash_hex":RUN5_CHECKPOINT_STATE_HEX});
+        let clock = permit
+            .verify_clock_binding(&serde_json::to_vec(&wire).unwrap(), selection)
+            .unwrap();
+        for (old_run2, old_run4) in [
+            (None, None),
+            (Some(&run2), None),
+            (Some(&run2), Some(&run4)),
+        ] {
+            let mut next = run4.clone();
+            next.run_ordinal = 5;
+            next.operational_extension_identity = permit.identity();
+            next.execution_selection_sha256 = selection;
+            next.predecessor_clock_sha256 = id(RUN5_PREDECESSOR_CLOCK_SHA256);
+            next.predecessor_effect_lease_digest =
+                Some(OperationalEffectLease::run5_predecessor_digest(old_run2, old_run4).unwrap());
+            crate::pndr_owner_backend::claim_continuation::stamp_operational_inner_clock(
+                &mut next.completion,
+                &clock,
+                30_000_000_000,
+                300,
+            )
+            .unwrap();
+            next.check_run5_previous(&base, old_run2, old_run4).unwrap();
+            next.check_clock(&clock).unwrap();
+            assert_eq!(next.completion.bounds.max_height, 5119);
+            assert!(
+                next.completion
+                    .check_retained_successor(&base.completion)
+                    .is_err()
+            );
+            assert!(clock.check_live(&permit).is_err());
+            assert_ne!(next.storage_key().unwrap(), run2.storage_key().unwrap());
+            assert_ne!(next.storage_key().unwrap(), run4.storage_key().unwrap());
+            let reopened: OperationalEffectLease = decode(&encode(&next).unwrap()).unwrap();
+            reopened
+                .check_run5_previous(&base, old_run2, old_run4)
+                .unwrap();
+            for field in 0..5 {
+                let mut wrong = next.clone();
+                match field {
+                    0 => wrong.completion.bounds.max_height = 5120,
+                    1 => wrong.operational_extension_identity = base.operational_extension_identity,
+                    2 => wrong.predecessor_effect_lease_digest = None,
+                    3 => wrong.completion.request_digest[0] ^= 1,
+                    _ => wrong.predecessor_clock_sha256 = id(RUN4_PREDECESSOR_CLOCK_SHA256),
+                }
+                assert!(
+                    wrong
+                        .check_run5_previous(&base, old_run2, old_run4)
+                        .is_err()
+                );
+            }
+            if old_run2.is_some() {
+                assert!(next.check_run5_previous(&base, None, old_run4).is_err());
+            }
+            if old_run4.is_some() {
+                assert!(next.check_run5_previous(&base, old_run2, None).is_err());
+            }
+            // Five bounded future slots retain every observed old row and
+            // each earlier new row, including the observed absence of Run5.
+            let mut further = Vec::new();
+            for ordinal in 6..=10 {
+                let mut wire = wire.clone();
+                wire["schema"] = CLOCK_FURTHER_SCHEMA.into();
+                wire["master_authorization_sha256"] = FURTHER_MASTER_SHA256.into();
+                wire["run_ordinal"] = ordinal.into();
+                wire["checkpoint_height"] = FURTHER_CHECKPOINT_HEIGHT.into();
+                wire["checkpoint_block_hash_hex"] = FURTHER_CHECKPOINT_BLOCK_HEX.into();
+                wire["checkpoint_state_hash_hex"] = FURTHER_CHECKPOINT_STATE_HEX.into();
+                wire["predecessor_clock_sha256"] = FURTHER_PREDECESSOR_CLOCK_SHA256.into();
+                // Each prospective lease is later than the preceding lease.
+                let delta = u64::from(ordinal - 5) * 10;
+                for key in ["start_unix", "action_deadline_unix", "deadline_unix"] {
+                    wire[key] = (wire[key].as_u64().unwrap() + delta).into();
+                }
+                for key in [
+                    "started_monotonic_ns",
+                    "action_deadline_monotonic_ns",
+                    "deadline_monotonic_ns",
+                ] {
+                    wire[key] = (wire[key].as_u64().unwrap() + delta * 1_000_000_000).into();
+                }
+                let clock = permit
+                    .verify_clock_binding(&serde_json::to_vec(&wire).unwrap(), selection)
+                    .unwrap();
+                let mut row = next.clone();
+                row.run_ordinal = ordinal;
+                row.master_authorization_sha256 = id(FURTHER_MASTER_SHA256);
+                row.predecessor_clock_sha256 = id(FURTHER_PREDECESSOR_CLOCK_SHA256);
+                row.predecessor_effect_lease_digest = Some(
+                    OperationalEffectLease::further_predecessor_digest(
+                        old_run2, old_run4, None, &further,
+                    )
+                    .unwrap(),
+                );
+                crate::pndr_owner_backend::claim_continuation::stamp_operational_inner_clock(
+                    &mut row.completion,
+                    &clock,
+                    30_000_000_000 + delta * 1_000_000_000,
+                    300 + delta,
+                )
+                .unwrap();
+                row.check_clock(&clock).unwrap();
+                row.check_further_previous(&base, old_run2, old_run4, None, &further)
+                    .unwrap();
+                let bytes = encode(&row).unwrap();
+                let reopened: OperationalEffectLease = decode(&bytes).unwrap();
+                assert_eq!(encode(&reopened).unwrap(), bytes);
+                assert_ne!(row.storage_key().unwrap(), next.storage_key().unwrap());
+                if !further.is_empty() {
+                    assert!(
+                        row.check_further_previous(&base, old_run2, old_run4, None, &[])
+                            .is_err()
+                    );
+                }
+                let mut crossed = row.clone();
+                crossed.completion.request_digest[0] ^= 1;
+                assert!(
+                    crossed
+                        .check_further_previous(&base, old_run2, old_run4, None, &further)
+                        .is_err()
+                );
+                crossed = row.clone();
+                crossed.run_ordinal = 11;
+                assert!(crossed.storage_key().is_err());
+                further.push(row);
+                OperationalEffectLease::check_further_collection(
+                    Some(&base),
+                    old_run2,
+                    None,
+                    old_run4,
+                    None,
+                    &further,
+                )
+                .unwrap();
+            }
+            let mut crossed = further.clone();
+            crossed.swap(0, 1);
+            assert!(
+                OperationalEffectLease::check_further_collection(
+                    Some(&base),
+                    old_run2,
+                    None,
+                    old_run4,
+                    None,
+                    &crossed
+                )
+                .is_err()
+            );
+        }
+        assert_eq!(encode(&run2).unwrap(), old2);
+        assert_eq!(encode(&run4).unwrap(), old4);
     }
     fn claim_frozen_case<T>(
         store: &mut WalletStore,
@@ -5788,6 +8260,16 @@ pub(crate) mod tests {
                 .unwrap(),
             operational_completion: store.pndr_swap_operational_completion(&native).unwrap(),
             operational_effect_lease: store.pndr_swap_operational_effect_lease(&native).unwrap(),
+            operational_effect_lease_run3: store
+                .pndr_swap_operational_effect_lease_run3(&native)
+                .unwrap(),
+            operational_effect_lease_run4: store
+                .pndr_swap_operational_effect_lease_run4(&native)
+                .unwrap(),
+            operational_further_leases: Vec::new(),
+            operational_effect_lease_run5: store
+                .pndr_swap_operational_effect_lease_run5(&native)
+                .unwrap(),
             operation: store.pndr_workflow_operation(&command).unwrap().unwrap(),
             request: store.pndr_send_request(&native).unwrap().unwrap(),
             trade: store.swap_trade(&trade_id).unwrap(),
@@ -5820,6 +8302,14 @@ pub(crate) mod tests {
         assert!(
             encode(&actual.operational_effect_lease).unwrap()
                 == encode(&expected.operational_effect_lease).unwrap()
+        );
+        assert!(
+            encode(&actual.operational_effect_lease_run3).unwrap()
+                == encode(&expected.operational_effect_lease_run3).unwrap()
+        );
+        assert!(
+            encode(&actual.operational_effect_lease_run4).unwrap()
+                == encode(&expected.operational_effect_lease_run4).unwrap()
         );
         assert!(encode(&actual.operation).unwrap() == encode(&expected.operation).unwrap());
         assert!(encode(&actual.request).unwrap() == encode(&expected.request).unwrap());
@@ -6610,6 +9100,16 @@ pub(crate) mod tests {
                 .unwrap(),
             operational_completion: store.pndr_swap_operational_completion(&native).unwrap(),
             operational_effect_lease: store.pndr_swap_operational_effect_lease(&native).unwrap(),
+            operational_effect_lease_run3: store
+                .pndr_swap_operational_effect_lease_run3(&native)
+                .unwrap(),
+            operational_effect_lease_run4: store
+                .pndr_swap_operational_effect_lease_run4(&native)
+                .unwrap(),
+            operational_further_leases: Vec::new(),
+            operational_effect_lease_run5: store
+                .pndr_swap_operational_effect_lease_run5(&native)
+                .unwrap(),
             bitcoin_approval: None,
             bitcoin_reservations: vec![],
             funding: vec![],
@@ -6619,6 +9119,30 @@ pub(crate) mod tests {
         let reopened = NativeRecoveryState::from_canonical(&raw).unwrap();
         assert!(reopened.operational_completion.is_none());
         assert!(reopened.operational_effect_lease.is_none());
+        assert!(reopened.operational_effect_lease_run3.is_none());
+        assert!(reopened.operational_effect_lease_run4.is_none());
+        assert!(reopened.operational_effect_lease_run5.is_none());
+        assert!(
+            !serde_json::from_slice::<serde_json::Value>(&raw)
+                .unwrap()
+                .as_object()
+                .unwrap()
+                .contains_key("operational_effect_lease_run5")
+        );
+        assert!(
+            !serde_json::from_slice::<serde_json::Value>(&raw)
+                .unwrap()
+                .as_object()
+                .unwrap()
+                .contains_key("operational_effect_lease_run4")
+        );
+        assert!(
+            !serde_json::from_slice::<serde_json::Value>(&raw)
+                .unwrap()
+                .as_object()
+                .unwrap()
+                .contains_key("operational_effect_lease_run3")
+        );
         assert!(
             !serde_json::to_value(&reopened)
                 .unwrap()

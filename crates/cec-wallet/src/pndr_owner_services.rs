@@ -223,6 +223,25 @@ struct ProtectedServiceState {
     public_paths: BTreeSet<PathBuf>,
 }
 
+// The selected NS8-R1, OBS2, OBS3 and OBS5 Bob readers share the bounded 120-second
+// watchdog. Other selections retain their original 60-second helper contract.
+fn publication_archive_budget(
+    ordinal: Option<u8>,
+    owner_root: &Path,
+    action_deadline: Option<Instant>,
+) -> Result<(u64, Option<Instant>)> {
+    if !matches!(ordinal, Some(20 | 21 | 22 | 23)) {
+        return Ok((60, None));
+    }
+    if owner_root != Path::new(cec_core::pndr_swaps_s08_binding::RESTORED_OWNER_ROOT) {
+        return Err(WalletError::RecoveryGuarded);
+    }
+    let deadline = action_deadline
+        .filter(|end| *end > Instant::now())
+        .ok_or(WalletError::RecoveryGuarded)?;
+    Ok((120, Some(deadline)))
+}
+
 pub(crate) struct PndrOwnerServices {
     pub(crate) config: OwnerServiceConfig,
     pub(crate) genesis: Arc<ApplicationGenesis>,
@@ -349,6 +368,8 @@ pub(crate) struct ProtectionSnapshot {
     local_state: Id,
     selection: Id,
     generation: u64,
+    wallet: Id,
+    context: [Id; 4],
 }
 impl ProtectionSnapshot {
     fn capture(wallet: &mut WalletV2, command: Id) -> Result<Self> {
@@ -356,6 +377,7 @@ impl ProtectionSnapshot {
         let started = Instant::now();
         let (candidate, local_state, selection, generation) =
             wallet.store.pndr_send_protection_snapshot(&command)?;
+        let (identity, context) = Self::identity(wallet)?;
         #[cfg(test)]
         eprintln!(
             "PNDR_PROTECTION_SNAPSHOT elapsed_ms={}",
@@ -367,6 +389,35 @@ impl ProtectionSnapshot {
             local_state,
             selection,
             generation,
+            wallet: identity,
+            context,
+        })
+    }
+    fn identity(wallet: &WalletV2) -> Result<(Id, [Id; 4])> {
+        let head = wallet.store.joint_head()?;
+        let context = head.expected_context();
+        Ok((
+            head.wallet_identity().map_err(|_| WalletError::History)?,
+            [
+                context.network,
+                context.config,
+                context.profile,
+                context.genesis,
+            ],
+        ))
+    }
+    /// Reuse only the immutable DATA inside one observation. The live writer,
+    /// selected generation, wallet and context are checked at every old edge.
+    fn check_current(self, wallet: &mut WalletV2, command: Id) -> Result<()> {
+        wallet.store.check_native_writable()?;
+        wallet.store.check_joint_selection(self.selection)?;
+        let (identity, context) = Self::identity(wallet)?;
+        self.check(Self {
+            command,
+            generation: wallet.store.generation(),
+            wallet: identity,
+            context,
+            ..self
         })
     }
     fn check(self, current: Self) -> Result<()> {
@@ -393,6 +444,7 @@ impl ProtectionSnapshot {
         let mut hash = Sha256::new();
         hash.update(b"CEC-PNDR-PARTIAL-SEAL-FRAMES-v1\0");
         hash.update(serde_json::to_vec(&frames).map_err(|_| WalletError::Artifact)?);
+        let (identity, context) = Self::identity(wallet)?;
         Ok(Self {
             command,
             candidate: Sha256::digest(&outbox.bytes).into(),
@@ -403,6 +455,8 @@ impl ProtectionSnapshot {
                 .selection_hash()
                 .map_err(|_| WalletError::History)?,
             generation: wallet.store.generation(),
+            wallet: identity,
+            context,
         })
     }
 }
@@ -1170,14 +1224,18 @@ mod protection_snapshot_tests {
             local_state: [3; 32],
             selection: [4; 32],
             generation: 5,
+            wallet: [7; 32],
+            context: [[8; 32]; 4],
         };
         assert!(expected.check(expected).is_ok());
-        let mut changed = [expected; 5];
+        let mut changed = [expected; 7];
         changed[0].command = [6; 32];
         changed[1].candidate = [6; 32];
         changed[2].local_state = [6; 32];
         changed[3].selection = [6; 32];
         changed[4].generation += 1;
+        changed[5].wallet = [6; 32];
+        changed[6].context[0] = [6; 32];
         for current in changed {
             let before = current;
             assert!(matches!(
@@ -1990,7 +2048,10 @@ impl PndrOwnerServices {
                 return Err(cec_abci::pndr_publication::Error::Guarded);
             }
             return UnixTransport::new_b06_for_capacity_with_archive_codec(
-                &endpoint, capacity, self.config.archive_codec, &self.genesis,
+                &endpoint,
+                capacity,
+                self.config.archive_codec,
+                &self.genesis,
             );
         }
         match &self.receiver_evidence {
@@ -2603,7 +2664,11 @@ impl PndrOwnerServices {
         // OwnerServices::new itself performs the own-receive service check.
         let adoption = cec_core::pndr_swaps_s08_extension::VerifiedReaderAdoption::verify(
             &read(
-                &root.join(cec_core::pndr_swaps_s08_extension::READER_ADOPTION_FILE),
+                &root.join(
+                    cec_core::pndr_swaps_s08_extension::OperationalExecutionPaths::selected()
+                        .map_err(|_| WalletError::RecoveryGuarded)?
+                        .reader_adoption,
+                ),
                 16384,
             )?,
             extension,
@@ -2852,7 +2917,10 @@ impl PndrOwnerServices {
             {
                 return Err(WalletError::Network);
             }
-            self.check_selected_service_worker_pins(&binding)?;
+            self.check_selected_service_worker_pins(&binding)
+                .inspect_err(|error| {
+                    eprintln!("PNDR_OWNER_CONFIG stage=SERVICE_WORKER_PINS class={error}");
+                })?;
             // The separate restored capacity check authenticates imported kit,
             // original grants and actual FENCE/current writer. No old owner path
             // is reopened, and this service selection grants no financial proof.
@@ -2943,6 +3011,7 @@ impl PndrOwnerServices {
                 .as_ref()
                 .is_none_or(|plan| plan.path != expected_plan)
         {
+            eprintln!("PNDR_OWNER_CONFIG stage=ORIGINAL_SERVICE_LAYOUT reason=OWNER_BINDING");
             return Err(WalletError::Network);
         }
         let secrets = self.read_record(&selected.owner_root.join("setup-secrets"), 224)?;
@@ -2969,13 +3038,17 @@ impl PndrOwnerServices {
                 &expected_context,
             )
             .map_err(|_| WalletError::Network)?;
-        self.check_selected_service_worker_pins(&binding)?;
+        self.check_selected_service_worker_pins(&binding)
+            .inspect_err(|error| {
+                eprintln!("PNDR_OWNER_CONFIG stage=SERVICE_WORKER_PINS class={error}");
+            })?;
         let enrollment = self.original_enrollment()?;
         let (pair, _, _) = guarded(protection::enrollment_context(&enrollment))?;
         if pair.capacity.identity() != binding.capacity || pair.original != original.0 {
             return Err(WalletError::Network);
         }
-        let kit = self.read_record(&selected.endpoint_root.join("original-recovery-kit"), 16384)?;
+        let kit = self.read_record(&selected.endpoint_root.join("original-recovery-kit"), 16384)
+            .inspect_err(|error| eprintln!("PNDR_OWNER_CONFIG stage=ORIGINAL_ARCHIVE_AUTHORITY reason=RECOVERY_KIT_READ class={error}"))?;
         let a = self.read_record(&selected.endpoint_root.join("sa/config"), 16384)?;
         let b = self.read_record(&selected.endpoint_root.join("sb/config"), 16384)?;
         cec_core::pndr_s28_grant::verify_local_archive_authority(
@@ -3003,8 +3076,11 @@ impl PndrOwnerServices {
         verifier.open()?;
         if let Some(extension) = self.genesis.operational_extension() {
             let raw = read(
-                &Path::new(cec_core::pndr_swaps_s08_extension::RUN_ROOT)
-                    .join(cec_core::pndr_swaps_s08_extension::READER_ADOPTION_FILE),
+                &Path::new(cec_core::pndr_swaps_s08_extension::RUN_ROOT).join(
+                    cec_core::pndr_swaps_s08_extension::OperationalExecutionPaths::selected()
+                        .map_err(|_| WalletError::RecoveryGuarded)?
+                        .reader_adoption,
+                ),
                 16384,
             )?;
             let adoption =
@@ -3303,11 +3379,14 @@ impl PndrOwnerServices {
             || own_sender.original != original.0
             || own_recipient.original != original.0
         {
+            eprintln!("PNDR_OWNER_CONFIG stage=ENROLLMENT_JOIN reason=ORIGINAL_PAIR");
             return Err(WalletError::Network);
         }
         if services.config.current_discovery_worker.is_some()
             && services.config.replacement_bootstrap.is_none()
-            && !services.current_nam_own_receive()?
+            && !services.current_nam_own_receive().inspect_err(|error| {
+                eprintln!("PNDR_OWNER_CONFIG stage=OWN_RECEIVE class={error}");
+            })?
         {
             return Err(WalletError::Request);
         }
@@ -4781,6 +4860,30 @@ impl PndrOwnerServices {
         if writer.len() != 40 {
             return Err(WalletError::Artifact);
         }
+        let operational =
+            crate::pndr_owner_backend::claim_continuation::load_selected_operational_runtime()?;
+        let action_deadline = match &operational {
+            Some(selected) if matches!(selected.paths.ordinal, 20 | 21 | 22 | 23) => {
+                let extension = self
+                    .genesis
+                    .operational_extension()
+                    .ok_or(WalletError::RecoveryGuarded)?;
+                if selected.permit.identity() != extension.identity()
+                    || self.reader_adoption.as_ref().is_none_or(|adoption| {
+                        adoption.permit_identity() != selected.permit.identity()
+                    })
+                {
+                    return Err(WalletError::RecoveryGuarded);
+                }
+                Some(selected.action_deadline()?)
+            }
+            _ => None,
+        };
+        let (archive_seconds, archive_deadline) = publication_archive_budget(
+            operational.as_ref().map(|selected| selected.paths.ordinal),
+            &self.config.owner_root,
+            action_deadline,
+        )?;
         let verifier_root = workspace(&self.config.owner_root, "publication-verifier")?;
         let actual_primary = if self.reader_adoption.is_some() {
             self.supplemental_archive_verifier
@@ -4793,7 +4896,7 @@ impl PndrOwnerServices {
             &actual_primary.path,
             actual_primary.sha256,
             &verifier_root,
-            60,
+            archive_seconds,
         )
         .and_then(|v| {
             v.with_public_dependency(
@@ -4807,25 +4910,30 @@ impl PndrOwnerServices {
         .map_err(|_| WalletError::RecoveryGuarded)?;
         if let Some(extra) = &self.supplemental_archive_verifier {
             let root = workspace(&self.config.owner_root, "publication-supplemental-verifier")?;
-            let extra = cec_abci::pndr_archive::Verifier::pin(&extra.path, extra.sha256, &root, 60)
-                .and_then(|v| {
-                    v.with_public_dependency(
-                        &self.config.history_helper.path,
-                        self.config.history_helper.sha256,
-                    )
-                })
-                .and_then(|v| {
-                    v.with_public_dependency(
-                        &self.config.engine_genesis,
-                        self.genesis.engine_sha256(),
-                    )
-                })
-                .map_err(|_| WalletError::RecoveryGuarded)?;
+            let extra = cec_abci::pndr_archive::Verifier::pin(
+                &extra.path,
+                extra.sha256,
+                &root,
+                archive_seconds,
+            )
+            .and_then(|v| {
+                v.with_public_dependency(
+                    &self.config.history_helper.path,
+                    self.config.history_helper.sha256,
+                )
+            })
+            .and_then(|v| {
+                v.with_public_dependency(&self.config.engine_genesis, self.genesis.engine_sha256())
+            })
+            .map_err(|_| WalletError::RecoveryGuarded)?;
             verifier = match &self.reader_adoption {
                 Some(adoption) => verifier.with_reader_adoption(extra, adoption.clone()),
                 None => verifier.with_supplemental(extra),
             }
             .map_err(|_| WalletError::RecoveryGuarded)?;
+        }
+        if let Some(deadline) = archive_deadline {
+            verifier = verifier.with_deadline_limit(deadline);
         }
         let verifier = Arc::new(verifier);
         let transport = Arc::new(
@@ -4856,19 +4964,17 @@ impl PndrOwnerServices {
             }
         }
         .map_err(|_| WalletError::RecoveryGuarded)?;
-        let authority =
-            match crate::pndr_owner_backend::claim_continuation::load_selected_operational_runtime(
-            )? {
-                Some(selected) => {
-                    // Expired activation stays readable as historical DATA.
-                    // Authority refuses every new effect without a live clock.
-                    let live_clock = selected
-                        .clock
-                        .filter(|clock| clock.check_live(&selected.permit).is_ok());
-                    let pair = authority
-                        .pair_identity()
-                        .map_err(|_| WalletError::RecoveryGuarded)?;
-                    let authority = if pair == selected.permit.publication_pair_identity() {
+        let authority = match operational {
+            Some(selected) => {
+                // Expired activation stays readable as historical DATA.
+                // Authority refuses every new effect without a live clock.
+                let live_clock = selected
+                    .clock
+                    .filter(|clock| clock.check_live(&selected.permit).is_ok());
+                let pair = authority
+                    .pair_identity()
+                    .map_err(|_| WalletError::RecoveryGuarded)?;
+                let authority = if pair == selected.permit.publication_pair_identity() {
                         authority.with_operational_extension(selected.permit)
                     } else {
                         let participant = cec_core::pndr_swaps_s08_extension::VerifiedOperationalTailParticipant::verify(
@@ -4876,15 +4982,15 @@ impl PndrOwnerServices {
                         ).map_err(|_| WalletError::RecoveryGuarded)?;
                         authority.with_operational_tail_participant(selected.permit, participant)
                     }.map_err(|_| WalletError::RecoveryGuarded)?;
-                    match live_clock {
-                        Some(clock) => authority
-                            .with_operational_effect_clock(clock)
-                            .map_err(|_| WalletError::RecoveryGuarded)?,
-                        None => authority,
-                    }
+                match live_clock {
+                    Some(clock) => authority
+                        .with_operational_effect_clock(clock)
+                        .map_err(|_| WalletError::RecoveryGuarded)?,
+                    None => authority,
                 }
-                None => authority,
-            };
+            }
+            None => authority,
+        };
         Ok(Arc::new(authority))
     }
 
@@ -4985,6 +5091,17 @@ impl PndrOwnerServices {
     ) -> Result<ExposureObservation> {
         let command = operation.native_command;
         let snapshot = ProtectionSnapshot::capture(wallet, command)?;
+        self.retained_exposure_with_snapshot(wallet, operation, native, snapshot)
+    }
+    fn retained_exposure_with_snapshot(
+        &self,
+        wallet: &mut WalletV2,
+        operation: &WorkflowOperation,
+        native: &Authority,
+        snapshot: ProtectionSnapshot,
+    ) -> Result<ExposureObservation> {
+        let command = operation.native_command;
+        snapshot.check_current(wallet, command)?;
         let decisions = native
             .lookup_escapes(command, snapshot.candidate)
             .map_err(|_| WalletError::RecoveryGuarded)?;
@@ -4992,7 +5109,7 @@ impl PndrOwnerServices {
             return Err(WalletError::Limit);
         }
         if decisions.is_empty() {
-            snapshot.check(ProtectionSnapshot::capture(wallet, command)?)?;
+            snapshot.check_current(wallet, command)?;
             return Ok(ExposureObservation::Unknown);
         }
         if !wallet.store.pndr_workflow_initial_protection(&command)? {
@@ -5036,18 +5153,23 @@ impl PndrOwnerServices {
                 Ok((private.generation, private.source_selection_sha))
             },
         )?;
+        let mut projections = BTreeMap::new();
         for (decision, generation) in decisions.iter().zip(generations) {
             let intent = decision.intent();
-            let frozen = wallet.store.resume_export(intent.native_head, generation)?;
-            let (state, pending) =
-                frozen.retained_escape_projection(&context, identity, operation)?;
-            if state != intent.local_state || pending.as_slice() != current.as_slice() {
+            let key = (intent.native_head, generation);
+            // Several authenticated decisions may name the same ancestor. Its
+            // complete immutable DATA needs one audit in this observation;
+            // every decision still has its own intent/state comparison.
+            if let std::collections::btree_map::Entry::Vacant(entry) = projections.entry(key) {
+                let frozen = wallet.store.resume_export(intent.native_head, generation)?;
+                entry.insert(frozen.retained_escape_projection(&context, identity, operation)?);
+            }
+            let (state, pending) = projections.get(&key).ok_or(WalletError::Artifact)?;
+            if *state != intent.local_state || pending.as_slice() != current.as_slice() {
                 return Err(WalletError::Artifact);
             }
         }
-        snapshot.check(ProtectionSnapshot::capture(wallet, command)?)?;
-        wallet.store.check_native_writable()?;
-        wallet.store.check_joint_selection(snapshot.selection)?;
+        snapshot.check_current(wallet, command)?;
         Ok(ExposureObservation::AuthenticatedPossible {
             decisions: decisions.len(),
         })
@@ -5262,7 +5384,7 @@ impl PndrOwnerServices {
                 }
             }
         } else {
-            self.retained_exposure(wallet, operation, &authority)?
+            self.retained_exposure_with_snapshot(wallet, operation, &authority, snapshot)?
         };
         if partial_seal && !partial_seal_exposure_allowed(initial_observed, &exposure) {
             return Err(WalletError::RecoveryGuarded);
@@ -5278,11 +5400,11 @@ impl PndrOwnerServices {
         let _ = exposure;
         #[cfg(test)]
         eprintln!("PNDR_RETAINED_PREPARE archive-protection");
-        snapshot.check(if partial_seal {
-            ProtectionSnapshot::capture_partial_seal(wallet, command)?
+        if partial_seal {
+            snapshot.check(ProtectionSnapshot::capture_partial_seal(wallet, command)?)?;
         } else {
-            ProtectionSnapshot::capture(wallet, command)?
-        })?;
+            snapshot.check_current(wallet, command)?;
+        }
         Ok((authority, snapshot, initial_observed))
     }
 
@@ -5816,6 +5938,39 @@ impl PndrOwnerServices {
         view: &mut VerifiedIncremental,
         deadline: Instant,
     ) -> Result<u64> {
+        let tip = self.download_swaps_history(view.height(), deadline, false)?;
+        self.advance_downloaded_history(wallet, view, tip, deadline)?;
+        Ok(view.height())
+    }
+
+    /// The informational Abort route only verifies a public suffix. Financial
+    /// callers above retain their normal durable selected-history path.
+    pub(crate) fn observe_swaps_history(
+        &self,
+        wallet: &WalletV2,
+        deadline: Instant,
+    ) -> Result<cec_abci::incremental::ObservedIncremental> {
+        self.config.history_helper.open()?;
+        pndr_import_history::observe_with(
+            wallet,
+            &self.genesis,
+            &HistoryPaths {
+                helper: &self.config.history_helper.path,
+                engine_genesis: &self.config.engine_genesis,
+                blocks: &self.config.history_blocks,
+                pages: &self.config.public_pages,
+            },
+            deadline,
+            |from, parent| self.download_swaps_history(from, parent, true),
+        )
+    }
+
+    fn download_swaps_history(
+        &self,
+        from: u64,
+        deadline: Instant,
+        observation_only: bool,
+    ) -> Result<u64> {
         let descriptor = self.genesis.ledger().descriptor();
         if !descriptor.swaps_local() || !self.check_selected_original_services()? {
             return Err(WalletError::Network);
@@ -5866,15 +6021,19 @@ impl PndrOwnerServices {
             cache: self.config.history_blocks.clone(),
             request_timeout: Duration::from_secs(30),
         };
-        let tip = crate::runtime_history::download_p10_snapshot(
+        let download = if observation_only {
+            crate::runtime_history::download_p10_observation
+        } else {
+            crate::runtime_history::download_p10_snapshot
+        };
+        let tip = download(
             &history,
-            view.height(),
+            from,
             Arc::new(std::sync::atomic::AtomicBool::new(false)),
             deadline,
         )
         .map_err(|_| WalletError::History)?;
-        self.advance_downloaded_history(wallet, view, tip, deadline)?;
-        Ok(view.height())
+        Ok(tip)
     }
 
     /// Restore has already fetched its original-source snapshot into the bound
@@ -6062,21 +6221,65 @@ impl PndrOwnerServices {
             // One bounded page may establish that the selected history needs
             // no sender work. A completed empty/terminal page is not a new
             // operation whose admission depends on leftover replay time.
-            let operations = history_reconciliation_operations(&mut wallet.store, original, after)?;
+            let operations = if original.is_some() {
+                // Restricted recovery selects the exact original before looking
+                // up its outbox; it must never read a sibling finalizer page.
+                history_reconciliation_operations(&mut wallet.store, original, after)?
+                    .into_iter()
+                    .map(|operation| {
+                        let pending_tx = match wallet
+                            .store
+                            .pndr_outbox(&operation.native_command)?
+                        {
+                            Some(outbox)
+                                if !wallet.store.state_data(&outbox.tx)?.is_some_and(|state| {
+                                    state.state == crate::wallet_store::CurrentState::Checkpointed
+                                }) =>
+                            {
+                                Some(outbox.tx)
+                            }
+                            _ => None,
+                        };
+                        Ok(
+                            crate::wallet_store::pndr_workflow_store::WorkflowReconciliationData {
+                                operation,
+                                pending_tx,
+                            },
+                        )
+                    })
+                    .collect::<Result<Vec<_>>>()?
+            } else {
+                wallet.store.pndr_workflow_reconciliation_page(after, 32)?
+            };
             let complete = operations.len() < 32;
-            for operation in operations {
+            let pending = operations
+                .iter()
+                .filter_map(|row| row.pending_tx)
+                .collect::<Vec<_>>();
+            let applied = if pending.is_empty() {
+                Vec::new()
+            } else {
+                view.applied_batch(&pending)
+                    .map_err(|_| WalletError::History)?
+            };
+            let mut applied = applied.into_iter();
+            for row in operations {
+                let operation = row.operation;
                 after = Some(operation.command);
-                let Some(outbox) = wallet.store.pndr_outbox(&operation.native_command)? else {
+                let Some(tx) = row.pending_tx else {
                     continue;
                 };
+                if applied.next().ok_or(WalletError::Artifact)?.is_none() {
+                    continue;
+                }
+                // A previous inclusion in this page may have committed a
+                // private update. Recheck current state before retiring this
+                // one; the ordinary inspection below also validates its exact
+                // outbox and selected public view after every refresh.
                 if wallet
                     .store
-                    .state_data(&outbox.tx)?
+                    .state_data(&tx)?
                     .is_some_and(|s| s.state == crate::wallet_store::CurrentState::Checkpointed)
-                    || view
-                        .applied(&outbox.tx)
-                        .map_err(|_| WalletError::History)?
-                        .is_none()
                 {
                     continue;
                 }
@@ -9757,4 +9960,28 @@ fn operational_reader_config_requires_enrolled_primary_and_mandatory_current_aud
     assert!(reader_adoption_pins(&adoption, &permit, reader, reader).is_err());
     assert!(reader_adoption_pins(&adoption, &permit, enrolled, [4; 32]).is_err());
     assert!(reader_adoption_pins(&adoption, &permit, [4; 32], reader).is_err());
+}
+
+#[cfg(test)]
+#[test]
+fn ns8_r1_archive_budget_requires_exact_bob_and_live_action_cap() {
+    let bob = Path::new(cec_core::pndr_swaps_s08_binding::RESTORED_OWNER_ROOT);
+    let end = Instant::now() + Duration::from_secs(300);
+    for ordinal in [None, Some(1), Some(14), Some(18), Some(19), Some(24)] {
+        assert_eq!(
+            publication_archive_budget(ordinal, bob, None).unwrap(),
+            (60, None)
+        );
+    }
+    for ordinal in [Some(20), Some(21), Some(22), Some(23)] {
+        assert_eq!(
+            publication_archive_budget(ordinal, bob, Some(end)).unwrap(),
+            (120, Some(end))
+        );
+        assert!(publication_archive_budget(ordinal, bob, None).is_err());
+        assert!(publication_archive_budget(ordinal, bob, Some(Instant::now())).is_err());
+        assert!(
+            publication_archive_budget(ordinal, Path::new("/different-owner"), Some(end)).is_err()
+        );
+    }
 }

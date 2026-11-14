@@ -12,6 +12,7 @@ from pathlib import Path
 import re
 import stat
 import subprocess
+import sys
 import tempfile
 import time
 
@@ -56,6 +57,12 @@ def canonical(path):
 def identity(info):
     return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns,
             info.st_mode, info.st_uid, info.st_gid)
+
+
+def execution_image(info):
+    # Same image used by cec-lab's existing immutable executable receipt.
+    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns,
+            info.st_ctime_ns, info.st_mode, info.st_uid)
 
 
 def observe(path, expected=None, readonly=False, *, deadline=None):
@@ -178,9 +185,27 @@ class Store:
         return self.root / "objects/sha256" / digest
 
     def verify(self, digest, size=None, *, deadline=None):
-        path = self.object(digest)
-        _, info = observe(path, digest, readonly=True, deadline=deadline)
+        path = canonical(self.object(digest))
+        need(deadline is None or type(deadline) in (int, float), "EXECUTABLE_DEADLINE")
+        need(deadline is None or time.monotonic() < deadline, "EXECUTABLE_DEADLINE")
+        info = path.lstat()
+        need(stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid()
+             and stat.S_IMODE(info.st_mode) == 0o500, "READONLY_EXECUTABLE_REQUIRED")
         need(size is None or info.st_size == size, "OBJECT_LENGTH")
+        before = execution_image(info)
+        # The shared receipt is process-local immutable DATA, never a build or
+        # authority decision. Same-inode aliases may reuse the actual read.
+        cache = getattr(sys, "_cec_s08_checked_executables", {})
+        checked = cache.get((str(path), digest)) == before or any(
+            expected == digest and observed == before
+            for (_, expected), observed in tuple(cache.items()))
+        if not checked:
+            _, info = observe(path, digest, readonly=True, deadline=deadline)
+            before = execution_image(info)
+        need(execution_image(canonical(path).lstat()) == before, "SOURCE_CHANGED_DURING_READ")
+        need(deadline is None or time.monotonic() < deadline, "EXECUTABLE_DEADLINE")
+        cache[(str(path), digest)] = before
+        sys._cec_s08_checked_executables = cache
         return path
 
     def import_file(self, source, expected=None):

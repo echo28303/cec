@@ -16,7 +16,9 @@ use crate::{
     pndr_seal::PinnedSealWorker,
     pndr_send_contact::PinnedContactWorker,
     runtime_actor::{ActorError, ActorReport, RuntimeActor},
-    wallet_store::pndr_workflow_store::OwnerProofRecoveryRequest,
+    wallet_store::pndr_workflow_store::{
+        ContactTransferRecoveryRequest, OwnerProofRecoveryRequest,
+    },
 };
 use cec_abci::genesis::ApplicationGenesis;
 use cec_core::Id;
@@ -28,7 +30,7 @@ use std::{
     fs,
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
-    sync::{Arc, atomic::AtomicBool},
+    sync::{Arc, atomic::AtomicBool, mpsc::SyncSender},
     time::{Duration, Instant},
 };
 use zeroize::Zeroizing;
@@ -64,7 +66,7 @@ pub enum OpenMode {
 
 /// Explicit fixture release has no remote transport. Private release consumes
 /// the existing original-manifest selection, including its normal trust checks.
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ReleaseSettings {
     OfflineFixture {
@@ -623,14 +625,14 @@ impl From<ArchiveCodecSettings> for cec_abci::pndr_transport::ArchiveCodec {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RecipientServiceSettings {
     pub enrollment: PinnedFile,
     pub key_cipher: PinnedFile,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ServiceSettings {
     pub archive_codec: ArchiveCodecSettings,
@@ -705,6 +707,14 @@ pub struct OwnerRuntimeConfig {
     pub keyring_directory: PathBuf,
     pub socket: PathBuf,
     pub open_mode: OpenMode,
+    /// Restrict this actor to authenticated receiving/history intake. This can
+    /// only remove capabilities; it grants no signing or financial authority.
+    #[serde(default)]
+    pub receive_only: bool,
+    /// Optional exact read-only external Abort observation; no other external
+    /// command or trade becomes reachable in a receiving-only actor.
+    #[serde(default)]
+    pub receive_only_external_abort_trade_hex: Option<String>,
     pub expected: ContextBinding,
     pub own_contact_root_hex: String,
     pub own_change_root_hex: String,
@@ -1177,12 +1187,14 @@ pub struct OwnerRuntimeReport {
     pub deferred_results_retained: u64,
     pub worker_failures: u64,
     pub queue_deferrals: u64,
+    pub unfinished_workers: u64,
 }
 
 /// Dropping the handle uses the common actor's orderly worker cleanup. Explicit
 /// stop/join also returns the actual final counters and terminal actor outcome.
 pub struct OwnerRuntimeHandle {
     actor: Option<RuntimeActor>,
+    contact_recovery: Option<SyncSender<ContactTransferRecoveryRequest>>,
 }
 
 fn id(raw: &str) -> Result<Id> {
@@ -1494,6 +1506,543 @@ fn check_runtime_writer_context(
     Err(Error::Configuration)
 }
 
+/// Checked constructor composition only. This carries no cached authorization:
+/// production rebuilds it on each startup at the original validation boundary.
+struct ComposedConfiguration {
+    receive_only_external_abort_trade: Option<Id>,
+    contact: ContactRuntime,
+    escrow_worker: Option<Arc<PinnedRequestWorker>>,
+    staking_config: Option<crate::cli::Config>,
+    services: Arc<PndrOwnerServices>,
+    release: ReleaseTarget,
+    seal_pin: WorkerPin,
+}
+
+fn startup_configuration_diagnostic(stage: &'static str, error: crate::WalletError) {
+    // WalletError is a closed class; never print configuration or path values.
+    #[cfg(test)]
+    eprintln!("PNDR_OWNER_STARTUP stage={stage} class={error}");
+    #[cfg(not(test))]
+    let _ = (stage, error);
+}
+
+fn check_runtime_configuration_modes(
+    config: &OwnerRuntimeConfig,
+    has_parent: bool,
+    has_ready: bool,
+    has_response: bool,
+    has_recovery: bool,
+) -> Result<()> {
+    if !config.receive_only && config.receive_only_external_abort_trade_hex.is_some() {
+        return Err(Error::Configuration);
+    }
+    if config.receive_only && (has_recovery || has_ready || has_response) {
+        return Err(Error::Configuration);
+    }
+    if has_ready || has_response {
+        if !has_parent {
+            return Err(Error::Configuration);
+        }
+        #[cfg(feature = "pndr-local-network-candidate")]
+        if !matches!(&config.release, ReleaseSettings::Local { .. }) {
+            return Err(Error::Configuration);
+        }
+        #[cfg(not(feature = "pndr-local-network-candidate"))]
+        return Err(Error::Configuration);
+    }
+    if config.schema != SCHEMA
+        || config.startup_timeout_seconds == 0
+        || config.startup_timeout_seconds > 1800
+        || config.proof_timeout_seconds == 0
+        || config.proof_timeout_seconds > 1800
+        || config.seal_timeout_ms == 0
+        || config.seal_timeout_ms > 120_000
+    {
+        return Err(Error::Configuration);
+    }
+    Ok(())
+}
+
+fn compose_after_genesis(
+    config: &OwnerRuntimeConfig,
+    genesis: Arc<ApplicationGenesis>,
+    expected_context: RequestContext,
+    helper: WorkerPin,
+    parent: Option<Instant>,
+    native_ready: Option<NativeReadyHook>,
+    native_response: Option<NativeResponseHook>,
+    supplemental_auditor: Option<WorkerPin>,
+    protected: Option<&dyn ProtectedRuntimeCustody>,
+) -> Result<ComposedConfiguration> {
+    let receive_only_external_abort_trade = config
+        .receive_only_external_abort_trade_hex
+        .as_deref()
+        .map(id)
+        .transpose()?;
+    if receive_only_external_abort_trade.is_some_and(|trade| {
+        genesis
+            .operational_extension()
+            .is_none_or(|selected| selected.original_claim().trade != trade)
+    }) {
+        return Err(Error::Configuration);
+    }
+    if genesis.operational_extension().is_some() && supplemental_auditor.is_none() {
+        return Err(Error::Configuration);
+    }
+    let context = genesis.ledger().context();
+    if context.network != expected_context.network
+        || context.config != expected_context.config
+        || context.profile != expected_context.profile
+        || genesis.ledger().genesis_hash() != expected_context.genesis
+    {
+        return Err(Error::Genesis);
+    }
+    let contact_pin = config.contact_history_worker.worker()?;
+    #[cfg(feature = "pndr-local-network-candidate")]
+    check_selected_runtime_workers_with_custody(&genesis, &config, protected).inspect_err(
+        |_error| {
+            #[cfg(test)]
+            eprintln!("PNDR_OWNER_STARTUP stage=LOCAL_WORKER_BINDING class={_error}");
+        },
+    )?;
+    if !genesis.ledger().descriptor().swaps_local() && config.escrow_worker.is_some() {
+        return Err(Error::Configuration);
+    }
+    let escrow_worker = config
+        .escrow_worker
+        .as_ref()
+        .map(|selected| {
+            let pin = selected.worker()?;
+            PinnedRequestWorker::pin(&pin.path, pin.sha256)
+                .map(Arc::new)
+                .map_err(|_| Error::ArtifactPin)
+        })
+        .transpose()?;
+    if genesis.ledger().descriptor().swaps_local() && escrow_worker.is_none() {
+        return Err(Error::Configuration);
+    }
+    if let Some(selected) = &config.swap_external {
+        if !(genesis.ledger().descriptor().swaps_s05_local()
+            || genesis.ledger().descriptor().swaps_s06_local()
+            || genesis.ledger().descriptor().swaps_s08_local()
+            || genesis.ledger().descriptor().swaps_s07_local())
+            || Some(selected.path.as_path())
+                != config
+                    .wallet_directory
+                    .parent()
+                    .map(|p| p.join("swap-external-selection.json"))
+                    .as_deref()
+        {
+            return Err(Error::Configuration);
+        }
+        selected.private_bytes(32768)?;
+    }
+    let seal_pin = config.seal_worker.worker()?;
+    let own_root = id(&config.own_contact_root_hex)?;
+    let change_root = id(&config.own_change_root_hex)?;
+    cec_crypto::pndr_contacts::ContactPublicKey::parse(own_root)
+        .map_err(|_| Error::Configuration)?;
+    cec_crypto::pndr_contacts::ContactPublicKey::parse(change_root)
+        .map_err(|_| Error::Configuration)?;
+    if own_root == [0; 32] || change_root == [0; 32] {
+        return Err(Error::Configuration);
+    }
+    let contact = ContactRuntime {
+        own_root,
+        change_root,
+        context: expected_context,
+        worker: PinnedContactWorker::pin(&contact_pin.path, contact_pin.sha256)
+            .map_err(|_| Error::ArtifactPin)?,
+    };
+    #[cfg(feature = "pndr-local-network-candidate")]
+    let staking_config = if genesis.ledger().descriptor().dpos_s06_local()
+        || genesis.ledger().descriptor().dpos_b06_local()
+    {
+        let ReleaseSettings::Local { api_address, .. } = &config.release else {
+            return Err(Error::Configuration);
+        };
+        Some(crate::cli::Config {
+            wallet_dir: config.wallet_directory.clone(),
+            api_address: api_address.parse().map_err(|_| Error::Configuration)?,
+            native_observer: helper.path.clone(),
+            engine_genesis_file: config.engine_genesis.path.clone(),
+            history_cache: config.history_blocks.clone(),
+            public_pages_v2: Some(config.public_pages.clone()),
+        })
+    } else {
+        None
+    };
+    #[cfg(not(feature = "pndr-local-network-candidate"))]
+    let staking_config = None;
+    check_runtime_writer_context(&genesis, &config, protected).inspect_err(|_error| {
+        #[cfg(test)]
+        eprintln!("PNDR_OWNER_STARTUP stage=WRITER_CONTEXT_BINDING class={_error}");
+    })?;
+    let service = config.services.clone();
+    let nam_restored_receive = matches!(service.archive_codec, ArchiveCodecSettings::S28LocalV1)
+        && crate::pndr_owner_services::nam_restore_layout(
+            &service.original.path,
+            &service.endpoint_root,
+            &service.writer_context.path,
+            &config.owner_root,
+        )
+        .is_some_and(|restored| {
+            service.receive_enrollment.path == restored.join("original-inputs/enrollment")
+        });
+    let restored_receive = protected
+        .and_then(|p| p.restored_inputs())
+        .is_some_and(|inputs| {
+            inputs == config.owner_root.join("owner")
+                && service.receive_enrollment.path == inputs.join("enrollment")
+        })
+        || nam_restored_receive
+        || matches!(service.archive_codec, ArchiveCodecSettings::DposI5LocalV1)
+            && service.current_local_plan.is_none()
+            && service.replacement_bootstrap.is_none()
+            && (crate::pndr_owner_services::i5_same_pair_restore_layout(
+                &service.original.path,
+                &service.endpoint_root,
+                &service.writer_context.path,
+                &config.owner_root,
+            )
+            .or_else(|| {
+                crate::pndr_owner_services::recovery_same_pair_restore_layout(
+                    &service.original.path,
+                    &service.endpoint_root,
+                    &service.writer_context.path,
+                    &config.owner_root,
+                )
+            }))
+            .is_some_and(|restored| {
+                service.receive_enrollment.path == restored.join("original-inputs/enrollment")
+            });
+    let receiver_enrollment = protected
+        .and_then(|selected| selected.restored_inputs())
+        .is_some_and(|inputs| {
+            crate::receiver_endpoint::selected(&config.owner_root)
+                && inputs == config.owner_root.join("owner")
+                && service.enrollment.path == inputs.join("enrollment")
+                && service.receive_enrollment.path == inputs.join("enrollment")
+        });
+    if (!receiver_enrollment && service.enrollment.path != service.endpoint_root.join("enrollment"))
+        || (!restored_receive
+            && service.receive_enrollment.path
+                != service.endpoint_root.join("own-receive-enrollment"))
+    {
+        return Err(Error::Configuration);
+    }
+    let private_bytes = |pin: &PinnedFile, max| match protected {
+        Some(selected) => selected.read_pin(pin, max).map_err(|_| Error::PrivateState),
+        None => pin.private_bytes(max),
+    };
+    let private_path = |pin: &PinnedFile, max| -> Result<PathBuf> {
+        private_bytes(pin, max)?;
+        Ok(pin.path.clone())
+    };
+    private_bytes(&service.enrollment, 16384)?;
+    private_bytes(&service.receive_enrollment, 16384)?;
+    let writer_context = private_bytes(&service.writer_context, 40)?;
+    let writer_epoch = protected.and_then(|selected| selected.shared_writer_epoch());
+    #[cfg(feature = "pndr-local-network-candidate")]
+    let writer_epoch = if genesis.ledger().descriptor().dpos_b06_local() {
+        let local = protected.ok_or(Error::PrivateState)?;
+        let permit = genesis.ledger().descriptor().local_pndr_authorization()
+            .ok_or(Error::Configuration)?;
+        if permit.manifest()["schema_version"] != cec_core::pndr_dpos_b06_binding::AUTHORIZATION_SCHEMA {
+            return Err(Error::Configuration);
+        }
+        let binding = cec_core::pndr_dpos_b06_binding::verify(&permit.manifest()["pndr_binding"])
+            .map_err(|_| Error::Configuration)?;
+        let epoch: [u8; 40] = writer_context.as_slice().try_into()
+            .map_err(|_| Error::PrivateState)?;
+        let expected_path = if local.restored_inputs().is_some() {
+            if local.directory() != Path::new(cec_core::pndr_dpos_b06_binding::RESTORED_OWNER_ROOT)
+                || writer_epoch.is_none()
+            {
+                return Err(Error::PrivateState);
+            }
+            local.directory().join("writer-context")
+        } else {
+            let owner = binding.owners.iter().find(|owner| owner.owner_root == local.directory())
+                .ok_or(Error::PrivateState)?;
+            if writer_epoch.is_none() && epoch[..8] != 1u64.to_be_bytes() {
+                return Err(Error::PrivateState);
+            }
+            owner.endpoint_root.join("writer-context")
+        };
+        if service.writer_context.path != expected_path {
+            return Err(Error::PrivateState);
+        }
+        Some(writer_epoch.unwrap_or(epoch))
+    } else if genesis
+        .ledger()
+        .descriptor()
+        .local_pndr_authorization()
+        .is_some_and(|permit| {
+            matches!(
+                permit.manifest()["schema_version"].as_str(),
+                Some(
+                    cec_core::pndr_wallet_s08_binding::AUTHORIZATION_SCHEMA
+                        | cec_core::pndr_wallet_s09_binding::AUTHORIZATION_SCHEMA
+                        | cec_core::pndr_wallet_s10_binding::AUTHORIZATION_SCHEMA
+                        | cec_core::pndr_wallet_s05b_binding::AUTHORIZATION_SCHEMA
+                        | cec_core::pndr_wallet_w06_s06_binding::AUTHORIZATION_SCHEMA
+                        | cec_core::pndr_wallet_w06_s06_r2_binding::PRIMARY_AUTHORIZATION_SCHEMA
+                        | cec_core::pndr_wallet_w06_s06_r2_binding::REPLACEMENT_AUTHORIZATION_SCHEMA
+                        | cec_core::pndr_wallet_w06_s06_r2_binding::R3_AUTHORIZATION_SCHEMA
+                        | cec_core::pndr_wallet_w06_s06_r2_binding::R5_PRIMARY_AUTHORIZATION_SCHEMA
+                        | cec_core::pndr_wallet_w06_s06_r2_binding::R4_PRIMARY_AUTHORIZATION_SCHEMA
+                        | cec_core::pndr_wallet_w06_s06_r2_binding::R5_REPLACEMENT_AUTHORIZATION_SCHEMA
+                        | cec_core::pndr_wallet_w06_s06_r2_binding::R4_REPLACEMENT_AUTHORIZATION_SCHEMA
+                        | cec_core::pndr_wallet_w06_s06_r2_binding::R5_FINAL_AUTHORIZATION_SCHEMA
+                        | cec_core::pndr_wallet_w06_s06_r2_binding::R4_FINAL_AUTHORIZATION_SCHEMA
+                        | cec_core::pndr_wallet_w06_s09_binding::PRIMARY_AUTHORIZATION_SCHEMA
+                        | cec_core::pndr_wallet_w06_s09_binding::REPLACEMENT_AUTHORIZATION_SCHEMA
+                        | cec_core::pndr_wallet_w06_s09_binding::FINAL_AUTHORIZATION_SCHEMA
+                        | cec_core::pndr_wallet_w06_s09_binding::R2_PRIMARY_AUTHORIZATION_SCHEMA
+                        | cec_core::pndr_wallet_w06_s09_binding::R2_REPLACEMENT_AUTHORIZATION_SCHEMA
+                )
+            )
+        }) {
+        let local = protected.ok_or(Error::PrivateState)?;
+        let epoch: [u8; 40] = writer_context
+            .as_slice()
+            .try_into()
+            .map_err(|_| Error::PrivateState)?;
+        if service.writer_context.path != local.directory().join("writer-context")
+            || (writer_epoch.is_none() && epoch[..8] != 1u64.to_be_bytes())
+        {
+            return Err(Error::PrivateState);
+        }
+        Some(writer_epoch.unwrap_or(epoch))
+    } else {
+        writer_epoch
+    };
+    if writer_epoch.is_some_and(|expected| writer_context.as_slice() != expected) {
+        return Err(Error::PrivateState);
+    }
+    let replacement_discovery =
+        service.replacement_bootstrap.is_some() && service.current_discovery_worker.is_some();
+    let custody = protected
+        .map(|p| p.service_custody(&service))
+        .transpose()
+        .map_err(|_| Error::PrivateState)?;
+    let service_config = OwnerServiceConfig {
+        current_local_plan: service.current_local_plan,
+        archive_codec: service.archive_codec.into(),
+        owner_root: config.owner_root.clone(),
+        original: private_path(&service.original, 160)?,
+        replacement_bootstrap: service
+            .replacement_bootstrap
+            .map(|bootstrap| private_path(&bootstrap, 262144))
+            .transpose()?,
+        recovery_backend: private_path(&service.recovery_backend, 16384)?,
+        endpoint_root: service.endpoint_root,
+        receive_enrollment: service.receive_enrollment.path,
+        writer_context: service.writer_context.path,
+        clock: service.clock,
+        recipients: service
+            .recipients
+            .into_iter()
+            .map(|(route, setting)| {
+                Ok((
+                    id(&route)?,
+                    crate::pndr_owner_services::RecipientServiceConfig {
+                        enrollment: private_path(&setting.enrollment, 16384)?,
+                        key_cipher: private_path(&setting.key_cipher, 65536)?,
+                    },
+                ))
+            })
+            .collect::<std::result::Result<_, Error>>()?,
+        sender_key_cipher: private_path(&service.sender_key_cipher, 65536)?,
+        discovery_original: private_path(&service.discovery_original, 16384)?,
+        discovery_key_cipher: private_path(&service.discovery_key_cipher, 65536)?,
+        archive_worker: service.archive_worker.worker()?,
+        archive_verifier: service.archive_verifier.worker()?,
+        envelope_worker: service.envelope_worker.worker()?,
+        provider_worker: service.provider_worker.worker()?,
+        directory_floor: replacement_discovery.then(|| {
+            config
+                .keyring_directory
+                .join(crate::pndr_owner_replacement::DIRECTORY_FLOOR)
+        }),
+        current_discovery_worker: service
+            .current_discovery_worker
+            .as_ref()
+            .map(PinnedFile::worker)
+            .transpose()?,
+        history_helper: helper,
+        engine_genesis: config.engine_genesis.path.clone(),
+        history_blocks: config.history_blocks.clone(),
+        public_pages: config.public_pages.clone(),
+        required_until: service.required_until,
+    };
+    let services = match custody {
+        Some(custody) => PndrOwnerServices::new_protected(service_config, genesis.clone(), custody),
+        None => PndrOwnerServices::new(service_config, genesis.clone()),
+    }
+    .map_err(|error| {
+        startup_configuration_diagnostic("SERVICES_NEW", error);
+        Error::Configuration
+    })?;
+    let services = match writer_epoch {
+        Some(epoch) => services
+            .with_pinned_writer(epoch)
+            .map_err(|_| Error::PrivateState)?,
+        None => services,
+    };
+    let services = Arc::new(match supplemental_auditor {
+        Some(auditor) => services
+            .with_supplemental_archive_verifier(auditor)
+            .map_err(|error| {
+                startup_configuration_diagnostic("SUPPLEMENTAL_ARCHIVE_VERIFIER", error);
+                Error::Configuration
+            })?,
+        None => services,
+    });
+    let release = match config.release.clone() {
+        ReleaseSettings::OfflineFixture { path } => {
+            if !path.starts_with(&config.owner_root) {
+                return Err(Error::Configuration);
+            }
+            ReleaseTarget::Offline { path }
+        }
+        ReleaseSettings::Private {
+            selection,
+            maximum_response_bytes,
+            timeout_ms,
+        } => {
+            let raw = selection.private_bytes(32768)?;
+            let selection: crate::private_network::Selection =
+                serde_json::from_slice(&raw).map_err(|_| Error::Configuration)?;
+            let checked = match config.open_mode {
+                OpenMode::Unpublished => selection.check(&genesis),
+                OpenMode::Published => selection.check_retained(&genesis),
+            }
+            .map_err(|_| Error::Configuration)?;
+            ReleaseTarget::Private {
+                selection: Arc::new(checked),
+                maximum: maximum_response_bytes,
+                timeout: Duration::from_millis(timeout_ms),
+            }
+        }
+        #[cfg(feature = "pndr-local-network-candidate")]
+        ReleaseSettings::Local {
+            authorization,
+            api_address,
+            maximum_response_bytes,
+            timeout_ms,
+        } => {
+            // Re-read the selected pin after service setup. The admitted
+            // in-memory permit must still match these exact canonical bytes.
+            authorization.private_bytes(cec_ledger::descriptor::MAX_DESCRIPTOR_BYTES)?;
+            let mut checked = CheckedLocalSelection::check(
+                &genesis,
+                id(&authorization.sha256_hex)?,
+                &api_address,
+            )?;
+            checked.deadline = parent;
+            checked.native_ready = native_ready;
+            checked.native_response = native_response;
+            ReleaseTarget::Local {
+                selection: Arc::new(checked),
+                maximum: maximum_response_bytes,
+                timeout: Duration::from_millis(timeout_ms),
+            }
+        }
+    };
+    Ok(ComposedConfiguration {
+        receive_only_external_abort_trade,
+        contact,
+        escrow_worker,
+        staking_config,
+        services,
+        release,
+        seal_pin,
+    })
+}
+
+/// Non-effecting receiving and exact restored-Abort constructor check for tests.
+/// It never acquires setup/wallet leases, opens a wallet, creates an actor, or
+/// calls a release target. Restored discovery/replacement routes may query
+/// capacity IPC and are deliberately outside this boundary.
+#[cfg(all(test, feature = "pndr-local-network-candidate"))]
+pub(crate) fn preflight_receiving_configuration(
+    config: &OwnerRuntimeConfig,
+    genesis: Arc<ApplicationGenesis>,
+    supplemental_auditor: Option<WorkerPin>,
+) -> Result<()> {
+    let restored = Path::new(cec_core::pndr_swaps_s08_binding::RESTORED_OWNER_ROOT);
+    let layout = crate::pndr_owner_services::recovery_same_pair_restore_layout(
+        &config.services.original.path,
+        &config.services.endpoint_root,
+        &config.services.writer_context.path,
+        &config.owner_root,
+    );
+    let original_receiving = config.restored_indexed_directory.is_none()
+        && config.services.current_local_plan.is_some()
+        && config.receive_only_external_abort_trade_hex.is_none()
+        && layout.is_none();
+    // External Abort uses the original change route, which has no discovery
+    // worker. Its constructor never enters current-capacity IPC. A receiving
+    // Bob snapshot is a distinct route and remains outside this offline check.
+    let restored_abort = config.owner_root == restored
+        && layout.as_deref() == Some(restored)
+        && config.wallet_directory == restored.join("restored/data")
+        && config.restored_indexed_directory.as_ref() == Some(&config.wallet_directory)
+        && config.keyring_directory == restored.join("restored/keyring")
+        && config.services.current_local_plan.is_none()
+        && config.services.current_discovery_worker.is_none()
+        && config.services.discovery_original.path
+            == restored.join("original-inputs/change-discovery")
+        && config.services.discovery_key_cipher.path
+            == restored.join("original-inputs/change-key-cipher")
+        && config
+            .receive_only_external_abort_trade_hex
+            .as_deref()
+            .and_then(|raw| id(raw).ok())
+            .zip(
+                genesis
+                    .operational_extension()
+                    .map(|extension| extension.original_claim().trade),
+            )
+            .is_some_and(|(selected, original)| selected == original);
+    if !config.receive_only
+        || config.requests.is_some()
+        || config.swap_claim_continuation.is_some()
+        || config.swap_fund_continuation.is_some()
+        || config.services.replacement_bootstrap.is_some()
+        || !matches!(
+            config.services.archive_codec,
+            ArchiveCodecSettings::DposI5LocalV1
+        )
+        || !genesis.ledger().descriptor().swaps_s08_local()
+        || !matches!(config.release, ReleaseSettings::Local { .. })
+        || !(original_receiving || restored_abort)
+    {
+        return Err(Error::Configuration);
+    }
+    check_runtime_configuration_modes(config, false, false, false, false)?;
+    let expected_context = RequestContext {
+        network: id(&config.expected.network_hex)?,
+        config: id(&config.expected.config_hex)?,
+        profile: id(&config.expected.profile_hex)?,
+        genesis: id(&config.expected.genesis_hex)?,
+    };
+    compose_after_genesis(
+        config,
+        genesis,
+        expected_context,
+        config.history_helper.worker()?,
+        None,
+        None,
+        None,
+        supplemental_auditor,
+        None,
+    )?;
+    Ok(())
+}
+
 impl OwnerRuntimeHandle {
     #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
     pub(crate) fn start_protected(
@@ -1799,27 +2348,13 @@ impl OwnerRuntimeHandle {
                 config.restored_indexed_directory.is_some(),
             )?;
         }
-        if native_ready.is_some() || native_response.is_some() {
-            if parent.is_none() {
-                return Err(Error::Configuration);
-            }
-            #[cfg(feature = "pndr-local-network-candidate")]
-            if !matches!(&config.release, ReleaseSettings::Local { .. }) {
-                return Err(Error::Configuration);
-            }
-            #[cfg(not(feature = "pndr-local-network-candidate"))]
-            return Err(Error::Configuration);
-        }
-        if config.schema != SCHEMA
-            || config.startup_timeout_seconds == 0
-            || config.startup_timeout_seconds > 1800
-            || config.proof_timeout_seconds == 0
-            || config.proof_timeout_seconds > 1800
-            || config.seal_timeout_ms == 0
-            || config.seal_timeout_ms > 120_000
-        {
-            return Err(Error::Configuration);
-        }
+        check_runtime_configuration_modes(
+            &config,
+            parent.is_some(),
+            native_ready.is_some(),
+            native_response.is_some(),
+            recovery.is_some(),
+        )?;
         for directory in [
             &config.owner_root,
             &config.wallet_directory,
@@ -2005,375 +2540,26 @@ impl OwnerRuntimeHandle {
                 None => genesis,
             };
         let genesis = Arc::new(genesis);
-        if genesis.operational_extension().is_some() && supplemental_auditor.is_none() {
-            return Err(Error::Configuration);
-        }
-        let context = genesis.ledger().context();
-        if context.network != expected_context.network
-            || context.config != expected_context.config
-            || context.profile != expected_context.profile
-            || genesis.ledger().genesis_hash() != expected_context.genesis
-        {
-            return Err(Error::Genesis);
-        }
-        let contact_pin = config.contact_history_worker.worker()?;
-        #[cfg(feature = "pndr-local-network-candidate")]
-        check_selected_runtime_workers_with_custody(&genesis, &config, protected).inspect_err(
-            |_error| {
-                #[cfg(test)]
-                eprintln!("PNDR_OWNER_STARTUP stage=LOCAL_WORKER_BINDING class={_error}");
-            },
+        let ComposedConfiguration {
+            receive_only_external_abort_trade,
+            contact,
+            escrow_worker,
+            staking_config,
+            services,
+            release,
+            seal_pin,
+        } = compose_after_genesis(
+            &config,
+            genesis.clone(),
+            expected_context,
+            helper,
+            parent,
+            native_ready,
+            native_response,
+            supplemental_auditor,
+            protected,
         )?;
-        if !genesis.ledger().descriptor().swaps_local() && config.escrow_worker.is_some() {
-            return Err(Error::Configuration);
-        }
-        let escrow_worker = config
-            .escrow_worker
-            .as_ref()
-            .map(|selected| {
-                let pin = selected.worker()?;
-                PinnedRequestWorker::pin(&pin.path, pin.sha256)
-                    .map(Arc::new)
-                    .map_err(|_| Error::ArtifactPin)
-            })
-            .transpose()?;
-        if genesis.ledger().descriptor().swaps_local() && escrow_worker.is_none() {
-            return Err(Error::Configuration);
-        }
-        if let Some(selected) = &config.swap_external {
-            if !(genesis.ledger().descriptor().swaps_s05_local()
-                || genesis.ledger().descriptor().swaps_s06_local()
-                || genesis.ledger().descriptor().swaps_s08_local()
-                || genesis.ledger().descriptor().swaps_s07_local())
-                || Some(selected.path.as_path())
-                    != config
-                        .wallet_directory
-                        .parent()
-                        .map(|p| p.join("swap-external-selection.json"))
-                        .as_deref()
-            {
-                return Err(Error::Configuration);
-            }
-            selected.private_bytes(32768)?;
-        }
-        let seal_pin = config.seal_worker.worker()?;
-        let own_root = id(&config.own_contact_root_hex)?;
-        let change_root = id(&config.own_change_root_hex)?;
-        cec_crypto::pndr_contacts::ContactPublicKey::parse(own_root)
-            .map_err(|_| Error::Configuration)?;
-        cec_crypto::pndr_contacts::ContactPublicKey::parse(change_root)
-            .map_err(|_| Error::Configuration)?;
-        if own_root == [0; 32] || change_root == [0; 32] {
-            return Err(Error::Configuration);
-        }
-        let contact = ContactRuntime {
-            own_root,
-            change_root,
-            context: expected_context,
-            worker: PinnedContactWorker::pin(&contact_pin.path, contact_pin.sha256)
-                .map_err(|_| Error::ArtifactPin)?,
-        };
-        #[cfg(feature = "pndr-local-network-candidate")]
-        let staking_config = if genesis.ledger().descriptor().dpos_s06_local()
-            || genesis.ledger().descriptor().dpos_b06_local()
-        {
-            let ReleaseSettings::Local { api_address, .. } = &config.release else {
-                return Err(Error::Configuration);
-            };
-            Some(crate::cli::Config {
-                wallet_dir: config.wallet_directory.clone(),
-                api_address: api_address.parse().map_err(|_| Error::Configuration)?,
-                native_observer: helper.path.clone(),
-                engine_genesis_file: config.engine_genesis.path.clone(),
-                history_cache: config.history_blocks.clone(),
-                public_pages_v2: Some(config.public_pages.clone()),
-            })
-        } else {
-            None
-        };
-        #[cfg(not(feature = "pndr-local-network-candidate"))]
-        let staking_config = None;
-        check_runtime_writer_context(&genesis, &config, protected).inspect_err(|_error| {
-            #[cfg(test)]
-            eprintln!("PNDR_OWNER_STARTUP stage=WRITER_CONTEXT_BINDING class={_error}");
-        })?;
-        let service = config.services;
-        let nam_restored_receive =
-            matches!(service.archive_codec, ArchiveCodecSettings::S28LocalV1)
-                && crate::pndr_owner_services::nam_restore_layout(
-                    &service.original.path,
-                    &service.endpoint_root,
-                    &service.writer_context.path,
-                    &config.owner_root,
-                )
-                .is_some_and(|restored| {
-                    service.receive_enrollment.path == restored.join("original-inputs/enrollment")
-                });
-        let restored_receive = protected
-            .and_then(|p| p.restored_inputs())
-            .is_some_and(|inputs| {
-                inputs == config.owner_root.join("owner")
-                    && service.receive_enrollment.path == inputs.join("enrollment")
-            })
-            || nam_restored_receive
-            || matches!(service.archive_codec, ArchiveCodecSettings::DposI5LocalV1)
-                && service.current_local_plan.is_none()
-                && service.replacement_bootstrap.is_none()
-                && (crate::pndr_owner_services::i5_same_pair_restore_layout(
-                    &service.original.path,
-                    &service.endpoint_root,
-                    &service.writer_context.path,
-                    &config.owner_root,
-                )
-                .or_else(|| {
-                    crate::pndr_owner_services::recovery_same_pair_restore_layout(
-                        &service.original.path,
-                        &service.endpoint_root,
-                        &service.writer_context.path,
-                        &config.owner_root,
-                    )
-                }))
-                .is_some_and(|restored| {
-                    service.receive_enrollment.path == restored.join("original-inputs/enrollment")
-                });
-        let receiver_enrollment = protected
-            .and_then(|selected| selected.restored_inputs())
-            .is_some_and(|inputs| {
-                crate::receiver_endpoint::selected(&config.owner_root)
-                    && inputs == config.owner_root.join("owner")
-                    && service.enrollment.path == inputs.join("enrollment")
-                    && service.receive_enrollment.path == inputs.join("enrollment")
-            });
-        if (!receiver_enrollment
-            && service.enrollment.path != service.endpoint_root.join("enrollment"))
-            || (!restored_receive
-                && service.receive_enrollment.path
-                    != service.endpoint_root.join("own-receive-enrollment"))
-        {
-            return Err(Error::Configuration);
-        }
-        let private_bytes = |pin: &PinnedFile, max| match protected {
-            Some(selected) => selected.read_pin(pin, max).map_err(|_| Error::PrivateState),
-            None => pin.private_bytes(max),
-        };
-        let private_path = |pin: &PinnedFile, max| -> Result<PathBuf> {
-            private_bytes(pin, max)?;
-            Ok(pin.path.clone())
-        };
-        private_bytes(&service.enrollment, 16384)?;
-        private_bytes(&service.receive_enrollment, 16384)?;
-        let writer_context = private_bytes(&service.writer_context, 40)?;
-        let writer_epoch = protected.and_then(|selected| selected.shared_writer_epoch());
-        #[cfg(feature = "pndr-local-network-candidate")]
-        let writer_epoch = if genesis.ledger().descriptor().dpos_b06_local() {
-            let local = protected.ok_or(Error::PrivateState)?;
-            let permit = genesis.ledger().descriptor().local_pndr_authorization()
-                .ok_or(Error::Configuration)?;
-            if permit.manifest()["schema_version"] != cec_core::pndr_dpos_b06_binding::AUTHORIZATION_SCHEMA {
-                return Err(Error::Configuration);
-            }
-            let binding = cec_core::pndr_dpos_b06_binding::verify(&permit.manifest()["pndr_binding"])
-                .map_err(|_| Error::Configuration)?;
-            let epoch: [u8; 40] = writer_context.as_slice().try_into()
-                .map_err(|_| Error::PrivateState)?;
-            let expected_path = if local.restored_inputs().is_some() {
-                if local.directory() != Path::new(cec_core::pndr_dpos_b06_binding::RESTORED_OWNER_ROOT)
-                    || writer_epoch.is_none()
-                {
-                    return Err(Error::PrivateState);
-                }
-                local.directory().join("writer-context")
-            } else {
-                let owner = binding.owners.iter().find(|owner| owner.owner_root == local.directory())
-                    .ok_or(Error::PrivateState)?;
-                if writer_epoch.is_none() && epoch[..8] != 1u64.to_be_bytes() {
-                    return Err(Error::PrivateState);
-                }
-                owner.endpoint_root.join("writer-context")
-            };
-            if service.writer_context.path != expected_path {
-                return Err(Error::PrivateState);
-            }
-            Some(writer_epoch.unwrap_or(epoch))
-        } else if genesis
-            .ledger()
-            .descriptor()
-            .local_pndr_authorization()
-            .is_some_and(|permit| {
-                matches!(
-                    permit.manifest()["schema_version"].as_str(),
-                    Some(
-                        cec_core::pndr_wallet_s08_binding::AUTHORIZATION_SCHEMA
-                            | cec_core::pndr_wallet_s09_binding::AUTHORIZATION_SCHEMA
-                            | cec_core::pndr_wallet_s10_binding::AUTHORIZATION_SCHEMA
-                            | cec_core::pndr_wallet_s05b_binding::AUTHORIZATION_SCHEMA
-                            | cec_core::pndr_wallet_w06_s06_binding::AUTHORIZATION_SCHEMA
-                            | cec_core::pndr_wallet_w06_s06_r2_binding::PRIMARY_AUTHORIZATION_SCHEMA
-                            | cec_core::pndr_wallet_w06_s06_r2_binding::REPLACEMENT_AUTHORIZATION_SCHEMA
-                            | cec_core::pndr_wallet_w06_s06_r2_binding::R3_AUTHORIZATION_SCHEMA
-                            | cec_core::pndr_wallet_w06_s06_r2_binding::R5_PRIMARY_AUTHORIZATION_SCHEMA
-                            | cec_core::pndr_wallet_w06_s06_r2_binding::R4_PRIMARY_AUTHORIZATION_SCHEMA
-                            | cec_core::pndr_wallet_w06_s06_r2_binding::R5_REPLACEMENT_AUTHORIZATION_SCHEMA
-                            | cec_core::pndr_wallet_w06_s06_r2_binding::R4_REPLACEMENT_AUTHORIZATION_SCHEMA
-                            | cec_core::pndr_wallet_w06_s06_r2_binding::R5_FINAL_AUTHORIZATION_SCHEMA
-                            | cec_core::pndr_wallet_w06_s06_r2_binding::R4_FINAL_AUTHORIZATION_SCHEMA
-                            | cec_core::pndr_wallet_w06_s09_binding::PRIMARY_AUTHORIZATION_SCHEMA
-                            | cec_core::pndr_wallet_w06_s09_binding::REPLACEMENT_AUTHORIZATION_SCHEMA
-                            | cec_core::pndr_wallet_w06_s09_binding::FINAL_AUTHORIZATION_SCHEMA
-                            | cec_core::pndr_wallet_w06_s09_binding::R2_PRIMARY_AUTHORIZATION_SCHEMA
-                            | cec_core::pndr_wallet_w06_s09_binding::R2_REPLACEMENT_AUTHORIZATION_SCHEMA
-                    )
-                )
-            }) {
-            let local = protected.ok_or(Error::PrivateState)?;
-            let epoch: [u8; 40] = writer_context
-                .as_slice()
-                .try_into()
-                .map_err(|_| Error::PrivateState)?;
-            if service.writer_context.path != local.directory().join("writer-context")
-                || (writer_epoch.is_none() && epoch[..8] != 1u64.to_be_bytes())
-            {
-                return Err(Error::PrivateState);
-            }
-            Some(writer_epoch.unwrap_or(epoch))
-        } else {
-            writer_epoch
-        };
-        if writer_epoch.is_some_and(|expected| writer_context.as_slice() != expected) {
-            return Err(Error::PrivateState);
-        }
-        let replacement_discovery =
-            service.replacement_bootstrap.is_some() && service.current_discovery_worker.is_some();
-        let custody = protected
-            .map(|p| p.service_custody(&service))
-            .transpose()
-            .map_err(|_| Error::PrivateState)?;
-        let service_config = OwnerServiceConfig {
-            current_local_plan: service.current_local_plan,
-            archive_codec: service.archive_codec.into(),
-            owner_root: config.owner_root.clone(),
-            original: private_path(&service.original, 160)?,
-            replacement_bootstrap: service
-                .replacement_bootstrap
-                .map(|bootstrap| private_path(&bootstrap, 262144))
-                .transpose()?,
-            recovery_backend: private_path(&service.recovery_backend, 16384)?,
-            endpoint_root: service.endpoint_root,
-            receive_enrollment: service.receive_enrollment.path,
-            writer_context: service.writer_context.path,
-            clock: service.clock,
-            recipients: service
-                .recipients
-                .into_iter()
-                .map(|(route, setting)| {
-                    Ok((
-                        id(&route)?,
-                        crate::pndr_owner_services::RecipientServiceConfig {
-                            enrollment: private_path(&setting.enrollment, 16384)?,
-                            key_cipher: private_path(&setting.key_cipher, 65536)?,
-                        },
-                    ))
-                })
-                .collect::<std::result::Result<_, Error>>()?,
-            sender_key_cipher: private_path(&service.sender_key_cipher, 65536)?,
-            discovery_original: private_path(&service.discovery_original, 16384)?,
-            discovery_key_cipher: private_path(&service.discovery_key_cipher, 65536)?,
-            archive_worker: service.archive_worker.worker()?,
-            archive_verifier: service.archive_verifier.worker()?,
-            envelope_worker: service.envelope_worker.worker()?,
-            provider_worker: service.provider_worker.worker()?,
-            directory_floor: replacement_discovery.then(|| {
-                config
-                    .keyring_directory
-                    .join(crate::pndr_owner_replacement::DIRECTORY_FLOOR)
-            }),
-            current_discovery_worker: service
-                .current_discovery_worker
-                .as_ref()
-                .map(PinnedFile::worker)
-                .transpose()?,
-            history_helper: helper,
-            engine_genesis: config.engine_genesis.path,
-            history_blocks: config.history_blocks,
-            public_pages: config.public_pages.clone(),
-            required_until: service.required_until,
-        };
-        let services = match custody {
-            Some(custody) => {
-                PndrOwnerServices::new_protected(service_config, genesis.clone(), custody)
-            }
-            None => PndrOwnerServices::new(service_config, genesis.clone()),
-        }
-        .map_err(|error| {
-            #[cfg(test)]
-            eprintln!("PNDR_OWNER_STARTUP stage=SERVICES_NEW class={error}");
-            #[cfg(not(test))]
-            let _ = error;
-            Error::Configuration
-        })?;
-        let services = match writer_epoch {
-            Some(epoch) => services
-                .with_pinned_writer(epoch)
-                .map_err(|_| Error::PrivateState)?,
-            None => services,
-        };
-        let services = Arc::new(match supplemental_auditor {
-            Some(auditor) => services
-                .with_supplemental_archive_verifier(auditor)
-                .map_err(|_| Error::Configuration)?,
-            None => services,
-        });
-        let release = match config.release {
-            ReleaseSettings::OfflineFixture { path } => {
-                if !path.starts_with(&config.owner_root) {
-                    return Err(Error::Configuration);
-                }
-                ReleaseTarget::Offline { path }
-            }
-            ReleaseSettings::Private {
-                selection,
-                maximum_response_bytes,
-                timeout_ms,
-            } => {
-                let raw = selection.private_bytes(32768)?;
-                let selection: crate::private_network::Selection =
-                    serde_json::from_slice(&raw).map_err(|_| Error::Configuration)?;
-                let checked = match config.open_mode {
-                    OpenMode::Unpublished => selection.check(&genesis),
-                    OpenMode::Published => selection.check_retained(&genesis),
-                }
-                .map_err(|_| Error::Configuration)?;
-                ReleaseTarget::Private {
-                    selection: Arc::new(checked),
-                    maximum: maximum_response_bytes,
-                    timeout: Duration::from_millis(timeout_ms),
-                }
-            }
-            #[cfg(feature = "pndr-local-network-candidate")]
-            ReleaseSettings::Local {
-                authorization,
-                api_address,
-                maximum_response_bytes,
-                timeout_ms,
-            } => {
-                // Re-read the selected pin after service setup. The admitted
-                // in-memory permit must still match these exact canonical bytes.
-                authorization.private_bytes(cec_ledger::descriptor::MAX_DESCRIPTOR_BYTES)?;
-                let mut checked = CheckedLocalSelection::check(
-                    &genesis,
-                    id(&authorization.sha256_hex)?,
-                    &api_address,
-                )?;
-                checked.deadline = parent;
-                checked.native_ready = native_ready;
-                checked.native_response = native_response;
-                ReleaseTarget::Local {
-                    selection: Arc::new(checked),
-                    maximum: maximum_response_bytes,
-                    timeout: Duration::from_millis(timeout_ms),
-                }
-            }
-        };
+        let context = genesis.ledger().context();
         #[allow(unused_mut)]
         let mut startup_native_use: Option<cec_abci::pndr_publication::B06NativeUseGuard> = None;
         let (mut wallet, mut view) = match config.open_mode {
@@ -2511,6 +2697,8 @@ impl OwnerRuntimeHandle {
             contact,
             services,
             PndrOwnerBackendConfig {
+                receive_only: config.receive_only,
+                receive_only_external_abort_trade,
                 crypto: genesis.crypto(),
                 staking_config,
                 staking_genesis: genesis.clone(),
@@ -2547,6 +2735,15 @@ impl OwnerRuntimeHandle {
             .check_chain_start()
             .map_err(|_| Error::Configuration)?;
         drop(startup_native_use);
+        let contact_recovery = if config.receive_only {
+            None
+        } else {
+            Some(
+                backend
+                    .contact_recovery_channel()
+                    .map_err(|_| Error::Wallet)?,
+            )
+        };
         let actor = if let Some(recovery) = recovery {
             // Keep the owner error classification while the actor owns both
             // bound endpoints and the backend's startup-cancellation guard.
@@ -2577,7 +2774,30 @@ impl OwnerRuntimeHandle {
             }
             RuntimeActor::start(&config.socket, backend).map_err(|_| Error::Actor)?
         };
-        Ok(Self { actor: Some(actor) })
+        Ok(Self {
+            actor: Some(actor),
+            contact_recovery,
+        })
+    }
+
+    /// Private owner DATA, never an IPC grant or startup side effect. The caller
+    /// first queries the original operation through the running actor, attaches
+    /// this disposition, then sends that operation's exact Continue. Only that
+    /// Continue may derive the current binding and consume the one-use grant.
+    pub(crate) fn attach_contact_transfer_recovery(
+        &self,
+        request: ContactTransferRecoveryRequest,
+    ) -> Result<()> {
+        if self.is_finished() {
+            return Err(Error::Actor);
+        }
+        self.contact_recovery_sender()?
+            .try_send(request)
+            .map_err(|_| Error::Configuration)
+    }
+
+    fn contact_recovery_sender(&self) -> Result<&SyncSender<ContactTransferRecoveryRequest>> {
+        self.contact_recovery.as_ref().ok_or(Error::Configuration)
     }
 
     /// Nonblocking actor liveness observation. It creates no work or authority.
@@ -2628,6 +2848,19 @@ impl OwnerRuntimeHandle {
     }
 }
 
+#[cfg(test)]
+#[test]
+fn receive_only_runtime_has_no_recovery_injection_channel() {
+    let handle = OwnerRuntimeHandle {
+        actor: None,
+        contact_recovery: None,
+    };
+    assert!(matches!(
+        handle.contact_recovery_sender(),
+        Err(Error::Configuration)
+    ));
+}
+
 fn finish(report: ActorReport) -> OwnerRuntimeReport {
     let (terminal_error, terminal_stage, terminal_wallet_error) = match report.result {
         Ok(()) => (None, None, None),
@@ -2657,6 +2890,7 @@ fn finish(report: ActorReport) -> OwnerRuntimeReport {
         deferred_results_retained: report.stats.deferred_results_retained,
         worker_failures: report.stats.worker_failures,
         queue_deferrals: report.stats.queue_deferrals,
+        unfinished_workers: report.stats.unfinished_workers,
     }
 }
 

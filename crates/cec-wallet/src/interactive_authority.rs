@@ -1472,6 +1472,7 @@ mod tests {
         );
         assert!(gate.admit_runtime(None, &TypedRuntimeCommand::Stop).is_ok());
     }
+    #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
     #[test]
     fn authenticated_vault_payload_transition_publishes_under_original_session() {
         use crate::local_vault::{Change, Protection, Unlock, Vault};

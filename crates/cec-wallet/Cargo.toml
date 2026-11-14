@@ -11,7 +11,7 @@ pndr-send-candidate = ["pndr-note-import-candidate", "pndr-recovery-candidate"]
 pndr-note-import-candidate = ["pndr-ledger-candidate"]
 pndr-recovery-candidate = []
 pndr-ledger-candidate = ["cec-abci/pndr-ledger-candidate", "cec-core/pndr-ledger-candidate", "cec-crypto/pndr-ledger-candidate", "cec-ledger/pndr-ledger-candidate", "cec-store/pndr-ledger-candidate"]
-local-fault-tests = ["cec-swap-core/local-fault-tests", "cec-crypto/local-fault-tests", "cec-abci/local-fault-tests", "cec-api/local-fault-tests", "cec-ledger/local-fault-tests"]
+local-fault-tests = ["cec-swap-base/local-fault-tests", "cec-swap-btc/local-fault-tests", "cec-swap-core/local-fault-tests", "cec-crypto/local-fault-tests", "cec-abci/local-fault-tests", "cec-api/local-fault-tests", "cec-ledger/local-fault-tests"]
 
 [[bin]]
 name = "cec-wallet"
@@ -58,3 +58,7 @@ libp2p-identity = { version = "=0.3.0", default-features = false, features = ["e
 [target.'cfg(target_os = "linux")'.dependencies]
 cec-wallet-keys = { path = "../cec-wallet-keys", version = "=0.1.0", optional = true }
 cec-wallet-catalog = { path = "../cec-wallet-catalog", version = "=0.1.0", optional = true }
+
+[[example]]
+name = "swap_freshness_archive_verifier"
+required-features = ["local-fault-tests", "pndr-recovery-candidate"]

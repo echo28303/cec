@@ -1002,15 +1002,17 @@ impl<'a, V: StateView> Evaluator<'a, V> {
                 .finish_finalized(subsidy, fee_atoms)
                 .map_err(LedgerError::Staking)?
                 .validator_update;
-            let anchor = self
-                .view
-                .staking()
-                .ok_or(LedgerError::UnsupportedKind)?
-                .checkpoint();
-            for claim in &deferred_commission {
-                staking
-                    .apply_commission_after_reward(claim, anchor)
-                    .map_err(LedgerError::Staking)?;
+            if !deferred_commission.is_empty() {
+                let anchor = self
+                    .view
+                    .staking()
+                    .ok_or(LedgerError::UnsupportedKind)?
+                    .checkpoint();
+                for claim in &deferred_commission {
+                    staking
+                        .apply_commission_after_reward(claim, anchor)
+                        .map_err(LedgerError::Staking)?;
+                }
             }
             // Debit THIS block's exact real holding in the same common prepared state.
             effects.fees = effects

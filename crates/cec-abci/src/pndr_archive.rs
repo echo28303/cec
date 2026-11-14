@@ -34,6 +34,7 @@ pub struct Verifier {
     reader_adoption: Option<cec_core::pndr_swaps_s08_extension::VerifiedReaderAdoption>,
     root: PathBuf,
     seconds: u64,
+    deadline_limit: Option<Instant>,
     supplemental: Option<Box<Verifier>>,
     public_files: BTreeMap<PathBuf, Arc<File>>,
     #[cfg(test)]
@@ -98,6 +99,7 @@ impl Verifier {
             reader_adoption: None,
             root: private_root.to_path_buf(),
             seconds,
+            deadline_limit: None,
             supplemental: None,
             public_files,
             #[cfg(test)]
@@ -229,6 +231,15 @@ impl Verifier {
         command.args(["--setenv", "RAYON_NUM_THREADS", "4"]);
         Ok(command)
     }
+    /// Bound a specifically selected execution by its original absolute action
+    /// cutoff. Repeated limits may shorten it, never restart or extend it.
+    pub fn with_deadline_limit(mut self, deadline: Instant) -> Self {
+        self.deadline_limit = Some(
+            self.deadline_limit
+                .map_or(deadline, |old| old.min(deadline)),
+        );
+        self
+    }
     /// Require one additional pinned auditor without replacing the enrolled
     /// executable or its identity. Both actual helpers must accept identical
     /// inputs and descriptors within one shared verification deadline.
@@ -356,9 +367,28 @@ impl Verifier {
             .supplemental
             .as_ref()
             .map_or(self.seconds, |extra| self.seconds.min(extra.seconds));
-        let deadline = Instant::now()
+        let now = Instant::now();
+        let mut deadline = now
             .checked_add(Duration::from_secs(seconds))
             .ok_or(Error::Protocol)?;
+        let limit = self
+            .deadline_limit
+            .into_iter()
+            .chain(
+                self.supplemental
+                    .as_ref()
+                    .and_then(|extra| extra.deadline_limit),
+            )
+            .min();
+        if let Some(limit) = limit {
+            deadline = deadline.min(limit);
+            if let Some(parent) = crate::pndr_transport::current_request_deadline() {
+                deadline = deadline.min(parent);
+            }
+        }
+        if deadline <= now {
+            return Err(Error::Guarded);
+        }
         let primary = if self.reader_adoption.is_some() {
             self.verify_parallel_before(
                 self.supplemental.as_deref().ok_or(Error::Protocol)?,
@@ -471,7 +501,7 @@ impl Verifier {
         output_limit: usize,
         cancel: Option<&std::sync::atomic::AtomicBool>,
         deadline: Instant,
-    ) -> Result<PrivateBytes> {
+    ) -> Result<(PrivateBytes, File)> {
         if Instant::now() >= deadline
             || cancel.is_some_and(|value| value.load(std::sync::atomic::Ordering::Relaxed))
         {
@@ -511,12 +541,14 @@ impl Verifier {
             });
         }
         let mut child = command.spawn().map_err(|_| Error::Io)?;
+        let spawn_us = started.elapsed().as_micros();
         let stdout = child.stdout.take().ok_or(Error::Io)?;
         let stderr = child.stderr.take().ok_or(Error::Io)?;
         let output_reader = std::thread::spawn(move || read_pipe(stdout, output_limit));
         let error_reader = std::thread::spawn(move || read_pipe(stderr, 4096));
         let mut stdin = child.stdin.take().ok_or(Error::Io)?;
         let writer = std::thread::spawn(move || {
+            let pipe_started = Instant::now();
             let result = stdin.write_all(&input).and_then(|_| stdin.flush());
             // The frame includes borrowed age identity bytes. It is never logged.
             for byte in input.iter_mut() {
@@ -524,7 +556,7 @@ impl Verifier {
                     std::ptr::write_volatile(byte, 0);
                 }
             }
-            result
+            (result, pipe_started.elapsed().as_micros())
         });
         let mut timed_out = false;
         let exit = loop {
@@ -551,7 +583,7 @@ impl Verifier {
             }
         };
         // Capture actual completion before interpreting any child result bytes.
-        let wrote = writer.join().map_err(|_| Error::Io)?;
+        let (wrote, pipe_us) = writer.join().map_err(|_| Error::Io)?;
         let actual = output_reader.join().map_err(|_| Error::Io)??;
         let diagnostics = error_reader.join().map_err(|_| Error::Io)??;
         let exit = exit.map_err(|_| Error::Io)?;
@@ -568,6 +600,9 @@ impl Verifier {
         )
         .and_then(|_| status.sync_all())
         .map_err(|_| Error::Io)?;
+        writeln!(status, "spawn_us={spawn_us} pipe_us={pipe_us}")
+            .and_then(|_| status.sync_all())
+            .map_err(|_| Error::Io)?;
         if diagnostics.0.len() > 4096
             || actual.0.len() > output_limit
             || timed_out
@@ -577,7 +612,7 @@ impl Verifier {
         {
             return Err(Error::Guarded);
         }
-        Ok(actual)
+        Ok((actual, status))
     }
     /// Source-denied actual guarded native import. The only writable host mount
     /// is the selected destination parent; all plaintext scratch is private
@@ -719,7 +754,7 @@ impl Verifier {
                 .checked_add(Duration::from_secs(self.seconds))
                 .ok_or(Error::Protocol)?,
         );
-        let actual =
+        let (actual, _status) =
             self.run_private(command, input, expected.len() + 32, Some(cancel), deadline)?;
         let after = fs::symlink_metadata(target_parent).map_err(|_| Error::Io)?;
         if before.dev() != after.dev()
@@ -751,6 +786,7 @@ impl Verifier {
         archive: Vec<u8>,
         deadline: Instant,
     ) -> Result<ProtectedArchive> {
+        let preparation_started = Instant::now();
         if Instant::now() >= deadline {
             return Err(Error::Guarded);
         }
@@ -794,9 +830,11 @@ impl Verifier {
         input.extend(identity);
         input.extend((archive.len() as u64).to_be_bytes());
         input.extend(&archive);
+        let preparation_us = preparation_started.elapsed().as_micros();
         let output_limit = expected.len() + 4 + 24576;
-        let mut actual =
+        let (mut actual, mut status) =
             self.run_private(self.sandbox_command()?, input, output_limit, None, deadline)?;
+        let parse_started = Instant::now();
         let result_length = actual.0.len();
         if result_length < expected.len() + 4 || result_length > output_limit {
             return Err(Error::Protocol);
@@ -817,6 +855,16 @@ impl Verifier {
             return Err(Error::Guarded);
         }
         let descriptor = actual.split_off(at + 4);
+        writeln!(
+            status,
+            "preparation_us={preparation_us} result_parse_us={}",
+            parse_started.elapsed().as_micros()
+        )
+        .and_then(|_| status.sync_all())
+        .map_err(|_| Error::Io)?;
+        if Instant::now() >= deadline {
+            return Err(Error::Guarded);
+        }
         Ok(ProtectedArchive {
             binding,
             original,
@@ -1299,6 +1347,51 @@ mod tests {
         }
     }
     #[test]
+    fn selected_absolute_helper_cap_preserves_timeout_and_expired_refusal() {
+        let root = Scratch::new();
+        let end = Instant::now() + Duration::from_millis(200);
+        let verifier = root
+            .helper("bounded", 0, 700)
+            .with_deadline_limit(end)
+            .with_deadline_limit(end + Duration::from_secs(10));
+        assert_eq!(verifier.deadline_limit, Some(end));
+        assert!(matches!(verify(&verifier), Err(Error::Guarded)));
+        let statuses = fs::read_dir(&root.0)
+            .unwrap()
+            .filter_map(|row| {
+                let path = row.unwrap().path();
+                path.extension()
+                    .is_some_and(|v| v == "status")
+                    .then_some(path)
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(statuses.len(), 1);
+        assert!(
+            fs::read_to_string(&statuses[0])
+                .unwrap()
+                .contains("timeout=true")
+        );
+        let root = Scratch::new();
+        let expired = root
+            .helper("expired-cap", 0, 0)
+            .with_deadline_limit(Instant::now());
+        assert!(matches!(verify(&expired), Err(Error::Guarded)));
+        assert!(!root.0.join("expired-cap.ran").exists());
+    }
+    #[test]
+    fn selected_helper_cap_honors_earlier_request_without_changing_ordinary_budget() {
+        let root = Scratch::new();
+        let ordinary = root.helper("ordinary", 0, 0);
+        let _request = crate::pndr_transport::request_deadline_scope(Instant::now());
+        // Historical/default selection retains its existing independent budget.
+        assert!(verify(&ordinary).is_ok());
+        let capped = root
+            .helper("capped", 0, 0)
+            .with_deadline_limit(Instant::now() + Duration::from_secs(10));
+        assert!(matches!(verify(&capped), Err(Error::Guarded)));
+        assert!(!root.0.join("capped.ran").exists());
+    }
+    #[test]
     fn final_reader_revalidation_cannot_return_after_shared_deadline() {
         let mut checked = false;
         let result = final_reader_check(Instant::now() + Duration::from_millis(1), || {
@@ -1491,7 +1584,7 @@ mod tests {
 mod genuine_reader_adoption_tests {
     use super::*;
     use cec_core::pndr_swaps_s08_extension::{
-        READER_ADOPTION_FILE, RUN_ROOT, VerifiedOperationalExtension, VerifiedReaderAdoption,
+        OperationalExecutionPaths, RUN_ROOT, VerifiedOperationalExtension, VerifiedReaderAdoption,
     };
     use std::os::unix::fs::DirBuilderExt;
 
@@ -1567,11 +1660,109 @@ mod genuine_reader_adoption_tests {
         );
     }
 
-    /// Real retained H3505 archive auditing only: two executions of one adopted
-    /// reader implementation, not independent implementations or >4096 native qualification.
+    /// Non-authorizing archive DATA diagnostic. Runs the production subprocess
+    /// join and final immutable-reader checks, then discards the completion.
+    /// It deliberately does not construct/check live reader-adoption authority.
+    #[test]
+    #[ignore = "requires explicit private archive request, immutable helper and fresh scratch paths"]
+    fn archive_component_pair() {
+        run_archive_component_pair(60);
+    }
+    /// Proposed NS8-R1 allowance measurement over one explicitly pinned failed
+    /// immutable input. No live selection, current wallet or writer is opened.
+    #[test]
+    #[ignore = "requires exact failed NS8 request/helper hashes and fresh private scratch; DATA only"]
+    fn ns8_r1_archive_component_pair_120() {
+        run_archive_component_pair(120);
+    }
+    fn run_archive_component_pair(seconds: u64) {
+        let input = PrivateInput(read_private(
+            &opted_in_file("CEC_ARCHIVE_COMPONENT_REQUEST"),
+            MAX_ARCHIVE as u64 + 65536,
+        ));
+        if seconds == 120 {
+            expect_file_digest("CEC_ARCHIVE_COMPONENT_REQUEST_SHA256", &input.0);
+        }
+        let mut at = 0;
+        assert!(take(&input.0, &mut at, INPUT.len()) == INPUT);
+        let original = take(&input.0, &mut at, 160).try_into().unwrap();
+        let binding = NativeBinding::parse(take(&input.0, &mut at, 201)).unwrap();
+        let head = blob(&input.0, &mut at, 4096);
+        let source = blob(&input.0, &mut at, 4096);
+        let private = blob(&input.0, &mut at, 4096);
+        let identity = blob(&input.0, &mut at, 256);
+        let length = u64::from_be_bytes(take(&input.0, &mut at, 8).try_into().unwrap());
+        assert!(length > 0 && length <= MAX_ARCHIVE as u64);
+        let archive = take(&input.0, &mut at, length as usize);
+        assert!(at == input.0.len());
+        let root = opted_in_file("CEC_ARCHIVE_COMPONENT_ROOT");
+        fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+        let primary_root = root.join("primary");
+        let supplemental_root = root.join("supplemental");
+        for path in [&primary_root, &supplemental_root] {
+            fs::DirBuilder::new().mode(0o700).create(path).unwrap();
+        }
+        let helper = opted_in_file("CEC_ARCHIVE_COMPONENT_HELPER");
+        let helper_bytes = read_private(&helper, 2 * 1024 * 1024 * 1024);
+        if seconds == 120 {
+            expect_file_digest("CEC_ARCHIVE_COMPONENT_HELPER_SHA256", &helper_bytes);
+        }
+        let helper_hash = digest(&helper_bytes);
+        drop(helper_bytes);
+        let primary = Verifier::pin(&helper, helper_hash, &primary_root, seconds).unwrap();
+        let supplemental =
+            Verifier::pin(&helper, helper_hash, &supplemental_root, seconds).unwrap();
+        let started = Instant::now();
+        let deadline = started + Duration::from_secs(seconds);
+        let checked = primary.verify_parallel_before(
+            &supplemental,
+            original,
+            binding,
+            head,
+            source,
+            private,
+            identity,
+            archive.to_vec(),
+            deadline,
+        );
+        let checked = checked.and_then(|checked| {
+            let final_started = Instant::now();
+            final_reader_check(deadline, || {
+                primary.check_reader_selection()?;
+                supplemental.check_reader_selection()
+            })?;
+            eprintln!(
+                "PNDR_ARCHIVE_PARENT final_check_us={}",
+                final_started.elapsed().as_micros()
+            );
+            Ok(checked)
+        });
+        eprintln!(
+            "PNDR_ARCHIVE_PAIR success={} elapsed_us={} margin_us={}",
+            checked.is_ok(),
+            started.elapsed().as_micros(),
+            deadline
+                .saturating_duration_since(Instant::now())
+                .as_micros()
+        );
+        let checked = checked.unwrap();
+        let descriptor_path = root.join("descriptor.bin");
+        private_file(&descriptor_path)
+            .unwrap()
+            .write_all(checked.descriptor())
+            .unwrap();
+        if let Some(expected) = std::env::var_os("CEC_ARCHIVE_COMPONENT_DESCRIPTOR") {
+            assert!(checked.descriptor() == read_private(Path::new(&expected), 24576));
+        }
+        // No capability-bearing object is returned from this DATA component.
+        drop(checked);
+    }
+
+    /// Selected reader-adoption integration over explicitly pinned archive DATA.
+    /// The completion is discarded; this cannot activate a writer or spend.
     #[test]
     #[ignore = "requires explicit genuine retained request/descriptor paths and selected reader-adoption metadata"]
-    fn s08_reader_adoption_real_retained_archive_two_invocations() {
+    fn s08_reader_adoption_selected_archive_two_invocations() {
         let request_path = opted_in_file("CEC_S08_READER_GENUINE_REQUEST");
         let descriptor_path = opted_in_file("CEC_S08_READER_GENUINE_DESCRIPTOR");
         let input = PrivateInput(read_private(&request_path, MAX_ARCHIVE as u64 + 65536));
@@ -1591,7 +1782,9 @@ mod genuine_reader_adoption_tests {
             cec_core::pndr_publication::NATIVE_BINDING_BYTES,
         ))
         .unwrap();
-        assert!(binding.command_kind == 2);
+        // NS3 uses the authenticated DIAG2 private successor (kind 1). Keep
+        // this explicit rather than substituting an easier bootstrap request.
+        assert!(binding.command_kind == 1);
         let head = blob(&input.0, &mut at, 4096);
         let source = blob(&input.0, &mut at, 4096);
         let private = blob(&input.0, &mut at, 4096);
@@ -1607,27 +1800,26 @@ mod genuine_reader_adoption_tests {
         );
 
         let root = Path::new(RUN_ROOT);
-        let permit_raw = read_private(&root.join("s08-operational-extension-permit.json"), 16384);
+        let paths = OperationalExecutionPaths::selected().unwrap();
+        assert!(matches!(
+            paths.ordinal,
+            14 | 15 | 16 | 17 | 18 | 19 | 20 | 21 | 22 | 23
+        ));
+        let permit_raw = read_private(&root.join(paths.permit_file()), 16384);
         let permit = VerifiedOperationalExtension::verify(&permit_raw).unwrap();
         let adoption = VerifiedReaderAdoption::verify(
-            &read_private(&root.join(READER_ADOPTION_FILE), 16384),
+            &read_private(&root.join(&paths.reader_adoption), 16384),
             &permit,
         )
         .unwrap();
         adoption.check_current().unwrap();
         adoption.check_original(&original).unwrap();
         let selected = cec_core::cj::parse_unique(
-            &read_private(
-                &root.join("s08-operational-extension-selection-r5.json"),
-                1 << 20,
-            ),
+            &read_private(&root.join(&paths.selection), 1 << 20),
             1 << 20,
         )
         .unwrap();
-        let roles_raw = read_private(
-            &root.join("s08-operational-extension-roles-r5.json"),
-            1 << 20,
-        );
+        let roles_raw = read_private(&root.join(&paths.roles), 1 << 20);
         assert!(selected["roles"]["sha256_hex"] == hex::encode(digest(&roles_raw)));
         let roles = cec_core::cj::parse_unique(&roles_raw, 1 << 20).unwrap();
         let reader_path = PathBuf::from(roles["supplemental_verifier"]["path"].as_str().unwrap());
@@ -1638,16 +1830,10 @@ mod genuine_reader_adoption_tests {
 
         // Keep only owned scratch copies; retained original inputs and ROOT
         // authority files are never written. Preserve helper logs for diagnosis.
-        let parent = request_path.parent().unwrap();
-        assert!(!parent.starts_with(root));
-        let nonce = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let scratch = parent.join(format!(
-            "qualified-reader-check-{}-{nonce}",
-            std::process::id()
-        ));
+        let scratch = opted_in_file("CEC_S08_READER_GENUINE_SCRATCH");
+        assert!(scratch.is_absolute() && !scratch.starts_with(root));
+        let parent = scratch.parent().unwrap();
+        assert!(parent.canonicalize().unwrap() == parent);
         fs::DirBuilder::new().mode(0o700).create(&scratch).unwrap();
         let primary_root = scratch.join("primary");
         let supplemental_root = scratch.join("supplemental");
@@ -1671,6 +1857,7 @@ mod genuine_reader_adoption_tests {
         let verifier = primary
             .with_reader_adoption(supplemental, adoption.clone())
             .unwrap();
+        let started = Instant::now();
         let checked = verifier
             .verify(
                 original,
@@ -1682,6 +1869,14 @@ mod genuine_reader_adoption_tests {
                 archive.to_vec(),
             )
             .unwrap();
+        eprintln!(
+            "PNDR_ARCHIVE_SELECTED_ADOPTION ordinal={} success=true elapsed_us={} margin_us={}",
+            paths.ordinal,
+            started.elapsed().as_micros(),
+            Duration::from_secs(60)
+                .saturating_sub(started.elapsed())
+                .as_micros()
+        );
         assert!(
             checked.descriptor() == expected_descriptor.0.as_slice(),
             "genuine descriptor differs from retained successful descriptor"
@@ -1710,5 +1905,6 @@ mod genuine_reader_adoption_tests {
             assert!(status.starts_with("exit=0 success=true timeout=false "));
         }
         adoption.check_current().unwrap();
+        drop(checked);
     }
 }

@@ -51,6 +51,8 @@ type s03BlockRequest struct {
 	Height           int64    `json:"height"`
 	HeaderAppHashHex string   `json:"header_app_hash_hex"`
 	EntriesHex       []string `json:"entries_hex"`
+	CurrentPowers    []uint64 `json:"current_powers,omitempty"`
+	NextPowers       []uint64 `json:"next_powers,omitempty"`
 }
 
 type s03Fixture struct {
@@ -62,6 +64,14 @@ type s03Fixture struct {
 	previousID       types.BlockID
 	previousCommit   *types.Commit
 	previousResults  []byte
+
+	// Test-only construction parameters. Zero values preserve the historical
+	// S03 one-second/16-block fixture exactly.
+	genesisTime    time.Time
+	blockInterval  time.Duration
+	maximumHeight  int64
+	dynamicPowers  bool
+	previousRoster *types.ValidatorSet
 }
 
 func (f *s03Fixture) clearKeys() {
@@ -114,7 +124,10 @@ func (f *s03Fixture) init(raw []byte) (interface{}, error) {
 	params := types.DefaultConsensusParams()
 	params.Block.MaxBytes = 32 * 1024 * 1024
 	params.ABCI.VoteExtensionsEnableHeight = 0
-	initialTime := time.Unix(100, 123).UTC()
+	initialTime := f.genesisTime
+	if initialTime.IsZero() {
+		initialTime = time.Unix(100, 123).UTC()
+	}
 	if request.InitialSeconds != nil {
 		if *request.InitialSeconds < 0 || *request.InitialSeconds > 253402300799 || request.InitialNanos < 0 || request.InitialNanos >= 1000000000 {
 			return nil, errors.New("S03_INITIAL_TIME")
@@ -137,19 +150,44 @@ func (f *s03Fixture) init(raw []byte) (interface{}, error) {
 		return nil, errors.New("S03_GENESIS_STORAGE")
 	}
 	f.genesisSHA = digest(encoded)
+	f.previousRoster = f.roster
 	f.previousCommit, f.previousResults = &types.Commit{}, types.NewResults(nil).Hash()
 	return map[string]interface{}{"op": "init", "genesis_sha256": f.genesisSHA}, nil
 }
 
 func (f *s03Fixture) block(raw []byte) (interface{}, error) {
 	var request s03BlockRequest
-	if f.genesis == nil || llwrDecode(raw, &request) != nil || request.Height != f.height+1 || request.Height > 16 || len(request.EntriesHex) > 16 {
+	maximumHeight := f.maximumHeight
+	if maximumHeight == 0 {
+		maximumHeight = 16
+	}
+	if f.genesis == nil || llwrDecode(raw, &request) != nil || request.Height != f.height+1 || request.Height > maximumHeight || len(request.EntriesHex) > 16 {
 		return nil, errors.New("S03_BLOCK_SHAPE")
 	}
 	appHash, err := llwrHash(request.HeaderAppHashHex)
 	if err != nil || (f.height == 0 && !bytes.Equal(appHash, f.genesis.AppHash)) {
 		return nil, errors.New("S03_HEADER_APP_HASH")
 	}
+	// The Rust side supplies these vectors from the already authenticated CEC
+	// prior ledger. The driver binds them into actual signed Comet headers;
+	// production replay then independently checks them against CEC staking.
+	current, next := f.roster, f.roster
+	if f.dynamicPowers {
+		if request.CurrentPowers == nil || request.NextPowers == nil {
+			return nil, errors.New("S08_FRESHNESS_POWERS_REQUIRED")
+		}
+		current, err = setForPowers(f.genesis, request.CurrentPowers)
+		if err != nil || !bytes.Equal(current.Hash(), f.roster.Hash()) {
+			return nil, errors.New("S08_FRESHNESS_CURRENT_PROMISE")
+		}
+		next, err = setForPowers(f.genesis, request.NextPowers)
+		if err != nil {
+			return nil, errors.New("S08_FRESHNESS_NEXT_POWERS")
+		}
+	} else if request.CurrentPowers != nil || request.NextPowers != nil {
+		return nil, errors.New("S03_UNEXPECTED_POWER_UPDATE")
+	}
+
 	txs := make([]types.Tx, len(request.EntriesHex))
 	results := make([]*abci.ExecTxResult, len(txs))
 	for i, encoded := range request.EntriesHex {
@@ -163,15 +201,17 @@ func (f *s03Fixture) block(raw []byte) (interface{}, error) {
 	block.ChainID, block.Version.App = f.genesis.ChainID, f.genesis.ConsensusParams.Version.App
 	block.Time = f.genesis.GenesisTime
 	if request.Height > 1 {
-		block.Time, err = state.MedianTime(f.previousCommit, f.roster)
+		// The previous commit was signed with height H-1's roster, even
+		// when its promised next roster becomes current at this height.
+		block.Time, err = state.MedianTime(f.previousCommit, f.previousRoster)
 		if err != nil {
 			return nil, errors.New("S03_MEDIAN_TIME")
 		}
 	}
 	block.LastBlockID, block.AppHash = f.previousID, appHash
-	block.ValidatorsHash, block.NextValidatorsHash = f.roster.Hash(), f.roster.Hash()
+	block.ValidatorsHash, block.NextValidatorsHash = current.Hash(), next.Hash()
 	block.ConsensusHash, block.LastResultsHash = f.genesis.ConsensusParams.Hash(), f.previousResults
-	block.ProposerAddress = f.roster.Validators[0].Address
+	block.ProposerAddress = current.Validators[0].Address
 	if block.ValidateBasic() != nil || int64(block.Size()) > f.genesis.ConsensusParams.Block.MaxBytes {
 		return nil, errors.New("S03_BLOCK_VALIDATION")
 	}
@@ -180,9 +220,20 @@ func (f *s03Fixture) block(raw []byte) (interface{}, error) {
 		return nil, errors.New("S03_PART_SET")
 	}
 	id := types.BlockID{Hash: block.Hash(), PartSetHeader: parts.Header()}
-	commit, err := llwrCommit(f.genesis.ChainID, request.Height, id, f.roster, f.keys, block.Time.Add(time.Second))
+	interval := f.blockInterval
+	if interval == 0 {
+		interval = time.Second
+	}
+	commit, err := llwrCommit(f.genesis.ChainID, request.Height, id, current, f.keys, block.Time.Add(interval))
 	if err != nil {
 		return nil, errors.New("S03_SIGNING")
+	}
+	if f.dynamicPowers {
+		// These canonical public vectors are bound to the signed header hashes.
+		// Refuse rewriting a roster already promised by the predecessor header.
+		if s07WriteValidators(f, request.Height, current) != nil || s07WriteValidators(f, request.Height+1, next) != nil {
+			return nil, errors.New("S08_FRESHNESS_AUTHORITY_STORAGE")
+		}
 	}
 	objects := []struct {
 		name  string
@@ -198,6 +249,7 @@ func (f *s03Fixture) block(raw []byte) (interface{}, error) {
 		}
 	}
 	f.height, f.previousID, f.previousCommit, f.previousResults = request.Height, id, commit, types.NewResults(results).Hash()
+	f.previousRoster, f.roster = current, next
 	return map[string]interface{}{"op": "block", "height": request.Height, "block_hash_hex": hex.EncodeToString(id.Hash), "time_seconds": block.Time.Unix(), "time_nanos": block.Time.Nanosecond()}, nil
 }
 
@@ -225,6 +277,10 @@ func (f *s03Fixture) finish(t *testing.T, raw []byte) (interface{}, error) {
 }
 
 func s03RunFixture(t *testing.T, root string, input io.Reader, output io.Writer) error {
+	return s03RunFixtureConfigured(t, root, input, output, s03Fixture{root: root})
+}
+
+func s03RunFixtureConfigured(t *testing.T, root string, input io.Reader, output io.Writer, fixture s03Fixture) error {
 	t.Helper()
 	if llwrCanonical(root, false) != nil {
 		return errors.New("S03_ROOT_PATH")
@@ -238,7 +294,9 @@ func s03RunFixture(t *testing.T, root string, input io.Reader, output io.Writer)
 	if !ok || owner.Uid != uint32(os.Getuid()) || err != nil || len(entries) != 0 {
 		return errors.New("S03_ROOT_FRESH_OWNER_REQUIRED")
 	}
-	fixture := s03Fixture{root: root}
+	if fixture.root != root {
+		return errors.New("S03_ROOT_CONFIGURATION")
+	}
 	defer fixture.clearKeys()
 	scanner := bufio.NewScanner(io.LimitReader(input, s03InputLimit+1))
 	scanner.Buffer(make([]byte, 4096), s03InputLimit+1)
@@ -296,6 +354,26 @@ func TestS03SignedSwapFixture(t *testing.T) {
 	timer := time.AfterFunc(5*time.Minute, func() { _ = os.Stdin.Close() })
 	defer timer.Stop()
 	if err := s03RunFixture(t, root, os.Stdin, os.Stdout); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// DIAG6's fresh profile authenticates twelve-second blocks and five-block
+// epochs. Unlike S03, its finite 64-block construction can supply a genuinely
+// newer signed suffix after a simulated 414-second protected preparation.
+// This test driver creates no listener, live consensus service or original key.
+func TestS08FreshnessSignedSwapFixture(t *testing.T) {
+	root := os.Getenv("CEC_SWAPS_FRESHNESS_SIGNED_ROOT")
+	if root == "" {
+		t.Skip("explicit fresh DIAG6 component root required")
+	}
+	timer := time.AfterFunc(5*time.Minute, func() { _ = os.Stdin.Close() })
+	defer timer.Stop()
+	fixture := s03Fixture{
+		root: root, genesisTime: time.Unix(1700000000, 123).UTC(),
+		blockInterval: 12 * time.Second, maximumHeight: 64, dynamicPowers: true,
+	}
+	if err := s03RunFixtureConfigured(t, root, os.Stdin, os.Stdout, fixture); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -358,5 +436,70 @@ func TestS03SignedSwapFixtureProtocol(t *testing.T) {
 	bad := s03Fixture{genesis: &types.GenesisDoc{}, height: 1}
 	if _, err := bad.block([]byte(`{"op":"block","height":3,"header_app_hash_hex":"","entries_hex":[]}`)); err == nil {
 		t.Fatal("nonsequential block accepted")
+	}
+}
+
+// This is a native protocol regression only: real signatures and changing
+// voting-power hashes, but deliberately no CEC monetary/owner claim. The Rust
+// component separately supplies those vectors from genuine evaluated history.
+func TestS08FreshnessAuthorityTransitionProtocol(t *testing.T) {
+	root := t.TempDir()
+	if os.Chmod(root, 0700) != nil {
+		t.Fatal("fresh authority root")
+	}
+	fixture := s03Fixture{root: root, genesisTime: time.Unix(1700000000, 123).UTC(), blockInterval: 12 * time.Second, maximumHeight: 64, dynamicPowers: true}
+	defer fixture.clearKeys()
+	request := s03InitRequest{Op: "init", ChainID: "diag6-authority-protocol", AppStateHex: "7b7d", AppHashHex: strings.Repeat("01", 32)}
+	for i := 0; i < 4; i++ {
+		seed := make([]byte, 32)
+		if _, err := rand.Read(seed); err != nil {
+			t.Fatal("fresh authority seed")
+		}
+		request.Validators = append(request.Validators, struct {
+			SeedHex string `json:"seed_hex"`
+			Power   int64  `json:"power"`
+		}{hex.EncodeToString(seed), int64(10 + i)})
+		clear(seed)
+	}
+	raw, err := json.Marshal(request)
+	if err != nil {
+		t.Fatal("fresh authority init")
+	}
+	if _, err = fixture.init(raw); err != nil {
+		t.Fatal(err)
+	}
+	clear(raw)
+	old := powersFor(fixture.genesis, fixture.roster)
+	changed := append([]uint64(nil), old...)
+	for i := range changed {
+		changed[i] += uint64(i + 1)
+	}
+	block := func(height int64, current, next []uint64) error {
+		raw, err := json.Marshal(s03BlockRequest{Op: "block", Height: height, HeaderAppHashHex: strings.Repeat("01", 32), EntriesHex: []string{}, CurrentPowers: current, NextPowers: next})
+		if err != nil {
+			return err
+		}
+		_, err = fixture.block(raw)
+		return err
+	}
+	if block(1, old, old) != nil || block(2, old, changed) != nil {
+		t.Fatal("fresh authority prefix")
+	}
+	if block(3, old, old) == nil {
+		t.Fatal("changed promised current powers accepted")
+	}
+	if _, err := os.Stat(filepath.Join(root, "blocks", "block-3.json")); !os.IsNotExist(err) {
+		t.Fatal("refused authority wrote a block")
+	}
+	if err := block(3, changed, changed); err != nil {
+		t.Fatal("new signed authority", err)
+	}
+	var full bytes.Buffer
+	if err := runFrom(filepath.Join(root, "engine-genesis.json"), fixture.genesisSHA, filepath.Join(root, "blocks"), 3, nil, &full); err != nil {
+		t.Fatal("production changed-authority verifier", err)
+	}
+	prefix := llwrSuffixPrefix(t, full.Bytes(), 3)
+	if prefix.TimeSeconds != 1700000024 || !reflect.DeepEqual(prefix.CurrentPowers, changed) || !reflect.DeepEqual(prefix.NextPowers, changed) {
+		t.Fatal("changed-authority signed prefix")
 	}
 }

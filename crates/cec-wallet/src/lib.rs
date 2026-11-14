@@ -498,3 +498,22 @@ mod wallet_w06_w10_s10_fixture;
     target_os = "linux"
 ))]
 mod wallet_w06_w10_s10_preflight;
+
+#[cfg(all(
+    test,
+    feature = "local-fault-tests",
+    feature = "pndr-local-network-candidate"
+))]
+mod swap_freshness_bitcoin_fixture;
+#[cfg(all(
+    test,
+    feature = "local-fault-tests",
+    feature = "pndr-local-network-candidate"
+))]
+mod swap_freshness_native_fixture;
+#[cfg(all(
+    test,
+    feature = "local-fault-tests",
+    feature = "pndr-local-network-candidate"
+))]
+mod swap_freshness_publication_fixture;

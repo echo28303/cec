@@ -519,6 +519,31 @@ fn reopen_with_trust(state: &State, trust: &Trust) {
 }
 
 #[test]
+fn s07_durable_projection_preserves_monetary_overlay_and_checks_early_rows() {
+    let mut state = initial();
+    for height in 1..=12 {
+        begin(&mut state, height, height);
+        finish(&mut state, height * 100);
+    }
+    assert!(state.monetary.is_some());
+    let before = state.clone();
+    let (bytes, hash) = state.encode_with_hash().unwrap();
+    assert_eq!(hash, state.state_hash().unwrap());
+    assert!(state == before);
+    let restored = State::decode(
+        &state.genesis,
+        &monetary_fixture().trust,
+        state.config,
+        &bytes,
+    )
+    .unwrap();
+    assert_eq!(restored.encode().unwrap(), bytes);
+    let mut corrupt = restored;
+    corrupt.blocks.get_mut(&1).unwrap().reward_atoms += 1;
+    assert!(corrupt.encode().is_err());
+}
+
+#[test]
 fn s07_state_old_later_funding_fractional_reward_commission_and_replay() {
     let (mut state, old, pending) = state_before_seventh_block();
     begin(&mut state, 7, 7);

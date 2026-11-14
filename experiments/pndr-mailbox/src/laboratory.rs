@@ -1497,6 +1497,9 @@ fn exchange_with_response_deadline(
     if let Some(result) = crate::in_process::component_exchange(endpoint, request, max) {
         return result;
     }
+    exchange_connected(exchange_socket(endpoint)?, request, max, response_budget)
+}
+fn exchange_socket(endpoint: &Path) -> Result<UnixStream> {
     inside(endpoint)?;
     super::private_root(endpoint.parent().ok_or(Error::Denied)?)?;
     use std::os::unix::fs::MetadataExt;
@@ -1542,7 +1545,43 @@ fn exchange_with_response_deadline(
         } == 0
             && peer.uid == unsafe { libc::geteuid() },
     )?;
-    exchange_connected(stream, request, max, response_budget)
+    Ok(stream)
+}
+/// One explicit current-local startup observation. No provisional result is
+/// exposed, and the existing parent deadline can only shorten its finite bound.
+pub fn exchange_startup_inventory(
+    endpoint: &Path,
+    enrollment: &c::Enrollment,
+    publication: &j::Capability12,
+    pair: &v::wire::Pair,
+    metrics: &Metrics,
+) -> Result<p::StartupInventory> {
+    need(is_s28_path(endpoint))?;
+    let query = random()?;
+    let request = p::startup_inventory_request(enrollment, publication, pair, query)?;
+    let mut stream = exchange_socket(endpoint)?;
+    stream
+        .set_write_timeout(Some(Duration::from_secs(10)))
+        .map_err(|_| Error::StorageUnavailable)?;
+    let deadline = s23_scoped_deadline(Instant::now() + Duration::from_secs(120));
+    need(Instant::now() < deadline)?;
+    write_exchange_request(&mut stream, &request)?;
+    p::read_startup_inventory(
+        || {
+            let mut length = [0; 4];
+            read_exchange_response(&mut stream, &mut length, Some(deadline))?;
+            let length = u32::from_be_bytes(length) as usize;
+            need((p::INVENTORY_FRAME_FIXED - 4..=p::INVENTORY_FRAME_MAX - 4).contains(&length))?;
+            let mut frame = Zeroizing::new(vec![0; length + 4]);
+            frame[..4].copy_from_slice(&(length as u32).to_be_bytes());
+            read_exchange_response(&mut stream, &mut frame[4..], Some(deadline))?;
+            Ok(frame)
+        },
+        enrollment,
+        pair,
+        query,
+        metrics,
+    )
 }
 // The validated socket and disposable genuine-provider tests share the exact
 // request/response implementation; socket path and peer checks stay above.

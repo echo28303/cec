@@ -368,14 +368,21 @@ def reference_profile_identity(generator: Path, expected_binary_sha256: str | No
         before = os.fstat(executable.fileno())
         require(stat.S_ISREG(before.st_mode) and 0 < before.st_size <= 1024 * 1024 * 1024,
                 "PROFILE_IDENTITY_BINARY_BOUND")
-        digest_state, remaining = hashlib.sha256(), before.st_size
-        while remaining:
-            block = executable.read(min(65536, remaining))
-            require(bool(block), "PROFILE_IDENTITY_BINARY_CHANGED")
-            digest_state.update(block)
-            remaining -= len(block)
-        require(not executable.read(1), "PROFILE_IDENTITY_BINARY_CHANGED")
-        binary_sha256 = digest_state.hexdigest()
+        checked = s08_checked_execution_image(generator, expected_binary_sha256)
+        if checked is None:
+            digest_state, remaining = hashlib.sha256(), before.st_size
+            while remaining:
+                block = executable.read(min(65536, remaining))
+                require(bool(block), "PROFILE_IDENTITY_BINARY_CHANGED")
+                digest_state.update(block)
+                remaining -= len(block)
+            require(not executable.read(1), "PROFILE_IDENTITY_BINARY_CHANGED")
+            binary_sha256 = digest_state.hexdigest()
+        else:
+            require((before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns,
+                     before.st_ctime_ns, before.st_mode, before.st_uid) == checked,
+                    "PROFILE_IDENTITY_BINARY_CHANGED")
+            binary_sha256 = expected_binary_sha256
         require(expected_binary_sha256 is None or binary_sha256 == expected_binary_sha256,
                 "RUN_BINARY_CHANGED")
         argv = [str(generator), "__profile_identity"]
@@ -388,6 +395,11 @@ def reference_profile_identity(generator: Path, expected_binary_sha256: str | No
         after, named = os.fstat(executable.fileno()), generator.stat()
         identity = lambda meta: (meta.st_dev, meta.st_ino, meta.st_size, meta.st_mtime_ns)
         require(identity(before) == identity(after) == identity(named), "PROFILE_IDENTITY_BINARY_CHANGED")
+        if checked is not None:
+            require(s08_checked_execution_image(generator, expected_binary_sha256) == checked
+                    and (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns,
+                         after.st_ctime_ns, after.st_mode, after.st_uid) == checked,
+                    "PROFILE_IDENTITY_BINARY_CHANGED")
     require(result.returncode == 0 and not result.stderr and 0 < len(result.stdout) <= 4096,
             "PROFILE_IDENTITY_QUERY_FAILED")
     value = json.loads(result.stdout, object_pairs_hook=pairs)
@@ -1059,6 +1071,99 @@ def fresh_node_config(run: Path, run_id: str, validator: dict, roster: list[dict
         **{key: local[key] for key in ["collector_workers", "max_pending", "max_per_peer", "request_timeout_ms"]}}
 
 
+def s08_obs2_selection_authority(root: Path, path: Path, selection: dict, roles: dict) -> None:
+    """Use the owning controller's exact OBS2 authority and reader joins."""
+    spec = importlib.util.spec_from_file_location("cec_lab_swaps_s08_obs2", ROOT / "scripts/swaps-s08.py")
+    controller = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(controller)
+    if controller.OPERATIONAL_RUN_ORDINAL == 5:
+        controller.select_further_operational_run(21)
+        controller.select_operational_tail()
+    require(controller.OPERATIONAL_RUN_ORDINAL == 21 and controller.OPERATIONAL_TAIL_ONLY
+            and controller.ROOT == root and path == root / controller.OPERATIONAL_SELECTION,
+            "S08_OBS2_EXACT_CONTROLLER_SELECTION")
+    authority = controller.intake_only_successor_authority(return_record=True)
+    metadata = roles.get("_build_metadata", {})
+    require(metadata.get("original_transfer_successor") == {
+                "path": str(root / controller.OPERATIONAL_OBS2_OWNER),
+                "sha256_hex": controller.OPERATIONAL_OBS2_OWNER_SHA}
+            and digest(root / controller.OPERATIONAL_STOPPED) == selection["stopped_reconciliation_sha256"],
+            "S08_OBS2_SELECTED_AUTHORITY_AND_STOPPED_BINDING")
+    controller.operational_reader_adoption(metadata, roles)
+    require(roles.get("provider") == roles.get("current_discovery")
+            and roles.get("provider", {}).get("sha256_hex") == controller.NS5_PROVIDER_SHA
+            and authority.get("provider_correction_commit") == "c5a715e5d1be6e9d45095d51d5e6856664cf4383",
+            "S08_OBS2_SELECTED_CORRECTED_PROVIDER")
+    checkpoint = read_json(Path(authority["stopped_checkpoint"]["path"]), 1048576)
+    require(checkpoint.get("status") == "PASS"
+            and checkpoint.get("checkpoint_height") == authority["checkpoint"]["checkpoint_height"]
+            and checkpoint.get("checkpoint_block_hash") == authority["checkpoint"]["checkpoint_block_hash_hex"]
+            and checkpoint.get("checkpoint_state_hash") == authority["checkpoint"]["checkpoint_state_hash_hex"],
+            "S08_OBS2_SIGNED_STOPPED_CHECKPOINT")
+
+
+def s08_obs3_selection_authority(root: Path, path: Path, selection: dict, roles: dict) -> None:
+    """Use the owning controller's exact OBS3 authority and reader joins."""
+    spec = importlib.util.spec_from_file_location("cec_lab_swaps_s08_obs3", ROOT / "scripts/swaps-s08.py")
+    controller = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(controller)
+    if controller.OPERATIONAL_RUN_ORDINAL == 5:
+        controller.select_further_operational_run(22)
+        controller.select_operational_tail()
+    require(controller.OPERATIONAL_RUN_ORDINAL == 22 and controller.OPERATIONAL_TAIL_ONLY
+            and controller.ROOT == root and path == root / controller.OPERATIONAL_SELECTION,
+            "S08_OBS3_EXACT_CONTROLLER_SELECTION")
+    authority = controller.intake_only_successor_authority(return_record=True)
+    metadata = roles.get("_build_metadata", {})
+    require(metadata.get("original_transfer_successor") == {
+                "path": str(root / controller.OPERATIONAL_OBS3_OWNER),
+                "sha256_hex": controller.OPERATIONAL_OBS3_OWNER_SHA}
+            and digest(root / controller.OPERATIONAL_STOPPED) == selection["stopped_reconciliation_sha256"],
+            "S08_OBS3_SELECTED_AUTHORITY_AND_STOPPED_BINDING")
+    controller.operational_reader_adoption(metadata, roles)
+    require(roles.get("provider") == roles.get("current_discovery")
+            and roles.get("provider", {}).get("sha256_hex") == controller.NS5_PROVIDER_SHA
+            and authority.get("provider_correction_commit") == "c5a715e5d1be6e9d45095d51d5e6856664cf4383",
+            "S08_OBS3_SELECTED_CORRECTED_PROVIDER")
+    checkpoint = read_json(Path(authority["stopped_checkpoint"]["path"]), 1048576)
+    require(checkpoint.get("status") == "PASS"
+            and checkpoint.get("checkpoint_height") == authority["checkpoint"]["checkpoint_height"]
+            and checkpoint.get("checkpoint_block_hash") == authority["checkpoint"]["checkpoint_block_hash_hex"]
+            and checkpoint.get("checkpoint_state_hash") == authority["checkpoint"]["checkpoint_state_hash_hex"],
+            "S08_OBS3_SIGNED_STOPPED_CHECKPOINT")
+
+
+def s08_obs5_selection_authority(root: Path, path: Path, selection: dict, roles: dict) -> None:
+    """Use the owning controller's exact OBS5 authority and reader joins."""
+    spec = importlib.util.spec_from_file_location("cec_lab_swaps_s08_obs5", ROOT / "scripts/swaps-s08.py")
+    controller = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(controller)
+    if controller.OPERATIONAL_RUN_ORDINAL == 5:
+        controller.select_further_operational_run(23)
+        controller.select_operational_tail()
+    require(controller.OPERATIONAL_RUN_ORDINAL == 23 and controller.OPERATIONAL_TAIL_ONLY
+            and controller.ROOT == root and path == root / controller.OPERATIONAL_SELECTION,
+            "S08_OBS5_EXACT_CONTROLLER_SELECTION")
+    authority = controller.intake_only_successor_authority(return_record=True)
+    metadata = roles.get("_build_metadata", {})
+    require(metadata.get("original_transfer_successor") == {
+                "path": str(root / controller.OPERATIONAL_OBS5_OWNER),
+                "sha256_hex": controller.OPERATIONAL_OBS5_OWNER_SHA}
+            and digest(root / controller.OPERATIONAL_STOPPED) == selection["stopped_reconciliation_sha256"],
+            "S08_OBS5_SELECTED_AUTHORITY_AND_STOPPED_BINDING")
+    controller.operational_reader_adoption(metadata, roles)
+    require(roles.get("provider") == roles.get("current_discovery")
+            and roles.get("provider", {}).get("sha256_hex") == controller.NS5_PROVIDER_SHA
+            and authority.get("provider_correction_commit") == "c5a715e5d1be6e9d45095d51d5e6856664cf4383",
+            "S08_OBS5_SELECTED_CORRECTED_PROVIDER")
+    checkpoint = read_json(Path(authority["stopped_checkpoint"]["path"]), 1048576)
+    require(checkpoint.get("status") == "PASS"
+            and checkpoint.get("checkpoint_height") == authority["checkpoint"]["checkpoint_height"]
+            and checkpoint.get("checkpoint_block_hash") == authority["checkpoint"]["checkpoint_block_hash_hex"]
+            and checkpoint.get("checkpoint_state_hash") == authority["checkpoint"]["checkpoint_state_hash_hex"],
+            "S08_OBS5_SIGNED_STOPPED_CHECKPOINT")
+
+
 class RunContext:
     """Trusted local orchestration seam, never constructed from a run document.
 
@@ -1170,6 +1275,11 @@ def s28_node_selection_json(path: Path, expected: str):
                       parse_constant=lambda _: (_ for _ in ()).throw(LabError("JSON_NUMBER")))
 
 
+def s08_compiled_source_sha256(value: dict) -> str:
+    # This contract uses canonical compact JSON, unlike lab record formatting.
+    return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()).hexdigest()
+
+
 def s08_operational_host_execution(roles: dict, selection: dict, driver_sha256: str) -> dict:
     host = roles.get("_build_metadata", {}).get("host_execution")
     require(type(host) is dict
@@ -1181,6 +1291,47 @@ def s08_operational_host_execution(roles: dict, selection: dict, driver_sha256: 
             and host["driver"]["sha256_hex"] == driver_sha256,
             "S08_EXTENSION_HOST_EXECUTION")
     return host
+
+
+def s08_execution_image(path: Path) -> tuple:
+    info = path.lstat()
+    require(path.is_absolute() and path.resolve(strict=True) == path
+            and stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid()
+            and not info.st_mode & 0o022, "S08_EXECUTION_FILE_IMAGE")
+    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns,
+            info.st_ctime_ns, info.st_mode, info.st_uid)
+
+
+def s08_checked_execution_image(path: Path, expected: str | None) -> tuple | None:
+    # Immutable bytes are reusable DATA within this process, never authority.
+    cache = getattr(sys, "_cec_s08_checked_executables", {})
+    image = cache.get((str(path), expected))
+    if image is not None:
+        require(s08_execution_image(path) == image, "S08_EXECUTION_IMAGE_CHANGED")
+        return image
+    if expected is not None:
+        current = s08_execution_image(path)
+        if any(digest == expected and checked == current
+               for (_, digest), checked in tuple(cache.items())):
+            cache[(str(path), expected)] = current
+            sys._cec_s08_checked_executables = cache
+            return current
+    return None
+
+
+def s08_verify_execution_image(path: Path, expected: str) -> tuple:
+    before = s08_checked_execution_image(path, expected)
+    if before is not None:
+        return before
+    before = s08_execution_image(path)
+    require(0 < before[2] <= 1024 * 1024 * 1024 and before[5] & 0o111
+            and not before[5] & 0o222, "S08_EXTENSION_IMMUTABLE_EXECUTABLE")
+    require(digest(path) == expected and s08_execution_image(path) == before,
+            "S08_EXTENSION_PIN_CHANGED")
+    cache = getattr(sys, "_cec_s08_checked_executables", {})
+    cache[(str(path), expected)] = before
+    sys._cec_s08_checked_executables = cache
+    return before
 
 
 def s08_operational_node_process_matches(record: dict, selected: dict) -> bool:
@@ -1275,7 +1426,11 @@ class Run:
                 <= self.manifest["immutable_files_sha256"].keys(), "RESOURCE_ENVELOPE_REQUIRED")
         self.require_profile_artifacts()
         for entry in self.manifest["binaries"].values():
-            require(digest(immutable_file(self.path, entry["file"])) == entry["sha256"], "RUN_BINARY_CHANGED")
+            path = immutable_file(self.path, entry["file"])
+            if self._swaps_s08:
+                s08_verify_execution_image(path, entry["sha256"])
+            else:
+                require(digest(path) == entry["sha256"], "RUN_BINARY_CHANGED")
         if self._swaps_s04 or self._swaps_s05 or self._swaps_s06 or self._swaps_s08 or self._swaps_s07:
             observer_lock = read_json(ROOT / ("artifacts/abci-observer-swaps-s08-lock.json" if self._swaps_s08 else "artifacts/abci-observer-swaps-s07-lock.json" if self._swaps_s07 else "artifacts/abci-observer-swaps-s06-lock.json" if self._swaps_s06 else "artifacts/abci-observer-swaps-s04-lock.json"))
             require(observer_lock.get("capability") == "cec-swaps-s04-fixed-four-v1"
@@ -1352,7 +1507,12 @@ class Run:
                 and self._s04_application_selection is None and self._nam_supply_controller is None,
                 "S08_EXTENSION_SELECTION_SCOPE")
         path = Path(path)
-        require(path == root / "s08-operational-extension-selection-r5.json"
+        revision = re.fullmatch(r"s08-operational-extension-selection-r(8|9|1[0-9]|20|21|22|23|24|25|26)(-store-corrected|-ready|-checked)?\.json", path.name)
+        require(path.parent == root and revision is not None
+                and ((revision[1] not in ("17", "18", "19", "20", "21", "22", "23", "24", "25", "26") and revision[2] is None)
+                     or (revision[1] == "15" and revision[2] == "-store-corrected")
+                     or (revision[1] == "17" and revision[2] == "-ready")
+                     or (revision[1] in ("18", "19", "20", "21", "22", "23", "24", "25", "26") and revision[2] == "-checked"))
                 and type(expected_sha256) is str and re.fullmatch(r"[0-9a-f]{64}", expected_sha256),
                 "S08_EXTENSION_SELECTION_PATH")
         value = s28_node_selection_json(path, expected_sha256)
@@ -1383,22 +1543,377 @@ class Run:
                     "S08_EXTENSION_PIN_CHANGED")
             return target
         permit = pin(value["permit"], 131072)
-        require(permit == root / "s08-operational-extension-permit.json", "S08_EXTENSION_PERMIT_PATH")
+        tail = int(revision[1]) >= 12
+        permit_name = "s08-operational-extension-tail-permit.json" if tail else "s08-operational-extension-run5-permit.json"
+        require(permit == root / permit_name, "S08_EXTENSION_PERMIT_PATH")
         roles_path = pin(value["roles"], 1048576)
         roles = read_json(roles_path, 1048576)
         require(type(roles) is dict and all(roles.get(name) == value[name] for name in ("node", "generator"))
-                and roles_path == root / "s08-operational-extension-roles-r5.json",
+                and roles_path == root / f"s08-operational-extension-roles-r{revision[1]}{revision[2] or ''}.json",
                 "S08_EXTENSION_ROLE_BINDINGS")
         host = s08_operational_host_execution(roles, value, digest(ROOT / "scripts/cec-lab"))
         effective = {"node": value["node"], "generator": value["generator"], "driver": host["driver"]}
+        if int(revision[1]) in (14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26):
+            pin({"path": str(root / "s08-original-transfer-owner-amendment-r14.json"),
+                 "sha256_hex": "4c78f2ae6261755bf5618cf68955eeeebc6d25646bdb218de227d863169c813b"}, 131072)
+        if int(revision[1]) == 15:
+            authority_path = pin({"path": str(root / "s08-original-transfer-time-artifact-successor-r15.json"),
+                                  "sha256_hex": "fc89ff44922db85185ea8ce5e242f218f7c8301266f53ab47966fbb7ceb07d7c"}, 131072)
+            authority = read_json(authority_path, 131072)
+            require(authority.get("authorized_run_ordinal") == 12
+                    and authority.get("predecessor_clock_sha256") == "de272cb55a254a35fa797bcbf4460aeeb2c785473ef903ba6a1a295aa16f427f"
+                    and value["node"]["sha256_hex"] != "7b4defd87896cc569b8e7066111670617129c5b24616c9082a0c5ff09488411e",
+                    "S08_TRANSFER_SUCCESSOR_EXECUTION")
+            for name in ("failed_clock", "failed_selection", "failed_cleanup", "failed_performance", "original_amendment", "original_preparation"):
+                pin(authority[name], 1048576)
+        if int(revision[1]) == 16:
+            authority_path = pin({"path": str(root / "s08-original-transfer-time-artifact-successor-r16.json"),
+                                  "sha256_hex": "aaaff14f2045bba5eba52dbbcc5cb5da360a9ec595a84e1819474fe82d6d7bd6"}, 131072)
+            authority = read_json(authority_path, 131072)
+            require(authority.get("task") == "S08-NS2" and authority.get("authorized_run_ordinal") == 13
+                    and authority.get("maximum_runs") == 1 and authority.get("new_financial_permissions") == 0
+                    and authority.get("predecessor_clock_sha256") == "f04e7721aa9264642e66de17402701aa0a57c9c5d5adf4d958d77674fdc3f5e5"
+                    and authority.get("checkpoint", {}).get("checkpoint_height") == 5012,
+                    "S08_NS2_EXACT_EXECUTION_SUCCESSOR")
+            for name in ("failed_clock", "failed_selection", "failed_cleanup", "failed_performance",
+                         "original_amendment", "original_preparation", "prior_closeout"):
+                pin(authority[name], 1048576)
+        if int(revision[1]) == 17:
+            authority_pin = {"path": str(root / "s08-original-transfer-time-artifact-successor-r17.json"),
+                             "sha256_hex": "1a9afd5f07a4e8db3192c52c974f0c49a13a35d9e94f2e7ef8ab9cda6cfdf622"}
+            authority = read_json(pin(authority_pin, 131072), 131072)
+            require(authority.get("schema") == "cec-swaps-s08-original-transfer-time-artifact-successor-v1"
+                    and authority.get("root") == str(root) and authority.get("task") == "S08-NS3"
+                    and authority.get("authorized_run_ordinal") == 14 and authority.get("maximum_runs") == 1
+                    and authority.get("new_financial_permissions") == 0
+                    and authority.get("financial_master_sha256") == "4c78f2ae6261755bf5618cf68955eeeebc6d25646bdb218de227d863169c813b"
+                    and authority.get("goal_sha256") == "c017baada2506e83de50a3cea0a9217289614fd09cb54d492485e18630c746e1"
+                    and authority.get("predecessor_clock_sha256") == "cc19937ca28bccb929447117a5bb67f13295181db3f56625a39b67bdb31878bc"
+                    and authority.get("checkpoint") == {"checkpoint_height": 5075,
+                        "checkpoint_block_hash_hex": "30c5a3bf5b8155111eea8bfc64eb8cb3998d27af0d8647f4b5939cf5ffa957ed",
+                        "checkpoint_state_hash_hex": "396e9e3d6d1e9bc1ff9ba1a02f40869472d01699d18f452f95b307620656c081"}
+                    and tuple(authority.get(key) for key in ("budget_seconds", "action_seconds", "cleanup_reserve_seconds")) == (7200, 6600, 600)
+                    and tuple(authority.get(key) for key in ("restart_forecast_seconds", "startup_forecast_seconds",
+                        "onward_and_intakes_forecast_seconds", "final_accounting_replay_forecast_seconds")) == (4100, 500, 3000, 600)
+                    and tuple(authority.get(key) for key in ("maximum_handovers", "maximum_native_height", "maximum_monitor_height")) == (14, 6144, 6143),
+                    "S08_NS3_EXACT_EXECUTION_SUCCESSOR")
+            for name in ("failed_clock", "failed_selection", "failed_cleanup", "failed_performance",
+                         "original_amendment", "original_preparation", "prior_closeout"):
+                pin(authority[name], 1048576)
+            correction_pin = {"path": str(root / "s08-ns3-ready-prestart-artifact-correction.json"),
+                              "sha256_hex": "5139f1be231209b4262f791c79e75fec2b24330b2d8ca2647ba17633f81f7d0a"}
+            metadata = roles.get("_build_metadata", {})
+            require(metadata.get("original_transfer_successor") == authority_pin
+                    and metadata.get("ns3_prestart_correction") == correction_pin,
+                    "S08_NS3_SELECTED_AUTHORITY_METADATA")
+            correction = read_json(pin(correction_pin, 131072), 131072)
+            require(correction.get("schema") == "cec-swaps-s08-ns3-prestart-artifact-correction-v1"
+                    and correction.get("root") == str(root) and correction.get("task") == "S08-NS3"
+                    and correction.get("goal_sha256") == authority["goal_sha256"]
+                    and correction.get("financial_master_sha256") == authority["financial_master_sha256"]
+                    and correction.get("prospective_authority") == authority_pin
+                    and correction.get("clock") == str(root / "s08-operational-extension-started-r17.json")
+                    and correction.get("clock_started") is False and correction.get("retained_services_started") is False
+                    and correction.get("no_additional_time") is True and correction.get("no_additional_reconstruction") is True
+                    and correction.get("preserve_all_prior_records") is True
+                    and correction.get("failure_stage") == "DUPLICATE_PROFILE_QUERY_BEFORE_CLOCK"
+                    and correction.get("corrected_selection") == str(path)
+                    and correction.get("corrected_roles") == str(roles_path)
+                    and correction.get("corrected_reader_adoption") == str(root / "s08-operational-extension-reader-adoption-r17-ready.json")
+                    and correction.get("corrected_stopped") == str(root / "s08-operational-extension-stopped-state-r17-ready.json"),
+                    "S08_NS3_EXACT_PRESTART_CORRECTION")
+            require(correction.get("initial_correction") == {
+                "path": str(root / "s08-ns3-final-prestart-artifact-correction.json"),
+                "sha256_hex": "fa5db9f5ec38db2ae07839b7a17923755988b18181471e05e2f304ed7800fafb"},
+                "S08_NS3_INITIAL_PRESTART_HISTORY")
+            pin(correction["initial_correction"], 131072)
+            fixed = {"failed_selection": "s08-operational-extension-selection-r17-final.json",
+                     "failed_roles": "s08-operational-extension-roles-r17-final.json",
+                     "failed_reader_adoption": "s08-operational-extension-reader-adoption-r17-final.json",
+                     "original_financial_master": "s08-original-transfer-owner-amendment-r14.json"}
+            for name in ("failed_selection", "failed_roles", "failed_reader_adoption", "failed_stderr", "original_preflight", "original_financial_master"):
+                target = pin(correction[name], 1048576)
+                require(name not in fixed or target == root / fixed[name], "S08_NS3_PRESTART_HISTORY_PATH")
+            require(correction["original_financial_master"]["sha256_hex"] == authority["financial_master_sha256"],
+                    "S08_NS3_PRESTART_FINANCIAL_MASTER")
+            adopted = metadata.get("reader_adoption")
+            adopted_path = pin(adopted, 16384)
+            require(adopted_path == root / "s08-operational-extension-reader-adoption-r17-ready.json"
+                    and digest(root / "s08-operational-extension-stopped-state-r17-ready.json") == value["stopped_reconciliation_sha256"],
+                    "S08_NS3_CORRECTED_DEPENDENT_PATHS")
+            adoption = read_json(adopted_path, 16384)
+            require(adoption.get("schema") == "cec-swaps-s08-operational-reader-adoption-v1"
+                    and adoption.get("root") == str(root)
+                    and adoption.get("owner_decision_sha256") == value["owner_decision_sha256"]
+                    and adoption.get("permit_sha256") == value["permit"]["sha256_hex"]
+                    and adoption.get("permit_digest_hex") == "42d630d11559f95864de8d391d0f1f8ac0199c0d442253853d5d87b3211b7a12"
+                    and adoption.get("enrolled_primary_sha256") == roles["verifier"]["sha256_hex"]
+                        == "6b2a74acd9f84ba782a5982d902701e5907b1ac1fcc52dfb75c0303f9d5f1287"
+                    and adoption.get("adopted_reader_sha256") == adoption.get("supplemental_sha256")
+                        == roles["supplemental_verifier"]["sha256_hex"]
+                    and adoption.get("source_head") == value["source_head"]
+                    and adoption.get("production_compiled_source_json_sha256")
+                        == s08_compiled_source_sha256(metadata["production_compiled_source"])
+                    and adoption.get("scope") == "READER_IMPLEMENTATION_ONLY_FOR_APPROVED_EXTENSION"
+                    and adoption.get("authority_basis") == "EXISTING_STANDING_COMPLETION_GRANT_AND_APPROVED_OPERATIONAL_EXTENSION",
+                    "S08_NS3_CHECKED_READER_ADOPTION")
+        if revision[1] == "26":
+            s08_obs5_selection_authority(root, path, value, roles)
+        if revision[1] == "25":
+            s08_obs3_selection_authority(root, path, value, roles)
+        if revision[1] == "24":
+            s08_obs2_selection_authority(root, path, value, roles)
+        if int(revision[1]) in (18, 19, 20, 21, 22, 23):
+            ns8_r1 = revision[1] == "23"
+            ns8 = revision[1] == "22" or ns8_r1
+            ns7 = revision[1] == "21"
+            ns6 = revision[1] == "20"
+            ns5 = revision[1] == "19"
+            suffix = f"r{revision[1]}-checked"
+            adoption_suffix = suffix
+            # This closed receive-only successor retains the consumed NS3
+            # financial master as DATA; it grants no payment or proof quota.
+            authority_pin = {"path": str(root / f"s08-intake-only-time-artifact-successor-r{revision[1]}.json"),
+                             "sha256_hex": ("99323027debbdd8ea521838eda211683b32753b3390768eb48f4f27641f297a2" if ns8_r1 else "497887b6c6b67bfe3893a2d5f7ed1c4c79e767ee43e71bc0be78678588513f1c" if ns8 else "29a2dec563031fc8c4649767a1ffc7a48c9e60f25918f0a0fcd2251e17aeec76" if ns7 else "3c34714fea5afb21f34f1b1c3a1233aa3e20ef6e435261c2b2582f1b29f58d6a" if ns6 else "704a7bf80fa6c3bb73e61d6ec33f2000007d78dfee98a6f553fac43e24505359" if ns5
+                                            else "a00479e6650e5c00b1f06f8f6d1be572311f02ff474bbd83e4d5f9057662f5ed")}
+            authority = read_json(pin(authority_pin, 131072), 131072)
+            require(authority.get("schema") == "cec-swaps-s08-intake-only-time-artifact-successor-v1"
+                    and authority.get("root") == str(root) and authority.get("task") == ("S08-NS8-R1" if ns8_r1 else "S08-NS8" if ns8 else "S08-NS7" if ns7 else "S08-NS6" if ns6 else "S08-NS5" if ns5 else "S08-NS4")
+                    and authority.get("authorized_run_ordinal") == (20 if ns8_r1 else 19 if ns8 else 18 if ns7 else 17 if ns6 else 16 if ns5 else 15) and authority.get("maximum_runs") == 1
+                    and tuple(authority.get(key) for key in ("new_financial_permissions",
+                        "new_reconstruction_attempts", "new_monetary_proof_jobs")) == (0, 0, 0)
+                    and authority.get("financial_master_sha256") == "4c78f2ae6261755bf5618cf68955eeeebc6d25646bdb218de227d863169c813b"
+                    and authority.get("goal_sha256") == ("0103a9fe19b52bec40178aee08e80971130b858e58b9df2b6e99e9790ff812e8" if ns8 else "1c5946e6628ab850188ab62e1e88782056b3a6bbf150e1a10a8a615fecc18307" if ns7 else "7fd22089df05bf48a7c376a1ed0af504a88c3e0ba65ad45aa2172b476ec5a24f" if ns6 else "00b3338b828514dc32e9b5240726f9a73c3c0790fafd7f38fc7aeb8c22059626" if ns5
+                        else "71b5592594e1ac2f261c75bb024cfcb3a03396500f1afeb5fc17ed2edf17076d")
+                    and authority.get("confirmed_transfer_sha256") == "b8da696da80e8bf3b296b55dd1f0a66c6093483b29437b5378de3c68e8217592"
+                    and authority.get("original_owner_command") == "a6a0443b3d4a5619071227d2dd45687e"
+                    and authority.get("original_native_command") == "ec00acd69fd5df4ecb2a19f691da54f41fb418eb946357f68e43323c2fae39ab"
+                    and authority.get("original_preparation_sha256") == "f595332ee3f8dc5ff218dd20ec46f14e345128bdc0c6317b53bfd64953f7b811"
+                    and authority.get("predecessor_clock_sha256") == ("39edc79d7eab23b2d8c35e6b21886c824800cc077887971a254943327c945502" if ns8_r1 else "dab70b03efe1ab0599042ef8be1d79ebf53e4ff2241ffb8d8e6ac54bcfb7725d" if ns8 else "b1956b3af5fa581e9fae4cca2caaaaae493d0ef5abebd25792557aef786363a4" if ns7 else "38797f684e1763d2cac1dd763d3e09e99ce0c06256c54ff368e3449f4e175868" if ns6 else "52378ae18faa7f0c748c45c2d3d5d95e2cb09499d0304e3b66d3d473fe0d9ff9" if ns5
+                        else "a67c8d01fb6385a2e758d8cb26b502859b76dfe69c8167a7715e31cb3ac37a37")
+                    and authority.get("checkpoint") == ({"checkpoint_height": 5783,
+                        "checkpoint_block_hash_hex": "5316c5f8c341236a47fd98904d7125f9979514ef7a86f1a0337bcd036c323af4",
+                        "checkpoint_state_hash_hex": "c399586352354a0879d76643f94f06a3b3575db565d22d7347b94bb740e49587"} if ns8_r1 else {"checkpoint_height": 5733,
+                        "checkpoint_block_hash_hex": "b91139c821bc2fd8683ecfb7f1b09a0777914dfe01a9199013bb47dc91f99957",
+                        "checkpoint_state_hash_hex": "d5ab060e25ddd6f4043a8b6c887617bdae4541f0bcde1a53e0dfe1a8a6c6fee2"} if ns8 else {"checkpoint_height": 5641,
+                        "checkpoint_block_hash_hex": "c5dbafbe02bda3303f2663237aa654d38b900d688d694e39f445d361796e208b",
+                        "checkpoint_state_hash_hex": "7563d845a8ffd4fb5daed53ab578c058d6d7fa1014ecd70d65fe78a667f7793d"} if ns7 else {"checkpoint_height": 5623,
+                        "checkpoint_block_hash_hex": "f56f6601714332ec8c11f3e44cb02db847108039272b56222820962b208a7ffd",
+                        "checkpoint_state_hash_hex": "59748ad83ec22d3aa73db0203cee453e8f18b9f405bb21a68b2766d3294ae59d"} if ns6 else {"checkpoint_height": 5599,
+                        "checkpoint_block_hash_hex": "0d9d52f5f61a37dddb97a4a2addec38b81e5d7682cb51763dfafed59acd420a9",
+                        "checkpoint_state_hash_hex": "9c2ec4850f4bc004e04ce61f5735e60c22306cbc056354c8e3c91c7fcf0635b2"})
+                    and tuple(authority.get(key) for key in ("budget_seconds", "action_seconds", "cleanup_reserve_seconds")) == (7200, 6600, 600)
+                    and tuple(authority.get(key) for key in ("maximum_handovers", "maximum_native_height", "maximum_monitor_height")) == (14, 6144, 6143)
+                    and authority.get("no_automatic_renewal") is True
+                    and authority.get("prospective_only") is True
+                    and authority.get("preserve_prior_clocks_and_consumed_records") is True,
+                    "S08_NS4_EXACT_INTAKE_ONLY_SUCCESSOR")
+            fixed = {
+                "failed_clock": ("s08-operational-extension-started-r17.json", "a67c8d01fb6385a2e758d8cb26b502859b76dfe69c8167a7715e31cb3ac37a37"),
+                "failed_selection": ("s08-operational-extension-selection-r17-ready.json", "e9bb66de54a95f435a12efd05287ec920e8fb2e531fd11295d4d32b976f357fc"),
+                "failed_cleanup": ("cleanup-1794523695853024568.json", "c6ad4e9eb23e1bb273b0e1944fcce0c7cf893ee2721d21dad1160ab3e2f10e7c"),
+                "original_amendment": ("s08-original-transfer-owner-amendment-r14.json", "4c78f2ae6261755bf5618cf68955eeeebc6d25646bdb218de227d863169c813b"),
+                "original_preparation": ("s08-original-transfer-preparation-r14.json", "ba6d6a1806be71e18db1bf25590cf7bf296ce3ac96432d0415480aebac7eb336"),
+            }
+            if ns5:
+                fixed.update({
+                    "failed_clock": ("s08-operational-extension-started-r18.json", "52378ae18faa7f0c748c45c2d3d5d95e2cb09499d0304e3b66d3d473fe0d9ff9"),
+                    "failed_selection": ("s08-operational-extension-selection-r18-checked.json", "78f6147e9072706fb3770501e6568f4260f4927ffe0241a61710cd839473f9c1"),
+                    "failed_cleanup": ("cleanup-1794542516656180362.json", "74c154d59556cf92de7213095f43dc24faae46a8c9e316d6b5aba69ff73373aa"),
+                })
+            if ns6:
+                fixed.update({
+                    "failed_clock": ("s08-operational-extension-started-r19.json", "38797f684e1763d2cac1dd763d3e09e99ce0c06256c54ff368e3449f4e175868"),
+                    "failed_selection": ("s08-operational-extension-selection-r19-checked.json", "251580d7a6f60a53099d05a315050679e12e9b7d0b680475a788f8def4d37f01"),
+                    "failed_cleanup": ("cleanup-1794564601348571233.json", "66aca1450a308b4101aec8b2d6a1f5610cfc604b0d1f7ccde7fc2eed2b64981f"),
+                })
+            if ns7:
+                fixed.update({
+                    "failed_clock": ("s08-operational-extension-started-r20.json", "b1956b3af5fa581e9fae4cca2caaaaae493d0ef5abebd25792557aef786363a4"),
+                    "failed_selection": ("s08-operational-extension-selection-r20-checked.json", "27547cf433cfd4f3667ad747f50323e8e2e3b96ac18c414af64d09d46017e777"),
+                    "failed_cleanup": ("cleanup-1794577156813343059.json", "29d9ef6040c8e2cae4931e8cbb417db6f2aed754645690baac1e52135064237a"),
+                })
+            if ns8:
+                fixed.update({
+                    "failed_clock": ("s08-operational-extension-started-r21.json", "dab70b03efe1ab0599042ef8be1d79ebf53e4ff2241ffb8d8e6ac54bcfb7725d"),
+                    "failed_selection": ("s08-operational-extension-selection-r21-checked.json", "ff09ce6b71860d4cf670c314cc07121eac69a36cc8b6a7a093f726c24039a909"),
+                    "failed_cleanup": ("cleanup-1794584156328980117.json", "9d01d1be0dc6ca8b0e73221b379733a0e0fb2c881925aaf33516ddb898ca9a1b"),
+                })
+                require(authority.get("external_only") is True, "S08_NS8_EXTERNAL_ONLY")
+                for item in authority["reused_ns7"].values():
+                    pin(item, 1048576)
+            if ns8_r1:
+                fixed.update({
+                    "failed_clock": ("s08-operational-extension-started-r22.json", "39edc79d7eab23b2d8c35e6b21886c824800cc077887971a254943327c945502"),
+                    "failed_selection": ("s08-operational-extension-selection-r22-checked.json", "7f1c665ec1650100b49f2d2b5d8f6a3de874aa7ef390a9b93febac001242864e"),
+                    "failed_cleanup": ("cleanup-1794588336455143560.json", "5bb8fdb68dd4595b9c1a08c99ff76264d2608471c5082b6612ad302abfd13004"),
+                })
+                require(authority.get("paired_helper_seconds") == 120
+                        and authority.get("additional_freshness_invocations_maximum") == 1,
+                        "S08_NS8_R1_FIXED_HELPER_AND_FRESHNESS_BOUNDS")
+                for name in ("prior_freshness_consumption", "prior_freshness_result"):
+                    pin(authority[name], 1048576)
+            for name, (leaf, identity) in fixed.items():
+                require(authority.get(name) == {"path": str(root / leaf), "sha256_hex": identity},
+                        "S08_NS4_FIXED_HISTORY")
+                pin(authority[name], 1048576)
+            for name in ("failed_performance", "prior_closeout", "original_request", "original_result",
+                         "original_inputs", "original_outcome_evidence"):
+                pin(authority[name], 1048576)
+            for name in ("bob_snapshot", "bob_audit"):
+                pin(authority["shared_cut"][name], 1048576)
+            # Signed DATA exports use the maintained 64 MiB capture ceiling.
+            pin(authority["shared_cut"]["signed_replay"], 64 * 1024 * 1024)
+            previous = read_json(root / fixed["failed_clock"][0], 16384)
+            cleanup = read_json(root / fixed["failed_cleanup"][0], 1048576)
+            require(previous.get("run_ordinal") == (19 if ns8_r1 else 18 if ns8 else 17 if ns7 else 16 if ns6 else 15 if ns5 else 14)
+                    and previous.get("selection_sha256") == fixed["failed_selection"][1]
+                    and previous.get("master_authorization_sha256") == authority["financial_master_sha256"]
+                    and cleanup.get("native_stop_complete") is True and cleanup.get("cleanup_overrun_seconds") == 0,
+                    "S08_NS4_ACTUAL_INSTALLED_PREDECESSOR")
+            forecast = authority.get("remaining_intake_forecast", {})
+            stages = ("startup_seconds", "alice_intake_reopen_seconds", "carol_observation_seconds",
+                      "accounting_seconds", "corpus_export_seconds", "shutdown_seconds")
+            if ns8:
+                stages = ("startup_seconds", "accounting_seconds", "corpus_export_seconds", "shutdown_seconds")
+            require(type(forecast) is dict and set(forecast) == set(stages) | {"total_seconds", "basis"}
+                    and all(type(forecast[key]) is int and forecast[key] > 0 for key in stages)
+                    and type(forecast["total_seconds"]) is int
+                    and sum(forecast[key] for key in stages) == forecast["total_seconds"] <= 6600
+                    and type(forecast["basis"]) is str and forecast["basis"].strip(),
+                    "S08_NS4_REMAINING_INTAKE_FORECAST")
+            if ns6 or ns7:
+                require(tuple(forecast[key] for key in stages) == (770, 1800, 1500, 600, 300, 60)
+                        and forecast["total_seconds"] == 5030,
+                        "S08_NS6_UNDISCOUNTED_INTAKE_FORECAST")
+                pin(authority["receiving_diagnosis"], 1048576)
+                require(authority.get("receiving_correction_commit") == "1c3a40253b2ac59eeaf3d9a570a934e2c05beb1c",
+                        "S08_NS6_SELECTED_RECEIVING_COMPOSITION")
+            if ns7 or ns8:
+                require(authority.get("transport_correction_commit") == "3c4edc88246feef85877c7ec93c14b5fd1695ad5"
+                        and authority.get("transport_source_sha256") == "01bd36ba7ee14c52a96b7cee7e0a03904e4e54199382e3013976ef8829f9c7de",
+                        "S08_NS7_SELECTED_TRANSPORT")
+                pin(authority["transport_diagnosis"], 131072)
+            metadata = roles.get("_build_metadata", {})
+            require(metadata.get("original_transfer_successor") == authority_pin,
+                    "S08_NS4_SELECTED_AUTHORITY_METADATA")
+            if not (ns5 or ns6 or ns7 or ns8):
+                correction_pin = {"path": str(root / "s08-ns4-checked-prestart-artifact-correction.json"),
+                                  "sha256_hex": "1c1565ae5c736eca9b0fd15744328ce75b6972f6ca37a8513f34963b4d5da48c"}
+                require(metadata.get("ns4_prestart_correction") == correction_pin,
+                        "S08_NS4_SELECTED_PRESTART_CORRECTION")
+                correction = read_json(pin(correction_pin, 131072), 131072)
+                require(correction.get("schema") == "cec-swaps-s08-ns4-prestart-artifact-correction-v1"
+                        and correction.get("root") == str(root) and correction.get("task") == "S08-NS4"
+                        and correction.get("goal_sha256") == authority["goal_sha256"]
+                        and correction.get("financial_master_sha256") == authority["financial_master_sha256"]
+                        and correction.get("prospective_authority") == authority_pin
+                        and correction.get("clock") == str(root / "s08-operational-extension-started-r18.json")
+                        and correction.get("clock_started") is False and correction.get("retained_services_started") is False
+                        and correction.get("maximum_corrections") == 1
+                        and correction.get("no_additional_time") is True
+                        and correction.get("no_additional_reconstruction") is True
+                        and correction.get("no_additional_financial_permissions") is True
+                        and correction.get("preserve_all_prior_records") is True
+                        and correction.get("failure_stage") == "IMMUTABLE_REPLAY_PIN_SIZE_BEFORE_CLOCK"
+                        and correction.get("original_source_head") == "17267e9012817c84a80c16430e0c38bee65404ca"
+                        and correction.get("original_source_head") != value["source_head"]
+                        and correction.get("corrected_selection") == str(path)
+                        and correction.get("corrected_roles") == str(roles_path)
+                        and correction.get("corrected_reader_adoption") == str(root / f"s08-operational-extension-reader-adoption-{suffix}.json")
+                        and correction.get("corrected_stopped") == str(root / f"s08-operational-extension-stopped-state-{suffix}.json"),
+                        "S08_NS4_EXACT_PRESTART_CORRECTION")
+                correction_files = {
+                    "failed_selection": root / "s08-operational-extension-selection-r18.json",
+                    "failed_roles": root / "s08-operational-extension-roles-r18.json",
+                    "failed_reader_adoption": root / "s08-operational-extension-reader-adoption-r18.json",
+                    "failed_stopped": root / "s08-operational-extension-stopped-state-r18.json",
+                    "failed_stderr": root.parent / "ns4/actual-journey-preflight.stderr",
+                    "original_preflight": root.parent / "ns4/rejected-preflight-source.py",
+                    "original_financial_master": root / "s08-original-transfer-owner-amendment-r14.json",
+                }
+                for name, target in correction_files.items():
+                    require(pin(correction[name], 1048576) == target, "S08_NS4_PRESTART_HISTORY_PATH")
+                require(correction["original_financial_master"]["sha256_hex"] == authority["financial_master_sha256"],
+                        "S08_NS4_PRESTART_FINANCIAL_MASTER")
+            if ns5 or ns6 or ns7 or ns8:
+                corrected = "b387f04416ec89e70b01593998688d1381d4115f9a3dd38ae4e62d73ee20a072"
+                require(roles.get("provider") == roles.get("current_discovery")
+                        and roles.get("provider", {}).get("sha256_hex") == corrected
+                        and authority.get("corrected_provider_sha256") == corrected
+                        and authority.get("provider_correction_commit") == "c5a715e5d1be6e9d45095d51d5e6856664cf4383"
+                        and authority.get("reconstruction") == "CONSUMED",
+                        "S08_NS5_CORRECTED_PROVIDER_AND_CONSUMED_QUOTA")
+                for name in ("provider_diagnosis", "stopped_checkpoint"):
+                    pin(authority[name], 1048576)
+                checkpoint = read_json(Path(authority["stopped_checkpoint"]["path"]), 1048576)
+                require(checkpoint.get("status") == "PASS" and checkpoint.get("checkpoint_height") == (5783 if ns8_r1 else 5733 if ns8 else 5641 if ns7 else 5623 if ns6 else 5599)
+                        and checkpoint.get("checkpoint_block_hash") == authority["checkpoint"]["checkpoint_block_hash_hex"]
+                        and checkpoint.get("checkpoint_state_hash") == authority["checkpoint"]["checkpoint_state_hash_hex"],
+                        "S08_NS5_SIGNED_STOPPED_CHECKPOINT")
+            adopted_path = pin(metadata.get("reader_adoption"), 16384)
+            stopped_path = root / f"s08-operational-extension-stopped-state-{suffix}.json"
+            require(adopted_path == root / f"s08-operational-extension-reader-adoption-{adoption_suffix}.json"
+                    and digest(stopped_path) == value["stopped_reconciliation_sha256"]
+                    and read_json(stopped_path, 1048576).get("installed_clock_sha256") == authority["predecessor_clock_sha256"],
+                    "S08_NS4_SELECTED_DEPENDENT_PATHS")
+            adoption = read_json(adopted_path, 16384)
+            require(adoption.get("schema") == "cec-swaps-s08-operational-reader-adoption-v1"
+                    and adoption.get("root") == str(root)
+                    and adoption.get("owner_decision_sha256") == value["owner_decision_sha256"]
+                    and adoption.get("permit_sha256") == value["permit"]["sha256_hex"]
+                    and adoption.get("permit_digest_hex") == "42d630d11559f95864de8d391d0f1f8ac0199c0d442253853d5d87b3211b7a12"
+                    and adoption.get("enrolled_primary_sha256") == roles["verifier"]["sha256_hex"]
+                        == "6b2a74acd9f84ba782a5982d902701e5907b1ac1fcc52dfb75c0303f9d5f1287"
+                    and adoption.get("adopted_reader_sha256") == adoption.get("supplemental_sha256")
+                        == roles["supplemental_verifier"]["sha256_hex"]
+                    and adoption.get("source_head") == value["source_head"]
+                    and adoption.get("production_compiled_source_json_sha256")
+                        == s08_compiled_source_sha256(metadata["production_compiled_source"])
+                    and adoption.get("scope") == "READER_IMPLEMENTATION_ONLY_FOR_APPROVED_EXTENSION"
+                    and adoption.get("authority_basis") == "EXISTING_STANDING_COMPLETION_GRANT_AND_APPROVED_OPERATIONAL_EXTENSION",
+                    "S08_NS4_CHECKED_READER_ADOPTION")
+        if revision[2] == "-store-corrected":
+            correction_path = pin({"path": str(root / "s08-r15-store-artifact-correction-authority.json"),
+                "sha256_hex": "02bb43a4ccbca3bb7987eefb7c7b742ec7b1d9c85c509a89644dde6c8f10a375"}, 131072)
+            correction = read_json(correction_path, 131072)
+            require(correction.get("corrected_selection") == str(path)
+                    and correction.get("corrected_roles") == str(roles_path)
+                    and correction.get("no_additional_time") is True
+                    and correction.get("no_additional_reconstruction") is True
+                    and value["node"]["sha256_hex"] != "62719af91d6f0307b09c9acd67664cf1c7f3f4857f9219bda658994ded4d1fbc",
+                    "S08_STORE_CORRECTED_ARTIFACT_SELECTION")
+            for name in ("prospective_authority", "original_clock", "original_selection", "failed_cleanup", "original_amendment", "original_preparation"):
+                pin(correction[name], 1048576)
+        if int(revision[1]) in (13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26):
+            build = roles.get("_build_metadata", {}).get("native_observer_build")
+            build_path = pin(build, 262144)
+            require(build_path == root / "s08-native-observer-tail-build.json"
+                    and build["sha256_hex"] == digest(ROOT / "artifacts/abci-observer-swaps-s08-tail-lock.json"),
+                    "S08_TAIL_OBSERVER_BUILD")
+            observer = read_json(build_path, 262144)
+            helper = roles.get("helper")
+            require(type(helper) is dict and set(helper) == {"path", "sha256_hex"}
+                    and type(helper["path"]) is str
+                    and observer.get("schema") == "cec-native-observer-build-v1"
+                    and observer.get("status") == "VERIFIED_LOCAL_BUILD"
+                    and observer.get("replay_protocol") == "cec-native-observer-frames-v2"
+                    and observer.get("capability") == "cec-swaps-s04-fixed-four-v1"
+                    and observer.get("finalized_block_transport") == "rpc-or-fixed-tail-blocks-v1"
+                    and observer.get("engine_lock_sha256") == digest(ROOT / "artifacts/abci-engine-lock.json")
+                    and observer.get("binary_sha256") == helper["sha256_hex"]
+                    and roles["_build_metadata"].get("selected_role_sha256", {}).get("helper") == helper["sha256_hex"],
+                    "S08_TAIL_OBSERVER_ROLE")
+            effective["helper"] = helper
         previous = self._s08_operational_selection
         if previous is not None:
             require(previous["sha256"] == expected_sha256 and previous["value"] == value,
                     "S08_EXTENSION_SELECTION_CHANGED")
             return json.loads(encoded(previous["verified"]))
         images = {}
-        for name in ("node", "generator", "driver"):
-            target = pin(effective[name], 1024 * 1024 * 1024)
+        for name in effective:
+            target = Path(effective[name]["path"])
+            s08_verify_execution_image(target, effective[name]["sha256_hex"])
             info = target.stat()
             require(info.st_mode & 0o222 == 0, "S08_EXTENSION_IMMUTABLE_EXECUTABLE")
             images[name] = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns,
@@ -1412,11 +1927,24 @@ class Run:
         require(verified.get("status") == "VERIFIED_OPERATIONAL_EXTENSION_DATA"
                 and verified.get("permit_file_sha256") == value["permit"]["sha256_hex"]
                 and verified.get("native_directory") == str(self.path)
-                and verified.get("max_handovers") == 14 and verified.get("max_native_height") == 4608
-                and verified.get("monitor_max_height") == 4607
+                and verified.get("max_handovers") == 14
+                and verified.get("max_native_height") == (6144 if tail else 5120)
+                and verified.get("monitor_max_height") == (6143 if tail else 5119)
+                and verified.get("anchor_height") == (4961 if tail else 4081)
+                and verified.get("base_permit_sha256") == "2a8a92617a63b14e6e2a06c49b244b5a650ade21f7a624d751b2ec46058e3138"
+                and verified.get("base_permit_digest_hex") == "4357a8f705d7330ea7a85ceaa8966cd91d0db139ed829b1d4800347248e5735a"
                 and verified.get("clock_started") is False and verified.get("writer_opened") is False
                 and verified.get("financial_authority") is False,
                 "S08_EXTENSION_CHECKED_BOUNDS")
+        if tail:
+            require(verified.get("permit_file_sha256") == "01f571735b046257e179575cfa1ab06a5b53cd24337de215d83330484141e235"
+                    and verified.get("permit_digest_hex") == "42d630d11559f95864de8d391d0f1f8ac0199c0d442253853d5d87b3211b7a12"
+                    and verified.get("anchor_block_hash_hex") == "77fa1c93d051b6e65b9aae9f847fc89148b4c977b4876198659df0d92c5f4b01"
+                    and verified.get("anchor_header_app_hash_hex") == "71027320cf686bb80a682b1ab4278e9e0f03f273130c7ace87e01331a9c3c9f4"
+                    and verified.get("anchor_state_hash_hex") == "bfcfeb75b854f749bbf211a7d1677df41a6a700abc23cafd248a3710af4fa3c6"
+                    and verified.get("immediate_parent_permit_sha256") == "e7d87834de4a1b612c3c61f4ffec08373f56f780919fde07c1fdf23ca3ac5041"
+                    and verified.get("immediate_parent_permit_digest_hex") == "0db5cbef3bcc0e5d59dfed2985b00a0f9c239d6bfb88f467b5b3c9fe72af1b50",
+                    "S08_EXTENSION_CHECKED_TAIL_SUCCESSOR")
         self._s08_operational_selection = dict(path=path, sha256=expected_sha256,
                                                value=value, effective=effective, images=images, verified=verified)
         return json.loads(encoded(verified))
@@ -1427,9 +1955,32 @@ class Run:
             return {}
         root = self.path.parent
         require(digest(selected["path"]) == selected["sha256"], "S08_EXTENSION_SELECTION_CHANGED")
-        return {"CEC_SWAPS_S08_OPERATIONAL_EXTENSION": str(root / "s08-operational-extension-permit.json"),
+        clock_name = selected["path"].name.replace("-selection-", "-started-")
+        if selected["path"].name == "s08-operational-extension-selection-r15-store-corrected.json":
+            clock_name = "s08-operational-extension-started-r15.json"
+        elif selected["path"].name == "s08-operational-extension-selection-r17-ready.json":
+            clock_name = "s08-operational-extension-started-r17.json"
+        elif selected["path"].name == "s08-operational-extension-selection-r18-checked.json":
+            clock_name = "s08-operational-extension-started-r18.json"
+        elif selected["path"].name == "s08-operational-extension-selection-r26-checked.json":
+            clock_name = "s08-operational-extension-started-r26.json"
+        elif selected["path"].name == "s08-operational-extension-selection-r25-checked.json":
+            clock_name = "s08-operational-extension-started-r25.json"
+        elif selected["path"].name == "s08-operational-extension-selection-r24-checked.json":
+            clock_name = "s08-operational-extension-started-r24.json"
+        elif selected["path"].name == "s08-operational-extension-selection-r23-checked.json":
+            clock_name = "s08-operational-extension-started-r23.json"
+        elif selected["path"].name == "s08-operational-extension-selection-r22-checked.json":
+            clock_name = "s08-operational-extension-started-r22.json"
+        elif selected["path"].name == "s08-operational-extension-selection-r21-checked.json":
+            clock_name = "s08-operational-extension-started-r21.json"
+        elif selected["path"].name == "s08-operational-extension-selection-r20-checked.json":
+            clock_name = "s08-operational-extension-started-r20.json"
+        elif selected["path"].name == "s08-operational-extension-selection-r19-checked.json":
+            clock_name = "s08-operational-extension-started-r19.json"
+        return {"CEC_SWAPS_S08_OPERATIONAL_EXTENSION": selected["value"]["permit"]["path"],
                 "CEC_SWAPS_S08_OPERATIONAL_EXTENSION_SELECTION": str(selected["path"]),
-                "CEC_SWAPS_S08_OPERATIONAL_EXTENSION_CLOCK": str(root / "s08-operational-extension-started-r5.json")}
+                "CEC_SWAPS_S08_OPERATIONAL_EXTENSION_CLOCK": str(root / clock_name)}
 
     def _check_nam_supply_controller(self):
         """Bind reviewed current orchestration bytes separately from the original driver."""
@@ -2047,7 +2598,7 @@ class Run:
 
     def binary(self, name: str) -> str:
         selected = getattr(self, "_s08_operational_selection", None)
-        if selected is not None and name in ("node", "generator", "driver"):
+        if selected is not None and name in selected["effective"]:
             require(digest(selected["path"]) == selected["sha256"], "S08_EXTENSION_SELECTION_CHANGED")
             row = selected["effective"][name]
             target = Path(row["path"])
@@ -2089,7 +2640,7 @@ class Run:
         return str(self.path / self.manifest["binaries"][name]["file"])
 
     def binary_sha256(self, name: str) -> str:
-        if getattr(self, "_s08_operational_selection", None) is not None and name in ("node", "generator", "driver"):
+        if getattr(self, "_s08_operational_selection", None) is not None and name in self._s08_operational_selection["effective"]:
             self.binary(name)
             return self._s08_operational_selection["effective"][name]["sha256_hex"]
         application = getattr(self, "_s04_application_selection", None)
@@ -2175,29 +2726,38 @@ class Run:
         else:
             cached_binding, cached_image, identity = cached
             require(binding == cached_binding, "RUN_PROFILE_GENERATOR_CHANGED")
-        # Only the costly deterministic derivation is reused. Re-open and hash
-        # the actual pinned executable at every launch boundary, including a
-        # stable held-FD/path identity check. A replacement cannot inherit the
-        # earlier result, even if its bytes happen to match the same digest.
-        descriptor = os.open(generator, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-        with os.fdopen(descriptor, "rb") as executable:
-            before = os.fstat(executable.fileno())
-            image = lambda meta: (meta.st_dev, meta.st_ino, meta.st_size, meta.st_mtime_ns)
-            require(stat.S_ISREG(before.st_mode) and 0 < before.st_size <= 1024 * 1024 * 1024,
-                    "PROFILE_IDENTITY_BINARY_BOUND")
+        operational = getattr(self, "_s08_operational_selection", None)
+        if operational is not None:
+            # Its immutable image was byte-checked at managed startup. Retain
+            # the current pathname/inode/ctime/mode checks without rereading it.
+            self.binary("generator")
+            checked_image = operational["images"]["generator"][:4]
             if cached is not None:
-                require(image(before) == cached_image, "RUN_PROFILE_GENERATOR_CHANGED")
-            actual, remaining = hashlib.sha256(), before.st_size
-            while remaining:
-                block = executable.read(min(65536, remaining))
-                require(bool(block), "PROFILE_IDENTITY_BINARY_CHANGED")
-                actual.update(block)
-                remaining -= len(block)
-            require(not executable.read(1), "PROFILE_IDENTITY_BINARY_CHANGED")
-            require(actual.hexdigest() == expected_binary, "RUN_BINARY_CHANGED")
-            require(image(before) == image(os.fstat(executable.fileno())) == image(generator.stat()),
-                    "PROFILE_IDENTITY_BINARY_CHANGED")
-            checked_image = image(before)
+                require(checked_image == cached_image, "RUN_PROFILE_GENERATOR_CHANGED")
+        else:
+            # Only the costly deterministic derivation is reused. Re-open and hash
+            # the actual pinned executable at every launch boundary, including a
+            # stable held-FD/path identity check. A replacement cannot inherit the
+            # earlier result, even if its bytes happen to match the same digest.
+            descriptor = os.open(generator, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            with os.fdopen(descriptor, "rb") as executable:
+                before = os.fstat(executable.fileno())
+                image = lambda meta: (meta.st_dev, meta.st_ino, meta.st_size, meta.st_mtime_ns)
+                require(stat.S_ISREG(before.st_mode) and 0 < before.st_size <= 1024 * 1024 * 1024,
+                        "PROFILE_IDENTITY_BINARY_BOUND")
+                if cached is not None:
+                    require(image(before) == cached_image, "RUN_PROFILE_GENERATOR_CHANGED")
+                actual, remaining = hashlib.sha256(), before.st_size
+                while remaining:
+                    block = executable.read(min(65536, remaining))
+                    require(bool(block), "PROFILE_IDENTITY_BINARY_CHANGED")
+                    actual.update(block)
+                    remaining -= len(block)
+                require(not executable.read(1), "PROFILE_IDENTITY_BINARY_CHANGED")
+                require(actual.hexdigest() == expected_binary, "RUN_BINARY_CHANGED")
+                require(image(before) == image(os.fstat(executable.fileno())) == image(generator.stat()),
+                        "PROFILE_IDENTITY_BINARY_CHANGED")
+                checked_image = image(before)
         validate_profile_identity(identity, expected, expected_driver_sha256=expected_driver)
         require({"Cargo.lock": digest(ROOT / "Cargo.lock")} == {"Cargo.lock": expected["Cargo.lock"]},
                 "REFERENCE_PROFILE_ARTIFACT_CHANGED")
@@ -2209,7 +2769,8 @@ class Run:
                      or getattr(self, "_s08_operational_selection", None) is not None
                      or self.manifest.get("driver_sha256") == identity["driver_sha256"])
                 and self.binary_sha256("driver") == identity["driver_sha256"]
-                and digest(Path(self.binary("driver"))) == identity["driver_sha256"],
+                and (operational is not None
+                     or digest(Path(self.binary("driver"))) == identity["driver_sha256"]),
                 "RUN_ACTIVE_PROFILE_IDENTITY_MISMATCH")
         if generated.get("pndr_local_authorization") is True:
             relative = "pndr-local-authorization.json"
@@ -3122,8 +3683,11 @@ def validate_owner_worker_files(binding, *, swaps_s04=False, swaps_s05=False, sw
         require(type(row) is dict and set(row) == {"path", "sha256_hex", "abi"}, "DPOS_OWNER_WORKER_FIELDS")
         path = Path(row["path"])
         require(path.is_absolute() and not path.is_symlink() and path.is_file()
-                and str(path.resolve(strict=True)) == str(path)
-                and digest(path) == row["sha256_hex"], "DPOS_OWNER_WORKER_IMMUTABLE_BINDING")
+                and str(path.resolve(strict=True)) == str(path), "DPOS_OWNER_WORKER_IMMUTABLE_BINDING")
+        if swaps_s08:
+            s08_verify_execution_image(path, row["sha256_hex"])
+        else:
+            require(digest(path) == row["sha256_hex"], "DPOS_OWNER_WORKER_IMMUTABLE_BINDING")
 
 
 def bind_p3_pool_authorization(nodes, pools):

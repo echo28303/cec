@@ -1210,24 +1210,64 @@ mod tests {
         const CHILD: &str = "CEC_S08_DUMMY_SOCKET_CHILD";
         const SELECTOR: &str = "pndr_transport::tests::owner_ancestor_peer_connects_the_pinned_dummy_socket_in_private_pid_namespace";
         let fixture = Path::new(cec_core::pndr_swaps_s08_binding::RUN_ROOT);
-        let endpoint = fixture.join("q/c.sock");
         if std::env::var_os(CHILD).is_some() {
-            // Only a scratch directory is mounted at this logical name. Both
-            // real .local trees and host /proc are hidden in this child.
-            let (_, before) = checked_endpoint(&endpoint).unwrap();
-            let mut stream = connect_owner_nonblocking(&endpoint).unwrap();
-            let credentials = owner_peer_credentials(&stream).unwrap();
-            assert_eq!(credentials.pid, 0);
-            assert_eq!(credentials.uid, before.uid());
+            // Only independent scratch is mounted at these logical names.
+            // No original wallet, service, socket or host process root is visible.
             assert_eq!(
-                check_owner_peer(&stream, before.uid() + 1),
-                Err(Error::Permissions)
+                fs::read_dir("/proc")
+                    .unwrap()
+                    .filter_map(|e| e.ok())
+                    .filter(|e| e.file_name().to_string_lossy().parse::<u32>().is_ok())
+                    .count(),
+                1
             );
-            assert!(connect_owner_nonblocking(&endpoint.with_file_name("crossed.sock")).is_err());
-            stream.write_all(b"selected ancestor peer").unwrap();
+            for role in ["p", "r", "q", "unselected"] {
+                let started = Instant::now();
+                let endpoint = fixture.join(role).join("c.sock");
+                let (pinned, before) = checked_endpoint(&endpoint).unwrap();
+                assert_eq!(before.mode() & 0o777, 0o600);
+                let parent = fs::metadata(endpoint.parent().unwrap()).unwrap();
+                assert_eq!(parent.mode() & 0o777, 0o700);
+                assert_eq!(parent.uid(), before.uid());
+                // Namespace-aware transport accepts owner-mapped ancestor peers
+                // at every independently pinned private socket.
+                let sample = UnixStream::connect(pinned.kernel_path()).unwrap();
+                let credentials = owner_peer_credentials(&sample).unwrap();
+                assert_eq!(credentials.pid, 0);
+                assert_eq!(credentials.uid, before.uid());
+                assert_eq!(credentials.uid, fs::metadata("/proc/self").unwrap().uid());
+                assert_eq!(
+                    check_owner_peer(&sample, before.uid() + 1),
+                    Err(Error::Permissions)
+                );
+                assert!(
+                    connect_owner_nonblocking(&endpoint.with_file_name("crossed.sock")).is_err()
+                );
+                assert!(check_owner_peer(&sample, before.uid()).is_ok());
+                drop(sample); // No application bytes on this credential sample.
+                // Framing DATA only; no enrollment or publication is forged.
+                let stream = connect_owner_nonblocking(&endpoint).unwrap();
+                assert_eq!(
+                    selected_exchange(stream, 2, &[], Instant::now() + Duration::from_secs(2))
+                        .unwrap(),
+                    b"dummy transport DATA"
+                );
+                let (_, after) = checked_endpoint(&endpoint).unwrap();
+                check_endpoint_identity(&before, &after).unwrap();
+                pinned.check_current().unwrap();
+                println!(
+                    "S08_DUMMY_PEER role={role} pid={} uid={} gid={} parent_mode=0700 socket_mode=0600 inode_stable=true allowed=true elapsed_us={}",
+                    credentials.pid,
+                    credentials.uid,
+                    credentials.gid,
+                    started.elapsed().as_micros()
+                );
+            }
             println!(
-                "S08_DUMMY_ANCESTOR_PEER_PASS pid=0 uid_checked=true selected_socket_checked=true"
+                "S08_DUMMY_UID_MAP {}",
+                fs::read_to_string("/proc/self/uid_map").unwrap().trim()
             );
+            println!("S08_DUMMY_ANCESTOR_PEER_PASS");
             return;
         }
         let root = std::env::temp_dir().canonicalize().unwrap().join(format!(
@@ -1243,15 +1283,48 @@ mod tests {
             }
         }
         let scratch = NamespaceScratch(root);
-        let q = scratch.0.join("q");
-        fs::DirBuilder::new().mode(0o700).create(&q).unwrap();
-        let dummy = q.join("c.sock");
-        let pinned = cec_core::local_socket::PinnedSocketPath::new(&dummy).unwrap();
-        let listener = UnixListener::bind(pinned.kernel_path()).unwrap();
-        fs::set_permissions(&dummy, fs::Permissions::from_mode(0o600)).unwrap();
-        listener.set_nonblocking(true).unwrap();
-        // The host owns only this dummy listener. The child sees no real q
-        // socket, original wallet, chain, Core, provider or host process root.
+        let mut peers = Vec::new();
+        for role in ["p", "r", "q", "unselected"] {
+            let directory = scratch.0.join(role);
+            fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&directory)
+                .unwrap();
+            let dummy = directory.join("c.sock");
+            let pinned = cec_core::local_socket::PinnedSocketPath::new(&dummy).unwrap();
+            let listener = UnixListener::bind(pinned.kernel_path()).unwrap();
+            fs::set_permissions(&dummy, fs::Permissions::from_mode(0o600)).unwrap();
+            listener.set_nonblocking(true).unwrap();
+            peers.push(std::thread::spawn(move || {
+                let deadline = Instant::now() + Duration::from_secs(15);
+                for connection in 0..2 {
+                    let mut stream = loop {
+                        match listener.accept() {
+                            Ok((stream, _)) => break stream,
+                            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                                assert!(Instant::now() < deadline, "dummy accept deadline");
+                                std::thread::sleep(Duration::from_millis(1));
+                            }
+                            Err(e) => panic!("dummy accept: {e}"),
+                        }
+                    };
+                    stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+                    stream.set_write_timeout(Some(Duration::from_secs(2))).unwrap();
+                    let mut body = Vec::new();
+                    stream.read_to_end(&mut body).unwrap();
+                    if connection == 1 {
+                        assert_eq!(body, [REQUEST, &[2], &0u64.to_be_bytes()].concat());
+                        let reply = b"dummy transport DATA";
+                        stream.write_all(&[RESPONSE, &[0], &(reply.len() as u64).to_be_bytes(), reply].concat()).unwrap();
+                    } else {
+                        assert!(body.is_empty(), "refused/sample connection dispatched bytes");
+                    }
+                }
+                assert!(matches!(listener.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock));
+                pinned.check_current().unwrap();
+            }));
+        }
+        // Ancestor listeners remain alive while the source-denied child connects.
         let source_local = fixture.ancestors().nth(3).unwrap();
         assert_eq!(source_local.file_name().unwrap(), ".local");
         let main_local = Path::new("/media/echo/WD4TB1/privacy_coin/cec/.local");
@@ -1317,16 +1390,12 @@ mod tests {
             "dummy socket namespace component failed: {}",
             String::from_utf8_lossy(&output.stderr)
         );
-        assert!(String::from_utf8_lossy(&output.stdout).contains("S08_DUMMY_ANCESTOR_PEER_PASS"));
-        let (mut stream, _) = listener.accept().unwrap();
-        stream
-            .set_read_timeout(Some(Duration::from_secs(1)))
-            .unwrap();
-        let mut body = Vec::new();
-        stream.read_to_end(&mut body).unwrap();
-        assert_eq!(body, b"selected ancestor peer");
-        assert!(matches!(listener.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock));
-        pinned.check_current().unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(stdout.contains("S08_DUMMY_ANCESTOR_PEER_PASS"));
+        print!("{stdout}");
+        for peer in peers {
+            peer.join().unwrap();
+        }
     }
 
     #[test]

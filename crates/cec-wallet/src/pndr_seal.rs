@@ -140,6 +140,14 @@ pub(crate) fn exchange_bounded(
 
 // Retain the existing seal role's limits and no-argument execution contract.
 fn exchange(worker: &PinnedSealWorker, raw: &[u8], deadline: Instant) -> Result<SealError> {
+    // Setup/encoding may have consumed the allowance, and a later part may
+    // never restart its owner's absolute execution clock. This shared gate is
+    // reached by ordinary seal and the escrow/request worker adapter alike.
+    let deadline = cec_abci::pndr_transport::current_request_deadline()
+        .map_or(deadline, |parent| deadline.min(parent));
+    if Instant::now() >= deadline {
+        return Err(SealError::new(ErrorKind::Timeout));
+    }
     cec_disclosure::bounded_worker::exchange(
         worker,
         raw,
@@ -271,6 +279,53 @@ mod tests {
             );
             good(file.write_all(bytes));
         }
+    }
+    #[test]
+    fn expired_worker_parent_refuses_plain_and_escrow_exchange_without_spawn() {
+        let mut nonce = [0; 16];
+        good(OsRng.try_fill_bytes(&mut nonce));
+        let root = std::env::temp_dir().join(format!("cec-seal-cutoff-{}", hex::encode(nonce)));
+        good(fs::DirBuilder::new().mode(0o700).create(&root));
+        let marker = root.join("worker-started");
+        let worker = control(
+            &root,
+            "sentinel",
+            &format!(
+                "open({:?},'w').write('started')\nsys.stdout.buffer.write(r)",
+                marker
+            ),
+        );
+        let (context, plain) = data();
+        let deadline = Instant::now() - Duration::from_secs(1);
+        // A real worker thread must install the captured parent: the caller's
+        // thread-local scope alone would not constrain this exchange.
+        std::thread::spawn(move || {
+            let _parent = cec_abci::pndr_transport::request_deadline_scope(deadline);
+            let error = refused(seal_with_policy(
+                &worker,
+                &[0; codec::DELIVERY_PUBLIC_KEY_LEN],
+                &plain,
+                &context,
+                Duration::from_secs(60),
+                codec::EnvelopePolicy::Current,
+            ));
+            assert_eq!(error.kind(), ErrorKind::Timeout);
+            assert!(error.status().is_none());
+            let error = match exchange_bounded(
+                &worker,
+                b"bounded-escrow-request-DATA",
+                Duration::from_secs(60),
+            ) {
+                Err(error) => error,
+                Ok(_) => panic!("EXPIRED_ESCROW_EXCHANGE_STARTED"),
+            };
+            assert_eq!(error.kind(), ErrorKind::Timeout);
+            assert!(error.status().is_none());
+        })
+        .join()
+        .unwrap();
+        assert!(!marker.exists());
+        fs::remove_dir_all(root).unwrap();
     }
     #[test]
     #[ignore = "requires exclusive S24 private capture parent"]

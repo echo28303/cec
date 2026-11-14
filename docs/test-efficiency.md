@@ -128,6 +128,9 @@ Use the provider read-reuse implementation introduced by CEC commit [`9c89aef34c
 
 - For Swap Claim recovery permits, validate the complete retained DATA on one immutable selected reader per check, using the existing selected-send audit scope. Authenticate the live selection/generation/context/wallet and current writer at both edges, recheck expiry after the traversal, and retain original/child/mode/unsigned/partial-frame checks. Never retain that reader or mutable authority across requests. Administrative recovery and separate service preflights remain independent. The effective reissued getter also reuses its child reader's original validation rather than performing the same original subtree twice; no elapsed saving is claimed without measurement. The common effective-record getter now owns that selected DATA scope, including reads used by post-consumption verification and monitor deadlines. Metadata presence derives from the same complete result, removing its separate reader adapter and repeated predecessor traversal. The full read-only monitor selector likewise shares one selected DATA reader across original/successor/completion/recovery projections; both scheduler deadline checks still perform their own fresh observation and retain their distinct failure and permit-consumption behavior. Standalone recovery projection, complete swap-owner audit and recovery-binding traversals also use finite selected scopes, retaining all orphan/dispatch/unsigned/partial-frame checks and deriving binding source_head from the captured selection. Keep scopes separate across history refresh, witness reconstruction and service admission. Existing stage timers identify projection, reconciliation, reservation, service and response work; remaining scalar response reads are not a demonstrated whole-workflow speedup. Historical/component fallbacks and previously readable expired, Proved, paused or revoked DATA retain their existing semantics; no permit is created.
 - The S08 Core executor retains bounded private stderr as chunks arrive, before the terminal response. Use those stage lines to diagnose a stalled preparation without attaching to an owned process merely to locate its phase. A partial log, Accepted Continue or absent outbox cannot establish zero worker jobs; preserve UNKNOWN until actual terminal or financial evidence resolves it. The separately authorized Unit4 continuation binds the latest consumed Unit3 grant and missing terminal evidence, and performs fresh writer-locked reconciliation inside its own single 7,200-second allowance before considering its one fixed new child. Earlier clocks and consumed rows remain retained; no new allowance follows automatically. A fixed append-only software correction after a normally stopped metadata-only failure may retry the still-unused Unit4 capability under the same original clock; bind the actual failed request/reply/actor and stopped inventory, and refuse any already-consumed Unit4 row.
+- Native retained-state replay borrows the unchanged staking state for historical epoch projections; only monetary overlays copy it. Keep the full chronological accounting audit. The opaque prepared checkpoint retains the canonical staking bytes from the same audit that produced its state hash, and activation persistence reuses them only at the matching context, height and hash. No journal, signing-history or database comparison is skipped. Publication-candidate audits likewise run their overlapping engine, credit, history and blob checks once on the same immutable reader, retaining owned-input scope checks and the send audit. Repeated escape decisions may share one ancestor projection within that observation; each decision and the final live selection still receive their own checks.
+- The S08 controller reuses genuinely hash-verified immutable executable images within one process. Every use checks the canonical path and non-writable executable metadata; a changed expected digest, inode, size, timestamps, mode or owner forces revalidation. Selection, source, clock and current authority are not cached. On the retained 672,852,240-byte generator, one host-pin check read 673,441,650 bytes in 0.294 seconds; after first verification, 20 checks read 5,894,100 bytes total in 0.020 seconds. These are host-pin measurements, not native replay or financial-completion timings. An already running frozen selection remains unchanged.
+- Focused checks of this reuse passed: the existing 4,096-height staking construction/reopen case took 38.015 seconds, and `staking_prepared_bytes_survive_stage_activate_and_reopen` took 16.55 seconds excluding compilation. The latter checks two empty authenticated checkpoints, persisted canonical bytes, Stage/Activate reopen, repeat commits and wrong-input refusal; its three existing genesis ownership proofs create no payment proof or network service. These are component timings; full native restart timing with the optimization is still unmeasured.
 
 
 ## Privacy Coin ChatGPT project instruction
@@ -485,9 +488,11 @@ query result is not a fresh profile check.
 Core and the restored owner share a private user/PID namespace so the unchanged
 Core executable/configuration/RPC verifier can inspect its declared service.
 Original Bob/Carol state and host process-root aliases remain hidden. The
-declared host coordinator is outside that PID namespace: only the exact S08
-`r2/q/c.sock` endpoint admits kernel peer PID zero, with matching UID and all
-pinned-parent/socket and authenticated native-authority checks retained.
+declared host coordinators are outside that PID namespace. DIAG5 aligns the
+transport with the receiving mounts: only exact S08 `r2/p/c.sock`, `r2/q/c.sock`
+and `r2/r/c.sock` admit kernel peer PID zero, with matching UID and all
+pinned-parent/socket and authenticated native-authority checks retained. The
+owner-client/Stop policy remains separate and requires a visible positive PID.
 
 The two resident idle ticks measured 30.279 and 24.073 seconds. At the retained
 Core height, each made 913 CLI calls; unchanged tick two appended zero journal
@@ -730,12 +735,1677 @@ policy, funded-service or financial guards. The new r5 selection/roles/adoption,
 query/lease and clock files preserve all r4 records and the actual first-run
 clock; starting remains after offline checks and stopped inventory.
 
-Current main uses a newer staking body format than this retained fixture. Keep
-using the pinned historical execution artifacts for `r2`; current-format component
-checks do not qualify replay of those historical bytes. Main reserves
+Current main uses a newer staking body format than this retained S08 history.
+Keep each retained continuation on its explicitly selected historical execution
+artifacts; current-format component checks do not qualify replay of those bytes.
+Main reserves
 `CECSTK\x16\x00` for rotation/removal and uses extension tag
 `CECSTK\x17\x00` and explicitly refuses the historical `CECSTK\x10\x00`
 wrapper without converting or resetting retained state.
+
+Run2 stopped normally when both archive verifiers reached their fixed 60-second
+deadline. Their retained status files show timeouts at 59.970/59.975 seconds;
+`HistoryTiming`'s `scoped=false, remaining_ms=0` means no scoped deadline and is
+not an expiry diagnosis. The failed archive remains private, but its complete
+input frame and accepted descriptor were not retained. Do not fabricate an exact
+requalification or assume the staged Run2 lease is absent.
+
+Run3 uses separate r6 files and a v4 clock over the actual stopped H4064 cut,
+with the same material permit and the owner's five-run authorization. Preserve
+the v2/v3 clocks, original completion, any selected or staged Run2 DATA, and the
+sole original consumption marker. Append a distinct Run3 lease that binds the
+observed Run2 digest or absence. No proof, command, input, signing history,
+credit or handover count is reset. The first ten empty committed blocks are an
+observational performance checkpoint before any Claim action; overlap collection
+with normal service readiness and reuse the same services afterward. Measure
+cold reopening against the 60-second target and bound the ten-block observation
+at 180 seconds. Keep the 6300/4700/1300-second forecasts and recheck actual height
+after the probe. A private replay timing does not replace signed-public replay
+or wallet-tail evidence.
+
+Stopped Run3 inventory pins the four continuity journals by exact canonical file
+identity and metadata, without reading their contents. Keep those journals out of
+both inventory hash maps. Only normal locked native reopening owns complete
+journal authentication and database/event reconciliation before the H4064 check;
+the inventory does not establish signing history. Historical receipts remain
+unchanged. Small metadata and historical immutable records retain their hashes.
+
+The S08 reward/fee path reuses a private, exact checked staking-history prefix
+through checked native begin/finish transitions. Public encode, decode and hashing
+retain full validation; changed bytes, context, pending effects or unsupported
+owner/evidence/monetary state cannot use that receipt. The receipt is not serialized
+and grants no authority. Measure actual cold startup during the next necessary
+continuation, then reuse those services for the ten-block checkpoint and remaining
+work. Do not rerun the retained copy merely to attribute test-only reference-audit
+time; the first copy check passed correctness in 139.108 seconds and missed its
+60-second total-time target. That test duration is not a native startup result.
+
+Run3's first native startup stopped at the 60-second gate, before engines or
+Claim work. Its four continuity-journal file images remained unchanged; RocksDB
+had opened and rotated small metadata. Preserve that failure and the original
+Run3 clock. The scoped execution-adoption sidecar selects a corrected node,
+matching generator and driver under that same live clock, with a single-use
+startup marker; it does not change the financial selection, lease or run count.
+The correction omits DPoS claim key setup because S08 admission rejects those
+transactions. Required NAM and swap setup remain. Reuse the unchanged SDK profile
+result and artifacts; check the new generator's compiled profile. Host validation
+shares its checked executable images across preparation, profile and launch
+calls. Each node verifies its own actual executable once and owns its locked
+native history audit. Record the corrected runtime measurement separately before
+claiming a performance improvement.
+
+Both Run3 startups stopped before engines or Claim work, with all four journal
+file images unchanged. The next authorized allowance is Run4/r7. Its v5 clock
+retains the v4 fields and 10800/10200/600-second budget. The prior spent allowance
+is Run3/r6, while the last installed native effect lease is Run2/r5; keep those
+distinct. Core accepts only the exact Run4-to-installed-Run2 transition. Wallet
+and Store append separate Run4 records, preserve the original records and
+uncertainty, and refuse a conflicting Run3 selection. The old one-use Run3
+execution API is removed from current code; its immutable artifacts remain.
+
+Replay now reuses the existing cached empty NAM tree root instead of deriving
+the identical 32-level root during every staking validation. Read-only epoch
+projections borrow state, and an absent deferred commission does not trigger an
+unused full-state clone/checkpoint. Required canonical checks at real mutation
+boundaries remain. The host shares checked immutable executable images between
+artifact preparation, profile and launch checks within the same startup.
+
+The 60-second cold-start target is recorded separately from startup authority.
+A progressing startup may finish within the existing preopen/adoption deadlines
+and reserved 6300-second tail; it is not killed merely to turn a missed target
+into another full reopen. Record a missed target honestly, keep the two-epoch
+observation bounded, and continue with those same services when current checks
+permit. No speedup is inferred from source changes alone.
+
+Run4/r7 completed native preopen and lease adoption in **106.498 seconds**. The
+60-second target was missed. Its measurement collector then rejected valid
+processes because it compared integer start ticks with the launcher's string
+records. The failure occurred before any commit samples or Claim query, but was
+only surfaced after history/provider/Core setup. The collector now uses the
+existing string identity, has a real local-process refusal regression, and
+surfaces terminal failures before later expensive setup. Preserve the failed
+report; do not relabel it as a two-epoch measurement.
+
+Normal Run4 cleanup left all 356 recorded native PIDs absent. The stopped signed
+tip is H4081; its small read-only checkpoint lookup took 0.067 seconds, and the
+terminal inventory read zero continuity-journal bytes. With the unchanged
+6300-second completion forecast, H4081 leaves no block for another startup under
+the 4607 monitor bound. Do not repeat that known-failing path. The final allowance
+under the existing five-run decision needs a separately recorded, authenticated
+height successor; earlier permits, clocks, hashes and financial uncertainty stay
+unchanged. This preparation does not start that allowance.
+
+The owner's current testing order is **one block, one epoch, two epochs, then
+advanced tests**. For Run5's authenticated five-block profile, the controller
+checks cumulative 1, 5 and 10 consecutive committed blocks, with cumulative
+36-, 90- and 180-second budgets. Each successful stage retains a small receipt;
+the first failed stage stops before history, provider, Core owner or wallet setup.
+The same native processes continue into the next stage and the original payment
+only after all three gates pass. The former background-observer overlap is
+removed. Local RPC commit observations remain distinct from the required final
+independent signed replay. No new chain or duplicate journal scan is introduced.
+
+Paged staking materialization now retains one `encode_with_hash` result for both
+persisted bytes and the state-hash contribution, removing the second full audit
+of the identical state. External decode/open checks and checks after actual
+mutations remain. Runtime savings are not yet measured.
+
+Run5/r8's fixed successor preserves the original permit as its authenticated
+parent and binds the actual installed Run4 clock and stopped H4081 checkpoint.
+It allows native/monitor heights 5120/5119, keeps 14 handovers and the
+10800/10200/600-second allowance, and preserves the original descriptor,
+configuration, genesis, Claim candidate/proof, terms and uncertainty. Earlier
+canonical state bytes stay unchanged through H4081; the successor is encoded
+from H4082. Store and wallet records append distinct Run5 entries, including
+the observed earlier wallet leases or their absence. No generic height increase
+or new financial/proof slot is introduced.
+
+Providers and Core readiness do not consume the retained-history service.
+Create its corpus at the first wallet step's actual cut, instead of creating an
+earlier corpus and rebuilding it after startup advances the chain. The corpus
+builder reuses the already parsed block header. Current policy, service, source
+and financial authority checks still apply at their effect boundaries. Explicit
+sandbox metadata copies include required predecessor selection/clock/roles, so
+continuation does not depend on leftovers from an earlier service mirror.
+
+The corrected Run5 probe completed one/five/ten committed blocks in
+12.017/60.073/122.167 seconds. Its weighted quorum check authenticates the current
+validator vector and requires more than two thirds voting power; two signatures
+can suffice for this profile. Reuse this completed block/epoch evidence for the
+unchanged consensus path. Startup activation and current authority are checked
+freshly. The report remains distinct from final independent signed replay.
+
+The subsequent original-continuation phase exposed repeated provider payload
+audits: two provider domains accumulated 1.294 TB of logical reads before normal
+stop. Scalar private facts and public inclusion checks can each reach a fresh
+provider observation. Reconciliation now groups its existing bounded operation
+page through one immutable private snapshot and one public inclusion batch,
+retaining authority checks before/after and ordinary checks at mutations. The
+small signed fixture establishes parity and relevant refusals; runtime savings
+on retained state remain unmeasured until the next necessary continuation.
+
+Five further prospective allowances are separately authorized. A bounded v7
+clock maps ordinals 6 through 10 to r9 through r13, preserves the installed
+Run5 permit and 5120/5119 bounds, and separates consumed allowances from the
+actual installed predecessor. Earlier clocks, UNKNOWN, proofs and financial
+inputs remain immutable. No allowance begins during offline implementation,
+checks, review or stopped inventory. The next necessary run reuses the passing
+block/epoch gates rather than repeating them.
+
+Run6/r9 reused those gates and stopped normally at provider startup after two
+provider domains accumulated about 396 GB of logical reads. It had not reached
+Core, history export or the wallet continuation. The reached multiplier was
+startup inventory: each bounded object or certificate batch repeated a full
+payload audit. Wallet reconciliation batching cannot fix that earlier path.
+
+Current-local startup inventory now uses one finite request per provider domain.
+The existing write lock, complete physical/metadata/accounting audit, current
+capability checks and WAL barrier cover the whole request. The payload bytes
+already checked by that audit are emitted in bounded provisional frames, along
+with signed catalog pages and historical certificates. The client returns an
+inventory only after the complete frame and exact catalog/receipt/count checks;
+EOF or failure cannot yield a partial trusted result. This adds no cross-request
+authority cache. Ordinary endpoints retain their existing explicit path, and a
+failed current-local stream never falls back to repeated scans.
+
+Only identical, fully verified terminal certificates from both domains survive
+as immutable historical DATA during discovery. Pending and absent observations
+are discarded before any reconciliation; those operations retain fresh scalar
+checks and mutations. A pending ID therefore does not make all later completed
+IDs repeat full audits. Startup logs report each scope's exact payload bytes and
+elapsed time. The retained runtime benefit is not established by a small fixture;
+measure it at the next necessary continuation without repeating block/epoch
+smoke checks or scanning the stopped journals.
+
+The genuine socket regression uses three 64-byte objects, multiple catalog and
+transaction frames, and asserts exactly three payload readbacks and 192 emitted
+payload bytes. It passes in 0.65 seconds, including incomplete/corrupt/foreign
+authority refusals. The existing signed-certificate regression passes in 0.017
+seconds with complete–pending–complete history and crossed-history refusal. These
+are scoped payload measurements, not whole-process I/O ceilings.
+
+Artifact selection, the S08 manifest and original worker checks share the same
+process-local immutable image receipt. Role aliases and hard links reuse one
+verified read of that inode; another inode or a changed image requires its own
+validation. Build manifests, current context, owner/mode, expected digest and
+deadlines remain checked. The tiny artifact cases exercise both loader orders,
+changed bytes, replacement and crossed identity without opening retained binary
+objects.
+
+Before binding the private Core supervisor control socket, a refused connection
+may remove only that fixed, privately owned, unchanged socket inode. Live or
+uncertain endpoints and owner/wallet sockets remain untouched. A clean probe
+connection that sends no command or descriptor does not stop the live supervisor.
+This handles a retained control socket after interrupted supervisor cleanup.
+
+After the original S08 Claim and its exact payout audit complete, use the explicit
+`prepare-operational-tail` / `resume-operational-tail` entrypoints with the next
+remaining finite run ordinal. Pin and reuse the completed Claim, payout snapshot,
+and original onward approval; query that same onward command before ordinary
+Continue. A dispatch marker without a retained outbox still refuses. This path
+does not issue another Claim, replace the onward request, or repeat completed
+snapshot imports. New capture labels bind the prospective slot's deadline while
+preserving the old captures and financial command. Incomplete snapshots retain
+their original authenticated cut. Once all financial observations are complete,
+only the missing final signed replay runs.
+
+The fixed tail height successor retains the Run5 permit and the installed Run8
+clock as predecessors, with native/monitor limits 6144/6143 and the same 14
+handover ceiling. Its expected activation checkpoint is H4961; historical state
+bytes through that height retain their earlier permit. Stopped database point
+reads are only preflight hints. The normal single writer reopen must authenticate
+the checkpoint and reject staged or pending transitions before activation; the
+existing Comet handshake then reconciles its retained H4962. No signing journal
+scan is added to stopped inventory. The remaining forecast excludes the completed
+Claim/payout and retains 3000 seconds for onward/intakes, 600 for final accounting
+and replay, plus the separate startup and cleanup reserves.
+
+Comet may retain block H4962 while its application is still committed at H4961.
+Its startup handshake replays that block before the RPC listener starts. The
+final slot selects a separately pinned observer that reads the two retained
+public block/validator records for this one typed successor block. It applies
+the same hash, time, app-hash, validator, signature and evidence checks as RPC;
+missing or altered records refuse. Later blocks use normal RPC. Original
+genesis and history verification keep the original observer and signing state.
+The focused real Comet handshake test covers this recovery with RPC absent;
+do not repeat a full native launch merely to test the transport correction.
+
+Restored-wallet recovery authenticates the original helper's pathname as well
+as its bytes. Select the captured `runtime.json` artifact pin and mount that
+same path into the Core view; a same-byte `native/bin` copy is not an equivalent
+recovery identity. Before another expensive continuation, construct the actual
+restored owner configuration and exercise the runtime's existing worker-pin
+check offline. A successful SDK/profile check alone does not cover this join.
+
+The ignored S08 `swaps_s08_sdk_restored_config_and_guarded_onward_preflight`
+check additionally uses the existing guarded wallet reader for a single local
+audit and exact original-command observation. It cannot write the selected
+wallet, start providers or issue a command. It reports dispatch, retained
+outputs, pending publication, input locks, amounts and saved policy horizons,
+then verifies the selected head and publication marker stayed unchanged.
+Ordinary Contact's saved creation ID is distinct from its owner workflow ID;
+bind both through the same native command instead of assuming equality.
+These local facts do not establish fresh provider authority or public input
+nonconsumption. Keep normal current checks and the dispatched-without-outbox
+refusal before any financial continuation; the diagnostic grants no recovery
+permission. Reuse its unchanged results rather than launching a network to
+rediscover the same refusal.
+
+The separately approved original-Transfer continuation uses typed slot 11/r14,
+clock v8, and exactly 7200 seconds (6600 actions plus 600 cleanup). Its owner
+amendment and original preparation receipt are pinned independently. Preserve
+the historical clocks, 14-handover ceiling and 6144/6143 heights. Finish offline
+profile/configuration work before the first selected live service launch starts
+this one clock; live provider/public reconciliation belongs inside it.
+
+Startup deadlines must use the selected remaining-work forecast too. The r14
+onward-only tail is 3600 seconds (3000 onward/intakes and 600 final accounting
+and replay), not the historical 6300-second Claim tail. Retain the separate
+300-second post-node startup reserve and 600-second cleanup reserve. The first
+r14 launch exposed this stale reserve before any native node or provider
+started. A narrowly bound controller correction may continue only that same
+clock after verified orderly cleanup; it does not renew time, issue another
+financial command or restore a consumed reconstruction capability.
+
+The r14 node launch must pair ordinal 11's master digest with
+`s08-original-transfer-owner-amendment-r14.json`, not the older five-further-runs
+file. The production evidence constructor and its focused file/hash test cover
+this join. A fixed executable cannot replace the node pinned by an already
+started clock's immutable selection: preserve that failed selection and stop
+rather than overwrite its artifact, rewrite its clock, or silently select a
+successor. The failed r14 startup reached this refusal before opening a writer;
+no engine, provider, onward worker or reconstruction capability was started.
+
+Recovery keeps the original Contact owner command, native command and distinct
+creation ID. Compare the immutable preparation digest with the original guarded
+receipt, while deriving the current head and ownership immediately before
+atomic one-use consumption. The serving actor answers the exact original query,
+receives typed recovery DATA through its private handle, then processes the same
+Continue. It first reuses an exact retained candidate with zero new proofs.
+Missing output after dispatch remains guarded for ordinary callers; partial or
+crossed retained results and consumed grants never authorize another proof.
+
+Completed selected-job results are retained in the existing encrypted auxiliary
+records before adoption checks or orderly cancellation. This inactive DATA uses
+the held writer lock and authenticated local identity/selector, changes no
+financial head, and grants no publication authority. Exact ticket and output
+bindings reject a late original result after another generation is selected.
+Stop prevents further handoff, drains available results, and gives unfinished
+workers only a bounded grace; unfinished work remains UNKNOWN. An unobserved
+hard crash is never proof of nonexecution. Later adoption/protection/publication
+still requires current authority, policies and unspent inputs; each seal exchange
+is clipped to the original absolute parent deadline.
+
+
+S08-NS1 selects one closed ordinal-12/r15 time-and-artifact successor (clock v9).
+It preserves failed r14 clock/selection/cleanup and the original Transfer amendment
+and preparation receipt. Its financial master and native-command keyed one-use
+reconstruction record remain r14's; its separate prospective time-owner record
+cannot replenish that permission. The installed predecessor remains ordinal 10,
+because the failed r14 nodes refused before opening writers. The initial selected
+checkpoint is H5001. No general renewal or arbitrary next slot is supported.
+
+Prepare with `prepare-original-transfer-successor --run-ordinal 12 --roles <checked-roles>`
+and execute with `resume-original-transfer-successor --run-ordinal 12` through
+`scripts/swaps-s08.py`, using the retained root. Complete affected builds, focused
+checks, independent delta review, actual selected-metadata node preflight and
+restored helper/configuration checks before execution. The new 7200-second clock
+(6600 actions plus 600 cleanup) starts at the first selected live service launch.
+Keep the 3600-second onward/accounting tail and separate startup reserves; reuse
+original Claim/payout evidence and reconcile the exact original onward operation
+before any permitted reconstruction. The six requested stage durations describe
+necessary execution, with pure proof time separate and overlaps explicit.
+
+This successor removes no financial guard. It reuses existing immutable selection,
+clock, effect-lease and recovery records rather than adding another journal or a
+renewal service. Historical r14 records remain immutable.
+
+
+The first r15 node reopen exposed a separate durable-store omission: effect-lease
+keys existed only for ordinals 2 through 10. The explicit 11/12 keys and focused
+persistence/reopen regression preserve the existing key prefix. Its failed
+135.609-second startup and zero-overrun cleanup remain retained.
+
+The one closed `prepare-original-transfer-store-correction` /
+`resume-original-transfer-store-correction` route uses `--run-ordinal 12 --root`
+with the exact retained root (and `--roles` for preparation). It selects separate
+`r15-store-corrected` artifact/reader records, pins the failed clock, selection and
+cleanup, and uses the same original r15 absolute clock. Corrected execution
+identity is checked separately from the original financial clock-selection digest.
+The v9 parser, installed predecessor, recovery-grant schema and original one-use
+consumption remain unchanged; this route grants neither time nor reconstruction.
+
+
+R15 closeout retained further controller failures: create-only updates of the
+six-duration table and fixed capacity-report path, plus rejection of the two
+pinned host-correction variables at the private Core supervisor boundary. Timing
+updates are now atomic and non-authoritative; capacity reports use the existing
+selected-attempt path. The supervisor accepts those two variables only for the
+exact selected host pin. Actual writer, CLI dispatch and supervisor-envelope
+regressions cover these observed paths. Authority records remain create-only.
+
+Current matched measurements support a 500-second startup forecast: native
+startup 156.284 seconds, provider initialization 121.859 seconds, and measured
+artifact/profile/Core setup within the remaining envelope. The final retry's
+native startup was 162.101 seconds. Keep the 3600-second onward/accounting tail,
+300-second post-node scheduling reserve, original absolute cutoffs and cleanup
+reserve. Do not substitute these component measurements for completed payment
+or replay evidence. The final capacity-report fix was checked offline after
+cleanup; no subsequent live financial execution was selected. Original onward
+reconciliation, proof/protection/publication and final accounting/replay remain
+incomplete. Another allowance or reconstructed payment is not implied by the
+published fixes; retain the original unused financial permission and UNKNOWN.
+
+S08-NS2 is one separately authorized closed ordinal-13/r16 time/artifact
+successor, clock v10, with 7200 total seconds (6600 action and 600 cleanup).
+Its predecessor is the actually installed ordinal-12 clock, not the earlier
+ordinal-10 setup. The current stopped signed checkpoint is H5012; the older
+H5001 receipt remains historical. Preserve both original and corrected r15
+selections. The financial master and native-command keyed reconstruction quota
+remain the original r14 records; this successor grants no additional proof.
+
+Use `prepare-original-transfer-successor --run-ordinal 13 --roles <checked-roles>`
+and `resume-original-transfer-successor --run-ordinal 13` through the retained
+S08 controller. Finish the real Store append/reopen, CLI/broker/guest envelope,
+restored helper, repeated telemetry/capacity, selected-artifact and stopped
+inventory checks before the first live launch starts the single new clock.
+The broker and guest rehearsal uses the same receiver functions as production
+with a bounded no-wallet executor; its disposable namespace fixture does not
+establish retained financial acceptance. Repeated capacity captures append
+distinct attempt files, and financial capacity checks still fail closed.
+Keep the measured 500-second startup and 3600-second remaining tail forecasts,
+with the 300-second post-node reserve within startup and 600 cleanup separate.
+The original onward operation must reconcile first; exact retained results or
+inclusion require zero new proofs. Collect the six stage durations only during
+necessary execution. Simplification: extend existing finite paths and fixtures,
+without a renewal framework, second financial journal or replacement payment.
+
+NS2 reached actual ordinal-13 native adoption and provider readiness, then the
+same original Transfer Continue returned `AUTHORITY_GUARDED`. Its remaining
+read-only queries did not establish candidate progress. The attempt is closed;
+no further live continuation is selected. Controller cleanup stopped the owned
+services with zero overrun. The private PID boundary refused host-side actor
+Stop, so controller shutdown was used and no terminal actor report was produced.
+Keep the old worker UNKNOWN, the shared reconstruction consumption unresolved,
+and all locks/records retained; do not infer an unused permit or zero new jobs
+from the missing report. The onward receipt, final accounting and independent
+signed replay remain incomplete. See the current S08 support report for the
+measured scopes; do not restart or recheck the closed window without new authority
+or materially changed evidence.
+
+
+### S08-DIAG1 offline diagnosis and orderly Stop
+
+DIAG1 supplies no retained service restart, clock, effect lease, reconstruction,
+Continue or payment authority. NS2's original financial scope and UNKNOWN evidence
+remain retained. Its archive-helper receipts identify the immediate refusal:
+both pinned helpers were killed at their shared 60-second verification deadline
+(`Verifier::verify_before` timed-out completion guard). That maps through
+`Poisoned` and `PersistenceUncertain` to public `AUTHORITY_GUARDED`; it does not
+establish expired financial time or missing approval. The verification deadline
+and all financial checks remain unchanged. The retained receipts do not identify
+why helper work exceeded that budget, or distinguish the failed policy-floor
+selection from an attempted consumption selection.
+
+The existing `swaps_s08_sdk_restored_config_and_guarded_onward_preflight` diagnostic
+uses a guarded exclusive local head and protected read lease, with complete
+index/domain checks and unchanged head/marker checks. It now classifies the
+original-native-keyed retained/selected consumption pair and the retained
+result/outbox independently, including on a broader projection failure. Expired
+consumption records are authenticated historical DATA, never a recreated permit.
+The supplied metadata target is not a claimed tip: `selected_replay_height` comes
+from the authenticated selected head. Current provider authority, public inclusion
+and spending permission are not checked. Keep the private report local.
+
+Closed internal `PNDR_CONTACT_RECOVERY` stages distinguish original lookup/Query
+association, request/preparation checks, paired consumption commit/readback,
+post-consumption refresh/deadline, queue and response. They preserve errors and
+check order, carry no private payloads, and are not evidence of durable consumption.
+
+Orderly Stop follows the active authenticated supervisor/guest request connection
+into the serving PID namespace. Only the closed `owner_stop` control is accepted;
+the guest invokes the exact owner's existing authenticated IPC Stop. Long logical
+paths still use pinned path/inode checks, and `SO_PEERCRED` still refuses foreign
+or PID-zero peers. Stop gets one finite 15-second cleanup grace independent of the
+financial action cutoff; duplicate Stop cannot reset it. The controller waits for
+the terminal executor response before tearing down services. A missing terminal
+response remains a failed shutdown, even if process cleanup succeeds. Existing
+completed-result retention is reused; no replacement retention mechanism is added.
+Retained-wallet continuation, full financial integration and final S08 replay
+remain outside DIAG1 authority.
+
+The completed DIAG1 guarded audit authenticated local wallet H4695/generation125:
+`ABSENT_PAIR_VERIFIED_AT_LOCAL_HEAD`, separately result `ABSENT`, with original
+40-CEC reservation/scope intact and no outbox, protection, frames or pending
+publication. Head and marker stayed unchanged. These are local DATA facts; old
+worker UNKNOWN and NS2 new proof count UNESTABLISHED remain. Public inclusion,
+provider freshness and current spending authority were not checked. A later
+exact-original continuation requires separate explicit authority, fresh current
+checks and resolution of the archive-workload timeout; no replacement grant or
+live window was created. Focused component checks and the disposable long-path
+Stop rehearsal passed; full retained financial continuation/replay was not run.
+
+### S08-DIAG2: bounded immutable archive audit DATA
+
+DIAG2 selects offline archive inspection only. It grants no retained startup,
+owner activation, Continue, financial reconstruction/proof permission, clock,
+lease, live artifact adoption, main merge or S09. Reuse DIAG1's unchanged Stop and
+local consumption evidence at its original head; local absence, old-worker
+UNKNOWN and an unestablished NS2 proof count remain distinct from authority.
+
+The failed NS2 roots each retain one `input.native` and one failed status. Their
+archive bytes agree. Recover the complete request from the authenticated target,
+retained source head/private descriptor, original context/wallet and age identity.
+The native command kind is **not** the rooted-private format tag: the producer in
+`joint_head` selects kind 1 when the public record is unchanged, otherwise kind 2.
+A reconstructed canonical frame is not a retained original stdin capture. Keep
+missing bindings and representative requests explicit rather than substituting a
+bootstrap target/source pair.
+
+The helper's publication audit now uses a temporary immutable DATA reader for its
+runtime domains, retaining the owning guarded Joint lease and the exact selection
+checks at both edges. The reader has no writer, history overlay, publication
+budget or export capacity. Its bounded object table reuses authenticated decrypted
+bytes only inside that one audit: at most 8192 objects and 8 MiB of zeroizing
+plaintext. First reads hash/decrypt and validate the complete envelope. Reuse opens
+the same no-follow 0400 object and checks device, inode, length, mode, owner, link
+count, modification time and change time including nanoseconds. Rewrites or
+replacement fail closed; envelope schema/wallet/context and all domain validators
+still run. Above the soft table bounds, reads retain complete validation without
+reuse. Nothing survives into another request or writer.
+
+The matched workload showed repeated workflow/swap object decryption and reads;
+merely switching to an immutable reader did not materially reduce runtime.
+Keep complete restore passes, index/blob/key/domain audits, parent/retention and
+ancestry checks, archive hashes, durability, descriptor equality and independent
+helper execution. No necessary audit or fsync was removed. Do not broaden this
+DATA scope into a live-state or cross-request acceptance cache.
+
+The parent explicitly enables `CEC_PNDR_ARCHIVE_TIMINGS=1` in its cleared child
+environment. Direct helper invocations retain their quiet-stderr contract unless
+that diagnostic variable is selected. Closed helper stderr stages record wall
+time and process CPU and `/proc/self/io`
+counters without payloads. Counters are cumulative; subtract stage endpoints and
+keep nested/overlapping stages separate. Binary stdout is unchanged. Parent status
+records separate frame preparation, spawn, pipe delivery and successful result
+parsing. Both children still share the same absolute production 60-second bound,
+including comparison and final immutable-reader checks; they each use Rayon4.
+Cargo16 is a separate build budget.
+
+`pndr_archive::genuine_reader_adoption_tests::archive_component_pair` is an ignored,
+non-authorizing DATA seam for an explicitly supplied private request, pinned 0500
+helper and fresh private scratch root (`CEC_ARCHIVE_COMPONENT_REQUEST`,
+`CEC_ARCHIVE_COMPONENT_HELPER`, `CEC_ARCHIVE_COMPONENT_ROOT`). Optional
+`CEC_ARCHIVE_COMPONENT_DESCRIPTOR` supplies an independently checked private
+reference. It calls the production parallel subprocess join and final pinned
+reader/deadline checks, then discards the completion. It does not construct live
+reader-adoption authority. Run with a read-only retained filesystem and only fresh
+private scratch writable; preserve all original evidence. A separately capped
+single-helper diagnostic (at most 180 seconds) cannot satisfy paired readiness.
+See the matching support S08 SUMMARY for actual artifacts, measurements, refusals
+and remaining live selection requirements. No helper timing is a live-stage or
+proof-generation duration.
+
+### S08-NS3: checked adoption and the original Transfer
+
+The submitted closeout v0.3.0 goal authorizes one closed ordinal-14/r17 successor,
+clock v11, with 7200 total seconds (6600 actions and 600 cleanup). Its installed
+predecessor is ordinal 13/r16. A bounded stopped public-data check independently
+verified committed H5075 on all four validators; this is distinct from the old
+lease's H5012 activation checkpoint and the last-signed metadata. Normal locked
+reopen still authenticates the retained history before effects.
+
+Use `prepare-original-transfer-successor --run-ordinal 14 --roles <checked-roles>`
+and `resume-original-transfer-successor --run-ordinal 14` with the retained root.
+Preparation requires the separate prospective NS3 owner record, exact prior
+clock/selection/cleanup, unchanged original r14 financial master and preparation,
+and current stopped inventory. No previous clock, selection or consumption row
+is overwritten. The 4100-second restart forecast remains 500 startup (including
+300 post-node), 3000 onward/intakes and 600 final accounting/replay; cleanup is
+separate. The 14-handover, 6144/6143-height and signed service/policy limits remain.
+
+Before starting retained services, run the actual selected reader-adoption test
+`s08_reader_adoption_selected_archive_two_invocations` on the pinned authenticated
+DIAG2 kind-1 generation125-to126 request and independent full-audit descriptor.
+It reads the selected paths, roles and adoption, checks the original context,
+pins both immutable helpers in separate scratch roots, calls `Verifier::verify`,
+compares the reference and discards the completion. The shared 60-second bound,
+Rayon4 per helper and both full audits remain. Compile affected successor readers
+beforehand and verify their new clock/grant/paired-consumption DATA through actual
+archive/domain readers in disposable encrypted scratch; the old helper's success
+on pre-successor DATA alone does not establish that compatibility. Keep all
+retained files read-only during these checks, with the explicit
+`CEC_S08_READER_GENUINE_SCRATCH` path beneath the only writable scratch mount.
+The `contact_ns3_disposable_archive_selected_helper_accepts_complete_rows` fixture
+uses the pinned DIAG2 archive as its cryptographic DATA source because the original
+master fixes the real payout nullifier and preparation. It appends only absent
+rows in a fresh guarded copy and invokes the selected helper; no retained writer
+or financial permission is consumed. Reuse unchanged DIAG1/DIAG2 refusal
+and Stop evidence instead of repeating their campaigns.
+
+The running owner must first reconcile the exact original command, shared quota,
+retained results/publication and current public input state. Reuse exact retained
+bytes or inclusion with zero new proofs where possible. Only the same original
+at-most-one reconstruction authority may continue; old local absence, UNKNOWN,
+missing reports and time succession cannot replenish it. Capture the six actual
+durations with nested archive/proof/protection work separated. Use the DIAG1
+authenticated in-namespace Stop and retain the terminal actor report before
+teardown. A conclusive refusal closes this one attempt; there is no automatic
+renewal, replacement payment, main merge or S09.
+
+Simplification: extend the existing finite paths and append/reopen fixtures,
+and reuse the existing selected wrapper and encrypted records. No renewal
+framework, second financial journal or extra proof capability is introduced.
+
+The initial r17 controller construction stopped at the lab selection-path check,
+before any retained service or clock. Preserve that selection and its successful
+offline reader checks. One fixed prestart correction selects `r17-checked`
+selection/roles/adoption/stopped records, with the same absent `started-r17.json`,
+original NS3 owner and financial master. Its immutable correction record pins the
+failed selection and refusal; it grants no time or reconstruction. Check the
+actual normal lab loader and publication effect-clock guard before starting.
+The checked loader rehearsal then caught a JSON encoding mismatch in its new
+adoption digest check: use compact sorted JSON without a newline, as the existing
+producer and Rust reader do. Its fixed `r17-final` selection retains both earlier
+selections and correction records, and still uses the same single NS3 clock and
+financial master. No retained service or clock preceded these DATA refusals.
+The later fresh-handoff check exposed an added duplicate profile query in the
+lab selector. Remove that duplicate; retain the original bounded fresh handoff
+and its full checks. `r17-ready` binds this pre-clock refusal and preserves all
+earlier selections, with the same original NS3 clock. The real preflight now
+exercises selection, SDK profile validation **and** fresh handoff together.
+
+### S08-NS4: confirmed-transfer receiving and immutable replay
+
+The submitted closeout v0.4.0 goal selects one prospective ordinal15/r18 window:
+7200 seconds total, 6600 actions and600 cleanup. Clock v12 binds the installed
+NS3 clock, actual stopped H5599 checkpoint and confirmed original Transfer.
+The financial master and consumed reconstruction remain historical DATA. No
+ordinal15 financial recovery grant is supported. Native6144/monitor6143 and14
+total handovers remain independent limits; a run ordinal is not a handover count.
+
+Use the closed `prepare-intake-only-successor` and
+`resume-intake-only-successor` entries with `--run-ordinal 15`. They require the
+original request/result/input and consumed-pair joins before receiving work.
+Missing or crossed evidence refuses; it cannot select the payment tail. The
+receiving actor refuses outgoing commands and background financial work, while
+normal incoming validation, protection and publication remain enforced.
+
+The offline `swaps_s08_ns4_guarded_data_preflight` reads the selected Bob/Alice
+heads under their guarded read leases and writes a new private report selected
+by `CEC_SWAPS_S08_NS4_DATA_REPORT`. It checks original consumption/result DATA,
+Alice's cursor and frames, pending-publication presence and unchanged sources.
+Pending payloads require reconciliation through their normal exact receiving
+path. Offline DATA never supplies current publication authority.
+
+Stop derives the active owner from the checked request and binds its phase,
+session and actual socket identity in the guest PID namespace. Owner0 receiving
+and any selected owner2 observation use the same authenticated route. Preserve
+peer/path guards, available results and the single nonrenewable15-second cleanup
+grace. Reserve drain headroom before cutoff; synchronous audits retain their
+full bounds. Missing terminal reports remain unknown.
+
+H5477 is the shared observation candidate, distinct from stopped H5599. Reuse
+Bob's complete snapshot/audit only with matching independently signed H/H+1
+replay and original transaction inclusion. Resume only missing Alice/Carol
+observations, without rewinding selected state. Immutable replay uses the
+supported generator `__replay` DATA entry with the selected tail permit and a
+finite1800-second bound; it grants no service restart or writable-owner open.
+Stop live dependencies before offline replay/report work. Keep all failed
+attempts and their clocks, including NS3's missing Alice terminal report.
+
+Simplification: the new entry removes completed funding, Claim, Transfer,
+reconstruction and Bob intake from execution; it reuses existing receiving,
+snapshot, external-accounting and signed-replay checks. Remaining-stage budgets
+come from retained measurements and explicit uncertainty, never the superseded
+4100-second whole-payment forecast. Component tests, actual cutoff/Stop and
+selected-reader checks precede the sole live window. The support S08 report
+records their actual scope and the final acceptance result.
+
+The first NS4 Journey preflight refused before any clock or retained service:
+its full signed replay result exceeded a metadata-only1 MiB pin bound. The
+checked preparation uses the existing64 MiB capture bound for that replay only.
+`r18-checked` selection/roles/adoption/stopped records bind the fixed prestart
+correction and preserve the rejected unsuffixed records. The same absent
+`started-r18.json`, owner instruction and consumed financial lineage remain;
+this correction supplies no additional time, reconstruction or financial grant.
+
+### S08-DIAG3: isolated provider reopen only
+
+The stopped q/sb database has263 secure regular files:181 archived RocksDB info
+logs and82 other files. The original `verify_db_files` total256 limit rejects it
+before DB open. RocksDB11.8.1 rotates info logs on open and defaults to retaining
+1000; these diagnostic files are distinct from WAL, MANIFEST, CURRENT, OPTIONS
+and SST. Provider options now select that1000 retention explicitly. Preflight
+keeps the existing256 budget for other files (including current LOG), plus at
+most1000 exact `LOG.old` / `LOG.old.<decimal-u64>` archives. Every admitted entry
+still requires a regular non-symlink file, current ownership and0600; roots remain
+0700 with no-follow traversal. At most1256 entries pass. The extra archive slot
+beyond normal999 archives permits one pre-purge rotation. Repeated failed opens
+or deletion failures can exceed this finite local admission policy; it is not a
+promise to admit every recoverable RocksDB directory. No originals were cleaned.
+
+The focused selector is `--lib db_file_tests` in
+`experiments/pndr-mailbox/Cargo.toml`, with the standing Cargo16, release, locked,
+offline build policy and compatible target. The ignored
+`store::reopen_component_tests::retained_copy_complete_reopen` is DATA only and
+requires a private-copy marker plus explicit diagnostic selection. It invokes the
+production domain reopen/full audit and compares a length-delimited digest of
+every logical key/value before and after. Its test-only phase counters separate
+config, metadata, writable scratch DB open and full audit. Never point it at an
+original writable namespace: use the existing read-only-host bubblewrap pattern,
+private PID/user/network namespaces and a complete independently authenticated
+copy mapped at the original logical path. Preserve all WAL/diagnostic files,
+config, seed and copied clock; record inode/device/ctime/path differences.
+
+Use finite process/output bounds and reap the component. Bound stdout/stderr in
+the collector; a process-wide file-size limit also limits RocksDB recovery writes
+and invalidates the experiment. Copies and recorded logical time grant no service
+authority. DIAG3 selects no provider listener, Core/owner actor, live artifact
+adoption, clock/lease, financial action, replay rerun or next execution allowance.
+The maintained support S08 report owns actual outcomes and timings; the six
+historical live-duration rows and incomplete financial acceptance remain separate.
+
+### S08-NS5: corrected provider and the missing receiving tail
+
+The submitted closeout v0.5.0 goal selects one prospective ordinal16/r19,
+clock v13, through the existing `prepare-intake-only-successor` and
+`resume-intake-only-successor` entries with `--run-ordinal 16`. Its predecessor
+is the actually installed ordinal15/r18 clock, authenticated post-NS4 stopped
+inventory and signed H5599 checkpoint. Preserve every earlier record. The
+7200-second allowance (6600 actions plus600 cleanup) starts immediately before
+retained services, after offline checks, review and artifact verification.
+No ordinal16 financial recovery grant exists; reconstruction remains consumed.
+
+Select the frozen corrected DIAG3 production coordinator as both `provider` and
+`current_discovery`, with its actual compilation origin and exact source closure.
+Its domain children use that same executable. Inspect metadata across all twelve
+selected provider namespaces before launch; retain full normal locked startup
+audits. Reuse DIAG3's complete copied-domain reopen and record equality; do not
+repeat its campaign or manually remove RocksDB logs. Rebuild only the operational
+clock/selector/reader consumers invalidated by the new finite slot.
+
+Reuse the exact confirmed original Transfer, Bob's H5477 snapshot and the
+independent H5477/H5478 replay with unchanged corpus/context/verifier/result
+bindings. Finish Alice's original39-CEC receipt/protection/normal reopen and
+eligibility, Carol's matching observation, and native/external accounting.
+Receiving publication requires current authority independently of accounting at
+an earlier cut. Never rewind a wallet, repeat the Transfer or issue a new proof.
+Use authenticated active-owner Stop and collect actual terminal counters.
+
+The starting forecast remains5030 action seconds plus600 cleanup; Alice1800 and
+Carol1500 remain uncertain intake allocations. At stopped H5599 the monitor6143
+limit leaves544 blocks, nominally6528 seconds. Four validators,12000ms/five-block
+cadence, native6144,14 total handovers, signed policies and service horizons are
+unchanged. Recheck the full unfinished tail against live bounds at its existing
+boundaries. A conclusive refusal closes this single attempt without renewal.
+
+Simplification: extend the existing finite receiving route and reuse corrected
+provider bytes and completed financial/replay evidence. No new scheduler, repair
+path, recovery capability or general renewal mechanism is introduced.
+
+The missing final Bob Abort observation reaches the maintained Bitcoin tip/MTP
+freshness checks. NS5 alone may use the existing six-block real regtest refresh
+when those actual predicates are stale; record before/after heads and fixture
+blocks separately. This dependency grants no trade transaction signing/broadcast
+or term/mocktime change. Its request is checked before any refresh.
+
+NS5's preclock Store fixture caught an omitted ordinal16 metadata key; the exact
+key and fixture sequence were corrected before retained services. The first
+unused reader-adoption sidecar remains frozen. The corrected build selects only
+`reader-adoption-r19-store-fixed.json`; r19 selection/roles and its single absent
+clock retain their original names. This offline correction grants no new window.
+
+The actual NS5 SDK rehearsal also caught a retained-helper qualification range
+ending at15. Extend that qualified observer selector through16 and cover both
+receiving slots in its existing role-crossing regression. The new checked
+selection/roles/stopped/adoption files use `r19-checked`; rejected unsuffixed and
+Store-fixed packets remain retained. The owner instruction and absent
+`started-r19.json` remain unchanged. A public signed-checkpoint receipt's group
+write permission was removed (0664→0644), with unchanged pinned bytes; no provider
+metadata or runtime database/journal was normalized.
+
+NS5's sole live attempt ended conclusively at Alice owner0 start,
+`ACTOR_START / PNDR_OWNER_CONFIGURATION`, after native/provider startup passed.
+No receiving actor was accepted, so its monetary-worker terminal counters are
+NOT_RUN; older NS2/NS3 unknowns stay unchanged. The selected clock is closed even
+though its wall deadline had unused time. Preserve the exact failed snapshot and
+retained state; no restart, new allowance or runtime correction follows this
+result. Signed stopped H5623 is distinct from reused accounting H5477/H5478.
+The support S08 SUMMARY records actual durations, cleanup and remaining gates.
+
+### S08-DIAG4: original receiving configuration, offline only
+
+NS5's exact Alice config is the saved **service-view** copy, not the older
+similarly named top-level file. Its production path reaches
+`PndrOwnerServices::check_selected_original_services`, then reads the selected
+owner's `original-recovery-kit` before verifying local archive authority. The
+NS5 p/r namespace omitted that immutable input. The resulting `WALLET_IO_ERROR`
+was mapped by service construction to `PNDR_OWNER_CONFIGURATION`; expiry,
+provider corruption and missing financial permission were not that refusal.
+
+`original_receiving_local_mounts` now supplies each original owner's own kit
+read-only alongside its enrollment and provider configurations. It does not
+change the original kit, share Bob's identity, enable an outgoing operation or
+relax archive-authority verification. Closed internal stage/reason attribution
+identifies the failing boundary without logging private values or paths.
+
+The test-only `preflight_receiving_configuration` shares production's mode checks
+and after-genesis constructor composition: runtime worker/pin conversion,
+owner/context/enrollment checks, service construction, supplemental reader
+attachment and local release selection. Production calls the same composition
+at its original position, with setup leases and all later wallet/current-authority
+checks retained. The offline check creates no lease, wallet, actor or transport.
+Its caller must authenticate genesis with the real immutable loader and isolate
+all retained data read-only, mask original filesystem endpoints, and isolate
+network/PID/proc aliases. A new diagnostic executable is not an adopted SDK;
+`Run::load`'s actual-executable check remains intact.
+
+The receiving paths are original Alice and Carol. The separate exact Bob Abort
+uses `config(1, target, true)`: its change route has no discovery worker, so this
+constructor does not enter capacity IPC. Offline admission requires the fixed
+restored layout, explicit matching original trade and no discovery/plan/bootstrap
+or continuation capability. A Bob receiving snapshot is a different route and
+is not admitted by this offline boundary. No constructor result is serialized as
+authority or used to skip startup validation.
+
+DIAG4 grants no service restart, receiving publication, live adoption, clock,
+proof, reconstruction, Continue or payment. Full archive audits, normal wallet
+reopen/reconciliation, current service authority, receiving/protection/eligibility,
+Carol's accounting join and Bob's live Abort remain unevaluated here. Reuse the
+confirmed Transfer, consumed reconstruction, provider adoption, Bob snapshot,
+Stop evidence and H5477/H5478 replay. The maintained support report records the
+component checks separately from historical NS5 timing; no new allowance follows.
+
+### S08-NS6: corrected receiving namespace and final accounting
+
+The submitted closeout v0.6.0 goal selects exactly one prospective ordinal17/r20,
+clock v14, through `prepare-intake-only-successor` and
+`resume-intake-only-successor --run-ordinal 17`. The checked selection, roles,
+reader-adoption and stopped-state paths use `r20-checked`; the sole clock is
+`started-r20.json`. Its actual predecessor is NS5 ordinal16/r19 and signed stopped
+H5623. Preserve that closed attempt and every older clock. The new window has
+6600 action seconds and600 cleanup seconds, starts immediately before retained
+services after offline preparation/review/artifact checks, and cannot renew.
+
+Use DIAG4's `original_receiving_local_mounts` in the selected runtime and shared
+`compose_after_genesis`: each original Alice/Carol receives only her own immutable
+kit/enrollment/configuration inputs read-only. Keep receiving state and IPC
+separate. Check the actual selected three-role composition: Alice0 receiving,
+Carol2 observation and Bob1 exact restored CHANGE-route Abort. The offline positive
+checks own no wallet/service authority; normal startup retains full locked archive
+and wallet audits and all current authority, capacity and publication checks.
+Rebuild only invalidated selected roles, retaining honest compilation origins;
+DIAG4's diagnostic executable is not the selected live SDK. Reuse the already
+live-verified corrected provider/current-discovery bytes and unchanged DIAG4
+refusal/Stop evidence, Bob's H5477 snapshot and signed H5477/H5478 replay.
+
+The confirmed original Transfer and consumed reconstruction are immutable DATA.
+Ordinal17 has no financial recovery grant, outgoing Continue, new monetary proof,
+payment, reconstruction or swap. Complete only Alice output0/39 receipt,
+protection, normal durable reopen/eligibility, Carol's matching observation and
+native1039/29/29 plus original external accounting. Historical financial cut5477
+is separate from current live receiving/publication authority. Never rewind a
+wallet or invoke payment recovery when evidence is absent. One conditional
+six-block real regtest refresh is scoped solely to the exact original read-only
+Bob Abort after request validation and actual tip/MTP staleness; no external
+transaction signing/broadcast or timing change is permitted.
+
+The starting forecast remains5030 action seconds plus600 cleanup, with uncertain
+Alice1800/Carol1500 allocations. At H5623,520 monitor blocks nominally provide6240
+seconds; live height,14 TOTAL handovers, capacity and signed service/policy limits
+can impose a tighter cutoff. Remove only conclusively completed work from remaining
+forecasts. Collect the six existing duration categories, separate receiving work
+from completed Transfer/reused replay, and require authenticated active-owner Stop
+and terminal evidence for every started actor. A conclusive refusal closes this
+attempt; retain its exact stage/inner error/durable state and finish immutable
+reporting/publication without another live retry or closed-clock check.
+
+Simplification: extend the existing finite intake/record/reader path and reuse
+completed financial, provider and replay work. No renewal framework, extra
+financial capability or parallel validator is added. The maintained support S08
+report owns actual execution results and remaining NOT_RUN/PARTIAL boundaries.
+
+NS6's sole live attempt is now **closed** after Alice's normal receiving startup
+reached `REOPEN_PUBLISHED / MISSING_OR_STALE_OPERATION_JOURNAL`, with inner
+`OPEN_PUBLICATION / PERMISSIONS` and native op2 `CONNECT Permissions`,
+`dispatched=false`. Preserve `ACTOR_START / PNDR_OWNER_WALLET_OPEN`, the exact
+snapshot-12 capture and original durable state. No actor was accepted; no new
+receipt/protection/reopen/eligibility, Carol observation or final accounting was
+established. Do not recheck or reuse its unused clock. Native/provider startup
+passed179.373/184.327 seconds; native Stop passed5.104 seconds and signed stopped
+H5641 is distinct from accounting H5477/H5478. All owned services/endpoints are
+stopped, with zero cleanup overrun. Provider terminal exit1/class7 is retained;
+healthy provider terminal completion is not claimed. The current support report
+contains full timings, exact artifact identities and the preserved acceptance gap.
+
+The NS6 Store fixture appended the correct seventeenth lease but retained a stale
+expected committed count16. Its expected count17 passed in a read-only source
+overlay using identical production code. The one-line test correction is committed
+after execution; selected runtime bytes remain bound to their original NS6 build
+commit. This does not alter or re-adopt any artifact, clock or retained record.
+
+
+### S08-DIAG5: isolated receiving coordinator transport correction
+
+DIAG5 reproduced the q-only `owner_peer_credentials_allowed` mismatch through
+`connect_owner_nonblocking` with genuine ancestor dummy listeners and a private
+PID/user namespace. Alice p and Carol r refused `Permissions` after kernel connect
+and before application dispatch; Bob q succeeded. Corrected exact p/q/r coordinator
+paths pass; an unselected ancestor endpoint still refuses with no request bytes.
+Historical NS6 peer credentials were not captured: this is topology reproduction,
+not a recovered historical credential sample or live wallet acceptance.
+
+Reuse the existing `pndr_transport::tests::s08_ancestor_peer_connects_only_the_dummy_selected_socket_in_private_pid_namespace`
+and long-logical-path fixtures. Both original source/main `.local` trees and host
+process-root aliases must remain hidden; only independent private scratch may be
+mounted at the selected logical names. Do not run a retained endpoint probe.
+Relevant checks are the transport group, `local_socket::tests` and endpoint-authority
+file refusals, using Cargo16 and compatible caches. Dummy op2 replies establish
+framing only. Signed enrollment/currentness, private modes, canonical/no-follow
+paths, pinned inodes, deadlines and the distinct owner-client/Stop guards remain.
+The old p PID-zero refusal intentionally becomes positive; wrong UID/negative PID,
+other roots/roles/leaves, provider sockets and alias refusals remain negative.
+
+The maintained S08 report owns baseline/corrected timings and provenance. Provider
+terminal class7 means `StorageUnavailable`; retained append metadata cannot prove
+terminal-event/teardown causality or corruption. No original journal/DB repair,
+service/wallet restart, receiving publication, artifact adoption, payment, proof,
+reconstruction, successor ordinal or live allowance follows from DIAG5. NS6 remains
+closed. Reuse DIAG4 composition/Stop, DIAG3 provider, DIAG2 archive, Bob H5477 and
+H5477/H5478 replay evidence where unchanged; do not repeat them for this boundary.
+
+Simplification: extend the existing production predicate and disposable fixture;
+no proxy, selectable peer-policy flag, second validator or new test framework.
+
+
+### S08-NS7: corrected transport adoption and final accounting only
+
+The submitted v0.7.0 goal authorizes one finite ordinal18/r21/v15 intake successor
+of closed NS6 ordinal17 and signed stopped H5641. Checked selection, roles,
+reader-adoption and stopped-state names use `r21-checked`; `started-r21.json` is
+the only prospective clock. Start immediately before retained services, after
+changed joins, review and artifact verification;7200 total/6600 action/600 cleanup,
+no renewal. Do not reopen a closed NS7 attempt or select another slot.
+
+Actual SDK/wallet compiled dependency closures must include DIAG5's corrected
+transport source SHA256 `01bd36ba7ee14c52a96b7cee7e0a03904e4e54199382e3013976ef8829f9c7de`.
+Preserve DIAG4's owner-specific read-only mounts and shared composition, all signed
+enrollment/currentness checks, exact private pinned endpoints and the separate
+owner-client/Stop policy. Reuse the live-verified corrected provider with its own
+compilation origin, DIAG5 focused evidence and earlier unchanged optimizations.
+Check only changed finite consumers and actual selected artifact/configuration joins.
+
+Receiving-only ordinal18 creates no financial grant: confirmed Transfer and consumed
+reconstruction are immutable. Finish Alice's exact39/output0 protected intake,
+normal reopen/eligibility, Carol's matching observation and original native/external
+accounting; reuse Bob H5477 and signed H5477/H5478 replay where bindings match.
+The unchanged forecast is5030 actions (770 startup,1800 Alice,1500 Carol,600
+accounting,300 export,60 shutdown) plus600 cleanup. H5641 leaves502 monitor blocks,
+nominal6024 seconds; every stage remains subordinate to actual height6143/6144,
+14 total handovers, capacity and signed policy/service limits. No socket timing
+is a receiving forecast. Remove only conclusively completed work.
+
+Record closed monotonic provider readiness/exit, owner-stage results and dependency
+teardown markers. An unexpected provider exit forbids new stages and requests Stop
+from active phases through their existing authenticated route. Preserve actual
+terminal reports before dependencies; process absence is not graceful completion.
+Historical NS6 class7 uncertainty remains. Conclusive refusal closes NS7: retain
+exact stage/inner error/durable state, finish offline reporting/topic publication
+and stop without another retained startup or closed-clock/status check.
+
+Simplification: reuse the finite intake, artifact, composition and Stop paths;
+no financial fallback, new renewal framework, broad transport/provider campaign,
+main merge or S09. Actual execution results belong in the maintained S08 report.
+
+
+NS7 is now **closed** after a conclusive external-accounting preparation error.
+Corrected production transport adoption, native/provider startup, Alice's exact
+39/output0 protected intake/reopen/eligibility and Carol's H5477 observation pass.
+Both actual receiving actors stopped with proof0/network1, no unfinished workers,
+no failures and no terminal error. The immutable maintained native-accounting join
+passes1039/29/29 with exactly the original3 effects/3 fee1 records and reused signed
+H5477/H5478 replay. No monetary operation or reconstruction was repeated.
+
+`IntakeOnlyJourney.external` reached the exact Bob Abort's stale-Core dependency,
+but `persist_c1_record` tried to JSON-encode a header containing `Decimal` before
+the one-use refresh record was created. The six-block helper and Bob Abort/actor
+were NOT_RUN. External final accounting remains incomplete. Preserve the exact
+TypeError and request/state; do not infer RPC refusal, provider failure or journal
+corruption. Do not retry the refresh or reuse the closed NS7 clock. A subsequent
+owner-directed correction should record a bounded canonical header shape or use
+the maintained decimal-safe encoding, with a realistic Decimal-header regression,
+while preserving consume-before-refresh and the one-invocation limit. No successor
+allowance or runtime repair is created by this closeout.
+
+Provider readiness preceded both owner stages; it was still running at the first
+teardown marker and subsequently returned actual exit0. All captured child exits
+are0; native Stop passed6.496s, with no cleanup overrun. Signed stopped H5733 is
+separate from financial accounting H5477/H5478. Historical NS6 class7 uncertainty
+remains historical. The maintained S08 report owns exact timing/provenance/results.
+The node unit's stale negative18 expectation was corrected to19 in an already
+verified read-only source overlay; production bytes are identical. Actual live
+artifact compilation origin remains the pre-closeout source, not this test/docs
+commit. Full S08 acceptance is NOT_ACHIEVED; no main merge or S09 follows.
+
+
+### S08-NS8: decimal-safe external observation and final joins
+
+The submitted closeout v0.8.0 goal authorizes one finite ordinal19/r22/v16
+successor of closed NS7 ordinal18 and signed stopped H5733. It permits only the
+original restored Bob `final-external-bob` Abort observation, conditional fixture
+freshness and original external accounting. Abort is read-only observation. The
+Transfer remains confirmed and reconstruction consumed; no outgoing Continue,
+financial proof, payment, swap, signing or trade broadcast is authorized.
+
+Validate the pinned NS7 Alice/Carol snapshot, audit and healthy terminal bundles,
+original Bob snapshot, native1039/29/29 accounting and NS4 H5477/H5478 replay before
+pricing remaining work. Reuse them with their original execution provenance.
+Never start a completed receiving actor to fill a report or satisfy a finalizer.
+The initial remaining forecast is1730 action seconds (startup770, Bob observation
+and accounting600, export300, shutdown60) plus600 cleanup. Omit export only after
+its exact retained signed corpus/result bindings satisfy the maintained finalizer.
+These are estimates, not measured Abort performance. Preserve native6144,
+monitor6143,14 total handovers, capacity and signed service/policy horizons.
+
+Core RPC fractional values remain Decimal and monetary values remain exact
+satoshis. Freshness evidence projects only validated hash, height, timestamp and
+median-time identity fields. Reject missing/malformed fields and booleans used as
+integers. Do not change strict canonical JSON encoders or signed freshness bounds.
+The exact original request and selected Core context precede a durable one-use
+record/readback; only then may the existing real six-block refresh run once if
+actual tip/MTP checks require it. BEFORE and AFTER use the same bounded format.
+An interrupted/missing AFTER result leaves consumption intact and forbids reissue.
+A fresh tip needs no refresh or artificial consumed marker.
+
+Finish affected offline checks, one bounded review and checked artifact adoption
+before the single prospective7200-second window (6600 actions plus600 cleanup).
+Start only dependencies needed by Bob's normal restored CHANGE route and retain
+them through the observation. Keep actual provider readiness/exit/teardown and
+Bob authenticated Stop/terminal evidence. Whole-journey PASS requires the missing
+external accounting, original native/receiving/replay joins and actual new cleanup;
+native-only PASS or COMPLETE_PENDING_REPLAY remains insufficient. A conclusive
+refusal closes this attempt without renewal. No main merge, S09 or activation.
+
+Simplification: drop completed Alice/Carol execution and their forecast allocations;
+reuse the existing controller, accountant, strict encoder and finite selection
+paths. Actual execution status and all six timing categories belong in the matching
+support S08 SUMMARY; historical failures, clocks and role origins remain retained.
+
+
+NS8 ordinal19/r22 is **closed** after Bob's exact read-only observation failed at
+`S04_QUERY_ORIGINAL`. Opening/audits passed104.320s. The streamed trace then records
+an archive `PERSISTENCE` refusal while installing history5477→5750 (delta273),
+followed by `MISSING_OR_STALE_OPERATION_JOURNAL`. `ARCHIVE_WORK` took41.772s;
+`scoped=false, remaining_ms=0` means no scoped request deadline was present, not
+proof of deadline exhaustion. Preserve the exact command and any uncertain history;
+no journal corruption or precise underlying cause is established by these labels.
+
+The Decimal-safe one-use refresh passed: durable BEFORE, exactly one real six-block
+invocation481→487, authenticated common ancestor, fresh AFTER and readback. Its
+consumption remains permanent. Bob produced a healthy stopped terminal with
+proof0/network0/no worker failures or unfinished workers; the command itself failed.
+Providers exited0, native Stop passed4.334s, cleanup6.046s had zero overrun, and the
+final stopped public checkpoint isH5783. The maintained external accountant and
+whole-journey join were NOT_RUN after their Abort prerequisite refused. NS7 receiving/
+native and NS4 signed replay remain reusable PASS at their original scopes.
+
+The owner's subsequent instruction permits making a concrete fix and one additional
+run attempt. This does not reopen r22, replenish monetary/reconstruction authority,
+change signed policy/height/handover/service limits, or qualify the missing external
+accounting. Record any further selected authority and outcome separately.
+
+Subsequent offline diagnosis identified both archive helper processes timing out
+at59.961/59.962 seconds, with zero descriptor output, on the same retained63,301,764
+byte input. This establishes a helper timeout; it does not establish archive
+corruption. Separately, the client rejected informational Abort in its financial
+`query_original` path before IPC. The original local request and UNKNOWN receipt
+remain immutable. The explicit additional attempt may reobserve that exact Abort
+once; a new UNKNOWN result stops without automatic redispatch.
+
+The proposed S08-NS8-R1 ordinal20/r23/v17 implementation keeps all earlier clocks
+closed and financial grants restricted to11–14. Its selected Bob archive pair has
+a proposed120-second shared limit, bounded by the authenticated action deadline
+and any earlier request deadline; other selections retain60. The owner explicitly requested another attempt after fixes. This covers the one
+new finite attempt and its necessary conditional six-block dependency, with the
+old successful consumption/AFTER retained. The120-second implementation watchdog
+is not a signed service-lifetime extension; all service/action limits remain.
+Candidate compilation and disposable immutable-input checks create no live clock
+or new financial permission. Reuse the same maintained
+verifier and accountant; preserve the successful r22 BEFORE/AFTER pair permanently.
+
+Stopped S08 subprocess inventories distinguish a historical process leader from
+an unrelated reused kernel thread ID: absence or an exact valid nonleader identity
+proves the old subprocess is gone. Current leaders, malformed identity and read
+errors still refuse; recorded exits, sockets and listeners remain checked. This
+replaces duplicate negative /proc existence predicates without touching live
+process identity, effect deadlines or termination. Native binaries are unchanged
+by this controller-only correction; keep their actual prior compilation origin.
+
+
+S08-NS8-R1 ordinal20/r23 is now **closed** after the one owner-requested additional
+attempt. Native startup passed189.944s, provider initialization188.887s and Bob's
+fresh opening/audits94.804s. The actual primary/supplemental archive helpers passed
+at60.993/61.088s under the bounded120-second watchdog; the prior60-second timeout
+correction therefore passed the live boundary. History archive work42.315s and
+provider publication170.718s/local selection1.132s are nested stages, not additive
+whole-attempt timings. The612.847s read-only Abort ended at
+`S08_ORIGINAL_ABORT_OBSERVATION_PENDING`; its owner trace reports
+`SWAP_STALE_OBSERVATION`. This is a native-observation freshness refusal; the
+exact failing predicate was not captured. Core-tip staleness is not established
+(the BTC checked-tip error maps separately to `SWAP_OBSERVATION_INVALID`). Preserve
+the original request and UNKNOWN receipt. No successful original Abort result,
+external accounting or final whole-journey PASS
+was produced. Do not infer a new monetary failure or undo the confirmed Transfer.
+
+One newly authorized conditional six-block refresh passed487→493 in0.019253s,
+with durable consumption before invocation and validated AFTER. Both the earlier
+r22 and new r23 consumption/results remain permanent. Bob's new actual terminal
+is healthy, with proof0/network0/failures0/unfinished0. Providers exited0; native
+Stop passed4.392s and cleanup6.089s had zero overrun. Final stopped H5848 leaves295
+monitor blocks, nominal3540s; native6144/monitor6143,14 total handovers and all signed
+policy/service limits remain. This arithmetic creates no new time allowance.
+
+The old600-second Bob/accounting forecast underestimates this failed613-second
+attempt. A successful remaining-tail estimate is not established under the
+unchanged freshness policy. Retain startup770/shutdown60 as conservative historical
+estimates and cleanup600 as a reserve; do not invent accounting/join timings or
+credit unmeasured reuse of the newly advanced history. Completed Alice/Carol and
+signed H5477/H5478 replay remain excluded. Exact original Bitcoin principal/fees/
+change/reserve accounting and the final evidence joins are still required.
+All owned services stopped; useful scoped fixes and the matching report are the
+closeout. No automatic retry, new allowance, main merge, S09 or activation follows.
+
+### Preserved S08-DIAG6 v0.1: native freshness attribution, offline only
+
+DIAG6 is **S08_FRESHNESS_DIAGNOSIS_ONLY**, not component readiness or financial
+acceptance. It creates no next ordinal, clock, lease, refresh, proof, original
+Abort dispatch or retained-service permission. NS8/R1 remain closed; both refresh
+consumptions and the original UNKNOWN receipt remain permanent.
+
+`NativeFunding` now emits one closed `SWAP_NATIVE_FRESHNESS` row per evaluated
+freshness check. `InitialVerification`, `AbortPostExternal` and
+`CurrentConsumption` distinguish the three Bitcoin owner sites; `Observation`
+and `Funding` retain other existing callers. The row derives native age,
+observation age, future offset and elapsed ceiling from the **same wall/monotonic
+sample used for the verdict**. It contains no request/trade identifiers, keys,
+openings or arbitrary error strings. `first_refusal` reports the first failure
+in the original evaluation order: wall/elapsed/expiry overflow, then observation
+lifetime, future native time, native clock lag. Overflow remains `Deadline`;
+the three freshness predicates remain public `SWAP_STALE_OBSERVATION`. `None`
+means that sample passed, not that the surrounding operation succeeded.
+
+No freshness policy, native/BTC ordering, proof/approval/selection check, full
+audit, parent deadline or retry behavior changed. The separate consumption check
+remains: time can cross the strict lifetime boundary after the post-external
+check. There was no demonstrated redundant immutable traversal safe to remove
+from these distinct trust boundaries. Consolidating the policy into one sampled
+calculation removes diagnostic ambiguity without adding a second verifier.
+
+Retained successful archive outputs bind Bob's actual stopped selection to
+H5798/generation140, consensus time1794591846.864743284, rather than H5848 or the
+old H5477 accounting cut. Both output hashes and bindings were checked; prior
+full signed audits were reused. The primary status file's completion mtime is
+1794592258.450047793. With no subsequent wall rollback this implies initial
+policy native lag at least414s (integer seconds plus2 uncertainty), exceeding
+300 by at least114s. **This is a conditional chronology bound, not a captured
+production clock sample or proof of the historical failing call-site.** Exact
+issuance, elapsed, wall and first refusal remain UNESTABLISHED. Bilateral original
+terms signatures independently verify age300/lag300/uncertainty2; modified timing
+refuses signature verification.
+
+Focused deterministic tests cover each predicate below/equal/above, initial
+signed-data aging versus subsequent observation aging, monotonic ceiling,
+rollback, all checked overflows and first-refusal precedence. They do not mint
+`NativeFunding` or establish authenticated owner composition. The existing short
+S03 signed corpus lacks the matching approval/protected owner selection; C2's
+structural native context cannot substitute. Original owner/replay/archive
+campaigns were not rerun to fill that gap.
+
+The missing component is an actual protected `OpenedJointHead`/read lease and
+`VerifiedIncremental` with matching genuine funded terms/C/N and recorded BTC
+inputs, exercising history installation, issuance and both final caller checks.
+Only a demonstrated sequence obtaining new authenticated evidence under the same
+parent, with both chains revalidated, can justify an ordering/resampling change.
+Changed context/view/selection/winner, stale/unavailable sources, external tip
+changes and deadline/no-progress refusal still need that composition. Do not
+renew an old timestamp, add an unbounded catch-up loop or call arithmetic tests
+owner integration. The matching S08 SUMMARY records exact checks, margins and
+unchanged six historical durations. Successful live-tail fit remains unmeasured.
+
+### S08-DIAG6 v0.2: bounded protected-owner freshness composition
+
+The disposable component demonstrates **S08_NATIVE_OBSERVATION_COMPONENT_READY**;
+original S08 financial acceptance remains **NOT_ACHIEVED**. The historical exact
+refusal sample/site remains UNESTABLISHED and the conditional >=414s inference
+above is unchanged. This section supersedes v0.1's missing-component status only.
+It grants no original service, wallet, endpoint, clock, refresh, Abort/Continue,
+artifact adoption, main merge or S09 authority.
+
+`bitcoin_swap_command(Abort)` now uses the shared `observe_bitcoin_abort` sequence.
+Protected history preparation can age its target before `NativeFunding` issuance.
+On a freshness refusal, select at most one genuinely newer authenticated suffix:
+**two source selections total**, the same absolute parent deadline, and strictly
+increasing height AND consensus seconds. No progress, other verification failure,
+or exhausted parent refuses. Adapter/trade/approved intent/funding/C/N stay bound;
+the command is never redispatched. After real Bitcoin observation and tip checking,
+the native post-external and consumption checks remain distinct. Bitcoin tip time,
+MTP and observation age are rechecked against the **same latest sample** returned
+by final native consumption. This avoids accepting external evidence that aged
+while a native suffix was installed. The signed300/300/2 policy, normal60s archive
+watchdog, separately selected original120s watchdog and parent are unchanged.
+
+Simplification: reuse the existing protected refresh/replay/publication and adapter
+validators; factor the owner observation sequence once rather than implementing
+another test algorithm. Do not skip independent audits or cache mutable authority.
+The actual measured final protected suffixes were10.478s and12.870s in this small
+fixture; neither a suffix nor publication is assumed cheap.
+
+The ignored wallet test
+`wallet_store::swap_owner_store::tests::freshness_component::genuine_protected_abort_freshness`
+uses fresh signed bilateral approvals, three real monetary proofs/certified entries,
+64 real signed blocks, authenticated12000ms/five-block epochs, an actual protected
+WalletV2/OpenedJointHead/read lease/VerifiedIncremental and two independent complete
+archive-reader child audits for each of six publications. Its extra descriptor
+`cec-network-swaps-freshness-component-v1` is fault-test-only, authenticated into
+the normal bindings, and **never admitted**. The component clock requires an actual
+protected view with precisely this descriptor/context. It cannot attach to an
+original S08 descriptor or authorize public admission. Native corpus transport and
+wall/elapsed advancement are test seams; proof/signature/replay/storage checks run.
+Real Core28.1 supplies coherent raw blocks/coinbases/headers/parents/Merkle and
+chain identity through the normal adapter. External state is NoFunding: there is
+no escrow-spend/witness/Bitcoin settlement qualification. A framed local bridge
+uses real provider Stores/WAL/protection/publication; its age-envelope roundtrip
+is a fixture substitute for the coordinator recovery codec, not portable recovery.
+
+Build the ordinary wallet test with compatible caches/toolchains and16 Cargo jobs:
+
+```sh
+CARGO_BUILD_JOBS=16 cargo test -j16 --release --offline --locked \
+  -p cec-wallet -p cec-lab -p cec-swap-base \
+  --features cec-lab/pndr-local-network-candidate,cec-wallet/local-fault-tests \
+  --lib --no-run --message-format=json
+```
+
+Select the wallet executable from that invocation's `compiler-artifact` JSON, not
+an arbitrary matching shared-target filename. The fixture also needs these explicit
+executables in one private directory: `signed-fixture`, `observer`, `provider`,
+`archive-verifier`, `supplemental-verifier`, `bitcoind`, `bitcoin-cli`. Build the Go
+test driver from `swaps_fixture_test.go` and its existing base/S07 helper dependencies;
+its entrypoint is `TestS08FreshnessSignedSwapFixture`. Preserve the old S03 driver.
+Use the normal S08 fixed-four observer lock, **not** the retained operational-tail
+observer. Build `pndr-archive-verifier` and the distinct
+`swap_freshness_archive_verifier` example with the same wallet/lab feature selection.
+Both execute the production complete reader; the normal distinct-reader pin gate
+remains active. Build `experiments/pndr-mailbox`'s `swap_freshness_provider` example
+with `s13-coordinator`, its own unchanged lock and compatible cached native RocksDB
+archive. Keeping this bridge a standalone example avoids changing the root's exact
+zeroize1.9.0 to the mailbox's1.9.1. Do not copy keys, datadirs or active state.
+
+Run only with current explicit disposable-fixture authority, masking **all** source
+and support worktrees' `.local` trees, private configuration, host `/proc` and
+network. The maintained launcher accepts already selected executables:
+
+```sh
+python3 scripts/swaps_s08_freshness_component.py \
+  --binary /absolute/path/to/selected-wallet-test \
+  --tools /absolute/private/directory/of/fixture-executables \
+  --mask-repository /absolute/path/to/matching-support-worktree
+```
+
+It uses read-only host mounts, fresh private PID/network namespaces and loopback,
+a new `/tmp` fixture, and a900s outer watchdog. It records private executable hashes,
+stdout/stderr and exit status; it does not build or create a retained allowance.
+The signed-driver budget is360s, Core readiness60s/index30s/stop10s, archive helpers
+retain60s, and owner observations share one180s fixture parent. Normal completion
+stops/reaps Core, signer and provider; private-PID teardown also contains failures.
+Keep useful private captures; never stage them. The runner itself was syntax/help
+checked after the successful component, not used to claim another full execution.
+
+The successful composition took123.529s total: fixture setup63.378s, owner
+setup6.068s, full protected H1→H3 catch-up5.436s, baseline refusal0.321s,
+corrected initial11.641s and corrected external-aging14.138s. Virtual414s and300s
+delays are additional policy advances, **not** measured work or real wall changes.
+All three native caller samples after each correction had age8s and observation
+age2s (lag/lifetime margins292s/298s). The tighter external final sample had tip-age
+margin4s and MTP margin1s; another virtual2s correctly refused external MTP while
+native remained fresh. Fifteen relevant refusal/invariant cases, protected/journal reopen,
+no new observation monetary proof/trade dispatch, and a bounded independent review
+passed. The existing three DIAG6 boundary tests, quote test, three retained-Abort
+identity/no-redispatch tests and original-parent deadline test also passed on the
+final compiled source. See the maintained S08 SUMMARY for counts,
+nonadditive stage timings, exact scope and the remaining original-live boundary.
+Do not extrapolate these sub-megabyte archives to the original63,301,764-byte archive
+or promise a fit within the historical295 monitor blocks.
+
+
+### S08-NS9: offline readiness closeout, original window unused
+
+The v0.9.0 closeout requires a credible retained-workload freshness margin before
+any original service launch. That gate is **NOT_ESTABLISHED**. No ordinal21/r24/v18,
+original clock, service, owner open, Abort admission, protected selection or refresh
+was allocated or executed. The closed ordinal20/r23 predecessor, original UNKNOWN,
+r22/r23 consumptions and confirmed Transfer/consumed reconstruction remain intact.
+This is an offline partial closeout, not whole-S08 acceptance or automatic renewal.
+
+Source tracing corrects the overlap model: archive construction42.315s, the maximum
+of the concurrent complete readers60.993/61.088s, and the enclosing publication/local
+selection174.207s are sequential, totaling277.610s. Do not add the nested170.718s
+publication and1.132s local selection again. The successful r23 archive is63,773,351
+bytes;63,301,764 bytes names the earlier failed input. These are retained measurements,
+not a measured successful new suffix or a mathematical runtime lower bound.
+
+One fresh real-Core funded/claimed subset reproduced anchor1/Fund158/Claim242/tip493.
+Its actual adapter observation took1.752381s and final check0.016286s. It deliberately
+has no retained attempts; original Bob has one Fund attempt. It therefore omits
+original-attempt reconciliation and cannot forecast the complete original branch.
+Combined with the retained subtotal and2s uncertainty, optimistic planning leaves
+18.621333s before sampled-header age, native fetch/replay/reconciliation/proof and
+remaining guards. No positive original margin or whole-tail forecast follows.
+The supported immutable archive reader audits DATA in guarded scratch; it does not
+measure successful current protected suffix publication. Do not reopen an original
+writer or construct a padded/different-wallet benchmark to fill that gap.
+
+The scoped late-refresh implementation uses the existing Core executor with a
+separate nonfinancial socket, after protected preparation and genuine initial native
+verification. It preserves one conditional six-block effect, durable consumption
+before invocation, exact scope and one parent across both selections. The proposed
+ordinal21 path remains dormant because finite original selectors still refuse it;
+no checked runtime adoption is claimed. The component-only fixture path cannot
+select original descriptors or grant original authority. The focused regression
+reuses the genuine signed/protected fixture setup and skips the completed DIAG6
+negative campaign; all virtual timing is separate from actual work. Current checks
+and precise qualification limits are recorded in the matching S08 report.
+
+The unchanged production two-selection correction, both-chain final checks,
+300/300/2 policy, normal60s and selected original120s reader watchdogs, complete
+audits and consumption-winner checks remain required. The new component tool's
+`observe-only` phase measures real `observe_abort` plus final tip checking without
+an extra preliminary preimage scan; its synthetic native terms do not establish
+native financial authority. Reuse the completed NS7/NS4 immutable joins rather than
+reopening Alice/Carol or repeating signed replay. No original execution follows
+this closeout automatically; the missing matched suffix evidence is the readiness
+boundary for a separately directed continuation.
+
+NS9 focused verification passed42 Python checks (one existing skip), one genuine
+100.486s scheduling fixture and the bounded independent review after its deadline
+finding was fixed. The corrected fixture performed one real six-block refresh on
+selection1, then H38→H63 selection2 without another handshake. Its final native
+lag/lifetime margins297/298s and Bitcoin tip/MTP margins3/0s are virtual component
+samples, not original margins. A first fixture scalar-decoder setup failure was
+preserved; the focused retry used unchanged Rust bytes. Six fresh setup proofs
+across both attempts remain separate from zero original proofs. All owned fixture
+services stopped. Exact stage/overlap/bytes and all six historical durations are
+in the maintained support report; the A01 original readiness blocker remains.
+
+### S08-OBS1: verify public Abort history without a private archive refresh
+
+Informational Bitcoin Abort now uses `PndrOwnerServices::observe_swaps_history`
+and the shared owner `observe_bitcoin_abort`. The protected base stays selected;
+`begin_observation_suffix` holds its exact current lease and the existing native
+observer/evaluator verifies the bounded public suffix. The mandatory
+`observe_after_successor` also verifies H+1 and its application hash/parent before
+issuing H's unselected observation. H+1 does not supply a newer observed time.
+No public trusted-source trait, selected-view conversion or alternative consensus
+verifier is involved. Financial/receiving paths keep their existing protected
+selection, complete audits and publication obligations.
+
+This removes full private-archive size from each informational refresh by
+construction. Public capture/COW writes, exact external journals, ordinary owner
+opening/audits and request/result persistence remain. Measure them separately.
+The public downloader uses one bounded turn including successor evidence, with
+at most two targets, strict height and signed-time progress and one parent.
+Signed300/300/2, final both-chain checks, the one-use late Core decision and
+normal60s/selected original120s archive watchdogs remain unchanged.
+
+Use the existing `scripts/swaps_s08_freshness_component.py --observation-only`
+mode with explicit compatible executables and repository masks. It reuses the
+DIAG6 genuine native/protected fixture, adds actual funded/claimed Bitcoin with a
+retained Fund attempt, and compares the new result with a monotonic ordinary
+selected reference. The OBS1 native/Core action parent is the same absolute180s
+from before setup; legacy component modes keep their historical bounds. The
+component clock is sealed to the authless, nonadmitted12-second/five-block profile;
+virtual delays are never original performance or freshness evidence.
+
+For fresh Core coin setup, set fixture mock time **before** creating its wallet so
+the descriptor birthday covers mined blocks. Supply a deliberate setup fee on the
+fresh chain. After a fixture setup failure, diagnose that boundary first: the
+Core-only birthday/maturity check and the cheap retained-Abort UNKNOWN helper
+avoid repeating monetary setup merely to debug RPC or IPC inputs. Keep failed
+scratch and count all fresh setup effects separately from observation effects.
+
+The maintained S08 SUMMARY contains the filled measurement return, work counts,
+refusals, actual compiled identities and remaining original adoption boundary.
+The historical277.610s archive-path subtotal is not an implementation gate or a
+promised saving. S08-OBS1 selects no original service, owner open, Abort, refresh,
+clock, ordinal21 or runtime artifact adoption. NS7 receiving/native accounting and
+NS4 signed replay remain reused historical evidence, not new execution.
+
+OBS1's focused genuine composition passed in152.202s under that parent. Its two
+public targets took11.426s together and each recorded zero observation-driven
+private archive builds, paired audits, provider publications and native selections.
+The ordinary selected reference still performed one of each publication/build/
+selection and both complete helper audits. Those small-fixture times are real work;
+the injected freshness samples remain virtual and establish no original forecast.
+
+### S08-OBS2: one original public observation and accounting closeout
+
+The submitted v0.10.0 instruction selects only unused ordinal21/r24/v18 after
+closed ordinal20/r23. Its 7200-second outer cap contains at most6600 action
+seconds and600 cleanup seconds, starting immediately before the first original
+service launch after preparation. Native6144/monitor6143,14 total handovers,
+capacity and signed service/freshness bounds remain stricter independent limits.
+Historical stopped H5848 leaves295 nominal monitor blocks, not7200 usable seconds.
+
+The old full-private-archive benchmark gate is superseded for this public route.
+Measure original public restore/download/replay/H+1 and Bitcoin work within the
+same single authorized observation. Reuse OBS1's genuine/reference/refusal evidence
+and unchanged NS9 late-refresh evidence; check changed runtime/download/control
+joins only. Neither the old277.610s archive subtotal nor fixture11.426s predicts
+original performance. Known authority or capacity failure still blocks startup.
+
+Before building, check that the original enrolled helper, primary verifier and
+fixed worker objects still exist at their exact pins. Historical manifests alone
+do not preserve executable bytes after binary retirement; missing pins block
+adoption without starting the original clock. Under authorized rebuild work,
+recover a surviving exact object or reproduce the recorded source, toolchain,
+features, lock and source path, then require the original executable SHA256 before
+importing it. A missing file alone does not establish that reproduction is impossible.
+S08's retained original roles were recovered this way without changing enrolled pins.
+Keep the workspace lock byte-identical
+to the original profile's `Cargo.lock`: NAM proof identity includes that lock.
+OBS1's two incidental swap-base dependencies were removed using existing ABCI type
+reexports, preserving the original proof identity without changing signed pins.
+
+Select actual SDK, ordinary wallet and native compiled closures with that exact
+lockfile. Preserve the enrolled primary and each reused role's true origin,
+including DIAG3 provider, DIAG4 mounts, DIAG5 transport/Stop and DIAG2 archive reuse.
+The managed wallet-test late scheduling channel uses real original clocks and
+identity; it does not select ComponentClock or grant financial Ready/release.
+The actual managed `IntakeOnlyJourney` constructor must accept the selected
+r24 metadata before launch. Wallet composition alone does not exercise that lab
+selector. A change to `scripts/cec-lab` also invalidates the generator's embedded
+driver bytes; rebuild that owning executable and verify its profile binding.
+
+The exact original Bob Abort may have one new current admission with a distinct
+durable attempt record; preserve its original UNKNOWN request/receipt. Authenticate
+and reuse an existing exact completion first. At most two increasing public targets
+share the same parent and unchanged protected base. Each turn reserves signed H+1
+inside2048 downloaded heights, so at most2047 target blocks advance. H's timestamp
+and exact Fund/approval/C/N/winner and final both-chain checks remain authoritative.
+Normal owner opening/audits and client/external journal persistence remain required.
+Do not run wrapper history advancement or a full archive publication solely for
+this observation. Actual target work and before/after protected identities must
+show zero archive builds, complete helper audits, provider archive publications
+and native selections; public cache/COW work is reported separately.
+The original enrolled history address needs the finite OBS2 public source bridge
+after removing the fixed-prefix wrapper. It forwards only checkpoint and native
+validator DATA from the selected original native API, captures exact responses,
+and shares the admitted command's parent. The original helper, trust record and
+protected-base verifier remain unchanged; the bridge supplies no trusted verdict.
+
+Only the late decision after initial native verification may conditionally invoke
+the existing six-block helper once, after durable consumption/readback. Preserve
+both r22/r23 records; target2 cannot renew the decision. No legacy early refresh,
+background mining, original mocktime, financial command or reconstruction is allowed.
+Reuse NS7 receiving/native1039/29/29 accounting and NS4 signed H5477/H5478 replay.
+The current public target, protected base and historical financial cut are distinct.
+
+Capture authenticated Bob Stop/terminal, actual provider lifecycle and native safe
+cleanup before whole-journey PASS. On a conclusive refusal preserve the exact stage
+and durable state, finish offline reporting/topic publication and stop. No automatic
+redispatch, new slot, renewal, main merge or S09. The maintained S08 report records
+the actual outcome, all six timing categories and unsupported values as UNMEASURED.
+
+### S08-OBS4: attempt evidence lifecycle; original successor unused
+
+The v0.12.0 scoped repair removes the shared mutable capture/output location.
+`observation_attempt_tag` derives the location from the exact finite ordinal,
+revision and selected execution digest. The bridge config binds that location,
+the selected source, clock and absolute parent. The source exclusively allocates
+its capture directory before serving; another start cannot reset its sequence.
+Request method/path/body, sequence, source association and response bytes/hash
+remain together. Historical `obs2-public-source` bytes stay in place.
+
+The same attempt location owns the service view and separately retained Bob
+result. The original command label, request and UNKNOWN receipt are unchanged.
+Collection authenticates the new result against its admission, dispatch, clock,
+selection and original client identity; a refused response remains a refusal.
+Both final consumers reject it. No native or Bitcoin verifier was replaced.
+
+The existing finite builder now records immutable mount roles and exact backing
+identities. Only its three intentional input copies may have nonempty backing;
+other mount-only backing must be empty. Collection verifies host pins and backing
+identity/content before excluding those inputs, including after namespace teardown.
+Retained result/snapshot copies from the finite builder are also inputs, not fresh
+outputs. Unexpected results and missing/empty/changed mandatory output still refuse.
+Identical collection does not rewrite evidence. Source error, phase error,
+collection error and actual cleanup remain separately attributable; collector
+failure cannot skip dependency shutdown.
+
+`PYTHONPATH=scripts python3 -B scripts/test_swaps_s08_lifecycle.py` runs one
+disposable connected rehearsal with the shared bridge, builder, both restrictions,
+scheduler and collector. It seeds earlier captures, approvals and a refused result;
+uses successive selected attempts, multiple requests/two targets, fresh/stale Core
+facades, collection before/after teardown and repeated collection; and checks
+duplicate, path, scope, permissions, output and first-cause refusals. Facades are
+plumbing evidence only. Final execution passed in7.391s; focused existing checks
+and one bounded independent review also passed. No broad proof/swap campaign ran.
+
+**Live closeout is BLOCKED; slot23/r26/v20 remains unused and unallocated.**
+Installed22 and stopped H5928 were checked against retained metadata and both-view
+closed records. The earlier2145s action forecast plus600s cleanup already exceeded
+215 nominal blocks/2580s. Moving120s immutable joins offline still leaves2625s,
+45s too much. Allowing120s additional public-history growth/variance across two
+targets restores a2745s planning total,165s too much; original BTC and accountant
+allocations remain unmeasured. This is a forecast, not a new protocol bound.
+Current RPC/accounting and authenticated Stop cannot be relabeled offline work.
+
+No successor23 selector, artifact adoption, original clock, service startup,
+observation, refresh or accountant was performed. Native/Store/SDK selectors keep
+their existing closed upper bound. Python changes invalidate a future embedded
+`cec-lab` generator selection; any later explicitly authorized adoption must check
+that closure and all finite selectors. Historical compiled roles and optimization
+receipts remain historical, not current execution claims. Signed300/300/2,
+H/H+1 and H timestamp, protected-base lease, native6144/monitor6143, handovers,
+capacity and all consumed financial records remain unchanged. Stop before any
+automatic new slot, main merge or S09. The S08 report owns the complete return.
+
+### S08-OBS3: late scheduler namespace repair and one successor
+
+OBS2 ordinal21/r24/v18 is consumed and closed. Its late decision failed while
+reading `requests/terms.json` inside the restricted executor, before a decision
+or refresh. The guest dispatch is authoritative retained evidence even though
+its host alias is absent. Preserve the guest dispatch, first error, terminal and
+consumption records byte-for-byte before updating a service view.
+
+The submitted v0.11.0 instruction permits only unused ordinal22/r25/v19 after
+the installed21 predecessor and stopped H5892 are checked. Keep the original
+UNKNOWN, consumed reconstruction, r22/r23 refreshes and all financial grants
+unchanged. This is one new current informational Abort, with at most two internal
+public targets and one shared conditional late six-block refresh. No second
+startup, redispatch or automatic successor follows a conclusive failure.
+
+Validate the finite scheduler inputs through the shared service namespace builder
+and both executor restrictions before original startup. Original terms, trade,
+request/pointer, Core setup and selected policy have exact owner-bound hashes;
+only required files are exposed read-only. The setup policy's additional selected
+escrow association remains independently bound. Selected clocks, artifacts,
+original client identity and predecessor refresh records retain their existing
+validators. Static validation performs no original RPC, wallet open, clock start,
+dispatch or consumption. Current Core checks still run at consumption.
+
+Use disposable private inputs and the production handler to check missing-file
+refusal, immutable input protection, fresh/no-refresh, stale/consume-before-invoke,
+AFTER/ack, scope/deadline/output refusals and duplicate/target2 nonrenewal. A bounded
+Core facade establishes namespace/control behavior only. Reuse the genuine Core
+and OBS1 evidence; no full swap fixture or broad observation campaign is needed.
+
+The new forecast separates OBS2 startup201.704s/provider250.063s from the
+292.099s command. Opening95.005s and public target55.298s are nested within that
+command; its remaining141.796s is counted once as command overhead. Allocations
+are675s startup/providers,150s opening,180s command overhead,300s per target
+(60s public work plus240s unmeasured BTC work),360s accountant,120s final joins
+and60s shutdown:2145 action seconds plus600 reserved cleanup. The2745s estimate
+fits251 nominal monitor blocks/3012s with267s nominal slack, without guaranteeing
+progress. Every signed freshness, service, height, handover, capacity and absolute
+parent check still applies. No original-scale BTC success or matched speedup is
+inferred from earlier refused targets.
+
+Keep the OBS1 exact protected-base lease, mandatory signed H+1 and H timestamp,
+signed300/300/2, both-chain final checks and four measured zero-work counters.
+Reuse NS7 receiving/native accounting and NS4 replay. Whole-journey acceptance
+requires the original Bitcoin accountant, final evidence joins, authenticated Bob
+Stop, provider lifecycle and safe native cleanup. The S08 report owns actual
+results, all six timing categories and explicit NOT_RUN/UNMEASURED boundaries.
+
+OBS3's one authorized execution is now **consumed and closed**. The repaired
+static namespace passed through the real builder and both restriction layers
+before its clock; disposable handler checks covered fresh/stale, durable consume,
+AFTER/ack and refusals. The original attempt then refused its first public fetch:
+`obs2_history_source` still selected `obs2-public-source/00001.bin`, colliding with
+retained OBS2 bytes (`RETAINED_BYTES_CHANGED`). No H/H+1 target, late decision or
+refresh completed. The guest retained `HISTORY_NOT_READY`; collection subsequently
+refused `S08_ORIGINAL_RESULT_UNCHANGED` on zero-length guest approval-result mount
+placeholders, while the original host approval results remained unchanged.
+
+Preserve both causes and both views; do not import those placeholders, rewrite
+the old capture, reopen22 or allocate23. Any later explicitly authorized work must
+isolate public capture names by attempt and exclude immutable mount placeholders
+from result collection, with retained predecessor collisions represented offline.
+This is a recorded follow-up, not authority for another repair/execution campaign.
+Actual startup/provider/opening/Abort were181.728673/200.594625/93.921/246.867530s
+(opening nested); accountant/final joins were NOT_RUN/NOT_REACHED. Bob Stop was
+authenticated, provider exited0, native Stop took4.617735s, and all eight new native
+process records stopped at signed operational H5928. Four observation-work deltas
+were zero at the first-fetch refusal only. This does not establish whole-journey
+PASS. The support S08 report retains the full timing and provenance return.
+
+### S08-OBS5: terminal native shutdown before Core-only accounting
+
+The submitted v0.13.0 instruction authorizes only the verified-unused finite
+slot23/r26/v20 after installed22. It supersedes native residency through Bitcoin
+accounting, while preserving the original financial locks, UNKNOWN, consumed
+reconstruction, both permanent r22/r23 refresh records and closed21/22. OBS4's
+attempt-scoped capture, input-aware collection and first-cause handling are reused.
+
+The controller completes the same original Bob informational Abort through OBS1's
+public-only protected-base lease, full H/H+1 verification using H's time, exact
+original Claim winner and final both-chain signed300/300/2 checks. It collects the
+bound successful result and actual healthy Bob terminal before safe native Stop.
+Missing/refused results, collection failure, missing terminal or failed native Stop
+cannot enter accounting-only work. Stop is terminal: no new native query, target,
+owner command, refresh or restart follows. The stopped signed checkpoint remains
+historical evidence of this completed decision, not a later freshness sample.
+
+The maintained Bitcoin accountant uses retained original receipts/setup and live
+Core RPC. Core, executor and required provider/control dependencies stay under the
+same parent while native engines/validators and the native-only source stop. Final
+cleanup retains the earlier actual Stop receipt and stops remaining dependencies
+on success or failure. Whole-journey PASS still requires the accountant, immutable
+NS7/NS4 joins, actual terminals, collection and cleanup.
+
+Forecast allocations remain675 startup/provider,150 Bob opening,180 command
+overhead,720 for two targets,360 accountant and60 shutdown:2145 actions plus the
+same full600 cleanup reserve equals2745 wall/service seconds. Native-dependent
+work excludes only the post-Stop360 accountant:1785+600=2385. At retained H5928,
+5928+ceil(2385/12)=6127<6143 leaves195 nominal seconds, not guaranteed capacity.
+Actual runtime headroom, source/command parents, service horizons, handovers and
+height limits remain independent checks; add any uncovered transition overhead.
+After Stop, use its immutable height evidence and keep wall/service checks live.
+Do not contact stopped native endpoints or reset the clock to check headroom.
+
+Use `PYTHONPATH=scripts python3 -B scripts/test_swaps_s08_core_only.py` and the
+affected finite-selector checks; facade results establish controller orchestration
+only. Reuse completed OBS1,
+OBS4, NS7 receiving/native1039/29/29 and NS4 signed H5477/H5478 replay at their
+original scope. Rebuild only invalidated consumers, including the embedded lab
+driver, with16 jobs and the unchanged proof-bound lock; retain exact enrolled
+helpers/workers and the corrected provider's verified compilation origin. The
+maintained S08 report records actual adoption/execution results and all six timings.
+No automatic successor, main merge or S09 follows a conclusive failure.
+
+#### OBS5 actual result: slot23 closed after pending original observation
+
+The sole original r26/v20 execution used controller source
+`15f55ea2e41edb3eb4593e5d693b87fa951ebe54` and compatible compiled-role origin
+`f027363c414a64cc287b6a89776cb9ef173ddd53`. Its one public target fully verified
+H5961/H5962 in66.429788s using H's time and the unchanged H5798/gen140 protected
+base. The four observation-driven work deltas stayed zero. The single conditional
+six-block refresh was durably consumed; old UNKNOWN and r22/r23 consumptions remain.
+Nevertheless the actual original command failed with
+`S08_ORIGINAL_ABORT_OBSERVATION_PENDING`; no completed current Bob result was saved.
+A successful target is not a successful returned observation. The inner cause of
+the pending response is unestablished; no retry or new owner request is permitted.
+
+Collection also refused `S08_MOUNT_INPUT_BACKING_CHANGED`: the pre-command
+`sync_input` replaced the already-bound request with identical bytes but a new
+inode. The offline correction validates and reuses selected immutable mount
+inputs, removing that redundant replacement. A focused production-builder/sync/
+collector-input regression checks repeated sync plus changed source/backing
+refusals. The original failure is preserved; this correction was not run against
+the closed original attempt and does not resolve its pending observation.
+
+Bob's authenticated terminal was healthy with zero proof/network/unfinished jobs.
+The successful-observation gate blocked the Core-only transition and accountant;
+final financial joins are NOT_REACHED. Failure cleanup safely stopped native in
+4.824942s at signed operational H5968, by03:45:57.419 UTC on2026-11-14, with zero
+overrun. There are548 retained native process records, all711 recorded owned PIDs
+absent,14 closed ports and no post-stop native/owner activity. The compact stopped
+checkpoint is signed-header/post-state metadata, not new financial replay.
+All exact host/guest records,179 public responses and the first/secondary causes
+are retained under `.local/CEC-SWAPS/S08/obs5`. The maintained support S08 report
+contains all six timings, service horizons and complete limitations.
+**Slot23/r26/v20 is CONSUMED AND CLOSED. Whole-journey PASS is NOT_ACHIEVED.**
+
+### S08-REPLY1: bounded informational Abort reply and completed-result collection
+
+Offline REPLY1 reached `S08_ABORT_REPLY_DELIVERY_COMPONENT_READY`; it grants no
+original execution or artifact adoption. Slot23/r26/v20 remains consumed and
+closed. The historical OBS5 inner cause is **UNESTABLISHED**: the executed closure
+confirms a180s server actor wait and362s client wait for ordinary Swap, but no
+original IPC/actor/frame timestamps or reply status identify the actual lost
+boundary. The294.688466s phase minus91.134s opening is not a measured actor wait.
+The reproduced component mechanism is server receive timeout returning UNKNOWN,
+then the same invocation's reply finding a disconnected receiver.
+
+The correction reuses the synchronous reply channel. Only the exact informational
+External Abort selected by the receive-only owner's independent configuration
+uses its existing absolute observation parent. The server captures that scope at
+actor startup; wire fields cannot extend it. The client, frame delivery and shared
+harness use the selected parent without renewal. Real owner configuration still
+clamps work to its original continuation/action/service bounds. Unselected Swap
+waits, bounded queues,128KiB responses, peer authentication and12s/13s Stop waits
+are unchanged. Abort is not added to the late-read cache and is never redispatched.
+
+Closed stage/status/error/length diagnostics separate backend, channel, encoding
+and client failures. The shared harness saves an attempt-bound diagnostic before
+rejecting pending/invalid replies, preserving the original UNKNOWN. Exact current
+results require durable save/readback within the same parent. A successful-looking
+file alone is insufficient: collection also requires the actual current
+`Capture.call` successful phase exit and pins its wait/process records. Failed
+post-rename sync or final deadline checks leave sampled bytes private and cannot
+promote completion. OBS4's immutable input and attempt collection paths remain.
+
+The initial production-server timeout reproduction used a40ms test-only wait
+(simulating180s) and finished in0.063762s. The corrected connected fixture uses
+real private Unix sockets, RuntimeClient, shared persistence, both namespace
+restrictions and the collector. Its100ms delayed invocation executed once,
+returned the exact1128-byte response and saved/collected it after authenticated
+Stop and namespace teardown; UNKNOWN stayed byte-identical. Three connected cases
+passed in2.427428s, including post-save durability and parent-expiry refusals.
+Sixteen focused Rust checks passed; the affected earlier lifecycle and immutable
+sync checks passed in7.521861s and0.222375s. Controls are confined to test code;
+there is no financial backend or new original zero-proof measurement.
+
+Only the wallet test consumer was rebuilt, with16 Cargo jobs, compatible1.98.1
+cache/toolchain, unchanged proof-bound Cargo.lock and release opt-level3. The final
+build took50.335125s; these outputs are component executables, not adopted roles.
+The single bounded review's completion-evidence finding was fixed and tested.
+Private traces/builds/results remain under `.local/CEC-SWAPS/S08/reply1`; the single
+support S08 report preserves the six historical timings and exact remaining work.
+At H5968,175 nominal blocks give2100s, below the unchanged2385s native-plus-cleanup
+plan. No successor, reduced reserve, extended height limit or new allowance follows.
 
 ### S08 live shared-account fixture
 

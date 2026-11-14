@@ -17,6 +17,108 @@ journey=importlib.util.module_from_spec(spec)
 spec.loader.exec_module(journey)
 
 class S08ControllerTests(unittest.TestCase):
+
+    def test_historical_subprocess_absence_distinguishes_leaders_from_reused_tids(self):
+        with mock.patch.object(journey.Path,'read_text',side_effect=FileNotFoundError):
+            self.assertTrue(journey.historical_owned_process_absent(661218))
+        for status,absent in [
+            ('Name:\tThreadPoolForeg\nTgid:\t661180\nPid:\t661218\n',True),
+            ('Name:\tcurrent-process\nTgid:\t661218\nPid:\t661218\n',False),
+        ]:
+            with self.subTest(status=status),mock.patch.object(journey.Path,'read_text',return_value=status):
+                self.assertEqual(journey.historical_owned_process_absent(661218),absent)
+        self.assertFalse(journey.historical_owned_process_absent(os.getpid()))
+
+    def test_historical_subprocess_identity_and_read_errors_fail_closed(self):
+        for status in ['','Pid: 661218\n','Tgid: 661180\n','Pid: wrong\nTgid: 661180\n',
+                       'Pid: 661219\nTgid: 661180\n','Pid: 661218\nTgid: 1\n',
+                       'Pid: 661218\nTgid: -3\n','Pid: 661218\nTgid: 999999999999\n',
+                       'Pid: 0661218\nTgid: 661180\n','Pid: 661218\nTgid: 661180\nPid: 661218\n']:
+            with self.subTest(status=status),mock.patch.object(journey.Path,'read_text',return_value=status):
+                self.assertFalse(journey.historical_owned_process_absent(661218))
+        for error in [PermissionError('private proc'),OSError('failed read'),UnicodeError('invalid proc bytes')]:
+            with self.subTest(error=type(error).__name__),mock.patch.object(journey.Path,'read_text',side_effect=error):
+                self.assertFalse(journey.historical_owned_process_absent(661218))
+        for pid in (True,False,1,0,-1,'661218',2**31):
+            with self.subTest(pid=pid),mock.patch.object(journey.Path,'read_text',side_effect=AssertionError('invalid PID read')):
+                self.assertFalse(journey.historical_owned_process_absent(pid))
+
+    def test_c2r_stopped_inventory_accepts_only_reused_nonleader_and_keeps_socket_guard(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory)
+            def put(name,value):
+                path=root/name;path.parent.mkdir(parents=True,exist_ok=True);path.write_bytes(journey.base.encoded(value))
+            put('native/processes.json',dict(processes=[dict(pid=8000000+n,terminal='STOPPED_PIDFD_EXIT_OBSERVED') for n in range(152)]))
+            put('historical-cleanup.json',dict(scope='S08-C1',success=False,native_stop_complete=True,cleanup_overrun_seconds=0,
+                owned_children=[dict(pid=661218,actual_exit=0)]))
+            put(journey.C2R_FINAL_STATE,dict(stopped=dict(cleanup_file='historical-cleanup.json',
+                cleanup_sha256=journey.sha(root/'historical-cleanup.json'),native_records=152,closed_ports=[]),all_recorded_owned_pids_absent=[661218]))
+            original_read=Path.read_text
+            for tgid in (661180,661218):
+                def proc_status(path,*args,**options):
+                    if path==Path('/proc/661218/status'):return f'Name:\tThreadPoolForeg\nTgid:\t{tgid}\nPid:\t661218\n'
+                    if str(path).startswith('/proc/'):raise FileNotFoundError(str(path))
+                    return original_read(path,*args,**options)
+                with mock.patch.object(journey.Path,'read_text',autospec=True,side_effect=proc_status):
+                    if tgid==661180:self.assertIn(661218,journey.c2r_stopped(root)['absent_pids'])
+                    else:
+                        with self.assertRaisesRegex(RuntimeError,'CURRENT_PROCESS_SOCKET_OWNERSHIP'):journey.c2r_stopped(root)
+            socket_path=root/'core/service-view/root/owner-1.sock';socket_path.parent.mkdir(parents=True);socket_path.touch()
+            with mock.patch.object(journey,'historical_owned_process_absent',return_value=True):
+                with self.assertRaisesRegex(RuntimeError,'CURRENT_PROCESS_SOCKET_OWNERSHIP'):journey.c2r_stopped(root)
+
+
+
+    def test_operational_executable_reuses_checked_image_and_rechecks_replacement(self):
+        with tempfile.TemporaryDirectory() as directory, mock.patch.dict(journey._OPERATIONAL_EXECUTABLE_IMAGES, clear=True):
+            path=Path(directory)/'generator'
+            path.write_bytes(b'checked executable');path.chmod(0o555)
+            row=dict(path=str(path),sha256_hex=journey.sha(path))
+            with mock.patch.object(journey,'sha',wraps=journey.sha) as digest:
+                for _ in range(20):
+                    self.assertEqual(journey._operational_executable_pin(row),path)
+                self.assertEqual(digest.call_count,1)
+                lab=journey.module('s08_reused_image_lab',SCRIPTS/'cec-lab')
+                with mock.patch.object(lab,'digest',side_effect=AssertionError('duplicate executable read')):
+                    self.assertEqual(lab.s08_verify_execution_image(path,row['sha256_hex']),journey.observer_file_image(path))
+                replacement=path.with_name('replacement')
+                replacement.write_bytes(path.read_bytes());replacement.chmod(0o555);replacement.replace(path)
+                self.assertEqual(journey._operational_executable_pin(row),path)
+                self.assertEqual(digest.call_count,2)
+                with self.assertRaisesRegex(RuntimeError,'S08_OPERATIONAL_PIN_CHANGED'):
+                    journey._operational_executable_pin(dict(row,sha256_hex='00'*32))
+                self.assertEqual(digest.call_count,3)
+
+    def test_operational_executable_refuses_changed_bytes_mode_and_path(self):
+        for change in ('bytes','mode','symlink'):
+            with self.subTest(change=change), tempfile.TemporaryDirectory() as directory, mock.patch.dict(journey._OPERATIONAL_EXECUTABLE_IMAGES, clear=True):
+                path=Path(directory)/'generator'
+                path.write_bytes(b'original');path.chmod(0o555)
+                row=dict(path=str(path),sha256_hex=journey.sha(path))
+                journey._operational_executable_pin(row)
+                before=path.stat()
+                if change=='bytes':
+                    path.chmod(0o755);path.write_bytes(b'modified');path.chmod(0o555)
+                    os.utime(path,ns=(before.st_atime_ns,before.st_mtime_ns))
+                elif change=='mode':path.chmod(0o755)
+                else:
+                    actual=path.with_name('actual');path.rename(actual);path.symlink_to(actual)
+                with self.assertRaisesRegex(RuntimeError,'S08_OPERATIONAL_'):
+                    journey._operational_executable_pin(row)
+
+    def test_operational_executable_does_not_cache_an_unstable_read(self):
+        with tempfile.TemporaryDirectory() as directory, mock.patch.dict(journey._OPERATIONAL_EXECUTABLE_IMAGES, clear=True):
+            path=Path(directory)/'generator'
+            path.write_bytes(b'original');path.chmod(0o555)
+            row=dict(path=str(path),sha256_hex=journey.sha(path))
+            digest=journey.sha
+            def changing(path):
+                result=digest(path);path.chmod(0o444);return result
+            with mock.patch.object(journey,'sha',side_effect=changing):
+                with self.assertRaisesRegex(RuntimeError,'S08_OPERATIONAL_PIN_CHANGED_DURING_READ'):
+                    journey._operational_executable_pin(row)
+            self.assertNotIn(path,journey._OPERATIONAL_EXECUTABLE_IMAGES)
+
     def test_native_ready_reobserves_busy_status_without_repeating_handover(self):
         old = (7).to_bytes(8, 'little').hex() + '11'*32
         new = (12).to_bytes(8, 'little').hex() + '22'*32
@@ -76,7 +178,7 @@ class S08ControllerTests(unittest.TestCase):
                         pending_transition_id_hex=None, pending_transition_b64=None,
                         effective_authority_hex=authority)
         for refusal,extended,window_height in ((None,False,12),('member',False,12),('reference',False,12),('authority',False,12),
-                ('legacy_height',False,4097),('extended',True,4102),('extension_height',True,4609),
+                ('legacy_height',False,4097),('extended',True,4102),('extension_height',True,5121),
                 ('legacy_manifest_height',False,12),('extension_manifest_height',True,4102),
                 ('missing_extension',True,4102),('mismatched_extension',True,4102)):
             with self.subTest(refusal=refusal), tempfile.TemporaryDirectory() as directory:
@@ -128,7 +230,7 @@ class S08ControllerTests(unittest.TestCase):
                         if refusal == 'member': value['target_members'][0]['cec_key_hex'] = 'ff'*32
                         if refusal == 'reference': value['target_authority']['effective_height'] = 1
                         if refusal == 'legacy_manifest_height':value['target_authority']['effective_height']=4097
-                        if refusal == 'extension_manifest_height':value['target_authority']['effective_height']=4610
+                        if refusal == 'extension_manifest_height':value['target_authority']['effective_height']=5122
                     else:
                         self.assertEqual(request, dict(operation='completion', manifest_hex=raw['manifest'].hex(),
                                                        acks_hex=[a.hex() for a in acks]))
@@ -491,6 +593,7 @@ class S08FreshProfileTests(unittest.TestCase):
         run=type('Run',(),{})();run.path=native;run.runtime_selection=None;run._context=None;run._compiled_profile_identity=None
         run.binary=lambda name:str(generator);run.binary_sha256=lambda name:journey.sha(generator)
         lab=type('Lab',(),{})();lab.ROOT=root;lab.digest=journey.sha;lab.pairs=dict
+        lab.s08_checked_execution_image=lambda path,digest:None
         calls=[]
         def validate(value,expected):
             self.assertEqual(value,{'compiled':True});self.assertEqual(expected,{'Cargo.lock':journey.sha(root/'Cargo.lock')});calls.append('validator')
@@ -501,13 +604,21 @@ class S08FreshProfileTests(unittest.TestCase):
         return run,lab,calls
 
     def test_actual_fresh_fd_query_uses_existing_validator_and_cache_contract(self):
-        with tempfile.TemporaryDirectory() as directory:
-            root=Path(directory);run,lab,calls=self.fake(root)
-            with mock.patch.object(journey,'ROOT',root):
-                record=journey.fresh_s08_profile_handoff(run,lab)
+        for checked in (False,True):
+            with self.subTest(checked=checked),tempfile.TemporaryDirectory() as directory:
+                root=Path(directory);run,lab,calls=self.fake(root)
+                if checked:
+                    lab.s08_checked_execution_image=lambda path,digest:journey.observer_file_image(path)
+                original_read=os.read;generator_reads=[]
+                def counted_read(fd,size):
+                    if os.readlink(f'/proc/self/fd/{fd}')==run.binary('generator'):generator_reads.append(size)
+                    return original_read(fd,size)
+                with mock.patch.object(journey,'ROOT',root),mock.patch.object(journey.os,'read',side_effect=counted_read):
+                    record=journey.fresh_s08_profile_handoff(run,lab)
+                    if checked:self.assertEqual(generator_reads,[])
                 self.assertEqual(calls,['validator','unchanged-active-gate'])
                 self.assertEqual((record['rayon_threads'],record['timeout_seconds']),(2,30))
-                with self.assertRaises(RuntimeError):journey.fresh_s08_profile_handoff(run,lab)
+                with mock.patch.object(journey,'ROOT',root),self.assertRaises(RuntimeError):journey.fresh_s08_profile_handoff(run,lab)
 
     def test_changed_generator_and_runtime_selection_refuse(self):
         for mutation in ('image','selection','hash'):
@@ -749,7 +860,10 @@ class S08C1Tests(unittest.TestCase):
                 save('results/external-terminal-external-claim.json',dict(owner=2,action='Claim',attempt_id_hex='original-attempt',
                     transaction_id_hex=claim,canonical_charge=charge,checked_delivery=checked))
                 save('results/external-terminal-external-fund.json',dict(owner=1,action='Fund',transaction_id_hex=fund,
-                    canonical_charge=dict(block=dict(height=158),paid=1000)))
+                    canonical_charge=dict(block=dict(height=158,hash='fund-block'),paid=1000,principal_vout=0,
+                        transaction=list(bytes.fromhex(fund)),wtxid=list(witness)),
+                    checked_delivery=dict(block=dict(height=158,hash='fund-block'),paid=1000,path=None,principal_sats=1000000,
+                        outpoint=fund+':0',transaction=list(bytes.fromhex(fund)),wtxid=list(witness))))
                 save('monitor-completion.json',dict(status='PASS',duplicate_tick_same_original=True,
                     controller_injected_preimage=False,transaction_id_hex='native-claim',same_original_continue=True,initial_monitor_admission_repeated=False,recovered_marked_original=True,startup_reissued_original=True,unknown_reissued_original=True,unit4_reissued_original=True,ordinary_retained_outbox_continue=True,protected_original_continue=True,original_command_id=journey.C1_COMMAND,no_new_proof_recovery=True,operational_original_continue=True,time_owner_decision_sha256='0b'*32))
                 selected=dict(time_owner_decision_sha256='0b'*32,context=dict(retained_files={name:journey.sha(root/name) for name in
@@ -762,14 +876,18 @@ class S08C1Tests(unittest.TestCase):
                         if operation=='getblockhash':return 'claim-block' if args[0]=='242' else 'fund-block'
                         if operation=='gettxout':return dict(confirmations=10,value=100000,scriptPubKey=dict(hex='bob-script'))
                         self.assert_operation(operation)
-                        if args[0] in ('fund-input','claim-fee'):
-                            return dict(vout=[dict(value=1010000 if args[0]=='fund-input' else 100000)])
+                        if args[0]=='fixture-origin':return dict(txid='fixture-origin',confirmations=10,vout=[dict(value=3000000)])
+                        if args[0] in ('fund-input','claim-fee','reserve'):
+                            return dict(txid=args[0],hex=args[0]+'-raw',confirmations=10,
+                                vin=[dict(txid='fixture-origin',vout=0)],
+                                vout=[dict(n=0,value=1010000 if args[0]=='fund-input' else 100000,
+                                    scriptPubKey=dict(hex='carol-script' if args[0]=='claim-fee' else 'bob-script'))])
                         is_claim=args[0]==claim
-                        return dict(confirmations=10,txid=args[0],hash=witness[::-1].hex() if is_claim else 'fund-witness',
+                        return dict(confirmations=10,txid=args[0],hash=witness[::-1].hex(),
                             blockhash='claim-block' if is_claim else 'fund-block',vsize=200,
                             vin=[dict(txid=fund,vout=0),dict(txid='claim-fee',vout=0)] if is_claim else [dict(txid='fund-input',vout=0)],
                             vout=[dict(value=1000000,scriptPubKey=dict(hex='carol-script')),
-                                  dict(value=99000 if is_claim else 9000,scriptPubKey=dict(hex='carol-script'))])
+                                  dict(value=99000 if is_claim else 9000,scriptPubKey=dict(hex='carol-script' if is_claim else 'bob-script'))])
                     def assert_operation(self,operation):
                         if operation!='getrawtransaction':raise AssertionError(operation)
                 value=object.__new__(journey.Journey);value.c1=continuation;value.post_activation_correction=False
@@ -807,8 +925,12 @@ class S08C1Tests(unittest.TestCase):
                         (journey.C1_TRADE,'native-fund','native_resolved',backing,'native-claim'))
                     return dict(accounting=accounting(1 if owner==2 else 0)),backing
                 value.abort_check=abort;value.history=lambda height:calls.append(('history',height))
-                setup=dict(fee_satoshis=dict(Fund=1000,Claim=1000),policy=dict(minimum_sat_vbyte=1,refund_fee_reserve='reserve:0'),
-                    actors=dict(bob=dict(script='bob-script'),carol=dict(script='carol-script')),setup_transactions=[])
+                setup=dict(fee_satoshis=dict(Fund=1000,Claim=1000),policy=dict(minimum_sat_vbyte=1,refund_fee_reserve='reserve:0',claim_fee_reserve='claim-fee:0'),
+                    actors=dict(bob=dict(script='bob-script'),carol=dict(script='carol-script')),
+                    coins={kind:dict(parent=tx+'-raw',vout=0) for kind,tx in
+                        [('bob_funding','fund-input'),('bob_refund_fee','reserve'),('carol_claim_fee','claim-fee')]},
+                    setup_transactions=[dict(kind=kind,transaction=tx,parent_hex=tx+'-raw',vout=0,satoshis=amount) for kind,tx,amount in
+                        [('bob_funding','fund-input',1010000),('bob_refund_fee','reserve',100000),('carol_claim_fee','claim-fee',100000)]])
                 with mock.patch.object(journey,'ROOT',root),mock.patch.object(journey,'c1_selection',return_value=selected),mock.patch.object(journey,'load_retained_completion_preflight',return_value=dict(transaction_id_hex='native-claim')),mock.patch.object(journey,'load_protected_claim_query',return_value=dict(transaction_id_hex='native-claim')),mock.patch.object(journey,'load_operational_query',return_value=dict(transaction_id_hex='native-claim')):
                     value.finish_activated_monitor_tail(setup,journey.C1_TRADE,'native-fund',{},backing,{}, {},
                         dict(elapsed_seconds=54),journey.time.monotonic_ns())
@@ -842,6 +964,21 @@ class S08C1Tests(unittest.TestCase):
                 self.assertEqual(output['transactions']['Claim']['transaction_id'],claim)
                 self.assertEqual(output['transactions']['Claim']['principal_satoshis'],1000000)
                 self.assertEqual(output['transactions']['Claim']['actual_fee_satoshis'],1000)
+                if continuation=='operational':
+                    original_rpc=value.core.rpc
+                    for mutation in ('fund_wtxid','saved_block','fund_change','claim_input','fixture_parent','refund_reserve'):
+                        def changed_rpc(method,args):
+                            observed=copy.deepcopy(original_rpc(method,args))
+                            if method=='getrawtransaction' and args[0]==fund:
+                                if mutation=='fund_wtxid':observed['hash']='ff'*32
+                                elif mutation=='saved_block':observed['blockhash']='different-block'
+                                elif mutation=='fund_change':observed['vout'][1]['scriptPubKey']['hex']='other-owner'
+                            if method=='getrawtransaction' and args[0]==claim and mutation=='claim_input':observed['vin'][1]['txid']='reserve'
+                            if method=='getrawtransaction' and args[0]=='fund-input' and mutation=='fixture_parent':observed['hex']='replaced-parent'
+                            if method=='gettxout' and mutation=='refund_reserve':observed['value']=99999
+                            return observed
+                        with self.subTest(accounting_mutation=mutation),mock.patch.object(journey,'ROOT',root),mock.patch.object(value.core,'rpc',side_effect=changed_rpc):
+                            with self.assertRaises(RuntimeError):value.check_external_accounting(setup,output['external'])
                 self.assertEqual([r['canonical_paid'] for r in output['external']['carol']['accounting']],[0,1000,0])
                 self.assertIn(('getrawtransaction',(claim,'true')),calls)
                 scope=journey.read(root/'recovery-metrics.json')['restore_interval_scope']

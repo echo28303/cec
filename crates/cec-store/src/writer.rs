@@ -25,9 +25,7 @@ use cec_core::{
     wire::{Phase, Reader},
 };
 use cec_crypto::{CheckedPayment, NativeCrypto};
-use cec_ledger::{
-    CheckpointDelta, Ledger, PreparedCheckpoint, evidence_verifier::ReplayHistoryVerifier,
-};
+use cec_ledger::{Ledger, PreparedCheckpoint, evidence_verifier::ReplayHistoryVerifier};
 use ed25519_dalek::{Signer, SigningKey};
 use im::{OrdMap, OrdSet};
 use std::{
@@ -1023,7 +1021,7 @@ fn applied_record(tx: Id, height: u64, index: u32) -> Record {
 }
 fn ledger_records(
     s: &State,
-    delta: Option<&CheckpointDelta>,
+    prepared: Option<&PreparedCheckpoint>,
     _previous: Option<&Ledger>,
     metrics: Option<&PerformanceMetrics>,
 ) -> Result<Vec<Record>, StoreError> {
@@ -1032,6 +1030,12 @@ fn ledger_records(
         return ledger_records_reference(s, _previous);
     }
     let l = &s.ledger;
+    if prepared.is_some_and(|p| {
+        p.context() != l.context() || p.state_hash() != l.state_hash() || p.height() != l.height()
+    }) {
+        return Err(StoreError::Integrity);
+    }
+    let delta = prepared.map(PreparedCheckpoint::delta);
     let mut out = ledger_head_records(l);
     out.push(Record::new(
         "tree_state",
@@ -1041,11 +1045,14 @@ fn ledger_records(
             .map_err(cec_ledger::LedgerError::Nam)?,
     ));
     if let Some(staking) = l.staking() {
-        out.push(Record::new(
-            "tree_state",
-            b"dpos/live-staking",
-            staking.encode().map_err(cec_ledger::LedgerError::Staking)?,
-        ));
+        let bytes = match prepared {
+            Some(prepared) => prepared
+                .staking_bytes()
+                .ok_or(StoreError::Integrity)?
+                .to_vec(),
+            None => staking.encode().map_err(cec_ledger::LedgerError::Staking)?,
+        };
+        out.push(Record::new("tree_state", b"dpos/live-staking", bytes));
     }
     if delta.is_some() {
         let block = l.block_context().engine_hash.ok_or(StoreError::Integrity)?;
@@ -1205,6 +1212,39 @@ fn checked_operational_effect_lease(
     }
     Ok(next)
 }
+fn operational_effect_lease_key(
+    clock: &cec_core::pndr_swaps_s08_extension::VerifiedOperationalClock,
+) -> Result<&'static [u8], StoreError> {
+    match clock
+        .effect_lease()
+        .ok_or(StoreError::Integrity)?
+        .run_ordinal
+    {
+        2 => Ok(b"swaps-s08-operational-effect-lease-2"),
+        3 => Ok(b"swaps-s08-operational-effect-lease-3"),
+        4 => Ok(b"swaps-s08-operational-effect-lease-4"),
+        5 => Ok(b"swaps-s08-operational-effect-lease-5"),
+        6 => Ok(b"swaps-s08-operational-effect-lease-6"),
+        7 => Ok(b"swaps-s08-operational-effect-lease-7"),
+        8 => Ok(b"swaps-s08-operational-effect-lease-8"),
+        9 => Ok(b"swaps-s08-operational-effect-lease-9"),
+        10 => Ok(b"swaps-s08-operational-effect-lease-10"),
+        11 => Ok(b"swaps-s08-operational-effect-lease-11"),
+        12 => Ok(b"swaps-s08-operational-effect-lease-12"),
+        13 => Ok(b"swaps-s08-operational-effect-lease-13"),
+        14 => Ok(b"swaps-s08-operational-effect-lease-14"),
+        15 => Ok(b"swaps-s08-operational-effect-lease-15"),
+        16 => Ok(b"swaps-s08-operational-effect-lease-16"),
+        17 => Ok(b"swaps-s08-operational-effect-lease-17"),
+        18 => Ok(b"swaps-s08-operational-effect-lease-18"),
+        19 => Ok(b"swaps-s08-operational-effect-lease-19"),
+        20 => Ok(b"swaps-s08-operational-effect-lease-20"),
+        21 => Ok(b"swaps-s08-operational-effect-lease-21"),
+        22 => Ok(b"swaps-s08-operational-effect-lease-22"),
+        23 => Ok(b"swaps-s08-operational-effect-lease-23"),
+        _ => Err(StoreError::Integrity),
+    }
+}
 impl State {
     /// A verified, durable terminal Stage closes financial signing while H is
     /// completed. Only the activated ledger claims that H has committed.
@@ -1360,7 +1400,10 @@ impl State {
             .checkpoints
             .get(&self.ledger.height())
             .ok_or(StoreError::Integrity)?;
-        if self.ledger.operational_extension() != Some(extension)
+        if self
+            .ledger
+            .operational_extension()
+            .is_none_or(|selected| !selected.permits_history(extension))
             || !row.committed
             || row.state_hash != self.ledger.state_hash()
             || self.ledger.block_context().engine_hash != Some(row.engine_block_hash)
@@ -1382,15 +1425,33 @@ impl State {
             .checkpoints
             .get(&anchor.height)
             .ok_or(StoreError::Integrity)?;
-        if self.ledger.operational_extension() != Some(extension)
+        let previous = self.local.operational_extension();
+        let successor = extension.is_successor();
+        if self
+            .ledger
+            .operational_extension()
+            .is_none_or(|selected| !selected.permits_history(extension))
             || self.ledger.height() != anchor.height
             || self.ledger.state_hash() != anchor.state_hash
             || !checkpoint.committed
             || checkpoint.engine_block_hash != anchor.block_hash
             || checkpoint.previous_hash != anchor.header_app_hash
-            || self.local.completed_handovers()
-                != cec_core::pndr_swaps_s08_extension::PRIOR_HANDOVERS
-            || self.local.operational_extension().is_some()
+            || if successor {
+                previous.is_none_or(|old| !extension.is_successor_of(old))
+                    || self.local.completed_handovers() > extension.max_handovers()
+                    || self.operational_clock.as_ref().is_none_or(|old| {
+                        hex::encode(old.clock_sha256())
+                            != if extension.is_tail_successor() {
+                                cec_core::pndr_swaps_s08_extension::TAIL_PREDECESSOR_CLOCK_SHA256
+                            } else {
+                                cec_core::pndr_swaps_s08_extension::RUN5_PREDECESSOR_CLOCK_SHA256
+                            }
+                    })
+            } else {
+                self.local.completed_handovers()
+                    != cec_core::pndr_swaps_s08_extension::PRIOR_HANDOVERS
+                    || previous.is_some()
+            }
             || !self.staged.is_empty()
             || self.financial.pending_transition()?.is_some()
         {
@@ -1482,12 +1543,9 @@ impl State {
                     *selection,
                     self.operational_checkpoint()?,
                 )?;
+                let key = operational_effect_lease_key(&next)?;
                 self.operational_clock = Some(next);
-                records.push(Record::new(
-                    "meta",
-                    b"swaps-s08-operational-effect-lease-2",
-                    event.encode()?,
-                ));
+                records.push(Record::new("meta", key, event.encode()?));
             }
             Event::OperationalExtension {
                 permit,
@@ -1500,7 +1558,13 @@ impl State {
                         permit,
                     )?;
                 let checked_clock = extension.verify_clock_binding(clock, *selection)?;
-                if checked_clock.effect_lease().is_some() {
+                if extension.is_successor() {
+                    checked_clock.check_successor_of(
+                        self.operational_clock
+                            .as_ref()
+                            .ok_or(StoreError::Integrity)?,
+                    )?;
+                } else if checked_clock.effect_lease().is_some() {
                     return Err(StoreError::Integrity);
                 }
                 let delta = self.operational_extension_delta(&extension)?;
@@ -1518,12 +1582,24 @@ impl State {
                     .ok_or(StoreError::Limit)?;
                 records.push(Record::new(
                     "meta",
-                    b"swaps-s08-operational-extension",
+                    if extension.is_tail_successor() {
+                        b"swaps-s08-operational-extension-tail".as_slice()
+                    } else if extension.is_successor() {
+                        b"swaps-s08-operational-extension-run5".as_slice()
+                    } else {
+                        b"swaps-s08-operational-extension".as_slice()
+                    },
                     permit.clone(),
                 ));
                 records.push(Record::new(
                     "meta",
-                    b"swaps-s08-operational-reservation",
+                    if extension.is_tail_successor() {
+                        b"swaps-s08-operational-reservation-tail".as_slice()
+                    } else if extension.is_successor() {
+                        b"swaps-s08-operational-reservation-run5".as_slice()
+                    } else {
+                        b"swaps-s08-operational-reservation".as_slice()
+                    },
                     delta.to_le_bytes(),
                 ));
             }
@@ -2044,7 +2120,7 @@ impl State {
                 }
 
                 let ledger_delta_records =
-                    ledger_records(self, Some(prepared.delta()), Some(&previous), metrics)?;
+                    ledger_records(self, Some(&prepared), Some(&previous), metrics)?;
                 #[cfg(test)]
                 assert_record_equivalence(
                     &ledger_delta_records,
@@ -2389,6 +2465,18 @@ impl Inner {
         Ok(())
     }
     fn check_effect_event_clock(&self, event: &Event) -> Result<(), StoreError> {
+        if let Event::OperationalExtension {
+            permit,
+            selection,
+            clock,
+            ..
+        } = event
+        {
+            let extension =
+                cec_core::pndr_swaps_s08_extension::VerifiedOperationalExtension::verify(permit)?;
+            extension.check_live_clock(clock, *selection)?;
+            return Ok(());
+        }
         if let Event::OperationalEffectLease {
             permit_identity,
             selection,
@@ -2893,7 +2981,7 @@ impl DurableWriter {
         selection: Id,
     ) -> Result<(), StoreError> {
         let clock = extension.verify_live_clock(clock, selection)?;
-        if clock.effect_lease().is_some() {
+        if clock.effect_lease().is_some() && !extension.is_successor() {
             return Err(StoreError::Integrity);
         }
         let mut g = self.lock()?;
@@ -2901,13 +2989,21 @@ impl DurableWriter {
             return Err(StoreError::Configuration);
         }
         if let Some(current) = g.state.local.operational_extension() {
-            if current != extension {
+            if current == extension {
+                if g.state.operational_clock.as_ref() != Some(&clock) {
+                    return Err(StoreError::Integrity);
+                }
+                return Ok(());
+            }
+            if !extension.is_successor_of(current) {
                 return Err(StoreError::Integrity);
             }
-            if g.state.operational_clock.as_ref() != Some(&clock) {
-                return Err(StoreError::Integrity);
-            }
-            return Ok(());
+            clock.check_successor_of(
+                g.state
+                    .operational_clock
+                    .as_ref()
+                    .ok_or(StoreError::Integrity)?,
+            )?;
         }
         let delta = g.state.operational_extension_delta(extension)?;
         // Actual batch size plus unchanged credit and its additive extension are
@@ -5136,6 +5232,278 @@ mod operational_copy_tests {
         assert_eq!(hash_file(&journal, Some(prefix_length)), prefix);
     }
     #[test]
+    #[ignore = "one explicitly selected closed-node COPY; full DATA replay, no writer or repair"]
+    fn s08_closed_copy_read_only_replay_timing() {
+        use std::{collections::BTreeSet, panic::AssertUnwindSafe, time::Instant};
+
+        const COPY: &str = "/media/echo/WD4TB1/privacy_coin/cec_subagents/swaps-s01-source/.local/CEC-SWAPS/S08/build/c2r/operational-extension/read-only-replay-fixture";
+        type FileImage = (u64, u64, u64, i64, i64, i64, i64, u32, u32, u32, u64);
+        fn census(path: &Path, root: &Path, uid: u32, out: &mut BTreeMap<PathBuf, FileImage>) {
+            let m = fs::symlink_metadata(path).unwrap();
+            assert!(!m.file_type().is_symlink());
+            assert!(m.is_file() || m.is_dir());
+            assert_eq!(m.uid(), uid);
+            assert_eq!(m.mode() & 0o077, 0, "fixture must be owner-only");
+            if m.is_file() {
+                assert_eq!(m.nlink(), 1, "fixture must not share original file inodes");
+            }
+            assert!(out.len() < 4096, "bounded single-node fixture required");
+            out.insert(
+                path.strip_prefix(root).unwrap().to_owned(),
+                (
+                    m.dev(),
+                    m.ino(),
+                    m.len(),
+                    m.mtime(),
+                    m.mtime_nsec(),
+                    m.ctime(),
+                    m.ctime_nsec(),
+                    m.mode(),
+                    m.uid(),
+                    m.gid(),
+                    m.nlink(),
+                ),
+            );
+            if m.is_dir() {
+                for entry in fs::read_dir(path).unwrap() {
+                    census(&entry.unwrap().path(), root, uid, out);
+                }
+            }
+        }
+
+        let total = Instant::now();
+        let selected = PathBuf::from(
+            std::env::var_os("CEC_S08_REPLAY_FIXTURE")
+                .expect("explicit closed-copy opt-in required"),
+        );
+        assert_eq!(selected, PathBuf::from(COPY));
+        let copy = selected.canonicalize().unwrap();
+        assert_eq!(copy, selected, "fixture aliases are forbidden");
+        assert!(!copy.starts_with(extension::RUN_ROOT));
+        check_private(&copy, true).unwrap();
+        let uid = fs::symlink_metadata(&copy).unwrap().uid();
+        let mut before = BTreeMap::new();
+        census(&copy, &copy, uid, &mut before);
+        let names = |path: &Path| {
+            fs::read_dir(path)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name())
+                .collect::<BTreeSet<_>>()
+        };
+        assert_eq!(
+            names(&copy),
+            [
+                "fixture.json",
+                "app-state.json",
+                "engine-genesis.json",
+                "pndr-local-authorization.json",
+                "identity",
+                "cec-data"
+            ]
+            .into_iter()
+            .map(std::ffi::OsString::from)
+            .collect()
+        );
+        assert_eq!(
+            names(&copy.join("identity")),
+            [std::ffi::OsString::from("cec-continuity.bin")].into()
+        );
+        let metadata_path = copy.join("fixture.json");
+        assert!(fs::metadata(&metadata_path).unwrap().len() <= 16 * 1024);
+        let metadata: serde_json::Value =
+            serde_json::from_slice(&fs::read(metadata_path).unwrap()).unwrap();
+        assert_eq!(
+            metadata
+                .as_object()
+                .unwrap()
+                .keys()
+                .map(String::as_str)
+                .collect::<BTreeSet<_>>(),
+            [
+                "schema",
+                "scope",
+                "source_root",
+                "source_node",
+                "original_services_stopped",
+                "expected_height",
+                "expected_state_hash_hex",
+                "expected_guard_public_key_hex",
+                "expected_guard_sequence",
+                "expected_guard_hash_hex"
+            ]
+            .into()
+        );
+        assert_eq!(
+            metadata["schema"],
+            "cec-swaps-s08-read-only-replay-fixture-v1"
+        );
+        assert_eq!(metadata["scope"], "COPIED_CLOSED_NODE_DATA_ONLY");
+        assert_eq!(metadata["source_root"], extension::RUN_ROOT);
+        assert_eq!(metadata["source_node"], "v000");
+        assert_eq!(metadata["original_services_stopped"], true);
+        let id = |field: &str| -> Id {
+            let value: Id = hex::decode(metadata[field].as_str().unwrap())
+                .unwrap()
+                .try_into()
+                .unwrap();
+            assert_ne!(value, [0; 32]);
+            value
+        };
+        let expected_height = metadata["expected_height"].as_u64().unwrap();
+        let expected_state = id("expected_state_hash_hex");
+        let expected_key = id("expected_guard_public_key_hex");
+        let expected_sequence = metadata["expected_guard_sequence"].as_u64().unwrap();
+        let expected_hash = id("expected_guard_hash_hex");
+        assert!(
+            (extension::ACTIVATION_HEIGHT..=extension::MAX_NATIVE_HEIGHT)
+                .contains(&expected_height)
+        );
+        assert!(expected_sequence > 0);
+        let mut guard_seconds = 0.0;
+        let mut database_seconds = 0.0;
+        let mut replay_seconds = 0.0;
+        let mut setup_seconds = 0.0;
+        let mut batches = 0usize;
+        let mut verified = false;
+        let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
+            let permit =
+                VerifiedOperationalExtension::verify(&extension::approved_permit_bytes().unwrap())
+                    .unwrap();
+            let initial = genesis(&copy, &permit)
+                .with_operational_extension(permit)
+                .unwrap();
+            let resources = WriterResourceLimits {
+                max_journal_bytes: extension::JOURNAL_MAX_BYTES,
+                ..Default::default()
+            };
+            resources.check().unwrap();
+            let mut crypto = NativeCrypto::new();
+            crypto
+                .configure_verification(resources.proof_workers, resources.queued_verifications)
+                .unwrap();
+            setup_seconds = total.elapsed().as_secs_f64();
+            let guard_started = Instant::now();
+            let declined =
+                Guard::open_checked(&copy.join("identity/cec-continuity.bin"), |guard| {
+                    guard_seconds = guard_started.elapsed().as_secs_f64();
+                    assert!(guard.pending.is_none(), "pending recovery is forbidden");
+                    // The checked parser can expose a truncated final frame to its
+                    // callback. Require the exact complete header + prepare/commit
+                    // frame sizes before accepting any DATA; never repair that tail.
+                    let complete_length = guard
+                        .batches
+                        .iter()
+                        .try_fold(80u64, |length, batch| {
+                            length
+                                .checked_add(batch.records.encoded_len())?
+                                .checked_add(190)
+                        })
+                        .unwrap();
+                    assert_eq!(guard.len()?, complete_length, "torn or trailing guard DATA");
+                    assert_eq!(guard.public_key, expected_key);
+                    assert_eq!(guard.committed_seq, expected_sequence);
+                    assert_eq!(guard.committed_hash, expected_hash);
+                    let mut state = State::new(initial, guard.public_key, guard.nonce)?;
+                    check_initialization(guard, &state, &crypto)?;
+
+                    let database_started = Instant::now();
+                    let diagnostics = copy.with_file_name(format!(
+                        "read-only-replay-diagnostics-{}-{}",
+                        std::process::id(),
+                        SystemTime::now()
+                            .duration_since(UNIX_EPOCH)
+                            .unwrap()
+                            .as_nanos()
+                    ));
+                    let database =
+                        crate::ForensicStore::open_existing(&copy.join("cec-data"), &diagnostics)?;
+                    let mut expected = expected_image(&guard.batches)?;
+                    for (index, family) in crate::COLUMN_FAMILIES.iter().enumerate() {
+                        let index = u8::try_from(index).unwrap();
+                        let range = expected.range((index, Vec::new())..(index + 1, Vec::new()));
+                        let (rows, bytes) =
+                            range.fold((0usize, 0usize), |(rows, bytes), ((_, key), value)| {
+                                (
+                                    rows.checked_add(1).unwrap(),
+                                    bytes
+                                        .checked_add(key.len())
+                                        .unwrap()
+                                        .checked_add(value.len())
+                                        .unwrap(),
+                                )
+                            });
+                        // Keep the existing bounded forensic reader. Unexpected
+                        // rows/bytes and every native iterator error must refuse.
+                        for (key, value) in database.rows(family, rows, bytes)? {
+                            assert!(
+                                expected
+                                    .remove(&(index, key))
+                                    .is_some_and(|want| want == value),
+                                "database differs from authenticated guard records"
+                            );
+                        }
+                    }
+                    assert!(
+                        expected.is_empty(),
+                        "database is missing guard-derived records"
+                    );
+                    assert!(database.rows("default", 0, 0)?.is_empty());
+                    drop(database);
+                    database_seconds = database_started.elapsed().as_secs_f64();
+
+                    let replay_started = Instant::now();
+                    let mut publications = PublicationIndex::default();
+                    for (index, batch) in guard.batches.iter().enumerate() {
+                        let event = batch_event(batch)?;
+                        let (records, _) = state.apply(&crypto, &event, batch.seq, None, None)?;
+                        assert!(
+                            records.records() == batch.records.records(),
+                            "ordinary replay record mismatch at sequence {}",
+                            batch.seq
+                        );
+                        publications.insert(index, batch, &event)?;
+                    }
+                    check_journal_headroom(
+                        guard.len()?,
+                        state.financial.credit,
+                        resources.max_journal_bytes,
+                    )?;
+                    assert_eq!(state.ledger.height(), expected_height);
+                    assert_eq!(state.ledger.state_hash(), expected_state);
+                    replay_seconds = replay_started.elapsed().as_secs_f64();
+                    batches = guard.batches.len();
+                    verified = true;
+                    // open_checked's documented callback runs before tail repair
+                    // or returning a writable Guard. Always decline that capability,
+                    // including after success; no key, writer or signer is created.
+                    Err::<(), _>(StoreError::FastPathDisabled)
+                });
+            assert!(verified, "complete DATA verification did not finish");
+            assert!(matches!(declined, Err(StoreError::FastPathDisabled)));
+        }));
+        let mut after = BTreeMap::new();
+        census(&copy, &copy, uid, &mut after);
+        assert_eq!(before, after, "fixture files or metadata changed");
+        if let Err(error) = result {
+            std::panic::resume_unwind(error);
+        }
+        let total_seconds = total.elapsed().as_secs_f64();
+        eprintln!(
+            "S08_READ_ONLY_REPLAY {}",
+            serde_json::json!({
+                "scope":"ONE_CLOSED_NODE_COPY_DATA_ONLY", "correctness":"PASS",
+                "performance_target_seconds":60, "performance_target_met":total_seconds < 60.0,
+                "total_seconds":total_seconds, "setup_seconds":setup_seconds,
+                "guard_seconds":guard_seconds, "database_seconds":database_seconds,
+                "replay_seconds":replay_seconds, "height":expected_height, "batches":batches,
+                "fixture_unchanged":true, "writer_opened":false, "repair_permitted":false,
+                "new_signatures":0, "new_proofs":0, "new_native_blocks":0,
+                "test_reference_equivalence":true, "filesystem_cache":"UNCONTROLLED"
+            })
+        );
+    }
+
+    #[test]
     #[ignore = "explicit stopped r2 history COPY, about 5GiB disk plus complete replay twice; never signs"]
     fn s08_actual_stopped_anchor_unsigned_activation_reopen_copy() {
         let selected = std::env::var_os("CEC_S08_OPERATIONAL_COPY_ROOT")
@@ -5249,6 +5617,100 @@ mod operational_effect_lease_tests {
             .is_err()
         );
 
+        let selection3 = [46; 32];
+        let mut third = serde_json::from_slice::<serde_json::Value>(&raw).unwrap();
+        third["schema"] = ext::CLOCK_RUN3_SCHEMA.into();
+        third["selection_sha256"] = hex::encode(selection3).into();
+        third["run_ordinal"] = 3.into();
+        third["predecessor_clock_sha256"] = hex::encode(next.clock_sha256()).into();
+        third["checkpoint_height"] = ext::RUN3_CHECKPOINT_HEIGHT.into();
+        third["checkpoint_block_hash_hex"] = ext::RUN3_CHECKPOINT_BLOCK_HEX.into();
+        third["checkpoint_state_hash_hex"] = ext::RUN3_CHECKPOINT_STATE_HEX.into();
+        third["started_monotonic_ns"] = 3.into();
+        third["action_deadline_monotonic_ns"] = 10_200_000_000_003u64.into();
+        third["deadline_monotonic_ns"] = 10_800_000_000_003u64.into();
+        third["start_unix"] = 3.into();
+        third["action_deadline_unix"] = 10203.into();
+        third["deadline_unix"] = 10803.into();
+        let checkpoint3 = OperationalCheckpoint {
+            height: ext::RUN3_CHECKPOINT_HEIGHT,
+            block_hash: fixed_id(ext::RUN3_CHECKPOINT_BLOCK_HEX),
+            state_hash: fixed_id(ext::RUN3_CHECKPOINT_STATE_HEX),
+        };
+        let raw3 = cj::encode(&third).unwrap();
+        let run3 = checked_operational_effect_lease(&permit, &next, &raw3, selection3, checkpoint3)
+            .unwrap();
+        assert!(run3.check_live(&permit).is_err());
+        assert!(
+            checked_operational_effect_lease(&permit, &old, &raw3, selection3, checkpoint3)
+                .is_err()
+        );
+        assert!(
+            checked_operational_effect_lease(&permit, &next, &raw3, selection3, checkpoint)
+                .is_err()
+        );
+        assert!(
+            checked_operational_effect_lease(&permit, &run3, &raw3, selection3, checkpoint3)
+                .is_err()
+        );
+        assert_ne!(
+            operational_effect_lease_key(&next).unwrap(),
+            operational_effect_lease_key(&run3).unwrap()
+        );
+
+        let selection4 = [47; 32];
+        let mut fourth = third.clone();
+        fourth["schema"] = ext::CLOCK_RUN4_SCHEMA.into();
+        fourth["selection_sha256"] = hex::encode(selection4).into();
+        fourth["run_ordinal"] = 4.into();
+        fourth["predecessor_clock_sha256"] = ext::RUN4_PREDECESSOR_CLOCK_SHA256.into();
+        let raw4 = cj::encode(&fourth).unwrap();
+        let run4 = permit.verify_clock_binding(&raw4, selection4).unwrap();
+        assert_eq!(
+            operational_effect_lease_key(&run4).unwrap(),
+            b"swaps-s08-operational-effect-lease-4"
+        );
+        assert_ne!(
+            operational_effect_lease_key(&next).unwrap(),
+            operational_effect_lease_key(&run4).unwrap()
+        );
+        assert_ne!(
+            operational_effect_lease_key(&run3).unwrap(),
+            operational_effect_lease_key(&run4).unwrap()
+        );
+        assert!(run4.check_live(&permit).is_err());
+        // The actual R5 installed hash is mandatory. These synthetic second
+        // and third clocks cannot stand in for that native predecessor.
+        assert!(
+            checked_operational_effect_lease(&permit, &next, &raw4, selection4, checkpoint3)
+                .is_err()
+        );
+        assert!(
+            checked_operational_effect_lease(&permit, &run3, &raw4, selection4, checkpoint3)
+                .is_err()
+        );
+
+        let successor =
+            VerifiedOperationalExtension::verify(&ext::approved_successor_permit_bytes().unwrap())
+                .unwrap();
+        let selection5 = [48; 32];
+        let mut fifth = fourth.clone();
+        fifth["schema"] = ext::CLOCK_RUN5_SCHEMA.into();
+        fifth["selection_sha256"] = hex::encode(selection5).into();
+        fifth["permit_sha256"] = hex::encode(successor.permit_sha256()).into();
+        fifth["run_ordinal"] = 5.into();
+        fifth["predecessor_clock_sha256"] = ext::RUN5_PREDECESSOR_CLOCK_SHA256.into();
+        fifth["checkpoint_height"] = ext::RUN5_CHECKPOINT_HEIGHT.into();
+        fifth["checkpoint_block_hash_hex"] = ext::RUN5_CHECKPOINT_BLOCK_HEX.into();
+        fifth["checkpoint_state_hash_hex"] = ext::RUN5_CHECKPOINT_STATE_HEX.into();
+        let raw5 = cj::encode(&fifth).unwrap();
+        let run5 = successor.verify_clock_binding(&raw5, selection5).unwrap();
+        assert_eq!(
+            operational_effect_lease_key(&run5).unwrap(),
+            b"swaps-s08-operational-effect-lease-5"
+        );
+        assert!(run5.check_live(&successor).is_err());
+        assert!(run5.check_successor_of(&run4).is_err()); // synthetic fourth clock is not installed r2 R4
         let mut random = [0; 16];
         rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut random);
         let root = std::env::temp_dir().join(format!(
@@ -5298,22 +5760,571 @@ mod operational_effect_lease_tests {
             &mut guard,
             vec![
                 Record::new("meta", codec::event_key(2), event.encode().unwrap()),
-                Record::new("meta", b"effect-lease-2", raw.clone()),
+                Record::new(
+                    "meta",
+                    operational_effect_lease_key(&next).unwrap(),
+                    raw.clone(),
+                ),
             ],
         );
+        let prefix2 = fs::read(&guard_path).unwrap();
+        let event3 = Event::OperationalEffectLease {
+            permit_identity: permit.identity(),
+            selection: selection3,
+            clock: raw3.clone(),
+        };
+        persist(
+            &mut store,
+            &mut guard,
+            vec![
+                Record::new("meta", codec::event_key(3), event3.encode().unwrap()),
+                Record::new(
+                    "meta",
+                    operational_effect_lease_key(&run3).unwrap(),
+                    raw3.clone(),
+                ),
+            ],
+        );
+        // Persist the verified fourth-clock DATA in its distinct namespace.
+        // This is not a fourth native transition from the synthetic Run3 row.
+        let prefix3 = fs::read(&guard_path).unwrap();
+        persist(
+            &mut store,
+            &mut guard,
+            vec![Record::new(
+                "meta",
+                operational_effect_lease_key(&run4).unwrap(),
+                raw4.clone(),
+            )],
+        );
+        assert!(fs::read(&guard_path).unwrap().starts_with(&prefix3));
+        let prefix4 = fs::read(&guard_path).unwrap();
+        persist(
+            &mut store,
+            &mut guard,
+            vec![
+                Record::new(
+                    "meta",
+                    operational_effect_lease_key(&run5).unwrap(),
+                    raw5.clone(),
+                ),
+                Record::new(
+                    "meta",
+                    b"swaps-s08-operational-extension-run5",
+                    successor.canonical_bytes().to_vec(),
+                ),
+            ],
+        );
+        assert!(fs::read(&guard_path).unwrap().starts_with(&prefix4));
+        let prefix5 = fs::read(&guard_path).unwrap();
+        let mut further = Vec::new();
+        for ordinal in 6..=10 {
+            let mut wire = fifth.clone();
+            wire["schema"] = ext::CLOCK_FURTHER_SCHEMA.into();
+            wire["master_authorization_sha256"] = ext::FURTHER_MASTER_SHA256.into();
+            wire["run_ordinal"] = ordinal.into();
+            wire["predecessor_clock_sha256"] = ext::FURTHER_PREDECESSOR_CLOCK_SHA256.into();
+            wire["checkpoint_height"] = ext::FURTHER_CHECKPOINT_HEIGHT.into();
+            wire["checkpoint_block_hash_hex"] = ext::FURTHER_CHECKPOINT_BLOCK_HEX.into();
+            wire["checkpoint_state_hash_hex"] = ext::FURTHER_CHECKPOINT_STATE_HEX.into();
+            let raw = cj::encode(&wire).unwrap();
+            let clock = successor.verify_clock_binding(&raw, selection5).unwrap();
+            let key = operational_effect_lease_key(&clock).unwrap();
+            assert_ne!(key, operational_effect_lease_key(&run5).unwrap());
+            persist(
+                &mut store,
+                &mut guard,
+                vec![Record::new("meta", key, raw.clone())],
+            );
+            further.push((key, raw));
+        }
+        assert!(fs::read(&guard_path).unwrap().starts_with(&prefix5));
+        // Exercise the exact production key selector for all original
+        // Transfer clocks. Keep the failed allowance separate from installed
+        // predecessor history; these are checked DATA rows, not a fabricated
+        // native transition or a live lease on the original r2 writer.
+        let tail = VerifiedOperationalExtension::verify(
+            &ext::approved_tail_successor_permit_bytes().unwrap(),
+        )
+        .unwrap();
+        let mut contacts: Vec<(
+            &'static [u8],
+            Event,
+            cec_core::pndr_swaps_s08_extension::VerifiedOperationalClock,
+            Id,
+        )> = Vec::new();
+        for ordinal in [11u8, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23] {
+            let contact_selection = if ordinal == 22 {
+                fixed_id(ext::CONTACT_OBS5_PREDECESSOR_SELECTION_SHA256)
+            } else if ordinal == 21 {
+                fixed_id(ext::CONTACT_OBS3_PREDECESSOR_SELECTION_SHA256)
+            } else if ordinal == 12 {
+                fixed_id(ext::STORE_CORRECTION_ORIGINAL_SELECTION_SHA256)
+            } else if ordinal == 13 {
+                fixed_id(ext::CONTACT_NS3_FAILED_SELECTION_SHA256)
+            } else if ordinal == 14 {
+                fixed_id(ext::CONTACT_NS4_PREDECESSOR_SELECTION_SHA256)
+            } else if ordinal == 15 {
+                fixed_id(ext::CONTACT_NS5_PREDECESSOR_SELECTION_SHA256)
+            } else if ordinal == 20 {
+                fixed_id(ext::CONTACT_OBS2_PREDECESSOR_SELECTION_SHA256)
+            } else if ordinal == 19 {
+                fixed_id(ext::CONTACT_NS8_R1_PREDECESSOR_SELECTION_SHA256)
+            } else if ordinal == 18 {
+                fixed_id(ext::CONTACT_NS8_PREDECESSOR_SELECTION_SHA256)
+            } else if ordinal == 17 {
+                fixed_id(ext::CONTACT_NS7_PREDECESSOR_SELECTION_SHA256)
+            } else if ordinal == 16 {
+                fixed_id(ext::CONTACT_NS6_PREDECESSOR_SELECTION_SHA256)
+            } else {
+                [ordinal; 32]
+            };
+            let mut wire = serde_json::json!({
+                "schema":ext::CLOCK_CONTACT_SCHEMA,"root":ext::RUN_ROOT,
+                "owner_decision_sha256":ext::DECISION_SHA256,
+                "time_owner_decision_sha256":ext::CONTACT_MASTER_SHA256,
+                "selection_sha256":hex::encode(contact_selection),
+                "permit_sha256":hex::encode(tail.permit_sha256()),
+                "boot_id":"component-expired-boot","started_monotonic_ns":1,
+                "action_deadline_monotonic_ns":6_600_000_000_001u64,
+                "deadline_monotonic_ns":7_200_000_000_001u64,
+                "start_unix":1794497000u64,"action_deadline_unix":1794503600u64,
+                "deadline_unix":1794504200u64,"budget_seconds":7200,
+                "cleanup_reserve_seconds":600,
+                "master_authorization_sha256":ext::CONTACT_MASTER_SHA256,
+                "run_ordinal":ordinal,
+                "predecessor_clock_sha256":ext::CONTACT_PREDECESSOR_CLOCK_SHA256,
+                "checkpoint_height":5001,
+                "checkpoint_block_hash_hex":"b081a6c4b1fd44c37d64a815df4962f0ea0a25778b7bcebe48ad8440f902361d",
+                "checkpoint_state_hash_hex":"6b4f98aeacc10bd79fbd3d7f01336da01b5cec1edbd4d09d467b4b805f5d25af",
+            });
+            if ordinal == 12 {
+                wire["schema"] = ext::CLOCK_CONTACT_SUCCESSOR_SCHEMA.into();
+                wire["time_owner_decision_sha256"] =
+                    ext::CONTACT_SUCCESSOR_TIME_OWNER_SHA256.into();
+                wire["failed_clock_sha256"] = ext::CONTACT_FAILED_CLOCK_SHA256.into();
+                wire["failed_selection_sha256"] = ext::CONTACT_FAILED_SELECTION_SHA256.into();
+                wire["failed_cleanup_sha256"] = ext::CONTACT_FAILED_CLEANUP_SHA256.into();
+                wire["original_preparation_receipt_sha256"] =
+                    ext::CONTACT_PREPARATION_RECEIPT_SHA256.into();
+            }
+            if ordinal == 12 {
+                // Exact historical public clock bytes bind the actual installed
+                // lease digest; no original wallet, journal or clock is opened.
+                wire["selection_sha256"] = ext::STORE_CORRECTION_ORIGINAL_SELECTION_SHA256.into();
+                wire["boot_id"] = "819bdb0f-a9ea-4c04-996e-e34ec934acdc".into();
+                wire["started_monotonic_ns"] = 787807046530194u64.into();
+                wire["action_deadline_monotonic_ns"] = 794407046530194u64.into();
+                wire["deadline_monotonic_ns"] = 795007046530194u64.into();
+                wire["start_unix"] = 1794498848u64.into();
+                wire["action_deadline_unix"] = 1794505448u64.into();
+                wire["deadline_unix"] = 1794506048u64.into();
+            } else if ordinal == 13 {
+                wire["schema"] = ext::CLOCK_CONTACT_NS2_SCHEMA.into();
+                wire["time_owner_decision_sha256"] = ext::CONTACT_NS2_TIME_OWNER_SHA256.into();
+                wire["predecessor_clock_sha256"] = ext::CONTACT_NS2_FAILED_CLOCK_SHA256.into();
+                wire["failed_clock_sha256"] = ext::CONTACT_NS2_FAILED_CLOCK_SHA256.into();
+                wire["failed_selection_sha256"] = ext::CONTACT_NS2_FAILED_SELECTION_SHA256.into();
+                wire["failed_cleanup_sha256"] = ext::CONTACT_NS2_FAILED_CLEANUP_SHA256.into();
+                wire["original_preparation_receipt_sha256"] =
+                    ext::CONTACT_PREPARATION_RECEIPT_SHA256.into();
+                wire["checkpoint_height"] = ext::CONTACT_NS2_CHECKPOINT_HEIGHT.into();
+                wire["checkpoint_block_hash_hex"] = ext::CONTACT_NS2_CHECKPOINT_BLOCK_HEX.into();
+                wire["checkpoint_state_hash_hex"] = ext::CONTACT_NS2_CHECKPOINT_STATE_HEX.into();
+                wire["boot_id"] = "819bdb0f-a9ea-4c04-996e-e34ec934acdc".into();
+                wire["started_monotonic_ns"] = 792944913584433u64.into();
+                wire["action_deadline_monotonic_ns"] = 799544913584433u64.into();
+                wire["deadline_monotonic_ns"] = 800144913584433u64.into();
+                wire["start_unix"] = 1794503986u64.into();
+                wire["action_deadline_unix"] = 1794510586u64.into();
+                wire["deadline_unix"] = 1794511186u64.into();
+            } else if ordinal == 14 {
+                wire["schema"] = ext::CLOCK_CONTACT_NS3_SCHEMA.into();
+                wire["time_owner_decision_sha256"] = ext::CONTACT_NS3_TIME_OWNER_SHA256.into();
+                wire["predecessor_clock_sha256"] = ext::CONTACT_NS3_FAILED_CLOCK_SHA256.into();
+                wire["failed_clock_sha256"] = ext::CONTACT_NS3_FAILED_CLOCK_SHA256.into();
+                wire["failed_selection_sha256"] = ext::CONTACT_NS3_FAILED_SELECTION_SHA256.into();
+                wire["failed_cleanup_sha256"] = ext::CONTACT_NS3_FAILED_CLEANUP_SHA256.into();
+                wire["original_preparation_receipt_sha256"] =
+                    ext::CONTACT_PREPARATION_RECEIPT_SHA256.into();
+                wire["checkpoint_height"] = ext::CONTACT_NS3_CHECKPOINT_HEIGHT.into();
+                wire["checkpoint_block_hash_hex"] = ext::CONTACT_NS3_CHECKPOINT_BLOCK_HEX.into();
+                wire["checkpoint_state_hash_hex"] = ext::CONTACT_NS3_CHECKPOINT_STATE_HEX.into();
+                // Exact installed NS3 clock DATA makes the next transition
+                // exercise the real predecessor digest without retained I/O.
+                wire["boot_id"] = "819bdb0f-a9ea-4c04-996e-e34ec934acdc".into();
+                wire["started_monotonic_ns"] = 806048897507099u64.into();
+                wire["action_deadline_monotonic_ns"] = 812648897507099u64.into();
+                wire["deadline_monotonic_ns"] = 813248897507099u64.into();
+                wire["start_unix"] = 1794517090u64.into();
+                wire["action_deadline_unix"] = 1794523690u64.into();
+                wire["deadline_unix"] = 1794524290u64.into();
+            } else if ordinal == 15 {
+                wire["schema"] = ext::CLOCK_CONTACT_NS4_SCHEMA.into();
+                wire["time_owner_decision_sha256"] = ext::CONTACT_NS4_TIME_OWNER_SHA256.into();
+                wire["predecessor_clock_sha256"] = ext::CONTACT_NS4_PREDECESSOR_CLOCK_SHA256.into();
+                wire["failed_clock_sha256"] = ext::CONTACT_NS4_PREDECESSOR_CLOCK_SHA256.into();
+                wire["failed_selection_sha256"] =
+                    ext::CONTACT_NS4_PREDECESSOR_SELECTION_SHA256.into();
+                wire["failed_cleanup_sha256"] = ext::CONTACT_NS4_PREDECESSOR_CLEANUP_SHA256.into();
+                wire["original_preparation_receipt_sha256"] =
+                    ext::CONTACT_PREPARATION_RECEIPT_SHA256.into();
+                wire["confirmed_transfer_sha256"] =
+                    ext::CONTACT_NS4_CONFIRMED_TRANSFER_SHA256.into();
+                wire["checkpoint_height"] = ext::CONTACT_NS4_CHECKPOINT_HEIGHT.into();
+                wire["checkpoint_block_hash_hex"] = ext::CONTACT_NS4_CHECKPOINT_BLOCK_HEX.into();
+                wire["checkpoint_state_hash_hex"] = ext::CONTACT_NS4_CHECKPOINT_STATE_HEX.into();
+                wire["boot_id"] = "cd33d162-62b2-4f43-8bbd-002450e18521".into();
+                wire["started_monotonic_ns"] = 4863382238861u64.into();
+                wire["action_deadline_monotonic_ns"] = 11463382238861u64.into();
+                wire["deadline_monotonic_ns"] = 12063382238861u64.into();
+                wire["start_unix"] = 1794542344u64.into();
+                wire["action_deadline_unix"] = 1794548944u64.into();
+                wire["deadline_unix"] = 1794549544u64.into();
+            } else if ordinal == 16 {
+                wire["schema"] = ext::CLOCK_CONTACT_NS5_SCHEMA.into();
+                wire["time_owner_decision_sha256"] = ext::CONTACT_NS5_TIME_OWNER_SHA256.into();
+                wire["predecessor_clock_sha256"] = ext::CONTACT_NS5_PREDECESSOR_CLOCK_SHA256.into();
+                wire["failed_clock_sha256"] = ext::CONTACT_NS5_PREDECESSOR_CLOCK_SHA256.into();
+                wire["failed_selection_sha256"] =
+                    ext::CONTACT_NS5_PREDECESSOR_SELECTION_SHA256.into();
+                wire["failed_cleanup_sha256"] = ext::CONTACT_NS5_PREDECESSOR_CLEANUP_SHA256.into();
+                wire["original_preparation_receipt_sha256"] =
+                    ext::CONTACT_PREPARATION_RECEIPT_SHA256.into();
+                wire["confirmed_transfer_sha256"] =
+                    ext::CONTACT_NS5_CONFIRMED_TRANSFER_SHA256.into();
+                wire["checkpoint_height"] = ext::CONTACT_NS5_CHECKPOINT_HEIGHT.into();
+                wire["checkpoint_block_hash_hex"] = ext::CONTACT_NS5_CHECKPOINT_BLOCK_HEX.into();
+                wire["checkpoint_state_hash_hex"] = ext::CONTACT_NS5_CHECKPOINT_STATE_HEX.into();
+                wire["boot_id"] = "cd33d162-62b2-4f43-8bbd-002450e18521".into();
+                wire["started_monotonic_ns"] = 26641206482125u64.into();
+                wire["action_deadline_monotonic_ns"] = 33241206482125u64.into();
+                wire["deadline_monotonic_ns"] = 33841206482125u64.into();
+                wire["start_unix"] = 1794564122u64.into();
+                wire["action_deadline_unix"] = 1794570722u64.into();
+                wire["deadline_unix"] = 1794571322u64.into();
+            } else if ordinal == 17 {
+                wire["schema"] = ext::CLOCK_CONTACT_NS6_SCHEMA.into();
+                wire["time_owner_decision_sha256"] = ext::CONTACT_NS6_TIME_OWNER_SHA256.into();
+                wire["predecessor_clock_sha256"] = ext::CONTACT_NS6_PREDECESSOR_CLOCK_SHA256.into();
+                wire["failed_clock_sha256"] = ext::CONTACT_NS6_PREDECESSOR_CLOCK_SHA256.into();
+                wire["failed_selection_sha256"] =
+                    ext::CONTACT_NS6_PREDECESSOR_SELECTION_SHA256.into();
+                wire["failed_cleanup_sha256"] = ext::CONTACT_NS6_PREDECESSOR_CLEANUP_SHA256.into();
+                wire["original_preparation_receipt_sha256"] =
+                    ext::CONTACT_PREPARATION_RECEIPT_SHA256.into();
+                wire["confirmed_transfer_sha256"] =
+                    ext::CONTACT_NS6_CONFIRMED_TRANSFER_SHA256.into();
+                wire["checkpoint_height"] = ext::CONTACT_NS6_CHECKPOINT_HEIGHT.into();
+                wire["checkpoint_block_hash_hex"] = ext::CONTACT_NS6_CHECKPOINT_BLOCK_HEX.into();
+                wire["checkpoint_state_hash_hex"] = ext::CONTACT_NS6_CHECKPOINT_STATE_HEX.into();
+                wire["boot_id"] = "cd33d162-62b2-4f43-8bbd-002450e18521".into();
+                wire["started_monotonic_ns"] = 39269833575714u64.into();
+                wire["action_deadline_monotonic_ns"] = 45869833575714u64.into();
+                wire["deadline_monotonic_ns"] = 46469833575714u64.into();
+                wire["start_unix"] = 1794576751u64.into();
+                wire["action_deadline_unix"] = 1794583351u64.into();
+                wire["deadline_unix"] = 1794583951u64.into();
+            } else if ordinal == 18 {
+                wire["schema"] = ext::CLOCK_CONTACT_NS7_SCHEMA.into();
+                wire["time_owner_decision_sha256"] = ext::CONTACT_NS7_TIME_OWNER_SHA256.into();
+                wire["predecessor_clock_sha256"] = ext::CONTACT_NS7_PREDECESSOR_CLOCK_SHA256.into();
+                wire["failed_clock_sha256"] = ext::CONTACT_NS7_PREDECESSOR_CLOCK_SHA256.into();
+                wire["failed_selection_sha256"] =
+                    ext::CONTACT_NS7_PREDECESSOR_SELECTION_SHA256.into();
+                wire["failed_cleanup_sha256"] = ext::CONTACT_NS7_PREDECESSOR_CLEANUP_SHA256.into();
+                wire["original_preparation_receipt_sha256"] =
+                    ext::CONTACT_PREPARATION_RECEIPT_SHA256.into();
+                wire["confirmed_transfer_sha256"] =
+                    ext::CONTACT_NS7_CONFIRMED_TRANSFER_SHA256.into();
+                wire["checkpoint_height"] = ext::CONTACT_NS7_CHECKPOINT_HEIGHT.into();
+                wire["checkpoint_block_hash_hex"] = ext::CONTACT_NS7_CHECKPOINT_BLOCK_HEX.into();
+                wire["checkpoint_state_hash_hex"] = ext::CONTACT_NS7_CHECKPOINT_STATE_HEX.into();
+                wire["boot_id"] = "cd33d162-62b2-4f43-8bbd-002450e18521".into();
+                wire["started_monotonic_ns"] = 45348777088639u64.into();
+                wire["action_deadline_monotonic_ns"] = 51948777088639u64.into();
+                wire["deadline_monotonic_ns"] = 52548777088639u64.into();
+                wire["start_unix"] = 1794582829u64.into();
+                wire["action_deadline_unix"] = 1794589429u64.into();
+                wire["deadline_unix"] = 1794590029u64.into();
+            } else if ordinal == 19 {
+                wire["schema"] = ext::CLOCK_CONTACT_NS8_SCHEMA.into();
+                wire["time_owner_decision_sha256"] = ext::CONTACT_NS8_TIME_OWNER_SHA256.into();
+                wire["predecessor_clock_sha256"] = ext::CONTACT_NS8_PREDECESSOR_CLOCK_SHA256.into();
+                wire["failed_clock_sha256"] = ext::CONTACT_NS8_PREDECESSOR_CLOCK_SHA256.into();
+                wire["failed_selection_sha256"] =
+                    ext::CONTACT_NS8_PREDECESSOR_SELECTION_SHA256.into();
+                wire["failed_cleanup_sha256"] = ext::CONTACT_NS8_PREDECESSOR_CLEANUP_SHA256.into();
+                wire["original_preparation_receipt_sha256"] =
+                    ext::CONTACT_PREPARATION_RECEIPT_SHA256.into();
+                wire["confirmed_transfer_sha256"] =
+                    ext::CONTACT_NS8_CONFIRMED_TRANSFER_SHA256.into();
+                wire["checkpoint_height"] = ext::CONTACT_NS8_CHECKPOINT_HEIGHT.into();
+                wire["checkpoint_block_hash_hex"] = ext::CONTACT_NS8_CHECKPOINT_BLOCK_HEX.into();
+                wire["checkpoint_state_hash_hex"] = ext::CONTACT_NS8_CHECKPOINT_STATE_HEX.into();
+                wire["boot_id"] = "cd33d162-62b2-4f43-8bbd-002450e18521".into();
+                wire["started_monotonic_ns"] = 50048359035540u64.into();
+                wire["action_deadline_monotonic_ns"] = 56648359035540u64.into();
+                wire["deadline_monotonic_ns"] = 57248359035540u64.into();
+                wire["start_unix"] = 1794587529u64.into();
+                wire["action_deadline_unix"] = 1794594129u64.into();
+                wire["deadline_unix"] = 1794594729u64.into();
+            } else if ordinal == 20 {
+                wire["schema"] = ext::CLOCK_CONTACT_NS8_R1_SCHEMA.into();
+                wire["time_owner_decision_sha256"] = ext::CONTACT_NS8_R1_TIME_OWNER_SHA256.into();
+                wire["predecessor_clock_sha256"] =
+                    ext::CONTACT_NS8_R1_PREDECESSOR_CLOCK_SHA256.into();
+                wire["failed_clock_sha256"] = ext::CONTACT_NS8_R1_PREDECESSOR_CLOCK_SHA256.into();
+                wire["failed_selection_sha256"] =
+                    ext::CONTACT_NS8_R1_PREDECESSOR_SELECTION_SHA256.into();
+                wire["failed_cleanup_sha256"] =
+                    ext::CONTACT_NS8_R1_PREDECESSOR_CLEANUP_SHA256.into();
+                wire["original_preparation_receipt_sha256"] =
+                    ext::CONTACT_PREPARATION_RECEIPT_SHA256.into();
+                wire["confirmed_transfer_sha256"] =
+                    ext::CONTACT_NS8_R1_CONFIRMED_TRANSFER_SHA256.into();
+                wire["checkpoint_height"] = ext::CONTACT_NS8_R1_CHECKPOINT_HEIGHT.into();
+                wire["checkpoint_block_hash_hex"] = ext::CONTACT_NS8_R1_CHECKPOINT_BLOCK_HEX.into();
+                wire["checkpoint_state_hash_hex"] = ext::CONTACT_NS8_R1_CHECKPOINT_STATE_HEX.into();
+                wire["boot_id"] = "cd33d162-62b2-4f43-8bbd-002450e18521".into();
+                wire["started_monotonic_ns"] = 54006122278453u64.into();
+                wire["action_deadline_monotonic_ns"] = 60606122278453u64.into();
+                wire["deadline_monotonic_ns"] = 61206122278453u64.into();
+                wire["start_unix"] = 1794591487u64.into();
+                wire["action_deadline_unix"] = 1794598087u64.into();
+                wire["deadline_unix"] = 1794598687u64.into();
+            } else if ordinal == 21 {
+                wire["schema"] = ext::CLOCK_CONTACT_OBS2_SCHEMA.into();
+                wire["time_owner_decision_sha256"] = ext::CONTACT_OBS2_TIME_OWNER_SHA256.into();
+                wire["predecessor_clock_sha256"] =
+                    ext::CONTACT_OBS2_PREDECESSOR_CLOCK_SHA256.into();
+                wire["failed_clock_sha256"] = ext::CONTACT_OBS2_PREDECESSOR_CLOCK_SHA256.into();
+                wire["failed_selection_sha256"] =
+                    ext::CONTACT_OBS2_PREDECESSOR_SELECTION_SHA256.into();
+                wire["failed_cleanup_sha256"] = ext::CONTACT_OBS2_PREDECESSOR_CLEANUP_SHA256.into();
+                wire["original_preparation_receipt_sha256"] =
+                    ext::CONTACT_PREPARATION_RECEIPT_SHA256.into();
+                wire["confirmed_transfer_sha256"] =
+                    ext::CONTACT_OBS2_CONFIRMED_TRANSFER_SHA256.into();
+                wire["checkpoint_height"] = ext::CONTACT_OBS2_CHECKPOINT_HEIGHT.into();
+                wire["checkpoint_block_hash_hex"] = ext::CONTACT_OBS2_CHECKPOINT_BLOCK_HEX.into();
+                wire["checkpoint_state_hash_hex"] = ext::CONTACT_OBS2_CHECKPOINT_STATE_HEX.into();
+                wire["boot_id"] = "cd33d162-62b2-4f43-8bbd-002450e18521".into();
+                wire["started_monotonic_ns"] = 76733029112391u64.into();
+                wire["action_deadline_monotonic_ns"] = 83333029112391u64.into();
+                wire["deadline_monotonic_ns"] = 83933029112391u64.into();
+                wire["start_unix"] = 1794614214u64.into();
+                wire["action_deadline_unix"] = 1794620814u64.into();
+                wire["deadline_unix"] = 1794621414u64.into();
+            } else if ordinal == 22 {
+                wire["schema"] = ext::CLOCK_CONTACT_OBS3_SCHEMA.into();
+                wire["time_owner_decision_sha256"] = ext::CONTACT_OBS3_TIME_OWNER_SHA256.into();
+                wire["predecessor_clock_sha256"] =
+                    ext::CONTACT_OBS3_PREDECESSOR_CLOCK_SHA256.into();
+                wire["failed_clock_sha256"] = ext::CONTACT_OBS3_PREDECESSOR_CLOCK_SHA256.into();
+                wire["failed_selection_sha256"] =
+                    ext::CONTACT_OBS3_PREDECESSOR_SELECTION_SHA256.into();
+                wire["failed_cleanup_sha256"] = ext::CONTACT_OBS3_PREDECESSOR_CLEANUP_SHA256.into();
+                wire["original_preparation_receipt_sha256"] =
+                    ext::CONTACT_PREPARATION_RECEIPT_SHA256.into();
+                wire["confirmed_transfer_sha256"] =
+                    ext::CONTACT_OBS3_CONFIRMED_TRANSFER_SHA256.into();
+                wire["checkpoint_height"] = ext::CONTACT_OBS3_CHECKPOINT_HEIGHT.into();
+                wire["checkpoint_block_hash_hex"] = ext::CONTACT_OBS3_CHECKPOINT_BLOCK_HEX.into();
+                wire["checkpoint_state_hash_hex"] = ext::CONTACT_OBS3_CHECKPOINT_STATE_HEX.into();
+                // Reproduce installed22 exactly; ordinal23 must follow that digest.
+                wire["boot_id"] = "cd33d162-62b2-4f43-8bbd-002450e18521".into();
+                wire["started_monotonic_ns"] = 81826355293580u64.into();
+                wire["action_deadline_monotonic_ns"] = 88426355293580u64.into();
+                wire["deadline_monotonic_ns"] = 89026355293580u64.into();
+                wire["start_unix"] = 1794619307u64.into();
+                wire["action_deadline_unix"] = 1794625907u64.into();
+                wire["deadline_unix"] = 1794626507u64.into();
+            } else if ordinal == 23 {
+                wire["schema"] = ext::CLOCK_CONTACT_OBS5_SCHEMA.into();
+                wire["time_owner_decision_sha256"] = ext::CONTACT_OBS5_TIME_OWNER_SHA256.into();
+                wire["predecessor_clock_sha256"] =
+                    ext::CONTACT_OBS5_PREDECESSOR_CLOCK_SHA256.into();
+                wire["failed_clock_sha256"] = ext::CONTACT_OBS5_PREDECESSOR_CLOCK_SHA256.into();
+                wire["failed_selection_sha256"] =
+                    ext::CONTACT_OBS5_PREDECESSOR_SELECTION_SHA256.into();
+                wire["failed_cleanup_sha256"] = ext::CONTACT_OBS5_PREDECESSOR_CLEANUP_SHA256.into();
+                wire["original_preparation_receipt_sha256"] =
+                    ext::CONTACT_PREPARATION_RECEIPT_SHA256.into();
+                wire["confirmed_transfer_sha256"] =
+                    ext::CONTACT_OBS5_CONFIRMED_TRANSFER_SHA256.into();
+                wire["checkpoint_height"] = ext::CONTACT_OBS5_CHECKPOINT_HEIGHT.into();
+                wire["checkpoint_block_hash_hex"] = ext::CONTACT_OBS5_CHECKPOINT_BLOCK_HEX.into();
+                wire["checkpoint_state_hash_hex"] = ext::CONTACT_OBS5_CHECKPOINT_STATE_HEX.into();
+                wire["start_unix"] = (ext::CONTACT_OBS5_AFTER_UNIX + 1).into();
+                wire["action_deadline_unix"] = (ext::CONTACT_OBS5_AFTER_UNIX + 6601).into();
+                wire["deadline_unix"] = (ext::CONTACT_OBS5_AFTER_UNIX + 7201).into();
+            }
+            let raw = cj::encode(&wire).unwrap();
+            let clock = tail.verify_clock_binding(&raw, contact_selection).unwrap();
+            if ordinal == 12 {
+                assert_eq!(
+                    hex::encode(clock.clock_sha256()),
+                    ext::CONTACT_NS2_FAILED_CLOCK_SHA256
+                );
+            } else if ordinal >= 13 {
+                if ordinal == 22 {
+                    assert_eq!(
+                        hex::encode(clock.clock_sha256()),
+                        ext::CONTACT_OBS5_PREDECESSOR_CLOCK_SHA256
+                    );
+                }
+                if ordinal == 21 {
+                    assert_eq!(
+                        hex::encode(clock.clock_sha256()),
+                        ext::CONTACT_OBS3_PREDECESSOR_CLOCK_SHA256
+                    );
+                }
+                if ordinal == 20 {
+                    assert_eq!(
+                        hex::encode(clock.clock_sha256()),
+                        ext::CONTACT_OBS2_PREDECESSOR_CLOCK_SHA256
+                    );
+                }
+                if ordinal == 19 {
+                    assert_eq!(
+                        hex::encode(clock.clock_sha256()),
+                        ext::CONTACT_NS8_R1_PREDECESSOR_CLOCK_SHA256
+                    );
+                }
+                if ordinal == 18 {
+                    assert_eq!(
+                        hex::encode(clock.clock_sha256()),
+                        ext::CONTACT_NS8_PREDECESSOR_CLOCK_SHA256
+                    );
+                }
+                if ordinal == 17 {
+                    assert_eq!(
+                        hex::encode(clock.clock_sha256()),
+                        ext::CONTACT_NS7_PREDECESSOR_CLOCK_SHA256
+                    );
+                }
+                if ordinal == 16 {
+                    assert_eq!(
+                        hex::encode(clock.clock_sha256()),
+                        ext::CONTACT_NS6_PREDECESSOR_CLOCK_SHA256
+                    );
+                }
+                if ordinal == 15 {
+                    assert_eq!(
+                        hex::encode(clock.clock_sha256()),
+                        ext::CONTACT_NS5_PREDECESSOR_CLOCK_SHA256
+                    );
+                }
+                if ordinal == 14 {
+                    assert_eq!(
+                        hex::encode(clock.clock_sha256()),
+                        ext::CONTACT_NS4_PREDECESSOR_CLOCK_SHA256
+                    );
+                }
+                if ordinal == 13 {
+                    assert_eq!(
+                        hex::encode(clock.clock_sha256()),
+                        ext::CONTACT_NS3_FAILED_CLOCK_SHA256
+                    );
+                }
+                let previous = &contacts.last().unwrap().2;
+                let checkpoint = clock.effect_lease().unwrap().checkpoint;
+                assert_eq!(
+                    checked_operational_effect_lease(
+                        &tail,
+                        previous,
+                        &raw,
+                        contact_selection,
+                        checkpoint
+                    )
+                    .unwrap(),
+                    clock
+                );
+                let mut crossed = checkpoint;
+                crossed.state_hash[0] ^= 1;
+                assert!(
+                    checked_operational_effect_lease(
+                        &tail,
+                        previous,
+                        &raw,
+                        contact_selection,
+                        crossed
+                    )
+                    .is_err()
+                );
+                assert!(
+                    checked_operational_effect_lease(
+                        &tail,
+                        &contacts[contacts.len() - 2].2,
+                        &raw,
+                        contact_selection,
+                        checkpoint
+                    )
+                    .is_err()
+                );
+            }
+            // Historical clocks reproduce exact retained bytes and can still
+            // be wall-clock live when this DATA fixture runs on the same boot.
+            // Only synthetic fixture clocks are deliberately expired.
+            if !matches!(
+                ordinal,
+                12 | 13 | 14 | 15 | 16 | 17 | 18 | 19 | 20 | 21 | 22
+            ) {
+                assert!(clock.check_live(&tail).is_err());
+            }
+            let key = operational_effect_lease_key(&clock).unwrap();
+            assert_eq!(
+                key,
+                format!("swaps-s08-operational-effect-lease-{ordinal}").as_bytes()
+            );
+            for (previous_key, _) in &further {
+                assert_ne!(key, *previous_key);
+            }
+            for (previous_key, _, _, _) in &contacts {
+                assert_ne!(key, *previous_key);
+            }
+            let event = Event::OperationalEffectLease {
+                permit_identity: tail.identity(),
+                selection: contact_selection,
+                clock: raw.clone(),
+            };
+            let seq = guard.committed_seq + 1;
+            let prefix = fs::read(&guard_path).unwrap();
+            // Match State::apply's event bytes in the selected fixed key.
+            persist(
+                &mut store,
+                &mut guard,
+                vec![
+                    Record::new("meta", codec::event_key(seq), event.encode().unwrap()),
+                    Record::new("meta", key, event.encode().unwrap()),
+                ],
+            );
+            assert!(fs::read(&guard_path).unwrap().starts_with(&prefix));
+            assert!(tail.verify_clock_binding(&raw, [99; 32]).is_err());
+            let mut crossed = wire;
+            crossed["predecessor_clock_sha256"] = ext::CONTACT_FAILED_CLOCK_SHA256.into();
+            assert!(
+                tail.verify_clock_binding(&cj::encode(&crossed).unwrap(), contact_selection)
+                    .is_err()
+            );
+            contacts.push((key, event, clock, contact_selection));
+        }
         let current_hash = guard.committed_hash;
-        assert!(fs::read(&guard_path).unwrap().starts_with(&prefix));
+        assert!(fs::read(&guard_path).unwrap().starts_with(&prefix2));
+        assert!(prefix2.starts_with(&prefix));
         drop(guard);
         drop(store);
         let (guard, ()) = Guard::open_checked(&guard_path, |g| {
-            if g.public_key != public || g.committed_seq != 2 || g.committed_hash != current_hash {
+            if g.public_key != public || g.committed_seq != 23 || g.committed_hash != current_hash {
                 return Err(StoreError::Integrity);
             }
             Ok(())
         })
         .unwrap();
         let store = Store::open_existing(&root.join("database")).unwrap();
-        assert!(batch_event(guard.batches.last().unwrap()).unwrap() == event);
+        assert!(batch_event(&guard.batches[1]).unwrap() == event);
+        assert!(batch_event(&guard.batches[2]).unwrap() == event3);
         assert_eq!(store.get("meta", b"base-clock").unwrap().unwrap(), old_raw);
         assert_eq!(
             store.get("meta", b"ledger").unwrap().unwrap(),
@@ -5324,7 +6335,10 @@ mod operational_effect_lease_tests {
             31u64.to_le_bytes()
         );
         assert_eq!(store.get("meta", b"handover-count").unwrap().unwrap(), [8]);
-        let retained = store.get("meta", b"effect-lease-2").unwrap().unwrap();
+        let retained = store
+            .get("meta", operational_effect_lease_key(&next).unwrap())
+            .unwrap()
+            .unwrap();
         assert_eq!(
             checked_operational_effect_lease(&permit, &old, &retained, selection, checkpoint)
                 .unwrap(),
@@ -5334,6 +6348,182 @@ mod operational_effect_lease_tests {
             <[u8; 32]>::from(Sha256::digest(&retained)),
             next.clock_sha256()
         );
+        let retained3 = store
+            .get("meta", operational_effect_lease_key(&run3).unwrap())
+            .unwrap()
+            .unwrap();
+        assert_eq!(retained3, raw3);
+        assert_eq!(
+            checked_operational_effect_lease(&permit, &next, &retained3, selection3, checkpoint3)
+                .unwrap(),
+            run3
+        );
+        assert!(run3.check_live(&permit).is_err());
+        let retained4 = store
+            .get("meta", operational_effect_lease_key(&run4).unwrap())
+            .unwrap()
+            .unwrap();
+        assert_eq!(retained4, raw4);
+        assert_eq!(
+            permit.verify_clock_binding(&retained4, selection4).unwrap(),
+            run4
+        );
+        assert!(
+            checked_operational_effect_lease(&permit, &next, &retained4, selection4, checkpoint3)
+                .is_err()
+        );
+        assert_eq!(
+            store
+                .get("meta", operational_effect_lease_key(&run5).unwrap())
+                .unwrap()
+                .unwrap(),
+            raw5
+        );
+        assert_eq!(
+            store
+                .get("meta", b"swaps-s08-operational-extension-run5")
+                .unwrap()
+                .unwrap(),
+            successor.canonical_bytes()
+        );
+        for (key, raw) in further {
+            assert_eq!(store.get("meta", key).unwrap().unwrap(), raw);
+        }
+        // Reopen both stored event payloads through the same decoder and
+        // checked transition used by State::apply, with unchanged accounting.
+        let read_clock = |index: usize| {
+            let row = store.get("meta", contacts[index].0).unwrap().unwrap();
+            let Event::OperationalEffectLease {
+                selection, clock, ..
+            } = Event::decode(&row).unwrap()
+            else {
+                panic!("wrong event")
+            };
+            (selection, clock)
+        };
+        let (selection12, raw12) = read_clock(1);
+        let prior12 = tail.verify_clock_binding(&raw12, selection12).unwrap();
+        let (selection13, raw13) = read_clock(2);
+        let checkpoint13 = OperationalCheckpoint {
+            height: ext::CONTACT_NS2_CHECKPOINT_HEIGHT,
+            block_hash: fixed_id(ext::CONTACT_NS2_CHECKPOINT_BLOCK_HEX),
+            state_hash: fixed_id(ext::CONTACT_NS2_CHECKPOINT_STATE_HEX),
+        };
+        assert_eq!(
+            checked_operational_effect_lease(&tail, &prior12, &raw13, selection13, checkpoint13)
+                .unwrap(),
+            contacts[2].2
+        );
+        assert!(
+            checked_operational_effect_lease(
+                &tail,
+                &contacts[2].2,
+                &raw13,
+                selection13,
+                checkpoint13
+            )
+            .is_err()
+        );
+        let prior13 = tail.verify_clock_binding(&raw13, selection13).unwrap();
+        let (selection14, raw14) = read_clock(3);
+        let checkpoint14 = contacts[3].2.effect_lease().unwrap().checkpoint;
+        assert_eq!(
+            checked_operational_effect_lease(&tail, &prior13, &raw14, selection14, checkpoint14)
+                .unwrap(),
+            contacts[3].2
+        );
+        for predecessor in [&prior12, &contacts[3].2] {
+            assert!(
+                checked_operational_effect_lease(
+                    &tail,
+                    predecessor,
+                    &raw14,
+                    selection14,
+                    checkpoint14
+                )
+                .is_err()
+            );
+        }
+        let prior14 = tail.verify_clock_binding(&raw14, selection14).unwrap();
+        let (selection15, raw15) = read_clock(4);
+        let checkpoint15 = contacts[4].2.effect_lease().unwrap().checkpoint;
+        assert_eq!(
+            checked_operational_effect_lease(&tail, &prior14, &raw15, selection15, checkpoint15)
+                .unwrap(),
+            contacts[4].2
+        );
+        for predecessor in [&prior13, &contacts[4].2] {
+            assert!(
+                checked_operational_effect_lease(
+                    &tail,
+                    predecessor,
+                    &raw15,
+                    selection15,
+                    checkpoint15
+                )
+                .is_err()
+            );
+        }
+        let (selection21, raw21) = read_clock(10);
+        let prior21 = tail.verify_clock_binding(&raw21, selection21).unwrap();
+        let (selection22, raw22) = read_clock(11);
+        let checkpoint22 = contacts[11].2.effect_lease().unwrap().checkpoint;
+        assert_eq!(
+            checked_operational_effect_lease(&tail, &prior21, &raw22, selection22, checkpoint22)
+                .unwrap(),
+            contacts[11].2
+        );
+        // A reopened current lease cannot renew itself or skip its installed predecessor.
+        for predecessor in [&contacts[9].2, &contacts[11].2] {
+            assert!(
+                checked_operational_effect_lease(
+                    &tail,
+                    predecessor,
+                    &raw22,
+                    selection22,
+                    checkpoint22
+                )
+                .is_err()
+            );
+        }
+        let prior22 = tail.verify_clock_binding(&raw22, selection22).unwrap();
+        let (selection23, raw23) = read_clock(12);
+        let checkpoint23 = contacts[12].2.effect_lease().unwrap().checkpoint;
+        assert_eq!(
+            checked_operational_effect_lease(&tail, &prior22, &raw23, selection23, checkpoint23)
+                .unwrap(),
+            contacts[12].2
+        );
+        for predecessor in [&prior21, &contacts[12].2] {
+            assert!(
+                checked_operational_effect_lease(
+                    &tail,
+                    predecessor,
+                    &raw23,
+                    selection23,
+                    checkpoint23
+                )
+                .is_err()
+            );
+        }
+        for (offset, (key, event, clock, selection)) in contacts.into_iter().enumerate() {
+            let retained_event = Event::decode(&store.get("meta", key).unwrap().unwrap()).unwrap();
+            assert!(retained_event == event);
+            assert!(batch_event(&guard.batches[10 + offset]).unwrap() == event);
+            let Event::OperationalEffectLease {
+                permit_identity,
+                selection: retained_selection,
+                clock: raw,
+            } = retained_event
+            else {
+                panic!("wrong retained event");
+            };
+            assert_eq!(permit_identity, tail.identity());
+            assert_eq!(retained_selection, selection);
+            assert_eq!(tail.verify_clock_binding(&raw, selection).unwrap(), clock);
+            assert_eq!(operational_effect_lease_key(&clock).unwrap(), key);
+            assert!(tail.verify_clock_binding(&raw, [99; 32]).is_err());
+        }
         drop(store);
         drop(guard);
         drop(identity);

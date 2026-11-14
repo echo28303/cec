@@ -5489,36 +5489,39 @@ mod startup_pending_tests {
             statement: t.statement.clone(),
             records: t.records.clone(),
         };
-        let expected = [&first.statement, &second.statement];
-        let full = complete_terminal_batch(
+        let (_, third) = signed_terminal_kind(0, false, 3)?;
+        let mut pending = copy(&second);
+        pending.records.pop();
+        let make = |values: Vec<v::Transaction>| {
+            values
+                .into_iter()
+                .map(|transaction| Ok((checked(transaction.statement.identity())?, transaction)))
+                .collect::<Result<std::collections::BTreeMap<_, _>>>()
+        };
+        let mut inventory = immutable_terminal_inventory(
             &pair,
-            &expected,
-            vec![Some(copy(&first)), Some(copy(&second))],
-            vec![Some(copy(&peer)), Some(copy(&second))],
-        )?
-        .ok_or(Error::Denied)?;
-        assert_eq!(full.len(), 2);
-        // Even a valid first item is dropped when a later item is absent or
-        // incomplete. No prefetched result can reach scalar reconciliation.
-        let mut pending_second = copy(&second);
-        pending_second.records.pop();
-        for tail in [None, Some(pending_second)] {
-            assert!(
-                complete_terminal_batch(
-                    &pair,
-                    &expected,
-                    vec![Some(copy(&first)), Some(copy(&second))],
-                    vec![Some(copy(&peer)), tail]
-                )?
-                .is_none()
-            );
-        }
+            make(vec![copy(&first), copy(&second), copy(&third)])?,
+            make(vec![copy(&peer), pending, copy(&third)])?,
+        )?;
+        assert_eq!(inventory.len(), 2);
+        // The actual discovery path gets immutable history on BOTH sides of
+        // a pending ID. Only that ID takes fresh scalar reconciliation; its
+        // mutable pre-reconciliation answer was never retained in inventory.
+        assert!(take_immutable_terminal(&mut inventory, &first.statement)?.is_some());
+        assert!(take_immutable_terminal(&mut inventory, &second.statement)?.is_none());
+        assert!(take_immutable_terminal(&mut inventory, &third.statement)?.is_some());
+        assert!(inventory.is_empty());
+        let absent = immutable_terminal_inventory(
+            &pair,
+            make(vec![copy(&first), copy(&second)])?,
+            make(vec![copy(&peer)])?,
+        )?;
+        assert_eq!(absent.len(), 1);
         assert!(
-            complete_terminal_batch(
+            immutable_terminal_inventory(
                 &pair,
-                &expected,
-                vec![Some(copy(&first))],
-                vec![Some(copy(&peer))]
+                make(vec![copy(&first)])?,
+                make(vec![other_history])?
             )
             .is_err()
         );
@@ -5994,9 +5997,53 @@ pub(super) struct StartupSenderInventory {
     pair: p::Id,
     catalogs: [c::VerifiedCatalogPrefix; 2],
     fetched: [Vec<Vec<u8>>; 2],
+    terminal: Option<std::collections::BTreeMap<p::Id, v::Transaction>>,
 }
 impl StartupSenderInventory {
     pub(super) fn read(driver: &Driver) -> Result<Self> {
+        // Retained original kits can name ordinary authenticated endpoints.
+        // Select the protocol before dispatch; a stream refusal never retries.
+        if !driver
+            .sender
+            .services
+            .iter()
+            .all(|service| l::is_s28_path(&service.endpoint))
+        {
+            return Self::read_ordinary(driver);
+        }
+        let read = |domain: usize| {
+            let service = &driver.sender.services[domain];
+            let started = std::time::Instant::now();
+            let inventory = l::exchange_startup_inventory(
+                &service.endpoint,
+                &service.catalog,
+                &service.read,
+                &driver.sender.pair,
+                &driver.sender.m,
+            )?;
+            eprintln!(
+                "S19_STARTUP_INVENTORY domain={domain} objects={} payload_bytes={} certificates={} audit_passes=1 elapsed_ms={}",
+                inventory.fetched.len(),
+                inventory.payload_bytes,
+                inventory.transactions.len(),
+                started.elapsed().as_millis(),
+            );
+            Ok::<_, Error>(inventory)
+        };
+        let [first, second] = [read(0)?, read(1)?];
+        let terminal = immutable_terminal_inventory(
+            &driver.sender.pair,
+            first.transactions,
+            second.transactions,
+        )?;
+        Ok(Self {
+            pair: checked(driver.sender.pair.identity())?,
+            catalogs: [first.catalog, second.catalog],
+            fetched: [first.fetched, second.fetched],
+            terminal: Some(terminal),
+        })
+    }
+    pub(super) fn read_ordinary(driver: &Driver) -> Result<Self> {
         let catalogs = [driver.sender.catalog(0)?, driver.sender.catalog(1)?];
         let mut fetched = [Vec::new(), Vec::new()];
         for domain in 0..2 {
@@ -6061,6 +6108,7 @@ impl StartupSenderInventory {
             pair: checked(driver.sender.pair.identity())?,
             catalogs,
             fetched,
+            terminal: None,
         })
     }
     pub(super) fn catalog(&self, domain: usize) -> &c::VerifiedCatalogPrefix {
@@ -8005,7 +8053,8 @@ pub(super) fn discover_i5_bare_current(driver: &mut Driver) -> Result<Vec<u8>> {
 }
 
 // This is a no-op retry check, never currentness or missing-state repair.
-// Both inputs must be freshly GET-read through their original service pins.
+// Both inputs come from fresh GETs or this call's completed locked inventory,
+// authenticated through the original service pins. Terminal history is immutable.
 fn complete_terminal_retry(
     pair: &w::Pair,
     expected: &w::Statement,
@@ -8056,6 +8105,36 @@ fn complete_terminal_retry(
     }
     l::need(first.encode()? == peer.encode()?)?;
     Ok(true)
+}
+// Preserve only fully signed, byte-identical terminal history from both
+// freshly audited service streams. Pending/absence/current-writer observations
+// are discarded here, before any caller can reconcile another transaction.
+fn immutable_terminal_inventory(
+    pair: &w::Pair,
+    first: std::collections::BTreeMap<p::Id, v::Transaction>,
+    mut peer: std::collections::BTreeMap<p::Id, v::Transaction>,
+) -> Result<std::collections::BTreeMap<p::Id, v::Transaction>> {
+    let mut out = std::collections::BTreeMap::new();
+    for (id, first) in first {
+        l::need(checked(first.statement.identity())? == id)?;
+        let Some(peer) = peer.remove(&id) else {
+            continue;
+        };
+        if complete_terminal_retry(pair, &first.statement, &first, &peer)? {
+            out.insert(id, first);
+        }
+    }
+    Ok(out)
+}
+fn take_immutable_terminal(
+    inventory: &mut std::collections::BTreeMap<p::Id, v::Transaction>,
+    expected: &w::Statement,
+) -> Result<Option<v::Transaction>> {
+    let transaction = inventory.remove(&checked(expected.identity())?);
+    if let Some(transaction) = &transaction {
+        l::need(transaction.statement == *expected)?;
+    }
+    Ok(transaction)
 }
 // A batch is usable only if EVERY item is a complete immutable retry. Dropping
 // the whole group on an absent/incomplete item keeps all reconciliation on the
@@ -8395,7 +8474,10 @@ fn discover_at(
     };
     l::need(inventory.pair == checked(d.sender.pair.identity())?)?;
     let StartupSenderInventory {
-        catalogs, fetched, ..
+        catalogs,
+        fetched,
+        mut terminal,
+        ..
     } = inventory;
     *stage = 2;
     let mut maps = [
@@ -8561,25 +8643,19 @@ fn discover_at(
             }
             decoded.push((cipher, opened_intent, statement));
         }
-        let mut terminal_batch = if batch_complete_only {
-            let started = std::time::Instant::now();
+        // Ordinary retained endpoints keep their original bounded request
+        // path. Current-local streams never fall back to repeated group audits.
+        let mut ordinary_batch = if batch_complete_only && terminal.is_none() {
             let statements = decoded
                 .iter()
                 .map(|(_, _, statement)| statement)
                 .collect::<Vec<_>>();
-            let batch = complete_terminal_batch(
+            complete_terminal_batch(
                 &d.sender.pair,
                 &statements,
                 d.sender.get_many(0, &statements)?,
                 d.sender.get_many(1, &statements)?,
-            )?;
-            eprintln!(
-                "S19_DISCOVERY_CERTIFICATE_BATCH count={} complete={} elapsed_ms={}",
-                statements.len(),
-                batch.is_some(),
-                started.elapsed().as_millis()
-            );
-            batch
+            )?
         } else {
             None
         };
@@ -8610,9 +8686,20 @@ fn discover_at(
             }
             // Cold/original-only callers never receive this exception. Every
             // closure object above is mandatory even for a quarantined candidate.
-            let batched_complete = terminal_batch.is_some();
-            let first = match terminal_batch.as_mut() {
-                Some(batch) => Ok(batch.remove(&id).ok_or(Error::Denied)?),
+            let historical = if batch_complete_only {
+                match terminal.as_mut() {
+                    Some(inventory) => take_immutable_terminal(inventory, &statement)?,
+                    None => ordinary_batch
+                        .as_mut()
+                        .map(|batch| batch.remove(&id).ok_or(Error::Denied))
+                        .transpose()?,
+                }
+            } else {
+                None
+            };
+            let batched_complete = historical.is_some();
+            let first = match historical {
+                Some(transaction) => Ok(transaction),
                 None => d.sender.get(0, id),
             };
             if exact_pending.is_some() {
@@ -8680,7 +8767,9 @@ fn discover_at(
                 }))?;
             }
             let complete_retry = if batched_complete {
-                // Both exact full certificates were freshly verified together.
+                // Both exact full terminal certificates were verified in this
+                // call's immutable inventory. This historical fact survives
+                // another ID's reconciliation, but grants no current authority.
                 // This path cannot reconcile, restore a writer or retain DATA.
                 true
             } else if same_owner_complete_retry

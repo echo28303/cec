@@ -375,11 +375,340 @@ fn check_pin(pin: &ExtensionPin, maximum: u64) -> Result<Vec<u8>> {
     }
     Ok(raw)
 }
+fn operational_master_evidence(
+    root: &Path,
+    ordinal: u8,
+    master_authorization_sha256: cec_core::Id,
+) -> Result<ExtensionPin> {
+    let file = match ordinal {
+        5 => "s08-five-additional-runs-owner-decision.json",
+        6..=10 => "s08-five-further-runs-owner-decision.json",
+        11 | 12 | 13 | 14 | 15 | 16 | 17 | 18 | 19 | 20 | 21 | 22 | 23 => {
+            cec_core::pndr_swaps_s08_extension::CONTACT_MASTER_FILE
+        }
+        _ => return Err(Code::WrongNetwork),
+    };
+    Ok(ExtensionPin {
+        path: root.join(file),
+        sha256_hex: hex::encode(master_authorization_sha256),
+    })
+}
+/// The successor changes execution time/artifacts, never the original financial
+/// amendment or its one-use recovery lineage. This constructor is also exercised
+/// offline against the selected metadata without opening any native writer.
+fn operational_successor_evidence(
+    root: &Path,
+    paths: &cec_core::pndr_swaps_s08_extension::OperationalExecutionPaths,
+    selected: &ExtensionSelection,
+    roles: &Value,
+) -> Result<Vec<ExtensionPin>> {
+    use cec_core::pndr_swaps_s08_extension as extension;
+    if !matches!(
+        paths.ordinal,
+        12 | 13 | 14 | 15 | 16 | 17 | 18 | 19 | 20 | 21 | 22 | 23
+    ) {
+        return Ok(Vec::new());
+    }
+    if selected.schema != "cec-swaps-s08-operational-extension-selection-v1"
+        || selected.root != root
+        || selected.owner_decision_sha256 != S08_EXTENSION_DECISION
+        || selected.permit.path != root.join(paths.permit_file())
+        || selected.roles.path != root.join(&paths.roles)
+        || selected.source_head.len() != 40
+        || !selected
+            .source_head
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+        || selected.node.sha256_hex
+            == "7b4defd87896cc569b8e7066111670617129c5b24616c9082a0c5ff09488411e"
+    {
+        return Err(Code::WrongNetwork);
+    }
+    for (name, pin) in [("node", &selected.node), ("generator", &selected.generator)] {
+        if roles[name]["path"].as_str() != pin.path.to_str()
+            || roles[name]["sha256_hex"] != pin.sha256_hex
+        {
+            return Err(Code::WrongNetwork);
+        }
+    }
+    let obs5 = paths.ordinal == 23;
+    let obs3 = paths.ordinal == 22;
+    let obs2 = paths.ordinal == 21;
+    let ns8_r1 = paths.ordinal == 20;
+    let ns8 = paths.ordinal == 19;
+    let ns7 = paths.ordinal == 18;
+    let ns6 = paths.ordinal == 17;
+    let ns5 = paths.ordinal == 16;
+    let ns4 = paths.ordinal == 15;
+    let ns3 = paths.ordinal == 14;
+    let ns2 = paths.ordinal == 13;
+    let mut pins = [
+        (
+            if obs5 {
+                "s08-operational-extension-started-r25.json"
+            } else if obs3 {
+                "s08-operational-extension-started-r24.json"
+            } else if obs2 {
+                "s08-operational-extension-started-r23.json"
+            } else if ns8_r1 {
+                "s08-operational-extension-started-r22.json"
+            } else if ns8 {
+                "s08-operational-extension-started-r21.json"
+            } else if ns7 {
+                "s08-operational-extension-started-r20.json"
+            } else if ns6 {
+                "s08-operational-extension-started-r19.json"
+            } else if ns5 {
+                "s08-operational-extension-started-r18.json"
+            } else if ns4 {
+                "s08-operational-extension-started-r17.json"
+            } else if ns3 {
+                "s08-operational-extension-started-r16.json"
+            } else if ns2 {
+                "s08-operational-extension-started-r15.json"
+            } else {
+                "s08-operational-extension-started-r14.json"
+            },
+            if obs5 {
+                extension::CONTACT_OBS5_PREDECESSOR_CLOCK_SHA256
+            } else if obs3 {
+                extension::CONTACT_OBS3_PREDECESSOR_CLOCK_SHA256
+            } else if obs2 {
+                extension::CONTACT_OBS2_PREDECESSOR_CLOCK_SHA256
+            } else if ns8_r1 {
+                extension::CONTACT_NS8_R1_PREDECESSOR_CLOCK_SHA256
+            } else if ns8 {
+                extension::CONTACT_NS8_PREDECESSOR_CLOCK_SHA256
+            } else if ns7 {
+                extension::CONTACT_NS7_PREDECESSOR_CLOCK_SHA256
+            } else if ns6 {
+                extension::CONTACT_NS6_PREDECESSOR_CLOCK_SHA256
+            } else if ns5 {
+                extension::CONTACT_NS5_PREDECESSOR_CLOCK_SHA256
+            } else if ns4 {
+                extension::CONTACT_NS4_PREDECESSOR_CLOCK_SHA256
+            } else if ns3 {
+                extension::CONTACT_NS3_FAILED_CLOCK_SHA256
+            } else if ns2 {
+                extension::CONTACT_NS2_FAILED_CLOCK_SHA256
+            } else {
+                extension::CONTACT_FAILED_CLOCK_SHA256
+            },
+        ),
+        (
+            if obs5 {
+                "s08-operational-extension-selection-r25-checked.json"
+            } else if obs3 {
+                "s08-operational-extension-selection-r24-checked.json"
+            } else if obs2 {
+                "s08-operational-extension-selection-r23-checked.json"
+            } else if ns8_r1 {
+                "s08-operational-extension-selection-r22-checked.json"
+            } else if ns8 {
+                "s08-operational-extension-selection-r21-checked.json"
+            } else if ns7 {
+                "s08-operational-extension-selection-r20-checked.json"
+            } else if ns6 {
+                "s08-operational-extension-selection-r19-checked.json"
+            } else if ns5 {
+                "s08-operational-extension-selection-r18-checked.json"
+            } else if ns4 {
+                "s08-operational-extension-selection-r17-ready.json"
+            } else if ns3 {
+                "s08-operational-extension-selection-r16.json"
+            } else if ns2 {
+                "s08-operational-extension-selection-r15-store-corrected.json"
+            } else {
+                "s08-operational-extension-selection-r14.json"
+            },
+            if obs5 {
+                extension::CONTACT_OBS5_PREDECESSOR_SELECTION_SHA256
+            } else if obs3 {
+                extension::CONTACT_OBS3_PREDECESSOR_SELECTION_SHA256
+            } else if obs2 {
+                extension::CONTACT_OBS2_PREDECESSOR_SELECTION_SHA256
+            } else if ns8_r1 {
+                extension::CONTACT_NS8_R1_PREDECESSOR_SELECTION_SHA256
+            } else if ns8 {
+                extension::CONTACT_NS8_PREDECESSOR_SELECTION_SHA256
+            } else if ns7 {
+                extension::CONTACT_NS7_PREDECESSOR_SELECTION_SHA256
+            } else if ns6 {
+                extension::CONTACT_NS6_PREDECESSOR_SELECTION_SHA256
+            } else if ns5 {
+                extension::CONTACT_NS5_PREDECESSOR_SELECTION_SHA256
+            } else if ns4 {
+                extension::CONTACT_NS4_PREDECESSOR_SELECTION_SHA256
+            } else if ns3 {
+                extension::CONTACT_NS3_FAILED_SELECTION_SHA256
+            } else if ns2 {
+                extension::CONTACT_NS2_FAILED_SELECTION_SHA256
+            } else {
+                extension::CONTACT_FAILED_SELECTION_SHA256
+            },
+        ),
+        (
+            if obs5 {
+                extension::CONTACT_OBS5_PREDECESSOR_CLEANUP_FILE
+            } else if obs3 {
+                extension::CONTACT_OBS3_PREDECESSOR_CLEANUP_FILE
+            } else if obs2 {
+                extension::CONTACT_OBS2_PREDECESSOR_CLEANUP_FILE
+            } else if ns8_r1 {
+                extension::CONTACT_NS8_R1_PREDECESSOR_CLEANUP_FILE
+            } else if ns8 {
+                extension::CONTACT_NS8_PREDECESSOR_CLEANUP_FILE
+            } else if ns7 {
+                extension::CONTACT_NS7_PREDECESSOR_CLEANUP_FILE
+            } else if ns6 {
+                extension::CONTACT_NS6_PREDECESSOR_CLEANUP_FILE
+            } else if ns5 {
+                extension::CONTACT_NS5_PREDECESSOR_CLEANUP_FILE
+            } else if ns4 {
+                extension::CONTACT_NS4_PREDECESSOR_CLEANUP_FILE
+            } else if ns3 {
+                extension::CONTACT_NS3_FAILED_CLEANUP_FILE
+            } else if ns2 {
+                extension::CONTACT_NS2_FAILED_CLEANUP_FILE
+            } else {
+                "cleanup-1794496015748363570.json"
+            },
+            if obs5 {
+                extension::CONTACT_OBS5_PREDECESSOR_CLEANUP_SHA256
+            } else if obs3 {
+                extension::CONTACT_OBS3_PREDECESSOR_CLEANUP_SHA256
+            } else if obs2 {
+                extension::CONTACT_OBS2_PREDECESSOR_CLEANUP_SHA256
+            } else if ns8_r1 {
+                extension::CONTACT_NS8_R1_PREDECESSOR_CLEANUP_SHA256
+            } else if ns8 {
+                extension::CONTACT_NS8_PREDECESSOR_CLEANUP_SHA256
+            } else if ns7 {
+                extension::CONTACT_NS7_PREDECESSOR_CLEANUP_SHA256
+            } else if ns6 {
+                extension::CONTACT_NS6_PREDECESSOR_CLEANUP_SHA256
+            } else if ns5 {
+                extension::CONTACT_NS5_PREDECESSOR_CLEANUP_SHA256
+            } else if ns4 {
+                extension::CONTACT_NS4_PREDECESSOR_CLEANUP_SHA256
+            } else if ns3 {
+                extension::CONTACT_NS3_FAILED_CLEANUP_SHA256
+            } else if ns2 {
+                extension::CONTACT_NS2_FAILED_CLEANUP_SHA256
+            } else {
+                extension::CONTACT_FAILED_CLEANUP_SHA256
+            },
+        ),
+        (
+            "s08-original-transfer-preparation-r14.json",
+            extension::CONTACT_PREPARATION_RECEIPT_SHA256,
+        ),
+        (
+            if obs5 {
+                extension::CONTACT_OBS5_TIME_OWNER_FILE
+            } else if obs3 {
+                extension::CONTACT_OBS3_TIME_OWNER_FILE
+            } else if obs2 {
+                extension::CONTACT_OBS2_TIME_OWNER_FILE
+            } else if ns8_r1 {
+                extension::CONTACT_NS8_R1_TIME_OWNER_FILE
+            } else if ns8 {
+                extension::CONTACT_NS8_TIME_OWNER_FILE
+            } else if ns7 {
+                extension::CONTACT_NS7_TIME_OWNER_FILE
+            } else if ns6 {
+                extension::CONTACT_NS6_TIME_OWNER_FILE
+            } else if ns5 {
+                extension::CONTACT_NS5_TIME_OWNER_FILE
+            } else if ns4 {
+                extension::CONTACT_NS4_TIME_OWNER_FILE
+            } else if ns3 {
+                extension::CONTACT_NS3_TIME_OWNER_FILE
+            } else if ns2 {
+                extension::CONTACT_NS2_TIME_OWNER_FILE
+            } else {
+                extension::CONTACT_SUCCESSOR_TIME_OWNER_FILE
+            },
+            if obs5 {
+                extension::CONTACT_OBS5_TIME_OWNER_SHA256
+            } else if obs3 {
+                extension::CONTACT_OBS3_TIME_OWNER_SHA256
+            } else if obs2 {
+                extension::CONTACT_OBS2_TIME_OWNER_SHA256
+            } else if ns8_r1 {
+                extension::CONTACT_NS8_R1_TIME_OWNER_SHA256
+            } else if ns8 {
+                extension::CONTACT_NS8_TIME_OWNER_SHA256
+            } else if ns7 {
+                extension::CONTACT_NS7_TIME_OWNER_SHA256
+            } else if ns6 {
+                extension::CONTACT_NS6_TIME_OWNER_SHA256
+            } else if ns5 {
+                extension::CONTACT_NS5_TIME_OWNER_SHA256
+            } else if ns4 {
+                extension::CONTACT_NS4_TIME_OWNER_SHA256
+            } else if ns3 {
+                extension::CONTACT_NS3_TIME_OWNER_SHA256
+            } else if ns2 {
+                extension::CONTACT_NS2_TIME_OWNER_SHA256
+            } else {
+                extension::CONTACT_SUCCESSOR_TIME_OWNER_SHA256
+            },
+        ),
+        (
+            extension::CONTACT_MASTER_FILE,
+            extension::CONTACT_MASTER_SHA256,
+        ),
+    ]
+    .into_iter()
+    .map(|(name, digest)| ExtensionPin {
+        path: root.join(name),
+        sha256_hex: digest.to_owned(),
+    })
+    .collect::<Vec<_>>();
+    if paths.is_store_corrected() {
+        if selected.node.sha256_hex == extension::STORE_CORRECTION_FAILED_NODE_SHA256 {
+            return Err(Code::WrongNetwork);
+        }
+        pins.extend(
+            [
+                (
+                    extension::STORE_CORRECTION_AUTHORITY_FILE,
+                    extension::STORE_CORRECTION_AUTHORITY_SHA256,
+                ),
+                (
+                    "s08-operational-extension-started-r15.json",
+                    extension::STORE_CORRECTION_CLOCK_SHA256,
+                ),
+                (
+                    "s08-operational-extension-selection-r15.json",
+                    extension::STORE_CORRECTION_ORIGINAL_SELECTION_SHA256,
+                ),
+                (
+                    extension::STORE_CORRECTION_CLEANUP_FILE,
+                    extension::STORE_CORRECTION_CLEANUP_SHA256,
+                ),
+            ]
+            .into_iter()
+            .map(|(name, digest)| ExtensionPin {
+                path: root.join(name),
+                sha256_hex: digest.to_owned(),
+            }),
+        );
+    }
+    for pin in &pins {
+        check_pin(pin, 131072)?;
+    }
+    Ok(pins)
+}
 /// Pure checked DATA attachment. No journal activation or live authority here.
 pub(crate) fn attach_selected_extension(
     config: &Config,
     genesis: ApplicationGenesis,
 ) -> Result<ApplicationGenesis> {
+    if std::env::var_os("CEC_SWAPS_S08_OPERATIONAL_EXECUTION_ADOPTION").is_some() {
+        return Err(Code::WrongNetwork);
+    }
     if std::env::var_os(S08_EXTENSION_ENV).is_none() {
         if std::env::var_os(S08_EXTENSION_SELECTION_ENV).is_some()
             || std::env::var_os(S08_EXTENSION_CLOCK_ENV).is_some()
@@ -389,13 +718,68 @@ pub(crate) fn attach_selected_extension(
         return Ok(genesis);
     }
     let root = extension_root(config)?;
-    let path = root.join("s08-operational-extension-permit.json");
+    let paths = cec_core::pndr_swaps_s08_extension::OperationalExecutionPaths::selected()
+        .map_err(|_| Code::WrongNetwork)?;
+    let path = root.join(paths.permit_file());
     selected_path(S08_EXTENSION_ENV, &path)?;
     let raw = super::runtime::private(&path, 131072)?;
     let extension = cec_core::pndr_swaps_s08_extension::VerifiedOperationalExtension::verify(&raw)
         .map_err(|_| Code::WrongNetwork)?;
+    let genesis = genesis
+        .with_operational_extension(extension.clone())
+        .map_err(|_| Code::WrongNetwork)?;
+    if !matches!(
+        paths.ordinal,
+        10 | 11 | 12 | 13 | 14 | 15 | 16 | 17 | 18 | 19 | 20 | 21 | 22 | 23
+    ) {
+        return Ok(genesis);
+    }
+    if !extension.is_tail_successor() {
+        return Err(Code::WrongNetwork);
+    }
+    // Original genesis admission above keeps its enrolled observer. The live
+    // tail reader is independently selected and pinned only after that check.
+    let selection_raw = super::runtime::private(&root.join(&paths.selection), 1048576)?;
+    let selected: ExtensionSelection =
+        serde_json::from_slice(&selection_raw).map_err(|_| Code::WrongNetwork)?;
+    if selected.schema != "cec-swaps-s08-operational-extension-selection-v1"
+        || selected.root != root
+        || selected.owner_decision_sha256 != S08_EXTENSION_DECISION
+        || selected.permit.path != path
+        || check_pin(&selected.permit, 131072)? != raw
+    {
+        return Err(Code::WrongNetwork);
+    }
+    let roles: Value = serde_json::from_slice(&check_pin(&selected.roles, 1048576)?)
+        .map_err(|_| Code::WrongNetwork)?;
+    let helper: ExtensionPin =
+        serde_json::from_value(roles["helper"].clone()).map_err(|_| Code::WrongNetwork)?;
+    let build: ExtensionPin =
+        serde_json::from_value(roles["_build_metadata"]["native_observer_build"].clone())
+            .map_err(|_| Code::WrongNetwork)?;
+    let compiled = cec_ledger::native_verifier::swaps_s08_tail_build_lock();
+    let lock: Value = serde_json::from_slice(compiled).map_err(|_| Code::WrongNetwork)?;
+    if build.path != root.join("s08-native-observer-tail-build.json")
+        || check_pin(&build, 262144)? != compiled
+        || lock["binary_sha256"] != helper.sha256_hex
+        || helper.path.canonicalize().map_err(|_| Code::WrongNetwork)? != helper.path
+    {
+        return Err(Code::WrongNetwork);
+    }
+    let metadata = fs::symlink_metadata(&helper.path).map_err(|_| Code::WrongNetwork)?;
+    if !metadata.is_file()
+        || metadata.file_type().is_symlink()
+        || metadata.mode() & 0o222 != 0
+        || metadata.uid() != rustix::process::geteuid().as_raw()
+    {
+        return Err(Code::WrongNetwork);
+    }
     genesis
-        .with_operational_extension(extension)
+        .with_swaps_s08_tail_observer(
+            &helper.path,
+            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            std::time::Instant::now() + cec_abci::cli::PUBLIC_NATIVE_WAIT,
+        )
         .map_err(|_| Code::WrongNetwork)
 }
 /// Process selection is separate from original enrollment. These immutable
@@ -435,18 +819,26 @@ pub(crate) fn operational_launch(
         return Ok(None);
     };
     let root = extension_root(config)?;
-    let selection_path = root.join("s08-operational-extension-selection-r5.json");
-    let clock_path = root.join("s08-operational-extension-started-r5.json");
+    let paths = cec_core::pndr_swaps_s08_extension::OperationalExecutionPaths::selected()
+        .map_err(|_| Code::WrongNetwork)?;
+    if !(5..=23).contains(&paths.ordinal) {
+        return Err(Code::WrongNetwork);
+    }
+    let selection_path = root.join(&paths.selection);
+    let clock_path = root.join(&paths.clock);
     selected_path(S08_EXTENSION_SELECTION_ENV, &selection_path)?;
     selected_path(S08_EXTENSION_CLOCK_ENV, &clock_path)?;
     let selection_raw = super::runtime::private(&selection_path, 1048576)?;
-    let selection_digest: cec_core::Id = Sha256::digest(&selection_raw).into();
+    let actual_selection_digest: cec_core::Id = Sha256::digest(&selection_raw).into();
+    let selection_digest = paths
+        .clock_selection_digest(&selection_raw)
+        .map_err(|_| Code::WrongNetwork)?;
     let selected: ExtensionSelection =
         serde_json::from_slice(&selection_raw).map_err(|_| Code::WrongNetwork)?;
     if selected.schema != "cec-swaps-s08-operational-extension-selection-v1"
         || selected.root != root
         || selected.owner_decision_sha256 != S08_EXTENSION_DECISION
-        || selected.permit.path != root.join("s08-operational-extension-permit.json")
+        || selected.permit.path != root.join(paths.permit_file())
         || selected.source_head.len() != 40
         || !selected
             .source_head
@@ -500,31 +892,68 @@ pub(crate) fn operational_launch(
             sha256_hex: hex::encode(original.consumed_pin_sha256),
         },
     ];
+    if matches!(
+        paths.ordinal,
+        10 | 11 | 12 | 13 | 14 | 15 | 16 | 17 | 18 | 19 | 20 | 21 | 22 | 23
+    ) {
+        let build: ExtensionPin =
+            serde_json::from_value(roles["_build_metadata"]["native_observer_build"].clone())
+                .map_err(|_| Code::WrongNetwork)?;
+        if build.path != root.join("s08-native-observer-tail-build.json") {
+            return Err(Code::WrongNetwork);
+        }
+        evidence.push(build);
+    }
+    evidence.extend(operational_successor_evidence(
+        &root, &paths, &selected, &roles,
+    )?);
     let clock = super::runtime::private(&clock_path, 65536)?;
     let checked = extension
         .verify_clock_binding(&clock, selection_digest)
         .map_err(|_| Code::WrongNetwork)?;
     let lease = checked.effect_lease().ok_or(Code::WrongNetwork)?;
-    let old_clock_sha = "1e78344b5bb8808fced8441a98d2fda22a6e16a79aa418fd66fcdaf51f72d485";
-    if lease.run_ordinal != 2 || lease.predecessor_clock_sha256 != cec_api::id(old_clock_sha)? {
+    if lease.run_ordinal != paths.ordinal {
         return Err(Code::WrongNetwork);
     }
+    let old_clock_sha = hex::encode(lease.predecessor_clock_sha256);
+    let prior_path = if paths.ordinal == 5 {
+        if old_clock_sha != cec_core::pndr_swaps_s08_extension::RUN5_PREDECESSOR_CLOCK_SHA256 {
+            return Err(Code::WrongNetwork);
+        }
+        root.join("s08-operational-extension-started-r7.json")
+    } else {
+        let mut found = None;
+        for ordinal in 5..paths.ordinal {
+            let candidate = root.join(
+                cec_core::pndr_swaps_s08_extension::OperationalExecutionPaths::for_ordinal(ordinal)
+                    .map_err(|_| Code::WrongNetwork)?
+                    .clock,
+            );
+            if candidate.exists() {
+                let raw = super::runtime::private(&candidate, 65536)?;
+                if hex::encode(Sha256::digest(&raw)) == old_clock_sha {
+                    if found.is_some() {
+                        return Err(Code::WrongNetwork);
+                    }
+                    found = Some(candidate);
+                }
+            }
+        }
+        found.ok_or(Code::WrongNetwork)?
+    };
     let clock_value: Value = serde_json::from_slice(&clock).map_err(|_| Code::WrongNetwork)?;
     let time_decision = clock_value["time_owner_decision_sha256"]
         .as_str()
         .ok_or(Code::WrongNetwork)?;
     cec_api::id(time_decision)?;
     evidence.extend([
+        operational_master_evidence(&root, paths.ordinal, lease.master_authorization_sha256)?,
         ExtensionPin {
-            path: root.join("s08-five-additional-runs-owner-decision.json"),
-            sha256_hex: cec_core::pndr_swaps_s08_extension::EFFECT_MASTER_SHA256.to_owned(),
+            path: prior_path,
+            sha256_hex: old_clock_sha,
         },
         ExtensionPin {
-            path: root.join("s08-operational-extension-started-r4.json"),
-            sha256_hex: old_clock_sha.to_owned(),
-        },
-        ExtensionPin {
-            path: root.join("protected-claim-operational-extension-time-owner-decision-r5.json"),
+            path: root.join(&paths.time_owner),
             sha256_hex: time_decision.to_owned(),
         },
     ]);
@@ -536,7 +965,7 @@ pub(crate) fn operational_launch(
         provenance,
         selection: ExtensionPin {
             path: selection_path,
-            sha256_hex: hex::encode(selection_digest),
+            sha256_hex: hex::encode(actual_selection_digest),
         },
         permit: selected.permit,
         roles: selected.roles,
@@ -553,6 +982,195 @@ pub(crate) fn operational_launch(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn operational_master_evidence_checks_contact_file_and_keeps_historical_masters() {
+        let root = std::env::temp_dir().join(format!(
+            "cec-s08-master-pin-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir(&root).unwrap();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+        // Opaque file DATA tests the production evidence-path/hash join only.
+        let files = [
+            (
+                "s08-five-additional-runs-owner-decision.json",
+                b"additional".as_slice(),
+            ),
+            (
+                "s08-five-further-runs-owner-decision.json",
+                b"further".as_slice(),
+            ),
+            (
+                cec_core::pndr_swaps_s08_extension::CONTACT_MASTER_FILE,
+                b"contact".as_slice(),
+            ),
+        ];
+        for (file, raw) in files {
+            let path = root.join(file);
+            fs::write(&path, raw).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        for ordinal in 5..=23 {
+            let raw = if matches!(
+                ordinal,
+                11 | 12 | 13 | 14 | 15 | 16 | 17 | 18 | 19 | 20 | 21 | 22 | 23
+            ) {
+                b"contact".as_slice()
+            } else if ordinal >= 6 {
+                b"further".as_slice()
+            } else {
+                b"additional".as_slice()
+            };
+            let pin =
+                operational_master_evidence(&root, ordinal, Sha256::digest(raw).into()).unwrap();
+            assert_eq!(check_pin(&pin, 128).unwrap(), raw);
+        }
+        let crossed =
+            operational_master_evidence(&root, 11, Sha256::digest(b"further").into()).unwrap();
+        assert_eq!(check_pin(&crossed, 128), Err(Code::WrongNetwork));
+        for ordinal in [4, 24] {
+            assert!(operational_master_evidence(&root, ordinal, [1; 32]).is_err());
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+    /// Runs after immutable selected execution preparation, before its live clock.
+    /// Reads only small public metadata; never constructs a runtime or writer.
+    #[test]
+    #[ignore = "requires the actual retained selected metadata; non-effect offline preflight"]
+    fn operational_successor_actual_selected_metadata_preflight() {
+        use cec_core::pndr_swaps_s08_extension as extension;
+        let root = Path::new(extension::RUN_ROOT);
+        let paths = if std::env::var_os("CEC_SWAPS_S08_OBS5_PREFLIGHT").is_some() {
+            extension::OperationalExecutionPaths::for_ordinal(23).unwrap()
+        } else if std::env::var_os("CEC_SWAPS_S08_OBS3_PREFLIGHT").is_some() {
+            extension::OperationalExecutionPaths::for_ordinal(22).unwrap()
+        } else if std::env::var_os("CEC_SWAPS_S08_OBS2_PREFLIGHT").is_some() {
+            extension::OperationalExecutionPaths::for_ordinal(21).unwrap()
+        } else if std::env::var_os("CEC_SWAPS_S08_NS8_R1_PREFLIGHT").is_some() {
+            extension::OperationalExecutionPaths::for_ordinal(20).unwrap()
+        } else if std::env::var_os("CEC_SWAPS_S08_NS8_PREFLIGHT").is_some() {
+            extension::OperationalExecutionPaths::for_ordinal(19).unwrap()
+        } else if std::env::var_os("CEC_SWAPS_S08_NS7_PREFLIGHT").is_some() {
+            extension::OperationalExecutionPaths::for_ordinal(18).unwrap()
+        } else if std::env::var_os("CEC_SWAPS_S08_NS6_PREFLIGHT").is_some() {
+            extension::OperationalExecutionPaths::for_ordinal(17).unwrap()
+        } else if std::env::var_os("CEC_SWAPS_S08_NS5_PREFLIGHT").is_some() {
+            extension::OperationalExecutionPaths::for_ordinal(16).unwrap()
+        } else if std::env::var_os("CEC_SWAPS_S08_NS4_PREFLIGHT").is_some() {
+            extension::OperationalExecutionPaths::for_ordinal(15).unwrap()
+        } else if std::env::var_os("CEC_SWAPS_S08_NS3_PREFLIGHT").is_some() {
+            extension::OperationalExecutionPaths::for_ordinal(14).unwrap()
+        } else if std::env::var_os("CEC_SWAPS_S08_NS2_PREFLIGHT").is_some() {
+            extension::OperationalExecutionPaths::for_ordinal(13).unwrap()
+        } else if std::env::var_os("CEC_SWAPS_S08_STORE_CORRECTION_PREFLIGHT").is_some() {
+            extension::OperationalExecutionPaths::store_corrected()
+        } else {
+            extension::OperationalExecutionPaths::for_ordinal(12).unwrap()
+        };
+        let selected_raw =
+            super::super::runtime::private(&root.join(&paths.selection), 1048576).unwrap();
+        let financial_selection = paths.clock_selection_digest(&selected_raw).unwrap();
+        if paths.is_store_corrected() {
+            assert_eq!(
+                hex::encode(financial_selection),
+                extension::STORE_CORRECTION_ORIGINAL_SELECTION_SHA256
+            );
+        }
+        let selected: ExtensionSelection = serde_json::from_slice(
+            &super::super::runtime::private(&root.join(&paths.selection), 1048576).unwrap(),
+        )
+        .unwrap();
+        let roles_raw = check_pin(&selected.roles, 1048576).unwrap();
+        let roles: Value = serde_json::from_slice(&roles_raw).unwrap();
+        if paths.is_store_corrected() {
+            let authority =
+                fs::read(root.join(extension::STORE_CORRECTION_AUTHORITY_FILE)).unwrap();
+            let clock = fs::read(root.join(&paths.clock)).unwrap();
+            let previous =
+                fs::read(root.join("s08-operational-extension-selection-r15.json")).unwrap();
+            let cleanup = fs::read(root.join(extension::STORE_CORRECTION_CLEANUP_FILE)).unwrap();
+            let validate = |a: &[u8], c: &[u8], old: &[u8], end: &[u8], roles: &[u8]| {
+                extension::store_corrected_clock_selection(&selected_raw, a, c, old, end, roles)
+            };
+            assert_eq!(
+                validate(&authority, &clock, &previous, &cleanup, &roles_raw).unwrap(),
+                financial_selection
+            );
+            for invalid in [
+                validate(
+                    b"changed authority",
+                    &clock,
+                    &previous,
+                    &cleanup,
+                    &roles_raw,
+                ),
+                validate(
+                    &authority,
+                    b"renewed clock",
+                    &previous,
+                    &cleanup,
+                    &roles_raw,
+                ),
+                validate(
+                    &authority,
+                    &clock,
+                    b"crossed selection",
+                    &cleanup,
+                    &roles_raw,
+                ),
+                validate(
+                    &authority,
+                    &clock,
+                    &previous,
+                    b"crossed cleanup",
+                    &roles_raw,
+                ),
+                validate(&authority, &clock, &previous, &cleanup, b"{}"),
+            ] {
+                assert!(invalid.is_err());
+            }
+        }
+        let evidence = operational_successor_evidence(root, &paths, &selected, &roles).unwrap();
+        assert_eq!(
+            evidence.len(),
+            if paths.is_store_corrected() { 10 } else { 6 }
+        );
+        let master = operational_master_evidence(
+            root,
+            paths.ordinal,
+            cec_api::id(extension::CONTACT_MASTER_SHA256).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(master.path, root.join(extension::CONTACT_MASTER_FILE));
+        check_pin(&master, 131072).unwrap();
+        let crossed_master = operational_master_evidence(
+            root,
+            paths.ordinal,
+            cec_api::id(extension::FURTHER_MASTER_SHA256).unwrap(),
+        )
+        .unwrap();
+        assert!(check_pin(&crossed_master, 131072).is_err());
+        let mut crossed_roles = roles.clone();
+        crossed_roles["node"]["sha256_hex"] = serde_json::json!("00".repeat(32));
+        assert!(operational_successor_evidence(root, &paths, &selected, &crossed_roles).is_err());
+        let mut faulty = selected;
+        faulty.node.sha256_hex =
+            "7b4defd87896cc569b8e7066111670617129c5b24616c9082a0c5ff09488411e".into();
+        let mut old_roles = roles;
+        old_roles["node"]["sha256_hex"] = serde_json::json!(faulty.node.sha256_hex);
+        assert!(operational_successor_evidence(root, &paths, &faulty, &old_roles).is_err());
+        let old_raw = super::super::runtime::private(
+            &root.join("s08-operational-extension-selection-r14.json"),
+            1048576,
+        )
+        .unwrap();
+        let old: ExtensionSelection = serde_json::from_slice(&old_raw).unwrap();
+        assert!(operational_successor_evidence(root, &paths, &old, &old_roles).is_err());
+    }
     #[test]
     fn operational_extension_file_pin_refuses_missing_changed_and_writable_metadata() {
         use std::os::unix::fs::{PermissionsExt, symlink};

@@ -523,6 +523,131 @@ fn replay_error_class(error: &cec_abci::observer::ReplayError) -> &'static str {
 /// Selected-tail progression retains the caller's original absolute deadline.
 /// Each turn selects a genuine verified prefix through the existing coherent
 /// update; failure never turns a partial prefix into completion of the target.
+/// Authenticate public DATA under a held exact protected base. The callback
+/// supplies only an untrusted finite target; the existing observer/evaluator
+/// verifies every suffix byte. No private staging/selection/publication occurs.
+pub(crate) fn observe_with(
+    wallet: &WalletV2,
+    genesis: &ApplicationGenesis,
+    paths: &HistoryPaths<'_>,
+    deadline: Instant,
+    fetch: impl FnOnce(u64, Instant) -> Result<u64>,
+) -> Result<incremental::ObservedIncremental> {
+    if Instant::now() >= deadline {
+        return Err(WalletError::History);
+    }
+    let began = Instant::now();
+    let (start, lease) =
+        incremental::begin_observation_suffix(genesis, wallet.store.joint_head()?, paths.pages)
+            .map_err(|_| WalletError::History)?;
+    let from = lease.source_height();
+    eprintln!(
+        "SWAP_ABORT_PUBLIC stage=Base elapsed_us={} from={from}",
+        began.elapsed().as_micros()
+    );
+    let began = Instant::now();
+    let fetched = fetch(from, deadline);
+    lease.check_current().map_err(|_| WalletError::History)?;
+    let target = fetched?;
+    if Instant::now() >= deadline || !observation_target_in_turn(from, target) {
+        return Err(WalletError::History);
+    }
+    eprintln!(
+        "SWAP_ABORT_PUBLIC stage=Fetch elapsed_us={} from={from} target={target}",
+        began.elapsed().as_micros()
+    );
+    let began = Instant::now();
+    let replay = start.replay_with_cancel(
+        genesis,
+        paths.pages,
+        paths.helper,
+        paths.engine_genesis,
+        paths.blocks,
+        target,
+        Arc::new(AtomicBool::new(false)),
+        deadline,
+    );
+    // A failed or cancelled worker does not excuse a changed source lease.
+    lease.check_current().map_err(|_| WalletError::History)?;
+    let completed = replay.map_err(|_| WalletError::History)?;
+    let work = completed.work();
+    eprintln!(
+        "SWAP_ABORT_PUBLIC stage=Replay elapsed_us={} blocks={} native_files={} native_bytes={} proof_checks={} authorization_checks={} history_counters_complete={}",
+        began.elapsed().as_micros(),
+        target - from,
+        work.native_files,
+        work.native_bytes,
+        work.proof_checks,
+        work.authorization_checks,
+        work.history_counters_complete
+    );
+    if Instant::now() >= deadline {
+        return Err(WalletError::History);
+    }
+    let began = Instant::now();
+    let observed = completed
+        .observe_after_successor(
+            lease,
+            genesis,
+            paths.pages,
+            paths.helper,
+            paths.engine_genesis,
+            paths.blocks,
+            Arc::new(AtomicBool::new(false)),
+            deadline,
+        )
+        .map_err(|_| WalletError::History)?;
+    let successor = observed.successor_work();
+    eprintln!(
+        "SWAP_ABORT_PUBLIC stage=SignedSuccessor elapsed_us={} height={} native_files={} native_bytes={} proof_checks={} authorization_checks={}",
+        began.elapsed().as_micros(),
+        observed.successor_height(),
+        successor.native_files,
+        successor.native_bytes,
+        successor.proof_checks,
+        successor.authorization_checks
+    );
+    let aggregate = |rows: &[cec_ledger::page_store::Work]| {
+        serde_json::json!({
+            "object_reads":rows.iter().map(|w| w.object_reads).sum::<u64>(),
+            "object_writes":rows.iter().map(|w| w.object_writes).sum::<u64>(),
+            "bytes_read":rows.iter().map(|w| w.bytes_read).sum::<u64>(),
+            "bytes_written":rows.iter().map(|w| w.bytes_written).sum::<u64>(),
+            "syncs":rows.iter().map(|w| w.syncs).sum::<u64>()
+        })
+    };
+    eprintln!(
+        "SWAP_ABORT_PUBLIC stage=PublicCow evidence={}",
+        serde_json::json!({
+            "from_height":from,"target_height":target,"successor_height":observed.successor_height(),
+            "target_indexes":aggregate(&observed.index_work()),
+            "successor_indexes":aggregate(observed.successor_index_work()),
+            "target_evidence":aggregate(&[observed.evidence_work()]),
+            "successor_evidence":aggregate(&[observed.successor_evidence_work()]),
+            "scope":"public page-store logical work; excludes captured inputs and download cache"
+        })
+    );
+    observed.check_current().map_err(|_| WalletError::History)?;
+    Ok(observed)
+}
+
+fn observation_target_in_turn(from: u64, target: u64) -> bool {
+    target
+        .checked_sub(from)
+        .is_some_and(|delta| delta < crate::runtime_history::MAX_TURN)
+        && target.checked_add(1).is_some()
+}
+
+#[cfg(test)]
+#[test]
+fn public_observation_turn_reserves_signed_successor() {
+    assert!(observation_target_in_turn(7, 7));
+    assert!(observation_target_in_turn(7, 7 + 2047));
+    assert!(!observation_target_in_turn(7, 7 + 2048));
+    assert!(!observation_target_in_turn(7, 6));
+    assert!(!observation_target_in_turn(u64::MAX, u64::MAX));
+}
+
 pub(crate) fn advance_until(
     wallet: &mut WalletV2,
     genesis: &ApplicationGenesis,

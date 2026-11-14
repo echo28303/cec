@@ -1951,6 +1951,69 @@ impl Store {
             Ok(out)
         })())
     }
+    pub(super) fn authorize_inventory_publication(&self, cap: &Capability12) -> Result<()> {
+        self.publication_auth(cap, &[j::READ, j::RECOVERY, j::WRITER])
+    }
+    // Exact historical DATA from the same locked, freshly audited inventory.
+    // No decision or writer mutation can run inside this scope.
+    pub(super) fn inventory_publications(
+        &self,
+        pair: Id,
+        emit: &impl Fn(u8, &[u8]) -> Result<()>,
+    ) -> Result<u32> {
+        let mut scopes = self.publication_retained_scopes()?;
+        let active = self.publication_scope()?;
+        if !scopes
+            .iter()
+            .any(|scope| scope.arrangement == active.arrangement)
+        {
+            scopes.push(active);
+        }
+        let mut matched = false;
+        let mut seen = BTreeSet::new();
+        for scope in scopes {
+            if checked(scope.pair.identity())? != pair {
+                continue;
+            }
+            matched = true;
+            let prefix = scope.row(b't', None);
+            let mut rows = self.db.raw_iterator();
+            rows.seek(&prefix);
+            while rows.valid() && rows.key().is_some_and(|key| key.starts_with(&prefix)) {
+                let key = rows.key().ok_or(Error::IntegrityFailure)?;
+                let id: Id = key
+                    .get(prefix.len()..)
+                    .ok_or(Error::IntegrityFailure)?
+                    .try_into()
+                    .map_err(|_| Error::IntegrityFailure)?;
+                // Match GET's retained-scope precedence for the same exact ID.
+                if seen.insert(id) {
+                    if seen.len() > self.publication_capacity()?.max_transactions() {
+                        return Err(Error::IntegrityFailure);
+                    }
+                    let tx = Tx::parse(rows.value().ok_or(Error::IntegrityFailure)?)?;
+                    let statement = self.publication_statement_in(&id, &scope)?;
+                    let records = tx
+                        .records
+                        .into_iter()
+                        .filter(|id| *id != ZERO)
+                        .map(|id| self.publication_record_in(&id, &scope.pair, &scope))
+                        .collect::<Result<Vec<_>>>()?;
+                    let bytes = Transaction { statement, records }.encode()?;
+                    if bytes.len() > self.publication_capacity()?.max_body() {
+                        return Err(Error::Invalid);
+                    }
+                    emit(super::super::protocol::INVENTORY_TRANSACTION, &bytes)?;
+                }
+                rows.next();
+            }
+            rows.status().map_err(|_| Error::IntegrityFailure)?;
+        }
+        if !matched {
+            return Err(Error::Denied);
+        }
+        Ok(seen.len() as u32)
+    }
     pub fn publication_current(&self, cap: &Capability12) -> Result<Transaction> {
         self.publication_auth(cap, &[j::READ, j::RECOVERY, j::WRITER])?;
         let _g = self.write.lock().map_err(|_| Error::StorageUnavailable)?;
@@ -4157,6 +4220,250 @@ mod historical_audit_tests {
             a.publication_observe(&a_credentials.read, [87; 32], floor.revision, floor.cut),
             Err(Error::IntegrityFailure)
         ));
+        Ok(())
+    }
+    #[test]
+    fn startup_inventory_stream_reads_payloads_once_and_requires_complete_audit() -> Result<()> {
+        use crate::Node;
+        use std::{
+            io::{Read, Write},
+            os::unix::net::UnixStream,
+            sync::atomic::{AtomicBool, Ordering},
+            thread,
+            time::Duration,
+        };
+        struct Listener(Arc<AtomicBool>, Option<thread::JoinHandle<Result<()>>>);
+        impl Drop for Listener {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+                if let Some(worker) = self.1.take() {
+                    let _ = worker.join();
+                }
+            }
+        }
+        let mut suffix = [0; 8];
+        getrandom::fill(&mut suffix).map_err(|_| Error::StorageUnavailable)?;
+        let root = Temp(std::env::temp_dir().join(format!(
+            "pndr-inventory-{}-{}",
+            std::process::id(),
+            u64::from_be_bytes(suffix)
+        )));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&root.0)
+            .map_err(|_| Error::StorageUnavailable)?;
+        let metrics = Arc::new(Metrics::default());
+        let (a, ac, payloads, ae, ca) =
+            fixture_with_credentials(&root.0.join("a"), metrics.clone(), 17)?;
+        let (b, bc, _, be, cb) = fixture_with_credentials(&root.0.join("b"), metrics.clone(), 18)?;
+        let pair = Pair {
+            capacity: Capacity::S28LocalV1,
+            original: [1; 160],
+            domains: [&ae, &be].map(|e| wire::Domain {
+                service: *e.pin.service(),
+                key: *e.pin.public_key(),
+                enrollment: e.identity(&metrics),
+            }),
+        };
+        a.enroll_publication(&pair, 0, ZERO)?;
+        b.enroll_publication(&pair, 1, ZERO)?;
+        let mut parent = ZERO;
+        let mut ids = Vec::new();
+        for ordinal in 0..3u8 {
+            let closure = [ac[2].clone(), bc[2].clone()];
+            let statement = Statement {
+                capacity: pair.capacity,
+                pair: checked(pair.identity())?,
+                request: [80 + ordinal; 32],
+                kind: wire::PUBLISH,
+                generation: ae.lane.writer_generation,
+                session: ae.lane.writer_session,
+                native: wire::NativeBinding {
+                    parent,
+                    head: [90 + ordinal; 32],
+                    private_manifest: [63; 32],
+                    public_record: [64; 32],
+                    command: [100 + ordinal; 32],
+                    command_kind: 1,
+                    archive_digest: [110 + ordinal; 32],
+                    archive_length: 64,
+                },
+                intents: closure.each_ref().map(|c| *c.members.last().unwrap()),
+                closure,
+                expected: [[0; 112]; 2],
+                next_session: ZERO,
+                next_grants: [ZERO; 2],
+            };
+            let id = checked(statement.identity())?;
+            let pa = a.publication_prepare(&ca.writer, &statement, None)?;
+            let pb = b.publication_prepare(&cb.writer, &statement, Some(&pa))?;
+            let decision = a.publication_decide(&ca.writer, id, Some(&pb), true)?;
+            let resolved = b.publication_resolve(&cb.recovery, &statement, &pa, &decision)?;
+            let settled = a.publication_settle(&ca.recovery, id, &resolved)?;
+            checked(wire::Committed::verify(
+                &pair,
+                statement.clone(),
+                [
+                    pa.bytes(),
+                    pb.bytes(),
+                    decision.bytes(),
+                    resolved.bytes(),
+                    settled.bytes(),
+                ],
+            ))?;
+            // A genuine complete / missing terminal-copy / complete history.
+            // The middle item must retain the fresh reconciliation path.
+            if ordinal != 1 {
+                b.publication_retain_terminal(
+                    &cb.recovery,
+                    &Transaction {
+                        statement: statement.clone(),
+                        records: vec![pa, pb, decision, resolved, settled],
+                    },
+                )?;
+            }
+            ids.push(id);
+            parent = statement.native.head;
+        }
+        let enrollment = b.test_inventory_enrollment()?;
+        let query = [123; 32];
+        let request = p::startup_inventory_request(&enrollment, &cb.read, &pair, query)?;
+        drop(b);
+        let node = Node::open_with_clock(&root.0.join("b"), metrics.clone(), Arc::new(FixedClock))?;
+        let retained = node.test_store();
+        let stop = Arc::new(AtomicBool::new(false));
+        let flag = stop.clone();
+        let listener = Listener(
+            stop,
+            Some(thread::spawn(move || node.serve_current_s28_batches(flag))),
+        );
+        let capture = |request: &[u8]| -> Result<Vec<Vec<u8>>> {
+            let mut stream = UnixStream::connect(root.0.join("b/m.sock"))
+                .map_err(|_| Error::StorageUnavailable)?;
+            stream
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .map_err(|_| Error::StorageUnavailable)?;
+            stream
+                .write_all(request)
+                .map_err(|_| Error::StorageUnavailable)?;
+            let mut frames = Vec::new();
+            loop {
+                let mut length = [0; 4];
+                stream
+                    .read_exact(&mut length)
+                    .map_err(|_| Error::StorageUnavailable)?;
+                let length = u32::from_be_bytes(length) as usize;
+                if length > p::INVENTORY_FRAME_MAX - 4 {
+                    return Err(Error::Invalid);
+                }
+                let mut frame = vec![0; length + 4];
+                frame[..4].copy_from_slice(&(length as u32).to_be_bytes());
+                stream
+                    .read_exact(&mut frame[4..])
+                    .map_err(|_| Error::StorageUnavailable)?;
+                let done = frame.get(4..13) != Some(b"PNDRS28R\x03")
+                    || frame.get(45) == Some(&p::INVENTORY_COMPLETE);
+                frames.push(frame);
+                if done {
+                    return Ok(frames);
+                }
+            }
+        };
+        let decode = |frames: &[Vec<u8>]| {
+            let mut frames = frames.iter();
+            p::read_startup_inventory(
+                || {
+                    frames
+                        .next()
+                        .cloned()
+                        .map(Zeroizing::new)
+                        .ok_or(Error::Invalid)
+                },
+                &enrollment,
+                &pair,
+                query,
+                &metrics,
+            )
+        };
+        let before = metrics.snapshot();
+        let frames = capture(&request)?;
+        assert_eq!(
+            metrics.snapshot()[metric::READBACK] - before[metric::READBACK],
+            3
+        );
+        assert!(
+            frames
+                .iter()
+                .filter(|frame| frame[45] == p::INVENTORY_PAGE)
+                .count()
+                > 1
+        );
+        let result = decode(&frames)?;
+        assert_eq!(result.fetched, payloads);
+        assert_eq!(result.payload_bytes, 192);
+        assert_eq!(result.transactions.len(), 3);
+        for (index, id) in ids.iter().enumerate() {
+            assert_eq!(
+                result.transactions[id].records.len(),
+                if index == 1 { 4 } else { 5 }
+            );
+        }
+        // Truncation, duplicates, crossed nonce, payload corruption and phase
+        // reordering must never produce a partially trusted inventory.
+        assert!(decode(&frames[..frames.len() - 1]).is_err());
+        let mut duplicate = frames.clone();
+        duplicate.insert(1, frames[0].clone());
+        assert!(decode(&duplicate).is_err());
+        let mut changed = frames.clone();
+        changed[0][13] ^= 1;
+        assert!(decode(&changed).is_err());
+        let mut changed = frames.clone();
+        *changed[0].last_mut().unwrap() ^= 1;
+        assert!(decode(&changed).is_err());
+        let mut reordered = frames.clone();
+        let head = reordered
+            .iter()
+            .position(|frame| frame[45] == p::INVENTORY_HEAD)
+            .unwrap();
+        reordered.swap(0, head);
+        assert!(decode(&reordered).is_err());
+        let before = metrics.snapshot();
+        let wrong = p::startup_inventory_request(&enrollment, &ca.read, &pair, query)?;
+        assert!(decode(&capture(&wrong)?).is_err());
+        assert_eq!(
+            metrics.snapshot()[metric::READBACK] - before[metric::READBACK],
+            0
+        );
+        // Fresh physical corruption after the successful stream is not hidden
+        // by it. Earlier provisional payloads still cannot complete the client.
+        let object = super::super::key(b'O', &[&retained.config.namespace, &[33; 32]]);
+        let mut changed = payloads[2].clone();
+        changed[0] ^= 1;
+        {
+            let _guard = retained
+                .write
+                .lock()
+                .map_err(|_| Error::StorageUnavailable)?;
+            retained
+                .db
+                .put_opt(object, changed, &durability())
+                .map_err(|_| Error::PersistenceUncertain)?;
+        }
+        let refused = capture(&request)?;
+        assert!(
+            refused
+                .iter()
+                .any(|frame| frame.get(45) == Some(&p::INVENTORY_OBJECT))
+        );
+        assert!(
+            !refused
+                .iter()
+                .any(|frame| frame.get(45) == Some(&p::INVENTORY_COMPLETE))
+        );
+        assert!(decode(&refused).is_err());
+        assert!(retained.poisoned.load(Ordering::SeqCst));
+        assert!(frames.iter().map(Vec::len).sum::<usize>() < 100_000);
+        drop(listener);
         Ok(())
     }
     #[test]

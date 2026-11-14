@@ -16,7 +16,7 @@ use std::{
         mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError},
     },
     thread::{self, JoinHandle},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 const POOL_THREADS: usize = 2;
@@ -24,6 +24,10 @@ const WORK_QUEUE: usize = 2;
 const COMPLETION_CAPACITY: usize = 16;
 const PER_POOL_OUTSTANDING: usize = POOL_THREADS + WORK_QUEUE;
 const POLL: Duration = Duration::from_millis(5);
+// Stop never waits out a proof's (potentially 1800-second) execution allowance.
+// This is only a grace period for workers to deliver already completed work;
+// retaining an available result is not timed out by this grace period.
+const STOP_WORKER_GRACE: Duration = Duration::from_millis(100);
 
 #[cfg(test)]
 fn contact_trace_kind(command: &TypedRuntimeCommand) -> Option<&'static str> {
@@ -200,6 +204,10 @@ pub(crate) trait Backend: Send + 'static {
     fn proof_delivery_observer(_job: &Self::ProofJob) -> Option<Arc<AtomicBool>> {
         None
     }
+    #[cfg(test)]
+    fn network_delivery_observer(_job: &Self::NetworkJob) -> Option<Arc<AtomicBool>> {
+        None
+    }
     type ProofJob: Send + 'static;
     type NetworkJob: Send + 'static;
     type ProofResult: Send + 'static;
@@ -208,6 +216,11 @@ pub(crate) trait Backend: Send + 'static {
         &mut self,
         request: RuntimeRequest,
     ) -> std::result::Result<RuntimeResponse, ActorError>;
+    /// Immutable delivery scope from independently selected owner configuration.
+    /// No IPC field can create or extend this original absolute parent.
+    fn informational_abort_reply_parent(&self) -> Option<runtime_ipc::AbortReplyParent> {
+        None
+    }
     fn undelivered_private(&mut self, _command: &TypedRuntimeCommand) {}
     fn select_work(
         &mut self,
@@ -231,6 +244,15 @@ pub(crate) trait Backend: Send + 'static {
         ticket: JobTicket,
         result: WorkerResult<Self::ProofResult, Self::NetworkResult>,
     ) -> std::result::Result<Apply, ActorError>;
+    /// Retain authenticated completed DATA only. Called before Stop invalidates
+    /// the exact selected ticket; it must never adopt, sign, publish or send.
+    fn retain_stopped_result(
+        &mut self,
+        _ticket: JobTicket,
+        _result: WorkerResult<Self::ProofResult, Self::NetworkResult>,
+    ) -> std::result::Result<Apply, ActorError> {
+        Ok(Apply::DeferredRetained)
+    }
     fn defer(
         &mut self,
         ticket: JobTicket,
@@ -272,6 +294,7 @@ pub(crate) struct ActorStats {
     pub worker_failures: u64,
     pub queue_deferrals: u64,
     pub completion_delivery_failures: u64,
+    pub unfinished_workers: u64,
     pub proof_jobs_started: u64,
     pub network_jobs_started: u64,
     pub proof_max_concurrency: usize,
@@ -325,6 +348,7 @@ struct Workers<B: Backend> {
     proof_stats: Arc<PoolStats>,
     network_stats: Arc<PoolStats>,
     delivery_failures: Arc<AtomicU64>,
+    unfinished: u64,
 }
 impl<B: Backend> Workers<B> {
     fn spawn(
@@ -342,6 +366,7 @@ impl<B: Backend> Workers<B> {
             proof_stats: Arc::new(PoolStats::default()),
             network_stats: Arc::new(PoolStats::default()),
             delivery_failures: Arc::new(AtomicU64::new(0)),
+            unfinished: 0,
         };
         let proof_rx = Arc::new(Mutex::new(proof_rx));
         let network_rx = Arc::new(Mutex::new(network_rx));
@@ -456,6 +481,8 @@ impl<B: Backend> Workers<B> {
                             break;
                         }
                         let guard = enter(&stats);
+                        #[cfg(test)]
+                        let delivered = B::network_delivery_observer(&job.payload);
                         let result = catch_unwind(AssertUnwindSafe(|| B::network(job.payload)))
                             .unwrap_or(Err(WorkerError::Panicked));
                         drop(guard);
@@ -492,6 +519,10 @@ impl<B: Backend> Workers<B> {
                             stop.store(true, Ordering::Release);
                             break;
                         }
+                        #[cfg(test)]
+                        if let Some(delivered) = delivered {
+                            delivered.store(true, Ordering::Release);
+                        }
                     }
                 })
                 .map_err(|_| ActorError::Thread)?;
@@ -503,9 +534,19 @@ impl<B: Backend> Workers<B> {
         self.stopping.store(true, Ordering::Release);
         self.proof.take();
         self.network.take();
+        let until = Instant::now() + STOP_WORKER_GRACE;
+        while self.threads.iter().any(|thread| !thread.is_finished()) && Instant::now() < until {
+            thread::sleep(POLL);
+        }
         let mut result = Ok(());
         for thread in self.threads.drain(..) {
-            if thread.join().is_err() {
+            if !thread.is_finished() {
+                // Workers have no wallet writer. Dropping this handle cannot
+                // authorize another job or recover an uncertain result. The
+                // service owner still owns process cleanup; report the work
+                // left running rather than delaying that cleanup indefinitely.
+                self.unfinished += 1;
+            } else if thread.join().is_err() {
                 result = Err(ActorError::Panic);
             }
         }
@@ -517,6 +558,7 @@ impl<B: Backend> Workers<B> {
         out.proof_max_concurrency = self.proof_stats.maximum.load(Ordering::Acquire);
         out.network_max_concurrency = self.network_stats.maximum.load(Ordering::Acquire);
         out.completion_delivery_failures = self.delivery_failures.load(Ordering::Acquire);
+        out.unfinished_workers = self.unfinished;
     }
 }
 impl<B: Backend> Drop for Workers<B> {
@@ -545,8 +587,9 @@ type WriterHandoff =
     Box<dyn FnOnce(crate::Result<crate::native_session::shared_writer::Source>) + Send>;
 
 /// Crate-private owner; no public API can attach an arbitrary authority backend.
-/// Drop requests orderly durable cancellation and joins all owned threads. A
-/// caller that needs the final fixed result and counters uses shutdown/join.
+/// Drop stops dispatch and retains available results before durable cancellation.
+/// Finished workers are joined; unfinished detached workers remain uncertain
+/// and are reported for the service owner's bounded process cleanup.
 pub(crate) struct RuntimeActor {
     authority: Option<Arc<crate::interactive_authority::InteractiveAuthority>>,
     channels: RuntimeChannels,
@@ -589,6 +632,7 @@ impl RuntimeActor {
     ) -> std::result::Result<Self, ActorError> {
         // On bind/spawn failure the still-owned backend durably defers work.
         let authority = backend.authorization_gate();
+        let abort_reply_parent = backend.informational_abort_reply_parent();
         let mut backend = StartupBackend(Some(backend));
         let (normal, nrx) = mpsc::sync_channel(NORMAL_CAPACITY);
         let (control, crx) = mpsc::sync_channel(CONTROL_CAPACITY);
@@ -598,8 +642,13 @@ impl RuntimeActor {
             control,
             emergency,
         };
-        let server = UnixServer::bind_authorized(path, channels.clone(), authority.clone())
-            .map_err(|_| ActorError::Ipc)?;
+        let server = UnixServer::bind_authorized_with_abort_reply_parent(
+            path,
+            channels.clone(),
+            authority.clone(),
+            abort_reply_parent,
+        )
+        .map_err(|_| ActorError::Ipc)?;
         prepare(backend.0.as_mut().expect("OWNED_BACKEND"))?;
         let stopping = Arc::new(AtomicBool::new(false));
         let stop = stopping.clone();
@@ -750,6 +799,18 @@ fn safe_execute<B: Backend>(
 fn reply(message: ActorMessage, response: RuntimeResponse) {
     let _ = message.reply.try_send(response);
 }
+#[cfg(all(test, feature = "pndr-send-candidate"))]
+#[test]
+fn reply1_external_abort_is_never_late_cached_or_redispatched() {
+    let command = TypedRuntimeCommand::Swap {
+        operation: crate::swap_owner::Command::External {
+            trade_id_hex: "11".repeat(32),
+            operation: crate::swap_owner::ExternalCommand::Abort,
+        },
+    };
+    assert!(LateReadKey::command(&command).is_none());
+}
+
 #[derive(PartialEq, Eq)]
 enum LateReadKey {
     Status,
@@ -1027,6 +1088,7 @@ fn run<B: Backend>(
     let mut proof_outstanding = 0usize;
     let mut network_outstanding = 0usize;
     let mut turn = Pool::Proof;
+    let mut stop_reply = None;
     let mut cancellation_done = false;
     let mut late_observation: Option<LateObservation> = None;
     let authority = backend.authorization_gate();
@@ -1057,7 +1119,10 @@ fn run<B: Backend>(
                 backend.before_actor_turn()?;
                 #[cfg(test)]
                 if let Some(probe) = &probe {
-                    probe.checkpoint(ShutdownWindow::Health, false, &workers)?;
+                    probe.checkpoint(ShutdownWindow::Health,
+                        proof_outstanding + network_outstanding > 0, &workers)?;
+                    probe.checkpoint(ShutdownWindow::Emergency,
+                        proof_outstanding + network_outstanding > 0, &workers)?;
                 }
                 if workers.threads.iter().any(JoinHandle::is_finished) {
                     if stopping.load(Ordering::Acquire) {
@@ -1123,26 +1188,15 @@ fn run<B: Backend>(
                                 gate.revoke();
                             }
                             drop(late_observation.take());
-                            // A stopped acknowledgment is emitted only after the
-                            // real backend has durably deferred its pending work.
                             #[cfg(all(feature = "wallet-accounts-candidate", feature = "pndr-local-network-candidate", target_os = "linux"))]
                             {
                                 writer_idle = Some(snapshot_handoff_lane(&mut backend, proof_outstanding, network_outstanding));
                             }
-                            match backend.cancel_all_durable(DeferReason::Stopping) {
-                                Ok(()) => {
-                                    cancellation_done = true;
-                                    reply(message, RuntimeResponse::new(ResponseStatus::Stopped));
-                                    stopping.store(true, Ordering::Release);
-                                }
-                                Err(error) => {
-                                    reply(
-                                        message,
-                                        RuntimeResponse::refused(ResponseCode::RuntimeRefused),
-                                    );
-                                    return Err(error);
-                                }
-                            }
+                            // Preserve the ticket until the completed-result
+                            // drain below has run. Acknowledgment follows DATA
+                            // retention and durable deferral, never adoption.
+                            stop_reply = Some(message);
+                            stopping.store(true, Ordering::Release);
                             break;
                         }
                         #[cfg(all(test,feature="pndr-local-network-candidate"))]
@@ -1195,6 +1249,10 @@ fn run<B: Backend>(
                             eprintln!("NAM_PAYMENTS_CONTACT_TRACE stage=execute_begin kind={kind} normal_commands={}", stats.normal_commands);
                             std::time::Instant::now()
                         });
+                        let reply_started = runtime_ipc::is_informational_abort(&command).then(Instant::now);
+                        if let Some(started) = reply_started {
+                            runtime_ipc::reply_diagnostic("actor_execute", "entered", started, 0);
+                        }
                         if stopping.load(Ordering::Acquire) {
                             reply(message, RuntimeResponse::refused(ResponseCode::RuntimeRefused));
                             break 'actor;
@@ -1202,6 +1260,9 @@ fn run<B: Backend>(
                         backend.set_authorization(message.authorization.clone());
                         match safe_execute(&mut backend, command.clone()) {
                             Ok(mut response) => {
+                                if let Some(started) = reply_started {
+                                    runtime_ipc::reply_response_diagnostic("actor_response", &response, started);
+                                }
                                 if crate::interactive_authority::classify(&command) == crate::interactive_authority::ActionClass::Read
                                     && authority.as_ref().is_some_and(|gate| gate.check_chain(&command).is_err()) {
                                     response = RuntimeResponse::refused(ResponseCode::ChainTrustGuarded);
@@ -1248,6 +1309,13 @@ fn run<B: Backend>(
                                 } else {
                                     message.reply.try_send(response)
                                 };
+                                if let Some(started) = reply_started {
+                                    runtime_ipc::reply_diagnostic("actor_reply", match &delivery {
+                                        Ok(()) => "delivered",
+                                        Err(TrySendError::Disconnected(_)) => "disconnected",
+                                        Err(TrySendError::Full(_)) => "full",
+                                    }, started, 0);
+                                }
                                 #[cfg(test)]
                                 if let Some(kind) = contact_trace {
                                     eprintln!("NAM_PAYMENTS_CONTACT_TRACE stage=reply kind={kind} delivered={} normal_commands={}", delivery.is_ok(), stats.normal_commands);
@@ -1272,6 +1340,9 @@ fn run<B: Backend>(
                                 }
                             }
                             Err(error) => {
+                                if let Some(started) = reply_started {
+                                    runtime_ipc::reply_diagnostic("actor_execute", "failed", started, 0);
+                                }
                                 #[cfg(test)]
                                 if let (Some(kind), Some(started)) = (contact_trace, contact_started) {
                                     eprintln!("NAM_PAYMENTS_CONTACT_TRACE stage=execute_end kind={kind} elapsed_ms={} status=actor_error normal_commands={}", started.elapsed().as_millis(), stats.normal_commands);
@@ -1296,6 +1367,9 @@ fn run<B: Backend>(
                         &workers,
                     )?;
                 }
+                if stopping.load(Ordering::Acquire) {
+                    break 'actor;
+                }
                 match completion_rx.try_recv() {
                     Ok(completion) => {
                         late_observation = None;
@@ -1319,7 +1393,12 @@ fn run<B: Backend>(
                         if failed {
                             increment(&mut stats.worker_failures)?;
                         }
-                        match backend.apply_result(completion.ticket, completion.result)? {
+                        let applied = if stopping.load(Ordering::Acquire) {
+                            backend.retain_stopped_result(completion.ticket, completion.result)?
+                        } else {
+                            backend.apply_result(completion.ticket, completion.result)?
+                        };
+                        match applied {
                             Apply::Applied => increment(&mut stats.results_applied)?,
                             Apply::StaleRetained => increment(&mut stats.stale_results_retained)?,
                             Apply::DeferredRetained => {
@@ -1359,6 +1438,10 @@ fn run<B: Backend>(
                                     &workers,
                                 )?;
                             }
+                            // Selection may already have durably marked proof
+                            // dispatch or consumed a recovery grant. Stop keeps
+                            // that uncertainty; it never restores permission or
+                            // hands a newly selected job to a worker afterward.
                             if stopping.load(Ordering::Acquire) {
                                 let ticket = match job {
                                     WorkJob::Proof { ticket, .. } | WorkJob::Network { ticket, .. } => ticket,
@@ -1448,9 +1531,9 @@ fn run<B: Backend>(
         },
     ))
     .unwrap_or(Err(ActorError::Panic));
-    // Completion sends never block. At most eight selected jobs can exist, so
-    // the separately reserved 16-slot queue cannot deadlock worker joining when
-    // the actor stops consuming results. Unapplied work stays durably deferred.
+    // Completion sends never block. Stop dispatch, allow only a bounded worker
+    // grace, then retain every available completion before invalidating tickets.
+    // This is DATA preservation only: normal apply_result is never called here.
     stopping.store(true, Ordering::Release);
     let orderly_handoff = {
         #[cfg(all(
@@ -1483,6 +1566,23 @@ fn run<B: Backend>(
     let writer_idle = writer_idle.unwrap_or_else(|| {
         snapshot_handoff_lane(&mut backend, proof_outstanding, network_outstanding)
     });
+    let joined = workers.stop_join();
+    let retained = catch_unwind(AssertUnwindSafe(|| {
+        let mut retained = Ok(());
+        while let Ok(completion) = completion_rx.try_recv() {
+            increment(&mut stats.completions)?;
+            let applied = backend.retain_stopped_result(completion.ticket, completion.result);
+            match applied {
+                Ok(Apply::StaleRetained) => increment(&mut stats.stale_results_retained)?,
+                Ok(Apply::DeferredRetained) => increment(&mut stats.deferred_results_retained)?,
+                // Stop retention cannot select financial state.
+                Ok(Apply::Applied) => retained = Err(ActorError::Backend),
+                Err(error) => retained = Err(error),
+            }
+        }
+        retained
+    }))
+    .unwrap_or(Err(ActorError::Panic));
     let cancelled = if cancellation_done {
         Ok(())
     } else {
@@ -1491,10 +1591,19 @@ fn run<B: Backend>(
         }))
         .unwrap_or(Err(ActorError::Panic))
     };
+    if let Some(message) = stop_reply {
+        reply(
+            message,
+            if retained.is_ok() && cancelled.is_ok() {
+                RuntimeResponse::new(ResponseStatus::Stopped)
+            } else {
+                RuntimeResponse::refused(ResponseCode::RuntimeRefused)
+            },
+        );
+    }
     refuse_queue(&normal);
     refuse_queue(&control);
     refuse_queue(&emergency);
-    let joined = workers.stop_join();
     workers.stats(&mut stats);
     #[cfg(test)]
     if std::env::var_os("CEC_NAM_PAYMENTS_CONTACT_TRACE").as_deref()
@@ -1506,15 +1615,13 @@ fn run<B: Backend>(
         );
     }
     drop(server);
-    let result =
-        result
-            .and(cancelled)
-            .and(joined)
-            .and(if stats.completion_delivery_failures == 0 {
-                Ok(())
-            } else {
-                Err(ActorError::Worker)
-            });
+    let result = result.and(retained).and(cancelled).and(joined).and(
+        if stats.completion_delivery_failures == 0 {
+            Ok(())
+        } else {
+            Err(ActorError::Worker)
+        },
+    );
     #[cfg(all(
         feature = "wallet-accounts-candidate",
         feature = "pndr-local-network-candidate",
@@ -1527,7 +1634,7 @@ fn run<B: Backend>(
                 .map_err(|_| ActorError::Backend)?
                 .take();
             if let Some(handoff) = request {
-                let source = if writer_idle {
+                let source = if writer_idle && stats.unfinished_workers == 0 {
                     backend.shared_writer_source().inspect_err(|_| {
                         eprintln!("PNDR_SHARED_WRITER_REFUSED stage=SOURCE_FINAL_CENSUS")
                     })
@@ -1543,7 +1650,8 @@ fn run<B: Backend>(
     } else {
         result
     };
-    // Queues/server are closed and all workers are joined before the callback.
+    // Queues/server are closed before the callback. Only joined workers
+    // permit source handoff; unfinished workers produce a guarded refusal.
     // Whether it succeeded, refused, or panicked, no source grant survives it.
     if orderly_handoff {
         if let Some(gate) = &authority {
@@ -1566,6 +1674,7 @@ fn run<B: Backend>(
 enum ShutdownWindow {
     Health,
     Authorization,
+    Emergency,
     Completion,
     ProofSend,
     NetworkSend,
@@ -1610,6 +1719,9 @@ impl ShutdownProbe {
             .map_err(|_| ActorError::Backend)?
             .recv_timeout(SHUTDOWN_TEST_WAIT)
             .map_err(|_| ActorError::Backend)?;
+        if self.window == ShutdownWindow::Emergency {
+            return Ok(());
+        }
         // Predicate-based finite waiting, not a probability/stress retry loop.
         // The observation itself always occurs AFTER every real worker handle
         // reports finished, not merely after a pre-return notification.
@@ -1676,6 +1788,7 @@ mod shutdown_race_tests {
     struct JobSignals {
         state: Mutex<JobState>,
         changed: Condvar,
+        delivered: Arc<AtomicBool>,
     }
     impl JobSignals {
         fn wait_entered(&self) {
@@ -1788,6 +1901,12 @@ mod shutdown_race_tests {
                 .as_ref()
                 .map(|handoff| handoff.authority.clone())
         }
+        fn proof_delivery_observer(job: &Self::ProofJob) -> Option<Arc<AtomicBool>> {
+            Some(job.delivered.clone())
+        }
+        fn network_delivery_observer(job: &Self::NetworkJob) -> Option<Arc<AtomicBool>> {
+            Some(job.delivered.clone())
+        }
         fn execute(&mut self, _: RuntimeRequest) -> Result<RuntimeResponse, ActorError> {
             Ok(RuntimeResponse::new(ResponseStatus::Observed))
         }
@@ -1827,6 +1946,34 @@ mod shutdown_race_tests {
             _: JobTicket,
             _: WorkerResult<u8, u8>,
         ) -> Result<Apply, ActorError> {
+            Ok(Apply::DeferredRetained)
+        }
+        fn retain_stopped_result(
+            &mut self,
+            ticket: JobTicket,
+            result: WorkerResult<u8, u8>,
+        ) -> Result<Apply, ActorError> {
+            if !self.selected
+                || self.cancelled != 0
+                || ticket.scope != TicketScope::Durable
+                || ticket.id != [7; 32]
+                || ticket.generation != 1
+            {
+                return Ok(Apply::StaleRetained);
+            }
+            if matches!(
+                result,
+                WorkerResult::Proof(Ok(1)) | WorkerResult::Network(Ok(1))
+            ) {
+                let mut retained = OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .open(self.record.with_extension("completed"))
+                    .map_err(|_| ActorError::Backend)?;
+                retained.write_all(&[1]).map_err(|_| ActorError::Backend)?;
+                retained.sync_all().map_err(|_| ActorError::Backend)?;
+            }
             Ok(Apply::DeferredRetained)
         }
         fn defer(&mut self, _: JobTicket, _: DeferReason) -> Result<(), ActorError> {
@@ -2176,12 +2323,190 @@ mod shutdown_race_tests {
         );
         report
     }
+
+    #[test]
+    #[ignore = "disposable S08 supervisor/PID namespace rehearsal only; no wallet or chain"]
+    fn namespace_stop_rehearsal() {
+        let root = std::path::PathBuf::from(std::env::var_os("CEC_SWAPS_S08_ROOT").unwrap());
+        assert!(root.starts_with(std::env::temp_dir()));
+        assert_eq!(fs::canonicalize(&root).unwrap(), root);
+        assert_eq!(
+            fs::read(root.join("nonfinancial-fixture")).unwrap(),
+            b"S08_STOP_DISPOSABLE"
+        );
+        let context = runtime_ipc::OwnerStopContext::from_env()
+            .unwrap()
+            .expect("guest session");
+        assert_eq!(context.phase, "snapshot");
+        assert_eq!(context.owner, 0);
+        let socket = root.join("owner-0.sock");
+        if std::env::var("CEC_SWAPS_S08_PHASE").unwrap() == "owner-stop" {
+            let reply = context.stop(&root).unwrap();
+            assert!(reply.status == ResponseStatus::Stopped);
+        } else {
+            let record = root.join("synthetic.state");
+            let jobs = Arc::new(JobSignals::default());
+            let (entered, entered_rx) = mpsc::sync_channel(1);
+            let (release, release_rx) = mpsc::sync_channel(1);
+            let probe = Arc::new(ShutdownProbe {
+                window: ShutdownWindow::Emergency,
+                need_job: true,
+                fault: ShutdownFault::None,
+                armed: AtomicBool::new(true),
+                idle_panic: AtomicBool::new(false),
+                entered,
+                release: Mutex::new(release_rx),
+            });
+            let model = Model {
+                record: record.clone(),
+                pool: Some(Pool::Network),
+                selected: false,
+                cancelled: 0,
+                cancel_failure: 0,
+                jobs: jobs.clone(),
+                writer: None,
+                handoff: None,
+            };
+            let actor = RuntimeActor::start_inner(&socket, model, |_| Ok(()), Some(probe)).unwrap();
+            entered_rx.recv_timeout(SHUTDOWN_TEST_WAIT).unwrap();
+            jobs.wait_entered();
+            context.bind(&root).unwrap();
+            // Owner/session confusion cannot select another serving actor.
+            let mut wrong = context.clone();
+            wrong.owner = 1;
+            assert!(wrong.stop(&root).is_err());
+            wrong = context.clone();
+            wrong.session = "00".repeat(16);
+            assert!(wrong.stop(&root).is_err());
+            // Intake is genuinely in progress at cutoff: the nonfinancial
+            // receive worker cannot finish until the real Stop is admitted.
+            assert!(!jobs.delivered.load(Ordering::Acquire));
+            let mut ready = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(root.join("actor-ready"))
+                .unwrap();
+            ready.write_all(b"READY").unwrap();
+            ready.sync_all().unwrap();
+            let (admitted, changed) = &runtime_ipc::TEST_STOP_ADMISSIONS;
+            let (admitted, timeout) = changed
+                .wait_timeout_while(admitted.lock().unwrap(), SHUTDOWN_TEST_WAIT, |count| {
+                    *count == 0
+                })
+                .unwrap();
+            assert!(*admitted == 1 && !timeout.timed_out());
+            drop(admitted);
+            jobs.release();
+            let until = Instant::now() + SHUTDOWN_TEST_WAIT;
+            while !jobs.delivered.load(Ordering::Acquire) {
+                assert!(Instant::now() < until);
+                thread::yield_now();
+            }
+            release.send(()).unwrap();
+            let report = actor.join().unwrap();
+            let value = serde_json::json!({"schema":"cec-s08-nonfinancial-stop-rehearsal-v1",
+                "healthy":report.result.is_ok(),"owner":context.owner,"active_intake_at_cutoff":true,
+                "wrong_owner_refused":true,"stale_session_refused":true,
+                "proof_jobs_started":report.stats.proof_jobs_started,
+                "network_jobs_started":report.stats.network_jobs_started,"unfinished_workers":report.stats.unfinished_workers,
+                "worker_failures":report.stats.worker_failures,"emergency_commands":report.stats.emergency_commands,
+                "deferred_results_retained":report.stats.deferred_results_retained});
+            let mut output = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(root.join("actor-report.json"))
+                .unwrap();
+            output
+                .write_all(&serde_json::to_vec(&value).unwrap())
+                .unwrap();
+            output.sync_all().unwrap();
+            assert!(report.result.is_ok());
+            assert_eq!(
+                fs::read(record.with_extension("completed")).unwrap(),
+                vec![1]
+            );
+            assert_eq!(fs::read(record).unwrap(), vec![1, 1]);
+            assert_eq!(report.stats.deferred_results_retained, 1);
+            assert!(!socket.exists());
+        }
+        println!("SWAPS_S08_PHASE_PASS");
+    }
     #[test]
     fn shutdown_between_false_sample_and_real_worker_health_is_orderly() {
         assert_eq!(
             owner_stop(ShutdownWindow::Health, ShutdownFault::None, false, None, 0).result,
             Ok(())
         );
+    }
+    #[test]
+    fn shutdown_retains_available_selected_result_before_cancelling_ticket() {
+        let (d, actor, _, entered, cleanup) = start(
+            ShutdownWindow::Completion,
+            ShutdownFault::None,
+            true,
+            Some(Pool::Proof),
+            0,
+        );
+        entered.recv_timeout(SHUTDOWN_TEST_WAIT).unwrap();
+        cleanup.jobs.wait_entered();
+        cleanup.jobs.release();
+        let until = Instant::now() + SHUTDOWN_TEST_WAIT;
+        while !cleanup.jobs.delivered.load(Ordering::Acquire) {
+            assert!(Instant::now() < until);
+            thread::yield_now();
+        }
+        // The actual completion is already in the reserved queue. Shutdown
+        // must preserve it before cancellation removes the selected ticket.
+        actor.stopping.store(true, Ordering::Release);
+        cleanup.release.try_send(()).unwrap();
+        let report = actor.join().unwrap();
+        assert_eq!(report.result, Ok(()));
+        assert_eq!(report.stats.results_applied, 0);
+        assert_eq!(report.stats.deferred_results_retained, 1);
+        assert_eq!(
+            fs::read(d.record().with_extension("completed")).unwrap(),
+            vec![1]
+        );
+        assert_eq!(fs::read(d.record()).unwrap(), vec![1, 1]);
+        d.check_closed();
+    }
+    #[test]
+    fn shutdown_after_durable_selection_before_handoff_never_starts_the_worker() {
+        for (window, pool) in [
+            (ShutdownWindow::ProofSend, Pool::Proof),
+            (ShutdownWindow::NetworkSend, Pool::Network),
+        ] {
+            // owner_stop also asserts the actual durable selected/intent byte
+            // remains set and cancellation occurs exactly once.
+            let report = owner_stop(window, ShutdownFault::None, false, Some(pool), 0);
+            assert_eq!(report.result, Ok(()));
+            assert_eq!(report.stats.proof_jobs_dispatched, 0);
+            assert_eq!(report.stats.network_jobs_dispatched, 0);
+            assert_eq!(report.stats.proof_jobs_started, 0);
+            assert_eq!(report.stats.network_jobs_started, 0);
+        }
+    }
+    #[test]
+    fn shutdown_does_not_wait_for_an_unfinished_proof_or_release_its_intent() {
+        let d = Directory::fresh();
+        let jobs = Arc::new(JobSignals::default());
+        let mut model = unprepared_model(&d);
+        model.pool = Some(Pool::Proof);
+        model.jobs = jobs.clone();
+        let actor = RuntimeActor::start(&d.socket(), model).unwrap();
+        jobs.wait_entered();
+        let started = Instant::now();
+        let report = actor.shutdown().unwrap();
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert_eq!(report.result, Ok(()));
+        assert_eq!(report.stats.unfinished_workers, 1);
+        assert_eq!(report.stats.results_applied, 0);
+        assert_eq!(fs::read(d.record()).unwrap(), vec![1, 1]);
+        assert!(!d.record().with_extension("completed").exists());
+        jobs.release();
+        d.check_closed();
     }
     #[test]
     fn shutdown_between_false_sample_and_completion_disconnect_is_orderly() {

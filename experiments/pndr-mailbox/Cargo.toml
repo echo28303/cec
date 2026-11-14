@@ -43,3 +43,7 @@ path = "src/bin/account-view-scopes.rs"
 [[bin]]
 name = "account-view-reader"
 path = "src/bin/account-view-reader.rs"
+
+[[example]]
+name = "swap_freshness_provider"
+required-features = ["s13-coordinator"]

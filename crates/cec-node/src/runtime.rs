@@ -532,8 +532,11 @@ where
     }
     // Prepare the unchanged claim verifier before this admitted I5 node serves
     // requests. First-use setup must not consume a submit response deadline.
+    // S08 rejects every DPoS claim at admission, so its claim verifier/proving
+    // keys cannot serve an admitted operation and need no startup setup.
     if genesis.ledger().descriptor().dpos_enabled()
         && !genesis.ledger().descriptor().dpos_reward_only()
+        && !genesis.ledger().descriptor().swaps_s08_local()
     {
         cec_nam::dpos::Artifacts::shared().map_err(|_| Code::SafetyHalt)?;
     }
@@ -642,7 +645,11 @@ where
             .extension
             .verify_clock_binding(&selected.clock, selected.selection_digest)
             .map_err(error::core)?;
-        if clock.effect_lease().is_some() {
+        // A new height permit must append its guarded activation even in a
+        // later finite slot. Only the same already-installed permit can renew
+        // a lease; the writer authenticates both ancestry and the exact anchor.
+        let installed = writer.operational_extension().map_err(error::store)?;
+        if clock.effect_lease().is_some() && installed.as_ref() == Some(&selected.extension) {
             writer
                 .renew_operational_effect_lease(
                     &selected.extension,

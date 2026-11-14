@@ -1,6 +1,6 @@
 // cec-engine-observer verifies public native CometBFT blocks and every commit
 // signature. It never reads a node database, signer key or wallet. The separate
-// live ABCI inspection mode fetches only an explicitly selected loopback RPC.
+// live ABCI inspection mode reads explicitly selected public files or loopback RPC.
 // Build this exact file inside the pinned, dependency-repaired engine module.
 // The historical S08 rotation capability is offline only. P6 selects its own
 // keyed capability for live inspection and signed public replay.
@@ -1383,8 +1383,8 @@ func inspectPrefix(genesisFile, expectedSHA string, out io.Writer) error {
 }
 
 // FinalizeBlock is reached after the pinned engine saves the complete block.
-// RPC supplies bytes only; the ABCI request hash/time/height and the application
-// scheduler's key powers are independent trust anchors for this inspection.
+// Public files or RPC supply bytes only; the ABCI request hash/time/height and
+// the application's scheduler powers independently bind this inspection.
 func cecResultsHash(entries types.Txs) []byte {
 	results := make([]*abci.ExecTxResult, len(entries))
 	for i := range results {
@@ -1408,12 +1408,12 @@ func inspectFinalizedSelected(genesisFile, sha, rpc, expectedHash string, height
 	if operational {
 		keyed = s08OperationalEntryCapability
 	}
-	return inspectFinalizedCapability(genesisFile, sha, rpc, expectedHash, height, seconds, nanos, input, out, subset, evidenceOnly, keyed)
+	return inspectFinalizedCapability(genesisFile, sha, rpc, "", expectedHash, height, seconds, nanos, input, out, subset, evidenceOnly, keyed)
 }
 
 // Live operational capabilities share the exact verifier but retain independent
 // descriptor/profile selectors. Offline lifecycle descriptors never enter here.
-func inspectFinalizedCapability(genesisFile, sha, rpc, expectedHash string, height, seconds int64, nanos int, input io.Reader, out io.Writer, subset, evidenceOnly bool, keyed knownSubsetCapability) error {
+func inspectFinalizedCapability(genesisFile, sha, rpc, blocks, expectedHash string, height, seconds int64, nanos int, input io.Reader, out io.Writer, subset, evidenceOnly bool, keyed knownSubsetCapability) error {
 	operational := keyed == s08OperationalEntryCapability || keyed == b01NativeLifecycleCapability || keyed == b03AuthorityContinuityCapability
 	if keyed != 0 && !operational {
 		return errors.New("unsupported live keyed capability")
@@ -1448,13 +1448,19 @@ func inspectFinalizedCapability(genesisFile, sha, rpc, expectedHash string, heig
 			return errors.New("rotation is an offline-only capability")
 		}
 	}
-	endpoint, err := url.Parse(rpc)
-	if err != nil || endpoint.Scheme != "http" || endpoint.User != nil || endpoint.RawQuery != "" || endpoint.Fragment != "" || endpoint.Path != "" && endpoint.Path != "/" || endpoint.Port() == "" {
-		return errors.New("exact loopback engine RPC required")
+	if (rpc == "") == (blocks == "") {
+		return errors.New("exactly one finalized public block source required")
 	}
-	ip := net.ParseIP(endpoint.Hostname())
-	if ip == nil || !ip.IsLoopback() {
-		return errors.New("loopback engine RPC required")
+	var endpoint *url.URL
+	if rpc != "" {
+		endpoint, err = url.Parse(rpc)
+		if err != nil || endpoint.Scheme != "http" || endpoint.User != nil || endpoint.RawQuery != "" || endpoint.Fragment != "" || endpoint.Path != "" && endpoint.Path != "/" || endpoint.Port() == "" {
+			return errors.New("exact loopback engine RPC required")
+		}
+		ip := net.ParseIP(endpoint.Hostname())
+		if ip == nil || !ip.IsLoopback() {
+			return errors.New("loopback engine RPC required")
+		}
 	}
 	if height < 1 || nanos < 0 || nanos >= 1000000000 || len(expectedHash) != 64 {
 		return errors.New("invalid finalized context")
@@ -1577,24 +1583,28 @@ func inspectFinalizedCapability(genesisFile, sha, rpc, expectedHash string, heig
 	if err != nil || len(appHash) != 32 {
 		return errors.New("invalid previous application hash")
 	}
-	endpoint.Path = "/block"
-	endpoint.RawQuery = "height=" + strconv.FormatInt(height, 10)
 	client := &http.Client{Timeout: 3 * time.Second, Transport: &http.Transport{Proxy: nil}, CheckRedirect: func(_ *http.Request, _ []*http.Request) error { return errors.New("RPC redirect refused") }}
 	var historyReadBytes int64
 	closure := sha256.New()
 	appendClosure(closure, raw)
 	fetch := func(at int64) (*rpctypes.ResultBlock, error) {
-		endpoint.Path = "/block"
-		endpoint.RawQuery = "height=" + strconv.FormatInt(at, 10)
-		response, err := client.Get(endpoint.String())
-		if err != nil {
-			return nil, err
+		var body []byte
+		var err error
+		if blocks != "" {
+			body, err = readBounded(filepath.Join(blocks, fmt.Sprintf("block-%d.json", at)))
+		} else {
+			endpoint.Path = "/block"
+			endpoint.RawQuery = "height=" + strconv.FormatInt(at, 10)
+			response, fetchErr := client.Get(endpoint.String())
+			if fetchErr != nil {
+				return nil, fetchErr
+			}
+			defer response.Body.Close()
+			if response.StatusCode != http.StatusOK || response.ContentLength > maxFileBytes {
+				return nil, errors.New("invalid bounded native block response")
+			}
+			body, err = io.ReadAll(io.LimitReader(response.Body, maxFileBytes+1))
 		}
-		defer response.Body.Close()
-		if response.StatusCode != http.StatusOK || response.ContentLength > maxFileBytes {
-			return nil, errors.New("invalid bounded native block response")
-		}
-		body, err := io.ReadAll(io.LimitReader(response.Body, maxFileBytes+1))
 		if err != nil || int64(len(body)) > maxFileBytes {
 			return nil, errors.New("native block response exceeds bound")
 		}
@@ -1612,21 +1622,30 @@ func inspectFinalizedCapability(genesisFile, sha, rpc, expectedHash string, heig
 	fetchVals := func(at int64) (*types.ValidatorSet, error) {
 		var validators []*types.Validator
 		for page := 1; page <= 1+maxValidators/100; page++ {
-			endpoint.Path = "/validators"
-			endpoint.RawQuery = "height=" + strconv.FormatInt(at, 10) + "&per_page=100&page=" + strconv.Itoa(page)
-			response, err := client.Get(endpoint.String())
-			if err != nil {
-				return nil, err
+			var body []byte
+			var readErr error
+			if blocks != "" {
+				body, readErr = readBounded(filepath.Join(blocks, fmt.Sprintf("validators-%d.json", at)))
+			} else {
+				endpoint.Path = "/validators"
+				endpoint.RawQuery = "height=" + strconv.FormatInt(at, 10) + "&per_page=100&page=" + strconv.Itoa(page)
+				response, err := client.Get(endpoint.String())
+				if err != nil {
+					return nil, err
+				}
+				body, readErr = io.ReadAll(io.LimitReader(response.Body, maxFileBytes+1))
+				response.Body.Close()
+				if response.StatusCode != http.StatusOK {
+					return nil, errors.New("bounded evidence validator response")
+				}
 			}
-			body, readErr := io.ReadAll(io.LimitReader(response.Body, maxFileBytes+1))
-			response.Body.Close()
 			historyReadBytes += int64(len(body))
 			appendClosure(closure, body)
-			if readErr != nil || response.StatusCode != http.StatusOK || historyReadBytes > maxFileBytes {
+			if readErr != nil || historyReadBytes > maxFileBytes {
 				return nil, errors.New("bounded evidence validator response")
 			}
 			var result rpctypes.ResultValidators
-			if decodeResult(body, &result) != nil || result.BlockHeight != at || result.Count != len(result.Validators) || result.Count < 1 || result.Total < 1 || result.Total > maxValidators || len(validators)+result.Count > result.Total {
+			if decodeResult(body, &result) != nil || result.BlockHeight != at || result.Count != len(result.Validators) || result.Count < 1 || result.Total < 1 || result.Total > maxValidators || len(validators)+result.Count > result.Total || (blocks != "" && result.Count != result.Total) {
 				return nil, errors.New("invalid evidence validator page")
 			}
 			validators = append(validators, result.Validators...)
@@ -1802,7 +1821,7 @@ func observerCommand(arguments []string, input io.Reader, output io.Writer) erro
 		if *verifyEvidence || *inspect || *inspectPrefixOnly || *finalized || *suffix || *streamV2 || *blocks != "" {
 			return errors.New("invalid live evidence verification mode")
 		}
-		return inspectFinalizedCapability(*genesis, *genesisSHA, *rpc, *blockHash, *height, *seconds, *nanos, input, output, !operationalNative, true, keyed)
+		return inspectFinalizedCapability(*genesis, *genesisSHA, *rpc, "", *blockHash, *height, *seconds, *nanos, input, output, !operationalNative, true, keyed)
 	}
 	if *verifyEvidence {
 		if *inspect || *inspectPrefixOnly || *finalized || *suffix || *streamV2 || *rpc != "" || *blockHash != "" || *seconds != 0 || *nanos != 0 {
@@ -1842,10 +1861,10 @@ func observerCommand(arguments []string, input io.Reader, output io.Writer) erro
 		return errors.New("inspection does not accept replay arguments")
 	}
 	if *finalized {
-		if *inspect || *inspectPrefixOnly || *suffix || *streamV2 || *blocks != "" {
+		if *inspect || *inspectPrefixOnly || *suffix || *streamV2 {
 			return errors.New("invalid finalized inspection mode")
 		}
-		return inspectFinalizedCapability(*genesis, *genesisSHA, *rpc, *blockHash, *height, *seconds, *nanos, input, output, *subset, false, keyed)
+		return inspectFinalizedCapability(*genesis, *genesisSHA, *rpc, *blocks, *blockHash, *height, *seconds, *nanos, input, output, *subset, false, keyed)
 	}
 	suppliedFinalizedArgument := false
 	flags.Visit(func(f *flag.Flag) {

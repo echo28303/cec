@@ -289,6 +289,9 @@ pub struct State {
     transient_reserve_captures: BTreeMap<Id, (Id, u64, Units)>,
     transient_move_flows: BTreeMap<Id, (Id, Id, Units)>,
     transient_entry_units: BTreeMap<Id, (Id, Role, Units)>,
+    // In-memory evidence for the unchanged, checked S08 reward/fee prefix.
+    // Never encoded and never part of semantic State equality.
+    checked_reward_history: codec::CheckedRewardHistory,
 }
 
 /// Pool-local assets and rights. Sources, claim conflicts and activation are global.
@@ -535,11 +538,13 @@ impl State {
             transient_move_flows: BTreeMap::new(),
             transient_entry_units: BTreeMap::new(),
             operational_extension: None,
+            checked_reward_history: codec::CheckedRewardHistory::default(),
         };
         if config.pr01_h() {
             state.monetary = Some(state.initial_monetary_book()?);
         }
         state.validate()?;
+        state.check_initial_reward_history()?;
         Ok(state)
     }
     pub fn operational_extension(
@@ -562,6 +567,12 @@ impl State {
         self.check_operational_extension_context(extension)?;
         if let Some(old) = &self.operational_extension {
             return if old == extension {
+                Ok(())
+            } else if extension.is_successor_of(old)
+                && self.height == extension.anchor().height
+                && self.in_progress.is_none()
+            {
+                self.operational_extension = Some(extension.clone());
                 Ok(())
             } else {
                 Err(Reject::Authorization)
@@ -702,14 +713,12 @@ impl State {
     }
     pub fn root(&self) -> Result<FieldBytes> {
         // The authenticated initial state has no adopted private claims. NAM's
-        // membership-tree constructor requires at least one leaf; derive its
-        // canonical empty root without inventing a claim or consuming a slot.
+        // membership-tree constructor requires at least one leaf. Reuse the
+        // common tree's immutable empty root instead of hashing all 32 levels
+        // again at each validation; this neither adopts a claim nor uses a slot.
         if self.commitments.is_empty() {
-            let mut empty = FieldBytes::new([0; 32]).map_err(|_| Reject::State)?.field();
-            for level in 0..cec_nam::note::DEPTH {
-                empty = cec_nam::note::tree_hash(level, empty, empty);
-            }
-            return Ok(FieldBytes::from_field(empty));
+            return FieldBytes::new(cec_crypto::CommitmentTree::default().root().to_bytes())
+                .map_err(|_| Reject::State);
         }
         cec_nam::proof::NoteTree::new(&self.commitments)
             .map(|t| t.root())

@@ -1690,6 +1690,38 @@ impl ApplicationGenesis {
         )
     }
 
+    /// Disposable signed Swaps fixture loader. This retains the normal native
+    /// observer/genesis validators and deliberately carries no local effect grant.
+    #[cfg(feature = "local-fault-tests")]
+    #[allow(clippy::too_many_arguments)]
+    pub fn load_swaps_freshness_component(
+        helper: &Path,
+        engine_genesis: &Path,
+        expected_engine_sha256: Id,
+        expected_config_hash: Id,
+        artifacts: Arc<Artifacts>,
+        trusted: &InitializationTrust,
+        cancel: Arc<AtomicBool>,
+        deadline: Instant,
+    ) -> Result<Self, BootstrapError> {
+        let genesis = Self::load_nam_with_observer(
+            helper,
+            engine_genesis,
+            expected_engine_sha256,
+            expected_config_hash,
+            artifacts,
+            trusted,
+            cancel,
+            deadline,
+            ObserverProfile::SwapsS08,
+        )?;
+        let descriptor = genesis.ledger().descriptor();
+        if !descriptor.swaps_freshness_component() || descriptor.network_admission_allowed() {
+            return Err(BootstrapError::Contract);
+        }
+        Ok(genesis)
+    }
+
     fn load_nam_with_observer(
         helper: &Path,
         engine_genesis: &Path,
@@ -2051,6 +2083,27 @@ impl ApplicationGenesis {
             return Err(BootstrapError::Contract);
         }
         self.ledger = self.ledger.with_operational_extension(extension)?;
+        Ok(self)
+    }
+    /// Replace only the live tail reader after validating the enrolled original
+    /// genesis. No descriptor, authorization or initialization bytes change.
+    pub fn with_swaps_s08_tail_observer(
+        mut self,
+        helper: &Path,
+        cancel: Arc<AtomicBool>,
+        deadline: Instant,
+    ) -> Result<Self, BootstrapError> {
+        if !self.ledger.descriptor().swaps_s08_local()
+            || !self
+                .operational_extension()
+                .is_some_and(|extension| extension.is_tail_successor())
+            || self.native_executable.is_none()
+        {
+            return Err(BootstrapError::Contract);
+        }
+        self.native_executable = Some(Arc::new(NativeExecutable::pin_swaps_s08_tail_controlled(
+            helper, cancel, deadline,
+        )?));
         Ok(self)
     }
     pub fn operational_extension(

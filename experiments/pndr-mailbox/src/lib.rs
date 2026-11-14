@@ -249,24 +249,57 @@ pub(crate) fn private_write(
     metrics.add(metric::FS_SYNC, 1);
     Ok(())
 }
-pub(crate) fn verify_db_files(root: &Path) -> Result<()> {
-    private_root(root)?;
-    let mut n = 0;
-    for entry in fs::read_dir(root).map_err(|_| Error::StorageUnavailable)? {
-        let e = entry.map_err(|_| Error::StorageUnavailable)?;
-        let m = fs::symlink_metadata(e.path()).map_err(|_| Error::StorageUnavailable)?;
-        n += 1;
-        if n > 256
-            || !m.is_file()
-            || m.file_type().is_symlink()
-            || m.uid() != unsafe { libc::geteuid() }
-            || m.mode() & 0o777 != 0o600
-        {
-            return Err(Error::Denied);
-        }
+// RocksDB 11.8.1 keeps 1000 info logs by default, independently of WALs.
+// Share the selected retention with options(), rather than reject a legitimate
+// store when diagnostic rotations consume its original database-file budget.
+pub(crate) const DB_INFO_LOG_RETENTION: usize = 1000;
+const DB_FILE_BUDGET: usize = 256;
+
+fn archived_info_log(name: &std::ffi::OsStr) -> bool {
+    let Some(name) = name.to_str() else {
+        return false;
+    };
+    name == "LOG.old"
+        || name.strip_prefix("LOG.old.").is_some_and(|suffix| {
+            !suffix.is_empty()
+                && suffix.len() <= 20
+                && suffix.bytes().all(|b| b.is_ascii_digit())
+                && suffix.parse::<u64>().is_ok()
+        })
+}
+
+fn verify_db_file_metadata(m: &fs::Metadata, owner: u32) -> Result<()> {
+    if !m.is_file() || m.file_type().is_symlink() || m.uid() != owner || m.mode() & 0o777 != 0o600 {
+        return Err(Error::Denied);
     }
     Ok(())
 }
+
+pub(crate) fn verify_db_files(root: &Path) -> Result<()> {
+    private_root(root)?;
+    let (mut files, mut archives) = (0, 0);
+    for entry in fs::read_dir(root).map_err(|_| Error::StorageUnavailable)? {
+        let e = entry.map_err(|_| Error::StorageUnavailable)?;
+        let m = fs::symlink_metadata(e.path()).map_err(|_| Error::StorageUnavailable)?;
+        if archived_info_log(&e.file_name()) {
+            archives += 1;
+        } else {
+            files += 1;
+        }
+        // Current LOG remains in the original file budget. The archive budget
+        // allows one rotation before RocksDB's normal purge to retention-1.
+        // This is a finite preflight policy, not a claim that repeated failed
+        // opens/deletions cannot leave more recoverable diagnostic files.
+        if files > DB_FILE_BUDGET || archives > DB_INFO_LOG_RETENTION {
+            return Err(Error::Denied);
+        }
+        verify_db_file_metadata(&m, unsafe { libc::geteuid() })?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod db_file_tests;
 
 fn remaining(deadline: Instant, metrics: &Metrics) -> Result<Duration> {
     let d = deadline
@@ -626,6 +659,47 @@ impl Node {
                                 let mut fixed = [0; protocol::GET_BATCH_FIXED];
                                 fixed[..9].copy_from_slice(&tag);
                                 read_deadline(&mut stream, &mut fixed[9..], deadline, &metrics)?;
+                                if &tag == b"PNDRS28Q\x03" {
+                                    let capacity = store.publication_capacity()?;
+                                    if declared != protocol::INVENTORY_REQUEST
+                                        || fixed[9..41] != capacity.identity()
+                                        || fixed[41..43] != 3u16.to_be_bytes()
+                                    {
+                                        return Err(Error::Invalid);
+                                    }
+                                    let mut body = vec![0; protocol::INVENTORY_REQUEST - fixed.len()];
+                                    read_deadline(&mut stream, &mut body, deadline, &metrics)?;
+                                    let pair = body[..32].try_into().unwrap();
+                                    let at = 32 + catalog::HEADER;
+                                    let catalog = catalog::Header11::parse(
+                                        catalog::HEADER, &body[32..at], &store.pin(), &metrics,
+                                    )?;
+                                    let object = Header::parse(REQUEST_FIXED,
+                                        body[at..at + REQUEST_FIXED].try_into().map_err(|_| Error::Invalid)?, &store.pin(), &metrics)?;
+                                    let publication = publication::Header::parse_for_capacity(
+                                        publication::HEADER, &body[at + REQUEST_FIXED..],
+                                        &store.pin(), &metrics, capacity,
+                                    )?;
+                                    store.authorize11(&catalog.capability)?;
+                                    store.authorize_catalog_access(object.capability.bytes(), catalog::Access::Read)?;
+                                    store.authorize_publication_header(&publication.capability)?;
+                                    authorized = true;
+                                    s28_read_work = true;
+                                    op = 2;
+                                    query = catalog.query;
+                                    #[cfg(test)]
+                                    if let Some(hook) = &store.hook { hook(Stage::BeforeWork)?; }
+                                    let scope_deadline = Instant::now() + Duration::from_secs(120);
+                                    let output = std::sync::Mutex::new(&mut stream);
+                                    let emit = |kind, bytes: &[u8]| {
+                                        let frame = protocol::inventory_frame(&query, kind, bytes)?;
+                                        let mut stream = output.lock().map_err(|_| Error::StorageUnavailable)?;
+                                        write_deadline(&mut stream, &frame,
+                                            scope_deadline.min(Instant::now() + Duration::from_secs(2)), &metrics)
+                                    };
+                                    store.startup_inventory(capacity, pair, &catalog, &object, &publication, &emit)?;
+                                    return Ok(Vec::new());
+                                }
                                 if s28_catalog_batch {
                                     let (capacity, count) =
                                         catalog::parse_page_batch_header(declared, &fixed)?;

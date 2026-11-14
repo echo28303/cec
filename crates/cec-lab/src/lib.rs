@@ -2156,7 +2156,9 @@ pub fn prepare_s08_operational_extension(run: &Path, permit: &Path) -> Result<Va
     let root = run.parent().ok_or("LAB_EXTENSION_ROOT")?;
     if !cec_core::pndr_swaps_s08_binding::is_fixture_root(root)
         || run != root.join("native")
-        || permit != root.join("s08-operational-extension-permit.json")
+        || (permit != root.join("s08-operational-extension-permit.json")
+            && permit != root.join("s08-operational-extension-run5-permit.json")
+            && permit != root.join("s08-operational-extension-tail-permit.json"))
         || root.canonicalize()? != root
     {
         return Err("LAB_EXTENSION_ROOT".into());
@@ -2165,7 +2167,13 @@ pub fn prepare_s08_operational_extension(run: &Path, permit: &Path) -> Result<Va
     if sha256(&decision)? != cec_core::pndr_swaps_s08_extension::DECISION_SHA256 {
         return Err("LAB_EXTENSION_OWNER_DECISION".into());
     }
-    let raw = cec_core::pndr_swaps_s08_extension::approved_permit_bytes()?;
+    let raw = if permit.ends_with("s08-operational-extension-tail-permit.json") {
+        cec_core::pndr_swaps_s08_extension::approved_tail_successor_permit_bytes()?
+    } else if permit.ends_with("s08-operational-extension-run5-permit.json") {
+        cec_core::pndr_swaps_s08_extension::approved_successor_permit_bytes()?
+    } else {
+        cec_core::pndr_swaps_s08_extension::approved_permit_bytes()?
+    };
     let checked = cec_core::pndr_swaps_s08_extension::VerifiedOperationalExtension::verify(&raw)?;
     // Full original descriptor/NAM/native-genesis validation precedes creation.
     load_genesis(run)?.with_operational_extension(checked)?;
@@ -2185,10 +2193,20 @@ pub fn verify_s08_operational_extension(run: &Path, permit: &Path) -> Result<Val
     let extension = genesis
         .operational_extension()
         .ok_or("LAB_EXTENSION_REQUIRED")?;
+    let base = extension.predecessor().map(|mut ancestor| {
+        while let Some(prior) = ancestor.predecessor() {
+            ancestor = prior;
+        }
+        ancestor
+    });
     Ok(
         json!({"schema":"cec-swaps-s08-operational-extension-verified-v1",
         "status":"VERIFIED_OPERATIONAL_EXTENSION_DATA",
         "permit_digest_hex":hex::encode(extension.identity()),
+        "base_permit_sha256":base.map(|p|hex::encode(p.permit_sha256())),
+        "base_permit_digest_hex":base.map(|p|hex::encode(p.identity())),
+        "immediate_parent_permit_sha256":extension.predecessor().map(|p|hex::encode(p.permit_sha256())),
+        "immediate_parent_permit_digest_hex":extension.predecessor().map(|p|hex::encode(p.identity())),
         "permit_file_sha256":sha256(permit)?,
         "native_directory":run,
         "descriptor_sha256":hex::encode(Sha256::digest(genesis.ledger().descriptor().bytes())),

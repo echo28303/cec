@@ -260,6 +260,22 @@ fn component_refund(
             json!({"possibly_exposed":engine.possibly_exposed(),"preimage_known":engine.observed_preimage().is_some(),"synthetic_reveal_before":synthetic_reveal_before}),
         );
     }
+    if v["phase"] == "observe-only" {
+        // Synthetic native terms only; measure the actual funded Bitcoin
+        // observation without the separate preliminary preimage scan below.
+        let started = std::time::Instant::now();
+        let observation = engine.observe_abort()?;
+        let observation_us = started.elapsed().as_micros();
+        let checked = std::time::Instant::now();
+        engine.check_abort_observation(&observation)?;
+        return Ok(json!({
+            "scope":"synthetic-native real-Core component",
+            "observation":observation,
+            "observe_abort_us":observation_us,
+            "check_abort_observation_us":checked.elapsed().as_micros(),
+            "attempt_count":engine.attempt_ids().len(),
+        }));
+    }
     if v["phase"] == "observe-create" || v["phase"] == "observe" {
         if v["phase"] == "observe-create" {
             let funding = bitcoin::Txid::from_str(v["funding_txid"].as_str().ok_or("funding")?)?;

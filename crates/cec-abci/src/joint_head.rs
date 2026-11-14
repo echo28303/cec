@@ -378,7 +378,7 @@ fn check_record_height_envelope(
         Some(activated)
             if authority
                 .operational_extension()
-                .map(|extension| extension.identity())
+                .map(|extension| extension.for_state_height(record.height).identity())
                 == Some(activated.identity())
                 && activated.engine_genesis_sha256() == record.engine_genesis_sha =>
         {
@@ -774,6 +774,14 @@ pub struct Work {
     /// Failed content open/read/write/sync operations. Bytes after a failed OS
     /// operation are unknown; this flag/counter forbids claiming complete bytes.
     pub failed_io_operations: u64,
+    /// Actual full archive-verifier invocations (each owns its configured pair
+    /// of independent auditors), including attempts that later refuse.
+    pub archive_verification_calls: u64,
+    /// Actual archive publication attempts at the owning provider boundary.
+    pub provider_archive_publications: u64,
+    /// Successful current-head replacements that change the public native head.
+    /// Counted at rename, even when a later durability/currentness check fails.
+    pub native_joint_head_selections: u64,
 }
 #[derive(Default)]
 struct WorkCounters {
@@ -788,6 +796,9 @@ struct WorkCounters {
     file_syncs: AtomicU64,
     directory_syncs: AtomicU64,
     failed_io_operations: AtomicU64,
+    archive_verification_calls: AtomicU64,
+    provider_archive_publications: AtomicU64,
+    native_joint_head_selections: AtomicU64,
 }
 fn count(counter: &AtomicU64, amount: u64) {
     let _ = counter.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
@@ -808,6 +819,11 @@ impl WorkCounters {
             file_syncs: self.file_syncs.load(Ordering::Relaxed),
             directory_syncs: self.directory_syncs.load(Ordering::Relaxed),
             failed_io_operations: self.failed_io_operations.load(Ordering::Relaxed),
+            archive_verification_calls: self.archive_verification_calls.load(Ordering::Relaxed),
+            provider_archive_publications: self
+                .provider_archive_publications
+                .load(Ordering::Relaxed),
+            native_joint_head_selections: self.native_joint_head_selections.load(Ordering::Relaxed),
         }
     }
     fn io<T>(&self, result: std::io::Result<T>) -> Result<T> {
@@ -1432,6 +1448,7 @@ impl OpenedJointHead {
             file.take(257)
                 .read_to_end(&mut identity)
                 .map_err(|_| Error::Io)?;
+            count(&self._lock.work.archive_verification_calls, 1);
             let result = authority
                 .verify_archive(
                     binding.clone(),
@@ -1465,6 +1482,7 @@ impl OpenedJointHead {
         // virgin observations. The exact same binding/archive reaches the
         // coordinator's retained-request path; provider PREPARE atomically
         // rechecks parent, original epoch and pending state after that query.
+        count(&self._lock.work.provider_archive_publications, 1);
         authority
             .publish(&binding, &token)
             .map_err(publication_error)?;
@@ -1939,6 +1957,26 @@ impl OpenedJointHead {
             }
             _ => Err(Error::InitializationRequired),
         }
+    }
+
+    /// Retained DATA for an already-held local writer, including after an
+    /// execution cutoff. This deliberately grants no current publication or
+    /// financial authority. Only selection-neutral encrypted result retention
+    /// may use it; adopting that result still requires ordinary fresh checks.
+    pub fn retained_private_selection(&self) -> Result<RootedPrivateSelection> {
+        self.check_local_current()?;
+        self.with_retained_identity_reader(|_| Ok(()))?;
+        let selected = match &self.selected {
+            Selected::Joint(head, _) if head.private_kind == 2 => {
+                self.read_rooted_private(head.private_closure)?
+            }
+            _ => return Err(Error::InitializationRequired),
+        };
+        if selected.wallet != self.expected_wallet || selected.context != self.expected_context {
+            return Err(Error::Foreign);
+        }
+        self.check_local_current()?;
+        Ok(selected)
     }
 
     /// Exact independently protected anchor, binding each initial or current transition.
@@ -2830,6 +2868,7 @@ impl OpenedJointHead {
             file.take(257)
                 .read_to_end(&mut identity)
                 .map_err(|_| Error::Io)?;
+            count(&self._lock.work.archive_verification_calls, 1);
             let result = authority
                 .verify_archive(
                     prepared.binding.clone(),
@@ -3020,8 +3059,10 @@ impl OpenedJointHead {
             {
                 stage = FinishStage::ProviderPublication;
                 let timing = PublicationTiming::new("PROVIDER_PUBLICATION");
+                let archive = archive.as_ref().ok_or(Error::Poisoned)?;
+                count(&self._lock.work.provider_archive_publications, 1);
                 let committed = authority
-                    .publish(&binding, archive.as_ref().ok_or(Error::Poisoned)?)
+                    .publish(&binding, archive)
                     .map_err(publication_error)?;
                 drop(timing);
                 stage = FinishStage::BeforeLocalSelection;
@@ -3036,6 +3077,9 @@ impl OpenedJointHead {
             let _timing = PublicationTiming::new("LOCAL_SELECTION");
             self.check_new_publication_effect()?;
             fs::rename(&temporary, self.keyring.join("current-head")).map_err(|_| Error::Io)?;
+            if binding.command_kind == 2 {
+                count(&self._lock.work.native_joint_head_selections, 1);
+            }
             if let Some(p) = &permit {
                 p.materialized(
                     retained_bytes + encoded.len() as i64 - self.selected_bytes.len() as i64,
@@ -3979,6 +4023,40 @@ mod tests {
         let reopened = fixture.open().unwrap();
         assert_eq!(reopened.private_manifest_hash(), Ok(id));
         assert_eq!(reopened.public_record_hash(), Ok(public));
+    }
+    #[test]
+    fn retained_private_data_never_supplies_publication_authority_and_refuses_changed_selector() {
+        let fixture = Fixture::new();
+        let mut opened = fixture.initialized();
+        let next = rooted(&mut opened, b"retained-result-data", 1);
+        opened.commit_private(next.clone()).unwrap();
+        let selected = fs::read(fixture.keyring.join("current-head")).unwrap();
+        // Missing current publication authority blocks ordinary access and all
+        // financial selection. The already-owned local DATA remains readable.
+        opened.publication = PublicationMode::Guarded;
+        assert!(opened.private_selection().is_err());
+        assert_eq!(opened.retained_private_selection(), Ok(next.clone()));
+        assert!(opened.commit_private(next).is_err());
+        assert_eq!(
+            fs::read(fixture.keyring.join("current-head")).unwrap(),
+            selected
+        );
+        let mut crossed = selected.clone();
+        crossed[0] ^= 1;
+        fs::write(fixture.keyring.join("current-head"), crossed).unwrap();
+        assert_eq!(opened.retained_private_selection(), Err(Error::Stale));
+        fs::write(fixture.keyring.join("current-head"), selected).unwrap();
+        let identity = fs::read(fixture.keyring.join("identity.txt")).unwrap();
+        fs::remove_file(fixture.keyring.join("identity.txt")).unwrap();
+        let mut changed = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(fixture.keyring.join("identity.txt"))
+            .unwrap();
+        changed.write_all(&identity).unwrap();
+        changed.sync_all().unwrap();
+        assert_eq!(opened.retained_private_selection(), Err(Error::Stale));
     }
     #[test]
     fn rooted_private_wrong_generation_and_length_refuse_without_selection() {

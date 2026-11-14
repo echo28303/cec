@@ -2208,3 +2208,113 @@ mod funded_supply;
 
 #[path = "nam/swaps.rs"]
 pub(crate) mod swaps;
+
+#[test]
+#[ignore = "three existing synthetic genesis ownership proofs; no payment proof or network"]
+fn staking_prepared_bytes_survive_stage_activate_and_reopen() {
+    use cec_ledger::{ConsensusTime, NativeBlockInput, NativePower};
+    use cec_store::Store;
+
+    let directory = Directory::new();
+    let config = WriterConfig {
+        database: directory.0.join("db"),
+        identity: directory.0.join("identity"),
+    };
+    let identity = ProvisionedIdentity::provision(&config.identity).unwrap();
+    // The commissioned fixture selects a real staking descriptor. The plain
+    // partitioned-genesis fixture leaves Ledger::staking() absent.
+    let (fixture, _, _, _) = dpos_fixture_mode(identity.public_key(), true);
+    let crypto = NativeCrypto::new();
+    let initial = fixture.ledger(&crypto);
+    assert!(initial.staking().is_some());
+    let mut memory = initial.clone();
+    let mut writer = DurableWriter::create_nam(config.clone(), identity, initial.clone()).unwrap();
+
+    for height in 1..=2 {
+        // Preserve this existing core fixture's one-second synthetic timestamps;
+        // this is a direct Store integration, not a local consensus chain.
+        let context = BlockContext {
+            time: Some(ConsensusTime {
+                seconds: height as i64,
+                nanos: 17,
+            }),
+            ..block(height)
+        };
+        let powers = |at| {
+            let mut powers = memory
+                .staking()
+                .unwrap()
+                .authority_at(at)
+                .unwrap()
+                .into_iter()
+                .map(|power| NativePower {
+                    consensus: power.consensus,
+                    power: power.power,
+                })
+                .collect::<Vec<_>>();
+            powers.sort_by_key(|power| power.consensus);
+            powers
+        };
+        let native = NativeBlockInput {
+            current: powers(height),
+            next: powers(height + 1),
+            evidence_hash: [97; 32],
+            evidence: vec![],
+        };
+        let prepared = memory
+            .prepare_with_native_context(&crypto, context, &[], &native)
+            .unwrap();
+        assert!(prepared.native_authenticated());
+        let canonical = prepared.staking().unwrap().encode().unwrap();
+        assert_eq!(prepared.staking_bytes(), Some(canonical.as_slice()));
+        let staged = writer
+            .stage_checkpoint(prepared.clone(), context.engine_hash.unwrap())
+            .unwrap();
+        assert!(!staged.committed);
+        drop(writer);
+
+        // Reconstruct the opaque prepared token from retained Stage DATA before
+        // Activate consumes its canonical bytes at the matching head/context.
+        writer = DurableWriter::open_nam(config.clone(), initial.clone()).unwrap();
+        assert_eq!(writer.snapshot().unwrap().height(), height - 1);
+        assert_eq!(
+            writer.checkpoint_record(height).unwrap(),
+            Some(staged.clone())
+        );
+        let committed = writer.commit_checkpoint(height, staged.input_hash).unwrap();
+        memory.activate(&prepared).unwrap();
+        assert_eq!(committed.state_hash, memory.state_hash());
+        drop(writer);
+
+        let stored = Store::open_existing(&config.database).unwrap();
+        assert_eq!(
+            stored.get("tree_state", b"dpos/live-staking").unwrap(),
+            Some(canonical.clone())
+        );
+        drop(stored);
+        // Ordinary reopen replays the events and compares the complete stored
+        // records, independently of the above direct canonical-byte comparison.
+        writer = DurableWriter::open_nam(config.clone(), initial.clone()).unwrap();
+        let reopened = writer.snapshot().unwrap();
+        assert_eq!(reopened.state_hash(), memory.state_hash());
+        assert_eq!(reopened.staking().unwrap().encode().unwrap(), canonical);
+        assert_eq!(
+            writer.commit_checkpoint(height, staged.input_hash).unwrap(),
+            committed
+        );
+    }
+
+    let mut wrong = writer.checkpoint_record(2).unwrap().unwrap().input_hash;
+    wrong[0] ^= 1;
+    assert!(matches!(
+        writer.commit_checkpoint(2, wrong),
+        Err(StoreError::ReplayMismatch)
+    ));
+    assert_eq!(writer.snapshot().unwrap().state_hash(), memory.state_hash());
+    drop(writer);
+    let reopened = DurableWriter::open_nam(config, initial).unwrap();
+    assert_eq!(
+        reopened.snapshot().unwrap().state_hash(),
+        memory.state_hash()
+    );
+}

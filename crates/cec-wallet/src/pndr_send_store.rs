@@ -1156,6 +1156,124 @@ mod audit_tests {
     }
 
     #[test]
+    fn reconciliation_page_preserves_signed_rows_and_snapshot_refusals() {
+        let (metadata, context, wallet, mut rows, command, _) = signed_rotation_data();
+        let request: SendRequestData = decode(
+            &rows
+                .iter()
+                .find(|(key, _)| *key == super::key(REQUEST, &command))
+                .unwrap()
+                .1,
+        )
+        .unwrap();
+        rows.extend(pndr_workflow_store::tests::reconciliation_operation_rows(
+            &request,
+        ));
+        let snapshot = |rows| {
+            let (directory, engine) = indexed_store::tests::workflow_audit_snapshot(
+                encode(&metadata).unwrap().to_vec(),
+                wallet,
+                Sha256::digest(serde_json::to_vec(&context).unwrap()).into(),
+                rows,
+            );
+            (
+                directory,
+                pndr_recovery::retained_projection_store(engine).unwrap(),
+            )
+        };
+        let (directory, mut data) = snapshot(rows.clone());
+        let operations = data.pndr_workflow_operations(None, 32).unwrap();
+        assert_eq!(operations.len(), 1);
+        let expected_operation = operations[0].clone();
+        let expected_tx = data.pndr_outbox(&command).unwrap().unwrap().tx;
+        let grouped = data.pndr_workflow_reconciliation_page(None, 32).unwrap();
+        assert_eq!(grouped.len(), 1);
+        assert!(grouped[0].operation == expected_operation);
+        assert_eq!(grouped[0].pending_tx, Some(expected_tx));
+        assert!(data.work().ciphertext_read < 1_000_000);
+        let frozen = indexed_store::tests::send_audit_frozen_snapshot(data.engine);
+        let grouped = frozen
+            .workflow_reconciliation_page(&context, wallet, None, 32)
+            .unwrap();
+        assert_eq!(grouped.len(), 1);
+        assert!(grouped[0].operation == expected_operation);
+        assert_eq!(grouped[0].pending_tx, Some(expected_tx));
+        std::fs::remove_dir_all(directory).unwrap();
+
+        let mut checkpointed = rows.clone();
+        let raw = &mut checkpointed
+            .iter_mut()
+            .find(|(key, _)| *key == state_key(&expected_tx).unwrap().as_bytes())
+            .unwrap()
+            .1;
+        *raw = encode(&StateData {
+            state: CurrentState::Checkpointed,
+            latest_event: 0,
+        })
+        .unwrap()
+        .to_vec();
+        let (directory, mut data) = snapshot(checkpointed);
+        assert_eq!(
+            data.pndr_workflow_reconciliation_page(None, 32).unwrap()[0].pending_tx,
+            None
+        );
+        assert!(
+            data.pndr_workflow_reconciliation_page(Some(expected_operation.command), 32)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(matches!(
+            data.pndr_workflow_reconciliation_page(None, 33),
+            Err(WalletError::Limit)
+        ));
+        drop(data);
+        std::fs::remove_dir_all(directory).unwrap();
+
+        let mut changed = rows.clone();
+        let raw = &mut changed
+            .iter_mut()
+            .find(|(key, _)| *key == super::key(OUTBOX, &command))
+            .unwrap()
+            .1;
+        let mut outbox: SignedOutboxData = decode(raw).unwrap();
+        let mut candidate = cec_nam::operation::Candidate::decode(&outbox.bytes).unwrap();
+        candidate.signature.as_mut().unwrap()[0] ^= 1;
+        outbox.bytes = candidate.encode().unwrap();
+        outbox.tx = candidate.identity().unwrap();
+        *raw = encode(&outbox).unwrap().to_vec();
+        let (directory, data) = snapshot(changed);
+        assert!(matches!(
+            indexed_store::tests::send_audit_frozen_snapshot(data.engine)
+                .workflow_reconciliation_page(&context, wallet, None, 32),
+            Err(WalletError::Artifact)
+        ));
+        std::fs::remove_dir_all(directory).unwrap();
+
+        let (directory, data) = snapshot(rows.clone());
+        let mut crossed = context.clone();
+        crossed.genesis[0] ^= 1;
+        assert!(matches!(
+            indexed_store::tests::send_audit_frozen_snapshot(data.engine)
+                .workflow_reconciliation_page(&crossed, wallet, None, 32),
+            Err(WalletError::Network)
+        ));
+        std::fs::remove_dir_all(directory).unwrap();
+        let (directory, data) = snapshot(rows);
+        for entry in std::fs::read_dir(directory.join("objects")).unwrap() {
+            let path = entry.unwrap().path();
+            let mut bytes = std::fs::read(&path).unwrap();
+            bytes[0] ^= 1;
+            std::fs::write(path, bytes).unwrap();
+        }
+        assert!(matches!(
+            indexed_store::tests::send_audit_frozen_snapshot(data.engine)
+                .workflow_reconciliation_page(&context, wallet, None, 32),
+            Err(WalletError::Artifact)
+        ));
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
     fn protection_snapshot_matches_scalar_state_and_preserves_signed_data_refusals() {
         let (metadata, context, wallet, rows, command, _) = signed_rotation_data();
         let snapshot = |rows| {

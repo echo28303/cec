@@ -1,6 +1,7 @@
 //! Current NAM closed local ETH/direct-token boundary. No Agreement conversion.
 //! Private attempts and possible disclosure share the existing encrypted journal.
 use crate::{local_rpc::LocalRpc, *};
+use cec_abci::observer::{ConsensusTime, NetworkDescriptor, PublicPaymentRow};
 use cec_swap_core::{
     nam_intent::{ApprovedNativeIntent, native_intent},
     nam_terms::{self as nam, ExpectedTerms, NativeContext, SignedTerms},
@@ -1971,6 +1972,221 @@ fn accounting(attempts: &[Attempt], class: FeeClass, ceiling: u128) -> Result<Ac
     })
 }
 
+/// Deterministic time for an explicitly authless, non-admitted signed component.
+/// No serialized clock or original local grant can construct this test seam.
+#[cfg(feature = "local-fault-tests")]
+#[derive(Clone)]
+pub struct ComponentClock {
+    native: nam::NativeContext,
+    descriptor: Hash,
+    sample: std::sync::Arc<std::sync::Mutex<(u64, std::time::Duration)>>,
+}
+#[cfg(feature = "local-fault-tests")]
+impl ComponentClock {
+    pub fn new(view: &cec_abci::incremental::VerifiedIncremental, wall: u64) -> Result<Self> {
+        view.selected_native_anchor()
+            .map_err(|_| cec_swap_core::Error::Observation)?;
+        let d = view.network_descriptor();
+        if !d.swaps_freshness_component() || d.network_admission_allowed() {
+            return Err(cec_swap_core::Error::Terms);
+        }
+        let n = d.nam_context();
+        let native = nam::NativeContext {
+            nam: nam::NamContext {
+                bootstrap: n.bootstrap,
+                genesis: n.genesis,
+                proof: n.proof,
+                policy: n.policy,
+            },
+            network: d.network_id(),
+            configuration: d.configuration_id(),
+            suite: 1,
+            profile: d.profile_id(),
+            engine_genesis: d.native_genesis_sha().ok_or(cec_swap_core::Error::Terms)?,
+        };
+        Ok(Self {
+            native,
+            descriptor: hash(d.bytes()),
+            sample: std::sync::Arc::new(std::sync::Mutex::new((wall, std::time::Duration::ZERO))),
+        })
+    }
+    pub fn advance_seconds(&self, seconds: u64) -> Result<()> {
+        let mut sample = self
+            .sample
+            .lock()
+            .map_err(|_| cec_swap_core::Error::State)?;
+        let wall = sample
+            .0
+            .checked_add(seconds)
+            .ok_or(cec_swap_core::Error::Deadline)?;
+        let elapsed = sample
+            .1
+            .checked_add(std::time::Duration::from_secs(seconds))
+            .ok_or(cec_swap_core::Error::Deadline)?;
+        *sample = (wall, elapsed);
+        Ok(())
+    }
+    pub fn sample(&self) -> Result<(u64, std::time::Duration)> {
+        self.sample
+            .lock()
+            .map(|sample| *sample)
+            .map_err(|_| cec_swap_core::Error::State)
+    }
+    pub fn matches_native(&self, native: &nam::NativeContext) -> bool {
+        &self.native == native
+    }
+    fn check_observed(&self, view: &cec_abci::incremental::ObservedIncremental) -> Result<()> {
+        if !view.network_descriptor().swaps_freshness_component()
+            || view.network_descriptor().network_admission_allowed()
+            || hash(view.network_descriptor().bytes()) != self.descriptor
+        {
+            return Err(cec_swap_core::Error::Terms);
+        }
+        view.check_current()
+            .map_err(|_| cec_swap_core::Error::Observation)
+    }
+    fn check_view(&self, view: &cec_abci::incremental::VerifiedIncremental) -> Result<()> {
+        if !view.network_descriptor().swaps_freshness_component()
+            || view.network_descriptor().network_admission_allowed()
+            || hash(view.network_descriptor().bytes()) != self.descriptor
+        {
+            return Err(cec_swap_core::Error::Terms);
+        }
+        view.selected_native_anchor()
+            .map_err(|_| cec_swap_core::Error::Observation)?;
+        Ok(())
+    }
+}
+
+// Closed adapter: callers cannot implement a source or provide a paid/winner
+// verdict. Both variants own genuine authenticated ledger access.
+enum FundingProofView<'a> {
+    Selected(&'a mut cec_abci::incremental::VerifiedIncremental),
+    Observed(&'a mut cec_abci::incremental::ObservedIncremental),
+}
+macro_rules! funding_view_method {
+    ($name:ident, $result:ty $(, $arg:ident: $ty:ty)*) => {
+        fn $name(&mut self $(, $arg: $ty)*) -> $result {
+            match self {
+                Self::Selected(view) => view.$name($($arg),*),
+                Self::Observed(view) => view.$name($($arg),*),
+            }
+        }
+    };
+}
+impl FundingProofView<'_> {
+    fn network_descriptor(&self) -> &NetworkDescriptor {
+        match self {
+            Self::Selected(v) => v.network_descriptor(),
+            Self::Observed(v) => v.network_descriptor(),
+        }
+    }
+    fn payment_count(&self) -> u64 {
+        match self {
+            Self::Selected(v) => v.payment_count(),
+            Self::Observed(v) => v.payment_count(),
+        }
+    }
+    fn height(&self) -> u64 {
+        match self {
+            Self::Selected(v) => v.height(),
+            Self::Observed(v) => v.height(),
+        }
+    }
+    fn consensus_time(&self) -> Option<ConsensusTime> {
+        match self {
+            Self::Selected(v) => v.consensus_time(),
+            Self::Observed(v) => v.consensus_time(),
+        }
+    }
+    funding_view_method!(payment, std::result::Result<PublicPaymentRow, cec_abci::observer::ReplayError>, index: u64);
+    funding_view_method!(commitment, std::result::Result<Hash, cec_abci::observer::ReplayError>, position: u64);
+    funding_view_method!(applied, std::result::Result<Option<(u64,u32)>, cec_abci::observer::ReplayError>, id: &Hash);
+}
+fn verify_native_funding(
+    mut view: FundingProofView<'_>,
+    approval: &ApprovedNativeIntent,
+    transaction: Hash,
+    escrow: cec_nam::note::FieldBytes,
+    consumption: cec_nam::note::FieldBytes,
+) -> Result<(u64, u64, u64)> {
+    let descriptor = view.network_descriptor();
+    let intent = approval.intent();
+    let bindings = descriptor
+        .swap_native_bindings()
+        .map_err(|_| cec_swap_core::Error::Terms)?;
+    if !descriptor.swaps_enabled()
+        || descriptor.nam_context() != &intent.context
+        || bindings != intent.native_bindings
+        || descriptor.native_genesis_sha().is_none()
+    {
+        return Err(cec_swap_core::Error::Terms);
+    }
+    let verifier =
+        cec_nam::proof::Verifier::new(descriptor.nam_context().clone(), descriptor.nam_artifacts())
+            .map_err(|_| cec_swap_core::Error::Terms)?
+            .with_swap_bindings(bindings);
+    let mut found = false;
+    let mut proof_checks = 0;
+    for i in 0..view.payment_count() {
+        let row = view
+            .payment(i)
+            .map_err(|_| cec_swap_core::Error::Observation)?;
+        if row.tx != transaction {
+            continue;
+        }
+        if found {
+            return Err(cec_swap_core::Error::Observation);
+        }
+        verifier
+            .verify(&row.payment)
+            .map_err(|_| cec_swap_core::Error::Observation)?;
+        proof_checks += 1;
+        let candidate = cec_nam::operation::Candidate::decode(&row.payment)
+            .map_err(|_| cec_swap_core::Error::Observation)?;
+        let cec_nam::operation::Kind::Swap { statement } = &candidate.body.kind else {
+            return Err(cec_swap_core::Error::Observation);
+        };
+        let statement = cec_nam::swap::Statement::decode(statement)
+            .map_err(|_| cec_swap_core::Error::Observation)?;
+        if statement.branch != cec_nam::swap::Branch::Funding
+            || statement.intent
+                != intent
+                    .commitment()
+                    .map_err(|_| cec_swap_core::Error::Terms)?
+            || statement.escrow != escrow
+            || statement.consumption != consumption
+            || candidate
+                .identity()
+                .map_err(|_| cec_swap_core::Error::Observation)?
+                != transaction
+            || candidate.body.outputs.first() != Some(&escrow)
+            || row.output_positions.first() != Some(&row.first_position)
+            || view
+                .commitment(row.first_position)
+                .map_err(|_| cec_swap_core::Error::Observation)?
+                != escrow.bytes()
+            || view
+                .applied(&transaction)
+                .map_err(|_| cec_swap_core::Error::Observation)?
+                != Some((row.height, row.index))
+        {
+            return Err(cec_swap_core::Error::Observation);
+        }
+        found = true;
+    }
+    if !found {
+        return Err(cec_swap_core::Error::Observation);
+    }
+    let native_time = view
+        .consensus_time()
+        .ok_or(cec_swap_core::Error::Observation)?
+        .validate()
+        .map_err(|_| cec_swap_core::Error::Observation)?
+        .seconds as u64;
+    Ok((view.height(), native_time, proof_checks))
+}
+
 /// Borrowed authenticated native observation. Only real committed proof/history
 /// verification constructs it. No serialized receipt, caller Boolean, digest or
 /// candidate alone can mint external funding authority.
@@ -1984,6 +2200,8 @@ pub struct NativeFunding<'a> {
     native_time: u64,
     observed: u64,
     issued: Instant,
+    #[cfg(feature = "local-fault-tests")]
+    component_clock: Option<(ComponentClock, std::time::Duration)>,
 }
 impl<'a> NativeFunding<'a> {
     pub fn verify(
@@ -1993,83 +2211,58 @@ impl<'a> NativeFunding<'a> {
         escrow: cec_nam::note::FieldBytes,
         consumption: cec_nam::note::FieldBytes,
     ) -> Result<Self> {
-        let descriptor = view.network_descriptor();
-        let intent = approval.intent();
-        let bindings = descriptor
-            .swap_native_bindings()
-            .map_err(|_| cec_swap_core::Error::Terms)?;
-        if !descriptor.swaps_enabled()
-            || descriptor.nam_context() != &intent.context
-            || bindings != intent.native_bindings
-            || descriptor.native_genesis_sha().is_none()
-        {
-            return Err(cec_swap_core::Error::Terms);
-        }
-        let verifier = cec_nam::proof::Verifier::new(
-            descriptor.nam_context().clone(),
-            descriptor.nam_artifacts(),
+        Self::verify_inner(
+            view,
+            approval,
+            transaction,
+            escrow,
+            consumption,
+            #[cfg(feature = "local-fault-tests")]
+            None,
         )
-        .map_err(|_| cec_swap_core::Error::Terms)?
-        .with_swap_bindings(bindings);
-        let mut found = false;
-        for i in 0..view.payment_count() {
-            let row = view
-                .payment(i)
-                .map_err(|_| cec_swap_core::Error::Observation)?;
-            if row.tx != transaction {
-                continue;
-            }
-            if found {
-                return Err(cec_swap_core::Error::Observation);
-            }
-            verifier
-                .verify(&row.payment)
-                .map_err(|_| cec_swap_core::Error::Observation)?;
-            let candidate = cec_nam::operation::Candidate::decode(&row.payment)
-                .map_err(|_| cec_swap_core::Error::Observation)?;
-            let cec_nam::operation::Kind::Swap { statement } = &candidate.body.kind else {
-                return Err(cec_swap_core::Error::Observation);
-            };
-            let statement = cec_nam::swap::Statement::decode(statement)
-                .map_err(|_| cec_swap_core::Error::Observation)?;
-            if statement.branch != cec_nam::swap::Branch::Funding
-                || statement.intent
-                    != intent
-                        .commitment()
-                        .map_err(|_| cec_swap_core::Error::Terms)?
-                || statement.escrow != escrow
-                || statement.consumption != consumption
-                || candidate
-                    .identity()
-                    .map_err(|_| cec_swap_core::Error::Observation)?
-                    != transaction
-                || candidate.body.outputs.first() != Some(&escrow)
-                || row.output_positions.first() != Some(&row.first_position)
-                || view
-                    .commitment(row.first_position)
-                    .map_err(|_| cec_swap_core::Error::Observation)?
-                    != escrow.bytes()
-                || view
-                    .applied(&transaction)
-                    .map_err(|_| cec_swap_core::Error::Observation)?
-                    != Some((row.height, row.index))
-            {
-                return Err(cec_swap_core::Error::Observation);
-            }
-            found = true;
-        }
-        if !found {
-            return Err(cec_swap_core::Error::Observation);
-        }
-        let native_time = view
-            .consensus_time()
-            .ok_or(cec_swap_core::Error::Observation)?
-            .validate()
-            .map_err(|_| cec_swap_core::Error::Observation)?
-            .seconds as u64;
-        let height = view.height();
+    }
+    #[cfg(feature = "local-fault-tests")]
+    pub fn verify_component(
+        view: &'a mut cec_abci::incremental::VerifiedIncremental,
+        approval: &ApprovedNativeIntent,
+        transaction: Hash,
+        escrow: cec_nam::note::FieldBytes,
+        consumption: cec_nam::note::FieldBytes,
+        clock: &ComponentClock,
+    ) -> Result<Self> {
+        clock.check_view(view)?;
+        Self::verify_inner(
+            view,
+            approval,
+            transaction,
+            escrow,
+            consumption,
+            Some(clock.clone()),
+        )
+    }
+    fn verify_inner(
+        view: &'a mut cec_abci::incremental::VerifiedIncremental,
+        approval: &ApprovedNativeIntent,
+        transaction: Hash,
+        escrow: cec_nam::note::FieldBytes,
+        consumption: cec_nam::note::FieldBytes,
+        #[cfg(feature = "local-fault-tests")] clock: Option<ComponentClock>,
+    ) -> Result<Self> {
+        let (height, native_time, _) = verify_native_funding(
+            FundingProofView::Selected(view),
+            approval,
+            transaction,
+            escrow,
+            consumption,
+        )?;
+        let intent = approval.intent();
         // The approval owns exact signed timing; inspect the retained immutable
         // terms through its independently checked private intent connection.
+        #[cfg(feature = "local-fault-tests")]
+        let component_sample = clock.as_ref().map(ComponentClock::sample).transpose()?;
+        let observed = now()?;
+        #[cfg(feature = "local-fault-tests")]
+        let observed = component_sample.map_or(observed, |sample| sample.0);
         let result = Self {
             view: std::cell::RefCell::new(view),
             approval: approval.clone(),
@@ -2078,10 +2271,12 @@ impl<'a> NativeFunding<'a> {
             consumption,
             height,
             native_time,
-            observed: now()?,
+            observed,
             issued: Instant::now(),
+            #[cfg(feature = "local-fault-tests")]
+            component_clock: clock.zip(component_sample.map(|sample| sample.1)),
         };
-        result.check_observation(intent.terms)?;
+        result.check_observation_at(intent.terms, ObservationStage::InitialVerification)?;
         Ok(result)
     }
     pub fn terms_digest(&self) -> Hash {
@@ -2099,7 +2294,7 @@ impl<'a> NativeFunding<'a> {
     pub fn native_time(&self) -> u64 {
         self.native_time
     }
-    fn observation(&self) -> Result<(u64, Option<Hash>)> {
+    fn observation(&self, stage: ObservationStage) -> Result<(u64, Option<Hash>)> {
         let mut view = self.view.borrow_mut();
         if view.height() != self.height {
             return Err(cec_swap_core::Error::Observation);
@@ -2108,40 +2303,378 @@ impl<'a> NativeFunding<'a> {
             .spend(&self.consumption.bytes())
             .map_err(|_| cec_swap_core::Error::Observation)?;
         drop(view);
-        let elapsed = self.issued.elapsed();
-        let elapsed = elapsed
-            .as_secs()
-            .saturating_add(u64::from(elapsed.subsec_nanos() != 0));
-        let latest = observation_latest(
+        let latest = native_observation_latest(
             self.native_time,
             self.observed,
-            elapsed,
-            self.approval.timing(),
-            now()?,
+            self.issued,
+            &self.approval,
+            #[cfg(feature = "local-fault-tests")]
+            self.component_clock.as_ref(),
+            stage,
         )?;
         Ok((latest, consumed))
     }
     /// Fresh authenticated observation is distinct from permission to introduce
     /// new funding risk. Quote expiry cannot suppress protective observation.
     pub fn check_observation(&self, terms: Hash) -> Result<()> {
+        self.check_observation_at(terms, ObservationStage::Observation)
+    }
+    /// The owner's final join after Bitcoin reconciliation/preimage work.
+    /// Attribution only: this uses the same policy and clock sample as every
+    /// native observation, and does not renew the borrowed observation.
+    pub fn check_abort_observation(&self, terms: Hash) -> Result<()> {
+        self.check_observation_at(terms, ObservationStage::AbortPostExternal)
+    }
+    fn check_observation_at(&self, terms: Hash, stage: ObservationStage) -> Result<()> {
         if terms != self.terms_digest() {
             return Err(cec_swap_core::Error::Terms);
         }
-        self.observation().map(|_| ())
+        self.observation(stage).map(|_| ())
     }
     pub fn current_consumption(&self) -> Result<Option<Hash>> {
-        Ok(self.observation()?.1)
+        Ok(self.current_consumption_with_latest()?.1)
+    }
+    /// Same protected consumption check and same sampled upper time, for a
+    /// caller joining another chain's observation at this consuming boundary.
+    pub fn current_consumption_with_latest(&self) -> Result<(u64, Option<Hash>)> {
+        self.observation(ObservationStage::CurrentConsumption)
     }
     pub fn check_funding_time(&self, terms: Hash) -> Result<()> {
         if terms != self.terms_digest() {
             return Err(cec_swap_core::Error::Terms);
         }
-        let (latest, consumed) = self.observation()?;
+        let (latest, consumed) = self.observation(ObservationStage::Funding)?;
         if consumed.is_some() {
             return Err(cec_swap_core::Error::Observation);
         }
         self.approval
             .check_new_funding(self.approval.intent(), latest)
+    }
+}
+
+/// Informational Abort evidence only. It cannot be passed to external funding,
+/// signing or release APIs, and never promotes the unselected suffix.
+///
+/// Financial preparation retains its selected funding capability:
+/// ```no_run
+/// use cec_swap_base::nam::{ExternalAction, LocalNamAdapter, NativeFunding};
+/// fn financial(adapter: &mut LocalNamAdapter, native: &NativeFunding<'_>) {
+///     let _ = adapter.prepare(ExternalAction::Fund, 0, 0, 0, Some(native), None);
+/// }
+/// ```
+/// ```compile_fail
+/// use cec_swap_base::nam::{ExternalAction, LocalNamAdapter, NativeAbortObservation};
+/// fn informational(adapter: &mut LocalNamAdapter, native: &NativeAbortObservation<'_>) {
+///     let _ = adapter.prepare(ExternalAction::Fund, 0, 0, 0, Some(native), None);
+/// }
+/// ```
+/// Genuine Fund verification also requires the selected view:
+/// ```no_run
+/// use cec_abci::incremental::VerifiedIncremental;
+/// use cec_swap_base::nam::NativeFunding;
+/// use cec_swap_core::nam_intent::ApprovedNativeIntent;
+/// use cec_nam::note::FieldBytes;
+/// fn selected(view: &mut VerifiedIncremental, approval: &ApprovedNativeIntent,
+///             tx: [u8; 32], c: FieldBytes, n: FieldBytes) {
+///     let _ = NativeFunding::verify(view, approval, tx, c, n);
+/// }
+/// ```
+/// ```compile_fail
+/// use cec_abci::incremental::ObservedIncremental;
+/// use cec_swap_base::nam::NativeFunding;
+/// use cec_swap_core::nam_intent::ApprovedNativeIntent;
+/// use cec_nam::note::FieldBytes;
+/// fn unselected(view: &mut ObservedIncremental, approval: &ApprovedNativeIntent,
+///               tx: [u8; 32], c: FieldBytes, n: FieldBytes) {
+///     let _ = NativeFunding::verify(view, approval, tx, c, n);
+/// }
+/// ```
+pub struct NativeAbortObservation<'a> {
+    view: std::cell::RefCell<&'a mut cec_abci::incremental::ObservedIncremental>,
+    approval: ApprovedNativeIntent,
+    transaction: Hash,
+    escrow: cec_nam::note::FieldBytes,
+    consumption: cec_nam::note::FieldBytes,
+    native_time: u64,
+    funding_proof_checks: u64,
+    observed: u64,
+    issued: Instant,
+    #[cfg(feature = "local-fault-tests")]
+    component_clock: Option<(ComponentClock, std::time::Duration)>,
+}
+impl<'a> NativeAbortObservation<'a> {
+    pub fn verify(
+        view: &'a mut cec_abci::incremental::ObservedIncremental,
+        approval: &ApprovedNativeIntent,
+        transaction: Hash,
+        escrow: cec_nam::note::FieldBytes,
+        consumption: cec_nam::note::FieldBytes,
+    ) -> Result<Self> {
+        Self::verify_inner(
+            view,
+            approval,
+            transaction,
+            escrow,
+            consumption,
+            #[cfg(feature = "local-fault-tests")]
+            None,
+        )
+    }
+    #[cfg(feature = "local-fault-tests")]
+    pub fn verify_component(
+        view: &'a mut cec_abci::incremental::ObservedIncremental,
+        approval: &ApprovedNativeIntent,
+        transaction: Hash,
+        escrow: cec_nam::note::FieldBytes,
+        consumption: cec_nam::note::FieldBytes,
+        clock: &ComponentClock,
+    ) -> Result<Self> {
+        clock.check_observed(view)?;
+        Self::verify_inner(
+            view,
+            approval,
+            transaction,
+            escrow,
+            consumption,
+            Some(clock.clone()),
+        )
+    }
+    fn verify_inner(
+        view: &'a mut cec_abci::incremental::ObservedIncremental,
+        approval: &ApprovedNativeIntent,
+        transaction: Hash,
+        escrow: cec_nam::note::FieldBytes,
+        consumption: cec_nam::note::FieldBytes,
+        #[cfg(feature = "local-fault-tests")] clock: Option<ComponentClock>,
+    ) -> Result<Self> {
+        view.check_current()
+            .map_err(|_| cec_swap_core::Error::Observation)?;
+        let verified = verify_native_funding(
+            FundingProofView::Observed(view),
+            approval,
+            transaction,
+            escrow,
+            consumption,
+        );
+        // A changed/uncertain source takes precedence on failure as well.
+        view.check_current()
+            .map_err(|_| cec_swap_core::Error::Observation)?;
+        let (_, native_time, funding_proof_checks) = verified?;
+        #[cfg(feature = "local-fault-tests")]
+        let sample = clock.as_ref().map(ComponentClock::sample).transpose()?;
+        let observed = now()?;
+        #[cfg(feature = "local-fault-tests")]
+        let observed = sample.map_or(observed, |sample| sample.0);
+        let result = Self {
+            view: std::cell::RefCell::new(view),
+            approval: approval.clone(),
+            transaction,
+            escrow,
+            consumption,
+            native_time,
+            funding_proof_checks,
+            observed,
+            issued: Instant::now(),
+            #[cfg(feature = "local-fault-tests")]
+            component_clock: clock.zip(sample.map(|sample| sample.1)),
+        };
+        result.observation(ObservationStage::InitialVerification)?;
+        Ok(result)
+    }
+    pub fn terms_digest(&self) -> Hash {
+        self.approval.intent().terms
+    }
+    pub fn transaction(&self) -> Hash {
+        self.transaction
+    }
+    pub fn escrow(&self) -> cec_nam::note::FieldBytes {
+        self.escrow
+    }
+    pub fn consumption(&self) -> cec_nam::note::FieldBytes {
+        self.consumption
+    }
+    /// Successful exact Fund proof verifications in this issuance, separate
+    /// from proofs verified by public suffix replay.
+    pub fn funding_proof_checks(&self) -> u64 {
+        self.funding_proof_checks
+    }
+    pub fn native_time(&self) -> u64 {
+        self.native_time
+    }
+    fn observation(&self, stage: ObservationStage) -> Result<(u64, Option<Hash>)> {
+        let mut view = self.view.borrow_mut();
+        view.check_current()
+            .map_err(|_| cec_swap_core::Error::Observation)?;
+        let consumed = view
+            .spend(&self.consumption.bytes())
+            .map_err(|_| cec_swap_core::Error::Observation)?;
+        let latest = native_observation_latest(
+            self.native_time,
+            self.observed,
+            self.issued,
+            &self.approval,
+            #[cfg(feature = "local-fault-tests")]
+            self.component_clock.as_ref(),
+            stage,
+        );
+        view.check_current()
+            .map_err(|_| cec_swap_core::Error::Observation)?;
+        Ok((latest?, consumed))
+    }
+    pub fn check_observation(&self, terms: Hash) -> Result<()> {
+        self.check_at(terms, ObservationStage::Observation)
+    }
+    pub fn check_abort_observation(&self, terms: Hash) -> Result<()> {
+        self.check_at(terms, ObservationStage::AbortPostExternal)
+    }
+    fn check_at(&self, terms: Hash, stage: ObservationStage) -> Result<()> {
+        if terms != self.terms_digest() {
+            return Err(cec_swap_core::Error::Terms);
+        }
+        self.observation(stage).map(|_| ())
+    }
+    pub fn current_consumption(&self) -> Result<Option<Hash>> {
+        Ok(self.current_consumption_with_latest()?.1)
+    }
+    pub fn current_consumption_with_latest(&self) -> Result<(u64, Option<Hash>)> {
+        self.observation(ObservationStage::CurrentConsumption)
+    }
+}
+
+fn native_observation_latest(
+    native_time: u64,
+    observed: u64,
+    issued: Instant,
+    approval: &ApprovedNativeIntent,
+    #[cfg(feature = "local-fault-tests")] component_clock: Option<&(
+        ComponentClock,
+        std::time::Duration,
+    )>,
+    stage: ObservationStage,
+) -> Result<u64> {
+    let elapsed = issued.elapsed();
+    let wall = now()?;
+    #[cfg(feature = "local-fault-tests")]
+    let (elapsed, wall) = if let Some((clock, issued)) = component_clock {
+        let (wall, current) = clock.sample()?;
+        (
+            current
+                .checked_sub(*issued)
+                .ok_or(cec_swap_core::Error::Deadline)?,
+            wall,
+        )
+    } else {
+        (elapsed, wall)
+    };
+    observation_latest(
+        native_time,
+        observed,
+        elapsed_seconds(elapsed),
+        approval.timing(),
+        wall,
+        stage,
+    )
+}
+
+// Closed internal diagnostics. Never include terms, request/trade identities,
+// selected commitments, private evidence or arbitrary error text in these rows.
+#[derive(Clone, Copy, Debug)]
+enum ObservationStage {
+    InitialVerification,
+    Observation,
+    AbortPostExternal,
+    CurrentConsumption,
+    Funding,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FreshnessRefusal {
+    WallOverflow,
+    ElapsedOverflow,
+    ExpiryOverflow,
+    ObservationLifetime,
+    FutureNativeTime,
+    NativeClockLag,
+}
+impl FreshnessRefusal {
+    fn error(self) -> cec_swap_core::Error {
+        match self {
+            Self::WallOverflow | Self::ElapsedOverflow | Self::ExpiryOverflow => {
+                cec_swap_core::Error::Deadline
+            }
+            _ => cec_swap_core::Error::Stale,
+        }
+    }
+}
+
+fn elapsed_seconds(elapsed: std::time::Duration) -> u64 {
+    elapsed
+        .as_secs()
+        .saturating_add(u64::from(elapsed.subsec_nanos() != 0))
+}
+
+struct FreshnessSample<'a> {
+    native_time: u64,
+    observed: u64,
+    elapsed: u64,
+    timing: &'a nam::Timing,
+    wall: u64,
+}
+impl FreshnessSample<'_> {
+    // Single policy implementation, preserving the original short-circuit order.
+    // A refusal reports the FIRST failed predicate, not all potential failures.
+    fn latest(&self) -> std::result::Result<u64, FreshnessRefusal> {
+        let wall_upper = self
+            .wall
+            .checked_add(self.timing.clock_uncertainty)
+            .ok_or(FreshnessRefusal::WallOverflow)?;
+        let latest = wall_upper.max(
+            self.observed
+                .checked_add(self.elapsed)
+                .ok_or(FreshnessRefusal::ElapsedOverflow)?,
+        );
+        let expiry = self
+            .observed
+            .checked_add(self.timing.max_observation_age)
+            .ok_or(FreshnessRefusal::ExpiryOverflow)?;
+        if latest >= expiry {
+            return Err(FreshnessRefusal::ObservationLifetime);
+        }
+        if self.native_time > wall_upper {
+            return Err(FreshnessRefusal::FutureNativeTime);
+        }
+        if latest.saturating_sub(self.native_time) > self.timing.native_clock_lag {
+            return Err(FreshnessRefusal::NativeClockLag);
+        }
+        Ok(latest)
+    }
+
+    fn record(
+        &self,
+        stage: ObservationStage,
+        verdict: &std::result::Result<u64, FreshnessRefusal>,
+    ) {
+        // Derived only from this evaluated sample: no second wall/monotonic read.
+        // Option values preserve overflow as unavailable rather than saturation.
+        let wall_upper = self.wall.checked_add(self.timing.clock_uncertainty);
+        let latest = wall_upper
+            .zip(self.observed.checked_add(self.elapsed))
+            .map(|(wall, monotonic)| wall.max(monotonic));
+        eprintln!(
+            "SWAP_NATIVE_FRESHNESS stage={stage:?} first_refusal={:?} native_age_s={:?} observation_age_s={:?} future_s={:?} elapsed_ceil_s={} max_age_s={} native_lag_s={} uncertainty_s={} native_consensus_seconds={} observed_seconds={} wall_seconds={} latest_upper_seconds={:?}",
+            verdict.as_ref().err(),
+            latest.map(|v| v.saturating_sub(self.native_time)),
+            latest.map(|v| v.saturating_sub(self.observed)),
+            wall_upper.map(|v| self.native_time.saturating_sub(v)),
+            self.elapsed,
+            self.timing.max_observation_age,
+            self.timing.native_clock_lag,
+            self.timing.clock_uncertainty,
+            self.native_time,
+            self.observed,
+            self.wall,
+            latest,
+        );
     }
 }
 
@@ -2151,28 +2684,18 @@ fn observation_latest(
     elapsed: u64,
     timing: &nam::Timing,
     wall: u64,
+    stage: ObservationStage,
 ) -> Result<u64> {
-    let latest = wall
-        .checked_add(timing.clock_uncertainty)
-        .ok_or(cec_swap_core::Error::Deadline)?
-        .max(
-            observed
-                .checked_add(elapsed)
-                .ok_or(cec_swap_core::Error::Deadline)?,
-        );
-    if latest
-        >= observed
-            .checked_add(timing.max_observation_age)
-            .ok_or(cec_swap_core::Error::Deadline)?
-        || native_time
-            > wall
-                .checked_add(timing.clock_uncertainty)
-                .ok_or(cec_swap_core::Error::Deadline)?
-        || latest.saturating_sub(native_time) > timing.native_clock_lag
-    {
-        return Err(cec_swap_core::Error::Stale);
-    }
-    Ok(latest)
+    let sample = FreshnessSample {
+        native_time,
+        observed,
+        elapsed,
+        timing,
+        wall,
+    };
+    let verdict = sample.latest();
+    sample.record(stage, &verdict);
+    verdict.map_err(FreshnessRefusal::error)
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -2999,11 +3522,212 @@ mod tests {
         let (_, terms) = selected_terms();
         // Original quote expired at100. Authenticated-observation freshness at
         //110 can still diagnose protective state; it cannot authorize funding.
-        let latest = observation_latest(110, 110, 0, &terms.timing, 110).unwrap();
+        let latest = observation_latest(
+            110,
+            110,
+            0,
+            &terms.timing,
+            110,
+            ObservationStage::Observation,
+        )
+        .unwrap();
         assert_eq!(latest, 111);
         assert!(terms.check_negotiation_time(latest).is_err());
-        assert!(observation_latest(110, 110, 60, &terms.timing, 110).is_err());
+        assert!(
+            observation_latest(
+                110,
+                110,
+                60,
+                &terms.timing,
+                110,
+                ObservationStage::Observation
+            )
+            .is_err()
+        );
     }
+    // These deterministic policy tests deliberately do not fabricate NativeFunding
+    // or claim protected-owner integration. NativeFunding still requires genuine
+    // authenticated history, funding proof, approval and current selected lease.
+    #[test]
+    fn freshness_predicates_preserve_below_equal_above_boundaries() {
+        let (_, terms) = selected_terms();
+        let mut timing = terms.timing;
+        timing.max_observation_age = 300;
+        timing.native_clock_lag = 300;
+        timing.clock_uncertainty = 2;
+        let check = |native_time, observed, elapsed, wall| {
+            FreshnessSample {
+                native_time,
+                observed,
+                elapsed,
+                timing: &timing,
+                wall,
+            }
+            .latest()
+        };
+        // Lifetime equality refuses, whereas native lag and future-time equality pass.
+        assert_eq!(check(1_000, 1_000, 299, 1_000), Ok(1_299));
+        assert_eq!(
+            check(1_000, 1_000, 300, 1_000),
+            Err(FreshnessRefusal::ObservationLifetime)
+        );
+        assert_eq!(
+            check(1_000, 1_000, 301, 1_000),
+            Err(FreshnessRefusal::ObservationLifetime)
+        );
+        assert_eq!(check(703, 1_000, 0, 1_000), Ok(1_002));
+        assert_eq!(check(702, 1_000, 0, 1_000), Ok(1_002));
+        assert_eq!(
+            check(701, 1_000, 0, 1_000),
+            Err(FreshnessRefusal::NativeClockLag)
+        );
+        assert_eq!(check(1_001, 1_000, 0, 1_000), Ok(1_002));
+        assert_eq!(check(1_002, 1_000, 0, 1_000), Ok(1_002));
+        assert_eq!(
+            check(1_003, 1_000, 0, 1_000),
+            Err(FreshnessRefusal::FutureNativeTime)
+        );
+    }
+
+    #[test]
+    fn freshness_initial_aging_and_post_external_aging_are_distinct_samples() {
+        let (_, terms) = selected_terms();
+        let mut timing = terms.timing;
+        timing.max_observation_age = 300;
+        timing.native_clock_lag = 300;
+        timing.clock_uncertainty = 2;
+        // Virtual installation takes 299s: a newly issued observation is only
+        // 2s old by policy, but its unchanged signed header is already 301s old.
+        let installed = FreshnessSample {
+            native_time: 1_000,
+            observed: 1_299,
+            elapsed: 0,
+            timing: &timing,
+            wall: 1_299,
+        };
+        assert_eq!(installed.latest(), Err(FreshnessRefusal::NativeClockLag));
+        let initial = FreshnessSample {
+            native_time: 1_000,
+            observed: 1_000,
+            elapsed: 0,
+            timing: &timing,
+            wall: 1_000,
+        };
+        assert_eq!(initial.latest(), Ok(1_002));
+        let external = FreshnessSample {
+            elapsed: 298,
+            wall: 1_298,
+            ..initial
+        };
+        assert_eq!(
+            external.latest(),
+            Err(FreshnessRefusal::ObservationLifetime)
+        );
+        // Reissuing on the same old view must not turn stale source DATA fresh.
+        let reissued = FreshnessSample {
+            observed: 1_299,
+            elapsed: 0,
+            wall: 1_299,
+            ..external
+        };
+        assert_eq!(reissued.latest(), Err(FreshnessRefusal::NativeClockLag));
+        // Separate consumption sample can cross equality after the prior join.
+        let before = FreshnessSample {
+            elapsed: 297,
+            wall: 1_297,
+            ..reissued
+        };
+        let before = FreshnessSample {
+            observed: 1_000,
+            ..before
+        };
+        assert_eq!(before.latest(), Ok(1_299));
+        let after = FreshnessSample {
+            elapsed: 298,
+            wall: 1_298,
+            ..before
+        };
+        assert_eq!(after.latest(), Err(FreshnessRefusal::ObservationLifetime));
+    }
+
+    #[test]
+    fn freshness_ceil_rollback_overflow_and_first_refusal_are_preserved() {
+        use std::time::Duration;
+        assert_eq!(elapsed_seconds(Duration::ZERO), 0);
+        assert_eq!(elapsed_seconds(Duration::from_nanos(1)), 1);
+        assert_eq!(elapsed_seconds(Duration::from_secs(299)), 299);
+        assert_eq!(elapsed_seconds(Duration::new(299, 1)), 300);
+        assert_eq!(elapsed_seconds(Duration::MAX), u64::MAX);
+        let (_, terms) = selected_terms();
+        let mut timing = terms.timing;
+        timing.max_observation_age = 300;
+        timing.native_clock_lag = 300;
+        timing.clock_uncertainty = 2;
+        let sample = FreshnessSample {
+            native_time: 1_000,
+            observed: 1_000,
+            elapsed: 299,
+            timing: &timing,
+            wall: 999,
+        };
+        assert_eq!(sample.latest(), Ok(1_299));
+        let rollback = FreshnessSample {
+            wall: 997,
+            ..sample
+        };
+        assert_eq!(rollback.latest(), Err(FreshnessRefusal::FutureNativeTime));
+        let expired = FreshnessSample {
+            elapsed: 300,
+            ..rollback
+        };
+        assert_eq!(expired.latest(), Err(FreshnessRefusal::ObservationLifetime));
+        let wall_overflow = FreshnessSample {
+            wall: u64::MAX,
+            ..expired
+        };
+        assert_eq!(wall_overflow.latest(), Err(FreshnessRefusal::WallOverflow));
+        let elapsed_overflow = FreshnessSample {
+            elapsed: u64::MAX,
+            ..expired
+        };
+        assert_eq!(
+            elapsed_overflow.latest(),
+            Err(FreshnessRefusal::ElapsedOverflow)
+        );
+        let expiry_overflow = FreshnessSample {
+            observed: u64::MAX - 299,
+            elapsed: 0,
+            ..expired
+        };
+        assert_eq!(
+            expiry_overflow.latest(),
+            Err(FreshnessRefusal::ExpiryOverflow)
+        );
+        for reason in [
+            FreshnessRefusal::WallOverflow,
+            FreshnessRefusal::ElapsedOverflow,
+            FreshnessRefusal::ExpiryOverflow,
+        ] {
+            assert!(matches!(reason.error(), cec_swap_core::Error::Deadline));
+        }
+        for reason in [
+            FreshnessRefusal::ObservationLifetime,
+            FreshnessRefusal::FutureNativeTime,
+            FreshnessRefusal::NativeClockLag,
+        ] {
+            assert!(matches!(reason.error(), cec_swap_core::Error::Stale));
+        }
+        // Formatting a diagnostic consumes no new time and cannot change verdict.
+        expiry_overflow.record(
+            ObservationStage::CurrentConsumption,
+            &expiry_overflow.latest(),
+        );
+        assert_eq!(
+            expiry_overflow.latest(),
+            Err(FreshnessRefusal::ExpiryOverflow)
+        );
+    }
+
     #[test]
     fn aggregate_budget_counts_nonce_max_failed_gas_and_removed_receipt() {
         let mut attempts = vec![attempt(0, 5), attempt(0, 8), attempt(1, 3)];

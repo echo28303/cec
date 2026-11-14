@@ -359,19 +359,85 @@ fn check_operational_effect_clock(
         };
     };
     let clock = clock.ok_or(Error::Guarded)?;
+    let lease = clock.effect_lease().ok_or(Error::Guarded)?;
+    if !(5..=23).contains(&lease.run_ordinal)
+        || (lease.run_ordinal == 5
+            && hex::encode(lease.predecessor_clock_sha256)
+                != cec_core::pndr_swaps_s08_extension::RUN5_PREDECESSOR_CLOCK_SHA256)
+    {
+        return Err(Error::Guarded);
+    }
+    let paths = if lease.run_ordinal == 12 {
+        // The closed software correction shares the original ordinal/clock;
+        // its selected artifact files must still be checked at this boundary.
+        cec_core::pndr_swaps_s08_extension::OperationalExecutionPaths::selected()
+    } else {
+        cec_core::pndr_swaps_s08_extension::OperationalExecutionPaths::for_ordinal(
+            lease.run_ordinal,
+        )
+    }
+    .map_err(|_| Error::Guarded)?;
+    if paths.ordinal != lease.run_ordinal {
+        return Err(Error::Guarded);
+    }
     clock.check_live(extension).map_err(|_| Error::Guarded)?;
-    let permit =
-        read_operational_effect_file(&root.join("s08-operational-extension-permit.json"), 16384)?;
-    let selection = read_operational_effect_file(
-        &root.join("s08-operational-extension-selection-r5.json"),
-        1 << 20,
-    )?;
-    let selected_clock = read_operational_effect_file(
-        &root.join("s08-operational-extension-started-r5.json"),
-        16384,
-    )?;
+    let permit = read_operational_effect_file(&root.join(extension.permit_filename()), 16384)?;
+    let selection = read_operational_effect_file(&root.join(&paths.selection), 1 << 20)?;
+    let selected_clock = read_operational_effect_file(&root.join(&paths.clock), 16384)?;
+    if matches!(
+        lease.run_ordinal,
+        11 | 12 | 13 | 14 | 15 | 16 | 17 | 18 | 19 | 20 | 21 | 22 | 23
+    ) {
+        let amendment = read_operational_effect_file(
+            &root.join(cec_core::pndr_swaps_s08_extension::CONTACT_MASTER_FILE),
+            131072,
+        )?;
+        if hex::encode(Sha256::digest(&amendment))
+            != cec_core::pndr_swaps_s08_extension::CONTACT_MASTER_SHA256
+        {
+            return Err(Error::Guarded);
+        }
+    }
+    if matches!(
+        lease.run_ordinal,
+        12 | 13 | 14 | 15 | 16 | 17 | 18 | 19 | 20 | 21 | 22 | 23
+    ) {
+        let time_owner = read_operational_effect_file(&root.join(&paths.time_owner), 131072)?;
+        if hex::encode(Sha256::digest(&time_owner))
+            != if lease.run_ordinal == 23 {
+                cec_core::pndr_swaps_s08_extension::CONTACT_OBS5_TIME_OWNER_SHA256
+            } else if lease.run_ordinal == 22 {
+                cec_core::pndr_swaps_s08_extension::CONTACT_OBS3_TIME_OWNER_SHA256
+            } else if lease.run_ordinal == 21 {
+                cec_core::pndr_swaps_s08_extension::CONTACT_OBS2_TIME_OWNER_SHA256
+            } else if lease.run_ordinal == 20 {
+                cec_core::pndr_swaps_s08_extension::CONTACT_NS8_R1_TIME_OWNER_SHA256
+            } else if lease.run_ordinal == 19 {
+                cec_core::pndr_swaps_s08_extension::CONTACT_NS8_TIME_OWNER_SHA256
+            } else if lease.run_ordinal == 18 {
+                cec_core::pndr_swaps_s08_extension::CONTACT_NS7_TIME_OWNER_SHA256
+            } else if lease.run_ordinal == 17 {
+                cec_core::pndr_swaps_s08_extension::CONTACT_NS6_TIME_OWNER_SHA256
+            } else if lease.run_ordinal == 16 {
+                cec_core::pndr_swaps_s08_extension::CONTACT_NS5_TIME_OWNER_SHA256
+            } else if lease.run_ordinal == 15 {
+                cec_core::pndr_swaps_s08_extension::CONTACT_NS4_TIME_OWNER_SHA256
+            } else if lease.run_ordinal == 14 {
+                cec_core::pndr_swaps_s08_extension::CONTACT_NS3_TIME_OWNER_SHA256
+            } else if lease.run_ordinal == 13 {
+                cec_core::pndr_swaps_s08_extension::CONTACT_NS2_TIME_OWNER_SHA256
+            } else {
+                cec_core::pndr_swaps_s08_extension::CONTACT_SUCCESSOR_TIME_OWNER_SHA256
+            }
+        {
+            return Err(Error::Guarded);
+        }
+    }
     if permit != extension.canonical_bytes()
-        || <Id>::from(Sha256::digest(&selection)) != clock.selection_digest()
+        || paths
+            .clock_selection_digest(&selection)
+            .map_err(|_| Error::Guarded)?
+            != clock.selection_digest()
         || selected_clock != clock.canonical_bytes()
     {
         return Err(Error::Guarded);
@@ -1677,8 +1743,10 @@ mod tests {
     #[test]
     fn operational_effect_clock_requires_live_current_files_but_not_for_historical_data() {
         use cec_core::pndr_swaps_s08_extension::{
-            CLOCK_SCHEMA, DECISION_SHA256, RUN_ROOT, VerifiedOperationalExtension,
-            approved_permit_bytes,
+            CLOCK_RUN5_SCHEMA, DECISION_SHA256, EFFECT_MASTER_SHA256, RUN_ROOT,
+            RUN5_CHECKPOINT_BLOCK_HEX, RUN5_CHECKPOINT_HEIGHT, RUN5_CHECKPOINT_STATE_HEX,
+            RUN5_PREDECESSOR_CLOCK_SHA256, VerifiedOperationalExtension,
+            approved_successor_permit_bytes,
         };
         use std::os::unix::fs::DirBuilderExt;
         #[repr(C)]
@@ -1703,7 +1771,8 @@ mod tests {
             .unwrap();
         let unix = now.as_secs();
         let permit =
-            VerifiedOperationalExtension::verify(&approved_permit_bytes().unwrap()).unwrap();
+            VerifiedOperationalExtension::verify(&approved_successor_permit_bytes().unwrap())
+                .unwrap();
         let root = std::env::temp_dir().join(format!(
             "cec-operational-clock-{}-{}",
             std::process::id(),
@@ -1725,61 +1794,87 @@ mod tests {
         let selection = b"immutable selected operational execution DATA";
         let selection_id: Id = Sha256::digest(selection).into();
         let boot = fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap();
-        let mut value = serde_json::json!({"schema":CLOCK_SCHEMA,"root":RUN_ROOT,"owner_decision_sha256":DECISION_SHA256,"time_owner_decision_sha256":hex::encode([43;32]),
+        let mut value = serde_json::json!({"schema":CLOCK_RUN5_SCHEMA,"root":RUN_ROOT,"owner_decision_sha256":DECISION_SHA256,"time_owner_decision_sha256":hex::encode([43;32]),
             "selection_sha256":hex::encode(selection_id),"permit_sha256":hex::encode(permit.permit_sha256()),"boot_id":boot.trim(),
-            "started_monotonic_ns":mono,"action_deadline_monotonic_ns":mono+8_400_000_000_000u64,"deadline_monotonic_ns":mono+9_000_000_000_000u64,
-            "start_unix":unix,"action_deadline_unix":unix+8400,"deadline_unix":unix+9000,"budget_seconds":9000,"cleanup_reserve_seconds":600});
+            "started_monotonic_ns":mono,"action_deadline_monotonic_ns":mono+10_200_000_000_000u64,"deadline_monotonic_ns":mono+10_800_000_000_000u64,
+            "start_unix":unix,"action_deadline_unix":unix+10200,"deadline_unix":unix+10800,"budget_seconds":10800,"cleanup_reserve_seconds":600,
+            "master_authorization_sha256":EFFECT_MASTER_SHA256,"run_ordinal":5,"predecessor_clock_sha256":RUN5_PREDECESSOR_CLOCK_SHA256,
+            "checkpoint_height":RUN5_CHECKPOINT_HEIGHT,"checkpoint_block_hash_hex":RUN5_CHECKPOINT_BLOCK_HEX,"checkpoint_state_hash_hex":RUN5_CHECKPOINT_STATE_HEX});
         let raw = cec_core::cj::encode(&value).unwrap();
         let clock = permit.verify_live_clock(&raw, selection_id).unwrap();
         write(
-            "s08-operational-extension-permit.json",
+            "s08-operational-extension-run5-permit.json",
             permit.canonical_bytes(),
         );
-        write("s08-operational-extension-selection-r5.json", selection);
-        write("s08-operational-extension-started-r5.json", &raw);
+        write("s08-operational-extension-selection-r8.json", selection);
+        write("s08-operational-extension-started-r8.json", &raw);
         assert_eq!(check_operational_effect_clock(None, None, &root), Ok(()));
         assert_eq!(
             check_operational_effect_clock(Some(&permit), None, &root),
             Err(Error::Guarded)
         );
         check_operational_effect_clock(Some(&permit), Some(&clock), &root).unwrap();
+        let mut prior = value.clone();
+        prior["schema"] = cec_core::pndr_swaps_s08_extension::CLOCK_LEASE_SCHEMA.into();
+        prior["run_ordinal"] = 2.into();
+        prior["checkpoint_height"] =
+            cec_core::pndr_swaps_s08_extension::EFFECT_CHECKPOINT_HEIGHT.into();
+        prior["checkpoint_block_hash_hex"] =
+            cec_core::pndr_swaps_s08_extension::EFFECT_CHECKPOINT_BLOCK_HEX.into();
+        prior["checkpoint_state_hash_hex"] =
+            cec_core::pndr_swaps_s08_extension::EFFECT_CHECKPOINT_STATE_HEX.into();
+        let prior_permit = permit.predecessor().unwrap();
+        prior["permit_sha256"] = hex::encode(prior_permit.permit_sha256()).into();
+        let prior_raw = cec_core::cj::encode(&prior).unwrap();
+        let prior_clock = prior_permit
+            .verify_live_clock(&prior_raw, selection_id)
+            .unwrap();
+        write("s08-operational-extension-started-r8.json", &prior_raw);
+        assert_eq!(
+            check_operational_effect_clock(Some(&permit), Some(&prior_clock), &root),
+            Err(Error::Guarded)
+        );
+        write("s08-operational-extension-started-r8.json", &raw);
         write(
-            "s08-operational-extension-selection-r5.json",
+            "s08-operational-extension-selection-r8.json",
             b"crossed selected execution",
         );
         assert_eq!(
             check_operational_effect_clock(Some(&permit), Some(&clock), &root),
             Err(Error::Guarded)
         );
-        write("s08-operational-extension-selection-r5.json", selection);
+        write("s08-operational-extension-selection-r8.json", selection);
         write(
-            "s08-operational-extension-started-r5.json",
+            "s08-operational-extension-started-r8.json",
             b"crossed clock",
         );
         assert_eq!(
             check_operational_effect_clock(Some(&permit), Some(&clock), &root),
             Err(Error::Guarded)
         );
-        write("s08-operational-extension-started-r5.json", &raw);
-        write("s08-operational-extension-permit.json", b"crossed permit");
+        write("s08-operational-extension-started-r8.json", &raw);
+        write(
+            "s08-operational-extension-run5-permit.json",
+            b"crossed permit",
+        );
         assert_eq!(
             check_operational_effect_clock(Some(&permit), Some(&clock), &root),
             Err(Error::Guarded)
         );
         write(
-            "s08-operational-extension-permit.json",
+            "s08-operational-extension-run5-permit.json",
             permit.canonical_bytes(),
         );
-        value["started_monotonic_ns"] = mono.saturating_sub(9_001_000_000_000).into();
+        value["started_monotonic_ns"] = mono.saturating_sub(10_801_000_000_000).into();
         let start = value["started_monotonic_ns"].as_u64().unwrap();
-        value["action_deadline_monotonic_ns"] = (start + 8_400_000_000_000u64).into();
-        value["deadline_monotonic_ns"] = (start + 9_000_000_000_000u64).into();
-        value["start_unix"] = (unix - 9001).into();
+        value["action_deadline_monotonic_ns"] = (start + 10_200_000_000_000u64).into();
+        value["deadline_monotonic_ns"] = (start + 10_800_000_000_000u64).into();
+        value["start_unix"] = (unix - 10801).into();
         value["action_deadline_unix"] = (unix - 601).into();
         value["deadline_unix"] = (unix - 1).into();
         let expired = cec_core::cj::encode(&value).unwrap();
         let historical_clock = permit.verify_clock_binding(&expired, selection_id).unwrap();
-        write("s08-operational-extension-started-r5.json", &expired);
+        write("s08-operational-extension-started-r8.json", &expired);
         assert_eq!(
             check_operational_effect_clock(Some(&permit), Some(&historical_clock), &root),
             Err(Error::Guarded)
@@ -1789,7 +1884,496 @@ mod tests {
             VerifiedOperationalExtension::verify(permit.canonical_bytes()).unwrap(),
             permit
         );
-        assert_eq!(permit.max_native_height(), 4608);
+        assert_eq!(permit.max_native_height(), 5120);
+        // Opted-in immutable owner DATA covers the actual publication effect
+        // guard for NS3. All clock/selection files below live only in this
+        // disposable directory; no retained clock or capability is created.
+        if let Some(owner_path) = std::env::var_os("CEC_SWAPS_S08_CONTACT_OWNER_RECORD") {
+            use cec_core::pndr_swaps_s08_extension as e;
+            assert_eq!(
+                Path::new(&owner_path),
+                Path::new(RUN_ROOT).join(e::CONTACT_MASTER_FILE)
+            );
+            let master = read_operational_effect_file(Path::new(&owner_path), 131072).unwrap();
+            let obs5 = std::env::var_os("CEC_SWAPS_S08_OBS5_PREFLIGHT").is_some();
+            let obs3 = std::env::var_os("CEC_SWAPS_S08_OBS3_PREFLIGHT").is_some();
+            let obs2 = std::env::var_os("CEC_SWAPS_S08_OBS2_PREFLIGHT").is_some();
+            let ns8_r1 = std::env::var_os("CEC_SWAPS_S08_NS8_R1_PREFLIGHT").is_some();
+            let ns8 = std::env::var_os("CEC_SWAPS_S08_NS8_PREFLIGHT").is_some();
+            let ns7 = std::env::var_os("CEC_SWAPS_S08_NS7_PREFLIGHT").is_some();
+            let ns6 = std::env::var_os("CEC_SWAPS_S08_NS6_PREFLIGHT").is_some();
+            let ns5 = std::env::var_os("CEC_SWAPS_S08_NS5_PREFLIGHT").is_some();
+            let ns4 = std::env::var_os("CEC_SWAPS_S08_NS4_PREFLIGHT").is_some();
+            let paths = e::OperationalExecutionPaths::for_ordinal(if obs5 {
+                23
+            } else if obs3 {
+                22
+            } else if obs2 {
+                21
+            } else if ns8_r1 {
+                20
+            } else if ns8 {
+                19
+            } else if ns7 {
+                18
+            } else if ns6 {
+                17
+            } else if ns5 {
+                16
+            } else if ns4 {
+                15
+            } else {
+                14
+            })
+            .unwrap();
+            let time_owner =
+                read_operational_effect_file(&Path::new(RUN_ROOT).join(&paths.time_owner), 131072)
+                    .unwrap();
+            let permit = VerifiedOperationalExtension::verify(
+                &e::approved_tail_successor_permit_bytes().unwrap(),
+            )
+            .unwrap();
+            let mut ns3 = value.clone();
+            for (key, field) in [
+                ("schema", e::CLOCK_CONTACT_NS3_SCHEMA),
+                (
+                    "time_owner_decision_sha256",
+                    e::CONTACT_NS3_TIME_OWNER_SHA256,
+                ),
+                ("master_authorization_sha256", e::CONTACT_MASTER_SHA256),
+                (
+                    "predecessor_clock_sha256",
+                    e::CONTACT_NS3_FAILED_CLOCK_SHA256,
+                ),
+                ("failed_clock_sha256", e::CONTACT_NS3_FAILED_CLOCK_SHA256),
+                (
+                    "failed_selection_sha256",
+                    e::CONTACT_NS3_FAILED_SELECTION_SHA256,
+                ),
+                (
+                    "failed_cleanup_sha256",
+                    e::CONTACT_NS3_FAILED_CLEANUP_SHA256,
+                ),
+                (
+                    "original_preparation_receipt_sha256",
+                    e::CONTACT_PREPARATION_RECEIPT_SHA256,
+                ),
+                (
+                    "checkpoint_block_hash_hex",
+                    e::CONTACT_NS3_CHECKPOINT_BLOCK_HEX,
+                ),
+                (
+                    "checkpoint_state_hash_hex",
+                    e::CONTACT_NS3_CHECKPOINT_STATE_HEX,
+                ),
+            ] {
+                ns3[key] = field.into();
+            }
+            ns3["permit_sha256"] = hex::encode(permit.permit_sha256()).into();
+            ns3["run_ordinal"] = 14.into();
+            ns3["checkpoint_height"] = e::CONTACT_NS3_CHECKPOINT_HEIGHT.into();
+            ns3["budget_seconds"] = 7200.into();
+            ns3["started_monotonic_ns"] = mono.into();
+            ns3["action_deadline_monotonic_ns"] = (mono + 6_600_000_000_000u64).into();
+            ns3["deadline_monotonic_ns"] = (mono + 7_200_000_000_000u64).into();
+            ns3["start_unix"] = unix.into();
+            ns3["action_deadline_unix"] = (unix + 6600).into();
+            ns3["deadline_unix"] = (unix + 7200).into();
+            if ns4 {
+                for (key, field) in [
+                    ("schema", e::CLOCK_CONTACT_NS4_SCHEMA),
+                    (
+                        "time_owner_decision_sha256",
+                        e::CONTACT_NS4_TIME_OWNER_SHA256,
+                    ),
+                    (
+                        "predecessor_clock_sha256",
+                        e::CONTACT_NS4_PREDECESSOR_CLOCK_SHA256,
+                    ),
+                    (
+                        "failed_clock_sha256",
+                        e::CONTACT_NS4_PREDECESSOR_CLOCK_SHA256,
+                    ),
+                    (
+                        "failed_selection_sha256",
+                        e::CONTACT_NS4_PREDECESSOR_SELECTION_SHA256,
+                    ),
+                    (
+                        "failed_cleanup_sha256",
+                        e::CONTACT_NS4_PREDECESSOR_CLEANUP_SHA256,
+                    ),
+                    (
+                        "confirmed_transfer_sha256",
+                        e::CONTACT_NS4_CONFIRMED_TRANSFER_SHA256,
+                    ),
+                    (
+                        "checkpoint_block_hash_hex",
+                        e::CONTACT_NS4_CHECKPOINT_BLOCK_HEX,
+                    ),
+                    (
+                        "checkpoint_state_hash_hex",
+                        e::CONTACT_NS4_CHECKPOINT_STATE_HEX,
+                    ),
+                ] {
+                    ns3[key] = field.into();
+                }
+                ns3["run_ordinal"] = 15.into();
+                ns3["checkpoint_height"] = e::CONTACT_NS4_CHECKPOINT_HEIGHT.into();
+            }
+            if ns5 {
+                for (key, field) in [
+                    ("schema", e::CLOCK_CONTACT_NS5_SCHEMA),
+                    (
+                        "time_owner_decision_sha256",
+                        e::CONTACT_NS5_TIME_OWNER_SHA256,
+                    ),
+                    (
+                        "predecessor_clock_sha256",
+                        e::CONTACT_NS5_PREDECESSOR_CLOCK_SHA256,
+                    ),
+                    (
+                        "failed_clock_sha256",
+                        e::CONTACT_NS5_PREDECESSOR_CLOCK_SHA256,
+                    ),
+                    (
+                        "failed_selection_sha256",
+                        e::CONTACT_NS5_PREDECESSOR_SELECTION_SHA256,
+                    ),
+                    (
+                        "failed_cleanup_sha256",
+                        e::CONTACT_NS5_PREDECESSOR_CLEANUP_SHA256,
+                    ),
+                    (
+                        "confirmed_transfer_sha256",
+                        e::CONTACT_NS5_CONFIRMED_TRANSFER_SHA256,
+                    ),
+                    (
+                        "checkpoint_block_hash_hex",
+                        e::CONTACT_NS5_CHECKPOINT_BLOCK_HEX,
+                    ),
+                    (
+                        "checkpoint_state_hash_hex",
+                        e::CONTACT_NS5_CHECKPOINT_STATE_HEX,
+                    ),
+                ] {
+                    ns3[key] = field.into();
+                }
+                ns3["run_ordinal"] = 16.into();
+                ns3["checkpoint_height"] = e::CONTACT_NS5_CHECKPOINT_HEIGHT.into();
+            }
+            if ns6 {
+                for (key, field) in [
+                    ("schema", e::CLOCK_CONTACT_NS6_SCHEMA),
+                    (
+                        "time_owner_decision_sha256",
+                        e::CONTACT_NS6_TIME_OWNER_SHA256,
+                    ),
+                    (
+                        "predecessor_clock_sha256",
+                        e::CONTACT_NS6_PREDECESSOR_CLOCK_SHA256,
+                    ),
+                    (
+                        "failed_clock_sha256",
+                        e::CONTACT_NS6_PREDECESSOR_CLOCK_SHA256,
+                    ),
+                    (
+                        "failed_selection_sha256",
+                        e::CONTACT_NS6_PREDECESSOR_SELECTION_SHA256,
+                    ),
+                    (
+                        "failed_cleanup_sha256",
+                        e::CONTACT_NS6_PREDECESSOR_CLEANUP_SHA256,
+                    ),
+                    (
+                        "confirmed_transfer_sha256",
+                        e::CONTACT_NS6_CONFIRMED_TRANSFER_SHA256,
+                    ),
+                    (
+                        "checkpoint_block_hash_hex",
+                        e::CONTACT_NS6_CHECKPOINT_BLOCK_HEX,
+                    ),
+                    (
+                        "checkpoint_state_hash_hex",
+                        e::CONTACT_NS6_CHECKPOINT_STATE_HEX,
+                    ),
+                ] {
+                    ns3[key] = field.into();
+                }
+                ns3["run_ordinal"] = 17.into();
+                ns3["checkpoint_height"] = e::CONTACT_NS6_CHECKPOINT_HEIGHT.into();
+            }
+            if ns7 {
+                for (key, field) in [
+                    ("schema", e::CLOCK_CONTACT_NS7_SCHEMA),
+                    (
+                        "time_owner_decision_sha256",
+                        e::CONTACT_NS7_TIME_OWNER_SHA256,
+                    ),
+                    (
+                        "predecessor_clock_sha256",
+                        e::CONTACT_NS7_PREDECESSOR_CLOCK_SHA256,
+                    ),
+                    (
+                        "failed_clock_sha256",
+                        e::CONTACT_NS7_PREDECESSOR_CLOCK_SHA256,
+                    ),
+                    (
+                        "failed_selection_sha256",
+                        e::CONTACT_NS7_PREDECESSOR_SELECTION_SHA256,
+                    ),
+                    (
+                        "failed_cleanup_sha256",
+                        e::CONTACT_NS7_PREDECESSOR_CLEANUP_SHA256,
+                    ),
+                    (
+                        "confirmed_transfer_sha256",
+                        e::CONTACT_NS7_CONFIRMED_TRANSFER_SHA256,
+                    ),
+                    (
+                        "checkpoint_block_hash_hex",
+                        e::CONTACT_NS7_CHECKPOINT_BLOCK_HEX,
+                    ),
+                    (
+                        "checkpoint_state_hash_hex",
+                        e::CONTACT_NS7_CHECKPOINT_STATE_HEX,
+                    ),
+                ] {
+                    ns3[key] = field.into();
+                }
+                ns3["run_ordinal"] = 18.into();
+                ns3["checkpoint_height"] = e::CONTACT_NS7_CHECKPOINT_HEIGHT.into();
+            }
+            if ns8 {
+                for (key, field) in [
+                    ("schema", e::CLOCK_CONTACT_NS8_SCHEMA),
+                    (
+                        "time_owner_decision_sha256",
+                        e::CONTACT_NS8_TIME_OWNER_SHA256,
+                    ),
+                    (
+                        "predecessor_clock_sha256",
+                        e::CONTACT_NS8_PREDECESSOR_CLOCK_SHA256,
+                    ),
+                    (
+                        "failed_clock_sha256",
+                        e::CONTACT_NS8_PREDECESSOR_CLOCK_SHA256,
+                    ),
+                    (
+                        "failed_selection_sha256",
+                        e::CONTACT_NS8_PREDECESSOR_SELECTION_SHA256,
+                    ),
+                    (
+                        "failed_cleanup_sha256",
+                        e::CONTACT_NS8_PREDECESSOR_CLEANUP_SHA256,
+                    ),
+                    (
+                        "confirmed_transfer_sha256",
+                        e::CONTACT_NS8_CONFIRMED_TRANSFER_SHA256,
+                    ),
+                    (
+                        "checkpoint_block_hash_hex",
+                        e::CONTACT_NS8_CHECKPOINT_BLOCK_HEX,
+                    ),
+                    (
+                        "checkpoint_state_hash_hex",
+                        e::CONTACT_NS8_CHECKPOINT_STATE_HEX,
+                    ),
+                ] {
+                    ns3[key] = field.into();
+                }
+                ns3["run_ordinal"] = 19.into();
+                ns3["checkpoint_height"] = e::CONTACT_NS8_CHECKPOINT_HEIGHT.into();
+            }
+            if ns8_r1 {
+                for (key, field) in [
+                    ("schema", e::CLOCK_CONTACT_NS8_R1_SCHEMA),
+                    (
+                        "time_owner_decision_sha256",
+                        e::CONTACT_NS8_R1_TIME_OWNER_SHA256,
+                    ),
+                    (
+                        "predecessor_clock_sha256",
+                        e::CONTACT_NS8_R1_PREDECESSOR_CLOCK_SHA256,
+                    ),
+                    (
+                        "failed_clock_sha256",
+                        e::CONTACT_NS8_R1_PREDECESSOR_CLOCK_SHA256,
+                    ),
+                    (
+                        "failed_selection_sha256",
+                        e::CONTACT_NS8_R1_PREDECESSOR_SELECTION_SHA256,
+                    ),
+                    (
+                        "failed_cleanup_sha256",
+                        e::CONTACT_NS8_R1_PREDECESSOR_CLEANUP_SHA256,
+                    ),
+                    (
+                        "confirmed_transfer_sha256",
+                        e::CONTACT_NS8_R1_CONFIRMED_TRANSFER_SHA256,
+                    ),
+                    (
+                        "checkpoint_block_hash_hex",
+                        e::CONTACT_NS8_R1_CHECKPOINT_BLOCK_HEX,
+                    ),
+                    (
+                        "checkpoint_state_hash_hex",
+                        e::CONTACT_NS8_R1_CHECKPOINT_STATE_HEX,
+                    ),
+                ] {
+                    ns3[key] = field.into();
+                }
+                ns3["run_ordinal"] = 20.into();
+                ns3["checkpoint_height"] = e::CONTACT_NS8_R1_CHECKPOINT_HEIGHT.into();
+            }
+            if obs2 {
+                for (key, field) in [
+                    ("schema", e::CLOCK_CONTACT_OBS2_SCHEMA),
+                    (
+                        "time_owner_decision_sha256",
+                        e::CONTACT_OBS2_TIME_OWNER_SHA256,
+                    ),
+                    (
+                        "predecessor_clock_sha256",
+                        e::CONTACT_OBS2_PREDECESSOR_CLOCK_SHA256,
+                    ),
+                    (
+                        "failed_clock_sha256",
+                        e::CONTACT_OBS2_PREDECESSOR_CLOCK_SHA256,
+                    ),
+                    (
+                        "failed_selection_sha256",
+                        e::CONTACT_OBS2_PREDECESSOR_SELECTION_SHA256,
+                    ),
+                    (
+                        "failed_cleanup_sha256",
+                        e::CONTACT_OBS2_PREDECESSOR_CLEANUP_SHA256,
+                    ),
+                    (
+                        "confirmed_transfer_sha256",
+                        e::CONTACT_OBS2_CONFIRMED_TRANSFER_SHA256,
+                    ),
+                    (
+                        "checkpoint_block_hash_hex",
+                        e::CONTACT_OBS2_CHECKPOINT_BLOCK_HEX,
+                    ),
+                    (
+                        "checkpoint_state_hash_hex",
+                        e::CONTACT_OBS2_CHECKPOINT_STATE_HEX,
+                    ),
+                ] {
+                    ns3[key] = field.into();
+                }
+                ns3["run_ordinal"] = 21.into();
+                ns3["checkpoint_height"] = e::CONTACT_OBS2_CHECKPOINT_HEIGHT.into();
+            }
+            if obs3 {
+                for (key, field) in [
+                    ("schema", e::CLOCK_CONTACT_OBS3_SCHEMA),
+                    (
+                        "time_owner_decision_sha256",
+                        e::CONTACT_OBS3_TIME_OWNER_SHA256,
+                    ),
+                    (
+                        "predecessor_clock_sha256",
+                        e::CONTACT_OBS3_PREDECESSOR_CLOCK_SHA256,
+                    ),
+                    (
+                        "failed_clock_sha256",
+                        e::CONTACT_OBS3_PREDECESSOR_CLOCK_SHA256,
+                    ),
+                    (
+                        "failed_selection_sha256",
+                        e::CONTACT_OBS3_PREDECESSOR_SELECTION_SHA256,
+                    ),
+                    (
+                        "failed_cleanup_sha256",
+                        e::CONTACT_OBS3_PREDECESSOR_CLEANUP_SHA256,
+                    ),
+                    (
+                        "confirmed_transfer_sha256",
+                        e::CONTACT_OBS3_CONFIRMED_TRANSFER_SHA256,
+                    ),
+                    (
+                        "checkpoint_block_hash_hex",
+                        e::CONTACT_OBS3_CHECKPOINT_BLOCK_HEX,
+                    ),
+                    (
+                        "checkpoint_state_hash_hex",
+                        e::CONTACT_OBS3_CHECKPOINT_STATE_HEX,
+                    ),
+                ] {
+                    ns3[key] = field.into();
+                }
+                ns3["run_ordinal"] = 22.into();
+                ns3["checkpoint_height"] = e::CONTACT_OBS3_CHECKPOINT_HEIGHT.into();
+            }
+            if obs5 {
+                for (key, field) in [
+                    ("schema", e::CLOCK_CONTACT_OBS5_SCHEMA),
+                    (
+                        "time_owner_decision_sha256",
+                        e::CONTACT_OBS5_TIME_OWNER_SHA256,
+                    ),
+                    (
+                        "predecessor_clock_sha256",
+                        e::CONTACT_OBS5_PREDECESSOR_CLOCK_SHA256,
+                    ),
+                    (
+                        "failed_clock_sha256",
+                        e::CONTACT_OBS5_PREDECESSOR_CLOCK_SHA256,
+                    ),
+                    (
+                        "failed_selection_sha256",
+                        e::CONTACT_OBS5_PREDECESSOR_SELECTION_SHA256,
+                    ),
+                    (
+                        "failed_cleanup_sha256",
+                        e::CONTACT_OBS5_PREDECESSOR_CLEANUP_SHA256,
+                    ),
+                    (
+                        "confirmed_transfer_sha256",
+                        e::CONTACT_OBS5_CONFIRMED_TRANSFER_SHA256,
+                    ),
+                    (
+                        "checkpoint_block_hash_hex",
+                        e::CONTACT_OBS5_CHECKPOINT_BLOCK_HEX,
+                    ),
+                    (
+                        "checkpoint_state_hash_hex",
+                        e::CONTACT_OBS5_CHECKPOINT_STATE_HEX,
+                    ),
+                ] {
+                    ns3[key] = field.into();
+                }
+                ns3["run_ordinal"] = 23.into();
+                ns3["checkpoint_height"] = e::CONTACT_OBS5_CHECKPOINT_HEIGHT.into();
+            }
+            let raw = cec_core::cj::encode(&ns3).unwrap();
+            let clock = permit.verify_live_clock(&raw, selection_id).unwrap();
+            write(permit.permit_filename(), permit.canonical_bytes());
+            write(&paths.selection, selection);
+            write(&paths.clock, &raw);
+            write(e::CONTACT_MASTER_FILE, &master);
+            write(&paths.time_owner, &time_owner);
+            check_operational_effect_clock(Some(&permit), Some(&clock), &root).unwrap();
+            for (name, original) in [
+                (paths.selection.as_str(), selection.as_slice()),
+                (paths.clock.as_str(), raw.as_slice()),
+                (e::CONTACT_MASTER_FILE, master.as_slice()),
+                (paths.time_owner.as_str(), time_owner.as_slice()),
+            ] {
+                write(name, b"crossed immutable DATA");
+                assert_eq!(
+                    check_operational_effect_clock(Some(&permit), Some(&clock), &root),
+                    Err(Error::Guarded)
+                );
+                write(name, original);
+            }
+            eprintln!(
+                "S08_PUBLICATION_EFFECT_FIXTURE status=PASS ordinal={} scope=disposable_DATA_only",
+                paths.ordinal
+            );
+        }
         fs::remove_dir_all(root).unwrap();
     }
     #[test]

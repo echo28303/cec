@@ -344,8 +344,7 @@ impl OriginalContinuation {
     pub(crate) fn load(config: &OwnerRuntimeConfig) -> Result<Option<Self>> {
         let owner = Path::new(cec_core::pndr_swaps_s08_binding::RESTORED_OWNER_ROOT);
         if let Some(pin) = config.swap_claim_continuation.as_ref().filter(|pin| {
-            pin.path == owner.join(operational::PIN)
-                || pin.path == owner.join(operational::LEASE_PIN)
+            pin.path == owner.join(operational::PIN) || operational::is_lease_pin(&pin.path)
         }) {
             return operational::OperationalS08::load(config, owner, pin)
                 .map(|selected| Some(Self::OperationalS08(selected)));

@@ -9,7 +9,588 @@ pub const RUN_ROOT: &str =
 pub const SCHEMA: &str = "cec-swaps-s08-operational-extension-permit-v1";
 pub const CLOCK_SCHEMA: &str = "cec-swaps-s08-operational-extension-clock-v2";
 pub const CLOCK_LEASE_SCHEMA: &str = "cec-swaps-s08-operational-extension-clock-v3";
+pub const CLOCK_RUN3_SCHEMA: &str = "cec-swaps-s08-operational-extension-clock-v4";
+pub const CLOCK_RUN4_SCHEMA: &str = "cec-swaps-s08-operational-extension-clock-v5";
+pub const RUN4_PREDECESSOR_CLOCK_SHA256: &str = RUN3_PREDECESSOR_CLOCK_SHA256;
+pub const SUCCESSOR_SCHEMA: &str = "cec-swaps-s08-operational-extension-successor-v1";
+pub const TAIL_SUCCESSOR_SCHEMA: &str = "cec-swaps-s08-operational-tail-height-successor-v1";
+pub const TAIL_SUCCESSOR_PERMIT_SHA256: &str =
+    "01f571735b046257e179575cfa1ab06a5b53cd24337de215d83330484141e235";
+pub const TAIL_SUCCESSOR_PERMIT_DIGEST_HEX: &str =
+    "42d630d11559f95864de8d391d0f1f8ac0199c0d442253853d5d87b3211b7a12";
+pub const TAIL_CHECKPOINT_HEIGHT: u64 = 4961;
+pub const TAIL_CHECKPOINT_BLOCK_HEX: &str =
+    "77fa1c93d051b6e65b9aae9f847fc89148b4c977b4876198659df0d92c5f4b01";
+pub const TAIL_CHECKPOINT_HEADER_HEX: &str =
+    "71027320cf686bb80a682b1ab4278e9e0f03f273130c7ace87e01331a9c3c9f4";
+pub const TAIL_CHECKPOINT_STATE_HEX: &str =
+    "bfcfeb75b854f749bbf211a7d1677df41a6a700abc23cafd248a3710af4fa3c6";
+pub const TAIL_PREDECESSOR_CLOCK_SHA256: &str =
+    "f21703ad9ec72780caed1f3f8e666b91d755f3330de6b918f02984cd68040725";
+pub const TAIL_MAX_NATIVE_HEIGHT: u64 = 6144;
+pub const TAIL_MONITOR_MAX_HEIGHT: u64 = 6143;
+pub const CLOCK_RUN5_SCHEMA: &str = "cec-swaps-s08-operational-extension-clock-v6";
+pub const CLOCK_FURTHER_SCHEMA: &str = "cec-swaps-s08-operational-extension-clock-v7";
+/// The separately approved single original-Contact continuation, never a sixth
+/// allocation from either historical five-run master.
+pub const CLOCK_CONTACT_SCHEMA: &str = "cec-swaps-s08-operational-extension-clock-v8";
+/// One prospective time/artifact correction; financial consumption remains r14's.
+pub const CLOCK_CONTACT_SUCCESSOR_SCHEMA: &str = "cec-swaps-s08-operational-extension-clock-v9";
+/// One closed NS2 window after the actually installed ordinal-12 lease.
+pub const CLOCK_CONTACT_NS2_SCHEMA: &str = "cec-swaps-s08-operational-extension-clock-v10";
+/// One prospective NS3 window after the installed ordinal-13 lease. The
+/// checkpoint comes from all four retained committed state/blockstore records,
+/// independently checked against their signed block, not last-signed hints.
+pub const CLOCK_CONTACT_NS3_SCHEMA: &str = "cec-swaps-s08-operational-extension-clock-v11";
+/// One closed receive/accounting window. The master and confirmed payment are
+/// retained history; this clock grants no new reconstruction or spending slot.
+pub const CLOCK_CONTACT_NS4_SCHEMA: &str = "cec-swaps-s08-operational-extension-clock-v12";
+pub const CONTACT_NS4_TIME_OWNER_FILE: &str = "s08-intake-only-time-artifact-successor-r18.json";
+/// Exact prospective receive-only owner record, pinned before role selection.
+pub const CONTACT_NS4_TIME_OWNER_SHA256: &str =
+    "a00479e6650e5c00b1f06f8f6d1be572311f02ff474bbd83e4d5f9057662f5ed";
+pub const CONTACT_NS4_CONFIRMED_TRANSFER_SHA256: &str =
+    "b8da696da80e8bf3b296b55dd1f0a66c6093483b29437b5378de3c68e8217592";
+pub const CONTACT_NS4_PREDECESSOR_CLOCK_SHA256: &str =
+    "a67c8d01fb6385a2e758d8cb26b502859b76dfe69c8167a7715e31cb3ac37a37";
+pub const CONTACT_NS4_PREDECESSOR_SELECTION_SHA256: &str =
+    "e9bb66de54a95f435a12efd05287ec920e8fb2e531fd11295d4d32b976f357fc";
+pub const CONTACT_NS4_PREDECESSOR_CLEANUP_FILE: &str = "cleanup-1794523695853024568.json";
+pub const CONTACT_NS4_PREDECESSOR_CLEANUP_SHA256: &str =
+    "c6ad4e9eb23e1bb273b0e1944fcce0c7cf893ee2721d21dad1160ab3e2f10e7c";
+pub const CONTACT_NS4_AFTER_UNIX: u64 = 1794523695;
+pub const CONTACT_NS4_CHECKPOINT_HEIGHT: u64 = 5599;
+pub const CONTACT_NS4_CHECKPOINT_BLOCK_HEX: &str =
+    "0d9d52f5f61a37dddb97a4a2addec38b81e5d7682cb51763dfafed59acd420a9";
+pub const CONTACT_NS4_CHECKPOINT_STATE_HEX: &str =
+    "9c2ec4850f4bc004e04ce61f5735e60c22306cbc056354c8e3c91c7fcf0635b2";
+/// Corrected-provider adoption after the installed NS4 receiving lease.
+pub const CLOCK_CONTACT_NS5_SCHEMA: &str = "cec-swaps-s08-operational-extension-clock-v13";
+pub const CONTACT_NS5_TIME_OWNER_FILE: &str = "s08-intake-only-time-artifact-successor-r19.json";
+/// Exact prospective receive-only owner record, pinned before role selection.
+pub const CONTACT_NS5_TIME_OWNER_SHA256: &str =
+    "704a7bf80fa6c3bb73e61d6ec33f2000007d78dfee98a6f553fac43e24505359";
+pub const CONTACT_NS5_CONFIRMED_TRANSFER_SHA256: &str =
+    "b8da696da80e8bf3b296b55dd1f0a66c6093483b29437b5378de3c68e8217592";
+pub const CONTACT_NS5_PREDECESSOR_CLOCK_SHA256: &str =
+    "52378ae18faa7f0c748c45c2d3d5d95e2cb09499d0304e3b66d3d473fe0d9ff9";
+pub const CONTACT_NS5_PREDECESSOR_SELECTION_SHA256: &str =
+    "78f6147e9072706fb3770501e6568f4260f4927ffe0241a61710cd839473f9c1";
+pub const CONTACT_NS5_PREDECESSOR_CLEANUP_FILE: &str = "cleanup-1794542516656180362.json";
+pub const CONTACT_NS5_PREDECESSOR_CLEANUP_SHA256: &str =
+    "74c154d59556cf92de7213095f43dc24faae46a8c9e316d6b5aba69ff73373aa";
+pub const CONTACT_NS5_AFTER_UNIX: u64 = 1794542516;
+pub const CONTACT_NS5_CHECKPOINT_HEIGHT: u64 = 5599;
+pub const CONTACT_NS5_CHECKPOINT_BLOCK_HEX: &str =
+    "0d9d52f5f61a37dddb97a4a2addec38b81e5d7682cb51763dfafed59acd420a9";
+pub const CONTACT_NS5_CHECKPOINT_STATE_HEX: &str =
+    "9c2ec4850f4bc004e04ce61f5735e60c22306cbc056354c8e3c91c7fcf0635b2";
+/// Corrected receiving-namespace adoption after the installed NS5 receiving lease.
+pub const CLOCK_CONTACT_NS6_SCHEMA: &str = "cec-swaps-s08-operational-extension-clock-v14";
+pub const CONTACT_NS6_TIME_OWNER_FILE: &str = "s08-intake-only-time-artifact-successor-r20.json";
+/// Exact prospective receive-only owner record, pinned before role selection.
+pub const CONTACT_NS6_TIME_OWNER_SHA256: &str =
+    "3c34714fea5afb21f34f1b1c3a1233aa3e20ef6e435261c2b2582f1b29f58d6a";
+pub const CONTACT_NS6_CONFIRMED_TRANSFER_SHA256: &str =
+    "b8da696da80e8bf3b296b55dd1f0a66c6093483b29437b5378de3c68e8217592";
+pub const CONTACT_NS6_PREDECESSOR_CLOCK_SHA256: &str =
+    "38797f684e1763d2cac1dd763d3e09e99ce0c06256c54ff368e3449f4e175868";
+pub const CONTACT_NS6_PREDECESSOR_SELECTION_SHA256: &str =
+    "251580d7a6f60a53099d05a315050679e12e9b7d0b680475a788f8def4d37f01";
+pub const CONTACT_NS6_PREDECESSOR_CLEANUP_FILE: &str = "cleanup-1794564601348571233.json";
+pub const CONTACT_NS6_PREDECESSOR_CLEANUP_SHA256: &str =
+    "66aca1450a308b4101aec8b2d6a1f5610cfc604b0d1f7ccde7fc2eed2b64981f";
+pub const CONTACT_NS6_AFTER_UNIX: u64 = 1794564601;
+pub const CONTACT_NS6_CHECKPOINT_HEIGHT: u64 = 5623;
+pub const CONTACT_NS6_CHECKPOINT_BLOCK_HEX: &str =
+    "f56f6601714332ec8c11f3e44cb02db847108039272b56222820962b208a7ffd";
+pub const CONTACT_NS6_CHECKPOINT_STATE_HEX: &str =
+    "59748ad83ec22d3aa73db0203cee453e8f18b9f405bb21a68b2766d3294ae59d";
+pub const CLOCK_CONTACT_NS7_SCHEMA: &str = "cec-swaps-s08-operational-extension-clock-v15";
+pub const CONTACT_NS7_TIME_OWNER_FILE: &str = "s08-intake-only-time-artifact-successor-r21.json";
+/// Exact prospective receive-only owner record, pinned before role selection.
+pub const CONTACT_NS7_TIME_OWNER_SHA256: &str =
+    "29a2dec563031fc8c4649767a1ffc7a48c9e60f25918f0a0fcd2251e17aeec76";
+pub const CONTACT_NS7_CONFIRMED_TRANSFER_SHA256: &str =
+    "b8da696da80e8bf3b296b55dd1f0a66c6093483b29437b5378de3c68e8217592";
+pub const CONTACT_NS7_PREDECESSOR_CLOCK_SHA256: &str =
+    "b1956b3af5fa581e9fae4cca2caaaaae493d0ef5abebd25792557aef786363a4";
+pub const CONTACT_NS7_PREDECESSOR_SELECTION_SHA256: &str =
+    "27547cf433cfd4f3667ad747f50323e8e2e3b96ac18c414af64d09d46017e777";
+pub const CONTACT_NS7_PREDECESSOR_CLEANUP_FILE: &str = "cleanup-1794577156813343059.json";
+pub const CONTACT_NS7_PREDECESSOR_CLEANUP_SHA256: &str =
+    "29d9ef6040c8e2cae4931e8cbb417db6f2aed754645690baac1e52135064237a";
+pub const CONTACT_NS7_AFTER_UNIX: u64 = 1794577156;
+pub const CONTACT_NS7_CHECKPOINT_HEIGHT: u64 = 5641;
+pub const CONTACT_NS7_CHECKPOINT_BLOCK_HEX: &str =
+    "c5dbafbe02bda3303f2663237aa654d38b900d688d694e39f445d361796e208b";
+pub const CONTACT_NS7_CHECKPOINT_STATE_HEX: &str =
+    "7563d845a8ffd4fb5daed53ab578c058d6d7fa1014ecd70d65fe78a667f7793d";
+pub const CLOCK_CONTACT_NS8_SCHEMA: &str = "cec-swaps-s08-operational-extension-clock-v16";
+pub const CONTACT_NS8_TIME_OWNER_FILE: &str = "s08-intake-only-time-artifact-successor-r22.json";
+/// Exact prospective external-accounting-only owner record, pinned before role selection.
+pub const CONTACT_NS8_TIME_OWNER_SHA256: &str =
+    "497887b6c6b67bfe3893a2d5f7ed1c4c79e767ee43e71bc0be78678588513f1c";
+pub const CONTACT_NS8_CONFIRMED_TRANSFER_SHA256: &str =
+    "b8da696da80e8bf3b296b55dd1f0a66c6093483b29437b5378de3c68e8217592";
+pub const CONTACT_NS8_PREDECESSOR_CLOCK_SHA256: &str =
+    "dab70b03efe1ab0599042ef8be1d79ebf53e4ff2241ffb8d8e6ac54bcfb7725d";
+pub const CONTACT_NS8_PREDECESSOR_SELECTION_SHA256: &str =
+    "ff09ce6b71860d4cf670c314cc07121eac69a36cc8b6a7a093f726c24039a909";
+pub const CONTACT_NS8_PREDECESSOR_CLEANUP_FILE: &str = "cleanup-1794584156328980117.json";
+pub const CONTACT_NS8_PREDECESSOR_CLEANUP_SHA256: &str =
+    "9d01d1be0dc6ca8b0e73221b379733a0e0fb2c881925aaf33516ddb898ca9a1b";
+pub const CONTACT_NS8_AFTER_UNIX: u64 = 1794584156;
+pub const CONTACT_NS8_CHECKPOINT_HEIGHT: u64 = 5733;
+pub const CONTACT_NS8_CHECKPOINT_BLOCK_HEX: &str =
+    "b91139c821bc2fd8683ecfb7f1b09a0777914dfe01a9199013bb47dc91f99957";
+pub const CONTACT_NS8_CHECKPOINT_STATE_HEX: &str =
+    "d5ab060e25ddd6f4043a8b6c887617bdae4541f0bcde1a53e0dfe1a8a6c6fee2";
+pub const CLOCK_CONTACT_NS8_R1_SCHEMA: &str = "cec-swaps-s08-operational-extension-clock-v17";
+pub const CONTACT_NS8_R1_TIME_OWNER_FILE: &str = "s08-intake-only-time-artifact-successor-r23.json";
+/// Exact prospective external-accounting-only owner record, pinned before role selection.
+pub const CONTACT_NS8_R1_TIME_OWNER_SHA256: &str =
+    "99323027debbdd8ea521838eda211683b32753b3390768eb48f4f27641f297a2";
+pub const CONTACT_NS8_R1_CONFIRMED_TRANSFER_SHA256: &str =
+    "b8da696da80e8bf3b296b55dd1f0a66c6093483b29437b5378de3c68e8217592";
+pub const CONTACT_NS8_R1_PREDECESSOR_CLOCK_SHA256: &str =
+    "39edc79d7eab23b2d8c35e6b21886c824800cc077887971a254943327c945502";
+pub const CONTACT_NS8_R1_PREDECESSOR_SELECTION_SHA256: &str =
+    "7f1c665ec1650100b49f2d2b5d8f6a3de874aa7ef390a9b93febac001242864e";
+pub const CONTACT_NS8_R1_PREDECESSOR_CLEANUP_FILE: &str = "cleanup-1794588336455143560.json";
+pub const CONTACT_NS8_R1_PREDECESSOR_CLEANUP_SHA256: &str =
+    "5bb8fdb68dd4595b9c1a08c99ff76264d2608471c5082b6612ad302abfd13004";
+pub const CONTACT_NS8_R1_AFTER_UNIX: u64 = 1794588336;
+pub const CONTACT_NS8_R1_CHECKPOINT_HEIGHT: u64 = 5783;
+pub const CONTACT_NS8_R1_CHECKPOINT_BLOCK_HEX: &str =
+    "5316c5f8c341236a47fd98904d7125f9979514ef7a86f1a0337bcd036c323af4";
+pub const CONTACT_NS8_R1_CHECKPOINT_STATE_HEX: &str =
+    "c399586352354a0879d76643f94f06a3b3575db565d22d7347b94bb740e49587";
+/// One OBS2 adoption/observation window after the closed ordinal-20 lease.
+/// This time/artifact selection never adds a financial grant.
+pub const CLOCK_CONTACT_OBS2_SCHEMA: &str = "cec-swaps-s08-operational-extension-clock-v18";
+pub const CONTACT_OBS2_TIME_OWNER_FILE: &str = "s08-intake-only-time-artifact-successor-r24.json";
+pub const CONTACT_OBS2_TIME_OWNER_SHA256: &str =
+    "112731ccd0c881a054e6dc06055fb5c5acb8d4e77dd61d96f88c1977585bb05a";
+pub const CONTACT_OBS2_CONFIRMED_TRANSFER_SHA256: &str =
+    "b8da696da80e8bf3b296b55dd1f0a66c6093483b29437b5378de3c68e8217592";
+pub const CONTACT_OBS2_PREDECESSOR_CLOCK_SHA256: &str =
+    "608af244c6d3b0ed12462c4f95b93de33f79b7443bb52d55694c5137a9d9c1cf";
+pub const CONTACT_OBS2_PREDECESSOR_SELECTION_SHA256: &str =
+    "cdd49cf1633368fcedb352a59a753dd86435d2353cb8dffa62f202d35a52e253";
+pub const CONTACT_OBS2_PREDECESSOR_CLEANUP_FILE: &str = "cleanup-1794592487498766408.json";
+pub const CONTACT_OBS2_PREDECESSOR_CLEANUP_SHA256: &str =
+    "b89a417558434b2202ce4ecba4a83cb239afe1d80294e67b7bba22b4ed4bc26d";
+pub const CONTACT_OBS2_AFTER_UNIX: u64 = 1794592487;
+pub const CONTACT_OBS2_CHECKPOINT_HEIGHT: u64 = 5848;
+pub const CONTACT_OBS2_CHECKPOINT_BLOCK_HEX: &str =
+    "9e3f0b31208fac5b78bc8aa703c8acd67ec18cb731c477961616d6b4db6bda5c";
+pub const CONTACT_OBS2_CHECKPOINT_STATE_HEX: &str =
+    "346a20eca64cab2c683342dc74d1c8f4e0fc066492fb4025698bcb7a6c6a1a0b";
+/// One OBS3 adoption/observation window after the closed ordinal-21 lease.
+/// This time/artifact selection never adds a financial grant.
+pub const CLOCK_CONTACT_OBS3_SCHEMA: &str = "cec-swaps-s08-operational-extension-clock-v19";
+pub const CONTACT_OBS3_TIME_OWNER_FILE: &str = "s08-intake-only-time-artifact-successor-r25.json";
+pub const CONTACT_OBS3_TIME_OWNER_SHA256: &str =
+    "81e4f5eaa924f817a2d5615afcb72ea220b8061dac4640ff09584a45e5790c9d";
+pub const CONTACT_OBS3_CONFIRMED_TRANSFER_SHA256: &str =
+    "b8da696da80e8bf3b296b55dd1f0a66c6093483b29437b5378de3c68e8217592";
+pub const CONTACT_OBS3_PREDECESSOR_CLOCK_SHA256: &str =
+    "b3a1d707f2f01ccd4a9ad65dd6334d401bc385cd598872a1e1bcf1e740822f7d";
+pub const CONTACT_OBS3_PREDECESSOR_SELECTION_SHA256: &str =
+    "c7e66dc73d7462c1ea363245aba1e7ed2441be2527011b8b7d02ba25ac4bad54";
+pub const CONTACT_OBS3_PREDECESSOR_CLEANUP_FILE: &str = "cleanup-1794614967281200417.json";
+pub const CONTACT_OBS3_PREDECESSOR_CLEANUP_SHA256: &str =
+    "b44517223c9d57e578dc89e2dd4a211d6a859764bb88efca0481dc20827d6989";
+pub const CONTACT_OBS3_AFTER_UNIX: u64 = 1794614967;
+pub const CONTACT_OBS3_CHECKPOINT_HEIGHT: u64 = 5892;
+pub const CONTACT_OBS3_CHECKPOINT_BLOCK_HEX: &str =
+    "a07c8040380ed4f5a122452f52cd9264dba23f19fcc560ff36956bbcca4f7d72";
+pub const CONTACT_OBS3_CHECKPOINT_STATE_HEX: &str =
+    "2d49d497cd547f1815c61986dae7a2d00867f63dc945fdd4d4234fd3fb9d9dbe";
+/// One OBS5 adoption/observation window after the closed ordinal-22 lease.
+/// This time/artifact selection never adds a financial grant.
+pub const CLOCK_CONTACT_OBS5_SCHEMA: &str = "cec-swaps-s08-operational-extension-clock-v20";
+pub const CONTACT_OBS5_TIME_OWNER_FILE: &str = "s08-intake-only-time-artifact-successor-r26.json";
+pub const CONTACT_OBS5_TIME_OWNER_SHA256: &str =
+    "ccf7c04eed2e71bef0580cea9c23e457a53d1d5ab5d212204112ea46c06abd46";
+pub const CONTACT_OBS5_CONFIRMED_TRANSFER_SHA256: &str =
+    "b8da696da80e8bf3b296b55dd1f0a66c6093483b29437b5378de3c68e8217592";
+pub const CONTACT_OBS5_PREDECESSOR_CLOCK_SHA256: &str =
+    "e8c4c35fdbdb2d72ea07d52815429b8076bdf8857c2c92120267cc9690162eba";
+pub const CONTACT_OBS5_PREDECESSOR_SELECTION_SHA256: &str =
+    "366c3f6c578424921bfd23821e7852bb9506da949a499be77724e2da57a6af24";
+pub const CONTACT_OBS5_PREDECESSOR_CLEANUP_FILE: &str = "cleanup-1794619945690617554.json";
+pub const CONTACT_OBS5_PREDECESSOR_CLEANUP_SHA256: &str =
+    "d996c72c7613b21cf6de18a91322a2e5efb224425045897b9dbbe37a636eb931";
+pub const CONTACT_OBS5_AFTER_UNIX: u64 = 1794619945;
+pub const CONTACT_OBS5_CHECKPOINT_HEIGHT: u64 = 5928;
+pub const CONTACT_OBS5_CHECKPOINT_BLOCK_HEX: &str =
+    "19b4fa0dca0a37a6abccea2be94397ea31e37a42e8b7e0c163c80c2c06cc5b07";
+pub const CONTACT_OBS5_CHECKPOINT_STATE_HEX: &str =
+    "a7595a4fc426bfceca3367fa4e9fb02cdee447a5fd0c4cb5ef5bb297a8d0871f";
+pub const CONTACT_NS3_TIME_OWNER_FILE: &str =
+    "s08-original-transfer-time-artifact-successor-r17.json";
+pub const CONTACT_NS3_TIME_OWNER_SHA256: &str =
+    "1a9afd5f07a4e8db3192c52c974f0c49a13a35d9e94f2e7ef8ab9cda6cfdf622";
+pub const CONTACT_NS3_FAILED_CLOCK_SHA256: &str =
+    "cc19937ca28bccb929447117a5bb67f13295181db3f56625a39b67bdb31878bc";
+pub const CONTACT_NS3_FAILED_SELECTION_SHA256: &str =
+    "3fa5aa2e4e43814c33954fd8871402f184f9732745ad71ce745f0ed91cfa8035";
+pub const CONTACT_NS3_FAILED_CLEANUP_FILE: &str = "cleanup-1794504905032195056.json";
+pub const CONTACT_NS3_FAILED_CLEANUP_SHA256: &str =
+    "9356995a98665df857124ddce40412780082c2b4cc65bf9f559f20d082cf7621";
+pub const CONTACT_NS3_AFTER_UNIX: u64 = 1794504905;
+pub const CONTACT_NS3_CHECKPOINT_HEIGHT: u64 = 5075;
+pub const CONTACT_NS3_CHECKPOINT_BLOCK_HEX: &str =
+    "30c5a3bf5b8155111eea8bfc64eb8cb3998d27af0d8647f4b5939cf5ffa957ed";
+pub const CONTACT_NS3_CHECKPOINT_STATE_HEX: &str =
+    "396e9e3d6d1e9bc1ff9ba1a02f40869472d01699d18f452f95b307620656c081";
+pub const CONTACT_NS2_TIME_OWNER_FILE: &str =
+    "s08-original-transfer-time-artifact-successor-r16.json";
+pub const CONTACT_NS2_TIME_OWNER_SHA256: &str =
+    "aaaff14f2045bba5eba52dbbcc5cb5da360a9ec595a84e1819474fe82d6d7bd6";
+pub const CONTACT_NS2_FAILED_CLOCK_SHA256: &str =
+    "f04e7721aa9264642e66de17402701aa0a57c9c5d5adf4d958d77674fdc3f5e5";
+pub const CONTACT_NS2_FAILED_SELECTION_SHA256: &str =
+    "374732dc1956be3876cc075c17699f9a9bea7b2a2215a25576ae90c1888db24f";
+pub const CONTACT_NS2_FAILED_CLEANUP_FILE: &str = "cleanup-1794501210966547642.json";
+pub const CONTACT_NS2_FAILED_CLEANUP_SHA256: &str =
+    "3b8249d0ad45327bf15afbdac568c96cfa276a09a902533fd4a63864402ff54b";
+pub const CONTACT_NS2_AFTER_UNIX: u64 = 1794501210;
+pub const CONTACT_NS2_CHECKPOINT_HEIGHT: u64 = 5012;
+pub const CONTACT_NS2_CHECKPOINT_BLOCK_HEX: &str =
+    "55581ccf6388e32cde164edc845388260afc18da9db3e7e9699a0f3d8df838b4";
+pub const CONTACT_NS2_CHECKPOINT_STATE_HEX: &str =
+    "8b576b151de8d72eb270ec47723f23bb85967c0d9ed797d985eee04f8bea36dc";
+pub const CONTACT_SUCCESSOR_TIME_OWNER_FILE: &str =
+    "s08-original-transfer-time-artifact-successor-r15.json";
+pub const CONTACT_SUCCESSOR_TIME_OWNER_SHA256: &str =
+    "fc89ff44922db85185ea8ce5e242f218f7c8301266f53ab47966fbb7ceb07d7c";
+pub const CONTACT_FAILED_CLOCK_SHA256: &str =
+    "a2bc30ebd92fd01bc5dbdabdcdc173bd05db5bbdc5c8acbcd00da30ddf8d8689";
+pub const CONTACT_FAILED_SELECTION_SHA256: &str =
+    "42309e730ca4e470ff1ef2e9578539028e16f1675f2d2fa1fffca66073a0a318";
+pub const CONTACT_FAILED_CLEANUP_SHA256: &str =
+    "0121fc48b911c89cd4292b6b609c30f5a2fd4ea01c966a772a9edfe1357c52b9";
+pub const CONTACT_PREPARATION_RECEIPT_SHA256: &str =
+    "ba6d6a1806be71e18db1bf25590cf7bf296ce3ac96432d0415480aebac7eb336";
+pub const CONTACT_MASTER_FILE: &str = "s08-original-transfer-owner-amendment-r14.json";
+pub const CONTACT_MASTER_SHA256: &str =
+    "4c78f2ae6261755bf5618cf68955eeeebc6d25646bdb218de227d863169c813b";
+pub const CONTACT_PREDECESSOR_CLOCK_SHA256: &str =
+    "de272cb55a254a35fa797bcbf4460aeeb2c785473ef903ba6a1a295aa16f427f";
+pub const FURTHER_MASTER_SHA256: &str =
+    "a40996ad287164b2f6ba3d31119457e6dfea7fecb79b9cdc538ca42d63ab831c";
+pub const FURTHER_PREDECESSOR_CLOCK_SHA256: &str =
+    "a0d3ed8af9897f0db330bbf412d53dbf15ef89fb5db27da011b3482dda826588";
+pub const FURTHER_CHECKPOINT_HEIGHT: u64 = 4129;
+pub const FURTHER_CHECKPOINT_BLOCK_HEX: &str =
+    "37990b65490315c0b8638646b82f87251ec44b910b5a02c60f55cf1858c9f935";
+pub const FURTHER_CHECKPOINT_STATE_HEX: &str =
+    "972534af0a290f4dc398dc133098faf4bf3e7dac8a8c1f6dbf5a5d7c05b3ccc7";
+/// A single diagnosed artifact correction within the unchanged r15 clock.
+/// These records never extend time or create a financial reconstruction grant.
+pub const STORE_CORRECTION_AUTHORITY_FILE: &str =
+    "s08-r15-store-artifact-correction-authority.json";
+pub const STORE_CORRECTION_AUTHORITY_SHA256: &str =
+    "02bb43a4ccbca3bb7987eefb7c7b742ec7b1d9c85c509a89644dde6c8f10a375";
+pub const STORE_CORRECTION_CLOCK_SHA256: &str =
+    "f04e7721aa9264642e66de17402701aa0a57c9c5d5adf4d958d77674fdc3f5e5";
+pub const STORE_CORRECTION_ORIGINAL_SELECTION_SHA256: &str =
+    "736277ae927f8e463ef0b75ee41580f3bb7c0fe79290bed34295f91afb51a7db";
+pub const STORE_CORRECTION_CLEANUP_FILE: &str = "cleanup-1794498986803438756.json";
+pub const STORE_CORRECTION_CLEANUP_SHA256: &str =
+    "c9a691ac51af057e89eaee68c5d8df86ff8aaf8a84b9a881d8be848396a1f16c";
+pub const STORE_CORRECTION_FAILED_NODE_SHA256: &str =
+    "62719af91d6f0307b09c9acd67664cf1c7f3f4857f9219bda658994ded4d1fbc";
+
+/// Pure correction DATA validation. The returned identity belongs to the
+/// unchanged financial clock; callers separately pin the corrected artifacts.
+pub fn store_corrected_clock_selection(
+    selection_raw: &[u8],
+    authority_raw: &[u8],
+    clock_raw: &[u8],
+    original_selection_raw: &[u8],
+    cleanup_raw: &[u8],
+    roles_raw: &[u8],
+) -> Result<Id> {
+    for (raw, expected) in [
+        (authority_raw, STORE_CORRECTION_AUTHORITY_SHA256),
+        (clock_raw, STORE_CORRECTION_CLOCK_SHA256),
+        (
+            original_selection_raw,
+            STORE_CORRECTION_ORIGINAL_SELECTION_SHA256,
+        ),
+        (cleanup_raw, STORE_CORRECTION_CLEANUP_SHA256),
+    ] {
+        if <Id>::from(Sha256::digest(raw)) != id(expected)? {
+            return Err(Error::InvalidAuthorization);
+        }
+    }
+    let selected = cj::parse_unique(selection_raw, 1 << 20)?;
+    let original = cj::parse_unique(original_selection_raw, 1 << 20)?;
+    let roles = cj::parse_unique(roles_raw, 1 << 20)?;
+    let paths = OperationalExecutionPaths::store_corrected();
+    let exact = |name: &str| {
+        std::path::Path::new(RUN_ROOT)
+            .join(name)
+            .to_string_lossy()
+            .into_owned()
+    };
+    if selected["schema"] != "cec-swaps-s08-operational-extension-selection-v1"
+        || selected["root"] != RUN_ROOT
+        || selected["owner_decision_sha256"] != DECISION_SHA256
+        || selected["permit"] != original["permit"]
+        || selected["roles"]["path"] != exact(&paths.roles)
+        || selected["roles"]["sha256_hex"] != hex::encode(Sha256::digest(roles_raw))
+        || selected["source_head"] == original["source_head"]
+        || selected["source_head"].as_str().is_none_or(|s| {
+            s.len() != 40
+                || !s
+                    .bytes()
+                    .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+        })
+        || selected["node"] != roles["node"]
+        || selected["generator"] != roles["generator"]
+        || selected["node"]["sha256_hex"] == STORE_CORRECTION_FAILED_NODE_SHA256
+        || selected["node"]["sha256_hex"]
+            == "7b4defd87896cc569b8e7066111670617129c5b24616c9082a0c5ff09488411e"
+        || selected["node"] == original["node"]
+    {
+        return Err(Error::InvalidAuthorization);
+    }
+    id(STORE_CORRECTION_ORIGINAL_SELECTION_SHA256)
+}
+
+/// Bounded metadata loading for the explicit correction route. Historical
+/// clock parsing and stored grant replay remain pure and never call this.
+fn store_correction_file(name: &str, maximum: u64) -> Result<Vec<u8>> {
+    use std::os::unix::fs::MetadataExt;
+    let path = std::path::Path::new(RUN_ROOT).join(name);
+    let fail = |_| Error::InvalidAuthorization;
+    if path.canonicalize().map_err(fail)? != path {
+        return Err(Error::InvalidAuthorization);
+    }
+    let metadata = std::fs::symlink_metadata(&path).map_err(fail)?;
+    if !metadata.is_file()
+        || metadata.file_type().is_symlink()
+        || metadata.len() > maximum
+        || metadata.mode() & 0o022 != 0
+        || metadata.uid() != std::fs::metadata(RUN_ROOT).map_err(fail)?.uid()
+    {
+        return Err(Error::InvalidAuthorization);
+    }
+    std::fs::read(path).map_err(fail)
+}
+/// Finite exact-r2 file selection; no mutable active pointer or open-ended run.
+#[derive(Clone, Debug)]
+pub struct OperationalExecutionPaths {
+    pub ordinal: u8,
+    pub selection: String,
+    pub roles: String,
+    pub clock: String,
+    pub reader_adoption: String,
+    pub query: String,
+    pub pin: String,
+    pub time_owner: String,
+}
+impl OperationalExecutionPaths {
+    pub fn permit_file(&self) -> &'static str {
+        match self.ordinal {
+            1..=4 => "s08-operational-extension-permit.json",
+            5..=8 => "s08-operational-extension-run5-permit.json",
+            _ => "s08-operational-extension-tail-permit.json",
+        }
+    }
+    pub fn for_ordinal(ordinal: u8) -> Result<Self> {
+        if !(1..=23).contains(&ordinal) {
+            return Err(Error::InvalidAuthorization);
+        }
+        let revision = ordinal + 3;
+        Ok(Self {
+            ordinal,
+            // Initial r17/r18 artifacts remain frozen after prestart refusals.
+            // Each exact correction keeps its original clock and financial
+            // lineage; no retained writer had started on the rejected route.
+            selection: if ordinal == 23 {
+                "s08-operational-extension-selection-r26-checked.json".into()
+            } else if ordinal == 22 {
+                "s08-operational-extension-selection-r25-checked.json".into()
+            } else if ordinal == 21 {
+                "s08-operational-extension-selection-r24-checked.json".into()
+            } else if ordinal == 20 {
+                "s08-operational-extension-selection-r23-checked.json".into()
+            } else if ordinal == 19 {
+                "s08-operational-extension-selection-r22-checked.json".into()
+            } else if ordinal == 18 {
+                "s08-operational-extension-selection-r21-checked.json".into()
+            } else if ordinal == 17 {
+                "s08-operational-extension-selection-r20-checked.json".into()
+            } else if ordinal == 16 {
+                "s08-operational-extension-selection-r19-checked.json".into()
+            } else if ordinal == 15 {
+                "s08-operational-extension-selection-r18-checked.json".into()
+            } else if ordinal == 14 {
+                "s08-operational-extension-selection-r17-ready.json".into()
+            } else {
+                format!("s08-operational-extension-selection-r{revision}.json")
+            },
+            roles: if ordinal == 23 {
+                "s08-operational-extension-roles-r26-checked.json".into()
+            } else if ordinal == 22 {
+                "s08-operational-extension-roles-r25-checked.json".into()
+            } else if ordinal == 21 {
+                "s08-operational-extension-roles-r24-checked.json".into()
+            } else if ordinal == 20 {
+                "s08-operational-extension-roles-r23-checked.json".into()
+            } else if ordinal == 19 {
+                "s08-operational-extension-roles-r22-checked.json".into()
+            } else if ordinal == 18 {
+                "s08-operational-extension-roles-r21-checked.json".into()
+            } else if ordinal == 17 {
+                "s08-operational-extension-roles-r20-checked.json".into()
+            } else if ordinal == 16 {
+                "s08-operational-extension-roles-r19-checked.json".into()
+            } else if ordinal == 15 {
+                "s08-operational-extension-roles-r18-checked.json".into()
+            } else if ordinal == 14 {
+                "s08-operational-extension-roles-r17-ready.json".into()
+            } else {
+                format!("s08-operational-extension-roles-r{revision}.json")
+            },
+            clock: format!("s08-operational-extension-started-r{revision}.json"),
+            reader_adoption: if ordinal == 23 {
+                "s08-operational-extension-reader-adoption-r26-checked.json".into()
+            } else if ordinal == 22 {
+                "s08-operational-extension-reader-adoption-r25-checked.json".into()
+            } else if ordinal == 21 {
+                "s08-operational-extension-reader-adoption-r24-checked.json".into()
+            } else if ordinal == 20 {
+                "s08-operational-extension-reader-adoption-r23-checked.json".into()
+            } else if ordinal == 19 {
+                "s08-operational-extension-reader-adoption-r22-checked.json".into()
+            } else if ordinal == 18 {
+                "s08-operational-extension-reader-adoption-r21-checked.json".into()
+            } else if ordinal == 17 {
+                "s08-operational-extension-reader-adoption-r20-checked.json".into()
+            } else if ordinal == 16 {
+                "s08-operational-extension-reader-adoption-r19-checked.json".to_owned()
+            } else if ordinal == 15 {
+                "s08-operational-extension-reader-adoption-r18-checked.json".to_owned()
+            } else if ordinal == 14 {
+                "s08-operational-extension-reader-adoption-r17-ready.json".to_owned()
+            } else if ordinal == 12 {
+                "s08-operational-extension-reader-adoption-r15-checked.json".to_owned()
+            } else {
+                format!("s08-operational-extension-reader-adoption-r{revision}.json")
+            },
+            query: format!("s08-operational-extension-query-r{revision}.json"),
+            pin: format!("swap-s08-operational-effect-lease-r{revision}.json"),
+            time_owner: if ordinal == 23 {
+                CONTACT_OBS5_TIME_OWNER_FILE.to_owned()
+            } else if ordinal == 22 {
+                CONTACT_OBS3_TIME_OWNER_FILE.to_owned()
+            } else if ordinal == 21 {
+                CONTACT_OBS2_TIME_OWNER_FILE.to_owned()
+            } else if ordinal == 20 {
+                CONTACT_NS8_R1_TIME_OWNER_FILE.to_owned()
+            } else if ordinal == 19 {
+                CONTACT_NS8_TIME_OWNER_FILE.to_owned()
+            } else if ordinal == 18 {
+                CONTACT_NS7_TIME_OWNER_FILE.to_owned()
+            } else if ordinal == 17 {
+                CONTACT_NS6_TIME_OWNER_FILE.to_owned()
+            } else if ordinal == 16 {
+                CONTACT_NS5_TIME_OWNER_FILE.to_owned()
+            } else if ordinal == 15 {
+                CONTACT_NS4_TIME_OWNER_FILE.to_owned()
+            } else if ordinal == 14 {
+                CONTACT_NS3_TIME_OWNER_FILE.to_owned()
+            } else if ordinal == 13 {
+                CONTACT_NS2_TIME_OWNER_FILE.to_owned()
+            } else if ordinal == 12 {
+                CONTACT_SUCCESSOR_TIME_OWNER_FILE.to_owned()
+            } else if ordinal == 11 {
+                CONTACT_MASTER_FILE.to_owned()
+            } else {
+                format!(
+                    "protected-claim-operational-extension-time-owner-decision-r{revision}.json"
+                )
+            },
+        })
+    }
+    pub fn store_corrected() -> Self {
+        let mut paths = Self::for_ordinal(12).expect("fixed ordinal");
+        paths.selection = "s08-operational-extension-selection-r15-store-corrected.json".into();
+        paths.roles = "s08-operational-extension-roles-r15-store-corrected.json".into();
+        paths.reader_adoption =
+            "s08-operational-extension-reader-adoption-r15-store-corrected.json".into();
+        paths
+    }
+    pub fn is_store_corrected(&self) -> bool {
+        self.ordinal == 12 && self.selection == Self::store_corrected().selection
+    }
+    pub fn clock_selection_digest(&self, selection_raw: &[u8]) -> Result<Id> {
+        if !self.is_store_corrected() {
+            return Ok(Sha256::digest(selection_raw).into());
+        }
+        if store_correction_file(&self.selection, 1 << 20)? != selection_raw {
+            return Err(Error::InvalidAuthorization);
+        }
+        store_corrected_clock_selection(
+            selection_raw,
+            &store_correction_file(STORE_CORRECTION_AUTHORITY_FILE, 131072)?,
+            &store_correction_file("s08-operational-extension-started-r15.json", 16384)?,
+            &store_correction_file("s08-operational-extension-selection-r15.json", 1 << 20)?,
+            &store_correction_file(STORE_CORRECTION_CLEANUP_FILE, 131072)?,
+            &store_correction_file(&self.roles, 1 << 20)?,
+        )
+    }
+    pub fn from_selection(path: &std::path::Path) -> Result<Self> {
+        let corrected = Self::store_corrected();
+        if path == std::path::Path::new(RUN_ROOT).join(&corrected.selection) {
+            return Ok(corrected);
+        }
+        (1..=23)
+            .find_map(|n| {
+                let p = Self::for_ordinal(n).ok()?;
+                (path == std::path::Path::new(RUN_ROOT).join(&p.selection)).then_some(p)
+            })
+            .ok_or(Error::InvalidAuthorization)
+    }
+    pub fn selected() -> Result<Self> {
+        Self::from_selection(&std::path::PathBuf::from(
+            std::env::var_os("CEC_SWAPS_S08_OPERATIONAL_EXTENSION_SELECTION")
+                .ok_or(Error::InvalidAuthorization)?,
+        ))
+    }
+}
+pub const RUN5_PREDECESSOR_CLOCK_SHA256: &str =
+    "793d256eb431ed389c1d2178579d9a1fb833df4043c6e64718d7cca9db26c62d";
+pub const BASE_PERMIT_SHA256: &str =
+    "2a8a92617a63b14e6e2a06c49b244b5a650ade21f7a624d751b2ec46058e3138";
+pub const BASE_PERMIT_DIGEST_HEX: &str =
+    "4357a8f705d7330ea7a85ceaa8966cd91d0db139ed829b1d4800347248e5735a";
+pub const SUCCESSOR_PERMIT_SHA256: &str =
+    "e7d87834de4a1b612c3c61f4ffec08373f56f780919fde07c1fdf23ca3ac5041";
+pub const SUCCESSOR_PERMIT_DIGEST_HEX: &str =
+    "0db5cbef3bcc0e5d59dfed2985b00a0f9c239d6bfb88f467b5b3c9fe72af1b50";
+pub const RUN5_CHECKPOINT_HEIGHT: u64 = 4081;
+pub const RUN5_CHECKPOINT_BLOCK_HEX: &str =
+    "159604dc0a531ee0545094293e5163bb3a7fc383a0a1f462be0ede174530516e";
+pub const RUN5_CHECKPOINT_HEADER_HEX: &str =
+    "ce27de5a1de2269897aaf96a1660099efe6c9f0a5939688295106c4821fe5078";
+pub const RUN5_CHECKPOINT_STATE_HEX: &str =
+    "79e8c032db91ee741c9316b902da95e228ebb8e90ecf16eb4907f1e5bc7ade14";
 pub const EFFECT_CLOCK_SCHEMA: &str = CLOCK_LEASE_SCHEMA;
+pub const RUN3_PREDECESSOR_CLOCK_SHA256: &str =
+    "7f6f237e6e23384d04ef270776868083f6e2d365e985ce10a8f9febbc1f4e6e6";
+pub const RUN3_CHECKPOINT_HEIGHT: u64 = 4064;
+pub const RUN3_CHECKPOINT_BLOCK_HEX: &str =
+    "a3e681dcf70f993e368a93c3aa49d844e20c94f51772806ad7efba3b0672a831";
+pub const RUN3_CHECKPOINT_STATE_HEX: &str =
+    "6ea9f3a055e1e74cfd102ed7ef23233a82f289c2ec1817039cc3e5f6b889529e";
 pub const EFFECT_MASTER_SHA256: &str =
     "6238f3002190fa2006536d3a7564e21f0b50c131b7ea62a70ab1eff5fc9d2da9";
 pub const EFFECT_CHECKPOINT_HEIGHT: u64 = 3951;
@@ -178,6 +759,7 @@ pub struct VerifiedOperationalExtension {
     context: OriginalContext,
     anchor: Anchor,
     pair: Id,
+    predecessor: Option<Box<VerifiedOperationalExtension>>,
 }
 fn id(raw: &str) -> Result<Id> {
     if raw.len() != 64
@@ -272,10 +854,88 @@ fn approved() -> Permit {
 pub fn approved_permit_bytes() -> Result<Vec<u8>> {
     cj::encode(&serde_json::to_value(approved()).map_err(|_| Error::Malformed)?)
 }
+/// The last owner-authorized run's fixed limit successor. It is DATA only.
+pub fn approved_successor_permit_bytes() -> Result<Vec<u8>> {
+    cj::encode(&serde_json::json!({
+        "schema":SUCCESSOR_SCHEMA,"root":RUN_ROOT,"base_permit_sha256":BASE_PERMIT_SHA256,
+        "base_permit_digest_hex":BASE_PERMIT_DIGEST_HEX,"master_authorization_sha256":EFFECT_MASTER_SHA256,
+        "run_ordinal":5,"predecessor_clock_sha256":RUN5_PREDECESSOR_CLOCK_SHA256,
+        "checkpoint_height":RUN5_CHECKPOINT_HEIGHT,"checkpoint_block_hash_hex":RUN5_CHECKPOINT_BLOCK_HEX,
+        "checkpoint_state_hash_hex":RUN5_CHECKPOINT_STATE_HEX,"max_handovers":14,
+        "max_native_height":5120,"monitor_max_height":5119,"budget_seconds":10800,"action_seconds":10200,
+        "cleanup_reserve_seconds":600
+    }))
+}
+/// One separately retained height successor. Its anchor is an expectation:
+/// ordinary private-history reopen must authenticate it before activation.
+pub fn approved_tail_successor_permit_bytes() -> Result<Vec<u8>> {
+    cj::encode(&serde_json::json!({
+        "schema":TAIL_SUCCESSOR_SCHEMA,"root":RUN_ROOT,
+        "predecessor_permit_sha256":SUCCESSOR_PERMIT_SHA256,
+        "predecessor_permit_digest_hex":SUCCESSOR_PERMIT_DIGEST_HEX,
+        "master_authorization_sha256":FURTHER_MASTER_SHA256,"run_ordinal":9,
+        "predecessor_clock_sha256":TAIL_PREDECESSOR_CLOCK_SHA256,
+        "anchor":{"height":TAIL_CHECKPOINT_HEIGHT,"block_hash":TAIL_CHECKPOINT_BLOCK_HEX,
+            "header_app_hash":TAIL_CHECKPOINT_HEADER_HEX,"state_hash":TAIL_CHECKPOINT_STATE_HEX},
+        "max_handovers":14,"max_native_height":TAIL_MAX_NATIVE_HEIGHT,
+        "monitor_max_height":TAIL_MONITOR_MAX_HEIGHT,"budget_seconds":10800,
+        "action_seconds":10200,"cleanup_reserve_seconds":600,
+        "scope":"EXACT_ORIGINAL_S08_R2_ONWARD_AND_FINAL_REPLAY",
+        "new_claim_proof_allowed":false,"new_financial_command_allowed":false
+    }))
+}
 impl VerifiedOperationalExtension {
     pub fn verify(raw: &[u8]) -> Result<Self> {
         let input_raw = raw;
         let value = cj::parse_unique(raw, MAX_PERMIT_BYTES)?;
+        if value["schema"] == TAIL_SUCCESSOR_SCHEMA {
+            if raw != approved_tail_successor_permit_bytes()?.as_slice()
+                || hex::encode(Sha256::digest(raw)) != TAIL_SUCCESSOR_PERMIT_SHA256
+            {
+                return Err(Error::InvalidAuthorization);
+            }
+            let mut previous = Self::verify(&approved_successor_permit_bytes()?)?;
+            let predecessor = Box::new(previous.clone());
+            previous.identity = cec_nam::digest(
+                b"CEC/SWAPS/S08/operational-tail-height-successor/v1",
+                &[raw],
+            );
+            if hex::encode(previous.identity) != TAIL_SUCCESSOR_PERMIT_DIGEST_HEX {
+                return Err(Error::InvalidAuthorization);
+            }
+            previous.raw = raw.to_vec();
+            previous.anchor = Anchor {
+                height: TAIL_CHECKPOINT_HEIGHT,
+                block_hash: id(TAIL_CHECKPOINT_BLOCK_HEX)?,
+                header_app_hash: id(TAIL_CHECKPOINT_HEADER_HEX)?,
+                state_hash: id(TAIL_CHECKPOINT_STATE_HEX)?,
+            };
+            previous.predecessor = Some(predecessor);
+            return Ok(previous);
+        }
+        if value["schema"] == SUCCESSOR_SCHEMA {
+            if raw != approved_successor_permit_bytes()?.as_slice()
+                || hex::encode(Sha256::digest(raw)) != SUCCESSOR_PERMIT_SHA256
+            {
+                return Err(Error::InvalidAuthorization);
+            }
+            let mut base = Self::verify(&approved_permit_bytes()?)?;
+            let predecessor = Box::new(base.clone());
+            base.identity =
+                cec_nam::digest(b"CEC/SWAPS/S08/operational-extension-successor/v1", &[raw]);
+            if hex::encode(base.identity) != SUCCESSOR_PERMIT_DIGEST_HEX {
+                return Err(Error::InvalidAuthorization);
+            }
+            base.raw = raw.to_vec();
+            base.anchor = Anchor {
+                height: RUN5_CHECKPOINT_HEIGHT,
+                block_hash: id(RUN5_CHECKPOINT_BLOCK_HEX)?,
+                header_app_hash: id(RUN5_CHECKPOINT_HEADER_HEX)?,
+                state_hash: id(RUN5_CHECKPOINT_STATE_HEX)?,
+            };
+            base.predecessor = Some(predecessor);
+            return Ok(base);
+        }
         let wire: Permit = serde_json::from_value(value).map_err(|_| Error::Malformed)?;
         if wire != approved() {
             return Err(Error::InvalidAuthorization);
@@ -315,7 +975,51 @@ impl VerifiedOperationalExtension {
             context,
             anchor,
             pair: id(&wire.publication_pair_identity)?,
+            predecessor: None,
         })
+    }
+    pub fn is_successor(&self) -> bool {
+        self.predecessor.is_some()
+    }
+    pub fn is_tail_successor(&self) -> bool {
+        hex::encode(self.identity) == TAIL_SUCCESSOR_PERMIT_DIGEST_HEX
+    }
+    pub fn permit_filename(&self) -> &'static str {
+        if self.is_tail_successor() {
+            "s08-operational-extension-tail-permit.json"
+        } else if self.is_successor() {
+            "s08-operational-extension-run5-permit.json"
+        } else {
+            "s08-operational-extension-permit.json"
+        }
+    }
+    pub fn predecessor(&self) -> Option<&Self> {
+        self.predecessor.as_deref()
+    }
+    pub fn is_successor_of(&self, previous: &Self) -> bool {
+        self.predecessor() == Some(previous)
+    }
+    pub fn permits_history(&self, active: &Self) -> bool {
+        self == active
+            || self
+                .predecessor()
+                .is_some_and(|p| p.permits_history(active))
+    }
+    pub fn for_activation_height(&self, height: u64) -> Option<&Self> {
+        if self.anchor.height == height {
+            Some(self)
+        } else {
+            self.predecessor()
+                .and_then(|p| p.for_activation_height(height))
+        }
+    }
+    pub fn for_state_height(&self, height: u64) -> &Self {
+        if height <= self.anchor.height {
+            self.predecessor()
+                .map_or(self, |p| p.for_state_height(height))
+        } else {
+            self
+        }
     }
     pub fn permit_sha256(&self) -> Id {
         Sha256::digest(&self.raw).into()
@@ -351,10 +1055,22 @@ impl VerifiedOperationalExtension {
         MAX_HANDOVERS
     }
     pub fn max_native_height(&self) -> u64 {
-        MAX_NATIVE_HEIGHT
+        if self.is_tail_successor() {
+            TAIL_MAX_NATIVE_HEIGHT
+        } else if self.is_successor() {
+            5120
+        } else {
+            MAX_NATIVE_HEIGHT
+        }
     }
     pub fn monitor_max_height(&self) -> u64 {
-        MONITOR_MAX_HEIGHT
+        if self.is_tail_successor() {
+            TAIL_MONITOR_MAX_HEIGHT
+        } else if self.is_successor() {
+            5119
+        } else {
+            MONITOR_MAX_HEIGHT
+        }
     }
     pub fn original_claim(&self) -> OriginalClaim {
         let c = approved().original_claim;
@@ -408,7 +1124,43 @@ impl VerifiedOperationalExtension {
         selection: Id,
     ) -> Result<Option<OperationalEffectLeaseBinding>> {
         let v = cj::parse_unique(raw, MAX_PERMIT_BYTES)?;
-        let effect = v["schema"] == EFFECT_CLOCK_SCHEMA;
+        let run3 = v["schema"] == CLOCK_RUN3_SCHEMA;
+        let run4 = v["schema"] == CLOCK_RUN4_SCHEMA;
+        let run5 = v["schema"] == CLOCK_RUN5_SCHEMA;
+        let further = v["schema"] == CLOCK_FURTHER_SCHEMA;
+        let contact_obs5 = v["schema"] == CLOCK_CONTACT_OBS5_SCHEMA;
+        let contact_obs3 = v["schema"] == CLOCK_CONTACT_OBS3_SCHEMA;
+        let contact_obs2 = v["schema"] == CLOCK_CONTACT_OBS2_SCHEMA;
+        let contact_ns8_r1 = v["schema"] == CLOCK_CONTACT_NS8_R1_SCHEMA;
+        let contact_ns8 = v["schema"] == CLOCK_CONTACT_NS8_SCHEMA;
+        let contact_ns7 = v["schema"] == CLOCK_CONTACT_NS7_SCHEMA;
+        let contact_ns6 = v["schema"] == CLOCK_CONTACT_NS6_SCHEMA;
+        let contact_ns5 = v["schema"] == CLOCK_CONTACT_NS5_SCHEMA;
+        let contact_ns4 = v["schema"] == CLOCK_CONTACT_NS4_SCHEMA;
+        let contact_ns3 = v["schema"] == CLOCK_CONTACT_NS3_SCHEMA;
+        let contact_ns2 = v["schema"] == CLOCK_CONTACT_NS2_SCHEMA;
+        let contact_successor = v["schema"] == CLOCK_CONTACT_SUCCESSOR_SCHEMA;
+        let contact = v["schema"] == CLOCK_CONTACT_SCHEMA
+            || contact_successor
+            || contact_ns2
+            || contact_ns3
+            || contact_ns4
+            || contact_ns5
+            || contact_ns6
+            || contact_ns7
+            || contact_ns8
+            || contact_ns8_r1
+            || contact_obs2
+            || contact_obs3
+            || contact_obs5;
+        if (run5 || further || contact) != self.is_successor()
+            || (self.is_tail_successor() && !(further || contact))
+            || (contact && !self.is_tail_successor())
+        {
+            return Err(Error::InvalidAuthorization);
+        }
+        let effect =
+            v["schema"] == CLOCK_LEASE_SCHEMA || run3 || run4 || run5 || further || contact;
         let mut fields = vec![
             "schema",
             "root",
@@ -436,11 +1188,49 @@ impl VerifiedOperationalExtension {
                 "checkpoint_state_hash_hex",
             ]);
         }
+        if contact_successor
+            || contact_ns2
+            || contact_ns3
+            || contact_ns4
+            || contact_ns5
+            || contact_ns6
+            || contact_ns7
+            || contact_ns8
+            || contact_ns8_r1
+            || contact_obs2
+            || contact_obs3
+            || contact_obs5
+        {
+            fields.extend([
+                "failed_clock_sha256",
+                "failed_selection_sha256",
+                "failed_cleanup_sha256",
+                "original_preparation_receipt_sha256",
+            ]);
+        }
+        if contact_ns4
+            || contact_ns5
+            || contact_ns6
+            || contact_ns7
+            || contact_ns8
+            || contact_ns8_r1
+            || contact_obs2
+            || contact_obs3
+            || contact_obs5
+        {
+            fields.push("confirmed_transfer_sha256");
+        }
         cj::exact_fields(&v, &fields)?;
         let n = |k: &str| v[k].as_u64().ok_or(Error::InvalidAuthorization);
         let i = |k: &str| id(v[k].as_str().ok_or(Error::InvalidAuthorization)?);
         i("time_owner_decision_sha256")?;
-        let (budget, action) = if effect { (10800, 10200) } else { (9000, 8400) };
+        let (budget, action) = if contact {
+            (7200, 6600)
+        } else if effect {
+            (10800, 10200)
+        } else {
+            (9000, 8400)
+        };
         if selection == [0; 32]
             || (!effect && v["schema"] != CLOCK_SCHEMA)
             || v["root"] != RUN_ROOT
@@ -462,18 +1252,348 @@ impl VerifiedOperationalExtension {
         if !effect {
             return Ok(None);
         }
-        if v["master_authorization_sha256"] != EFFECT_MASTER_SHA256
-            || n("checkpoint_height")? != EFFECT_CHECKPOINT_HEIGHT
-            || v["checkpoint_block_hash_hex"] != EFFECT_CHECKPOINT_BLOCK_HEX
-            || v["checkpoint_state_hash_hex"] != EFFECT_CHECKPOINT_STATE_HEX
-            || n("run_ordinal")? != 2
-            || !(ACTIVATION_HEIGHT..=MAX_NATIVE_HEIGHT).contains(&n("checkpoint_height")?)
+        let (ordinal, height, block, state) = if contact {
+            if n("run_ordinal")?
+                != if contact_obs5 {
+                    23
+                } else if contact_obs3 {
+                    22
+                } else if contact_obs2 {
+                    21
+                } else if contact_ns8_r1 {
+                    20
+                } else if contact_ns8 {
+                    19
+                } else if contact_ns7 {
+                    18
+                } else if contact_ns6 {
+                    17
+                } else if contact_ns5 {
+                    16
+                } else if contact_ns4 {
+                    15
+                } else if contact_ns3 {
+                    14
+                } else if contact_ns2 {
+                    13
+                } else if contact_successor {
+                    12
+                } else {
+                    11
+                }
+                || v["time_owner_decision_sha256"]
+                    != if contact_obs5 {
+                        CONTACT_OBS5_TIME_OWNER_SHA256
+                    } else if contact_obs3 {
+                        CONTACT_OBS3_TIME_OWNER_SHA256
+                    } else if contact_obs2 {
+                        CONTACT_OBS2_TIME_OWNER_SHA256
+                    } else if contact_ns8_r1 {
+                        CONTACT_NS8_R1_TIME_OWNER_SHA256
+                    } else if contact_ns8 {
+                        CONTACT_NS8_TIME_OWNER_SHA256
+                    } else if contact_ns7 {
+                        CONTACT_NS7_TIME_OWNER_SHA256
+                    } else if contact_ns6 {
+                        CONTACT_NS6_TIME_OWNER_SHA256
+                    } else if contact_ns5 {
+                        CONTACT_NS5_TIME_OWNER_SHA256
+                    } else if contact_ns4 {
+                        CONTACT_NS4_TIME_OWNER_SHA256
+                    } else if contact_ns3 {
+                        CONTACT_NS3_TIME_OWNER_SHA256
+                    } else if contact_ns2 {
+                        CONTACT_NS2_TIME_OWNER_SHA256
+                    } else if contact_successor {
+                        CONTACT_SUCCESSOR_TIME_OWNER_SHA256
+                    } else {
+                        CONTACT_MASTER_SHA256
+                    }
+                || (contact_successor
+                    && (v["failed_clock_sha256"] != CONTACT_FAILED_CLOCK_SHA256
+                        || v["failed_selection_sha256"] != CONTACT_FAILED_SELECTION_SHA256
+                        || v["failed_cleanup_sha256"] != CONTACT_FAILED_CLEANUP_SHA256
+                        || v["original_preparation_receipt_sha256"]
+                            != CONTACT_PREPARATION_RECEIPT_SHA256
+                        || n("start_unix")? <= 1794496015
+                        || n("checkpoint_height")? != 5001
+                        || v["checkpoint_block_hash_hex"]
+                            != "b081a6c4b1fd44c37d64a815df4962f0ea0a25778b7bcebe48ad8440f902361d"
+                        || v["checkpoint_state_hash_hex"]
+                            != "6b4f98aeacc10bd79fbd3d7f01336da01b5cec1edbd4d09d467b4b805f5d25af"))
+                || (contact_ns2
+                    && (v["failed_clock_sha256"] != CONTACT_NS2_FAILED_CLOCK_SHA256
+                        || v["failed_selection_sha256"] != CONTACT_NS2_FAILED_SELECTION_SHA256
+                        || v["failed_cleanup_sha256"] != CONTACT_NS2_FAILED_CLEANUP_SHA256
+                        || v["original_preparation_receipt_sha256"]
+                            != CONTACT_PREPARATION_RECEIPT_SHA256
+                        || n("start_unix")? <= CONTACT_NS2_AFTER_UNIX
+                        || n("checkpoint_height")? != CONTACT_NS2_CHECKPOINT_HEIGHT
+                        || v["checkpoint_block_hash_hex"] != CONTACT_NS2_CHECKPOINT_BLOCK_HEX
+                        || v["checkpoint_state_hash_hex"] != CONTACT_NS2_CHECKPOINT_STATE_HEX))
+                || (contact_ns3
+                    && (v["failed_clock_sha256"] != CONTACT_NS3_FAILED_CLOCK_SHA256
+                        || v["failed_selection_sha256"] != CONTACT_NS3_FAILED_SELECTION_SHA256
+                        || v["failed_cleanup_sha256"] != CONTACT_NS3_FAILED_CLEANUP_SHA256
+                        || v["original_preparation_receipt_sha256"]
+                            != CONTACT_PREPARATION_RECEIPT_SHA256
+                        || n("start_unix")? <= CONTACT_NS3_AFTER_UNIX
+                        || n("checkpoint_height")? != CONTACT_NS3_CHECKPOINT_HEIGHT
+                        || v["checkpoint_block_hash_hex"] != CONTACT_NS3_CHECKPOINT_BLOCK_HEX
+                        || v["checkpoint_state_hash_hex"] != CONTACT_NS3_CHECKPOINT_STATE_HEX))
+                || (contact_ns4
+                    && (v["failed_clock_sha256"] != CONTACT_NS4_PREDECESSOR_CLOCK_SHA256
+                        || v["failed_selection_sha256"]
+                            != CONTACT_NS4_PREDECESSOR_SELECTION_SHA256
+                        || v["failed_cleanup_sha256"] != CONTACT_NS4_PREDECESSOR_CLEANUP_SHA256
+                        || v["original_preparation_receipt_sha256"]
+                            != CONTACT_PREPARATION_RECEIPT_SHA256
+                        || v["confirmed_transfer_sha256"] != CONTACT_NS4_CONFIRMED_TRANSFER_SHA256
+                        || n("start_unix")? <= CONTACT_NS4_AFTER_UNIX
+                        || n("checkpoint_height")? != CONTACT_NS4_CHECKPOINT_HEIGHT
+                        || v["checkpoint_block_hash_hex"] != CONTACT_NS4_CHECKPOINT_BLOCK_HEX
+                        || v["checkpoint_state_hash_hex"] != CONTACT_NS4_CHECKPOINT_STATE_HEX))
+                || (contact_ns5
+                    && (v["failed_clock_sha256"] != CONTACT_NS5_PREDECESSOR_CLOCK_SHA256
+                        || v["failed_selection_sha256"]
+                            != CONTACT_NS5_PREDECESSOR_SELECTION_SHA256
+                        || v["failed_cleanup_sha256"] != CONTACT_NS5_PREDECESSOR_CLEANUP_SHA256
+                        || v["original_preparation_receipt_sha256"]
+                            != CONTACT_PREPARATION_RECEIPT_SHA256
+                        || v["confirmed_transfer_sha256"] != CONTACT_NS5_CONFIRMED_TRANSFER_SHA256
+                        || n("start_unix")? <= CONTACT_NS5_AFTER_UNIX
+                        || n("checkpoint_height")? != CONTACT_NS5_CHECKPOINT_HEIGHT
+                        || v["checkpoint_block_hash_hex"] != CONTACT_NS5_CHECKPOINT_BLOCK_HEX
+                        || v["checkpoint_state_hash_hex"] != CONTACT_NS5_CHECKPOINT_STATE_HEX))
+                || (contact_ns6
+                    && (v["failed_clock_sha256"] != CONTACT_NS6_PREDECESSOR_CLOCK_SHA256
+                        || v["failed_selection_sha256"]
+                            != CONTACT_NS6_PREDECESSOR_SELECTION_SHA256
+                        || v["failed_cleanup_sha256"] != CONTACT_NS6_PREDECESSOR_CLEANUP_SHA256
+                        || v["original_preparation_receipt_sha256"]
+                            != CONTACT_PREPARATION_RECEIPT_SHA256
+                        || v["confirmed_transfer_sha256"] != CONTACT_NS6_CONFIRMED_TRANSFER_SHA256
+                        || n("start_unix")? <= CONTACT_NS6_AFTER_UNIX
+                        || n("checkpoint_height")? != CONTACT_NS6_CHECKPOINT_HEIGHT
+                        || v["checkpoint_block_hash_hex"] != CONTACT_NS6_CHECKPOINT_BLOCK_HEX
+                        || v["checkpoint_state_hash_hex"] != CONTACT_NS6_CHECKPOINT_STATE_HEX))
+                || (contact_ns7
+                    && (v["failed_clock_sha256"] != CONTACT_NS7_PREDECESSOR_CLOCK_SHA256
+                        || v["failed_selection_sha256"]
+                            != CONTACT_NS7_PREDECESSOR_SELECTION_SHA256
+                        || v["failed_cleanup_sha256"] != CONTACT_NS7_PREDECESSOR_CLEANUP_SHA256
+                        || v["original_preparation_receipt_sha256"]
+                            != CONTACT_PREPARATION_RECEIPT_SHA256
+                        || v["confirmed_transfer_sha256"] != CONTACT_NS7_CONFIRMED_TRANSFER_SHA256
+                        || n("start_unix")? <= CONTACT_NS7_AFTER_UNIX
+                        || n("checkpoint_height")? != CONTACT_NS7_CHECKPOINT_HEIGHT
+                        || v["checkpoint_block_hash_hex"] != CONTACT_NS7_CHECKPOINT_BLOCK_HEX
+                        || v["checkpoint_state_hash_hex"] != CONTACT_NS7_CHECKPOINT_STATE_HEX))
+                || (contact_ns8
+                    && (v["failed_clock_sha256"] != CONTACT_NS8_PREDECESSOR_CLOCK_SHA256
+                        || v["failed_selection_sha256"]
+                            != CONTACT_NS8_PREDECESSOR_SELECTION_SHA256
+                        || v["failed_cleanup_sha256"] != CONTACT_NS8_PREDECESSOR_CLEANUP_SHA256
+                        || v["original_preparation_receipt_sha256"]
+                            != CONTACT_PREPARATION_RECEIPT_SHA256
+                        || v["confirmed_transfer_sha256"] != CONTACT_NS8_CONFIRMED_TRANSFER_SHA256
+                        || n("start_unix")? <= CONTACT_NS8_AFTER_UNIX
+                        || n("checkpoint_height")? != CONTACT_NS8_CHECKPOINT_HEIGHT
+                        || v["checkpoint_block_hash_hex"] != CONTACT_NS8_CHECKPOINT_BLOCK_HEX
+                        || v["checkpoint_state_hash_hex"] != CONTACT_NS8_CHECKPOINT_STATE_HEX))
+                || (contact_ns8_r1
+                    && (v["failed_clock_sha256"] != CONTACT_NS8_R1_PREDECESSOR_CLOCK_SHA256
+                        || v["failed_selection_sha256"]
+                            != CONTACT_NS8_R1_PREDECESSOR_SELECTION_SHA256
+                        || v["failed_cleanup_sha256"] != CONTACT_NS8_R1_PREDECESSOR_CLEANUP_SHA256
+                        || v["original_preparation_receipt_sha256"]
+                            != CONTACT_PREPARATION_RECEIPT_SHA256
+                        || v["confirmed_transfer_sha256"]
+                            != CONTACT_NS8_R1_CONFIRMED_TRANSFER_SHA256
+                        || n("start_unix")? <= CONTACT_NS8_R1_AFTER_UNIX
+                        || n("checkpoint_height")? != CONTACT_NS8_R1_CHECKPOINT_HEIGHT
+                        || v["checkpoint_block_hash_hex"] != CONTACT_NS8_R1_CHECKPOINT_BLOCK_HEX
+                        || v["checkpoint_state_hash_hex"] != CONTACT_NS8_R1_CHECKPOINT_STATE_HEX))
+                || (contact_obs2
+                    && (v["failed_clock_sha256"] != CONTACT_OBS2_PREDECESSOR_CLOCK_SHA256
+                        || v["failed_selection_sha256"]
+                            != CONTACT_OBS2_PREDECESSOR_SELECTION_SHA256
+                        || v["failed_cleanup_sha256"] != CONTACT_OBS2_PREDECESSOR_CLEANUP_SHA256
+                        || v["original_preparation_receipt_sha256"]
+                            != CONTACT_PREPARATION_RECEIPT_SHA256
+                        || v["confirmed_transfer_sha256"]
+                            != CONTACT_OBS2_CONFIRMED_TRANSFER_SHA256
+                        || n("start_unix")? <= CONTACT_OBS2_AFTER_UNIX
+                        || n("checkpoint_height")? != CONTACT_OBS2_CHECKPOINT_HEIGHT
+                        || v["checkpoint_block_hash_hex"] != CONTACT_OBS2_CHECKPOINT_BLOCK_HEX
+                        || v["checkpoint_state_hash_hex"] != CONTACT_OBS2_CHECKPOINT_STATE_HEX))
+                || (contact_obs3
+                    && (v["failed_clock_sha256"] != CONTACT_OBS3_PREDECESSOR_CLOCK_SHA256
+                        || v["failed_selection_sha256"]
+                            != CONTACT_OBS3_PREDECESSOR_SELECTION_SHA256
+                        || v["failed_cleanup_sha256"] != CONTACT_OBS3_PREDECESSOR_CLEANUP_SHA256
+                        || v["original_preparation_receipt_sha256"]
+                            != CONTACT_PREPARATION_RECEIPT_SHA256
+                        || v["confirmed_transfer_sha256"]
+                            != CONTACT_OBS3_CONFIRMED_TRANSFER_SHA256
+                        || n("start_unix")? <= CONTACT_OBS3_AFTER_UNIX
+                        || n("checkpoint_height")? != CONTACT_OBS3_CHECKPOINT_HEIGHT
+                        || v["checkpoint_block_hash_hex"] != CONTACT_OBS3_CHECKPOINT_BLOCK_HEX
+                        || v["checkpoint_state_hash_hex"] != CONTACT_OBS3_CHECKPOINT_STATE_HEX))
+                || (contact_obs5
+                    && (v["failed_clock_sha256"] != CONTACT_OBS5_PREDECESSOR_CLOCK_SHA256
+                        || v["failed_selection_sha256"]
+                            != CONTACT_OBS5_PREDECESSOR_SELECTION_SHA256
+                        || v["failed_cleanup_sha256"] != CONTACT_OBS5_PREDECESSOR_CLEANUP_SHA256
+                        || v["original_preparation_receipt_sha256"]
+                            != CONTACT_PREPARATION_RECEIPT_SHA256
+                        || v["confirmed_transfer_sha256"]
+                            != CONTACT_OBS5_CONFIRMED_TRANSFER_SHA256
+                        || n("start_unix")? <= CONTACT_OBS5_AFTER_UNIX
+                        || n("checkpoint_height")? != CONTACT_OBS5_CHECKPOINT_HEIGHT
+                        || v["checkpoint_block_hash_hex"] != CONTACT_OBS5_CHECKPOINT_BLOCK_HEX
+                        || v["checkpoint_state_hash_hex"] != CONTACT_OBS5_CHECKPOINT_STATE_HEX))
+                || v["predecessor_clock_sha256"]
+                    != if contact_obs5 {
+                        CONTACT_OBS5_PREDECESSOR_CLOCK_SHA256
+                    } else if contact_obs3 {
+                        CONTACT_OBS3_PREDECESSOR_CLOCK_SHA256
+                    } else if contact_obs2 {
+                        CONTACT_OBS2_PREDECESSOR_CLOCK_SHA256
+                    } else if contact_ns8_r1 {
+                        CONTACT_NS8_R1_PREDECESSOR_CLOCK_SHA256
+                    } else if contact_ns8 {
+                        CONTACT_NS8_PREDECESSOR_CLOCK_SHA256
+                    } else if contact_ns7 {
+                        CONTACT_NS7_PREDECESSOR_CLOCK_SHA256
+                    } else if contact_ns6 {
+                        CONTACT_NS6_PREDECESSOR_CLOCK_SHA256
+                    } else if contact_ns5 {
+                        CONTACT_NS5_PREDECESSOR_CLOCK_SHA256
+                    } else if contact_ns4 {
+                        CONTACT_NS4_PREDECESSOR_CLOCK_SHA256
+                    } else if contact_ns3 {
+                        CONTACT_NS3_FAILED_CLOCK_SHA256
+                    } else if contact_ns2 {
+                        CONTACT_NS2_FAILED_CLOCK_SHA256
+                    } else {
+                        CONTACT_PREDECESSOR_CLOCK_SHA256
+                    }
+                || n("checkpoint_height")? < TAIL_CHECKPOINT_HEIGHT
+                || i("checkpoint_block_hash_hex")? == [0; 32]
+                || i("checkpoint_state_hash_hex")? == [0; 32]
+            {
+                return Err(Error::InvalidAuthorization);
+            }
+            (
+                if contact_obs5 {
+                    23
+                } else if contact_obs3 {
+                    22
+                } else if contact_obs2 {
+                    21
+                } else if contact_ns8_r1 {
+                    20
+                } else if contact_ns8 {
+                    19
+                } else if contact_ns7 {
+                    18
+                } else if contact_ns6 {
+                    17
+                } else if contact_ns5 {
+                    16
+                } else if contact_ns4 {
+                    15
+                } else if contact_ns3 {
+                    14
+                } else if contact_ns2 {
+                    13
+                } else if contact_successor {
+                    12
+                } else {
+                    11
+                },
+                n("checkpoint_height")?,
+                v["checkpoint_block_hash_hex"]
+                    .as_str()
+                    .ok_or(Error::InvalidAuthorization)?,
+                v["checkpoint_state_hash_hex"]
+                    .as_str()
+                    .ok_or(Error::InvalidAuthorization)?,
+            )
+        } else if further {
+            let ordinal = n("run_ordinal")?;
+            if !(6..=10).contains(&ordinal)
+                || (self.is_tail_successor()
+                    && (!(9..=10).contains(&ordinal)
+                        || n("checkpoint_height")? < TAIL_CHECKPOINT_HEIGHT
+                        || (ordinal == 9
+                            && (n("checkpoint_height")? != TAIL_CHECKPOINT_HEIGHT
+                                || v["checkpoint_block_hash_hex"] != TAIL_CHECKPOINT_BLOCK_HEX
+                                || v["checkpoint_state_hash_hex"] != TAIL_CHECKPOINT_STATE_HEX
+                                || v["predecessor_clock_sha256"]
+                                    != TAIL_PREDECESSOR_CLOCK_SHA256))))
+                || n("checkpoint_height")? < FURTHER_CHECKPOINT_HEIGHT
+                || (ordinal == 6
+                    && (n("checkpoint_height")? != FURTHER_CHECKPOINT_HEIGHT
+                        || v["checkpoint_block_hash_hex"] != FURTHER_CHECKPOINT_BLOCK_HEX
+                        || v["checkpoint_state_hash_hex"] != FURTHER_CHECKPOINT_STATE_HEX))
+                || i("checkpoint_block_hash_hex")? == [0; 32]
+                || i("checkpoint_state_hash_hex")? == [0; 32]
+            {
+                return Err(Error::InvalidAuthorization);
+            }
+            (
+                ordinal,
+                n("checkpoint_height")?,
+                v["checkpoint_block_hash_hex"]
+                    .as_str()
+                    .ok_or(Error::InvalidAuthorization)?,
+                v["checkpoint_state_hash_hex"]
+                    .as_str()
+                    .ok_or(Error::InvalidAuthorization)?,
+            )
+        } else if run5 {
+            (
+                5,
+                RUN5_CHECKPOINT_HEIGHT,
+                RUN5_CHECKPOINT_BLOCK_HEX,
+                RUN5_CHECKPOINT_STATE_HEX,
+            )
+        } else if run3 || run4 {
+            (
+                if run4 { 4 } else { 3 },
+                RUN3_CHECKPOINT_HEIGHT,
+                RUN3_CHECKPOINT_BLOCK_HEX,
+                RUN3_CHECKPOINT_STATE_HEX,
+            )
+        } else {
+            (
+                2,
+                EFFECT_CHECKPOINT_HEIGHT,
+                EFFECT_CHECKPOINT_BLOCK_HEX,
+                EFFECT_CHECKPOINT_STATE_HEX,
+            )
+        };
+        if v["master_authorization_sha256"]
+            != if contact {
+                CONTACT_MASTER_SHA256
+            } else if further {
+                FURTHER_MASTER_SHA256
+            } else {
+                EFFECT_MASTER_SHA256
+            }
+            || n("checkpoint_height")? != height
+            || v["checkpoint_block_hash_hex"] != block
+            || v["checkpoint_state_hash_hex"] != state
+            || n("run_ordinal")? != ordinal
+            || !(ACTIVATION_HEIGHT..=self.max_native_height()).contains(&n("checkpoint_height")?)
         {
             return Err(Error::InvalidAuthorization);
         }
         Ok(Some(OperationalEffectLeaseBinding {
             master_authorization_sha256: i("master_authorization_sha256")?,
-            run_ordinal: 2,
+            run_ordinal: ordinal as u8,
             predecessor_clock_sha256: i("predecessor_clock_sha256")?,
             checkpoint: OperationalCheckpoint {
                 height: n("checkpoint_height")?,
@@ -511,6 +1631,128 @@ pub struct VerifiedOperationalClock {
     permit: Id,
     effect_lease: Option<OperationalEffectLeaseBinding>,
 }
+fn installed_effect_predecessor_matches(
+    binding: OperationalEffectLeaseBinding,
+    previous_binding: Option<OperationalEffectLeaseBinding>,
+    previous_clock_sha256: Id,
+) -> bool {
+    match (binding.run_ordinal, previous_binding) {
+        (2, None) => true,
+        (3, Some(previous)) => {
+            previous.run_ordinal == 2
+                && previous.master_authorization_sha256 == binding.master_authorization_sha256
+        }
+        (4, Some(previous)) => {
+            previous.run_ordinal == 2
+                && previous.master_authorization_sha256 == binding.master_authorization_sha256
+                && hex::encode(previous_clock_sha256) == RUN4_PREDECESSOR_CLOCK_SHA256
+        }
+        (5, Some(previous)) => {
+            previous.run_ordinal == 4
+                && previous.master_authorization_sha256 == binding.master_authorization_sha256
+                && hex::encode(previous_clock_sha256) == RUN5_PREDECESSOR_CLOCK_SHA256
+        }
+        (6..=10, Some(previous)) => {
+            hex::encode(binding.master_authorization_sha256) == FURTHER_MASTER_SHA256
+                && ((previous.run_ordinal == 5
+                    && hex::encode(previous.master_authorization_sha256) == EFFECT_MASTER_SHA256
+                    && hex::encode(previous_clock_sha256) == FURTHER_PREDECESSOR_CLOCK_SHA256)
+                    || ((6..binding.run_ordinal).contains(&previous.run_ordinal)
+                        && previous.master_authorization_sha256
+                            == binding.master_authorization_sha256))
+        }
+        (11 | 12, Some(previous)) => {
+            previous.run_ordinal == 10
+                && hex::encode(previous.master_authorization_sha256) == FURTHER_MASTER_SHA256
+                && hex::encode(binding.master_authorization_sha256) == CONTACT_MASTER_SHA256
+                && hex::encode(previous_clock_sha256) == CONTACT_PREDECESSOR_CLOCK_SHA256
+        }
+        (23, Some(previous)) => {
+            previous.run_ordinal == 22
+                && hex::encode(previous.master_authorization_sha256) == CONTACT_MASTER_SHA256
+                && previous.master_authorization_sha256 == binding.master_authorization_sha256
+                && hex::encode(previous_clock_sha256) == CONTACT_OBS5_PREDECESSOR_CLOCK_SHA256
+        }
+        (22, Some(previous)) => {
+            previous.run_ordinal == 21
+                && hex::encode(previous.master_authorization_sha256) == CONTACT_MASTER_SHA256
+                && previous.master_authorization_sha256 == binding.master_authorization_sha256
+                && hex::encode(previous_clock_sha256) == CONTACT_OBS3_PREDECESSOR_CLOCK_SHA256
+        }
+        (21, Some(previous)) => {
+            previous.run_ordinal == 20
+                && hex::encode(previous.master_authorization_sha256) == CONTACT_MASTER_SHA256
+                && previous.master_authorization_sha256 == binding.master_authorization_sha256
+                && hex::encode(previous_clock_sha256) == CONTACT_OBS2_PREDECESSOR_CLOCK_SHA256
+        }
+        (20, Some(previous)) => {
+            previous.run_ordinal == 19
+                && hex::encode(previous.master_authorization_sha256) == CONTACT_MASTER_SHA256
+                && previous.master_authorization_sha256 == binding.master_authorization_sha256
+                && hex::encode(previous_clock_sha256) == CONTACT_NS8_R1_PREDECESSOR_CLOCK_SHA256
+        }
+        (19, Some(previous)) => {
+            previous.run_ordinal == 18
+                && hex::encode(previous.master_authorization_sha256) == CONTACT_MASTER_SHA256
+                && previous.master_authorization_sha256 == binding.master_authorization_sha256
+                && hex::encode(previous_clock_sha256) == CONTACT_NS8_PREDECESSOR_CLOCK_SHA256
+        }
+        (18, Some(previous)) => {
+            previous.run_ordinal == 17
+                && hex::encode(previous.master_authorization_sha256) == CONTACT_MASTER_SHA256
+                && previous.master_authorization_sha256 == binding.master_authorization_sha256
+                && hex::encode(previous_clock_sha256) == CONTACT_NS7_PREDECESSOR_CLOCK_SHA256
+        }
+        (17, Some(previous)) => {
+            previous.run_ordinal == 16
+                && hex::encode(previous.master_authorization_sha256) == CONTACT_MASTER_SHA256
+                && previous.master_authorization_sha256 == binding.master_authorization_sha256
+                && hex::encode(previous_clock_sha256) == CONTACT_NS6_PREDECESSOR_CLOCK_SHA256
+        }
+        (16, Some(previous)) => {
+            previous.run_ordinal == 15
+                && hex::encode(previous.master_authorization_sha256) == CONTACT_MASTER_SHA256
+                && previous.master_authorization_sha256 == binding.master_authorization_sha256
+                && hex::encode(previous_clock_sha256) == CONTACT_NS5_PREDECESSOR_CLOCK_SHA256
+        }
+        (15, Some(previous)) => {
+            previous.run_ordinal == 14
+                && hex::encode(previous.master_authorization_sha256) == CONTACT_MASTER_SHA256
+                && previous.master_authorization_sha256 == binding.master_authorization_sha256
+                && hex::encode(previous_clock_sha256) == CONTACT_NS4_PREDECESSOR_CLOCK_SHA256
+        }
+        (14, Some(previous)) => {
+            previous.run_ordinal == 13
+                && hex::encode(previous.master_authorization_sha256) == CONTACT_MASTER_SHA256
+                && previous.master_authorization_sha256 == binding.master_authorization_sha256
+                && hex::encode(previous_clock_sha256) == CONTACT_NS3_FAILED_CLOCK_SHA256
+        }
+        (13, Some(previous)) => {
+            previous.run_ordinal == 12
+                && hex::encode(previous.master_authorization_sha256) == CONTACT_MASTER_SHA256
+                && previous.master_authorization_sha256 == binding.master_authorization_sha256
+                && hex::encode(previous_clock_sha256) == CONTACT_NS2_FAILED_CLOCK_SHA256
+        }
+        _ => false,
+    }
+}
+fn operational_permit_successor_matches(
+    next: Id,
+    previous: Id,
+    binding: OperationalEffectLeaseBinding,
+    previous_binding: Option<OperationalEffectLeaseBinding>,
+    previous_clock: Id,
+) -> bool {
+    next == previous
+        || (binding.run_ordinal == 5
+            && hex::encode(next) == SUCCESSOR_PERMIT_DIGEST_HEX
+            && hex::encode(previous) == BASE_PERMIT_DIGEST_HEX)
+        || (binding.run_ordinal == 9
+            && previous_binding.is_some_and(|p| p.run_ordinal == 8)
+            && hex::encode(next) == TAIL_SUCCESSOR_PERMIT_DIGEST_HEX
+            && hex::encode(previous) == SUCCESSOR_PERMIT_DIGEST_HEX
+            && hex::encode(previous_clock) == TAIL_PREDECESSOR_CLOCK_SHA256)
+}
 impl VerifiedOperationalClock {
     pub fn check_live(&self, permit: &VerifiedOperationalExtension) -> Result<()> {
         if self.permit != permit.identity {
@@ -530,8 +1772,18 @@ impl VerifiedOperationalClock {
     /// No temporal check of the retained predecessor is made here.
     pub fn check_successor_of(&self, prior: &Self) -> Result<()> {
         let binding = self.effect_lease.ok_or(Error::InvalidAuthorization)?;
-        if prior.effect_lease.is_some()
-            || self.permit != prior.permit
+        // Exact reviewed installed-lease transitions, never an ordinal loop.
+        // Run 3 consumed its allowance without installing a native lease.
+        let allowed =
+            installed_effect_predecessor_matches(binding, prior.effect_lease, prior.clock_sha256());
+        if !allowed
+            || !operational_permit_successor_matches(
+                self.permit,
+                prior.permit,
+                binding,
+                prior.effect_lease,
+                prior.clock_sha256(),
+            )
             || binding.predecessor_clock_sha256 != prior.clock_sha256()
             || self.selection == prior.selection
         {
@@ -540,13 +1792,34 @@ impl VerifiedOperationalClock {
         let old = cj::parse_unique(&prior.raw, MAX_PERMIT_BYTES)?;
         let new = cj::parse_unique(&self.raw, MAX_PERMIT_BYTES)?;
         let n = |v: &serde_json::Value, k: &str| v[k].as_u64().ok_or(Error::InvalidAuthorization);
-        if n(&new, "start_unix")? <= n(&old, "start_unix")?
+        if prior.effect_lease.is_some_and(|p| {
+            binding.checkpoint.height < p.checkpoint.height
+                || (binding.checkpoint.height == p.checkpoint.height
+                    && binding.checkpoint != p.checkpoint)
+        }) || n(&new, "start_unix")? <= n(&old, "start_unix")?
             || (old["boot_id"] == new["boot_id"]
                 && n(&new, "started_monotonic_ns")? <= n(&old, "started_monotonic_ns")?)
         {
             return Err(Error::InvalidAuthorization);
         }
         Ok(())
+    }
+    pub fn monitor_max_height(&self) -> u64 {
+        if hex::encode(self.permit) == TAIL_SUCCESSOR_PERMIT_DIGEST_HEX
+            && self
+                .effect_lease
+                .is_some_and(|b| (9..=23).contains(&b.run_ordinal))
+        {
+            TAIL_MONITOR_MAX_HEIGHT
+        } else if hex::encode(self.permit) == SUCCESSOR_PERMIT_DIGEST_HEX
+            && self
+                .effect_lease
+                .is_some_and(|b| (5..=10).contains(&b.run_ordinal))
+        {
+            5119
+        } else {
+            4607
+        }
     }
     pub fn selection_digest(&self) -> Id {
         self.selection
@@ -661,7 +1934,7 @@ impl VerifiedOperationalTailParticipant {
 }
 
 pub const READER_ADOPTION_SCHEMA: &str = "cec-swaps-s08-operational-reader-adoption-v1";
-pub const READER_ADOPTION_FILE: &str = "s08-operational-extension-reader-adoption-r5.json";
+pub const READER_ADOPTION_FILE: &str = "s08-operational-extension-reader-adoption-r8.json";
 pub const READER_ADOPTION_SCOPE: &str = "READER_IMPLEMENTATION_ONLY_FOR_APPROVED_EXTENSION";
 pub const READER_ADOPTION_BASIS: &str =
     "EXISTING_STANDING_COMPLETION_GRANT_AND_APPROVED_OPERATIONAL_EXTENSION";
@@ -776,8 +2049,15 @@ impl VerifiedReaderAdoption {
     pub fn check_current(&self) -> Result<()> {
         use std::path::Path;
         let root = Path::new(RUN_ROOT);
-        let selection_path = root.join("s08-operational-extension-selection-r5.json");
-        let permit_path = root.join("s08-operational-extension-permit.json");
+        let paths = OperationalExecutionPaths::selected()?;
+        if !(5..=23).contains(&paths.ordinal) {
+            return Err(Error::InvalidAuthorization);
+        }
+        let selection_path = root.join(&paths.selection);
+        let permit_path = root.join(paths.permit_file());
+        if paths.permit_file() != self.extension.permit_filename() {
+            return Err(Error::InvalidAuthorization);
+        }
         if std::env::var_os("CEC_SWAPS_S08_OPERATIONAL_EXTENSION_SELECTION").as_deref()
             != Some(selection_path.as_os_str())
             || std::env::var_os("CEC_SWAPS_S08_OPERATIONAL_EXTENSION").as_deref()
@@ -812,16 +2092,12 @@ impl VerifiedReaderAdoption {
             return Err(Error::InvalidAuthorization);
         }
         let roles = cj::parse_unique(
-            &reader_pin(
-                &selection["roles"],
-                &root.join("s08-operational-extension-roles-r5.json"),
-                1 << 20,
-            )?,
+            &reader_pin(&selection["roles"], &root.join(&paths.roles), 1 << 20)?,
             1 << 20,
         )?;
         let selected_record = reader_pin(
             &roles["_build_metadata"]["reader_adoption"],
-            &root.join(READER_ADOPTION_FILE),
+            &root.join(&paths.reader_adoption),
             MAX_PERMIT_BYTES,
         )?;
         if selected_record != self.raw
@@ -905,6 +2181,2136 @@ fn reader_pin(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn store_artifact_correction_has_one_closed_path_and_preserves_clock_paths() {
+        let corrected = OperationalExecutionPaths::store_corrected();
+        let original = OperationalExecutionPaths::for_ordinal(12).unwrap();
+        assert_eq!(corrected.ordinal, 12);
+        assert_eq!(corrected.clock, original.clock);
+        assert_eq!(corrected.pin, original.pin);
+        assert_eq!(corrected.query, original.query);
+        assert_eq!(corrected.time_owner, original.time_owner);
+        assert!(corrected.is_store_corrected());
+        assert!(!original.is_store_corrected());
+        let root = std::path::Path::new(RUN_ROOT);
+        assert!(
+            OperationalExecutionPaths::from_selection(&root.join(&corrected.selection))
+                .unwrap()
+                .is_store_corrected()
+        );
+        for bad in [
+            "s08-operational-extension-selection-r15-store-corrected-2.json",
+            "s08-operational-extension-selection-r16-store-corrected.json",
+        ] {
+            assert!(OperationalExecutionPaths::from_selection(&root.join(bad)).is_err());
+        }
+        assert_eq!(
+            original
+                .clock_selection_digest(b"unchanged selection")
+                .unwrap(),
+            <Id>::from(Sha256::digest(b"unchanged selection"))
+        );
+    }
+
+    #[test]
+    fn contact_time_artifact_successor_keeps_failed_and_installed_clocks_distinct() {
+        let tail =
+            VerifiedOperationalExtension::verify(&approved_tail_successor_permit_bytes().unwrap())
+                .unwrap();
+        let (unix, mono, boot) = live_now().unwrap();
+        let selection = [121; 32];
+        let wire = serde_json::json!({
+            "schema":CLOCK_CONTACT_SUCCESSOR_SCHEMA,"root":RUN_ROOT,
+            "owner_decision_sha256":DECISION_SHA256,
+            "time_owner_decision_sha256":CONTACT_SUCCESSOR_TIME_OWNER_SHA256,
+            "selection_sha256":hex::encode(selection),"permit_sha256":hex::encode(tail.permit_sha256()),
+            "boot_id":boot,"started_monotonic_ns":mono,
+            "action_deadline_monotonic_ns":mono+6_600_000_000_000u64,
+            "deadline_monotonic_ns":mono+7_200_000_000_000u64,"start_unix":unix,
+            "action_deadline_unix":unix+6600,"deadline_unix":unix+7200,"budget_seconds":7200,
+            "cleanup_reserve_seconds":600,"master_authorization_sha256":CONTACT_MASTER_SHA256,
+            "run_ordinal":12,"predecessor_clock_sha256":CONTACT_PREDECESSOR_CLOCK_SHA256,
+            "checkpoint_height":5001,
+            "checkpoint_block_hash_hex":"b081a6c4b1fd44c37d64a815df4962f0ea0a25778b7bcebe48ad8440f902361d",
+            "checkpoint_state_hash_hex":"6b4f98aeacc10bd79fbd3d7f01336da01b5cec1edbd4d09d467b4b805f5d25af",
+            "failed_clock_sha256":CONTACT_FAILED_CLOCK_SHA256,
+            "failed_selection_sha256":CONTACT_FAILED_SELECTION_SHA256,
+            "failed_cleanup_sha256":CONTACT_FAILED_CLEANUP_SHA256,
+            "original_preparation_receipt_sha256":CONTACT_PREPARATION_RECEIPT_SHA256,
+        });
+        let raw = cj::encode(&wire).unwrap();
+        let clock = tail.verify_live_clock(&raw, selection).unwrap();
+        assert_eq!(clock.monitor_max_height(), 6143);
+        let binding = clock.effect_lease().unwrap();
+        assert_eq!(binding.run_ordinal, 12);
+        assert_eq!(
+            hex::encode(binding.master_authorization_sha256),
+            CONTACT_MASTER_SHA256
+        );
+        let mut previous = binding;
+        previous.run_ordinal = 10;
+        previous.master_authorization_sha256 = id(FURTHER_MASTER_SHA256).unwrap();
+        assert!(installed_effect_predecessor_matches(
+            binding,
+            Some(previous),
+            id(CONTACT_PREDECESSOR_CLOCK_SHA256).unwrap()
+        ));
+        previous.run_ordinal = 11;
+        previous.master_authorization_sha256 = id(CONTACT_MASTER_SHA256).unwrap();
+        assert!(!installed_effect_predecessor_matches(
+            binding,
+            Some(previous),
+            id(CONTACT_FAILED_CLOCK_SHA256).unwrap()
+        ));
+        assert!(
+            tail.verify_clock_binding(&raw, id(CONTACT_FAILED_SELECTION_SHA256).unwrap())
+                .is_err()
+        );
+        for (field, value) in [
+            ("schema", serde_json::json!(CLOCK_CONTACT_SCHEMA)),
+            ("run_ordinal", serde_json::json!(11)),
+            ("run_ordinal", serde_json::json!(13)),
+            (
+                "time_owner_decision_sha256",
+                serde_json::json!(CONTACT_MASTER_SHA256),
+            ),
+            (
+                "master_authorization_sha256",
+                serde_json::json!(CONTACT_SUCCESSOR_TIME_OWNER_SHA256),
+            ),
+            (
+                "predecessor_clock_sha256",
+                serde_json::json!(CONTACT_FAILED_CLOCK_SHA256),
+            ),
+            ("checkpoint_height", serde_json::json!(5002)),
+            (
+                "checkpoint_block_hash_hex",
+                serde_json::json!("aa".repeat(32)),
+            ),
+            (
+                "checkpoint_state_hash_hex",
+                serde_json::json!("aa".repeat(32)),
+            ),
+            ("failed_clock_sha256", serde_json::json!("aa".repeat(32))),
+            (
+                "failed_selection_sha256",
+                serde_json::json!("aa".repeat(32)),
+            ),
+            ("failed_cleanup_sha256", serde_json::json!("aa".repeat(32))),
+            (
+                "original_preparation_receipt_sha256",
+                serde_json::json!("aa".repeat(32)),
+            ),
+            ("budget_seconds", serde_json::json!(10800)),
+            ("action_deadline_unix", serde_json::json!(unix + 6601)),
+        ] {
+            let mut changed = wire.clone();
+            changed[field] = value;
+            assert!(
+                tail.verify_clock_binding(&cj::encode(&changed).unwrap(), selection)
+                    .is_err(),
+                "{field}"
+            );
+        }
+        let mut missing = wire.clone();
+        missing
+            .as_object_mut()
+            .unwrap()
+            .remove("failed_clock_sha256");
+        assert!(
+            tail.verify_clock_binding(&cj::encode(&missing).unwrap(), selection)
+                .is_err()
+        );
+        let mut pre_cleanup = wire.clone();
+        pre_cleanup["start_unix"] = 1794496015u64.into();
+        pre_cleanup["action_deadline_unix"] = (1794496015u64 + 6600).into();
+        pre_cleanup["deadline_unix"] = (1794496015u64 + 7200).into();
+        assert!(
+            tail.verify_clock_binding(&cj::encode(&pre_cleanup).unwrap(), selection)
+                .is_err()
+        );
+        let paths = OperationalExecutionPaths::for_ordinal(12).unwrap();
+        assert_eq!(
+            paths.selection,
+            "s08-operational-extension-selection-r15.json"
+        );
+        assert_eq!(paths.time_owner, CONTACT_SUCCESSOR_TIME_OWNER_FILE);
+        assert_eq!(paths.permit_file(), tail.permit_filename());
+        assert!(OperationalExecutionPaths::for_ordinal(24).is_err());
+    }
+    #[test]
+    fn ns2_time_artifact_successor_requires_actual_installed_lease_and_stopped_checkpoint() {
+        let tail =
+            VerifiedOperationalExtension::verify(&approved_tail_successor_permit_bytes().unwrap())
+                .unwrap();
+        let (unix, mono, boot) = live_now().unwrap();
+        let selection = [121; 32];
+        let wire = serde_json::json!({
+            "schema":CLOCK_CONTACT_NS2_SCHEMA,"root":RUN_ROOT,
+            "owner_decision_sha256":DECISION_SHA256,
+            "time_owner_decision_sha256":CONTACT_NS2_TIME_OWNER_SHA256,
+            "selection_sha256":hex::encode(selection),"permit_sha256":hex::encode(tail.permit_sha256()),
+            "boot_id":boot,"started_monotonic_ns":mono,
+            "action_deadline_monotonic_ns":mono+6_600_000_000_000u64,
+            "deadline_monotonic_ns":mono+7_200_000_000_000u64,"start_unix":unix,
+            "action_deadline_unix":unix+6600,"deadline_unix":unix+7200,"budget_seconds":7200,
+            "cleanup_reserve_seconds":600,"master_authorization_sha256":CONTACT_MASTER_SHA256,
+            "run_ordinal":13,"predecessor_clock_sha256":CONTACT_NS2_FAILED_CLOCK_SHA256,
+            "checkpoint_height":CONTACT_NS2_CHECKPOINT_HEIGHT,
+            "checkpoint_block_hash_hex":CONTACT_NS2_CHECKPOINT_BLOCK_HEX,
+            "checkpoint_state_hash_hex":CONTACT_NS2_CHECKPOINT_STATE_HEX,
+            "failed_clock_sha256":CONTACT_NS2_FAILED_CLOCK_SHA256,
+            "failed_selection_sha256":CONTACT_NS2_FAILED_SELECTION_SHA256,
+            "failed_cleanup_sha256":CONTACT_NS2_FAILED_CLEANUP_SHA256,
+            "original_preparation_receipt_sha256":CONTACT_PREPARATION_RECEIPT_SHA256,
+        });
+        let raw = cj::encode(&wire).unwrap();
+        let clock = tail.verify_live_clock(&raw, selection).unwrap();
+        assert_eq!(clock.monitor_max_height(), 6143);
+        let binding = clock.effect_lease().unwrap();
+        assert_eq!(binding.run_ordinal, 13);
+        assert_eq!(
+            hex::encode(binding.master_authorization_sha256),
+            CONTACT_MASTER_SHA256
+        );
+        let mut previous = binding;
+        previous.run_ordinal = 12;
+        previous.master_authorization_sha256 = id(CONTACT_MASTER_SHA256).unwrap();
+        assert!(installed_effect_predecessor_matches(
+            binding,
+            Some(previous),
+            id(CONTACT_NS2_FAILED_CLOCK_SHA256).unwrap()
+        ));
+        previous.run_ordinal = 11;
+        previous.master_authorization_sha256 = id(CONTACT_MASTER_SHA256).unwrap();
+        assert!(!installed_effect_predecessor_matches(
+            binding,
+            Some(previous),
+            id(CONTACT_NS2_FAILED_CLOCK_SHA256).unwrap()
+        ));
+        assert!(
+            tail.verify_clock_binding(&raw, id(CONTACT_NS2_FAILED_SELECTION_SHA256).unwrap())
+                .is_err()
+        );
+        for (field, value) in [
+            ("schema", serde_json::json!(CLOCK_CONTACT_SCHEMA)),
+            ("run_ordinal", serde_json::json!(11)),
+            ("run_ordinal", serde_json::json!(12)),
+            (
+                "time_owner_decision_sha256",
+                serde_json::json!(CONTACT_MASTER_SHA256),
+            ),
+            (
+                "master_authorization_sha256",
+                serde_json::json!(CONTACT_NS2_TIME_OWNER_SHA256),
+            ),
+            (
+                "predecessor_clock_sha256",
+                serde_json::json!(CONTACT_PREDECESSOR_CLOCK_SHA256),
+            ),
+            ("checkpoint_height", serde_json::json!(5001)),
+            (
+                "checkpoint_block_hash_hex",
+                serde_json::json!("aa".repeat(32)),
+            ),
+            (
+                "checkpoint_state_hash_hex",
+                serde_json::json!("aa".repeat(32)),
+            ),
+            ("failed_clock_sha256", serde_json::json!("aa".repeat(32))),
+            (
+                "failed_selection_sha256",
+                serde_json::json!("aa".repeat(32)),
+            ),
+            ("failed_cleanup_sha256", serde_json::json!("aa".repeat(32))),
+            (
+                "original_preparation_receipt_sha256",
+                serde_json::json!("aa".repeat(32)),
+            ),
+            ("budget_seconds", serde_json::json!(10800)),
+            ("action_deadline_unix", serde_json::json!(unix + 6601)),
+        ] {
+            let mut changed = wire.clone();
+            changed[field] = value;
+            assert!(
+                tail.verify_clock_binding(&cj::encode(&changed).unwrap(), selection)
+                    .is_err(),
+                "{field}"
+            );
+        }
+        let mut missing = wire.clone();
+        missing
+            .as_object_mut()
+            .unwrap()
+            .remove("failed_clock_sha256");
+        assert!(
+            tail.verify_clock_binding(&cj::encode(&missing).unwrap(), selection)
+                .is_err()
+        );
+        let mut pre_cleanup = wire.clone();
+        pre_cleanup["start_unix"] = CONTACT_NS2_AFTER_UNIX.into();
+        pre_cleanup["action_deadline_unix"] = (CONTACT_NS2_AFTER_UNIX + 6600).into();
+        pre_cleanup["deadline_unix"] = (CONTACT_NS2_AFTER_UNIX + 7200).into();
+        assert!(
+            tail.verify_clock_binding(&cj::encode(&pre_cleanup).unwrap(), selection)
+                .is_err()
+        );
+        let paths = OperationalExecutionPaths::for_ordinal(13).unwrap();
+        assert_eq!(
+            paths.selection,
+            "s08-operational-extension-selection-r16.json"
+        );
+        assert_eq!(paths.time_owner, CONTACT_NS2_TIME_OWNER_FILE);
+        assert_eq!(paths.permit_file(), tail.permit_filename());
+        assert!(OperationalExecutionPaths::for_ordinal(24).is_err());
+    }
+    #[test]
+    fn ns3_time_artifact_successor_requires_actual_installed_lease_and_stopped_checkpoint() {
+        let tail =
+            VerifiedOperationalExtension::verify(&approved_tail_successor_permit_bytes().unwrap())
+                .unwrap();
+        let (unix, mono, boot) = live_now().unwrap();
+        let selection = [121; 32];
+        let wire = serde_json::json!({
+            "schema":CLOCK_CONTACT_NS3_SCHEMA,"root":RUN_ROOT,
+            "owner_decision_sha256":DECISION_SHA256,
+            "time_owner_decision_sha256":CONTACT_NS3_TIME_OWNER_SHA256,
+            "selection_sha256":hex::encode(selection),"permit_sha256":hex::encode(tail.permit_sha256()),
+            "boot_id":boot,"started_monotonic_ns":mono,
+            "action_deadline_monotonic_ns":mono+6_600_000_000_000u64,
+            "deadline_monotonic_ns":mono+7_200_000_000_000u64,"start_unix":unix,
+            "action_deadline_unix":unix+6600,"deadline_unix":unix+7200,"budget_seconds":7200,
+            "cleanup_reserve_seconds":600,"master_authorization_sha256":CONTACT_MASTER_SHA256,
+            "run_ordinal":14,"predecessor_clock_sha256":CONTACT_NS3_FAILED_CLOCK_SHA256,
+            "checkpoint_height":CONTACT_NS3_CHECKPOINT_HEIGHT,
+            "checkpoint_block_hash_hex":CONTACT_NS3_CHECKPOINT_BLOCK_HEX,
+            "checkpoint_state_hash_hex":CONTACT_NS3_CHECKPOINT_STATE_HEX,
+            "failed_clock_sha256":CONTACT_NS3_FAILED_CLOCK_SHA256,
+            "failed_selection_sha256":CONTACT_NS3_FAILED_SELECTION_SHA256,
+            "failed_cleanup_sha256":CONTACT_NS3_FAILED_CLEANUP_SHA256,
+            "original_preparation_receipt_sha256":CONTACT_PREPARATION_RECEIPT_SHA256,
+        });
+        let raw = cj::encode(&wire).unwrap();
+        let clock = tail.verify_live_clock(&raw, selection).unwrap();
+        assert_eq!(clock.monitor_max_height(), 6143);
+        let binding = clock.effect_lease().unwrap();
+        assert_eq!(binding.run_ordinal, 14);
+        assert_eq!(
+            hex::encode(binding.master_authorization_sha256),
+            CONTACT_MASTER_SHA256
+        );
+        let mut previous = binding;
+        previous.run_ordinal = 13;
+        previous.master_authorization_sha256 = id(CONTACT_MASTER_SHA256).unwrap();
+        assert!(installed_effect_predecessor_matches(
+            binding,
+            Some(previous),
+            id(CONTACT_NS3_FAILED_CLOCK_SHA256).unwrap()
+        ));
+        assert!(!installed_effect_predecessor_matches(
+            binding,
+            Some(previous),
+            id(CONTACT_NS2_FAILED_CLOCK_SHA256).unwrap()
+        ));
+        previous.master_authorization_sha256 = id(FURTHER_MASTER_SHA256).unwrap();
+        assert!(!installed_effect_predecessor_matches(
+            binding,
+            Some(previous),
+            id(CONTACT_NS3_FAILED_CLOCK_SHA256).unwrap()
+        ));
+        previous.run_ordinal = 12;
+        previous.master_authorization_sha256 = id(CONTACT_MASTER_SHA256).unwrap();
+        assert!(!installed_effect_predecessor_matches(
+            binding,
+            Some(previous),
+            id(CONTACT_NS3_FAILED_CLOCK_SHA256).unwrap()
+        ));
+        assert!(
+            tail.verify_clock_binding(&raw, id(CONTACT_NS3_FAILED_SELECTION_SHA256).unwrap())
+                .is_err()
+        );
+        for (field, value) in [
+            ("schema", serde_json::json!(CLOCK_CONTACT_SCHEMA)),
+            ("run_ordinal", serde_json::json!(11)),
+            ("run_ordinal", serde_json::json!(12)),
+            ("run_ordinal", serde_json::json!(13)),
+            (
+                "time_owner_decision_sha256",
+                serde_json::json!(CONTACT_MASTER_SHA256),
+            ),
+            (
+                "master_authorization_sha256",
+                serde_json::json!(CONTACT_NS3_TIME_OWNER_SHA256),
+            ),
+            (
+                "predecessor_clock_sha256",
+                serde_json::json!(CONTACT_PREDECESSOR_CLOCK_SHA256),
+            ),
+            ("checkpoint_height", serde_json::json!(5001)),
+            (
+                "checkpoint_block_hash_hex",
+                serde_json::json!("aa".repeat(32)),
+            ),
+            (
+                "checkpoint_state_hash_hex",
+                serde_json::json!("aa".repeat(32)),
+            ),
+            ("failed_clock_sha256", serde_json::json!("aa".repeat(32))),
+            (
+                "failed_selection_sha256",
+                serde_json::json!("aa".repeat(32)),
+            ),
+            ("failed_cleanup_sha256", serde_json::json!("aa".repeat(32))),
+            (
+                "original_preparation_receipt_sha256",
+                serde_json::json!("aa".repeat(32)),
+            ),
+            ("budget_seconds", serde_json::json!(10800)),
+            ("action_deadline_unix", serde_json::json!(unix + 6601)),
+        ] {
+            let mut changed = wire.clone();
+            changed[field] = value;
+            assert!(
+                tail.verify_clock_binding(&cj::encode(&changed).unwrap(), selection)
+                    .is_err(),
+                "{field}"
+            );
+        }
+        let mut missing = wire.clone();
+        missing
+            .as_object_mut()
+            .unwrap()
+            .remove("failed_clock_sha256");
+        assert!(
+            tail.verify_clock_binding(&cj::encode(&missing).unwrap(), selection)
+                .is_err()
+        );
+        let mut pre_cleanup = wire.clone();
+        pre_cleanup["start_unix"] = CONTACT_NS3_AFTER_UNIX.into();
+        pre_cleanup["action_deadline_unix"] = (CONTACT_NS3_AFTER_UNIX + 6600).into();
+        pre_cleanup["deadline_unix"] = (CONTACT_NS3_AFTER_UNIX + 7200).into();
+        assert!(
+            tail.verify_clock_binding(&cj::encode(&pre_cleanup).unwrap(), selection)
+                .is_err()
+        );
+        let paths = OperationalExecutionPaths::for_ordinal(14).unwrap();
+        assert_eq!(
+            paths.selection,
+            "s08-operational-extension-selection-r17-ready.json"
+        );
+        assert_eq!(
+            paths.roles,
+            "s08-operational-extension-roles-r17-ready.json"
+        );
+        assert_eq!(
+            paths.reader_adoption,
+            "s08-operational-extension-reader-adoption-r17-ready.json"
+        );
+        assert_eq!(paths.clock, "s08-operational-extension-started-r17.json");
+        assert_eq!(paths.query, "s08-operational-extension-query-r17.json");
+        assert_eq!(paths.pin, "swap-s08-operational-effect-lease-r17.json");
+        let root = std::path::Path::new(RUN_ROOT);
+        assert_eq!(
+            OperationalExecutionPaths::from_selection(&root.join(&paths.selection))
+                .unwrap()
+                .ordinal,
+            14
+        );
+        for refused in [
+            "s08-operational-extension-selection-r17.json",
+            "s08-operational-extension-selection-r17-checked.json",
+            "s08-operational-extension-selection-r17-final.json",
+            "s08-operational-extension-selection-r17-ready-copy.json",
+            "s08-operational-extension-selection-r18-ready.json",
+        ] {
+            assert!(OperationalExecutionPaths::from_selection(&root.join(refused)).is_err());
+        }
+        assert_eq!(paths.time_owner, CONTACT_NS3_TIME_OWNER_FILE);
+        assert_eq!(paths.permit_file(), tail.permit_filename());
+        assert!(OperationalExecutionPaths::for_ordinal(24).is_err());
+    }
+    #[test]
+    fn ns4_clock_is_one_receive_only_successor_of_the_installed_ns3_lease() {
+        let tail =
+            VerifiedOperationalExtension::verify(&approved_tail_successor_permit_bytes().unwrap())
+                .unwrap();
+        let selection = [122; 32];
+        let start = CONTACT_NS4_AFTER_UNIX + 1;
+        let wire = serde_json::json!({
+            "schema":CLOCK_CONTACT_NS4_SCHEMA,"root":RUN_ROOT,"owner_decision_sha256":DECISION_SHA256,
+            "time_owner_decision_sha256":CONTACT_NS4_TIME_OWNER_SHA256,"selection_sha256":hex::encode(selection),
+            "permit_sha256":hex::encode(tail.permit_sha256()),"boot_id":"ns4-data-only",
+            "started_monotonic_ns":1u64,"action_deadline_monotonic_ns":6_600_000_000_001u64,
+            "deadline_monotonic_ns":7_200_000_000_001u64,"start_unix":start,
+            "action_deadline_unix":start+6600,"deadline_unix":start+7200,
+            "budget_seconds":7200,"cleanup_reserve_seconds":600,"master_authorization_sha256":CONTACT_MASTER_SHA256,
+            "run_ordinal":15,"predecessor_clock_sha256":CONTACT_NS4_PREDECESSOR_CLOCK_SHA256,
+            "failed_clock_sha256":CONTACT_NS4_PREDECESSOR_CLOCK_SHA256,
+            "failed_selection_sha256":CONTACT_NS4_PREDECESSOR_SELECTION_SHA256,
+            "failed_cleanup_sha256":CONTACT_NS4_PREDECESSOR_CLEANUP_SHA256,
+            "original_preparation_receipt_sha256":CONTACT_PREPARATION_RECEIPT_SHA256,
+            "confirmed_transfer_sha256":CONTACT_NS4_CONFIRMED_TRANSFER_SHA256,
+            "checkpoint_height":CONTACT_NS4_CHECKPOINT_HEIGHT,
+            "checkpoint_block_hash_hex":CONTACT_NS4_CHECKPOINT_BLOCK_HEX,
+            "checkpoint_state_hash_hex":CONTACT_NS4_CHECKPOINT_STATE_HEX
+        });
+        let clock = tail
+            .verify_clock_binding(&cj::encode(&wire).unwrap(), selection)
+            .unwrap();
+        assert_eq!(clock.monitor_max_height(), 6143);
+        assert_eq!((tail.max_native_height(), MAX_HANDOVERS), (6144, 14));
+        assert!(clock.check_live(&tail).is_err());
+        let binding = clock.effect_lease().unwrap();
+        let mut prior = binding;
+        prior.run_ordinal = 14;
+        assert!(installed_effect_predecessor_matches(
+            binding,
+            Some(prior),
+            id(CONTACT_NS4_PREDECESSOR_CLOCK_SHA256).unwrap()
+        ));
+        prior.run_ordinal = 13;
+        assert!(!installed_effect_predecessor_matches(
+            binding,
+            Some(prior),
+            id(CONTACT_NS4_PREDECESSOR_CLOCK_SHA256).unwrap()
+        ));
+        for (field, value) in [
+            ("run_ordinal", serde_json::json!(16)),
+            ("schema", serde_json::json!(CLOCK_CONTACT_NS3_SCHEMA)),
+            (
+                "time_owner_decision_sha256",
+                serde_json::json!(CONTACT_NS3_TIME_OWNER_SHA256),
+            ),
+            (
+                "master_authorization_sha256",
+                serde_json::json!(CONTACT_NS4_TIME_OWNER_SHA256),
+            ),
+            (
+                "predecessor_clock_sha256",
+                serde_json::json!(CONTACT_NS3_FAILED_CLOCK_SHA256),
+            ),
+            ("failed_clock_sha256", serde_json::json!("aa".repeat(32))),
+            (
+                "failed_selection_sha256",
+                serde_json::json!("aa".repeat(32)),
+            ),
+            ("failed_cleanup_sha256", serde_json::json!("aa".repeat(32))),
+            (
+                "confirmed_transfer_sha256",
+                serde_json::json!("aa".repeat(32)),
+            ),
+            (
+                "checkpoint_height",
+                serde_json::json!(CONTACT_NS4_CHECKPOINT_HEIGHT - 1),
+            ),
+            (
+                "checkpoint_state_hash_hex",
+                serde_json::json!("aa".repeat(32)),
+            ),
+            ("budget_seconds", serde_json::json!(10800)),
+        ] {
+            let mut crossed = wire.clone();
+            crossed[field] = value;
+            assert!(
+                tail.verify_clock_binding(&cj::encode(&crossed).unwrap(), selection)
+                    .is_err(),
+                "{field}"
+            );
+        }
+        let mut missing = wire.clone();
+        missing
+            .as_object_mut()
+            .unwrap()
+            .remove("confirmed_transfer_sha256");
+        assert!(
+            tail.verify_clock_binding(&cj::encode(&missing).unwrap(), selection)
+                .is_err()
+        );
+        let paths = OperationalExecutionPaths::for_ordinal(15).unwrap();
+        assert_eq!(
+            paths.selection,
+            "s08-operational-extension-selection-r18-checked.json"
+        );
+        assert_eq!(
+            paths.roles,
+            "s08-operational-extension-roles-r18-checked.json"
+        );
+        assert_eq!(
+            paths.reader_adoption,
+            "s08-operational-extension-reader-adoption-r18-checked.json"
+        );
+        assert_eq!(paths.clock, "s08-operational-extension-started-r18.json");
+        assert_eq!(paths.time_owner, CONTACT_NS4_TIME_OWNER_FILE);
+        assert_eq!(
+            OperationalExecutionPaths::from_selection(
+                &std::path::Path::new(RUN_ROOT).join(&paths.selection)
+            )
+            .unwrap()
+            .ordinal,
+            15
+        );
+        assert!(OperationalExecutionPaths::for_ordinal(24).is_err());
+        for refused in [
+            "s08-operational-extension-selection-r18.json",
+            "s08-operational-extension-selection-r18-ready.json",
+            "s08-operational-extension-selection-r18-checked-copy.json",
+        ] {
+            assert!(
+                OperationalExecutionPaths::from_selection(
+                    &std::path::Path::new(RUN_ROOT).join(refused)
+                )
+                .is_err()
+            );
+        }
+    }
+    #[test]
+    fn ns5_clock_is_one_receive_only_successor_of_the_installed_ns4_lease() {
+        let tail =
+            VerifiedOperationalExtension::verify(&approved_tail_successor_permit_bytes().unwrap())
+                .unwrap();
+        let selection = [122; 32];
+        let start = CONTACT_NS5_AFTER_UNIX + 1;
+        let wire = serde_json::json!({
+            "schema":CLOCK_CONTACT_NS5_SCHEMA,"root":RUN_ROOT,"owner_decision_sha256":DECISION_SHA256,
+            "time_owner_decision_sha256":CONTACT_NS5_TIME_OWNER_SHA256,"selection_sha256":hex::encode(selection),
+            "permit_sha256":hex::encode(tail.permit_sha256()),"boot_id":"ns5-data-only",
+            "started_monotonic_ns":1u64,"action_deadline_monotonic_ns":6_600_000_000_001u64,
+            "deadline_monotonic_ns":7_200_000_000_001u64,"start_unix":start,
+            "action_deadline_unix":start+6600,"deadline_unix":start+7200,
+            "budget_seconds":7200,"cleanup_reserve_seconds":600,"master_authorization_sha256":CONTACT_MASTER_SHA256,
+            "run_ordinal":16,"predecessor_clock_sha256":CONTACT_NS5_PREDECESSOR_CLOCK_SHA256,
+            "failed_clock_sha256":CONTACT_NS5_PREDECESSOR_CLOCK_SHA256,
+            "failed_selection_sha256":CONTACT_NS5_PREDECESSOR_SELECTION_SHA256,
+            "failed_cleanup_sha256":CONTACT_NS5_PREDECESSOR_CLEANUP_SHA256,
+            "original_preparation_receipt_sha256":CONTACT_PREPARATION_RECEIPT_SHA256,
+            "confirmed_transfer_sha256":CONTACT_NS5_CONFIRMED_TRANSFER_SHA256,
+            "checkpoint_height":CONTACT_NS5_CHECKPOINT_HEIGHT,
+            "checkpoint_block_hash_hex":CONTACT_NS5_CHECKPOINT_BLOCK_HEX,
+            "checkpoint_state_hash_hex":CONTACT_NS5_CHECKPOINT_STATE_HEX
+        });
+        let clock = tail
+            .verify_clock_binding(&cj::encode(&wire).unwrap(), selection)
+            .unwrap();
+        assert_eq!(clock.monitor_max_height(), 6143);
+        assert_eq!((tail.max_native_height(), MAX_HANDOVERS), (6144, 14));
+        assert!(clock.check_live(&tail).is_err());
+        let binding = clock.effect_lease().unwrap();
+        let mut prior = binding;
+        prior.run_ordinal = 15;
+        assert!(installed_effect_predecessor_matches(
+            binding,
+            Some(prior),
+            id(CONTACT_NS5_PREDECESSOR_CLOCK_SHA256).unwrap()
+        ));
+        prior.run_ordinal = 14;
+        assert!(!installed_effect_predecessor_matches(
+            binding,
+            Some(prior),
+            id(CONTACT_NS5_PREDECESSOR_CLOCK_SHA256).unwrap()
+        ));
+        for (field, value) in [
+            ("run_ordinal", serde_json::json!(17)),
+            ("schema", serde_json::json!(CLOCK_CONTACT_NS3_SCHEMA)),
+            (
+                "time_owner_decision_sha256",
+                serde_json::json!(CONTACT_NS3_TIME_OWNER_SHA256),
+            ),
+            (
+                "master_authorization_sha256",
+                serde_json::json!(CONTACT_NS5_TIME_OWNER_SHA256),
+            ),
+            (
+                "predecessor_clock_sha256",
+                serde_json::json!(CONTACT_NS3_FAILED_CLOCK_SHA256),
+            ),
+            ("failed_clock_sha256", serde_json::json!("aa".repeat(32))),
+            (
+                "failed_selection_sha256",
+                serde_json::json!("aa".repeat(32)),
+            ),
+            ("failed_cleanup_sha256", serde_json::json!("aa".repeat(32))),
+            (
+                "confirmed_transfer_sha256",
+                serde_json::json!("aa".repeat(32)),
+            ),
+            (
+                "checkpoint_height",
+                serde_json::json!(CONTACT_NS5_CHECKPOINT_HEIGHT - 1),
+            ),
+            (
+                "checkpoint_state_hash_hex",
+                serde_json::json!("aa".repeat(32)),
+            ),
+            ("budget_seconds", serde_json::json!(10800)),
+        ] {
+            let mut crossed = wire.clone();
+            crossed[field] = value;
+            assert!(
+                tail.verify_clock_binding(&cj::encode(&crossed).unwrap(), selection)
+                    .is_err(),
+                "{field}"
+            );
+        }
+        let mut missing = wire.clone();
+        missing
+            .as_object_mut()
+            .unwrap()
+            .remove("confirmed_transfer_sha256");
+        assert!(
+            tail.verify_clock_binding(&cj::encode(&missing).unwrap(), selection)
+                .is_err()
+        );
+        let paths = OperationalExecutionPaths::for_ordinal(16).unwrap();
+        assert_eq!(
+            paths.selection,
+            "s08-operational-extension-selection-r19-checked.json"
+        );
+        assert_eq!(
+            paths.roles,
+            "s08-operational-extension-roles-r19-checked.json"
+        );
+        assert_eq!(
+            paths.reader_adoption,
+            "s08-operational-extension-reader-adoption-r19-checked.json"
+        );
+        assert_eq!(paths.clock, "s08-operational-extension-started-r19.json");
+        assert_eq!(paths.time_owner, CONTACT_NS5_TIME_OWNER_FILE);
+        assert_eq!(
+            OperationalExecutionPaths::from_selection(
+                &std::path::Path::new(RUN_ROOT).join(&paths.selection)
+            )
+            .unwrap()
+            .ordinal,
+            16
+        );
+        assert!(OperationalExecutionPaths::for_ordinal(24).is_err());
+        for refused in [
+            "s08-operational-extension-selection-r19-copy.json",
+            "s08-operational-extension-selection-r19-ready.json",
+            "s08-operational-extension-selection-r19-checked-copy.json",
+        ] {
+            assert!(
+                OperationalExecutionPaths::from_selection(
+                    &std::path::Path::new(RUN_ROOT).join(refused)
+                )
+                .is_err()
+            );
+        }
+    }
+    #[test]
+    fn ns6_clock_is_one_receive_only_successor_of_the_installed_ns5_lease() {
+        let tail =
+            VerifiedOperationalExtension::verify(&approved_tail_successor_permit_bytes().unwrap())
+                .unwrap();
+        let selection = [122; 32];
+        let start = CONTACT_NS6_AFTER_UNIX + 1;
+        let wire = serde_json::json!({
+            "schema":CLOCK_CONTACT_NS6_SCHEMA,"root":RUN_ROOT,"owner_decision_sha256":DECISION_SHA256,
+            "time_owner_decision_sha256":CONTACT_NS6_TIME_OWNER_SHA256,"selection_sha256":hex::encode(selection),
+            "permit_sha256":hex::encode(tail.permit_sha256()),"boot_id":"ns6-data-only",
+            "started_monotonic_ns":1u64,"action_deadline_monotonic_ns":6_600_000_000_001u64,
+            "deadline_monotonic_ns":7_200_000_000_001u64,"start_unix":start,
+            "action_deadline_unix":start+6600,"deadline_unix":start+7200,
+            "budget_seconds":7200,"cleanup_reserve_seconds":600,"master_authorization_sha256":CONTACT_MASTER_SHA256,
+            "run_ordinal":17,"predecessor_clock_sha256":CONTACT_NS6_PREDECESSOR_CLOCK_SHA256,
+            "failed_clock_sha256":CONTACT_NS6_PREDECESSOR_CLOCK_SHA256,
+            "failed_selection_sha256":CONTACT_NS6_PREDECESSOR_SELECTION_SHA256,
+            "failed_cleanup_sha256":CONTACT_NS6_PREDECESSOR_CLEANUP_SHA256,
+            "original_preparation_receipt_sha256":CONTACT_PREPARATION_RECEIPT_SHA256,
+            "confirmed_transfer_sha256":CONTACT_NS6_CONFIRMED_TRANSFER_SHA256,
+            "checkpoint_height":CONTACT_NS6_CHECKPOINT_HEIGHT,
+            "checkpoint_block_hash_hex":CONTACT_NS6_CHECKPOINT_BLOCK_HEX,
+            "checkpoint_state_hash_hex":CONTACT_NS6_CHECKPOINT_STATE_HEX
+        });
+        let clock = tail
+            .verify_clock_binding(&cj::encode(&wire).unwrap(), selection)
+            .unwrap();
+        assert_eq!(clock.monitor_max_height(), 6143);
+        assert_eq!((tail.max_native_height(), MAX_HANDOVERS), (6144, 14));
+        assert!(clock.check_live(&tail).is_err());
+        let binding = clock.effect_lease().unwrap();
+        let mut prior = binding;
+        prior.run_ordinal = 16;
+        assert!(installed_effect_predecessor_matches(
+            binding,
+            Some(prior),
+            id(CONTACT_NS6_PREDECESSOR_CLOCK_SHA256).unwrap()
+        ));
+        prior.run_ordinal = 14;
+        assert!(!installed_effect_predecessor_matches(
+            binding,
+            Some(prior),
+            id(CONTACT_NS6_PREDECESSOR_CLOCK_SHA256).unwrap()
+        ));
+        for (field, value) in [
+            ("run_ordinal", serde_json::json!(18)),
+            ("schema", serde_json::json!(CLOCK_CONTACT_NS3_SCHEMA)),
+            (
+                "time_owner_decision_sha256",
+                serde_json::json!(CONTACT_NS3_TIME_OWNER_SHA256),
+            ),
+            (
+                "master_authorization_sha256",
+                serde_json::json!(CONTACT_NS6_TIME_OWNER_SHA256),
+            ),
+            (
+                "predecessor_clock_sha256",
+                serde_json::json!(CONTACT_NS3_FAILED_CLOCK_SHA256),
+            ),
+            ("failed_clock_sha256", serde_json::json!("aa".repeat(32))),
+            (
+                "failed_selection_sha256",
+                serde_json::json!("aa".repeat(32)),
+            ),
+            ("failed_cleanup_sha256", serde_json::json!("aa".repeat(32))),
+            (
+                "confirmed_transfer_sha256",
+                serde_json::json!("aa".repeat(32)),
+            ),
+            (
+                "checkpoint_height",
+                serde_json::json!(CONTACT_NS6_CHECKPOINT_HEIGHT - 1),
+            ),
+            (
+                "checkpoint_state_hash_hex",
+                serde_json::json!("aa".repeat(32)),
+            ),
+            ("budget_seconds", serde_json::json!(10800)),
+        ] {
+            let mut crossed = wire.clone();
+            crossed[field] = value;
+            assert!(
+                tail.verify_clock_binding(&cj::encode(&crossed).unwrap(), selection)
+                    .is_err(),
+                "{field}"
+            );
+        }
+        let mut missing = wire.clone();
+        missing
+            .as_object_mut()
+            .unwrap()
+            .remove("confirmed_transfer_sha256");
+        assert!(
+            tail.verify_clock_binding(&cj::encode(&missing).unwrap(), selection)
+                .is_err()
+        );
+        let paths = OperationalExecutionPaths::for_ordinal(17).unwrap();
+        assert_eq!(
+            paths.selection,
+            "s08-operational-extension-selection-r20-checked.json"
+        );
+        assert_eq!(
+            paths.roles,
+            "s08-operational-extension-roles-r20-checked.json"
+        );
+        assert_eq!(
+            paths.reader_adoption,
+            "s08-operational-extension-reader-adoption-r20-checked.json"
+        );
+        assert_eq!(paths.clock, "s08-operational-extension-started-r20.json");
+        assert_eq!(paths.time_owner, CONTACT_NS6_TIME_OWNER_FILE);
+        assert_eq!(
+            OperationalExecutionPaths::from_selection(
+                &std::path::Path::new(RUN_ROOT).join(&paths.selection)
+            )
+            .unwrap()
+            .ordinal,
+            17
+        );
+        assert!(OperationalExecutionPaths::for_ordinal(24).is_err());
+        for refused in [
+            "s08-operational-extension-selection-r20.json",
+            "s08-operational-extension-selection-r20-ready.json",
+            "s08-operational-extension-selection-r20-checked-copy.json",
+        ] {
+            assert!(
+                OperationalExecutionPaths::from_selection(
+                    &std::path::Path::new(RUN_ROOT).join(refused)
+                )
+                .is_err()
+            );
+        }
+    }
+    #[test]
+    fn ns7_clock_is_one_receive_only_successor_of_the_installed_ns6_lease() {
+        let tail =
+            VerifiedOperationalExtension::verify(&approved_tail_successor_permit_bytes().unwrap())
+                .unwrap();
+        let selection = [122; 32];
+        let start = CONTACT_NS7_AFTER_UNIX + 1;
+        let wire = serde_json::json!({
+            "schema":CLOCK_CONTACT_NS7_SCHEMA,"root":RUN_ROOT,"owner_decision_sha256":DECISION_SHA256,
+            "time_owner_decision_sha256":CONTACT_NS7_TIME_OWNER_SHA256,"selection_sha256":hex::encode(selection),
+            "permit_sha256":hex::encode(tail.permit_sha256()),"boot_id":"ns7-data-only",
+            "started_monotonic_ns":1u64,"action_deadline_monotonic_ns":6_600_000_000_001u64,
+            "deadline_monotonic_ns":7_200_000_000_001u64,"start_unix":start,
+            "action_deadline_unix":start+6600,"deadline_unix":start+7200,
+            "budget_seconds":7200,"cleanup_reserve_seconds":600,"master_authorization_sha256":CONTACT_MASTER_SHA256,
+            "run_ordinal":18,"predecessor_clock_sha256":CONTACT_NS7_PREDECESSOR_CLOCK_SHA256,
+            "failed_clock_sha256":CONTACT_NS7_PREDECESSOR_CLOCK_SHA256,
+            "failed_selection_sha256":CONTACT_NS7_PREDECESSOR_SELECTION_SHA256,
+            "failed_cleanup_sha256":CONTACT_NS7_PREDECESSOR_CLEANUP_SHA256,
+            "original_preparation_receipt_sha256":CONTACT_PREPARATION_RECEIPT_SHA256,
+            "confirmed_transfer_sha256":CONTACT_NS7_CONFIRMED_TRANSFER_SHA256,
+            "checkpoint_height":CONTACT_NS7_CHECKPOINT_HEIGHT,
+            "checkpoint_block_hash_hex":CONTACT_NS7_CHECKPOINT_BLOCK_HEX,
+            "checkpoint_state_hash_hex":CONTACT_NS7_CHECKPOINT_STATE_HEX
+        });
+        let clock = tail
+            .verify_clock_binding(&cj::encode(&wire).unwrap(), selection)
+            .unwrap();
+        assert_eq!(clock.monitor_max_height(), 6143);
+        assert_eq!((tail.max_native_height(), MAX_HANDOVERS), (6144, 14));
+        assert!(clock.check_live(&tail).is_err());
+        let binding = clock.effect_lease().unwrap();
+        let mut prior = binding;
+        prior.run_ordinal = 17;
+        assert!(installed_effect_predecessor_matches(
+            binding,
+            Some(prior),
+            id(CONTACT_NS7_PREDECESSOR_CLOCK_SHA256).unwrap()
+        ));
+        prior.run_ordinal = 14;
+        assert!(!installed_effect_predecessor_matches(
+            binding,
+            Some(prior),
+            id(CONTACT_NS7_PREDECESSOR_CLOCK_SHA256).unwrap()
+        ));
+        for (field, value) in [
+            ("run_ordinal", serde_json::json!(19)),
+            ("schema", serde_json::json!(CLOCK_CONTACT_NS3_SCHEMA)),
+            (
+                "time_owner_decision_sha256",
+                serde_json::json!(CONTACT_NS3_TIME_OWNER_SHA256),
+            ),
+            (
+                "master_authorization_sha256",
+                serde_json::json!(CONTACT_NS7_TIME_OWNER_SHA256),
+            ),
+            (
+                "predecessor_clock_sha256",
+                serde_json::json!(CONTACT_NS3_FAILED_CLOCK_SHA256),
+            ),
+            ("failed_clock_sha256", serde_json::json!("aa".repeat(32))),
+            (
+                "failed_selection_sha256",
+                serde_json::json!("aa".repeat(32)),
+            ),
+            ("failed_cleanup_sha256", serde_json::json!("aa".repeat(32))),
+            (
+                "confirmed_transfer_sha256",
+                serde_json::json!("aa".repeat(32)),
+            ),
+            (
+                "checkpoint_height",
+                serde_json::json!(CONTACT_NS7_CHECKPOINT_HEIGHT - 1),
+            ),
+            (
+                "checkpoint_state_hash_hex",
+                serde_json::json!("aa".repeat(32)),
+            ),
+            ("budget_seconds", serde_json::json!(10800)),
+        ] {
+            let mut crossed = wire.clone();
+            crossed[field] = value;
+            assert!(
+                tail.verify_clock_binding(&cj::encode(&crossed).unwrap(), selection)
+                    .is_err(),
+                "{field}"
+            );
+        }
+        let mut missing = wire.clone();
+        missing
+            .as_object_mut()
+            .unwrap()
+            .remove("confirmed_transfer_sha256");
+        assert!(
+            tail.verify_clock_binding(&cj::encode(&missing).unwrap(), selection)
+                .is_err()
+        );
+        let paths = OperationalExecutionPaths::for_ordinal(18).unwrap();
+        assert_eq!(
+            paths.selection,
+            "s08-operational-extension-selection-r21-checked.json"
+        );
+        assert_eq!(
+            paths.roles,
+            "s08-operational-extension-roles-r21-checked.json"
+        );
+        assert_eq!(
+            paths.reader_adoption,
+            "s08-operational-extension-reader-adoption-r21-checked.json"
+        );
+        assert_eq!(paths.clock, "s08-operational-extension-started-r21.json");
+        assert_eq!(paths.time_owner, CONTACT_NS7_TIME_OWNER_FILE);
+        assert_eq!(
+            OperationalExecutionPaths::from_selection(
+                &std::path::Path::new(RUN_ROOT).join(&paths.selection)
+            )
+            .unwrap()
+            .ordinal,
+            18
+        );
+        assert!(OperationalExecutionPaths::for_ordinal(24).is_err());
+        for refused in [
+            "s08-operational-extension-selection-r21.json",
+            "s08-operational-extension-selection-r21-ready.json",
+            "s08-operational-extension-selection-r21-checked-copy.json",
+        ] {
+            assert!(
+                OperationalExecutionPaths::from_selection(
+                    &std::path::Path::new(RUN_ROOT).join(refused)
+                )
+                .is_err()
+            );
+        }
+    }
+    #[test]
+    fn ns8_clock_is_one_external_only_successor_of_the_installed_ns7_lease() {
+        let tail =
+            VerifiedOperationalExtension::verify(&approved_tail_successor_permit_bytes().unwrap())
+                .unwrap();
+        let selection = [122; 32];
+        let start = CONTACT_NS8_AFTER_UNIX + 1;
+        let wire = serde_json::json!({
+            "schema":CLOCK_CONTACT_NS8_SCHEMA,"root":RUN_ROOT,"owner_decision_sha256":DECISION_SHA256,
+            "time_owner_decision_sha256":CONTACT_NS8_TIME_OWNER_SHA256,"selection_sha256":hex::encode(selection),
+            "permit_sha256":hex::encode(tail.permit_sha256()),"boot_id":"ns8-data-only",
+            "started_monotonic_ns":1u64,"action_deadline_monotonic_ns":6_600_000_000_001u64,
+            "deadline_monotonic_ns":7_200_000_000_001u64,"start_unix":start,
+            "action_deadline_unix":start+6600,"deadline_unix":start+7200,
+            "budget_seconds":7200,"cleanup_reserve_seconds":600,"master_authorization_sha256":CONTACT_MASTER_SHA256,
+            "run_ordinal":19,"predecessor_clock_sha256":CONTACT_NS8_PREDECESSOR_CLOCK_SHA256,
+            "failed_clock_sha256":CONTACT_NS8_PREDECESSOR_CLOCK_SHA256,
+            "failed_selection_sha256":CONTACT_NS8_PREDECESSOR_SELECTION_SHA256,
+            "failed_cleanup_sha256":CONTACT_NS8_PREDECESSOR_CLEANUP_SHA256,
+            "original_preparation_receipt_sha256":CONTACT_PREPARATION_RECEIPT_SHA256,
+            "confirmed_transfer_sha256":CONTACT_NS8_CONFIRMED_TRANSFER_SHA256,
+            "checkpoint_height":CONTACT_NS8_CHECKPOINT_HEIGHT,
+            "checkpoint_block_hash_hex":CONTACT_NS8_CHECKPOINT_BLOCK_HEX,
+            "checkpoint_state_hash_hex":CONTACT_NS8_CHECKPOINT_STATE_HEX
+        });
+        let clock = tail
+            .verify_clock_binding(&cj::encode(&wire).unwrap(), selection)
+            .unwrap();
+        assert_eq!(clock.monitor_max_height(), 6143);
+        assert_eq!((tail.max_native_height(), MAX_HANDOVERS), (6144, 14));
+        assert!(clock.check_live(&tail).is_err());
+        let binding = clock.effect_lease().unwrap();
+        let mut prior = binding;
+        prior.run_ordinal = 18;
+        assert!(installed_effect_predecessor_matches(
+            binding,
+            Some(prior),
+            id(CONTACT_NS8_PREDECESSOR_CLOCK_SHA256).unwrap()
+        ));
+        prior.run_ordinal = 14;
+        assert!(!installed_effect_predecessor_matches(
+            binding,
+            Some(prior),
+            id(CONTACT_NS8_PREDECESSOR_CLOCK_SHA256).unwrap()
+        ));
+        for (field, value) in [
+            ("run_ordinal", serde_json::json!(20)),
+            ("schema", serde_json::json!(CLOCK_CONTACT_NS3_SCHEMA)),
+            (
+                "time_owner_decision_sha256",
+                serde_json::json!(CONTACT_NS3_TIME_OWNER_SHA256),
+            ),
+            (
+                "master_authorization_sha256",
+                serde_json::json!(CONTACT_NS8_TIME_OWNER_SHA256),
+            ),
+            (
+                "predecessor_clock_sha256",
+                serde_json::json!(CONTACT_NS3_FAILED_CLOCK_SHA256),
+            ),
+            ("failed_clock_sha256", serde_json::json!("aa".repeat(32))),
+            (
+                "failed_selection_sha256",
+                serde_json::json!("aa".repeat(32)),
+            ),
+            ("failed_cleanup_sha256", serde_json::json!("aa".repeat(32))),
+            (
+                "confirmed_transfer_sha256",
+                serde_json::json!("aa".repeat(32)),
+            ),
+            (
+                "checkpoint_height",
+                serde_json::json!(CONTACT_NS8_CHECKPOINT_HEIGHT - 1),
+            ),
+            (
+                "checkpoint_state_hash_hex",
+                serde_json::json!("aa".repeat(32)),
+            ),
+            ("budget_seconds", serde_json::json!(10800)),
+        ] {
+            let mut crossed = wire.clone();
+            crossed[field] = value;
+            assert!(
+                tail.verify_clock_binding(&cj::encode(&crossed).unwrap(), selection)
+                    .is_err(),
+                "{field}"
+            );
+        }
+        let mut missing = wire.clone();
+        missing
+            .as_object_mut()
+            .unwrap()
+            .remove("confirmed_transfer_sha256");
+        assert!(
+            tail.verify_clock_binding(&cj::encode(&missing).unwrap(), selection)
+                .is_err()
+        );
+        let paths = OperationalExecutionPaths::for_ordinal(19).unwrap();
+        assert_eq!(
+            paths.selection,
+            "s08-operational-extension-selection-r22-checked.json"
+        );
+        assert_eq!(
+            paths.roles,
+            "s08-operational-extension-roles-r22-checked.json"
+        );
+        assert_eq!(
+            paths.reader_adoption,
+            "s08-operational-extension-reader-adoption-r22-checked.json"
+        );
+        assert_eq!(paths.clock, "s08-operational-extension-started-r22.json");
+        assert_eq!(paths.time_owner, CONTACT_NS8_TIME_OWNER_FILE);
+        assert_eq!(
+            OperationalExecutionPaths::from_selection(
+                &std::path::Path::new(RUN_ROOT).join(&paths.selection)
+            )
+            .unwrap()
+            .ordinal,
+            19
+        );
+        assert!(OperationalExecutionPaths::for_ordinal(24).is_err());
+        for refused in [
+            "s08-operational-extension-selection-r22.json",
+            "s08-operational-extension-selection-r22-ready.json",
+            "s08-operational-extension-selection-r22-checked-copy.json",
+        ] {
+            assert!(
+                OperationalExecutionPaths::from_selection(
+                    &std::path::Path::new(RUN_ROOT).join(refused)
+                )
+                .is_err()
+            );
+        }
+    }
+    #[test]
+    fn ns8_r1_clock_is_one_external_only_successor_of_the_installed_ns8_lease() {
+        let tail =
+            VerifiedOperationalExtension::verify(&approved_tail_successor_permit_bytes().unwrap())
+                .unwrap();
+        let selection = [122; 32];
+        let start = CONTACT_NS8_R1_AFTER_UNIX + 1;
+        let wire = serde_json::json!({
+            "schema":CLOCK_CONTACT_NS8_R1_SCHEMA,"root":RUN_ROOT,"owner_decision_sha256":DECISION_SHA256,
+            "time_owner_decision_sha256":CONTACT_NS8_R1_TIME_OWNER_SHA256,"selection_sha256":hex::encode(selection),
+            "permit_sha256":hex::encode(tail.permit_sha256()),"boot_id":"ns8_r1-data-only",
+            "started_monotonic_ns":1u64,"action_deadline_monotonic_ns":6_600_000_000_001u64,
+            "deadline_monotonic_ns":7_200_000_000_001u64,"start_unix":start,
+            "action_deadline_unix":start+6600,"deadline_unix":start+7200,
+            "budget_seconds":7200,"cleanup_reserve_seconds":600,"master_authorization_sha256":CONTACT_MASTER_SHA256,
+            "run_ordinal":20,"predecessor_clock_sha256":CONTACT_NS8_R1_PREDECESSOR_CLOCK_SHA256,
+            "failed_clock_sha256":CONTACT_NS8_R1_PREDECESSOR_CLOCK_SHA256,
+            "failed_selection_sha256":CONTACT_NS8_R1_PREDECESSOR_SELECTION_SHA256,
+            "failed_cleanup_sha256":CONTACT_NS8_R1_PREDECESSOR_CLEANUP_SHA256,
+            "original_preparation_receipt_sha256":CONTACT_PREPARATION_RECEIPT_SHA256,
+            "confirmed_transfer_sha256":CONTACT_NS8_R1_CONFIRMED_TRANSFER_SHA256,
+            "checkpoint_height":CONTACT_NS8_R1_CHECKPOINT_HEIGHT,
+            "checkpoint_block_hash_hex":CONTACT_NS8_R1_CHECKPOINT_BLOCK_HEX,
+            "checkpoint_state_hash_hex":CONTACT_NS8_R1_CHECKPOINT_STATE_HEX
+        });
+        let clock = tail
+            .verify_clock_binding(&cj::encode(&wire).unwrap(), selection)
+            .unwrap();
+        assert_eq!(clock.monitor_max_height(), 6143);
+        assert_eq!((tail.max_native_height(), MAX_HANDOVERS), (6144, 14));
+        assert!(clock.check_live(&tail).is_err());
+        let binding = clock.effect_lease().unwrap();
+        let mut prior = binding;
+        prior.run_ordinal = 19;
+        assert!(installed_effect_predecessor_matches(
+            binding,
+            Some(prior),
+            id(CONTACT_NS8_R1_PREDECESSOR_CLOCK_SHA256).unwrap()
+        ));
+        prior.run_ordinal = 14;
+        assert!(!installed_effect_predecessor_matches(
+            binding,
+            Some(prior),
+            id(CONTACT_NS8_R1_PREDECESSOR_CLOCK_SHA256).unwrap()
+        ));
+        for (field, value) in [
+            ("run_ordinal", serde_json::json!(21)),
+            ("schema", serde_json::json!(CLOCK_CONTACT_NS3_SCHEMA)),
+            (
+                "time_owner_decision_sha256",
+                serde_json::json!(CONTACT_NS3_TIME_OWNER_SHA256),
+            ),
+            (
+                "master_authorization_sha256",
+                serde_json::json!(CONTACT_NS8_R1_TIME_OWNER_SHA256),
+            ),
+            (
+                "predecessor_clock_sha256",
+                serde_json::json!(CONTACT_NS3_FAILED_CLOCK_SHA256),
+            ),
+            ("failed_clock_sha256", serde_json::json!("aa".repeat(32))),
+            (
+                "failed_selection_sha256",
+                serde_json::json!("aa".repeat(32)),
+            ),
+            ("failed_cleanup_sha256", serde_json::json!("aa".repeat(32))),
+            (
+                "confirmed_transfer_sha256",
+                serde_json::json!("aa".repeat(32)),
+            ),
+            (
+                "checkpoint_height",
+                serde_json::json!(CONTACT_NS8_R1_CHECKPOINT_HEIGHT - 1),
+            ),
+            (
+                "checkpoint_state_hash_hex",
+                serde_json::json!("aa".repeat(32)),
+            ),
+            ("budget_seconds", serde_json::json!(10800)),
+        ] {
+            let mut crossed = wire.clone();
+            crossed[field] = value;
+            assert!(
+                tail.verify_clock_binding(&cj::encode(&crossed).unwrap(), selection)
+                    .is_err(),
+                "{field}"
+            );
+        }
+        let mut missing = wire.clone();
+        missing
+            .as_object_mut()
+            .unwrap()
+            .remove("confirmed_transfer_sha256");
+        assert!(
+            tail.verify_clock_binding(&cj::encode(&missing).unwrap(), selection)
+                .is_err()
+        );
+        let paths = OperationalExecutionPaths::for_ordinal(20).unwrap();
+        assert_eq!(
+            paths.selection,
+            "s08-operational-extension-selection-r23-checked.json"
+        );
+        assert_eq!(
+            paths.roles,
+            "s08-operational-extension-roles-r23-checked.json"
+        );
+        assert_eq!(
+            paths.reader_adoption,
+            "s08-operational-extension-reader-adoption-r23-checked.json"
+        );
+        assert_eq!(paths.clock, "s08-operational-extension-started-r23.json");
+        assert_eq!(paths.time_owner, CONTACT_NS8_R1_TIME_OWNER_FILE);
+        assert_eq!(
+            OperationalExecutionPaths::from_selection(
+                &std::path::Path::new(RUN_ROOT).join(&paths.selection)
+            )
+            .unwrap()
+            .ordinal,
+            20
+        );
+        assert!(OperationalExecutionPaths::for_ordinal(24).is_err());
+        for refused in [
+            "s08-operational-extension-selection-r23.json",
+            "s08-operational-extension-selection-r23-ready.json",
+            "s08-operational-extension-selection-r23-checked-copy.json",
+        ] {
+            assert!(
+                OperationalExecutionPaths::from_selection(
+                    &std::path::Path::new(RUN_ROOT).join(refused)
+                )
+                .is_err()
+            );
+        }
+    }
+    #[test]
+    fn obs2_clock_is_one_external_only_successor_of_the_closed_ns8_r1_lease() {
+        let tail =
+            VerifiedOperationalExtension::verify(&approved_tail_successor_permit_bytes().unwrap())
+                .unwrap();
+        let selection = [122; 32];
+        let start = CONTACT_OBS2_AFTER_UNIX + 1;
+        let wire = serde_json::json!({
+            "schema":CLOCK_CONTACT_OBS2_SCHEMA,"root":RUN_ROOT,"owner_decision_sha256":DECISION_SHA256,
+            "time_owner_decision_sha256":CONTACT_OBS2_TIME_OWNER_SHA256,"selection_sha256":hex::encode(selection),
+            "permit_sha256":hex::encode(tail.permit_sha256()),"boot_id":"obs2-data-only",
+            "started_monotonic_ns":1u64,"action_deadline_monotonic_ns":6_600_000_000_001u64,
+            "deadline_monotonic_ns":7_200_000_000_001u64,"start_unix":start,
+            "action_deadline_unix":start+6600,"deadline_unix":start+7200,
+            "budget_seconds":7200,"cleanup_reserve_seconds":600,"master_authorization_sha256":CONTACT_MASTER_SHA256,
+            "run_ordinal":21,"predecessor_clock_sha256":CONTACT_OBS2_PREDECESSOR_CLOCK_SHA256,
+            "failed_clock_sha256":CONTACT_OBS2_PREDECESSOR_CLOCK_SHA256,
+            "failed_selection_sha256":CONTACT_OBS2_PREDECESSOR_SELECTION_SHA256,
+            "failed_cleanup_sha256":CONTACT_OBS2_PREDECESSOR_CLEANUP_SHA256,
+            "original_preparation_receipt_sha256":CONTACT_PREPARATION_RECEIPT_SHA256,
+            "confirmed_transfer_sha256":CONTACT_OBS2_CONFIRMED_TRANSFER_SHA256,
+            "checkpoint_height":CONTACT_OBS2_CHECKPOINT_HEIGHT,
+            "checkpoint_block_hash_hex":CONTACT_OBS2_CHECKPOINT_BLOCK_HEX,
+            "checkpoint_state_hash_hex":CONTACT_OBS2_CHECKPOINT_STATE_HEX
+        });
+        let clock = tail
+            .verify_clock_binding(&cj::encode(&wire).unwrap(), selection)
+            .unwrap();
+        assert_eq!(clock.monitor_max_height(), 6143);
+        assert_eq!((tail.max_native_height(), MAX_HANDOVERS), (6144, 14));
+        assert!(clock.check_live(&tail).is_err());
+        let binding = clock.effect_lease().unwrap();
+        let mut prior = binding;
+        prior.run_ordinal = 20;
+        assert!(installed_effect_predecessor_matches(
+            binding,
+            Some(prior),
+            id(CONTACT_OBS2_PREDECESSOR_CLOCK_SHA256).unwrap()
+        ));
+        prior.run_ordinal = 14;
+        assert!(!installed_effect_predecessor_matches(
+            binding,
+            Some(prior),
+            id(CONTACT_OBS2_PREDECESSOR_CLOCK_SHA256).unwrap()
+        ));
+        for (field, value) in [
+            ("run_ordinal", serde_json::json!(22)),
+            ("schema", serde_json::json!(CLOCK_CONTACT_NS3_SCHEMA)),
+            (
+                "time_owner_decision_sha256",
+                serde_json::json!(CONTACT_NS3_TIME_OWNER_SHA256),
+            ),
+            (
+                "master_authorization_sha256",
+                serde_json::json!(CONTACT_OBS2_TIME_OWNER_SHA256),
+            ),
+            (
+                "predecessor_clock_sha256",
+                serde_json::json!(CONTACT_NS3_FAILED_CLOCK_SHA256),
+            ),
+            ("failed_clock_sha256", serde_json::json!("aa".repeat(32))),
+            (
+                "failed_selection_sha256",
+                serde_json::json!("aa".repeat(32)),
+            ),
+            ("failed_cleanup_sha256", serde_json::json!("aa".repeat(32))),
+            (
+                "confirmed_transfer_sha256",
+                serde_json::json!("aa".repeat(32)),
+            ),
+            (
+                "checkpoint_height",
+                serde_json::json!(CONTACT_OBS2_CHECKPOINT_HEIGHT - 1),
+            ),
+            (
+                "checkpoint_state_hash_hex",
+                serde_json::json!("aa".repeat(32)),
+            ),
+            ("budget_seconds", serde_json::json!(10800)),
+        ] {
+            let mut crossed = wire.clone();
+            crossed[field] = value;
+            assert!(
+                tail.verify_clock_binding(&cj::encode(&crossed).unwrap(), selection)
+                    .is_err(),
+                "{field}"
+            );
+        }
+        let mut missing = wire.clone();
+        missing
+            .as_object_mut()
+            .unwrap()
+            .remove("confirmed_transfer_sha256");
+        assert!(
+            tail.verify_clock_binding(&cj::encode(&missing).unwrap(), selection)
+                .is_err()
+        );
+        let paths = OperationalExecutionPaths::for_ordinal(21).unwrap();
+        assert_eq!(
+            paths.selection,
+            "s08-operational-extension-selection-r24-checked.json"
+        );
+        assert_eq!(
+            paths.roles,
+            "s08-operational-extension-roles-r24-checked.json"
+        );
+        assert_eq!(
+            paths.reader_adoption,
+            "s08-operational-extension-reader-adoption-r24-checked.json"
+        );
+        assert_eq!(paths.clock, "s08-operational-extension-started-r24.json");
+        assert_eq!(paths.time_owner, CONTACT_OBS2_TIME_OWNER_FILE);
+        assert_eq!(
+            OperationalExecutionPaths::from_selection(
+                &std::path::Path::new(RUN_ROOT).join(&paths.selection)
+            )
+            .unwrap()
+            .ordinal,
+            21
+        );
+        assert!(OperationalExecutionPaths::for_ordinal(24).is_err());
+        for refused in [
+            "s08-operational-extension-selection-r24.json",
+            "s08-operational-extension-selection-r24-ready.json",
+            "s08-operational-extension-selection-r24-checked-copy.json",
+        ] {
+            assert!(
+                OperationalExecutionPaths::from_selection(
+                    &std::path::Path::new(RUN_ROOT).join(refused)
+                )
+                .is_err()
+            );
+        }
+    }
+    #[test]
+    fn original_contact_clock_is_one_separate_bounded_successor() {
+        let tail =
+            VerifiedOperationalExtension::verify(&approved_tail_successor_permit_bytes().unwrap())
+                .unwrap();
+        let (unix, mono, boot) = live_now().unwrap();
+        let selection = [111; 32];
+        let wire = serde_json::json!({"schema":CLOCK_CONTACT_SCHEMA,"root":RUN_ROOT,
+            "owner_decision_sha256":DECISION_SHA256,"time_owner_decision_sha256":CONTACT_MASTER_SHA256,
+            "selection_sha256":hex::encode(selection),"permit_sha256":hex::encode(tail.permit_sha256()),
+            "boot_id":boot,"started_monotonic_ns":mono,"action_deadline_monotonic_ns":mono+6_600_000_000_000u64,
+            "deadline_monotonic_ns":mono+7_200_000_000_000u64,"start_unix":unix,
+            "action_deadline_unix":unix+6600,"deadline_unix":unix+7200,"budget_seconds":7200,
+            "cleanup_reserve_seconds":600,"master_authorization_sha256":CONTACT_MASTER_SHA256,"run_ordinal":11,
+            "predecessor_clock_sha256":CONTACT_PREDECESSOR_CLOCK_SHA256,"checkpoint_height":5000,
+            "checkpoint_block_hash_hex":hex::encode([112;32]),"checkpoint_state_hash_hex":hex::encode([113;32])});
+        let raw = cj::encode(&wire).unwrap();
+        let clock = tail.verify_live_clock(&raw, selection).unwrap();
+        assert_eq!(clock.canonical_bytes(), raw);
+        assert_eq!(clock.monitor_max_height(), TAIL_MONITOR_MAX_HEIGHT);
+        let binding = clock.effect_lease().unwrap();
+        let mut previous = binding;
+        previous.run_ordinal = 10;
+        previous.master_authorization_sha256 = id(FURTHER_MASTER_SHA256).unwrap();
+        let prior_sha = id(CONTACT_PREDECESSOR_CLOCK_SHA256).unwrap();
+        assert!(installed_effect_predecessor_matches(
+            binding,
+            Some(previous),
+            prior_sha
+        ));
+        previous.run_ordinal = 9;
+        assert!(!installed_effect_predecessor_matches(
+            binding,
+            Some(previous),
+            prior_sha
+        ));
+        previous.run_ordinal = 10;
+        previous.master_authorization_sha256 = id(CONTACT_MASTER_SHA256).unwrap();
+        assert!(!installed_effect_predecessor_matches(
+            binding,
+            Some(previous),
+            prior_sha
+        ));
+        assert!(!installed_effect_predecessor_matches(
+            binding, None, prior_sha
+        ));
+        for (field, value) in [
+            ("schema", serde_json::json!(CLOCK_FURTHER_SCHEMA)),
+            ("run_ordinal", serde_json::json!(10)),
+            ("run_ordinal", serde_json::json!(12)),
+            (
+                "master_authorization_sha256",
+                serde_json::json!(FURTHER_MASTER_SHA256),
+            ),
+            (
+                "time_owner_decision_sha256",
+                serde_json::json!(FURTHER_MASTER_SHA256),
+            ),
+            (
+                "predecessor_clock_sha256",
+                serde_json::json!(TAIL_PREDECESSOR_CLOCK_SHA256),
+            ),
+            ("budget_seconds", serde_json::json!(10800)),
+            ("checkpoint_height", serde_json::json!(6145)),
+        ] {
+            let mut changed = wire.clone();
+            changed[field] = value;
+            assert!(
+                tail.verify_clock_binding(&cj::encode(&changed).unwrap(), selection)
+                    .is_err(),
+                "{field}"
+            );
+        }
+        let run5 =
+            VerifiedOperationalExtension::verify(&approved_successor_permit_bytes().unwrap())
+                .unwrap();
+        assert!(run5.verify_clock_binding(&raw, selection).is_err());
+        let paths = OperationalExecutionPaths::for_ordinal(11).unwrap();
+        assert_eq!(
+            paths.selection,
+            "s08-operational-extension-selection-r14.json"
+        );
+        assert_eq!(paths.time_owner, CONTACT_MASTER_FILE);
+        assert_eq!(paths.permit_file(), tail.permit_filename());
+    }
+    #[test]
+    fn obs3_clock_is_one_external_only_successor_of_the_closed_obs2_lease() {
+        let tail =
+            VerifiedOperationalExtension::verify(&approved_tail_successor_permit_bytes().unwrap())
+                .unwrap();
+        let selection = [122; 32];
+        let start = CONTACT_OBS3_AFTER_UNIX + 1;
+        let wire = serde_json::json!({
+            "schema":CLOCK_CONTACT_OBS3_SCHEMA,"root":RUN_ROOT,"owner_decision_sha256":DECISION_SHA256,
+            "time_owner_decision_sha256":CONTACT_OBS3_TIME_OWNER_SHA256,"selection_sha256":hex::encode(selection),
+            "permit_sha256":hex::encode(tail.permit_sha256()),"boot_id":"obs3-data-only",
+            "started_monotonic_ns":1u64,"action_deadline_monotonic_ns":6_600_000_000_001u64,
+            "deadline_monotonic_ns":7_200_000_000_001u64,"start_unix":start,
+            "action_deadline_unix":start+6600,"deadline_unix":start+7200,
+            "budget_seconds":7200,"cleanup_reserve_seconds":600,"master_authorization_sha256":CONTACT_MASTER_SHA256,
+            "run_ordinal":22,"predecessor_clock_sha256":CONTACT_OBS3_PREDECESSOR_CLOCK_SHA256,
+            "failed_clock_sha256":CONTACT_OBS3_PREDECESSOR_CLOCK_SHA256,
+            "failed_selection_sha256":CONTACT_OBS3_PREDECESSOR_SELECTION_SHA256,
+            "failed_cleanup_sha256":CONTACT_OBS3_PREDECESSOR_CLEANUP_SHA256,
+            "original_preparation_receipt_sha256":CONTACT_PREPARATION_RECEIPT_SHA256,
+            "confirmed_transfer_sha256":CONTACT_OBS3_CONFIRMED_TRANSFER_SHA256,
+            "checkpoint_height":CONTACT_OBS3_CHECKPOINT_HEIGHT,
+            "checkpoint_block_hash_hex":CONTACT_OBS3_CHECKPOINT_BLOCK_HEX,
+            "checkpoint_state_hash_hex":CONTACT_OBS3_CHECKPOINT_STATE_HEX
+        });
+        let clock = tail
+            .verify_clock_binding(&cj::encode(&wire).unwrap(), selection)
+            .unwrap();
+        assert_eq!(clock.monitor_max_height(), 6143);
+        assert_eq!((tail.max_native_height(), MAX_HANDOVERS), (6144, 14));
+        assert!(clock.check_live(&tail).is_err());
+        let binding = clock.effect_lease().unwrap();
+        let mut prior = binding;
+        prior.run_ordinal = 21;
+        assert!(installed_effect_predecessor_matches(
+            binding,
+            Some(prior),
+            id(CONTACT_OBS3_PREDECESSOR_CLOCK_SHA256).unwrap()
+        ));
+        prior.run_ordinal = 14;
+        assert!(!installed_effect_predecessor_matches(
+            binding,
+            Some(prior),
+            id(CONTACT_OBS3_PREDECESSOR_CLOCK_SHA256).unwrap()
+        ));
+        for (field, value) in [
+            ("run_ordinal", serde_json::json!(23)),
+            ("schema", serde_json::json!(CLOCK_CONTACT_NS3_SCHEMA)),
+            (
+                "time_owner_decision_sha256",
+                serde_json::json!(CONTACT_NS3_TIME_OWNER_SHA256),
+            ),
+            (
+                "master_authorization_sha256",
+                serde_json::json!(CONTACT_OBS3_TIME_OWNER_SHA256),
+            ),
+            (
+                "predecessor_clock_sha256",
+                serde_json::json!(CONTACT_NS3_FAILED_CLOCK_SHA256),
+            ),
+            ("failed_clock_sha256", serde_json::json!("aa".repeat(32))),
+            (
+                "failed_selection_sha256",
+                serde_json::json!("aa".repeat(32)),
+            ),
+            ("failed_cleanup_sha256", serde_json::json!("aa".repeat(32))),
+            (
+                "confirmed_transfer_sha256",
+                serde_json::json!("aa".repeat(32)),
+            ),
+            (
+                "checkpoint_height",
+                serde_json::json!(CONTACT_OBS3_CHECKPOINT_HEIGHT - 1),
+            ),
+            (
+                "checkpoint_state_hash_hex",
+                serde_json::json!("aa".repeat(32)),
+            ),
+            ("budget_seconds", serde_json::json!(10800)),
+        ] {
+            let mut crossed = wire.clone();
+            crossed[field] = value;
+            assert!(
+                tail.verify_clock_binding(&cj::encode(&crossed).unwrap(), selection)
+                    .is_err(),
+                "{field}"
+            );
+        }
+        let mut missing = wire.clone();
+        missing
+            .as_object_mut()
+            .unwrap()
+            .remove("confirmed_transfer_sha256");
+        assert!(
+            tail.verify_clock_binding(&cj::encode(&missing).unwrap(), selection)
+                .is_err()
+        );
+        let paths = OperationalExecutionPaths::for_ordinal(22).unwrap();
+        assert_eq!(
+            paths.selection,
+            "s08-operational-extension-selection-r25-checked.json"
+        );
+        assert_eq!(
+            paths.roles,
+            "s08-operational-extension-roles-r25-checked.json"
+        );
+        assert_eq!(
+            paths.reader_adoption,
+            "s08-operational-extension-reader-adoption-r25-checked.json"
+        );
+        assert_eq!(paths.clock, "s08-operational-extension-started-r25.json");
+        assert_eq!(paths.time_owner, CONTACT_OBS3_TIME_OWNER_FILE);
+        assert_eq!(
+            OperationalExecutionPaths::from_selection(
+                &std::path::Path::new(RUN_ROOT).join(&paths.selection)
+            )
+            .unwrap()
+            .ordinal,
+            22
+        );
+        assert!(OperationalExecutionPaths::for_ordinal(24).is_err());
+        for refused in [
+            "s08-operational-extension-selection-r25.json",
+            "s08-operational-extension-selection-r25-ready.json",
+            "s08-operational-extension-selection-r25-checked-copy.json",
+        ] {
+            assert!(
+                OperationalExecutionPaths::from_selection(
+                    &std::path::Path::new(RUN_ROOT).join(refused)
+                )
+                .is_err()
+            );
+        }
+    }
+    #[test]
+    fn obs5_clock_is_one_external_only_successor_of_the_closed_obs3_lease() {
+        let tail =
+            VerifiedOperationalExtension::verify(&approved_tail_successor_permit_bytes().unwrap())
+                .unwrap();
+        let selection = [122; 32];
+        let start = CONTACT_OBS5_AFTER_UNIX + 1;
+        let wire = serde_json::json!({
+            "schema":CLOCK_CONTACT_OBS5_SCHEMA,"root":RUN_ROOT,"owner_decision_sha256":DECISION_SHA256,
+            "time_owner_decision_sha256":CONTACT_OBS5_TIME_OWNER_SHA256,"selection_sha256":hex::encode(selection),
+            "permit_sha256":hex::encode(tail.permit_sha256()),"boot_id":"obs5-data-only",
+            "started_monotonic_ns":1u64,"action_deadline_monotonic_ns":6_600_000_000_001u64,
+            "deadline_monotonic_ns":7_200_000_000_001u64,"start_unix":start,
+            "action_deadline_unix":start+6600,"deadline_unix":start+7200,
+            "budget_seconds":7200,"cleanup_reserve_seconds":600,"master_authorization_sha256":CONTACT_MASTER_SHA256,
+            "run_ordinal":23,"predecessor_clock_sha256":CONTACT_OBS5_PREDECESSOR_CLOCK_SHA256,
+            "failed_clock_sha256":CONTACT_OBS5_PREDECESSOR_CLOCK_SHA256,
+            "failed_selection_sha256":CONTACT_OBS5_PREDECESSOR_SELECTION_SHA256,
+            "failed_cleanup_sha256":CONTACT_OBS5_PREDECESSOR_CLEANUP_SHA256,
+            "original_preparation_receipt_sha256":CONTACT_PREPARATION_RECEIPT_SHA256,
+            "confirmed_transfer_sha256":CONTACT_OBS5_CONFIRMED_TRANSFER_SHA256,
+            "checkpoint_height":CONTACT_OBS5_CHECKPOINT_HEIGHT,
+            "checkpoint_block_hash_hex":CONTACT_OBS5_CHECKPOINT_BLOCK_HEX,
+            "checkpoint_state_hash_hex":CONTACT_OBS5_CHECKPOINT_STATE_HEX
+        });
+        let clock = tail
+            .verify_clock_binding(&cj::encode(&wire).unwrap(), selection)
+            .unwrap();
+        assert_eq!(clock.monitor_max_height(), 6143);
+        assert_eq!((tail.max_native_height(), MAX_HANDOVERS), (6144, 14));
+        assert!(clock.check_live(&tail).is_err());
+        let binding = clock.effect_lease().unwrap();
+        let mut prior = binding;
+        prior.run_ordinal = 22;
+        assert!(installed_effect_predecessor_matches(
+            binding,
+            Some(prior),
+            id(CONTACT_OBS5_PREDECESSOR_CLOCK_SHA256).unwrap()
+        ));
+        for refused_predecessor in [14, 21, 23] {
+            prior.run_ordinal = refused_predecessor;
+            assert!(!installed_effect_predecessor_matches(
+                binding,
+                Some(prior),
+                id(CONTACT_OBS5_PREDECESSOR_CLOCK_SHA256).unwrap()
+            ));
+        }
+        prior.run_ordinal = 22;
+        assert!(!installed_effect_predecessor_matches(
+            binding,
+            Some(prior),
+            [0xaa; 32]
+        ));
+        for (field, value) in [
+            ("run_ordinal", serde_json::json!(24)),
+            ("schema", serde_json::json!(CLOCK_CONTACT_NS3_SCHEMA)),
+            (
+                "time_owner_decision_sha256",
+                serde_json::json!(CONTACT_NS3_TIME_OWNER_SHA256),
+            ),
+            (
+                "master_authorization_sha256",
+                serde_json::json!(CONTACT_OBS5_TIME_OWNER_SHA256),
+            ),
+            (
+                "predecessor_clock_sha256",
+                serde_json::json!(CONTACT_NS3_FAILED_CLOCK_SHA256),
+            ),
+            ("failed_clock_sha256", serde_json::json!("aa".repeat(32))),
+            (
+                "failed_selection_sha256",
+                serde_json::json!("aa".repeat(32)),
+            ),
+            ("failed_cleanup_sha256", serde_json::json!("aa".repeat(32))),
+            (
+                "confirmed_transfer_sha256",
+                serde_json::json!("aa".repeat(32)),
+            ),
+            (
+                "checkpoint_height",
+                serde_json::json!(CONTACT_OBS5_CHECKPOINT_HEIGHT - 1),
+            ),
+            (
+                "checkpoint_state_hash_hex",
+                serde_json::json!("aa".repeat(32)),
+            ),
+            ("budget_seconds", serde_json::json!(10800)),
+        ] {
+            let mut crossed = wire.clone();
+            crossed[field] = value;
+            assert!(
+                tail.verify_clock_binding(&cj::encode(&crossed).unwrap(), selection)
+                    .is_err(),
+                "{field}"
+            );
+        }
+        let mut missing = wire.clone();
+        missing
+            .as_object_mut()
+            .unwrap()
+            .remove("confirmed_transfer_sha256");
+        assert!(
+            tail.verify_clock_binding(&cj::encode(&missing).unwrap(), selection)
+                .is_err()
+        );
+        let paths = OperationalExecutionPaths::for_ordinal(23).unwrap();
+        assert_eq!(
+            paths.selection,
+            "s08-operational-extension-selection-r26-checked.json"
+        );
+        assert_eq!(
+            paths.roles,
+            "s08-operational-extension-roles-r26-checked.json"
+        );
+        assert_eq!(
+            paths.reader_adoption,
+            "s08-operational-extension-reader-adoption-r26-checked.json"
+        );
+        assert_eq!(paths.clock, "s08-operational-extension-started-r26.json");
+        assert_eq!(paths.time_owner, CONTACT_OBS5_TIME_OWNER_FILE);
+        assert_eq!(
+            OperationalExecutionPaths::from_selection(
+                &std::path::Path::new(RUN_ROOT).join(&paths.selection)
+            )
+            .unwrap()
+            .ordinal,
+            23
+        );
+        assert!(OperationalExecutionPaths::for_ordinal(24).is_err());
+        for refused in [
+            "s08-operational-extension-selection-r26.json",
+            "s08-operational-extension-selection-r26-ready.json",
+            "s08-operational-extension-selection-r26-checked-copy.json",
+        ] {
+            assert!(
+                OperationalExecutionPaths::from_selection(
+                    &std::path::Path::new(RUN_ROOT).join(refused)
+                )
+                .is_err()
+            );
+        }
+    }
+    #[test]
+    fn five_further_clocks_are_bounded_and_keep_installed_predecessor_separate() {
+        let permit =
+            VerifiedOperationalExtension::verify(&approved_successor_permit_bytes().unwrap())
+                .unwrap();
+        let (unix, mono, boot) = live_now().unwrap();
+        let selection = [71; 32];
+        let mut wire = serde_json::json!({"schema":CLOCK_FURTHER_SCHEMA,"root":RUN_ROOT,"owner_decision_sha256":DECISION_SHA256,
+            "time_owner_decision_sha256":hex::encode([72;32]),"selection_sha256":hex::encode(selection),"permit_sha256":hex::encode(permit.permit_sha256()),
+            "boot_id":boot,"started_monotonic_ns":mono,"action_deadline_monotonic_ns":mono+10_200_000_000_000u64,
+            "deadline_monotonic_ns":mono+10_800_000_000_000u64,"start_unix":unix,"action_deadline_unix":unix+10200,"deadline_unix":unix+10800,
+            "budget_seconds":10800,"cleanup_reserve_seconds":600,"master_authorization_sha256":FURTHER_MASTER_SHA256,"run_ordinal":6,
+            "predecessor_clock_sha256":FURTHER_PREDECESSOR_CLOCK_SHA256,"checkpoint_height":FURTHER_CHECKPOINT_HEIGHT,
+            "checkpoint_block_hash_hex":FURTHER_CHECKPOINT_BLOCK_HEX,"checkpoint_state_hash_hex":FURTHER_CHECKPOINT_STATE_HEX});
+        let first = permit
+            .verify_live_clock(&cj::encode(&wire).unwrap(), selection)
+            .unwrap();
+        assert_eq!(first.monitor_max_height(), 5119);
+        let mut predecessor = first.effect_lease().unwrap();
+        predecessor.run_ordinal = 5;
+        predecessor.master_authorization_sha256 = id(EFFECT_MASTER_SHA256).unwrap();
+        assert!(installed_effect_predecessor_matches(
+            first.effect_lease().unwrap(),
+            Some(predecessor),
+            id(FURTHER_PREDECESSOR_CLOCK_SHA256).unwrap()
+        ));
+        assert!(!installed_effect_predecessor_matches(
+            first.effect_lease().unwrap(),
+            Some(predecessor),
+            [0; 32]
+        ));
+        assert!(!installed_effect_predecessor_matches(
+            first.effect_lease().unwrap(),
+            None,
+            [0; 32]
+        ));
+        for (key, value) in [
+            ("run_ordinal", serde_json::json!(11)),
+            ("run_ordinal", serde_json::json!(5)),
+            (
+                "master_authorization_sha256",
+                serde_json::json!(EFFECT_MASTER_SHA256),
+            ),
+            ("permit_sha256", serde_json::json!(BASE_PERMIT_SHA256)),
+            ("checkpoint_height", serde_json::json!(4128)),
+            (
+                "checkpoint_state_hash_hex",
+                serde_json::json!(RUN5_CHECKPOINT_STATE_HEX),
+            ),
+        ] {
+            let mut bad = wire.clone();
+            bad[key] = value;
+            assert!(
+                permit
+                    .verify_clock_binding(&cj::encode(&bad).unwrap(), selection)
+                    .is_err()
+            );
+        }
+        let mut prior = first;
+        for ordinal in 7..=10 {
+            wire["run_ordinal"] = ordinal.into();
+            wire["predecessor_clock_sha256"] = hex::encode(prior.clock_sha256()).into();
+            wire["selection_sha256"] = hex::encode([ordinal; 32]).into();
+            for key in ["start_unix", "action_deadline_unix", "deadline_unix"] {
+                wire[key] = (wire[key].as_u64().unwrap() + 1).into();
+            }
+            for key in [
+                "started_monotonic_ns",
+                "action_deadline_monotonic_ns",
+                "deadline_monotonic_ns",
+            ] {
+                wire[key] = (wire[key].as_u64().unwrap() + 1_000_000_000).into();
+            }
+            let next = permit
+                .verify_clock_binding(&cj::encode(&wire).unwrap(), [ordinal; 32])
+                .unwrap();
+            next.check_successor_of(&prior).unwrap();
+            assert!(next.check_successor_of(&next).is_err());
+            assert!(prior.check_successor_of(&next).is_err());
+            assert_eq!(
+                OperationalExecutionPaths::for_ordinal(ordinal)
+                    .unwrap()
+                    .selection,
+                format!("s08-operational-extension-selection-r{}.json", ordinal + 3)
+            );
+            prior = next;
+        }
+        assert!(OperationalExecutionPaths::for_ordinal(24).is_err());
+        assert!(
+            OperationalExecutionPaths::from_selection(std::path::Path::new(
+                "/tmp/s08-operational-extension-selection-r9.json"
+            ))
+            .is_err()
+        );
+        wire["boot_id"] = "crossed-boot".into();
+        assert!(
+            permit
+                .verify_live_clock(&cj::encode(&wire).unwrap(), [10; 32])
+                .is_err()
+        );
+    }
+    #[test]
+    fn run5_successor_preserves_v1_prefix_and_refuses_crossed_limits() {
+        let old_raw = approved_permit_bytes().unwrap();
+        let old = VerifiedOperationalExtension::verify(&old_raw).unwrap();
+        let raw = approved_successor_permit_bytes().unwrap();
+        assert_eq!(hex::encode(Sha256::digest(&old_raw)), BASE_PERMIT_SHA256);
+        assert_eq!(hex::encode(Sha256::digest(&raw)), SUCCESSOR_PERMIT_SHA256);
+        let next = VerifiedOperationalExtension::verify(&raw).unwrap();
+        assert_eq!(hex::encode(next.identity()), SUCCESSOR_PERMIT_DIGEST_HEX);
+        assert!(next.is_successor_of(&old));
+        assert!(!old.permits_history(&next));
+        assert_eq!(next.predecessor().unwrap().canonical_bytes(), old_raw);
+        assert_eq!(next.original_context(), old.original_context());
+        assert_eq!(
+            (
+                next.max_handovers(),
+                next.max_native_height(),
+                next.monitor_max_height()
+            ),
+            (14, 5120, 5119)
+        );
+        assert_eq!(next.anchor().height, 4081);
+        assert_eq!(next.for_activation_height(3826), Some(&old));
+        assert_eq!(next.for_activation_height(4081), Some(&next));
+        for height in [0, 3826, 3827, 4080, 4081] {
+            assert_eq!(next.for_state_height(height), &old);
+        }
+        assert_eq!(next.for_state_height(4082), &next);
+        for (key, value) in [
+            ("max_native_height", serde_json::json!(5121)),
+            ("monitor_max_height", serde_json::json!(5120)),
+            ("max_handovers", serde_json::json!(15)),
+            ("run_ordinal", serde_json::json!(6)),
+            (
+                "base_permit_sha256",
+                serde_json::json!(hex::encode([0; 32])),
+            ),
+            (
+                "predecessor_clock_sha256",
+                serde_json::json!(RUN4_PREDECESSOR_CLOCK_SHA256),
+            ),
+            (
+                "checkpoint_state_hash_hex",
+                serde_json::json!(ANCHOR_STATE_HASH_HEX),
+            ),
+        ] {
+            let mut crossed = cj::parse_unique(&raw, MAX_PERMIT_BYTES).unwrap();
+            crossed[key] = value;
+            assert!(
+                VerifiedOperationalExtension::verify(&cj::encode(&crossed).unwrap()).is_err(),
+                "{key}"
+            );
+        }
+        let (unix, mono, boot) = live_now().unwrap();
+        let selection = [51; 32];
+        let mut wire = serde_json::json!({"schema":CLOCK_RUN5_SCHEMA,"root":RUN_ROOT,"owner_decision_sha256":DECISION_SHA256,
+            "time_owner_decision_sha256":hex::encode([52;32]),"selection_sha256":hex::encode(selection),"permit_sha256":hex::encode(next.permit_sha256()),
+            "boot_id":boot,"started_monotonic_ns":mono,"action_deadline_monotonic_ns":mono+10_200_000_000_000u64,
+            "deadline_monotonic_ns":mono+10_800_000_000_000u64,"start_unix":unix,"action_deadline_unix":unix+10200,"deadline_unix":unix+10800,
+            "budget_seconds":10800,"cleanup_reserve_seconds":600,"master_authorization_sha256":EFFECT_MASTER_SHA256,
+            "run_ordinal":5,"predecessor_clock_sha256":RUN5_PREDECESSOR_CLOCK_SHA256,"checkpoint_height":RUN5_CHECKPOINT_HEIGHT,
+            "checkpoint_block_hash_hex":RUN5_CHECKPOINT_BLOCK_HEX,"checkpoint_state_hash_hex":RUN5_CHECKPOINT_STATE_HEX});
+        let clock = next
+            .verify_live_clock(&cj::encode(&wire).unwrap(), selection)
+            .unwrap();
+        assert_eq!(clock.monitor_max_height(), 5119);
+        let mut installed = clock.effect_lease().unwrap();
+        installed.run_ordinal = 4;
+        assert!(installed_effect_predecessor_matches(
+            clock.effect_lease().unwrap(),
+            Some(installed),
+            id(RUN5_PREDECESSOR_CLOCK_SHA256).unwrap()
+        ));
+        assert!(!installed_effect_predecessor_matches(
+            clock.effect_lease().unwrap(),
+            Some(installed),
+            id(RUN4_PREDECESSOR_CLOCK_SHA256).unwrap()
+        ));
+        assert!(
+            old.verify_clock_binding(&cj::encode(&wire).unwrap(), selection)
+                .is_err()
+        );
+        wire["run_ordinal"] = 6.into();
+        assert!(
+            next.verify_clock_binding(&cj::encode(&wire).unwrap(), selection)
+                .is_err()
+        );
+    }
+    #[test]
+    fn tail_height_successor_keeps_historical_anchors_and_exact_run9_boundary() {
+        let base_raw = approved_permit_bytes().unwrap();
+        let run5_raw = approved_successor_permit_bytes().unwrap();
+        let base = VerifiedOperationalExtension::verify(&base_raw).unwrap();
+        let run5 = VerifiedOperationalExtension::verify(&run5_raw).unwrap();
+        let raw = approved_tail_successor_permit_bytes().unwrap();
+        assert_eq!(
+            hex::encode(Sha256::digest(&raw)),
+            TAIL_SUCCESSOR_PERMIT_SHA256
+        );
+        let tail = VerifiedOperationalExtension::verify(&raw).unwrap();
+        assert_eq!(
+            hex::encode(tail.identity()),
+            TAIL_SUCCESSOR_PERMIT_DIGEST_HEX
+        );
+        assert!(tail.is_tail_successor());
+        assert!(tail.is_successor_of(&run5));
+        assert!(!tail.is_successor_of(&base));
+        assert!(tail.permits_history(&base));
+        assert!(tail.permits_history(&run5));
+        assert!(!run5.permits_history(&tail));
+        assert_eq!(tail.predecessor().unwrap().canonical_bytes(), run5_raw);
+        assert_eq!(
+            tail.predecessor()
+                .unwrap()
+                .predecessor()
+                .unwrap()
+                .canonical_bytes(),
+            base_raw
+        );
+        assert_eq!(
+            (
+                tail.max_handovers(),
+                tail.max_native_height(),
+                tail.monitor_max_height()
+            ),
+            (14, 6144, 6143)
+        );
+        for (height, expected) in [(3826, &base), (4081, &run5), (4961, &tail)] {
+            assert_eq!(tail.for_activation_height(height), Some(expected));
+        }
+        for (height, expected) in [
+            (3826, &base),
+            (4081, &base),
+            (4082, &run5),
+            (4961, &run5),
+            (4962, &tail),
+        ] {
+            assert_eq!(tail.for_state_height(height), expected);
+        }
+        for ordinal in [9, 10] {
+            assert_eq!(
+                OperationalExecutionPaths::for_ordinal(ordinal)
+                    .unwrap()
+                    .permit_file(),
+                tail.permit_filename()
+            );
+        }
+        for (field, value) in [
+            ("max_native_height", serde_json::json!(6145)),
+            ("monitor_max_height", serde_json::json!(6144)),
+            ("max_handovers", serde_json::json!(15)),
+            ("run_ordinal", serde_json::json!(8)),
+            (
+                "predecessor_clock_sha256",
+                serde_json::json!(RUN5_PREDECESSOR_CLOCK_SHA256),
+            ),
+            (
+                "predecessor_permit_sha256",
+                serde_json::json!(BASE_PERMIT_SHA256),
+            ),
+        ] {
+            let mut crossed = cj::parse_unique(&raw, MAX_PERMIT_BYTES).unwrap();
+            crossed[field] = value;
+            assert!(
+                VerifiedOperationalExtension::verify(&cj::encode(&crossed).unwrap()).is_err(),
+                "{field}"
+            );
+        }
+        let (unix, mono, boot) = live_now().unwrap();
+        let selection = [91; 32];
+        let wire = serde_json::json!({"schema":CLOCK_FURTHER_SCHEMA,"root":RUN_ROOT,"owner_decision_sha256":DECISION_SHA256,
+            "time_owner_decision_sha256":hex::encode([92;32]),"selection_sha256":hex::encode(selection),"permit_sha256":TAIL_SUCCESSOR_PERMIT_SHA256,
+            "boot_id":boot,"started_monotonic_ns":mono,"action_deadline_monotonic_ns":mono+10_200_000_000_000u64,
+            "deadline_monotonic_ns":mono+10_800_000_000_000u64,"start_unix":unix,"action_deadline_unix":unix+10200,"deadline_unix":unix+10800,
+            "budget_seconds":10800,"cleanup_reserve_seconds":600,"master_authorization_sha256":FURTHER_MASTER_SHA256,"run_ordinal":9,
+            "predecessor_clock_sha256":TAIL_PREDECESSOR_CLOCK_SHA256,"checkpoint_height":TAIL_CHECKPOINT_HEIGHT,
+            "checkpoint_block_hash_hex":TAIL_CHECKPOINT_BLOCK_HEX,"checkpoint_state_hash_hex":TAIL_CHECKPOINT_STATE_HEX});
+        let clock = tail
+            .verify_live_clock(&cj::encode(&wire).unwrap(), selection)
+            .unwrap();
+        assert_eq!(clock.monitor_max_height(), 6143);
+        let binding = clock.effect_lease().unwrap();
+        let mut previous_binding = binding;
+        previous_binding.run_ordinal = 8;
+        let predecessor_clock = id(TAIL_PREDECESSOR_CLOCK_SHA256).unwrap();
+        assert!(installed_effect_predecessor_matches(
+            binding,
+            Some(previous_binding),
+            predecessor_clock
+        ));
+        assert!(operational_permit_successor_matches(
+            tail.identity(),
+            run5.identity(),
+            binding,
+            Some(previous_binding),
+            predecessor_clock
+        ));
+        for (previous_permit, previous, previous_clock) in [
+            (base.identity(), Some(previous_binding), predecessor_clock),
+            (run5.identity(), None, predecessor_clock),
+            (run5.identity(), Some(previous_binding), [0; 32]),
+        ] {
+            assert!(!operational_permit_successor_matches(
+                tail.identity(),
+                previous_permit,
+                binding,
+                previous,
+                previous_clock
+            ));
+        }
+        previous_binding.run_ordinal = 7;
+        assert!(!operational_permit_successor_matches(
+            tail.identity(),
+            run5.identity(),
+            binding,
+            Some(previous_binding),
+            predecessor_clock
+        ));
+        assert!(
+            run5.verify_clock_binding(&cj::encode(&wire).unwrap(), selection)
+                .is_err()
+        );
+        for (field, value) in [
+            ("schema", serde_json::json!(CLOCK_RUN5_SCHEMA)),
+            ("run_ordinal", serde_json::json!(8)),
+            (
+                "predecessor_clock_sha256",
+                serde_json::json!(FURTHER_PREDECESSOR_CLOCK_SHA256),
+            ),
+            ("checkpoint_height", serde_json::json!(4962)),
+            (
+                "checkpoint_block_hash_hex",
+                serde_json::json!(RUN5_CHECKPOINT_BLOCK_HEX),
+            ),
+            (
+                "checkpoint_state_hash_hex",
+                serde_json::json!(RUN5_CHECKPOINT_STATE_HEX),
+            ),
+        ] {
+            let mut crossed = wire.clone();
+            crossed[field] = value;
+            assert!(
+                tail.verify_clock_binding(&cj::encode(&crossed).unwrap(), selection)
+                    .is_err(),
+                "{field}"
+            );
+        }
+        let mut expired = wire.clone();
+        expired["started_monotonic_ns"] = 1.into();
+        expired["action_deadline_monotonic_ns"] = 10_200_000_000_001u64.into();
+        expired["deadline_monotonic_ns"] = 10_800_000_000_001u64.into();
+        expired["start_unix"] = 1.into();
+        expired["action_deadline_unix"] = 10201.into();
+        expired["deadline_unix"] = 10801.into();
+        assert!(
+            tail.verify_clock_binding(&cj::encode(&expired).unwrap(), selection)
+                .is_ok()
+        );
+        assert!(
+            tail.verify_live_clock(&cj::encode(&expired).unwrap(), selection)
+                .is_err()
+        );
+        let mut next = wire.clone();
+        next["run_ordinal"] = 10.into();
+        next["predecessor_clock_sha256"] = hex::encode(clock.clock_sha256()).into();
+        next["selection_sha256"] = hex::encode([93; 32]).into();
+        for field in ["start_unix", "action_deadline_unix", "deadline_unix"] {
+            next[field] = (next[field].as_u64().unwrap() + 1).into();
+        }
+        for field in [
+            "started_monotonic_ns",
+            "action_deadline_monotonic_ns",
+            "deadline_monotonic_ns",
+        ] {
+            next[field] = (next[field].as_u64().unwrap() + 1_000_000_000).into();
+        }
+        let renewed = tail
+            .verify_clock_binding(&cj::encode(&next).unwrap(), [93; 32])
+            .unwrap();
+        renewed.check_successor_of(&clock).unwrap();
+        assert!(clock.check_successor_of(&renewed).is_err());
+    }
     #[test]
     fn operational_tail_participants_bind_exact_original_digests_and_pairs() {
         let permit =
@@ -1112,6 +4518,152 @@ mod tests {
             .unwrap();
         expired.check_successor_of(&old).unwrap();
         assert!(expired.check_live(&permit).is_err());
+
+        // A fixed third run may succeed the retained, expired second run,
+        // never the original activation directly or another third-run clock.
+        let third_selection = [46; 32];
+        let mut third = next.clone();
+        third["schema"] = CLOCK_RUN3_SCHEMA.into();
+        third["selection_sha256"] = hex::encode(third_selection).into();
+        third["run_ordinal"] = 3.into();
+        third["predecessor_clock_sha256"] = hex::encode(expired.clock_sha256()).into();
+        third["checkpoint_height"] = RUN3_CHECKPOINT_HEIGHT.into();
+        third["checkpoint_block_hash_hex"] = RUN3_CHECKPOINT_BLOCK_HEX.into();
+        third["checkpoint_state_hash_hex"] = RUN3_CHECKPOINT_STATE_HEX.into();
+        third["started_monotonic_ns"] = mono.into();
+        third["action_deadline_monotonic_ns"] = (mono + 10_200_000_000_000u64).into();
+        third["deadline_monotonic_ns"] = (mono + 10_800_000_000_000u64).into();
+        third["start_unix"] = unix.into();
+        third["action_deadline_unix"] = (unix + 10200).into();
+        third["deadline_unix"] = (unix + 10800).into();
+        let run3 = permit
+            .verify_live_clock(&cj::encode(&third).unwrap(), third_selection)
+            .unwrap();
+        run3.check_successor_of(&expired).unwrap();
+        assert_eq!(run3.effect_lease().unwrap().run_ordinal, 3);
+        assert!(run3.check_successor_of(&old).is_err());
+        assert!(run3.check_successor_of(&run3).is_err());
+        // The fourth allowance succeeds the actually installed fixed R5 lease;
+        // the uninstalled third allowance is not substituted as native history.
+        let fourth_selection = [47; 32];
+        let mut fourth = third.clone();
+        fourth["schema"] = CLOCK_RUN4_SCHEMA.into();
+        fourth["selection_sha256"] = hex::encode(fourth_selection).into();
+        fourth["run_ordinal"] = 4.into();
+        fourth["predecessor_clock_sha256"] = RUN4_PREDECESSOR_CLOCK_SHA256.into();
+        let run4 = permit
+            .verify_live_clock(&cj::encode(&fourth).unwrap(), fourth_selection)
+            .unwrap();
+        let binding4 = run4.effect_lease().unwrap();
+        assert!(installed_effect_predecessor_matches(
+            binding4,
+            expired.effect_lease(),
+            id(RUN4_PREDECESSOR_CLOCK_SHA256).unwrap()
+        ));
+        assert!(!installed_effect_predecessor_matches(
+            binding4,
+            expired.effect_lease(),
+            expired.clock_sha256()
+        ));
+        assert!(!installed_effect_predecessor_matches(
+            binding4,
+            run3.effect_lease(),
+            id(RUN4_PREDECESSOR_CLOCK_SHA256).unwrap()
+        ));
+        assert!(run4.check_successor_of(&run3).is_err());
+        assert!(run4.check_successor_of(&expired).is_err()); // synthetic second clock is not retained R5
+        for (key, value) in [
+            ("schema", serde_json::json!(CLOCK_RUN3_SCHEMA)),
+            ("run_ordinal", serde_json::json!(5)),
+            (
+                "master_authorization_sha256",
+                serde_json::json!(hex::encode([0; 32])),
+            ),
+            (
+                "checkpoint_height",
+                serde_json::json!(EFFECT_CHECKPOINT_HEIGHT),
+            ),
+        ] {
+            let mut wrong = fourth.clone();
+            wrong[key] = value;
+            assert!(
+                permit
+                    .verify_clock_binding(&cj::encode(&wrong).unwrap(), fourth_selection)
+                    .is_err(),
+                "{key}"
+            );
+        }
+        fourth["started_monotonic_ns"] = 4.into();
+        fourth["action_deadline_monotonic_ns"] = 10_200_000_000_004u64.into();
+        fourth["deadline_monotonic_ns"] = 10_800_000_000_004u64.into();
+        fourth["start_unix"] = (unix - 10801).into();
+        fourth["action_deadline_unix"] = (unix - 601).into();
+        fourth["deadline_unix"] = (unix - 1).into();
+        let expired4 = permit
+            .verify_clock_binding(&cj::encode(&fourth).unwrap(), fourth_selection)
+            .unwrap();
+        assert_eq!(expired4.effect_lease().unwrap().run_ordinal, 4);
+        assert!(expired4.check_live(&permit).is_err());
+        for (key, value) in [
+            ("schema", serde_json::json!(CLOCK_LEASE_SCHEMA)),
+            ("run_ordinal", serde_json::json!(4)),
+            (
+                "checkpoint_height",
+                serde_json::json!(EFFECT_CHECKPOINT_HEIGHT),
+            ),
+            (
+                "checkpoint_block_hash_hex",
+                serde_json::json!(EFFECT_CHECKPOINT_BLOCK_HEX),
+            ),
+            (
+                "checkpoint_state_hash_hex",
+                serde_json::json!(EFFECT_CHECKPOINT_STATE_HEX),
+            ),
+            (
+                "master_authorization_sha256",
+                serde_json::json!(hex::encode([9; 32])),
+            ),
+            ("budget_seconds", serde_json::json!(9000)),
+        ] {
+            let mut crossed = third.clone();
+            crossed[key] = value;
+            assert!(
+                permit
+                    .verify_clock_binding(&cj::encode(&crossed).unwrap(), third_selection)
+                    .is_err(),
+                "{key}"
+            );
+        }
+        let mut crossed = third.clone();
+        crossed["predecessor_clock_sha256"] = hex::encode(old.clock_sha256()).into();
+        assert!(
+            permit
+                .verify_clock_binding(&cj::encode(&crossed).unwrap(), third_selection)
+                .unwrap()
+                .check_successor_of(&expired)
+                .is_err()
+        );
+        // Expiry affects live effects, not replay of the complete v2/v3/v4 DATA chain.
+        third["started_monotonic_ns"] = 3.into();
+        third["action_deadline_monotonic_ns"] = 10_200_000_000_003u64.into();
+        third["deadline_monotonic_ns"] = 10_800_000_000_003u64.into();
+        third["start_unix"] = (unix - 10800).into();
+        third["action_deadline_unix"] = (unix - 600).into();
+        third["deadline_unix"] = unix.into();
+        let expired3 = permit
+            .verify_clock_binding(&cj::encode(&third).unwrap(), third_selection)
+            .unwrap();
+        expired3.check_successor_of(&expired).unwrap();
+        assert!(expired3.check_live(&permit).is_err());
+        assert!(expired.check_successor_of(&expired3).is_err());
+        assert_eq!(
+            (
+                permit.max_handovers(),
+                permit.max_native_height(),
+                permit.monitor_max_height()
+            ),
+            (14, 4608, 4607)
+        );
     }
 
     #[test]

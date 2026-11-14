@@ -1546,6 +1546,10 @@ fn s08_relocation_keeps_original_dependency_and_requires_exact_snapshot() {
         protected_handover_completion: None,
         operational_completion: None,
         operational_effect_lease: None,
+        operational_effect_lease_run3: None,
+        operational_effect_lease_run4: None,
+        operational_effect_lease_run5: None,
+        operational_further_leases: Vec::new(),
         bitcoin_approval: None,
         bitcoin_reservations: vec![],
         funding: vec![],
@@ -2097,3 +2101,10 @@ fn s08_c2r_swap_claim_recovery_consumption_keeps_old_rows_and_requires_exact_ret
     drop(reopened);
     std::fs::remove_dir_all(path).unwrap();
 }
+
+#[cfg(all(
+    feature = "local-fault-tests",
+    feature = "pndr-local-network-candidate"
+))]
+#[path = "swap_freshness_component.rs"]
+mod freshness_component;
