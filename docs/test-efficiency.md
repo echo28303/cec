@@ -1862,3 +1862,25 @@ Reuse NS7 receiving/native accounting and NS4 replay. Whole-journey acceptance
 requires the original Bitcoin accountant, final evidence joins, authenticated Bob
 Stop, provider lifecycle and safe native cleanup. The S08 report owns actual
 results, all six timing categories and explicit NOT_RUN/UNMEASURED boundaries.
+
+OBS3's one authorized execution is now **consumed and closed**. The repaired
+static namespace passed through the real builder and both restriction layers
+before its clock; disposable handler checks covered fresh/stale, durable consume,
+AFTER/ack and refusals. The original attempt then refused its first public fetch:
+`obs2_history_source` still selected `obs2-public-source/00001.bin`, colliding with
+retained OBS2 bytes (`RETAINED_BYTES_CHANGED`). No H/H+1 target, late decision or
+refresh completed. The guest retained `HISTORY_NOT_READY`; collection subsequently
+refused `S08_ORIGINAL_RESULT_UNCHANGED` on zero-length guest approval-result mount
+placeholders, while the original host approval results remained unchanged.
+
+Preserve both causes and both views; do not import those placeholders, rewrite
+the old capture, reopen22 or allocate23. Any later explicitly authorized work must
+isolate public capture names by attempt and exclude immutable mount placeholders
+from result collection, with retained predecessor collisions represented offline.
+This is a recorded follow-up, not authority for another repair/execution campaign.
+Actual startup/provider/opening/Abort were181.728673/200.594625/93.921/246.867530s
+(opening nested); accountant/final joins were NOT_RUN/NOT_REACHED. Bob Stop was
+authenticated, provider exited0, native Stop took4.617735s, and all eight new native
+process records stopped at signed operational H5928. Four observation-work deltas
+were zero at the first-fetch refusal only. This does not establish whole-journey
+PASS. The support S08 report retains the full timing and provenance return.
