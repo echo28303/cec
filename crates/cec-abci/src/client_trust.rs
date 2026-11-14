@@ -238,6 +238,23 @@ impl IndependentHeaderPin {
             header_hash: id(&w.header_hash)?,
         })
     }
+    /// An independent historical cut pin, without a freshness/currentness claim.
+    /// Only the read-only historical report uses this; ClientTrust still owns all
+    /// live clock, expiry, rollback and current-observation checks unchanged.
+    pub(crate) fn check_historical(
+        &self,
+        genesis: &ApplicationGenesis,
+        successor: &BlockEvidence,
+    ) -> Result<()> {
+        if self.identity
+            != ChainIdentity::from_genesis_for(genesis, ClientTrustProfile::CurrentDpos)?
+            || self.header_height != successor.height
+            || self.header_hash != successor.block_hash
+        {
+            return Err(ClientTrustError::Pin);
+        }
+        Ok(())
+    }
     pub fn header_height(&self) -> u64 {
         self.header_height
     }

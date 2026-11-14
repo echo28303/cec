@@ -15,6 +15,7 @@ pub mod joint_head;
 pub mod local_custody;
 mod native;
 pub mod observer;
+pub mod participation;
 pub mod pndr_archive;
 pub mod pndr_publication;
 pub mod pndr_transport;
@@ -75,3 +76,6 @@ mod b07_service_tests;
 
 #[cfg(all(test, feature = "pndr-local-network-candidate"))]
 mod b08_native_tests;
+
+#[cfg(test)]
+mod b09_participation_tests;

@@ -6,6 +6,7 @@ use crate::{
 };
 use cec_core::{Id, block_context::BlockContext};
 // Constituent DATA types returned by the authenticated native views.
+use crate::participation::CanonicalParticipation;
 pub use cec_core::block_context::ConsensusTime;
 use cec_ledger::{Ledger, NativeBlockInput, NativePower, staking::ObservedEvidence};
 pub use cec_ledger::{descriptor::NetworkDescriptor, paged_state::PublicPaymentRow};
@@ -724,6 +725,8 @@ struct Block {
     block_bytes: u64,
     commit_bytes: u64,
     commits_verified: u64,
+    #[serde(default)]
+    canonical_participation: Option<CanonicalParticipation>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1199,6 +1202,7 @@ pub(crate) struct CompletedBatch {
     pub(crate) evidence: Vec<BlockEvidence>,
     pub(crate) work: ReplayWork,
     pub(crate) last_header_app_hash: Id,
+    canonical_participation: Option<Vec<CanonicalParticipation>>,
 }
 /// Single native loop adapter used by the full oracle and the paged observer.
 /// `apply` must call the actual common CEC evaluator and check the prior app hash.
@@ -1211,6 +1215,36 @@ pub(crate) fn replay_batch_controlled(
     end_height: u64,
     cancel: Arc<AtomicBool>,
     deadline: Instant,
+    apply: impl FnMut(
+        BlockContext,
+        Id,
+        &[Vec<u8>],
+        &NativeBlockInput,
+    ) -> Result<(Id, cec_nam::fees::ResourceUsage, Vec<[u128; 2]>), ReplayError>,
+) -> Result<CompletedBatch, ReplayError> {
+    replay_batch_participation_controlled(
+        genesis,
+        helper,
+        engine_genesis_file,
+        blocks_directory,
+        previous,
+        end_height,
+        cancel,
+        deadline,
+        false,
+        apply,
+    )
+}
+fn replay_batch_participation_controlled(
+    genesis: &ApplicationGenesis,
+    helper: &Path,
+    engine_genesis_file: &Path,
+    blocks_directory: &Path,
+    previous: Option<&NativePrefix>,
+    end_height: u64,
+    cancel: Arc<AtomicBool>,
+    deadline: Instant,
+    participation: bool,
     mut apply: impl FnMut(
         BlockContext,
         Id,
@@ -1255,6 +1289,9 @@ pub(crate) fn replay_batch_controlled(
             OsStr::new(&height),
             OsStr::new("--stream-v2"),
         ];
+        if participation {
+            arguments.push(OsStr::new("--participation-v1"));
+        }
         // Height zero is reconstructed from independently verified genesis in Go.
         let input = if let Some(prefix) = previous.filter(|prefix| prefix.height > 0) {
             arguments.push(OsStr::new("--suffix"));
@@ -1315,6 +1352,7 @@ pub(crate) fn replay_batch_controlled(
         }
         let mut prefix = start.prefix;
         let mut evidence = Vec::new();
+        let mut observations = participation.then(Vec::new);
         work.native_files = 1;
         work.native_bytes = start.genesis_bytes;
         let mut last_header_app_hash = [0; 32];
@@ -1355,6 +1393,16 @@ pub(crate) fn replay_batch_controlled(
                 || block.commits_verified != if height == 1 { 1 } else { 2 }
             {
                 return Err(ReplayError::Evidence);
+            }
+            match (participation, height, block.canonical_participation) {
+                (true, 2.., Some(facts)) if facts.duty_height == height - 1 => {
+                    observations
+                        .as_mut()
+                        .ok_or(ReplayError::Evidence)?
+                        .push(facts);
+                }
+                (true, 1, None) | (false, _, None) => {}
+                _ => return Err(ReplayError::Evidence),
             }
             let limits = genesis.ledger().descriptor().limits();
             let (entries, bytes) = frame
@@ -1473,6 +1521,7 @@ pub(crate) fn replay_batch_controlled(
             evidence,
             work: work.clone(),
             last_header_app_hash,
+            canonical_participation: observations,
         })
     })();
     result.map_err(|source| ReplayError::Observed {
@@ -1482,6 +1531,7 @@ pub(crate) fn replay_batch_controlled(
 }
 
 pub struct VerifiedReplay {
+    canonical_participation: Option<Vec<CanonicalParticipation>>,
     ledger: Ledger,
     native_tip: Id,
     engine_genesis_sha256: Id,
@@ -1562,6 +1612,48 @@ impl VerifiedReplay {
         end_height: u64,
         deadline: Instant,
     ) -> Result<Self, ReplayError> {
+        Self::replay_until_mode(
+            genesis,
+            helper,
+            engine_genesis_file,
+            blocks_directory,
+            end_height,
+            deadline,
+            false,
+        )
+    }
+    /// A read-only full replay carrying opt-in canonical LastCommit facts from
+    /// the same verified native frames. No public decoded-facts constructor.
+    pub(crate) fn replay_participation_until(
+        genesis: &ApplicationGenesis,
+        helper: &Path,
+        engine_genesis_file: &Path,
+        blocks_directory: &Path,
+        end_height: u64,
+        deadline: Instant,
+    ) -> Result<Self, ReplayError> {
+        if end_height > crate::participation::MAX_OBSERVATION_DUTIES {
+            return Err(ReplayError::Evidence);
+        }
+        Self::replay_until_mode(
+            genesis,
+            helper,
+            engine_genesis_file,
+            blocks_directory,
+            end_height,
+            deadline,
+            true,
+        )
+    }
+    fn replay_until_mode(
+        genesis: &ApplicationGenesis,
+        helper: &Path,
+        engine_genesis_file: &Path,
+        blocks_directory: &Path,
+        end_height: u64,
+        deadline: Instant,
+        participation: bool,
+    ) -> Result<Self, ReplayError> {
         if end_height == 0 || end_height > i64::MAX as u64 {
             return Err(ReplayError::Evidence);
         }
@@ -1570,6 +1662,7 @@ impl VerifiedReplay {
         let cancel = Arc::new(AtomicBool::new(false));
         let mut ledger = genesis.ledger().clone();
         let mut blocks = Vec::new();
+        let mut observations = participation.then(Vec::new);
         let mut prefix: Option<NativePrefix> = None;
         let mut work = ReplayWork {
             history_counters_complete: true,
@@ -1581,7 +1674,7 @@ impl VerifiedReplay {
                 .checked_add(MAX_REPLAY_BATCH)
                 .unwrap_or(end_height)
                 .min(end_height);
-            let batch = replay_batch_controlled(
+            let batch = replay_batch_participation_controlled(
                 genesis,
                 helper,
                 engine_genesis_file,
@@ -1590,6 +1683,7 @@ impl VerifiedReplay {
                 target,
                 cancel.clone(),
                 deadline,
+                participation,
                 |context, app_hash, entries, native| {
                     if app_hash != ledger.state_hash() {
                         return Err(ReplayError::Evidence);
@@ -1630,6 +1724,9 @@ impl VerifiedReplay {
                 },
             )?;
             work.add(&batch.work)?;
+            if let Some(rows) = &mut observations {
+                rows.extend(batch.canonical_participation.ok_or(ReplayError::Evidence)?);
+            }
             blocks.extend(batch.evidence);
             prefix = Some(batch.prefix);
         }
@@ -1644,6 +1741,7 @@ impl VerifiedReplay {
             .ok_or(ReplayError::Evidence)?;
         let prefix = prefix.ok_or(ReplayError::Evidence)?;
         Ok(Self {
+            canonical_participation: observations,
             native_tip: prefix.block_hash()?,
             ledger,
             engine_genesis_sha256: genesis.engine_sha256(),
@@ -1806,6 +1904,11 @@ impl VerifiedReplay {
             return Err(ReplayError::Evidence);
         }
         let mut blocks = self.blocks.clone();
+        let mut observations = self.canonical_participation.clone();
+        let participation = observations.is_some();
+        if participation && end_height > crate::participation::MAX_OBSERVATION_DUTIES + 1 {
+            return Err(ReplayError::Evidence);
+        }
         let mut prefix = self.prefix.clone();
         let mut work = ReplayWork {
             history_counters_complete: true,
@@ -1817,7 +1920,7 @@ impl VerifiedReplay {
                 .checked_add(MAX_REPLAY_BATCH)
                 .unwrap_or(end_height)
                 .min(end_height);
-            let batch = replay_batch_controlled(
+            let batch = replay_batch_participation_controlled(
                 genesis,
                 helper,
                 engine_genesis_file,
@@ -1826,6 +1929,7 @@ impl VerifiedReplay {
                 target,
                 cancel.clone(),
                 deadline,
+                participation,
                 |context, app_hash, entries, native| {
                     if app_hash != ledger.state_hash() {
                         return Err(ReplayError::Evidence);
@@ -1866,6 +1970,9 @@ impl VerifiedReplay {
                 },
             )?;
             work.add(&batch.work)?;
+            if let Some(rows) = &mut observations {
+                rows.extend(batch.canonical_participation.ok_or(ReplayError::Evidence)?);
+            }
             blocks.extend(batch.evidence);
             prefix = batch.prefix;
         }
@@ -1879,6 +1986,7 @@ impl VerifiedReplay {
             .checked_sub(before.authorization_checks)
             .ok_or(ReplayError::Evidence)?;
         Ok(Self {
+            canonical_participation: observations,
             native_tip: prefix.block_hash()?,
             ledger,
             engine_genesis_sha256: self.engine_genesis_sha256,
@@ -1912,6 +2020,9 @@ impl VerifiedReplay {
     }
     pub fn work(&self) -> &ReplayWork {
         &self.work
+    }
+    pub(crate) fn canonical_participation(&self) -> Option<&[CanonicalParticipation]> {
+        self.canonical_participation.as_deref()
     }
     pub(crate) fn prefix(&self) -> &NativePrefix {
         &self.prefix

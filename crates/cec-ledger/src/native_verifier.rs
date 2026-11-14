@@ -286,6 +286,7 @@ enum ObserverExecution {
     S08OperationalEntry,
     B01NativeLifecycle,
     B03AuthorityContinuity,
+    B09Participation,
 }
 pub struct NativeExecutable {
     file: File,
@@ -471,6 +472,20 @@ impl NativeExecutable {
         }
         Ok(executable)
     }
+    /// Read-only B09 diagnostic role. Historical and live execution pins are
+    /// unchanged; only the public participation loader selects this executable.
+    pub fn pin_participation_controlled(
+        binary: &Path,
+        cancel: Arc<AtomicBool>,
+        deadline: Instant,
+    ) -> Result<Self, NativeError> {
+        Self::pin_evidence_controlled(
+            binary,
+            cancel,
+            deadline,
+            include_bytes!("../../../artifacts/abci-observer-participation-lock.json"),
+        )
+    }
     fn pin_evidence_controlled(
         binary: &Path,
         cancel: Arc<AtomicBool>,
@@ -491,6 +506,7 @@ impl NativeExecutable {
             "cec-dpos-s08-operational-entry-v1" => ObserverExecution::S08OperationalEntry,
             "cec-dpos-b01-native-lifecycle-v1" => ObserverExecution::B01NativeLifecycle,
             "cec-dpos-b03-authority-continuity-v1" => ObserverExecution::B03AuthorityContinuity,
+            "cec-dpos-b09-participation-v1" => ObserverExecution::B09Participation,
             _ => return Err(NativeError::BinaryPin),
         };
         let mut work = VerifierPinWork::default();
@@ -502,6 +518,13 @@ impl NativeExecutable {
             deadline,
         )?;
         Ok(Self { file, execution })
+    }
+    pub fn participation_binary_sha256() -> Result<String, NativeError> {
+        let lock: BuildLock = serde_json::from_slice(include_bytes!(
+            "../../../artifacts/abci-observer-participation-lock.json"
+        ))?;
+        lock.validate()?;
+        Ok(lock.binary_sha256)
     }
     pub fn pin_controlled(
         binary: &Path,
@@ -654,13 +677,20 @@ impl NativeExecutable {
         matches!(self.execution, ObserverExecution::B01NativeLifecycle)
     }
     pub fn authority_continuity(&self) -> bool {
-        matches!(self.execution, ObserverExecution::B03AuthorityContinuity)
+        matches!(
+            self.execution,
+            ObserverExecution::B03AuthorityContinuity | ObserverExecution::B09Participation
+        )
+    }
+    pub fn participation(&self) -> bool {
+        matches!(self.execution, ObserverExecution::B09Participation)
     }
     pub fn operational_native(&self) -> bool {
-        self.operational_entry() || self.native_lifecycle() || self.authority_continuity()
+        !self.participation()
+            && (self.operational_entry() || self.native_lifecycle() || self.authority_continuity())
     }
     pub fn evidence_history(&self) -> bool {
-        self.s07_evidence() || self.rotation() || self.operational_native()
+        self.s07_evidence() || self.rotation() || self.operational_native() || self.participation()
     }
     pub fn s07_evidence(&self) -> bool {
         matches!(self.execution, ObserverExecution::S07Evidence)
@@ -740,13 +770,25 @@ impl NativeProcess {
         if prefix.is_some_and(|bytes| bytes.len() > MAX_NATIVE_PREFIX_BYTES) {
             return Err(NativeError::Limit);
         }
+        // Diagnostic callers use canonical separate arguments. Reject Go's
+        // single-hyphen and --boolean=value spellings so neither can evade
+        // the live-mode boundary.
+        if executable.participation()
+            && arguments.iter().any(|argument| {
+                argument.to_str().is_some_and(|value| {
+                    value.starts_with('-') && (!value.starts_with("--") || value.contains('='))
+                })
+            })
+        {
+            return Err(NativeError::Protocol);
+        }
         let live_evidence = arguments
             .iter()
             .any(|a| *a == std::ffi::OsStr::new("--verify-finalized-evidence"));
         if live_evidence && !(executable.s07_evidence() || executable.operational_native()) {
             return Err(NativeError::Protocol);
         }
-        if executable.rotation()
+        if (executable.rotation() || executable.participation())
             && arguments.iter().any(|a| {
                 *a == std::ffi::OsStr::new("--inspect-finalized-block")
                     || *a == std::ffi::OsStr::new("--verify-finalized-evidence")

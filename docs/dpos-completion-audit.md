@@ -1,5 +1,11 @@
 # DPoS completion audit A01
 
+**Current initial synthetic-testnet applicability:** see the
+[B09-P2 Choice 1 override](#2026-11-14-utc--current-scope-override-b09-p2-choice-1)
+and [active observation contract](dpos-b09-observation-only.md). It supersedes the
+historical punitive B09/D01 dependency for B10/T02/T04 only. Original A01 text and
+coverage below retain their dated meaning; no original jail/unjail PASS is claimed.
+
 2026-11-11 UTC. Accepted post-S13-P1 cut: source `9f3a6971c6890e8e495aa4d5346de53eb16af6cb`;
 support `5925776d8eb3225c8bb32be779dbf155f3daa57d`, both `codex/dpos`.
 
@@ -1313,3 +1319,42 @@ observation-only; B09 blocked and unimplemented; 2 backend + 4 testnet remain.**
 D04 and final public D05 remain OPEN. Original P1 findings, model, SUMMARY,
 coverage and historical acceptance requirements are preserved. This documentation
 record authorizes no successor, new mechanism or runtime work.
+
+### 2026-11-14 UTC — current-scope override: B09-P2 Choice 1
+
+**CURRENT INITIAL SYNTHETIC-TESTNET SCOPE: D01 Choice 1 APPROVED.** Todd's newer
+explicit selection authorizes B09-P2 observation-first implementation after the
+historical QDT-1 rejection/hold. No second approval is required. See the
+[active amendment and requirement mapping](dpos-b09-observation-only.md).
+P1's findings/model/SUMMARY, the earlier actual decision and the original
+250-record A01 coverage remain unchanged; their original counts and statements
+are historical, not the current applicability rule.
+
+The selected release excludes automatic downtime jail/unjail,
+nonparticipation-based removal, downtime slashing and participation-based reward
+reduction/forfeiture. QDT-1 remains rejected and L01-C unadopted. D28A,
+D28B.1/D28B.2, INV-25, OPEN-12 and AT-24/25 are explicitly mapped in the active
+note: original accountable/punitive acceptance is excluded, unimplemented and
+unclaimed for this release, never marked PASS. The no-confiscation and
+no-unsupported-fault guarantees remain. New authenticated observation acceptance
+is separate; serious-misconduct enforcement, rewards, eligibility, authority,
+signing history and financial duties remain mandatory.
+
+**B10/T02/T04 consume the amended observation-only B09 prerequisite.** B10
+requires accepted B09-P2 behavior and the named release exclusion, not original
+accountable jail/unjail. T02 qualifies the selected observation/noninterference
+claims without claiming original punitive AT-24/25. T04 carries this exception
+and its evidence into the exact readiness/capability statement; all other gates
+remain. This amendment executes none of those outcomes and supplies no public
+activation or mainnet authority.
+
+**B09 PASS — amended observation-only initial synthetic-testnet scope;
+1 backend + 4 testnet outcomes remain in the amended plan.** The ordinary
+read-only command, genuine signed-public consumer, focused refusals, replay
+noninterference and independent review passed. See the
+[B09-P2 report](https://github.com/echo28303/cec-support/blob/codex/dpos/reports/CEC-DPoS/B09/P2/SUMMARY.md)
+for evidence scopes, retained failures and publication. Original accountable
+jail/unjail stays unimplemented/unclaimed. D04, final public D05 and unresolved
+D07 remain OPEN; preliminary D05, synthetic-only D06, D02/D03, PR01-H and all
+historical approvals retain their existing scope. Mainnet policy requires a later
+explicit decision. Stop after B09-P2; B10 needs its own packet/instruction.

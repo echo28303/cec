@@ -99,6 +99,7 @@ enum ObserverProfile {
     S08OperationalEntry,
     B01NativeLifecycle,
     B03AuthorityContinuity,
+    B09Participation,
     B06Local,
     B07Local,
     B08Local,
@@ -1941,6 +1942,28 @@ impl ApplicationGenesis {
         )
     }
 
+    /// Same closed current-authority chain, independently pinned read-only
+    /// diagnostic executable. This does not enable live ABCI or network admission.
+    pub fn load_participation_history(
+        helper: &Path,
+        engine_genesis: &Path,
+        blocks_directory: &Path,
+        expected_engine_sha256: Id,
+        expected_config_hash: Id,
+        artifacts: Arc<Artifacts>,
+        trusted: &InitializationTrust,
+    ) -> Result<Self, BootstrapError> {
+        Self::load_evidence_component(
+            helper,
+            engine_genesis,
+            blocks_directory,
+            expected_engine_sha256,
+            expected_config_hash,
+            artifacts,
+            trusted,
+            ObserverProfile::B09Participation,
+        )
+    }
     /// The B08 public observer accepts history only through its exact keyed pin.
     /// It cannot construct the live ABCI application.
     pub fn load_dpos_b08_component(
@@ -2088,6 +2111,9 @@ impl ApplicationGenesis {
             ObserverProfile::B06Local => {
                 NativeExecutable::pin_b06_local_controlled(helper, cancel.clone(), deadline)?
             }
+            ObserverProfile::B09Participation => {
+                NativeExecutable::pin_participation_controlled(helper, cancel.clone(), deadline)?
+            }
             ObserverProfile::B03AuthorityContinuity => {
                 NativeExecutable::pin_authority_continuity_controlled(
                     helper,
@@ -2157,6 +2183,7 @@ impl ApplicationGenesis {
                     | ObserverProfile::S08OperationalEntry
                     | ObserverProfile::B01NativeLifecycle
                     | ObserverProfile::B03AuthorityContinuity
+                    | ObserverProfile::B09Participation
                     | ObserverProfile::B08Local
                     | ObserverProfile::B07Local
                     | ObserverProfile::B06Local
@@ -2207,6 +2234,7 @@ impl ApplicationGenesis {
         if matches!(
             observer,
             ObserverProfile::B03AuthorityContinuity
+                | ObserverProfile::B09Participation
                 | ObserverProfile::B08Local
                 | ObserverProfile::B07Local
                 | ObserverProfile::B06Local

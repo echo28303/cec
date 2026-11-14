@@ -363,3 +363,6 @@ Original P1 findings, model, SUMMARY, coverage and historical acceptance
 requirements remain unchanged. No model rerun, build, service, QDT-1
 implementation, new mechanism or B09-P2/B10 follows from this decision.
 **2 backend + 4 testnet remain; D04 and final public D05 remain OPEN.**
+
+[2026-11-14 UTC — newer Choice 1 initial synthetic-testnet amendment and active B09-P2 contract](dpos-b09-observation-only.md)
+([current-scope audit override](dpos-completion-audit.md#2026-11-14-utc--current-scope-override-b09-p2-choice-1)).

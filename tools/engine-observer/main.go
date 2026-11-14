@@ -875,7 +875,61 @@ func runFromCapabilityHistory(genesisFile, expectedGenesisSHA, blockDirectory st
 	return runFromSelectedHistory(genesisFile, expectedGenesisSHA, blockDirectory, endHeight, prefix, out, subset, keyed, history)
 }
 
+// canonicalParticipation is a projection of an already authenticated successor
+// LastCommit and its exact previous effective roster, never a separate RPC commit.
+type canonicalParticipationSlot struct {
+	ConsensusHex string `json:"consensus_hex"`
+	Power        uint64 `json:"power"`
+	Slot         string `json:"slot"`
+}
+
+type canonicalParticipation struct {
+	Schema            string                       `json:"schema"`
+	DutyHeight        int64                        `json:"duty_height"`
+	Round             int32                        `json:"round"`
+	BlockHashHex      string                       `json:"block_hash_hex"`
+	ValidatorsHashHex string                       `json:"validators_hash_hex"`
+	Slots             []canonicalParticipationSlot `json:"slots"`
+}
+
+// Call only after complete VerifyCommit and containing-block authentication.
+// Absent signatures carry no address: their full-roster position owns identity.
+func participationForChecked(block *types.Block, previous *types.ValidatorSet) (*canonicalParticipation, error) {
+	if block.Height == 1 {
+		return nil, nil
+	}
+	commit := block.LastCommit
+	if commit == nil || len(commit.Signatures) != len(previous.Validators) {
+		return nil, errors.New("canonical participation roster mismatch")
+	}
+	rows := make([]canonicalParticipationSlot, len(previous.Validators))
+	for i, validator := range previous.Validators {
+		if len(validator.PubKey.Bytes()) != ed25519.PubKeySize || validator.VotingPower <= 0 {
+			return nil, errors.New("canonical participation validator")
+		}
+		var slot string
+		switch commit.Signatures[i].BlockIDFlag {
+		case types.BlockIDFlagCommit:
+			slot = "COMMIT"
+		case types.BlockIDFlagNil:
+			slot = "NIL"
+		case types.BlockIDFlagAbsent:
+			slot = "ABSENT"
+		default:
+			return nil, errors.New("canonical participation slot")
+		}
+		rows[i] = canonicalParticipationSlot{hex.EncodeToString(validator.PubKey.Bytes()), uint64(validator.VotingPower), slot}
+	}
+	sort.Slice(rows, func(i, j int) bool { return rows[i].ConsensusHex < rows[j].ConsensusHex })
+	return &canonicalParticipation{"cec-native-canonical-participation-v1", block.Height - 1, commit.Round,
+		hex.EncodeToString(block.LastBlockID.Hash), hex.EncodeToString(previous.Hash()), rows}, nil
+}
+
 func runFromSelectedHistory(genesisFile, expectedGenesisSHA, blockDirectory string, endHeight int64, prefix *nativePrefix, out io.Writer, subset bool, keyed knownSubsetCapability, history *evidenceHistory) error {
+	return runFromSelectedHistoryParticipation(genesisFile, expectedGenesisSHA, blockDirectory, endHeight, prefix, out, subset, keyed, history, false)
+}
+
+func runFromSelectedHistoryParticipation(genesisFile, expectedGenesisSHA, blockDirectory string, endHeight int64, prefix *nativePrefix, out io.Writer, subset bool, keyed knownSubsetCapability, history *evidenceHistory, participation bool) error {
 	rotation := keyed != 0
 	startHeight := int64(0)
 	if prefix != nil {
@@ -1121,18 +1175,26 @@ func runFromSelectedHistory(genesisFile, expectedGenesisSHA, blockDirectory stri
 			NativeDataHashHex: hex.EncodeToString(block.DataHash), NativeValidatorsHex: hex.EncodeToString(block.ValidatorsHash),
 			NativePostResultsHex: hex.EncodeToString(previousResults),
 		}
+		var canonical *canonicalParticipation
+		if participation {
+			canonical, err = participationForChecked(block, previousValidators)
+			if err != nil {
+				return err
+			}
+		}
 		metadata := struct {
 			verifiedBlock
-			Prefix          nativePrefix `json:"prefix"`
-			BlockBytes      uint64       `json:"block_bytes"`
-			CommitBytes     uint64       `json:"commit_bytes"`
-			CommitsVerified uint64       `json:"commits_verified"`
+			Prefix                 nativePrefix            `json:"prefix"`
+			BlockBytes             uint64                  `json:"block_bytes"`
+			CommitBytes            uint64                  `json:"commit_bytes"`
+			CommitsVerified        uint64                  `json:"commits_verified"`
+			CanonicalParticipation *canonicalParticipation `json:"canonical_participation,omitempty"`
 		}{verified, makePrefix(validators, nextValidators, previousValidators, height, blockID, block.Time, previousResults), uint64(len(blockBytes)), uint64(len(commitBytes)), func() uint64 {
 			if height == 1 {
 				return 1
 			}
 			return 2
-		}()}
+		}(), canonical}
 		if err := writeBlockFrame(out, metadata, block.Txs); err != nil {
 			return err
 		}
@@ -1770,6 +1832,7 @@ func observerCommand(arguments []string, input io.Reader, output io.Writer) erro
 	height := flags.Int64("height", 0, "last height to verify, inclusive")
 	suffix := flags.Bool("suffix", false, "read bounded retained-prefix JSON from stdin")
 	streamV2 := flags.Bool("stream-v2", false, "emit bounded native replay frames v2")
+	participation := flags.Bool("participation-v1", false, "include authenticated canonical participation in stream-v2 replay")
 	inspectPrefixOnly := flags.Bool("inspect-prefix", false, "emit verified native genesis continuation only")
 	finalized := flags.Bool("inspect-finalized-block", false, "inspect actual full block bound to live ABCI finalization")
 	rpc := flags.String("rpc-url", "", "exact loopback engine RPC")
@@ -1786,6 +1849,15 @@ func observerCommand(arguments []string, input io.Reader, output io.Writer) erro
 	verifyFinalizedEvidence := flags.Bool("verify-finalized-evidence", false, "verify exact ABCI-finalized evidence using bounded live signed history")
 	if flags.Parse(arguments) != nil || flags.NArg() != 0 {
 		return errors.New("invalid observer arguments")
+	}
+	participationSupplied := false
+	flags.Visit(func(f *flag.Flag) {
+		if f.Name == "participation-v1" {
+			participationSupplied = true
+		}
+	})
+	if participationSupplied && (!*streamV2 || *inspect || *inspectPrefixOnly || *finalized || *verifyEvidence || *verifyFinalizedEvidence) {
+		return errors.New("participation-v1 requires stream-v2 replay")
 	}
 	var keyed knownSubsetCapability
 	if *continuity {
@@ -1907,11 +1979,7 @@ func observerCommand(arguments []string, input io.Reader, output io.Writer) erro
 			prefix, err = decodePrefix(input)
 		}
 		if err == nil {
-			if keyed != 0 {
-				err = runFromSelectedHistory(*genesis, *genesisSHA, *blocks, *height, prefix, output, false, keyed, newEvidenceHistory(prefix == nil))
-			} else {
-				err = runFromMode(*genesis, *genesisSHA, *blocks, *height, prefix, output, *subset)
-			}
+			err = runFromSelectedHistoryParticipation(*genesis, *genesisSHA, *blocks, *height, prefix, output, *subset, keyed, newEvidenceHistory(prefix == nil), *participation)
 		}
 	}
 	return err
