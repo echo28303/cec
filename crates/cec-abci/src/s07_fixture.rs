@@ -891,15 +891,33 @@ impl Driver {
     pub fn with_owned_lifetime(binary: &Path, root: &Path) -> Self {
         Self::spawn(binary, root, "0")
     }
+    /// Fresh B09 test-only producer; original requests and signing identities
+    /// remain retained before each call, including a partial failed execution.
+    pub fn with_participation_timeout(binary: &Path, root: &Path, timeout: Duration) -> Self {
+        use std::os::unix::fs::DirBuilderExt;
+        let decisions = root.parent().unwrap().join("driver-decisions");
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&decisions)
+            .unwrap();
+        let mut driver = Self::spawn_selected(
+            binary,
+            root,
+            &format!("{}s", timeout.as_secs()),
+            "^TestB09SignedParticipationFixture$",
+        );
+        driver.retained = Some((decisions, 0));
+        driver
+    }
     fn spawn(binary: &Path, root: &Path, timeout: &str) -> Self {
+        Self::spawn_selected(binary, root, timeout, "^TestS07SignedEvidenceFixture$")
+    }
+    fn spawn_selected(binary: &Path, root: &Path, timeout: &str, selector: &str) -> Self {
         let mut child = Command::new(binary)
-            .args([
-                "-test.run",
-                "^TestS07SignedEvidenceFixture$",
-                "-test.v=true",
-            ])
+            .args(["-test.run", selector, "-test.v=true"])
             .arg(format!("-test.timeout={timeout}"))
             .env("CEC_S07_SIGNED_ROOT", root)
+            .env("CEC_B09_SIGNED_ROOT", root)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(

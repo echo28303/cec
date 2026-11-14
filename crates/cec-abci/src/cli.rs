@@ -248,6 +248,7 @@ pub struct NodeOptions {
     pub inspect: bool,
     pub replay: bool,
     pub s07_client_observe: bool,
+    pub participation_history: bool,
     pub s07_development: bool,
     pub create_client_guard: bool,
     pub recover_client_guard: bool,
@@ -266,6 +267,7 @@ impl NodeOptions {
             inspect: false,
             replay: false,
             s07_client_observe: false,
+            participation_history: false,
             s07_development: false,
             create_client_guard: false,
             recover_client_guard: false,
@@ -281,6 +283,7 @@ impl NodeOptions {
                 "--inspect" => Some(&mut result.inspect),
                 "--replay" => Some(&mut result.replay),
                 "--s07-client-observe" => Some(&mut result.s07_client_observe),
+                "--participation-history" => Some(&mut result.participation_history),
                 "--s07-development" => Some(&mut result.s07_development),
                 "--create-client-guard" => Some(&mut result.create_client_guard),
                 "--recover-client-guard" => Some(&mut result.recover_client_guard),
@@ -328,6 +331,52 @@ impl NodeOptions {
         self.dpos_operational_entry || self.dpos_native_lifecycle || self.dpos_authority_continuity
     }
     fn validate_modes(&self) -> CliResult<()> {
+        if self.participation_history {
+            const REQUIRED: [&str; 8] = [
+                "--genesis",
+                "--genesis-sha256",
+                "--config-hash",
+                "--native-helper",
+                "--profile",
+                "--blocks",
+                "--height",
+                "--trusted-header",
+            ];
+            if self.audit_dpos_genesis
+                || self.audit_dpos_native_genesis
+                || self.operational_native()
+                || self.create
+                || self.inspect
+                || self.replay
+                || self.s07_client_observe
+                || self.s07_development
+                || self.create_client_guard
+                || self.recover_client_guard
+                || self.values.len() != REQUIRED.len()
+                || self
+                    .values
+                    .keys()
+                    .any(|key| !REQUIRED.contains(&key.as_str()))
+            {
+                return Err(
+                    "participation history accepts only its eight public read-only options".into(),
+                );
+            }
+            for key in REQUIRED {
+                let value = self.value(key)?;
+                if value.is_empty() || value.starts_with("--") {
+                    return Err("participation history requires nonempty public options".into());
+                }
+            }
+            self.id("--genesis-sha256")?;
+            self.id("--config-hash")?;
+            let height = self.observation_height()?;
+            if height > crate::participation::MAX_OBSERVATION_DUTIES {
+                return Err("participation history exceeds its bounded diagnostic range".into());
+            }
+            return Ok(());
+        }
+
         if self.values.contains_key("--financial-admission") && !self.dpos_authority_continuity {
             return Err("financial admission requires the closed B03 capability".into());
         }
@@ -420,7 +469,7 @@ impl NodeOptions {
         if self.values.contains_key("--trusted-header") && !self.s07_client_observe {
             return Err("--trusted-header requires --s07-client-observe".into());
         }
-        if self.s07_client_observe || self.s07_development {
+        if self.s07_client_observe || self.s07_development || self.participation_history {
             if [
                 "--store",
                 "--identity",
@@ -605,6 +654,17 @@ impl NodeOptions {
     }
     pub fn load_genesis(&self, profile: &NamProfileFiles) -> CliResult<Arc<ApplicationGenesis>> {
         self.validate_modes()?;
+        if self.participation_history {
+            return Ok(Arc::new(ApplicationGenesis::load_participation_history(
+                self.path("--native-helper")?,
+                self.path("--genesis")?,
+                self.path("--blocks")?,
+                self.id("--genesis-sha256")?,
+                self.id("--config-hash")?,
+                profile.artifacts(),
+                profile.trust(),
+            )?));
+        }
         if self.operational_native() {
             let loader = if self.dpos_authority_continuity {
                 ApplicationGenesis::load_authority_continuity
@@ -625,7 +685,7 @@ impl NodeOptions {
             self.require_operational_entry_genesis(&genesis)?;
             return Ok(Arc::new(genesis));
         }
-        if self.s07_client_observe || self.s07_development {
+        if self.s07_client_observe || self.s07_development || self.participation_history {
             // Explicit reader-only selection. This loader independently checks
             // the S07 descriptor, closed admission and pinned native verifier.
             return Ok(Arc::new(ApplicationGenesis::load_s07_component(
@@ -666,7 +726,8 @@ impl NodeOptions {
         } else if genesis.ledger().descriptor().dpos_operational_native() {
             return Err("operational entry writer requires --dpos-operational-entry".into());
         }
-        if self.s07_client_observe
+        if self.participation_history
+            || self.s07_client_observe
             || self.s07_development
             || (!self.operational_native() && genesis.ledger().descriptor().dpos_s07_core())
         {
@@ -758,7 +819,7 @@ impl NodeOptions {
         TransportLimits,
     )> {
         self.validate_modes()?;
-        if self.s07_client_observe || self.s07_development {
+        if self.s07_client_observe || self.s07_development || self.participation_history {
             return Err("S07 DEVELOPMENT readers cannot start a service".into());
         }
         let profile_path = if self.operational_native() {
@@ -875,7 +936,23 @@ impl NodeOptions {
             let report = self.audit_dpos_genesis(&profile)?;
             return report.write_to(&mut std::io::stdout().lock());
         }
-        if self.s07_client_observe {
+        if self.participation_history {
+            let profile = NamProfileFiles::load(self.path("--profile")?)?;
+            let genesis = self.load_genesis(&profile)?;
+            let report = crate::participation::observe_history(
+                &genesis,
+                self.path("--native-helper")?,
+                self.path("--genesis")?,
+                self.path("--blocks")?,
+                self.observation_height()?,
+                IndependentHeaderPin::load(self.path("--trusted-header")?)?,
+                &mut SystemClock,
+                std::time::Instant::now() + PUBLIC_NATIVE_WAIT,
+            )?;
+            // Publish only after native completion/EOF/exit, CEC replay, exact
+            // independent cut join and complete projection have all succeeded.
+            println!("{}", serde_json::to_string(&report)?);
+        } else if self.s07_client_observe {
             let profile = NamProfileFiles::load(self.path("--profile")?)?;
             let genesis = self.load_genesis(&profile)?;
             let observation = self.observe_s07_with_clock(genesis, &mut SystemClock)?;
