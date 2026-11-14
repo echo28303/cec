@@ -37,6 +37,9 @@ pub(crate) struct PlanData {
     pub outputs: Vec<String>,
     pub payout: Option<String>,
     pub fee: u64,
+    pub admission: crate::WalletAdmissionPolicy,
+    pub nam3: bool,
+    pub owner_command: String,
     pub funding: Vec<Id>,
     pub funding_paths: Vec<PathData>,
     pub fee_change: Option<String>,
@@ -142,14 +145,45 @@ fn decode_bytes(value: &str, max: usize) -> Result<Zeroizing<Vec<u8>>> {
         .map_err(|_| WalletError::Artifact)
 }
 impl PlanData {
+    #[cfg(test)]
     pub(crate) fn from_witness(w: &Witness, native_root: Id) -> Result<Self> {
+        Self::from_witness_with_admission(
+            w,
+            native_root,
+            crate::WalletAdmissionPolicy::NoExpiration,
+            false,
+        )
+    }
+    pub(crate) fn from_witness_with_admission(
+        w: &Witness,
+        native_root: Id,
+        admission: crate::WalletAdmissionPolicy,
+        nam3: bool,
+    ) -> Result<Self> {
+        if (!nam3 && admission != crate::WalletAdmissionPolicy::NoExpiration) || !admission.valid()
+        {
+            return Err(WalletError::Request);
+        }
         if w.statement.native_root.bytes() != native_root {
             return Err(WalletError::History);
         }
         let statement = w.statement.encode().map_err(|_| WalletError::Artifact)?;
-        let id = Self::plan_identity(&statement, native_root, 0, &[], &[], None)?;
+        let id = Self::plan_identity(
+            &statement,
+            native_root,
+            admission,
+            nam3,
+            "",
+            0,
+            &[],
+            &[],
+            None,
+        )?;
         Ok(Self {
-            schema: "cec-dpos-owner-plan-v2".into(),
+            schema: "cec-dpos-owner-plan-v3".into(),
+            admission,
+            nam3,
+            owner_command: String::new(),
             id,
             statement: cec_api::encode(&statement),
             native_root,
@@ -196,12 +230,26 @@ impl PlanData {
     fn plan_identity(
         statement: &[u8],
         root: Id,
+        admission: crate::WalletAdmissionPolicy,
+        nam3: bool,
+        owner_command: &str,
         fee: u64,
         funding: &[Id],
         paths: &[PathData],
         change: Option<&str>,
     ) -> Result<Id> {
-        let mut bytes = Vec::new();
+        if !admission.valid() || (!nam3 && admission != crate::WalletAdmissionPolicy::NoExpiration)
+        {
+            return Err(WalletError::Artifact);
+        }
+        let mut bytes = serde_json::to_vec(&admission).map_err(|_| WalletError::Artifact)?;
+        bytes.push(u8::from(nam3));
+        bytes.extend(
+            u32::try_from(owner_command.len())
+                .map_err(|_| WalletError::Limit)?
+                .to_le_bytes(),
+        );
+        bytes.extend(owner_command.as_bytes());
         bytes.extend(fee.to_le_bytes());
         bytes.push(u8::try_from(funding.len()).map_err(|_| WalletError::Limit)?);
         for (nf, path) in funding.iter().zip(paths) {
@@ -216,9 +264,36 @@ impl PlanData {
             bytes.extend(change.as_slice());
         }
         Ok(cec_nam::digest(
-            b"CEC/DPoS/owner-plan/v2",
+            b"CEC/DPoS/owner-plan/v3",
             &[statement, &root, &bytes],
         ))
+    }
+    /// Store the exact semantic request approved by the native owner. Transport
+    /// request IDs cannot supply or replace this immutable preparation choice.
+    pub(crate) fn with_owner_command(
+        mut self,
+        command: &crate::dpos_owner::Command,
+    ) -> Result<Self> {
+        if !command.valid()
+            || !command.prepares_plan()
+            || command.admission() != Some(self.admission)
+            || !command.owner_statement_matches(&self.public()?)
+        {
+            return Err(WalletError::Request);
+        }
+        self.owner_command = serde_json::to_string(command).map_err(|_| WalletError::Artifact)?;
+        self.id = Self::plan_identity(
+            &self.public()?.encode().map_err(|_| WalletError::Artifact)?,
+            self.native_root,
+            self.admission,
+            self.nam3,
+            &self.owner_command,
+            self.fee,
+            &self.funding,
+            &self.funding_paths,
+            self.fee_change.as_deref(),
+        )?;
+        Ok(self)
     }
     /// Complete exact fee approval and independently selected liquid funding.
     /// The unchanged claim opening can never provide this CEC source.
@@ -262,12 +337,22 @@ impl PlanData {
         self.id = Self::plan_identity(
             &statement.encode().map_err(|_| WalletError::Artifact)?,
             self.native_root,
+            self.admission,
+            self.nam3,
+            &self.owner_command,
             fee,
             &self.funding,
             &self.funding_paths,
             self.fee_change.as_deref(),
         )?;
         Ok(self)
+    }
+    pub(crate) fn native_admission(&self) -> cec_nam::operation::AdmissionPolicy {
+        if self.nam3 {
+            self.admission.native()
+        } else {
+            cec_nam::operation::AdmissionPolicy::HistoricalNam2
+        }
     }
     pub(crate) fn fee_change_opening(&self) -> Result<Option<cec_nam::note::Opening>> {
         self.fee_change
@@ -305,7 +390,7 @@ impl PlanData {
             nullifiers,
             outputs,
             fee: self.fee,
-            admission: cec_nam::operation::AdmissionPolicy::HistoricalNam2,
+            admission: self.native_admission(),
             kind: cec_nam::operation::Kind::DposClaim {
                 statement: s.encode().map_err(|_| WalletError::Artifact)?,
             },
@@ -355,14 +440,35 @@ impl PlanData {
     }
     pub(crate) fn witness(&self, secret: cec_nam::note::FieldBytes) -> Result<Witness> {
         let statement = self.public()?;
+        if self.owner_command.is_empty() {
+            if self.nam3 {
+                return Err(WalletError::Artifact);
+            }
+        } else {
+            let command: crate::dpos_owner::Command =
+                serde_json::from_str(&self.owner_command).map_err(|_| WalletError::Artifact)?;
+            if !command.valid()
+                || !command.prepares_plan()
+                || command.admission() != Some(self.admission)
+                || !command.owner_statement_matches(&statement)
+                || command.owner_fee() != Some(self.fee)
+                || serde_json::to_string(&command).map_err(|_| WalletError::Artifact)?
+                    != self.owner_command
+            {
+                return Err(WalletError::Artifact);
+            }
+        }
         if statement.native_root.bytes() != self.native_root {
             return Err(WalletError::Artifact);
         }
-        if self.schema != "cec-dpos-owner-plan-v2"
+        if self.schema != "cec-dpos-owner-plan-v3"
             || self.id
                 != Self::plan_identity(
                     &statement.encode().map_err(|_| WalletError::Artifact)?,
                     self.native_root,
+                    self.admission,
+                    self.nam3,
+                    &self.owner_command,
                     self.fee,
                     &self.funding,
                     &self.funding_paths,
@@ -1381,7 +1487,7 @@ impl WalletStore {
         let retained = self.dpos_plan(&plan.id)?;
         plan.check_candidate(candidate)?;
         let statement = retained.public()?;
-        if retained.statement != plan.statement
+        if retained != *plan
             || !matches!(&candidate.body.kind,cec_nam::operation::Kind::DposClaim{statement:bytes} if *bytes==statement.encode().map_err(|_|WalletError::Artifact)?)
             || candidate.body.root.bytes() != plan.native_root
         {
@@ -1894,6 +2000,7 @@ impl WalletStore {
 
 impl Drop for PlanData {
     fn drop(&mut self) {
+        self.owner_command.zeroize();
         self.inputs.zeroize();
         self.outputs.zeroize();
         self.payout.zeroize();

@@ -69,22 +69,27 @@ fn retained_randomized_plan_roundtrip_wrong_owner_and_missing_dependency_refuse(
 fn owner_commands_accept_no_private_witness_or_selected_settlement_data() {
     use crate::dpos_owner::Command;
     assert!(
-        serde_json::from_str::<Command>(r#"{"op":"close","fee":0,"claim":"00","settlement":{}}"#)
+        serde_json::from_str::<Command>(r#"{"op":"close","admission":{"policy":"no_expiration"},"fee":0,"claim":"00","settlement":{}}"#)
             .is_err()
     );
     assert!(
         serde_json::from_str::<Command>(
-            r#"{"op":"redeem","fee":0,"claim":"00","payout_owner":"other"}"#
+            r#"{"op":"redeem","admission":{"policy":"no_expiration"},"fee":0,"claim":"00","payout_owner":"other"}"#
         )
         .is_err()
     );
     assert!(
-        serde_json::from_str::<Command>(r#"{"op":"request","fee":0,"claim":"00","units":1}"#)
+        serde_json::from_str::<Command>(r#"{"op":"request","admission":{"policy":"no_expiration"},"fee":0,"claim":"00","units":1}"#)
             .is_ok()
     );
-    assert!(serde_json::from_str::<Command>(r#"{"op":"request","claim":"00","units":1}"#).is_err());
     assert!(
-        serde_json::from_str::<Command>(r#"{"op":"request","fee":3,"claim":"00","units":1}"#)
+        serde_json::from_str::<Command>(
+            r#"{"op":"request","admission":{"policy":"no_expiration"},"claim":"00","units":1}"#
+        )
+        .is_err()
+    );
+    assert!(
+        serde_json::from_str::<Command>(r#"{"op":"request","admission":{"policy":"no_expiration"},"fee":3,"claim":"00","units":1}"#)
             .is_ok()
     );
     assert!(note::owner(field(7).field()).unwrap() != note::owner(field(8).field()).unwrap());
@@ -95,13 +100,12 @@ fn commission_command_selects_only_public_cutoff_and_pool() {
     use crate::dpos_owner::Command;
     assert!(
         serde_json::from_str::<Command>(
-            r#"{"op":"commission","fee":0,"pool":"00","through_height":240}"#
+            r#"{"op":"commission","admission":{"policy":"no_expiration"},"fee":0,"pool":"00","through_height":240}"#
         )
         .is_ok()
     );
     for field in ["units", "owner", "opening", "predecessor", "candidate"] {
-        let mut value =
-            serde_json::json!({"op":"commission","fee":0,"pool":"00","through_height":240});
+        let mut value = serde_json::json!({"op":"commission","admission":{"policy":"no_expiration"},"fee":0,"pool":"00","through_height":240});
         value[field] = serde_json::json!(1);
         assert!(serde_json::from_value::<Command>(value).is_err(), "{field}");
     }
@@ -119,6 +123,73 @@ fn retained_commission_selection_and_opening_roundtrip_together() {
             through_height: 12,
         })
         .unwrap();
+    // The actual Commission constructor uses adoption plus its authenticated
+    // commission selection, rather than the separate AdoptCommission action.
+    let command = crate::dpos_owner::Command::Commission {
+        admission: crate::WalletAdmissionPolicy::ThroughHeight(100),
+        fee: 0,
+        pool: hex::encode(selected.statement.outputs[0].1.pool),
+        through_height: 12,
+    };
+    assert_eq!(command.owner_action(), Some(cec_nam::dpos::Action::Adopt));
+    assert!(selected.statement.action == cec_nam::dpos::Action::Adopt);
+    let bound = PlanData::from_witness_with_admission(
+        &selected,
+        field(9).bytes(),
+        crate::WalletAdmissionPolicy::ThroughHeight(100),
+        true,
+    )
+    .unwrap()
+    .with_owner_command(&command)
+    .unwrap();
+    assert!(bound.witness(secret).unwrap().statement == selected.statement);
+    for wrong in [
+        crate::dpos_owner::Command::Commission {
+            admission: crate::WalletAdmissionPolicy::ThroughHeight(100),
+            fee: 0,
+            pool: hex::encode(selected.statement.outputs[0].1.pool),
+            through_height: 13,
+        },
+        crate::dpos_owner::Command::Commission {
+            admission: crate::WalletAdmissionPolicy::ThroughHeight(100),
+            fee: 0,
+            pool: hex::encode([99; 32]),
+            through_height: 12,
+        },
+        crate::dpos_owner::Command::Adopt {
+            admission: crate::WalletAdmissionPolicy::ThroughHeight(100),
+            fee: 0,
+            entitlement: hex::encode(selected.statement.entitlement),
+        },
+    ] {
+        assert!(
+            PlanData::from_witness_with_admission(
+                &selected,
+                field(9).bytes(),
+                crate::WalletAdmissionPolicy::ThroughHeight(100),
+                true
+            )
+            .unwrap()
+            .with_owner_command(&wrong)
+            .is_err()
+        );
+    }
+    let wrong_command = crate::dpos_owner::Command::CaptureReserve {
+        admission: crate::WalletAdmissionPolicy::ThroughHeight(100),
+        fee: 0,
+        pool: hex::encode(selected.statement.outputs[0].1.pool),
+    };
+    assert!(
+        PlanData::from_witness_with_admission(
+            &selected,
+            field(9).bytes(),
+            crate::WalletAdmissionPolicy::ThroughHeight(100),
+            true
+        )
+        .unwrap()
+        .with_owner_command(&wrong_command)
+        .is_err()
+    );
     let retained = PlanData::from_witness(&selected, field(9).bytes()).unwrap();
     let decoded: PlanData =
         serde_json::from_slice(&serde_json::to_vec(&retained).unwrap()).unwrap();
@@ -139,8 +210,8 @@ fn retained_commission_selection_and_opening_roundtrip_together() {
 fn reserve_commands_take_only_pool_or_finalized_result() {
     use crate::dpos_owner::Command;
     for command in [
-        serde_json::json!({"op":"capture_reserve","fee":0,"pool":"00"}),
-        serde_json::json!({"op":"realize_reserve","fee":0,"result":"00"}),
+        serde_json::json!({"op":"capture_reserve","admission":{"policy":"no_expiration"},"fee":0,"pool":"00"}),
+        serde_json::json!({"op":"realize_reserve","admission":{"policy":"no_expiration"},"fee":0,"result":"00"}),
     ] {
         assert!(serde_json::from_value::<Command>(command.clone()).is_ok());
         for field in [
@@ -882,5 +953,266 @@ fn live_owner_keeps_self_bond_withdrawals_closed_when_core_composes_them() {
                 Err(crate::WalletError::Network)
             ));
         }
+    }
+}
+
+#[test]
+fn b10_current_owner_command_policy_is_required_and_all_preparation_routes_preserve_it() {
+    use crate::{WalletAdmissionPolicy::ThroughHeight, dpos_owner::Command};
+    use serde_json::json;
+    let claim = hex::encode([6; 32]);
+    let pool = hex::encode([7; 32]);
+    let variants = [
+        json!({"op":"deposit","fee":0,"pool":pool,"role":"delegation","principal_atoms":1,"source":claim}),
+        json!({"op":"lookup_deposit","fee":0,"pool":pool,"role":"delegation","principal_atoms":1,"source":claim}),
+        json!({"op":"adopt","fee":0,"entitlement":claim}),
+        json!({"op":"lookup_adopt","fee":0,"entitlement":claim}),
+        json!({"op":"realize_entry","fee":0,"claim":claim}),
+        json!({"op":"refund_entry","fee":0,"claim":claim}),
+        json!({"op":"move","fee":0,"claim":claim,"units":1,"destination":pool}),
+        json!({"op":"realize_move","fee":0,"claim":claim}),
+        json!({"op":"commission","fee":0,"pool":pool,"through_height":1}),
+        json!({"op":"capture_reserve","fee":0,"pool":pool}),
+        json!({"op":"realize_reserve","fee":0,"result":claim}),
+        json!({"op":"split","fee":0,"claim":claim,"units":1}),
+        json!({"op":"request","fee":0,"claim":claim,"units":1}),
+        json!({"op":"withdraw_reserve","fee":0,"claim":claim}),
+        json!({"op":"withdraw_above_target","fee":0,"claim":claim,"target_atoms":1}),
+        json!({"op":"realize_target","fee":0,"claim":claim}),
+        json!({"op":"realize","fee":0,"claim":claim}),
+        json!({"op":"close","fee":0,"claim":claim}),
+        json!({"op":"redeem","fee":0,"claim":claim}),
+        json!({"op":"merge","fee":0,"left":claim,"right":pool}),
+    ];
+    assert_eq!(variants.len(), 20);
+    for raw in variants {
+        assert!(serde_json::from_value::<Command>(raw.clone()).is_err());
+        for policy in [
+            json!({"policy":"no_expiration"}),
+            json!({"policy":"through_height","height":7}),
+            json!({"policy":"through_height","height":u64::MAX}),
+        ] {
+            let mut selected = raw.clone();
+            selected["admission"] = policy.clone();
+            let command: Command = serde_json::from_value(selected.clone()).unwrap();
+            assert!(command.valid());
+            assert_eq!(serde_json::to_value(&command).unwrap(), selected);
+            if command.prepares_plan() {
+                assert!(command.preparation_lookup().is_some());
+            }
+            if let Some(lookup) = command.preparation_lookup() {
+                let lookup = serde_json::to_value(lookup).unwrap();
+                assert_eq!(
+                    lookup
+                        .get("admission")
+                        .unwrap_or(&lookup["original"]["admission"]),
+                    &policy
+                );
+            }
+        }
+        for policy in [
+            json!(null),
+            json!({"policy":"through_height"}),
+            json!({"policy":"through_height","height":0}),
+            json!({"policy":"through_height","height":-1}),
+            json!({"policy":"through_height","height":"18446744073709551616"}),
+            json!({"policy":"no_expiration","height":1}),
+            json!({"policy":"through_height","height":7,"extra":1}),
+            json!({"policy":"unknown"}),
+        ] {
+            let mut selected = raw.clone();
+            selected["admission"] = policy;
+            assert!(serde_json::from_value::<Command>(selected).is_err());
+        }
+    }
+    // Prove/Check/Submit and completion references cannot rewrite the choice.
+    for op in ["prove", "check", "submit", "confirm", "lookup_plan"] {
+        let raw = json!({"op":op,"plan":claim});
+        assert!(
+            serde_json::from_value::<Command>(raw.clone())
+                .unwrap()
+                .valid()
+        );
+        let mut changed = raw;
+        changed["admission"] = serde_json::to_value(ThroughHeight(8)).unwrap();
+        assert!(serde_json::from_value::<Command>(changed).is_err());
+    }
+}
+
+#[test]
+fn b10_plan_identity_binds_policy_and_explicit_selected_wire_grammar_without_old_conversion() {
+    use crate::WalletAdmissionPolicy::{NoExpiration, ThroughHeight};
+    use cec_nam::operation::AdmissionPolicy;
+    let historical = plan();
+    let witness = historical.witness(field(7)).unwrap();
+    assert_eq!(
+        historical.native_admission(),
+        AdmissionPolicy::HistoricalNam2
+    );
+    let make = |policy| {
+        PlanData::from_witness_with_admission(&witness, historical.native_root, policy, true)
+            .unwrap()
+            .with_owner_command(&crate::dpos_owner::Command::Adopt {
+                admission: policy,
+                fee: 0,
+                entitlement: hex::encode(witness.statement.entitlement),
+            })
+            .unwrap()
+    };
+    let current = make(NoExpiration);
+    assert_ne!(historical.id, current.id);
+    assert_eq!(current.native_admission(), AdmissionPolicy::NoExpiration);
+    let finite = make(ThroughHeight(7));
+    assert_ne!(finite.id, current.id);
+    assert_eq!(finite.native_admission(), AdmissionPolicy::ThroughHeight(7));
+    assert!(finite.public().unwrap() == current.public().unwrap());
+    assert!(
+        PlanData::from_witness_with_admission(
+            &witness,
+            historical.native_root,
+            ThroughHeight(7),
+            false
+        )
+        .is_err()
+    );
+    assert!(
+        PlanData::from_witness_with_admission(
+            &witness,
+            historical.native_root,
+            ThroughHeight(0),
+            true
+        )
+        .is_err()
+    );
+    let bytes = serde_json::to_vec(&finite).unwrap();
+    let decoded: PlanData = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(decoded.id, finite.id);
+    assert_eq!(decoded.admission, ThroughHeight(7));
+    assert!(decoded.witness(field(7)).unwrap().statement == witness.statement);
+    for mode in 0..3 {
+        let mut tampered = decoded.clone();
+        match mode {
+            0 => tampered.admission = ThroughHeight(8),
+            1 => tampered.admission = NoExpiration,
+            _ => tampered.nam3 = false,
+        }
+        assert!(tampered.witness(field(7)).is_err());
+    }
+    for field in ["admission", "nam3", "owner_command"] {
+        let mut missing = serde_json::to_value(&decoded).unwrap();
+        missing.as_object_mut().unwrap().remove(field);
+        assert!(serde_json::from_value::<PlanData>(missing).is_err());
+    }
+    let mut old = decoded;
+    old.schema = "cec-dpos-owner-plan-v2".into();
+    assert!(old.witness(field(7)).is_err());
+}
+
+#[test]
+fn b10_native_consent_binds_actual_owner_policy_and_rejects_transport_only_authority() {
+    use crate::{
+        WalletAdmissionPolicy::ThroughHeight, dpos_owner::Command,
+        interactive_authority::InteractiveAuthority, runtime_ipc::TypedRuntimeCommand,
+    };
+    let authority = InteractiveAuthority::new([31; 32], false, [32; 32]).unwrap();
+    let stamp = authority.authentication_stamp().unwrap();
+    let session = authority.open_session_if(&stamp).unwrap();
+    let original = TypedRuntimeCommand::Staking {
+        operation: Command::Adopt {
+            admission: ThroughHeight(7),
+            fee: 0,
+            entitlement: hex::encode([33; 32]),
+        },
+    };
+    let changed = TypedRuntimeCommand::Staking {
+        operation: Command::Adopt {
+            admission: ThroughHeight(8),
+            fee: 0,
+            entitlement: hex::encode([33; 32]),
+        },
+    };
+    let transport = authority.session_wire(&session).unwrap();
+    assert!(
+        authority
+            .admit_runtime(Some(&transport), &original)
+            .is_err()
+    );
+    let preview = authority
+        .preview_runtime(&session, &TypedRuntimeCommand::Sync)
+        .unwrap();
+    let transport_approval = authority.approve_ordinary(&session, &preview).unwrap();
+    assert!(
+        authority
+            .admit_runtime(Some(&transport_approval), &original)
+            .is_err()
+    );
+    let preview = authority.preview_runtime(&session, &original).unwrap();
+    let approval = authority.approve_ordinary(&session, &preview).unwrap();
+    assert!(authority.check_runtime_grant(&approval, &changed).is_err());
+    assert!(authority.check_runtime_grant(&approval, &original).is_ok());
+    authority.admit_runtime(Some(&approval), &original).unwrap();
+    assert!(authority.admit_runtime(Some(&approval), &original).is_err());
+}
+
+#[test]
+fn b10_selected_prepare_handler_profile_uses_full_current_economics_and_keeps_old_limits() {
+    use crate::{
+        WalletAdmissionPolicy::NoExpiration,
+        dpos_owner::{Command, check_owner_preparation_profile},
+    };
+    use cec_ledger::staking::Config;
+    let selected = Config {
+        initial_height: 1,
+        protocol_minimum: 1,
+        trust_seconds: cec_ledger::staking::TRUST_SECONDS,
+        evidence_seconds: cec_ledger::staking::EVIDENCE_SECONDS,
+        unbonding_seconds: cec_ledger::staking::UNBONDING_SECONDS,
+        local_profile: cec_core::pndr_dpos_b10_p2_binding::profile(),
+    };
+    assert!(selected.admission_deadlines_p2() && selected.pr01_h() && selected.funded_entry());
+    assert!(!selected.native_commission_shares() && !selected.native_reserve_capture());
+    let commands = [
+        Command::Commission {
+            admission: NoExpiration,
+            fee: 0,
+            pool: hex::encode([1; 32]),
+            through_height: 12,
+        },
+        Command::CaptureReserve {
+            admission: NoExpiration,
+            fee: 0,
+            pool: hex::encode([1; 32]),
+        },
+        Command::RealizeReserve {
+            admission: NoExpiration,
+            fee: 0,
+            result: hex::encode([2; 32]),
+        },
+    ];
+    // This is the same config-owned gate called by dpos_prepare before the
+    // handlers perform their genuine owner, accrued-credit and retained-result checks.
+    for command in &commands {
+        assert!(check_owner_preparation_profile(selected, command).is_ok());
+    }
+    let p1 = Config {
+        local_profile: cec_core::pndr_dpos_b10_binding::profile(),
+        ..selected
+    };
+    for command in &commands {
+        assert!(check_owner_preparation_profile(p1, command).is_err());
+    }
+    let old_commission = Config {
+        local_profile: cec_core::pndr_s28_capacity::DposP7Local::identity(),
+        ..selected
+    };
+    assert!(check_owner_preparation_profile(old_commission, &commands[0]).is_ok());
+    assert!(check_owner_preparation_profile(old_commission, &commands[1]).is_err());
+    let old_reserve = Config {
+        local_profile: cec_core::pndr_s28_capacity::DposP9Local::identity(),
+        ..selected
+    };
+    assert!(check_owner_preparation_profile(old_reserve, &commands[0]).is_err());
+    for command in &commands[1..] {
+        assert!(check_owner_preparation_profile(old_reserve, command).is_ok());
     }
 }

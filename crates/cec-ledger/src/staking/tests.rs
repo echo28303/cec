@@ -1801,6 +1801,73 @@ fn s05_p2_same_owner_pool_bound_credits_and_nonfirst_tamper() {
     assert!(s.authority_snapshot(7).is_err());
 }
 
+/// The P2 owner wrapper uses ordinary Adopt with a finalized-prefix commission
+/// selector. It must reach the existing credit checks rather than P5's closed
+/// genesis-only gate. This is an economic/proof component, not native history.
+#[test]
+fn b10_p2_commission_uses_existing_exact_credit_without_widening_p1() {
+    let f = build_fixture_count(100_000, true, 4);
+    let config = Config {
+        local_profile: cec_core::pndr_dpos_b10_p2_binding::profile(),
+        trust_seconds: TRUST_SECONDS,
+        evidence_seconds: EVIDENCE_SECONDS,
+        unbonding_seconds: UNBONDING_SECONDS,
+        ..f.state.config()
+    };
+    let mut state = State::initialize(&f.state.genesis, &f.trust, config).unwrap();
+    block(&mut state, 1, 4_000_000);
+    let pool = state
+        .pool_ids()
+        .into_iter()
+        .find(|pool| state.commission_rate(*pool).unwrap() > 0)
+        .unwrap();
+    let credit = state.commission_credit_through(pool, 1).unwrap();
+    let witness = Witness::adoption(
+        state.binding(),
+        state.checkpoint(),
+        credit.identity,
+        scalar(77).field(),
+        credit.metadata.clone(),
+        state.genesis.context().identity(),
+        state.genesis.root(),
+    )
+    .unwrap()
+    .with_commission_selection(credit.selection())
+    .unwrap();
+    let artifacts = Artifacts::shared().unwrap();
+    let checked = artifacts
+        .verify(&artifacts.prove(&witness).unwrap())
+        .unwrap();
+    state.check(checked.statement()).unwrap();
+    let mut wrong = checked.statement().clone();
+    wrong.commission_selection.as_mut().unwrap().predecessor += 1;
+    assert!(state.check(&wrong).is_err());
+    let mut older = State::initialize(
+        &f.state.genesis,
+        &f.trust,
+        Config {
+            local_profile: cec_core::pndr_dpos_b10_binding::profile(),
+            ..config
+        },
+    )
+    .unwrap();
+    block(&mut older, 1, 4_000_000);
+    let credit = older.commission_credit_through(pool, 1).unwrap();
+    let original = Witness::adoption(
+        older.binding(),
+        older.checkpoint(),
+        credit.identity,
+        scalar(77).field(),
+        credit.metadata.clone(),
+        older.genesis.context().identity(),
+        older.genesis.root(),
+    )
+    .unwrap()
+    .with_commission_selection(credit.selection())
+    .unwrap();
+    assert!(older.check(&original.statement).is_err());
+}
+
 #[test]
 fn s05_p2_inactive_exits_selection_and_storage_bounds() {
     let f = build_fixture_count(100_000, true, 5);

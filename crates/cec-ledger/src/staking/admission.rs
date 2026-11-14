@@ -25,7 +25,7 @@ impl State {
             || self.in_progress.is_none()
             || height != self.height
             || height < b10::INITIAL_HEIGHT
-            || height > b10::MAX_NATIVE_HEIGHT
+            || height > self.max_native_height()
             || !self.blocks.contains_key(&height)
         {
             return Err(Reject::Authorization);
@@ -37,7 +37,7 @@ impl State {
                 Err(Reject::Conflict)
             };
         }
-        if self.admission_permissions.len() >= b10::MAX_ADMISSION_MARKERS {
+        if self.admission_permissions.len() >= self.config.admission_marker_limit() {
             return Err(Reject::Bounds);
         }
         self.admission_permissions.insert(candidate, height);
@@ -48,10 +48,10 @@ impl State {
     /// existing native/durable audits authenticate the retained block records.
     pub(super) fn validate_admission_permissions(&self) -> Result<()> {
         if (!self.config.admission_deadlines() && !self.admission_permissions.is_empty())
-            || self.admission_permissions.len() > b10::MAX_ADMISSION_MARKERS
+            || self.admission_permissions.len() > self.config.admission_marker_limit()
             || self.admission_permissions.values().any(|height| {
                 *height < b10::INITIAL_HEIGHT
-                    || *height > b10::MAX_NATIVE_HEIGHT
+                    || *height > self.max_native_height()
                     || *height > self.height
                     || !self.blocks.contains_key(height)
             })

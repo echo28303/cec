@@ -310,17 +310,23 @@ fn staking_submission_observation(
     let status = reply["submission"]["status"]
         .as_str()
         .ok_or(ClientError::Context)?;
-    if !matches!(
-        status,
-        "UNKNOWN" | "PENDING_UNKNOWN" | "CHECKPOINTED" | "FINAL_NOT_YET_SPENDABLE"
-    ) {
+    let admission_pending = status == "DEFERRED"
+        && reply["submission"]["observation"] == "NATIVE_ERROR_REPLY"
+        && reply["submission"]["api_code"]
+            == serde_json::to_value(cec_api::Code::NotReady).map_err(|_| ClientError::Context)?;
+    if !admission_pending
+        && !matches!(
+            status,
+            "UNKNOWN" | "PENDING_UNKNOWN" | "CHECKPOINTED" | "FINAL_NOT_YET_SPENDABLE"
+        )
+    {
         return Err(ClientError::Context);
     }
     Ok((
         transaction.into(),
         candidate.into(),
         !value["confirmed"].is_null()
-            || status != "UNKNOWN"
+            || (status != "UNKNOWN" && !admission_pending)
             || !value["submission_continuation"].is_null(),
     ))
 }
@@ -5745,6 +5751,7 @@ mod tests {
                 role: crate::dpos_owner::DepositRole::Delegation,
                 principal_atoms: 123,
                 source: "b2".repeat(32),
+                admission: crate::WalletAdmissionPolicy::NoExpiration,
             },
         }
     }
@@ -5766,6 +5773,7 @@ mod tests {
             operation: crate::dpos_owner::Command::Adopt {
                 fee: 7,
                 entitlement: "c3".repeat(32),
+                admission: crate::WalletAdmissionPolicy::NoExpiration,
             },
         }
     }
@@ -5885,7 +5893,12 @@ mod tests {
         for change_fee in [false, true] {
             let mut changed: RequestRecord = serde_json::from_slice(&before).unwrap();
             let TypedRuntimeCommand::Staking {
-                operation: crate::dpos_owner::Command::Adopt { fee, entitlement },
+                operation:
+                    crate::dpos_owner::Command::Adopt {
+                        fee,
+                        entitlement,
+                        admission: crate::WalletAdmissionPolicy::NoExpiration,
+                    },
             } = &mut changed.request.command
             else {
                 unreachable!()
@@ -5937,7 +5950,7 @@ mod tests {
             for _ in 0..2 {
                 let message = inbox.normal.recv_timeout(Duration::from_secs(2)).unwrap();
                 assert!(matches!(message.command, TypedRuntimeCommand::Staking {
-                    operation: crate::dpos_owner::Command::LookupAdopt { fee: 7, entitlement }
+                    operation: crate::dpos_owner::Command::LookupAdopt { fee: 7, entitlement , admission: crate::WalletAdmissionPolicy::NoExpiration,}
                 } if entitlement == "c3".repeat(32)));
                 let mut response = RuntimeResponse::new(ResponseStatus::Observed);
                 response.staking = Some(serde_json::json!({"audited":true,"retained":false}));
@@ -5970,6 +5983,7 @@ mod tests {
         let original = crate::dpos_owner::Command::RealizeEntry {
             fee: 7,
             claim: "c3".repeat(32),
+            admission: crate::WalletAdmissionPolicy::NoExpiration,
         };
         let retained = client
             .retain(TypedRuntimeCommand::Staking {
@@ -6026,27 +6040,15 @@ mod tests {
 
     #[cfg(feature = "pndr-local-network-candidate")]
     #[test]
-    fn staking_unsupported_preparation_and_changed_request_fail_before_ipc() {
+    fn staking_changed_request_fails_before_ipc() {
         let fixture = Fixture::new();
         let client = fixture.client();
-        let unsupported = client
-            .retain(TypedRuntimeCommand::Staking {
-                operation: crate::dpos_owner::Command::Split {
-                    fee: 7,
-                    claim: "c3".repeat(32),
-                    units: 3,
-                },
-            })
-            .unwrap();
-        assert!(matches!(
-            client.query_original(&unsupported),
-            Err(ClientError::Invalid)
-        ));
         let mut changed = client
             .retain(TypedRuntimeCommand::Staking {
                 operation: crate::dpos_owner::Command::RealizeEntry {
                     fee: 7,
                     claim: "c3".repeat(32),
+                    admission: crate::WalletAdmissionPolicy::NoExpiration,
                 },
             })
             .unwrap();
@@ -6058,7 +6060,6 @@ mod tests {
         assert!(
             RuntimeClient::open(&fixture.directory.join("another.sock"), &client.state).is_err()
         );
-        assert!(!client.receipt_file(&unsupported).unwrap().exists());
         assert!(!fixture.socket().exists());
     }
 
@@ -6241,7 +6242,7 @@ mod tests {
     fn b06_submission_observation() -> RuntimeResponse {
         let mut response = RuntimeResponse::new(ResponseStatus::Observed);
         response.staking = Some(serde_json::json!({
-            "schema":"cec-dpos-retained-plan-v1","freshness":"retained","audited":true,
+            "schema":"cec-dpos-retained-plan-v2","admission":{"policy":"no_expiration"},"freshness":"retained","audited":true,
             "plan":"a1".repeat(32),"proof_started":true,"transaction":"b2".repeat(32),
             "candidate_sha256":"c3".repeat(32),"confirmed":null,"submission_continuation":null,
             "submission_storage":{"original":"archived","continuation_result":"absent"},
@@ -7679,7 +7680,7 @@ mod tests {
                 } if plan == &"a1".repeat(32)));
                 let mut response = RuntimeResponse::new(ResponseStatus::Observed);
                 response.staking = Some(serde_json::json!({
-                    "schema":"cec-dpos-retained-plan-v1", "freshness":"retained", "audited":true,
+                    "schema":"cec-dpos-retained-plan-v2","admission":{"policy":"no_expiration"}, "freshness":"retained", "audited":true,
                     "plan":if crossed { "b2".repeat(32) } else { "a1".repeat(32) },
                     "proof_started":true, "transaction":null, "candidate_sha256":null,
                     "submission_reply":null, "submission_continuation":null, "confirmed":null,

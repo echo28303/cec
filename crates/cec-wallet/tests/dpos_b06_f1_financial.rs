@@ -704,7 +704,7 @@ fn selected_real_clock_financial_phase() {
                         {
                             break observed;
                         }
-                    } else if data["schema"] == "cec-dpos-retained-plan-v1"
+                    } else if data["schema"] == "cec-dpos-retained-plan-v2"
                         && data["audited"] == true
                         && data["plan"].as_str() == selected_plan.as_deref()
                     {

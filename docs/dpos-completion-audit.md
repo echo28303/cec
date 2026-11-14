@@ -1375,3 +1375,24 @@ decrement the count. D04, final public D05 and unresolved D07 stay OPEN. B09's
 approved observation-only scope, original coverage and historical reports are
 preserved. Public admission/activation remain disabled. Stop after P1 publication
 and handback, before B10-P2 or another policy/profile outcome.
+
+### 2026-11-14 UTC — B10-P2 owner admission and exact caller continuity
+
+**B10-P2 PASS at demonstrated DPoS owner-admission/caller-continuity scope.** The
+[owner contract and evidence](dpos-b10-owner-admission.md) extend the committed
+admission predicate to genuine shielded owner claims and exact native consent,
+encrypted plans, policy-bound proofs, UNKNOWN/reopen and original continuation.
+All maintained owner preparation variants share exact protected command lookup.
+The one signed-offline primary demonstrates NoExpiration adoption, independent
+CEC-funded finite Request, inclusive H3 admission, partial original and late
+distinct-writer completion, H5 settlement, exact clocks/accounting and signed
+F10/H11 replay. Original failed attempts, custody and private decisions are
+retained; corrections never replace a used proof or repeat genesis signing.
+
+This is component integration with actual node/native handlers, not a resident
+wallet, live validator, provider or public-profile campaign. The bounded review
+and affected checks found no remaining material defect. Historical P1/B09
+reports and audit coverage remain retained. **1 backend + 4 testnet outcomes
+remain**; full B10 is incomplete. D04, final public D05 and D07 remain OPEN.
+Stop after separate P2 topic publication and handback, before P3, public-profile
+qualification, T01-T04, new fee policy or activation.

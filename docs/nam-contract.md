@@ -714,3 +714,11 @@ fees after D. Height is a chain coordinate; chain halt stalls the cutoff and
 expiration never authorizes cancellation or input reuse. Local quote/delivery
 clocks remain independent. The public quote's explicit policy is retained through
 Confirm, encrypted request/intent, proof and dispatch; GUI defaults remain X01.
+
+The independent [B10-P2 owner extension](dpos-b10-owner-admission.md) adds finite
+`DposClaim` under its distinct local capability. The genuine shielded claim proof
+binds the full body intent even at zero fee; positive fees retain independent
+CEC funding. Required owner policy and exact command survive encrypted plan v3,
+proof, UNKNOWN/reopen, lookup and same-original continuation. Marker validation
+checks current claim eligibility without applying the owner transition. P1's
+selector remains Transfer/admin only; public/default activation remains gated.

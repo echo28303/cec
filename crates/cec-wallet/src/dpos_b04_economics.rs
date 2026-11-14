@@ -172,7 +172,7 @@ pub(super) fn funded_entry(
 ) -> EntryStage {
     assert_ne!(source_pool, destination_pool);
     let prepared = driver.operation(
-        json!({"op":"deposit","fee":DEPOSIT_FEE,
+        json!({"op":"deposit","admission":{"policy":"no_expiration"},"fee":DEPOSIT_FEE,
         "pool":hex::encode(source_pool),"role":"delegation",
         "principal_atoms":PRINCIPAL_ATOMS,"source":hex::encode(deposit_source)}),
         3,
@@ -207,7 +207,7 @@ pub(super) fn funded_entry(
         "E_seconds":result.effective_seconds,"E_nanos":result.effective_nanos,
         "E_block":hex::encode(result.block),"issued_units":quote.units.get(),
         "cost_quanta":quote.cost.get(),"residual_quanta":quote.residual.get()});
-    let realized = driver.operation(json!({"op":"realize_entry","fee":0,"claim":pending}), 9);
+    let realized = driver.operation(json!({"op":"realize_entry","admission":{"policy":"no_expiration"},"fee":0,"claim":pending}), 9);
     let (active_claim, active_units) =
         selected_claim(&driver.status(), &realized, Class::Active, source_pool);
     EntryStage {
@@ -225,7 +225,7 @@ pub(super) fn funded_entry(
 pub(super) fn moved_claim(driver: &mut impl PrefixDriver, entry: EntryStage) -> MoveStage {
     let units = entry.active_units / 2;
     assert!(units > 0);
-    let prepared = driver.operation(json!({"op":"move","fee":0,"claim":entry.active_claim,
+    let prepared = driver.operation(json!({"op":"move","admission":{"policy":"no_expiration"},"fee":0,"claim":entry.active_claim,
         "units":crate::dpos_owner::lifetime_value(units),"destination":hex::encode(entry.destination_pool)}), 11);
     let request = id(&prepared["inputs"][0]);
     let (pending, _) = selected_claim(
@@ -287,7 +287,10 @@ pub(super) fn moved_claim(driver: &mut impl PrefixDriver, entry: EntryStage) -> 
             activation.effective_seconds + 604800 + u64::from(activation.effective_nanos > 0)
         )
     );
-    let realized = driver.operation(json!({"op":"realize_move","fee":0,"claim":pending}), 19);
+    let realized = driver.operation(
+        json!({"op":"realize_move","admission":{"policy":"no_expiration"},"fee":0,"claim":pending}),
+        19,
+    );
     let (moved_claim, moved_units) = selected_claim(
         &driver.status(),
         &realized,
@@ -320,7 +323,7 @@ pub(super) fn exited_claim(driver: &mut impl PrefixDriver, movement: MoveStage) 
     assert!(u128::try_from(time.seconds).unwrap() >= movement.maturity_seconds);
     assert!(u64::try_from(time.seconds).unwrap() > movement.liability_deadline);
     let prepared = driver.operation(
-        json!({"op":"request","fee":0,"claim":movement.moved_claim,
+        json!({"op":"request","admission":{"policy":"no_expiration"},"fee":0,"claim":movement.moved_claim,
         "units":crate::dpos_owner::lifetime_value(movement.moved_units)}),
         23,
     );
@@ -348,7 +351,10 @@ pub(super) fn exited_claim(driver: &mut impl PrefixDriver, movement: MoveStage) 
         "E":result.effective_height,"E_seconds":result.effective_seconds,"E_nanos":result.effective_nanos,
         "E_block":hex::encode(result.block),"liability_deadline":liability_deadline,
         "maturity_seconds":maturity_seconds,"assets_quanta":result.metadata.units.get()});
-    let realized = driver.operation(json!({"op":"realize","fee":0,"claim":pending}), 29);
+    let realized = driver.operation(
+        json!({"op":"realize","admission":{"policy":"no_expiration"},"fee":0,"claim":pending}),
+        29,
+    );
     let (exit_claim, _) = selected_claim(
         &driver.status(),
         &realized,

@@ -4,6 +4,10 @@
 scope.** The connected original trace and final read-only collector establish this
 component contract. Full B10 remains incomplete; public activation stays disabled.
 
+The independent [P2 owner-claim/caller extension](dpos-b10-owner-admission.md)
+has its own capability, retained instance and verification scope. The P1 trace
+and limits below remain the original P1 evidence.
+
 ## First admission and authenticated coordinate
 
 NAM3 authenticates an explicit `NoExpiration` or `ThroughHeight(D)` choice in

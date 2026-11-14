@@ -100,3 +100,4 @@ pub mod pndr_catalog_authority;
 pub mod pndr_dpos_b07_binding;
 pub mod pndr_dpos_b08_binding;
 pub mod pndr_dpos_b10_binding;
+pub mod pndr_dpos_b10_p2_binding;

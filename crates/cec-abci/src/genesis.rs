@@ -104,6 +104,7 @@ enum ObserverProfile {
     B07Local,
     B08Local,
     B10Local,
+    B10OwnerLocal,
     B04Local,
     SwapsS04,
     SwapsS08,
@@ -1809,7 +1810,7 @@ impl ApplicationGenesis {
         blocks: &Path,
     ) -> Result<(Self, Arc<cec_ledger::evidence_verifier::EvidenceVerifier>), BootstrapError> {
         let descriptor = self.ledger.descriptor();
-        let exact_local = descriptor.dpos_b10_local()
+        let exact_local = descriptor.admission_deadlines_enabled()
             || descriptor.dpos_b08_local()
             || descriptor.dpos_b07_local()
             || descriptor.dpos_b06_local()
@@ -1947,6 +1948,33 @@ impl ApplicationGenesis {
         Ok(genesis)
     }
 
+    /// P2 owner coverage has a distinct descriptor, permit and native helper.
+    pub fn load_b10_owner_local(
+        helper: &Path,
+        engine_genesis: &Path,
+        blocks_directory: &Path,
+        expected_engine_sha256: Id,
+        expected_config_hash: Id,
+        artifacts: Arc<Artifacts>,
+        trusted: &InitializationTrust,
+        authorization: &[u8],
+    ) -> Result<Self, BootstrapError> {
+        let mut genesis = Self::load_evidence_component(
+            helper,
+            engine_genesis,
+            blocks_directory,
+            expected_engine_sha256,
+            expected_config_hash,
+            artifacts,
+            trusted,
+            ObserverProfile::B10OwnerLocal,
+        )?;
+        genesis
+            .ledger
+            .authorize_dpos_b10_owner_local(authorization)?;
+        Ok(genesis)
+    }
+
     /// Bind the normal callback's byte source before this exact admitted B10
     /// genesis advances. RPC supplies public evidence, never financial authority.
     pub fn bind_b10_local_rpc(
@@ -1955,7 +1983,7 @@ impl ApplicationGenesis {
         genesis_sha: Id,
         rpc: &str,
     ) -> Result<(), BootstrapError> {
-        if !self.ledger.descriptor().dpos_b10_local()
+        if !self.ledger.descriptor().admission_deadlines_enabled()
             || !self.ledger.descriptor().network_admission_allowed()
             || self.ledger.height() != 0
             || genesis_sha != self.engine_sha256
@@ -2162,6 +2190,9 @@ impl ApplicationGenesis {
             ObserverProfile::B04Local => {
                 NativeExecutable::pin_b04_local_controlled(helper, cancel.clone(), deadline)?
             }
+            ObserverProfile::B10OwnerLocal => {
+                NativeExecutable::pin_b10_owner_local_controlled(helper, cancel.clone(), deadline)?
+            }
             ObserverProfile::B10Local => {
                 NativeExecutable::pin_b10_local_controlled(helper, cancel.clone(), deadline)?
             }
@@ -2247,6 +2278,7 @@ impl ApplicationGenesis {
                     | ObserverProfile::B01NativeLifecycle
                     | ObserverProfile::B03AuthorityContinuity
                     | ObserverProfile::B09Participation
+                    | ObserverProfile::B10OwnerLocal
                     | ObserverProfile::B10Local
                     | ObserverProfile::B08Local
                     | ObserverProfile::B07Local
@@ -2299,13 +2331,17 @@ impl ApplicationGenesis {
             observer,
             ObserverProfile::B03AuthorityContinuity
                 | ObserverProfile::B09Participation
+                | ObserverProfile::B10OwnerLocal
                 | ObserverProfile::B10Local
                 | ObserverProfile::B08Local
                 | ObserverProfile::B07Local
                 | ObserverProfile::B06Local
                 | ObserverProfile::B04Local
         ) != ledger.descriptor().dpos_authority_continuity()
-            || matches!(observer, ObserverProfile::B10Local) != ledger.descriptor().dpos_b10_local()
+            || (matches!(observer, ObserverProfile::B10Local)
+                != ledger.descriptor().dpos_b10_local()
+                || matches!(observer, ObserverProfile::B10OwnerLocal)
+                    != ledger.descriptor().dpos_b10_owner_local())
             || matches!(observer, ObserverProfile::B08Local) != ledger.descriptor().dpos_b08_local()
             || matches!(observer, ObserverProfile::B07Local) != ledger.descriptor().dpos_b07_local()
             || matches!(observer, ObserverProfile::B06Local) != ledger.descriptor().dpos_b06_local()

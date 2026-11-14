@@ -61,3 +61,56 @@ func TestB10ExactNormalNativeObserverSelection(t *testing.T) {
 		}
 	}
 }
+
+func TestB10P2ExactNormalNativeObserverSelection(t *testing.T) {
+	genesis := &types.GenesisDoc{}
+	roster := make([]map[string]string, 4)
+	for i := range roster {
+		key := ed25519.PubKey(bytes.Repeat([]byte{byte(i + 1)}, 32))
+		genesis.Validators = append(genesis.Validators, types.GenesisValidator{PubKey: key, Power: 10})
+		roster[i] = map[string]string{"comet_public_key_hex": hex.EncodeToString(key)}
+	}
+	selectWith := func(schema, profile string, key knownSubsetCapability) error {
+		descriptor, err := json.Marshal(map[string]interface{}{
+			"schema_version": schema, "roster": roster,
+			"staking": map[string]string{"local_profile_hex": profile},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		genesis.AppState, err = json.Marshal(map[string]string{
+			"schema_version":         "cec-engine-app-state-nam-v1",
+			"network_descriptor_hex": hex.EncodeToString(descriptor),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = selectNativeCapability(genesis, key)
+		return err
+	}
+	if err := selectWith(b10OwnerLocalSchema, b10OwnerLocalProfile, b03AuthorityContinuityCapability); err != nil {
+		t.Fatal(err)
+	}
+	history := newRotationKeyHistory(genesis)
+	if history.capability != b03AuthorityContinuityCapability || history.maxKeys() != b03MaxNativeKeys ||
+		!history.capability.acceptsCount(32) || history.capability.acceptsCount(33) {
+		t.Fatal("B10 did not retain exact bounded normal authority continuity")
+	}
+	for _, key := range []knownSubsetCapability{0, s07EvidenceCapability, s08RotationCapability,
+		b01NativeLifecycleCapability, s08OperationalEntryCapability} {
+		if selectWith(b10OwnerLocalSchema, b10OwnerLocalProfile, key) == nil {
+			t.Fatal("crossed B10 capability accepted", key)
+		}
+	}
+	for _, pair := range [][2]string{
+		{b10OwnerLocalSchema, b03AuthorityContinuityProfile},
+		{b03AuthorityContinuitySchema, b10OwnerLocalProfile},
+		{b10LocalSchema, b10OwnerLocalProfile},
+		{b10OwnerLocalSchema, b10LocalProfile},
+		{b10OwnerLocalSchema + "-future", b10OwnerLocalProfile},
+	} {
+		if selectWith(pair[0], pair[1], b03AuthorityContinuityCapability) == nil {
+			t.Fatal("crossed B10 schema/profile accepted", pair)
+		}
+	}
+}

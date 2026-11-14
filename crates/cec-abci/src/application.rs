@@ -527,7 +527,7 @@ impl CecApplication {
             return Err(cec_store::StoreError::Configuration);
         }
         let operational_projection = if genesis.ledger().descriptor().dpos_operational_native()
-            && !genesis.ledger().descriptor().dpos_b10_local()
+            && !genesis.ledger().descriptor().admission_deadlines_enabled()
         {
             let source = native_source
                 .as_ref()
@@ -569,7 +569,8 @@ impl CecApplication {
                 && profile != cec_core::pndr_s28_capacity::DposP9Local::identity()
                 && profile != cec_core::pndr_s28_capacity::DposP10Local::identity()
                 && profile != cec_core::pndr_s28_capacity::DposP11Local::identity()
-                && profile != cec_core::pndr_dpos_b10_binding::profile())
+                && profile != cec_core::pndr_dpos_b10_binding::profile()
+                && profile != cec_core::pndr_dpos_b10_p2_binding::profile())
                 && !s07_evidence_only
                 && operational_projection.is_none()
                 || native_source.is_none()
@@ -678,7 +679,8 @@ impl CecApplication {
         }
         txs.is_empty()
             || (!ledger.descriptor().dpos_reward_only()
-                && (!ledger.descriptor().dpos_s07_core() || ledger.descriptor().dpos_b10_local()))
+                && (!ledger.descriptor().dpos_s07_core()
+                    || ledger.descriptor().admission_deadlines_enabled()))
     }
 
     fn rotation_conflicts_with_proposed_evidence(
@@ -889,7 +891,8 @@ impl Application for CecApplication {
         }
         let crypto = self.crypto.clone();
         let mut offered = if snapshot.descriptor().dpos_reward_only()
-            || (snapshot.descriptor().dpos_s07_core() && !snapshot.descriptor().dpos_b10_local())
+            || (snapshot.descriptor().dpos_s07_core()
+                && !snapshot.descriptor().admission_deadlines_enabled())
         {
             Vec::new()
         } else {
@@ -1071,7 +1074,7 @@ impl Application for CecApplication {
             );
         }
         let indices = selected.iter().map(|entry| entry.2).collect::<Vec<_>>();
-        if snapshot.descriptor().dpos_b10_local() {
+        if snapshot.descriptor().admission_deadlines_enabled() {
             return ResponsePrepareProposal {
                 txs: require(checked.validate_continuity_selected(&indices))
                     .into_iter()
@@ -1128,7 +1131,8 @@ impl Application for CecApplication {
                         status: response_process_proposal::ProposalStatus::Reject as i32,
                     };
                 };
-                if (self.operational_projection.is_some() || snapshot.descriptor().dpos_b10_local())
+                if (self.operational_projection.is_some()
+                    || snapshot.descriptor().admission_deadlines_enabled())
                     && !request.txs.is_empty()
                 {
                     let entries = request.txs.iter().map(|tx| tx.to_vec()).collect::<Vec<_>>();

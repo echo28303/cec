@@ -895,6 +895,7 @@ dependencies = [
  "cec-disclosure",
  "cec-ledger",
  "cec-nam",
+ "cec-node",
  "cec-store",
  "cec-swap-base",
  "cec-swap-btc",
@@ -914,7 +915,9 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "tendermint-proto",
  "thiserror 2.0.17",
+ "tokio",
  "zeroize",
 ]
 

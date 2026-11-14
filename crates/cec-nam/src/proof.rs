@@ -365,8 +365,11 @@ impl Prover {
             AdmissionPolicy::HistoricalNam2,
         )
     }
-    /// NAM3 claims require the explicit NoExpiration choice; the claim and any
-    /// independent funding proof both bind the completed canonical intent.
+    /// NAM3 claims carry explicit NoExpiration or ThroughHeight consent. The
+    /// shielded owner proof binds the completed canonical intent through its
+    /// Fiat-Shamir transcript, even when there is no liquid funding proof.
+    /// Independent funding, when present, binds that same intent. Changing only
+    /// the policy therefore requires a new owner proof, not a recomputed ID.
     pub fn fund_claim_with_admission(
         &self,
         context: &Context,

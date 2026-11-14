@@ -287,6 +287,7 @@ enum ObserverExecution {
     B01NativeLifecycle,
     B03AuthorityContinuity,
     B10Admission,
+    B10OwnerAdmission,
     B09Participation,
 }
 pub struct NativeExecutable {
@@ -440,6 +441,23 @@ impl NativeExecutable {
         }
         Ok(executable)
     }
+    /// Distinct P2 pin: never reuse the P1 lock after source-including changes.
+    pub fn pin_b10_owner_local_controlled(
+        binary: &Path,
+        cancel: Arc<AtomicBool>,
+        deadline: Instant,
+    ) -> Result<Self, NativeError> {
+        let executable = Self::pin_evidence_controlled(
+            binary,
+            cancel,
+            deadline,
+            include_bytes!("../../../artifacts/abci-observer-b10-p2-lock.json"),
+        )?;
+        if !matches!(executable.execution, ObserverExecution::B10OwnerAdmission) {
+            return Err(NativeError::BinaryPin);
+        }
+        Ok(executable)
+    }
     /// Fresh B08 helper pin; the historical B03 executable/lock remain unchanged.
     pub fn pin_b08_local_controlled(
         binary: &Path,
@@ -525,6 +543,7 @@ impl NativeExecutable {
             "cec-dpos-b01-native-lifecycle-v1" => ObserverExecution::B01NativeLifecycle,
             "cec-dpos-b03-authority-continuity-v1" => ObserverExecution::B03AuthorityContinuity,
             "cec-dpos-b10-admission-v1" => ObserverExecution::B10Admission,
+            "cec-dpos-b10-owner-admission-v1" => ObserverExecution::B10OwnerAdmission,
             "cec-dpos-b09-participation-v1" => ObserverExecution::B09Participation,
             _ => return Err(NativeError::BinaryPin),
         };
@@ -700,6 +719,7 @@ impl NativeExecutable {
             self.execution,
             ObserverExecution::B03AuthorityContinuity
                 | ObserverExecution::B10Admission
+                | ObserverExecution::B10OwnerAdmission
                 | ObserverExecution::B09Participation
         )
     }

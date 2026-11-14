@@ -6,6 +6,8 @@ pub use b06_local::FinancialHistory as B06FinancialHistory;
 pub use b06_local::FinancialHistory as B04FinancialHistory;
 mod bench_events;
 mod collector;
+#[cfg(feature = "local-fault-tests")]
+pub mod component_fixture;
 mod dpos_p5;
 pub mod engine;
 mod error;

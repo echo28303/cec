@@ -117,8 +117,12 @@ pub(super) fn config_bytes(c: Config) -> Vec<u8> {
     b.extend(c.local_profile);
     b
 }
-fn encode_admission_permissions(b: &mut Vec<u8>, rows: &BTreeMap<Id, u64>) -> Result<()> {
-    if rows.len() > cec_core::pndr_dpos_b10_binding::MAX_ADMISSION_MARKERS {
+fn encode_admission_permissions(
+    b: &mut Vec<u8>,
+    rows: &BTreeMap<Id, u64>,
+    limit: usize,
+) -> Result<()> {
+    if rows.len() > limit {
         return Err(Reject::Bounds);
     }
     count(b, rows.len())?;
@@ -128,8 +132,8 @@ fn encode_admission_permissions(b: &mut Vec<u8>, rows: &BTreeMap<Id, u64>) -> Re
     }
     Ok(())
 }
-fn read_admission_permissions(r: &mut Reader<'_>) -> Result<BTreeMap<Id, u64>> {
-    let n = r.count(cec_core::pndr_dpos_b10_binding::MAX_ADMISSION_MARKERS)?;
+fn read_admission_permissions(r: &mut Reader<'_>, limit: usize) -> Result<BTreeMap<Id, u64>> {
+    let n = r.count(limit)?;
     let mut rows = BTreeMap::new();
     let mut previous = None;
     for _ in 0..n {
@@ -361,7 +365,7 @@ impl State {
         .and_then(|n| n.checked_add(operational))
         .and_then(|n| {
             n.checked_add(if self.config.admission_deadlines() {
-                4 + cec_core::pndr_dpos_b10_binding::MAX_ADMISSION_MARKERS * (32 + 8)
+                4 + self.config.admission_marker_limit() * (32 + 8)
             } else {
                 0
             })
@@ -452,7 +456,11 @@ impl State {
         b.extend(self.genesis.partition().state_digest());
         b.extend(config_bytes(self.config));
         if self.config.admission_deadlines() {
-            encode_admission_permissions(&mut b, &self.admission_permissions)?;
+            encode_admission_permissions(
+                &mut b,
+                &self.admission_permissions,
+                self.config.admission_marker_limit(),
+            )?;
         }
         if self.config.live_registry() {
             count(&mut b, self.live.len())?;
@@ -996,7 +1004,8 @@ impl State {
             return Err(Reject::Context);
         }
         if config.admission_deadlines() {
-            s.admission_permissions = read_admission_permissions(&mut r)?;
+            s.admission_permissions =
+                read_admission_permissions(&mut r, config.admission_marker_limit())?;
         }
         if config.live_registry() {
             s.live.clear();
@@ -3151,12 +3160,40 @@ mod admission_codec_tests {
     use super::*;
 
     #[test]
+    fn b10_p2_permission_capacity_is_distinct_from_p1() {
+        let rows = BTreeMap::from([([1; 32], 2), ([2; 32], 5)]);
+        let mut bytes = Vec::new();
+        encode_admission_permissions(
+            &mut bytes,
+            &rows,
+            cec_core::pndr_dpos_b10_binding::MAX_ADMISSION_MARKERS,
+        )
+        .unwrap();
+        assert!(
+            encode_admission_permissions(
+                &mut Vec::new(),
+                &rows,
+                cec_core::pndr_dpos_b10_p2_binding::MAX_ADMISSION_MARKERS
+            )
+            .is_err()
+        );
+        assert!(
+            read_admission_permissions(
+                &mut Reader { b: &bytes, pos: 0 },
+                cec_core::pndr_dpos_b10_p2_binding::MAX_ADMISSION_MARKERS
+            )
+            .is_err()
+        );
+        assert_eq!(bytes.len(), 4 + 2 * 40);
+    }
+
+    #[test]
     fn b10_permission_rows_are_bounded_canonical_and_complete() {
         let rows = BTreeMap::from([([1; 32], 2), ([2; 32], 5)]);
         let mut bytes = Vec::new();
-        encode_admission_permissions(&mut bytes, &rows).unwrap();
+        encode_admission_permissions(&mut bytes, &rows, 2).unwrap();
         let mut reader = Reader { b: &bytes, pos: 0 };
-        assert_eq!(read_admission_permissions(&mut reader).unwrap(), rows);
+        assert_eq!(read_admission_permissions(&mut reader, 2).unwrap(), rows);
         assert_eq!(reader.pos, bytes.len());
         for malformed in [
             bytes[..bytes.len() - 1].to_vec(),
@@ -3171,10 +3208,13 @@ mod admission_codec_tests {
             3u32.to_le_bytes().to_vec(),
         ] {
             assert!(
-                read_admission_permissions(&mut Reader {
-                    b: &malformed,
-                    pos: 0
-                })
+                read_admission_permissions(
+                    &mut Reader {
+                        b: &malformed,
+                        pos: 0
+                    },
+                    2
+                )
                 .is_err()
             );
         }

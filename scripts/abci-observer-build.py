@@ -56,6 +56,7 @@ def main():
                         help='build the closed offline S08 composed rotation/removal verifier')
     parser.add_argument('--s08-operational-entry', action='store_true',
                         help='build the closed S08-P6 keyed live and retained verifier')
+    parser.add_argument('--b10-owner-admission', action='store_true', help='build the distinct B10-P2 normal owner admission role')
     parser.add_argument('--b10-admission', action='store_true', help='build the exact B10 normal admission and signed-history role')
     parser.add_argument('--b09-participation', action='store_true', help='build the read-only B09 canonical participation diagnostic role')
     parser.add_argument('--b03-authority-continuity', action='store_true', help='build matched B03 dynamic keyed native verifier')
@@ -64,12 +65,12 @@ def main():
     parser.add_argument('--candidate-lock', type=Path,
                         help='write a new private candidate lock; never replace the original public lock')
     args = parser.parse_args()
-    authority_continuity = args.b03_authority_continuity or args.b09_participation or args.b10_admission
+    authority_continuity = args.b03_authority_continuity or args.b09_participation or args.b10_admission or args.b10_owner_admission
     candidate_lock = None
     capabilities = (
         args.s06_known_subset, args.swaps_s04_fixed_four, args.s07_evidence,
         args.s08_rotation, args.s08_emergency_removal, args.s08_rotation_removal,
-        args.s08_operational_entry, args.b01_native_lifecycle, args.b03_authority_continuity, args.b09_participation, args.b10_admission,
+        args.s08_operational_entry, args.b01_native_lifecycle, args.b03_authority_continuity, args.b09_participation, args.b10_admission, args.b10_owner_admission,
     )
     if any(capabilities) or args.candidate_lock is not None:
         if (sum(capabilities) != 1
@@ -121,7 +122,7 @@ def main():
         source_files.append(ROOT / 'tools/engine-observer/b01_native_lifecycle_test.go')
     if args.b09_participation:
         source_files += [ROOT / "tools/engine-observer/participation_test.go", ROOT / "tools/engine-observer/participation_fixture_test.go"]
-    if args.b10_admission:
+    if args.b10_admission or args.b10_owner_admission:
         source_files.append(ROOT / "tools/engine-observer/b10_admission_test.go")
     source_hashes = {str(path.relative_to(ROOT)): sha(path) for path in source_files}
     # The signed 8192 fixture test explicitly skips without its exact compiled
@@ -194,7 +195,8 @@ def main():
     lock_path = original_lock_path
     if candidate_lock is not None:
         lock.update(original_observer_binary_sha256=original_lock['binary_sha256'],
-                    capability=('cec-dpos-b10-admission-v1' if args.b10_admission else
+                    capability=('cec-dpos-b10-owner-admission-v1' if args.b10_owner_admission else
+                                'cec-dpos-b10-admission-v1' if args.b10_admission else
                                 'cec-dpos-b09-participation-v1' if args.b09_participation else
                                 'cec-dpos-b03-authority-continuity-v1' if args.b03_authority_continuity else
                                 'cec-dpos-b01-native-lifecycle-v1' if args.b01_native_lifecycle else

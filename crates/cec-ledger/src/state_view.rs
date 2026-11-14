@@ -543,6 +543,19 @@ impl<'a, V: StateView> Evaluator<'a, V> {
                 return Err(LedgerError::Spent);
             }
             let payment = self.validate_candidate_inner(crypto, raw)?;
+            if self.native.is_some()
+                && let Some(claim) = payment.nam().and_then(|p| p.dpos_claim())
+            {
+                // A marker has no financial application below, so it must own
+                // the same dry current-state eligibility check as CheckTx.
+                // Discard the result: neither the marker nor this validation
+                // captures economics, advances a clock or consumes a claim.
+                self.view
+                    .staking()
+                    .ok_or(LedgerError::UnsupportedKind)?
+                    .check(claim.statement())
+                    .map_err(LedgerError::Staking)?;
+            }
             return Ok(CheckedEntry {
                 id,
                 fee_group: None,
@@ -839,7 +852,13 @@ impl<'a, V: StateView> Evaluator<'a, V> {
                 admission_count = admission_count
                     .checked_add(1)
                     .ok_or(LedgerError::Arithmetic)?;
-                if admission_count > cec_core::pndr_dpos_b10_binding::MAX_ADMISSION_MARKERS {
+                if admission_count
+                    > self
+                        .descriptor
+                        .staking_config()
+                        .ok_or(LedgerError::UnsupportedKind)?
+                        .admission_marker_limit()
+                {
                     return Err(LedgerError::Capacity);
                 }
                 // Proposal checking never installs permission. A non-native

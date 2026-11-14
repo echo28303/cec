@@ -145,7 +145,12 @@ impl Body {
     }
     pub fn validate(&self) -> Result<()> {
         if let AdmissionPolicy::ThroughHeight(height) = self.admission {
-            if height == 0 || !matches!(self.kind, Kind::Transfer | Kind::DposAdmin { .. }) {
+            if height == 0
+                || !matches!(
+                    self.kind,
+                    Kind::Transfer | Kind::DposAdmin { .. } | Kind::DposClaim { .. }
+                )
+            {
                 return Err(Reject::Shape);
             }
         }
@@ -764,7 +769,7 @@ mod tests {
         assert!(Candidate::decode(&absent).is_err());
     }
     #[test]
-    fn admission_policy_finite_only_transfer_and_dpos_admin() {
+    fn admission_policy_finite_only_transfer_and_dpos_owner() {
         let mut c = transfer();
         c.body.admission = AdmissionPolicy::ThroughHeight(9);
         assert_eq!(c.body.validate(), Ok(()));
@@ -799,7 +804,6 @@ mod tests {
                 eligible_index: 0,
                 amount: 1,
             },
-            Kind::DposClaim { statement: vec![] },
             Kind::Swap { statement: vec![] },
             Kind::Vesting { statement: vec![] },
         ] {
@@ -1377,7 +1381,16 @@ mod dpos_wire_tests {
         current.body.admission = AdmissionPolicy::NoExpiration;
         let current_bytes = current.encode().unwrap();
         assert!(Candidate::decode(&current_bytes).unwrap() == current);
-        current.body.admission = AdmissionPolicy::ThroughHeight(9);
+        for height in [1, 9, u64::MAX] {
+            current.body.admission = AdmissionPolicy::ThroughHeight(height);
+            let current_bytes = current.encode().unwrap();
+            assert!(Candidate::decode(&current_bytes).unwrap() == current);
+            assert_ne!(
+                current.body.intent().unwrap(),
+                candidate.body.intent().unwrap()
+            );
+        }
+        current.body.admission = AdmissionPolicy::ThroughHeight(0);
         assert_eq!(current.encode(), Err(Reject::Shape));
         assert_eq!(candidate.body.outputs.len(), 0); // Claim commitments are not NAM leaves.
         for change in 0..6 {

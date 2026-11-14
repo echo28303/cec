@@ -992,7 +992,7 @@ impl ProposalCandidates<'_> {
     /// this batch's immutable checked entries. Return only bytes, never a
     /// prepared checkpoint or permission that could bypass native Finalize.
     pub fn validate_continuity_selected(self, indices: &[usize]) -> Result<Vec<Vec<u8>>> {
-        if !self.ledger.descriptor().dpos_b10_local() {
+        if !self.ledger.descriptor().admission_deadlines_enabled() {
             return Err(LedgerError::UnsupportedKind);
         }
         let Self {

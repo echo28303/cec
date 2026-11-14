@@ -1728,6 +1728,7 @@ fn operation_completed(operation: &crate::dpos_owner::Command, value: &Value) ->
             role,
             principal_atoms,
             source,
+            ..
         } => {
             // LookupDeposit intentionally has no `audited` or `schema` field.
             // Its existing retained result is closed and bound to every original
@@ -1800,6 +1801,7 @@ fn b04_collector_matches_original_operation() {
         role: DepositRole::Delegation,
         principal_atoms: 1_000_000_000_000,
         source: source.clone(),
+        admission: crate::WalletAdmissionPolicy::NoExpiration,
     };
     // The actual existing LookupDeposit retained shape lacks audited/schema.
     let retained = json!({"plan":plan,"action":18,"inputs":[],"outputs":["44".repeat(32)],
@@ -1833,7 +1835,7 @@ fn b04_collector_matches_original_operation() {
     completed["plan"] = json!("aa".repeat(32));
     assert!(!operation_completed(&confirm, &completed));
     let prove = Command::Prove { plan: plan.clone() };
-    let mut proof = json!({"schema":"cec-dpos-retained-plan-v1","freshness":"retained","audited":true,
+    let mut proof = json!({"schema":"cec-dpos-retained-plan-v2","admission":{"policy":"no_expiration"},"freshness":"retained","audited":true,
         "plan":plan,"proof_started":true,"transaction":null,"candidate_sha256":null,
         "submission_reply":null,"submission_continuation":null,"confirmed":null});
     assert!(!operation_completed(&prove, &proof));
@@ -3901,6 +3903,7 @@ fn unknown_stage(prefix: &mut Prefix<'_>) -> Value {
                 crate::dpos_owner::Command::Close {
                     fee: 0,
                     claim: exit.exit_claim.clone(),
+                    admission: crate::WalletAdmissionPolicy::NoExpiration,
                 },
                 &unknown["prepared"],
             ),
@@ -4121,6 +4124,7 @@ fn unknown_stage(prefix: &mut Prefix<'_>) -> Value {
             operation: crate::dpos_owner::Command::Close {
                 fee: 0,
                 claim: exit.exit_claim.clone(),
+                admission: crate::WalletAdmissionPolicy::NoExpiration,
             },
         },
         json!({"kind":"staking_preparation"}),
@@ -4508,6 +4512,7 @@ fn payout_stage(tail: &mut SignedTail<'_>, phase: &str) {
             operation: crate::dpos_owner::Command::Redeem {
                 fee: 0,
                 claim: claim.into(),
+                admission: crate::WalletAdmissionPolicy::NoExpiration,
             },
         }),
         json!({"kind":"staking_preparation"}),

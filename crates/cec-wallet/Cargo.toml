@@ -52,6 +52,9 @@ hex.workspace = true
 ed25519-dalek = { version = "=3.0.0", default-features = false, features = ["fast", "zeroize"] }
 
 [dev-dependencies]
+cec-node = { path = "../cec-node", version = "=0.1.0", features = ["local-fault-tests", "pndr-local-network-candidate"] }
+tokio = { version = "=1.53.1", features = ["rt-multi-thread", "macros", "time", "sync"] }
+tendermint-proto = { version = "=0.40.4", default-features = false }
 cec-store = { path = "../cec-store", version = "=0.1.0" }
 libp2p-identity = { version = "=0.3.0", default-features = false, features = ["ed25519", "peerid", "rand"] }
 

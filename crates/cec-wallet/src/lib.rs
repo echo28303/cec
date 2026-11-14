@@ -6,6 +6,12 @@ pub mod bench_events;
 #[cfg(feature = "wallet-accounts-candidate")]
 pub(crate) mod catalog_client;
 pub mod cli;
+#[cfg(all(
+    test,
+    feature = "pndr-local-network-candidate",
+    feature = "local-fault-tests"
+))]
+mod dpos_b10_p2_tests;
 #[cfg(feature = "pndr-local-network-candidate")]
 pub mod dpos_genesis;
 #[cfg(feature = "pndr-local-network-candidate")]

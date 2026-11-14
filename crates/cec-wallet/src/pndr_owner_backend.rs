@@ -3936,7 +3936,7 @@ impl PndrOwnerBackend {
                     {
                         if value["audited"] == true
                             && (value["retained"] == true
-                                || (value["schema"] == "cec-dpos-retained-plan-v1"
+                                || (value["schema"] == "cec-dpos-retained-plan-v2"
                                     && value["freshness"] == "retained"))
                         {
                             if let Some(plan) =

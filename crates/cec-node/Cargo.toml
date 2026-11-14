@@ -36,5 +36,6 @@ tokio = { version = "=1.53.1", features = ["test-util"] }
 
 [features]
 default = []
+local-fault-tests = []
 pndr-local-network-candidate = ["pndr-ledger-candidate", "cec-ledger/pndr-local-network-candidate", "cec-abci/pndr-local-network-candidate", "cec-store/pndr-local-network-candidate"]
 pndr-ledger-candidate = ["cec-abci/pndr-ledger-candidate", "cec-ledger/pndr-ledger-candidate", "cec-crypto/pndr-ledger-candidate"]
