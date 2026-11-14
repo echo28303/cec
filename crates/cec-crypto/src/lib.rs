@@ -271,6 +271,7 @@ impl NativeCrypto {
                 | Kind::Burn { .. }
                 | Kind::Rotate { .. }
                 | Kind::DposClaim { .. }
+                | Kind::Vesting { .. }
                 | Kind::DposAdmin { .. }
                 | Kind::Swap { .. }
         ) {

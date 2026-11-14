@@ -31,7 +31,7 @@ SOURCE_FILES = ["files.go", "journal.go", "guard.go", "provider.go", "main.go", 
 TEST_FILES = ["guard_test.go", "genesis_pop_test.go", "sync_protocol_test.go", "sync_control_test.go",
               "sync_socket_test.go", "sync_lifecycle_test.go", "sync_native_test.go", "native_storage_test.go",
               "sync_native_logging_test.go", "dpos_p3_test.go", "terminal_test.go",
-              "operational_entry_test.go", "lifecycle_entry_test.go", "rotation_custody_test.go", "authority_continuity_test.go"]
+              "operational_entry_test.go", "lifecycle_entry_test.go", "rotation_custody_test.go", "authority_continuity_test.go", "b08_native_test.go"]
 
 
 def sha(path: Path) -> str:

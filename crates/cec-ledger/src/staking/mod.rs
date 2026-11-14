@@ -28,6 +28,7 @@ mod scheduler;
 mod target;
 #[cfg(test)]
 mod tests;
+mod vesting;
 
 pub use accountant::ClaimEffects;
 use cec_nam::{
@@ -98,6 +99,7 @@ impl Config {
     }
     pub fn authority_continuity(self) -> bool {
         self.local_profile == authority_continuity_profile()
+            || self.local_profile == cec_core::pndr_dpos_b08_binding::profile()
     }
     pub fn pr01_h(self) -> bool {
         self.live_registry() || pr01_h_profile(self.local_profile)
@@ -553,6 +555,9 @@ impl State {
         self.operational_extension.as_ref()
     }
     pub fn max_native_height(&self) -> u64 {
+        if self.config.local_profile == cec_core::pndr_dpos_b08_binding::profile() {
+            return cec_core::pndr_dpos_b08_binding::MAX_NATIVE_HEIGHT;
+        }
         if self.config.live_registry() {
             return live::LIVE_MAX_HEIGHT;
         }

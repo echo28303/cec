@@ -695,7 +695,9 @@ impl Node {
         let p7 = descriptor.dpos_commission_share() && !p11;
         let p10 = descriptor.dpos_reserve_recovery();
         let p9 = descriptor.dpos_reserve_capture() && !p10;
-        let expected_profile = if descriptor.dpos_b07_local()
+        let expected_profile = if descriptor.dpos_b08_local() {
+            cec_core::pndr_dpos_b08_binding::profile()
+        } else if descriptor.dpos_b07_local()
             || descriptor.dpos_b06_local()
             || descriptor.dpos_b04_local()
         {
@@ -762,13 +764,18 @@ impl Node {
         let permit = descriptor
             .local_pndr_authorization()
             .ok_or(Code::WrongProfile)?;
-        if descriptor.dpos_b07_local() || descriptor.dpos_b06_local() || descriptor.dpos_b04_local()
+        if descriptor.dpos_b08_local()
+            || descriptor.dpos_b07_local()
+            || descriptor.dpos_b06_local()
+            || descriptor.dpos_b04_local()
         {
             native_validators_exact_source(
                 permit.manifest(),
                 &self.engine,
                 &keys,
-                if descriptor.dpos_b07_local() {
+                if descriptor.dpos_b08_local() {
+                    cec_core::pndr_dpos_b08_binding::AUTHORIZATION_SCHEMA
+                } else if descriptor.dpos_b07_local() {
                     cec_core::pndr_dpos_b07_binding::AUTHORIZATION_SCHEMA
                 } else if descriptor.dpos_b04_local() {
                     cec_core::pndr_dpos_b04_binding::AUTHORIZATION_SCHEMA
@@ -902,7 +909,7 @@ impl Node {
         }
         match request {
             Request::DposP5Control { action } => {
-                if self.descriptor.dpos_b07_local() {
+                if self.descriptor.dpos_b08_local() || self.descriptor.dpos_b07_local() {
                     dpos_p5::control_b07(self.clone(), action, authorization.as_deref()).await
                 } else if self.descriptor.dpos_b06_local() || self.descriptor.dpos_b04_local() {
                     dpos_p5::control_b06(self.clone(), action, authorization.as_deref()).await

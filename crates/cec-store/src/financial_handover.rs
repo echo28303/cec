@@ -13,7 +13,9 @@ const GLOBAL_DEPENDENCY_BYTES: usize = 4 * LOCAL_DEPENDENCY_BYTES;
 
 /// Capacity belongs to the admitted descriptor, never a claimed peer context.
 pub(super) fn handover_capacity(ledger: &Ledger) -> Capacity {
-    if ledger.descriptor().dpos_authority_continuity() {
+    if ledger.descriptor().dpos_b08_local() {
+        Capacity::DposB08Local
+    } else if ledger.descriptor().dpos_authority_continuity() {
         Capacity::DposB03Local
     } else if ledger.descriptor().dpos_s06_local() {
         Capacity::DposS06Local
@@ -24,7 +26,7 @@ pub(super) fn handover_capacity(ledger: &Ledger) -> Capacity {
 /// Reserve future certificate growth when an optional obligation is admitted.
 /// Current membership is not a bound on later authenticated slot inventories.
 fn capacity_certificate_bytes(ledger: &Ledger, capacity: Capacity) -> Result<usize, StoreError> {
-    if capacity == Capacity::DposB03Local {
+    if capacity.stable_slots() {
         let slots = capacity.max_slots();
         41usize
             .checked_add(AuthorityTag::SIZE)
@@ -1278,7 +1280,7 @@ impl State {
         let capacity = handover_capacity(&self.ledger);
         match event {
             Event::FinancialJoin(raw) => {
-                if capacity != Capacity::DposB03Local {
+                if !capacity.stable_slots() {
                     return Err(StoreError::Configuration);
                 }
                 let transition = Transition::decode_with_capacity(raw, capacity)?;
@@ -1301,7 +1303,7 @@ impl State {
                 ));
             }
             Event::FinancialObserveCompletion(raw) => {
-                if capacity != Capacity::DposB03Local {
+                if !capacity.stable_slots() {
                     return Err(StoreError::Configuration);
                 }
                 let completion = Completion::decode_with_capacity(raw, capacity)?;
@@ -1417,7 +1419,7 @@ impl State {
                     if manifest.reports.iter().find(|r| r.signer == self.signer) != Some(own) {
                         return Err(StoreError::Integrity);
                     }
-                } else if capacity != Capacity::DposB03Local
+                } else if !capacity.stable_slots()
                     || self.local.pending_handover_transition() != Some(transition)
                 {
                     return Err(StoreError::HistoryUnavailable);
@@ -1570,7 +1572,7 @@ fn optional_completion_padding(
     if !new_optional {
         return Ok(false);
     }
-    if capacity != Capacity::DposB03Local {
+    if !capacity.stable_slots() {
         return Ok(true);
     }
     let payment = match event {
@@ -1968,7 +1970,7 @@ impl DurableWriter {
         g.check_operational_clock()?;
         let capacity = handover_capacity(&g.state.ledger);
         g.state.require_handover()?;
-        if capacity != Capacity::DposB03Local || g.failed || g.state.terminal_fenced() {
+        if !capacity.stable_slots() || g.failed || g.state.terminal_fenced() {
             return Err(StoreError::SigningHalted);
         }
         if g.state.local.pending_handover_transition() == Some(transition) {
@@ -1988,7 +1990,7 @@ impl DurableWriter {
         g.check_operational_clock()?;
         let capacity = handover_capacity(&g.state.ledger);
         g.state.require_handover()?;
-        if capacity != Capacity::DposB03Local || g.failed || g.state.terminal_fenced() {
+        if !capacity.stable_slots() || g.failed || g.state.terminal_fenced() {
             return Err(StoreError::SigningHalted);
         }
         let id = completion
@@ -2021,7 +2023,7 @@ impl DurableWriter {
             return Err(StoreError::SigningHalted);
         }
         let pending = g.state.financial.pending_transition()?;
-        if matches!(capacity, Capacity::DposS06Local | Capacity::DposB03Local)
+        if (capacity == Capacity::DposS06Local || capacity.stable_slots())
             && [pending, g.state.local.pending_handover_transition()]
                 .into_iter()
                 .flatten()

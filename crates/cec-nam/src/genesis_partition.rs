@@ -298,7 +298,7 @@ impl Instruction {
             n.checked_add(leg.amount).ok_or(Reject::Overflow)
         })
     }
-    fn encode(&self) -> Result<Vec<u8>> {
+    pub(crate) fn encode(&self) -> Result<Vec<u8>> {
         self.bonded_amount()?;
         if self.revision == 0 || self.legs.len() > MAX_RECORDS {
             return Err(Reject::Bounds);
@@ -319,7 +319,7 @@ impl Instruction {
         }
         Ok(b)
     }
-    fn decode(r: &mut Reader<'_>) -> Result<Self> {
+    pub(crate) fn decode(r: &mut Reader<'_>) -> Result<Self> {
         let allocation = read_key(r)?;
         let revision = r.u32()?;
         let n = count(r, MAX_RECORDS)?;
@@ -404,7 +404,7 @@ impl Plan {
         b.extend(self.finalizer_signature);
         Ok(b)
     }
-    fn decode(bytes: &[u8]) -> Result<Self> {
+    pub fn decode(bytes: &[u8]) -> Result<Self> {
         if bytes.len() > MAX_PLAN_BYTES {
             return Err(Reject::Bounds);
         }
@@ -680,28 +680,11 @@ impl Partition {
             previous = Some(key);
             let index = *allocation_index.get(&i.allocation).ok_or(Reject::Context)?;
             let a = &allocations.allocations()[index];
-            if a.asset != note::NATIVE {
-                return Err(Reject::Authorization);
-            }
-            let class = plan.config.classes[index];
-            let mut bonded = 0u64;
-            for leg in &i.legs {
-                let pool = &pools[*pool_index.get(&leg.pool).ok_or(Reject::Authorization)?];
-                if leg.role == Role::SelfBond && pool.registration.financial_owner != a.owner {
-                    return Err(Reject::Authorization);
-                }
-                bonded = bonded.checked_add(leg.amount).ok_or(Reject::Overflow)?;
-            }
-            let unlocked = if class == AllocationClass::PeerLync {
-                5 * TRILLION
-            } else {
-                a.amount
-            };
-            if bonded > unlocked
-                || (class == AllocationClass::PublicInventory && !i.legs.is_empty())
-            {
-                return Err(Reject::Authorization);
-            }
+            check_instruction(a, plan.config.classes[index], i, |pool| {
+                pool_index
+                    .get(&pool)
+                    .map(|index| &pools[*index].registration)
+            })?;
             owner_artifacts.as_ref().ok_or(Reject::Artifact)?.verify(
                 a.owner,
                 i.message(instruction_context)?,
@@ -1040,6 +1023,39 @@ fn validate_declarations(
     }
     Ok(())
 }
+/// Shared pre-genesis admission and final partition economic checks. The caller
+/// supplies its already selected registration index; owner proof verification
+/// remains at each external-input boundary.
+pub(crate) fn check_instruction<'a>(
+    allocation: &Allocation,
+    class: AllocationClass,
+    instruction: &Instruction,
+    pool: impl Fn(Id) -> Option<&'a Registration>,
+) -> Result<()> {
+    if allocation.asset != note::NATIVE || AllocationKey::of(allocation) != instruction.allocation {
+        return Err(Reject::Authorization);
+    }
+    let mut bonded = 0u64;
+    for leg in &instruction.legs {
+        let registration = pool(leg.pool).ok_or(Reject::Authorization)?;
+        if leg.role == Role::SelfBond && registration.financial_owner != allocation.owner {
+            return Err(Reject::Authorization);
+        }
+        bonded = bonded.checked_add(leg.amount).ok_or(Reject::Overflow)?;
+    }
+    let unlocked = if class == AllocationClass::PeerLync {
+        5 * TRILLION
+    } else {
+        allocation.amount
+    };
+    if bonded > unlocked
+        || (class == AllocationClass::PublicInventory && !instruction.legs.is_empty())
+    {
+        return Err(Reject::Authorization);
+    }
+    Ok(())
+}
+
 fn verify_signature(key: Id, message: Id, signature: [u8; 64]) -> Result<()> {
     supply::key(key)?
         .verify_strict(&message, &Signature::from_bytes(&signature))

@@ -120,6 +120,7 @@ impl Registry {
             | Kind::FeeContribution { .. }
             | Kind::DposClaim { .. }
             | Kind::DposAdmin { .. }
+            | Kind::Vesting { .. }
             | Kind::Swap { .. } => {}
             _ => return Err(Reject::Authorization),
         }
@@ -186,6 +187,7 @@ impl Registry {
             | Kind::FeeContribution { .. }
             | Kind::DposClaim { .. }
             | Kind::DposAdmin { .. }
+            | Kind::Vesting { .. }
             | Kind::Swap { .. } => Ok(id),
             _ => Err(Reject::Authorization),
         }

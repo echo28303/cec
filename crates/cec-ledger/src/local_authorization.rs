@@ -28,6 +28,27 @@ fn endpoint(value: &Value) -> Result<SocketAddr> {
 }
 
 impl Ledger {
+    /// Exact ordinary B08 service permit, retaining current economics and limits.
+    pub fn authorize_dpos_b08_local(
+        &mut self,
+        raw: &[u8],
+        native_genesis_sha256: Id,
+    ) -> Result<()> {
+        if !self.descriptor().dpos_b08_local() {
+            return Err(LedgerError::Descriptor);
+        }
+        let authorization = LocalPndrAuthorization::verify(
+            raw,
+            self.descriptor(),
+            self.context().config,
+            self.genesis_hash(),
+            native_genesis_sha256,
+            self.height(),
+        )?;
+        Arc::make_mut(&mut self.descriptor).local_authorization = Some(Arc::new(authorization));
+        Ok(())
+    }
+
     /// Exact ordinary B07 service permit, retaining current economics and limits.
     pub fn authorize_dpos_b07_local(
         &mut self,
@@ -474,7 +495,11 @@ impl LocalPndrAuthorization {
             }
         }
         let m = cj::exact_fields(&manifest, &fields)?;
-        let fixture_root = if descriptor.dpos_b07_local() {
+        let fixture_root = if descriptor.dpos_b08_local() {
+            Some(std::path::PathBuf::from(
+                cec_core::pndr_dpos_b08_binding::RUN_ROOT,
+            ))
+        } else if descriptor.dpos_b07_local() {
             Some(std::path::PathBuf::from(
                 cec_core::pndr_dpos_b07_binding::RUN_ROOT,
             ))
@@ -590,7 +615,11 @@ impl LocalPndrAuthorization {
                 .map_err(|_| LedgerError::Descriptor)?;
         }
         let run_id = descriptor::text(&m["run_id"])?;
-        let correct_schema = if descriptor.dpos_b07_local() {
+        let correct_schema = if descriptor.dpos_b08_local() {
+            m["schema_version"] == cec_core::pndr_dpos_b08_binding::AUTHORIZATION_SCHEMA
+                && descriptor::hex_id(&m["local_profile_hex"])?
+                    == cec_core::pndr_dpos_b08_binding::profile()
+        } else if descriptor.dpos_b07_local() {
             m["schema_version"] == cec_core::pndr_dpos_b07_binding::AUTHORIZATION_SCHEMA
                 && descriptor::hex_id(&m["local_profile_hex"])?
                     == crate::staking::authority_continuity_profile()
@@ -754,7 +783,7 @@ impl LocalPndrAuthorization {
             if descriptor.dpos_reward_only() || descriptor.dpos_native_financial() {
                 fields.extend(["pool_id_hex", "operator_public_key_hex", "initial_power"]);
             }
-            if descriptor.dpos_b07_local() {
+            if descriptor.dpos_b08_local() || descriptor.dpos_b07_local() {
                 fields.extend(["financial_address", "financial_proxy_address"]);
             }
             let n = cj::exact_fields(node, &fields)?;
@@ -790,11 +819,13 @@ impl LocalPndrAuthorization {
                     .bytes()
                     .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
                 || !engine_ids.insert(engine_id)
-                || (descriptor.dpos_b07_local()
+                || ((descriptor.dpos_b08_local() || descriptor.dpos_b07_local())
                     && Path::new(path)
-                        != Path::new(cec_core::pndr_dpos_b07_binding::RUN_ROOT)
+                        != fixture_root
+                            .as_ref()
+                            .ok_or(LedgerError::Descriptor)?
                             .join(format!("v{index}/engine/config/config.toml")))
-                || (!descriptor.dpos_b07_local()
+                || (!(descriptor.dpos_b08_local() || descriptor.dpos_b07_local())
                     && fixture_root.as_ref().is_some_and(|root| {
                         !Path::new(path).starts_with(root.join("native/validators"))
                     }))
@@ -820,7 +851,7 @@ impl LocalPndrAuthorization {
                     return Err(LedgerError::Descriptor);
                 }
             }
-            if descriptor.dpos_b07_local() {
+            if descriptor.dpos_b08_local() || descriptor.dpos_b07_local() {
                 for name in ["financial_proxy_address"] {
                     if !addresses.insert(endpoint(&n[name])?) {
                         return Err(LedgerError::Descriptor);
@@ -834,7 +865,7 @@ impl LocalPndrAuthorization {
                 ["", "ip6", ip, "tcp", port] => format!("[{ip}]:{port}"),
                 _ => return Err(LedgerError::Descriptor),
             };
-            if descriptor.dpos_b07_local()
+            if (descriptor.dpos_b08_local() || descriptor.dpos_b07_local())
                 && endpoint(&n["financial_address"])? != endpoint(&Value::String(address.clone()))?
             {
                 return Err(LedgerError::Descriptor);

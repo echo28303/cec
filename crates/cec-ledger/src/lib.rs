@@ -10,6 +10,7 @@ pub mod native_verifier;
 pub const MAX_REGISTRY_STATE_BYTES: usize = cec_nam::registry::MAX_STATE_BYTES;
 mod checked_entry;
 pub mod genesis_import_observation;
+pub mod genesis_publication;
 #[cfg(feature = "pndr-local-network-candidate")]
 pub mod local_authorization;
 pub mod page_store;
@@ -58,6 +59,13 @@ pub fn authority_claim(payment: &VerifiedPayment) -> Option<cec_core::protocol::
                 .map(|r| AuthorityClaim::Staking {
                     pool: r.pool,
                     sequence: r.sequence,
+                })
+        }
+        Kind::Vesting { ref statement } => {
+            cec_nam::vesting::Statement::decode(statement)
+                .ok()
+                .map(|s| AuthorityClaim::Entitlement {
+                    identity: s.source(),
                 })
         }
         Kind::Register { asset, .. } => Some(AuthorityClaim::Admission { asset }),
@@ -1174,6 +1182,23 @@ impl Ledger {
     ) -> Result<Self> {
         let genesis = cec_nam::genesis::Genesis::authenticate(genesis_bytes, &trust.genesis)
             .map_err(LedgerError::Nam)?;
+        Self::initialize_checked_nam(artifacts, descriptor_bytes, genesis, trust)
+    }
+    /// Reuse only the opaque immutable result of the ordinary NAM verifier.
+    /// The receiving initialization still owns its independently selected pins
+    /// and all descriptor, staking, commitment-tree and initial-state checks.
+    fn initialize_checked_nam(
+        artifacts: Arc<cec_nam::proof::Artifacts>,
+        descriptor_bytes: &[u8],
+        genesis: cec_nam::genesis::Genesis,
+        trust: &InitializationTrust,
+    ) -> Result<Self> {
+        if genesis.artifact_identity() != trust.genesis.artifact
+            || genesis.context().proof != trust.genesis.proof
+            || genesis.context().policy != trust.genesis.policy
+        {
+            return Err(LedgerError::Genesis);
+        }
         let descriptor =
             NetworkDescriptor::parse_nam(descriptor_bytes, &genesis, artifacts, trust.descriptor)?;
         let context = Context {
@@ -1254,7 +1279,7 @@ impl Ledger {
             genesis_hash,
             genesis_artifacts: Arc::new(GenesisArtifacts {
                 metadata: vec![],
-                bundles: genesis_bytes.to_vec(),
+                bundles: genesis.bytes().to_vec(),
             }),
             evidence_verifier: None,
             operational_extension: None,
@@ -1547,6 +1572,23 @@ impl Ledger {
     ) -> Result<VerifiedPayment> {
         let candidate = cec_nam::operation::Candidate::decode(bytes).map_err(LedgerError::Nam)?;
         self.descriptor.check_payment_kind(&candidate)?;
+        if let cec_nam::operation::Kind::Vesting { statement } = &candidate.body.kind {
+            // An already-applied exact retry may return its retained result;
+            // every fresh promise must own an unconsumed eligible original.
+            if !self
+                .applied()
+                .contains_key(&candidate.identity().map_err(LedgerError::Nam)?)
+            {
+                self.staking()
+                    .ok_or(LedgerError::UnsupportedKind)?
+                    .check_vesting(
+                        &cec_nam::vesting::Statement::decode(statement)
+                            .map_err(LedgerError::Nam)?,
+                        self.height(),
+                    )
+                    .map_err(LedgerError::Staking)?;
+            }
+        }
         if self.descriptor.dpos_authority_continuity()
             && matches!(
                 candidate.body.kind,

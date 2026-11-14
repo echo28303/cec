@@ -107,6 +107,7 @@ def main():
         source_files.append(ROOT / 'tools/engine-observer/s08_operational_entry_test.go')
     if args.b03_authority_continuity:
         source_files.append(ROOT / 'tools/engine-observer/b03_authority_continuity_test.go')
+        source_files.append(ROOT / 'tools/engine-observer/b08_native_test.go')
         # The current signed-fixture switch references the retained B05 resume
         # handler. Compile its real helper closure rather than a stale file list.
         source_files += [ROOT / 'tools/engine-observer' / name for name in

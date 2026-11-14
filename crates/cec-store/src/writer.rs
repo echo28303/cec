@@ -2,10 +2,13 @@
 //! intents; intents and computed votes have separate synchronous durable batches.
 #[path = "b04_capacity.rs"]
 mod b04_capacity;
+#[path = "b08_continuity.rs"]
+mod b08_continuity;
 #[path = "financial_handover.rs"]
 mod financial_handover;
 #[path = "publication_index.rs"]
 mod publication_index;
+pub use b08_continuity::B08WriterContinuity;
 pub use financial_handover::{FinancialCandidateStatus, FinancialHandoverStatus};
 use financial_handover::{FinancialState, check_journal_headroom};
 use publication_index::PublicationIndex;
@@ -422,7 +425,7 @@ impl EnrolledWriterAdmission {
             &mut out,
             &self
                 .transition
-                .encode_with_capacity(cec_core::handover::Capacity::DposB03Local)?,
+                .encode_with_capacity(financial_handover::handover_capacity(&self.genesis))?,
         )?;
         out.extend((self.checkpoints.len() as u32).to_le_bytes());
         for checkpoint in &self.checkpoints {
@@ -456,7 +459,7 @@ impl EnrolledWriterAdmission {
             return Err(StoreError::Configuration);
         }
         let key = reader.fixed()?;
-        let capacity = cec_core::handover::Capacity::DposB03Local;
+        let capacity = financial_handover::handover_capacity(&genesis);
         let transition = cec_core::handover::Transition::decode_with_capacity(
             reader.bytes(capacity.max_transition_bytes())?,
             capacity,
@@ -627,7 +630,7 @@ impl EnrolledWriterAdmission {
                 .ok_or(StoreError::Limit)?,
         )?;
         let capacity = financial_handover::handover_capacity(&state.ledger);
-        if capacity != cec_core::handover::Capacity::DposB03Local
+        if !capacity.stable_slots()
             || self.transition.old.contains_signer(signer)
             || !self.transition.target.contains_signer(signer)
             || self
@@ -1985,7 +1988,7 @@ impl State {
                             // quorum. Retain every old intent and cut; no
                             // guessed roster can authorize financial work.
                             self.local.suspend_financial_authority_with_capacity(
-                                cec_core::handover::Capacity::DposB03Local,
+                                financial_handover::handover_capacity(&self.ledger),
                             )?;
                         }
                         Err(error) => return Err(error.into()),

@@ -64,6 +64,10 @@ pub(crate) fn write_new_private(path: &Path, data: &[u8]) -> Result<(), StoreErr
     sync_directory(path.parent().ok_or(StoreError::Layout)?)
 }
 impl Guard {
+    pub(crate) fn custody_identity(&self) -> Result<(u64, u64), StoreError> {
+        let m = self.file.metadata()?;
+        Ok((m.dev(), m.ino()))
+    }
     pub fn len(&self) -> Result<u64, StoreError> {
         Ok(self.file.metadata()?.len())
     }

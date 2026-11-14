@@ -63,6 +63,7 @@ fn current_candidate(raw: &[u8]) -> Result<cec_nam::operation::Candidate> {
             | cec_nam::operation::Kind::FeeContribution { .. }
             | cec_nam::operation::Kind::DposClaim { .. }
             | cec_nam::operation::Kind::DposAdmin { .. }
+            | cec_nam::operation::Kind::Vesting { .. }
             | cec_nam::operation::Kind::Swap { .. }
             | cec_nam::operation::Kind::Register { .. }
             | cec_nam::operation::Kind::Mint { .. }

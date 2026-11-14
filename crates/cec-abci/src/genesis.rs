@@ -101,6 +101,7 @@ enum ObserverProfile {
     B03AuthorityContinuity,
     B06Local,
     B07Local,
+    B08Local,
     B04Local,
     SwapsS04,
     SwapsS08,
@@ -718,6 +719,105 @@ impl ApplicationGenesis {
                 .ok_or(BootstrapError::Contract)?,
             engine_genesis,
             &history,
+            expected_engine_sha256,
+        )?;
+        genesis.ledger.bind_evidence_verifier(Arc::new(verifier))?;
+        check_control(&cancel, deadline)?;
+        Ok(genesis)
+    }
+
+    /// Exact fresh B08 permit over the current authority-continuity profile.
+    /// Neither current history nor a historical local permit grants this selection.
+    #[cfg(feature = "pndr-local-network-candidate")]
+    pub fn load_dpos_b08_local(
+        helper: &Path,
+        engine_genesis: &Path,
+        rpc: &str,
+        expected_engine_sha256: Id,
+        expected_config_hash: Id,
+        artifacts: Arc<Artifacts>,
+        trusted: &InitializationTrust,
+        authorization: &[u8],
+    ) -> Result<Self, BootstrapError> {
+        Self::load_dpos_b08_local_with_cancel(
+            helper,
+            engine_genesis,
+            rpc,
+            expected_engine_sha256,
+            expected_config_hash,
+            artifacts,
+            trusted,
+            authorization,
+            Arc::new(AtomicBool::new(false)),
+            Instant::now() + crate::native::DEFAULT_NATIVE_WAIT,
+        )
+    }
+    #[cfg(feature = "pndr-local-network-candidate")]
+    pub fn load_dpos_b08_local_with_cancel(
+        helper: &Path,
+        engine_genesis: &Path,
+        rpc: &str,
+        expected_engine_sha256: Id,
+        expected_config_hash: Id,
+        artifacts: Arc<Artifacts>,
+        trusted: &InitializationTrust,
+        authorization: &[u8],
+        cancel: Arc<AtomicBool>,
+        deadline: Instant,
+    ) -> Result<Self, BootstrapError> {
+        let mut genesis = Self::load_nam_with_observer(
+            helper,
+            engine_genesis,
+            expected_engine_sha256,
+            expected_config_hash,
+            artifacts,
+            trusted,
+            cancel.clone(),
+            deadline,
+            ObserverProfile::B08Local,
+        )?;
+        check_control(&cancel, deadline)?;
+        genesis
+            .ledger
+            .authorize_dpos_b08_local(authorization, expected_engine_sha256)?;
+        let permit = genesis
+            .ledger
+            .descriptor()
+            .local_pndr_authorization()
+            .ok_or(BootstrapError::Contract)?
+            .manifest();
+        let node = permit["nodes"]
+            .as_array()
+            .ok_or(BootstrapError::Contract)?
+            .iter()
+            .find(|node| {
+                node["engine_rpc"]
+                    .as_str()
+                    .map(|value| format!("http://{value}"))
+                    == Some(rpc.to_owned())
+            })
+            .ok_or(BootstrapError::Contract)?;
+        let selected = Path::new(
+            node["engine_config_path"]
+                .as_str()
+                .ok_or(BootstrapError::Contract)?,
+        )
+        .with_file_name("genesis.json");
+        let observer_lock: serde_json::Value = serde_json::from_slice(include_bytes!(
+            "../../../artifacts/abci-observer-b08-lock.json"
+        ))
+        .map_err(|_| BootstrapError::Contract)?;
+        if selected != engine_genesis
+            || permit["native_artifacts"]["observer_sha256_hex"] != observer_lock["binary_sha256"]
+        {
+            return Err(BootstrapError::Contract);
+        }
+        let verifier = cec_ledger::evidence_verifier::EvidenceVerifier::from_pinned_rpc(
+            genesis
+                .native_executable()
+                .ok_or(BootstrapError::Contract)?,
+            engine_genesis,
+            rpc,
             expected_engine_sha256,
         )?;
         genesis.ledger.bind_evidence_verifier(Arc::new(verifier))?;
@@ -1707,7 +1807,8 @@ impl ApplicationGenesis {
         blocks: &Path,
     ) -> Result<(Self, Arc<cec_ledger::evidence_verifier::EvidenceVerifier>), BootstrapError> {
         let descriptor = self.ledger.descriptor();
-        let exact_local = descriptor.dpos_b07_local()
+        let exact_local = descriptor.dpos_b08_local()
+            || descriptor.dpos_b07_local()
             || descriptor.dpos_b06_local()
             || descriptor.dpos_b04_local();
         let admitted_local = exact_local && descriptor.network_admission_allowed();
@@ -1840,6 +1941,29 @@ impl ApplicationGenesis {
         )
     }
 
+    /// The B08 public observer accepts history only through its exact keyed pin.
+    /// It cannot construct the live ABCI application.
+    pub fn load_dpos_b08_component(
+        helper: &Path,
+        engine_genesis: &Path,
+        blocks_directory: &Path,
+        expected_engine_sha256: Id,
+        expected_config_hash: Id,
+        artifacts: Arc<Artifacts>,
+        trusted: &InitializationTrust,
+    ) -> Result<Self, BootstrapError> {
+        Self::load_evidence_component(
+            helper,
+            engine_genesis,
+            blocks_directory,
+            expected_engine_sha256,
+            expected_config_hash,
+            artifacts,
+            trusted,
+            ObserverProfile::B08Local,
+        )
+    }
+
     pub fn load_nam_with_cancel(
         helper: &Path,
         engine_genesis: &Path,
@@ -1955,6 +2079,9 @@ impl ApplicationGenesis {
             ObserverProfile::B04Local => {
                 NativeExecutable::pin_b04_local_controlled(helper, cancel.clone(), deadline)?
             }
+            ObserverProfile::B08Local => {
+                NativeExecutable::pin_b08_local_controlled(helper, cancel.clone(), deadline)?
+            }
             ObserverProfile::B07Local => {
                 NativeExecutable::pin_b07_local_controlled(helper, cancel.clone(), deadline)?
             }
@@ -2030,6 +2157,7 @@ impl ApplicationGenesis {
                     | ObserverProfile::S08OperationalEntry
                     | ObserverProfile::B01NativeLifecycle
                     | ObserverProfile::B03AuthorityContinuity
+                    | ObserverProfile::B08Local
                     | ObserverProfile::B07Local
                     | ObserverProfile::B06Local
                     | ObserverProfile::B04Local
@@ -2079,10 +2207,12 @@ impl ApplicationGenesis {
         if matches!(
             observer,
             ObserverProfile::B03AuthorityContinuity
+                | ObserverProfile::B08Local
                 | ObserverProfile::B07Local
                 | ObserverProfile::B06Local
                 | ObserverProfile::B04Local
         ) != ledger.descriptor().dpos_authority_continuity()
+            || matches!(observer, ObserverProfile::B08Local) != ledger.descriptor().dpos_b08_local()
             || matches!(observer, ObserverProfile::B07Local) != ledger.descriptor().dpos_b07_local()
             || matches!(observer, ObserverProfile::B06Local) != ledger.descriptor().dpos_b06_local()
             || matches!(observer, ObserverProfile::B04Local) != ledger.descriptor().dpos_b04_local()

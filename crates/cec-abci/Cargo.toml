@@ -35,5 +35,6 @@ name = "cec-abci-node"
 path = "src/bin/node.rs"
 
 [dev-dependencies]
+cec-wallet = { path = "../cec-wallet", version = "=0.1.0", features = ["pndr-local-network-candidate", "wallet-accounts-candidate"] }
 ed25519-dalek = { version = "=3.0.0", default-features = false, features = ["fast", "zeroize"] }
 libp2p-identity = { version = "=0.3.0", default-features = false, features = ["peerid", "ed25519", "rand"] }

@@ -54,6 +54,9 @@ pub struct Config {
     /// Exact closed B07 native service; the selected permit remains mandatory.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub dpos_b07_local_service: bool,
+    /// Exact fresh B08 synthetic service; its checked permit binds all limits.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub dpos_b08_local_service: bool,
     pub schema: String,
     pub engine_genesis: PathBuf,
     pub engine_genesis_sha256_hex: String,
@@ -367,8 +370,9 @@ fn load_admitted_genesis(
     {
         return Err(Code::WrongNetwork);
     }
-    if config.dpos_b07_local_service {
-        if config.dpos_operational_entry
+    if config.dpos_b07_local_service || config.dpos_b08_local_service {
+        if (config.dpos_b07_local_service && config.dpos_b08_local_service)
+            || config.dpos_operational_entry
             || config.selected_financial_history()?.is_some()
             || !config.routes.iter().all(operational_entry_local_route)
         {
@@ -383,7 +387,12 @@ fn load_admitted_genesis(
                     .ok_or(Code::WrongProfile)?,
                 cec_ledger::descriptor::MAX_DESCRIPTOR_BYTES as u64,
             )?;
-            let genesis = ApplicationGenesis::load_dpos_b07_local_with_cancel(
+            let loader = if config.dpos_b08_local_service {
+                ApplicationGenesis::load_dpos_b08_local_with_cancel
+            } else {
+                ApplicationGenesis::load_dpos_b07_local_with_cancel
+            };
+            let genesis = loader(
                 &config.native_observer,
                 &config.engine_genesis,
                 &format!("http://{}", config.engine_rpc),
@@ -472,7 +481,9 @@ fn assemble_application(
     writer: Arc<DurableWriter>,
     genesis: Arc<ApplicationGenesis>,
 ) -> Result<CecApplication> {
-    if genesis.ledger().descriptor().dpos_b07_local() {
+    if genesis.ledger().descriptor().dpos_b07_local()
+        || genesis.ledger().descriptor().dpos_b08_local()
+    {
         CecApplication::new_dpos_authority_continuity(
             writer,
             genesis,
@@ -691,12 +702,17 @@ where
                 genesis.ledger().clone(),
                 resources,
             )
-        } else if genesis.ledger().descriptor().dpos_b07_local() {
+        } else if genesis.ledger().descriptor().dpos_b07_local()
+            || genesis.ledger().descriptor().dpos_b08_local()
+        {
+            let root = if genesis.ledger().descriptor().dpos_b08_local() {
+                cec_core::pndr_dpos_b08_binding::RUN_ROOT
+            } else {
+                cec_core::pndr_dpos_b07_binding::RUN_ROOT
+            };
             let replay = genesis
                 .ledger()
-                .replay_history_verifier(
-                    &Path::new(cec_core::pndr_dpos_b07_binding::RUN_ROOT).join("history"),
-                )
+                .replay_history_verifier(&Path::new(root).join("history"))
                 .map_err(error::ledger)?;
             DurableWriter::open_nam_with_limits_and_replay_history(
                 writer_config,

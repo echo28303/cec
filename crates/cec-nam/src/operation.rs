@@ -50,6 +50,10 @@ pub enum Kind {
     DposAdmin {
         statement: Vec<u8>,
     },
+    /// One already-issued locked genesis right delivered to its proved owner.
+    Vesting {
+        statement: Vec<u8>,
+    },
     FeeContribution {
         target: Id,
         exclusion: Id,
@@ -94,6 +98,7 @@ impl Kind {
             Self::NativeReward { .. } => 7,
             Self::DposClaim { .. } => 8,
             Self::DposAdmin { .. } => 10,
+            Self::Vesting { .. } => 11,
         }
     }
     pub fn needs_signature(&self) -> bool {
@@ -151,6 +156,9 @@ impl Body {
             return Err(Reject::Shape);
         }
         match &self.kind {
+            Kind::Vesting { statement } => {
+                crate::vesting::Statement::decode(statement)?.check_body(self)?;
+            }
             Kind::DposAdmin { statement } => {
                 let control = crate::dpos::admin::ControlRequest::decode(statement)?;
                 if control.nam_context != self.context.identity() {
@@ -326,6 +334,7 @@ impl Body {
             Kind::Transfer => {}
             Kind::DposClaim { statement }
             | Kind::Swap { statement }
+            | Kind::Vesting { statement }
             | Kind::DposAdmin { statement } => put_bytes(&mut out, statement)?,
             Kind::FeeContribution { target, exclusion } => {
                 out.extend(target);
@@ -386,7 +395,7 @@ impl Body {
             return Err(Reject::Encoding);
         }
         let tag = r.byte()?;
-        if !(1..=10).contains(&tag) {
+        if !(1..=11).contains(&tag) {
             return Err(Reject::Encoding);
         }
         let context = Context::read(r)?;
@@ -448,6 +457,9 @@ impl Body {
             },
             10 => Kind::DposAdmin {
                 statement: r.bytes(crate::dpos::admin::MAX_CONTROL_BYTES)?,
+            },
+            11 => Kind::Vesting {
+                statement: r.bytes(crate::vesting::MAX_STATEMENT)?,
             },
             _ => unreachable!(),
         };

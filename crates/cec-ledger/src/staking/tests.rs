@@ -58,6 +58,26 @@ fn build_fixture_count(rate: u32, small: bool, count: usize) -> Fixture {
     build_fixture_count_mode(rate, small, count, false)
 }
 fn build_fixture_count_mode(rate: u32, small: bool, count: usize, inactive_core: bool) -> Fixture {
+    build_fixture_schedule(
+        rate,
+        small,
+        count,
+        inactive_core,
+        2,
+        gp::Schedule {
+            origin_height: 10,
+            interval_blocks: 172800,
+        },
+    )
+}
+fn build_fixture_schedule(
+    rate: u32,
+    small: bool,
+    count: usize,
+    inactive_core: bool,
+    protocol_minimum: u64,
+    schedule: gp::Schedule,
+) -> Fixture {
     let proof = nam_artifacts().identity();
     let policy = resource_policy().id().unwrap();
     let network = [43; 32];
@@ -103,11 +123,8 @@ fn build_fixture_count_mode(rate: u32, small: bool, count: usize, inactive_core:
             rules: [55; 32],
             cutoff_policy: [56; 32],
             finalizer: finalizer.verifying_key().to_bytes(),
-            protocol_self_bond_minimum: 2,
-            schedule: gp::Schedule {
-                origin_height: 10,
-                interval_blocks: 172800,
-            },
+            protocol_self_bond_minimum: protocol_minimum,
+            schedule,
             classes: vec![
                 gp::AllocationClass::PublicRecipient,
                 gp::AllocationClass::PublicInventory,
@@ -197,7 +214,7 @@ fn build_fixture_count_mode(rate: u32, small: bool, count: usize, inactive_core:
                             if count == 5 && i == 3 && !inactive_core {
                                 1
                             } else {
-                                (3 + i) as u64
+                                ((3 + i) as u64).max(protocol_minimum)
                             }
                         },
                         role,
@@ -264,7 +281,7 @@ fn build_fixture_count_mode(rate: u32, small: bool, count: usize, inactive_core:
         .identity;
     let config = Config {
         initial_height: 1,
-        protocol_minimum: 2,
+        protocol_minimum,
         trust_seconds: 5,
         evidence_seconds: 6,
         unbonding_seconds: 7,
@@ -3023,3 +3040,6 @@ mod rotation_removal_tests;
 
 #[path = "b03_tests.rs"]
 mod b03_tests;
+
+#[path = "vesting_tests.rs"]
+mod vesting_tests;

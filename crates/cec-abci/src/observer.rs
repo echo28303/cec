@@ -626,7 +626,8 @@ impl NativePrefix {
         data: &crate::joint_head::RetainedReplay,
         genesis: &ApplicationGenesis,
     ) -> Result<Self, ReplayError> {
-        if genesis.ledger().descriptor().dpos_b07_local()
+        if genesis.ledger().descriptor().dpos_b08_local()
+            || genesis.ledger().descriptor().dpos_b07_local()
             || genesis.ledger().descriptor().dpos_b06_local()
             || genesis.ledger().descriptor().dpos_b04_local()
         {
@@ -862,7 +863,8 @@ fn full_width_powers(
 // otherwise correctly signed RPC-supplied voting-power vector.
 pub(crate) fn supported_native_staking(staking: &cec_ledger::staking::State) -> bool {
     let profile = staking.config().local_profile;
-    profile == cec_ledger::staking::authority_continuity_profile()
+    profile == cec_core::pndr_dpos_b08_binding::profile()
+        || profile == cec_ledger::staking::authority_continuity_profile()
         || cec_ledger::staking::pr01_h_profile(profile)
         || profile == cec_ledger::native_context::swap_core_profile()
         || profile == cec_core::pndr_s28_capacity::SwapsS05Local::identity()

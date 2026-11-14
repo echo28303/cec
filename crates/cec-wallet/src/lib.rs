@@ -21,12 +21,13 @@ mod dpos_owner_tests;
 pub mod dpos_p6_journey;
 #[cfg(feature = "pndr-local-network-candidate")]
 pub mod dpos_p7_journey;
+#[cfg(feature = "pndr-local-network-candidate")]
+pub mod dpos_vesting;
 #[cfg(feature = "pndr-send-candidate")]
 pub mod fee_estimator;
 pub mod financial_custody;
 mod indexed_store;
 pub mod interactive_authority;
-pub mod native_chain_trust;
 #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
 mod local_vault;
 #[cfg(all(test, feature = "pndr-local-network-candidate"))]
@@ -35,6 +36,7 @@ mod nam_payments_checks;
 mod nam_payments_native;
 #[cfg(feature = "wallet-accounts-candidate")]
 pub mod native_catalog;
+pub mod native_chain_trust;
 #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
 pub mod native_desktop_lifecycle;
 #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
@@ -43,8 +45,6 @@ pub mod native_hardware;
 pub mod native_network;
 #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
 pub mod native_network_input;
-#[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
-pub mod pregenesis_development;
 #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
 pub mod native_passkey;
 #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
@@ -114,6 +114,8 @@ pub(crate) mod pndr_send_contact;
 pub mod pndr_send_protection;
 #[cfg(feature = "pndr-send-candidate")]
 pub mod pndr_snapshot;
+#[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
+pub mod pregenesis_development;
 mod private_authority_store;
 mod private_network;
 #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]

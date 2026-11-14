@@ -23,35 +23,47 @@ pub enum Capacity {
     Legacy,
     DposS06Local,
     DposB03Local,
+    DposB08Local,
 }
 impl Capacity {
+    pub const fn stable_slots(self) -> bool {
+        matches!(self, Self::DposB03Local | Self::DposB08Local)
+    }
     pub const fn max_slots(self) -> usize {
         match self {
-            Self::DposB03Local => crate::pndr_s28_capacity::handover_limits::B03_MAX_SLOTS,
+            Self::DposB03Local | Self::DposB08Local => {
+                crate::pndr_s28_capacity::handover_limits::B03_MAX_SLOTS
+            }
             _ => SIGNERS,
         }
     }
     pub const fn max_active(self) -> usize {
         match self {
-            Self::DposB03Local => crate::pndr_s28_capacity::handover_limits::B03_MAX_ACTIVE,
+            Self::DposB03Local | Self::DposB08Local => {
+                crate::pndr_s28_capacity::handover_limits::B03_MAX_ACTIVE
+            }
             _ => SIGNERS,
         }
     }
     pub const fn max_local_payments(self) -> usize {
         match self {
-            Self::DposB03Local => crate::pndr_s28_capacity::handover_limits::B03_MAX_LOCAL_PAYMENTS,
+            Self::DposB03Local | Self::DposB08Local => {
+                crate::pndr_s28_capacity::handover_limits::B03_MAX_LOCAL_PAYMENTS
+            }
             _ => MAX_LOCAL_PAYMENTS,
         }
     }
     pub const fn max_payments(self) -> usize {
         match self {
-            Self::DposB03Local => crate::pndr_s28_capacity::handover_limits::B03_MAX_PAYMENTS,
+            Self::DposB03Local | Self::DposB08Local => {
+                crate::pndr_s28_capacity::handover_limits::B03_MAX_PAYMENTS
+            }
             _ => MAX_PAYMENTS,
         }
     }
     pub const fn max_transition_bytes(self) -> usize {
         match self {
-            Self::DposB03Local => {
+            Self::DposB03Local | Self::DposB08Local => {
                 crate::pndr_s28_capacity::handover_limits::B03_MAX_TRANSITION_BYTES
             }
             _ => 1024,
@@ -59,20 +71,19 @@ impl Capacity {
     }
     pub const fn max_ack_bytes(self) -> usize {
         match self {
-            Self::DposB03Local => crate::pndr_s28_capacity::handover_limits::B03_MAX_ACK_BYTES,
+            Self::DposB03Local | Self::DposB08Local => {
+                crate::pndr_s28_capacity::handover_limits::B03_MAX_ACK_BYTES
+            }
             _ => 2048,
         }
     }
     fn domain(self, legacy: &'static [u8], b03: &'static [u8]) -> &'static [u8] {
-        if self == Self::DposB03Local {
-            b03
-        } else {
-            legacy
-        }
+        if self.stable_slots() { b03 } else { legacy }
     }
 
     pub const fn max_transitions(self) -> u8 {
         match self {
+            Self::DposB08Local => crate::pndr_dpos_b08_binding::MAX_TRANSITIONS,
             Self::DposB03Local => crate::pndr_s28_capacity::handover_limits::B03_MAX_TRANSITIONS,
             Self::Legacy => MAX_TRANSITIONS,
             Self::DposS06Local => crate::pndr_s28_capacity::handover_limits::S06_MAX_TRANSITIONS,
@@ -80,6 +91,7 @@ impl Capacity {
     }
     pub const fn max_intents(self) -> usize {
         match self {
+            Self::DposB08Local => crate::pndr_s28_capacity::handover_limits::B08_MAX_INTENTS,
             Self::DposB03Local => crate::pndr_s28_capacity::handover_limits::B03_MAX_INTENTS,
             Self::Legacy => MAX_INTENTS,
             Self::DposS06Local => crate::pndr_s28_capacity::handover_limits::S06_MAX_INTENTS,
@@ -87,6 +99,9 @@ impl Capacity {
     }
     pub const fn max_projection_bytes(self) -> usize {
         match self {
+            Self::DposB08Local => {
+                crate::pndr_s28_capacity::handover_limits::B08_MAX_PROJECTION_BYTES
+            }
             Self::DposB03Local => {
                 crate::pndr_s28_capacity::handover_limits::B03_MAX_PROJECTION_BYTES
             }
@@ -98,7 +113,7 @@ impl Capacity {
     }
     pub const fn max_origin_dependency_bytes(self) -> usize {
         match self {
-            Self::DposB03Local => {
+            Self::DposB03Local | Self::DposB08Local => {
                 crate::pndr_s28_capacity::handover_limits::B03_MAX_ORIGIN_DEPENDENCY_BYTES
             }
             _ => self.local_dependency_bytes(),
@@ -106,7 +121,7 @@ impl Capacity {
     }
     pub const fn local_dependency_bytes(self) -> usize {
         match self {
-            Self::DposB03Local => {
+            Self::DposB03Local | Self::DposB08Local => {
                 crate::pndr_s28_capacity::handover_limits::B03_MAX_DEPENDENCY_UNION_BYTES
             }
             Self::Legacy => 512 * 1024,
@@ -116,7 +131,7 @@ impl Capacity {
         }
     }
     pub const fn global_dependency_bytes(self) -> usize {
-        if matches!(self, Self::DposB03Local) {
+        if self.stable_slots() {
             self.local_dependency_bytes()
         } else {
             SIGNERS * self.local_dependency_bytes()
@@ -124,6 +139,7 @@ impl Capacity {
     }
     pub const fn max_report_bytes(self) -> usize {
         match self {
+            Self::DposB08Local => crate::pndr_s28_capacity::handover_limits::B08_MAX_REPORT_BYTES,
             Self::DposB03Local => crate::pndr_s28_capacity::handover_limits::B03_MAX_REPORT_BYTES,
             Self::Legacy => MAX_REPORT_BYTES,
             Self::DposS06Local => crate::pndr_s28_capacity::handover_limits::S06_MAX_REPORT_BYTES,
@@ -131,6 +147,7 @@ impl Capacity {
     }
     pub const fn max_manifest_bytes(self) -> usize {
         match self {
+            Self::DposB08Local => crate::pndr_s28_capacity::handover_limits::B08_MAX_MANIFEST_BYTES,
             Self::DposB03Local => crate::pndr_s28_capacity::handover_limits::B03_MAX_MANIFEST_BYTES,
             Self::Legacy => MAX_MANIFEST_BYTES,
             Self::DposS06Local => crate::pndr_s28_capacity::handover_limits::S06_MAX_MANIFEST_BYTES,
@@ -138,6 +155,9 @@ impl Capacity {
     }
     pub const fn max_completion_bytes(self) -> usize {
         match self {
+            Self::DposB08Local => {
+                crate::pndr_s28_capacity::handover_limits::B08_MAX_COMPLETION_BYTES
+            }
             Self::DposB03Local => {
                 crate::pndr_s28_capacity::handover_limits::B03_MAX_COMPLETION_BYTES
             }
@@ -214,7 +234,7 @@ impl Snapshot {
     pub(crate) fn check_with_capacity(&self, capacity: Capacity) -> Result<()> {
         let slots = self.members.len();
         if slots > capacity.max_slots()
-            || (capacity != Capacity::DposB03Local && slots != SIGNERS)
+            || (!capacity.stable_slots() && slots != SIGNERS)
             || !(3..=capacity.max_active()).contains(&self.active_signers().count())
             || self
                 .members
@@ -248,7 +268,7 @@ impl Snapshot {
     }
     fn put(&self, out: &mut Vec<u8>, capacity: Capacity) {
         out.extend(self.tag.encode());
-        if capacity == Capacity::DposB03Local {
+        if capacity.stable_slots() {
             out.extend((self.members.len() as u32).to_le_bytes());
         }
         for (k, p) in &self.members {
@@ -258,7 +278,7 @@ impl Snapshot {
     }
     fn read(r: &mut Reader<'_>, capacity: Capacity) -> Result<Self> {
         let tag = tag_read(r)?;
-        let slots = if capacity == Capacity::DposB03Local {
+        let slots = if capacity.stable_slots() {
             count(r, capacity.max_slots())?
         } else {
             SIGNERS
@@ -310,7 +330,7 @@ impl Transition {
         {
             return Err(Error::InvalidRoster);
         }
-        if capacity == Capacity::DposB03Local {
+        if capacity.stable_slots() {
             // Append-only global slots: retirement changes power, never index meaning.
             if self.target.members.len() < self.old.members.len()
                 || self
@@ -774,7 +794,7 @@ impl Report {
         {
             return Err(Error::LimitExceeded);
         }
-        if capacity == Capacity::DposB03Local
+        if capacity.stable_slots()
             && self
                 .dependencies
                 .iter()
@@ -1000,7 +1020,7 @@ impl Manifest {
             r.verify_bound_with_capacity(capacity)?;
         }
         self.projection_with_capacity(capacity)?;
-        if capacity == Capacity::DposB03Local {
+        if capacity.stable_slots() {
             let dependencies = self
                 .reports
                 .iter()
@@ -1027,7 +1047,7 @@ impl Manifest {
             .domain(b"CEC-HANDOVER-MANIFEST-v2\0", b"CEC-HANDOVER-MANIFEST-v3\0")
             .to_vec();
         out.push(self.reports.len() as u8);
-        if capacity == Capacity::DposB03Local {
+        if capacity.stable_slots() {
             let projection = self.projection_with_capacity(capacity)?;
             let dependencies = self
                 .reports
@@ -1096,7 +1116,7 @@ impl Manifest {
             return Err(Error::InvalidCertificate);
         }
         let mut reports = Vec::with_capacity(n);
-        if capacity == Capacity::DposB03Local {
+        if capacity.stable_slots() {
             let projection = SafetyProjection::decode_with_capacity(
                 r.bytes(capacity.max_projection_bytes())?,
                 capacity,
@@ -1767,6 +1787,54 @@ mod capacity_tests {
         }
     }
 
+    #[test]
+    fn b08_derived_projection_roundtrips_and_b03_refuses_over_its_bound() {
+        let capacity = Capacity::DposB08Local;
+        assert_eq!(capacity.max_transitions(), 16);
+        assert_eq!(capacity.max_payments(), 512);
+        assert_eq!(capacity.max_local_payments(), 16);
+        assert_eq!(capacity.max_intents(), 26112);
+        let mut projection = SafetyProjection::default();
+        projection.facts.push(PaymentFacts {
+            tx: [9; 32],
+            nullifiers: vec![],
+            authority: Some(AuthorityClaim::Entitlement { identity: [10; 32] }),
+            output_count: 0,
+        });
+        for height in 1..=capacity.max_intents() as u64 {
+            projection.intents.push(IntentRecord {
+                phase: Phase::Reserve,
+                tx: [9; 32],
+                authority: AuthorityTag {
+                    effective_height: height,
+                    identity: [11; 32],
+                },
+            });
+        }
+        let raw = projection.encode_with_capacity(capacity).unwrap();
+        assert_eq!(
+            SafetyProjection::decode_with_capacity(&raw, capacity).unwrap(),
+            projection
+        );
+        assert!(
+            projection
+                .encode_with_capacity(Capacity::DposB03Local)
+                .is_err()
+        );
+        assert!(SafetyProjection::decode_with_capacity(&raw, Capacity::DposB03Local).is_err());
+        projection.intents.push(IntentRecord {
+            phase: Phase::Reserve,
+            tx: [9; 32],
+            authority: AuthorityTag {
+                effective_height: capacity.max_intents() as u64 + 1,
+                identity: [11; 32],
+            },
+        });
+        assert!(projection.encode_with_capacity(capacity).is_err());
+        let mut oversized = raw;
+        oversized.resize(capacity.max_projection_bytes() + 1, 0);
+        assert!(SafetyProjection::decode_with_capacity(&oversized, capacity).is_err());
+    }
     #[test]
     fn selected_intent_projection_roundtrips_and_one_over_refuses() {
         let capacity = Capacity::DposS06Local;

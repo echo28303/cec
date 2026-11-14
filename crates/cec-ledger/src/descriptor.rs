@@ -37,6 +37,7 @@ pub struct NetworkDescriptor {
     pub(crate) native_genesis_sha: Option<Id>,
     swap_settlement: bool,
     dpos_b07_local: bool,
+    dpos_b08_local: bool,
     dpos_b06_local: bool,
     dpos_b04_local: bool,
     genesis: Arc<Genesis>,
@@ -106,13 +107,16 @@ impl NetworkDescriptor {
             swap_core || swaps_s04 || swaps_s05 || swaps_s06 || swaps_s08 || swaps_s07;
         let core_handover = swap_core || v["schema_version"] == "cec-network-dpos-s05-p4-core-v1";
         let core_reserve = v["schema_version"] == "cec-network-dpos-s05-p8-core-v1";
+        let dpos_b08_local =
+            v["schema_version"] == cec_core::pndr_dpos_b08_binding::DESCRIPTOR_SCHEMA;
         let dpos_b07_local =
             v["schema_version"] == cec_core::pndr_dpos_b07_binding::DESCRIPTOR_SCHEMA;
         let dpos_b06_local =
             v["schema_version"] == cec_core::pndr_dpos_b06_binding::DESCRIPTOR_SCHEMA;
         let dpos_b04_local =
             v["schema_version"] == cec_core::pndr_dpos_b04_binding::DESCRIPTOR_SCHEMA;
-        let authority_continuity = dpos_b07_local
+        let authority_continuity = dpos_b08_local
+            || dpos_b07_local
             || dpos_b06_local
             || dpos_b04_local
             || v["schema_version"] == "cec-network-dpos-b03-authority-continuity-local-v1";
@@ -188,6 +192,17 @@ impl NetworkDescriptor {
         {
             return Err(LedgerError::Descriptor);
         }
+        if dpos_b08_local
+            && (genesis.partition().protocol_self_bond_minimum()
+                != Some(cec_core::pndr_dpos_b08_binding::SELF_BOND_MINIMUM)
+                || genesis.partition().locked().is_none_or(|locked| {
+                    locked.schedule.origin_height != cec_core::pndr_dpos_b08_binding::VESTING_ORIGIN
+                        || locked.schedule.interval_blocks
+                            != cec_core::pndr_dpos_b08_binding::VESTING_INTERVAL
+                }))
+        {
+            return Err(LedgerError::Descriptor);
+        }
         let staking = if dpos {
             let c = cj::exact_fields(
                 &m["staking"],
@@ -218,6 +233,9 @@ impl NetworkDescriptor {
                         .iter()
                         .any(|a| a.asset != cec_nam::note::NATIVE)))
                 || !genesis.partition().is_dpos()
+                || (dpos_b08_local
+                    && config.protocol_minimum
+                        != cec_core::pndr_dpos_b08_binding::SELF_BOND_MINIMUM)
                 || config.initial_height != 1
                 || config.local_profile
                     != if swaps_s08 {
@@ -236,6 +254,8 @@ impl NetworkDescriptor {
                         cec_core::pndr_s28_capacity::NamS12Local::identity()
                     } else if nam_s10 {
                         cec_core::pndr_s28_capacity::NamS10Local::identity()
+                    } else if dpos_b08_local {
+                        cec_core::pndr_dpos_b08_binding::profile()
                     } else if authority_continuity {
                         crate::staking::authority_continuity_profile()
                     } else if live_registry {
@@ -523,6 +543,7 @@ impl NetworkDescriptor {
             native_genesis_sha: None,
             swap_settlement,
             dpos_b07_local,
+            dpos_b08_local,
             dpos_b06_local,
             dpos_b04_local,
             genesis: Arc::new(genesis.clone()),
@@ -727,6 +748,9 @@ impl NetworkDescriptor {
     pub fn dpos_b04_local(&self) -> bool {
         self.dpos_b04_local
     }
+    pub fn dpos_b08_local(&self) -> bool {
+        self.dpos_b08_local
+    }
     /// Exact B07 service descriptor; admission still needs its checked permit.
     pub fn dpos_b07_local(&self) -> bool {
         self.dpos_b07_local
@@ -920,6 +944,13 @@ impl NetworkDescriptor {
                 return Err(LedgerError::UnsupportedKind);
             }
         }
+        if matches!(
+            candidate.body.kind,
+            cec_nam::operation::Kind::Vesting { .. }
+        ) && !self.dpos_b08_local()
+        {
+            return Err(LedgerError::UnsupportedKind);
+        }
         if self.dpos_native_financial() {
             let allowed = if self.swaps_local() {
                 matches!(
@@ -932,6 +963,14 @@ impl NetworkDescriptor {
                         | cec_nam::operation::Kind::Burn { .. }
                         | cec_nam::operation::Kind::Swap { .. }
                 )
+            } else if self.dpos_b08_local() {
+                matches!(
+                    candidate.body.kind,
+                    cec_nam::operation::Kind::Transfer
+                        | cec_nam::operation::Kind::DposAdmin { .. }
+                        | cec_nam::operation::Kind::DposClaim { .. }
+                        | cec_nam::operation::Kind::Vesting { .. }
+                )
             } else if self.dpos_authority_continuity() {
                 // B03 carries the B02 live registry and existing owner-claim
                 // reducer through the native writer. Earlier per-claim profile,
@@ -940,6 +979,7 @@ impl NetworkDescriptor {
                     candidate.body.kind,
                     cec_nam::operation::Kind::Transfer
                         | cec_nam::operation::Kind::DposAdmin { .. }
+                        | cec_nam::operation::Kind::Vesting { .. }
                         | cec_nam::operation::Kind::DposClaim { .. }
                 )
             } else if self.dpos_s06_local() {
@@ -1170,6 +1210,7 @@ impl NetworkDescriptor {
                     | cec_nam::operation::Kind::Rotate { .. }
                     | cec_nam::operation::Kind::DposClaim { .. }
                     | cec_nam::operation::Kind::DposAdmin { .. }
+                    | cec_nam::operation::Kind::Vesting { .. }
                     | cec_nam::operation::Kind::Swap { .. }
             )
         {
