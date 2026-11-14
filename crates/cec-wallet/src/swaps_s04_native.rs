@@ -18,6 +18,96 @@ struct Request {
 fn label(s: &str) -> bool {
     !s.is_empty() && s.len() <= 80 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
 }
+
+/// Shared by the original harness and disposable connected reply tests. The
+/// controller's consumed dispatch still owns admission; this never retries.
+fn observe_and_save_current_abort(
+    client: &RuntimeClient,
+    retained: &crate::runtime_client::RetainedCommand,
+    trade: &str,
+    request_hash: &str,
+    output: &Path,
+    deadline: Instant,
+) -> Check {
+    observe_and_save_current_abort_with_persistence(
+        client,
+        retained,
+        trade,
+        request_hash,
+        output,
+        deadline,
+        |path, value| save(path, value),
+    )
+}
+
+// The shared harness uses durable save; disposable fixtures inject a failure
+// after publication to verify that collection also requires phase completion.
+fn observe_and_save_current_abort_with_persistence(
+    client: &RuntimeClient,
+    retained: &crate::runtime_client::RetainedCommand,
+    trade: &str,
+    request_hash: &str,
+    output: &Path,
+    deadline: Instant,
+    persist_result: impl FnOnce(&Path, &Value) -> Check,
+) -> Check {
+    let diagnostic = output
+        .parent()
+        .and_then(Path::parent)
+        .ok_or("S08_REPLY_OUTPUT_PARENT")?
+        .join("s08-abort-reply-diagnostic.json");
+    need(
+        !output.exists() && !diagnostic.exists(),
+        "S08_REPLY_ATTEMPT_OUTPUT_OCCUPIED",
+    )?;
+    need(Instant::now() < deadline, "S04_ORIGINAL_COMMAND_PARENT")?;
+    let started = Instant::now();
+    let mut received = None;
+    let response = client.reobserve_retained_swap_abort_until(retained, trade, deadline, |reply| {
+        received = Some(json!({"status":reply.status,"error_code":reply.error_code}));
+    });
+    // Preserve the actual closed status/error or client failure before any
+    // assertion discards it. No wallet payload or arbitrary error is exported.
+    save(
+        &diagnostic,
+        &json!({
+            "schema":"cec-swaps-s08-abort-reply-diagnostic-v1",
+            "request_sha256":request_hash,"local_request_id":retained.local_request_id(),
+            "command_request_sha256":retained.request_sha256_hex(),
+            "received":received,"client_error":response.as_ref().err().map(ToString::to_string),
+            "elapsed_us":started.elapsed().as_micros(),"parent_expired":Instant::now()>=deadline,
+            "scope":"CURRENT_ATTEMPT_DIAGNOSTIC_NOT_SUCCESS_OR_AUTHORITY"
+        }),
+    )?;
+    let response = ck(response, "S04_QUERY_ORIGINAL_AFTER_UNKNOWN")?;
+    need(Instant::now() < deadline, "S04_ORIGINAL_COMMAND_PARENT")?;
+    need(
+        !matches!(
+            response.status,
+            ResponseStatus::Unknown | ResponseStatus::Accepted
+        ),
+        "S08_ORIGINAL_ABORT_OBSERVATION_PENDING",
+    )?;
+    let result = json!({"schema":"cec-swaps-s08-command-result-v1", "request_sha256":request_hash,
+        "local_request_id":retained.local_request_id(),"command_request_sha256":retained.request_sha256_hex(),
+        "response":response,
+        "observation_scope":"CURRENT_READ_OF_RETAINED_ORIGINAL_ABORT_REQUEST_ORIGINAL_REPLY_REMAINS_UNKNOWN"});
+    persist_result(output, &result)?;
+    need(
+        read(output, 262144)? == ck(serde_json::to_vec(&result), "PRIVATE_ENCODING")?,
+        "S08_REPLY_RESULT_READBACK",
+    )?;
+    need(Instant::now() < deadline, "S04_ORIGINAL_COMMAND_PARENT")
+}
+
+#[path = "swaps_s08_reply_component.rs"]
+mod reply_component;
+
+#[test]
+#[ignore = "explicit disposable REPLY1 directory and phase required"]
+fn reply1_connected_abort_fixture() {
+    reply_component::connected_fixture();
+}
 fn payment_checkpointed(tx: &str, row: &Value) -> Check<bool> {
     // Inclusion remains authoritative when a prior collector error is retained.
     if row["status"] == "CHECKPOINTED" {
@@ -487,17 +577,22 @@ impl Run {
         let change = !matches!(&operation, Swap::ImportEscrow { .. });
         let abort_reobservation_trade = if self.swaps_s08_journey()
             && self.root == Path::new(cec_core::pndr_swaps_s08_binding::RUN_ROOT)
-            && request.owner == 1 && request.label == "final-external-bob"
-            && !request.drop_native_ack && request.original_label.is_none()
+            && request.owner == 1
+            && request.label == "final-external-bob"
+            && !request.drop_native_ack
+            && request.original_label.is_none()
         {
             self.genesis.operational_extension().and_then(|extension| {
                 let expected = hex::encode(extension.original_claim().trade);
                 matches!(&operation, Swap::External {
                     trade_id_hex,
                     operation: crate::swap_owner::ExternalCommand::Abort,
-                } if trade_id_hex == &expected).then_some(expected)
+                } if trade_id_hex == &expected)
+                .then_some(expected)
             })
-        } else { None };
+        } else {
+            None
+        };
         let command = TypedRuntimeCommand::Swap { operation };
         let mut native_observation = None;
         let outcome = self.actor_until_with_recovery(request.owner, target, change,
@@ -518,10 +613,12 @@ impl Run {
                 // Reopen and status are query-only. A separate explicit Continue
                 // operation must name the original command to reconcile effects.
                 let current_abort_observation = retained_before && abort_reobservation_trade.is_some();
+                if current_abort_observation {
+                    return observe_and_save_current_abort(client, &retained,
+                        abort_reobservation_trade.as_deref().unwrap(), &request_hash, &output, deadline);
+                }
                 let response = if continuation {
                     client.continue_original_swap(&retained)
-                } else if retained_before && abort_reobservation_trade.is_some() {
-                    client.reobserve_retained_swap_abort(&retained, abort_reobservation_trade.as_deref().unwrap())
                 } else if receipt.exists() || retained_before {
                     client.query_original(&retained)
                 } else { client.deliver_once(&retained) };
@@ -562,11 +659,8 @@ impl Run {
                     }
                     if completed {
                         if response.swap.is_none() {response.swap=swap.clone();}
-                        let mut result = json!({"schema":format!("cec-swaps-{}-command-result-v1", self.swaps_slice()),"request_sha256":request_hash,
+                        let result = json!({"schema":format!("cec-swaps-{}-command-result-v1", self.swaps_slice()),"request_sha256":request_hash,
                             "local_request_id":retained.local_request_id(),"command_request_sha256":retained.request_sha256_hex(),"response":response});
-                        if current_abort_observation {
-                            result["observation_scope"] = json!("CURRENT_READ_OF_RETAINED_ORIGINAL_ABORT_REQUEST_ORIGINAL_REPLY_REMAINS_UNKNOWN");
-                        }
                         return save(&output, &result);
                     }
                     need(!actor.is_finished(), "S04_ORIGINAL_COMMAND_PARENT")?;

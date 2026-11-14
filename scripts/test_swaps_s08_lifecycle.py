@@ -6,7 +6,6 @@ import http.client
 import http.server
 import json
 from pathlib import Path
-import select
 import socket
 import stat
 import subprocess
@@ -256,12 +255,18 @@ class ConnectedLifecycleTests(unittest.TestCase):
                 put(view/'root',Path(s.observation_record_name('original-abort-dispatched')).with_suffix('.used'),
                     dict(admission_sha256=admission['sha256_hex'],deadline_monotonic_ns=deadline,scope=scope))
                 args += ['--unshare-net','--chdir',str(root),sys.executable,'-B',__file__,'--outer',str(root),str(ordinal)]
-                process=subprocess.Popen(args,env=dict(PATH='/usr/bin:/bin',PYTHONDONTWRITEBYTECODE='1',
-                    PYTHONPATH=str(SOURCE/'scripts')),stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.PIPE)
+                phase_capture=s.base.Capture(root/'captures')
+                label=f's08-command-final-external-bob-tail-r{ordinal+3}'
+                process,folder=phase_capture.spawn(label,args,env=dict(PATH='/usr/bin:/bin',PYTHONDONTWRITEBYTECODE='1',
+                    PYTHONPATH=str(SOURCE/'scripts')))
                 try:
-                    self.assertTrue(select.select([process.stdout],[],[],12)[0],'namespace worker timed out')
-                    line=process.stdout.readline()
-                    if not line:self.fail(process.stderr.read().decode())
+                    ready_deadline=time.monotonic()+12
+                    while not (folder/'stdout').stat().st_size and process.poll() is None:
+                        self.assertLess(time.monotonic(),ready_deadline,'namespace worker timed out')
+                        time.sleep(.02)
+                    line=(folder/'stdout').read_bytes().splitlines()[0:1]
+                    if not line:self.fail((folder/'stderr').read_text())
+                    line=line[0]
                     report=json.loads(line);self.assertEqual(report['status'],'READY_FOR_COLLECTION')
                     service=s.CoreService.__new__(s.CoreService);service.view=view
                     collection_times={};started=time.monotonic()
@@ -270,25 +275,33 @@ class ConnectedLifecycleTests(unittest.TestCase):
                         current.step=lambda *args,**kwargs:service.collect()
                         self.assertIn('ACTUAL_COMMAND_COMPLETION',checked_failure(current.command,
                             'final-external-bob',1,s.read(root/'requests/final-external-bob.json')['operation']))
-                    else:service.collect()
+                    else:
+                        # Sampled Observed bytes cannot be promoted before the
+                        # producing phase has actually completed successfully.
+                        self.assertIn('PHASE_COMPLETION_REQUIRED',checked_failure(service.collect))
+                        self.assertFalse(s.observation_result_path().exists())
                     collection_times['collection_before_teardown_seconds']=time.monotonic()-started
-                    outcome=s.observation_result_path();self.assertTrue(outcome.is_file());outcomes.append(outcome)
+                    outcome=s.observation_result_path();outcomes.append(outcome)
                     if ordinal==22:
                         self.assertIn('EXACT_RETAINED_FINAL_OBSERVATION',checked_failure(current.abort_check,
                             'final-external-bob',1,s.C1_TRADE,'11'*32,'native_resolved'))
-                    collected=outcome.read_bytes();before=outcome.stat()
-                    started=time.monotonic();service.collect()
-                    collection_times['collection_before_repeat_seconds']=time.monotonic()-started
-                    self.assertEqual(outcome.read_bytes(),collected)
-                    self.assertEqual(outcome.stat().st_mtime_ns,before.st_mtime_ns)
+                        collected=outcome.read_bytes();before=outcome.stat()
+                        started=time.monotonic();service.collect()
+                        collection_times['collection_before_repeat_seconds']=time.monotonic()-started
+                        self.assertEqual(outcome.read_bytes(),collected)
+                        self.assertEqual(outcome.stat().st_mtime_ns,before.st_mtime_ns)
                     put(view/'root','fixture-collection-complete',b'done')
-                    stdout,stderr=process.communicate(timeout=12)
-                    self.assertEqual(process.returncode,0,stderr.decode())
+                    process.wait(timeout=12)
+                    self.assertEqual(process.returncode,0,(folder/'stderr').read_text())
+                    s.save(folder/'wait.json',dict(actual_exit=process.returncode,
+                        completed_without_native_ready=False,timed_out=False))
                     started=time.monotonic();service.collect()
                     collection_times['collection_after_teardown_seconds']=time.monotonic()-started
+                    collected=outcome.read_bytes();before=outcome.stat()
                     started=time.monotonic();service.collect()
                     collection_times['collection_after_repeat_seconds']=time.monotonic()-started
                     self.assertEqual(outcome.read_bytes(),collected)
+                    self.assertEqual(outcome.stat().st_mtime_ns,before.st_mtime_ns)
                     capture=Path(report['capture_root']);captures.append(capture)
                     self.assertEqual(report['refresh_invocations'],int(ordinal==22))
                     self.assertEqual(len(list((view/'root'/capture.relative_to(root)).glob('*.bin'))),4)
@@ -312,7 +325,7 @@ class ConnectedLifecycleTests(unittest.TestCase):
                         status='PASS',requests=report['requests'],capture_count=4,refresh_invocations=report['refresh_invocations'],
                         **report['timings'],**collection_times)),flush=True)
                 finally:
-                    if process.poll() is None:process.kill();process.communicate()
+                    phase_capture.stop()
             self.assertNotEqual(captures[0],captures[1]);self.assertNotEqual(outcomes[0],outcomes[1])
             # Each attempt's real backing directory is preserved independently.
             raw=[]

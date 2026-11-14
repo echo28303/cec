@@ -2015,3 +2015,52 @@ All exact host/guest records,179 public responses and the first/secondary causes
 are retained under `.local/CEC-SWAPS/S08/obs5`. The maintained support S08 report
 contains all six timings, service horizons and complete limitations.
 **Slot23/r26/v20 is CONSUMED AND CLOSED. Whole-journey PASS is NOT_ACHIEVED.**
+
+### S08-REPLY1: bounded informational Abort reply and completed-result collection
+
+Offline REPLY1 reached `S08_ABORT_REPLY_DELIVERY_COMPONENT_READY`; it grants no
+original execution or artifact adoption. Slot23/r26/v20 remains consumed and
+closed. The historical OBS5 inner cause is **UNESTABLISHED**: the executed closure
+confirms a180s server actor wait and362s client wait for ordinary Swap, but no
+original IPC/actor/frame timestamps or reply status identify the actual lost
+boundary. The294.688466s phase minus91.134s opening is not a measured actor wait.
+The reproduced component mechanism is server receive timeout returning UNKNOWN,
+then the same invocation's reply finding a disconnected receiver.
+
+The correction reuses the synchronous reply channel. Only the exact informational
+External Abort selected by the receive-only owner's independent configuration
+uses its existing absolute observation parent. The server captures that scope at
+actor startup; wire fields cannot extend it. The client, frame delivery and shared
+harness use the selected parent without renewal. Real owner configuration still
+clamps work to its original continuation/action/service bounds. Unselected Swap
+waits, bounded queues,128KiB responses, peer authentication and12s/13s Stop waits
+are unchanged. Abort is not added to the late-read cache and is never redispatched.
+
+Closed stage/status/error/length diagnostics separate backend, channel, encoding
+and client failures. The shared harness saves an attempt-bound diagnostic before
+rejecting pending/invalid replies, preserving the original UNKNOWN. Exact current
+results require durable save/readback within the same parent. A successful-looking
+file alone is insufficient: collection also requires the actual current
+`Capture.call` successful phase exit and pins its wait/process records. Failed
+post-rename sync or final deadline checks leave sampled bytes private and cannot
+promote completion. OBS4's immutable input and attempt collection paths remain.
+
+The initial production-server timeout reproduction used a40ms test-only wait
+(simulating180s) and finished in0.063762s. The corrected connected fixture uses
+real private Unix sockets, RuntimeClient, shared persistence, both namespace
+restrictions and the collector. Its100ms delayed invocation executed once,
+returned the exact1128-byte response and saved/collected it after authenticated
+Stop and namespace teardown; UNKNOWN stayed byte-identical. Three connected cases
+passed in2.427428s, including post-save durability and parent-expiry refusals.
+Sixteen focused Rust checks passed; the affected earlier lifecycle and immutable
+sync checks passed in7.521861s and0.222375s. Controls are confined to test code;
+there is no financial backend or new original zero-proof measurement.
+
+Only the wallet test consumer was rebuilt, with16 Cargo jobs, compatible1.98.1
+cache/toolchain, unchanged proof-bound Cargo.lock and release opt-level3. The final
+build took50.335125s; these outputs are component executables, not adopted roles.
+The single bounded review's completion-evidence finding was fixed and tested.
+Private traces/builds/results remain under `.local/CEC-SWAPS/S08/reply1`; the single
+support S08 report preserves the six historical timings and exact remaining work.
+At H5968,175 nominal blocks give2100s, below the unchanged2385s native-plus-cleanup
+plan. No successor, reduced reserve, extended height limit or new allowance follows.

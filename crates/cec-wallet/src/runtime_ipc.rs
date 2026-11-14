@@ -122,6 +122,103 @@ fn command_reply_waits(command: &TypedRuntimeCommand) -> (Duration, Duration) {
     }
 }
 
+// This scope is selected by the actor's independent owner configuration, never
+// decoded from a request. It changes reply delivery only, not backend authority.
+pub(crate) type AbortReplyParent = (String, Instant);
+
+pub(crate) fn is_informational_abort(command: &TypedRuntimeCommand) -> bool {
+    #[cfg(feature = "pndr-send-candidate")]
+    if matches!(
+        command,
+        TypedRuntimeCommand::Swap {
+            operation: crate::swap_owner::Command::External {
+                operation: crate::swap_owner::ExternalCommand::Abort,
+                ..
+            }
+        }
+    ) {
+        return true;
+    }
+    let _ = command;
+    false
+}
+
+fn selected_abort_reply_deadline(
+    command: &TypedRuntimeCommand,
+    selected: &Option<AbortReplyParent>,
+) -> Option<Instant> {
+    #[cfg(feature = "pndr-send-candidate")]
+    if let TypedRuntimeCommand::Swap {
+        operation:
+            crate::swap_owner::Command::External {
+                trade_id_hex,
+                operation: crate::swap_owner::ExternalCommand::Abort,
+            },
+    } = command
+    {
+        return selected
+            .as_ref()
+            .filter(|(trade, _)| trade == trade_id_hex)
+            .map(|(_, deadline)| *deadline);
+    }
+    let _ = (command, selected);
+    None
+}
+
+pub(crate) fn reply_status(status: ResponseStatus) -> &'static str {
+    match status {
+        ResponseStatus::Accepted => "accepted",
+        ResponseStatus::Observed => "observed",
+        ResponseStatus::Deferred => "deferred",
+        ResponseStatus::Unknown => "unknown",
+        ResponseStatus::Refused => "refused",
+        ResponseStatus::Stopped => "stopped",
+    }
+}
+
+pub(crate) fn reply_response_diagnostic(
+    stage: &'static str,
+    response: &RuntimeResponse,
+    started: Instant,
+) {
+    let code = match response.error_code {
+        None => "none",
+        Some(ResponseCode::InvalidFrame) => "invalid_frame",
+        Some(ResponseCode::UnauthorizedPeer) => "unauthorized_peer",
+        Some(ResponseCode::WrongLane) => "wrong_lane",
+        Some(ResponseCode::TransportBusy) => "transport_busy",
+        Some(ResponseCode::ActorUnavailable) => "actor_unavailable",
+        Some(ResponseCode::QueryCommand) => "query_command",
+        Some(ResponseCode::RuntimeRefused) => "runtime_refused",
+        Some(ResponseCode::ResponseBound) => "response_bound",
+        Some(ResponseCode::TransportFailure) => "transport_failure",
+        Some(ResponseCode::CapacityDeferred) => "capacity_deferred",
+        Some(ResponseCode::InsufficientValue) => "insufficient_value",
+        Some(ResponseCode::ConsolidationRequired) => "consolidation_required",
+        Some(ResponseCode::AuthorityGuarded) => "authority_guarded",
+        Some(ResponseCode::HistoryNotReady) => "history_not_ready",
+    };
+    eprintln!(
+        "S08_REPLY1 stage={stage} status={} error_code={code} elapsed_ms={}",
+        reply_status(response.status),
+        started.elapsed().as_millis()
+    );
+}
+
+// Closed stages/outcomes only: no request, trade, owner, socket, errors or
+// wallet payloads are logged. Attempt association is owned by the caller's log.
+pub(crate) fn reply_diagnostic(
+    stage: &'static str,
+    outcome: &'static str,
+    started: Instant,
+    encoded_length: usize,
+) {
+    eprintln!(
+        "S08_REPLY1 stage={stage} outcome={outcome} elapsed_ms={} encoded_length={encoded_length}",
+        started.elapsed().as_millis()
+    );
+}
+
 #[derive(Clone, Serialize)]
 #[serde(tag = "command", rename_all = "snake_case", deny_unknown_fields)]
 pub enum TypedRuntimeCommand {
@@ -936,7 +1033,15 @@ fn read_frame_with_wait(
     require_eof: bool,
     wait: Duration,
 ) -> Result<Zeroizing<Vec<u8>>> {
-    let deadline = Instant::now() + wait;
+    read_frame_before(stream, maximum, require_eof, Instant::now() + wait)
+}
+
+fn read_frame_before(
+    stream: &mut UnixStream,
+    maximum: usize,
+    require_eof: bool,
+    deadline: Instant,
+) -> Result<Zeroizing<Vec<u8>>> {
     let mut prefix = [0; 4];
     read_exact_before(stream, &mut prefix, deadline)?;
     let size = u32::from_be_bytes(prefix) as usize;
@@ -990,24 +1095,40 @@ fn write_before(stream: &mut UnixStream, bytes: &[u8], deadline: Instant) -> Res
     Ok(())
 }
 
-fn write_frame(stream: &mut UnixStream, bytes: &[u8]) -> Result<()> {
+fn write_frame_before(
+    stream: &mut UnixStream,
+    bytes: &[u8],
+    parent: Option<Instant>,
+) -> Result<()> {
     if bytes.is_empty() || bytes.len() > MAX_RESPONSE {
         return Err(IpcError::InvalidFrame);
     }
-    let deadline = Instant::now() + RESPONSE_WAIT;
+    let local = Instant::now() + RESPONSE_WAIT;
+    let deadline = parent.map_or(local, |parent| parent.min(local));
     write_before(stream, &(bytes.len() as u32).to_be_bytes(), deadline)?;
     write_before(stream, bytes, deadline)
 }
+#[cfg(test)]
 fn write_frame_guarded(
     stream: &mut UnixStream,
     bytes: &[u8],
     guard: &mut impl FnMut() -> Result<()>,
 ) -> Result<()> {
+    write_frame_guarded_before(stream, bytes, guard, None)
+}
+
+fn write_frame_guarded_before(
+    stream: &mut UnixStream,
+    bytes: &[u8],
+    guard: &mut impl FnMut() -> Result<()>,
+    parent: Option<Instant>,
+) -> Result<()> {
     if bytes.is_empty() || bytes.len() > MAX_FRAME {
         return Err(IpcError::InvalidFrame);
     }
     stream.set_nonblocking(true).map_err(|_| IpcError::Io)?;
-    let deadline = Instant::now() + RESPONSE_WAIT;
+    let local = Instant::now() + RESPONSE_WAIT;
+    let deadline = parent.map_or(local, |parent| parent.min(local));
     for part in [&(bytes.len() as u32).to_be_bytes()[..], bytes] {
         let mut offset = 0;
         while offset < part.len() {
@@ -1046,7 +1167,10 @@ fn write_frame_guarded(
     stream.set_nonblocking(false).map_err(|_| IpcError::Io)
 }
 
-fn connect_before(path: &Path) -> Result<(UnixStream, cec_core::local_socket::PinnedSocketPath)> {
+fn connect_before(
+    path: &Path,
+    parent: Option<Instant>,
+) -> Result<(UnixStream, cec_core::local_socket::PinnedSocketPath)> {
     let selected =
         cec_core::local_socket::PinnedSocketPath::new(path).map_err(|_| IpcError::InvalidPath)?;
     selected
@@ -1090,7 +1214,13 @@ fn connect_before(path: &Path) -> Result<(UnixStream, cec_core::local_socket::Pi
             events: libc::POLLOUT,
             revents: 0,
         };
-        if unsafe { libc::poll(&mut poll, 1, 800) } != 1 {
+        let wait_ms = parent.map_or(800, |deadline| {
+            deadline
+                .saturating_duration_since(Instant::now())
+                .as_millis()
+                .min(800) as i32
+        });
+        if wait_ms == 0 || unsafe { libc::poll(&mut poll, 1, wait_ms) } != 1 {
             return Err(IpcError::Io);
         }
         let mut error = 0 as libc::c_int;
@@ -1124,16 +1254,51 @@ pub(crate) fn mark_private_control_undelivered(delivery: &Option<Arc<AtomicBool>
 }
 
 fn write_response(stream: &mut UnixStream, response: RuntimeResponse) -> bool {
-    let bytes = serde_json::to_vec(&response)
-        .ok()
-        .map(Zeroizing::new)
-        .filter(|bytes| bytes.len() <= MAX_RESPONSE)
-        .or_else(|| {
+    write_response_bounded(stream, response, None, false, Instant::now())
+}
+
+fn write_response_bounded(
+    stream: &mut UnixStream,
+    response: RuntimeResponse,
+    parent: Option<Instant>,
+    trace: bool,
+    started: Instant,
+) -> bool {
+    let bytes = match serde_json::to_vec(&response) {
+        Ok(bytes) if bytes.len() <= MAX_RESPONSE => {
+            if trace {
+                reply_diagnostic("server_encode", "encoded", started, bytes.len());
+            }
+            Some(Zeroizing::new(bytes))
+        }
+        result => {
+            if trace {
+                reply_diagnostic(
+                    "server_encode",
+                    if result.is_ok() {
+                        "response_bound"
+                    } else {
+                        "failed"
+                    },
+                    started,
+                    result.as_ref().map_or(0, Vec::len),
+                );
+            }
             serde_json::to_vec(&RuntimeResponse::refused(ResponseCode::ResponseBound))
                 .ok()
                 .map(Zeroizing::new)
-        });
-    bytes.is_some_and(|bytes| write_frame(stream, &bytes).is_ok())
+        }
+    };
+    let delivered = bytes.is_some_and(|bytes| write_frame_before(stream, &bytes, parent).is_ok());
+    if trace {
+        reply_diagnostic(
+            "server_write",
+            if delivered { "delivered" } else { "failed" },
+            started,
+            0,
+        );
+    }
+    delivered
 }
 
 // Closing a Unix socket with unread second-frame bytes may reset a refusal
@@ -1157,7 +1322,13 @@ fn discard_rejected_input(stream: &mut UnixStream) {
     }
 }
 
-fn serve_connection(mut stream: UnixStream, control: bool, channels: &RuntimeChannels) {
+fn serve_connection(
+    mut stream: UnixStream,
+    control: bool,
+    channels: &RuntimeChannels,
+    abort_parent: &Option<AbortReplyParent>,
+    #[cfg(test)] reply_test_wait: Option<Duration>,
+) {
     if authenticate(&stream).is_err() {
         write_response(
             &mut stream,
@@ -1195,10 +1366,24 @@ fn serve_connection(mut stream: UnixStream, control: bool, channels: &RuntimeCha
     } else {
         &channels.normal
     };
+    let started = Instant::now();
+    let trace = is_informational_abort(&request.command);
+    let parent = selected_abort_reply_deadline(&request.command, abort_parent);
     let (reply, response) = mpsc::sync_channel(1);
     let (actor_wait, _) = command_reply_waits(&request.command);
     #[cfg(test)]
+    let actor_wait = reply_test_wait.unwrap_or(actor_wait);
+    #[cfg(test)]
     let is_stop = matches!(request.command, TypedRuntimeCommand::Stop);
+    let actor_wait = parent.map_or(actor_wait, |deadline| {
+        deadline.saturating_duration_since(Instant::now())
+    });
+    if parent.is_some_and(|deadline| deadline <= Instant::now()) {
+        if trace {
+            reply_diagnostic("server_admission", "parent_expired", started, 0);
+        }
+        return;
+    }
     let message = ActorMessage {
         command: request.command,
         reply,
@@ -1211,9 +1396,39 @@ fn serve_connection(mut stream: UnixStream, control: bool, channels: &RuntimeCha
                 *admitted.lock().unwrap() += 1;
                 changed.notify_all();
             }
-            response
-                .recv_timeout(actor_wait)
-                .unwrap_or_else(|_| RuntimeResponse::unknown(id.clone()))
+            if trace {
+                reply_diagnostic("server_admission", "admitted", started, 0);
+            }
+            let wait = parent.map_or(actor_wait, |deadline| {
+                deadline.saturating_duration_since(Instant::now())
+            });
+            match response.recv_timeout(wait) {
+                Ok(response) => {
+                    if trace {
+                        reply_diagnostic(
+                            "server_actor_receive",
+                            reply_status(response.status),
+                            started,
+                            0,
+                        );
+                    }
+                    response
+                }
+                Err(error) => {
+                    if trace {
+                        reply_diagnostic(
+                            "server_actor_receive",
+                            match error {
+                                mpsc::RecvTimeoutError::Timeout => "timeout",
+                                mpsc::RecvTimeoutError::Disconnected => "disconnected",
+                            },
+                            started,
+                            0,
+                        );
+                    }
+                    RuntimeResponse::unknown(id.clone())
+                }
+            }
         }
         Err(TrySendError::Full(_)) => {
             let mut response = RuntimeResponse::new(ResponseStatus::Deferred);
@@ -1235,7 +1450,17 @@ fn serve_connection(mut stream: UnixStream, control: bool, channels: &RuntimeCha
     if !spendability {
         result.received_spendability = None;
     }
-    if !disclosure_valid || !response_valid_context(&result, id.as_deref(), spendability) {
+    let valid = disclosure_valid && response_valid_context(&result, id.as_deref(), spendability);
+    if trace {
+        reply_response_diagnostic("server_response", &result, started);
+        reply_diagnostic(
+            "server_validate",
+            if valid { "valid" } else { "invalid" },
+            started,
+            0,
+        );
+    }
+    if !valid || parent.is_some_and(|deadline| Instant::now() >= deadline) {
         result = RuntimeResponse::unknown(id.clone());
     }
     if result.command_id.is_none() {
@@ -1245,7 +1470,7 @@ fn serve_connection(mut stream: UnixStream, control: bool, channels: &RuntimeCha
     let invalid_private = !disclosure_valid
         || result.status != ResponseStatus::Observed
         || result.error_code.is_some();
-    let delivered = write_response(&mut stream, result);
+    let delivered = write_response_bounded(&mut stream, result, parent, trace, started);
     #[cfg(feature = "pndr-send-candidate")]
     if invalid_private || !delivered {
         // This signal cannot be dropped by a full command queue. The actor's
@@ -1270,6 +1495,38 @@ impl UnixServer {
     /// Eight permanent connection workers and eight queued connections in total.
     /// Separate listeners reserve two workers and two queue slots for controls.
     pub fn bind(path: &Path, channels: RuntimeChannels) -> Result<Self> {
+        Self::bind_with_abort_reply_parent(path, channels, None)
+    }
+
+    pub(crate) fn bind_with_abort_reply_parent(
+        path: &Path,
+        channels: RuntimeChannels,
+        abort_parent: Option<AbortReplyParent>,
+    ) -> Result<Self> {
+        Self::bind_inner(
+            path,
+            channels,
+            abort_parent,
+            #[cfg(test)]
+            None,
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn bind_reply_test(
+        path: &Path,
+        channels: RuntimeChannels,
+        actor_wait: Duration,
+    ) -> Result<Self> {
+        Self::bind_inner(path, channels, None, Some(actor_wait))
+    }
+
+    fn bind_inner(
+        path: &Path,
+        channels: RuntimeChannels,
+        abort_parent: Option<AbortReplyParent>,
+        #[cfg(test)] reply_test_wait: Option<Duration>,
+    ) -> Result<Self> {
         let (normal_socket, normal_listener) = OwnedSocket::bind(path)?;
         let (control_socket, control_listener) = OwnedSocket::bind(&control_path(path))?;
         let mut server = Self {
@@ -1277,8 +1534,24 @@ impl UnixServer {
             threads: Vec::new(),
             sockets: vec![normal_socket, control_socket],
         };
-        server.start_lane(normal_listener, channels.clone(), false, 6)?;
-        server.start_lane(control_listener, channels, true, 2)?;
+        server.start_lane(
+            normal_listener,
+            channels.clone(),
+            false,
+            6,
+            abort_parent.clone(),
+            #[cfg(test)]
+            reply_test_wait,
+        )?;
+        server.start_lane(
+            control_listener,
+            channels,
+            true,
+            2,
+            abort_parent,
+            #[cfg(test)]
+            reply_test_wait,
+        )?;
         Ok(server)
     }
 
@@ -1288,6 +1561,8 @@ impl UnixServer {
         channels: RuntimeChannels,
         control: bool,
         count: usize,
+        abort_parent: Option<AbortReplyParent>,
+        #[cfg(test)] reply_test_wait: Option<Duration>,
     ) -> Result<()> {
         let (queue, receive): (SyncSender<UnixStream>, Receiver<UnixStream>) =
             mpsc::sync_channel(count);
@@ -1296,6 +1571,7 @@ impl UnixServer {
             let receive = receive.clone();
             let channels = channels.clone();
             let stop = self.stopping.clone();
+            let abort_parent = abort_parent.clone();
             let worker = thread::Builder::new()
                 .name("cec-ipc-worker".into())
                 .spawn(move || {
@@ -1305,7 +1581,14 @@ impl UnixServer {
                             Err(_) => break,
                         };
                         match next {
-                            Ok(stream) => serve_connection(stream, control, &channels),
+                            Ok(stream) => serve_connection(
+                                stream,
+                                control,
+                                &channels,
+                                &abort_parent,
+                                #[cfg(test)]
+                                reply_test_wait,
+                            ),
                             Err(mpsc::RecvTimeoutError::Timeout) => {}
                             Err(_) => break,
                         }
@@ -1364,13 +1647,46 @@ pub fn call_guarded(
     call_guarded_peer(path, command, None, &mut guard)
 }
 
+/// Informational External Abort only. The local caller supplies its already
+/// selected absolute parent, never a new duration or a wire authority field.
+/// The independently configured actor scope is still required at the server.
+pub(crate) fn call_until(
+    path: &Path,
+    command: TypedRuntimeCommand,
+    deadline: Instant,
+) -> Result<RuntimeResponse> {
+    if !is_informational_abort(&command) {
+        return Err(IpcError::InvalidFrame);
+    }
+    call_guarded_peer_until(path, command, None, || Ok(()), Some(deadline))
+}
+
 fn call_guarded_peer(
     path: &Path,
     command: TypedRuntimeCommand,
     expected_pid: Option<u32>,
+    guard: impl FnMut() -> Result<()>,
+) -> Result<RuntimeResponse> {
+    call_guarded_peer_until(path, command, expected_pid, guard, None)
+}
+
+fn call_guarded_peer_until(
+    path: &Path,
+    command: TypedRuntimeCommand,
+    expected_pid: Option<u32>,
     mut guard: impl FnMut() -> Result<()>,
+    parent: Option<Instant>,
 ) -> Result<RuntimeResponse> {
     command.validate()?;
+    let started = Instant::now();
+    let trace = is_informational_abort(&command);
+    let id = command.id();
+    if parent.is_some_and(|deadline| Instant::now() >= deadline) {
+        if trace {
+            reply_diagnostic("client_admission", "parent_expired", started, 0);
+        }
+        return Ok(RuntimeResponse::unknown(id));
+    }
     let endpoint = if command.control_lane() {
         control_path(path)
     } else {
@@ -1384,9 +1700,12 @@ fn call_guarded_peer(
     {
         return Err(IpcError::Permissions);
     }
-    let (mut stream, selected) = connect_before(&endpoint)?;
+    let (mut stream, selected) = connect_before(&endpoint, parent)?;
     authenticate_peer(&stream, uid(), expected_pid)?;
     let mut endpoint_guard = || -> Result<()> {
+        if parent.is_some_and(|deadline| Instant::now() >= deadline) {
+            return Err(IpcError::Io);
+        }
         selected
             .check_current()
             .map_err(|_| IpcError::InvalidPath)?;
@@ -1433,17 +1752,35 @@ fn call_guarded_peer(
         return Err(IpcError::InvalidFrame);
     }
     endpoint_guard()?;
-    if write_frame_guarded(&mut stream, &bytes, &mut endpoint_guard).is_err()
+    if write_frame_guarded_before(&mut stream, &bytes, &mut endpoint_guard, parent).is_err()
         || stream.shutdown(std::net::Shutdown::Write).is_err()
     {
+        if trace {
+            reply_diagnostic("client_write", "failed", started, bytes.len());
+        }
         return Ok(RuntimeResponse::unknown(id));
     }
     // Keep the finite whole-response allowance matched to the selected read.
     // Other commands retain their original sub-two-second response deadline.
-    let response =
-        read_frame_with_wait(&mut stream, MAX_RESPONSE, true, response_wait).and_then(|bytes| {
-            serde_json::from_slice::<RuntimeResponse>(&bytes).map_err(|_| IpcError::InvalidFrame)
-        });
+    let response_deadline = parent.unwrap_or_else(|| Instant::now() + response_wait);
+    let raw = read_frame_before(&mut stream, MAX_RESPONSE, true, response_deadline);
+    if trace && raw.is_err() {
+        reply_diagnostic("client_receive", "frame_failed", started, 0);
+    }
+    let response = raw.and_then(|bytes| {
+        if trace {
+            reply_diagnostic("client_receive", "received", started, bytes.len());
+        }
+        let response =
+            serde_json::from_slice::<RuntimeResponse>(&bytes).map_err(|_| IpcError::InvalidFrame);
+        if trace && response.is_err() {
+            reply_diagnostic("client_decode", "failed", started, bytes.len());
+        }
+        response
+    });
+    if let (true, Ok(response)) = (trace, &response) {
+        reply_response_diagnostic("client_response", response, started);
+    }
     #[cfg(feature = "pndr-send-candidate")]
     let contact_valid = response.as_ref().is_ok_and(|r| {
         disclosure_response_valid(r, &disclosure_context)
@@ -1463,11 +1800,21 @@ fn call_guarded_peer(
     let contact_valid = true;
     match response {
         Ok(response)
-            if contact_valid && response_valid_context(&response, id.as_deref(), spendability) =>
+            if contact_valid
+                && response_valid_context(&response, id.as_deref(), spendability)
+                && parent.is_none_or(|deadline| Instant::now() < deadline) =>
         {
+            if trace {
+                reply_diagnostic("client_validate", reply_status(response.status), started, 0);
+            }
             Ok(response)
         }
-        _ => Ok(RuntimeResponse::unknown(id)),
+        _ => {
+            if trace {
+                reply_diagnostic("client_validate", "unknown", started, 0);
+            }
+            Ok(RuntimeResponse::unknown(id))
+        }
     }
 }
 
@@ -1740,8 +2087,11 @@ mod tests {
             command_reply_waits(&send()),
             (Duration::from_secs(30), Duration::from_secs(62))
         );
+        assert_eq!(
+            command_reply_waits(&TypedRuntimeCommand::Stop),
+            (Duration::from_secs(12), Duration::from_secs(13))
+        );
         for command in [
-            TypedRuntimeCommand::Stop,
             TypedRuntimeCommand::Sync,
             TypedRuntimeCommand::Pause,
             TypedRuntimeCommand::Resume,
@@ -2048,6 +2398,283 @@ mod tests {
             actor.unwrap();
         }
     }
+    #[cfg(feature = "pndr-send-candidate")]
+    fn reply1_abort(trade: &str) -> TypedRuntimeCommand {
+        TypedRuntimeCommand::Swap {
+            operation: crate::swap_owner::Command::External {
+                trade_id_hex: trade.into(),
+                operation: crate::swap_owner::ExternalCommand::Abort,
+            },
+        }
+    }
+
+    #[cfg(feature = "pndr-send-candidate")]
+    #[test]
+    fn reply1_production_policy_exact_scope_and_nonrenewing_parent() {
+        use crate::swap_owner::{Command, ExternalCommand};
+        let trade = "11".repeat(32);
+        let parent = Instant::now() + Duration::from_secs(420);
+        let selected = Some((trade.clone(), parent));
+        assert_eq!(
+            command_reply_waits(&reply1_abort(&trade)),
+            (Duration::from_secs(180), Duration::from_secs(362))
+        );
+        assert_eq!(
+            selected_abort_reply_deadline(&reply1_abort(&trade), &selected),
+            Some(parent)
+        );
+        assert_eq!(
+            selected_abort_reply_deadline(&reply1_abort(&trade), &selected),
+            Some(parent)
+        );
+        for command in [
+            reply1_abort(&"22".repeat(32)),
+            TypedRuntimeCommand::Stop,
+            TypedRuntimeCommand::Swap {
+                operation: Command::External {
+                    trade_id_hex: trade.clone(),
+                    operation: ExternalCommand::Status,
+                },
+            },
+            TypedRuntimeCommand::Swap {
+                operation: Command::MonitorTick {
+                    trade_id_hex: trade.clone(),
+                },
+            },
+        ] {
+            assert!(selected_abort_reply_deadline(&command, &selected).is_none());
+        }
+        assert!(selected_abort_reply_deadline(&reply1_abort(&trade), &None).is_none());
+        assert!(
+            call_until(
+                Path::new("/never-connect"),
+                TypedRuntimeCommand::Stop,
+                parent
+            )
+            .is_err()
+        );
+        let expired = Instant::now() - Duration::from_secs(1);
+        assert_eq!(
+            selected_abort_reply_deadline(&reply1_abort(&trade), &Some((trade.clone(), expired))),
+            Some(expired)
+        );
+        assert!(
+            call_until(Path::new("/never-connect"), reply1_abort(&trade), expired)
+                .unwrap()
+                .status
+                == ResponseStatus::Unknown
+        );
+        assert_eq!(
+            command_reply_waits(&TypedRuntimeCommand::Stop),
+            (Duration::from_secs(12), Duration::from_secs(13))
+        );
+    }
+
+    #[cfg(feature = "pndr-send-candidate")]
+    #[test]
+    fn reply1_selected_parent_delivers_same_reply_and_wrong_trade_cannot_extend() {
+        for matched in [true, false] {
+            let directory = TestDirectory::new();
+            let (channels, normal, _control, _emergency) = channels();
+            let parent = Instant::now() + Duration::from_secs(2);
+            let server = UnixServer::bind_inner(
+                &directory.socket(),
+                channels,
+                Some(("11".repeat(32), parent)),
+                Some(Duration::from_millis(40)),
+            )
+            .unwrap();
+            let actor = thread::spawn(move || {
+                let message = normal.recv_timeout(Duration::from_secs(2)).unwrap();
+                thread::sleep(Duration::from_millis(100));
+                let mut response = RuntimeResponse::new(ResponseStatus::Observed);
+                response.swap = Some(serde_json::json!({"fixture": "same_exact_reply"}));
+                let delivery = message.reply.try_send(response);
+                if matched {
+                    assert!(delivery.is_ok());
+                } else {
+                    assert!(matches!(delivery, Err(TrySendError::Disconnected(_))));
+                }
+                assert!(normal.try_recv().is_err());
+            });
+            let trade = if matched {
+                "11".repeat(32)
+            } else {
+                "22".repeat(32)
+            };
+            let response = call_until(&directory.socket(), reply1_abort(&trade), parent).unwrap();
+            assert!(
+                response.status
+                    == if matched {
+                        ResponseStatus::Observed
+                    } else {
+                        ResponseStatus::Unknown
+                    }
+            );
+            if matched {
+                assert_eq!(response.swap.unwrap()["fixture"], "same_exact_reply");
+            }
+            actor.join().unwrap();
+            drop(server);
+        }
+    }
+
+    #[cfg(feature = "pndr-send-candidate")]
+    #[test]
+    fn reply1_parent_expiry_channel_close_and_invalid_response_preserve_uncertainty() {
+        // An expired independently selected server parent blocks admission even
+        // if the local caller offers a longer outer receive budget.
+        let directory = TestDirectory::new();
+        let (expired_channels, normal, _control, _emergency) = channels();
+        let server = UnixServer::bind_with_abort_reply_parent(
+            &directory.socket(),
+            expired_channels,
+            Some(("11".repeat(32), Instant::now() - Duration::from_secs(1))),
+        )
+        .unwrap();
+        let response = call_until(
+            &directory.socket(),
+            reply1_abort(&"11".repeat(32)),
+            Instant::now() + Duration::from_secs(1),
+        )
+        .unwrap();
+        assert!(response.status == ResponseStatus::Unknown);
+        assert!(normal.try_recv().is_err());
+        drop(server);
+        for invalid in [false, true] {
+            let directory = TestDirectory::new();
+            let (channels, normal, _control, _emergency) = channels();
+            let parent = Instant::now() + Duration::from_secs(1);
+            let server = UnixServer::bind_with_abort_reply_parent(
+                &directory.socket(),
+                channels,
+                Some(("11".repeat(32), parent)),
+            )
+            .unwrap();
+            let actor = thread::spawn(move || {
+                let message = normal.recv_timeout(Duration::from_secs(2)).unwrap();
+                if invalid {
+                    let mut response = RuntimeResponse::new(ResponseStatus::Observed);
+                    response.schema = "wrong-schema".into();
+                    message
+                        .reply
+                        .try_send(response)
+                        .unwrap_or_else(|_| panic!("fixture delivery"));
+                } // Dropped sender exercises disconnected, distinct from timeout.
+                assert!(normal.try_recv().is_err());
+            });
+            let response =
+                call_until(&directory.socket(), reply1_abort(&"11".repeat(32)), parent).unwrap();
+            assert!(response.status == ResponseStatus::Unknown);
+            actor.join().unwrap();
+            drop(server);
+        }
+    }
+
+    #[cfg(feature = "pndr-send-candidate")]
+    #[test]
+    fn reply1_oversize_and_lost_client_never_create_second_execution() {
+        for lost in [false, true] {
+            let directory = TestDirectory::new();
+            let (channels, normal, _control, _emergency) = channels();
+            let parent = Instant::now() + Duration::from_secs(2);
+            let server = UnixServer::bind_with_abort_reply_parent(
+                &directory.socket(),
+                channels,
+                Some(("11".repeat(32), parent)),
+            )
+            .unwrap();
+            let (release, held) = mpsc::sync_channel(1);
+            let actor = thread::spawn(move || {
+                let message = normal.recv_timeout(Duration::from_secs(2)).unwrap();
+                if lost {
+                    held.recv_timeout(Duration::from_secs(2)).unwrap();
+                }
+                let mut response = RuntimeResponse::new(ResponseStatus::Observed);
+                response.swap = Some(
+                    serde_json::json!({"bounded_fixture": "x".repeat(if lost { 1 } else { MAX_RESPONSE })}),
+                );
+                // A lost client may disappear at either delivery boundary.
+                let _ = message.reply.try_send(response);
+                assert!(normal.try_recv().is_err());
+            });
+            if lost {
+                let mut stream = UnixStream::connect(directory.socket()).unwrap();
+                stream
+                    .write_all(&encoded(reply1_abort(&"11".repeat(32))))
+                    .unwrap();
+                stream.shutdown(std::net::Shutdown::Write).unwrap();
+                drop(stream);
+                release.send(()).unwrap();
+            } else {
+                let response =
+                    call_until(&directory.socket(), reply1_abort(&"11".repeat(32)), parent)
+                        .unwrap();
+                assert!(response.status == ResponseStatus::Refused);
+                assert!(response.error_code == Some(ResponseCode::ResponseBound));
+                assert!(response.swap.is_none());
+            }
+            actor.join().unwrap();
+            drop(server);
+        }
+    }
+
+    #[cfg(feature = "pndr-send-candidate")]
+    #[test]
+    fn reply1_baseline_actor_timeout_loses_exact_later_abort_reply() {
+        use crate::swap_owner::{Command, ExternalCommand};
+        let directory = TestDirectory::new();
+        let (channels, normal, _control, _emergency) = channels();
+        // 180 seconds compressed to 40ms; the very same production receive,
+        // Unknown construction, framing and socket code remain in use.
+        let server =
+            UnixServer::bind_reply_test(&directory.socket(), channels, Duration::from_millis(40))
+                .unwrap();
+        let (release, held) = mpsc::sync_channel(1);
+        let (finished, completion) = mpsc::sync_channel(1);
+        let actor = thread::spawn(move || {
+            let message = normal.recv_timeout(Duration::from_secs(2)).unwrap();
+            assert!(matches!(
+                message.command,
+                TypedRuntimeCommand::Swap {
+                    operation: Command::External {
+                        operation: ExternalCommand::Abort,
+                        ..
+                    }
+                }
+            ));
+            held.recv_timeout(Duration::from_secs(2)).unwrap();
+            // Same invocation completes only after the caller saw Unknown.
+            let delivery = message
+                .reply
+                .try_send(RuntimeResponse::new(ResponseStatus::Observed));
+            assert!(matches!(delivery, Err(TrySendError::Disconnected(_))));
+            assert!(normal.try_recv().is_err());
+            finished.send(()).unwrap();
+        });
+        let started = Instant::now();
+        let response = call(
+            &directory.socket(),
+            TypedRuntimeCommand::Swap {
+                operation: Command::External {
+                    trade_id_hex: "11".repeat(32),
+                    operation: ExternalCommand::Abort,
+                },
+            },
+        )
+        .unwrap();
+        assert!(response.status == ResponseStatus::Unknown);
+        release.send(()).unwrap();
+        completion.recv_timeout(Duration::from_secs(2)).unwrap();
+        actor.join().unwrap();
+        assert!(started.elapsed() < Duration::from_secs(2));
+        eprintln!(
+            "S08_REPLY1_COMPONENT mechanism=actor_receive_timeout simulated_old_wait_seconds=180 compressed_wait_ms=40 elapsed_ms={} admissions=1 backend_executions=1 financial_backend=absent",
+            started.elapsed().as_millis()
+        );
+        drop(server);
+    }
+
     fn raw_call(path: &Path, bytes: &[u8]) -> RuntimeResponse {
         let mut stream = UnixStream::connect(path).expect("fixture connect");
         assert!(stream.write_all(bytes).is_ok());

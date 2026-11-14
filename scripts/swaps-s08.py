@@ -3421,6 +3421,19 @@ def collect_observation_result(tree):
          and admitted['original_client_identity']==scope['original_client_identity']==identity
          and admitted['deadline_monotonic_ns']==scope['deadline_monotonic_ns']==dispatch['deadline_monotonic_ns'],
          'S08_OBSERVATION_RESULT_DISPATCH_BINDING')
+    diagnostic=tree/'s08-abort-reply-diagnostic.json'
+    if os.path.lexists(diagnostic):
+        diagnostic_raw=observation_file_bytes(diagnostic)
+        value=json.loads(diagnostic_raw)
+        need(value['schema']=='cec-swaps-s08-abort-reply-diagnostic-v1'
+             and value['request_sha256']==admitted['request_sha256']
+             and value['local_request_id']==identity['local_request_id']
+             and value['command_request_sha256']==identity['request_sha256_hex']
+             and value['scope']=='CURRENT_ATTEMPT_DIAGNOSTIC_NOT_SUCCESS_OR_AUTHORITY',
+             'S08_REPLY_DIAGNOSTIC_REQUEST_BINDING')
+        destination=observation_attempt_root()/'produced'/diagnostic.name
+        observation_directory(destination.parent)
+        exact(destination,diagnostic_raw)
     raw=observation_file_bytes(source);result=json.loads(raw)
     need(result['schema']=='cec-swaps-s08-command-result-v1'
          and result['request_sha256']==admitted['request_sha256']
@@ -3428,6 +3441,22 @@ def collect_observation_result(tree):
          and result['command_request_sha256']==identity['request_sha256_hex']
          and result['response']['status'] in ('observed','refused','deferred','stopped','unknown'),
          'S08_OBSERVATION_RESULT_SCHEMA_AND_REQUEST')
+    completion=None
+    if result['response']['status']=='observed':
+        # A rename can publish bytes before a final fsync/readback/deadline
+        # failure. Sampled bytes alone do not establish successful completion.
+        # Reuse the actual Capture.call exit for this single consumed attempt;
+        # never infer success from the diagnostic or a healthy actor Stop.
+        label=f's08-command-final-external-bob-tail-r{OPERATIONAL_RUN_ORDINAL+3}'
+        folder=ROOT/'captures'/label
+        wait_path=folder/'wait.json';process_path=folder/'process.json'
+        need(wait_path.is_file() and process_path.is_file(),'S08_REPLY_PHASE_COMPLETION_REQUIRED')
+        wait=json.loads(observation_file_bytes(wait_path))
+        process=json.loads(observation_file_bytes(process_path))
+        need(wait==dict(actual_exit=0,completed_without_native_ready=False,timed_out=False)
+             and process['label']==process['capture']==label,
+             'S08_REPLY_PHASE_COMPLETION_REQUIRED')
+        completion=dict(capture=label,wait_sha256=sha(wait_path),process_sha256=sha(process_path))
     destination=observation_result_path();observation_directory(destination.parent)
     exact(destination,raw)
     exact(destination.with_suffix('.binding.json'),base.encoded(dict(
@@ -3435,7 +3464,7 @@ def collect_observation_result(tree):
         result_sha256=sha(destination),source_path=str(source),admission_sha256=sha(admission_path),
         dispatch_sha256=sha(dispatch_path),clock_sha256=admitted['clock_sha256'],
         selection_sha256=admitted['selection_sha256'],request_sha256=admitted['request_sha256'],
-        status=result['response']['status'])))
+        status=result['response']['status'],phase_completion=completion)))
 
 
 def selected_observation_result():

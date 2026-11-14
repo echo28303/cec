@@ -155,6 +155,11 @@ pub(crate) trait Backend: Send + 'static {
         &mut self,
         request: RuntimeRequest,
     ) -> std::result::Result<RuntimeResponse, ActorError>;
+    /// Immutable delivery scope from independently selected owner configuration.
+    /// No IPC field can create or extend this original absolute parent.
+    fn informational_abort_reply_parent(&self) -> Option<runtime_ipc::AbortReplyParent> {
+        None
+    }
     fn undelivered_private(&mut self, _command: &TypedRuntimeCommand) {}
     fn select_work(
         &mut self,
@@ -532,6 +537,7 @@ impl RuntimeActor {
         #[cfg(test)] probe: Option<Arc<ShutdownProbe>>,
     ) -> std::result::Result<Self, ActorError> {
         // On bind/spawn failure the still-owned backend durably defers work.
+        let abort_reply_parent = backend.informational_abort_reply_parent();
         let mut backend = StartupBackend(Some(backend));
         let (normal, nrx) = mpsc::sync_channel(NORMAL_CAPACITY);
         let (control, crx) = mpsc::sync_channel(CONTROL_CAPACITY);
@@ -541,7 +547,9 @@ impl RuntimeActor {
             control,
             emergency,
         };
-        let server = UnixServer::bind(path, channels.clone()).map_err(|_| ActorError::Ipc)?;
+        let server =
+            UnixServer::bind_with_abort_reply_parent(path, channels.clone(), abort_reply_parent)
+                .map_err(|_| ActorError::Ipc)?;
         prepare(backend.0.as_mut().expect("OWNED_BACKEND"))?;
         let stopping = Arc::new(AtomicBool::new(false));
         let stop = stopping.clone();
@@ -616,6 +624,18 @@ fn safe_execute<B: Backend>(
 fn reply(message: ActorMessage, response: RuntimeResponse) {
     let _ = message.reply.try_send(response);
 }
+#[cfg(all(test, feature = "pndr-send-candidate"))]
+#[test]
+fn reply1_external_abort_is_never_late_cached_or_redispatched() {
+    let command = TypedRuntimeCommand::Swap {
+        operation: crate::swap_owner::Command::External {
+            trade_id_hex: "11".repeat(32),
+            operation: crate::swap_owner::ExternalCommand::Abort,
+        },
+    };
+    assert!(LateReadKey::command(&command).is_none());
+}
+
 #[derive(PartialEq, Eq)]
 enum LateReadKey {
     Status,
@@ -972,8 +992,15 @@ fn run<B: Backend>(
                             eprintln!("NAM_PAYMENTS_CONTACT_TRACE stage=execute_begin kind={kind} normal_commands={}", stats.normal_commands);
                             std::time::Instant::now()
                         });
+                        let reply_started = runtime_ipc::is_informational_abort(&command).then(Instant::now);
+                        if let Some(started) = reply_started {
+                            runtime_ipc::reply_diagnostic("actor_execute", "entered", started, 0);
+                        }
                         match safe_execute(&mut backend, command.clone()) {
                             Ok(response) => {
+                                if let Some(started) = reply_started {
+                                    runtime_ipc::reply_response_diagnostic("actor_response", &response, started);
+                                }
                                 #[cfg(test)]
                                 if let (Some(kind), Some(started)) = (contact_trace, contact_started) {
                                     eprintln!("NAM_PAYMENTS_CONTACT_TRACE stage=execute_end kind={kind} elapsed_ms={} status={} normal_commands={}", started.elapsed().as_millis(), contact_trace_status(response.status), stats.normal_commands);
@@ -990,6 +1017,13 @@ fn run<B: Backend>(
                                     }
                                 }
                                 let delivery = message.reply.try_send(response);
+                                if let Some(started) = reply_started {
+                                    runtime_ipc::reply_diagnostic("actor_reply", match &delivery {
+                                        Ok(()) => "delivered",
+                                        Err(TrySendError::Disconnected(_)) => "disconnected",
+                                        Err(TrySendError::Full(_)) => "full",
+                                    }, started, 0);
+                                }
                                 #[cfg(test)]
                                 if let Some(kind) = contact_trace {
                                     eprintln!("NAM_PAYMENTS_CONTACT_TRACE stage=reply kind={kind} delivered={} normal_commands={}", delivery.is_ok(), stats.normal_commands);
@@ -1011,6 +1045,9 @@ fn run<B: Backend>(
                                 }
                             }
                             Err(error) => {
+                                if let Some(started) = reply_started {
+                                    runtime_ipc::reply_diagnostic("actor_execute", "failed", started, 0);
+                                }
                                 #[cfg(test)]
                                 if let (Some(kind), Some(started)) = (contact_trace, contact_started) {
                                     eprintln!("NAM_PAYMENTS_CONTACT_TRACE stage=execute_end kind={kind} elapsed_ms={} status=actor_error normal_commands={}", started.elapsed().as_millis(), stats.normal_commands);

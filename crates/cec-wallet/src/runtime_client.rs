@@ -2001,6 +2001,36 @@ impl RuntimeClient {
         retained: &RetainedCommand,
         expected_trade: &str,
     ) -> Result<RuntimeResponse> {
+        self.reobserve_retained_swap_abort_inner(retained, expected_trade, None, &mut |_| {})
+    }
+
+    /// Same explicit observation, with the caller's already selected absolute
+    /// parent. The callback captures only diagnostic DATA before validation can
+    /// reject a reply; it grants no permission and never updates the old receipt.
+    #[cfg(feature = "pndr-send-candidate")]
+    pub(crate) fn reobserve_retained_swap_abort_until(
+        &self,
+        retained: &RetainedCommand,
+        expected_trade: &str,
+        deadline: Instant,
+        mut received: impl FnMut(&RuntimeResponse),
+    ) -> Result<RuntimeResponse> {
+        self.reobserve_retained_swap_abort_inner(
+            retained,
+            expected_trade,
+            Some(deadline),
+            &mut received,
+        )
+    }
+
+    #[cfg(feature = "pndr-send-candidate")]
+    fn reobserve_retained_swap_abort_inner(
+        &self,
+        retained: &RetainedCommand,
+        expected_trade: &str,
+        deadline: Option<Instant>,
+        received: &mut dyn FnMut(&RuntimeResponse),
+    ) -> Result<RuntimeResponse> {
         let current = self.load(retained.local_request_id())?;
         if current.request_sha256_hex() != retained.request_sha256_hex() {
             return Err(ClientError::Context);
@@ -2033,8 +2063,12 @@ impl RuntimeClient {
         {
             return Err(ClientError::Context);
         }
-        let response = runtime_ipc::call(&self.socket, current.record.request.command)
-            .map_err(|_| ClientError::UnknownQueryOriginal)?;
+        let response = match deadline {
+            Some(end) => runtime_ipc::call_until(&self.socket, current.record.request.command, end),
+            None => runtime_ipc::call(&self.socket, current.record.request.command),
+        }
+        .map_err(|_| ClientError::UnknownQueryOriginal)?;
+        received(&response);
         if response.command_id.is_some()
             || response.contact_payment.is_some()
             || response.payload.is_some()

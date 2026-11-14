@@ -5938,6 +5938,35 @@ fn receive_only_command(command: &TypedRuntimeCommand, abort_trade: Option<Id>) 
             }
     )
 }
+// This is the same independently selected parent consumed by the real Abort
+// backend. Missing scope/parent never creates a fresh transport allowance.
+fn selected_abort_reply_parent(
+    receive_only: bool,
+    trade: Option<Id>,
+    parent: Option<Instant>,
+) -> Option<crate::runtime_ipc::AbortReplyParent> {
+    if !receive_only {
+        return None;
+    }
+    Some((hex::encode(trade?), parent?))
+}
+
+#[cfg(test)]
+#[test]
+fn reply1_owner_parent_binding_preserves_scope_and_expiry() {
+    let parent = Instant::now() + Duration::from_secs(1);
+    let selected = selected_abort_reply_parent(true, Some([0x11; 32]), Some(parent)).unwrap();
+    assert_eq!(selected.0, "11".repeat(32));
+    assert_eq!(selected.1, parent);
+    assert!(selected_abort_reply_parent(false, Some([0x11; 32]), Some(parent)).is_none());
+    assert!(selected_abort_reply_parent(true, None, Some(parent)).is_none());
+    assert!(selected_abort_reply_parent(true, Some([0x11; 32]), None).is_none());
+    let expired = Instant::now() - Duration::from_secs(1);
+    let selected = selected_abort_reply_parent(true, Some([0x11; 32]), Some(expired)).unwrap();
+    assert_eq!(selected.1, expired);
+    assert!(history_observation_deadline(Some(selected.1), Instant::now()).is_err());
+}
+
 fn receive_only_refusal() -> RuntimeResponse {
     let mut response = RuntimeResponse::new(ResponseStatus::Refused);
     response.error_code = Some(ResponseCode::AuthorityGuarded);
@@ -6023,6 +6052,13 @@ fn receiving_actor_refuses_original_continuation_and_financial_commands() {
 }
 
 impl Backend for PndrOwnerBackend {
+    fn informational_abort_reply_parent(&self) -> Option<crate::runtime_ipc::AbortReplyParent> {
+        selected_abort_reply_parent(
+            self.config.receive_only,
+            self.config.receive_only_external_abort_trade,
+            self.config.observation_deadline,
+        )
+    }
     type ProofJob = OwnerProofJob;
     type NetworkJob = OwnerNetworkJob;
     type ProofResult = OwnerProofResult;
