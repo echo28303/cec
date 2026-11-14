@@ -432,7 +432,7 @@ fn operational_master_evidence(
     let file = match ordinal {
         5 => "s08-five-additional-runs-owner-decision.json",
         6..=10 => "s08-five-further-runs-owner-decision.json",
-        11 | 12 | 13 | 14 | 15 | 16 | 17 | 18 | 19 | 20 | 21 | 22 | 23 => {
+        11 | 12 | 13 | 14 | 15 | 16 | 17 | 18 | 19 | 20 | 21 | 22 | 23 | 24 => {
             cec_core::pndr_swaps_s08_extension::CONTACT_MASTER_FILE
         }
         _ => return Err(Code::WrongNetwork),
@@ -454,7 +454,7 @@ fn operational_successor_evidence(
     use cec_core::pndr_swaps_s08_extension as extension;
     if !matches!(
         paths.ordinal,
-        12 | 13 | 14 | 15 | 16 | 17 | 18 | 19 | 20 | 21 | 22 | 23
+        12 | 13 | 14 | 15 | 16 | 17 | 18 | 19 | 20 | 21 | 22 | 23 | 24
     ) {
         return Ok(Vec::new());
     }
@@ -480,6 +480,7 @@ fn operational_successor_evidence(
             return Err(Code::WrongNetwork);
         }
     }
+    let obs6 = paths.ordinal == 24;
     let obs5 = paths.ordinal == 23;
     let obs3 = paths.ordinal == 22;
     let obs2 = paths.ordinal == 21;
@@ -493,7 +494,9 @@ fn operational_successor_evidence(
     let ns2 = paths.ordinal == 13;
     let mut pins = [
         (
-            if obs5 {
+            if obs6 {
+                "s08-operational-extension-started-r26.json"
+            } else if obs5 {
                 "s08-operational-extension-started-r25.json"
             } else if obs3 {
                 "s08-operational-extension-started-r24.json"
@@ -518,7 +521,9 @@ fn operational_successor_evidence(
             } else {
                 "s08-operational-extension-started-r14.json"
             },
-            if obs5 {
+            if obs6 {
+                extension::CONTACT_OBS6_PREDECESSOR_CLOCK_SHA256
+            } else if obs5 {
                 extension::CONTACT_OBS5_PREDECESSOR_CLOCK_SHA256
             } else if obs3 {
                 extension::CONTACT_OBS3_PREDECESSOR_CLOCK_SHA256
@@ -545,7 +550,9 @@ fn operational_successor_evidence(
             },
         ),
         (
-            if obs5 {
+            if obs6 {
+                "s08-operational-extension-selection-r26-checked.json"
+            } else if obs5 {
                 "s08-operational-extension-selection-r25-checked.json"
             } else if obs3 {
                 "s08-operational-extension-selection-r24-checked.json"
@@ -570,7 +577,9 @@ fn operational_successor_evidence(
             } else {
                 "s08-operational-extension-selection-r14.json"
             },
-            if obs5 {
+            if obs6 {
+                extension::CONTACT_OBS6_PREDECESSOR_SELECTION_SHA256
+            } else if obs5 {
                 extension::CONTACT_OBS5_PREDECESSOR_SELECTION_SHA256
             } else if obs3 {
                 extension::CONTACT_OBS3_PREDECESSOR_SELECTION_SHA256
@@ -597,7 +606,9 @@ fn operational_successor_evidence(
             },
         ),
         (
-            if obs5 {
+            if obs6 {
+                extension::CONTACT_OBS6_PREDECESSOR_CLEANUP_FILE
+            } else if obs5 {
                 extension::CONTACT_OBS5_PREDECESSOR_CLEANUP_FILE
             } else if obs3 {
                 extension::CONTACT_OBS3_PREDECESSOR_CLEANUP_FILE
@@ -622,7 +633,9 @@ fn operational_successor_evidence(
             } else {
                 "cleanup-1794496015748363570.json"
             },
-            if obs5 {
+            if obs6 {
+                extension::CONTACT_OBS6_PREDECESSOR_CLEANUP_SHA256
+            } else if obs5 {
                 extension::CONTACT_OBS5_PREDECESSOR_CLEANUP_SHA256
             } else if obs3 {
                 extension::CONTACT_OBS3_PREDECESSOR_CLEANUP_SHA256
@@ -653,7 +666,9 @@ fn operational_successor_evidence(
             extension::CONTACT_PREPARATION_RECEIPT_SHA256,
         ),
         (
-            if obs5 {
+            if obs6 {
+                extension::CONTACT_OBS6_TIME_OWNER_FILE
+            } else if obs5 {
                 extension::CONTACT_OBS5_TIME_OWNER_FILE
             } else if obs3 {
                 extension::CONTACT_OBS3_TIME_OWNER_FILE
@@ -678,7 +693,9 @@ fn operational_successor_evidence(
             } else {
                 extension::CONTACT_SUCCESSOR_TIME_OWNER_FILE
             },
-            if obs5 {
+            if obs6 {
+                extension::CONTACT_OBS6_TIME_OWNER_SHA256
+            } else if obs5 {
                 extension::CONTACT_OBS5_TIME_OWNER_SHA256
             } else if obs3 {
                 extension::CONTACT_OBS3_TIME_OWNER_SHA256
@@ -779,7 +796,7 @@ pub(crate) fn attach_selected_extension(
         .map_err(|_| Code::WrongNetwork)?;
     if !matches!(
         paths.ordinal,
-        10 | 11 | 12 | 13 | 14 | 15 | 16 | 17 | 18 | 19 | 20 | 21 | 22 | 23
+        10 | 11 | 12 | 13 | 14 | 15 | 16 | 17 | 18 | 19 | 20 | 21 | 22 | 23 | 24
     ) {
         return Ok(genesis);
     }
@@ -870,7 +887,7 @@ pub(crate) fn operational_launch(
     let root = extension_root(config)?;
     let paths = cec_core::pndr_swaps_s08_extension::OperationalExecutionPaths::selected()
         .map_err(|_| Code::WrongNetwork)?;
-    if !(5..=23).contains(&paths.ordinal) {
+    if !(5..=24).contains(&paths.ordinal) {
         return Err(Code::WrongNetwork);
     }
     let selection_path = root.join(&paths.selection);
@@ -943,7 +960,7 @@ pub(crate) fn operational_launch(
     ];
     if matches!(
         paths.ordinal,
-        10 | 11 | 12 | 13 | 14 | 15 | 16 | 17 | 18 | 19 | 20 | 21 | 22 | 23
+        10 | 11 | 12 | 13 | 14 | 15 | 16 | 17 | 18 | 19 | 20 | 21 | 22 | 23 | 24
     ) {
         let build: ExtensionPin =
             serde_json::from_value(roles["_build_metadata"]["native_observer_build"].clone())
@@ -1063,10 +1080,10 @@ mod tests {
             fs::write(&path, raw).unwrap();
             fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
         }
-        for ordinal in 5..=23 {
+        for ordinal in 5..=24 {
             let raw = if matches!(
                 ordinal,
-                11 | 12 | 13 | 14 | 15 | 16 | 17 | 18 | 19 | 20 | 21 | 22 | 23
+                11 | 12 | 13 | 14 | 15 | 16 | 17 | 18 | 19 | 20 | 21 | 22 | 23 | 24
             ) {
                 b"contact".as_slice()
             } else if ordinal >= 6 {
@@ -1081,7 +1098,7 @@ mod tests {
         let crossed =
             operational_master_evidence(&root, 11, Sha256::digest(b"further").into()).unwrap();
         assert_eq!(check_pin(&crossed, 128), Err(Code::WrongNetwork));
-        for ordinal in [4, 24] {
+        for ordinal in [4, 25] {
             assert!(operational_master_evidence(&root, ordinal, [1; 32]).is_err());
         }
         fs::remove_dir_all(root).unwrap();
@@ -1093,7 +1110,9 @@ mod tests {
     fn operational_successor_actual_selected_metadata_preflight() {
         use cec_core::pndr_swaps_s08_extension as extension;
         let root = Path::new(extension::RUN_ROOT);
-        let paths = if std::env::var_os("CEC_SWAPS_S08_OBS5_PREFLIGHT").is_some() {
+        let paths = if std::env::var_os("CEC_SWAPS_S08_OBS6_PREFLIGHT").is_some() {
+            extension::OperationalExecutionPaths::for_ordinal(24).unwrap()
+        } else if std::env::var_os("CEC_SWAPS_S08_OBS5_PREFLIGHT").is_some() {
             extension::OperationalExecutionPaths::for_ordinal(23).unwrap()
         } else if std::env::var_os("CEC_SWAPS_S08_OBS3_PREFLIGHT").is_some() {
             extension::OperationalExecutionPaths::for_ordinal(22).unwrap()

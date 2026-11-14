@@ -2365,6 +2365,11 @@ mod shutdown_race_tests {
                 cancel_failure: 0,
                 jobs: jobs.clone(),
                 writer: None,
+                #[cfg(all(
+                    feature = "wallet-accounts-candidate",
+                    feature = "pndr-local-network-candidate",
+                    target_os = "linux"
+                ))]
                 handoff: None,
             };
             let actor = RuntimeActor::start_inner(&socket, model, |_| Ok(()), Some(probe)).unwrap();

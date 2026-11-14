@@ -88,9 +88,14 @@ class Obs2Tests(unittest.TestCase):
             **{name:'11'*32 for name in ('protected_base_state_hash_hex','protected_base_selection_sha256_hex',
                 'protected_base_public_record_sha256_hex','observed_target_block_hash_hex',
                 'observed_target_state_hash_hex','signed_successor_block_hash_hex')})
-        value=dict(abort_observation=dict(native_verified_height=5890,native_consensus_time=123456),
-            native_observation_provenance=provenance)
+        value=dict(abort_observation=dict(native_verified_height=5890,native_consensus_time=123456,
+            native_observation_provenance=provenance))
         self.assertEqual(s.obs2_observation_provenance(value)['protected_base_height'],5798)
+        # The production runtime puts provenance inside the Abort observation.
+        # A sibling top-level field cannot substitute for that authenticated DTO.
+        crossed=dict(value,abort_observation=dict(value['abort_observation']),native_observation_provenance=provenance)
+        del crossed['abort_observation']['native_observation_provenance']
+        with self.assertRaises(RuntimeError):s.obs2_observation_provenance(crossed)
         provenance['signed_successor_height']=5890
         with self.assertRaises(RuntimeError):s.obs2_observation_provenance(value)
 

@@ -612,7 +612,7 @@ impl AbortClock {
             if scope["schema"] != "cec-swaps-s08-late-abort-schedule-v1"
                 || scope["owner"] != 1
                 || scope["run_ordinal"] != selected.ordinal
-                || !matches!(selected.ordinal, 21 | 22 | 23)
+                || !matches!(selected.ordinal, 21 | 22 | 23 | 24)
                 || scope["trade_id_hex"] != hex::encode(trade.id)
                 || scope["request_path"] != request.to_str()?
                 || scope["request_sha256"] != hex::encode(Sha256::digest(&request_bytes))
@@ -641,13 +641,31 @@ impl AbortClock {
             {
                 return None;
             }
-            for revision in [22, 23] {
+            for revision in if selected.ordinal == 24 {
+                &[22, 23, 26][..]
+            } else {
+                &[22, 23][..]
+            } {
                 for suffix in ["used", "json"] {
-                    if scope["prior_freshness_sha256"][format!("r{revision}_{suffix}")]
-                        != digest_file(
-                            root.join(format!("s08-intake-core-freshness-r{revision}.{suffix}"))
-                                .to_str()?,
-                        )?
+                    // OBS5's consumed r26 pair exists only in the preserved guest
+                    // view. Its absence at a host alias must never restore permission.
+                    let prior_root = if *revision == 26 {
+                        root.join("observation-evidence/obs5-r26-a0ec947b6ffd5853820401fe8bdc151fc84b03bd77ad51a026ce4550430fa687/service-view/root")
+                    } else {
+                        root.to_owned()
+                    };
+                    let observed = digest_file(
+                        prior_root
+                            .join(format!("s08-intake-core-freshness-r{revision}.{suffix}"))
+                            .to_str()?,
+                    )?;
+                    let expected_r26 = if suffix == "used" {
+                        "534066055253d40f0a7518447ce2631c884aae5a858c43c08f93836031c83472"
+                    } else {
+                        "f6f81e926a654cc6b415e4099ba24654f8fa8b2de2767f9fe0ba361916a3586e"
+                    };
+                    if scope["prior_freshness_sha256"][format!("r{revision}_{suffix}")] != observed
+                        || (*revision == 26 && observed != expected_r26)
                     {
                         return None;
                     }

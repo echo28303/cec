@@ -223,14 +223,14 @@ struct ProtectedServiceState {
     public_paths: BTreeSet<PathBuf>,
 }
 
-// The selected NS8-R1, OBS2, OBS3 and OBS5 Bob readers share the bounded 120-second
+// The selected NS8-R1, OBS2, OBS3, OBS5 and OBS6 Bob readers share the bounded 120-second
 // watchdog. Other selections retain their original 60-second helper contract.
 fn publication_archive_budget(
     ordinal: Option<u8>,
     owner_root: &Path,
     action_deadline: Option<Instant>,
 ) -> Result<(u64, Option<Instant>)> {
-    if !matches!(ordinal, Some(20 | 21 | 22 | 23)) {
+    if !matches!(ordinal, Some(20 | 21 | 22 | 23 | 24)) {
         return Ok((60, None));
     }
     if owner_root != Path::new(cec_core::pndr_swaps_s08_binding::RESTORED_OWNER_ROOT) {
@@ -4904,7 +4904,7 @@ impl PndrOwnerServices {
         let operational =
             crate::pndr_owner_backend::claim_continuation::load_selected_operational_runtime()?;
         let action_deadline = match &operational {
-            Some(selected) if matches!(selected.paths.ordinal, 20 | 21 | 22 | 23) => {
+            Some(selected) if matches!(selected.paths.ordinal, 20 | 21 | 22 | 23 | 24) => {
                 let extension = self
                     .genesis
                     .operational_extension()
@@ -10125,13 +10125,13 @@ fn operational_reader_config_requires_enrolled_primary_and_mandatory_current_aud
 fn ns8_r1_archive_budget_requires_exact_bob_and_live_action_cap() {
     let bob = Path::new(cec_core::pndr_swaps_s08_binding::RESTORED_OWNER_ROOT);
     let end = Instant::now() + Duration::from_secs(300);
-    for ordinal in [None, Some(1), Some(14), Some(18), Some(19), Some(24)] {
+    for ordinal in [None, Some(1), Some(14), Some(18), Some(19), Some(25)] {
         assert_eq!(
             publication_archive_budget(ordinal, bob, None).unwrap(),
             (60, None)
         );
     }
-    for ordinal in [Some(20), Some(21), Some(22), Some(23)] {
+    for ordinal in [Some(20), Some(21), Some(22), Some(23), Some(24)] {
         assert_eq!(
             publication_archive_budget(ordinal, bob, Some(end)).unwrap(),
             (120, Some(end))

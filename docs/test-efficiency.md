@@ -2415,6 +2415,124 @@ support S08 report preserves the six historical timings and exact remaining work
 At H5968,175 nominal blocks give2100s, below the unchanged2385s native-plus-cleanup
 plan. No successor, reduced reserve, extended height limit or new allowance follows.
 
+### S08-OBS6: reply adoption and measured forecast amendment
+
+The submitted v0.14.0 GOAL prospectively authorizes only verified-unused
+slot24/r27/v21 after installed23 and stopped H5968. Slot23 and all older attempts
+remain closed. Preserve the original UNKNOWN, consumed reconstruction and complete
+r22/r23/r26 refresh pairs, including the r26 guest-only paths. No additional
+monetary proof, payment, receiving campaign, reconstruction or full replay is
+selected. Historical OBS5 inner cause remains **UNESTABLISHED**.
+
+Reuse completed REPLY1 connected/refusal evidence and adopt its actual runtime,
+server, client, SDK and shared harness closure. Promotion still requires exact
+current durable output and successful `Capture.call` wait/process evidence;
+Observed bytes, a target PASS or a healthy terminal alone are insufficient.
+The finite managed constructor, both restricted namespaces, original configuration
+reply-parent composition and changed selector/forecast controls must pass before
+starting the one clock. Rebuild only invalidated consumers with16 jobs and the
+unchanged proof-bound lock; keep enrolled workers/helper and verified provider
+origins exact. The generator embeds the managed driver and must follow its edits.
+
+The owner-amended forecast keeps675s startup/providers,150s Bob opening,180s
+non-target command/reply/persistence/collection,360s Core-only accounting and60s
+shutdown. Each of TWO targets retains120s public/Fund plus60s Bitcoin/late/final
+join. OBS5 measured2.324846s Bitcoin plus8.507920s final join within66.429788s
+whole target; late decision/consume/refresh intervals overlap. These estimates
+are neither maxima nor new stage timeouts. Whole actions1785+cleanup600=2385s;
+native actions through Stop1425+the full600=2025s. At H5968 nominal room is2100s,
+with75s nominal slack and rounded end6137<6143. Public suffix growth from H5798
+can reach344 blocks through target H6142, with authenticated H+1=6143; both
+selections retain their own full unselected replay and2048/2047 bounds.
+
+For24, choose the command/source/reply parent once within original action/source,
+funded-service and initial/current native nominal cleanup bounds. Both targets,
+late scheduling, reply delivery and persistence inherit it. The existing provider
+watch also samples actual native height and requests authenticated owner Stop
+at the selected cleanup boundary or parent expiry; it stops polling when native
+shutdown begins. Nominal cadence does not guarantee runway. Keep current capacity,
+14-handovers, native6144/monitor6143, signed300/300/2 and safe Stop authoritative.
+
+Collect the actual successful current Bob result and healthy terminal, then safely
+stop native and its public source before the maintained live Core accountant.
+Retain the same parent and Core/service checks; perform no native RPC/restart after
+Stop. Reuse NS7 receiving/native accounting and NS4 replay for immutable final joins.
+Whole-scope PASS requires original accounting, terminals, collection and cleanup.
+A conclusive failure closes24 without redispatch, renewal or successor25; publish
+useful scoped work and the six timing categories in the maintained S08 report.
+
+#### OBS6 actual result: slot24 closed at the controller provenance join
+
+Slot24/r27/v21 is **CONSUMED AND CLOSED**. The selected runtime at
+`0b43afc58a7474421cffa74d1ceb82352cbf1579` delivered and durably saved the actual
+Observed reply, with current Capture.call exit0 and a healthy Bob terminal.
+One public target verified H6001/H6002 in68.381305s from unchanged H5798/gen140;
+all four observation-driven work deltas remained zero. Its one late refresh was
+durably consumed and completed499->505; used/AFTER/ACK remain preserved, including
+the actual guest-only records. The original UNKNOWN and prior r22/r23/r26 remain.
+
+The controller then refused `S08_OBS2_DISTINCT_AUTHENTICATED_OBSERVATION_BASE_AND_TARGET`:
+it read provenance from the response's top level, while the runtime nests it under
+`abort_observation`. The offline correction reads that maintained nested contract;
+its focused regression also rejects a top-level substitute and wrong H+1. The
+finite collector additionally includes OBS6/r27 decision/dispatch/refresh names;
+a focused production-collector check covers import, idempotence and changed-output
+refusal. Neither correction was adopted into the closed run or used to resume it.
+No Rust rebuild, native restart, new owner command or accounting RPC followed.
+
+Core-only accounting was **NOT_ENTERED/NOT_RUN** and final financial joins were
+**NOT_REACHED**. Failure cleanup safely stopped native at signed H6008 in5.750053s,
+completed by2026-11-14 13:47:06.927 UTC. Complete teardown took7.255230s; all724
+recorded owned PIDs were absent,14 ports closed, provider/Core exited0 and overrun
+was zero. The preserved command/source cutoff remained unchanged. Whole-scope
+PASS is **NOT_ACHIEVED**; no successor25 or further original activity is selected.
+The maintained support report contains all six timings, target/freshness/reply/
+refresh facts and actual artifact origins. Historical OBS5 cause remains
+**UNESTABLISHED**; this current successful191.810s reply does not prove its cause.
+
+#### Later owner authorization: separate Core-only completion
+
+The owner subsequently authorized two additional slots. Closed24/r27/v21 already
+contains the exact durable Observed reply, successful current `Capture.call`,
+healthy Bob terminal and safe failure-cleanup Stop at H6008. Its controller remains
+failed and closed: it did not take the early-success accounting transition. At
+H6008 the unchanged2025s native forecast does not fit the remaining1620 nominal
+seconds. Reuse that completed native decision; keep native services stopped.
+
+`scripts/swaps-s08-accounting.py` admits only separate Core-only slots25 and26,
+with7200/6600/600 outer/action/cleanup limits and the existing funded-service
+horizon. Offline `prepare` records this owner's exact grant after checking the
+original preserved result, phase/process/terminal/Stop/checkpoint closure and
+unchanged stopped native metadata. The run pins its Python source closure, starts
+only the enrolled Bitcoin Core in a private network namespace, executes the
+maintained original accountant, safely stops Core, then completes the immutable
+NS7/NS4 joins. Decimal RPC values remain exact. The remaining conservative forecast
+is675s startup +360s accounting +60s shutdown +600s cleanup, without a new native
+growth allocation. These are planning estimates, not RPC timeouts or maxima.
+
+After the one-time offline preparation, the selected command is
+`python3 -B scripts/swaps-s08-accounting.py run --slot 25`. Each attempt keeps its
+own accounting, journey, replay-binding and cleanup outputs. A failed25 stays
+closed;26 requires an explicit correction record naming25's closed result and the
+corrected source identity. There is no automatic retry. The historical native
+Stop and old failed parent remain separate from the new Core-only parent; the new
+grant does not renew old freshness or authorize native restart, Abort, target,
+refresh, receiving, replay, proof or payment. Only an actually successful accountant,
+final joins, terminals and cleanup may publish the final accounting selection.
+
+Slot25 completed on2026-11-14 at14:33:38 UTC with
+`LOCAL_SWAP_MONITOR_AND_RECOVERY_PASS`. The original accountant made16 live RPCs
+in0.019446s (0.019631s checked accounting;0.020351s enclosing stage): Fund and Claim
+each retained1000000sat principal and1000sat fee, with9000/99000sat change;
+the100000sat refund reserve remained unspent. Setup fees were a separate846sat.
+The canonical source tip stayed H505; no new refresh or observation occurred.
+Core startup/validation took0.488796s, authenticated normal shutdown0.072043s,
+and clock through final closed result0.612970s, with no cleanup overrun. The
+maintained NS7/native/NS4 final joins passed after Core stopped. Original24 remains
+failed/closed, installed native remains24/H6008, and26 is unused. Private results
+are in `r2/accounting-continuations/slot-25`, with process/lifecycle receipts in
+`.local/CEC-SWAPS/S08/obs6-continuation/slot-25`; no private evidence is committed.
+
 ### S08 live shared-account fixture
 
 The S08 runner admits a fresh signed DposS06Local chain with 12000 ms

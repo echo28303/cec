@@ -1803,7 +1803,7 @@ mod genuine_reader_adoption_tests {
         let paths = OperationalExecutionPaths::selected().unwrap();
         assert!(matches!(
             paths.ordinal,
-            14 | 15 | 16 | 17 | 18 | 19 | 20 | 21 | 22 | 23
+            14 | 15 | 16 | 17 | 18 | 19 | 20 | 21 | 22 | 23 | 24
         ));
         let permit_raw = read_private(&root.join(paths.permit_file()), 16384);
         let permit = VerifiedOperationalExtension::verify(&permit_raw).unwrap();

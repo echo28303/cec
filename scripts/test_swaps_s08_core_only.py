@@ -121,6 +121,9 @@ def observation_fixture(s, journey, events):
     namespace.put(s.ROOT,f's08-intake-only-phase-evidence-r{s.OPERATIONAL_RUN_ORDINAL+3}.json',dict(
         schema='cec-swaps-s08-intake-only-phase-evidence-v1',run_ordinal=s.OPERATIONAL_RUN_ORDINAL,
         phases=phases,actor_reports=[actor]))
+    label=f's08-command-final-external-bob-tail-r{s.OPERATIONAL_RUN_ORDINAL+3}'
+    namespace.put(s.ROOT/'captures'/label,'wait.json',dict(actual_exit=0,completed_without_native_ready=False,timed_out=False))
+    namespace.put(s.ROOT/'captures'/label,'process.json',dict(label=label,capture=label))
     journey.intake_phases=phases;journey.intake_actor_reports=[actor]
     journey.intake_authority=authority
     journey.operational_context=dict(native_funding=dict(trade_id_hex=s.C1_TRADE))
@@ -187,8 +190,8 @@ class NativeFacade:
 
 
 class ConnectedBoundaryTests(unittest.TestCase):
-    def run_boundary(self, root, failure=None, service_seconds=10000):
-        s=ns4.controller(23);s.ROOT=root;events=[]
+    def run_boundary(self, root, failure=None, service_seconds=10000, ordinal=23):
+        s=ns4.controller(ordinal);s.ROOT=root;events=[]
         journey=s.IntakeOnlyJourney.__new__(s.IntakeOnlyJourney)
         bob,service,tree=observation_fixture(s,journey,events)
         setup,external,rows,reserve=accounting_fixture(s,journey,events)
@@ -245,7 +248,7 @@ class ConnectedBoundaryTests(unittest.TestCase):
         if failure=='missing_result':(tree/'results/final-external-bob.json').unlink()
         if failure=='refused_result':
             outcome['response']['status']='refused';namespace.put(tree,'results/final-external-bob.json',outcome)
-        if failure=='missing_terminal':(root/'s08-intake-only-phase-evidence-r26.json').unlink()
+        if failure=='missing_terminal':(root/f's08-intake-only-phase-evidence-r{s.OPERATIONAL_RUN_ORDINAL+3}.json').unlink()
         if failure=='accountant':rows['22'*32]['blockhash']='reorg'
         primary=None
         with mock.patch.object(s,'mounted_input_roles',return_value=set()), \

@@ -7123,7 +7123,7 @@ fn receive_only_command(command: &TypedRuntimeCommand, abort_trade: Option<Id>) 
 }
 // This is the same independently selected parent consumed by the real Abort
 // backend. Missing scope/parent never creates a fresh transport allowance.
-fn selected_abort_reply_parent(
+pub(crate) fn selected_abort_reply_parent(
     receive_only: bool,
     trade: Option<Id>,
     parent: Option<Instant>,
