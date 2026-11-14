@@ -68,3 +68,6 @@ mod b05_terminal_tests;
 
 #[cfg(test)]
 mod b05_f1_owner_tests;
+
+#[cfg(all(test, feature = "pndr-local-network-candidate"))]
+mod b07_service_tests;

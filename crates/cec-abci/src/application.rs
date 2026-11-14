@@ -427,6 +427,8 @@ impl CecApplication {
         if !genesis.ledger().descriptor().dpos_authority_continuity()
             || genesis.ledger().descriptor().dpos_b06_local()
             || genesis.ledger().descriptor().dpos_b04_local()
+            || (genesis.ledger().descriptor().dpos_b07_local()
+                && !genesis.ledger().descriptor().network_admission_allowed())
         {
             return Err(cec_store::StoreError::Configuration);
         }
@@ -515,7 +517,8 @@ impl CecApplication {
     ) -> Result<Self, cec_store::StoreError> {
         let s07_evidence_only =
             cfg!(test) && s07_evidence_only && genesis.ledger().descriptor().dpos_s07_core();
-        if (genesis.ledger().descriptor().dpos_b06_local()
+        if (genesis.ledger().descriptor().dpos_b07_local()
+            || genesis.ledger().descriptor().dpos_b06_local()
             || genesis.ledger().descriptor().dpos_b04_local())
             && !genesis.ledger().descriptor().network_admission_allowed()
         {
@@ -532,7 +535,8 @@ impl CecApplication {
                         || (source.helper.authority_continuity()
                             && genesis.ledger().descriptor().dpos_authority_continuity()))
                         && genesis.ledger().evidence_rpc_matches(&source.rpc)
-                        && !genesis.ledger().descriptor().network_admission_allowed()
+                        && (!genesis.ledger().descriptor().network_admission_allowed()
+                            || genesis.ledger().descriptor().dpos_b07_local())
                 })
                 .ok_or(cec_store::StoreError::Configuration)?;
             Some(Arc::new(operational_entry::ProjectionFile::open(

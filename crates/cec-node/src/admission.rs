@@ -105,10 +105,12 @@ pub(crate) struct State {
     per_bytes: usize,
     per_work: u128,
     pub ready: bool,
+    pub closed: bool,
 }
 pub(crate) struct Registry {
     pub state: Mutex<State>,
     pub changed: Notify,
+    pub service: crate::service::Service,
     #[cfg(test)]
     snapshot_latch: Mutex<Option<Arc<std::sync::Barrier>>>,
 }
@@ -151,11 +153,27 @@ impl Registry {
                 per_bytes: bytes,
                 per_work: work,
                 ready: true,
+                closed: false,
             }),
             changed: Notify::new(),
+            service: crate::service::Service::default(),
             #[cfg(test)]
             snapshot_latch: Mutex::new(None),
         }))
+    }
+    pub fn close(&self) -> Result<()> {
+        let mut state = self.state.lock().map_err(|_| Code::SafetyHalt)?;
+        state.closed = true;
+        state.ready = false;
+        state.generation = state.generation.checked_add(1).ok_or(Code::SafetyHalt)?;
+        self.service.quiesce()?;
+        drop(state);
+        self.changed.notify_waiters();
+        Ok(())
+    }
+    pub fn counts(&self) -> Result<(usize, usize)> {
+        let state = self.state.lock().map_err(|_| Code::SafetyHalt)?;
+        Ok((state.queued.count, state.active.count))
     }
     pub fn contains(&self, id: &Id) -> Result<bool> {
         Ok(self
@@ -257,6 +275,9 @@ impl State {
         }
     }
     pub fn insert(&mut self, checked: Arc<Checked>) -> Result<bool> {
+        if self.closed {
+            return Err(Code::NotReady);
+        }
         if self
             .duplicate(checked.id, &checked.bytes, &checked.context, checked.policy)?
             .is_some()
@@ -292,7 +313,7 @@ impl State {
         state: &mut Self,
         tiers: &BTreeMap<Id, Option<u8>>,
     ) -> Result<Option<Lease>> {
-        if state.active.count >= state.active_cap.count {
+        if state.closed || state.active.count >= state.active_cap.count {
             return Ok(None);
         }
         let mut best: Option<(&Id, &Entry, u8)> = None;
@@ -407,6 +428,33 @@ mod tests {
             &tiers.iter().map(|(id, t)| ([*id; 32], *t)).collect(),
         )
         .unwrap()
+    }
+    #[test]
+    fn permanent_close_refuses_admission_and_queued_starts_but_retains_active_lease() {
+        let registry = Registry::bounded(2, 1, 10, 10).unwrap();
+        registry
+            .state
+            .lock()
+            .unwrap()
+            .insert(checked(1, 0, 1, 1))
+            .unwrap();
+        let lease = take(&registry, &[(1, Some(2))]).unwrap();
+        registry
+            .state
+            .lock()
+            .unwrap()
+            .insert(checked(2, 0, 1, 1))
+            .unwrap();
+        registry.close().unwrap();
+        assert!(registry.state.lock().unwrap().closed);
+        assert_eq!(
+            registry.state.lock().unwrap().insert(checked(3, 0, 1, 1)),
+            Err(Code::NotReady)
+        );
+        assert!(take(&registry, &[(2, Some(2))]).is_none());
+        assert_eq!(registry.counts().unwrap(), (1, 1));
+        drop(lease);
+        assert_eq!(registry.counts().unwrap(), (1, 0));
     }
     #[test]
     fn rates_ties_zero_duties_and_full_id_fallback() {

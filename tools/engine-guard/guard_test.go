@@ -231,6 +231,21 @@ func TestPartialVoteAndSelectiveHistoryLoss(t *testing.T) {
 			if opened, err := openGuard(o.Home, o.GuardDirectory, false); err == nil {
 				opened.Close()
 				t.Fatal("damaged/stale private history silently resumed")
+			} else {
+				expected := map[string]string{
+					"truncated-journal": "incomplete journal checksum",
+					"old-journal":       "native state and retained guard disagree",
+					"old-state":         "native state and retained guard disagree",
+					"empty-state":       "native state and retained guard disagree",
+					"corrupt-state":     "native state and retained guard disagree",
+					"empty-journal":     "empty journal",
+				}
+				if cause, ok := expected[mutation]; ok && err.Error() != cause {
+					t.Fatalf("wrong refusal for %s: %v", mutation, err)
+				}
+				if mutation == "missing-journal" && err.Error() != "required file unavailable" {
+					t.Fatalf("missing journal wrong refusal: %v", err)
+				}
 			}
 		})
 	}

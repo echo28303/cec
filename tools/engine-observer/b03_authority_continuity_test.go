@@ -67,3 +67,24 @@ func TestB03DynamicNativeHistoryAndCapability(t *testing.T) {
 		t.Fatal("33 active admitted")
 	}
 }
+
+// The new schema selects only the existing keyed verifier, never an unkeyed fallback.
+func TestB07ExactNativeObserverSelection(t *testing.T) {
+	f := s07FreshFixture(t)
+	roster := make([]map[string]string, len(f.genesis.Validators))
+	for i, v := range f.genesis.Validators {
+		roster[i] = map[string]string{"comet_public_key_hex": hex.EncodeToString(v.PubKey.Bytes())}
+	}
+	selectWith := func(schema, profile string, key knownSubsetCapability) error {
+		descriptor, _ := json.Marshal(map[string]interface{}{"schema_version": schema, "roster": roster, "staking": map[string]string{"local_profile_hex": profile}})
+		f.genesis.AppState, _ = json.Marshal(map[string]string{"schema_version": "cec-engine-app-state-nam-v1", "network_descriptor_hex": hex.EncodeToString(descriptor)})
+		_, e := selectNativeCapability(f.genesis, key)
+		return e
+	}
+	if e := selectWith(b07LocalSchema, b03AuthorityContinuityProfile, b03AuthorityContinuityCapability); e != nil {
+		t.Fatal(e)
+	}
+	if selectWith(b07LocalSchema, b03AuthorityContinuityProfile, 0) == nil || selectWith(b07LocalSchema+"-future", b03AuthorityContinuityProfile, b03AuthorityContinuityCapability) == nil || selectWith(b07LocalSchema, b01NativeLifecycleProfile, b03AuthorityContinuityCapability) == nil {
+		t.Fatal("crossed B07 observer selection")
+	}
+}

@@ -144,6 +144,9 @@ pub(crate) fn validate_response_emission(
 }
 pub fn cheap_payment(node: &Node, raw: &[u8]) -> Result<()> {
     node.require_network_admission()?;
+    if node.admission.service.closing() {
+        return Err(Code::NotReady);
+    }
     if node.descriptor.dpos_reward_only() {
         return Err(Code::FastPathDisabled);
     }

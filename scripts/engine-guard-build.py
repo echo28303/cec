@@ -114,7 +114,10 @@ def main() -> None:
     if args.b03_f1_stopped_history and args.b01_native_lifecycle:
         raise ValueError("select one scoped stopped-history adapter")
     if args.b03_f1_stopped_history:
-        test_files += ["b03_f1_stopped_history_capture_test.go"]
+        # The shared stopped reader also owns the later exact B05 export domain.
+        # Include its definitions when compiling this adapter, without selecting
+        # or executing that historical fixture.
+        test_files += ["b03_f1_stopped_history_capture_test.go", "b05_export_test.go"]
         test_helpers = {"capture_reader_test.go": ROOT / "tools/stopped-native-history/reader.go",
                         "capture_encoding_test.go": ROOT / "tools/stopped-native-history/encoding.go"}
     if args.b01_native_lifecycle:

@@ -206,6 +206,26 @@ pub(crate) fn validate_configuration(config: &Config, genesis: &ApplicationGenes
         .iter()
         .position(|n| n["engine_node_id"] == config.engine_node_id)
         .ok_or(Code::WrongNetwork)?;
+    if descriptor.dpos_b07_local() {
+        let root = Path::new(cec_core::pndr_dpos_b07_binding::RUN_ROOT);
+        let owner = root.join(format!("v{own}"));
+        if !config.dpos_b07_local_service
+            || config.selected_financial_history()?.is_some()
+            || config.engine_genesis != owner.join("engine/config/genesis.json")
+            || config.database != owner.join("writer/db")
+            || config.identity != owner.join("writer/identity")
+            || config.transport_key != owner.join("transport.key")
+            || config.metrics_token != owner.join("metrics.token")
+            || config.profile_dir != root.join("profile")
+            || config.native_observer != root.join("bin/helper")
+            || config.anchor_sync.guard_directory != owner.join("guard")
+            || config.pndr_local_authorization.as_deref()
+                != Some(root.join("authorization.json").as_path())
+            || config.private_api_unix.is_some()
+        {
+            return Err(Code::WrongProfile);
+        }
+    }
     if descriptor.dpos_b04_local()
         || descriptor.dpos_b06_local()
         || descriptor.dpos_s06_local()
@@ -277,10 +297,26 @@ pub(crate) fn validate_configuration(config: &Config, genesis: &ApplicationGenes
     {
         return Err(Code::WrongNetwork);
     }
+    // The own address is the listener; remote addresses pass through the exact
+    // test-owned byte relays admitted in this B07 permit. Relays grant no votes.
+    let mut route_nodes = nodes.clone();
+    if descriptor.dpos_b07_local() {
+        for (index, route_node) in route_nodes.iter_mut().enumerate() {
+            if index != own {
+                let endpoint: std::net::SocketAddr = text(&route_node["financial_proxy_address"])?
+                    .parse()
+                    .map_err(|_| Code::WrongNetwork)?;
+                route_node["transport_address"] = serde_json::json!(match endpoint.ip() {
+                    std::net::IpAddr::V4(ip) => format!("/ip4/{ip}/tcp/{}", endpoint.port()),
+                    std::net::IpAddr::V6(ip) => format!("/ip6/{ip}/tcp/{}", endpoint.port()),
+                });
+            }
+        }
+    }
     validate_topology_routes(
         &config.routes,
         &config.anchor_sync.sources,
-        nodes,
+        &route_nodes,
         own,
         descriptor.dpos_enabled(),
         descriptor.dpos_reward_only() || descriptor.dpos_native_financial(),

@@ -626,7 +626,8 @@ impl NativePrefix {
         data: &crate::joint_head::RetainedReplay,
         genesis: &ApplicationGenesis,
     ) -> Result<Self, ReplayError> {
-        if genesis.ledger().descriptor().dpos_b06_local()
+        if genesis.ledger().descriptor().dpos_b07_local()
+            || genesis.ledger().descriptor().dpos_b06_local()
             || genesis.ledger().descriptor().dpos_b04_local()
         {
             if !genesis.ledger().descriptor().network_admission_allowed()

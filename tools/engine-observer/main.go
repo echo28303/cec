@@ -45,6 +45,7 @@ const s08EmergencyRemovalProfile = "5e743d29f53ea1cb7e805221db1cd6ea27c555faefee
 const s08RotationRemovalProfile = "f9fccc8600a9d6c7cf08527e833b385c4eaaca3e4fcdc178265473cd4ff9c4db"
 const s08OperationalEntrySchema = "cec-network-dpos-s08-operational-entry-local-v1"
 const b03AuthorityContinuitySchema = "cec-network-dpos-b03-authority-continuity-local-v1"
+const b07LocalSchema = "cec-network-dpos-b07-service-local-v1"
 const b06LocalSchema = "cec-network-dpos-b06-f1-local-v1"
 const b04LocalSchema = "cec-network-dpos-b04-local-v1"
 
@@ -121,7 +122,7 @@ func (d nativeDescriptorSelection) claimsOperationalEntry() bool {
 }
 
 func (d nativeDescriptorSelection) claimsOperationalNative() bool {
-	return d.Schema == b03AuthorityContinuitySchema || d.Schema == b06LocalSchema || d.Schema == b04LocalSchema || d.Staking.Profile == b03AuthorityContinuityProfile || d.claimsOperationalEntry() || d.Schema == b01NativeLifecycleSchema || d.Staking.Profile == b01NativeLifecycleProfile
+	return d.Schema == b07LocalSchema || d.Schema == b03AuthorityContinuitySchema || d.Schema == b06LocalSchema || d.Schema == b04LocalSchema || d.Staking.Profile == b03AuthorityContinuityProfile || d.claimsOperationalEntry() || d.Schema == b01NativeLifecycleSchema || d.Staking.Profile == b01NativeLifecycleProfile
 }
 
 func selectNativeCapability(genesis *types.GenesisDoc, keyed knownSubsetCapability) (knownSubsetCapability, error) {
@@ -134,7 +135,7 @@ func selectNativeCapability(genesis *types.GenesisDoc, keyed knownSubsetCapabili
 	}
 	var capability knownSubsetCapability
 	switch {
-	case keyed == b03AuthorityContinuityCapability && (descriptor.Schema == b03AuthorityContinuitySchema || descriptor.Schema == b06LocalSchema || descriptor.Schema == b04LocalSchema) && descriptor.Staking.Profile == b03AuthorityContinuityProfile:
+	case keyed == b03AuthorityContinuityCapability && (descriptor.Schema == b07LocalSchema || descriptor.Schema == b03AuthorityContinuitySchema || descriptor.Schema == b06LocalSchema || descriptor.Schema == b04LocalSchema) && descriptor.Staking.Profile == b03AuthorityContinuityProfile:
 		capability = b03AuthorityContinuityCapability
 	case keyed == b01NativeLifecycleCapability && descriptor.Schema == b01NativeLifecycleSchema && descriptor.Staking.Profile == b01NativeLifecycleProfile:
 		capability = b01NativeLifecycleCapability
@@ -1971,7 +1972,7 @@ func (h *rotationKeyHistory) maxKeys() int {
 
 func newRotationKeyHistory(genesis *types.GenesisDoc) *rotationKeyHistory {
 	h := &rotationKeyHistory{used: make(map[string]bool), removed: make(map[string]bool)}
-	if d, err := readNativeDescriptorSelection(genesis); err == nil && (d.Schema == b03AuthorityContinuitySchema || d.Schema == b06LocalSchema || d.Schema == b04LocalSchema) && d.Staking.Profile == b03AuthorityContinuityProfile {
+	if d, err := readNativeDescriptorSelection(genesis); err == nil && (d.Schema == b07LocalSchema || d.Schema == b03AuthorityContinuitySchema || d.Schema == b06LocalSchema || d.Schema == b04LocalSchema) && d.Staking.Profile == b03AuthorityContinuityProfile {
 		h.capability = b03AuthorityContinuityCapability
 	}
 	for _, v := range genesis.Validators {

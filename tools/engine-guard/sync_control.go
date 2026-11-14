@@ -51,6 +51,7 @@ type nativeSyncControl struct {
 	hasPeers      bool
 	snapshot      func() syncNativeSnapshot
 	healthy       func() bool
+	signerStatus  func() (string, bool, string)
 	now           func() time.Time
 	tickets       chan *syncRestartTicket
 	pending       *syncRestartTicket
@@ -163,6 +164,28 @@ func newNativeSyncControl(options launchOptions, n *node.Node, g *guard) (*nativ
 			}
 			return syncNativeSnapshot{State: view.state, BlockSync: n.ConsensusReactor().WaitSync()}
 		}
+	}
+	control.signerStatus = func() (string, bool, string) {
+		g.mu.Lock()
+		defer g.mu.Unlock()
+		_, height, _, _, err := stateFields(g.expectedState)
+		if err != nil {
+			return "", false, "PRIVATE_STATE_UNAVAILABLE"
+		}
+		floor := strconv.FormatInt(height, 10)
+		if g.closed {
+			return floor, false, "STOPPED"
+		}
+		if g.halted || g.terminalFence != nil {
+			return floor, false, "GUARDED"
+		}
+		if g.pending != nil {
+			return floor, false, "PRIVATE_INTENT_PENDING"
+		}
+		if g.bound == nil || *g.bound != retained {
+			return floor, false, "BINDING_UNAVAILABLE"
+		}
+		return floor, true, "USABLE"
 	}
 	control.healthy = func() bool {
 		g.mu.Lock()
@@ -349,7 +372,15 @@ func (c *nativeSyncControl) verifyHint(state sm.State, raw []byte, deadline time
 }
 
 func (c *nativeSyncControl) response(request syncRequest, view syncNativeSnapshot, outcome, code string) syncResponse {
+	floor, usable, reason := "", false, "UNAVAILABLE"
+	if c.signerStatus != nil {
+		floor, usable, reason = c.signerStatus()
+	}
+	if c.closed.Load() || c.stopping {
+		usable, reason = false, "STOPPING"
+	}
 	return syncResponse{
+		PrivateSigningHeight: floor, SignerUsable: usable, SignerReason: reason,
 		Schema: syncControlSchema, syncContext: c.context, RequestID: request.RequestID, SessionNonce: c.nonce,
 		ControlEpoch: strconv.FormatUint(c.epoch.Load(), 10),
 		Outcome:      outcome, Code: code, NativeHeight: strconv.FormatInt(view.State.LastBlockHeight, 10),

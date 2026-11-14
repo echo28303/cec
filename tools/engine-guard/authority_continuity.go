@@ -326,7 +326,7 @@ func continuityPossessionMessage(r genesisPopRequest, public string) ([]byte, er
 
 func continuityEnrolledSyncKeys(gen *types.GenesisDoc, d *dposP3DescriptorData, b binding, id identity, pop *genesisPopRequest, result *genesisPopResult) (map[string]bool, error) {
 	fail := func() (map[string]bool, error) { return nil, errors.New("B03 non-genesis custody enrollment refused") }
-	if d == nil || d.Schema != continuityDescriptorSchema || pop == nil || result == nil || pop.Schema != continuityLivePopSchema || result.Schema != genesisPopResultSchema(pop.Schema) || result.PublicKey != id.PublicKey || result.Context != pop.Context {
+	if d == nil || !continuityDescriptor(d.Schema) || pop == nil || result == nil || pop.Schema != continuityLivePopSchema || result.Schema != genesisPopResultSchema(pop.Schema) || result.PublicKey != id.PublicKey || result.Context != pop.Context {
 		return fail()
 	}
 	message, e := genesisPopMessage(*pop, id.PublicKey)

@@ -26,6 +26,7 @@ import (
 	"github.com/cometbft/cometbft/types"
 )
 
+const b07ServiceRoot = "/media/echo/WD4TB1/privacy_coin/cec_subagents/nam-dpos-main-integration-source/.local/dpos-b07/service-01"
 const b03F1NativeRoot = "/media/echo/WD4TB1/privacy_coin/cec_subagents/nam-dpos-main-integration-source/.local/dpos-b03-f1/native-01"
 const b03F2NativeRoot = "/media/echo/WD4TB1/privacy_coin/cec_subagents/nam-dpos-main-integration-source/.local/dpos-b03-f2/native-01"
 const b05CaptureNativeRoot = "/media/echo/WD4TB1/privacy_coin/cec_subagents/nam-dpos-main-integration-source/.local/dpos-b05/native-01"
@@ -33,6 +34,8 @@ const b03F1Height = int64(128)
 
 func b03FollowupCaptureSchemas(root string) (string, string) {
 	switch root {
+	case b07ServiceRoot:
+		return "cec-b07-stopped-public-history-job-v1", "cec-b07-stopped-public-history-capture-v1"
 	case b03F1NativeRoot:
 		return "cec-b03-f1-stopped-public-history-job-v1", "cec-b03-f1-stopped-public-history-capture-v1"
 	case b05OfflineExportRoot:
@@ -44,6 +47,19 @@ func b03FollowupCaptureSchemas(root string) (string, string) {
 	default:
 		return "", ""
 	}
+}
+
+// Each historical job retains its exact descriptor domain. Sharing the replay
+// implementation cannot widen any prior root/schema admission.
+func b03FollowupCaptureDescriptorMatches(root, schema string) bool {
+	jobSchema, _ := b03FollowupCaptureSchemas(root)
+	if jobSchema == "" {
+		return false
+	}
+	if root == b07ServiceRoot {
+		return schema == b07DescriptorSchema
+	}
+	return schema == continuityDescriptorSchema
 }
 
 type b03F1CaptureSlot struct {
@@ -91,8 +107,14 @@ func b03F1CaptureJobShape(j b03F1CaptureJob) error {
 	if jobSchema == "" || j.Schema != jobSchema || !lowerHex(j.RunID, 16) || !lowerHex(j.ConfigHash, 32) || !lowerHex(j.Genesis, 32) || !lowerHex(j.Image, 32) || j.ExpectedHeight < 1 || j.ExpectedHeight > b03F1Height || len(j.Slots) < 1 || len(j.Slots) > 5 || filepath.Dir(j.Output) != filepath.Join(j.Run, "captures") || filepath.Base(j.Output) == "." {
 		return errors.New("B03_F1_CAPTURE_JOB_BINDING")
 	}
+	if j.Run == b07ServiceRoot && len(j.Slots) != 4 {
+		return errors.New("B07_CAPTURE_FOUR_ORIGINALS")
+	}
 	seen := map[int]bool{}
 	for _, s := range j.Slots {
+		if j.Run == b07ServiceRoot && (s.Index < 0 || s.Index > 3) {
+			return errors.New("B07_CAPTURE_ORIGINAL_SLOT")
+		}
 		if (j.Run == b05CaptureNativeRoot || j.Run == b05OfflineExportRoot) && s.Index > 4 {
 			return errors.New("B05_CAPTURE_SLOT_BINDING")
 		}
@@ -221,6 +243,9 @@ func b03F1Capture(j b03F1CaptureJob) (result *b03F1CaptureResult, err error) {
 		} `json:"nodes"`
 	}
 	nodes := 6
+	if j.Run == b07ServiceRoot {
+		nodes = 4
+	}
 	if j.Run == b05CaptureNativeRoot || j.Run == b05OfflineExportRoot {
 		nodes = 5
 	}
@@ -255,7 +280,7 @@ func b03F1Capture(j b03F1CaptureJob) (result *b03F1CaptureResult, err error) {
 			return nil, errors.New("B03_F1_CAPTURE_GENESIS_CONFIG")
 		}
 		descriptor, e := readDposP3Descriptor(&gen, j.ConfigHash)
-		if e != nil || descriptor == nil || descriptor.Schema != continuityDescriptorSchema {
+		if e != nil || descriptor == nil || !b03FollowupCaptureDescriptorMatches(j.Run, descriptor.Schema) {
 			return nil, errors.New("B03_F1_CAPTURE_CAPABILITY")
 		}
 		originalGen, originalConfig := sha(genRaw), sha(configRaw)
@@ -531,5 +556,45 @@ func TestB03F1CaptureDynamicSignedPublicHistory(t *testing.T) {
 	c.blocks = store.NewBlockStore(blockDB)
 	if _, _, e := b03F1CapturePair(c, gen, 3); e == nil {
 		t.Fatal("insufficient weighted tip quorum accepted")
+	}
+}
+
+func TestB07CaptureProducerConsumerExactBindings(t *testing.T) {
+	if !b03FollowupCaptureDescriptorMatches(b07ServiceRoot, b07DescriptorSchema) ||
+		b03FollowupCaptureDescriptorMatches(b07ServiceRoot, continuityDescriptorSchema) {
+		t.Fatal("B07 root accepted historical descriptor domain")
+	}
+	for _, root := range []string{b03F1NativeRoot, b03F2NativeRoot, b05CaptureNativeRoot, b05OfflineExportRoot} {
+		if !b03FollowupCaptureDescriptorMatches(root, continuityDescriptorSchema) ||
+			b03FollowupCaptureDescriptorMatches(root, b07DescriptorSchema) {
+			t.Fatal("historical root accepted B07 descriptor domain", root)
+		}
+	}
+	if b03FollowupCaptureDescriptorMatches(b07ServiceRoot+"-other", b07DescriptorSchema) {
+		t.Fatal("unknown root accepted B07 descriptor domain")
+	}
+	schema, result := b03FollowupCaptureSchemas(b07ServiceRoot)
+	if schema != "cec-b07-stopped-public-history-job-v1" || result != "cec-b07-stopped-public-history-capture-v1" {
+		t.Fatal("B07 schema join")
+	}
+	j := b03F1CaptureJob{Schema: schema, Run: b07ServiceRoot, RunID: fmt.Sprintf("%032x", 1), ConfigHash: fmt.Sprintf("%064x", 2), Genesis: fmt.Sprintf("%064x", 3), Image: fmt.Sprintf("%064x", 4), ExpectedHeight: 1, Output: filepath.Join(b07ServiceRoot, "captures", "fresh-data-only")}
+	for i := 0; i < 4; i++ {
+		j.Slots = append(j.Slots, b03F1CaptureSlot{Index: i, PublicKey: fmt.Sprintf("%064x", i+10), NativeConfig: fmt.Sprintf("%064x", i+20), ExpectedAppHash: fmt.Sprintf("%064x", 30), ExpectedHeight: 1})
+	}
+	if e := b03F1CaptureJobShape(j); e != nil {
+		t.Fatal(e)
+	}
+	for _, mutate := range []func(*b03F1CaptureJob){
+		func(j *b03F1CaptureJob) { j.Schema = "cec-b03-f1-stopped-public-history-job-v1" },
+		func(j *b03F1CaptureJob) { j.Run += "-other" },
+		func(j *b03F1CaptureJob) { j.Slots = j.Slots[:3] },
+		func(j *b03F1CaptureJob) { j.Slots[3].Index = 4 },
+	} {
+		wrong := j
+		wrong.Slots = append([]b03F1CaptureSlot{}, j.Slots...)
+		mutate(&wrong)
+		if b03F1CaptureJobShape(wrong) == nil {
+			t.Fatal("crossed B07 root/schema/topology accepted")
+		}
 	}
 }

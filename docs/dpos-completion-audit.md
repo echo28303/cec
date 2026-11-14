@@ -3,12 +3,12 @@
 2026-11-11 UTC. Accepted post-S13-P1 cut: source `9f3a6971c6890e8e495aa4d5346de53eb16af6cb`;
 support `5925776d8eb3225c8bb32be779dbf155f3daa57d`, both `codex/dpos`.
 
-Current progress (2026-11-14 UTC): B01/B02/B03/B05/B06 retain their accepted
-scopes. **B04 is FULL SELECTED PASS at local-backend/signed-offline scope**, through
-0062 actual close, F47/authenticated H48, source-denied recovery, payout and
-independent recipient onward/recovered spendability. **4 backend + 4 additional
-testnet outcomes remain; D04 OPEN.** Public consensus/release/activation remain
-unqualified. See [B04 final result](dpos-b04-owner-recovery.md#final-selected-result).
+Current progress (2026-11-14 UTC): B01/B02/B03/B04/B05/B06 retain their accepted
+scopes. **B07 is FULL SELECTED local operator-service PASS**: ordinary native
+progress, same-custody reconnect/restart, active collector drain, F12/authenticated
+H13 and actual process/helper/socket/lock closure. **3 backend + 4 additional
+testnet outcomes remain; D04 OPEN.** Public release/activation remain unqualified.
+See [B07 supported result](dpos-b07-operator-service.md#2026-11-14-selected-result).
 
 The original A01 assessment tables/closure-route language below retain the
 2026-11-11 baseline and exact original keys. Dated progress retains its as-of
@@ -1199,3 +1199,26 @@ dated failures/UNKNOWNs/old counts and other accepted scopes are unchanged.
 This is local signed-offline/fresh-SystemClock scope; public consensus, whole
 release/AT40/T02 and activation NOT_RUN. Separate codex/dpos source/support
 publication and exact final SHAs/verification/handback are supplied externally.
+
+### 2026-11-14 UTC — B07 selected operator service PASS
+
+**B07 FULL SELECTED local PASS; 3 backend + 4 testnet remain; D04 OPEN.**
+One original four-validator ordinary service invocation 234.704s, no retry/forced
+kill/overrun. Actual H2 startup, one-node absence with 30/40 survivor quorum, SAME
+native and financial custody/journal-prefix restart to H9. Real H9/H11 native
+progress remains separate from financial-blocked status; only two necessary
+all-old/all-target cuts completed. One genuine collector active at stop, followed
+by actual worker/collector zero, native exit with ABCI alive, then application join.
+
+F12 authenticated by signed H13 and four writer checkpoints; all private floors 13,
+writer sequences 37 unchanged after completed barriers. All 14 service/helper groups
+and two stopped collectors reaped cleanly, 24 TCP endpoints closed and locks released.
+Original PENDING_UNKNOWN retained; stopped writers show no original committed
+payment/reserve/vote/receipt/outbox. No repeat financial effect or payment-success
+claim. Original canonical-authorization preflight failure and compile failures
+remain retained; same-root correction repeated no key/proof/service effect.
+
+Focused genuine/refusal checks and one bounded review passed. This does not close
+whole OPEN-20/AT-27/AT-28, qualify T03 physical faults, repair D04 or authorize public
+activation. Mains/S09/B04/history/concurrent work preserved; source/support publish
+separately to codex/dpos. [Contract, evidence and limits](dpos-b07-operator-service.md).

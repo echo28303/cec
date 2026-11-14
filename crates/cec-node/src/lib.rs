@@ -19,6 +19,7 @@ mod publication;
 mod publish_reference;
 mod receipt_relay;
 pub mod runtime;
+mod service;
 mod work;
 
 #[cfg(test)]
@@ -168,9 +169,10 @@ impl Node {
         if self.descriptor.dpos_reward_only() {
             return Err(Code::FastPathDisabled);
         }
-        metrics::readiness(self.ready.load(Ordering::Acquire), || {
-            self.anchor_sync.admission.paused()
-        })
+        metrics::readiness(
+            self.ready.load(Ordering::Acquire) && self.admission.service.fresh_ready(),
+            || self.anchor_sync.admission.paused(),
+        )
         .map_err(|_| Code::NotReady)?;
         // The writer independently checks its durable halt state at every
         // signing transition. This quick readiness check never blocks I/O.
@@ -489,6 +491,7 @@ impl Node {
     }
     pub(crate) fn set_ready(&self, ready: bool) -> Result<()> {
         let mut state = self.admission.state.lock().map_err(|_| Code::SafetyHalt)?;
+        let ready = ready && !state.closed;
         state.ready = ready;
         self.ready.store(ready, Ordering::Release);
         drop(state);
@@ -527,7 +530,12 @@ impl Node {
                         if state.generation != generation {
                             return Ok(None);
                         }
-                        if !state.ready || fence.paused() || view.signing_halted {
+                        if state.closed
+                            || !state.ready
+                            || !self.admission.service.fresh_ready()
+                            || fence.paused()
+                            || view.signing_halted
+                        {
                             return if incoming.is_some() {
                                 Err(Code::NotReady)
                             } else {
@@ -687,7 +695,10 @@ impl Node {
         let p7 = descriptor.dpos_commission_share() && !p11;
         let p10 = descriptor.dpos_reserve_recovery();
         let p9 = descriptor.dpos_reserve_capture() && !p10;
-        let expected_profile = if descriptor.dpos_b06_local() || descriptor.dpos_b04_local() {
+        let expected_profile = if descriptor.dpos_b07_local()
+            || descriptor.dpos_b06_local()
+            || descriptor.dpos_b04_local()
+        {
             cec_ledger::staking::authority_continuity_profile()
         } else if descriptor.swaps_s08_local() {
             cec_core::pndr_s28_capacity::SwapsS08Local::identity()
@@ -751,12 +762,15 @@ impl Node {
         let permit = descriptor
             .local_pndr_authorization()
             .ok_or(Code::WrongProfile)?;
-        if descriptor.dpos_b06_local() || descriptor.dpos_b04_local() {
+        if descriptor.dpos_b07_local() || descriptor.dpos_b06_local() || descriptor.dpos_b04_local()
+        {
             native_validators_exact_source(
                 permit.manifest(),
                 &self.engine,
                 &keys,
-                if descriptor.dpos_b04_local() {
+                if descriptor.dpos_b07_local() {
+                    cec_core::pndr_dpos_b07_binding::AUTHORIZATION_SCHEMA
+                } else if descriptor.dpos_b04_local() {
                     cec_core::pndr_dpos_b04_binding::AUTHORIZATION_SCHEMA
                 } else {
                     cec_core::pndr_dpos_b06_binding::AUTHORIZATION_SCHEMA
@@ -867,6 +881,20 @@ impl Node {
         if !(self.descriptor.dpos_operational_entry() && matches!(&request, Request::GetHealth)) {
             self.require_network_admission()?;
         }
+        if self.admission.service.closing()
+            && !matches!(
+                &request,
+                Request::GetHealth
+                    | Request::GetMetrics
+                    | Request::GetNetwork
+                    | Request::GetPaymentStatus { .. }
+                    | Request::GetFeeContribution { .. }
+                    | Request::GetFeeGroup { .. }
+                    | Request::GetArtifact { .. }
+            )
+        {
+            return Err(Code::NotReady);
+        }
         // Reward-only admission is enforced before decoding client candidates,
         // scheduling proofs or creating any durable financial reservation.
         if self.descriptor.dpos_reward_only() && !reward_only_read_request(&request) {
@@ -874,7 +902,9 @@ impl Node {
         }
         match request {
             Request::DposP5Control { action } => {
-                if self.descriptor.dpos_b06_local() || self.descriptor.dpos_b04_local() {
+                if self.descriptor.dpos_b07_local() {
+                    dpos_p5::control_b07(self.clone(), action, authorization.as_deref()).await
+                } else if self.descriptor.dpos_b06_local() || self.descriptor.dpos_b04_local() {
                     dpos_p5::control_b06(self.clone(), action, authorization.as_deref()).await
                 } else {
                     dpos_p5::control(self.clone(), action, authorization.as_deref()).await
@@ -932,7 +962,10 @@ impl Node {
                 let artifact = self.read(move |node| node.writer.artifacts(selected, tx, 1).map_err(error::store)?.pop().ok_or(Code::NotFound)).await?;
                 // Recheck after the async read handoff: a seal may have
                 // invalidated these cached signature bytes in the meantime.
-                peer::validate_artifact_emission(selected, &artifact, |vote| self.writer.validate_signed_vote_emission(vote).map_err(error::store))?;
+                peer::validate_artifact_emission(selected, &artifact, |vote| {
+                    if self.admission.service.closing() { return Err(Code::NotReady); }
+                    self.writer.validate_signed_vote_emission(vote).map_err(error::store)
+                })?;
                 Ok(
                     json!({"tx_id_hex":tx_id_hex,"kind":kind,"artifact_b64":cec_api::encode(&artifact)}),
                 )
@@ -967,8 +1000,11 @@ impl Node {
                     if let Some(extension) = extension { financial["operational_extension"] = extension; }
                     financial
                 } else { Value::Null };
+                let (queued, active) = node.admission.counts()?;
+                let financial_ready = financial.get("ready").and_then(Value::as_bool);
+                let operator_service = node.admission.service.projection(node.b06_financial.is_some(), node.anchor_sync.admission.paused(), financial_ready, writer.signing_halted, head.height, queued, active)?;
                 Ok(
-                    json!({"ready":current_financial_snapshot&&node.ready.load(Ordering::Acquire)&&!node.anchor_sync.admission.paused(),"consensus_ready":node.ready.load(Ordering::Acquire)&&node.b06_financial.is_none(),"readiness_source":if node.descriptor.dpos_b04_local(){"b04-independent-signed-history"}else if node.b06_financial.is_some(){"b06-independent-signed-history"}else{"native-engine"},"financial":financial,"height":head.height,"state_hash_hex":hex::encode(head.state_hash),"config_hash_hex":hex::encode(node.context.config),"profile_id_hex":hex::encode(node.context.profile),"signing_halted":writer.signing_halted,"reserve_count":writer.reserve_count,"reserve_budget":writer.reserve_budget,"durable_sequence":writer.durable_sequence,"backlog":node.admission.len()?,"payment_backlog":payment_backlog,"verification_active":writer.active_verifications,"verification_queued":writer.queued_verifications,"version":env!("CARGO_PKG_VERSION"),"version_hashes":node.provenance,"disk":health::disk(&node.database),"minimum_free_disk_bytes":node.minimum_free_disk_bytes}),
+                    json!({"operator_service":operator_service,"ready":current_financial_snapshot&&node.ready.load(Ordering::Acquire)&&node.admission.service.fresh_ready()&&!node.anchor_sync.admission.paused()&&financial_ready!=Some(false)&&!writer.signing_halted,"consensus_ready":node.ready.load(Ordering::Acquire)&&node.admission.service.fresh_ready()&&node.b06_financial.is_none(),"readiness_source":if node.descriptor.dpos_b04_local(){"b04-independent-signed-history"}else if node.b06_financial.is_some(){"b06-independent-signed-history"}else{"native-engine"},"financial":financial,"height":head.height,"state_hash_hex":hex::encode(head.state_hash),"config_hash_hex":hex::encode(node.context.config),"profile_id_hex":hex::encode(node.context.profile),"signing_halted":writer.signing_halted,"reserve_count":writer.reserve_count,"reserve_budget":writer.reserve_budget,"durable_sequence":writer.durable_sequence,"backlog":node.admission.len()?,"payment_backlog":payment_backlog,"verification_active":writer.active_verifications,"verification_queued":writer.queued_verifications,"version":env!("CARGO_PKG_VERSION"),"version_hashes":node.provenance,"disk":health::disk(&node.database),"minimum_free_disk_bytes":node.minimum_free_disk_bytes}),
                 )
             }).await,
             Request::GetMetrics => {

@@ -80,6 +80,28 @@ pub(crate) async fn control_b06(
     Ok(result)
 }
 
+/// Same current-writer handover controls for the exact ordinary native B07
+/// service. A live native commit owns target selection; no snapshot is authority.
+pub(crate) async fn control_b07(
+    node: Arc<Node>,
+    action: Action,
+    authorization: Option<&str>,
+) -> Result<Value> {
+    if !node.descriptor.dpos_b07_local()
+        || !node.descriptor.dpos_authority_continuity()
+        || !b06_handover_action_allowed(&action)
+    {
+        return Err(Code::WrongProfile);
+    }
+    control_for_profile(
+        node,
+        action,
+        authorization,
+        cec_ledger::staking::authority_continuity_profile(),
+    )
+    .await
+}
+
 pub(crate) fn preflight(max_body: usize) -> Result<()> {
     // Base64 expansion plus the finite strict upload envelope must fit the
     // existing HTTP admission bound; this never widens a global transport cap.
@@ -310,7 +332,10 @@ async fn control_for_profile(
     }
     // The loaded descriptor has passed admission and the exact profile check.
     // Neither uploaded bytes nor the requested action can choose this bound.
-    let capacity = if node.descriptor.dpos_b06_local() || node.descriptor.dpos_b04_local() {
+    let capacity = if node.descriptor.dpos_b07_local()
+        || node.descriptor.dpos_b06_local()
+        || node.descriptor.dpos_b04_local()
+    {
         Capacity::DposB03Local
     } else if node.descriptor.dpos_s06_local() {
         Capacity::DposS06Local
@@ -376,15 +401,15 @@ async fn control_for_profile(
             Ok(json!({"received_bytes":received,"complete":received == total_bytes as usize}))
         }
         Action::Transition {} => {
-            if !(node.descriptor.dpos_s06_local() || node.descriptor.dpos_b06_local() || node.descriptor.dpos_b04_local()) { return Err(Code::WrongProfile); }
+            if !(node.descriptor.dpos_s06_local() || node.descriptor.dpos_b07_local() || node.descriptor.dpos_b06_local() || node.descriptor.dpos_b04_local()) { return Err(Code::WrongProfile); }
             node.read(move |node| {
                 let (transition, pending) = node.writer.selected_financial_transition().map_err(error::store)?;
                 transition_view_with_capacity(&transition, pending, capacity)
             }).await
         }
         Action::SealTransition { transition_b64 } => {
-            if !(node.descriptor.dpos_s06_local() || node.descriptor.dpos_b06_local() || node.descriptor.dpos_b04_local()) { return Err(Code::WrongProfile); }
-            let maximum = if node.descriptor.dpos_b06_local() || node.descriptor.dpos_b04_local() { capacity.max_transition_bytes() } else { 1024 };
+            if !(node.descriptor.dpos_s06_local() || node.descriptor.dpos_b07_local() || node.descriptor.dpos_b06_local() || node.descriptor.dpos_b04_local()) { return Err(Code::WrongProfile); }
+            let maximum = if node.descriptor.dpos_b07_local() || node.descriptor.dpos_b06_local() || node.descriptor.dpos_b04_local() { capacity.max_transition_bytes() } else { 1024 };
             let transition = Transition::decode_with_capacity(&cec_api::decode(&transition_b64, maximum)?, capacity).map_err(error::core)?;
             let writer = node.writer.clone();
             let report = node.blocking(move || writer.seal_financial(&transition).map_err(error::store)?.encode_with_capacity(capacity).map_err(error::core)).await?;

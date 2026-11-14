@@ -36,6 +36,7 @@ pub struct NetworkDescriptor {
     raw: Vec<u8>,
     pub(crate) native_genesis_sha: Option<Id>,
     swap_settlement: bool,
+    dpos_b07_local: bool,
     dpos_b06_local: bool,
     dpos_b04_local: bool,
     genesis: Arc<Genesis>,
@@ -103,11 +104,14 @@ impl NetworkDescriptor {
             swap_core || swaps_s04 || swaps_s05 || swaps_s06 || swaps_s08 || swaps_s07;
         let core_handover = swap_core || v["schema_version"] == "cec-network-dpos-s05-p4-core-v1";
         let core_reserve = v["schema_version"] == "cec-network-dpos-s05-p8-core-v1";
+        let dpos_b07_local =
+            v["schema_version"] == cec_core::pndr_dpos_b07_binding::DESCRIPTOR_SCHEMA;
         let dpos_b06_local =
             v["schema_version"] == cec_core::pndr_dpos_b06_binding::DESCRIPTOR_SCHEMA;
         let dpos_b04_local =
             v["schema_version"] == cec_core::pndr_dpos_b04_binding::DESCRIPTOR_SCHEMA;
-        let authority_continuity = dpos_b06_local
+        let authority_continuity = dpos_b07_local
+            || dpos_b06_local
             || dpos_b04_local
             || v["schema_version"] == "cec-network-dpos-b03-authority-continuity-local-v1";
         let live_registry = authority_continuity
@@ -516,6 +520,7 @@ impl NetworkDescriptor {
             raw: raw.to_vec(),
             native_genesis_sha: None,
             swap_settlement,
+            dpos_b07_local,
             dpos_b06_local,
             dpos_b04_local,
             genesis: Arc::new(genesis.clone()),
@@ -711,6 +716,10 @@ impl NetworkDescriptor {
     /// Exact fresh B04 owner/recovery/recipient route; never admitted by parsing alone.
     pub fn dpos_b04_local(&self) -> bool {
         self.dpos_b04_local
+    }
+    /// Exact B07 service descriptor; admission still needs its checked permit.
+    pub fn dpos_b07_local(&self) -> bool {
+        self.dpos_b07_local
     }
     /// Exact fresh B06 variant; admission additionally requires its checked permit.
     pub fn dpos_b06_local(&self) -> bool {
