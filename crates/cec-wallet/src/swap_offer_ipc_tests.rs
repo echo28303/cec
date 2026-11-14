@@ -4,7 +4,9 @@ use super::*;
 use crate::runtime_client::{OperatorResult, RuntimeClient};
 use crate::runtime_ipc::{self, ResponseStatus, RuntimeResponse, TypedRuntimeCommand, UnixServer};
 use crate::swap_offer::Command as Offer;
-use cec_swap_core::nam_offer::{Advertisement, AdvertisementFormat, SignedAdvertisement};
+use cec_swap_core::nam_offer::{
+    Advertisement, AdvertisementFormat, BitcoinFamily, PublicExternal, SignedAdvertisement,
+};
 use std::os::unix::fs::PermissionsExt;
 use std::time::Duration;
 
@@ -76,14 +78,14 @@ fn s09_real_ipc_dispatch_retains_signed_ad_before_lost_reply_and_cli_export() {
         .to_owned();
     let issuer = hex::decode(identity_hex).unwrap().try_into().unwrap();
     let advertisement = Advertisement {
-        format: AdvertisementFormat::V1,
+        format: AdvertisementFormat::V2,
         offer_id: [211; 32],
         issuer,
         context: original.native.clone(),
         native_asset: [0; 32],
-        external: External::Bitcoin {
+        external: PublicExternal::Bitcoin {
             genesis: [9; 32],
-            script_template: [10; 32],
+            protocol: BitcoinFamily::P2wshSha256TimestampCltvV1,
         },
         issuer_role: Role::NativeContributor,
         native_atoms: 123_456,

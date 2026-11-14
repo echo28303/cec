@@ -14,6 +14,30 @@ pub(super) struct ExternalOwnerInputs {
 }
 
 impl PndrOwnerBackend {
+    /// Managed owners retain these independently selected records under the
+    /// account's existing authority envelopes. Pin the authenticated plaintext;
+    /// encrypted custody must never fall back to reading a legacy clear file.
+    fn external_pin_bytes(
+        &self,
+        pin: &crate::pndr_owner_runtime::PinnedFile,
+        maximum: usize,
+    ) -> Result<zeroize::Zeroizing<Vec<u8>>> {
+        if let Some(records) = self.services.record_key() {
+            let bytes = crate::private_authority_store::read_selected_protected(
+                &pin.path, maximum, records,
+            )
+            .map_err(|_| WalletError::RecoveryGuarded)?
+            .ok_or(WalletError::RecoveryGuarded)?;
+            if hex::encode(Sha256::digest(&bytes)) != pin.sha256_hex {
+                return Err(WalletError::Artifact);
+            }
+            Ok(zeroize::Zeroizing::new(bytes))
+        } else {
+            pin.private_bytes(maximum)
+                .map_err(|_| WalletError::Artifact)
+        }
+    }
+
     fn selected_external(
         &self,
     ) -> Result<(
@@ -33,11 +57,8 @@ impl PndrOwnerBackend {
         {
             return Err(WalletError::Network);
         }
-        let selection = serde_json::from_slice(
-            &pin.private_bytes(32768)
-                .map_err(|_| WalletError::Artifact)?,
-        )
-        .map_err(|_| WalletError::Artifact)?;
+        let selection = serde_json::from_slice(&self.external_pin_bytes(pin, 32768)?)
+            .map_err(|_| WalletError::Artifact)?;
         Ok((selection, pin.clone()))
     }
 
@@ -52,7 +73,7 @@ impl PndrOwnerBackend {
         if !required && !pin.path.exists() {
             return Ok(None);
         }
-        let bytes = pin.private_bytes(32).map_err(|_| WalletError::Artifact)?;
+        let bytes = self.external_pin_bytes(pin, 32)?;
         let key = <[u8; 32]>::try_from(bytes.as_slice()).map_err(|_| WalletError::Artifact)?;
         Ok(Some(zeroize::Zeroizing::new(key)))
     }
@@ -163,6 +184,7 @@ impl PndrOwnerBackend {
         }
         if !self.view.network_descriptor().swaps_s07_local()
             && !self.view.network_descriptor().swaps_s08_local()
+            && !self.view.network_descriptor().swaps_s09_local()
         {
             return Err(WalletError::Network);
         }
@@ -198,6 +220,7 @@ impl PndrOwnerBackend {
     ) -> Result<(cec_swap_btc::nam::LocalNamAdapter, ApprovedNativeIntent)> {
         if !self.view.network_descriptor().swaps_s07_local()
             && !self.view.network_descriptor().swaps_s08_local()
+            && !self.view.network_descriptor().swaps_s09_local()
         {
             return Err(WalletError::Network);
         }

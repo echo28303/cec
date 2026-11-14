@@ -1609,7 +1609,8 @@ impl ProtectedSetup {
         )?;
         account.check_binding(catalog, binding, env)?;
         let identity = account.initialization_identity(binding, request, env)?;
-        if material.request != setup::protected_request_bytes(request, env)?
+        if material.request
+            != setup::protected_request_bytes_for_owner(request, env, account.owner()?)?
             || material.association != identity.association
             || material.request_digest != identity.request_digest
             || material.backend != binding.backend
@@ -2067,8 +2068,10 @@ impl SelectedOwner {
         history_trust: PathBuf,
     ) -> Result<setup::ProtectedEnrollment> {
         if request.directory != self.directory
-            || <Id>::from(Sha256::digest(setup::protected_request_bytes(
-                request, env,
+            || <Id>::from(Sha256::digest(setup::protected_request_bytes_for_owner(
+                request,
+                env,
+                self.public_owner()?,
             )?)) != self.request_digest
         {
             return Err(WalletError::RecoveryGuarded);
@@ -2088,8 +2091,10 @@ impl SelectedOwner {
             return self.restored_open_current(request, env, settings, deadline);
         }
         if request.directory != self.directory
-            || <Id>::from(Sha256::digest(setup::protected_request_bytes(
-                request, env,
+            || <Id>::from(Sha256::digest(setup::protected_request_bytes_for_owner(
+                request,
+                env,
+                self.public_owner()?,
             )?)) != self.request_digest
         {
             return Err(WalletError::RecoveryGuarded);
@@ -2675,6 +2680,13 @@ impl SelectedOwner {
     pub(crate) fn secrets(&self) -> &[u8] {
         &self.secrets
     }
+    pub(crate) fn public_owner(&self) -> Result<Id> {
+        crate::nam_owner_from_seed(
+            self.secrets[..32]
+                .try_into()
+                .map_err(|_| WalletError::Artifact)?,
+        )
+    }
     pub(crate) fn identity(&self) -> &x25519::Identity {
         &self.wrapping
     }
@@ -2723,6 +2735,7 @@ impl SelectedOwner {
             "receive-key.cipher",
             "change-key.cipher",
             "protection-context",
+            "history-trust",
             "identity-ready",
         ] {
             encrypted_paths.insert(self.directory.join(name));
@@ -2808,6 +2821,23 @@ impl SelectedOwner {
         .map_err(|_| crate::pndr_owner_runtime::Error::PrivateState)?;
         crate::pndr_owner_runtime::OwnerRuntimeHandle::start_protected(
             config, self, deadline, authority,
+        )
+    }
+    pub(crate) fn start_managed_with_native_ready(
+        &self,
+        config: crate::pndr_owner_runtime::OwnerRuntimeConfig,
+        deadline: Instant,
+        authority: std::sync::Arc<crate::interactive_authority::InteractiveAuthority>,
+        ready: crate::pndr_owner_runtime::NativeReadyHook,
+    ) -> crate::pndr_owner_runtime::Result<crate::pndr_owner_runtime::OwnerRuntimeHandle> {
+        (if self.restored.is_some() {
+            self.restored_check_ready()
+        } else {
+            self.check_saved_recovery()
+        })
+        .map_err(|_| crate::pndr_owner_runtime::Error::PrivateState)?;
+        crate::pndr_owner_runtime::OwnerRuntimeHandle::start_protected_with_native_ready(
+            config, self, deadline, authority, ready,
         )
     }
     #[cfg(test)]

@@ -32,8 +32,9 @@ GUARD_FILES = (
     "sync_protocol.go", "sync_control.go", "sync_socket.go", "sync_lifecycle.go",
     "sync_native.go", "native_storage.go", "native_storage_protocol.go",
     "dpos_p3.go", "terminal.go", "operational_entry.go", "rotation_custody.go",
+    "authority_continuity.go", "lifecycle_entry.go",
 )
-EXPORTER_FILES = ("main.go", "reader.go", "encoding.go")
+EXPORTER_FILES = ("main.go", "reader.go", "encoding.go", "s09_handshake.go")
 SOURCE_FILES = tuple("tools/engine-guard/" + name for name in GUARD_FILES) + tuple(
     "tools/stopped-native-history/" + name for name in EXPORTER_FILES)
 LEGACY_FILES = tuple("tools/engine-guard/" + name for name in (
@@ -165,7 +166,7 @@ def main() -> None:
         shutil.copyfile(run / "inputs" / relative, target)
         target.chmod(0o400)
     # Historical stopped readers share core files, excluding the exporter main.
-    legacy = (*SOURCE_FILES[:16], *LEGACY_FILES,
+    legacy = (*("tools/engine-guard/" + name for name in GUARD_FILES), *LEGACY_FILES,
               "tools/stopped-native-history/reader.go", "tools/stopped-native-history/encoding.go")
     for relative in legacy:
         target = run / "legacy-src" / Path(relative).name

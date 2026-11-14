@@ -72,6 +72,34 @@ pub(super) fn authority_seed(root: &Path, purpose: &str) -> Check<zeroize::Zeroi
     Ok(zeroize::Zeroizing::new(hash.finalize().into()))
 }
 
+fn maximum_phase_parent_ns(root: Option<&std::ffi::OsStr>) -> u128 {
+    if root.is_some_and(|root| cec_core::pndr_swaps_s09_binding::is_fixture_root(Path::new(root))) {
+        21_600_000_000_000
+    } else {
+        7_200_000_000_000
+    }
+}
+
+#[test]
+fn swaps_s09_phase_parent_is_exact_and_preserves_historical_bounds() {
+    let selected = cec_core::pndr_swaps_s09_binding::RUN_ROOT;
+    assert_eq!(
+        maximum_phase_parent_ns(Some(std::ffi::OsStr::new(selected))),
+        21_600_000_000_000
+    );
+    for root in [
+        None,
+        Some(cec_core::pndr_swaps_s07_binding::RUN_ROOT),
+        Some(cec_core::pndr_swaps_s08_binding::RUN_ROOT),
+        Some(&format!("{selected}/.")),
+    ] {
+        assert_eq!(
+            maximum_phase_parent_ns(root.map(std::ffi::OsStr::new)),
+            7_200_000_000_000
+        );
+    }
+}
+
 pub(super) fn phase_deadline() -> Check<Instant> {
     let end = std::env::var("CEC_NAM_PHASE_DEADLINE_NS")
         .map_err(|_| "FEE_PHASE_PARENT")?
@@ -85,9 +113,10 @@ pub(super) fn phase_deadline() -> Check<Instant> {
         "FEE_PARENT_CLOCK",
     )?;
     let current = now.tv_sec as u128 * 1_000_000_000 + now.tv_nsec as u128;
+    let maximum = maximum_phase_parent_ns(std::env::var_os("CEC_NAM_PAYMENTS_ROOT").as_deref());
     let left = end
         .checked_sub(current)
-        .filter(|left| *left > 0 && *left <= 7_200_000_000_000)
+        .filter(|left| *left > 0 && *left <= maximum)
         .ok_or("FEE_PARENT_EXPIRED_OR_UNBOUNDED")?;
     Ok(Instant::now() + Duration::from_nanos(u64::try_from(left).map_err(|_| "FEE_PARENT_RANGE")?))
 }

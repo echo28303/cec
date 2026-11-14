@@ -418,7 +418,9 @@ impl Run {
         )
     }
     fn swaps_slice(&self) -> &'static str {
-        if self.swaps_s08_journey() {
+        if self.swaps_s09_journey() {
+            "s09"
+        } else if self.swaps_s08_journey() {
             "s08"
         } else if self.swaps_s07_journey() {
             "s07"
@@ -494,6 +496,7 @@ impl Run {
                 || ((self.s05_journey()
                     || self.swaps_s06_journey()
                     || self.swaps_s07_journey()
+                    || self.swaps_s09_journey()
                     || self.swaps_s08_journey())
                     && self.root.join("setup-result.json").is_file())
                 || (self.swaps_s08_journey()
@@ -780,6 +783,59 @@ impl Run {
                     "S06_ORIGINAL_BOB_CLAIM_FEE_INPUT",
                 )?,
                 _ => return Err("S06_UNSELECTED_NATIVE_FINANCIAL_EFFECT".into()),
+            }
+        }
+        if self.swaps_s09_journey() {
+            let selected: Value = ck(
+                serde_json::from_slice(&read(&self.root.join("trade.json"), 32768)?),
+                "S09_TRADE_INPUTS",
+            )?;
+            let bootstrap: Value = ck(
+                serde_json::from_slice(&read(
+                    &self.root.join("results/bootstrap-inputs.json"),
+                    32768,
+                )?),
+                "S09_BOOTSTRAP_INPUTS",
+            )?;
+            let nf = |v: &Value| -> Check<Id> {
+                hash(
+                    v["nullifier"]
+                        .as_str()
+                        .ok_or("S09_ACTUAL_INPUT_NULLIFIER")?,
+                )
+            };
+            need(approval.fee == 1, "S09_EXACT_NATIVE_FEE")?;
+            match approval.branch {
+                1 => {
+                    let principal = nf(&selected["genesis_inputs"]["carol"][1])?;
+                    let mut expected = vec![principal, nf(&bootstrap["carol_change"])?];
+                    expected.sort();
+                    need(
+                        owner == 2 && intent.inputs == expected && {
+                            let request = ck(
+                                state
+                                    .wallet
+                                    .store
+                                    .pndr_send_request(&operation.native_command),
+                                "S09_FUND_REQUEST",
+                            )?
+                            .ok_or("S09_FUND_REQUEST")?;
+                            let plan = request.swap.as_ref().ok_or("S09_FUND_PLAN")?;
+                            plan.principal_input
+                                .and_then(|i| intent.inputs.get(i as usize))
+                                .copied()
+                                == Some(principal)
+                                && plan.principal_change.is_none()
+                                && plan.fee == 1
+                        },
+                        "S09_FUND_ORIGINAL40_AND_BOOTSTRAP27",
+                    )?;
+                }
+                2 => need(
+                    owner == 1 && intent.inputs == vec![nf(&bootstrap["bob_received"])?],
+                    "S09_CLAIM_ACTUAL_RECEIVED2_FEE_INPUT",
+                )?,
+                _ => return Err("S09_UNSELECTED_NATIVE_FINANCIAL_EFFECT".into()),
             }
         }
         let mut frames = Vec::new();
@@ -1179,6 +1235,7 @@ impl Run {
             || self.swaps_s06_journey()
             || self.swaps_s08_journey()
             || self.swaps_s07_journey()
+            || self.swaps_s09_journey()
         {
             // Stop the intake actor, then reuse one freshly reopened owner for
             // both the exact-height snapshot and the closure/history audits.

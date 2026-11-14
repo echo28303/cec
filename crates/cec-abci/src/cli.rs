@@ -150,6 +150,9 @@ impl NamProfileFiles {
                     Some("cec-swaps-s08-local-network-authorization-v1") => {
                         ApplicationGenesis::load_swaps_s08_local_with_cancel
                     }
+                    Some("cec-swaps-s09-local-network-authorization-v1") => {
+                        ApplicationGenesis::load_swaps_s09_local_with_cancel
+                    }
                     Some("cec-swaps-s07-local-network-authorization-v1") => {
                         ApplicationGenesis::load_swaps_s07_local_with_cancel
                     }

@@ -1624,7 +1624,11 @@ impl ProtectedSetup {
         let (mut catalog, _receipt, account) = self.initial_catalog(&current, &mut data)?;
         account.check_binding(&catalog, binding, env)?;
         let identity = account.initialization_identity(binding, request, env)?;
-        let exact_request = Zeroizing::new(setup::protected_request_bytes(request, env)?);
+        let exact_request = Zeroizing::new(setup::protected_request_bytes_for_owner(
+            request,
+            env,
+            account.owner()?,
+        )?);
         if let Some(material) = &data.material {
             if material.request != *exact_request
                 || material.association != identity.association

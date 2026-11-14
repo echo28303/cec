@@ -18,6 +18,8 @@ GENESIS = '0f9188f13cb7b2c71f2a335e3a4fc328bf5beb436012afca590b1a11466e2206'
 DAEMON_SHA = 'c2e73c31a0b371bd0721bc8bb6d199736fa1f3d2bb45edb7c8056eab3cec168a'
 CLI_SHA = 'cbf9e57b8aa71f337bd790e8a6a3eac8739da00e476e0c0b646961599ee3b936'
 PORT = 19447
+WALLET = 's07-fixture'
+PREFLIGHT_SCHEMA = 'cec-swaps-s07-core-preflight-v1'
 
 def need(ok, code):
     if not ok: raise RuntimeError(code)
@@ -45,7 +47,7 @@ class LocalCore:
     def __init__(self,root=ROOT):
         need(root == ROOT and not root.is_symlink(),'BTC_EXACT_ROOT')
         self.root, self.directory = root, root/'core'
-        self.datadir, self.wallet = self.directory/'data', 's07-fixture'
+        self.datadir, self.wallet = self.directory/'data', WALLET
         self.cli, self.daemon = TOOLS/'bitcoin-cli', TOOLS/'bitcoind'
         self.process = None
     def remaining(self,deadline_ns,maximum=30):
@@ -122,15 +124,17 @@ class LocalCore:
             time.sleep(self.remaining(deadline_ns,.2))
     def validate(self,deadline_ns=None):
         setup = read(self.directory/'setup.json')
-        need(setup['schema'] == 'cec-swaps-s07-core-preflight-v1'
+        need(setup['schema'] == PREFLIGHT_SCHEMA
              and setup['genesis'] == self.rpc('getblockhash',['0'],deadline_ns=deadline_ns) == GENESIS
              and self.rpc('getnetworkinfo',deadline_ns=deadline_ns)['version'] == setup['policy']['core_version']
              and self.rpc('getblockhash',[str(setup['policy']['anchor']['height'])],deadline_ns=deadline_ns) == setup['policy']['anchor']['hash']
              and descriptor_digest(self.wallet,self.rpc('listdescriptors',[],self.wallet,deadline_ns=deadline_ns))
                 == bytes(setup['policy']['wallet_descriptor_sha256']).hex(),'BTC_ORIGINAL_CORE_BINDING')
         return setup
+    def preflight_scope(self):
+        return not (self.root/'runtime.json').exists()
     def preflight(self):
-        need(not (self.directory/'setup.json').exists() and not (self.root/'runtime.json').exists()
+        need(not (self.directory/'setup.json').exists() and self.preflight_scope()
              and self.rpc('getblockcount') == 0,'BTC_FRESH_PREFLIGHT_ONCE')
         self.rpc('createwallet',[self.wallet])
         mine = self.rpc('getnewaddress',['mining','bech32'],self.wallet)
@@ -180,7 +184,7 @@ class LocalCore:
         need(sats(mem['minrelaytxfee']) <= 2000 and sats(info['incrementalfee']) <= 2000,'BTC_SUPPORTED_RELAY_POLICY')
         coin_ids = {r['kind']:r['transaction']+':'+str(r['vout']) for r in setup_transactions}
         selected.update(claim_fee_reserve=coin_ids['carol_claim_fee'],refund_fee_reserve=coin_ids['bob_refund_fee'])
-        value = dict(schema='cec-swaps-s07-core-preflight-v1',genesis=GENESIS,
+        value = dict(schema=PREFLIGHT_SCHEMA,genesis=GENESIS,
             daemon=dict(path=str(self.daemon),sha256=DAEMON_SHA),policy=selected,mining_address=mine,
             actors=actors,coins={r['kind']:dict(parent=r['parent_hex'],vout=r['vout']) for r in setup_transactions},
             setup_transactions=setup_transactions,trade_transactions=0,mocktime_used=False,

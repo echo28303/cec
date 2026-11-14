@@ -3860,6 +3860,27 @@ impl RuntimeClient {
     /// the owner actor can authenticate native outcome and authorize release.
     #[cfg(feature = "pndr-send-candidate")]
     pub fn continue_original_swap(&self, retained: &RetainedCommand) -> Result<RuntimeResponse> {
+        self.continue_original_swap_inner(retained, None)
+    }
+
+    /// The exact original request and attempted receipt remain DATA; this fresh
+    /// native grant authorizes only its named Continue through the same checks.
+    #[cfg(feature = "pndr-send-candidate")]
+    pub fn continue_original_swap_authorized(
+        &self,
+        retained: &RetainedCommand,
+        authorization: &WireAuthorization,
+    ) -> Result<RuntimeResponse> {
+        self.managed_identity()?;
+        self.continue_original_swap_inner(retained, Some(authorization))
+    }
+
+    #[cfg(feature = "pndr-send-candidate")]
+    fn continue_original_swap_inner(
+        &self,
+        retained: &RetainedCommand,
+        authorization: Option<&WireAuthorization>,
+    ) -> Result<RuntimeResponse> {
         let current = self.load(retained.local_request_id())?;
         if current.request_sha256_hex() != retained.request_sha256_hex() {
             return Err(ClientError::Context);
@@ -3889,11 +3910,14 @@ impl RuntimeClient {
             return Err(ClientError::Context);
         }
         let response = self
-            .call_runtime(TypedRuntimeCommand::Swap {
-                operation: crate::swap_owner::Command::Continue {
-                    command_id: command_id.clone(),
+            .managed_call(
+                TypedRuntimeCommand::Swap {
+                    operation: crate::swap_owner::Command::Continue {
+                        command_id: command_id.clone(),
+                    },
                 },
-            })
+                authorization,
+            )
             .map_err(|_| ClientError::UnknownQueryOriginal)?;
         if matches!(
             response.status,
@@ -5596,7 +5620,7 @@ mod tests {
         let key = ed25519_dalek::SigningKey::from_bytes(&[71; 32]);
         let ad = SignedAdvertisement::create(
             Advertisement {
-                format: AdvertisementFormat::V1,
+                format: AdvertisementFormat::V2,
                 offer_id: [30; 32],
                 issuer: key.verifying_key().to_bytes(),
                 context: NativeContext {
@@ -5614,9 +5638,9 @@ mod tests {
                 },
                 native_asset: [0; 32],
                 native_atoms: 123_456,
-                external: External::Bitcoin {
+                external: PublicExternal::Bitcoin {
                     genesis: [9; 32],
-                    script_template: [10; 32],
+                    protocol: BitcoinFamily::P2wshSha256TimestampCltvV1,
                 },
                 external_atoms: 100_000,
                 issuer_role: Role::NativeContributor,

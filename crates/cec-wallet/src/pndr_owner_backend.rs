@@ -6518,6 +6518,7 @@ impl PndrOwnerBackend {
                     || self.view.network_descriptor().swaps_s06_local()
                     || self.view.network_descriptor().swaps_s07_local()
                     || self.view.network_descriptor().swaps_s08_local()
+                    || self.view.network_descriptor().swaps_s09_local()
                 {
                     if native_only_test {
                         return Err(WalletError::Request);
@@ -6546,7 +6547,8 @@ impl PndrOwnerBackend {
                 if !(self.view.network_descriptor().swaps_s05_local()
                     || self.view.network_descriptor().swaps_s06_local()
                     || self.view.network_descriptor().swaps_s07_local()
-                    || self.view.network_descriptor().swaps_s08_local())
+                    || self.view.network_descriptor().swaps_s08_local()
+                    || self.view.network_descriptor().swaps_s09_local())
                 {
                     return Err(WalletError::Network);
                 }
@@ -8802,6 +8804,30 @@ impl Backend for PndrOwnerBackend {
                                 deadline,
                             )?;
                         }
+                    } else if self.config.history_target.is_none()
+                        && self
+                            .services
+                            .genesis()
+                            .ledger()
+                            .descriptor()
+                            .swaps_s09_local()
+                    {
+                        // Resident S09 owners have no fixed final cut. Resolve
+                        // this discovery against their authenticated original
+                        // source before importing its protected monetary notes.
+                        // Finite observations retain the explicit target below.
+                        if self.recovered_observation {
+                            return Err(WalletError::RecoveryGuarded);
+                        }
+                        let deadline = history_observation_deadline(
+                            self.config.observation_deadline,
+                            Instant::now(),
+                        )?;
+                        self.services.refresh_swaps_history(
+                            &mut self.wallet,
+                            &mut self.view,
+                            deadline,
+                        )?;
                     } else if let Some(height) = self.config.history_target {
                         let deadline = history_observation_deadline(
                             self.config.observation_deadline,

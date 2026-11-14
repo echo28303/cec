@@ -73,6 +73,14 @@ impl OriginalBackendCandidate {
 }
 
 fn selected_endpoint_scope(endpoint: &Path) -> bool {
+    if ["p", "q", "r"].into_iter().any(|role| {
+        endpoint.as_os_str()
+            == Path::new(cec_core::pndr_swaps_s09_binding::RUN_ROOT)
+                .join(role)
+                .as_os_str()
+    }) {
+        return true;
+    }
     if ["p", "q"].into_iter().any(|role| {
         endpoint.as_os_str()
             == Path::new(cec_core::pndr_dpos_b04_binding::RUN_ROOT)
@@ -352,6 +360,24 @@ mod workspace_tests {
             ] {
                 assert!(!selected_endpoint_scope(&wrong));
             }
+        }
+    }
+    #[test]
+    fn swaps_s09_workspace_selects_exact_original_endpoints() {
+        let run = Path::new(cec_core::pndr_swaps_s09_binding::RUN_ROOT);
+        for role in ["p", "q", "r"] {
+            assert!(selected_endpoint_scope(&run.join(role)));
+        }
+        for denied in [
+            run.to_owned(),
+            run.join("s"),
+            run.join("w/q/account"),
+            run.join("q/child"),
+            run.join("restored/bob"),
+            run.parent().unwrap().join("r2/q"),
+            PathBuf::from(format!("{}/q/.", run.display())),
+        ] {
+            assert!(!selected_endpoint_scope(&denied));
         }
     }
     #[test]

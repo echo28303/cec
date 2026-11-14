@@ -555,6 +555,21 @@ fn swaps_s08_assembly_scope(run: &Path, blocks: &Path, input: &Path, output: &Pa
                 })
         })
 }
+fn swaps_s09_assembly_scope(run: &Path, blocks: &Path, input: &Path, output: &Path) -> bool {
+    let Some(root) = run.parent() else {
+        return false;
+    };
+    cec_core::pndr_swaps_s09_binding::is_fixture_root(root)
+        && run.as_os_str() == root.join("native").as_os_str()
+        && [blocks, input, output].into_iter().all(|path| {
+            path.starts_with(root)
+                && path.to_str().is_some_and(|text| {
+                    text.split('/')
+                        .skip(1)
+                        .all(|part| !matches!(part, "" | "." | ".."))
+                })
+        })
+}
 fn swaps_s07_assembly_scope(run: &Path, blocks: &Path, input: &Path, output: &Path) -> bool {
     let Some(root) = run.parent() else {
         return false;
@@ -623,6 +638,7 @@ pub fn assemble(
     let s04 = cec_core::pndr_swaps_s04_binding::is_fixture_root(root);
     let s05 = swaps_s05_assembly_scope(run, blocks, input, output);
     let swaps_s08 = swaps_s08_assembly_scope(run, blocks, input, output);
+    let swaps_s09 = swaps_s09_assembly_scope(run, blocks, input, output);
     let swaps_s07 = swaps_s07_assembly_scope(run, blocks, input, output);
     let swaps_s06 = swaps_s06_assembly_scope(run, blocks, input, output);
     if (!p6
@@ -636,6 +652,7 @@ pub fn assemble(
         && !s04
         && !s05
         && !swaps_s08
+        && !swaps_s09
         && !swaps_s07
         && !swaps_s06
         && root
@@ -687,11 +704,14 @@ pub fn assemble(
         || s05
         || swaps_s06
         || swaps_s08
+        || swaps_s09
         || swaps_s07
     {
         if !matches!(operation, "manifest" | "completion") || {
             !(if swaps_s08 {
                 descriptor.swaps_s08_local()
+            } else if swaps_s09 {
+                descriptor.swaps_s09_local()
             } else if swaps_s07 {
                 descriptor.swaps_s07_local()
             } else if swaps_s06 {
@@ -833,6 +853,41 @@ mod tests {
             assert!(!swaps_s08_assembly_scope(&run, &blocks, &input, crossed));
         }
         assert!(!swaps_s08_assembly_scope(
+            &Path::new(&format!("{}/native/", root.display())),
+            &blocks,
+            &input,
+            &output
+        ));
+    }
+    #[test]
+    fn swaps_s09_assembly_selects_only_exact_native_scope_before_io() {
+        let root = Path::new(cec_core::pndr_swaps_s09_binding::RUN_ROOT);
+        let run = root.join("native");
+        let blocks = root.join("history");
+        let input = root.join("fee-assemble-input.json");
+        let output = root.join("fee-assemble-output.json");
+        assert!(swaps_s09_assembly_scope(&run, &blocks, &input, &output));
+        for other_run in [
+            root.join("other"),
+            root.join("native/child"),
+            root.parent().unwrap().join("r3/native"),
+            Path::new(cec_core::pndr_swaps_s04_binding::RUN_ROOT).join("native"),
+        ] {
+            assert!(!swaps_s09_assembly_scope(
+                &other_run, &blocks, &input, &output
+            ));
+        }
+        let other = root.parent().unwrap().join("r3/crossed.json");
+        for crossed in [
+            &other,
+            &root.join("../r3/crossed.json"),
+            &root.join("./input.json"),
+        ] {
+            assert!(!swaps_s09_assembly_scope(&run, crossed, &input, &output));
+            assert!(!swaps_s09_assembly_scope(&run, &blocks, crossed, &output));
+            assert!(!swaps_s09_assembly_scope(&run, &blocks, &input, crossed));
+        }
+        assert!(!swaps_s09_assembly_scope(
             &Path::new(&format!("{}/native/", root.display())),
             &blocks,
             &input,

@@ -453,6 +453,40 @@ Keep the 3300-second inner and 3600-second outer budgets; diagnose the first
 failed stage before any new attempt. A missed completion report after real
 reservation calls for reconciliation of that original, not another Confirm.
 
+### CEC-SWAPS S09-P2 selected fixture
+
+`scripts/swaps-s09.py` selects only the fresh `S09-P2/r1` root in the retained
+swaps source worktree. `SwapsS09Local` authenticates 12,000-ms blocks, five-block
+epochs, four independent validators and three protected spending owners. Bob is
+not a validator or genesis beneficiary. Preserve the original parent deadline,
+genesis, worker permit, signing histories and Core setup through corrections.
+An application correction selects new immutable affected roles and current
+source hashes; it does not repin the original workers or renew their authority.
+
+Keep protected fixture factors outside managed vault paths. The provider sees
+only its service-input overlay. Selected setup/protection reads use the held
+authenticated owner and encrypted custody, preserving the existing context
+encoding. The provider's absolute Unix admission cutoff is distinct from its
+relative drain duration; use the maintained absolute-policy check.
+Catalog discovery uses the authenticated owner's endpoint tmpfs for its private
+worker output; a generic `/dev/shm` workspace is outside that enrolled namespace.
+
+Stopped service archives are encrypted under their respective protected owners.
+Restore only the explicitly selected latest complete retention ID, refuse later
+partial generations, authenticate the single ciphertext stream and compare the
+extracted inventory. Fresh locked readers still authenticate each service's
+journals before effects. Keep all original archives and failure receipts.
+This service restore is not a portable wallet-recovery qualification.
+
+Reuse captured public history and the running services between stages. Finite
+wallet snapshots select a shared current cut with a signed successor; they must
+not reopen below a resident owner's verified height. Discovered outputs require
+verified history refresh and spendability before new exposure. Terminal Abort
+needs public signed history beyond both live and cached owner heads, but does
+not advance the saved private view. Take the final shared snapshots before the
+strict original onward-input audit, and audit at their same cut. The four native
+effects and exact payout selection are specified in [the S09 guide](swaps/s09-offers.md).
+
 ### CEC-SWAPS S08 selected fixture
 
 S08 selects `SwapsS08Local`, with four validators, authenticated 12,000 ms blocks

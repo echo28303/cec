@@ -2115,7 +2115,9 @@ mod freshness_component;
 fn s09_encrypted_one_fill_pending_resume_and_required_funding_origin() {
     use super::super::swap_offer_store::PAUSE_BEFORE_SIGN;
     use crate::swap_offer::{Command, dispatch};
-    use cec_swap_core::nam_offer::{Advertisement, AdvertisementFormat};
+    use cec_swap_core::nam_offer::{
+        Advertisement, AdvertisementFormat, BitcoinFamily, PublicExternal,
+    };
     let fixture = fixture(Role::NativeContributor);
     let peer_fixture = fixture_terms(
         Role::ExternalContributor,
@@ -2135,16 +2137,67 @@ fn s09_encrypted_one_fill_pending_resume_and_required_funding_origin() {
             command_id: hex::encode([1; 16]),
         },
     );
+    let issuer_id: Id = hex::decode(identity["result"]["identity_hex"].as_str().unwrap())
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let ad = Advertisement {
+        format: AdvertisementFormat::V2,
+        offer_id: [91; 32],
+        issuer: issuer_id,
+        context: native.clone(),
+        native_asset: [0; 32],
+        external: PublicExternal::Bitcoin {
+            genesis: [9; 32],
+            protocol: BitcoinFamily::P2wshSha256TimestampCltvV1,
+        },
+        issuer_role: Role::NativeContributor,
+        native_atoms: 123_456,
+        external_atoms: 100_000,
+        expires_at: NOW + 300,
+    };
+    let published = call(
+        &mut issuer,
+        &Command::Publish {
+            command_id: hex::encode([3; 16]),
+            advertisement_b64: cec_api::encode(&serde_json::to_vec(&ad).unwrap()),
+        },
+    );
+    // Publish/export before this owner learns the peer identity or chooses
+    // any private Terms, refund destination, hashlock or script hash.
+    let public_bytes = cec_api::decode(
+        published["result"]["advertisement_b64"].as_str().unwrap(),
+        cec_swap_core::nam_offer::MAX_PUBLIC_ENVELOPE,
+    )
+    .unwrap();
+    cec_swap_core::nam_offer::SignedAdvertisement::from_json(&public_bytes).unwrap();
+    let mut legacy: serde_json::Value = serde_json::from_slice(&public_bytes).unwrap();
+    legacy["advertisement"]["format"] = "CEC-NAM-SWAP-ADVERTISEMENT-v1".into();
+    legacy["advertisement"]["external"]
+        .as_object_mut()
+        .unwrap()
+        .remove("protocol");
+    legacy["advertisement"]["external"]["script_template"] = serde_json::json!(vec![10u8; 32]);
+    let old_publish = Command::Publish {
+        command_id: hex::encode([9; 16]),
+        advertisement_b64: cec_api::encode(&serde_json::to_vec(&legacy["advertisement"]).unwrap()),
+    };
+    assert!(dispatch(&mut issuer, &old_publish, &native, NOW, true).is_err());
+    assert_eq!(
+        issuer.swap_offer_query(&hex::encode([9; 16])).unwrap()["state"],
+        "NOT_FOUND"
+    );
+    let old_preview = Command::Preview {
+        advertisement_b64: cec_api::encode(&serde_json::to_vec(&legacy).unwrap()),
+    };
+    assert!(dispatch(&mut issuer, &old_preview, &native, NOW, false).is_err());
+
     let peer_identity = call(
         &mut peer,
         &Command::Identity {
             command_id: hex::encode([2; 16]),
         },
     );
-    let issuer_id: Id = hex::decode(identity["result"]["identity_hex"].as_str().unwrap())
-        .unwrap()
-        .try_into()
-        .unwrap();
     let peer_id: Id = hex::decode(peer_identity["result"]["identity_hex"].as_str().unwrap())
         .unwrap()
         .try_into()
@@ -2156,25 +2209,6 @@ fn s09_encrypted_one_fill_pending_resume_and_required_funding_origin() {
     );
     t.native_identity = issuer_id;
     t.external_identity = peer_id;
-    let ad = Advertisement {
-        format: AdvertisementFormat::V1,
-        offer_id: [91; 32],
-        issuer: issuer_id,
-        context: native.clone(),
-        native_asset: t.native_asset,
-        external: t.external.clone(),
-        issuer_role: Role::NativeContributor,
-        native_atoms: t.native_atoms,
-        external_atoms: t.external_atoms,
-        expires_at: NOW + 300,
-    };
-    let published = call(
-        &mut issuer,
-        &Command::Publish {
-            command_id: hex::encode([3; 16]),
-            advertisement_b64: cec_api::encode(&serde_json::to_vec(&ad).unwrap()),
-        },
-    );
     let propose = Command::Propose {
         command_id: hex::encode([4; 16]),
         advertisement_b64: published["result"]["advertisement_b64"]
@@ -2206,6 +2240,17 @@ fn s09_encrypted_one_fill_pending_resume_and_required_funding_origin() {
     {
         *command_id = hex::encode([5; 16]);
         *request_id_hex = hex::encode([93; 32]);
+    }
+    if let Command::Propose { terms_b64, .. } = &mut rival {
+        let mut other = t.clone();
+        other.external_identity = SigningKey::from_bytes(&[33; 32]).verifying_key().to_bytes();
+        if let External::Bitcoin {
+            script_template, ..
+        } = &mut other.external
+        {
+            *script_template = [111; 32];
+        }
+        *terms_b64 = cec_api::encode(&other.canonical().unwrap());
     }
     assert!(dispatch(&mut issuer, &rival, &native, NOW, true).is_err());
     issuer.audit_swap_owner().unwrap();
@@ -2296,22 +2341,72 @@ fn s09_encrypted_one_fill_pending_resume_and_required_funding_origin() {
     let mut cursor = None;
     loop {
         let page = issuer.engine.page(cursor.as_ref(), 32).unwrap();
-        rows.extend(
-            page.rows
-                .into_iter()
-                .filter(|(k, _)| *k != terms_key)
-                .map(|(k, raw)| (k, raw.to_vec())),
-        );
+        rows.extend(page.rows.into_iter().map(|(k, raw)| (k, raw.to_vec())));
         cursor = page.next;
         if cursor.is_none() {
             break;
         }
     }
+    // A retained unsupported public row refuses new exposure without deleting
+    // discovery history or blocking restoration of the monetary obligation.
+    let old_ad_key = key(b"p/swap-offer-ad/", &ad.offer_id);
+    let old_bytes = serde_json::to_vec(&legacy).unwrap();
+    let legacy_rows = rows
+        .iter()
+        .map(|(k, raw)| {
+            (
+                k.clone(),
+                if *k == old_ad_key {
+                    old_bytes.clone()
+                } else {
+                    raw.clone()
+                },
+            )
+        })
+        .collect();
+    let (old_path, old_engine) = indexed_store::tests::workflow_audit_snapshot(
+        issuer.engine.metadata().unwrap().to_vec(),
+        [51; 32],
+        Sha256::digest(serde_json::to_vec(&context(&fixture)).unwrap()).into(),
+        legacy_rows,
+    );
+    let mut unsupported = from_engine(old_engine);
+    assert!(unsupported.audit_swap_offers().is_err());
+    assert!(unsupported.require_s09_funding(&approval).is_err());
+    assert!(
+        dispatch(
+            &mut unsupported,
+            &Command::Identity {
+                command_id: hex::encode([10; 16])
+            },
+            &native,
+            NOW,
+            true
+        )
+        .is_err()
+    );
+    assert_eq!(
+        unsupported
+            .engine
+            .read(&old_ad_key)
+            .unwrap()
+            .unwrap()
+            .as_slice(),
+        old_bytes.as_slice()
+    );
+    unsupported.audit_swap_owner().unwrap();
+    unsupported
+        .swap_trade(&funded.id)
+        .unwrap()
+        .restore(&native, owner)
+        .unwrap();
+    drop(unsupported);
+    std::fs::remove_dir_all(old_path).unwrap();
     let (engine_path, engine) = indexed_store::tests::workflow_audit_snapshot(
         issuer.engine.metadata().unwrap().to_vec(),
         [51; 32],
         Sha256::digest(serde_json::to_vec(&context(&fixture)).unwrap()).into(),
-        rows,
+        rows.into_iter().filter(|(k, _)| *k != terms_key).collect(),
     );
     let mut incomplete = from_engine(engine);
     let mut stripped = approval.clone();
@@ -2344,7 +2439,9 @@ mod offer_ipc;
 fn s09_pending_cancellation_and_expired_resume_never_reopen_a_selected_offer() {
     use super::super::swap_offer_store::PAUSE_BEFORE_SIGN;
     use crate::swap_offer::{Command, dispatch};
-    use cec_swap_core::nam_offer::{Advertisement, AdvertisementFormat};
+    use cec_swap_core::nam_offer::{
+        Advertisement, AdvertisementFormat, BitcoinFamily, PublicExternal,
+    };
     let fixture = fixture(Role::NativeContributor);
     let (path, mut store) = fresh(&fixture);
     let native = fixture.native.clone();
@@ -2368,12 +2465,15 @@ fn s09_pending_cancellation_and_expired_resume_never_reopen_a_selected_offer() {
     );
     t.native_identity = issuer_id;
     let ad = Advertisement {
-        format: AdvertisementFormat::V1,
+        format: AdvertisementFormat::V2,
         offer_id: [101; 32],
         issuer: issuer_id,
         context: native.clone(),
         native_asset: t.native_asset,
-        external: t.external.clone(),
+        external: PublicExternal::Bitcoin {
+            genesis: [9; 32],
+            protocol: BitcoinFamily::P2wshSha256TimestampCltvV1,
+        },
         issuer_role: Role::NativeContributor,
         native_atoms: t.native_atoms,
         external_atoms: t.external_atoms,

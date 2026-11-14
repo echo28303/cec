@@ -237,6 +237,8 @@ pub(crate) fn validate_configuration(config: &Config, genesis: &ApplicationGenes
             cec_core::pndr_dpos_b06_binding::verify(&manifest["pndr_binding"])
         } else if descriptor.swaps_s08_local() {
             cec_core::pndr_swaps_s08_binding::verify(&manifest["pndr_binding"])
+        } else if descriptor.swaps_s09_local() {
+            cec_core::pndr_swaps_s09_binding::verify(&manifest["pndr_binding"])
         } else if descriptor.swaps_s07_local() {
             cec_core::pndr_swaps_s07_binding::verify(&manifest["pndr_binding"])
         } else if descriptor.swaps_s06_local() {

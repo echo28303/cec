@@ -123,6 +123,7 @@ fn local_api_endpoint(
             Some(
                 "cec-swaps-s04-local-network-authorization-v1"
                     | "cec-swaps-s05-local-network-authorization-v1"
+                    | "cec-swaps-s09-local-network-authorization-v1"
                     | "cec-dpos-s06-local-network-authorization-v3"
                     | cec_core::pndr_dpos_b04_binding::AUTHORIZATION_SCHEMA
                     | cec_core::pndr_dpos_b06_binding::AUTHORIZATION_SCHEMA
@@ -207,7 +208,17 @@ impl CheckedLocalSelection {
             .local_pndr_authorization()
             .ok_or(Error::Configuration)?;
         let descriptor = genesis.ledger().descriptor();
-        let expected_schema = if descriptor.swaps_s08_local() {
+        let expected_schema = if descriptor.swaps_s09_local() {
+            if !descriptor.dpos_enabled()
+                || !descriptor.nam_genesis().partition().is_dpos()
+                || !descriptor.network_admission_allowed()
+            {
+                return Err(Error::Configuration);
+            }
+            cec_core::pndr_swaps_s09_binding::verify(&permit.manifest()["pndr_binding"])
+                .map_err(|_| Error::Configuration)?;
+            "cec-swaps-s09-local-network-authorization-v1"
+        } else if descriptor.swaps_s08_local() {
             if !descriptor.dpos_enabled()
                 || !descriptor.nam_genesis().partition().is_dpos()
                 || !descriptor.network_admission_allowed()
@@ -1430,7 +1441,7 @@ pub(crate) trait ProtectedRuntimeCustody {
 }
 
 /// An external original writer context is admitted only by the actual selected
-/// protected account and its checked S01B permit. Enclosing legacy/restored
+/// protected account and its checked exact-purpose permit. Enclosing legacy/restored
 /// layouts retain their existing rule; no failed read selects another route.
 fn check_runtime_writer_context(
     genesis: &ApplicationGenesis,
@@ -1452,11 +1463,12 @@ fn check_runtime_writer_context(
             .local_pndr_authorization()
             .ok_or(Error::Configuration)?;
         if selected.directory() != config.owner_root
-            || !(descriptor.dpos_s06_local() || descriptor.dpos_b06_local() || descriptor.dpos_b04_local())
+            || !(descriptor.dpos_s06_local() || descriptor.dpos_b06_local() || descriptor.dpos_b04_local() || descriptor.swaps_s09_local())
             || !matches!(
                 permit.manifest()["schema_version"].as_str(),
                 Some(
                     "cec-wallet-w04-w05-s01b-local-network-authorization-v1"
+                        | cec_core::pndr_swaps_s09_binding::AUTHORIZATION_SCHEMA
                         | cec_core::pndr_dpos_b04_binding::AUTHORIZATION_SCHEMA
                     | cec_core::pndr_dpos_b06_binding::AUTHORIZATION_SCHEMA
                         | "cec-wallet-w04-w05-s02-local-network-authorization-v1"
@@ -1483,7 +1495,14 @@ fn check_runtime_writer_context(
         {
             return Err(Error::Configuration);
         }
-        let binding = if descriptor.dpos_b04_local() {
+        let binding = if descriptor.swaps_s09_local() {
+            if permit.manifest()["schema_version"]
+                != cec_core::pndr_swaps_s09_binding::AUTHORIZATION_SCHEMA
+            {
+                return Err(Error::Configuration);
+            }
+            cec_core::pndr_swaps_s09_binding::verify(&permit.manifest()["pndr_binding"])
+        } else if descriptor.dpos_b04_local() {
             cec_core::pndr_dpos_b04_binding::verify(&permit.manifest()["pndr_binding"])
         } else if descriptor.dpos_b06_local() {
             cec_core::pndr_dpos_b06_binding::verify(&permit.manifest()["pndr_binding"])
@@ -1660,6 +1679,7 @@ fn compose_after_genesis(
         if !(genesis.ledger().descriptor().swaps_s05_local()
             || genesis.ledger().descriptor().swaps_s06_local()
             || genesis.ledger().descriptor().swaps_s08_local()
+            || genesis.ledger().descriptor().swaps_s09_local()
             || genesis.ledger().descriptor().swaps_s07_local())
             || Some(selected.path.as_path())
                 != config
@@ -1670,7 +1690,16 @@ fn compose_after_genesis(
         {
             return Err(Error::Configuration);
         }
-        selected.private_bytes(32768)?;
+        match protected {
+            Some(custody) => {
+                custody
+                    .read_pin(selected, 32768)
+                    .map_err(|_| Error::PrivateState)?;
+            }
+            None => {
+                selected.private_bytes(32768)?;
+            }
+        }
     }
     let seal_pin = config.seal_worker.worker()?;
     let own_root = id(&config.own_contact_root_hex)?;
@@ -2117,13 +2146,35 @@ impl OwnerRuntimeHandle {
         deadline: Instant,
         authority: Arc<crate::interactive_authority::InteractiveAuthority>,
     ) -> Result<Self> {
+        Self::start_protected_selected(config, selected, deadline, authority, None)
+    }
+
+    #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
+    pub(crate) fn start_protected_with_native_ready(
+        config: OwnerRuntimeConfig,
+        selected: &dyn ProtectedRuntimeCustody,
+        deadline: Instant,
+        authority: Arc<crate::interactive_authority::InteractiveAuthority>,
+        ready: NativeReadyHook,
+    ) -> Result<Self> {
+        Self::start_protected_selected(config, selected, deadline, authority, Some(ready))
+    }
+
+    #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
+    fn start_protected_selected(
+        config: OwnerRuntimeConfig,
+        selected: &dyn ProtectedRuntimeCustody,
+        deadline: Instant,
+        authority: Arc<crate::interactive_authority::InteractiveAuthority>,
+        ready: Option<NativeReadyHook>,
+    ) -> Result<Self> {
         if !authority.has_configuration_check() || !selected.recovered_start_admitted() {
             return Err(Error::Configuration);
         }
         Self::start_inner_with_custody(
             config,
             Some(deadline),
-            None,
+            ready,
             None,
             None,
             None,
@@ -2477,6 +2528,10 @@ impl OwnerRuntimeHandle {
                 let manifest: serde_json::Value =
                     serde_json::from_slice(&raw).map_err(|_| Error::Configuration)?;
                 let load = if manifest["schema_version"]
+                    == "cec-swaps-s09-local-network-authorization-v1"
+                {
+                    ApplicationGenesis::load_swaps_s09_local_with_cancel
+                } else if manifest["schema_version"]
                     == "cec-swaps-s08-local-network-authorization-v1"
                 {
                     ApplicationGenesis::load_swaps_s08_local_with_cancel

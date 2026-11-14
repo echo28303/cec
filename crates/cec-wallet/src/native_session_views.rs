@@ -84,9 +84,14 @@ pub(super) fn source_binding(
     env: &setup::SetupEnvironment<'_>,
     history: &Path,
     generation: u64,
+    authenticated_owner: Id,
 ) -> Result<Id> {
     let mut h = Sha256::new();
-    h.update(setup::protected_request_bytes(request, env)?);
+    h.update(setup::protected_request_bytes_for_owner(
+        request,
+        env,
+        authenticated_owner,
+    )?);
     h.update(generation.to_le_bytes());
     h.update(history.as_os_str().as_bytes());
     Ok(h.finalize().into())
@@ -161,7 +166,13 @@ impl NativeWallet {
             recipient,
             helpers,
         )?;
-        let source = source_binding(request, env, history_trust, self.configuration_generation)?;
+        let source = source_binding(
+            request,
+            env,
+            history_trust,
+            self.configuration_generation,
+            self.selected(session)?.public_owner()?,
+        )?;
         let binding = action_binding(&content, &destination, source);
         let approval = self
             .authority
@@ -221,8 +232,13 @@ impl NativeWallet {
             .check_session(&action.session)
             .map_err(|_| WalletError::RecoveryGuarded)?;
         let selected = self.selected(session)?;
-        if source_binding(request, env, history_trust, self.configuration_generation)?
-            != action.source
+        if source_binding(
+            request,
+            env,
+            history_trust,
+            self.configuration_generation,
+            selected.public_owner()?,
+        )? != action.source
         {
             return Err(WalletError::RecoveryGuarded);
         }

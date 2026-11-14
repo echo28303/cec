@@ -1,7 +1,7 @@
 //! Offline synthetic contexts with independent real Ed25519 actors; no chain,
 //! funds, authority or persistence is asserted by these cryptographic checks.
 use cec_swap_core::{Error, nam_offer::*, nam_terms::*};
-use ed25519_dalek::SigningKey;
+use ed25519_dalek::{Signer, SigningKey};
 use serde_json::{Value, json};
 
 const NOW: u64 = 1_700_000_000;
@@ -13,23 +13,26 @@ fn owner(n: u8) -> [u8; 32] {
     bytes[0] = n;
     bytes
 }
+fn context() -> NativeContext {
+    NativeContext {
+        nam: NamContext {
+            bootstrap: [1; 32],
+            genesis: [2; 32],
+            proof: [3; 32],
+            policy: [4; 32],
+        },
+        network: [5; 32],
+        configuration: [6; 32],
+        suite: 1,
+        profile: [7; 32],
+        engine_genesis: [8; 32],
+    }
+}
 fn terms(native: &SigningKey, external: &SigningKey) -> Terms {
     Terms {
         format: Format::V1,
         protocol: Protocol::WholeSha256Htlc,
-        context: NativeContext {
-            nam: NamContext {
-                bootstrap: [1; 32],
-                genesis: [2; 32],
-                proof: [3; 32],
-                policy: [4; 32],
-            },
-            network: [5; 32],
-            configuration: [6; 32],
-            suite: 1,
-            profile: [7; 32],
-            engine_genesis: [8; 32],
-        },
+        context: context(),
         native_asset: [0; 32],
         native_atoms: 123_456,
         external: External::Bitcoin {
@@ -103,12 +106,15 @@ fn terms(native: &SigningKey, external: &SigningKey) -> Terms {
 fn advertisement(t: &Terms, role: Role, key: &SigningKey) -> SignedAdvertisement {
     SignedAdvertisement::create(
         Advertisement {
-            format: AdvertisementFormat::V1,
+            format: AdvertisementFormat::V2,
             offer_id: [30; 32],
             issuer: key.verifying_key().to_bytes(),
             context: t.context.clone(),
             native_asset: t.native_asset,
-            external: t.external.clone(),
+            external: PublicExternal::Bitcoin {
+                genesis: [9; 32],
+                protocol: BitcoinFamily::P2wshSha256TimestampCltvV1,
+            },
             issuer_role: role,
             native_atoms: t.native_atoms,
             external_atoms: t.external_atoms,
@@ -331,4 +337,271 @@ fn authenticated_cancellation_is_exact_historical_discovery_data() {
     let mut bad = cancellation;
     bad.ad_digest = other.digest().unwrap();
     assert!(bad.verify(&other).is_err());
+}
+
+#[test]
+fn bitcoin_ad_precedes_peer_selection_and_private_script_remains_exact() {
+    let issuer = key(1);
+    // No peer identity, private script, refund deadline or hashlock is needed.
+    let ad = SignedAdvertisement::create(
+        Advertisement {
+            format: AdvertisementFormat::V2,
+            offer_id: [30; 32],
+            issuer: issuer.verifying_key().to_bytes(),
+            context: context(),
+            native_asset: [0; 32],
+            external: PublicExternal::Bitcoin {
+                genesis: [9; 32],
+                protocol: BitcoinFamily::P2wshSha256TimestampCltvV1,
+            },
+            issuer_role: Role::NativeContributor,
+            native_atoms: 123_456,
+            external_atoms: 100_000,
+            expires_at: NOW + 150,
+        },
+        &issuer,
+        NOW,
+    )
+    .unwrap();
+    let published = ad.to_json().unwrap();
+    let value: Value = serde_json::from_slice(&published).unwrap();
+    assert_eq!(
+        value["advertisement"]["format"],
+        "CEC-NAM-SWAP-ADVERTISEMENT-v2"
+    );
+    let external = value["advertisement"]["external"].as_object().unwrap();
+    assert_eq!(
+        external.keys().map(String::as_str).collect::<Vec<_>>(),
+        vec!["family", "genesis", "protocol"]
+    );
+    assert_eq!(external["protocol"], "p2wsh-sha256-timestamp-cltv-v1");
+
+    let first_peer = key(2);
+    let other_peer = key(3);
+    let first = terms(&issuer, &first_peer);
+    let mut other = terms(&issuer, &other_peer);
+    other.external = External::Bitcoin {
+        genesis: [9; 32],
+        script_template: [111; 32],
+    };
+    other.hashlock = [112; 32];
+    other.nonce = [113; 32];
+    other.beneficiaries.native_claim = owner(22);
+    other.beneficiaries.external_refund = ExternalDestination::BitcoinScript(vec![0, 20, 23]);
+    other.timing.external_refund += 1;
+    for (request, private, peer) in [
+        ([31; 32], &first, &first_peer),
+        ([32; 32], &other, &other_peer),
+    ] {
+        let local = expected(private, Role::NativeContributor, &issuer);
+        let proposal =
+            Proposal::create(ad.clone(), request, private.clone(), &issuer, &local, NOW).unwrap();
+        let peer_local = expected(private, Role::ExternalContributor, peer);
+        assert_eq!(
+            proposal
+                .clone()
+                .accept(peer, &peer_local, NOW)
+                .unwrap()
+                .verify(),
+            private.digest()
+        );
+        assert_eq!(ad.to_json().unwrap(), published);
+    }
+    assert_ne!(first.digest().unwrap(), other.digest().unwrap());
+    let first_expected = expected(&first, Role::NativeContributor, &issuer);
+    assert!(
+        Proposal::create(
+            ad.clone(),
+            [32; 32],
+            other.clone(),
+            &issuer,
+            &first_expected,
+            NOW
+        )
+        .is_err()
+    );
+
+    // Family compatibility cannot weaken the independent peer's private terms.
+    let proposal = Proposal::create(
+        ad.clone(),
+        [31; 32],
+        first.clone(),
+        &issuer,
+        &first_expected,
+        NOW,
+    )
+    .unwrap();
+    let mut script_changed = first.clone();
+    if let External::Bitcoin {
+        script_template, ..
+    } = &mut script_changed.external
+    {
+        script_template[0] ^= 1;
+    }
+    assert!(
+        proposal
+            .accept(
+                &first_peer,
+                &expected(&script_changed, Role::ExternalContributor, &first_peer),
+                NOW
+            )
+            .is_err()
+    );
+    let mut wrong_genesis = first;
+    if let External::Bitcoin { genesis, .. } = &mut wrong_genesis.external {
+        genesis[0] ^= 1;
+    }
+    assert_eq!(
+        ad.advertisement
+            .check_terms(&wrong_genesis, first_peer.verifying_key().to_bytes()),
+        Err(Error::Terms)
+    );
+}
+
+#[test]
+fn public_v1_unknown_bitcoin_family_and_private_fields_refuse() {
+    let issuer = key(1);
+    let ad = advertisement(&terms(&issuer, &key(2)), Role::NativeContributor, &issuer);
+    let value: Value = serde_json::from_slice(&ad.to_json().unwrap()).unwrap();
+    let mut legacy = value.clone();
+    legacy["advertisement"]["format"] = json!("CEC-NAM-SWAP-ADVERTISEMENT-v1");
+    legacy["advertisement"]["external"]
+        .as_object_mut()
+        .unwrap()
+        .remove("protocol");
+    legacy["advertisement"]["external"]["script_template"] = json!(vec![10u8; 32]);
+    assert!(SignedAdvertisement::from_json(&serde_json::to_vec(&legacy).unwrap()).is_err());
+    assert!(serde_json::from_value::<Advertisement>(legacy["advertisement"].clone()).is_err());
+    for protocol in [
+        "p2wsh-sha256-timestamp-cltv-v2",
+        "p2wsh-sha256-height-cltv-v1",
+        "p2tr-sha256-timestamp-cltv-v1",
+    ] {
+        let mut bad = value.clone();
+        bad["advertisement"]["external"]["protocol"] = json!(protocol);
+        assert!(SignedAdvertisement::from_json(&serde_json::to_vec(&bad).unwrap()).is_err());
+    }
+    for private in [
+        "script_template",
+        "peer",
+        "hashlock",
+        "refund_key",
+        "refund_deadline",
+        "fees",
+        "path",
+    ] {
+        let mut bad = value.clone();
+        bad["advertisement"]["external"][private] = json!(vec![10u8; 32]);
+        assert!(SignedAdvertisement::from_json(&serde_json::to_vec(&bad).unwrap()).is_err());
+    }
+    let payload = serde_json::to_vec(&ad.advertisement).unwrap();
+    let mut wrong_domain = b"CEC-NAM-SWAP-ADVERTISEMENT-v1\0".to_vec();
+    wrong_domain.extend((payload.len() as u32).to_be_bytes());
+    wrong_domain.extend(payload);
+    let mut cross_version = ad;
+    cross_version.signature = issuer.sign(&wrong_domain).to_bytes().to_vec();
+    assert_eq!(cross_version.verify(), Err(Error::Signature));
+}
+
+#[test]
+fn evm_public_discovery_retains_exact_contract_and_asset_binding() {
+    let issuer = key(1);
+    let peer = key(2);
+    for asset in [
+        EvmAsset::NativeCoin {},
+        EvmAsset::Erc20 {
+            token: [20; 20],
+            code_hash: [21; 32],
+            implementation: TokenImplementation::Direct {},
+        },
+        EvmAsset::Erc20 {
+            token: [20; 20],
+            code_hash: [21; 32],
+            implementation: TokenImplementation::Proxy {
+                address: [22; 20],
+                code_hash: [23; 32],
+            },
+        },
+    ] {
+        let mut private = terms(&issuer, &peer);
+        private.external = External::Evm {
+            chain_id: 31337,
+            genesis: [9; 32],
+            asset: asset.clone(),
+            escrow: [24; 20],
+            escrow_code_hash: [25; 32],
+            template: [26; 32],
+        };
+        private.beneficiaries.external_claim = ExternalDestination::EvmAddress([27; 20]);
+        private.beneficiaries.external_refund = ExternalDestination::EvmAddress([28; 20]);
+        if matches!(asset, EvmAsset::NativeCoin {}) {
+            private.fees.external_withdrawal.ceiling = 1;
+        }
+        let mut public =
+            advertisement(&terms(&issuer, &peer), Role::NativeContributor, &issuer).advertisement;
+        public.external = PublicExternal::Evm {
+            chain_id: 31337,
+            genesis: [9; 32],
+            asset,
+            escrow: [24; 20],
+            escrow_code_hash: [25; 32],
+            template: [26; 32],
+        };
+        let ad = SignedAdvertisement::create(public, &issuer, NOW).unwrap();
+        let proposal = Proposal::create(
+            ad.clone(),
+            [31; 32],
+            private.clone(),
+            &issuer,
+            &expected(&private, Role::NativeContributor, &issuer),
+            NOW,
+        )
+        .unwrap();
+        assert_eq!(
+            proposal
+                .accept(
+                    &peer,
+                    &expected(&private, Role::ExternalContributor, &peer),
+                    NOW
+                )
+                .unwrap()
+                .verify(),
+            private.digest()
+        );
+        for changed in 0..6 {
+            let mut wrong = private.clone();
+            let External::Evm {
+                chain_id,
+                genesis,
+                asset,
+                escrow,
+                escrow_code_hash,
+                template,
+            } = &mut wrong.external
+            else {
+                unreachable!()
+            };
+            match changed {
+                0 => *chain_id += 1,
+                1 => genesis[0] ^= 1,
+                2 => {
+                    *asset = EvmAsset::Erc20 {
+                        token: [29; 20],
+                        code_hash: [30; 32],
+                        implementation: TokenImplementation::Direct {},
+                    };
+                    wrong.fees.external_withdrawal.ceiling = 0;
+                }
+                3 => escrow[0] ^= 1,
+                4 => escrow_code_hash[0] ^= 1,
+                _ => template[0] ^= 1,
+            }
+            assert_eq!(wrong.validate(), Ok(()));
+            assert_eq!(
+                ad.advertisement
+                    .check_terms(&wrong, peer.verifying_key().to_bytes()),
+                Err(Error::Terms)
+            );
+        }
+    }
 }

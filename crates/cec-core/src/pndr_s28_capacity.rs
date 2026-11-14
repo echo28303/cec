@@ -396,6 +396,23 @@ impl SwapsS06Local {
 }
 
 /// Fresh Bitcoin/current-NAM local profile; historical permits remain separate.
+pub struct SwapsS09Local;
+impl SwapsS09Local {
+    pub const MEMBERS: usize = 4;
+    pub const MAX_NATIVE_HEIGHT: u64 = DposI5Local::MAX_NATIVE_HEIGHT;
+    pub const BLOCK_INTERVAL_MS: u64 = 12_000;
+    pub const EPOCH_BLOCKS: u64 = 5;
+    pub fn identity() -> [u8; 32] {
+        let mut hash = Sha256::new();
+        hash.update(b"CEC-SWAPS-S09-LOCAL-FIXED4-12S-NAM-BTC-OFFER-v1\0");
+        hash.update(NamS12Local::identity());
+        hash.update((Self::MEMBERS as u64).to_be_bytes());
+        hash.update(Self::BLOCK_INTERVAL_MS.to_be_bytes());
+        hash.update(Self::EPOCH_BLOCKS.to_be_bytes());
+        hash.finalize().into()
+    }
+}
+
 pub struct SwapsS07Local;
 impl SwapsS07Local {
     pub const MEMBERS: usize = 4;
@@ -477,6 +494,29 @@ mod native_identity_tests {
             .iter()
             .map(|byte| format!("{byte:02x}"))
             .collect()
+    }
+    #[test]
+    fn swaps_s09_identity_authenticates_fresh_purpose_cadence_and_epoch() {
+        assert_eq!(
+            encode_hex(SwapsS09Local::identity()),
+            "521fd373c0903c6a294e3ae419e004184982722bd6401b195ee6113031771d6c"
+        );
+        assert_ne!(SwapsS09Local::identity(), SwapsS07Local::identity());
+        assert_ne!(SwapsS09Local::identity(), SwapsS08Local::identity());
+        assert_eq!(
+            (
+                SwapsS09Local::MEMBERS,
+                SwapsS09Local::BLOCK_INTERVAL_MS,
+                SwapsS09Local::EPOCH_BLOCKS
+            ),
+            (4, 12000, 5)
+        );
+        assert!(
+            include_str!("../../../tools/engine-guard/dpos_p3.go").contains(&format!(
+                "const swapsS09Profile = \"{}\"",
+                encode_hex(SwapsS09Local::identity())
+            ))
+        );
     }
     #[test]
     fn swaps_s08_identity_matches_native_guard_and_stays_separate() {

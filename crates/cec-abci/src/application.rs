@@ -548,7 +548,8 @@ impl CecApplication {
         if let Some(staking) = genesis.ledger().staking() {
             // Each supported local profile retains its own authorization.
             let profile = staking.config().local_profile;
-            if (profile != cec_core::pndr_s28_capacity::SwapsS08Local::identity()
+            if (profile != cec_core::pndr_s28_capacity::SwapsS09Local::identity()
+                && profile != cec_core::pndr_s28_capacity::SwapsS08Local::identity()
                 && profile != cec_core::pndr_s28_capacity::SwapsS07Local::identity()
                 && profile != cec_core::pndr_s28_capacity::SwapsS06Local::identity()
                 && profile != cec_core::pndr_s28_capacity::SwapsS05Local::identity()

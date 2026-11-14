@@ -1,20 +1,27 @@
 # S09 offers and private negotiation
 
-S09-P1 adds signed public discovery, independently approved private negotiation,
-and one durable whole fill through the existing wallet owner and runtime IPC.
-Its evidence is offline cryptography, encrypted persistence and local Unix IPC.
-It does not establish a funded swap, delivery, spendability or complete S09.
+S09-P1 introduced signed public discovery, independently approved private
+negotiation, and one durable whole fill through the existing wallet owner and
+runtime IPC. P1's retained evidence covers offline cryptography, encrypted
+persistence and local Unix IPC only; P1 did not establish funded settlement or
+complete S09. The P2 execution status below records the separate live journey.
 The [current swap contract](nam-swap-contract.md) still owns monetary execution.
 
 ## Public and private bytes
 
 `cec_swap_core::nam_offer::Advertisement` is an explicit public allowlist:
-format `CEC-NAM-SWAP-ADVERTISEMENT-v1`, fresh nonzero `offer_id`, issuer's
+format `CEC-NAM-SWAP-ADVERTISEMENT-v2`, fresh nonzero `offer_id`, issuer's
 negotiation public key, full current `NativeContext`, exact native asset and
-external descriptor, issuer contributor role, exact whole native/external atoms,
-and expiry in seconds. The zero native asset ID means CEC. External chain,
-genesis, script/contract/code and token identities remain descriptors, never a
-ticker or activation flag. Quantities are canonical unsigned decimal strings
+public external descriptor, issuer contributor role, exact whole native/external
+atoms, and ad expiry in seconds. The zero native asset ID means CEC. Bitcoin's
+`PublicExternal::Bitcoin` has exactly `family: "bitcoin"`, exact `genesis`, and
+`protocol: "p2wsh-sha256-timestamp-cltv-v1"`. This closed supported family is
+P2WSH with SHA-256 hashlock and timestamp CLTV; unknown families or versions
+refuse. It has no final script hash, peer key, hashlock, per-trade refund deadline,
+fee reserve or local path. Ad expiry is distinct from the later private HTLC
+refund deadline. EVM keeps its exact chain/genesis, deployed escrow/code/template
+and native-coin or ERC-20 token/implementation identities. Descriptors are never
+a ticker or activation flag. Quantities are canonical unsigned decimal strings
 (native u64, external u128); unknown fields, noncanonical amounts, invalid keys,
 signatures and oversized envelopes refuse. A public envelope is at most 8 KiB.
 No public rendezvous field is needed for deliberate manual file exchange.
@@ -26,6 +33,21 @@ no private-object redaction path. A valid ad is an issuer's claim: it proves no
 availability, funds, current writer authority or execution-lane qualification.
 Import/preview cannot enable a route.
 
+P2 removes the P1 coupling between public Bitcoin discovery and the complete
+private witness-script hash. The issuer can publish/export an ad before choosing
+a peer identity, refund key or private Terms; a different prospective peer does
+not require a new market ad. Once a fill wins, the same durable reservation still
+excludes every second peer/request. After selection, both owners independently
+approve the complete private Bitcoin policy: exact script, keys/beneficiaries,
+hashlock, timestamp expiry, fee/finality limits and locally appointed Core/signer
+configuration. The public family tag never replaces `SelectedLocalPolicy::check`.
+
+The new public decoder and owner mutations refuse v1 ads and private script-hash
+fields; no old script hash is reinterpreted as a family or converted. Retained
+unsupported discovery state must refuse without reset or deletion. P1 reports,
+private evidence, private Terms v1, native intents/proofs/consensus bytes and
+funded S08/manual protective recovery retain their original scope.
+
 `Proposal` and `Acceptance` are **private targeted exchange objects**. The issuer
 supplies locally approved canonical `nam_terms::Terms`; the peer independently
 supplies its own exact locally approved Terms. Each owner constructs
@@ -36,12 +58,14 @@ and native approval path. The advertisement issuer may be either contributor;
 that direction does not change contributor roles or fee duties.
 
 Signed frames are domain + u32 big-endian JSON length + fixed-order compact
-struct JSON. Domains `CEC-NAM-SWAP-ADVERTISEMENT-v1`,
+struct JSON. Domains `CEC-NAM-SWAP-ADVERTISEMENT-v2`,
 `CEC-NAM-SWAP-CANCELLATION-v1`, `CEC-NAM-SWAP-FILL-BINDING-v1`,
 `CEC-NAM-SWAP-FILL-PROPOSAL-v1` and `CEC-NAM-SWAP-FILL-ACCEPTANCE-v1`
-end in NUL. The fill binding fixes ad digest, stable request identity, existing
-Terms digest, issuer, peer and issuer role. The issuer signs that binding plus
-its exact private SignedOffer; the peer signs the complete proposal plus the
+end in NUL. Only the public advertisement version/domain changes: cancellation,
+fill binding, proposal and acceptance continue to sign the same exact ad-digest
+and private agreement linkage, so their v1 domains remain. The fill binding fixes
+ad digest, stable request identity, existing Terms digest, issuer, peer and issuer
+role. The issuer signs that binding plus its exact private SignedOffer; the peer signs the complete proposal plus the
 exact bilateral SignedTerms. Both use real Ed25519 verification. Private
 envelopes are bounded to 64 KiB. Existing Terms/native-intent digests, monetary
 proofs and consensus encodings are unchanged.
@@ -98,11 +122,13 @@ all request/output files are private. Command IDs are nonzero canonical lowercas
 32-character hex (16 bytes), request/ad IDs are 64-character hex. Choose a fresh
 ID once, retain its exact request, and preserve it through uncertainty.
 
-Both actors first obtain their protected identities. The issuer publishes an ad;
-the peer previews its exported file and privately supplies its negotiation public
-identity and proposed destinations. Each independently prepares and approves the
-exact same full private Terms. The issuer proposes, the selected peer accepts,
-and the issuer finalizes the returned acceptance. Each then uses ordinary
+The issuer obtains its protected identity, publishes and exports the public ad.
+The peer previews that file, obtains its own protected identity, and privately
+supplies its negotiation public identity and proposed destinations. Peer setup
+may happen earlier, but no peer/private field is an input to public publication.
+Each independently prepares and approves the exact same full private Terms.
+The issuer proposes, the selected peer accepts, and the issuer finalizes the
+returned acceptance. Each then uses ordinary
 `Approve` with the completed `signed_terms_b64`, its independently retained
 `ExpectedTerms` bytes, local role and protected identity. Financial execution
 continues only through the existing separately authorized commands and route.
@@ -156,26 +182,135 @@ and financial records, rather than exporting private recovery material.
 
 ## Fees and remaining S09
 
+The selected P2 route is one private local Core regtest/native journey at
+`.local/CEC-SWAPS/S09-P2/r1` in the retained swaps source checkout. Its four
+validators are independent from the protected Alice, Bob and Carol spending
+owners. Bob starts with no allocation, bond, share, redemption or reward role.
+The authenticated native profile has 12,000-ms blocks and five-block epochs.
+
+P2 status: **BLOCKED/PARTIAL — final closure incomplete**. The three initial authenticated
+snapshots at H56 contained ordinary balances 1000/0/70 and zero monetary effects.
+Actual resident-owner publication preceded Bob's Identity; Preview, Propose,
+Accept, Finalize and both ordinary Approve commands completed. The original
+bootstrap continued without a new proof and checkpointed: Bob received 2, Carol
+retained 67 as 27 change plus the untouched eligible 40 principal, and the fee
+was 1. Native Fund checkpointed and Bob imported its original escrow. Actual Core
+Fund/Claim completed, and Bob verified the public secret. Native Claim and the
+onward transfer checkpointed. Both terminal owners observed native
+resolution and Bitcoin Claimed.
+
+The observation-only finalizer reached the enrolled effects cutoff at the
+original parent deadline minus its 900-second cleanup reserve. Alice's final
+snapshot at H440 verified 1039. Bob's managed sync/discovery did not complete
+within that bound; Bob and Carol final snapshots, the strict original
+onward-input audit and the complete canonical final joins were not reached.
+Bob 1 and Carol 26 remain expected arithmetic, not verified final wallet
+balances. Native services stopped and the private service archives were
+retained. There is no P2 PASS. Managed continuation must satisfy the original
+deadlines; another resume/finalize invocation cannot renew an expired parent.
+
+Separate read-only Core accounting passed: the whole principal was 1,000,000 sat,
+`1,210,000 = 1,208,000 final stock + 2,000 trade fees`, and Bob's 100,000-sat
+refund reserve remained unspent. Setup fees were 846 sat, accounted separately.
+That accounting started/stopped Core without mining, signing or submitting.
+The stopped H440/H441 signed full replay passed in 30.401 seconds: four original
+monetary effects, six consumptions, seven outputs and four native fees. Its
+transaction identities and original native backing/trade match the Bitcoin
+accounting; Alice's reopened state and eligible received 39 match that cut.
+These scoped joins do not substitute for the missing final owner and payout-input
+checks. Native genesis issuance is 200,000,000,000,000; the replay separately
+accounts 1,760,000,000 subsidy atoms through H440 and zero burns.
+
+The controller uses actual managed `RuntimeClient` commands and one-use
+approvals. Carol's Identity, Publish and explicit public export precede Bob's
+Identity/selection and unsigned private Terms preparation. Preview, Propose,
+Accept and Finalize retain the actual bilateral origin. A controlled owner
+close/reopen installs each independently selected Bitcoin policy before ordinary
+Approve; it preserves the same encrypted owner and negotiation records.
+
+After preparing the exact reviewed plan, full immutable role selection and
+offline profile checks, the selected local command is:
+
+```sh
+python3 -B scripts/swaps-s09.py run --root "$PWD/.local/CEC-SWAPS/S09-P2/r1"
+```
+
+That root is single use. An authorized pre-exposure correction uses `resume`
+with the explicit content-addressed `--application-selection` and its
+`--application-selection-sha256`; stopped private services additionally require
+the exact `--restore-services-id` selected in that build's provenance. Resume
+keeps the original parent deadline, genesis, protected identities, worker permit
+and Core setup. That pre-exposure mode refuses an existing financial trade.
+A possible financial effect requires exact original reconciliation, never
+another `run` or root.
+
+The narrow `resume-bootstrap` mode continues only the retained bootstrap before
+any native Fund or later financial command. Its immutable selection binds the
+stopped original command, candidate, negotiation, initial snapshots and encrypted
+service archive. It queries that original before any Continue and uses the
+existing retained protection path. A completed original bootstrap uses its
+canonical status and required intake without another Continue. Nonfinancial
+maintenance commands use fresh labels bound to the selected archive. This mode
+creates no new quote, Confirm or proof.
+An empty `TRANSPORT_BUSY` observation means an owned job is still in flight:
+keep querying that original. It is not a reason to stop a progressing worker or
+issue another financial command. Actual refusals preserve the original locks.
+This mode does not authorize arbitrary trade recovery or reset an expiry.
+
+After all four original native effects checkpoint, the explicit `finalize` mode
+restores the exact selected encrypted service archive and checks the pinned
+original transactions and command results. It performs terminal observations,
+owner intake/snapshots, accounting and signed replay only; it refuses new payment,
+Continue, proof or submission commands. Public history includes a signed
+successor covering both live and cached owner heads before terminal observations.
+The final shared snapshots precede the strict original onward-input audit.
+Finalization retains the original parent deadline and uses the separately pinned
+`--application-selection`, `--application-selection-sha256` and
+`--restore-services-id` arguments.
+
+The selected native arithmetic is explicit. These are exact native atomic
+integers; the fixture fee of 1 is not a calibrated production fee:
+
+| Effect | Inputs → outputs | Fee |
+| --- | --- | ---: |
+| Carol's ordinary advance | 30 → Bob 2 + Carol 27 | 1 |
+| Carol's Fund | Original 40 + change 27 → escrow 40 + Carol 26 | 1 |
+| Bob's protective Claim | Original escrow 40 + received 2 → payout 40 + Bob 1 | 1 |
+| Bob's onward payment | Exact payout 40 alone → Alice 39 | 1 |
+
+Carol approves an advance of 2 plus its transfer fee of 1, separately from her
+Fund fee of 1. She can lose that advance if Bob never completes. Bob's remaining
+1 claim change is not the onward input. The expected ordinary equation is
+`1070 = 1039 + 1 + 26 + 4 fees`; the incomplete final owner joins do not establish
+that full balance equation. Total chain issuance and validator subsidies require
+the independent signed-state accountant. Bitcoin delivers the whole
+1,000,000-sat principal. Fund and Claim each pay 1000 sat from separate selected
+inputs/change; Bob's 100,000-sat Refund reserve stays separate. Setup/mining costs
+are not swap fees.
+
 Whole native principal and CEC fee inputs are independent. A zero-CEC claimant
-must acquire usable CEC before the claim. The candidate bootstrap is a separately
+must acquire usable CEC before the claim. The selected bootstrap is a separately
 approved ordinary CEC transfer **before** the claim, paying its own CEC fee. This
 is a disclosed non-atomic cost/exposure; it is not invisible fixture prefunding.
 Conditional fee contribution is Transfer-only. Incoming escrow principal or a
 new output cannot pay its own same-checkpoint fee; zero-fee validity promises no
 inclusion or deadline. Direct external-to-NAM needs CEC for both claim and onward
-token payment, or must explicitly require acquiring CEC first. P1 adds no swap
-sponsorship, principal deduction, token fee payment, faucet or consensus change.
+token payment, or must explicitly require acquiring CEC first. This selected
+route adds no swap sponsorship, principal deduction, token fee payment, faucet or
+consensus change.
 
 | Whole S09 requirement | Current scope |
 | --- | --- |
-| Independent users discover/accept and complete a whole-order swap | P1 implements discovery/negotiation/reservation and pre-effect gates; genuine financial journey NOT_RUN |
-| Starting-zero CEC acquisition and onward payment | NOT_RUN; requires separately approved bootstrap with honest cost/accounting |
-| Direct external-to-NAM fee funding | Explicit CEC prerequisite documented; genuine funding demonstration NOT_RUN |
-| Practical wallet presentation and recovery needs | Typed API/CLI distinction implemented; user-facing closure remains later work |
+| Independent users discover/accept and complete a whole-order swap | P2 resident negotiation and all four native effects checkpointed; Bitcoin accounting PASS; final owner joins incomplete, P2 BLOCKED/PARTIAL |
+| Starting-zero CEC acquisition and onward payment | Bob 0 and explicit bootstrap demonstrated; onward checkpointed and Alice H440/1039 verified; Bob/Carol final wallets and strict onward-input audit not completed |
+| Direct external-to-NAM fee funding | Usable CEC for claim and onward fees remains an explicit prerequisite; second NAM route NOT_RUN |
+| Practical wallet presentation and recovery needs | Typed API/CLI and selected original-bootstrap continuation implemented; final presentation/P3 closure remains open |
 
-The next candidate is S09-P2: one newly authorized genuine local user-to-user
-route and fee bootstrap, preserving S08's closed history. A new compatible chain
-would authenticate 12-second blocks and five-block epochs with fresh identities
-and actual executable provenance. P1 starts no chain, Core, EVM, provider or proof
-campaign, deploys no marketplace/relay/Tauri app, and authorizes no public
-activation, main integration, real funds, S09-P2 or S10. Whole S09 remains open.
+S09-P2 selects one fresh local BTC/CEC user-to-user route with explicit ordinary
+fee bootstrap, preserving S08's closed history and P1's offline evidence. Its
+terminal result still requires the strict exact-payout onward audit, Bob/Carol
+final wallet snapshots and complete signed-state joins. Bitcoin accounting and
+stopped-service retention do not close those missing checks. A second
+NAM route, final presentation/P3, public qualification, activation, main
+integration, real funds and S10 remain outside this selection. Whole S09 remains
+open.

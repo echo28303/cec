@@ -20,18 +20,18 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 pub const MAX_PUBLIC_ENVELOPE: usize = 8 * 1024;
 pub const MAX_PRIVATE_ENVELOPE: usize = 64 * 1024;
-const AD_DOMAIN: &[u8] = b"CEC-NAM-SWAP-ADVERTISEMENT-v1\0";
+const AD_DOMAIN: &[u8] = b"CEC-NAM-SWAP-ADVERTISEMENT-v2\0";
 const CANCEL_DOMAIN: &[u8] = b"CEC-NAM-SWAP-CANCELLATION-v1\0";
 const BINDING_DOMAIN: &[u8] = b"CEC-NAM-SWAP-FILL-BINDING-v1\0";
 const PROPOSAL_DOMAIN: &[u8] = b"CEC-NAM-SWAP-FILL-PROPOSAL-v1\0";
 const ACCEPTANCE_DOMAIN: &[u8] = b"CEC-NAM-SWAP-FILL-ACCEPTANCE-v1\0";
 
 macro_rules! format {
-    ($name:ident, $tag:literal) => {
+    ($name:ident, $variant:ident, $tag:literal) => {
         #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
         #[serde(try_from = "String", into = "String")]
         pub enum $name {
-            V1,
+            $variant,
         }
         impl From<$name> for String {
             fn from(_: $name) -> Self {
@@ -42,7 +42,7 @@ macro_rules! format {
             type Error = &'static str;
             fn try_from(value: String) -> std::result::Result<Self, Self::Error> {
                 if value == $tag {
-                    Ok(Self::V1)
+                    Ok(Self::$variant)
                 } else {
                     Err("SWAP_INVALID_TAG")
                 }
@@ -50,9 +50,81 @@ macro_rules! format {
         }
     };
 }
-format!(AdvertisementFormat, "CEC-NAM-SWAP-ADVERTISEMENT-v1");
-format!(CancellationFormat, "CEC-NAM-SWAP-CANCELLATION-v1");
-format!(FillFormat, "CEC-NAM-SWAP-FILL-BINDING-v1");
+format!(AdvertisementFormat, V2, "CEC-NAM-SWAP-ADVERTISEMENT-v2");
+format!(CancellationFormat, V1, "CEC-NAM-SWAP-CANCELLATION-v1");
+format!(FillFormat, V1, "CEC-NAM-SWAP-FILL-BINDING-v1");
+
+/// Closed discovery family for the supported Bitcoin route. This identifies
+/// protocol shape, not a particular witness script or approval to fund it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BitcoinFamily {
+    #[serde(rename = "p2wsh-sha256-timestamp-cltv-v1")]
+    P2wshSha256TimestampCltvV1,
+}
+
+/// Public discovery has no Bitcoin peer key, script hash, hashlock or refund
+/// deadline. EVM retains its exact deployed contract and asset identities.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, tag = "family")]
+pub enum PublicExternal {
+    #[serde(rename = "bitcoin")]
+    Bitcoin {
+        genesis: Hash,
+        protocol: BitcoinFamily,
+    },
+    #[serde(rename = "evm")]
+    Evm {
+        chain_id: u64,
+        genesis: Hash,
+        asset: EvmAsset,
+        escrow: [u8; 20],
+        escrow_code_hash: Hash,
+        template: Hash,
+    },
+}
+impl PublicExternal {
+    /// Market compatibility only. The complete private Bitcoin script remains
+    /// bound by Terms and must pass each owner's independent selected policy.
+    fn matches_terms(&self, external: &External) -> bool {
+        match (self, external) {
+            (
+                Self::Bitcoin {
+                    genesis,
+                    protocol: BitcoinFamily::P2wshSha256TimestampCltvV1,
+                },
+                External::Bitcoin {
+                    genesis: private, ..
+                },
+            ) => genesis == private,
+            (
+                Self::Evm {
+                    chain_id,
+                    genesis,
+                    asset,
+                    escrow,
+                    escrow_code_hash,
+                    template,
+                },
+                External::Evm {
+                    chain_id: private_chain,
+                    genesis: private_genesis,
+                    asset: private_asset,
+                    escrow: private_escrow,
+                    escrow_code_hash: private_code,
+                    template: private_template,
+                },
+            ) => {
+                chain_id == private_chain
+                    && genesis == private_genesis
+                    && asset == private_asset
+                    && escrow == private_escrow
+                    && escrow_code_hash == private_code
+                    && template == private_template
+            }
+            _ => false,
+        }
+    }
+}
 
 /// Intentionally public fields only. No destinations, peer, fee policy,
 /// hashlock, nonce, private terms, recovery state or wallet data belong here.
@@ -65,7 +137,7 @@ pub struct Advertisement {
     pub issuer: Hash,
     pub context: NativeContext,
     pub native_asset: Hash,
-    pub external: External,
+    pub external: PublicExternal,
     pub issuer_role: Role,
     #[serde(with = "decimal64")]
     pub native_atoms: u64,
@@ -154,18 +226,12 @@ impl Advertisement {
             return Err(Error::Terms);
         }
         match &self.external {
-            External::Bitcoin {
-                genesis,
-                script_template,
-            } => {
-                if !nonzero(genesis)
-                    || !nonzero(script_template)
-                    || self.external_atoms > 21_000_000 * 100_000_000u128
-                {
+            PublicExternal::Bitcoin { genesis, .. } => {
+                if !nonzero(genesis) || self.external_atoms > 21_000_000 * 100_000_000u128 {
                     return Err(Error::Terms);
                 }
             }
-            External::Evm {
+            PublicExternal::Evm {
                 chain_id,
                 genesis,
                 asset,
@@ -224,7 +290,7 @@ impl Advertisement {
         terms.validate()?;
         if self.context != terms.context
             || self.native_asset != terms.native_asset
-            || self.external != terms.external
+            || !self.external.matches_terms(&terms.external)
             || self.native_atoms != terms.native_atoms
             || self.external_atoms != terms.external_atoms
             || self.issuer != identity(terms, self.issuer_role)

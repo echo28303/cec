@@ -702,6 +702,8 @@ impl Node {
             cec_ledger::staking::authority_continuity_profile()
         } else if descriptor.swaps_s08_local() {
             cec_core::pndr_s28_capacity::SwapsS08Local::identity()
+        } else if descriptor.swaps_s09_local() {
+            cec_core::pndr_s28_capacity::SwapsS09Local::identity()
         } else if descriptor.swaps_s07_local() {
             cec_core::pndr_s28_capacity::SwapsS07Local::identity()
         } else if descriptor.swaps_s06_local() {
@@ -784,6 +786,8 @@ impl Node {
                 &keys,
                 if descriptor.swaps_s08_local() {
                     "cec-swaps-s08-local-network-authorization-v1"
+                } else if descriptor.swaps_s09_local() {
+                    "cec-swaps-s09-local-network-authorization-v1"
                 } else if descriptor.swaps_s07_local() {
                     "cec-swaps-s07-local-network-authorization-v1"
                 } else if descriptor.swaps_s06_local() {

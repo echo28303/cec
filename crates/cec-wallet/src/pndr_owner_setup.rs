@@ -489,7 +489,7 @@ fn request_bytes_with_archive(
     if request.command_id == [0; 16] || env.original_height == 0 {
         return Err(WalletError::Request);
     }
-    encode_setup_request(request, env, archive, b"CEC-PNDR-SETUP\x01")
+    encode_setup_request(request, env, archive, b"CEC-PNDR-SETUP\x01", None)
 }
 
 /// A distinct pre-recovery request can select genuine genesis-only bootstrap.
@@ -507,6 +507,28 @@ pub(crate) fn protected_request_bytes(
         env,
         &env.archive_worker,
         b"CEC-PNDR-PROTECTED-INITIALIZATION\x01",
+        None,
+    )
+}
+
+/// The current allocated/selected account supplies its authenticated public
+/// financial owner. This changes admission only; the canonical request bytes
+/// and domain are identical to the ordinary protected initialization request.
+#[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
+pub(crate) fn protected_request_bytes_for_owner(
+    request: &CreateWallet,
+    env: &SetupEnvironment<'_>,
+    authenticated_owner: Id,
+) -> Result<Vec<u8>> {
+    if request.command_id == [0; 16] {
+        return Err(WalletError::Request);
+    }
+    encode_setup_request(
+        request,
+        env,
+        &env.archive_worker,
+        b"CEC-PNDR-PROTECTED-INITIALIZATION\x01",
+        Some(authenticated_owner),
     )
 }
 
@@ -515,6 +537,7 @@ fn encode_setup_request(
     env: &SetupEnvironment<'_>,
     archive: &ArchiveWorkerPin,
     tag: &[u8],
+    authenticated_owner: Option<Id>,
 ) -> Result<Vec<u8>> {
     #[cfg(feature = "pndr-local-network-candidate")]
     if env.genesis.ledger().descriptor().swaps_local() {
@@ -526,6 +549,8 @@ fn encode_setup_request(
             .ok_or(WalletError::Network)?;
         let binding = if env.genesis.ledger().descriptor().swaps_s08_local() {
             cec_core::pndr_swaps_s08_binding::verify(&permit.manifest()["pndr_binding"])
+        } else if env.genesis.ledger().descriptor().swaps_s09_local() {
+            cec_core::pndr_swaps_s09_binding::verify(&permit.manifest()["pndr_binding"])
         } else if env.genesis.ledger().descriptor().swaps_s07_local() {
             cec_core::pndr_swaps_s07_binding::verify(&permit.manifest()["pndr_binding"])
         } else if env.genesis.ledger().descriptor().swaps_s06_local() {
@@ -545,11 +570,16 @@ fn encode_setup_request(
         if archive.path != expected.path
             || archive.sha256 != expected.sha256
             || request.transport != TransportMode::Off
-            || setup_identity_owner(&request.directory)? != owner.owner_key
+            || match authenticated_owner {
+                Some(owner) => owner,
+                None => setup_identity_owner(&request.directory)?,
+            } != owner.owner_key
         {
             return Err(WalletError::Network);
         }
     }
+    #[cfg(not(feature = "pndr-local-network-candidate"))]
+    let _ = authenticated_owner;
     let c = env.genesis.ledger().context();
     let mut out = tag.to_vec();
     out.extend(request.command_id);
@@ -965,9 +995,75 @@ pub(crate) fn protection_context(
     original: &Original,
     enrollment: &[u8],
 ) -> Result<Id> {
+    // Preserve the original raw-reader checks and their refusal order.
+    let request_digest = Sha256::digest(request_bytes(request, env)?).into();
+    let prefix = protection_context_prefix(
+        env,
+        settings,
+        history_trust,
+        original,
+        enrollment,
+        request_digest,
+    )?;
+    let history_digest = Sha256::digest(read(history_trust, 262_144)?.as_slice()).into();
+    let helper_digest =
+        Sha256::digest(fs::read(env.history_helper).map_err(|_| WalletError::Io)?).into();
+    protection_context_finish(prefix, settings, history_digest, helper_digest)
+}
+
+#[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
+fn selected_protection_context(
+    request: &CreateWallet,
+    env: &SetupEnvironment<'_>,
+    settings: &crate::pndr_owner_runtime::ServiceSettings,
+    history_trust: &Path,
+    original: &Original,
+    enrollment: &[u8],
+    selected: &crate::protected_setup::SelectedOwner,
+) -> Result<Id> {
+    if request.command_id == [0; 16] || env.original_height == 0 {
+        return Err(WalletError::Request);
+    }
+    // The protection context always committed the STANDARD setup tag, even
+    // for selected custody. Only its owning reads change here, never the bytes.
+    let request_digest = Sha256::digest(encode_setup_request(
+        request,
+        env,
+        &env.archive_worker,
+        b"CEC-PNDR-SETUP\x01",
+        Some(selected.public_owner()?),
+    )?)
+    .into();
+    let prefix = protection_context_prefix(
+        env,
+        settings,
+        history_trust,
+        original,
+        enrollment,
+        request_digest,
+    )?;
+    let history_digest = Sha256::digest(
+        ProtectionCustody::Selected(selected)
+            .read(&request.directory, history_trust, 262_144)?
+            .as_slice(),
+    )
+    .into();
+    let helper_digest =
+        Sha256::digest(fs::read(env.history_helper).map_err(|_| WalletError::Io)?).into();
+    protection_context_finish(prefix, settings, history_digest, helper_digest)
+}
+
+fn protection_context_prefix(
+    env: &SetupEnvironment<'_>,
+    settings: &crate::pndr_owner_runtime::ServiceSettings,
+    history_trust: &Path,
+    original: &Original,
+    enrollment: &[u8],
+    request_digest: Id,
+) -> Result<Vec<u8>> {
     use crate::pndr_owner_runtime::ArchiveCodecSettings;
     let mut raw = b"CEC-S26-PROTECTION-CONTEXT\x01".to_vec();
-    raw.extend(Sha256::digest(request_bytes(request, env)?));
+    raw.extend(request_digest);
     raw.extend(Sha256::digest(original.0));
     raw.extend(Sha256::digest(enrollment));
     raw.extend(settings.required_until.to_be_bytes());
@@ -985,10 +1081,17 @@ pub(crate) fn protection_context(
     ] {
         put_path(&mut raw, path)?;
     }
-    raw.extend(Sha256::digest(read(history_trust, 262_144)?.as_slice()));
-    raw.extend(Sha256::digest(
-        fs::read(env.history_helper).map_err(|_| WalletError::Io)?,
-    ));
+    Ok(raw)
+}
+
+fn protection_context_finish(
+    mut raw: Vec<u8>,
+    settings: &crate::pndr_owner_runtime::ServiceSettings,
+    history_digest: Id,
+    helper_digest: Id,
+) -> Result<Id> {
+    raw.extend(history_digest);
+    raw.extend(helper_digest);
     for pin in [
         &settings.enrollment,
         &settings.receive_enrollment,
@@ -2073,14 +2176,26 @@ fn protect_wallet_with_custody(
             root,
         )?,
     )?;
-    let protection_context = protection_context(
-        request,
-        env,
-        &settings,
-        &history_trust,
-        &original,
-        &enrollment,
-    )?;
+    let protection_context = match &custody {
+        ProtectionCustody::Legacy(_) => protection_context(
+            request,
+            env,
+            &settings,
+            &history_trust,
+            &original,
+            &enrollment,
+        ),
+        #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
+        ProtectionCustody::Selected(selected) => selected_protection_context(
+            request,
+            env,
+            &settings,
+            &history_trust,
+            &original,
+            &enrollment,
+            selected,
+        ),
+    }?;
     custody
         .retain(
             root,
