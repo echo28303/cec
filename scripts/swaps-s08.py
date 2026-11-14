@@ -3004,6 +3004,10 @@ def service_mounts(roles,query_only=False,static_preflight=False):
             need(observation_file_bytes(source)==raw,'S08_COPIED_INPUT_SOURCE')
             private_dir(path.parent);exact(path,raw)
             copied_inputs[str(relative)]=dict(role=str(relative),source_path=str(source),sha256=sha(source))
+        elif OPERATIONAL_RUN_ORDINAL in (21,22,23) and str(relative)=='core/setup.json':
+            # This is an immutable mount input. Replacing identical bytes on a
+            # repeated preflight changes the backing inode bound by collection.
+            private_dir(path.parent);exact(path,raw)
         else:replace_view(path,raw)
 
     if OPERATIONAL_RUN_ORDINAL in (21,22,23):
