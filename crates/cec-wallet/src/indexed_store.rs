@@ -2324,6 +2324,19 @@ impl IndexedStore {
         id: Hash,
         retained: bool,
     ) -> Result<Option<Zeroizing<Vec<u8>>>> {
+        let payload = self.runtime_job_payload_at(records, id)?;
+        if payload.is_some() {
+            self.check_job_current(retained)?;
+        }
+        Ok(payload)
+    }
+    // Envelope authentication stays identical for individual and bounded batch
+    // reads. The batch owns current checks on both sides under the same writer.
+    fn runtime_job_payload_at(
+        &mut self,
+        records: &Path,
+        id: Hash,
+    ) -> Result<Option<Zeroizing<Vec<u8>>>> {
         let path = records.join(hex::encode(id));
         match fs::symlink_metadata(&path) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -2342,8 +2355,33 @@ impl IndexedStore {
             .checked_add(ciphertext.len() as u64)
             .ok_or(WalletError::Limit)?;
         let payload = decode_job_payload(&self.identity, &self.anchor, id, &ciphertext)?;
-        self.check_job_current(retained)?;
         Ok(Some(payload))
+    }
+    #[cfg(feature = "pndr-local-network-candidate")]
+    pub(crate) fn b04_inactive_runtime_records(
+        &mut self,
+        selection: Hash,
+        slots: &std::collections::BTreeSet<Hash>,
+    ) -> Result<std::collections::BTreeMap<Hash, Zeroizing<Vec<u8>>>> {
+        if slots.len() > 3 * crate::wallet_store::dpos_owner_store::MAX_PLANS {
+            return Err(WalletError::Limit);
+        }
+        self.check_joint_selection(selection)?;
+        let paths = self.job_directories(false, false)?;
+        let mut records = std::collections::BTreeMap::new();
+        if let Some((directory, active)) = paths {
+            if !self.job_active_ids(&active)?.is_empty() {
+                return Err(WalletError::RecoveryGuarded);
+            }
+            for id in slots {
+                if let Some(raw) = self.runtime_job_payload_at(&directory, *id)? {
+                    records.insert(*id, raw);
+                }
+            }
+        }
+        self.check_current()?;
+        self.check_joint_selection(selection)?;
+        Ok(records)
     }
     fn job_atomic(
         &mut self,
@@ -2620,6 +2658,102 @@ impl IndexedStore {
                 Ok(Sha256::digest(b"CEC-RECOVERED-RUNTIME-INVENTORY-v1\0").into())
             }
         }
+    }
+    #[cfg(feature = "pndr-local-network-candidate")]
+    pub(crate) fn recovered_b04_start_runtime_inventory(
+        &mut self,
+        policy: Hash,
+        expected: &crate::dpos_owner::B04InactiveRuntimeCensus,
+    ) -> Result<Hash> {
+        self.check_joint_selection(expected.selection())?;
+        let result = match self.job_directories(false, false)? {
+            Some((records, active)) => {
+                self.recovered_b04_runtime_inventory_at(policy, expected, &records, &active)
+            }
+            None if expected.len() == 0 => {
+                Ok(Sha256::digest(b"CEC-B04-RECOVERED-RUNTIME-INVENTORY-v1\0").into())
+            }
+            None => Err(WalletError::RecoveryGuarded),
+        }?;
+        self.check_joint_selection(expected.selection())?;
+        Ok(result)
+    }
+    #[cfg(feature = "pndr-local-network-candidate")]
+    fn recovered_b04_runtime_inventory_at(
+        &mut self,
+        policy: Hash,
+        expected: &crate::dpos_owner::B04InactiveRuntimeCensus,
+        records: &Path,
+        active: &Path,
+    ) -> Result<Hash> {
+        private_dir(records)?;
+        private_dir(active)?;
+        let base = records.parent().ok_or(WalletError::Artifact)?;
+        if active.parent() != Some(base)
+            || records.file_name().and_then(|name| name.to_str()) != Some("records")
+            || active.file_name().and_then(|name| name.to_str()) != Some("active")
+        {
+            return Err(WalletError::Artifact);
+        }
+        private_dir(base)?;
+        for entry in fs::read_dir(base).map_err(|_| WalletError::Io)? {
+            if !matches!(
+                entry.map_err(|_| WalletError::Io)?.file_name().to_str(),
+                Some("records" | "active")
+            ) {
+                return Err(WalletError::RecoveryGuarded);
+            }
+        }
+        if !self.job_active_ids(active)?.is_empty() {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        let mut ids = std::collections::BTreeSet::new();
+        for entry in fs::read_dir(records).map_err(|_| WalletError::Io)? {
+            if ids.len() >= expected.len() + 1 {
+                return Err(WalletError::RecoveryGuarded);
+            }
+            let name = entry.map_err(|_| WalletError::Io)?.file_name();
+            let name = name.to_str().ok_or(WalletError::RecoveryGuarded)?;
+            if name.len() != 64
+                || !name
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            {
+                return Err(WalletError::RecoveryGuarded);
+            }
+            let id: Hash = hex::decode(name)
+                .map_err(|_| WalletError::RecoveryGuarded)?
+                .try_into()
+                .map_err(|_| WalletError::RecoveryGuarded)?;
+            if !ids.insert(id) {
+                return Err(WalletError::RecoveryGuarded);
+            }
+        }
+        let mut digest = Sha256::new();
+        digest.update(b"CEC-B04-RECOVERED-RUNTIME-INVENTORY-v1\0");
+        let mut observed = 0;
+        for id in ids {
+            let raw = self
+                .runtime_job_record_at(records, id, false)?
+                .ok_or(WalletError::Artifact)?;
+            if id == policy {
+                if expected.matches(id, &raw) {
+                    return Err(WalletError::RecoveryGuarded);
+                }
+            } else if expected.matches(id, &raw) {
+                observed += 1;
+            } else {
+                return Err(WalletError::RecoveryGuarded);
+            }
+            digest.update(id);
+            digest.update((raw.len() as u64).to_le_bytes());
+            digest.update(raw.as_slice());
+        }
+        if observed != expected.len() {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        self.check_current()?;
+        Ok(digest.finalize().into())
     }
     fn recovered_runtime_inventory_at(
         &mut self,
@@ -7453,6 +7587,112 @@ pub(crate) mod tests {
         }
     }
 
+    #[cfg(feature = "pndr-local-network-candidate")]
+    #[test]
+    fn b04_recovered_runtime_census_accepts_only_exact_inactive_original_annotations() {
+        // Encrypted record/envelope census, not a proof or admission fixture.
+        // The full owning B04 audit independently verifies real candidate proofs.
+        for case in 0..7 {
+            let (directory, mut store) = workflow_audit_snapshot(
+                vec![1],
+                [2; 32],
+                [3; 32],
+                vec![(b"p/component-record".to_vec(), vec![4])],
+            );
+            let base = directory.join("export-jobs-v1");
+            make_dir(&base).unwrap();
+            let records = base.join("records");
+            make_dir(&records).unwrap();
+            let active = base.join("active");
+            make_dir(&active).unwrap();
+            let policy = [5; 32];
+            let proof = [6; 32];
+            let candidate = b"selected original candidate bytes";
+            let expected =
+                crate::dpos_owner::B04InactiveRuntimeCensus::test_records(&[(proof, candidate)]);
+            let write = |id, bytes: &[u8]| {
+                let envelope = JobEnvelope {
+                    schema: JOB_SCHEMA.into(),
+                    wallet: store.anchor.wallet,
+                    context: store.anchor.context,
+                    id,
+                    payload: bytes.to_vec(),
+                };
+                let encrypted = age::encrypt(
+                    &store.identity.to_public(),
+                    &serde_json::to_vec(&envelope).unwrap(),
+                )
+                .unwrap();
+                write_new(&records.join(hex::encode(id)), &encrypted).unwrap();
+            };
+            // Create in opposite order; the digest still uses sorted IDs.
+            write(proof, candidate);
+            write(policy, b"exact inactive owner policy");
+            let before = fs::read(records.join(hex::encode(proof))).unwrap();
+            match case {
+                0 => (),
+                1 => {
+                    fs::remove_file(records.join(hex::encode(proof))).unwrap();
+                    write(proof, b"altered candidate");
+                }
+                2 => write([7; 32], b"orphan original"),
+                3 => write_new(&active.join(hex::encode(proof)), &[1]).unwrap(),
+                4 => fs::remove_file(records.join(hex::encode(proof))).unwrap(),
+                5 => write_new(&base.join("unrecognized-job"), &[1]).unwrap(),
+                _ => {
+                    fs::remove_file(records.join(hex::encode(proof))).unwrap();
+                    write_new(&records.join(hex::encode(proof)), b"not an age envelope").unwrap();
+                }
+            }
+            if case == 0 {
+                // The shared payload primitive used by the bounded batch keeps
+                // the same exact encrypted envelope/anchor validation.
+                assert_eq!(
+                    store
+                        .runtime_job_payload_at(&records, proof)
+                        .unwrap()
+                        .unwrap()
+                        .as_slice(),
+                    candidate,
+                );
+                // Historical admission remains policy-only for the same data.
+                assert!(
+                    store
+                        .recovered_runtime_inventory_at(policy, &records, &active)
+                        .is_err()
+                );
+                let digest = store
+                    .recovered_b04_runtime_inventory_at(policy, &expected, &records, &active)
+                    .unwrap();
+                assert_eq!(
+                    digest,
+                    store
+                        .recovered_b04_runtime_inventory_at(policy, &expected, &records, &active)
+                        .unwrap()
+                );
+                // A changed expected record set cannot treat an existing proof as absent.
+                let empty = crate::dpos_owner::B04InactiveRuntimeCensus::test_records(&[]);
+                assert!(
+                    store
+                        .recovered_b04_runtime_inventory_at(policy, &empty, &records, &active)
+                        .is_err()
+                );
+            } else {
+                assert!(
+                    store
+                        .recovered_b04_runtime_inventory_at(policy, &expected, &records, &active)
+                        .is_err(),
+                    "case {case}"
+                );
+            }
+            if matches!(case, 0 | 2 | 3 | 5) {
+                assert_eq!(before, fs::read(records.join(hex::encode(proof))).unwrap());
+            }
+            drop(store);
+            fs::remove_dir_all(directory).unwrap();
+        }
+    }
+
     #[test]
     fn unselected_private_store_cannot_infer_publication_export_capacity() {
         let (directory, mut store) = ciphertext_snapshot_fixture(Vec::new(), [1; 32], [2; 32]);
@@ -7472,6 +7712,77 @@ pub(crate) mod tests {
         ));
         assert!(store.local_capacity_installed.is_none());
         assert_eq!(store.anchor.generation, 0);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn current_row_audit_refuses_bitrot_and_missing_referenced_ciphertext() {
+        // Physical encrypted-row integrity only: this DATA snapshot grants no
+        // provider currentness, selected-wallet or financial authority.
+        let (directory, mut store) = ciphertext_snapshot_fixture(Vec::new(), [1; 32], [2; 32]);
+        let key = b"p/current-row".to_vec();
+        let record = store
+            .write_object(Object::Record {
+                key: key.clone(),
+                value: b"actual encrypted row".to_vec(),
+            })
+            .unwrap();
+        let leaf = store
+            .write_object(Object::Leaf {
+                rows: vec![Row {
+                    key: key.clone(),
+                    record,
+                }],
+            })
+            .unwrap();
+        let root = Reference {
+            hash: leaf,
+            min: key.clone(),
+            max: key,
+            count: 1,
+        };
+        let manifest = store
+            .write_object(Object::Manifest {
+                generation: 0,
+                previous: None,
+                root: Some(root.clone()),
+                metadata: Vec::new(),
+            })
+            .unwrap();
+        store.anchor.manifest = manifest;
+        store.root = Some(root.clone());
+        let anchor = encode_anchor(&store.anchor).unwrap();
+        let manifest_bytes = fs::read(store.path(manifest)).unwrap();
+        let leaf_bytes = fs::read(store.path(leaf)).unwrap();
+        let record_path = store.path(record);
+        let valid = fs::read(&record_path).unwrap();
+        // Keep the audited object mode immutable even during deliberate bitrot.
+        let mut damaged_file = OpenOptions::new().write(true).open(&record_path).unwrap();
+        for hash in [record, leaf, manifest] {
+            fs::set_permissions(store.path(hash), fs::Permissions::from_mode(0o400)).unwrap();
+        }
+        assert_eq!(store.audit().unwrap(), 1);
+
+        let mut damaged = valid.clone();
+        *damaged.last_mut().unwrap() ^= 1;
+        damaged_file.write_all(&damaged).unwrap();
+        damaged_file.sync_all().unwrap();
+        assert_eq!(fs::metadata(&record_path).unwrap().mode() & 0o777, 0o400);
+        assert!(matches!(store.audit(), Err(WalletError::Artifact)));
+
+        damaged_file.seek(SeekFrom::Start(0)).unwrap();
+        damaged_file.write_all(&valid).unwrap();
+        damaged_file.sync_all().unwrap();
+        drop(damaged_file);
+        assert_eq!(store.audit().unwrap(), 1);
+        fs::remove_file(&record_path).unwrap();
+        assert!(matches!(store.audit(), Err(WalletError::Io)));
+
+        assert_eq!(fs::read(store.path(manifest)).unwrap(), manifest_bytes);
+        assert_eq!(fs::read(store.path(leaf)).unwrap(), leaf_bytes);
+        assert_eq!(encode_anchor(&store.anchor).unwrap(), anchor);
+        assert_eq!(store.root.as_ref(), Some(&root));
+        drop(store);
         fs::remove_dir_all(directory).unwrap();
     }
 

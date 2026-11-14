@@ -8,7 +8,7 @@ use cec_abci::{
     application::CecApplication,
     cli::NamProfileFiles,
     genesis::ApplicationGenesis,
-    transport::{TransportLimits, serve_loopback_with_limits},
+    transport::{TransportLimits, start_loopback_with_limits},
 };
 use cec_api::{Code, Result};
 use cec_network::fixed::{self, NetworkConfig};
@@ -45,9 +45,15 @@ pub struct Config {
     /// No native engine, consensus callback or extra continuity store is selected.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dpos_b06_financial_history: Option<crate::B06FinancialHistory>,
+    /// Exact B04 counterpart; the two selections are mutually exclusive.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dpos_b04_financial_history: Option<crate::B04FinancialHistory>,
     /// The exact closed S08 native-entry fixture. This enables no client API.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub dpos_operational_entry: bool,
+    /// Exact closed B07 native service; the selected permit remains mandatory.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub dpos_b07_local_service: bool,
     pub schema: String,
     pub engine_genesis: PathBuf,
     pub engine_genesis_sha256_hex: String,
@@ -77,6 +83,18 @@ pub struct Config {
     pub request_timeout_ms: u64,
     #[serde(default = "default_free_disk")]
     pub minimum_free_disk_bytes: u64,
+}
+impl Config {
+    pub(crate) fn selected_financial_history(&self) -> Result<Option<&crate::B06FinancialHistory>> {
+        match (
+            &self.dpos_b06_financial_history,
+            &self.dpos_b04_financial_history,
+        ) {
+            (Some(_), Some(_)) => Err(Code::WrongProfile),
+            (Some(history), None) | (None, Some(history)) => Ok(Some(history)),
+            (None, None) => Ok(None),
+        }
+    }
 }
 fn default_free_disk() -> u64 {
     1024 * 1024 * 1024
@@ -243,13 +261,12 @@ async fn synchronized_inner(
     else {
         return false;
     };
-    if engine.synchronized(&head).await != Ok(true) {
+    if head.height == 0 || engine.synchronized(&head).await != Ok(true) {
         return false;
     }
     let last = writer.clone();
     storage_read(readers, move || {
-        Ok(last.committed_head().map_err(error::store)? == head
-            && !last.status().map_err(error::store)?.signing_halted)
+        Ok(last.committed_head().map_err(error::store)? == head)
     })
     .await
         == Ok(true)
@@ -350,6 +367,42 @@ fn load_admitted_genesis(
     {
         return Err(Code::WrongNetwork);
     }
+    if config.dpos_b07_local_service {
+        if config.dpos_operational_entry
+            || config.selected_financial_history()?.is_some()
+            || !config.routes.iter().all(operational_entry_local_route)
+        {
+            return Err(Code::WrongProfile);
+        }
+        #[cfg(feature = "pndr-local-network-candidate")]
+        {
+            let authorization = private(
+                config
+                    .pndr_local_authorization
+                    .as_deref()
+                    .ok_or(Code::WrongProfile)?,
+                cec_ledger::descriptor::MAX_DESCRIPTOR_BYTES as u64,
+            )?;
+            let genesis = ApplicationGenesis::load_dpos_b07_local_with_cancel(
+                &config.native_observer,
+                &config.engine_genesis,
+                &format!("http://{}", config.engine_rpc),
+                cec_api::id(&config.engine_genesis_sha256_hex)?,
+                cec_api::id(&config.config_hash_hex)?,
+                profile.artifacts(),
+                profile.trust(),
+                &authorization,
+                Arc::new(AtomicBool::new(false)),
+                Instant::now() + cec_abci::cli::PUBLIC_NATIVE_WAIT,
+            )
+            .map(Arc::new)
+            .map_err(|_| Code::SafetyHalt)?;
+            crate::local_authorization::validate_configuration(config, &genesis)?;
+            return Ok(genesis);
+        }
+        #[cfg(not(feature = "pndr-local-network-candidate"))]
+        return Err(Code::FastPathDisabled);
+    }
     if config.dpos_operational_entry {
         if config.pndr_local_authorization.is_some()
             || [config.abci_address, config.api_address, config.engine_rpc]
@@ -419,7 +472,14 @@ fn assemble_application(
     writer: Arc<DurableWriter>,
     genesis: Arc<ApplicationGenesis>,
 ) -> Result<CecApplication> {
-    if genesis.ledger().descriptor().dpos_operational_entry() {
+    if genesis.ledger().descriptor().dpos_b07_local() {
+        CecApplication::new_dpos_authority_continuity(
+            writer,
+            genesis,
+            &config.engine_genesis,
+            &format!("http://{}", config.engine_rpc),
+        )
+    } else if genesis.ledger().descriptor().dpos_operational_entry() {
         CecApplication::new_dpos_operational_entry(
             writer,
             genesis,
@@ -500,11 +560,14 @@ where
     App: cec_abci::NativeApplication,
     Wrap: FnOnce(CecApplication) -> App,
 {
+    let mut quiesce = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::user_defined1())
+        .map_err(|_| Code::Unavailable)?;
+    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        .map_err(|_| Code::Unavailable)?;
     // The native parent supplies only its remaining finite startup allowance.
     // Carry one deadline through genesis loading, writer replay and history work.
     let b06_verification_deadline = config
-        .dpos_b06_financial_history
-        .as_ref()
+        .selected_financial_history()?
         .map(|selected| {
             if !(100..=60_000).contains(&selected.verification_budget_ms) {
                 return Err(Code::WrongProfile);
@@ -520,7 +583,9 @@ where
     let profile = NamProfileFiles::load(&config.profile_dir).map_err(|_| Code::SafetyHalt)?;
     let genesis = load_admitted_genesis(&config, &profile)?;
     if config.dpos_b06_financial_history.is_some() != genesis.ledger().descriptor().dpos_b06_local()
-        || config.dpos_b06_financial_history.is_some()
+        || config.dpos_b04_financial_history.is_some()
+            != genesis.ledger().descriptor().dpos_b04_local()
+        || config.selected_financial_history()?.is_some()
             && (create || !genesis.ledger().descriptor().network_admission_allowed())
     {
         return Err(Code::WrongProfile);
@@ -598,7 +663,7 @@ where
         node_id: config.engine_node_id.clone(),
     };
     let sync_readers = readers.clone();
-    let sync_control = if config.dpos_b06_financial_history.is_some() {
+    let sync_control = if config.selected_financial_history()?.is_some() {
         None
     } else {
         Some(
@@ -625,6 +690,19 @@ where
                 identity,
                 genesis.ledger().clone(),
                 resources,
+            )
+        } else if genesis.ledger().descriptor().dpos_b07_local() {
+            let replay = genesis
+                .ledger()
+                .replay_history_verifier(
+                    &Path::new(cec_core::pndr_dpos_b07_binding::RUN_ROOT).join("history"),
+                )
+                .map_err(error::ledger)?;
+            DurableWriter::open_nam_with_limits_and_replay_history(
+                writer_config,
+                genesis.ledger().clone(),
+                resources,
+                &replay,
             )
         } else {
             DurableWriter::open_nam_with_operational_extension(
@@ -710,7 +788,7 @@ where
     {
         return Err(Code::WrongNetwork);
     }
-    let b06_financial = if config.dpos_b06_financial_history.is_some() {
+    let b06_financial = if config.selected_financial_history()?.is_some() {
         let selected = Arc::new(crate::b06_local::Selection::open(
             &config,
             &genesis,
@@ -724,7 +802,7 @@ where
     } else {
         None
     };
-    let observed_application = if b06_financial.is_none() {
+    let (observed_application, abci_server) = if b06_financial.is_none() {
         let application = assemble_application(&config, writer.clone(), genesis.clone())?;
         let limits = TransportLimits {
             max_frame_bytes: genesis.transport_frame_bytes(),
@@ -733,18 +811,11 @@ where
         let abci = config.abci_address;
         let observed_application = application.clone();
         let application = wrap(application);
-        std::thread::Builder::new()
-            .name("cec-abci".into())
-            .spawn(move || {
-                if serve_loopback_with_limits(abci, application, limits).is_err() {
-                    eprintln!("ABCI_TRANSPORT_FAILURE");
-                    std::process::exit(78);
-                }
-            })
-            .map_err(|_| Code::Unavailable)?;
-        Some(observed_application)
+        let server =
+            start_loopback_with_limits(abci, application, limits).map_err(|_| Code::Unavailable)?;
+        (Some(observed_application), Some(server))
     } else {
-        None
+        (None, None)
     };
     let engine = Engine {
         address: config.engine_rpc,
@@ -818,6 +889,7 @@ where
             genesis.ledger().chain_id(),
         )
     });
+    admission.service.arm()?;
     let node = Arc::new(Node {
         writer,
         genesis,
@@ -905,8 +977,15 @@ where
     let monitor_node = node.clone();
     let monitor = tokio::spawn(async move {
         loop {
+            let Ok(epoch) = monitor_node.admission.service.ticket() else {
+                break;
+            };
+            if monitor_node.admission.service.closing() {
+                break;
+            }
             if let Some(selected) = &monitor_node.b06_financial {
                 let ready = selected.check(&monitor_node.writer).is_ok();
+                let _ = monitor_node.admission.service.observe(epoch, ready, None);
                 let _ = monitor_node.set_ready(ready);
                 tokio::time::sleep(Duration::from_millis(250)).await;
                 continue;
@@ -918,11 +997,7 @@ where
                 .as_ref()
                 .expect("normal ABCI application");
             let recovery = monitor_node.anchor_sync.admission.recovery_token();
-            let barrier = if recovery.is_some() || monitor_node.descriptor.dpos_reward_only() {
-                sync_control.status(None, Duration::from_secs(2)).await.ok()
-            } else {
-                None
-            };
+            let barrier = sync_control.status(None, Duration::from_secs(2)).await.ok();
             let ready = synchronized(
                 &monitor_node.engine,
                 &monitor_node.writer,
@@ -930,7 +1005,7 @@ where
                 monitor_node.readers.clone(),
             )
             .await;
-            let ready = if ready && monitor_node.descriptor.dpos_reward_only() {
+            let ready = if ready {
                 if let Some(status) = &barrier {
                     if let Ok(head) = monitor_node
                         .read(|node| node.writer.committed_head().map_err(error::store))
@@ -948,7 +1023,7 @@ where
                 ready
             };
             if ready
-                && let (Some(token), Some(status)) = (recovery, barrier)
+                && let (Some(token), Some(status)) = (recovery, barrier.as_ref())
                 && let Some(height) = status.usable_height()
                 && let Ok(Ok(head)) = tokio::time::timeout(
                     Duration::from_secs(2),
@@ -968,6 +1043,8 @@ where
                 // work that overlaps a newer request in this Rust process.
                 monitor_node.anchor_sync.admission.resume(token);
             }
+            let guard = barrier.as_ref().map(|status| serde_json::json!({"committed_height":status.native_height,"private_signing_height":status.private_signing_height.as_ref().filter(|h|!h.is_empty()),"signer_usable":status.signer_usable,"signer_reason":status.signer_reason,"block_sync":status.block_sync,"transition_pending":status.transition_pending,"control_epoch":status.control_epoch}));
+            let _ = monitor_node.admission.service.observe(epoch, ready, guard);
             let _ = monitor_node.set_ready(ready);
             tokio::time::sleep(Duration::from_millis(250)).await;
         }
@@ -1036,14 +1113,13 @@ where
     });
     println!(
         "{}",
-        serde_json::json!({"status":"READY","api_address":api.as_ref().map(|server| server.address),"private_api_unix_enabled":private_api.is_some(),"config_hash_hex":hex::encode(node.context.config),"mode":if node.b06_financial.is_some(){"b06-local-financial-snapshot"}else{"cec"},"consensus_ready":node.b06_financial.is_none()})
+        serde_json::json!({"status":"READY","api_address":api.as_ref().map(|server| server.address),"private_api_unix_enabled":private_api.is_some(),"config_hash_hex":hex::encode(node.context.config),"mode":if node.descriptor.dpos_b04_local(){"b04-local-financial-snapshot"}else if node.b06_financial.is_some(){"b06-local-financial-snapshot"}else{"cec"},"consensus_ready":node.b06_financial.is_none()&&node.admission.service.fresh_ready()})
     );
-    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-        .map_err(|_| Code::Unavailable)?;
-    loop {
+    let final_requested = loop {
         tokio::select! {
-            _=tokio::signal::ctrl_c()=>break,
-            _=terminate.recv()=>break,
+            _=tokio::signal::ctrl_c()=>break true,
+            _=terminate.recv()=>break true,
+            _=quiesce.recv()=>break false,
             _=tasks.join_next(),if !tasks.is_empty()=>{},
             _=collectors.join_next(),if !collectors.is_empty()=>{},
             // Keep admitted, not-yet-started work in the bounded queue while a
@@ -1076,13 +1152,25 @@ where
                     // blocking worker returned its durable cached response.
                     let emission=peer::validate_response_emission(&node.context,node.descriptor.limits().max_frame_bytes,
                         &incoming.bytes,kind,&body,|vote|node.writer.validate_signed_vote_emission(vote).map_err(error::store));
-                    if let Err(code)=emission {kind=10;body=(code as u16).to_le_bytes().to_vec();pending=None;}
+                    if let Err(code)=if node.admission.service.closing(){Err(Code::NotReady)}else{emission} {kind=10;body=(code as u16).to_le_bytes().to_vec();pending=None;}
                     if incoming.respond_confirmed(kind,&body).await.is_ok()&& let Some(id)=pending{let writer=node.writer.clone();let _=node.blocking(move||writer.mark_delivered(id).map_err(error::store)).await;}
                 });
             }
         }
-    }
+    };
+    node.admission.close()?;
     node.set_ready(false)?;
+    println!(
+        "{}",
+        serde_json::json!({"event":"SERVICE_QUIESCING","native_signing_barrier":false,"queued_collectors":node.admission.counts()?.0,"active_collectors":node.admission.counts()?.1})
+    );
+    crate::work::close(&node.workers)?;
+    if let Some(api) = api {
+        api.shutdown().await;
+    }
+    if let Some(private_api) = private_api {
+        private_api.shutdown().await;
+    }
     node.anchor_sync.close();
     if let Some(anchor_coordinator) = anchor_coordinator {
         anchor_coordinator.abort();
@@ -1094,18 +1182,62 @@ where
     let _ = relay.await;
     monitor.abort();
     let _ = monitor.await;
-    if let Some(api) = api {
-        api.shutdown().await;
-    }
-    if let Some(private_api) = private_api {
-        private_api.shutdown().await;
-    }
     collectors.abort_all();
     tasks.abort_all();
     while collectors.join_next().await.is_some() {}
     while tasks.join_next().await.is_some() {}
+    crate::work::close_and_drain(&node.workers).await?;
     node.admission.idle().await;
     network.shutdown().await;
+    // Join cancelled disk readers as well as proof/writer work. All producers
+    // using these reader permits are stopped; ABCI remains independently live.
+    let reader_barrier = node
+        .readers
+        .clone()
+        .acquire_many_owned(2)
+        .await
+        .map_err(|_| Code::SafetyHalt)?;
+    drop(reader_barrier);
+    node.admission.service.drained()?;
+    let drained_status = node
+        .read(|node| node.writer.status().map_err(error::store))
+        .await?;
+    println!(
+        "{}",
+        serde_json::json!({"event":"FINANCIAL_DRAIN_BARRIER","scope":"node-api-peer-collector-workers; ABCI remains live","financial_signing_barrier":false,"api_available":false,"durable_sequence":drained_status.durable_sequence,"signing_halted":drained_status.signing_halted,"reserve_count":drained_status.reserve_count,"active_workers":crate::work::snapshot(&node.workers)?.active,"active_collectors":node.admission.counts()?.1,"native_signing_barrier":false,"abci_available":node.b06_financial.is_none()})
+    );
+    if !final_requested {
+        loop {
+            tokio::select! { _=terminate.recv()=>break, _=tokio::signal::ctrl_c()=>break, _=quiesce.recv()=>{} }
+        }
+    }
+    // API tasks and monitor/coordinator are now gone. Acquiring the entire
+    // reader capacity joins any blocking reads abandoned by cancelled waiters.
+    let _readers = node
+        .readers
+        .clone()
+        .acquire_many_owned(2)
+        .await
+        .map_err(|_| Code::SafetyHalt)?;
+    if let Some(abci) = abci_server {
+        tokio::task::spawn_blocking(move || abci.shutdown())
+            .await
+            .map_err(|_| Code::SafetyHalt)?
+            .map_err(|_| Code::Unavailable)?;
+    }
+    node.admission.service.stopped()?;
+    // All callback and blocking owners have joined. The external owner stops
+    // native signing before requesting this final stage; this receipt names
+    // only the writer boundary actually owned by this process.
+    let stopped_status = node.writer.status().map_err(error::store)?;
+    println!(
+        "{}",
+        serde_json::json!({"event":"APPLICATION_STOPPED","native_signing_barrier":false,
+            "application_signing_barrier":true,"durable_sequence":stopped_status.durable_sequence,
+            "reserve_count":stopped_status.reserve_count,"signing_halted":stopped_status.signing_halted,
+            "active_workers":crate::work::snapshot(&node.workers)?.active,
+            "active_collectors":node.admission.counts()?.1,"abci_joined":true})
+    );
     Ok(())
 }
 

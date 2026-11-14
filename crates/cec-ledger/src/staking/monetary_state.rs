@@ -845,6 +845,49 @@ impl State {
         book: &mut monetary::MonetaryBook,
         debit: &EconomicDebit,
     ) -> Result<()> {
+        self.economic_apply_debit_inner(book, debit, None)
+    }
+
+    /// Incomplete ordered proposal DATA only. Payout readiness comes from the
+    /// last already authenticated block; a proposed timestamp cannot mature it.
+    /// The caller discards this book and appends no accepted debit history.
+    pub(super) fn economic_preview_debit(
+        &self,
+        book: &mut monetary::MonetaryBook,
+        debit: &EconomicDebit,
+    ) -> Result<()> {
+        if !self.config.authority_continuity()
+            || self.in_progress.is_none()
+            || self.height != debit.height
+            || self.blocks.contains_key(&self.height)
+            || !matches!(
+                debit.kind,
+                EconomicDebitKind::Redeem { .. }
+                    | EconomicDebitKind::RefundEntry { .. }
+                    | EconomicDebitKind::Merge
+            )
+            || (matches!(debit.kind, EconomicDebitKind::Merge) && debit.payout_atoms == 0)
+        {
+            return Err(Reject::Context);
+        }
+        let prior = self
+            .blocks
+            .get(&self.height.checked_sub(1).ok_or(Reject::Bounds)?)
+            .ok_or(Reject::Context)?;
+        if prior.block == [0; 32] || (self.seconds, self.nanos) != (prior.seconds, prior.nanos) {
+            return Err(Reject::Context);
+        }
+        self.economic_apply_debit_inner(book, debit, Some(prior.seconds))
+    }
+
+    /// One monetary reducer; only the private preview wrapper can supply the
+    /// already authenticated predecessor time. Finalization still reads H itself.
+    fn economic_apply_debit_inner(
+        &self,
+        book: &mut monetary::MonetaryBook,
+        debit: &EconomicDebit,
+        predecessor_seconds: Option<u64>,
+    ) -> Result<()> {
         if debit.carry.get() >= cec_nam::dpos::Q {
             return Err(Reject::Bounds);
         }
@@ -864,13 +907,21 @@ impl State {
             }
             EconomicDebitKind::Redeem { domain } => {
                 let (original, effective, deadline, realized) = self.economic_exit_facts(domain)?;
-                let block = self.blocks.get(&debit.height).ok_or(Reject::Context)?;
+                let seconds = match predecessor_seconds {
+                    Some(seconds) => seconds,
+                    None => {
+                        self.blocks
+                            .get(&debit.height)
+                            .ok_or(Reject::Context)?
+                            .seconds
+                    }
+                };
                 if original.pool != debit.pool
                     || original.role != debit.role
                     || !realized
                     || debit.height < effective
-                    || u128::from(block.seconds) < original.maturity_seconds
-                    || block.seconds <= deadline
+                    || u128::from(seconds) < original.maturity_seconds
+                    || seconds <= deadline
                     || debit.input_units > original.units
                     || !self.claim_evidence_clear(&original, debit.height)?
                 {

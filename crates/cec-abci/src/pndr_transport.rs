@@ -633,6 +633,46 @@ impl UnixTransport {
         transport.deadline_mode = DeadlineMode::CheckedB06Publication;
         Ok(transport)
     }
+    /// B04's separate admitted owner/recipient domains share the bounded
+    /// publication transport without reinterpreting any historical permit.
+    #[cfg(feature = "pndr-local-network-candidate")]
+    pub fn new_b04_for_capacity_with_archive_codec(
+        endpoint: &Path,
+        capacity: Capacity,
+        archive_codec: ArchiveCodec,
+        genesis: &crate::genesis::ApplicationGenesis,
+    ) -> Result<Self> {
+        let descriptor = genesis.ledger().descriptor();
+        if !descriptor.dpos_b04_local()
+            || !descriptor.network_admission_allowed()
+            || capacity != Capacity::DposI5LocalV1
+            || archive_codec != ArchiveCodec::DposI5LocalV1
+        {
+            return Err(Error::Guarded);
+        }
+        let permit = descriptor
+            .local_pndr_authorization()
+            .ok_or(Error::Guarded)?;
+        if permit.manifest()["schema_version"]
+            != cec_core::pndr_dpos_b04_binding::AUTHORIZATION_SCHEMA
+        {
+            return Err(Error::Guarded);
+        }
+        let binding = cec_core::pndr_dpos_b04_binding::verify(&permit.manifest()["pndr_binding"])
+            .map_err(|_| Error::Guarded)?;
+        if binding.capacity != capacity.identity()
+            || !binding
+                .owners
+                .iter()
+                .any(|owner| endpoint.as_os_str() == owner.endpoint_root.join("c.sock").as_os_str())
+        {
+            return Err(Error::Guarded);
+        }
+        let mut transport =
+            Self::new_for_capacity_with_archive_codec(endpoint, capacity, archive_codec)?;
+        transport.deadline_mode = DeadlineMode::CheckedB06Publication;
+        Ok(transport)
+    }
     fn request(&self, op: u8, body: &[u8]) -> Result<Vec<u8>> {
         if let Some(endpoint) = &self.in_process {
             let maximum = if op == 24 {

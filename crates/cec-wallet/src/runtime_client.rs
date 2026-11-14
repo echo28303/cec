@@ -2642,6 +2642,49 @@ impl RuntimeClient {
         if current.request_sha256_hex() != retained.request_sha256_hex() {
             return Err(ClientError::Context);
         }
+        #[cfg(feature = "pndr-send-candidate")]
+        if let TypedRuntimeCommand::ContactPayment {
+            operation: original @ crate::pndr_api::Command::Quote { .. },
+        } = &current.record.request.command
+        {
+            // Historical DATA only: never issue another Quote or renew its
+            // expiry. Confirm independently owns current policy/time/consent.
+            self.check_live()?;
+            let receipt: ReceiptRecord = serde_json::from_slice(&self.read_record(
+                &self.receipt_path(current.local_request_id())?,
+                RECORD_BYTES,
+            )?)
+            .map_err(|_| ClientError::Invalid)?;
+            let response = &receipt.response;
+            if receipt.schema != RECEIPT_SCHEMA
+                || receipt.local_request_id != current.local_request_id()
+                || receipt.request_sha256_hex != current.request_sha256_hex()
+                || !matches!(receipt.phase, ReceiptPhase::ReplyObserved)
+                || response.schema != runtime_ipc::SCHEMA
+                || response.status != ResponseStatus::Observed
+                || response.error_code.is_some()
+                || response.command_id.is_some()
+                || response.payload.is_some()
+                || response.received_spendability.is_some()
+                || response.recovered_operation.is_some()
+                || response.staking.is_some()
+                || response.swap.is_some()
+                || response.disclosure_preview.is_some()
+                || response.disclosure_export.is_some()
+                || response.control_preview.is_some()
+                || response.control_job.is_some()
+                || response.snapshot_preview.is_some()
+                || response.snapshot_job.is_some()
+                || response.private_control_delivery.is_some()
+                || !matches!(response.contact_payment.as_ref(),
+                    Some(payment @ crate::pndr_api::Response::Quote { .. })
+                    if payment.valid() && payment.valid_for(original))
+            {
+                return Err(ClientError::Context);
+            }
+            self.check_live()?;
+            return Ok(receipt.response);
+        }
         #[cfg(feature = "pndr-local-network-candidate")]
         if let TypedRuntimeCommand::Staking { operation } = &current.record.request.command {
             if let crate::dpos_owner::Command::LookupConfirmation { plan } = operation {
@@ -4675,6 +4718,177 @@ mod tests {
                 .count(),
             1
         ); // context only
+    }
+
+    #[cfg(feature = "pndr-send-candidate")]
+    #[test]
+    fn protected_quote_query_reads_exact_historical_receipt_without_ipc_or_mutation() {
+        use crate::pndr_api::{self as api, Quote, ServiceAllowance};
+        let fixture = Fixture::new();
+        let state = fixture.directory.join("state");
+        let key = protected_key(&fixture);
+        let authority = InteractiveAuthority::new([81; 32], true, [82; 32]).unwrap();
+        let session = authority
+            .open_session_if(&authority.authentication_stamp().unwrap())
+            .unwrap();
+        let client = RuntimeClient::open_protected_managed(
+            &fixture.socket(),
+            &state,
+            key.clone(),
+            authority.clone(),
+            session,
+        )
+        .unwrap();
+        // Historical transport DATA, not a payment or current quote authority.
+        // Its old expiry must remain exactly 100 after every saved-reply read.
+        let quote = Quote {
+            quote_id: "11".repeat(32),
+            legs: vec![api::QuoteLeg {
+                payment: api::PaymentLeg {
+                    root_hex: "22".repeat(32),
+                    asset_hex: "aa".repeat(32),
+                    amount: 10,
+                },
+                bundle_id_hex: "33".repeat(32),
+                policy_commitment_hex: "44".repeat(32),
+                bundle_generation: 1,
+            }],
+            sender_bundle_id_hex: "33".repeat(32),
+            sender_policy_commitment_hex: "44".repeat(32),
+            sender_bundle_generation: 1,
+            network_hex: "55".repeat(32),
+            config_hex: "66".repeat(32),
+            profile_hex: "77".repeat(32),
+            genesis_hex: "88".repeat(32),
+            fee: 1,
+            memo: "private".into(),
+            request_id: Some("99".repeat(32)),
+            valid_until: 100,
+            service_allowance: ServiceAllowance::Covered,
+        };
+        let operation = api::Command::Quote {
+            legs: quote.payments(),
+            fee: quote.fee,
+            memo: quote.memo.clone(),
+            request_id: quote.request_id.clone(),
+        };
+        let retained = client
+            .retain(TypedRuntimeCommand::ContactPayment {
+                operation: operation.clone(),
+            })
+            .unwrap();
+        let mut response = RuntimeResponse::new(ResponseStatus::Observed);
+        response.contact_payment = Some(api::Response::Quote { quote });
+        let (channels, inbox) = runtime_ipc::bounded_actor_channels();
+        let server = UnixServer::bind(&fixture.socket(), channels).unwrap();
+        std::thread::scope(|scope| {
+            let expected = operation.clone();
+            let reply = response.clone();
+            let peer=scope.spawn(move || {
+                let message=inbox.normal.recv_timeout(Duration::from_secs(3)).unwrap();
+                assert!(matches!(&message.command,TypedRuntimeCommand::ContactPayment {operation} if operation==&expected));
+                message.reply.send(reply).unwrap();
+            });
+            assert!(client.deliver_once(&retained).unwrap().status == ResponseStatus::Observed);
+            peer.join().unwrap();
+        });
+        drop(server);
+        assert!(!fixture.socket().exists());
+        let request_path = client.request_file(&retained).unwrap();
+        let receipt_path = client.receipt_file(&retained).unwrap();
+        let request_before = fs::read(&request_path).unwrap();
+        let receipt_before = fs::read(&receipt_path).unwrap();
+        let context_before = fs::read(state.join("context.json")).unwrap();
+        for _ in 0..2 {
+            assert_eq!(
+                encode(&client.query_original(&retained).unwrap()).unwrap(),
+                encode(&response).unwrap()
+            );
+            assert_eq!(fs::read(&request_path).unwrap(), request_before);
+            assert_eq!(fs::read(&receipt_path).unwrap(), receipt_before);
+            assert_eq!(
+                fs::read(state.join("context.json")).unwrap(),
+                context_before
+            );
+        }
+        let original = client.read_record(&receipt_path, RECORD_BYTES).unwrap();
+        for mutation in 0..13 {
+            let mut receipt: ReceiptRecord = serde_json::from_slice(&original).unwrap();
+            match mutation {
+                0 => receipt.schema = "other".into(),
+                1 => receipt.local_request_id = "00".repeat(16),
+                2 => receipt.request_sha256_hex = "00".repeat(32),
+                3 => receipt.phase = ReceiptPhase::DeliveryAttemptedUnknown,
+                4 => receipt.response = unknown(None),
+                5 => receipt.response.error_code = Some(ResponseCode::QueryCommand),
+                6 => receipt.response.command_id = Some("00".repeat(16)),
+                7 => receipt.response.staking = Some(serde_json::json!({})),
+                8 => receipt.response.swap = Some(serde_json::json!({})),
+                index => {
+                    let Some(api::Response::Quote { quote }) =
+                        receipt.response.contact_payment.as_mut()
+                    else {
+                        unreachable!()
+                    };
+                    match index {
+                        9 => quote.legs[0].payment.amount += 1,
+                        10 => quote.fee += 1,
+                        11 => quote.memo.push('!'),
+                        12 => quote.request_id = None,
+                        _ => unreachable!(),
+                    }
+                }
+            }
+            let changed = key
+                .seal(
+                    &receipt_path,
+                    crate::protected_records::RecordPurpose::RuntimeRecord,
+                    &encode(&receipt).unwrap(),
+                    RECORD_BYTES,
+                )
+                .unwrap();
+            fs::write(&receipt_path, &changed).unwrap();
+            assert!(client.query_original(&retained).is_err());
+            assert_eq!(fs::read(&receipt_path).unwrap(), changed);
+            assert_eq!(fs::read(&request_path).unwrap(), request_before);
+        }
+        fs::write(&receipt_path, &receipt_before).unwrap();
+        let mut changed = receipt_before.clone();
+        changed[0] ^= 1;
+        fs::write(&receipt_path, &changed).unwrap();
+        assert!(client.query_original(&retained).is_err());
+        assert_eq!(fs::read(&receipt_path).unwrap(), changed);
+        fs::write(&receipt_path, &receipt_before).unwrap();
+        let mut request: RequestRecord =
+            serde_json::from_slice(&client.read_record(&request_path, RECORD_BYTES).unwrap())
+                .unwrap();
+        request.socket_path_sha256_hex = "00".repeat(32);
+        let changed = key
+            .seal(
+                &request_path,
+                crate::protected_records::RecordPurpose::RuntimeRecord,
+                &encode(&request).unwrap(),
+                RECORD_BYTES,
+            )
+            .unwrap();
+        fs::write(&request_path, &changed).unwrap();
+        assert!(client.query_original(&retained).is_err());
+        assert_eq!(fs::read(&request_path).unwrap(), changed);
+        assert_eq!(fs::read(&receipt_path).unwrap(), receipt_before);
+        fs::write(&request_path, &request_before).unwrap();
+        fs::remove_file(&receipt_path).unwrap();
+        assert!(client.query_original(&retained).is_err());
+        assert!(!receipt_path.exists());
+        client.new_record(&receipt_path, &original).unwrap();
+        let receipt_before = fs::read(&receipt_path).unwrap();
+        authority.revoke();
+        assert!(client.query_original(&retained).is_err());
+        assert_eq!(fs::read(&request_path).unwrap(), request_before);
+        assert_eq!(fs::read(&receipt_path).unwrap(), receipt_before);
+        assert_eq!(
+            fs::read(state.join("context.json")).unwrap(),
+            context_before
+        );
     }
 
     #[cfg(feature = "pndr-send-candidate")]

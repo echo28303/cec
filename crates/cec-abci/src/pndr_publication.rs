@@ -221,6 +221,17 @@ fn b06_native_keyring_path(keyring: &Path) -> bool {
     .iter()
     .any(|expected| keyring.as_os_str() == expected.as_os_str())
 }
+fn b04_native_keyring_path(keyring: &Path) -> bool {
+    use cec_core::pndr_dpos_b04_binding::{OWNER_ROOT, RECIPIENT_ROOT, RESTORED_OWNER_ROOT};
+    [
+        Path::new(OWNER_ROOT).join("keyring"),
+        Path::new(RESTORED_OWNER_ROOT).join("keyring"),
+        Path::new(RESTORED_OWNER_ROOT).join("reconstruction/restored/keyring"),
+        Path::new(RECIPIENT_ROOT).join("keyring"),
+    ]
+    .iter()
+    .any(|expected| keyring.as_os_str() == expected.as_os_str())
+}
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum B06NativeUsePhase {
     ReadOnlyOpen,
@@ -240,6 +251,19 @@ pub struct B06NativeUseGuard {
     id: u64,
     keyring: PathBuf,
     wallet: Id,
+    // Attested only by the admitted B04 constructor, never inferred from the
+    // shared guard type or a caller's path/capacity assertion.
+    b04: bool,
+}
+
+/// One exact retained kind2 publication. Only the genuine history-recovery
+/// finisher can mint this after replay and complete target comparison. It never
+/// promotes the ordinary operational guard or authorizes another candidate.
+pub(crate) struct ExactB04HistoryPublication<'a> {
+    guard: &'a B06NativeUseGuard,
+    candidate: NativeBinding,
+    epoch: Id,
+    retained: Arc<dyn Fn() -> Result<()> + Send + Sync>,
 }
 impl B06NativeUseGuard {
     pub(crate) fn matches_keyring_wallet(&self, keyring: &Path, wallet: Id) -> bool {
@@ -693,11 +717,35 @@ impl Authority {
         wallet: Id,
         check: Arc<dyn Fn() -> Result<()> + Send + Sync>,
     ) -> Result<B06NativeUseGuard> {
+        if !genesis.ledger().descriptor().dpos_b06_local() || !b06_native_keyring_path(keyring) {
+            return Err(Error::Protocol);
+        }
+        self.set_selected_native_use_guard(genesis, keyring, wallet, check, false)
+    }
+    /// The B04 original/recovered owner and independent recipient are checked
+    /// against their own descriptor and exact paths before sharing the lifecycle.
+    pub fn set_b04_native_use_guard(
+        self: &Arc<Self>,
+        genesis: &crate::genesis::ApplicationGenesis,
+        keyring: &Path,
+        wallet: Id,
+        check: Arc<dyn Fn() -> Result<()> + Send + Sync>,
+    ) -> Result<B06NativeUseGuard> {
+        if !genesis.ledger().descriptor().dpos_b04_local() || !b04_native_keyring_path(keyring) {
+            return Err(Error::Protocol);
+        }
+        self.set_selected_native_use_guard(genesis, keyring, wallet, check, true)
+    }
+    fn set_selected_native_use_guard(
+        self: &Arc<Self>,
+        genesis: &crate::genesis::ApplicationGenesis,
+        keyring: &Path,
+        wallet: Id,
+        check: Arc<dyn Fn() -> Result<()> + Send + Sync>,
+        b04: bool,
+    ) -> Result<B06NativeUseGuard> {
         let descriptor = genesis.ledger().descriptor();
-        let exact_root = b06_native_keyring_path(keyring);
-        if !exact_root
-            || wallet == [0; 32]
-            || !descriptor.dpos_b06_local()
+        if wallet == [0; 32]
             || !descriptor.network_admission_allowed()
             || self.capacity() != wire::Capacity::DposI5LocalV1
         {
@@ -739,7 +787,95 @@ impl Authority {
             id,
             keyring: keyring.to_path_buf(),
             wallet,
+            b04,
         })
+    }
+
+    pub(crate) fn check_b04_history_guard(
+        &self,
+        guard: &B06NativeUseGuard,
+        keyring: &Path,
+        wallet: Id,
+    ) -> Result<()> {
+        self.b04_history_guard_check(guard, keyring, wallet)?()?;
+        self.check_retained_epoch(keyring)
+    }
+
+    fn b04_history_guard_check(
+        &self,
+        guard: &B06NativeUseGuard,
+        keyring: &Path,
+        wallet: Id,
+    ) -> Result<Arc<B06NativeUseCheck>> {
+        let expected = Path::new(cec_core::pndr_dpos_b04_binding::RECIPIENT_ROOT).join("keyring");
+        if !guard.b04
+            || !std::ptr::eq(self, Arc::as_ptr(&guard.authority))
+            || !guard.matches_keyring_wallet(keyring, wallet)
+            || keyring.as_os_str() != expected.as_os_str()
+        {
+            return Err(Error::Guarded);
+        }
+        {
+            let selected = self.b06_native_use.lock().map_err(|_| Error::Guarded)?;
+            let slot = selected.as_ref().ok_or(Error::Guarded)?;
+            if slot.id != guard.id || slot.phase != B06NativeUsePhase::ReadOnlyOpen {
+                return Err(Error::Guarded);
+            }
+            Ok(Arc::clone(&slot.check))
+        }
+    }
+
+    pub(crate) fn exact_b04_history<'a>(
+        &self,
+        guard: &'a B06NativeUseGuard,
+        candidate: &NativeBinding,
+        retained: Arc<dyn Fn() -> Result<()> + Send + Sync>,
+    ) -> Result<ExactB04HistoryPublication<'a>> {
+        if candidate.command_kind != 2 || candidate.parent == candidate.head {
+            return Err(Error::Protocol);
+        }
+        let permit = ExactB04HistoryPublication {
+            guard,
+            candidate: candidate.clone(),
+            epoch: self.epoch_identity()?,
+            retained,
+        };
+        self.check_exact_b04_history(&permit, candidate)?;
+        Ok(permit)
+    }
+
+    pub(crate) fn check_exact_b04_history(
+        &self,
+        permit: &ExactB04HistoryPublication<'_>,
+        candidate: &NativeBinding,
+    ) -> Result<()> {
+        if permit.candidate != *candidate || permit.epoch != self.epoch_identity()? {
+            return Err(Error::Stale);
+        }
+        self.check_b04_history_guard(permit.guard, &permit.guard.keyring, permit.guard.wallet)?;
+        (permit.retained)()?;
+        // Fresh full certificate and both challenged provider observations;
+        // the original parent or this exact committed candidate alone is legal.
+        let head = self.verified_current_head()?;
+        self.check_history_recovery(candidate, head)?;
+        (permit.retained)()?;
+        self.check_b04_history_guard(permit.guard, &permit.guard.keyring, permit.guard.wallet)?;
+        check_operational_effect_clock(
+            self.operational_extension.as_ref(),
+            self.operational_effect_clock.as_ref(),
+            Path::new(cec_core::pndr_swaps_s08_extension::RUN_ROOT),
+        )
+    }
+
+    pub(crate) fn check_publication_effect(
+        &self,
+        candidate: &NativeBinding,
+        exact: Option<&ExactB04HistoryPublication<'_>>,
+    ) -> Result<()> {
+        match exact {
+            Some(permit) => self.check_exact_b04_history(permit, candidate),
+            None => self.check_operational_effect(),
+        }
     }
     pub(crate) fn activate_b06_native_use_guard(
         self: &Arc<Self>,
@@ -1081,7 +1217,33 @@ impl Authority {
             != Path::new(cec_core::pndr_dpos_b06_binding::OWNER_ROOT)
                 .join("keyring")
                 .as_os_str()
-            || read_marker(&keyring.join(MARKER))?.as_deref() != Some(GUARDED)
+        {
+            return Err(Error::Guarded);
+        }
+        self.reconcile_selected_initial(keyring, candidate)
+    }
+    pub(crate) fn reconcile_b04_initial(
+        &self,
+        keyring: &Path,
+        candidate: &NativeBinding,
+    ) -> Result<B06InitialReconciliation> {
+        if ![
+            cec_core::pndr_dpos_b04_binding::OWNER_ROOT,
+            cec_core::pndr_dpos_b04_binding::RECIPIENT_ROOT,
+        ]
+        .iter()
+        .any(|root| keyring.as_os_str() == Path::new(root).join("keyring").as_os_str())
+        {
+            return Err(Error::Guarded);
+        }
+        self.reconcile_selected_initial(keyring, candidate)
+    }
+    fn reconcile_selected_initial(
+        &self,
+        keyring: &Path,
+        candidate: &NativeBinding,
+    ) -> Result<B06InitialReconciliation> {
+        if read_marker(&keyring.join(MARKER))?.as_deref() != Some(GUARDED)
             || self.capacity() != wire::Capacity::DposI5LocalV1
             || self.generation != 1
             || candidate.command_kind != 3
@@ -1243,16 +1405,27 @@ impl Authority {
         candidate: &NativeBinding,
         archive: &crate::pndr_archive::ProtectedArchive,
     ) -> Result<Committed> {
+        self.publish_scoped(candidate, archive, None)
+    }
+    pub(crate) fn publish_scoped(
+        &self,
+        candidate: &NativeBinding,
+        archive: &crate::pndr_archive::ProtectedArchive,
+        exact: Option<&ExactB04HistoryPublication<'_>>,
+    ) -> Result<Committed> {
         let result = (|| {
-            self.check_operational_effect()?;
+            self.check_publication_effect(candidate, exact)?;
             archive.validate(candidate, &self.pair.original, &self.verifier)?;
             self.check_archive_admission(archive)?;
-            self.check_operational_effect()?;
+            self.check_publication_effect(candidate, exact)?;
             let committed = self.verified(self.transport.publish(
                 candidate,
                 archive.descriptor(),
                 archive.bytes(),
             )?)?;
+            if exact.is_some() {
+                self.check_publication_effect(candidate, exact)?;
+            }
             let s = committed.statement();
             if s.kind != wire::PUBLISH
                 || s.generation != self.generation
@@ -1263,7 +1436,11 @@ impl Authority {
             }
             // COMMIT was the shared linearization point. A later fence does not undo
             // it, but a returning old process may not report current writer success.
-            match self.observe(candidate.head) {
+            let observed = self.observe(candidate.head);
+            if exact.is_some() {
+                self.check_publication_effect(candidate, exact)?;
+            }
+            match observed {
                 Ok(id) if id == s.identity().map_err(|_| Error::Protocol)? => Ok(committed),
                 Ok(_) | Err(Error::Stale) => Err(Error::Historical),
                 Err(e) => Err(e),
@@ -1315,11 +1492,18 @@ impl Authority {
             .check_archive_admission(archive.bytes().len() as u64, archive.descriptor().len())
     }
     pub(crate) fn before_materialize(&self, candidate: &NativeBinding) -> Result<()> {
+        self.before_materialize_scoped(candidate, None)
+    }
+    pub(crate) fn before_materialize_scoped(
+        &self,
+        candidate: &NativeBinding,
+        exact: Option<&ExactB04HistoryPublication<'_>>,
+    ) -> Result<()> {
         let result = self
-            .check_operational_effect()
+            .check_publication_effect(candidate, exact)
             .and_then(|()| self.transport.before_materialize(candidate))
             .and_then(|()| self.check_current(candidate.head))
-            .and_then(|()| self.check_operational_effect());
+            .and_then(|()| self.check_publication_effect(candidate, exact));
         self.diagnostic_error(
             FailureStage::BeforeMaterialize,
             candidate.head,
@@ -1336,15 +1520,27 @@ impl Authority {
         committed: &Committed,
         candidate: &NativeBinding,
     ) -> Result<()> {
+        self.after_materialize_scoped(committed, candidate, None)
+    }
+    pub(crate) fn after_materialize_scoped(
+        &self,
+        committed: &Committed,
+        candidate: &NativeBinding,
+        exact: Option<&ExactB04HistoryPublication<'_>>,
+    ) -> Result<()> {
         let s = committed.statement();
         let result = (|| {
-            self.check_operational_effect()?;
+            self.check_publication_effect(candidate, exact)?;
             if s.pair != self.pair_identity()? || s.kind != wire::PUBLISH || s.native != *candidate
             {
                 return Err(Error::Protocol);
             }
             self.verify_epoch(s)?;
-            match self.observe(s.native.head) {
+            let observed = self.observe(s.native.head);
+            if exact.is_some() {
+                self.check_publication_effect(candidate, exact)?;
+            }
+            match observed {
                 Ok(id) if id == s.identity().map_err(|_| Error::Protocol)? => Ok(()),
                 Ok(_) | Err(Error::Stale) => Err(Error::Historical),
                 Err(error) => Err(error),
@@ -1716,6 +1912,203 @@ fn replace_marker(path: &Path, bytes: &[u8]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn b04_exact_history_guard_refuses_foreign_changed_dropped_and_ordinary_authority() {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        use std::sync::atomic::AtomicBool;
+        // No verifier execution or provider interaction: these are the owning
+        // local guard refusals which must precede either boundary. The genuine
+        // replay/publication positive belongs to native integration.
+        struct NoTraffic;
+        impl Transport for NoTraffic {
+            fn observe(&self, _: Id, _: [Floor; 2]) -> [Result<Observation>; 2] {
+                panic!("local refusal contacted providers")
+            }
+            fn current_publication(&self) -> Result<Publication> {
+                panic!("local refusal contacted providers")
+            }
+            fn publish(&self, _: &NativeBinding, _: &[u8], _: &[u8]) -> Result<Publication> {
+                panic!("local refusal published")
+            }
+        }
+        let root = std::env::temp_dir().join(format!(
+            "cec-b04-exact-history-{}-{}",
+            std::process::id(),
+            B06_NATIVE_USE_SEQUENCE.fetch_add(1, Ordering::Relaxed),
+        ));
+        fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+        let executable = root.join("unused-verifier");
+        let raw = b"#!/bin/sh\nexit 1\n";
+        fs::write(&executable, raw).unwrap();
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o500)).unwrap();
+        let verifier = Arc::new(
+            crate::pndr_archive::Verifier::pin(
+                &executable,
+                <Id>::from(Sha256::digest(raw)),
+                &root,
+                1,
+            )
+            .unwrap(),
+        );
+        let pair = Pair {
+            capacity: wire::Capacity::DposI5LocalV1,
+            original: [7; 160],
+            domains: std::array::from_fn(|i| wire::Domain {
+                service: [i as u8 + 1; 32],
+                key: ed25519_dalek::SigningKey::from_bytes(&[i as u8 + 11; 32])
+                    .verifying_key()
+                    .to_bytes(),
+                enrollment: [i as u8 + 21; 32],
+            }),
+        };
+        let make = || {
+            Arc::new(
+                Authority::connect(
+                    pair.clone(),
+                    1,
+                    [31; 32],
+                    [Floor::genesis(&pair).unwrap(); 2],
+                    Arc::new(NoTraffic),
+                    verifier.clone(),
+                )
+                .unwrap(),
+            )
+        };
+        let authority = make();
+        let keyring = Path::new(cec_core::pndr_dpos_b04_binding::RECIPIENT_ROOT).join("keyring");
+        let live = Arc::new(AtomicBool::new(true));
+        let checked = live.clone();
+        *authority.b06_native_use.lock().unwrap() = Some(B06NativeUseSlot {
+            id: 7,
+            phase: B06NativeUsePhase::ReadOnlyOpen,
+            check: Arc::new(move || {
+                if checked.load(Ordering::Acquire) {
+                    Ok(())
+                } else {
+                    Err(Error::Guarded)
+                }
+            }),
+        });
+        let mut guard = B06NativeUseGuard {
+            authority: authority.clone(),
+            id: 7,
+            keyring: keyring.clone(),
+            wallet: [41; 32],
+            b04: true,
+        };
+        assert!(
+            authority
+                .b04_history_guard_check(&guard, &keyring, [41; 32])
+                .is_ok()
+        );
+        assert_eq!(authority.check_operational_effect(), Err(Error::Guarded));
+        assert!(
+            make()
+                .b04_history_guard_check(&guard, &keyring, [41; 32])
+                .is_err()
+        );
+        for (path, wallet) in [
+            (
+                Path::new(cec_core::pndr_dpos_b04_binding::OWNER_ROOT).join("keyring"),
+                [41; 32],
+            ),
+            (PathBuf::from(format!("{}/.", keyring.display())), [41; 32]),
+            (keyring.clone(), [42; 32]),
+        ] {
+            assert!(
+                authority
+                    .b04_history_guard_check(&guard, &path, wallet)
+                    .is_err()
+            );
+        }
+        guard.b04 = false; // Historical B06 guard provenance cannot select B04.
+        assert!(
+            authority
+                .b04_history_guard_check(&guard, &keyring, [41; 32])
+                .is_err()
+        );
+        guard.b04 = true;
+        let candidate = NativeBinding {
+            parent: [1; 32],
+            head: [2; 32],
+            private_manifest: [3; 32],
+            public_record: [4; 32],
+            command: [5; 32],
+            command_kind: 2,
+            archive_digest: [6; 32],
+            archive_length: 123,
+        };
+        let permit = ExactB04HistoryPublication {
+            guard: &guard,
+            candidate: candidate.clone(),
+            epoch: authority.epoch_identity().unwrap(),
+            retained: Arc::new(|| Ok(())),
+        };
+        for change in 0..8 {
+            let mut wrong = candidate.clone();
+            match change {
+                0 => wrong.parent[0] ^= 1,
+                1 => wrong.head[0] ^= 1,
+                2 => wrong.private_manifest[0] ^= 1,
+                3 => wrong.public_record[0] ^= 1,
+                4 => wrong.command[0] ^= 1,
+                5 => wrong.command_kind = 1,
+                6 => wrong.archive_digest[0] ^= 1,
+                _ => wrong.archive_length += 1,
+            }
+            assert_eq!(
+                authority.check_exact_b04_history(&permit, &wrong),
+                Err(Error::Stale)
+            );
+        }
+        assert_eq!(authority.check_operational_effect(), Err(Error::Guarded));
+        live.store(false, Ordering::Release);
+        assert_eq!(
+            authority.check_exact_b04_history(&permit, &candidate),
+            Err(Error::Guarded)
+        );
+        live.store(true, Ordering::Release);
+        authority.b06_native_use.lock().unwrap().take(); // Same revocation as guard Drop.
+        assert_eq!(
+            authority.check_exact_b04_history(&permit, &candidate),
+            Err(Error::Guarded)
+        );
+        drop(permit);
+        drop(guard);
+        drop(authority);
+        drop(verifier);
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn b04_native_keyring_selection_preserves_all_original_b06_boundaries() {
+        use cec_core::pndr_dpos_b04_binding::{OWNER_ROOT, RECIPIENT_ROOT, RESTORED_OWNER_ROOT};
+        for path in [
+            Path::new(OWNER_ROOT).join("keyring"),
+            Path::new(RESTORED_OWNER_ROOT).join("keyring"),
+            Path::new(RESTORED_OWNER_ROOT).join("reconstruction/restored/keyring"),
+            Path::new(RECIPIENT_ROOT).join("keyring"),
+        ] {
+            assert!(b04_native_keyring_path(&path));
+            assert!(!b06_native_keyring_path(&path));
+            assert!(!b04_native_keyring_path(&PathBuf::from(format!(
+                "{}/.",
+                path.display()
+            ))));
+        }
+        for root in [
+            cec_core::pndr_dpos_b06_binding::OWNER_ROOT,
+            cec_core::pndr_dpos_b06_binding::RESTORED_OWNER_ROOT,
+        ] {
+            assert!(!b04_native_keyring_path(&Path::new(root).join("keyring")));
+        }
+        for path in [
+            format!("{OWNER_ROOT}-other/keyring"),
+            format!("{RESTORED_OWNER_ROOT}/../vault/account/keyring"),
+            format!("{RECIPIENT_ROOT}/reconstruction/restored/keyring"),
+        ] {
+            assert!(!b04_native_keyring_path(Path::new(&path)));
+        }
+    }
     #[test]
     fn b06_native_keyring_selection_accepts_only_exact_original_or_saved_kit_layout() {
         use cec_core::pndr_dpos_b06_binding::{OWNER_ROOT, RESTORED_OWNER_ROOT};

@@ -387,6 +387,23 @@ impl NativeExecutable {
         }
         Ok(executable)
     }
+    /// Fresh B04 helper pin; the historical B03 executable/lock remain unchanged.
+    pub fn pin_b04_local_controlled(
+        binary: &Path,
+        cancel: Arc<AtomicBool>,
+        deadline: Instant,
+    ) -> Result<Self, NativeError> {
+        let executable = Self::pin_evidence_controlled(
+            binary,
+            cancel,
+            deadline,
+            include_bytes!("../../../artifacts/abci-observer-b04-lock.json"),
+        )?;
+        if !executable.authority_continuity() {
+            return Err(NativeError::BinaryPin);
+        }
+        Ok(executable)
+    }
     /// Fresh B06 helper pin; the historical B03 executable/lock remain unchanged.
     pub fn pin_b06_local_controlled(
         binary: &Path,
@@ -398,6 +415,23 @@ impl NativeExecutable {
             cancel,
             deadline,
             include_bytes!("../../../artifacts/abci-observer-b06-f1-lock.json"),
+        )?;
+        if !executable.authority_continuity() {
+            return Err(NativeError::BinaryPin);
+        }
+        Ok(executable)
+    }
+    /// Fresh B07 helper pin; the historical B03 executable/lock remain unchanged.
+    pub fn pin_b07_local_controlled(
+        binary: &Path,
+        cancel: Arc<AtomicBool>,
+        deadline: Instant,
+    ) -> Result<Self, NativeError> {
+        let executable = Self::pin_evidence_controlled(
+            binary,
+            cancel,
+            deadline,
+            include_bytes!("../../../artifacts/abci-observer-b07-lock.json"),
         )?;
         if !executable.authority_continuity() {
             return Err(NativeError::BinaryPin);

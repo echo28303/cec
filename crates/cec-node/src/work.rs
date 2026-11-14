@@ -12,6 +12,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 struct PoolStats {
     limit: usize,
+    idle: tokio::sync::Notify,
     active: AtomicUsize,
     active_peak: AtomicUsize,
     admission_refused: AtomicU64,
@@ -56,6 +57,7 @@ fn stats(workers: &Arc<Semaphore>) -> Result<Arc<PoolStats>> {
     }
     let value = Arc::new(PoolStats {
         limit,
+        idle: tokio::sync::Notify::new(),
         active: AtomicUsize::new(0),
         active_peak: AtomicUsize::new(0),
         admission_refused: AtomicU64::new(0),
@@ -114,6 +116,7 @@ impl Drop for Active {
     fn drop(&mut self) {
         let previous = self.0.active.fetch_sub(1, Ordering::AcqRel);
         debug_assert!(previous > 0);
+        self.0.idle.notify_waiters();
     }
 }
 
@@ -169,6 +172,27 @@ where
         .map_err(|_| Code::SafetyHalt)?;
     let active = Active::new(stats)?;
     run(permit, active, f).await
+}
+
+/// Closing rejects every new proof/writer closure. Cancelled async callers do
+/// not count as drained until their real blocking closures release Active.
+pub(crate) fn close(workers: &Arc<Semaphore>) -> Result<()> {
+    let _ = stats(workers)?;
+    workers.close();
+    Ok(())
+}
+pub(crate) async fn close_and_drain(workers: &Arc<Semaphore>) -> Result<()> {
+    let value = stats(workers)?;
+    workers.close();
+    loop {
+        let notified = value.idle.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if value.active.load(Ordering::Acquire) == 0 {
+            return Ok(());
+        }
+        notified.await;
+    }
 }
 
 #[cfg(test)]
@@ -229,6 +253,36 @@ mod tests {
                 admission_refused: 1,
             }
         );
+    }
+
+    #[tokio::test]
+    async fn drain_waits_for_cancelled_callers_actual_blocking_closure() {
+        let workers = Arc::new(Semaphore::new(1));
+        let (started, observed) = tokio::sync::oneshot::channel();
+        let (release, blocked) = std::sync::mpsc::sync_channel(1);
+        let owned = workers.clone();
+        let waiter = tokio::spawn(async move {
+            try_run(owned, move || {
+                let _ = started.send(());
+                blocked
+                    .recv_timeout(Duration::from_secs(5))
+                    .map_err(|_| Code::StorageFailure)?;
+                Ok(())
+            })
+            .await
+        });
+        observed.await.unwrap();
+        waiter.abort();
+        let _ = waiter.await;
+        let owned = workers.clone();
+        let drain = tokio::spawn(async move { close_and_drain(&owned).await });
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert!(!drain.is_finished());
+        assert_eq!(snapshot(&workers).unwrap().active, 1);
+        assert!(try_run(workers.clone(), || Ok(())).await.is_err());
+        release.send(()).unwrap();
+        assert_eq!(drain.await.unwrap(), Ok(()));
+        assert_eq!(snapshot(&workers).unwrap().active, 0);
     }
 
     #[tokio::test]

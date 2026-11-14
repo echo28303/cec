@@ -2153,6 +2153,7 @@ impl Driver {
         if l::current_local_root(&self.sender.work).is_some_and(|root| {
             l::is_wallet_s01b_root(&root)
                 || l::is_wallet_s08_root(&root)
+                || l::is_dpos_b04_root(&root)
                 || l::is_dpos_b06_root(&root)
                 || l::is_wallet_s09_root(&root)
                 || l::is_wallet_s05b_root(&root)

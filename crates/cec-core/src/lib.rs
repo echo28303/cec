@@ -11,6 +11,8 @@ pub mod local_socket;
 pub mod pndr_arrangement;
 pub mod pndr_authority_renewal;
 pub mod pndr_directory;
+pub mod pndr_dpos_b04_binding;
+pub mod pndr_dpos_b04_capacity;
 pub mod pndr_dpos_b06_binding;
 pub mod pndr_dpos_s06_binding;
 pub mod pndr_nam_binding;
@@ -94,3 +96,5 @@ pub enum Error {
 
 /// Authenticated private master Catalog lineage (separate from account FENCE).
 pub mod pndr_catalog_authority;
+
+pub mod pndr_dpos_b07_binding;

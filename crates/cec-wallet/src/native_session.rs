@@ -1148,7 +1148,9 @@ impl NativeWallet {
             return Err(WalletError::RecoveryGuarded);
         }
         let selected = self.selected(session)?;
-        let (mut current, _native_use) = if env.genesis.ledger().descriptor().dpos_b06_local() {
+        let (mut current, _native_use) = if (env.genesis.ledger().descriptor().dpos_b06_local()
+            || env.genesis.ledger().descriptor().dpos_b04_local())
+        {
             selected.restored_open_current_guarded(
                 request,
                 env,
@@ -1212,7 +1214,9 @@ impl NativeWallet {
             .check_session(&action.session)
             .map_err(refused)?;
         let selected = self.selected(session)?;
-        let (mut current, native_use) = if env.genesis.ledger().descriptor().dpos_b06_local() {
+        let (mut current, native_use) = if (env.genesis.ledger().descriptor().dpos_b06_local()
+            || env.genesis.ledger().descriptor().dpos_b04_local())
+        {
             selected.restored_open_current_guarded(
                 request,
                 env,

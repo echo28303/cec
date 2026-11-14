@@ -214,6 +214,32 @@ pub(crate) fn fixture_with_operational_entry_keys_and_sign_sink(
         Some(sink),
     )
 }
+/// B04's fresh, prospectively signed genesis also assigns the existing small
+/// liquid allocation to the protected owner. The operational 120T allocation's
+/// ordinary remainder still supplies principal; this wrapper creates no money.
+pub(crate) fn fixture_with_operational_entry_keys_liquid_owner_and_sign_sink(
+    public: &[Id; 4],
+    artifacts: Arc<Artifacts>,
+    native: &[SigningKey; 4],
+    keys: &OperationalEntryFixtureKeys<'_>,
+    liquid_owner: FieldBytes,
+    sink: &mut dyn FnMut(&str, Id, &[u8], Option<&[u8]>),
+) -> (Fixture, gp::Plan) {
+    fixture_from_base_with_sign_sink(
+        public,
+        false,
+        1,
+        false,
+        None,
+        Fixture::new_with_artifacts(public[0], artifacts),
+        Some(native),
+        Some(liquid_owner),
+        Some(keys),
+        None,
+        Some(sink),
+    )
+}
+
 fn fixture_from_base_with_sign_sink(
     public: &[Id; 4],
     commissioned: bool,

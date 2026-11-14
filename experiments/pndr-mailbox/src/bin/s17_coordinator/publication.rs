@@ -12,12 +12,13 @@ pub(super) fn retained_native_writer(
 ) -> Result<Zeroizing<Vec<u8>>> {
     l::need(domain < 2)?;
     let raw = l::read(&dir.join(format!("writer-{domain}")), j::CAP_LEN12)?;
-    let Some(root) = l::current_local_root(&sender.work)
-        .filter(|root| l::is_bob_same_pair_recovery_root(root) || l::is_dpos_b06_root(root))
-    else {
+    let Some(root) = l::current_local_root(&sender.work).filter(|root| {
+        l::is_bob_same_pair_recovery_root(root)
+            || (l::is_dpos_b04_root(root) || l::is_dpos_b06_root(root))
+    }) else {
         return Ok(raw);
     };
-    let role = if l::is_dpos_b06_root(&root) {
+    let role = if l::is_dpos_b04_root(&root) || l::is_dpos_b06_root(&root) {
         "p/send"
     } else {
         "q/send"
@@ -231,7 +232,26 @@ impl Driver {
     /// history authentication. Original kits intentionally carry no writer.
     pub(super) fn restore_healthy_nam_original_writer(&mut self) -> Result<()> {
         let root = Path::new(l::PRIVATE_NAM_S09).join("p");
-        l::need(self.sender.work == root.join("send") && self.publication_serial > 0)?;
+        l::need(self.sender.work == root.join("send"))?;
+        self.restore_healthy_original_writer(&root)
+    }
+
+    /// Mode3's authenticated original kit deliberately contains no writer.
+    /// Healthy B04 Bob may reuse only his existing original signed delegation;
+    /// Alice's recovered writer remains governed by the separate FENCE path.
+    pub(super) fn restore_healthy_b04_recipient_writer(&mut self) -> Result<()> {
+        l::need(s19::b04_healthy_recipient_work(&self.sender.work))?;
+        let root = self
+            .sender
+            .work
+            .parent()
+            .ok_or(Error::Denied)?
+            .to_path_buf();
+        self.restore_healthy_original_writer(&root)
+    }
+
+    fn restore_healthy_original_writer(&mut self, root: &Path) -> Result<()> {
+        l::need(self.publication_serial > 0)?;
         let current = self.sender.current()?;
         certificate(&self.sender.pair, &current)?;
         let statement = &current.statement;
@@ -824,7 +844,7 @@ pub(super) fn successor_fence_work(work: &Path, capacity: w::Capacity) -> bool {
         return work.as_os_str() == Path::new(l::PRIVATE_DPOS_I5).join("r/send").as_os_str()
             || l::current_local_root(work).is_some_and(|root| {
                 (l::is_wallet_s08_root(&root)
-                    || ((l::is_dpos_b06_root(&root)
+                    || (((l::is_dpos_b04_root(&root) || l::is_dpos_b06_root(&root))
                         || l::is_wallet_s09_root(&root)
                         || l::is_wallet_s05b_root(&root)
                         || (l::is_wallet_w06_s06_root(&root) || l::is_wallet_w06_s09_root(&root)))

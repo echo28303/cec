@@ -196,16 +196,44 @@ pub(crate) fn validate_configuration(config: &Config, genesis: &ApplicationGenes
         .ok_or(Code::FastPathDisabled)?
         .manifest();
     let nodes = manifest["nodes"].as_array().ok_or(Code::WrongNetwork)?;
-    let b06_snapshot = config.dpos_b06_financial_history.is_some();
-    if b06_snapshot && !descriptor.dpos_b06_local() {
+    let b06_snapshot = config.selected_financial_history()?.is_some();
+    if config.dpos_b06_financial_history.is_some() && !descriptor.dpos_b06_local()
+        || config.dpos_b04_financial_history.is_some() && !descriptor.dpos_b04_local()
+    {
         return Err(Code::WrongProfile);
     }
     let own = nodes
         .iter()
         .position(|n| n["engine_node_id"] == config.engine_node_id)
         .ok_or(Code::WrongNetwork)?;
-    if descriptor.dpos_b06_local() || descriptor.dpos_s06_local() || descriptor.swaps_local() {
-        let binding = if descriptor.dpos_b06_local() {
+    if descriptor.dpos_b07_local() {
+        let root = Path::new(cec_core::pndr_dpos_b07_binding::RUN_ROOT);
+        let owner = root.join(format!("v{own}"));
+        if !config.dpos_b07_local_service
+            || config.selected_financial_history()?.is_some()
+            || config.engine_genesis != owner.join("engine/config/genesis.json")
+            || config.database != owner.join("writer/db")
+            || config.identity != owner.join("writer/identity")
+            || config.transport_key != owner.join("transport.key")
+            || config.metrics_token != owner.join("metrics.token")
+            || config.profile_dir != root.join("profile")
+            || config.native_observer != root.join("bin/helper")
+            || config.anchor_sync.guard_directory != owner.join("guard")
+            || config.pndr_local_authorization.as_deref()
+                != Some(root.join("authorization.json").as_path())
+            || config.private_api_unix.is_some()
+        {
+            return Err(Code::WrongProfile);
+        }
+    }
+    if descriptor.dpos_b04_local()
+        || descriptor.dpos_b06_local()
+        || descriptor.dpos_s06_local()
+        || descriptor.swaps_local()
+    {
+        let binding = if descriptor.dpos_b04_local() {
+            cec_core::pndr_dpos_b04_binding::verify(&manifest["pndr_binding"])
+        } else if descriptor.dpos_b06_local() {
             cec_core::pndr_dpos_b06_binding::verify(&manifest["pndr_binding"])
         } else if descriptor.swaps_s08_local() {
             cec_core::pndr_swaps_s08_binding::verify(&manifest["pndr_binding"])
@@ -269,10 +297,26 @@ pub(crate) fn validate_configuration(config: &Config, genesis: &ApplicationGenes
     {
         return Err(Code::WrongNetwork);
     }
+    // The own address is the listener; remote addresses pass through the exact
+    // test-owned byte relays admitted in this B07 permit. Relays grant no votes.
+    let mut route_nodes = nodes.clone();
+    if descriptor.dpos_b07_local() {
+        for (index, route_node) in route_nodes.iter_mut().enumerate() {
+            if index != own {
+                let endpoint: std::net::SocketAddr = text(&route_node["financial_proxy_address"])?
+                    .parse()
+                    .map_err(|_| Code::WrongNetwork)?;
+                route_node["transport_address"] = serde_json::json!(match endpoint.ip() {
+                    std::net::IpAddr::V4(ip) => format!("/ip4/{ip}/tcp/{}", endpoint.port()),
+                    std::net::IpAddr::V6(ip) => format!("/ip6/{ip}/tcp/{}", endpoint.port()),
+                });
+            }
+        }
+    }
     validate_topology_routes(
         &config.routes,
         &config.anchor_sync.sources,
-        nodes,
+        &route_nodes,
         own,
         descriptor.dpos_enabled(),
         descriptor.dpos_reward_only() || descriptor.dpos_native_financial(),
@@ -304,7 +348,12 @@ pub(crate) fn validate_configuration(config: &Config, genesis: &ApplicationGenes
         if b06_snapshot {
             // This exact retained configuration selects signed history, not a
             // live Comet process. Its bytes and paths remain independently pinned.
-            if raw != b"B06-F1 finite signed offline history; cadence_ms=12000; epoch_blocks=5\n" {
+            let expected: &[u8] = if descriptor.dpos_b04_local() {
+                b"B04 finite signed offline history; cadence_ms=12000; epoch_blocks=5\n"
+            } else {
+                b"B06-F1 finite signed offline history; cadence_ms=12000; epoch_blocks=5\n"
+            };
+            if raw != expected {
                 return Err(Code::WrongNetwork);
             }
         } else {

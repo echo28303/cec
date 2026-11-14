@@ -97,7 +97,12 @@ const ROOTS: [&str; 37] = [
 fn local_roots() -> impl Iterator<Item = &'static str> {
     ROOTS
         .into_iter()
-        .chain([pndr_private::s28_grant::DPOS_B06_PROTECTED_WORKER_ROOT])
+        .chain([
+            pndr_private::s28_grant::DPOS_B04_PROTECTED_WORKER_ROOT,
+            pndr_private::s28_grant::DPOS_B04_RECOVERED_PROTECTED_WORKER_ROOT,
+            pndr_private::s28_grant::DPOS_B04_RECIPIENT_PROTECTED_WORKER_ROOT,
+            pndr_private::s28_grant::DPOS_B06_PROTECTED_WORKER_ROOT,
+        ])
         .chain(pndr_private::s28_grant::WALLET_W06_W10_S06_R4_ROUTES.map(|r| r.protected_root))
         .chain(pndr_private::s28_grant::WALLET_W06_W10_S06_R5_ROUTES.map(|r| r.protected_root))
         .chain(pndr_private::s28_grant::WALLET_W06_W10_S09_ROUTES.map(|r| r.protected_root))
@@ -106,6 +111,9 @@ fn local_roots() -> impl Iterator<Item = &'static str> {
 fn protected_roots() -> impl Iterator<Item = &'static str> {
     [
         PROTECTED_ROOT,
+        pndr_private::s28_grant::DPOS_B04_PROTECTED_WORKER_ROOT,
+        pndr_private::s28_grant::DPOS_B04_RECOVERED_PROTECTED_WORKER_ROOT,
+        pndr_private::s28_grant::DPOS_B04_RECIPIENT_PROTECTED_WORKER_ROOT,
         pndr_private::s28_grant::DPOS_B06_PROTECTED_WORKER_ROOT,
         S09_PROTECTED_ROOT,
         S10_PROTECTED_ROOT,
@@ -814,6 +822,37 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn b04_archive_scopes_refuse_cross_owner_and_account_material() {
+        let scopes = [
+            pndr_private::s28_grant::DPOS_B04_PROTECTED_WORKER_ROOT,
+            pndr_private::s28_grant::DPOS_B04_RECOVERED_PROTECTED_WORKER_ROOT,
+            pndr_private::s28_grant::DPOS_B04_RECIPIENT_PROTECTED_WORKER_ROOT,
+        ];
+        for selected in scopes {
+            let root = Path::new(selected);
+            let original = root.join("input-0");
+            assert!(inside(&original).is_ok());
+            assert!(s28_scope(&[&original, &root.join("input-1")]).is_ok());
+            assert!(protected_roots().any(|candidate| candidate == selected));
+            for other in scopes.into_iter().filter(|other| *other != selected) {
+                assert!(s28_scope(&[&original, &Path::new(other).join("input-1")]).is_err());
+            }
+            for foreign in [
+                "vault/account/original",
+                "recovered/account/original",
+                "recipient/account/original",
+                "p/send/original",
+                "q/send/original",
+            ] {
+                let path = Path::new(pndr_private::s28_grant::DPOS_B04_ROOT).join(foreign);
+                assert!(inside(&path).is_err());
+                assert!(s28_scope(&[&original, &path]).is_err());
+            }
+            assert!(inside(&root.join("../input-0")).is_err());
+        }
+    }
+
     #[test]
     fn b06_archive_scope_is_only_its_isolated_worker_directory() {
         let root = Path::new(pndr_private::s28_grant::DPOS_B06_PROTECTED_WORKER_ROOT);

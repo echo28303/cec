@@ -56,7 +56,10 @@ type syncRequest struct {
 }
 
 type syncResponse struct {
-	Schema string `json:"schema"`
+	PrivateSigningHeight string `json:"private_signing_height"`
+	SignerUsable         bool   `json:"signer_usable"`
+	SignerReason         string `json:"signer_reason"`
+	Schema               string `json:"schema"`
 	syncContext
 	RequestID         string `json:"request_id"`
 	SessionNonce      string `json:"session_nonce"`

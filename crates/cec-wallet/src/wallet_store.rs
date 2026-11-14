@@ -1364,6 +1364,14 @@ impl WalletStore {
         // the dedicated completed-proof adapter, before future fresh adoption.
         self.engine.runtime_retained_job_write(id, bytes)
     }
+    #[cfg(feature = "pndr-local-network-candidate")]
+    pub(crate) fn b04_inactive_runtime_records(
+        &mut self,
+        selection: Id,
+        slots: &std::collections::BTreeSet<Id>,
+    ) -> Result<std::collections::BTreeMap<Id, Zeroizing<Vec<u8>>>> {
+        self.engine.b04_inactive_runtime_records(selection, slots)
+    }
     pub(crate) fn runtime_job_write(&mut self, id: Id, bytes: &[u8], active: bool) -> Result<()> {
         // Retained financial identities cannot change during coherent staging.
         if self.engine.read(&key(b"p/intent/", &id))?.is_some() {
@@ -1373,6 +1381,15 @@ impl WalletStore {
     }
     pub(crate) fn recovered_start_runtime_inventory(&mut self, policy: Id) -> Result<Id> {
         self.engine.recovered_start_runtime_inventory(policy)
+    }
+    #[cfg(feature = "pndr-local-network-candidate")]
+    pub(crate) fn recovered_b04_start_runtime_inventory(
+        &mut self,
+        policy: Id,
+        expected: &crate::dpos_owner::B04InactiveRuntimeCensus,
+    ) -> Result<Id> {
+        self.engine
+            .recovered_b04_start_runtime_inventory(policy, expected)
     }
     pub(crate) fn runtime_job_active(
         &mut self,
@@ -1962,6 +1979,15 @@ impl WalletStore {
         if length != blob.length || Id::from(digest.finalize()) != blob.digest {
             return Err(WalletError::Artifact);
         }
+        Ok(())
+    }
+    /// Physical current-index/record integrity only. The private B04 audited
+    /// Start token checks admitted context and exact selection on both sides;
+    /// this does not replace its prior monetary/proof audit or scan ancestry.
+    #[cfg(feature = "pndr-local-network-candidate")]
+    pub(crate) fn audit_b04_current_records(&mut self) -> Result<()> {
+        self.ensure_committed()?;
+        self.engine.audit()?;
         Ok(())
     }
     pub fn audit(&mut self) -> Result<()> {

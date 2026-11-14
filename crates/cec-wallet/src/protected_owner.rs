@@ -14,7 +14,7 @@ use std::{collections::BTreeSet, time::Instant};
 mod views;
 pub use views::SelectedAnnotations;
 #[path = "protected_restore_owner.rs"]
-mod restore_owner;
+pub(crate) mod restore_owner;
 
 #[path = "protected_shared_owner.rs"]
 mod shared_owner;
@@ -2396,6 +2396,68 @@ impl SelectedOwner {
             hash.update(Sha256::digest(raw.as_slice()));
         }
         Ok(hash.finalize().into())
+    }
+
+    pub(crate) fn materialize_b04_original_services(
+        &self,
+        genesis: &cec_abci::genesis::ApplicationGenesis,
+        expected: &crate::pndr_recovery_kit::ExpectedKitAccount,
+        worker: &crate::pndr_recovery_kit::ArchiveWorkerPin,
+    ) -> Result<crate::pndr_recovery_kit::OriginalServiceInputs> {
+        if !self.enrolled
+            || self.restored.is_some()
+            || self.directory.as_os_str()
+                != Path::new(cec_core::pndr_dpos_b04_binding::RECIPIENT_ROOT).as_os_str()
+            || self.expected_kit_account()? != *expected
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        crate::pndr_recovery_kit::check_b04_service_context(genesis, expected, "q", worker)?;
+        let selection: SavedSelection = serde_json::from_slice(
+            &self.read(&self.directory.join("saved-recovery-selection"), 8192)?,
+        )
+        .map_err(|_| WalletError::RecoveryGuarded)?;
+        if selection.worker != worker.path || selection.worker_sha != worker.sha256 {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        for name in [
+            "protection-context",
+            "saved-kit-exported",
+            "saved-kit-checked",
+        ] {
+            if self.read(&self.directory.join(name), 32)?.as_slice() != selection.context {
+                return Err(WalletError::RecoveryGuarded);
+            }
+        }
+        if self
+            .read(&self.directory.join("protection-ready"), 32)?
+            .as_slice()
+            != Sha256::digest(self.original.0).as_slice()
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        let trust = crate::pndr_recovery_kit::KitTrust {
+            original: self.original.0,
+            receive_root: self.secrets[128..160].try_into().unwrap(),
+            change_root: self.secrets[192..224].try_into().unwrap(),
+            required_until: selection.until,
+            transport: crate::pndr_recovery_kit::TransportMode::Off,
+        };
+        self.with_kit_custody(&trust, |custody| {
+            let inputs = crate::pndr_recovery_kit::SoftwareRecoveryKitV1::materialize_protected(
+                custody,
+                worker,
+                &selection.kit,
+                &selection.card,
+            )?;
+            crate::pndr_recovery_kit::retain_b04_service_inputs(
+                inputs.path(),
+                genesis,
+                expected,
+                "q",
+                worker,
+            )
+        })
     }
 
     /// Rewrap only the saved original kit/card for this selected account. The

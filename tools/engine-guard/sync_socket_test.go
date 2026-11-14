@@ -81,7 +81,7 @@ func syncSocketStatusUntil(t *testing.T, path string, request map[string]interfa
 		}
 		want := syncResponse{Schema: syncControlSchema, syncContext: control.context,
 			RequestID: request["request_id"].(string), SessionNonce: control.nonce,
-			ControlEpoch: epoch, Outcome: "BUSY", Code: "VERIFIER_OCCUPIED", NativeHeight: "0"}
+			ControlEpoch: epoch, Outcome: "BUSY", Code: "VERIFIER_OCCUPIED", NativeHeight: "0", SignerReason: "UNAVAILABLE"}
 		if response != want || !time.Now().Before(deadline) {
 			t.Fatal("unexpected busy response or absolute status deadline expired")
 		}

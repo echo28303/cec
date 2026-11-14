@@ -193,6 +193,202 @@ impl ProtectedKitInputs {
     }
 }
 
+/// Checked original coordinator inputs at one fixed B04 private destination.
+/// This grants no current writer, FENCE, signing, or financial readiness.
+/// Dropping it preserves the retained inputs, including failed/uncertain work.
+pub struct OriginalServiceInputs {
+    directory: PathBuf,
+}
+impl OriginalServiceInputs {
+    pub fn directory(&self) -> &Path {
+        &self.directory
+    }
+}
+
+pub(crate) fn check_b04_service_context(
+    genesis: &cec_abci::genesis::ApplicationGenesis,
+    expected: &ExpectedKitAccount,
+    role: &str,
+    worker: &ArchiveWorkerPin,
+) -> Result<()> {
+    let descriptor = genesis.ledger().descriptor();
+    if !descriptor.dpos_b04_local()
+        || !descriptor.network_admission_allowed()
+        || expected.association == [0; 32]
+    {
+        return Err(WalletError::RecoveryGuarded);
+    }
+    let context = genesis.ledger().context();
+    if [
+        expected.network,
+        expected.config,
+        expected.profile,
+        expected.genesis,
+    ] != [
+        context.network,
+        context.config,
+        context.profile,
+        genesis.ledger().genesis_hash(),
+    ] {
+        return Err(WalletError::RecoveryGuarded);
+    }
+    let permit = descriptor
+        .local_pndr_authorization()
+        .ok_or(WalletError::RecoveryGuarded)?;
+    if permit.manifest()["schema_version"] != cec_core::pndr_dpos_b04_binding::AUTHORIZATION_SCHEMA
+    {
+        return Err(WalletError::RecoveryGuarded);
+    }
+    let binding = cec_core::pndr_dpos_b04_binding::verify(&permit.manifest()["pndr_binding"])
+        .map_err(|_| WalletError::RecoveryGuarded)?;
+    let (name, root) = match role {
+        "p" => ("alice", cec_core::pndr_dpos_b04_binding::OWNER_ROOT),
+        "q" => ("bob", cec_core::pndr_dpos_b04_binding::RECIPIENT_ROOT),
+        _ => return Err(WalletError::RecoveryGuarded),
+    };
+    let owner = binding
+        .owners
+        .iter()
+        .find(|owner| owner.owner == name)
+        .ok_or(WalletError::RecoveryGuarded)?;
+    let archive = binding
+        .workers
+        .get("archive")
+        .ok_or(WalletError::RecoveryGuarded)?;
+    if owner.owner_key != expected.owner
+        || owner.owner_root.as_os_str() != Path::new(root).as_os_str()
+        || owner.endpoint_root.as_os_str()
+            != Path::new(cec_core::pndr_dpos_b04_binding::RUN_ROOT)
+                .join(role)
+                .as_os_str()
+        || archive.path != worker.path
+        || archive.sha256 != worker.sha256
+    {
+        return Err(WalletError::RecoveryGuarded);
+    }
+    Ok(())
+}
+
+fn service_input_bound(name: &std::ffi::OsStr) -> Result<usize> {
+    Ok(match name.to_str().ok_or(WalletError::Artifact)? {
+        "original" => 160,
+        "software-backend" => 234,
+        "enrollment" | "service-recovery" => 16384,
+        "receive-discovery" | "change-discovery" => 4096,
+        "history-trust" => crate::pndr_owner_restore::MAX_HISTORY_SOURCE_BYTES,
+        "receive-key-cipher"
+        | "change-key-cipher"
+        | "owner-bootstrap"
+        | "request-bootstrap"
+        | "replacement-bootstrap" => 65536,
+        "kit-materialized" => 64,
+        _ => return Err(WalletError::Artifact),
+    })
+}
+
+fn retain_service_inputs(inputs: &Path, destination: &Path) -> Result<()> {
+    let names = |directory: &Path| -> Result<std::collections::BTreeSet<std::ffi::OsString>> {
+        fs::read_dir(directory)
+            .map_err(|_| WalletError::Io)?
+            .map(|entry| {
+                entry
+                    .map(|entry| entry.file_name())
+                    .map_err(|_| WalletError::Io)
+            })
+            .collect()
+    };
+    let selected = names(inputs)?;
+    if !selected.contains(std::ffi::OsStr::new("kit-materialized"))
+        || read_physical(&inputs.join("kit-materialized"), 64)?.as_slice()
+            != b"CEC-S26-ORIGINAL-INPUTS-ONLY\n"
+    {
+        return Err(WalletError::RecoveryGuarded);
+    }
+    match fs::symlink_metadata(destination) {
+        Ok(_) => {
+            crate::pndr_owner_setup::private_directory(destination)?;
+            if names(destination)? != selected {
+                return Err(WalletError::RecoveryGuarded);
+            }
+            for name in &selected {
+                let max = service_input_bound(name)?;
+                if read(&destination.join(name), max)? != read_physical(&inputs.join(name), max)? {
+                    return Err(WalletError::RecoveryGuarded);
+                }
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            new_directory(destination)?;
+            for name in selected
+                .iter()
+                .filter(|name| name.as_os_str() != std::ffi::OsStr::new("kit-materialized"))
+            {
+                let bytes = read_physical(&inputs.join(name), service_input_bound(name)?)?;
+                write(&destination.join(name), &bytes)?;
+            }
+            // A partial import cannot masquerade as a completed original set.
+            write(
+                &destination.join("kit-materialized"),
+                &read_physical(&inputs.join("kit-materialized"), 64)?,
+            )?;
+        }
+        Err(_) => return Err(WalletError::Permissions),
+    }
+    Ok(())
+}
+
+pub(crate) fn retain_b04_service_inputs(
+    inputs: &Path,
+    genesis: &cec_abci::genesis::ApplicationGenesis,
+    expected: &ExpectedKitAccount,
+    role: &str,
+    worker: &ArchiveWorkerPin,
+) -> Result<OriginalServiceInputs> {
+    check_b04_service_context(genesis, expected, role, worker)?;
+    crate::protected_worker::require_tmpfs(inputs)?;
+    let original: [u8; 160] = read_physical(&inputs.join("original"), 160)?
+        .as_slice()
+        .try_into()
+        .map_err(|_| WalletError::Artifact)?;
+    if original[..128]
+        != [
+            expected.network,
+            expected.config,
+            expected.profile,
+            expected.genesis,
+        ]
+        .concat()
+        || original[128..] == [0; 32]
+    {
+        return Err(WalletError::RecoveryGuarded);
+    }
+    let history = crate::pndr_owner_restore::CurrentHistorySourceV2::decode(
+        &read_physical(
+            &inputs.join("history-trust"),
+            crate::pndr_owner_restore::MAX_HISTORY_SOURCE_BYTES,
+        )?,
+        &original,
+    )?;
+    if history.profile != cec_core::pndr_dpos_b04_binding::PROFILE {
+        return Err(WalletError::RecoveryGuarded);
+    }
+    let root = Path::new(cec_core::pndr_dpos_b04_binding::RUN_ROOT);
+    crate::pndr_owner_setup::private_directory(root)?;
+    crate::protected_worker::require_tmpfs(root)?;
+    let imports = root.join("imports");
+    let owner = imports.join(role);
+    for directory in [&imports, &owner] {
+        match fs::symlink_metadata(directory) {
+            Ok(_) => crate::pndr_owner_setup::private_directory(directory)?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => new_directory(directory)?,
+            Err(_) => return Err(WalletError::Permissions),
+        }
+    }
+    let directory = owner.join("originals");
+    retain_service_inputs(inputs, &directory)?;
+    Ok(OriginalServiceInputs { directory })
+}
+
 fn material_hash(association: &[u8; 32], role: &[u8], bytes: &[u8]) -> [u8; 32] {
     let mut hash = Sha256::new();
     hash.update(b"CEC-W03-CHECKED-MATERIAL\x01");
@@ -1585,6 +1781,95 @@ impl SoftwareRecoveryKitV1 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "pndr-local-network-candidate")]
+    #[test]
+    #[ignore = "explicit retained B06 public native inputs and observer; DATA only, no custody or services"]
+    fn b04_service_materialization_refuses_authenticated_b06_profile() {
+        let native = PathBuf::from(
+            std::env::var_os("CEC_B04_OLD_PUBLIC_NATIVE")
+                .expect("selected old public native directory"),
+        );
+        let helper = PathBuf::from(
+            std::env::var_os("CEC_B04_OLD_OBSERVER").expect("independently selected old observer"),
+        );
+        let permit = fs::read(native.join("pndr-local-authorization.json")).unwrap();
+        let manifest =
+            cec_core::cj::parse(&permit, crate::pndr_owner_restore::MAX_HISTORY_SOURCE_BYTES)
+                .unwrap();
+        let binding = cec_core::pndr_dpos_b06_binding::verify(&manifest["pndr_binding"]).unwrap();
+        let id = |field: &str| -> [u8; 32] {
+            hex::decode(manifest[field].as_str().unwrap())
+                .unwrap()
+                .try_into()
+                .unwrap()
+        };
+        let profile = cec_abci::cli::NamProfileFiles::load(&native.join("profile")).unwrap();
+        let genesis = cec_abci::genesis::ApplicationGenesis::load_dpos_b06_local(
+            &helper,
+            &native.join("engine-genesis.json"),
+            id("engine_genesis_sha256_hex"),
+            id("config_hash_hex"),
+            profile.artifacts(),
+            profile.trust(),
+            &permit,
+        )
+        .unwrap();
+        let descriptor = genesis.ledger().descriptor();
+        assert!(descriptor.dpos_b06_local() && descriptor.network_admission_allowed());
+        assert!(!descriptor.dpos_b04_local());
+        let context = genesis.ledger().context();
+        let expected = ExpectedKitAccount {
+            owner: binding.owners[0].owner_key,
+            network: context.network,
+            config: context.config,
+            profile: context.profile,
+            genesis: genesis.ledger().genesis_hash(),
+            // Nonzero association DATA avoids selecting the unrelated missing-
+            // expectation guard. No old private account material is opened.
+            association: [1; 32],
+        };
+        let archive = &binding.workers["archive"];
+        let worker = ArchiveWorkerPin {
+            path: archive.path.clone(),
+            sha256: archive.sha256,
+        };
+        assert!(matches!(
+            check_b04_service_context(&genesis, &expected, "p", &worker),
+            Err(WalletError::RecoveryGuarded)
+        ));
+    }
+
+    #[test]
+    fn b04_service_inputs_reopen_exactly_and_refuse_corrupt_or_partial_outputs() {
+        let work = crate::protected_worker::MemoryWorkspace::new().unwrap();
+        let inputs = work.path().join("checked-inputs");
+        new_directory(&inputs).unwrap();
+        write(&inputs.join("original"), &[1; 160]).unwrap();
+        write(&inputs.join("software-backend"), &[2; 234]).unwrap();
+        write(
+            &inputs.join("kit-materialized"),
+            b"CEC-S26-ORIGINAL-INPUTS-ONLY\n",
+        )
+        .unwrap();
+        let destination = work.path().join("retained");
+        retain_service_inputs(&inputs, &destination).unwrap();
+        retain_service_inputs(&inputs, &destination).unwrap();
+        let changed = destination.join("original");
+        fs::write(&changed, [3; 160]).unwrap();
+        assert!(retain_service_inputs(&inputs, &destination).is_err());
+        assert_eq!(fs::read(&changed).unwrap(), [3; 160]);
+        let partial = work.path().join("partial");
+        new_directory(&partial).unwrap();
+        write(&partial.join("original"), &[1; 160]).unwrap();
+        assert!(retain_service_inputs(&inputs, &partial).is_err());
+        assert!(!partial.join("software-backend").exists());
+        assert!(!partial.join("kit-materialized").exists());
+        fs::write(inputs.join("kit-materialized"), b"unchecked marker").unwrap();
+        let refused = work.path().join("refused");
+        assert!(retain_service_inputs(&inputs, &refused).is_err());
+        assert!(!refused.exists());
+    }
+
     #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
     #[test]
     fn recovered_package_card_uses_exact_json_grammar_and_independent_trust() {

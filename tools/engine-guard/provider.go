@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"net"
 	"net/url"
 	"os"
@@ -165,6 +166,17 @@ func validatedGenesis(home string, id identity, opts launchOptions) (*types.Gene
 	if p3err != nil {
 		return nil, b, p3err
 	}
+	if descriptor != nil && descriptor.Schema == b07DescriptorSchema {
+		matched := false
+		for i := 0; i < 4; i++ {
+			if home == filepath.Join(b07ServiceRunRoot, fmt.Sprintf("v%d/engine", i)) && opts.GuardDirectory == filepath.Join(b07ServiceRunRoot, fmt.Sprintf("v%d/guard", i)) {
+				matched = true
+			}
+		}
+		if !matched {
+			return nil, b, errors.New("B07 exact native home refused")
+		}
+	}
 	p3 := descriptor != nil
 	operational := p3 && operationalDescriptor(descriptor.Schema)
 	power := gen.Validators[0].Power
@@ -186,7 +198,7 @@ func validatedGenesis(home string, id identity, opts launchOptions) (*types.Gene
 	pub, _ := hex.DecodeString(id.PublicKey)
 	index, val := types.NewValidatorSet(vals).GetByAddress(ed25519.PubKey(pub).Address())
 	if val == nil || !bytes.Equal(val.PubKey.Bytes(), pub) {
-		if descriptor == nil || descriptor.Schema != continuityDescriptorSchema {
+		if descriptor == nil || descriptor.Schema == b07DescriptorSchema || !continuityDescriptor(descriptor.Schema) {
 			return nil, b, errors.New("native key absent from genesis")
 		}
 		// This is only a context projection. BIND/start still require retained PoP,

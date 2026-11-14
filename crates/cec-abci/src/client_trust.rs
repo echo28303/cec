@@ -24,6 +24,8 @@ pub enum ClientTrustProfile {
     CurrentDpos,
     /// Exact new local descriptor plus its independently checked runtime permit.
     B06Local,
+    /// B04 owner/recovery/recipient descriptor and separately checked permit.
+    B04Local,
 }
 impl ClientTrustProfile {
     fn check(self, ledger: &cec_ledger::Ledger) -> Result<()> {
@@ -39,6 +41,7 @@ impl ClientTrustProfile {
             // and cadence; this does not override their admission checks.
             Self::CurrentDpos => {
                 !ledger.descriptor().dpos_b06_local()
+                    && !ledger.descriptor().dpos_b04_local()
                     && ledger.descriptor().dpos_authority_continuity()
                     && config.local_profile == cec_ledger::staking::authority_continuity_profile()
                     && config.epoch_blocks() == 5
@@ -49,9 +52,16 @@ impl ClientTrustProfile {
                     && config.local_profile == cec_ledger::staking::authority_continuity_profile()
                     && config.epoch_blocks() == 5
             }
+            Self::B04Local => {
+                ledger.descriptor().dpos_b04_local()
+                    && ledger.descriptor().dpos_authority_continuity()
+                    && config.local_profile == cec_ledger::staking::authority_continuity_profile()
+                    && config.epoch_blocks() == 5
+            }
         };
         if !selected
-            || ledger.descriptor().network_admission_allowed() != matches!(self, Self::B06Local)
+            || ledger.descriptor().network_admission_allowed()
+                != matches!(self, Self::B06Local | Self::B04Local)
             || config.trust_seconds != TRUST_SECONDS as u64
         {
             return Err(ClientTrustError::Context);
@@ -343,6 +353,28 @@ impl ClientTrust {
             deadline,
         )
     }
+    /// Process-local B04 service observation. Runtime admission and the caller's
+    /// independent pin remain mandatory; this creates no durable continuity owner.
+    pub fn bootstrap_b04_local(
+        genesis: &ApplicationGenesis,
+        helper: &Path,
+        engine: &Path,
+        blocks: &Path,
+        pin: IndependentHeaderPin,
+        clock: &mut impl ClientClock,
+        deadline: Instant,
+    ) -> Result<Self> {
+        Self::bootstrap_profile(
+            ClientTrustProfile::B04Local,
+            genesis,
+            helper,
+            engine,
+            blocks,
+            pin,
+            clock,
+            deadline,
+        )
+    }
     /// Inspect freshly verified state with live clock checks on both sides.
     /// The returned DATA cannot authorize a later asynchronous operation.
     pub fn with_current<T>(
@@ -444,12 +476,14 @@ impl ClientTrust {
         Ok(CurrentObservation {
             schema: match self.profile {
                 ClientTrustProfile::S07 => "cec-s07-current-client-observation-v2",
+                ClientTrustProfile::B04Local => "cec-b04-current-client-observation-v1",
                 ClientTrustProfile::CurrentDpos | ClientTrustProfile::B06Local => {
                     "cec-b06-current-client-observation-v1"
                 }
             },
             status: match self.profile {
                 ClientTrustProfile::S07 => "S07_CLIENT_TRUST_VALID_AT_CHECKED_TIME",
+                ClientTrustProfile::B04Local => "B04_CLIENT_TRUST_VALID_AT_CHECKED_TIME",
                 ClientTrustProfile::CurrentDpos | ClientTrustProfile::B06Local => {
                     "B06_CLIENT_TRUST_VALID_AT_CHECKED_TIME"
                 }

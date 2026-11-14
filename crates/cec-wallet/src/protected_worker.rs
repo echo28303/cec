@@ -73,6 +73,14 @@ impl OriginalBackendCandidate {
 }
 
 fn selected_endpoint_scope(endpoint: &Path) -> bool {
+    if ["p", "q"].into_iter().any(|role| {
+        endpoint.as_os_str()
+            == Path::new(cec_core::pndr_dpos_b04_binding::RUN_ROOT)
+                .join(role)
+                .as_os_str()
+    }) {
+        return true;
+    }
     [
         cec_core::pndr_wallet_s01b_binding::RUN_ROOT,
         cec_core::pndr_wallet_s08_binding::RUN_ROOT,
@@ -347,11 +355,29 @@ mod workspace_tests {
         }
     }
     #[test]
+    fn b04_workspace_selects_only_original_and_independent_recipient() {
+        let run = Path::new(cec_core::pndr_dpos_b04_binding::RUN_ROOT);
+        assert!(selected_endpoint_scope(&run.join("p")));
+        assert!(selected_endpoint_scope(&run.join("q")));
+        for refused in [
+            run.to_owned(),
+            run.join("r"),
+            run.join("q/child"),
+            run.join("recovered/account"),
+            PathBuf::from(format!("{}-other/p", run.display())),
+        ] {
+            assert!(!selected_endpoint_scope(&refused));
+        }
+    }
+
+    #[test]
     fn b06_f1_workspace_requires_its_exact_original_endpoint() {
         let run = Path::new(cec_core::pndr_dpos_b06_binding::RUN_ROOT);
         assert!(selected_endpoint_scope(&run.join("p")));
         for refused in [
-            run.to_owned(), run.join("q"), run.join("p/child"),
+            run.to_owned(),
+            run.join("q"),
+            run.join("p/child"),
             run.join("recovered/account"),
             PathBuf::from(format!("{}-other/p", run.display())),
             run.parent().unwrap().join("financial-02/p"),

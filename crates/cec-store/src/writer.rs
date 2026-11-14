@@ -1,5 +1,7 @@
 //! Serialized signing authority and exact replay. All native validation precedes
 //! intents; intents and computed votes have separate synchronous durable batches.
+#[path = "b04_capacity.rs"]
+mod b04_capacity;
 #[path = "financial_handover.rs"]
 mod financial_handover;
 #[path = "publication_index.rs"]
@@ -1520,6 +1522,17 @@ impl State {
         let mut records = Vec::new();
         let mut outcome = None;
         match event {
+            Event::B04LocalCapacity {
+                supplement,
+                candidate,
+            } => {
+                self.apply_b04_local_capacity(crypto, supplement, candidate)?;
+                records.push(Record::new(
+                    "meta",
+                    b"dpos-b04-local-capacity",
+                    event.encode()?,
+                ));
+            }
             Event::OperationalEffectLease {
                 permit_identity,
                 selection,
@@ -2442,7 +2455,9 @@ impl Inner {
         Ok(())
     }
     fn check_b06_financial_authority(&self) -> Result<(), StoreError> {
-        if self.state.ledger.descriptor().dpos_b06_local() {
+        if self.state.ledger.descriptor().dpos_b06_local()
+            || self.state.ledger.descriptor().dpos_b04_local()
+        {
             self.b06_authority
                 .as_ref()
                 .ok_or(StoreError::FastPathDisabled)?
@@ -2556,12 +2571,13 @@ impl Inner {
                 .ok_or(StoreError::Integrity)?
                 .check_live(extension)?;
         }
-        // No new B06 intent may become durable after validation consumed its
-        // authority. Signed/receipt/delivery records below retain completed
+        // No new B06/B04 intent or B04 capacity activation may become durable
+        // after validation consumed its authority. Signed/receipt/delivery records below retain completed
         // original effects even if freshness expires after the signature.
         if matches!(
             &event,
-            Event::Reserve(_)
+            Event::B04LocalCapacity { .. }
+                | Event::Reserve(_)
                 | Event::Publish { .. }
                 | Event::ConditionalPublish { .. }
                 | Event::Continue { .. }
@@ -2728,13 +2744,14 @@ impl Inner {
 }
 impl DurableWriter {
     /// Bind only after the native host has independently admitted this exact
-    /// B06 selection. A reopened writer is unbound until fresh verification.
+    /// B06 or B04 selection. A reopened writer is unbound until fresh verification.
     pub fn bind_b06_financial_authority(
         &self,
         authority: Arc<dyn B06FinancialAuthority>,
     ) -> Result<(), StoreError> {
         let mut g = self.lock()?;
-        if !g.state.ledger.descriptor().dpos_b06_local()
+        if !(g.state.ledger.descriptor().dpos_b06_local()
+            || g.state.ledger.descriptor().dpos_b04_local())
             || !g.state.ledger.descriptor().network_admission_allowed()
             || g.b06_authority.is_some()
         {

@@ -106,6 +106,14 @@ Use the provider read-reuse implementation introduced by CEC commit [`9c89aef34c
 
 ## Reuse the current wallet and provider paths
 
+The [B04 retained half-Move stop](dpos-b04-owner-recovery.md) demonstrates why
+financial fixture planning must include the owning prospective completion debt,
+including retained branches and possible carry Merges, before selecting proofs.
+Three originals plus fourteen future facts exceed its unchanged sixteen-fact
+local envelope. Removing duplicate padding, advancing headers or completing a
+prepaid fact does not release that lifetime shortfall. Preserve the original
+proof and locks; a capacity refusal does not authorize a replacement operation.
+
 - Preserve the later provider improvements: bounded parallel object audits, object/receipt reuse within one fresh locked audit, and bounded publication-certificate batches. Completed-history groups are reusable only when both providers return identical full signed terminal certificates for every item. Discard incomplete groups before scalar reconciliation; retain pending/quarantine handling, response limits and final fresh authority checks. Do not cache mutable authority across requests.
 - The current-local GET batch allows up to 64 objects within the owner-approved 64 MiB aggregate payload, still at most 8 MiB each, and at most 67,132,496 framed bytes. Keep catalog-page and publication batch limits separate. Keep scalar limits, fresh complete audits, exact receipts, retirement checks, WAL durability and two-copy protection. Use exact-size direct serialization and move the final response buffer. Budget up to 136 MiB of response buffers per slot; six namespaces with two slots each can require about 1.6 GiB per provider process, in addition to metadata and database caches. Select matching provider/coordinator artifacts explicitly; this optimization does not renew native deadlines or prove whole-journey fit. The matched 64-object check reduced audit reads from 512 to 64 and elapsed time from 123 ms to 79 ms; these are component results, not whole-run predictions.
 - Use existing resident-owner execution, exact in-flight status polling, paired snapshots and confirmed public-candidate export where applicable. Avoid reopening a wallet just to report progress or export an already confirmed public candidate. Keep candidate identity/context/digest joins, spent/evidence checks, provider freshness, proof verification and required two-copy protection.
@@ -2841,3 +2849,305 @@ financial Continue/Resume, Catalog RECOVER, account Restore/FENCE or writer
 handoff is selected. S10 completion supplies no authority for S11 or public
 activation. Actual results belong in support `reports/CEC-W06-W10/S10/SUMMARY.md`;
 this runbook selection is not a runtime success claim.
+
+### B04 exact retained half-Move: authorized 20-slot continuation
+
+The owner's subsequent instruction, **“I authroize continuation. I authorize
+20 slots.”**, selects continuation of the same stopped B04 fixture and original
+half-Move. The [B04 note's appended authorization](dpos-b04-owner-recovery.md#authorized-same-case-20-slot-continuation--planned-not-executed)
+owns its concrete scope. Preserve the original sixteen-slot failure, signed
+H10/authenticated F9, candidate/proof, custody, locks, completed effects and failed
+evidence; no replacement Move, reset or new fixture follows this instruction.
+
+Budget the complete path before continuation: actual/proposed originals 3 +
+exact future owner facts 14 + ONE selected exit-destination Pause 1 + two
+ordinary transfers 2 = **20 local facts worst case**. The positive retained
+EntryResidual and possible source carry merges stay counted; do not spend
+future rounding savings before genuine realization. A scoped B04 supplement
+raises only the independently bound local-origin allowance from 16 to 20.
+Retain global/dependency-byte bounds, eight handovers, economic rules, original
+E/liability/maturity and the existing 12-second/five-block profile. The supplement
+does not supply financial authority or alter other profiles.
+
+Use the single selected exit-destination Pause and retain three survivors. All
+four old reports, all three target ACKs/releases and the departing validator's
+completion observation precede its unavailability. The original wallet remains
+unavailable to the restored caller. The source pool's retained Active half and
+original PR01-H source attribution remain intact. Keep the provider/saved-material
+recovery contract distinct from either unavailable source.
+
+The existing readiness sites plan seven of eight handovers: E1→7 (retained),
+then 7→17→22→27→37→42→47. Additional empty epochs need no automatic cut; payout
+H43 and transfer H45 share E42 readiness. Actual guards, original history and
+complete all-old duties still decide each cut. This is a prospective bound, not
+executed acceptance or permission to infer missing reports.
+
+Continue with the existing finite service/cleanup bounds and normal recovered/
+recipient SystemClock callers. The signed economic aging remains explicitly
+scripted component time. Until the whole selected backend path and final
+accounting pass, B04 remains incomplete at **5 + 4**, D04 OPEN; no public-native
+consensus, activation or additional outcome is selected.
+
+### B04 same-original collector and recovered runtime continuation
+
+Current 2026-11-14 UTC: selected B04 local-backend **PASS through actual 0062
+close**, **4 + 4 remain; D04 OPEN**. Invocation-specific pending/failure statements
+below retain their as-of history; the final closure note supersedes current
+status. They are not authority to retry or repeat money.
+
+Before another expensive recovered opening, check the stopped owned runtime's
+`r` and `r.control` paths and process ownership. Unexpected retained sockets
+are an eligibility failure to diagnose before reopening; never automatically
+unlink them or infer that a missing listener makes deletion safe. Preserve the
+failed invocation, original aliases, candidate, clocks and cleanup boundary.
+
+Reuse a completed child only with its immutable successful-close receipt,
+binding the exact label, role, command, input/output paths and hashes. Raw
+output can precede actor shutdown and is insufficient. Missing or conflicting
+receipts require diagnosed exact-original reconciliation before replay. A Submit
+collector waits for the same transaction's actual Node durable receipt before
+closing the actor; an initial retained Submit intent is not that receipt. For
+an already retained Confirm, collect current `LookupConfirmation` for the same
+plan and transaction through the query-only path. Do not redispatch Confirm or
+replace its original authorization merely to collect completion.
+
+The measured recovered cold opening exceeded 315 seconds. Quote and Confirm in
+one opened actor avoid a redundant opening; preserve the exact quote, retained
+command material and normal approval boundary. Quote's 300-second lifetime uses
+the selected PNDR service clock and current policy bounds. It must not be compared
+with Unix time by the collector: 0042 exposed that wrong-domain comparison for
+service time 112 and original expiry 412, before any Confirm or submission.
+The owning Confirm freshly reads the service clock and checks the original
+expiry, digest, context and current policies. Native chain trust independently
+uses production SystemClock; economic maturity comes from authenticated signed
+state. Do not change these clocks, extend TTL, renew a cached quote or create a
+replacement command after uncertainty.
+Use the literal finite B04 substages, successful-close caches and exact inclusion/
+readiness markers to bound later openings without repeating proofs, submissions
+or completed handovers. Measure independent Bob openings before selecting his
+onward quote rather than assuming recovered-owner timing applies to him.
+
+A retained proof result is valid inactive history, not automatically an active
+job. The B04 recovered checkpoint derives its expected annotations from actual
+archived originals and mandatory context-bound barriers, matching candidate
+bytes and proof-started identity. Require the exact inactive census before and
+after the existing complete mixed-history audit, with stable selection, private
+manifest and generation. Preserve the proof-result record and UNKNOWN locks;
+active, orphaned, conflicting or cross-context records still refuse. This
+checkpoint neither schedules work nor supplies continuation authority. Historical
+policy-only census rules remain unchanged outside the admitted B04 path.
+
+Within one recovered checkpoint, the census's optional per-candidate probes
+repeated at least nine provider `CURRENT` checks per archived candidate. Batch
+only the bounded, derived slots (at most 96) in one freshly current- and
+selection-checked owner scope: six `CURRENT` checks cover that batch, with the
+same encrypted envelopes, absence behavior and before/after checks. Keep the
+full mixed audit and both complete censuses unchanged; never cache authority
+across requests or trust boundaries. Independent review and three focused
+checks passed; `.local/dpos-b04/inactive-census-batch-focused-tests-01.json`
+retains that scope. The healthy 0035 Submit child took 480.96 seconds before the
+following Confirm reached its action deadline. Later 0037 owning confirmation
+passed with a 454.10-second normal child and healthy close. These whole-call
+durations cover different operations and cannot isolate one census cost.
+
+Name Node configurations and captures by invocation, signed height and launch
+ordinal, as history launches already do. Keep `create_new` and every failed
+capture. The 0036 collector collision stopped after 72.09 seconds without a
+financial call; 0037 subsequently passed both same-H44 Node launches and the
+normal owning payout confirmation. Those completed effects do not establish
+recipient/onward spending or whole B04 PASS.
+
+The private `.local/dpos-b04/continuation-20-checkpoint-16.json` records the
+diagnosed failure; `.local/dpos-b04/inactive-census-focused-tests-01.json` records
+the focused exact-annotation, conflict and historical strict-census checks. They support this correction only.
+Same-fixture financial continuation and final accounting remain separate; this
+note does not declare whole B04 PASS or change **5 + 4**, D04 OPEN.
+
+For a delivered command without a command ID, `query_original` cannot invent
+one. Preserve its encrypted original receipt, request, intent and delivery lock.
+Observe VerifyContact through a separately retained Contact read, requiring the
+exact original signed root, label, generation, parent, policy and validity.
+That current state is not an acknowledgment of the original reply. A conflicting
+original or later observation refuses; do not redeliver VerifyContact.
+Observe selected Sync through exact unguarded Status/scan completion and original
+Discovery through the exact Activity transaction/root/asset/amount before the
+separate ReceivedSpendability check. Managed Discovery remains Ordinary and is
+not repeated as a read. Quote and money commands retain their original rules.
+
+The measured recovered contact calls took 449–467 seconds. The existing finite
+contact, receive, spendability, disclosure and final-inventory substages therefore
+retain one fresh recovered call each, with prior healthy-close caches. Splitting
+collectors does not extend an invocation, refresh a quote, repeat money or waive
+fresh owning audits. Selection 34's focused observation DATA check and independent
+affected static review passed; actual current contacts passed in 0039/0040.
+
+### B04 SAME-held audit and parent-capped transport
+
+The 0046 Start failure measured two full checkpoints at 122.810/123.602 seconds;
+the second exhausted the unchanged 120-second grant. Mint the opaque,
+nonserializable SAME-held snapshot token only after the full audit and two
+complete censuses. Within that one held opening, reuse immutable money/proof
+semantics only. Keep physical current-record audit, fresh complete census and
+exact head/manifest/generation/context/policy/provider/trust checks. A token or
+census is not a fresh physical reread of every private byte. Drop the token
+before joining history; keep the full post-join audit and each new backend's
+fresh audits. Never cache mutable writer authority or carry this token across
+requests. The earliest original, Start and ambient deadline also bounds the
+actor; it does not renew the grant.
+
+Actual 0047 readback passed: preview checkpoint 123.613 seconds, revalidation
+6.966 seconds, Start consumed at 11.702 seconds since preview, healthy normal
+child 466.75 seconds. Three focused checks passed for current-row bitrot/missing
+ciphertext, exact inactive-original census and complete encrypted records/active
+markers/directories; receipt: `.local/dpos-b04/start-audited-snapshot-focused-tests-01.json`.
+Keep those costs separate; whole-call time is not proof time or an isolated
+audit speedup. The wallet/Node still reported transport uncertainty, not absence.
+
+In the test-only HTTP proxy, cap read/write waits at the smaller of 30 seconds
+and remaining original parent time. The former two-second read failed while
+genuine guarded HTTP checks were progressing. Keep framing/authentication
+bounds and the same absolute parent deadline; do not retry or renew it per
+fragment. The 2.2-second-silence/late-frame and dripped-parent-deadline regression
+passed, followed by actual owning readback in 0047. Transport UNKNOWN never
+establishes absent work or authorizes another effect. Preserve original
+request/proof/locks and reconcile through owning wallet/Node/writer APIs.
+Recipient/onward/final accounting remain separate: **5 + 4; D04 OPEN**.
+
+### B04 exact original continuation and minimal disclosure
+
+An uncertain wallet result, Node UNKNOWN and current writers with no duties are
+owning observations, not proof of absent work or automatic retry permission.
+After pinned exact-original reconciliation and fresh normal native approval,
+use only the selected same-command Continue: retain Quote/TX/proof/outbox/locks,
+load/query the original first, and query any existing Continue alias rather than
+redelivering it. Keep original Confirm and Continue IDs/replies distinct. Adopt
+an actual receipt/final state without Continue; require same-TX durable Node
+receipt before healthy close. Roles 40's focused ID/Quote and decision controls
+passed, but 0048 runtime continuation is still PENDING at this entry.
+
+For opening-bearing disclosure, call the existing dedicated public
+`RuntimeClient::disclosure_preview` API rather than generic retained-command
+dispatch. Validate selector and exact context, keep only the owner-private
+TX/index/asset/amount/commitment/context/pinned-target projection, and require
+actual healthy close. Do not export openings/nullifiers/note root or synthesize
+RuntimeRecord/RuntimeResponse. The focused canonical private-projection check
+passed; selected onward runtime evidence is pending. Keep **5 + 4; D04 OPEN**.
+
+Actual 0048 same-original continuation passed at receipt/inclusion scope:
+721.691245666 seconds overall, normal child 615.66 seconds with healthy close.
+Its immediate Continue response remained UNKNOWN; later exact same-TX durable
+Node receipt and H45/authenticated H46 inclusion established the result. Original
+proof reused, singleton payout input/fee 7/no change checked. Preserve the
+separate original and Continue IDs/replies and require the actual receipt before
+close; successful reconciliation does not relabel the initial reply. Bob
+intake/onward and F47/H48/accounting/whole-case close remain pending; 0049 is
+running, not PASS. See [B04 current evidence](dpos-b04-owner-recovery.md).
+**5 + 4; D04 OPEN.**
+
+0049 then observed the same H45/pin46 sender operation as verified_final/sent
+with a healthy 509.17-second recovered Query; reuse that exact successful cache.
+Bob failed wallet.start before runtime-client/Discover on publication Permissions/
+EXACT_BINDING. Imported original kit material does not itself carry writer
+authority: new binding/descriptor/archive files do not establish a writable
+original. Preserve old committed writer state and signed credentials; diagnose
+the exact original route before any repair or fresh intake. No repair has run.
+Runtime is STOPPED/root-owned; Bob/onward/final accounting remain pending.
+See [0049 B04 evidence](dpos-b04-owner-recovery.md); **5 + 4, D04 OPEN**.
+
+0050's selected Bob-only coordinator passed its full INVENTORY_Q in 122 ms and
+exited normally after exact signed-parent/request correction checks. Bob Start
+then failed before Discover: DATA prepare_install reached the operational guard
+while ReadOnlyOpen. Clean activation intentionally refuses pending history;
+do not clear that guard or recreate writer state. Exact history-finish joining
+is under design/review, not implemented/executed. Reuse the already healthy
+sender final-Query cache. Runtime remains STOPPED/root-owned; no onward or final
+acceptance follows. [B04](dpos-b04-owner-recovery.md): **5 + 4; D04 OPEN**.
+
+Roles 42's exact recipient history-finish correction has three focused PASS
+cases and independent static GO, including physical parent CAS after provider
+waits; original replay/publication integration is still pending (0051 not
+started). Preserve initial test-setup failure separately: its raw executable SHA
+pin was wrong, before guard assertions. The correction was cfg(test)-only;
+retain the already frozen private build's actual origin after proving excluded
+test-code compatibility, rather than rebuilding or relabeling it. Count actual
+selected entries: 20 = two callers + 18 noncallers (17 prior plus recipient
+coordinator); store_test is provenance-only, engine/engine_guard NOT_RUN.
+Do not equate aliases, manifest entries and executed workers. **5 + 4; D04 OPEN**.
+
+0051 actual history publication/selection succeeded and Start returned: absent
+`start_ms` is not a pre-Start witness. Original Discover was delivered; bounded
+samples showed empty Activity then Deferred TRANSPORT_BUSY, not an established
+DTO-shape cause. Preserve original and legitimate committed head/history advances;
+thousands of read records do not prove intake or a new payment. Parent cutoff
+left no final observation/healthy close. Clean only explicitly approved stopped
+endpoints after inode/owner/mode/ECONNREFUSED checks. Timing/coordinator lifecycle
+correction is not yet executed. [B04](dpos-b04-owner-recovery.md): **5 + 4; D04 OPEN**.
+
+0052 measured Activity Incoming **1267 ms**, eligibility **1086 ms**, beyond
+its former 800-ms reply window. Activity now uses the existing 30-s actor/62-s
+client observation class; queue/framing and financial/service/native/consent
+bounds are unchanged. Delayed 2.2-s framed Activity/classification tests passed,
+then actual query-only Discover, idempotent Sync/import and spendability closed
+healthily (37.16/39.72/36.95 s). Preserve the original 0051 request/receipt/output;
+do not replay Discover to observe it. Scoped Bob note audit holds the actual
+coordinator/input lifetime through full audit and healthy close. Onward/final
+accounting remain separate. [B04](dpos-b04-owner-recovery.md): **5 + 4; D04 OPEN**.
+
+0053 completed contacts and retained the original protected onward Quote
+result, then the generic no-command-ID query collector failed before Confirm.
+Do not obtain another Quote to repair observation. The proposed SDK correction
+returns only the validated authenticated same-Quote historical receipt, with no
+IPC, re-Quote or currentness/expiry refresh; it is not built/executed yet. Keep
+ciphertext metadata distinct from plaintext validity and require actual healthy
+close before caching a completed child. No onward proof/Submit ran. **5 + 4;
+D04 OPEN.** [B04](dpos-b04-owner-recovery.md) retains the failed boundary.
+
+Roles 44's protected same-Quote query correction now has actual 0054 positive
+evidence: authenticated historical receipt read without IPC/re-Quote/expiry or
+currentness renewal, focused protected/refusal test PASS 0.06 s, static GO, both
+caller builds with identical current source maps. Same Quote observation 35.72 s
+and first Confirm 122.33 s closed healthily; actual proof worker 2522 ms, then
+H47/auth48 onward inclusion. Preserve 0053's failed child separately; no fresh
+Quote replaces it. Recovered intake/disclosure/final accounting/close remain
+pending. [B04](dpos-b04-owner-recovery.md): **5 + 4; D04 OPEN**.
+
+0055 failed before a normal child because the collector used current F47
+roster to decode the retained pre-E47 receipt. Reuse the existing historical-tag
+resolver used by signed inclusion/final collection, never trial rosters or
+fallback: unknown/future/tag-mismatched authority and all context/profile/phase/
+TX/certificate failures still refuse. Static GO and existing original-snapshot/
+ordinary-untagged test PASS are not yet genuine continuation evidence; private
+build is running, normal44 unchanged. Preserve accepted H47/auth48 and original
+receipt without reproof/new header/money. **5 + 4; D04 OPEN.**
+
+0056 actually passed the retained pre-E47 receipt resolver and recovered
+Discover: final ONE exact incoming TX/root/NATIVE/amount Activity match after
+intermediate reads 7/8 UNKNOWN QUERY_COMMAND. Preserve intermediate responses;
+they are not conclusive predicate failures and justify no extra reply-window
+change. Bob final 50.89 s/recovered 802.17 s closed healthily. Full Start audit
+131581 ms, revalidate 7191 ms, consumed 12009 ms since preview within unchanged
+120 s; selected import phases all OK, not an explanation of the entire caller
+time. Private45 build passed, normal44 correctly reused for cfg(test)-only
+collector change. Receive Sync/spendability/disclosure/final accounting/close
+remain separate. [B04](dpos-b04-owner-recovery.md): **5 + 4; D04 OPEN**.
+
+### B04 final close — 2026-11-14 UTC
+
+Selected B04 local-backend **PASS through0062**, **4 + 4 remain; D04 OPEN**.
+0061 retained pending=1 at Bob F47/private47/target47: QueryVerifiedFinal is a read,
+not local completion retirement, and cached freshness alone is not refusal.
+Existing native-approved Sync at SAME F47 checked exact inclusion and atomically
+checkpointed/retired completion/locks before the SAME saved Status query. No extra
+money/proof/Confirm/Continue/Submit/header. Keep this final Sync when composing
+recipient close; do not relax pending=0 to turn an observation into completion.
+
+0062 passed in 175.158811989 s with actual Driver::finish request 0101/H48/successful wait,
+Rust 1 PASS/controller exit 0, Bob pending=0/generation 8 and zero owned jobs/sockets. Thirty-three
+physical close receipts represent 28 unique input/output pairs, not 33 new runs;
+all SUCCESS/hash-verified. Reuse actual healthy caches; final-result written
+before cleanup is insufficient without this driver/child/process gate. 0057–0060
+actual Sync/spendability/dedicated disclosure/inventory and all final arithmetic
+pass. Historical failures/timings remain as-of records, not new retry authority.
+[Final B04 scope](dpos-b04-owner-recovery.md#final-selected-result) is signed offline,
+fresh-SystemClock financial/recovery integration, not public consensus/retention
+or whole release/activation qualification.

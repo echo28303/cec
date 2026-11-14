@@ -1181,6 +1181,19 @@ mod tests {
     }
 
     #[test]
+    fn b04_staged_routes_admit_only_the_two_selected_originals() {
+        let root = Path::new(pndr_mailbox::pndr_s28_grant::DPOS_B04_ROOT);
+        assert!(staged_route_count_allowed(root, 1));
+        assert!(staged_route_count_allowed(root, 2));
+        assert!(!staged_route_count_allowed(root, 0));
+        assert!(!staged_route_count_allowed(root, 3));
+        assert!(!staged_route_count_allowed(&root.join("child"), 2));
+        let b06 = Path::new(pndr_mailbox::pndr_s28_grant::DPOS_B06_ROOT);
+        assert!(staged_route_count_allowed(b06, 1));
+        assert!(!staged_route_count_allowed(b06, 2));
+    }
+
+    #[test]
     fn staged_s01b_admits_only_the_original_self_route_count() {
         for root in [
             pndr_mailbox::pndr_s28_grant::WALLET_W04_W05_S01B_ROOT,
@@ -1230,6 +1243,9 @@ mod tests {
 }
 
 fn staged_route_count_allowed(root: &Path, count: usize) -> bool {
+    if l::is_dpos_b04_root(root) {
+        return (1..=2).contains(&count);
+    }
     if l::is_wallet_s01b_root(root)
         || l::is_wallet_s08_root(root)
         || l::is_dpos_b06_root(root)
@@ -1263,7 +1279,7 @@ pub(super) fn initialize_staged(
     l::need(staged_route_count_allowed(&root, peers.len()))?;
     if l::is_wallet_s01b_root(&root)
         || l::is_wallet_s08_root(&root)
-        || l::is_dpos_b06_root(&root)
+        || (l::is_dpos_b04_root(&root) || l::is_dpos_b06_root(&root))
         || l::is_wallet_s09_root(&root)
         || l::is_wallet_s05b_root(&root)
         || l::is_wallet_s07r1_root(&root)
@@ -1275,21 +1291,58 @@ pub(super) fn initialize_staged(
         super::wallet_s01b::admission(&root)?;
         let own = driver.own_receive.as_ref().ok_or(Error::Denied)?;
         let peer = &peers[0].0;
-        l::need(
-            driver.sender.work == root.join("p/send")
-                && driver.recipient.work == root.join("p/recv")
-                && driver.sender.pair.capacity == w::Capacity::DposI5LocalV1
-                && own.pair == driver.recipient.pair
-                && own.pair.original == driver.sender.pair.original
-                && peer.pair == own.pair
-                && (0..2).all(|domain| {
-                    peer.services[domain].endpoint == own.services[domain].endpoint
-                        && current_local::same_catalog_scope(
-                            &peer.services[domain].catalog,
-                            &own.services[domain].catalog,
-                        )
-                }),
-        )?;
+        if l::is_dpos_b04_root(&root) {
+            let owner = ["p", "q"]
+                .into_iter()
+                .find(|name| driver.sender.work == root.join(name).join("send"))
+                .ok_or(Error::Denied)?;
+            l::need(
+                driver.recipient.work == root.join(owner).join("recv")
+                    && driver.sender.pair.capacity == w::Capacity::DposI5LocalV1
+                    && own.pair == driver.recipient.pair
+                    && own.pair.original == driver.sender.pair.original,
+            )?;
+            l::need(peers.iter().any(|(peer, _)| {
+                peer.pair == own.pair
+                    && (0..2).all(|domain| {
+                        peer.services[domain].endpoint == own.services[domain].endpoint
+                            && current_local::same_catalog_scope(
+                                &peer.services[domain].catalog,
+                                &own.services[domain].catalog,
+                            )
+                    })
+            }))?;
+            for (peer, _) in peers {
+                // A second original route uses the same independently pinned
+                // provider domains but its distinct enrollment/namespace.
+                l::need(
+                    peer.pair.capacity == driver.sender.pair.capacity
+                        && (0..2).all(|domain| {
+                            let a = peer.services[domain].catalog.pin();
+                            let b = own.services[domain].catalog.pin();
+                            a.service() == b.service()
+                                && a.public_key() == b.public_key()
+                                && a.network() == b.network()
+                        }),
+                )?;
+            }
+        } else {
+            l::need(
+                driver.sender.work == root.join("p/send")
+                    && driver.recipient.work == root.join("p/recv")
+                    && driver.sender.pair.capacity == w::Capacity::DposI5LocalV1
+                    && own.pair == driver.recipient.pair
+                    && own.pair.original == driver.sender.pair.original
+                    && peer.pair == own.pair
+                    && (0..2).all(|domain| {
+                        peer.services[domain].endpoint == own.services[domain].endpoint
+                            && current_local::same_catalog_scope(
+                                &peer.services[domain].catalog,
+                                &own.services[domain].catalog,
+                            )
+                    }),
+            )?;
+        }
     }
     let owner = driver.sender.work.parent().ok_or(Error::Denied)?;
     stable_private_file(&owner.join("original-change-key-cipher"), change)?;

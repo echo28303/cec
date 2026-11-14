@@ -267,6 +267,45 @@ impl SelectedRecoveryAccount {
         .map_err(|_| WalletError::RecoveryGuarded)
     }
 
+    #[cfg(all(feature = "wallet-accounts-candidate", target_os = "linux"))]
+    pub(crate) fn materialize_b04_original_services(
+        &self,
+        genesis: &cec_abci::genesis::ApplicationGenesis,
+        expected: &ExpectedKitAccount,
+        worker: &ArchiveWorkerPin,
+    ) -> Result<crate::pndr_recovery_kit::OriginalServiceInputs> {
+        if self.summary.owner != expected.owner
+            || self.summary.association != expected.association
+            || self.summary.native_context
+                != [
+                    expected.network,
+                    expected.config,
+                    expected.profile,
+                    expected.genesis,
+                ]
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        crate::pndr_recovery_kit::check_b04_service_context(genesis, expected, "p", worker)?;
+        // Use the same isolated original-factor checker as native FullWallet
+        // restoration. It authenticates the embedded card and semantic account
+        // before translating tmpfs inputs into the worker's protected namespace.
+        let inputs = SoftwareRecoveryKitV1::materialize_recovered_original(
+            &self.summary.trust,
+            expected,
+            &self.kit,
+            &self.card,
+            worker,
+        )?;
+        crate::pndr_recovery_kit::retain_b04_service_inputs(
+            inputs.path(),
+            genesis,
+            expected,
+            "p",
+            worker,
+        )
+    }
+
     pub fn materialize_originals(&self, execution: OriginalMaterialization) -> Result<PathBuf> {
         let check = self.kit_request(&execution.staging, execution.workspace, execution.worker)?;
         let artifact =

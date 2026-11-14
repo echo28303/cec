@@ -32,6 +32,15 @@ impl StartAdmission {
         self.observation_only
     }
 }
+/// B04 keeps its already authenticated opening under the same sole writer.
+/// Dropping the opaque action drops this reader and its read-only native guard.
+struct PreparedB04Start {
+    current: crate::CurrentWallet,
+    scope: crate::protected_setup::owner::restore_owner::RestoredStartScope,
+    preview_at: Instant,
+    #[cfg(feature = "pndr-local-network-candidate")]
+    audit: Option<crate::pndr_owner_backend::AuditedB04StartCheckpoint>,
+}
 pub(crate) struct RecoveredStart {
     session: Session,
     approval: ActionPreview,
@@ -42,6 +51,7 @@ pub(crate) struct RecoveredStart {
     checkpoint: Id,
     observation_only: bool,
     shared_binding: Option<Id>,
+    prepared: Option<PreparedB04Start>,
 }
 impl RecoveredStart {
     pub(crate) fn paused(&self) -> bool {
@@ -141,6 +151,10 @@ impl NativeOwnerRestore {
             || request.kit.trust != summary.trust
             || !matches!(request.kit.factor, RecoveryFactor::SoftwareRecoveryKitV1)
             || ![
+                (
+                    cec_core::pndr_dpos_b04_binding::RESTORED_OWNER_ROOT,
+                    cec_core::pndr_dpos_b04_binding::RUN_ROOT,
+                ),
                 (
                     cec_core::pndr_wallet_w06_s06_binding::RESTORED_OWNER_ROOT,
                     cec_core::pndr_wallet_w06_s06_binding::RUN_ROOT,
@@ -295,6 +309,77 @@ impl NativeOwnerRestore {
             catalog_current,
         )
     }
+    pub(crate) fn materialize_original_services(
+        &self,
+        master: &ProtectedMasterRecovery,
+        current: Credential<'_>,
+        session: &Session,
+        action: &OwnerRestoreAction,
+        catalog_current: &catalog_authority::Current,
+        genesis: &cec_abci::genesis::ApplicationGenesis,
+        expected: &crate::pndr_recovery_kit::ExpectedKitAccount,
+    ) -> Result<crate::pndr_recovery_kit::OriginalServiceInputs> {
+        if !self.protected || matches!(current, Credential::Unprotected) {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        self.check_action(master, session, action, catalog_current)?;
+        let request = action
+            .request
+            .as_ref()
+            .ok_or(WalletError::RecoveryGuarded)?;
+        let selected = action
+            .selected
+            .as_ref()
+            .ok_or(WalletError::RecoveryGuarded)?;
+        if request.destination.as_os_str()
+            != Path::new(cec_core::pndr_dpos_b04_binding::RESTORED_OWNER_ROOT).as_os_str()
+            || request.coordinator.as_os_str()
+                != Path::new(cec_core::pndr_dpos_b04_binding::RUN_ROOT)
+                    .join("p/c.sock")
+                    .as_os_str()
+            || selected.summary().owner != expected.owner
+            || selected.summary().association != expected.association
+            || selected.summary().native_context
+                != [
+                    expected.network,
+                    expected.config,
+                    expected.profile,
+                    expected.genesis,
+                ]
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        crate::pndr_recovery_kit::check_b04_service_context(
+            genesis,
+            expected,
+            "p",
+            &request.kit.worker,
+        )?;
+        let mut digest = Sha256::new();
+        digest.update(b"CEC-B04-SELECTED-ORIGINAL-SERVICES-v1\0");
+        digest.update(action.binding);
+        digest.update(expected.owner);
+        digest.update(expected.association);
+        let binding: Id = digest.finalize().into();
+        let preview = self
+            .authority
+            .preview_local(session, LocalAction::RecoveryExport, &binding)
+            .map_err(refused)?;
+        master.authenticate(current)?;
+        self.check_action(master, session, action, catalog_current)?;
+        let approval = self
+            .authority
+            .approve_sensitive_authenticated(session, &preview)
+            .map_err(refused)?;
+        self.authority
+            .consume_local(&approval, LocalAction::RecoveryExport, &binding)
+            .map_err(refused)?;
+        let inputs =
+            selected.materialize_b04_original_services(genesis, expected, &request.kit.worker)?;
+        self.check_action(master, session, action, catalog_current)?;
+        Ok(inputs)
+    }
+
     /// The explicit native completion authenticates the current factor and
     /// consumes this exact Restore action before destination custody or FENCE.
     pub(crate) fn restore(
@@ -408,11 +493,12 @@ fn recovered_checkpoint(
     view: &mut cec_abci::incremental::VerifiedIncremental,
     contact: Id,
     observation_only: bool,
+    genesis: &cec_abci::genesis::ApplicationGenesis,
 ) -> Result<Id> {
     if observation_only {
         crate::pndr_owner_backend::recovered_observation_checkpoint(store, view, contact)
     } else {
-        crate::pndr_owner_backend::recovered_start_checkpoint(store, view, contact)
+        crate::pndr_owner_backend::recovered_native_start_checkpoint(store, view, contact, genesis)
     }
 }
 
@@ -654,8 +740,13 @@ impl NativeRecoveredWallet {
             .owner
             .open_current(&ready.config, genesis.clone(), deadline)?;
         let contact = ready.owner.contact_root();
-        let checkpoint =
-            recovered_checkpoint(&mut current.wallet.store, &mut current.view, contact, false)?;
+        let checkpoint = recovered_checkpoint(
+            &mut current.wallet.store,
+            &mut current.view,
+            contact,
+            false,
+            &genesis,
+        )?;
         let (paused, generation) = crate::pndr_owner_backend::read_owner_policy(
             &mut current.wallet.store,
             genesis.ledger().context().network,
@@ -685,6 +776,7 @@ impl NativeRecoveredWallet {
                 checkpoint,
                 observation_only: false,
                 shared_binding: Some(ready.binding),
+                prepared: None,
             })
             .map_err(refused)?;
         self.shared_ready = Some(ready);
@@ -725,8 +817,13 @@ impl NativeRecoveredWallet {
             hash,
             contact,
         )? != (action.paused, action.generation)
-            || recovered_checkpoint(&mut current.wallet.store, &mut current.view, contact, false)?
-                != action.checkpoint
+            || recovered_checkpoint(
+                &mut current.wallet.store,
+                &mut current.view,
+                contact,
+                false,
+                &genesis,
+            )? != action.checkpoint
         {
             return Err(WalletError::JournalRollback);
         }
@@ -743,8 +840,13 @@ impl NativeRecoveredWallet {
                 true,
             )?;
         }
-        let checkpoint =
-            recovered_checkpoint(&mut current.wallet.store, &mut current.view, contact, false)?;
+        let checkpoint = recovered_checkpoint(
+            &mut current.wallet.store,
+            &mut current.view,
+            contact,
+            false,
+            &genesis,
+        )?;
         drop(current);
         ready.owner.admit_recovered_start(StartAdmission {
             checkpoint,
@@ -953,7 +1055,23 @@ impl NativeRecoveredWallet {
         }
         let selected = self.selected(session)?;
         use crate::native_session_operation_review::RecoveredOperationAcquisition as Acquisition;
-        let mut current = match selected.open_current(config, genesis.clone(), deadline) {
+        let b04 = genesis.ledger().descriptor().dpos_b04_local();
+        let opened_at = Instant::now();
+        let native_authority = genesis
+            .ledger()
+            .descriptor()
+            .dpos_b04_local()
+            .then(|| self.authority.clone());
+        let opened =
+            selected.open_current_guarded(config, genesis.clone(), deadline, native_authority);
+        if b04 {
+            eprintln!(
+                "PNDR_B04_START_TIMING stage=PREVIEW_OPEN elapsed_ms={} ok={}",
+                opened_at.elapsed().as_millis(),
+                opened.is_ok()
+            );
+        }
+        let (mut current, native_use) = match opened {
             Ok(current) => current,
             Err(error) => {
                 *self.last_operation_acquisition.lock().map_err(refused)? =
@@ -961,12 +1079,45 @@ impl NativeRecoveredWallet {
                 return Err(error);
             }
         };
-        let checkpoint = match recovered_checkpoint(
-            &mut current.wallet.store,
-            &mut current.view,
-            selected.contact_root(),
-            observation_only,
-        ) {
+        let checkpoint_at = Instant::now();
+        #[cfg(feature = "pndr-local-network-candidate")]
+        let mut audit = None;
+        let checked = if b04 && !observation_only {
+            #[cfg(feature = "pndr-local-network-candidate")]
+            {
+                crate::pndr_owner_backend::audit_b04_start_checkpoint(
+                    &mut current.wallet.store,
+                    &mut current.view,
+                    selected.contact_root(),
+                    &genesis,
+                )
+                .map(|checked| {
+                    let checkpoint = checked.checkpoint();
+                    audit = Some(checked);
+                    checkpoint
+                })
+            }
+            #[cfg(not(feature = "pndr-local-network-candidate"))]
+            {
+                Err(WalletError::Network)
+            }
+        } else {
+            recovered_checkpoint(
+                &mut current.wallet.store,
+                &mut current.view,
+                selected.contact_root(),
+                observation_only,
+                &genesis,
+            )
+        };
+        if b04 {
+            eprintln!(
+                "PNDR_B04_START_TIMING stage=PREVIEW_CHECKPOINT elapsed_ms={} ok={}",
+                checkpoint_at.elapsed().as_millis(),
+                checked.is_ok()
+            );
+        }
+        let checkpoint = match checked {
             Ok(checkpoint) => checkpoint,
             Err(error) => {
                 *self.last_operation_acquisition.lock().map_err(refused)? =
@@ -1003,6 +1154,17 @@ impl NativeRecoveredWallet {
             u8::from(observation_only),
         ]);
         let binding: Id = h.finalize().into();
+        let prepared = if b04 {
+            Some(PreparedB04Start {
+                current,
+                scope: native_use.ok_or(WalletError::RecoveryGuarded)?,
+                preview_at: Instant::now(),
+                #[cfg(feature = "pndr-local-network-candidate")]
+                audit,
+            })
+        } else {
+            None
+        };
         let approval = self
             .authority
             .preview_local(session, LocalAction::RecoveryStart, &binding)
@@ -1018,6 +1180,7 @@ impl NativeRecoveredWallet {
                 checkpoint,
                 observation_only,
                 shared_binding: None,
+                prepared,
             })
             .map_err(refused)
     }
@@ -1065,7 +1228,7 @@ impl NativeRecoveredWallet {
     pub(crate) fn start_recovered(
         &mut self,
         session: &Session,
-        action: RecoveredStart,
+        mut action: RecoveredStart,
         authorization: &WireAuthorization,
         config: OwnerRuntimeConfig,
         genesis: Arc<cec_abci::genesis::ApplicationGenesis>,
@@ -1079,11 +1242,50 @@ impl NativeRecoveredWallet {
             .check_session(&action.session)
             .map_err(refused)?;
         let selected = self.selected(session)?;
-        let mut current = selected
-            .open_current(&config, genesis.clone(), deadline)
-            .inspect_err(|error| {
-                eprintln!("PNDR_RECOVERED_START stage=OPEN_CURRENT class={error}");
-            })?;
+        let b04 = genesis.ledger().descriptor().dpos_b04_local();
+        let recheck_at = Instant::now();
+        let mut preview_at = None;
+        #[cfg(feature = "pndr-local-network-candidate")]
+        let mut audit = None;
+        let mut runtime_deadline = deadline;
+        // Keep the retained original/shorter Start allowance active across ALL
+        // config, custody, full checkpoint and provider revalidation calls.
+        let mut _start_request_scope = None;
+        let opened = match (b04, action.prepared.take()) {
+            (true, Some(mut prepared)) => {
+                preview_at = Some(prepared.preview_at);
+                #[cfg(feature = "pndr-local-network-candidate")]
+                {
+                    audit = prepared.audit.take();
+                }
+                (|| -> Result<_> {
+                    let (effective, request_scope) =
+                        prepared.scope.restrict_start_deadline(deadline)?;
+                    runtime_deadline = effective;
+                    _start_request_scope = Some(request_scope);
+                    selected.recheck_prepared_b04_start(
+                        &config,
+                        genesis.clone(),
+                        &mut prepared.current,
+                    )?;
+                    Ok((prepared.current, Some(prepared.scope)))
+                })()
+            }
+            (false, None) => {
+                selected.open_current_guarded(&config, genesis.clone(), deadline, None)
+            }
+            _ => Err(WalletError::RecoveryGuarded),
+        };
+        if b04 {
+            eprintln!(
+                "PNDR_B04_START_TIMING stage=START_RECHECK elapsed_ms={} ok={}",
+                recheck_at.elapsed().as_millis(),
+                opened.is_ok()
+            );
+        }
+        let (mut current, native_use) = opened.inspect_err(|error| {
+            eprintln!("PNDR_RECOVERED_START stage=OPEN_CURRENT class={error}");
+        })?;
         let network = genesis.ledger().context().network;
         let hash = genesis.ledger().genesis_hash();
         let contact = selected.contact_root();
@@ -1096,21 +1298,75 @@ impl NativeRecoveredWallet {
         {
             return Err(WalletError::JournalRollback);
         }
-        if recovered_checkpoint(
-            &mut current.wallet.store,
-            &mut current.view,
-            contact,
-            action.observation_only,
-        )? != action.checkpoint
-        {
+        let checkpoint_at = Instant::now();
+        let checked = if b04 && !action.observation_only {
+            #[cfg(feature = "pndr-local-network-candidate")]
+            {
+                audit
+                    .as_ref()
+                    .ok_or(WalletError::RecoveryGuarded)?
+                    .revalidate_held_start(
+                        &mut current.wallet.store,
+                        &current.view,
+                        contact,
+                        &genesis,
+                    )
+            }
+            #[cfg(not(feature = "pndr-local-network-candidate"))]
+            {
+                Err(WalletError::Network)
+            }
+        } else {
+            recovered_checkpoint(
+                &mut current.wallet.store,
+                &mut current.view,
+                contact,
+                action.observation_only,
+                &genesis,
+            )
+        };
+        if b04 {
+            eprintln!(
+                "PNDR_B04_START_TIMING stage=START_REVALIDATE elapsed_ms={} ok={}",
+                checkpoint_at.elapsed().as_millis(),
+                checked.is_ok()
+            );
+        }
+        if checked? != action.checkpoint {
             return Err(WalletError::JournalRollback);
         }
-        self.authority
-            .consume_local(authorization, LocalAction::RecoveryStart, &action.binding)
+        if b04 {
+            native_use
+                .as_ref()
+                .ok_or(WalletError::RecoveryGuarded)?
+                .check_before_join(&current)?;
+        }
+        let consume_at = Instant::now();
+        let consumed = self.authority.consume_local(
+            authorization,
+            LocalAction::RecoveryStart,
+            &action.binding,
+        );
+        if b04 {
+            eprintln!(
+                "PNDR_B04_START_TIMING stage=CONSUME_START elapsed_ms={} since_preview_ms={} ok={}",
+                consume_at.elapsed().as_millis(),
+                preview_at.map_or(0, |at| at.elapsed().as_millis()),
+                consumed.is_ok()
+            );
+        }
+        consumed
             .inspect_err(|_| {
                 eprintln!("PNDR_RECOVERED_START stage=CONSUME_START class=REFUSED");
             })
             .map_err(refused)?;
+        // The semantic audit token belongs only to the unchanged held action;
+        // retire it before any admitted history join can change that selection.
+        #[cfg(feature = "pndr-local-network-candidate")]
+        drop(audit);
+        if let Some(scope) = native_use.as_ref() {
+            scope.join(&mut current)?;
+        }
         if action.pause_first {
             crate::pndr_owner_backend::set_owner_paused(
                 &mut current.wallet.store,
@@ -1121,12 +1377,16 @@ impl NativeRecoveredWallet {
                 true,
             )?;
         }
-        let checkpoint = if action.pause_first {
+        let checkpoint = if action.pause_first || native_use.is_some() {
+            if let Some(scope) = native_use.as_ref() {
+                scope.check(&current)?;
+            }
             recovered_checkpoint(
                 &mut current.wallet.store,
                 &mut current.view,
                 contact,
                 action.observation_only,
+                &genesis,
             )?
         } else {
             action.checkpoint
@@ -1137,8 +1397,12 @@ impl NativeRecoveredWallet {
             checkpoint,
             observation_only: action.observation_only,
         });
-        let handle =
-            OwnerRuntimeHandle::start_protected(config, selected, deadline, self.authority.clone());
+        let handle = OwnerRuntimeHandle::start_protected(
+            config,
+            selected,
+            runtime_deadline,
+            self.authority.clone(),
+        );
         // Permission is consumed for this single opening, never retained on the
         // custody adapter or restored from its encrypted selection descriptor.
         selected.revoke_recovered_start();

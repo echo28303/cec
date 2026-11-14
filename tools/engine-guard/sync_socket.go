@@ -254,7 +254,7 @@ func (server *nativeSyncServer) handle(connection *net.UnixConn) {
 		// do not take the busy verifier's mutex just to report saturation.
 		response = syncResponse{Schema: syncControlSchema, syncContext: server.control.context, RequestID: request.RequestID,
 			SessionNonce: server.control.nonce, ControlEpoch: strconv.FormatUint(server.control.epoch.Load(), 10),
-			Outcome: "BUSY", Code: "VERIFIER_OCCUPIED", NativeHeight: "0"}
+			Outcome: "BUSY", Code: "VERIFIER_OCCUPIED", NativeHeight: "0", SignerReason: "UNAVAILABLE"}
 	}
 	if !time.Now().Before(deadline) {
 		return

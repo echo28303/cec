@@ -44,6 +44,13 @@ const dposP6Profile = "842cdcaa196b43e8866dd0b2db1cb65c3021d8105d04d1bb2b452f27c
 
 const dposP5Profile = "8dd8e7bab4efbf02638f72ee1399fc659e89da2c8cb8c602c6bb49b81d0f3eae"
 
+const b07ServiceRunRoot = "/media/echo/WD4TB1/privacy_coin/cec_subagents/nam-dpos-main-integration-source/.local/dpos-b07/service-01"
+const b07DescriptorSchema = "cec-network-dpos-b07-service-local-v1"
+
+func continuityDescriptor(schema string) bool {
+	return schema == continuityDescriptorSchema || schema == b07DescriptorSchema
+}
+
 const continuityDescriptorSchema = "cec-network-dpos-b03-authority-continuity-local-v1"
 const continuityProfile = "144da3014a12d00bd66aca7c57909c9ec0a857a398de04a856da060e2997ff55"
 const continuityGenesisPopSchema = "cec-dpos-b03-authority-continuity-genesis-pop-v1"
@@ -52,7 +59,7 @@ const lifecycleProfile = "91694d0e6b5a4fc1a0d616b36b705376fab7c1b0538ea5a33573bb
 const lifecycleGenesisPopSchema = "cec-dpos-b01-native-lifecycle-genesis-pop-v1"
 
 func operationalDescriptor(schema string) bool {
-	return schema == operationalDescriptorSchema || schema == lifecycleDescriptorSchema || schema == continuityDescriptorSchema
+	return schema == operationalDescriptorSchema || schema == lifecycleDescriptorSchema || continuityDescriptor(schema)
 }
 func operationalPossession(schema string) bool {
 	return schema == operationalGenesisPopSchema || schema == lifecycleGenesisPopSchema || schema == continuityGenesisPopSchema || schema == continuityLivePopSchema
@@ -134,7 +141,10 @@ func readDposP3Descriptor(genesis *types.GenesisDoc, config string) (*dposP3Desc
 	if strings.HasPrefix(selector.Schema, "cec-network-dpos-s07-") && selector.Schema != "cec-network-dpos-s07-core-v1" {
 		return nil, errors.New("unsupported S07 descriptor refused")
 	}
-	if strings.HasPrefix(selector.Schema, "cec-network-dpos-b03-") && selector.Schema != continuityDescriptorSchema {
+	if strings.HasPrefix(selector.Schema, "cec-network-dpos-b07-") && selector.Schema != b07DescriptorSchema {
+		return nil, errors.New("unsupported B07 native descriptor refused")
+	}
+	if strings.HasPrefix(selector.Schema, "cec-network-dpos-b03-") && !continuityDescriptor(selector.Schema) {
 		return nil, errors.New("unsupported B03 native descriptor refused")
 	}
 	if strings.HasPrefix(selector.Schema, "cec-network-dpos-b01-") && selector.Schema != lifecycleDescriptorSchema {
@@ -155,7 +165,7 @@ func readDposP3Descriptor(genesis *types.GenesisDoc, config string) (*dposP3Desc
 		return nil, nil
 	}
 	profile := dposP3Profile
-	if selector.Schema == continuityDescriptorSchema {
+	if continuityDescriptor(selector.Schema) {
 		profile = continuityProfile
 	} else if selector.Schema == lifecycleDescriptorSchema {
 		profile = lifecycleProfile
@@ -245,11 +255,11 @@ func dposP3SyncKeys(genesis *types.GenesisDoc, bound binding, id identity, posse
 		}
 		return nil, err
 	}
-	if descriptor.Schema == continuityDescriptorSchema && bound.ValidatorIndex == -1 {
+	if continuityDescriptor(descriptor.Schema) && bound.ValidatorIndex == -1 {
 		return continuityEnrolledSyncKeys(genesis, descriptor, bound, id, possession, result)
 	}
 	schema := "cec-dpos-s05-p3-genesis-pop-v1"
-	if descriptor.Schema == continuityDescriptorSchema {
+	if continuityDescriptor(descriptor.Schema) {
 		schema = continuityGenesisPopSchema
 	} else if descriptor.Schema == lifecycleDescriptorSchema {
 		schema = lifecycleGenesisPopSchema

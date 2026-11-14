@@ -8,10 +8,10 @@
 use prost::Message;
 use std::{
     io::{self, Read, Write},
-    net::{SocketAddr, TcpListener, TcpStream},
+    net::{Shutdown, SocketAddr, TcpListener, TcpStream},
     sync::{
         Arc,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     thread,
     time::{Duration, Instant},
@@ -127,13 +127,28 @@ fn read_socket_request(
 }
 
 fn handle_client<App: Application>(
-    mut stream: TcpStream,
+    stream: TcpStream,
     app: App,
     limits: TransportLimits,
 ) -> io::Result<()> {
+    handle_client_controlled(stream, app, limits, &AtomicBool::new(false))
+}
+
+fn handle_client_controlled<App: Application>(
+    mut stream: TcpStream,
+    app: App,
+    limits: TransportLimits,
+    stop: &AtomicBool,
+) -> io::Result<()> {
     stream.set_write_timeout(Some(limits.write_timeout))?;
     while let Some(request) = read_socket_request(&mut stream, limits)? {
+        if stop.load(Ordering::Acquire) {
+            break;
+        }
         let response = dispatch(&app, request)?;
+        if stop.load(Ordering::Acquire) {
+            break;
+        }
         let bytes = response.encode_length_delimited_to_vec();
         if bytes.len() > limits.max_frame_bytes {
             return Err(invalid("ABCI response exceeds limit"));
@@ -187,6 +202,122 @@ impl Drop for ConnectionGuard {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::AcqRel);
     }
+}
+
+/// Owns the listener and every accepted client worker. Call only after the
+/// native engine/guard has stopped: application callbacks remain available until then.
+pub struct Server {
+    stop: Arc<AtomicBool>,
+    listener: Option<thread::JoinHandle<io::Result<()>>>,
+}
+impl Server {
+    /// Stop admission, wake idle sockets, and join actual callbacks before returning.
+    pub fn shutdown(mut self) -> io::Result<()> {
+        self.stop_and_join()
+    }
+    fn stop_and_join(&mut self) -> io::Result<()> {
+        self.stop.store(true, Ordering::Release);
+        match self.listener.take() {
+            Some(listener) => listener
+                .join()
+                .map_err(|_| invalid("ABCI listener panicked"))?,
+            None => Ok(()),
+        }
+    }
+}
+impl Drop for Server {
+    fn drop(&mut self) {
+        // Error paths retain the same actual ownership contract as explicit stop.
+        let _ = self.stop_and_join();
+    }
+}
+
+pub fn start_loopback_with_limits<App: Application>(
+    address: SocketAddr,
+    app: App,
+    limits: TransportLimits,
+) -> io::Result<Server> {
+    if !address.ip().is_loopback()
+        || limits.max_frame_bytes == 0
+        || limits.max_connections == 0
+        || limits.partial_frame_timeout.is_zero()
+        || limits.write_timeout.is_zero()
+    {
+        return Err(invalid("ABCI loopback/limits refused"));
+    }
+    let listener = TcpListener::bind(address)?;
+    listener.set_nonblocking(true)?;
+    let stop = Arc::new(AtomicBool::new(false));
+    let stopping = stop.clone();
+    let owner = thread::Builder::new()
+        .name("cec-abci-listener".into())
+        .spawn(move || {
+            let mut clients: Vec<(TcpStream, thread::JoinHandle<()>)> = Vec::new();
+            let mut failure = None;
+            while !stopping.load(Ordering::Acquire) {
+                let mut i = 0;
+                while i < clients.len() {
+                    if clients[i].1.is_finished() {
+                        let (_, worker) = clients.swap_remove(i);
+                        if worker.join().is_err() {
+                            failure = Some(invalid("ABCI client panicked"));
+                        }
+                    } else {
+                        i += 1;
+                    }
+                }
+                match listener.accept() {
+                    Ok((stream, _)) if clients.len() < limits.max_connections => {
+                        let socket = match stream.try_clone() {
+                            Ok(s) => s,
+                            Err(e) => {
+                                failure = Some(e);
+                                break;
+                            }
+                        };
+                        let app = app.clone();
+                        let stop = stopping.clone();
+                        match thread::Builder::new()
+                            .name("cec-abci".into())
+                            .spawn(move || {
+                                let _ = handle_client_controlled(stream, app, limits, &stop);
+                            }) {
+                            Ok(worker) => clients.push((socket, worker)),
+                            Err(e) => {
+                                failure = Some(e);
+                                break;
+                            }
+                        }
+                    }
+                    Ok(_) => (),
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(10))
+                    }
+                    Err(e) => {
+                        failure = Some(e);
+                        break;
+                    }
+                }
+            }
+            stopping.store(true, Ordering::Release);
+            drop(listener);
+            for (socket, _) in &clients {
+                let _ = socket.shutdown(Shutdown::Both);
+            }
+            for (_, worker) in clients {
+                if worker.join().is_err() {
+                    failure = Some(invalid("ABCI client panicked"));
+                }
+            }
+            match failure {
+                Some(e) => Err(e),
+                None => Ok(()),
+            }
+        })?;
+    Ok(Server {
+        stop,
+        listener: Some(owner),
+    })
 }
 
 pub fn serve_loopback<App: Application>(address: SocketAddr, app: App) -> io::Result<()> {
@@ -320,5 +451,76 @@ mod tests {
             error.kind(),
             io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
         ));
+    }
+    #[test]
+    fn shutdown_joins_active_callback_closes_idle_clients_and_suppresses_late_reply() {
+        use std::sync::{Barrier, atomic::AtomicBool};
+        use tendermint_proto::v0_38::abci::{RequestEcho, ResponseEcho};
+        #[derive(Clone)]
+        struct BlockingEcho {
+            entered: Arc<Barrier>,
+            release: Arc<Barrier>,
+            completed: Arc<AtomicBool>,
+        }
+        impl Application for BlockingEcho {
+            fn echo(&self, request: RequestEcho) -> ResponseEcho {
+                self.entered.wait();
+                self.release.wait();
+                self.completed.store(true, Ordering::Release);
+                ResponseEcho {
+                    message: request.message,
+                }
+            }
+        }
+        let reserve = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = reserve.local_addr().unwrap();
+        drop(reserve);
+        let app = BlockingEcho {
+            entered: Arc::new(Barrier::new(2)),
+            release: Arc::new(Barrier::new(2)),
+            completed: Arc::new(AtomicBool::new(false)),
+        };
+        let server =
+            start_loopback_with_limits(address, app.clone(), TransportLimits::default()).unwrap();
+        let mut active = TcpStream::connect(address).unwrap();
+        active
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let _idle = TcpStream::connect(address).unwrap();
+        active
+            .write_all(
+                &Request {
+                    value: Some(request::Value::Echo(RequestEcho {
+                        message: "original".into(),
+                    })),
+                }
+                .encode_length_delimited_to_vec(),
+            )
+            .unwrap();
+        app.entered.wait();
+        let stop = server.stop.clone();
+        let joined = Arc::new(AtomicBool::new(false));
+        let done = joined.clone();
+        let shutdown = thread::spawn(move || {
+            server.shutdown().unwrap();
+            done.store(true, Ordering::Release);
+        });
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !stop.load(Ordering::Acquire) {
+            assert!(Instant::now() < deadline);
+            thread::yield_now();
+        }
+        assert!(!joined.load(Ordering::Acquire));
+        assert!(!app.completed.load(Ordering::Acquire));
+        app.release.wait();
+        shutdown.join().unwrap();
+        assert!(app.completed.load(Ordering::Acquire));
+        let mut response = Vec::new();
+        active.read_to_end(&mut response).unwrap();
+        assert!(response.is_empty(), "late worker reply emitted after stop");
+        assert!(
+            TcpListener::bind(address).is_ok(),
+            "listener still owned after join"
+        );
     }
 }

@@ -70,6 +70,12 @@ pub struct Reply {
     pub outcome: Outcome,
     pub code: String,
     pub native_height: String,
+    #[serde(default)]
+    pub private_signing_height: Option<String>,
+    #[serde(default)]
+    pub signer_usable: Option<bool>,
+    #[serde(default)]
+    pub signer_reason: Option<String>,
     pub block_id_hash: String,
     pub app_hash: String,
     pub block_sync: bool,
@@ -158,6 +164,18 @@ fn parse_reply(raw: &[u8], context: &Context, request: &str, session: &str) -> R
         || !lower_hex(&reply.session_nonce, 32)
         || (!session.is_empty() && reply.session_nonce != session)
         || height(&reply.native_height).is_none()
+        || reply
+            .private_signing_height
+            .as_ref()
+            .is_some_and(|h| !h.is_empty() && height(h).is_none())
+        || reply.signer_reason.as_ref().is_some_and(|reason| {
+            reason.len() > 64 || !reason.bytes().all(|b| b.is_ascii_uppercase() || b == b'_')
+        })
+        || (reply.signer_usable == Some(true)
+            && reply
+                .private_signing_height
+                .as_ref()
+                .is_none_or(|h| height(h).is_none()))
         || epoch(&reply.control_epoch).is_none()
         || (reply.outcome == Outcome::Status && reply.control_epoch == "0")
         || !(reply.block_id_hash.is_empty() || lower_hex(&reply.block_id_hash, 32))
@@ -692,6 +710,28 @@ mod tests {
         )
     }
 
+    #[test]
+    fn private_signing_floor_remains_distinct_optional_and_canonical() {
+        let missing = parse(&reply()).unwrap();
+        assert!(missing.private_signing_height.is_none());
+        assert!(missing.signer_usable.is_none());
+        let mut value = reply();
+        value["private_signing_height"] = json!("8");
+        value["signer_usable"] = json!(true);
+        value["signer_reason"] = json!("LOCAL_NATIVE");
+        let observed = parse(&value).unwrap();
+        assert_eq!(observed.usable_height(), Some(7));
+        assert_eq!(observed.private_signing_height.as_deref(), Some("8"));
+        for bad in ["08", "-1", "9223372036854775807", "unknown"] {
+            value["private_signing_height"] = json!(bad);
+            assert!(parse(&value).is_err());
+        }
+        value["private_signing_height"] = json!("");
+        assert!(parse(&value).is_err());
+        value["signer_usable"] = json!(false);
+        value["signer_reason"] = json!("UNAVAILABLE");
+        assert!(parse(&value).is_ok());
+    }
     #[test]
     fn replies_are_bound_to_every_identity_request_and_session() {
         assert_eq!(parse(&reply()).unwrap().usable_height(), Some(7));

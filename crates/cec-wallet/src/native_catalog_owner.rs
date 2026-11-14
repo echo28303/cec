@@ -194,6 +194,31 @@ impl MasterOwnerRestore {
         self.action.authorization_preview()
     }
 
+    /// Materialize only this selected original's coordinator factors. The
+    /// independent admitted B04 context and current credential remain required.
+    /// This separate one-use consent does not consume the pending Restore/FENCE.
+    pub fn materialize_original_services(
+        &mut self,
+        current: Credential<'_>,
+        genesis: &cec_abci::genesis::ApplicationGenesis,
+        expected: &crate::pndr_recovery_kit::ExpectedKitAccount,
+    ) -> Result<crate::pndr_recovery_kit::OriginalServiceInputs> {
+        self.recheck_catalog()?;
+        let master = self.master.as_ref().ok_or(WalletError::RecoveryGuarded)?;
+        let inputs = self.admission.materialize_original_services(
+            master,
+            current,
+            &self.session,
+            &self.action,
+            &self.current,
+            genesis,
+            expected,
+        )?;
+        self.recheck_catalog()?;
+        self.lifecycle.check_pending()?;
+        Ok(inputs)
+    }
+
     pub fn restore(&mut self, current: Credential<'_>) -> Result<RecoveredMasterOwner> {
         self.recheck_catalog()?;
         let master = self.master.as_mut().ok_or(WalletError::RecoveryGuarded)?;

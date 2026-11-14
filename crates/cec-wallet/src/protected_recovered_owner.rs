@@ -53,6 +53,45 @@ fn check_self_recipient_routes(
     Ok(())
 }
 
+fn b04_peer_recipient(route: &str, recipient: &RecipientServiceSettings) -> bool {
+    let root = Path::new(cec_core::pndr_dpos_b04_binding::RUN_ROOT);
+    route.len() == 64
+        && route
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+        && route == recipient.key_cipher.sha256_hex
+        && recipient.enrollment.path.as_os_str()
+            == root
+                .join("p/routes")
+                .join(route)
+                .join("enrollment")
+                .as_os_str()
+        && recipient.key_cipher.path.as_os_str() == root.join("q/receive-key.cipher").as_os_str()
+}
+
+/// B04 adds only the independently admitted recipient's public service route.
+/// Ciphertext hashes and signed namespace/contact bindings are rechecked by the
+/// normal service/protection path; these paths alone create no recipient rights.
+fn check_b04_recipient_routes(
+    recipients: &BTreeMap<String, RecipientServiceSettings>,
+    enrollment: &PinnedFile,
+    key_cipher: &PinnedFile,
+) -> Result<()> {
+    let mut own = BTreeMap::new();
+    let mut foreign = 0;
+    for (route, recipient) in recipients {
+        if b04_peer_recipient(route, recipient) {
+            foreign += 1;
+        } else {
+            own.insert(route.clone(), recipient.clone());
+        }
+    }
+    if foreign > 1 {
+        return Err(WalletError::RecoveryGuarded);
+    }
+    check_self_recipient_routes(&own, enrollment, key_cipher)
+}
+
 /// Apply only the fetch target to launch DATA. The owning wrapper authenticates
 /// the restore floor before calling this and checks the returned configuration;
 /// neither this target nor this helper establishes verified history.
@@ -79,6 +118,7 @@ fn recovery_profile(directory: &Path) -> Result<crate::pndr_owner_restore::Recov
             | RecoveryProfile::WalletW06W10S09Final
             | RecoveryProfile::WalletW06W10S09R2Primary
             | RecoveryProfile::WalletW06W10S09R2Replacement
+            | RecoveryProfile::DposB04
             | RecoveryProfile::DposB06
             | RecoveryProfile::WalletW04W05S09
             | RecoveryProfile::WalletW04W05S10
@@ -133,11 +173,34 @@ fn require_marker(path: &Path, vault: Id) -> Result<()> {
 /// The replay builder creates public cache directories with the caller's
 /// umask. Keep the recovered owner's promised private boundary at its exact
 /// authenticated cache root, including continuation of a completed replay.
+fn selected_recovered_public_cache(directory: &Path, cache: &Path) -> bool {
+    let Ok(profile) = recovery_profile(directory) else {
+        return false;
+    };
+    if profile == crate::pndr_owner_restore::RecoveryProfile::DposB04 {
+        // These are the owning restore engine's bounded cache names. The
+        // authenticated retained selection, rather than a caller, chooses one.
+        cache.as_os_str() == directory.join("public-pages").as_os_str()
+            || (1..=64).any(|index| {
+                cache.as_os_str()
+                    == directory
+                        .join(format!("public-pages-resume-{index:02}"))
+                        .as_os_str()
+            })
+    } else {
+        cache == directory.join("public-pages")
+    }
+}
+
 fn seal_recovered_public_cache(directory: &Path, cache: &Path) -> Result<()> {
-    if recovery_profile(directory).is_err()
-        || cache != directory.join("public-pages")
-        || cache.canonicalize().map_err(|_| WalletError::Permissions)? != cache
-    {
+    if !selected_recovered_public_cache(directory, cache) {
+        return Err(WalletError::Permissions);
+    }
+    seal_recovered_public_cache_metadata(cache)
+}
+
+fn seal_recovered_public_cache_metadata(cache: &Path) -> Result<()> {
+    if cache.canonicalize().map_err(|_| WalletError::Permissions)? != cache {
         return Err(WalletError::Permissions);
     }
     let before = fs::symlink_metadata(cache).map_err(|_| WalletError::Permissions)?;
@@ -643,6 +706,15 @@ pub(crate) fn current_services(
         genesis.clone(),
         custody.service_custody(settings)?,
     )?;
+    let services = if genesis.ledger().descriptor().dpos_b04_local() {
+        services.with_pinned_writer(
+            custody
+                .shared_writer_epoch()
+                .ok_or(WalletError::RecoveryGuarded)?,
+        )?
+    } else {
+        services
+    };
     Ok((services, lease))
 }
 
@@ -895,6 +967,61 @@ impl RecoveredOwner {
         if genesis.ledger().descriptor().dpos_b06_local() {
             return Err(WalletError::RecoveryGuarded);
         }
+        self.open_current_guarded(config, genesis, deadline, None)
+            .map(|(current, _)| current)
+    }
+
+    /// Repeat the original config/pin/custody admission against a retained B04
+    /// opening. It never takes a second financial writer or changes selection.
+    pub(crate) fn recheck_prepared_b04_start(
+        &self,
+        config: &OwnerRuntimeConfig,
+        genesis: std::sync::Arc<cec_abci::genesis::ApplicationGenesis>,
+        current: &mut crate::CurrentWallet,
+    ) -> Result<()> {
+        let expected = current.genesis.ledger();
+        let requested = genesis.ledger();
+        if !requested.descriptor().dpos_b04_local()
+            || !requested.descriptor().network_admission_allowed()
+            || self.directory().as_os_str()
+                != Path::new(cec_core::pndr_dpos_b04_binding::RESTORED_OWNER_ROOT).as_os_str()
+            || requested.context() != expected.context()
+            || requested.genesis_hash() != expected.genesis_hash()
+            || requested.descriptor().bytes() != expected.descriptor().bytes()
+            || genesis.engine_sha256() != current.genesis.engine_sha256()
+        {
+            return Err(WalletError::Network);
+        }
+        // Reuse the exact pre-opening pin/worker/original-input checks; only
+        // financial custody/history reopening is omitted while its lease lives.
+        let (_services, lease) =
+            current_services(self, &self.report, &self.summary.trust, config, genesis)?;
+        check_store(&mut current.wallet.store, &self.selected)?;
+        current
+            .wallet
+            .store
+            .check_joint_selection(current.view.selection_hash())?;
+        drop(lease);
+        Ok(())
+    }
+
+    pub(crate) fn open_current_guarded(
+        &self,
+        config: &OwnerRuntimeConfig,
+        genesis: std::sync::Arc<cec_abci::genesis::ApplicationGenesis>,
+        deadline: Instant,
+        authority: Option<std::sync::Arc<crate::interactive_authority::InteractiveAuthority>>,
+    ) -> Result<(
+        crate::CurrentWallet,
+        Option<crate::protected_setup::owner::restore_owner::RestoredStartScope>,
+    )> {
+        if genesis.ledger().descriptor().dpos_b06_local() {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        let b04 = genesis.ledger().descriptor().dpos_b04_local();
+        if b04 != authority.is_some() {
+            return Err(WalletError::RecoveryGuarded);
+        }
         let (services, lease) = current_services(
             self,
             &self.report,
@@ -902,35 +1029,74 @@ impl RecoveredOwner {
             config,
             genesis.clone(),
         )?;
+        let services = std::sync::Arc::new(services);
         let report = &self.report;
-        let (mut wallet, view) = services.reopen_published(
+        let wallet_id = self.summary.trust.original[128..]
+            .try_into()
+            .map_err(|_| WalletError::Artifact)?;
+        #[allow(unused_mut)]
+        let mut native_scope = None;
+        #[cfg(feature = "pndr-local-network-candidate")]
+        let opened = if let Some(authority) = authority {
+            let chain = crate::pndr_owner_backend::ChainDispatch::capture_startup(
+                authority,
+                genesis.clone(),
+            )?;
+            let (opened, guard) = services.reopen_b06_for_start(
+                &report.indexed_wallet,
+                &report.keyring,
+                wallet_id,
+                deadline,
+                chain.clone(),
+            )?;
+            native_scope = Some(
+                crate::protected_setup::owner::restore_owner::RestoredStartScope::new(
+                    guard,
+                    services.clone(),
+                    chain,
+                    deadline,
+                ),
+            );
+            opened
+        } else {
+            services.reopen_published(
+                &report.indexed_wallet,
+                &report.keyring,
+                wallet_id,
+                Some(deadline),
+            )?
+        };
+        #[cfg(not(feature = "pndr-local-network-candidate"))]
+        let opened = services.reopen_published(
             &report.indexed_wallet,
             &report.keyring,
-            self.summary.trust.original[128..]
-                .try_into()
-                .map_err(|_| WalletError::Artifact)?,
+            wallet_id,
             Some(deadline),
         )?;
+        let (mut wallet, view) = opened;
         self.check_ready()?;
         check_store(&mut wallet.store, &self.selected)?;
         drop(lease);
-        Ok(crate::CurrentWallet {
-            wallet,
-            view,
-            genesis: genesis.clone(),
-            config: crate::cli::Config {
-                wallet_dir: report
-                    .indexed_wallet
-                    .parent()
-                    .ok_or(WalletError::Artifact)?
-                    .into(),
-                api_address: "127.0.0.1:1".parse().map_err(|_| WalletError::Artifact)?,
-                native_observer: config.history_helper.path.as_path().into(),
-                engine_genesis_file: config.engine_genesis.path.as_path().into(),
-                history_cache: report.history_cache.clone(),
-                public_pages_v2: Some(report.public_pages.clone()),
+        Ok((
+            crate::CurrentWallet {
+                wallet,
+                view,
+                genesis: genesis.clone(),
+                config: crate::cli::Config {
+                    wallet_dir: report
+                        .indexed_wallet
+                        .parent()
+                        .ok_or(WalletError::Artifact)?
+                        .into(),
+                    api_address: "127.0.0.1:1".parse().map_err(|_| WalletError::Artifact)?,
+                    native_observer: config.history_helper.path.as_path().into(),
+                    engine_genesis_file: config.engine_genesis.path.as_path().into(),
+                    history_cache: report.history_cache.clone(),
+                    public_pages_v2: Some(report.public_pages.clone()),
+                },
             },
-        })
+            native_scope,
+        ))
     }
 
     pub(crate) fn configure_restored(
@@ -969,7 +1135,20 @@ impl RecoveredOwner {
         c.services.discovery_key_cipher = pin(r.original_inputs.join("receive-key-cipher"), 65536)?;
         c.services.current_local_plan = None;
         c.services.replacement_bootstrap = None;
+        let b04_recipients = if recovery_profile(self.directory())?
+            == crate::pndr_owner_restore::RecoveryProfile::DposB04
+        {
+            c.services
+                .recipients
+                .iter()
+                .filter(|(route, recipient)| b04_peer_recipient(route, recipient))
+                .map(|(route, recipient)| (route.clone(), recipient.clone()))
+                .collect::<BTreeMap<_, _>>()
+        } else {
+            BTreeMap::new()
+        };
         c.services.recipients.clear();
+        c.services.recipients.extend(b04_recipients);
         // These two pins were derived above from this destination's authenticated
         // imported records. The immutable payment still names its original
         // locator; preflight refuses if it differs rather than retargeting it.
@@ -1078,7 +1257,13 @@ impl RecoveredOwner {
         if !settings.recipients.is_empty() {
             let enrollment = self.pin(&report.original_inputs.join("enrollment"), 16384)?;
             let key_cipher = self.pin(&report.original_inputs.join("receive-key-cipher"), 65536)?;
-            check_self_recipient_routes(&settings.recipients, &enrollment, &key_cipher)?;
+            if recovery_profile(self.directory())?
+                == crate::pndr_owner_restore::RecoveryProfile::DposB04
+            {
+                check_b04_recipient_routes(&settings.recipients, &enrollment, &key_cipher)?;
+            } else {
+                check_self_recipient_routes(&settings.recipients, &enrollment, &key_cipher)?;
+            }
         }
         Ok(())
     }
@@ -1232,6 +1417,108 @@ impl ProtectedRuntimeCustody for RecoveredOwner {
         }
         Ok(())
     }
+
+    fn check_effect_capable_start_with_genesis(
+        &self,
+        store: &mut WalletStore,
+        view: &mut cec_abci::incremental::VerifiedIncremental,
+        contact: Id,
+        genesis: &cec_abci::genesis::ApplicationGenesis,
+    ) -> Result<()> {
+        if !view.network_descriptor().dpos_b04_local() || self.recovered_observation_only() {
+            return self.check_effect_capable_start(store, view, contact);
+        }
+        if self.start_admitted.is_none()
+            || contact != self.contact_root()
+            || self.directory().as_os_str()
+                != Path::new(cec_core::pndr_dpos_b04_binding::RESTORED_OWNER_ROOT).as_os_str()
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        check_store(store, &self.selected)?;
+        let current = crate::pndr_owner_backend::recovered_native_start_checkpoint(
+            store, view, contact, genesis,
+        )?;
+        if self
+            .start_admitted
+            .as_ref()
+            .map(|admission| admission.checkpoint())
+            != Some(current)
+        {
+            return Err(WalletError::JournalRollback);
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod recovered_cache_tests {
+    use super::*;
+
+    #[test]
+    fn b04_completed_cache_keeps_exact_engine_resume_names_and_private_metadata() {
+        let directory = Path::new(cec_core::pndr_dpos_b04_binding::RESTORED_OWNER_ROOT);
+        for name in [
+            "public-pages",
+            "public-pages-resume-01",
+            "public-pages-resume-64",
+        ] {
+            assert!(selected_recovered_public_cache(
+                directory,
+                &directory.join(name)
+            ));
+        }
+        for name in [
+            "public-pages-other",
+            "public-pages-resume-00",
+            "public-pages-resume-65",
+            "public-pages-resume-1",
+            "public-pages-resume-001",
+            "public-pages-resume-01.original-sources",
+            "public-pages-resume-01/child",
+            "public-pages-resume-01/.",
+        ] {
+            assert!(
+                !selected_recovered_public_cache(directory, &directory.join(name)),
+                "accepted {name}"
+            );
+        }
+        assert!(!selected_recovered_public_cache(
+            directory,
+            &directory.parent().unwrap().join("public-pages-resume-01")
+        ));
+        let historical = Path::new(cec_core::pndr_wallet_s09_binding::RESTORED_OWNER_ROOT);
+        assert!(selected_recovered_public_cache(
+            historical,
+            &historical.join("public-pages")
+        ));
+        assert!(!selected_recovered_public_cache(
+            historical,
+            &historical.join("public-pages-resume-01")
+        ));
+
+        let scratch = crate::protected_worker::MemoryWorkspace::new().unwrap();
+        let base = scratch.path().join("public-pages");
+        setup::new_directory(&base).unwrap();
+        seal_recovered_public_cache_metadata(&base).unwrap();
+        let resumed = scratch.path().join("public-pages-resume-01");
+        setup::new_directory(&resumed).unwrap();
+        fs::set_permissions(&resumed, fs::Permissions::from_mode(0o775)).unwrap();
+        seal_recovered_public_cache_metadata(&resumed).unwrap();
+        assert_eq!(fs::metadata(&resumed).unwrap().mode() & 0o7777, 0o700);
+        let alias = scratch.path().join("public-pages-alias");
+        std::os::unix::fs::symlink(&resumed, &alias).unwrap();
+        assert!(matches!(
+            seal_recovered_public_cache_metadata(&alias),
+            Err(WalletError::Permissions)
+        ));
+        fs::set_permissions(&resumed, fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(matches!(
+            seal_recovered_public_cache_metadata(&resumed),
+            Err(WalletError::Permissions)
+        ));
+        assert_eq!(fs::metadata(&resumed).unwrap().mode() & 0o7777, 0o777);
+    }
 }
 
 #[cfg(test)]
@@ -1307,6 +1594,64 @@ mod history_config_tests {
 #[cfg(test)]
 mod self_recipient_tests {
     use super::*;
+    #[test]
+    fn b04_recovered_recipient_requires_exact_public_route_and_cipher_locator() {
+        let root = Path::new(cec_core::pndr_dpos_b04_binding::RUN_ROOT);
+        let pin = |path: PathBuf, id: u8| PinnedFile {
+            path,
+            sha256_hex: hex::encode([id; 32]),
+        };
+        let own_enrollment = pin(PathBuf::from("/selected/enrollment"), 1);
+        let own_cipher = pin(PathBuf::from("/selected/receive-key-cipher"), 2);
+        let locator = hex::encode([3; 32]);
+        let route_path = root.join("p/routes").join(&locator).join("enrollment");
+        let original = RecipientServiceSettings {
+            enrollment: pin(route_path.clone(), 4),
+            key_cipher: pin(root.join("q/receive-key.cipher"), 3),
+        };
+        let recipients = BTreeMap::from([(locator.clone(), original.clone())]);
+        assert!(check_b04_recipient_routes(&recipients, &own_enrollment, &own_cipher).is_ok());
+        assert!(check_self_recipient_routes(&recipients, &own_enrollment, &own_cipher).is_err());
+        for changed in 0..8 {
+            let mut recipient = original.clone();
+            let mut route = locator.clone();
+            match changed {
+                0 => recipient.enrollment.path = root.join("q/own-receive-enrollment"),
+                1 => {
+                    recipient.enrollment.path =
+                        root.join("q/routes").join(&locator).join("enrollment")
+                }
+                2 => {
+                    recipient.enrollment.path = root
+                        .join("p/routes")
+                        .join(hex::encode([5; 32]))
+                        .join("enrollment")
+                }
+                3 => recipient.key_cipher.path = root.join("recipient/account/receive-key.cipher"),
+                4 => recipient.key_cipher.sha256_hex = hex::encode([5; 32]),
+                5 => route = hex::encode([5; 32]),
+                6 => {
+                    recipient.enrollment.path = PathBuf::from(format!("{}/.", route_path.display()))
+                }
+                _ => {
+                    route = "../q".into();
+                    recipient.key_cipher.sha256_hex = route.clone();
+                    recipient.enrollment.path =
+                        root.join("p/routes").join(&route).join("enrollment");
+                }
+            }
+            assert!(
+                check_b04_recipient_routes(
+                    &BTreeMap::from([(route, recipient)]),
+                    &own_enrollment,
+                    &own_cipher
+                )
+                .is_err(),
+                "accepted altered route {changed}"
+            );
+        }
+    }
+
     #[test]
     fn recovered_recipient_selection_allows_only_exact_authenticated_self_route() {
         let enrollment = PinnedFile {

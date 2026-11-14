@@ -6,6 +6,10 @@ use ed25519_dalek::{Signature, VerifyingKey};
 use sha2::{Digest, Sha256};
 
 // This source is included by standalone provider crates without core bindings.
+pub const DPOS_B04_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec_subagents/nam-dpos-main-integration-source/.local/dpos-b04/financial-01";
+pub const DPOS_B04_PROTECTED_WORKER_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec_subagents/nam-dpos-main-integration-source/.local/dpos-b04/financial-01/protected-worker";
+pub const DPOS_B04_RECOVERED_PROTECTED_WORKER_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec_subagents/nam-dpos-main-integration-source/.local/dpos-b04/financial-01/recovered-protected-worker";
+pub const DPOS_B04_RECIPIENT_PROTECTED_WORKER_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec_subagents/nam-dpos-main-integration-source/.local/dpos-b04/financial-01/recipient-protected-worker";
 pub const DPOS_B06_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec_subagents/nam-dpos-main-integration-source/.local/dpos-b06-f1/financial-01";
 pub const DPOS_B06_PROTECTED_WORKER_ROOT: &str = "/media/echo/WD4TB1/privacy_coin/cec_subagents/nam-dpos-main-integration-source/.local/dpos-b06-f1/financial-01/protected-worker";
 
@@ -1565,6 +1569,9 @@ pub fn verify_local_endpoint_files(
     let wallet_s08 = root
         .parent()
         .is_some_and(|parent| parent == std::path::Path::new(WALLET_W04_W05_S08_ROOT));
+    let b04 = root.parent().is_some_and(|parent| {
+        parent.as_os_str() == std::path::Path::new(DPOS_B04_ROOT).as_os_str()
+    });
     let b06 = root.parent().is_some_and(|parent| {
         parent.as_os_str() == std::path::Path::new(DPOS_B06_ROOT).as_os_str()
     });
@@ -1589,6 +1596,7 @@ pub fn verify_local_endpoint_files(
             || nam_s12
             || s06
             || b06
+            || b04
             || swaps
             || wallet_s01b
             || wallet_s08
@@ -1610,6 +1618,12 @@ pub fn verify_local_endpoint_files(
     verify_local_archive_authority(&original, &enrollment, &kit, [&a, &b], expected_capacity)
 }
 fn s28_endpoint_root(endpoint: &std::path::Path) -> Result<std::path::PathBuf> {
+    for role in ["p", "q"] {
+        let selected = std::path::Path::new(DPOS_B04_ROOT).join(role);
+        if endpoint.as_os_str() == selected.join("c.sock").as_os_str() {
+            return Ok(selected);
+        }
+    }
     let b06 = std::path::Path::new(DPOS_B06_ROOT).join("p");
     if endpoint.as_os_str() == b06.join("c.sock").as_os_str() {
         return Ok(b06);
@@ -1953,6 +1967,29 @@ mod tests {
             )))
             .is_err()
         );
+    }
+    #[test]
+    fn b04_endpoints_bind_both_independent_owners_only() {
+        let root = std::path::Path::new(DPOS_B04_ROOT);
+        for role in ["p", "q"] {
+            assert_eq!(
+                s28_endpoint_root(&root.join(role).join("c.sock")).unwrap(),
+                root.join(role)
+            );
+        }
+        for tail in [
+            "r/c.sock",
+            "vault/account/c.sock",
+            "recovered/account/c.sock",
+            "recipient/account/c.sock",
+            "q/./c.sock",
+            "p/../q/c.sock",
+            "q/c.sock/other",
+        ] {
+            assert!(s28_endpoint_root(&root.join(tail)).is_err(), "{tail}");
+        }
+        assert!(s28_endpoint_root(&root.with_file_name("financial-02").join("p/c.sock")).is_err());
+        assert!(s28_endpoint_root(&std::path::Path::new(DPOS_B06_ROOT).join("q/c.sock")).is_err());
     }
     #[test]
     fn b06_endpoint_is_exact_and_has_no_historical_alias() {

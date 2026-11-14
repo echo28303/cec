@@ -100,6 +100,8 @@ enum ObserverProfile {
     B01NativeLifecycle,
     B03AuthorityContinuity,
     B06Local,
+    B07Local,
+    B04Local,
     SwapsS04,
     SwapsS08,
     SwapsS07,
@@ -585,6 +587,75 @@ impl ApplicationGenesis {
             15,
         )
     }
+    /// Exact fresh B04 permit over the current authority-continuity profile.
+    /// Neither current history nor a historical local permit grants this selection.
+    #[cfg(feature = "pndr-local-network-candidate")]
+    pub fn load_dpos_b04_local(
+        helper: &Path,
+        engine_genesis: &Path,
+        expected_engine_sha256: Id,
+        expected_config_hash: Id,
+        artifacts: Arc<Artifacts>,
+        trusted: &InitializationTrust,
+        authorization: &[u8],
+    ) -> Result<Self, BootstrapError> {
+        Self::load_dpos_b04_local_with_cancel(
+            helper,
+            engine_genesis,
+            expected_engine_sha256,
+            expected_config_hash,
+            artifacts,
+            trusted,
+            authorization,
+            Arc::new(AtomicBool::new(false)),
+            Instant::now() + crate::native::DEFAULT_NATIVE_WAIT,
+        )
+    }
+    #[cfg(feature = "pndr-local-network-candidate")]
+    pub fn load_dpos_b04_local_with_cancel(
+        helper: &Path,
+        engine_genesis: &Path,
+        expected_engine_sha256: Id,
+        expected_config_hash: Id,
+        artifacts: Arc<Artifacts>,
+        trusted: &InitializationTrust,
+        authorization: &[u8],
+        cancel: Arc<AtomicBool>,
+        deadline: Instant,
+    ) -> Result<Self, BootstrapError> {
+        let mut genesis = Self::load_nam_with_observer(
+            helper,
+            engine_genesis,
+            expected_engine_sha256,
+            expected_config_hash,
+            artifacts,
+            trusted,
+            cancel.clone(),
+            deadline,
+            ObserverProfile::B04Local,
+        )?;
+        check_control(&cancel, deadline)?;
+        genesis
+            .ledger
+            .authorize_dpos_b04_local(authorization, expected_engine_sha256)?;
+        // Every B04 observer/fixture begins with the exact retained signed
+        // history source. This authenticates each native input; it supplies no
+        // current-time or financial signing authority.
+        let history =
+            Path::new(cec_core::pndr_dpos_b04_binding::RUN_ROOT).join("native/public/blocks");
+        let verifier = cec_ledger::evidence_verifier::EvidenceVerifier::from_pinned(
+            genesis
+                .native_executable()
+                .ok_or(BootstrapError::Contract)?,
+            engine_genesis,
+            &history,
+            expected_engine_sha256,
+        )?;
+        genesis.ledger.bind_evidence_verifier(Arc::new(verifier))?;
+        check_control(&cancel, deadline)?;
+        Ok(genesis)
+    }
+
     /// Exact fresh B06 permit over the current authority-continuity profile.
     /// Neither current history nor a historical local permit grants this selection.
     #[cfg(feature = "pndr-local-network-candidate")]
@@ -647,6 +718,105 @@ impl ApplicationGenesis {
                 .ok_or(BootstrapError::Contract)?,
             engine_genesis,
             &history,
+            expected_engine_sha256,
+        )?;
+        genesis.ledger.bind_evidence_verifier(Arc::new(verifier))?;
+        check_control(&cancel, deadline)?;
+        Ok(genesis)
+    }
+
+    /// Exact fresh B07 permit over the current authority-continuity profile.
+    /// Neither current history nor a historical local permit grants this selection.
+    #[cfg(feature = "pndr-local-network-candidate")]
+    pub fn load_dpos_b07_local(
+        helper: &Path,
+        engine_genesis: &Path,
+        rpc: &str,
+        expected_engine_sha256: Id,
+        expected_config_hash: Id,
+        artifacts: Arc<Artifacts>,
+        trusted: &InitializationTrust,
+        authorization: &[u8],
+    ) -> Result<Self, BootstrapError> {
+        Self::load_dpos_b07_local_with_cancel(
+            helper,
+            engine_genesis,
+            rpc,
+            expected_engine_sha256,
+            expected_config_hash,
+            artifacts,
+            trusted,
+            authorization,
+            Arc::new(AtomicBool::new(false)),
+            Instant::now() + crate::native::DEFAULT_NATIVE_WAIT,
+        )
+    }
+    #[cfg(feature = "pndr-local-network-candidate")]
+    pub fn load_dpos_b07_local_with_cancel(
+        helper: &Path,
+        engine_genesis: &Path,
+        rpc: &str,
+        expected_engine_sha256: Id,
+        expected_config_hash: Id,
+        artifacts: Arc<Artifacts>,
+        trusted: &InitializationTrust,
+        authorization: &[u8],
+        cancel: Arc<AtomicBool>,
+        deadline: Instant,
+    ) -> Result<Self, BootstrapError> {
+        let mut genesis = Self::load_nam_with_observer(
+            helper,
+            engine_genesis,
+            expected_engine_sha256,
+            expected_config_hash,
+            artifacts,
+            trusted,
+            cancel.clone(),
+            deadline,
+            ObserverProfile::B07Local,
+        )?;
+        check_control(&cancel, deadline)?;
+        genesis
+            .ledger
+            .authorize_dpos_b07_local(authorization, expected_engine_sha256)?;
+        let permit = genesis
+            .ledger
+            .descriptor()
+            .local_pndr_authorization()
+            .ok_or(BootstrapError::Contract)?
+            .manifest();
+        let node = permit["nodes"]
+            .as_array()
+            .ok_or(BootstrapError::Contract)?
+            .iter()
+            .find(|node| {
+                node["engine_rpc"]
+                    .as_str()
+                    .map(|value| format!("http://{value}"))
+                    == Some(rpc.to_owned())
+            })
+            .ok_or(BootstrapError::Contract)?;
+        let selected = Path::new(
+            node["engine_config_path"]
+                .as_str()
+                .ok_or(BootstrapError::Contract)?,
+        )
+        .with_file_name("genesis.json");
+        let observer_lock: serde_json::Value = serde_json::from_slice(include_bytes!(
+            "../../../artifacts/abci-observer-b07-lock.json"
+        ))
+        .map_err(|_| BootstrapError::Contract)?;
+        if selected != engine_genesis
+            || permit["native_artifacts"]["observer_sha256_hex"] != observer_lock["binary_sha256"]
+        {
+            return Err(BootstrapError::Contract);
+        }
+        let verifier = cec_ledger::evidence_verifier::EvidenceVerifier::from_pinned_rpc(
+            genesis
+                .native_executable()
+                .ok_or(BootstrapError::Contract)?,
+            engine_genesis,
+            rpc,
             expected_engine_sha256,
         )?;
         genesis.ledger.bind_evidence_verifier(Arc::new(verifier))?;
@@ -1537,10 +1707,13 @@ impl ApplicationGenesis {
         blocks: &Path,
     ) -> Result<(Self, Arc<cec_ledger::evidence_verifier::EvidenceVerifier>), BootstrapError> {
         let descriptor = self.ledger.descriptor();
-        let admitted_b06 = descriptor.dpos_b06_local() && descriptor.network_admission_allowed();
+        let exact_local = descriptor.dpos_b07_local()
+            || descriptor.dpos_b06_local()
+            || descriptor.dpos_b04_local();
+        let admitted_local = exact_local && descriptor.network_admission_allowed();
         if !descriptor.dpos_s07_core()
-            || descriptor.dpos_b06_local() && !admitted_b06
-            || descriptor.network_admission_allowed() && !admitted_b06
+            || exact_local && !admitted_local
+            || descriptor.network_admission_allowed() && !admitted_local
         {
             return Err(BootstrapError::Contract);
         }
@@ -1779,6 +1952,12 @@ impl ApplicationGenesis {
             ObserverProfile::B01NativeLifecycle => {
                 NativeExecutable::pin_native_lifecycle_controlled(helper, cancel.clone(), deadline)?
             }
+            ObserverProfile::B04Local => {
+                NativeExecutable::pin_b04_local_controlled(helper, cancel.clone(), deadline)?
+            }
+            ObserverProfile::B07Local => {
+                NativeExecutable::pin_b07_local_controlled(helper, cancel.clone(), deadline)?
+            }
             ObserverProfile::B06Local => {
                 NativeExecutable::pin_b06_local_controlled(helper, cancel.clone(), deadline)?
             }
@@ -1851,7 +2030,9 @@ impl ApplicationGenesis {
                     | ObserverProfile::S08OperationalEntry
                     | ObserverProfile::B01NativeLifecycle
                     | ObserverProfile::B03AuthorityContinuity
+                    | ObserverProfile::B07Local
                     | ObserverProfile::B06Local
+                    | ObserverProfile::B04Local
             ) != ledger.descriptor().dpos_s07_core()
             || matches!(observer, ObserverProfile::S08)
                 != ledger
@@ -1897,9 +2078,14 @@ impl ApplicationGenesis {
         }
         if matches!(
             observer,
-            ObserverProfile::B03AuthorityContinuity | ObserverProfile::B06Local
+            ObserverProfile::B03AuthorityContinuity
+                | ObserverProfile::B07Local
+                | ObserverProfile::B06Local
+                | ObserverProfile::B04Local
         ) != ledger.descriptor().dpos_authority_continuity()
+            || matches!(observer, ObserverProfile::B07Local) != ledger.descriptor().dpos_b07_local()
             || matches!(observer, ObserverProfile::B06Local) != ledger.descriptor().dpos_b06_local()
+            || matches!(observer, ObserverProfile::B04Local) != ledger.descriptor().dpos_b04_local()
         {
             return Err(BootstrapError::Contract);
         }
@@ -2181,6 +2367,140 @@ pub(crate) use cec_ledger::native_context::decode_hex;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(feature = "pndr-local-network-candidate")]
+    #[ignore = "read-only fresh B04 public fixture and CEC_B04_HELPER required; no custody or services"]
+    fn b04_checked_admission_refuses_crossed_permits_and_bare_component() {
+        use cec_core::{cj, pndr_dpos_b04_binding as binding, pndr_dpos_b06_binding as old};
+        let native = Path::new(binding::RUN_ROOT).join("native");
+        let permit = std::fs::read(native.join("pndr-local-authorization.json")).unwrap();
+        let value = cj::parse(&permit, cec_ledger::descriptor::MAX_DESCRIPTOR_BYTES).unwrap();
+        let selected_id = |field: &str| -> Id {
+            hex::decode(value[field].as_str().unwrap())
+                .unwrap()
+                .try_into()
+                .unwrap()
+        };
+        let helper = std::path::PathBuf::from(
+            std::env::var_os("CEC_B04_HELPER").expect("exact B04 observer"),
+        );
+        let profile = crate::cli::NamProfileFiles::load(&native.join("profile")).unwrap();
+        let engine = selected_id("engine_genesis_sha256_hex");
+        let genesis = ApplicationGenesis::load_dpos_b04_local(
+            &helper,
+            &native.join("engine-genesis.json"),
+            engine,
+            selected_id("config_hash_hex"),
+            profile.artifacts(),
+            profile.trust(),
+            &permit,
+        )
+        .unwrap();
+        let ledger = genesis.ledger();
+        assert!(ledger.descriptor().dpos_b04_local());
+        assert!(!ledger.descriptor().dpos_b06_local());
+        assert!(ledger.descriptor().network_admission_allowed());
+        let bare = cec_ledger::NetworkDescriptor::parse_nam(
+            ledger.descriptor().bytes(),
+            ledger.descriptor().nam_genesis(),
+            ledger.descriptor().nam_artifacts(),
+            genesis.initialization_trust().descriptor,
+        )
+        .unwrap();
+        assert!(bare.dpos_b04_local());
+        assert!(!bare.network_admission_allowed());
+        assert!(bare.b04_local_capacity_extension_pin().is_none());
+        assert!(
+            ledger
+                .descriptor()
+                .b04_local_capacity_extension_pin()
+                .is_none()
+        );
+        let mut supplemented = value.clone();
+        supplemented["local_capacity_extension_sha256_hex"] =
+            serde_json::json!(hex::encode([7; 32]));
+        let mut selected = ledger.clone();
+        selected
+            .authorize_dpos_b04_local(&cj::encode(&supplemented).unwrap(), engine)
+            .unwrap();
+        assert_eq!(
+            selected.descriptor().b04_local_capacity_extension_pin(),
+            Some([7; 32])
+        );
+        assert_eq!(selected.state_hash(), ledger.state_hash());
+        assert_eq!(selected.context(), ledger.context());
+        assert_eq!(selected.descriptor().bytes(), ledger.descriptor().bytes());
+        for invalid in [
+            serde_json::Value::Null,
+            serde_json::json!(hex::encode([0; 32])),
+            serde_json::json!("AA".repeat(32)),
+        ] {
+            let mut wrong = supplemented.clone();
+            wrong["local_capacity_extension_sha256_hex"] = invalid;
+            assert!(
+                ledger
+                    .clone()
+                    .authorize_dpos_b04_local(&cj::encode(&wrong).unwrap(), engine)
+                    .is_err()
+            );
+        }
+        assert!(
+            ledger
+                .clone()
+                .authorize_dpos_b06_local(&permit, engine)
+                .is_err()
+        );
+        assert!(
+            ledger
+                .clone()
+                .authorize_dpos_s06_local(&permit, engine)
+                .is_err()
+        );
+        assert!(
+            ledger
+                .clone()
+                .authorize_dpos_b04_local(&permit, engine)
+                .is_ok()
+        );
+        for (pointer, replacement) in [
+            (
+                "/schema_version",
+                serde_json::json!(old::AUTHORIZATION_SCHEMA),
+            ),
+            ("/genesis_hash_hex", serde_json::json!(hex::encode([0; 32]))),
+            (
+                "/descriptor_id_hex",
+                serde_json::json!(hex::encode([0; 32])),
+            ),
+            (
+                "/pndr_binding/schema_version",
+                serde_json::json!(old::SCHEMA),
+            ),
+            (
+                "/pndr_binding/restored_owner_root",
+                serde_json::json!(old::RESTORED_OWNER_ROOT),
+            ),
+            (
+                "/pndr_binding/owners/1/owner_root",
+                serde_json::json!(binding::OWNER_ROOT),
+            ),
+            (
+                "/native_artifacts/observer_sha256_hex",
+                serde_json::json!(hex::encode([0; 32])),
+            ),
+        ] {
+            let mut wrong = value.clone();
+            *wrong.pointer_mut(pointer).unwrap() = replacement;
+            assert!(
+                ledger
+                    .clone()
+                    .authorize_dpos_b04_local(&cj::encode(&wrong).unwrap(), engine)
+                    .is_err(),
+                "{pointer}"
+            );
+        }
+    }
 
     #[test]
     fn native_validator_parser_checks_every_key_power_and_exact_total_limit() {

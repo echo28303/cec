@@ -157,7 +157,7 @@ func (p operationalProjection) matchContext(gen *types.GenesisDoc, d *dposP3Desc
 		((d.Schema == operationalDescriptorSchema && (p.Schema != operationalProjectionSchema || d.Staking.Profile != operationalProfile)) ||
 			(d.Schema == lifecycleDescriptorSchema && (p.Schema != lifecycleProjectionSchema || d.Staking.Profile != lifecycleProfile))) ||
 		p.ConfigHex != b.CECConfigHash || p.EngineGenesisSHA256 != b.GenesisSHA256 || p.ChainID != b.ChainID ||
-		p.ChainID != gen.ChainID || (d.Schema == continuityDescriptorSchema && (p.Schema != continuityProjectionSchema || d.Staking.Profile != continuityProfile)) ||
+		p.ChainID != gen.ChainID || (continuityDescriptor(d.Schema) && (p.Schema != continuityProjectionSchema || d.Staking.Profile != continuityProfile)) ||
 		p.GenesisHex != d.Genesis || p.ProofHex != d.Profile || len(p.Roster) != len(d.Roster) {
 		return errors.New("operational projection differs from frozen context")
 	}
