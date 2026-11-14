@@ -217,6 +217,11 @@ class ActualNamespaceTests(unittest.TestCase):
                 # execute unchanged; only fixture authority replaces enrolled DATA.
                 s.OPERATIONAL_RUN_ORDINAL=5;s.OPERATIONAL_TAIL_ONLY=False
                 s.late_abort_immutable_mounts=selected_mount
+                # The selected constructor copies these three inputs before
+                # applying mounts. Keep that exact backing in the legacy-role
+                # fixture shim; the remaining input mountpoints must be empty.
+                for name in ('requests/final-external-bob.json','requests/final-external-bob.retained','core/setup.json'):
+                    put(root/'core/service-view/root',name,(root/name).read_bytes())
                 tools=type('Tools',(),dict(TOOLS=root/'tools'))()
                 endpoints=[root/'q/c.sock',*(root/f'q/{provider}/m.sock' for provider in ('sa','sb','ra','rb'))]
                 self.assertTrue(all(not os.path.lexists(path) for path in endpoints))

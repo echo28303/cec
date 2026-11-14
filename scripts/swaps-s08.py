@@ -1809,6 +1809,65 @@ def observation_record_name(kind):
     return f"s08-obs{OPERATIONAL_RUN_ORDINAL-19}-{kind}-r{OPERATIONAL_RUN_ORDINAL+3}.json"
 
 
+def observation_attempt_tag():
+    """One location per selected execution, never a search for an unused name."""
+    need(OPERATIONAL_RUN_ORDINAL in (21,22),'S08_OBSERVATION_EXACT_SLOT')
+    selected=ROOT/OPERATIONAL_SELECTION
+    observation_file_bytes(selected)
+    return f'obs{OPERATIONAL_RUN_ORDINAL-19}-r{OPERATIONAL_RUN_ORDINAL+3}-{sha(selected)}'
+
+
+def observation_attempt_root():
+    return ROOT/'observation-evidence'/observation_attempt_tag()
+
+
+def observation_service_view(static_preflight=False):
+    if OPERATIONAL_RUN_ORDINAL not in (21,22):return ROOT/'core/service-view'
+    return observation_attempt_root()/('preflight-service-view' if static_preflight else 'service-view')
+
+
+def observation_result_path():
+    return observation_attempt_root()/'final-external-bob.json'
+
+
+def observation_file_bytes(path,allow_empty=False):
+    need(path.is_absolute() and path.resolve()==path,'S08_OBSERVATION_CANONICAL_FILE')
+    fd=os.open(path,os.O_RDONLY|os.O_NOFOLLOW)
+    try:
+        info=os.fstat(fd)
+        need(stat.S_ISREG(info.st_mode) and info.st_uid==os.getuid() and info.st_nlink==1
+             and info.st_mode & 0o077==0 and (allow_empty or info.st_size>0)
+             and info.st_size<=2*1024*1024,'S08_OBSERVATION_PRIVATE_FILE')
+        raw=os.read(fd,info.st_size+1)
+        need(len(raw)==info.st_size,'S08_OBSERVATION_COMPLETE_FILE')
+        return raw
+    finally:os.close(fd)
+
+
+def observation_directory(path,exclusive=False):
+    need(path.is_relative_to(ROOT) and ROOT.resolve()==ROOT,'S08_OBSERVATION_DIRECTORY_SCOPE')
+    for parent in reversed(path.parents):
+        if parent==ROOT or not parent.is_relative_to(ROOT):continue
+        if not os.path.lexists(parent):parent.mkdir(mode=0o700)
+        info=parent.lstat()
+        need(stat.S_ISDIR(info.st_mode) and info.st_uid==os.getuid()
+             and info.st_mode & 0o777==0o700,'S08_OBSERVATION_PRIVATE_DIRECTORY')
+    if exclusive:path.mkdir(mode=0o700)
+    elif not os.path.lexists(path):path.mkdir(mode=0o700)
+    info=path.lstat()
+    need(stat.S_ISDIR(info.st_mode) and info.st_uid==os.getuid()
+         and info.st_mode & 0o777==0o700,'S08_OBSERVATION_PRIVATE_DIRECTORY')
+
+
+def observation_capture_root(config):
+    captured=observation_attempt_root()/'public-source'
+    need(config['run_ordinal']==OPERATIONAL_RUN_ORDINAL
+         and config['selection']==dict(path=str(ROOT/OPERATIONAL_SELECTION),sha256_hex=sha(ROOT/OPERATIONAL_SELECTION))
+         and config['clock']==dict(path=str(ROOT/OPERATIONAL_CLOCK),sha256_hex=sha(ROOT/OPERATIONAL_CLOCK))
+         and config['capture_root']==str(captured),'S08_OBSERVATION_CAPTURE_BINDING')
+    return captured
+
+
 def observation_prior_evidence(authority,core=None,deadline_ns=None):
     if OPERATIONAL_RUN_ORDINAL==21:return obs2_prior_evidence(authority,core,deadline_ns)
     need(OPERATIONAL_RUN_ORDINAL==22 and authority['task']=='S08-OBS3'
@@ -2048,13 +2107,17 @@ def obs2_history_source(config_path):
     host,port=config['native_address'].rsplit(':',1)
     need(host=='127.0.0.1' and 0<int(port)<65536,'S08_OBS2_PUBLIC_SOURCE_LOOPBACK_NATIVE')
     current();sequence=0
-    captured=ROOT/'obs2-public-source';private_dir(captured)
+    captured=observation_capture_root(config)
+    observation_directory(captured,exclusive=True)
+    persist_freshness_record(captured/'source.json',dict(config_path=str(config_path),
+        config_sha256=sha(config_path),attempt=observation_attempt_tag(),config=config))
     class Handler(http.server.BaseHTTPRequestHandler):
         protocol_version='HTTP/1.0'
         def log_message(self,*arguments):pass
         def do_POST(self):
             nonlocal sequence
             connection=None
+            sequence+=1;stem=f'{sequence:05}';raw=b'';started=time.monotonic()
             try:
                 self.connection.settimeout(current())
                 need(self.path=='/v0' and self.headers.get('Transfer-Encoding') is None
@@ -2071,7 +2134,9 @@ def obs2_history_source(config_path):
                 need(checkpoint or validators,'S08_OBS2_PUBLIC_SOURCE_READ_ONLY_CHECKPOINT')
                 admission=read(ROOT/observation_record_name('original-abort-admitted'))
                 need(admission['deadline_monotonic_ns']==config['deadline_monotonic_ns']
-                     and admission['selection_sha256']==config['selection']['sha256_hex'],
+                     and admission['selection_sha256']==config['selection']['sha256_hex']
+                     and admission['clock_sha256']==config['clock']['sha256_hex']
+                     and admission['run_ordinal']==OPERATIONAL_RUN_ORDINAL,
                      'S08_OBS2_PUBLIC_SOURCE_CURRENT_COMMAND_PARENT')
                 started=time.monotonic()
                 connection=http.client.HTTPConnection(host,int(port),timeout=current())
@@ -2094,9 +2159,10 @@ def obs2_history_source(config_path):
                     need(type(value) is dict and type(value.get('ok')) is bool,
                          'S08_OBS2_PUBLIC_SOURCE_VALIDATORS_ENVELOPE')
                     media_type='application/json'
-                sequence+=1;stem=f'{sequence:05}'
                 exact(captured/(stem+'.bin'),payload)
-                persist_freshness_record(captured/(stem+'.json'),dict(request=request,
+                persist_freshness_record(captured/(stem+'.json'),dict(request=request,sequence=sequence,
+                    method='POST',path=self.path,request_body_b64=base64.b64encode(raw).decode(),
+                    request_sha256_hex=base.hashlib.sha256(raw).hexdigest(),source_sha256=sha(captured/'source.json'),
                     response_sha256_hex=base.hashlib.sha256(payload).hexdigest(),response_bytes=len(payload),
                     elapsed_seconds=time.monotonic()-started,deadline_monotonic_ns=config['deadline_monotonic_ns'],
                     native_address=config['native_address'],native_config_sha256=config['native_config']['sha256_hex']))
@@ -2104,8 +2170,13 @@ def obs2_history_source(config_path):
                 self.send_response(200);self.send_header('Content-Type',media_type)
                 self.send_header('Content-Length',str(len(payload)));self.end_headers();self.wfile.write(payload)
             except Exception as error:
-                persist_freshness_record(captured/('failure-'+str(time.monotonic_ns())+'.json'),
-                    dict(error_type=type(error).__name__,code=str(error)[:512],deadline_monotonic_ns=config['deadline_monotonic_ns']))
+                # Retain the first source error even when evidence persistence fails.
+                failure=dict(error_type=type(error).__name__,code=str(error)[:512],sequence=sequence,
+                    method='POST',path=self.path,request_body_b64=base64.b64encode(raw).decode(),
+                    deadline_monotonic_ns=config['deadline_monotonic_ns'])
+                try:persist_freshness_record(captured/('failure-'+stem+'.json'),failure)
+                except Exception as collection_error:
+                    print(json.dumps(dict(primary=failure,collection_error=str(collection_error))),file=sys.stderr,flush=True)
                 self.send_error(400,'READ_ONLY_CHECKPOINT_REFUSED')
             finally:
                 if connection is not None:connection.close()
@@ -2866,18 +2937,30 @@ def original_receiving_local_mounts(mount):
 
 def service_mounts(roles,query_only=False,static_preflight=False):
     """A chain service view contains no original actor or driver private state."""
-    view = ROOT/'core/service-view'
+    view = observation_service_view(static_preflight)
+    if OPERATIONAL_RUN_ORDINAL in (21,22):observation_directory(view)
     private_dir(view)
     for name in ('root','control'):
         private_dir(view/name)
     tree = view/'root'
     ns3_external_evidence=[]
+    copied_inputs={}
+    def copy_input(path,raw):
+        relative=path.relative_to(tree)
+        retained_output=(relative.parts[0]=='results' or path.name.endswith('-snapshot.json'))
+        if OPERATIONAL_RUN_ORDINAL in (21,22) and retained_output:
+            source=ROOT/relative
+            need(observation_file_bytes(source)==raw,'S08_COPIED_INPUT_SOURCE')
+            private_dir(path.parent);exact(path,raw)
+            copied_inputs[str(relative)]=dict(role=str(relative),source_path=str(source),sha256=sha(source))
+        else:replace_view(path,raw)
+
     if OPERATIONAL_RUN_ORDINAL in (21,22):
         for name in ((OPERATIONAL_OBS2_OWNER,OPERATIONAL_NS8_R1_OWNER) if OPERATIONAL_RUN_ORDINAL==22 else (OPERATIONAL_NS8_R1_OWNER,)):
-            replace_view(tree/name,(ROOT/name).read_bytes())
+            copy_input(tree/name,(ROOT/name).read_bytes())
         predecessor=read(ROOT/OPERATIONAL_NS8_R1_OWNER)
         source=_operational_pin(predecessor['prior_closeout'])
-        if source.is_relative_to(ROOT):replace_view(tree/source.relative_to(ROOT),source.read_bytes())
+        if source.is_relative_to(ROOT):copy_input(tree/source.relative_to(ROOT),source.read_bytes())
         else:ns3_external_evidence.append(source)
     if OPERATIONAL_RUN_ORDINAL in (20,21,22):
         # The root retained the existing guest pointer before recreation. Copy
@@ -2886,33 +2969,33 @@ def service_mounts(roles,query_only=False,static_preflight=False):
         pointer=ROOT/'requests/final-external-bob.retained'
         exact(tree/'requests/final-external-bob.retained',pointer.read_bytes())
         exact(tree/'requests/final-external-bob.json',(ROOT/'requests/final-external-bob.json').read_bytes())
-        replace_view(tree/'core/setup.json',(ROOT/'core/setup.json').read_bytes())
+        copy_input(tree/'core/setup.json',(ROOT/'core/setup.json').read_bytes())
     if _TIMING_HOST_PIN is not None:
         correction=timing_host_correction(require_used=True)
         for name in (TIMING_HOST_CORRECTION,TIMING_HOST_USED,TIMING_HOST_STOPPED,'cleanup-1794500706999310205.json',
                      's08-r15-timing-host-correction-v2.json','s08-r15-timing-host-correction.used',
                      's08-operational-extension-performance-r15-timing-retry.json','s08-six-durations-r15-before-env-fix.json',
                      's08-original-transfer-offline-profile-r15-store-corrected.json'):
-            replace_view(tree/name,(ROOT/name).read_bytes())
-        error=Path(correction['evidence']['stderr']['path']);replace_view(tree/error.relative_to(ROOT),error.read_bytes())
+            copy_input(tree/name,(ROOT/name).read_bytes())
+        error=Path(correction['evidence']['stderr']['path']);copy_input(tree/error.relative_to(ROOT),error.read_bytes())
     if OPERATIONAL_STORE_CORRECTED:
         for name in (OPERATIONAL_STORE_CORRECTION,OPERATIONAL_STORE_CORRECTION_USED,'s08-operational-extension-selection-r15.json','cleanup-1794498986803438756.json'):
             source=ROOT/name
-            if source.exists():replace_view(tree/name,source.read_bytes())
+            if source.exists():copy_input(tree/name,source.read_bytes())
     if OPERATIONAL_RUN_ORDINAL==15:
         correction=ns4_prestart_artifact_correction()
         for key in ('failed_selection','failed_roles','failed_reader_adoption','failed_stopped','failed_stderr','original_preflight'):
             source=_operational_pin(correction[key])
-            if source.is_relative_to(ROOT):replace_view(tree/source.relative_to(ROOT),source.read_bytes())
+            if source.is_relative_to(ROOT):copy_input(tree/source.relative_to(ROOT),source.read_bytes())
             else:ns3_external_evidence.append(source)
-        replace_view(tree/OPERATIONAL_NS4_PRESTART_CORRECTION,(ROOT/OPERATIONAL_NS4_PRESTART_CORRECTION).read_bytes())
+        copy_input(tree/OPERATIONAL_NS4_PRESTART_CORRECTION,(ROOT/OPERATIONAL_NS4_PRESTART_CORRECTION).read_bytes())
         authority=intake_only_successor_authority(return_record=True)
         for pin in (authority['original_outcome_evidence'],authority['shared_cut']['signed_replay']):
             source=_operational_pin(pin)
-            if source.is_relative_to(ROOT):replace_view(tree/source.relative_to(ROOT),source.read_bytes())
+            if source.is_relative_to(ROOT):copy_input(tree/source.relative_to(ROOT),source.read_bytes())
             else:ns3_external_evidence.append(source)
         for key in ('original_request','original_result','original_inputs'):
-            source=_operational_pin(authority[key]);replace_view(tree/source.relative_to(ROOT),source.read_bytes())
+            source=_operational_pin(authority[key]);copy_input(tree/source.relative_to(ROOT),source.read_bytes())
     if OPERATIONAL_RUN_ORDINAL in (16,17,18,19,20,21,22):
         authority=intake_only_successor_authority(return_record=True)
         for pin in (authority['original_outcome_evidence'],authority['shared_cut']['signed_replay'],
@@ -2923,23 +3006,23 @@ def service_mounts(roles,query_only=False,static_preflight=False):
                     *((authority['prior_freshness_consumption'],authority['prior_freshness_result']) if OPERATIONAL_RUN_ORDINAL in (20,21,22) else ()),
                     *((authority['prior_freshness_r23_consumption'],authority['prior_freshness_r23_result']) if OPERATIONAL_RUN_ORDINAL in (21,22) else ())):
             source=_operational_pin(pin)
-            if source.is_relative_to(ROOT):replace_view(tree/source.relative_to(ROOT),source.read_bytes())
+            if source.is_relative_to(ROOT):copy_input(tree/source.relative_to(ROOT),source.read_bytes())
             else:ns3_external_evidence.append(source)
         for key in ('original_request','original_result','original_inputs'):
-            source=_operational_pin(authority[key]);replace_view(tree/source.relative_to(ROOT),source.read_bytes())
+            source=_operational_pin(authority[key]);copy_input(tree/source.relative_to(ROOT),source.read_bytes())
     if OPERATIONAL_RUN_ORDINAL==22:
         authority=intake_only_successor_authority(return_record=True)
         for key in ('predecessor_preservation','prior_observation_admission','prior_observation_dispatch','prior_scheduler_failure','prior_terminal'):
             source=_operational_pin(authority[key])
-            if source.is_relative_to(ROOT):replace_view(tree/source.relative_to(ROOT),source.read_bytes())
+            if source.is_relative_to(ROOT):copy_input(tree/source.relative_to(ROOT),source.read_bytes())
             else:ns3_external_evidence.append(source)
     if OPERATIONAL_RUN_ORDINAL==14:
         correction=ns3_prestart_artifact_correction()
         for key in ('failed_selection','failed_roles','failed_reader_adoption','failed_stderr','original_preflight','initial_correction'):
             source=_operational_pin(correction[key])
-            if source.is_relative_to(ROOT):replace_view(tree/source.relative_to(ROOT),source.read_bytes())
+            if source.is_relative_to(ROOT):copy_input(tree/source.relative_to(ROOT),source.read_bytes())
             else:ns3_external_evidence.append(source)
-        replace_view(tree/OPERATIONAL_NS3_PRESTART_CORRECTION,(ROOT/OPERATIONAL_NS3_PRESTART_CORRECTION).read_bytes())
+        copy_input(tree/OPERATIONAL_NS3_PRESTART_CORRECTION,(ROOT/OPERATIONAL_NS3_PRESTART_CORRECTION).read_bytes())
     if OPERATIONAL_RUN_ORDINAL in (12,13,14,15,16,17,18,19,20,21,22):
         successor=read(ROOT/(OPERATIONAL_OBS3_OWNER if OPERATIONAL_RUN_ORDINAL==22 else OPERATIONAL_OBS2_OWNER if OPERATIONAL_RUN_ORDINAL==21 else OPERATIONAL_NS8_R1_OWNER if OPERATIONAL_RUN_ORDINAL==20 else OPERATIONAL_NS8_OWNER if OPERATIONAL_RUN_ORDINAL==19 else OPERATIONAL_NS7_OWNER if OPERATIONAL_RUN_ORDINAL==18 else OPERATIONAL_NS6_OWNER if OPERATIONAL_RUN_ORDINAL==17 else OPERATIONAL_NS5_OWNER if OPERATIONAL_RUN_ORDINAL==16 else OPERATIONAL_NS4_OWNER if OPERATIONAL_RUN_ORDINAL==15 else
                              OPERATIONAL_NS3_OWNER if OPERATIONAL_RUN_ORDINAL==14 else
@@ -2947,23 +3030,23 @@ def service_mounts(roles,query_only=False,static_preflight=False):
         for key in ('failed_clock','failed_selection','failed_cleanup','failed_performance','original_amendment','original_preparation',
                     *(('prior_closeout',) if OPERATIONAL_RUN_ORDINAL in (13,14,15,16,17,18,19,20,21,22) else ())):
             source=_operational_pin(successor[key])
-            if source.is_relative_to(ROOT):replace_view(tree/source.relative_to(ROOT),source.read_bytes())
+            if source.is_relative_to(ROOT):copy_input(tree/source.relative_to(ROOT),source.read_bytes())
             else:ns3_external_evidence.append(source)
     if OPERATIONAL_RUN_ORDINAL in (11,12,13,14,15,16,17,18,19,20,21,22):
         evidence_pin=read(ROOT/OPERATIONAL_ROLES)['_build_metadata']['original_transfer_recovery_evidence']
         source=_operational_pin(evidence_pin,ROOT/'s08-original-transfer-recovery-evidence-r14.json')
-        replace_view(tree/source.name,source.read_bytes())
+        copy_input(tree/source.name,source.read_bytes())
         evidence=read(source)
         for name in ('local_diagnostic','original_failure_stderr','original_request','original_approval'):
             retained=_operational_pin(evidence[name])
             need(retained.is_relative_to(ROOT),'S08_TRANSFER_PRIVATE_EVIDENCE_SCOPE')
-            replace_view(tree/retained.relative_to(ROOT),retained.read_bytes())
+            copy_input(tree/retained.relative_to(ROOT),retained.read_bytes())
         preparation_pin=read(ROOT/OPERATIONAL_ROLES)['_build_metadata']['original_transfer_preparation']
         preparation_path=_operational_pin(preparation_pin,ROOT/'s08-original-transfer-preparation-r14.json')
-        replace_view(tree/preparation_path.name,preparation_path.read_bytes())
+        copy_input(tree/preparation_path.name,preparation_path.read_bytes())
         preparation=read(preparation_path)
         diagnostic=_operational_pin(preparation['diagnostic'],ROOT/'captures/s08-original-transfer-preparation-r14/diagnostic.json')
-        replace_view(tree/diagnostic.relative_to(ROOT),diagnostic.read_bytes())
+        copy_input(tree/diagnostic.relative_to(ROOT),diagnostic.read_bytes())
     if _TAIL_SDK_PIN is not None:
         correction=tail_sdk_correction(require_used=True)
         names=[TAIL_SDK_CORRECTION,TAIL_SDK_USED]
@@ -2972,24 +3055,24 @@ def service_mounts(roles,query_only=False,static_preflight=False):
         if _TAIL_SDK_REVISION==2:
             names += [str(Path(correction[key]['path']).relative_to(ROOT)) for key in
                       ('predecessor_correction','predecessor_used','retry_failure_wait','retry_failure_stderr','retry_cleanup')]
-        for name in names:replace_view(tree/name,(ROOT/name).read_bytes())
+        for name in names:copy_input(tree/name,(ROOT/name).read_bytes())
     if OPERATIONAL_TAIL_ONLY:
         pins,_,_=completed_operational_claim(import_approval=True)
         for name,pin in pins.items():
             if name != 'used':
-                source=Path(pin['path']);replace_view(tree/source.relative_to(ROOT),source.read_bytes())
+                source=Path(pin['path']);copy_input(tree/source.relative_to(ROOT),source.read_bytes())
         for label,owners in [('native-payout',(1,)),('native-onward-received',(1,0)),('final-carol',(2,))]:
             for owner in owners:
                 for name in (f's08-{label}-reopened-owner-{owner}-snapshot.json',f'results/state-{label}-{owner}.json'):
                     source=ROOT/name
                     if source.exists():
                         need(source.is_file() and not source.is_symlink(),'S08_TAIL_RETAINED_OBSERVATION_FILE')
-                        replace_view(tree/name,source.read_bytes())
+                        copy_input(tree/name,source.read_bytes())
         approval=ROOT/'requests/native-onward-approval.json'
-        if approval.exists():replace_view(tree/'requests/native-onward-approval.json',approval.read_bytes())
+        if approval.exists():copy_input(tree/'requests/native-onward-approval.json',approval.read_bytes())
         if OPERATIONAL_RUN_ORDINAL in (10,11,12,13,14,15,16,17,18,19,20,21,22):
             source=ROOT/'s08-native-observer-tail-build.json'
-            replace_view(tree/source.name,source.read_bytes())
+            copy_input(tree/source.name,source.read_bytes())
     if OPERATIONAL_RUN_ORDINAL>=6:
         names=['s08-five-additional-runs-owner-decision.json','s08-five-additional-runs-started-r8.json']
         for ordinal in range(5,OPERATIONAL_RUN_ORDINAL):
@@ -3002,20 +3085,20 @@ def service_mounts(roles,query_only=False,static_preflight=False):
             source=ROOT/name
             if source.exists():
                 need(source.is_file() and not source.is_symlink(),'S08_FURTHER_SAFE_HISTORICAL_METADATA')
-                replace_view(tree/name,source.read_bytes())
+                copy_input(tree/name,source.read_bytes())
     # These records select independently reviewed software and public native
     # context. Original request/results/history trees never enter this view.
     for name in ('runtime.json','owners.json','limits.json','controller-parent.json','original-owner-offline.json',C1_SELECTION,C1_SUPPLEMENT,C1_EXECUTION,C1_EXECUTION_CONSUMED,C1_AUTHORITY,C1_AUTHORITY_CONSUMED,C1_PREPROOF,C1_PREPROOF_CONSUMED,'c1-monitor-activation.json',C2_SELECTION,C2_SUPPLEMENT,C2_EXECUTION,C2R_SELECTION,C2R_SUPPLEMENT,C2R_OWNER_DECISION,C2R_FINAL_QUERY,'c2r-failed-actor.json',C2R_EXECUTION,C2R_QUERY_SELECTION,'c2r-status-failed-actor.json',STARTUP_REISSUE_SELECTION,STARTUP_REISSUE_SUPPLEMENT,STARTUP_REISSUE_DECISION,STARTUP_REISSUE_EXECUTION,STARTUP_REISSUE_EXECUTION_2,UNIT2_QUERY_SELECTION,UNIT2_SUPPLEMENT,UNIT2_DECISION,UNIT3_SELECTION,UNIT3_SUPPLEMENT,UNIT3_DECISION,UNIT3_EXECUTION,UNIT3_QUERY,UNIT3_STOPPED,UNIT3_UNKNOWN_EVIDENCE,UNIT4_SELECTION,UNIT4_SUPPLEMENT,UNIT4_DECISION,UNIT4_UNKNOWN,UNIT4_STOPPED,UNIT4_EXECUTION,UNIT4_COMPLETION_SELECTION,UNIT4_COMPLETION_SUPPLEMENT,UNIT4_COMPLETION_DECISION,UNIT4_COMPLETION_STOPPED,UNIT4_COMPLETION_REPLAY,UNIT4_POSTPROOF_SELECTION,UNIT4_POSTPROOF_STOPPED,RETAINED_COMPLETION_SELECTION,RETAINED_COMPLETION_SUPPLEMENT,RETAINED_COMPLETION_DECISION,'retained-completion-headroom-refusal.json',RETAINED_EXECUTION,RETAINED_EXECUTION_STARTED,RETAINED_EXECUTION_STOPPED,'retained-candidate-reconciliation.json','retained-completion-preflight.json',PROTECTED_SELECTION,PROTECTED_CLOCK,PROTECTED_DECISION,PROTECTED_STOPPED,PROTECTED_RECONCILIATION,PROTECTED_QUERY,PROTECTED_READINESS_SELECTION,PROTECTED_READINESS_CLOCK,PROTECTED_READINESS_DECISION,PROTECTED_READINESS_STOPPED,PROTECTED_READINESS_RECONCILIATION,PROTECTED_READINESS_QUERY,PROTECTED_RELEASE_SELECTION,PROTECTED_RELEASE_CLOCK,PROTECTED_RELEASE_DECISION,PROTECTED_RELEASE_STOPPED,PROTECTED_RELEASE_RECONCILIATION,PROTECTED_RELEASE_EXECUTION_SELECTION,PROTECTED_RELEASE_EXECUTION_CLOCK,PROTECTED_RELEASE_EXECUTION_DECISION,PROTECTED_RELEASE_EXECUTION_STOPPED,PROTECTED_RELEASE_EXECUTION_COMPARISON,PROTECTED_HANDOVER_SELECTION,PROTECTED_HANDOVER_CLOCK,PROTECTED_HANDOVER_DECISION,PROTECTED_HANDOVER_STOPPED,PROTECTED_HANDOVER_RECONCILIATION,PROTECTED_RELEASE_QUERY,PROTECTED_HANDOVER_TIME_SELECTION,PROTECTED_HANDOVER_TIME_CLOCK,PROTECTED_HANDOVER_TIME_DECISION,PROTECTED_HANDOVER_TIME_STOPPED,PROTECTED_HANDOVER_QUERY,PROTECTED_HANDOVER_TIME_STARTUP_SELECTION,PROTECTED_HANDOVER_TIME_STARTUP_CLOCK,PROTECTED_HANDOVER_TIME_STARTUP_DECISION,PROTECTED_HANDOVER_TIME_STARTUP_STOPPED,PROTECTED_HANDOVER_TIME_QUERY,*OPERATIONAL_RETAINED_METADATA,OPERATIONAL_BASE_PERMIT,'s08-operational-extension-run5-permit.json',OPERATIONAL_PERMIT,OPERATIONAL_SELECTION,OPERATIONAL_CLOCK,OPERATIONAL_ROLES,OPERATIONAL_STOPPED,OPERATIONAL_DECISION,OPERATIONAL_READER_ADOPTION,OPERATIONAL_HOST_CORRECTION,OPERATIONAL_HOST_USED,OPERATIONAL_HOST_FAILURE,OPERATIONAL_TIME_OWNER,OPERATIONAL_PRIOR_SELECTION,OPERATIONAL_PRIOR_CLOCK,OPERATIONAL_MASTER,OPERATIONAL_PRIOR_RUN,OPERATIONAL_BASE_QUERY):
         source = ROOT/name
         if source.exists():
             need(source.is_file() and not source.is_symlink(),'S08_SAFE_SERVICE_RECORD')
-            replace_view(tree/name,source.read_bytes())
+            copy_input(tree/name,source.read_bytes())
     if _OPERATIONAL_PROBE_PIN is not None:
         correction=operational_probe_correction(_OPERATIONAL_PROBE_PIN,require_used=True)
         for name in (OPERATIONAL_PROBE_CORRECTION,OPERATIONAL_PROBE_USED,*correction['evidence_sha256']):
             source=ROOT/name
             need(source.is_file() and not source.is_symlink(),'S08_PROBE_SAFE_SERVICE_RECORD')
-            replace_view(tree/name,source.read_bytes())
+            copy_input(tree/name,source.read_bytes())
     if (ROOT/STARTUP_REISSUE_SELECTION).exists():
         selected=read(ROOT/STARTUP_REISSUE_SELECTION);name=selected['context']['predecessor_query_file']
         need(isinstance(name,str) and len(name)<=160
@@ -3025,7 +3108,7 @@ def service_mounts(roles,query_only=False,static_preflight=False):
         need(source.is_file() and not source.is_symlink() and source.resolve()==source
              and sha(source)==selected['query_report_sha256']==selected['context']['query_report_sha256'],
              'S08_STARTUP_REISSUE_SELECTED_QUERY_COPY')
-        replace_view(tree/name,source.read_bytes())
+        copy_input(tree/name,source.read_bytes())
     for name in ('requests','results','recovery-checks'):
         private_dir(tree/name)
     for name in ('restored','public-contacts','s08-import','recovery-inputs'):
@@ -3049,7 +3132,24 @@ def service_mounts(roles,query_only=False,static_preflight=False):
         args.extend(['--bind' if writable else '--ro-bind',str(source),str(destination)])
         if source.is_dir(): directories.add(destination)
     mount(tree,ROOT,True)
-    late_abort_immutable_mounts(mount)
+    mounted_inputs=[]
+    def immutable_mount(path):
+        relative=path.relative_to(ROOT);backing=tree/relative
+        if not os.path.lexists(backing):
+            private_dir(backing.parent);exact(backing,b'')
+        raw=observation_file_bytes(backing,allow_empty=True);info=backing.lstat()
+        source=observation_file_bytes(path)
+        copied={'requests/final-external-bob.json','requests/final-external-bob.retained','core/setup.json'}
+        need(raw==(source if str(relative) in copied else b''),'S08_MOUNT_INPUT_UNEXPECTED_BACKING')
+        mounted_inputs.append(dict(role=str(relative),source_path=str(path),
+            source_sha256=base.hashlib.sha256(source).hexdigest(),
+            backing_sha256=base.hashlib.sha256(raw).hexdigest(),
+            backing_identity=[info.st_dev,info.st_ino,info.st_mode,info.st_uid,info.st_nlink,info.st_size,info.st_mtime_ns,info.st_ctime_ns]))
+        mount(path)
+    late_abort_immutable_mounts(immutable_mount)
+    if mounted_inputs or copied_inputs:
+        exact(view/'mounted-inputs.json',base.encoded(dict(schema='cec-swaps-s08-mounted-inputs-v1',
+            root=str(ROOT),tree=str(tree),inputs=mounted_inputs,copied_inputs=[copied_inputs[key] for key in sorted(copied_inputs)])))
     for source in ns3_external_evidence:mount(source)
     mount(view/'control',ROOT/'core/control',True)
     mount(ROOT/'core/data',writable=True)
@@ -3209,6 +3309,102 @@ def collect_original_abort_retained(tree):
     return dict(identity,pointer_sha256_hex=sha(destination))
 
 
+def mounted_input_roles(view):
+    """Validate both host inputs and exact mount backing files after teardown."""
+    path=view/'mounted-inputs.json'
+    if not os.path.lexists(path):
+        need(OPERATIONAL_RUN_ORDINAL!=22,'S08_MOUNT_INPUT_DESCRIPTION_REQUIRED')
+        return set()
+    description=json.loads(observation_file_bytes(path));tree=view/'root'
+    need(description['schema']=='cec-swaps-s08-mounted-inputs-v1'
+         and description['root']==str(ROOT) and description['tree']==str(tree),
+         'S08_MOUNT_INPUT_DESCRIPTION_SCOPE')
+    rows=description['inputs'];roles=[row['role'] for row in rows]
+    need(len(roles)==len(set(roles)) and (set(roles)==set((*LATE_ABORT_IMMUTABLE_INPUTS,*LATE_ABORT_APPROVAL_INPUTS))
+         or (not roles and OPERATIONAL_RUN_ORDINAL==21)),
+         'S08_MOUNT_INPUT_FINITE_ROLES')
+    if OPERATIONAL_RUN_ORDINAL==22:late_abort_static_inputs()
+    for row in rows:
+        source=ROOT/row['role'];backing=tree/row['role']
+        need(row['source_path']==str(source)
+             and base.hashlib.sha256(observation_file_bytes(source)).hexdigest()==row['source_sha256'],
+             'S08_MOUNT_INPUT_SOURCE_CHANGED')
+        raw=observation_file_bytes(backing,allow_empty=True);info=backing.lstat()
+        need([info.st_dev,info.st_ino,info.st_mode,info.st_uid,info.st_nlink,info.st_size,info.st_mtime_ns,info.st_ctime_ns]
+             ==row['backing_identity'] and base.hashlib.sha256(raw).hexdigest()==row['backing_sha256'],
+             'S08_MOUNT_INPUT_BACKING_CHANGED')
+    for row in description.get('copied_inputs',[]):
+        relative=Path(row['role']);source=ROOT/relative;backing=tree/relative
+        need(not relative.is_absolute() and '..' not in relative.parts and row['role'] not in roles
+             and (relative.parts[0]=='results' or relative.name.endswith('-snapshot.json'))
+             and row['source_path']==str(source),'S08_COPIED_INPUT_SCOPE')
+        original=observation_file_bytes(source)
+        need(base.hashlib.sha256(original).hexdigest()==row['sha256']
+             and observation_file_bytes(backing)==original,'S08_COPIED_INPUT_CHANGED')
+        roles.append(row['role'])
+    return set(roles)
+
+
+def collect_observation_result(tree):
+    """Promote only this dispatched command, including a refusal as refusal DATA."""
+    admission_path=tree/observation_record_name('original-abort-admitted')
+    dispatch_path=(tree/observation_record_name('original-abort-dispatched')).with_suffix('.used')
+    source=tree/'results/final-external-bob.json'
+    if not os.path.lexists(dispatch_path):
+        need(not os.path.lexists(source),'S08_OBSERVATION_RESULT_WITHOUT_DISPATCH')
+        return
+    admitted=json.loads(observation_file_bytes(admission_path))
+    dispatch=json.loads(observation_file_bytes(dispatch_path));scope=dispatch['scope']
+    identity=original_abort_retained_identity(observation_file_bytes(ROOT/'requests/final-external-bob.retained'))
+    need(admitted['run_ordinal']==scope['run_ordinal']==OPERATIONAL_RUN_ORDINAL
+         and dispatch['admission_sha256']==sha(admission_path)
+         and sha(admission_path)==sha(ROOT/observation_record_name('original-abort-admitted'))
+         and admitted['clock_sha256']==scope['selected_clock_sha256']==sha(ROOT/OPERATIONAL_CLOCK)
+         and admitted['selection_sha256']==scope['selection_sha256']==sha(ROOT/OPERATIONAL_SELECTION)
+         and admitted['request_sha256']==scope['request_sha256']==sha(ROOT/'requests/final-external-bob.json')
+         and admitted['original_client_identity']==scope['original_client_identity']==identity
+         and admitted['deadline_monotonic_ns']==scope['deadline_monotonic_ns']==dispatch['deadline_monotonic_ns'],
+         'S08_OBSERVATION_RESULT_DISPATCH_BINDING')
+    raw=observation_file_bytes(source);result=json.loads(raw)
+    need(result['schema']=='cec-swaps-s08-command-result-v1'
+         and result['request_sha256']==admitted['request_sha256']
+         and result['local_request_id']==identity['local_request_id']
+         and result['command_request_sha256']==identity['request_sha256_hex']
+         and result['response']['status'] in ('observed','refused','deferred','stopped','unknown'),
+         'S08_OBSERVATION_RESULT_SCHEMA_AND_REQUEST')
+    destination=observation_result_path();observation_directory(destination.parent)
+    exact(destination,raw)
+    exact(destination.with_suffix('.binding.json'),base.encoded(dict(
+        schema='cec-swaps-s08-observation-result-binding-v1',attempt=observation_attempt_tag(),
+        result_sha256=sha(destination),source_path=str(source),admission_sha256=sha(admission_path),
+        dispatch_sha256=sha(dispatch_path),clock_sha256=admitted['clock_sha256'],
+        selection_sha256=admitted['selection_sha256'],request_sha256=admitted['request_sha256'],
+        status=result['response']['status'])))
+
+
+def selected_observation_result():
+    path=observation_result_path()
+    if not os.path.lexists(path):return path
+    binding=json.loads(observation_file_bytes(path.with_suffix('.binding.json')))
+    tree=observation_service_view()/'root'
+    # Recheck the exact original dispatch and bytes; collection is idempotent.
+    collect_observation_result(tree)
+    need(binding['attempt']==observation_attempt_tag() and binding['result_sha256']==sha(path),
+         'S08_OBSERVATION_SELECTED_RESULT')
+    return path
+
+
+def observation_source_failure():
+    if OPERATIONAL_RUN_ORDINAL not in (21,22):return None
+    config_path=ROOT/observation_record_name('public-source')
+    if not os.path.lexists(config_path):return None
+    captured=observation_capture_root(json.loads(observation_file_bytes(config_path)))
+    failures=sorted(captured.glob('failure-*.json'))
+    if not failures:return None
+    first=json.loads(observation_file_bytes(failures[0]))
+    return RuntimeError('S08_PUBLIC_SOURCE_FIRST_CAUSE: '+first['error_type']+': '+first['code'])
+
+
 class CoreService:
     """Real Core and replacement owner share a private PID namespace.
 
@@ -3236,17 +3432,20 @@ class CoreService:
             except (RuntimeError,subprocess.TimeoutExpired):
                 need(time.monotonic_ns() < deadline,'S08_CORE_SUPERVISOR_START_TIMEOUT'); time.sleep(.2)
         return self
-    def __exit__(self,*unused):
+    def __exit__(self,exc_type=None,exc=None,tb=None):
         if self.process is None:return
         # The selected wallet phase owns actor Stop and its terminal report.
         # Capture that DATA before dismantling the serving namespace, including
         # failed phases; missing reports remain missing, never successful Stop.
+        errors=[]
+        def attempt(stage,action):
+            try:action()
+            except BaseException as error:errors.append((stage,error))
         if OPERATIONAL_RUN_ORDINAL in (18,19,20,21,22):
-            self.journey.intake_provider_teardown()
+            attempt('provider_terminal',self.journey.intake_provider_teardown)
         before_teardown=self.journey.c1 and OPERATIONAL_RUN_ORDINAL in (14,15,16,17,18,19,20,21,22)
-        try:
-            if before_teardown:self.collect()
-        finally:
+        if before_teardown:attempt('collection_before_teardown',self.collect)
+        def stop():
             try:
                 if self.process.poll() is None:
                     try:self.client.rpc('stop')
@@ -3254,23 +3453,74 @@ class CoreService:
                     try:self.process.wait(timeout=45)
                     except subprocess.TimeoutExpired:self.journey.capture.stop_one(self.process)
             finally:
-                need(self.process.poll() is not None,'S08_PRIVATE_CORE_SERVICE_STOPPED')
-                if self.journey.c1 and not before_teardown:self.collect()
+                if self.process.poll() is None:self.journey.capture.stop_one(self.process)
+        attempt('service_stop',stop)
+        attempt('service_stopped',lambda:need(self.process.poll() is not None,'S08_PRIVATE_CORE_SERVICE_STOPPED'))
+        if self.journey.c1:attempt('collection_after_teardown',self.collect)
+        source_cause=None
+        if errors or exc is not None:
+            try:source_cause=observation_source_failure()
+            except Exception as error:errors.append(('source_failure_lookup',error))
+            primary=source_cause or exc
+            evidence=dict(primary=(dict(type=type(primary).__name__,error=str(primary)) if primary is not None else
+                dict(stage=errors[0][0],type=type(errors[0][1]).__name__,error=str(errors[0][1]))),
+                secondary=[dict(stage=stage,type=type(error).__name__,error=str(error)) for stage,error in errors],
+                service_stopped=self.process.poll() is not None)
+            if source_cause is not None and exc is not None:
+                evidence['secondary'].insert(0,dict(stage='phase',type=type(exc).__name__,error=str(exc)))
+            self.collection_outcome=evidence
+            try:persist_freshness_record(self.view/('collection-failure-'+str(time.monotonic_ns())+'.json'),evidence)
+            except Exception as error:
+                print(json.dumps(dict(evidence,persistence_error=str(error))),file=sys.stderr,flush=True)
+            if source_cause is not None:raise source_cause from exc
+            if exc is None:raise errors[0][1]
+        return False
+    def collect_after_phase(self,primary=None):
+        source_cause=None
+        if primary is not None:
+            try:source_cause=observation_source_failure()
+            except Exception as error:primary.add_note('S08_SOURCE_FAILURE_LOOKUP: '+str(error))
+        try:self.collect()
+        except BaseException as secondary:
+            cause=primary
+            try:cause=observation_source_failure() or cause
+            except Exception as diagnostic_error:
+                secondary.add_note('S08_SOURCE_FAILURE_LOOKUP: '+str(diagnostic_error))
+            if cause is None:raise
+            evidence=dict(primary=dict(type=type(cause).__name__,error=str(cause)),
+                secondary=dict(type=type(secondary).__name__,error=str(secondary)))
+            cause.add_note('S08_COLLECTION_SECONDARY: '+str(secondary))
+            try:persist_freshness_record(self.view/('phase-collection-failure-'+str(time.monotonic_ns())+'.json'),evidence)
+            except Exception as error:cause.add_note('S08_COLLECTION_RECORD_FAILURE: '+str(error))
+            if cause is not primary:raise cause from secondary
+        else:
+            if source_cause is not None:raise source_cause from primary
     def sync_input(self,name):
         source = ROOT/name
         need(source.is_file() and not source.is_symlink(),'S08_SELECTED_SERVICE_INPUT')
         replace_view(self.view/'root'/name,source.read_bytes())
     def collect(self):
         tree = self.view/'root'
+        inputs=mounted_input_roles(self.view)
         collect_original_abort_retained(tree)
+        if OPERATIONAL_RUN_ORDINAL in (21,22):collect_observation_result(tree)
         if OPERATIONAL_TAIL_ONLY:
             approval=tree/'requests/native-onward-approval.json'
             if approval.exists():
                 need(approval.is_file() and not approval.is_symlink(),'S08_TAIL_APPROVAL_FILE')
                 exact(ROOT/'requests/native-onward-approval.json',approval.read_bytes())
         for source in list((tree/'results').glob('*'))+list(tree.glob('s08-*-snapshot.json'))+list(tree.glob('s08-*-actor.json'))+list(tree.glob('core-loss-preflight.json'))+list(tree.glob('monitor-completion.json'))+list(tree.glob('package-activation.json'))+list(tree.glob('s08-c1-*.json'))+list(tree.glob('c1-*.json'))+list(tree.glob('c2-*.json'))+list(tree.glob('c2r-*.json'))+list(tree.glob('startup-reissue-*.json'))+list(tree.glob('unit2-consumption-reconciliation*.json'))+list(tree.glob('unit3-recovery-preflight*.json'))+list(tree.glob('unit4-recovery-preflight*.json'))+list(tree.glob('unit4-consumption-reconciliation*.json'))+list(tree.glob('retained-completion-preflight*.json'))+list(tree.glob('retained-candidate-reconciliation*.json'))+list(tree.glob(PROTECTED_QUERY))+list(tree.glob(PROTECTED_READINESS_QUERY))+list(tree.glob(PROTECTED_RELEASE_QUERY))+list(tree.glob(PROTECTED_HANDOVER_QUERY))+list(tree.glob(PROTECTED_HANDOVER_TIME_QUERY))+list(tree.glob(OPERATIONAL_QUERY))+list(tree.glob('s08-obs[23]-*.json'))+list(tree.glob('s08-obs[23]-*.used'))+list(tree.glob('s08-intake-core-freshness-r2[45].*'))+list((tree/'executor-stderr').glob('abort-schedule-failure-*.json')):
+            relative=str(source.relative_to(tree))
+            if relative in inputs:continue
+            if OPERATIONAL_RUN_ORDINAL in (21,22) and relative=='results/final-external-bob.json':continue
+            need(OPERATIONAL_RUN_ORDINAL not in (21,22) or source.parent!=tree/'results',
+                 'S08_OBSERVATION_UNEXPECTED_RESULT_OUTPUT')
             need(source.is_file() and not source.is_symlink(),'S08_SERVICE_RESULT_FILE')
-            destination = ROOT/source.relative_to(tree)
+            need(source.stat().st_size>0,'S08_SERVICE_RESULT_EMPTY')
+            attempt_output=(OPERATIONAL_RUN_ORDINAL in (21,22) and
+                            (source.parent==tree/'results' or source.name.endswith(('-actor.json','-snapshot.json'))))
+            destination = (observation_attempt_root()/'produced' if attempt_output else ROOT)/source.relative_to(tree)
+            if attempt_output:observation_directory(destination.parent)
             if destination.exists(): need(destination.read_bytes() == source.read_bytes(),'S08_ORIGINAL_RESULT_UNCHANGED')
             else: exact(destination,source.read_bytes())
 
@@ -3425,7 +3675,10 @@ def late_abort_first_cause(outer):
     """Recover the selected guest's durable cause across outer Deadline/Frame."""
     if OPERATIONAL_RUN_ORDINAL!=22:return None
     paths=set((ROOT/'executor-stderr').glob('abort-schedule-failure-*.json'))
-    paths.update((ROOT/'core/service-view/root/executor-stderr').glob('abort-schedule-failure-*.json'))
+    # The executor already has the local spool; a failed setup may precede its
+    # selection mount. Diagnostics must not replace that first cause.
+    if (ROOT/OPERATIONAL_SELECTION).exists():
+        paths.update((observation_service_view()/'root/executor-stderr').glob('abort-schedule-failure-*.json'))
     records=[]
     for path in paths:
         need(path.is_file() and not path.is_symlink() and path.stat().st_size<=128*1024,
@@ -3718,7 +3971,7 @@ def supervisor():
     need(inner.returncode == 0,'S08_CORE_EXECUTOR_TERMINAL_FAILURE')
 
 def supervised_exec():
-    endpoint = ROOT/'core/service-view/control/service.sock'
+    endpoint = observation_service_view()/'control/service.sock'
     env = {key:value for key,value in os.environ.items() if key.startswith(('CEC_SWAPS_S08_',
         'CEC_NAM_PHASE_DEADLINE_NS','CEC_NAM_NATIVE_READY_')) and key not in
         ('CEC_NAM_NATIVE_READY_FD','CEC_NAM_NATIVE_READY_LAUNCHER')}
@@ -3861,7 +4114,7 @@ def phase(capture,roles,name,height=1,native_ready=None,completed_without_ready=
             env['CEC_SWAPS_S08_C1_PREPROOF_CORRECTION']=str(ROOT/C1_PREPROOF)
     if OPERATIONAL_RUN_ORDINAL in (21,22) and name=='command':
         admit_obs2_original_abort(deadline)
-        tree=ROOT/'core/service-view/root'
+        tree=observation_service_view()/'root'
         if tree.is_dir():
             exact(tree/observation_record_name('original-abort-admitted'),(ROOT/observation_record_name('original-abort-admitted')).read_bytes())
     if 'CEC_SWAPS_S08_C2R_QUERY_SELECTION' in env:
@@ -9115,8 +9368,11 @@ class Journey(native.Journey):
             self.sandbox.sync_input(Path(extra['CEC_SWAPS_S08_REQUEST']).relative_to(ROOT))
         try:
             phase(self.capture,self.roles,name,target,native_ready=ready if release else None,completed_without_ready=completed_without_ready,**extra)
-        finally:
-            if self.sandbox is not None:self.sandbox.collect()
+        except BaseException as primary:
+            if self.sandbox is not None:self.sandbox.collect_after_phase(primary)
+            raise
+        else:
+            if self.sandbox is not None:self.sandbox.collect_after_phase()
 
     def snapshot(self,name,owners=(0,1,2),height=None):
         paths = [ROOT/f's08-{name}-reopened-owner-{n}-snapshot.json' for n in owners]
@@ -9151,11 +9407,16 @@ class Journey(native.Journey):
         request = ROOT/'requests'/f'{label}.json'
         exact(request,base.encoded(dict(schema='cec-swaps-s08-command-v1',label=label,owner=owner,
             operation=operation,drop_native_ack=False)))
-        result = ROOT/'results'/f'{label}.json'
-        need(not result.exists(),'S08_COMMAND_IS_SINGLE_USE')
+        result = (observation_result_path() if OPERATIONAL_RUN_ORDINAL in (21,22) and label=='final-external-bob'
+                  else ROOT/'results'/f'{label}.json')
+        need(not os.path.lexists(result),'S08_COMMAND_IS_SINGLE_USE')
         self.step('command',release=operation['op'] in ('fund','claim','protective_claim','refund','continue'),
             CEC_SWAPS_S08_REQUEST=str(request))
+        if OPERATIONAL_RUN_ORDINAL in (21,22) and label=='final-external-bob':selected_observation_result()
         value = read(result)
+        if OPERATIONAL_RUN_ORDINAL in (21,22) and label=='final-external-bob' and value['response']['status']!='observed':
+            cause=observation_source_failure()
+            if cause is not None:raise cause
         need(value['request_sha256'] == sha(request)
              and value['response']['status'] not in ('refused','deferred','stopped','unknown'),
              'S08_ACTUAL_COMMAND_COMPLETION')
@@ -9369,6 +9630,8 @@ class Journey(native.Journey):
 
     def abort_check(self,label,owner,trade,fund_tx,decision,backing=None,consumed_by=None):
         retained=ROOT/'results'/f'{label}.json'
+        if OPERATIONAL_RUN_ORDINAL in (21,22) and label=='final-external-bob':
+            retained=selected_observation_result()
         if OPERATIONAL_TAIL_ONLY and retained.exists():
             request=ROOT/'requests'/f'{label}.json';saved=read(retained)
             need(label=='final-external-bob' and saved['request_sha256']==sha(request)
@@ -10585,9 +10848,10 @@ class IntakeOnlyJourney(Journey):
         report_prefix=('s08-'+extra['CEC_SWAPS_S08_LABEL']+'-owner-'+extra['CEC_SWAPS_S08_OWNER']
                        if name=='snapshot' else 's08-final-external-bob')
         report_pattern=report_prefix+'*-actor.json'
-        before=set(ROOT.glob(report_pattern))
-        guest_tree=ROOT/'core/service-view/root'
-        before.update(ROOT/path.relative_to(guest_tree) for path in guest_tree.glob(report_pattern))
+        produced=(observation_attempt_root()/'produced' if OPERATIONAL_RUN_ORDINAL in (21,22) else ROOT)
+        before=set(produced.glob(report_pattern))
+        guest_tree=observation_service_view()/'root'
+        before.update(produced/path.relative_to(guest_tree) for path in guest_tree.glob(report_pattern))
         completed=False;reports=[]
         try:
             result=super().step(name,height,release=False,**extra)
@@ -10596,10 +10860,10 @@ class IntakeOnlyJourney(Journey):
             # Terminal DATA belongs to the actor even if its phase refused.
             # Preserve every discovered report before judging successful Stop;
             # missing terminal counters remain UNKNOWN.
-            paths=set(ROOT.glob(report_pattern))-before
+            paths=set(produced.glob(report_pattern))-before
             for guest in guest_tree.glob(report_pattern):
-                if ROOT/guest.relative_to(guest_tree) not in before:
-                    host=ROOT/guest.relative_to(guest_tree)
+                if produced/guest.relative_to(guest_tree) not in before:
+                    host=produced/guest.relative_to(guest_tree)
                     paths.add(host if host.exists() else guest)
             for path in sorted(paths):
                 report=read(path)
@@ -10639,7 +10903,8 @@ class IntakeOnlyJourney(Journey):
             need(all(row in evidence['actor_reports'] for row in phase['actor_reports']),'S08_NS8_RETAINED_BOB_REPORT_JOIN')
         for row in evidence['actor_reports']:
             path=Path(row['path'])
-            need(path.parent==ROOT and path.name.startswith('s08-final-external-bob') and path.name.endswith('-actor.json'),
+            produced=(observation_attempt_root()/'produced' if OPERATIONAL_RUN_ORDINAL in (21,22) else ROOT)
+            need(path.parent==produced and path.name.startswith('s08-final-external-bob') and path.name.endswith('-actor.json'),
                  'S08_NS8_RETAINED_BOB_REPORT_PATH')
             terminal=read(_operational_pin({key:row[key] for key in ('path','sha256_hex')}))
             need(row['terminal_fields_complete'] is True and terminal['outcome']=='stopped'
@@ -10687,6 +10952,7 @@ class IntakeOnlyJourney(Journey):
         def pin(path):return dict(path=str(path),sha256_hex=sha(path))
         path=ROOT/observation_record_name('public-source')
         persist_freshness_record(path,dict(schema='cec-swaps-s08-obs2-public-source-v1',
+            run_ordinal=OPERATIONAL_RUN_ORDINAL,capture_root=str(observation_attempt_root()/'public-source'),
             source_address=self.runtime['history_address'],native_address=self.run.manifest['validators'][0]['api_address'],
             history_trust=pin(ROOT/'restored/bob/original-inputs/history-trust'),native_config=pin(native_config),
             clock=pin(ROOT/OPERATIONAL_CLOCK),selection=pin(ROOT/OPERATIONAL_SELECTION),deadline_monotonic_ns=deadline))
@@ -10714,7 +10980,8 @@ class IntakeOnlyJourney(Journey):
             exact(request,base.encoded(dict(schema='cec-swaps-s08-command-v1',label=label,owner=owner,
                 operation=dict(op='external',trade_id_hex=trade,operation=operation),drop_native_ack=False)))
             require_intake_only_phase('command',dict(CEC_SWAPS_S08_REQUEST=str(request)))
-            need(not (ROOT/'results/final-external-bob.json').exists(),'S08_COMMAND_IS_SINGLE_USE')
+            output=(observation_result_path() if OPERATIONAL_RUN_ORDINAL in (21,22) else ROOT/'results/final-external-bob.json')
+            need(not os.path.lexists(output),'S08_COMMAND_IS_SINGLE_USE')
         if OPERATIONAL_RUN_ORDINAL in (16,17,18,19,20):
             started=time.monotonic()
             used=ROOT/f's08-intake-core-freshness-r{OPERATIONAL_RUN_ORDINAL+3}.used'
@@ -10823,7 +11090,10 @@ class IntakeOnlyJourney(Journey):
             if OPERATIONAL_RUN_ORDINAL in (17,18,19,20,21,22):
                 if reused is None:self.intake_completed_stages.add('carol_observation_seconds')
                 self.require_operational_headroom()
-            bob_observation_retained=(ROOT/'results/final-external-bob.json').exists()
+            bob_path=(selected_observation_result() if OPERATIONAL_RUN_ORDINAL in (21,22) else ROOT/'results/final-external-bob.json')
+            bob_observation_retained=bob_path.exists()
+            if bob_observation_retained:
+                need(read(bob_path)['response']['status']=='observed','S08_TAIL_EXACT_RETAINED_FINAL_OBSERVATION')
             if reused is not None and bob_observation_retained:self.reuse_ns8_bob_terminal()
             external['bob'],_=self.abort_check('final-external-bob',1,trade,funding['transaction_id_hex'],
                 'native_resolved',backing,consumed_by=claim_tx)

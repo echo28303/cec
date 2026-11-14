@@ -1815,6 +1815,60 @@ and durable state, finish offline reporting/topic publication and stop. No autom
 redispatch, new slot, renewal, main merge or S09. The maintained S08 report records
 the actual outcome, all six timing categories and unsupported values as UNMEASURED.
 
+### S08-OBS4: attempt evidence lifecycle; original successor unused
+
+The v0.12.0 scoped repair removes the shared mutable capture/output location.
+`observation_attempt_tag` derives the location from the exact finite ordinal,
+revision and selected execution digest. The bridge config binds that location,
+the selected source, clock and absolute parent. The source exclusively allocates
+its capture directory before serving; another start cannot reset its sequence.
+Request method/path/body, sequence, source association and response bytes/hash
+remain together. Historical `obs2-public-source` bytes stay in place.
+
+The same attempt location owns the service view and separately retained Bob
+result. The original command label, request and UNKNOWN receipt are unchanged.
+Collection authenticates the new result against its admission, dispatch, clock,
+selection and original client identity; a refused response remains a refusal.
+Both final consumers reject it. No native or Bitcoin verifier was replaced.
+
+The existing finite builder now records immutable mount roles and exact backing
+identities. Only its three intentional input copies may have nonempty backing;
+other mount-only backing must be empty. Collection verifies host pins and backing
+identity/content before excluding those inputs, including after namespace teardown.
+Retained result/snapshot copies from the finite builder are also inputs, not fresh
+outputs. Unexpected results and missing/empty/changed mandatory output still refuse.
+Identical collection does not rewrite evidence. Source error, phase error,
+collection error and actual cleanup remain separately attributable; collector
+failure cannot skip dependency shutdown.
+
+`PYTHONPATH=scripts python3 -B scripts/test_swaps_s08_lifecycle.py` runs one
+disposable connected rehearsal with the shared bridge, builder, both restrictions,
+scheduler and collector. It seeds earlier captures, approvals and a refused result;
+uses successive selected attempts, multiple requests/two targets, fresh/stale Core
+facades, collection before/after teardown and repeated collection; and checks
+duplicate, path, scope, permissions, output and first-cause refusals. Facades are
+plumbing evidence only. Final execution passed in7.391s; focused existing checks
+and one bounded independent review also passed. No broad proof/swap campaign ran.
+
+**Live closeout is BLOCKED; slot23/r26/v20 remains unused and unallocated.**
+Installed22 and stopped H5928 were checked against retained metadata and both-view
+closed records. The earlier2145s action forecast plus600s cleanup already exceeded
+215 nominal blocks/2580s. Moving120s immutable joins offline still leaves2625s,
+45s too much. Allowing120s additional public-history growth/variance across two
+targets restores a2745s planning total,165s too much; original BTC and accountant
+allocations remain unmeasured. This is a forecast, not a new protocol bound.
+Current RPC/accounting and authenticated Stop cannot be relabeled offline work.
+
+No successor23 selector, artifact adoption, original clock, service startup,
+observation, refresh or accountant was performed. Native/Store/SDK selectors keep
+their existing closed upper bound. Python changes invalidate a future embedded
+`cec-lab` generator selection; any later explicitly authorized adoption must check
+that closure and all finite selectors. Historical compiled roles and optimization
+receipts remain historical, not current execution claims. Signed300/300/2,
+H/H+1 and H timestamp, protected-base lease, native6144/monitor6143, handovers,
+capacity and all consumed financial records remain unchanged. Stop before any
+automatic new slot, main merge or S09. The S08 report owns the complete return.
+
 ### S08-OBS3: late scheduler namespace repair and one successor
 
 OBS2 ordinal21/r24/v18 is consumed and closed. Its late decision failed while

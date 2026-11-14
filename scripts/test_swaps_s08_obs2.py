@@ -53,7 +53,8 @@ class Obs2Tests(unittest.TestCase):
             current.intake_authority={};current.core=mock.Mock()
             operation=dict(operation='abort')
             with mock.patch.object(current,'command',return_value={'observed':True}) as command, \
-                 mock.patch.object(s,'obs2_prior_evidence'),mock.patch.object(s,'record_successor_timing'):
+                 mock.patch.object(s,'obs2_prior_evidence'),mock.patch.object(s,'record_successor_timing'), \
+                 mock.patch.object(s,'observation_result_path',return_value=s.ROOT/'results/current-attempt.json'):
                 self.assertEqual(current.external('final-external-bob',1,s.C1_TRADE,operation),{'observed':True})
             self.assertEqual(command.call_count,1);current.core.validate.assert_not_called();current.core.refresh.assert_not_called()
             current.height=lambda:6001;current.native_height_bounds=lambda:(6144,6143)
@@ -116,7 +117,8 @@ class Obs2Tests(unittest.TestCase):
             result=s.ROOT/'results/final-external-bob.json'
             result.write_bytes(s.base.encoded(dict(request_sha256=s.sha(request),response=dict(status='unknown'))))
             current=s.IntakeOnlyJourney.__new__(s.IntakeOnlyJourney)
-            with mock.patch.object(current,'external',side_effect=AssertionError('redispatch')):
+            with mock.patch.object(current,'external',side_effect=AssertionError('redispatch')), \
+                 mock.patch.object(s,'selected_observation_result',return_value=result):
                 with self.assertRaisesRegex(RuntimeError,'EXACT_RETAINED_FINAL_OBSERVATION'):
                     current.abort_check('final-external-bob',1,s.C1_TRADE,'11'*32,'native_resolved')
 
@@ -138,20 +140,21 @@ class Obs2Tests(unittest.TestCase):
             try:
                 s.ROOT=Path(directory);deadline=time.monotonic_ns()+2*10**9
                 def put(name,value):
-                    path=s.ROOT/name;path.write_bytes(s.base.encoded(value))
+                    path=s.ROOT/name;path.write_bytes(s.base.encoded(value));path.chmod(0o600)
                     return dict(path=str(path),sha256_hex=s.sha(path))
-                selection=put('selection.json',{})
-                clock=put('clock.json',dict(schema='cec-swaps-s08-operational-extension-clock-v18',run_ordinal=21,
+                selection=put(s.OPERATIONAL_SELECTION,{})
+                clock=put(s.OPERATIONAL_CLOCK,dict(schema='cec-swaps-s08-operational-extension-clock-v18',run_ordinal=21,
                     boot_id=Path('/proc/sys/kernel/random/boot_id').read_text().strip(),
                     action_deadline_monotonic_ns=deadline,selection_sha256=selection['sha256_hex']))
                 address=f'127.0.0.1:{upstream.server_address[1]}'
-                config=dict(schema='cec-swaps-s08-obs2-public-source-v1',source_address='127.0.0.1:19457',
+                config=dict(schema='cec-swaps-s08-obs2-public-source-v1',run_ordinal=21,
+                    capture_root=str(s.observation_attempt_root()/'public-source'),source_address='127.0.0.1:19457',
                     native_address=address,deadline_monotonic_ns=deadline,clock=clock,selection=selection,
                     history_trust=put('trust.json',dict(history=dict(source=dict(address='127.0.0.1:19457')))),
                     native_config=put('node.json',dict(api_address=address)))
                 path=s.ROOT/'s08-obs2-public-source-r24.json';path.write_bytes(s.base.encoded(config))
-                put('s08-obs2-original-abort-admitted-r24.json',dict(deadline_monotonic_ns=deadline,
-                    selection_sha256=selection['sha256_hex']))
+                put('s08-obs2-original-abort-admitted-r24.json',dict(deadline_monotonic_ns=deadline,run_ordinal=21,
+                    clock_sha256=clock['sha256_hex'],selection_sha256=selection['sha256_hex']))
                 bound=[];ready=threading.Event();original=http.server.HTTPServer
                 def fixture_server(address,handler):
                     server=original(('127.0.0.1',0),handler);bound.append(server.server_address);ready.set();return server
@@ -170,7 +173,7 @@ class Obs2Tests(unittest.TestCase):
                     self.assertEqual(call(dict(operation='submit_payment',payment_b64='AA=='))[0],400)
                     self.assertEqual(len(requests),2)
                     thread.join(timeout=3);self.assertFalse(thread.is_alive());self.assertEqual(errors,[])
-                self.assertEqual(len(list((s.ROOT/'obs2-public-source').glob('*.bin'))),2)
+                self.assertEqual(len(list(s.observation_capture_root(config).glob('*.bin'))),2)
                 with self.assertRaisesRegex(RuntimeError,'PARENT_EXPIRED'):s.obs2_history_source(path)
             finally:upstream.shutdown();native_thread.join()
 
