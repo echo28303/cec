@@ -463,6 +463,62 @@ fn response_valid_context(
             })
 }
 
+/// Offer results bind the exact retained mutation, including reads of a
+/// pending signature. This does not interpret a Query as authority to resume.
+#[cfg(feature = "pndr-send-candidate")]
+fn offer_response_valid(response: &RuntimeResponse, command: &TypedRuntimeCommand) -> bool {
+    let TypedRuntimeCommand::Swap {
+        operation: crate::swap_owner::Command::Offer { operation },
+    } = command
+    else {
+        return true;
+    };
+    use crate::swap_offer::Command as C;
+    let expected = match operation {
+        C::Query {
+            command_id,
+            request_digest_hex,
+        }
+        | C::Resume {
+            command_id,
+            request_digest_hex,
+        } => Some((command_id.as_str(), request_digest_hex.clone())),
+        _ => operation.retained_mutation_id().and_then(|id| {
+            operation
+                .request_digest_hex()
+                .ok()
+                .map(|digest| (id, digest))
+        }),
+    };
+    // Refusals and transport uncertainty carry no invented successful result.
+    if !matches!(
+        response.status,
+        ResponseStatus::Accepted | ResponseStatus::Observed
+    ) {
+        return response.swap.is_none();
+    }
+    let Some((id, digest)) = expected else {
+        return response.error_code.is_none()
+            && response.command_id.is_none()
+            && response
+                .swap
+                .as_ref()
+                .is_some_and(serde_json::Value::is_object);
+    };
+    response.error_code.is_none()
+        && response.command_id.as_deref() == Some(id)
+        && response.swap.as_ref().is_some_and(|value| {
+            value.as_object().is_some_and(|object| object.len() == 4)
+                && value["command_id"].as_str() == Some(id)
+                && value["request_digest_hex"].as_str() == Some(digest.as_str())
+                && matches!(
+                    value["state"].as_str(),
+                    Some("COMPLETED" | "PENDING" | "NOT_FOUND")
+                )
+                && value["result"].is_object()
+        })
+}
+
 #[cfg(feature = "pndr-send-candidate")]
 fn recovered_operation_response_valid(
     response: &RuntimeResponse,
@@ -888,6 +944,7 @@ impl TypedRuntimeCommand {
                 | crate::swap_owner::Command::ProtectiveClaim { command_id, .. }
                 | crate::swap_owner::Command::Refund { command_id, .. }
                 | crate::swap_owner::Command::Continue { command_id } => Some(command_id),
+                crate::swap_owner::Command::Offer { operation } => operation.command_id(),
                 _ => None,
             },
             Self::CommandStatus { command_id } => Some(command_id),
@@ -2081,7 +2138,8 @@ fn call_guarded_peer_until(
     }
     #[cfg(feature = "pndr-send-candidate")]
     let contact_valid = response.as_ref().is_ok_and(|r| {
-        recovered_operation_response_valid(r, &disclosure_context)
+        offer_response_valid(r, &disclosure_context)
+            && recovered_operation_response_valid(r, &disclosure_context)
             && disclosure_response_valid(r, &disclosure_context)
             && r.swap
                 .as_ref()

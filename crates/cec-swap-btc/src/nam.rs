@@ -2211,6 +2211,14 @@ impl LocalNamAdapter {
     pub fn requires_native(&self, id: Digest32) -> EngineResult<bool> {
         Ok(self.attempt(id)?.action.needs_native())
     }
+    /// Discovery provenance gates only new external funding. Claim and Refund
+    /// retain their established protective obligations after quote expiry.
+    pub fn requires_offer_association(&self, id: Digest32) -> EngineResult<bool> {
+        Ok(matches!(
+            &self.attempt(id)?.action,
+            ExternalAction::Fund { .. }
+        ))
+    }
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CheckedDelivery {

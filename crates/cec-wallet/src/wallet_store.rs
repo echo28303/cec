@@ -13,6 +13,9 @@ pub(crate) mod pndr_recovery;
 #[cfg(feature = "pndr-send-candidate")]
 #[path = "swap_owner_store.rs"]
 pub(crate) mod swap_owner_store;
+#[cfg(feature = "pndr-send-candidate")]
+#[path = "swap_offer_store.rs"]
+pub(crate) mod swap_offer_store;
 use crate::{
     Result, WalletError,
     indexed_store::{self, CurrentIndexKey, Cursor, IndexedStore, Work},

@@ -1,5 +1,9 @@
 # Current-NAM swap contract and native enforcement handoff
 
+[S09 offers](s09-offers.md) defines signed public discovery, private current-NAM
+negotiation and durable whole-fill selection through the existing owner/CLI.
+Its P1 evidence stops before a funded journey and does not complete whole S09.
+
 S01 supplies bilateral signed terms and independent trade approval. S03 connects
 protected native escrow proofs to common monetary verification, certificates,
 fees and guarded application. S04 extends the existing wallet owner, encrypted

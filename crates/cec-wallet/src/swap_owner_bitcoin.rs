@@ -355,6 +355,24 @@ impl PndrOwnerBackend {
             | External::ReplaceBitcoin { attempt_id_hex, .. } => Some(full_id(attempt_id_hex)?),
             _ => None,
         };
+        let new_exposure = match &operation {
+            External::PrepareBitcoin { action } => {
+                matches!(action, cec_swap_btc::nam::ExternalAction::Fund { .. })
+            }
+            _ => original_attempt
+                .map(|id| {
+                    adapter
+                        .requires_offer_association(id)
+                        .map_err(external_boundary_error)
+                })
+                .transpose()?
+                .unwrap_or(false),
+        };
+        if new_exposure {
+            self.wallet
+                .store
+                .require_s09_funding(&trade.approval_data())?;
+        }
         if let Some(id) = original_attempt {
             if reserve_bitcoin_attempt(&mut self.wallet.store, &adapter, trade.approval, id)? {
                 self.wallet.refresh_view(&mut self.view)?;

@@ -596,6 +596,66 @@ impl OperatorResult {
     }
 }
 
+/// Explicit private-to-public projection. Decode and verify the dedicated
+/// public schema; no private terms or operator fields enter the output bytes.
+#[cfg(feature = "pndr-send-candidate")]
+pub fn export_swap_advertisement(input: &Path, output: &Path) -> Result<()> {
+    let result: OperatorResult = serde_json::from_slice(&read_private_file(input, RECORD_BYTES)?)
+        .map_err(|_| ClientError::Invalid)?;
+    if result.schema != "cec-wallet-runtime-client-output-v1"
+        || result.response.schema != runtime_ipc::SCHEMA
+        || result.response.error_code.is_some()
+        || !matches!(
+            result.response.status,
+            ResponseStatus::Accepted | ResponseStatus::Observed
+        )
+    {
+        return Err(ClientError::Invalid);
+    }
+    let wrapper = result.response.swap.as_ref().ok_or(ClientError::Invalid)?;
+    if wrapper["state"] != "COMPLETED"
+        || wrapper["command_id"].as_str() != result.original_command_id.as_deref()
+        || result.original_command_id.is_none()
+    {
+        return Err(ClientError::Invalid);
+    }
+    let encoded = wrapper["result"]["advertisement_b64"]
+        .as_str()
+        .ok_or(ClientError::Invalid)?;
+    let bytes = cec_api::decode(encoded, cec_swap_core::nam_offer::MAX_PUBLIC_ENVELOPE)
+        .map_err(|_| ClientError::Invalid)?;
+    if cec_api::encode(&bytes) != encoded {
+        return Err(ClientError::Invalid);
+    }
+    let ad = cec_swap_core::nam_offer::SignedAdvertisement::from_json(&bytes)
+        .map_err(|_| ClientError::Invalid)?;
+    let public = ad.to_json().map_err(|_| ClientError::Invalid)?;
+    let parent = output.parent().ok_or(ClientError::PrivatePath)?;
+    if !output.is_absolute()
+        || fs::canonicalize(parent)
+            .map_err(|_| ClientError::PrivatePath)?
+            .as_os_str()
+            != parent.as_os_str()
+        || output.file_name().is_none()
+    {
+        return Err(ClientError::PrivatePath);
+    }
+    let metadata = fs::symlink_metadata(parent).map_err(|_| ClientError::PrivatePath)?;
+    if !metadata.is_dir() || metadata.uid() != owner() {
+        return Err(ClientError::PrivatePath);
+    }
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o644)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(output)
+        .map_err(|_| ClientError::PrivateFile)?;
+    file.write_all(&public).map_err(|_| ClientError::Io)?;
+    file.sync_all().map_err(|_| ClientError::Io)?;
+    sync_directory(parent)
+}
+
 /// Exclusive owner-private output, reserved and synced before an operation.
 /// Failed final publication keeps the original-ID unknown receipt intact.
 pub struct PrivateOutput {
@@ -2398,6 +2458,9 @@ impl RuntimeClient {
                     | crate::pndr_api::Command::CreateRequest { .. }),
             } => operation.command_id(),
             TypedRuntimeCommand::Swap {
+                operation: crate::swap_owner::Command::Offer { operation },
+            } => operation.retained_mutation_id(),
+            TypedRuntimeCommand::Swap {
                 operation:
                     crate::swap_owner::Command::Fund { command_id, .. }
                     | crate::swap_owner::Command::Claim { command_id, .. }
@@ -2726,6 +2789,30 @@ impl RuntimeClient {
                         operation.preparation_lookup().ok_or(ClientError::Invalid)?
                     } else {
                         crate::dpos_owner::Command::Status
+                    },
+                })
+                .map_err(|_| ClientError::UnknownQueryOriginal);
+        }
+        #[cfg(feature = "pndr-send-candidate")]
+        if let TypedRuntimeCommand::Swap {
+            operation: crate::swap_owner::Command::Offer { operation },
+        } = &current.record.request.command
+        {
+            // Offer lookup owns its original immutable digest. Generic financial
+            // CommandStatus and Continue cannot reconcile a negotiation signer.
+            let command_id = operation
+                .retained_mutation_id()
+                .ok_or(ClientError::Invalid)?;
+            let request_digest_hex = operation
+                .request_digest_hex()
+                .map_err(|_| ClientError::Invalid)?;
+            return self
+                .call_runtime(TypedRuntimeCommand::Swap {
+                    operation: crate::swap_owner::Command::Offer {
+                        operation: crate::swap_offer::Command::Query {
+                            command_id: command_id.into(),
+                            request_digest_hex,
+                        },
                     },
                 })
                 .map_err(|_| ClientError::UnknownQueryOriginal);
@@ -3646,6 +3733,22 @@ impl RuntimeClient {
                     | crate::swap_owner::Command::Refund { .. }
             }
         ) {
+            return Err(ClientError::Invalid);
+        }
+        match self.deliver_once(retained) {
+            Err(ClientError::AlreadyAttempted) => self.query_original(retained),
+            result => result,
+        }
+    }
+
+    /// Retry a retained initial offer mutation by reading its exact original
+    /// identity and digest. An UNKNOWN never authorizes replacement signing.
+    #[cfg(feature = "pndr-send-candidate")]
+    pub fn deliver_or_query_offer(&self, retained: &RetainedCommand) -> Result<RuntimeResponse> {
+        if !matches!(retained.command(), TypedRuntimeCommand::Swap {
+            operation: crate::swap_owner::Command::Offer { operation },
+        } if operation.retained_mutation_id().is_some())
+        {
             return Err(ClientError::Invalid);
         }
         match self.deliver_once(retained) {
@@ -5370,6 +5473,211 @@ mod tests {
         );
         authority.revoke();
         assert!(client.validate_original_contact_attempt(&retained).is_err());
+    }
+
+    // Real Unix transport and retained-client/CLI fixture. The peer below is a
+    // transport fixture, not an encrypted owner-store persistence assertion.
+    #[cfg(feature = "pndr-send-candidate")]
+    #[test]
+    fn offer_lost_reply_reopen_queries_exact_digest_through_client_and_cli() {
+        use crate::swap_offer::Command as O;
+        use crate::swap_owner::Command as C;
+        let fixture = Fixture::new();
+        let client = fixture.client();
+        let id = "ab".repeat(16);
+        let operation = O::Identity {
+            command_id: id.clone(),
+        };
+        let digest = operation.request_digest_hex().unwrap();
+        let retained = client
+            .retain_swap(C::Offer {
+                operation: operation.clone(),
+            })
+            .unwrap();
+        assert_eq!(retained.local_request_id(), id);
+        assert!(matches!(
+            client.retain_swap(C::Offer {
+                operation: O::Cancel {
+                    command_id: id.clone(),
+                    offer_id_hex: "11".repeat(32)
+                },
+            }),
+            Err(ClientError::Context)
+        ));
+        assert!(client.continue_original_swap(&retained).is_err());
+        let (channels, inbox) = runtime_ipc::bounded_actor_channels();
+        let _server = UnixServer::bind(&fixture.socket(), channels).unwrap();
+        let peer_id = id.clone();
+        let peer_digest = digest.clone();
+        let peer = std::thread::spawn(move || {
+            for phase in 0..4 {
+                let message = inbox.normal.recv_timeout(Duration::from_secs(2)).unwrap();
+                if phase == 0 {
+                    assert!(matches!(&message.command, TypedRuntimeCommand::Swap {
+                        operation: C::Offer { operation: O::Identity { command_id } },
+                    } if command_id == &peer_id));
+                    drop(message.reply); // committed result's response was lost
+                    continue;
+                }
+                assert!(matches!(&message.command, TypedRuntimeCommand::Swap {
+                    operation: C::Offer { operation: O::Query { command_id, request_digest_hex } },
+                } if command_id == &peer_id && request_digest_hex == &peer_digest));
+                let mut response = RuntimeResponse::new(ResponseStatus::Observed);
+                response.command_id = Some(peer_id.clone());
+                response.swap = Some(serde_json::json!({
+                    "command_id": peer_id,
+                    "request_digest_hex": if phase == 3 { "ff".repeat(32) } else { peer_digest.clone() },
+                    "state": if phase == 1 { "PENDING" } else { "COMPLETED" },
+                    "result": if phase == 1 { serde_json::json!({"reservation":"RESERVED"}) }
+                              else { serde_json::json!({"identity_hex":"22".repeat(32)}) },
+                }));
+                message.reply.send(response).unwrap();
+            }
+            assert!(inbox.normal.try_recv().is_err());
+        });
+        assert!(
+            client.deliver_or_query_offer(&retained).unwrap().status == ResponseStatus::Unknown
+        );
+        let request = fs::read(client.request_file(&retained).unwrap()).unwrap();
+        let receipt = fs::read(client.receipt_file(&retained).unwrap()).unwrap();
+        drop(client);
+        let reopened = fixture.client();
+        let same = reopened.retain_swap(C::Offer { operation }).unwrap();
+        let pending = reopened.deliver_or_query_offer(&same).unwrap();
+        assert_eq!(pending.swap.unwrap()["state"], "PENDING");
+        let output = fixture.directory.join("offer-query.json");
+        let args = vec![
+            "runtime-command".into(),
+            "--socket".into(),
+            fixture.socket().to_str().unwrap().into(),
+            "--state".into(),
+            reopened.state.to_str().unwrap().into(),
+            "--query-retained".into(),
+            reopened
+                .request_file(&same)
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .into(),
+            "--out".into(),
+            output.to_str().unwrap().into(),
+        ];
+        let outcome = crate::cli::run(&args).unwrap();
+        assert_eq!(
+            outcome.value,
+            serde_json::json!({"state":"PRIVATE_RUNTIME_RESPONSE_WRITTEN"})
+        );
+        let result: OperatorResult =
+            serde_json::from_slice(&read_private_file(&output, RECORD_BYTES).unwrap()).unwrap();
+        assert_eq!(result.response.swap.unwrap()["state"], "COMPLETED");
+        // A crossed digest never becomes a completed observation.
+        assert!(reopened.query_original(&same).unwrap().status == ResponseStatus::Unknown);
+        assert!(matches!(
+            reopened.deliver_once(&same),
+            Err(ClientError::AlreadyAttempted)
+        ));
+        assert!(reopened.continue_original_swap(&same).is_err());
+        assert_eq!(
+            fs::read(reopened.request_file(&same).unwrap()).unwrap(),
+            request
+        );
+        assert_eq!(
+            fs::read(reopened.receipt_file(&same).unwrap()).unwrap(),
+            receipt
+        );
+        peer.join().unwrap();
+    }
+
+    #[cfg(feature = "pndr-send-candidate")]
+    #[test]
+    fn explicit_public_offer_export_verifies_allowlist_and_never_overwrites() {
+        use cec_swap_core::{nam_offer::*, nam_terms::*};
+        let fixture = Fixture::new();
+        let key = ed25519_dalek::SigningKey::from_bytes(&[71; 32]);
+        let ad = SignedAdvertisement::create(
+            Advertisement {
+                format: AdvertisementFormat::V1,
+                offer_id: [30; 32],
+                issuer: key.verifying_key().to_bytes(),
+                context: NativeContext {
+                    nam: NamContext {
+                        bootstrap: [1; 32],
+                        genesis: [2; 32],
+                        proof: [3; 32],
+                        policy: [4; 32],
+                    },
+                    network: [5; 32],
+                    configuration: [6; 32],
+                    suite: 1,
+                    profile: [7; 32],
+                    engine_genesis: [8; 32],
+                },
+                native_asset: [0; 32],
+                native_atoms: 123_456,
+                external: External::Bitcoin {
+                    genesis: [9; 32],
+                    script_template: [10; 32],
+                },
+                external_atoms: 100_000,
+                issuer_role: Role::NativeContributor,
+                expires_at: 1_700_000_100,
+            },
+            &key,
+            1_700_000_000,
+        )
+        .unwrap();
+        let client = fixture.client();
+        let retained = client
+            .retain_swap(crate::swap_owner::Command::Offer {
+                operation: crate::swap_offer::Command::Identity {
+                    command_id: "ac".repeat(16),
+                },
+            })
+            .unwrap();
+        let mut result = OperatorResult::before_delivery(&client, &retained).unwrap();
+        result.response = RuntimeResponse::new(ResponseStatus::Observed);
+        result.response.command_id = result.original_command_id.clone();
+        result.response.swap = Some(serde_json::json!({
+            "command_id": result.original_command_id,
+            "request_digest_hex": "11".repeat(32), "state":"COMPLETED",
+            "result":{"advertisement_b64":cec_api::encode(&ad.to_json().unwrap()),
+                      "private_terms":"MUST_NOT_EXPORT", "key":"MUST_NOT_EXPORT"},
+        }));
+        let input = fixture.directory.join("private-publish.json");
+        PrivateOutput::reserve(&input, &result)
+            .unwrap()
+            .finish(&result)
+            .unwrap();
+        let output = fixture.directory.join("public-ad.json");
+        let args = vec![
+            "swap-public-export".into(),
+            "--input".into(),
+            input.to_str().unwrap().into(),
+            "--out".into(),
+            output.to_str().unwrap().into(),
+        ];
+        assert_eq!(
+            crate::cli::run(&args).unwrap().value,
+            serde_json::json!({"state":"SIGNED_PUBLIC_ADVERTISEMENT_WRITTEN"})
+        );
+        assert_eq!(fs::read(&output).unwrap(), ad.to_json().unwrap());
+        assert!(crate::cli::run(&args).is_err());
+        assert_eq!(fs::read(&output).unwrap(), ad.to_json().unwrap());
+        let mut damaged = ad;
+        damaged.signature[0] ^= 1;
+        result.response.swap.as_mut().unwrap()["result"]["advertisement_b64"] =
+            cec_api::encode(&serde_json::to_vec(&damaged).unwrap()).into();
+        let bad_input = fixture.directory.join("private-damaged.json");
+        PrivateOutput::reserve(&bad_input, &result)
+            .unwrap()
+            .finish(&result)
+            .unwrap();
+        let bad_output = fixture.directory.join("bad-public.json");
+        assert!(export_swap_advertisement(&bad_input, &bad_output).is_err());
+        assert!(!bad_output.exists());
+        fs::set_permissions(&input, Permissions::from_mode(0o644)).unwrap();
+        assert!(export_swap_advertisement(&input, &bad_output).is_err());
+        assert!(!bad_output.exists());
     }
 
     #[cfg(feature = "pndr-send-candidate")]

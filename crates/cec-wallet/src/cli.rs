@@ -490,6 +490,16 @@ pub fn run(args: &[String]) -> Result<Outcome> {
                 json!({"status":"SELECTED_DISCLOSURE_EXPORTED","path":destination}),
             ))
         }
+        #[cfg(feature = "pndr-send-candidate")]
+        "swap-public-export" => {
+            let input = Path::new(take(&mut options, "--input")?);
+            let output = Path::new(take(&mut options, "--out")?);
+            done(&options)?;
+            crate::runtime_client::export_swap_advertisement(input, output)?;
+            Ok(success(
+                json!({"state":"SIGNED_PUBLIC_ADVERTISEMENT_WRITTEN"}),
+            ))
+        }
         "runtime-command" => {
             use crate::runtime_client::{OperatorResult, PrivateOutput, RuntimeClient};
             let socket = Path::new(take(&mut options, "--socket")?);
@@ -530,6 +540,10 @@ pub fn main_entry() -> ExitCode {
     if args.is_empty() || args.as_slice() == ["--help"] {
         println!(
             "cec-wallet runtime-command --socket ABS --state PRIVATE_DIR --request PRIVATE_JSON|--query-retained PRIVATE_JSON --out NEW_PRIVATE_JSON"
+        );
+        #[cfg(feature = "pndr-send-candidate")]
+        println!(
+            "cec-wallet swap-public-export --input PRIVATE_OPERATOR_RESULT_JSON --out NEW_PUBLIC_JSON"
         );
         #[cfg(feature = "pndr-send-candidate")]
         println!(

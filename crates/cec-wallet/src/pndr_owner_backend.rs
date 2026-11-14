@@ -4872,6 +4872,11 @@ impl PndrOwnerBackend {
                 .map_err(|_| WalletError::Request)?,
             _ => false,
         };
+        if needs_native && !matches!(&operation, External::Abort) {
+            self.wallet
+                .store
+                .require_s09_funding(&trade.approval_data())?;
+        }
         if needs_native {
             // Opening an owner or supplying history_target does not advance its
             // authenticated public cut. Refresh the original verified history
@@ -6320,6 +6325,28 @@ impl PndrOwnerBackend {
             return Err(WalletError::Network);
         }
         match operation {
+            Swap::Offer { operation } => {
+                let actual = crate::swap_owner::native_context(&self.view)?;
+                // A retained-result lookup is historical DATA. It requires no
+                // live negotiation clock and cannot resume a signing intent.
+                let now = if matches!(&operation, crate::swap_offer::Command::Query { .. }) {
+                    0
+                } else {
+                    self.services.trusted_now()?
+                };
+                let allowed = !self.frozen() && !self.policy.paused;
+                let value = crate::swap_offer::dispatch(
+                    &mut self.wallet.store,
+                    &operation,
+                    &actual,
+                    now,
+                    allowed,
+                )?;
+                let mut response = RuntimeResponse::new(ResponseStatus::Observed);
+                response.command_id = operation.command_id().map(str::to_owned);
+                response.swap = Some(value);
+                Ok(response)
+            }
             Swap::MonitorEnroll { policy } => self.enroll_swap_monitor(policy),
             Swap::MonitorSucceed {
                 grant,
@@ -6397,13 +6424,14 @@ impl PndrOwnerBackend {
                 .map_err(|_| WalletError::Request)?;
                 let bitcoin = self.check_bitcoin_approval(&signed, role)?;
                 let actual = crate::swap_owner::native_context(&self.view)?;
-                let approval = crate::wallet_store::swap_owner_store::ApprovalData::approved(
+                let mut approval = crate::wallet_store::swap_owner_store::ApprovalData::approved(
                     &signed,
                     &expected,
                     &actual,
                     self.wallet.nam_owner()?.bytes(),
                     self.services.trusted_now()?,
                 )?;
+                self.wallet.store.bind_s09_approval(&mut approval)?;
                 if let Some((selection, scopes)) = bitcoin {
                     self.wallet
                         .store
