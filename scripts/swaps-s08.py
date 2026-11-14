@@ -9701,19 +9701,50 @@ class Journey(native.Journey):
             delivery_receipt_sha256=retained[names[0]],query_receipt_sha256=retained[names[1]],
             canonical_charge=charge))
 
+    def completed_intake_authority(self):
+        return intake_only_successor_authority(return_record=True)
+
+    def retained_final_bob_result(self):
+        return selected_observation_result()
+
+    def intake_execution_path(self):
+        return ROOT/f's08-intake-only-execution-r{OPERATIONAL_RUN_ORDINAL+3}.json'
+
+    def intake_execution_extra(self):
+        return {}
+
+    def record_intake_timing(self,*arguments,**fields):
+        record_successor_timing(*arguments,**fields)
+
+    def intake_result_path(self,name):
+        need(name in ('external-accounting.json','journey-completion.json','journey-result.json',
+                      'final-replay.json','replay-cleanup.json'),'S08_FINITE_ACCOUNTING_RESULT')
+        return ROOT/name
+
+    def core_accounting_scope(self):
+        self.require_native_stop_receipt();self.require_operational_headroom()
+        return dict(clock_sha256=sha(ROOT/OPERATIONAL_CLOCK),
+            action_deadline_monotonic_ns=read(ROOT/OPERATIONAL_CLOCK)['action_deadline_monotonic_ns'],
+            parent_deadline_monotonic_ns=self.total_deadline_ns,
+            service_wall_horizon=read(ROOT/'clock-origin.json')['unix_seconds']+read(ROOT/'limits.json')['funded_seconds'])
+
+    def require_core_accounting_services(self):
+        need(self.clock_error is None and self.provider.poll() is None
+             and not self.provider_unexpected_exit and self.sandbox.process.poll() is None,
+             'S08_OBS5_CORE_ACCOUNTING_PARENT_AND_SERVICES')
+
     def check_external_accounting(self,setup,external):
         core_only=OPERATIONAL_RUN_ORDINAL in (23,24)
         if core_only:
-            self.require_native_stop_receipt();self.require_operational_headroom()
+            accounting_scope=self.core_accounting_scope()
             accounting_started=time.monotonic_ns();rpc_started=None;rpc_finished=None;rpc_count=0
-            action_deadline=read(ROOT/OPERATIONAL_CLOCK)['action_deadline_monotonic_ns']
-            service_horizon=read(ROOT/'clock-origin.json')['unix_seconds']+read(ROOT/'limits.json')['funded_seconds']
+            action_deadline=accounting_scope['action_deadline_monotonic_ns']
+            service_horizon=accounting_scope['service_wall_horizon']
         def rpc(method,arguments=()):
             nonlocal rpc_started,rpc_finished,rpc_count
             if not core_only:return self.core.rpc(method,arguments)
-            need(time.monotonic_ns()<action_deadline and time.time()<service_horizon
-                 and self.clock_error is None and self.provider.poll() is None
-                 and not self.provider_unexpected_exit and self.sandbox.process.poll() is None,
+            self.require_core_accounting_services()
+            need(time.monotonic_ns()<action_deadline and time.time()<service_horizon,
                  'S08_OBS5_CORE_ACCOUNTING_PARENT_AND_SERVICES')
             if rpc_started is None:rpc_started=time.monotonic_ns()
             service_deadline=time.monotonic_ns()+max(0,int((service_horizon-time.time())*10**9))
@@ -9830,13 +9861,11 @@ class Journey(native.Journey):
                 need(rpc('getblockhash',[str(charge['block']['height'])])==transaction['blockhash'],
                      'S08_OBS5_ACCOUNTING_CANONICAL_CHARGE_REORG')
             self.require_operational_headroom()
-        save(ROOT/'external-accounting.json',dict(status='PASS',scope='original Fund and exact-principal Claim',
+        save(self.intake_result_path('external-accounting.json'),dict(status='PASS',scope='original Fund and exact-principal Claim',
             transactions=transactions,refund_reserve_satoshis=self.btc.sats(reserve['value']),
             setup_transactions=setup_rows,setup_fees_satoshis=sum(r['actual_fee_satoshis'] for r in setup_rows),
             external=external,mocktime_used=False,
-            **(dict(core_only_parent=dict(clock_sha256=sha(ROOT/OPERATIONAL_CLOCK),
-                native_stop=self.native_stop_receipt,action_deadline_monotonic_ns=action_deadline,
-                parent_deadline_monotonic_ns=self.total_deadline_ns,service_wall_horizon=service_horizon),
+            **(dict(core_only_parent=dict(accounting_scope,native_stop=self.native_stop_receipt),
                 source_tip_before=source_tip_before,source_tip_after=source_tip_after,
                 source_tip_transaction_associations={kind:dict(source_tip=source_tip_after['hash'],
                     transaction_id=row['transaction_id'],wtxid=row['wtxid'],blockhash=row['blockhash'],
@@ -9848,7 +9877,7 @@ class Journey(native.Journey):
     def abort_check(self,label,owner,trade,fund_tx,decision,backing=None,consumed_by=None):
         retained=ROOT/'results'/f'{label}.json'
         if OPERATIONAL_RUN_ORDINAL in (21,22,23,24) and label=='final-external-bob':
-            retained=selected_observation_result()
+            retained=self.retained_final_bob_result()
         if OPERATIONAL_TAIL_ONLY and retained.exists():
             request=ROOT/'requests'/f'{label}.json';saved=read(retained)
             need(label=='final-external-bob' and saved['request_sha256']==sha(request)
@@ -10026,7 +10055,7 @@ class Journey(native.Journey):
                 original_native_backing=backing,consumed_by_transaction_id_hex=claim_tx)
         self.check_external_accounting(setup,external)
         cut = final[0]['height']; self.history(cut+1)
-        save(ROOT/'journey-completion.json',dict(status='COMPLETE_PENDING_REPLAY',scope=('S08 operational original Claim and exact payout completion' if getattr(self,'operational_extension',None) is not None else 'S08 protected original Claim and exact payout completion' if getattr(self,'protected_claim',None) is not None else 'S08 exact-original additional unit4 continuation' if getattr(self,'unit4',False) else 'S08 exact-original UNKNOWN amendment final unit3 completion' if getattr(self,'unit3',None) is not None else 'S08 C1 automatic admission and exact-original one-child startup reissue completion' if getattr(self,'startup_reissue',None) is not None else 'S08 C1 automatic admission and C2R exact-original owner-authorized proof recovery' if getattr(self,'c2r',None) is not None else 'S08 C1 automatic admission and C2 exact-original completion' if getattr(self,'c2',None) is not None else 'S08 selected funded Bob recovery and monitor CEC/Bitcoin implementation'),asset_hex=CEC,
+        save(self.intake_result_path('journey-completion.json'),dict(status='COMPLETE_PENDING_REPLAY',scope=('S08 operational original Claim and exact payout completion' if getattr(self,'operational_extension',None) is not None else 'S08 protected original Claim and exact payout completion' if getattr(self,'protected_claim',None) is not None else 'S08 exact-original additional unit4 continuation' if getattr(self,'unit4',False) else 'S08 exact-original UNKNOWN amendment final unit3 completion' if getattr(self,'unit3',None) is not None else 'S08 C1 automatic admission and exact-original one-child startup reissue completion' if getattr(self,'startup_reissue',None) is not None else 'S08 C1 automatic admission and C2R exact-original owner-authorized proof recovery' if getattr(self,'c2r',None) is not None else 'S08 C1 automatic admission and C2 exact-original completion' if getattr(self,'c2',None) is not None else 'S08 selected funded Bob recovery and monitor CEC/Bitcoin implementation'),asset_hex=CEC,
             checked_height=cut,signed_successor=cut+1,native_transactions=[fund_tx,claim_tx,onward],native_fees=3,
             original_payout=payout,external=external,abort_observations=dict(native_only=native_only,both_funded=both),final_snapshots=['s08-native-onward-received-reopened-owner-0-snapshot.json',
             's08-native-onward-received-reopened-owner-1-snapshot.json','s08-final-carol-reopened-owner-2-snapshot.json']))
@@ -10194,7 +10223,7 @@ class Journey(native.Journey):
             if OPERATIONAL_RUN_ORDINAL in (17,18,19,20,21,22,23,24):
                 seconds-=sum(forecast.get(key,0) for key in getattr(self,'intake_completed_stages',set()))
             return seconds
-        if (ROOT/'journey-completion.json').exists():return self.plan['prospective_budget']['final_cut_accounting_replay']
+        if (self.intake_result_path('journey-completion.json')).exists():return self.plan['prospective_budget']['final_cut_accounting_replay']
         budget=self.plan['prospective_budget'];seconds=budget['final_cut_accounting_replay']
         if not all((ROOT/name).exists() for owner in (1,0) for name in (
             f's08-native-onward-received-reopened-owner-{owner}-snapshot.json',f'results/state-native-onward-received-{owner}.json')):
@@ -10339,7 +10368,7 @@ class Journey(native.Journey):
                 correction_sha256=_TRANSFER_STARTUP_PIN['sha256_hex'],clock_sha256=sha(ROOT/OPERATIONAL_CLOCK),
                 selection_sha256=sha(ROOT/OPERATIONAL_SELECTION),used_monotonic_ns=time.monotonic_ns(),
                 action_deadline_monotonic_ns=clock['action_deadline_monotonic_ns'],deadline_monotonic_ns=clock['deadline_monotonic_ns']))
-        if OPERATIONAL_RUN_ORDINAL not in (15,16,17,18,19,20,21,22,23,24) and OPERATIONAL_TAIL_ONLY and (ROOT/'journey-completion.json').exists():
+        if OPERATIONAL_RUN_ORDINAL not in (15,16,17,18,19,20,21,22,23,24) and OPERATIONAL_TAIL_ONLY and (self.intake_result_path('journey-completion.json')).exists():
             with operational_environment_scope():self.verify_final()
             return
         if retry_probe:
@@ -10940,7 +10969,7 @@ class Journey(native.Journey):
             raise errors[0]
 
     def verify_final(self):
-        journey = read(ROOT/'journey-completion.json')
+        journey = read(self.intake_result_path('journey-completion.json'))
         cut = journey['checked_height']
         capture = base.Capture(ROOT/'captures')
         capture.deadline_ns = self.total_deadline_ns
@@ -10950,8 +10979,8 @@ class Journey(native.Journey):
                 # NS4 explicitly authorizes immutable historical DATA replay.
                 # Reuse the pinned independent full H/H+1 replay; unchanged
                 # signed corpus does not need a second execution for formatting.
-                authority=intake_only_successor_authority(return_record=True)
-                replay_path=_operational_pin(authority['shared_cut']['signed_replay'])
+                authority=self.completed_intake_authority()
+                replay_path=_operational_pin(authority['shared_cut']['signed_replay'],check_bytes=False)
                 folder=replay_path.parent;replay=ns4_signed_replay(authority['shared_cut']['signed_replay'])
             else:
                 folder = capture.call('s08-final-signed-replay',[self.run.binary('generator'),'__replay',ROOT/'native',ROOT/'history',str(cut)],
@@ -10999,16 +11028,16 @@ class Journey(native.Journey):
             summary = dict(status='PASS',checked_height=cut,signed_successor=cut+1,signed_checkpoint=replay['signed_state_checkpoint'],
                 monetary_records=records,applied_transactions=applied,explicit_cec_fees=3,native_supply=replay['native_supply'],
                 registry_digest_hex=replay['registry_digest_hex'],registry_records_sha256_hex=replay['registry_records_sha256_hex'],
-                replay_capture=str(folder.relative_to(ROOT)) if folder.is_relative_to(ROOT) else str(folder),full_replay_sha256=sha(folder/'stdout'))
-            save(ROOT/'final-replay.json',summary)
-            journey['status'] = 'PASS'; journey['final_replay_sha256'] = sha(ROOT/'final-replay.json')
-            save(ROOT/'journey-result.json',journey);replay_status='PASS'
+                replay_capture=str(folder.relative_to(ROOT)) if folder.is_relative_to(ROOT) else str(folder),full_replay_sha256=(authority['shared_cut']['signed_replay']['sha256_hex'] if OPERATIONAL_RUN_ORDINAL in (15,16,17,18,19,20,21,22,23,24) else sha(folder/'stdout')))
+            save(self.intake_result_path('final-replay.json'),summary)
+            journey['status'] = 'PASS'; journey['final_replay_sha256'] = sha(self.intake_result_path('final-replay.json'))
+            save(self.intake_result_path('journey-result.json'),journey);replay_status='PASS'
         finally:
-            record_successor_timing('final_accounting_against_reused_signed_replay' if OPERATIONAL_RUN_ORDINAL in (15,16,17,18,19,20,21,22,23,24) else 'final_independent_signed_replay',
+            self.record_intake_timing('final_accounting_against_reused_signed_replay' if OPERATIONAL_RUN_ORDINAL in (15,16,17,18,19,20,21,22,23,24) else 'final_independent_signed_replay',
                 replay_started,replay_status,checked_height=cut,signed_successor=cut+1,
                 scope='accounting against pinned prior NS4 offline replay; original execution timing retained separately' if OPERATIONAL_RUN_ORDINAL in (15,16,17,18,19,20,21,22,23,24)
                 else 'replay call and final accounting verification; prior history export excluded')
-            save(ROOT/'replay-cleanup.json',capture.stop())
+            save(self.intake_result_path('replay-cleanup.json'),capture.stop())
 
 
 def intake_lifecycle_label():
@@ -11336,7 +11365,7 @@ class IntakeOnlyJourney(Journey):
                  and terminal['proof_jobs_started']==terminal['unfinished_workers']==terminal['worker_failures']==0
                  and type(terminal['network_jobs_started']) is int and terminal['network_jobs_started']>=0,
                  'S08_NS8_ACTUAL_BOB_ZERO_PROOFS_HEALTHY_STOP')
-        external=read(ROOT/'external-accounting.json')
+        external=read(self.intake_result_path('external-accounting.json'))
         need(external['status']=='PASS' and external['external']==journey['external']
              and journey['native_transactions'][-1]==NS4_TRANSFER,'S08_NS8_REQUIRED_EXTERNAL_JOIN')
 
@@ -11470,7 +11499,7 @@ class IntakeOnlyJourney(Journey):
                 scope='normal restored CHANGE-route owner; nested opening/audits retained separately')
 
     def finish_intake_only(self,setup):
-        authority=intake_only_successor_authority(return_record=True)
+        authority=self.completed_intake_authority()
         result,inputs,bob,audit=ns4_original_outcome(authority)
         required=result['required_input'];cut=bob['height']
         reused=ns8_completed_owner_evidence(authority) if OPERATIONAL_RUN_ORDINAL in (19,20,21,22,23,24) else None
@@ -11481,7 +11510,7 @@ class IntakeOnlyJourney(Journey):
             rows=[bob,reused['alice_snapshot']] if reused is not None else self.snapshot('native-onward-received',(1,0),height=cut)
             status='PASS'
         finally:
-            if reused is None:record_successor_timing('alice_intake_and_durable_reopen',started,status,checked_height=cut,
+            if reused is None:self.record_intake_timing('alice_intake_and_durable_reopen',started,status,checked_height=cut,
                 scope='missing Alice only; completed Bob snapshot and matching audit reused')
         spent=[note for note in rows[0]['notes'] if note['nullifier']==required]
         received=[note for note in rows[1]['notes'] if note['origin']==NS4_TRANSFER and note['asset']==CEC
@@ -11496,7 +11525,7 @@ class IntakeOnlyJourney(Journey):
                 self.require_operational_headroom()
             carol=reused['carol_snapshot'] if reused is not None else self.snapshot('final-carol',(2,),height=cut)[0];status='PASS'
         finally:
-            if reused is None:record_successor_timing('carol_shared_cut_observation',started,status,checked_height=cut)
+            if reused is None:self.record_intake_timing('carol_shared_cut_observation',started,status,checked_height=cut)
         final=[rows[1],rows[0],carol]
         need([int(row['balances'].get(CEC,0)) for row in final]==[1039,29,29], 'S08_NS4_FINAL_PRINCIPAL_AND_THREE_FEES')
         # Exact original joins below are observations; no Claim/payout/Transfer
@@ -11511,7 +11540,7 @@ class IntakeOnlyJourney(Journey):
             if OPERATIONAL_RUN_ORDINAL in (17,18,19,20,21,22,23,24):
                 if reused is None:self.intake_completed_stages.add('carol_observation_seconds')
                 self.require_operational_headroom()
-            bob_path=(selected_observation_result() if OPERATIONAL_RUN_ORDINAL in (21,22,23,24) else ROOT/'results/final-external-bob.json')
+            bob_path=(self.retained_final_bob_result() if OPERATIONAL_RUN_ORDINAL in (21,22,23,24) else ROOT/'results/final-external-bob.json')
             bob_observation_retained=bob_path.exists()
             if bob_observation_retained:
                 need(read(bob_path)['response']['status']=='observed','S08_TAIL_EXACT_RETAINED_FINAL_OBSERVATION')
@@ -11527,9 +11556,9 @@ class IntakeOnlyJourney(Journey):
             if OPERATIONAL_RUN_ORDINAL in (23,24):self.stop_native_for_accounting(external['bob'])
             accounting_started=time.monotonic()
             self.check_external_accounting(setup,external)
-            record_successor_timing('original_bitcoin_accounting',accounting_started,'PASS',scope='canonical original Fund/Claim, fees, owned input/change, untouched refund and separate fixture')
+            self.record_intake_timing('original_bitcoin_accounting',accounting_started,'PASS',scope='canonical original Fund/Claim, fees, owned input/change, untouched refund and separate fixture')
             status='PASS'
-        finally:record_successor_timing('final_original_outcome_accounting',started,status)
+        finally:self.record_intake_timing('final_original_outcome_accounting',started,status)
         started=time.monotonic();status='PARTIAL'
         try:
             if OPERATIONAL_RUN_ORDINAL in (17,18,19,20,21,22,23,24):
@@ -11538,7 +11567,7 @@ class IntakeOnlyJourney(Journey):
             if reused is None:self.history(cut+1)
             else:ns4_signed_replay(authority['shared_cut']['signed_replay'])
             status='PASS'
-        finally:record_successor_timing('signed_corpus_reused_binding' if reused is not None else 'signed_corpus_export',
+        finally:self.record_intake_timing('signed_corpus_reused_binding' if reused is not None else 'signed_corpus_export',
             started,status,through_height=cut+1,scope='REUSED_NS4_PASS; full replay/corpus unchanged' if reused is not None else 'new export')
         if OPERATIONAL_RUN_ORDINAL in (17,18,19,20,21,22,23,24):
             self.intake_completed_stages.add('final_joins_seconds' if OPERATIONAL_RUN_ORDINAL in (21,22,23,24) else 'corpus_export_seconds')
@@ -11548,7 +11577,7 @@ class IntakeOnlyJourney(Journey):
         if reused is not None:
             need(all(phase['phase']=='command' and phase['owner']=='1' and phase['label']=='final-external-bob'
                  for phase in self.intake_phases),'S08_NS8_EXACT_EXTERNAL_ONLY_PHASES')
-        persist_c1_record(ROOT/f's08-intake-only-execution-r{OPERATIONAL_RUN_ORDINAL+3}.json',dict(
+        persist_c1_record(self.intake_execution_path(),dict(
             schema='cec-swaps-s08-intake-only-execution-v1',run_ordinal=OPERATIONAL_RUN_ORDINAL,confirmed_transfer_sha256=NS4_TRANSFER,
             selected_clock_sha256=sha(ROOT/OPERATIONAL_CLOCK),phases=self.intake_phases,
             completed_owners=('REUSED_NS7' if reused is not None else 'CURRENT_INTAKE'),
@@ -11557,8 +11586,8 @@ class IntakeOnlyJourney(Journey):
             reused_bob_terminal_reports=getattr(self,'intake_reused_bob_reports',[]),new_payment_dispatches=0,
             new_monetary_proof_jobs=sum(row['proof_jobs_started'] for row in self.intake_actor_reports),
             financial_dispatch_interval='NOT_APPLICABLE_COMPLETED_IN_NS3',
-            scope='actual closed controller phases plus actual new terminal actor counters'))
-        save(ROOT/'journey-completion.json',dict(status='COMPLETE_PENDING_REPLAY',scope='S08 NS4 intake accounting and replay only',
+            scope='actual closed controller phases plus actual new terminal actor counters',**self.intake_execution_extra()))
+        save(self.intake_result_path('journey-completion.json'),dict(status='COMPLETE_PENDING_REPLAY',scope='S08 NS4 intake accounting and replay only',
             asset_hex=CEC,checked_height=cut,signed_successor=cut+1,
             native_transactions=[funding['transaction_id_hex'],claim_tx,NS4_TRANSFER],native_fees=3,
             original_payout=required,external=external,

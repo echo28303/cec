@@ -2139,3 +2139,33 @@ PASS is **NOT_ACHIEVED**; no successor25 or further original activity is selecte
 The maintained support report contains all six timings, target/freshness/reply/
 refresh facts and actual artifact origins. Historical OBS5 cause remains
 **UNESTABLISHED**; this current successful191.810s reply does not prove its cause.
+
+#### Later owner authorization: separate Core-only completion
+
+The owner subsequently authorized two additional slots. Closed24/r27/v21 already
+contains the exact durable Observed reply, successful current `Capture.call`,
+healthy Bob terminal and safe failure-cleanup Stop at H6008. Its controller remains
+failed and closed: it did not take the early-success accounting transition. At
+H6008 the unchanged2025s native forecast does not fit the remaining1620 nominal
+seconds. Reuse that completed native decision; keep native services stopped.
+
+`scripts/swaps-s08-accounting.py` admits only separate Core-only slots25 and26,
+with7200/6600/600 outer/action/cleanup limits and the existing funded-service
+horizon. Offline `prepare` records this owner's exact grant after checking the
+original preserved result, phase/process/terminal/Stop/checkpoint closure and
+unchanged stopped native metadata. The run pins its Python source closure, starts
+only the enrolled Bitcoin Core in a private network namespace, executes the
+maintained original accountant, safely stops Core, then completes the immutable
+NS7/NS4 joins. Decimal RPC values remain exact. The remaining conservative forecast
+is675s startup +360s accounting +60s shutdown +600s cleanup, without a new native
+growth allocation. These are planning estimates, not RPC timeouts or maxima.
+
+After the one-time offline preparation, the selected command is
+`python3 -B scripts/swaps-s08-accounting.py run --slot 25`. Each attempt keeps its
+own accounting, journey, replay-binding and cleanup outputs. A failed25 stays
+closed;26 requires an explicit correction record naming25's closed result and the
+corrected source identity. There is no automatic retry. The historical native
+Stop and old failed parent remain separate from the new Core-only parent; the new
+grant does not renew old freshness or authorize native restart, Abort, target,
+refresh, receiving, replay, proof or payment. Only an actually successful accountant,
+final joins, terminals and cleanup may publish the final accounting selection.
