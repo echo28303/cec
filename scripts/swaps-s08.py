@@ -3018,6 +3018,7 @@ def service_mounts(roles,query_only=False,static_preflight=False):
         # exactly that checked identity; absence never creates another local ID.
         intake_only_successor_authority()
         pointer=ROOT/'requests/final-external-bob.retained'
+        private_dir(tree/'requests')
         exact(tree/'requests/final-external-bob.retained',pointer.read_bytes())
         exact(tree/'requests/final-external-bob.json',(ROOT/'requests/final-external-bob.json').read_bytes())
         copy_input(tree/'core/setup.json',(ROOT/'core/setup.json').read_bytes())

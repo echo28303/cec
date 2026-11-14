@@ -5207,7 +5207,7 @@ mod operational_effect_lease_tests {
         drop(guard);
         drop(store);
         let (guard, ()) = Guard::open_checked(&guard_path, |g| {
-            if g.public_key != public || g.committed_seq != 22 || g.committed_hash != current_hash {
+            if g.public_key != public || g.committed_seq != 23 || g.committed_hash != current_hash {
                 return Err(StoreError::Integrity);
             }
             Ok(())
@@ -5373,6 +5373,26 @@ mod operational_effect_lease_tests {
                     &raw22,
                     selection22,
                     checkpoint22
+                )
+                .is_err()
+            );
+        }
+        let prior22 = tail.verify_clock_binding(&raw22, selection22).unwrap();
+        let (selection23, raw23) = read_clock(12);
+        let checkpoint23 = contacts[12].2.effect_lease().unwrap().checkpoint;
+        assert_eq!(
+            checked_operational_effect_lease(&tail, &prior22, &raw23, selection23, checkpoint23)
+                .unwrap(),
+            contacts[12].2
+        );
+        for predecessor in [&prior21, &contacts[12].2] {
+            assert!(
+                checked_operational_effect_lease(
+                    &tail,
+                    predecessor,
+                    &raw23,
+                    selection23,
+                    checkpoint23
                 )
                 .is_err()
             );
