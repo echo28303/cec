@@ -1938,3 +1938,47 @@ authenticated, provider exited0, native Stop took4.617735s, and all eight new na
 process records stopped at signed operational H5928. Four observation-work deltas
 were zero at the first-fetch refusal only. This does not establish whole-journey
 PASS. The support S08 report retains the full timing and provenance return.
+
+### S08-OBS5: terminal native shutdown before Core-only accounting
+
+The submitted v0.13.0 instruction authorizes only the verified-unused finite
+slot23/r26/v20 after installed22. It supersedes native residency through Bitcoin
+accounting, while preserving the original financial locks, UNKNOWN, consumed
+reconstruction, both permanent r22/r23 refresh records and closed21/22. OBS4's
+attempt-scoped capture, input-aware collection and first-cause handling are reused.
+
+The controller completes the same original Bob informational Abort through OBS1's
+public-only protected-base lease, full H/H+1 verification using H's time, exact
+original Claim winner and final both-chain signed300/300/2 checks. It collects the
+bound successful result and actual healthy Bob terminal before safe native Stop.
+Missing/refused results, collection failure, missing terminal or failed native Stop
+cannot enter accounting-only work. Stop is terminal: no new native query, target,
+owner command, refresh or restart follows. The stopped signed checkpoint remains
+historical evidence of this completed decision, not a later freshness sample.
+
+The maintained Bitcoin accountant uses retained original receipts/setup and live
+Core RPC. Core, executor and required provider/control dependencies stay under the
+same parent while native engines/validators and the native-only source stop. Final
+cleanup retains the earlier actual Stop receipt and stops remaining dependencies
+on success or failure. Whole-journey PASS still requires the accountant, immutable
+NS7/NS4 joins, actual terminals, collection and cleanup.
+
+Forecast allocations remain675 startup/provider,150 Bob opening,180 command
+overhead,720 for two targets,360 accountant and60 shutdown:2145 actions plus the
+same full600 cleanup reserve equals2745 wall/service seconds. Native-dependent
+work excludes only the post-Stop360 accountant:1785+600=2385. At retained H5928,
+5928+ceil(2385/12)=6127<6143 leaves195 nominal seconds, not guaranteed capacity.
+Actual runtime headroom, source/command parents, service horizons, handovers and
+height limits remain independent checks; add any uncovered transition overhead.
+After Stop, use its immutable height evidence and keep wall/service checks live.
+Do not contact stopped native endpoints or reset the clock to check headroom.
+
+Use `PYTHONPATH=scripts python3 -B scripts/test_swaps_s08_core_only.py` and the
+affected finite-selector checks; facade results establish controller orchestration
+only. Reuse completed OBS1,
+OBS4, NS7 receiving/native1039/29/29 and NS4 signed H5477/H5478 replay at their
+original scope. Rebuild only invalidated consumers, including the embedded lab
+driver, with16 jobs and the unchanged proof-bound lock; retain exact enrolled
+helpers/workers and the corrected provider's verified compilation origin. The
+maintained S08 report records actual adoption/execution results and all six timings.
+No automatic successor, main merge or S09 follows a conclusive failure.

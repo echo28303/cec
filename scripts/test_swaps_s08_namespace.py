@@ -198,7 +198,29 @@ class ActualNamespaceTests(unittest.TestCase):
         self.assertEqual(selected.operational_selected_bounds(),(6144,6143))
         for name in ('transfer','snapshot','operational-extension-continue','monitor-tick'):
             with self.assertRaises(RuntimeError):selected.require_intake_only_phase(name,{})
-        with self.assertRaises(RuntimeError):ns4.controller(23)
+        current=ns4.controller(23)
+        self.assertEqual(current.OPERATIONAL_SELECTION,'s08-operational-extension-selection-r26-checked.json')
+        self.assertEqual(current.operational_clock_schema(),'cec-swaps-s08-operational-extension-clock-v20')
+        self.assertEqual(current.OPERATIONAL_MASTER_SHA,selected.OPERATIONAL_MASTER_SHA)
+        self.assertEqual(current.operational_installed_clock_sha(),current.OPERATIONAL_OBS5_PREDECESSOR_SHA)
+        for name in ('transfer','snapshot','operational-extension-continue','monitor-tick'):
+            with self.assertRaises(RuntimeError):current.require_intake_only_phase(name,{})
+        with self.assertRaises(RuntimeError):ns4.controller(24)
+
+    def test_obs5_readonly_rebinds_and_first_cause_keep_exact_attempt(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory);selected=ns4.controller(23);selected.ROOT=root
+            authority=fixture(root,selected);mounted=[]
+            selected.late_abort_immutable_mounts(mounted.append,authority)
+            self.assertEqual(mounted,[root/name for name in
+                (*selected.LATE_ABORT_IMMUTABLE_INPUTS,*selected.LATE_ABORT_APPROVAL_INPUTS)])
+            clock=put(root,selected.OPERATIONAL_CLOCK,dict(fixture=True))
+            for ordinal,stamp,error in ((22,1,'old closed failure'),(23,2,'current first failure'),(23,3,'later failure')):
+                put(root,f'executor-stderr/abort-schedule-failure-{stamp}.json',dict(
+                    run_ordinal=ordinal,monotonic_ns=stamp,error=error,selected_clock_sha256=clock['sha256_hex']))
+            cause=selected.late_abort_first_cause(TimeoutError('outer deadline'))
+            self.assertIn('current first failure',str(cause))
+            self.assertNotIn('old closed failure',str(cause))
 
     def test_production_builder_both_restrictions_and_real_handler(self):
         for scenario in ('old','fresh','stale','changed','missing','policy','request','scope','expired','output','readonly-output','after','outer-errors'):

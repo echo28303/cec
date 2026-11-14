@@ -7116,6 +7116,33 @@ pub(crate) mod tests {
                 .bind(binding.clone(), authority.clone())
                 .is_err()
         );
+        // OBS5 supplies external-accounting/publication time only. Even an otherwise
+        // valid successor clock cannot bind a new financial recovery grant.
+        let mut obs5_wire = ns3_wire.clone();
+        obs5_wire["schema"] = CLOCK_CONTACT_OBS5_SCHEMA.into();
+        obs5_wire["run_ordinal"] = 23.into();
+        obs5_wire["time_owner_decision_sha256"] = CONTACT_OBS5_TIME_OWNER_SHA256.into();
+        obs5_wire["predecessor_clock_sha256"] = CONTACT_OBS5_PREDECESSOR_CLOCK_SHA256.into();
+        obs5_wire["failed_clock_sha256"] = CONTACT_OBS5_PREDECESSOR_CLOCK_SHA256.into();
+        obs5_wire["failed_selection_sha256"] = CONTACT_OBS5_PREDECESSOR_SELECTION_SHA256.into();
+        obs5_wire["failed_cleanup_sha256"] = CONTACT_OBS5_PREDECESSOR_CLEANUP_SHA256.into();
+        obs5_wire["confirmed_transfer_sha256"] = CONTACT_OBS5_CONFIRMED_TRANSFER_SHA256.into();
+        obs5_wire["checkpoint_height"] = CONTACT_OBS5_CHECKPOINT_HEIGHT.into();
+        obs5_wire["checkpoint_block_hash_hex"] = CONTACT_OBS5_CHECKPOINT_BLOCK_HEX.into();
+        obs5_wire["checkpoint_state_hash_hex"] = CONTACT_OBS5_CHECKPOINT_STATE_HEX.into();
+        // The core DATA reader accepts it independently of financial lineage.
+        let obs5_raw = cec_core::cj::encode(&obs5_wire).unwrap();
+        VerifiedOperationalExtension::verify(&approved_tail_successor_permit_bytes().unwrap())
+            .unwrap()
+            .verify_clock_binding(&obs5_raw, ns3_request.selection_sha256)
+            .unwrap();
+        let mut obs5_request = ns3_request.clone();
+        obs5_request.clock = obs5_raw;
+        assert!(
+            obs5_request
+                .bind(binding.clone(), authority.clone())
+                .is_err()
+        );
         let ns3_consumed = ContactTransferRecoveryConsumed { grant: ns3.clone() };
         for earlier in [&grant, &successor, &ns2, &ns3] {
             assert!(check_contact_recovery_unused(Some(&ns3_consumed), &binding, earlier).is_err());
