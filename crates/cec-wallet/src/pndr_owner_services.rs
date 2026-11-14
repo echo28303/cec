@@ -185,14 +185,14 @@ pub(crate) struct OwnerServiceConfig {
     pub(crate) current_local_plan: Option<crate::pndr_owner_runtime::PinnedFile>,
 }
 
-// The selected NS8-R1 and OBS2 Bob readers share the bounded 120-second
+// The selected NS8-R1, OBS2 and OBS3 Bob readers share the bounded 120-second
 // watchdog. Other selections retain their original 60-second helper contract.
 fn publication_archive_budget(
     ordinal: Option<u8>,
     owner_root: &Path,
     action_deadline: Option<Instant>,
 ) -> Result<(u64, Option<Instant>)> {
-    if !matches!(ordinal, Some(20 | 21)) {
+    if !matches!(ordinal, Some(20 | 21 | 22)) {
         return Ok((60, None));
     }
     if owner_root != Path::new(cec_core::pndr_swaps_s08_binding::RESTORED_OWNER_ROOT) {
@@ -4224,7 +4224,7 @@ impl PndrOwnerServices {
         let operational =
             crate::pndr_owner_backend::claim_continuation::load_selected_operational_runtime()?;
         let action_deadline = match &operational {
-            Some(selected) if matches!(selected.paths.ordinal, 20 | 21) => {
+            Some(selected) if matches!(selected.paths.ordinal, 20 | 21 | 22) => {
                 let extension = self
                     .genesis
                     .operational_extension()
@@ -7831,7 +7831,7 @@ fn ns8_r1_archive_budget_requires_exact_bob_and_live_action_cap() {
             (60, None)
         );
     }
-    for ordinal in [Some(20), Some(21)] {
+    for ordinal in [Some(20), Some(21), Some(22)] {
         assert_eq!(
             publication_archive_budget(ordinal, bob, Some(end)).unwrap(),
             (120, Some(end))

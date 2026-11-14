@@ -611,8 +611,8 @@ impl AbortClock {
                 cec_core::pndr_swaps_s08_extension::OperationalExecutionPaths::selected().ok()?;
             if scope["schema"] != "cec-swaps-s08-late-abort-schedule-v1"
                 || scope["owner"] != 1
-                || scope["run_ordinal"] != 21
-                || selected.ordinal != 21
+                || scope["run_ordinal"] != selected.ordinal
+                || !matches!(selected.ordinal, 21 | 22)
                 || scope["trade_id_hex"] != hex::encode(trade.id)
                 || scope["request_path"] != request.to_str()?
                 || scope["request_sha256"] != hex::encode(Sha256::digest(&request_bytes))

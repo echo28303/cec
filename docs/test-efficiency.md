@@ -1814,3 +1814,51 @@ cleanup before whole-journey PASS. On a conclusive refusal preserve the exact st
 and durable state, finish offline reporting/topic publication and stop. No automatic
 redispatch, new slot, renewal, main merge or S09. The maintained S08 report records
 the actual outcome, all six timing categories and unsupported values as UNMEASURED.
+
+### S08-OBS3: late scheduler namespace repair and one successor
+
+OBS2 ordinal21/r24/v18 is consumed and closed. Its late decision failed while
+reading `requests/terms.json` inside the restricted executor, before a decision
+or refresh. The guest dispatch is authoritative retained evidence even though
+its host alias is absent. Preserve the guest dispatch, first error, terminal and
+consumption records byte-for-byte before updating a service view.
+
+The submitted v0.11.0 instruction permits only unused ordinal22/r25/v19 after
+the installed21 predecessor and stopped H5892 are checked. Keep the original
+UNKNOWN, consumed reconstruction, r22/r23 refreshes and all financial grants
+unchanged. This is one new current informational Abort, with at most two internal
+public targets and one shared conditional late six-block refresh. No second
+startup, redispatch or automatic successor follows a conclusive failure.
+
+Validate the finite scheduler inputs through the shared service namespace builder
+and both executor restrictions before original startup. Original terms, trade,
+request/pointer, Core setup and selected policy have exact owner-bound hashes;
+only required files are exposed read-only. The setup policy's additional selected
+escrow association remains independently bound. Selected clocks, artifacts,
+original client identity and predecessor refresh records retain their existing
+validators. Static validation performs no original RPC, wallet open, clock start,
+dispatch or consumption. Current Core checks still run at consumption.
+
+Use disposable private inputs and the production handler to check missing-file
+refusal, immutable input protection, fresh/no-refresh, stale/consume-before-invoke,
+AFTER/ack, scope/deadline/output refusals and duplicate/target2 nonrenewal. A bounded
+Core facade establishes namespace/control behavior only. Reuse the genuine Core
+and OBS1 evidence; no full swap fixture or broad observation campaign is needed.
+
+The new forecast separates OBS2 startup201.704s/provider250.063s from the
+292.099s command. Opening95.005s and public target55.298s are nested within that
+command; its remaining141.796s is counted once as command overhead. Allocations
+are675s startup/providers,150s opening,180s command overhead,300s per target
+(60s public work plus240s unmeasured BTC work),360s accountant,120s final joins
+and60s shutdown:2145 action seconds plus600 reserved cleanup. The2745s estimate
+fits251 nominal monitor blocks/3012s with267s nominal slack, without guaranteeing
+progress. Every signed freshness, service, height, handover, capacity and absolute
+parent check still applies. No original-scale BTC success or matched speedup is
+inferred from earlier refused targets.
+
+Keep the OBS1 exact protected-base lease, mandatory signed H+1 and H timestamp,
+signed300/300/2, both-chain final checks and four measured zero-work counters.
+Reuse NS7 receiving/native accounting and NS4 replay. Whole-journey acceptance
+requires the original Bitcoin accountant, final evidence joins, authenticated Bob
+Stop, provider lifecycle and safe native cleanup. The S08 report owns actual
+results, all six timing categories and explicit NOT_RUN/UNMEASURED boundaries.

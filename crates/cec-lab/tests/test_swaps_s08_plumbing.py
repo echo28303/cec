@@ -86,7 +86,7 @@ class SwapsS08Startup(unittest.TestCase):
             loader.assert_called_once_with(selected, 'a' * 64)
             for name in ('s08-operational-extension-selection-r21.json',
                          's08-operational-extension-selection-r21-ready.json',
-                         's08-operational-extension-selection-r25-checked.json'):
+                         's08-operational-extension-selection-r26-checked.json'):
                 with self.assertRaisesRegex(lab.LabError, 'S08_EXTENSION_SELECTION_PATH'):
                     run.select_s08_operational_extension(RUN.parent / name, 'a' * 64)
             self.assertEqual(loader.call_count, 1)
@@ -111,7 +111,7 @@ class SwapsS08Startup(unittest.TestCase):
             loader.assert_called_once_with(selected, 'a' * 64)
             for name in ('s08-operational-extension-selection-r22.json',
                          's08-operational-extension-selection-r22-ready.json',
-                         's08-operational-extension-selection-r25-checked.json'):
+                         's08-operational-extension-selection-r26-checked.json'):
                 with self.assertRaisesRegex(lab.LabError, 'S08_EXTENSION_SELECTION_PATH'):
                     run.select_s08_operational_extension(RUN.parent / name, 'a' * 64)
             self.assertEqual(loader.call_count, 1)
@@ -136,7 +136,7 @@ class SwapsS08Startup(unittest.TestCase):
             loader.assert_called_once_with(selected, 'a' * 64)
             for name in ('s08-operational-extension-selection-r23.json',
                          's08-operational-extension-selection-r23-ready.json',
-                         's08-operational-extension-selection-r25-checked.json'):
+                         's08-operational-extension-selection-r26-checked.json'):
                 with self.assertRaisesRegex(lab.LabError, 'S08_EXTENSION_SELECTION_PATH'):
                     run.select_s08_operational_extension(RUN.parent / name, 'a' * 64)
             self.assertEqual(loader.call_count, 1)
@@ -159,7 +159,7 @@ class SwapsS08Startup(unittest.TestCase):
             with self.assertRaisesRegex(lab.LabError, 'OBS2_DATA_BOUNDARY'):
                 run.select_s08_operational_extension(selected, 'a' * 64)
             loading.assert_called_once_with(selected, 'a' * 64)
-            for name in ('r24', 'r24-ready', 'r25-checked'):
+            for name in ('r24', 'r24-ready', 'r26-checked'):
                 with self.assertRaisesRegex(lab.LabError, 'S08_EXTENSION_SELECTION_PATH'):
                     run.select_s08_operational_extension(RUN.parent / f's08-operational-extension-selection-{name}.json', 'a' * 64)
             self.assertEqual(loading.call_count, 1)
@@ -169,6 +169,28 @@ class SwapsS08Startup(unittest.TestCase):
             environment = run.s08_operational_environment()
         self.assertEqual(environment['CEC_SWAPS_S08_OPERATIONAL_EXTENSION_CLOCK'],
                          str(RUN.parent / 's08-operational-extension-started-r24.json'))
+
+    def test_obs3_selection_is_one_closed_r25_path_and_clock(self):
+        run = object.__new__(lab.Run)
+        run.path = RUN
+        run._swaps_s08 = True
+        run._context = run.runtime_selection = run._s28_node_selection = None
+        run._p7_node_selection = run._s04_application_selection = run._nam_supply_controller = None
+        selected = RUN.parent / 's08-operational-extension-selection-r25-checked.json'
+        with patch.object(lab, 's28_node_selection_json', side_effect=lab.LabError('OBS3_DATA_BOUNDARY')) as loading:
+            with self.assertRaisesRegex(lab.LabError, 'OBS3_DATA_BOUNDARY'):
+                run.select_s08_operational_extension(selected, 'a' * 64)
+            loading.assert_called_once_with(selected, 'a' * 64)
+            for name in ('r25', 'r25-ready', 'r26-checked'):
+                with self.assertRaisesRegex(lab.LabError, 'S08_EXTENSION_SELECTION_PATH'):
+                    run.select_s08_operational_extension(RUN.parent / f's08-operational-extension-selection-{name}.json', 'a' * 64)
+            self.assertEqual(loading.call_count, 1)
+        run._s08_operational_selection = dict(path=selected, sha256='a' * 64,
+            value=dict(permit=dict(path=str(RUN.parent / 's08-operational-extension-tail-permit.json'))))
+        with patch.object(lab, 'digest', return_value='a' * 64):
+            environment = run.s08_operational_environment()
+        self.assertEqual(environment['CEC_SWAPS_S08_OPERATIONAL_EXTENSION_CLOCK'],
+                         str(RUN.parent / 's08-operational-extension-started-r25.json'))
 
     @unittest.skipUnless(os.environ.get('CEC_SWAPS_S08_OBS2_RETAINED_DATA') == '1',
                          'explicit read-only original DATA check')

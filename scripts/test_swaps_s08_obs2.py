@@ -23,7 +23,7 @@ class Obs2Tests(unittest.TestCase):
         self.assertEqual(s.operational_clock_schema(),'cec-swaps-s08-operational-extension-clock-v18')
         self.assertEqual(s.operational_selected_bounds(),(6144,6143))
         self.assertEqual(s.operational_successor_clock_fields()['failed_clock_sha256'],s.OPERATIONAL_OBS2_PREDECESSOR_SHA)
-        with self.assertRaises(RuntimeError):ns4.controller(22)
+        with self.assertRaises(RuntimeError):ns4.controller(23)
         for name in ('transfer','snapshot','operational-extension-continue','monitor-tick'):
             with self.assertRaises(RuntimeError):s.require_intake_only_phase(name,{})
 
