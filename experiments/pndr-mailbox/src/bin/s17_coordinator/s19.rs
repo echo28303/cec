@@ -621,6 +621,11 @@ impl StartupPendingNative {
         let Some(statement) = self.statement.as_ref() else {
             return l::need(
                 current_nam_sender(work)
+                    && (!b04_healthy_recipient_work(work)
+                        || self
+                            .pre_statement
+                            .as_ref()
+                            .is_some_and(|data| data.stage == PreStatementStage::Bare))
                     && pre_statement_parent_matches(
                         work,
                         &self.binding,
@@ -928,6 +933,27 @@ fn s12_same_pair_work(work: &Path) -> bool {
                 && work.as_os_str() == root.join("q/send").as_os_str()
         })
 }
+pub(super) fn b04_healthy_recipient_work(work: &Path) -> bool {
+    l::current_local_root(work).is_some_and(|root| {
+        l::is_dpos_b04_root(&root) && work.as_os_str() == root.join("q/send").as_os_str()
+    })
+}
+fn b04_healthy_history_parent_matches(
+    work: &Path,
+    binding: &w::NativeBinding,
+    parent: &w::Statement,
+    pair: p::Id,
+) -> bool {
+    b04_healthy_recipient_work(work)
+        && parent.capacity == w::Capacity::DposI5LocalV1
+        && parent.kind == w::PUBLISH
+        && parent.pair == pair
+        && binding.command_kind == 2
+        && binding.parent == parent.native.head
+        && binding.head != binding.parent
+        && binding.public_record != parent.native.public_record
+        && binding.private_manifest != parent.native.private_manifest
+}
 fn s12_history_parent_matches(
     work: &Path,
     binding: &w::NativeBinding,
@@ -990,6 +1016,7 @@ fn pre_statement_parent_matches(
     bare_pending_parent_matches(binding, parent, pair)
         || s12_history_parent_matches(work, binding, parent, pair)
         || s08_private_parent_matches(work, binding, parent, pair)
+        || b04_healthy_history_parent_matches(work, binding, parent, pair)
 }
 // A NAM history candidate may be retained as quarantined DATA on same-owner
 // startup. This does not authorize its public change: discovery can finish an
@@ -1942,6 +1969,12 @@ fn load_startup_pending_at(
                 &parent_bytes,
                 &descriptor,
                 &archive,
+            )?;
+            // This healthy-owner route admits only the exact DATA-only failed
+            // history request. It grants no FENCE or staged-effect authority.
+            l::need(
+                !b04_healthy_recipient_work(&driver.sender.work)
+                    || pre_statement.stage == PreStatementStage::Bare,
             )?;
             pending = Some(StartupPendingNative {
                 serial,
@@ -5444,6 +5477,113 @@ mod startup_pending_tests {
         ] {
             assert!(!bare_pending_entry_allowed(std::ffi::OsStr::new(name)));
         }
+        Ok(())
+    }
+    #[test]
+    fn b04_healthy_recipient_bare_history_requires_exact_signed_parent_and_request() -> Result<()> {
+        let (pair, parent) = signed_terminal_for(0, false, w::Capacity::DposI5LocalV1, false)?;
+        let root = Path::new(pndr_mailbox::pndr_s28_grant::DPOS_B04_ROOT);
+        let work = root.join("q/send");
+        let archive = b"retained-archive";
+        let mut binding = parent.statement.native.clone();
+        binding.parent = binding.head;
+        binding.head = [61; 32];
+        binding.private_manifest = [62; 32];
+        binding.public_record = [63; 32];
+        binding.command_kind = 2;
+        binding.archive_length = archive.len() as u64;
+        binding.archive_digest = p::hash(archive, &Metrics::default());
+        let pending = StartupPendingNative {
+            unsealed: false,
+            serial: 2,
+            reconciled: false,
+            statement: None,
+            binding,
+            descriptor: b"retained-descriptor".to_vec(),
+            pre_statement: Some(PreStatementData {
+                stage: PreStatementStage::Bare,
+                sealed: None,
+                preflight: None,
+            }),
+            intent: Vec::new(),
+            control: [0; 32],
+        };
+        assert!(b04_healthy_recipient_work(&work));
+        assert!(!s12_same_pair_work(&work));
+        pending.check_uncommitted_parent(&work, &pair, &parent)?;
+        pending.check_uncommitted_serial(1)?;
+        for foreign in [
+            root.join("p/send"),
+            root.join("q/recv"),
+            PathBuf::from(format!("{}/q/./send", root.display())),
+            Path::new(l::PRIVATE_NAM_S09).join("q/send"),
+        ] {
+            assert!(!b04_healthy_recipient_work(&foreign));
+            // The new healthy-q predicate never admits a foreign route. Alice
+            // has a separate historical same-pair route, left unchanged.
+            assert!(!b04_healthy_history_parent_matches(
+                &foreign,
+                &pending.binding,
+                &parent.statement,
+                checked(pair.identity())?,
+            ));
+        }
+        for field in 0..6 {
+            let mut wrong = pending.clone();
+            match field {
+                0 => wrong.binding.command_kind = 1,
+                1 => wrong.binding.parent[0] ^= 1,
+                2 => wrong.binding.head = wrong.binding.parent,
+                3 => wrong.binding.public_record = parent.statement.native.public_record,
+                4 => wrong.binding.private_manifest = parent.statement.native.private_manifest,
+                _ => {
+                    wrong.pre_statement.as_mut().ok_or(Error::Invalid)?.stage =
+                        PreStatementStage::Writers(1)
+                }
+            }
+            assert!(
+                wrong
+                    .check_uncommitted_parent(&work, &pair, &parent)
+                    .is_err()
+            );
+        }
+        for (capacity, fence) in [
+            (w::Capacity::DposI5LocalV1, true),
+            (w::Capacity::S28LocalV1, false),
+        ] {
+            let (other_pair, other_parent) = signed_terminal_for(0, false, capacity, fence)?;
+            assert!(
+                pending
+                    .check_uncommitted_parent(&work, &other_pair, &other_parent)
+                    .is_err()
+            );
+        }
+        let mut incomplete = v::Transaction {
+            statement: parent.statement.clone(),
+            records: parent.records.clone(),
+        };
+        incomplete.records.pop();
+        assert!(
+            pending
+                .check_uncommitted_parent(&work, &pair, &incomplete)
+                .is_err()
+        );
+        for prior in [0, 2, 3] {
+            assert!(pending.check_uncommitted_serial(prior).is_err());
+        }
+        let mut request = pending.binding.encode().to_vec();
+        l::blob(&mut request, &pending.descriptor)?;
+        request.extend((archive.len() as u64).to_be_bytes());
+        request.extend(archive);
+        pending.check_request(&request)?;
+        for offset in [0, 201 + 4, request.len() - 1] {
+            let mut changed = request.clone();
+            changed[offset] ^= 1;
+            assert!(pending.check_request(&changed).is_err());
+        }
+        assert!(
+            StartupPendingNative::matching(Some(&pending), &parent.statement, &[], &[]).is_none()
+        );
         Ok(())
     }
     #[test]

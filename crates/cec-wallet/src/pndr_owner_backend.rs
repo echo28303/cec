@@ -1639,6 +1639,200 @@ pub(crate) fn recovered_start_checkpoint(
     recovered_checkpoint(store, view, contact, false)
 }
 
+/// Normal recovered B04 Start keeps the same complete mixed inventory as
+/// restoration. Retained uncertainty stays locked; it creates no process-local
+/// queue or permission to continue an original operation. Historical Start and
+/// shared-writer admission keep their stricter payment-only checkpoint.
+pub(crate) fn recovered_native_start_checkpoint(
+    store: &mut crate::wallet_store::WalletStore,
+    view: &mut VerifiedIncremental,
+    contact: Id,
+    genesis: &cec_abci::genesis::ApplicationGenesis,
+) -> Result<Id> {
+    if !view.network_descriptor().dpos_b04_local() {
+        return recovered_start_checkpoint(store, view, contact);
+    }
+    #[cfg(feature = "pndr-local-network-candidate")]
+    {
+        audit_b04_start_checkpoint(store, view, contact, genesis).map(|audit| audit.checkpoint())
+    }
+    #[cfg(not(feature = "pndr-local-network-candidate"))]
+    {
+        let _ = genesis;
+        Err(WalletError::Network)
+    }
+}
+
+#[cfg(feature = "pndr-local-network-candidate")]
+#[derive(PartialEq, Eq)]
+struct B04StartSelection {
+    selection: Id,
+    private: Id,
+    generation: u64,
+    height: u64,
+    state: Id,
+    root: Id,
+    context: [Id; 4],
+    descriptor: Id,
+    engine: Id,
+    contact: Id,
+    policy: Id,
+}
+#[cfg(feature = "pndr-local-network-candidate")]
+impl B04StartSelection {
+    fn current(
+        store: &mut crate::wallet_store::WalletStore,
+        view: &VerifiedIncremental,
+        contact: Id,
+        genesis: &cec_abci::genesis::ApplicationGenesis,
+    ) -> Result<Self> {
+        let ledger = genesis.ledger();
+        let descriptor = ledger.descriptor();
+        if !descriptor.dpos_b04_local()
+            || !descriptor.network_admission_allowed()
+            || descriptor.bytes() != view.network_descriptor().bytes()
+            || ledger.context() != view.context()
+            || ledger.genesis_hash() != view.genesis_hash()
+        {
+            return Err(WalletError::Network);
+        }
+        store.check_joint_selection(view.selection_hash())?;
+        let head = store.joint_head()?;
+        let context = head.expected_context();
+        if head.keyring_directory().as_os_str()
+            != std::path::Path::new(cec_core::pndr_dpos_b04_binding::RESTORED_OWNER_ROOT)
+                .join("reconstruction/restored/keyring")
+                .as_os_str()
+            || context.network != view.context().network
+            || context.config != view.context().config
+            || context.profile != view.context().profile
+            || context.genesis != view.genesis_hash()
+            || head.replay_height().map_err(|_| WalletError::History)? != view.height()
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        let selected = Self {
+            selection: view.selection_hash(),
+            private: head
+                .private_manifest_hash()
+                .map_err(|_| WalletError::History)?,
+            generation: head.generation().map_err(|_| WalletError::History)?,
+            height: view.height(),
+            state: view.state_hash(),
+            root: view.root(),
+            context: [
+                context.network,
+                context.config,
+                context.profile,
+                context.genesis,
+            ],
+            descriptor: cec_ledger::descriptor_digest(descriptor.bytes()),
+            engine: genesis.engine_sha256(),
+            contact,
+            policy: owner_policy_id(context.network, context.genesis, contact),
+        };
+        read_owner_policy(store, view.context().network, view.genesis_hash(), contact)?;
+        Ok(selected)
+    }
+    fn checkpoint(&self, runtime: Id) -> Id {
+        let mut digest = Sha256::new();
+        digest.update(b"CEC-B04-RECOVERED-START-CHECKPOINT-v1\0");
+        digest.update(self.policy);
+        digest.update(self.selection);
+        digest.update(self.height.to_le_bytes());
+        digest.update(self.private);
+        digest.update(self.generation.to_le_bytes());
+        digest.update(runtime);
+        digest.finalize().into()
+    }
+}
+
+/// A completed immutable audit, retained only beside the SAME locked CurrentWallet
+/// and read-only native guard in one opaque B04 Start action. It cannot be cloned,
+/// serialized, supplied by a caller or reused after the writer is dropped.
+#[cfg(feature = "pndr-local-network-candidate")]
+pub(crate) struct AuditedB04StartCheckpoint {
+    selected: B04StartSelection,
+    runtime: Id,
+    expected_runtime: crate::dpos_owner::B04InactiveRuntimeCensus,
+}
+#[cfg(feature = "pndr-local-network-candidate")]
+impl AuditedB04StartCheckpoint {
+    pub(crate) fn checkpoint(&self) -> Id {
+        self.selected.checkpoint(self.runtime)
+    }
+    /// This is distinct from the full checkpoint contract. Fresh current-pair,
+    /// custody and live-chain checks also remain required by the owning Start.
+    /// Normal private mutations change the authenticated selected closure; local
+    /// runtime annotations have their own complete, freshly decrypted census.
+    pub(crate) fn revalidate_held_start(
+        &self,
+        store: &mut crate::wallet_store::WalletStore,
+        view: &VerifiedIncremental,
+        contact: Id,
+        genesis: &cec_abci::genesis::ApplicationGenesis,
+    ) -> Result<Id> {
+        self.check_held_selection(store, view, contact, genesis)?;
+        // Reuse immutable monetary/proof semantics, but physically hash/decrypt
+        // EVERY current index/record before consumption. Retained ancestry is
+        // still verified by real publication and the later full audit paths.
+        store.audit_b04_current_records()?;
+        self.check_held_selection(store, view, contact, genesis)?;
+        Ok(self.checkpoint())
+    }
+    fn check_held_selection(
+        &self,
+        store: &mut crate::wallet_store::WalletStore,
+        view: &VerifiedIncremental,
+        contact: Id,
+        genesis: &cec_abci::genesis::ApplicationGenesis,
+    ) -> Result<()> {
+        if B04StartSelection::current(store, view, contact, genesis)? != self.selected
+            || store.recovered_b04_start_runtime_inventory(
+                self.selected.policy,
+                &self.expected_runtime,
+            )? != self.runtime
+        {
+            return Err(WalletError::JournalRollback);
+        }
+        store.check_joint_selection(self.selected.selection)?;
+        Ok(())
+    }
+}
+
+/// The full owning checkpoint ALWAYS audits between two complete stable censuses.
+/// Only successful completion can mint evidence for the same held Start action.
+#[cfg(feature = "pndr-local-network-candidate")]
+pub(crate) fn audit_b04_start_checkpoint(
+    store: &mut crate::wallet_store::WalletStore,
+    view: &mut VerifiedIncremental,
+    contact: Id,
+    genesis: &cec_abci::genesis::ApplicationGenesis,
+) -> Result<AuditedB04StartCheckpoint> {
+    use crate::wallet_store::pndr_recovery::{InventoryCompletion, audit_commission_inventory};
+    let selected = B04StartSelection::current(store, view, contact, genesis)?;
+    let expected_runtime = crate::dpos_owner::b04_inactive_runtime_census(store)?;
+    let runtime =
+        store.recovered_b04_start_runtime_inventory(selected.policy, &expected_runtime)?;
+    audit_commission_inventory(
+        store,
+        view,
+        genesis.ledger(),
+        InventoryCompletion::PreserveOriginals,
+    )?;
+    if B04StartSelection::current(store, view, contact, genesis)? != selected
+        || store.recovered_b04_start_runtime_inventory(selected.policy, &expected_runtime)?
+            != runtime
+    {
+        return Err(WalletError::JournalRollback);
+    }
+    Ok(AuditedB04StartCheckpoint {
+        selected,
+        runtime,
+        expected_runtime,
+    })
+}
+
 pub(crate) fn recovered_observation_checkpoint(
     store: &mut crate::wallet_store::WalletStore,
     view: &mut VerifiedIncremental,
@@ -1690,7 +1884,12 @@ impl PndrOwnerBackend {
         custody: Option<&dyn crate::pndr_owner_runtime::ProtectedRuntimeCustody>,
     ) -> Result<Self> {
         if let Some(custody) = custody {
-            custody.check_effect_capable_start(&mut wallet.store, &mut view, contact.own_root)?;
+            custody.check_effect_capable_start_with_genesis(
+                &mut wallet.store,
+                &mut view,
+                contact.own_root,
+                &config.staking_genesis,
+            )?;
             if (config
                 .staking_genesis
                 .ledger()
@@ -2156,81 +2355,113 @@ impl PndrOwnerBackend {
         Ok(item)
     }
     fn incoming_activity(&mut self, nf: Id) -> Result<Option<api::ActivityItem>> {
-        let note = self.wallet.store.nam_note(&nf)?.ok_or(WalletError::Note)?;
-        if note.internal {
-            return Ok(None);
+        let timed = self
+            .config
+            .staking_genesis
+            .ledger()
+            .descriptor()
+            .dpos_b04_local();
+        let started = timed.then(Instant::now);
+        if started.is_some() {
+            eprintln!("PNDR_OWNER_ACTIVITY stage=INCOMING phase=BEGIN");
         }
-        let opening = note.opening()?;
-        let association = self
-            .wallet
-            .store
-            .pndr_association(&nf)?
-            .ok_or(WalletError::Note)?;
-        if association.tid != note.origin
-            || association.nullifier != nf
-            || association.commitment != note.commitment
-            || association.output_index != note.output_index
-            || note.position != association.position
-            || association.network != self.contact.context.network
-            || association.genesis != self.contact.context.genesis
-            || association.profile != self.contact.context.profile
-        {
-            return Err(WalletError::Note);
-        }
-        let spent = self
-            .view
-            .spend(&nf)
-            .map_err(|_| WalletError::History)?
-            .is_some();
-        let reserved = self.wallet.store.lock_data(&nf)?.is_some();
-        let financial = if spent {
-            api::FinancialState::ReceivedSpent
-        } else if reserved {
-            api::FinancialState::OwnedReserved
-        } else {
-            match self.wallet.pndr_nam_eligible_data(&mut self.view, nf) {
-                Ok(_) => api::FinancialState::Available,
-                Err(WalletError::NotSynchronized | WalletError::RecoveryGuarded) => {
-                    api::FinancialState::OwnedAwaitingEligibility
-                }
-                Err(error) => return Err(error),
+        let result = (|| {
+            let note = self.wallet.store.nam_note(&nf)?.ok_or(WalletError::Note)?;
+            if note.internal {
+                return Ok(None);
             }
-        };
-        let initial = api::InitialProtection::NotEstablished;
-        let item = api::ActivityItem {
-            activity_id: format!("incoming:{}", hex::encode(nf)),
-            direction: api::ActivityDirection::Incoming,
-            supply: None,
-            contribution: None,
-            reserve_only: false,
-            command_id: None,
-            sender_identity: api::SenderIdentity::Unverified,
-            transaction_id_hex: Some(hex::encode(note.origin)),
-            legs: vec![api::PaymentLeg {
-                root_hex: hex::encode(self.contact.own_root),
-                asset_hex: hex::encode(opening.asset),
-                amount: opening.amount,
-            }],
-            fee: None,
-            // The selected final NAM payload contains no request reference.
-            // Equal value/asset never manufactures a paid-request association.
-            request_id: None,
-            financial,
-            delivery: api::DeliveryState::Retrieved,
-            protection: api::ProtectionState::NotEstablished,
-            initial_protection: initial,
-            display: api::project_display(financial, initial),
-            freshness: if financial == api::FinancialState::OwnedAwaitingEligibility {
-                api::Freshness::Guarded
+            let opening = note.opening()?;
+            let association = self
+                .wallet
+                .store
+                .pndr_association(&nf)?
+                .ok_or(WalletError::Note)?;
+            if association.tid != note.origin
+                || association.nullifier != nf
+                || association.commitment != note.commitment
+                || association.output_index != note.output_index
+                || note.position != association.position
+                || association.network != self.contact.context.network
+                || association.genesis != self.contact.context.genesis
+                || association.profile != self.contact.context.profile
+            {
+                return Err(WalletError::Note);
+            }
+            let spent = self
+                .view
+                .spend(&nf)
+                .map_err(|_| WalletError::History)?
+                .is_some();
+            let reserved = self.wallet.store.lock_data(&nf)?.is_some();
+            let financial = if spent {
+                api::FinancialState::ReceivedSpent
+            } else if reserved {
+                api::FinancialState::OwnedReserved
             } else {
-                api::Freshness::Current
-            },
-            verified_height: self.view.height(),
-        };
-        if !item.valid() {
-            return Err(WalletError::Artifact);
+                let eligibility_started = timed.then(Instant::now);
+                if eligibility_started.is_some() {
+                    eprintln!("PNDR_OWNER_ACTIVITY stage=ELIGIBILITY phase=BEGIN");
+                }
+                let eligibility = self.wallet.pndr_nam_eligible_data(&mut self.view, nf);
+                if let Some(started) = eligibility_started {
+                    eprintln!(
+                        "PNDR_OWNER_ACTIVITY stage=ELIGIBILITY phase=COMPLETE elapsed_ms={} outcome={}",
+                        started.elapsed().as_millis(),
+                        if eligibility.is_ok() { "OK" } else { "ERR" }
+                    );
+                }
+                match eligibility {
+                    Ok(_) => api::FinancialState::Available,
+                    Err(WalletError::NotSynchronized | WalletError::RecoveryGuarded) => {
+                        api::FinancialState::OwnedAwaitingEligibility
+                    }
+                    Err(error) => return Err(error),
+                }
+            };
+            let initial = api::InitialProtection::NotEstablished;
+            let item = api::ActivityItem {
+                activity_id: format!("incoming:{}", hex::encode(nf)),
+                direction: api::ActivityDirection::Incoming,
+                supply: None,
+                contribution: None,
+                reserve_only: false,
+                command_id: None,
+                sender_identity: api::SenderIdentity::Unverified,
+                transaction_id_hex: Some(hex::encode(note.origin)),
+                legs: vec![api::PaymentLeg {
+                    root_hex: hex::encode(self.contact.own_root),
+                    asset_hex: hex::encode(opening.asset),
+                    amount: opening.amount,
+                }],
+                fee: None,
+                // The selected final NAM payload contains no request reference.
+                // Equal value/asset never manufactures a paid-request association.
+                request_id: None,
+                financial,
+                delivery: api::DeliveryState::Retrieved,
+                protection: api::ProtectionState::NotEstablished,
+                initial_protection: initial,
+                display: api::project_display(financial, initial),
+                freshness: if financial == api::FinancialState::OwnedAwaitingEligibility {
+                    api::Freshness::Guarded
+                } else {
+                    api::Freshness::Current
+                },
+                verified_height: self.view.height(),
+            };
+            if !item.valid() {
+                return Err(WalletError::Artifact);
+            }
+            Ok(Some(item))
+        })();
+        if let Some(started) = started {
+            eprintln!(
+                "PNDR_OWNER_ACTIVITY stage=INCOMING phase=COMPLETE elapsed_ms={} outcome={}",
+                started.elapsed().as_millis(),
+                if result.is_ok() { "OK" } else { "ERR" }
+            );
         }
-        Ok(Some(item))
+        result
     }
     /// Outgoing command IDs and canonical imported nullifiers occupy distinct
     /// cursor domains. Each call examines at most `limit` indexed rows, so a

@@ -8,7 +8,6 @@ use ed25519_dalek::{Signer, SigningKey};
 use rand_core::{OsRng, RngCore};
 use std::{
     io::{Read, Write},
-    os::unix::net::UnixStream,
     path::PathBuf,
     time::Duration,
 };
@@ -46,7 +45,10 @@ impl Transport for UnixTransport {
         if !path.is_absolute() {
             return Err(WalletError::Permissions);
         }
-        let mut socket = UnixStream::connect(path).map_err(|_| WalletError::Io)?;
+        // Keep the configured endpoint and its owner/inode checks even when
+        // the canonical logical path exceeds Linux's sockaddr_un limit.
+        let mut socket = cec_abci::pndr_transport::connect_owner_nonblocking(path)
+            .map_err(|_| WalletError::Io)?;
         socket
             .set_read_timeout(Some(Duration::from_secs(15)))
             .map_err(|_| WalletError::Io)?;
@@ -267,5 +269,91 @@ impl<T: Transport> CatalogClient<T> {
             &one.payload,
         )
         .map_err(refused)
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod transport_tests {
+    use super::*;
+    use std::{
+        fs,
+        os::unix::{
+            fs::{DirBuilderExt, PermissionsExt},
+            net::UnixListener,
+        },
+        thread,
+        time::Instant,
+    };
+
+    struct Scratch(PathBuf);
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn catalog_transport_preserves_long_endpoint_and_owner_checks() {
+        let path = std::env::temp_dir().canonicalize().unwrap().join(format!(
+            "cec-catalog-{}-{}",
+            std::process::id(),
+            hex::encode(random().unwrap())
+        ));
+        fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
+        let scratch = Scratch(path);
+        for directory in [scratch.0.clone(), scratch.0.join("x".repeat(100))] {
+            if directory != scratch.0 {
+                fs::DirBuilder::new()
+                    .mode(0o700)
+                    .create(&directory)
+                    .unwrap();
+            }
+            let endpoint = directory.join("m.sock");
+            if directory != scratch.0 {
+                assert!(endpoint.as_os_str().as_encoded_bytes().len() > 108);
+            }
+            let pinned = cec_core::local_socket::PinnedSocketPath::new(&endpoint).unwrap();
+            let listener = UnixListener::bind(pinned.kernel_path()).unwrap();
+            fs::set_permissions(&endpoint, fs::Permissions::from_mode(0o600)).unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let server = thread::spawn(move || {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                let (mut stream, _) = loop {
+                    match listener.accept() {
+                        Ok(client) => break client,
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                            assert!(Instant::now() < deadline);
+                            thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(error) => panic!("test socket accept: {error}"),
+                    }
+                };
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let mut request = [0; 4];
+                stream.read_exact(&mut request).unwrap();
+                assert_eq!(&request, b"ping");
+                stream
+                    .write_all(&[0, 0, 0, 4, b'p', b'o', b'n', b'g'])
+                    .unwrap();
+            });
+            let transport = UnixTransport {
+                endpoints: [endpoint.clone(), endpoint.clone()],
+            };
+            assert_eq!(transport.exchange(0, b"ping").unwrap(), b"\0\0\0\x04pong");
+            server.join().unwrap();
+            pinned.check_current().unwrap();
+            // A logical path that works still refuses an exposed socket.
+            fs::set_permissions(&endpoint, fs::Permissions::from_mode(0o666)).unwrap();
+            assert!(transport.exchange(0, b"ping").is_err());
+        }
+        assert!(matches!(
+            UnixTransport {
+                endpoints: ["relative.sock".into(), "relative.sock".into()]
+            }
+            .exchange(0, b"ping"),
+            Err(WalletError::Permissions)
+        ));
     }
 }

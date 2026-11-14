@@ -439,6 +439,19 @@ impl LocalPndrAuthorization {
         {
             fields.push("pndr_binding");
         }
+        // An independently selected B04 supplement changes only its local
+        // writer allowance. Old permits still select their original envelope;
+        // other profiles reject this field through the exact-field parser.
+        if descriptor.dpos_b04_local()
+            && manifest
+                .get("local_capacity_extension_sha256_hex")
+                .is_some()
+        {
+            fields.push("local_capacity_extension_sha256_hex");
+            if descriptor::hex_id(&manifest["local_capacity_extension_sha256_hex"])? == [0; 32] {
+                return Err(LedgerError::Descriptor);
+            }
+        }
         let m = cj::exact_fields(&manifest, &fields)?;
         let fixture_root = if descriptor.dpos_b06_local()
             || descriptor.dpos_b04_local()

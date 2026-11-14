@@ -2249,6 +2249,41 @@ mod tests {
         .unwrap();
         assert!(bare.dpos_b04_local());
         assert!(!bare.network_admission_allowed());
+        assert!(bare.b04_local_capacity_extension_pin().is_none());
+        assert!(
+            ledger
+                .descriptor()
+                .b04_local_capacity_extension_pin()
+                .is_none()
+        );
+        let mut supplemented = value.clone();
+        supplemented["local_capacity_extension_sha256_hex"] =
+            serde_json::json!(hex::encode([7; 32]));
+        let mut selected = ledger.clone();
+        selected
+            .authorize_dpos_b04_local(&cj::encode(&supplemented).unwrap(), engine)
+            .unwrap();
+        assert_eq!(
+            selected.descriptor().b04_local_capacity_extension_pin(),
+            Some([7; 32])
+        );
+        assert_eq!(selected.state_hash(), ledger.state_hash());
+        assert_eq!(selected.context(), ledger.context());
+        assert_eq!(selected.descriptor().bytes(), ledger.descriptor().bytes());
+        for invalid in [
+            serde_json::Value::Null,
+            serde_json::json!(hex::encode([0; 32])),
+            serde_json::json!("AA".repeat(32)),
+        ] {
+            let mut wrong = supplemented.clone();
+            wrong["local_capacity_extension_sha256_hex"] = invalid;
+            assert!(
+                ledger
+                    .clone()
+                    .authorize_dpos_b04_local(&cj::encode(&wrong).unwrap(), engine)
+                    .is_err()
+            );
+        }
         assert!(
             ledger
                 .clone()

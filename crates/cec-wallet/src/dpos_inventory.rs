@@ -1048,6 +1048,7 @@ pub(crate) fn audit_commission_inventory(
         let row = view.payment(i)?;
         let c = cec_nam::operation::Candidate::decode(&row.payment)
             .map_err(|_| WalletError::Artifact)?;
+        let public_control = crate::pndr_import_history::is_admitted_b04_public_control(d, &c);
         if c.identity().map_err(|_| WalletError::Artifact)? != row.tx
             || &c.body.context != d.nam_context()
             || row.nullifiers
@@ -1059,7 +1060,7 @@ pub(crate) fn audit_commission_inventory(
             || row.output_positions.len() != c.body.outputs.len()
             || row.first_position != next_position
             || view.applied(&row.tx)? != Some((row.height, row.index))
-            || !view.accepted_root(&c.body.root.bytes())?
+            || (!public_control && !view.accepted_root(&c.body.root.bytes())?)
             || previous_at.is_some_and(|at| at >= (row.height, row.index))
         {
             return Err(WalletError::History);
@@ -1078,6 +1079,16 @@ pub(crate) fn audit_commission_inventory(
             next_position = next_position.checked_add(1).ok_or(WalletError::Limit)?;
         }
         let cec_nam::operation::Kind::DposClaim { statement } = &c.body.kind else {
+            if public_control {
+                // The full authenticated replay owns this control's historical
+                // administrator signature and state transition. The canonical
+                // row/context/inclusion and public index above remain checked.
+                // Its canonical zero root names no note tree. Every other kind
+                // retains accepted-root membership. A fee-free control creates
+                // no private note, claim,
+                // spend or owner-operation obligation to invent or restore.
+                continue;
+            }
             if !matches!(domain, Domain::MixedCore | Domain::FundedEntry)
                 || !(c.body.kind == cec_nam::operation::Kind::Transfer
                     || ((d.dpos_s06_local() || d.dpos_b04_local())

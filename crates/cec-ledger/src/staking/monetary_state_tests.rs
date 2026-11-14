@@ -13,6 +13,10 @@ fn monetary_fixture() -> &'static Fixture {
 }
 
 fn initial() -> State {
+    initial_profile(s07_profile())
+}
+
+fn initial_profile(local_profile: Id) -> State {
     let fixture = monetary_fixture();
     State::initialize(
         &fixture.state.genesis,
@@ -23,7 +27,7 @@ fn initial() -> State {
             trust_seconds: TRUST_SECONDS,
             evidence_seconds: EVIDENCE_SECONDS,
             unbonding_seconds: UNBONDING_SECONDS,
-            local_profile: s07_profile(),
+            local_profile,
         },
     )
     .unwrap()
@@ -1310,4 +1314,308 @@ fn pr01_h01_at_h_discards_after_h_retains_settlement_and_e_lock() {
                 .is_err()
         );
     }
+}
+
+/// Existing reducer fixture only: real authenticated genesis, component request
+/// appends and economic aging. This is not owner-proof or native acceptance.
+fn b03_ready_redeem_data() -> (State, State, EconomicDebit) {
+    let mut state = initial_profile(authority_continuity_profile());
+    let old = state
+        .initial_metadata(monetary_fixture().delegator)
+        .unwrap();
+    begin(&mut state, 1, 1);
+    let pending = stage_exit(&mut state, &old, old.units, 31, 0);
+    finish(&mut state, 0);
+    for height in 2..=7 {
+        begin(&mut state, height, height);
+        finish(&mut state, 0);
+    }
+    begin(&mut state, 8, 8);
+    let exit = realize_exit_data(&mut state, &pending, 32);
+    finish(&mut state, 0);
+    let immature = state.clone();
+    begin(&mut state, 9, 9 + UNBONDING_SECONDS);
+    let resolved = state.closure_metadata(&exit).unwrap();
+    let settlement = statement(
+        &state,
+        Action::Settle,
+        33,
+        vec![exit],
+        vec![resolved.clone()],
+    );
+    let before = state.clone();
+    apply_claim_data(&mut state, &before, &settlement);
+    finish(&mut state, 0);
+    let (carry, payout) = state.redeemed_metadata(&resolved).unwrap();
+    assert!(payout > 0);
+    let debit = EconomicDebit {
+        height: 10,
+        operation_index: 0,
+        statement: [91; 32],
+        nullifier: scalar(34).bytes(),
+        second_nullifier: None,
+        pool: resolved.pool,
+        role: resolved.role,
+        kind: EconomicDebitKind::Redeem {
+            domain: pending.reservation,
+        },
+        input_units: resolved.units.units().unwrap(),
+        payout_atoms: payout,
+        carry: carry.units.units().unwrap(),
+    };
+    (state, immature, debit)
+}
+
+#[test]
+fn b03_incomplete_redeem_preview_uses_observed_maturity_and_conserves() {
+    let (ready, immature, debit) = b03_ready_redeem_data();
+    let original = ready.clone();
+    let mut preview = ready.clone();
+    preview.begin_commission_proposal(10).unwrap();
+    let history = preview.monetary_debits.clone();
+    let blocks = preview.blocks.clone();
+    let book = preview.monetary.clone().unwrap();
+    let stock = book.stock().unwrap();
+    let mut projected = book.clone();
+    // Strict finalization continues to refuse a missing physical block.
+    assert!(
+        preview
+            .economic_apply_debit(&mut projected, &debit)
+            .is_err()
+    );
+    projected = book.clone();
+    preview
+        .economic_preview_debit(&mut projected, &debit)
+        .unwrap();
+    assert_eq!(
+        projected
+            .stock()
+            .unwrap()
+            .checked_add(Units::from_atoms(debit.payout_atoms).unwrap())
+            .unwrap(),
+        stock
+    );
+    assert!(preview.monetary_debits == history && preview.blocks == blocks);
+    assert!(!preview.blocks.contains_key(&10));
+    assert!(preview.encode().is_err());
+    assert!(ready == original);
+    // The same exact reducer and real finalized time produce the same book.
+    let mut finalized = ready.clone();
+    begin(&mut finalized, 10, ready.seconds + 1);
+    let mut strict = book.clone();
+    finalized.economic_apply_debit(&mut strict, &debit).unwrap();
+    assert!(strict == projected);
+    assert!(
+        finalized
+            .economic_preview_debit(&mut book.clone(), &debit)
+            .is_err()
+    );
+    let mut bad = debit.clone();
+    bad.payout_atoms += 1;
+    assert!(
+        preview
+            .economic_preview_debit(&mut book.clone(), &bad)
+            .is_err()
+    );
+    bad = debit.clone();
+    bad.pool = [92; 32];
+    assert!(
+        preview
+            .economic_preview_debit(&mut book.clone(), &bad)
+            .is_err()
+    );
+    bad = debit.clone();
+    bad.kind = EconomicDebitKind::Redeem { domain: [93; 32] };
+    assert!(
+        preview
+            .economic_preview_debit(&mut book.clone(), &bad)
+            .is_err()
+    );
+    let mut early = immature;
+    early.begin_commission_proposal(9).unwrap();
+    let mut premature = debit.clone();
+    premature.height = 9;
+    assert!(
+        early
+            .economic_preview_debit(&mut early.monetary.clone().unwrap(), &premature)
+            .is_err()
+    );
+    // Neither a proposed/host time nor an old component profile can open it.
+    let mut invented = preview.clone();
+    invented.seconds += UNBONDING_SECONDS;
+    assert!(
+        invented
+            .economic_preview_debit(&mut book.clone(), &debit)
+            .is_err()
+    );
+    let mut wrong_profile = preview;
+    wrong_profile.config.local_profile = s07_profile();
+    assert!(
+        wrong_profile
+            .economic_preview_debit(&mut book.clone(), &debit)
+            .is_err()
+    );
+}
+
+#[test]
+fn b03_incomplete_refund_and_merge_preview_preserve_exact_bookkeeping() {
+    let mut state = initial_profile(authority_continuity_profile());
+    let old = state
+        .initial_metadata(monetary_fixture().delegator)
+        .unwrap();
+    // The prior 19-atom reward was negligible against trillion-atom genesis
+    // backing and produced an exact, zero-residual entry. Fund a deterministic
+    // threefold price through the maintained reward reducer instead: two atoms
+    // per current power, with this source's zero commission. No pool/result is
+    // patched. The entry reducer itself must produce the nonzero residual.
+    assert_eq!(state.commission_rate(old.pool), Ok(0));
+    let reward = state
+        .current
+        .iter()
+        .try_fold(0u64, |sum, power| sum.checked_add(power.power))
+        .unwrap()
+        .checked_mul(2)
+        .unwrap();
+    begin(&mut state, 1, 1);
+    let pending = accept_later_entry(&mut state, &old);
+    finish(&mut state, reward);
+    for height in 2..=6 {
+        begin(&mut state, height, height);
+        finish(&mut state, 0);
+    }
+    begin(&mut state, 7, 7);
+    finish(&mut state, 0);
+    begin(&mut state, 8, 8);
+    let quote = state
+        .entry_result(pending.reservation)
+        .unwrap()
+        .quote
+        .as_ref()
+        .unwrap();
+    assert!(quote.residual > Units::ZERO);
+    assert_eq!(
+        quote.cost.checked_add(quote.residual).unwrap(),
+        pending.units.units().unwrap()
+    );
+    let outputs = state.realized_entry_metadata(&pending).unwrap();
+    let realization = statement(
+        &state,
+        Action::RealizeEntry,
+        71,
+        vec![pending.clone()],
+        outputs.clone(),
+    );
+    let before = state.clone();
+    state
+        .entries
+        .get_mut(&pending.reservation)
+        .unwrap()
+        .realized_height = Some(8);
+    apply_claim_data(&mut state, &before, &realization);
+    finish(&mut state, 0);
+    let residual = outputs
+        .iter()
+        .find(|m| m.class == Class::EntryResidual)
+        .expect("fixed funded component has residual");
+    let (carry, payout) = state.entry_refund_metadata(residual).unwrap();
+    let debit = EconomicDebit {
+        height: 9,
+        operation_index: 0,
+        statement: [94; 32],
+        nullifier: scalar(72).bytes(),
+        second_nullifier: None,
+        pool: residual.pool,
+        role: residual.role,
+        kind: EconomicDebitKind::RefundEntry {
+            source: pending.reservation,
+        },
+        input_units: residual.units.units().unwrap(),
+        payout_atoms: payout,
+        carry: carry.units.units().unwrap(),
+    };
+    let original = state.clone();
+    let mut preview = state.clone();
+    preview.begin_commission_proposal(9).unwrap();
+    preview
+        .entries
+        .get_mut(&pending.reservation)
+        .unwrap()
+        .refunded_height = Some(9);
+    let book = preview.monetary.clone().unwrap();
+    let mut projected = book.clone();
+    let stock = book.stock().unwrap();
+    preview
+        .economic_preview_debit(&mut projected, &debit)
+        .unwrap();
+    assert_eq!(
+        projected
+            .stock()
+            .unwrap()
+            .checked_add(Units::from_atoms(payout).unwrap())
+            .unwrap(),
+        stock
+    );
+    let mut finalized = state.clone();
+    begin(&mut finalized, 9, 9);
+    finalized
+        .entries
+        .get_mut(&pending.reservation)
+        .unwrap()
+        .refunded_height = Some(9);
+    let mut strict = book.clone();
+    finalized.economic_apply_debit(&mut strict, &debit).unwrap();
+    assert!(strict == projected);
+    let mut wrong = debit.clone();
+    wrong.payout_atoms += 1;
+    assert!(
+        preview
+            .economic_preview_debit(&mut book.clone(), &wrong)
+            .is_err()
+    );
+    wrong = debit.clone();
+    wrong.kind = EconomicDebitKind::RefundEntry { source: [95; 32] };
+    assert!(
+        preview
+            .economic_preview_debit(&mut book.clone(), &wrong)
+            .is_err()
+    );
+    assert!(preview.encode().is_err());
+    assert!(state == original);
+    // Carry-aggregation arithmetic DATA, not a claim of funding or owner proof.
+    // Both wrappers use this same carry primitive and exact value equation.
+    let mut carry_book = book.clone();
+    carry_book
+        .credit_carry(debit.pool, debit.role, Units::from_atoms(1).unwrap())
+        .unwrap();
+    let merge = EconomicDebit {
+        kind: EconomicDebitKind::Merge,
+        input_units: Units::from_atoms(1).unwrap(),
+        payout_atoms: 1,
+        carry: Units::ZERO,
+        second_nullifier: Some(scalar(73).bytes()),
+        ..debit
+    };
+    let stock = carry_book.stock().unwrap();
+    let mut projected = carry_book.clone();
+    preview
+        .economic_preview_debit(&mut projected, &merge)
+        .unwrap();
+    assert_eq!(
+        projected
+            .stock()
+            .unwrap()
+            .checked_add(Units::from_atoms(1).unwrap())
+            .unwrap(),
+        stock
+    );
+    let mut strict = carry_book.clone();
+    finalized.economic_apply_debit(&mut strict, &merge).unwrap();
+    assert!(strict == projected);
+    let mut wrong = merge;
+    wrong.payout_atoms = 2;
+    assert!(
+        preview
+            .economic_preview_debit(&mut carry_book, &wrong)
+            .is_err()
+    );
 }

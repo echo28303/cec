@@ -31,6 +31,57 @@ const ROLES_SCHEMA: &str = "cec-dpos-b04-artifacts-v1";
 fn root() -> &'static Path {
     Path::new(binding::RUN_ROOT)
 }
+// One extra private-fixture role: only Bob's imported mode3 coordinator.
+// Its artifact/source selection never replaces a bound worker or saved kit pin.
+fn checked_recipient_coordinator(roles: &Value) -> Option<Value> {
+    use std::os::unix::fs::MetadataExt;
+    let pin = roles["roles"].get("recipient_coordinator")?;
+    let fields = pin.as_object().unwrap();
+    assert!(fields.len() == 2 && fields.contains_key("path") && fields.contains_key("sha256_hex"));
+    let path = Path::new(pin["path"].as_str().unwrap());
+    let expected = pin["sha256_hex"].as_str().unwrap();
+    assert!(path.is_absolute());
+    assert_eq!(path.file_name().unwrap().to_str().unwrap(), expected);
+    assert_eq!(hex::decode(expected).unwrap().len(), 32);
+    let mut file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)
+        .unwrap();
+    let metadata = file.metadata().unwrap();
+    assert!(
+        metadata.is_file()
+            && metadata.mode() & 0o022 == 0
+            && metadata.mode() & 0o111 != 0
+            && metadata.len() > 0
+            && metadata.len() <= 512 * 1024 * 1024
+    );
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).unwrap();
+    assert_eq!(hex::encode(sha(&bytes)), expected);
+    for source in [
+        "scripts/dpos-b04.py",
+        "crates/cec-wallet/src/dpos_b04_native.rs",
+        "experiments/pndr-mailbox/src/bin/s17_coordinator/w03_staged.rs",
+        "experiments/pndr-mailbox/src/bin/s17_coordinator/publication.rs",
+        "experiments/pndr-mailbox/src/bin/s17_coordinator/s19.rs",
+    ] {
+        // The launching owner checks these exact source hashes before mounting
+        // this immutable selection; a backup/renderer supplies none of them.
+        assert_eq!(
+            hex::decode(roles["source_files_sha256"][source].as_str().unwrap())
+                .unwrap()
+                .len(),
+            32
+        );
+    }
+    assert_eq!(roles["roles"]["coordinator"], roles["roles"]["provider"]);
+    assert_eq!(
+        roles["roles"]["coordinator"],
+        roles["roles"]["current_discovery"]
+    );
+    Some(pin.clone())
+}
 /// One explicitly selected B04 refresh of two bound worker pins and the
 /// coordinator executable alias of the provider. Original bindings
 /// remain byte-for-byte historical evidence; no request or backup selects it.
@@ -70,7 +121,27 @@ fn selected_role_paths() -> &'static (PathBuf, PathBuf) {
         let value: Value = serde_json::from_slice(&raw).unwrap();
         assert_eq!(value.as_object().unwrap().len(), 6);
         assert_eq!(value["schema"], "cec-dpos-b04-current-role-selection-v1");
-        let roles_raw = read(Path::new("/inputs/b04-roles.json"), 262144);
+        let supplied_roles_raw = read(Path::new("/inputs/b04-roles.json"), 262144);
+        let capacity_selection_path = native.join("current-role-selection-02.json");
+        let capacity_selection: Option<Value> = capacity_selection_path.exists().then(|| {
+            let v: Value = serde_json::from_slice(&read(&capacity_selection_path,262144)).unwrap();
+            let fields = ["schema","predecessor_selection","roles_origin","roles_sha256_hex",
+                "authorization","history_trust","capacity_extension"];
+            assert!(v.as_object().is_some_and(|m|m.len()==fields.len() && fields.iter().all(|k|m.contains_key(*k))));
+            assert_eq!(v["schema"],"cec-dpos-b04-capacity-role-selection-v1");
+            assert_eq!(v["predecessor_selection"],json!({"path":selection,"sha256_hex":hex::encode(sha(&raw))}));
+            v
+        });
+        // Validate the immutable current01 predecessor against its own original
+        // selected roles before considering the explicit capacity successor.
+        let roles_raw = if let Some(v) = &capacity_selection {
+            let path = native.join("current-role-origin-02.json");
+            assert_eq!(v["roles_origin"]["path"],json!(path));
+            assert_eq!(v["roles_origin"].as_object().unwrap().len(),2);
+            let bytes = read(&path,262144);
+            assert_eq!(v["roles_origin"]["sha256_hex"],hex::encode(sha(&bytes)));
+            bytes
+        } else { supplied_roles_raw.clone() };
         let roles:Value=serde_json::from_slice(&roles_raw).unwrap();
         assert_eq!(roles["schema"],ROLES_SCHEMA);
         if hex::encode(sha(&roles_raw))!=value["roles_sha256_hex"] {
@@ -190,7 +261,79 @@ fn selected_role_paths() -> &'static (PathBuf, PathBuf) {
             old, new,
             "compatible history envelope refresh cannot alter trust or history selection"
         );
-        (authorization, history)
+        let Some(capacity) = capacity_selection else { return (authorization,history); };
+        let current_roles: Value = serde_json::from_slice(&supplied_roles_raw).unwrap();
+        let recipient_coordinator = checked_recipient_coordinator(&current_roles);
+        if capacity["roles_sha256_hex"]!=hex::encode(sha(&supplied_roles_raw)) {
+            // One exact caller-only continuation of frozen selected roles11.
+            // Current02 authorization/history/supplement bytes stay immutable.
+            let caller_origin=read(&native.join("current-role-caller-origin-02.json"),262144);
+            assert_eq!(hex::encode(sha(&caller_origin)),capacity["roles_sha256_hex"]);
+            let prior:Value=serde_json::from_slice(&caller_origin).unwrap();
+            assert_eq!(prior["schema"],ROLES_SCHEMA);
+            assert_eq!(prior.as_object().unwrap().keys().collect::<Vec<_>>(),current_roles.as_object().unwrap().keys().collect::<Vec<_>>());
+            assert!(current_roles["source_files_sha256"].as_object().is_some_and(|m|!m.is_empty()));
+            let mut prior_workers=prior["roles"].as_object().unwrap().clone();
+            let mut current_workers=current_roles["roles"].as_object().unwrap().clone();
+            for caller in ["wallet_test","normal_caller"] {
+                assert_eq!(prior_workers.remove(caller).unwrap().as_object().unwrap().len(),2);
+                assert_eq!(current_workers.remove(caller).unwrap().as_object().unwrap().len(),2);
+            }
+            if let Some(pin) = &recipient_coordinator {
+                assert!(!prior_workers.contains_key("recipient_coordinator"));
+                assert_eq!(current_workers.remove("recipient_coordinator").as_ref(), Some(pin));
+            }
+            assert_eq!(prior_workers,current_workers,"caller correction cannot change any admitted writer, producer or worker executable");
+        }
+        assert_eq!(current_roles["schema"],ROLES_SCHEMA);
+        assert_eq!(current_roles.as_object().unwrap().keys().collect::<Vec<_>>(),roles.as_object().unwrap().keys().collect::<Vec<_>>());
+        let mut old_workers=roles["roles"].as_object().unwrap().clone();
+        let mut current_workers=current_roles["roles"].as_object().unwrap().clone();
+        for affected in ["wallet_test","normal_caller","node","history","verifier","signed_fixture"] {
+            assert_eq!(old_workers.remove(affected).unwrap().as_object().unwrap().len(),2);
+            assert_eq!(current_workers.remove(affected).unwrap().as_object().unwrap().len(),2);
+        }
+        if let Some(pin) = &recipient_coordinator {
+            assert!(!old_workers.contains_key("recipient_coordinator"));
+            assert_eq!(current_workers.remove("recipient_coordinator").as_ref(), Some(pin));
+        }
+        assert_eq!(old_workers,current_workers,"B04 capacity successor preserves every unaffected executable");
+        let pin02 = |field: &str, name: &str| {
+            let path = native.join(name);
+            let row = &capacity[field];
+            assert_eq!(row.as_object().unwrap().len(),2);
+            assert_eq!(row["path"],json!(path));
+            let bytes=read(&path,262144);
+            assert_eq!(row["sha256_hex"],hex::encode(sha(&bytes)));
+            (path,bytes)
+        };
+        let (authorization02,auth02)=pin02("authorization","pndr-local-authorization-current-02.json");
+        let (history02,history02_raw)=pin02("history_trust","history-trust-current-02.json");
+        let (_,supplement)=pin02("capacity_extension","local-capacity-20.json");
+        let supplement_sha=sha(&supplement);
+        cec_core::pndr_dpos_b04_capacity::VerifiedB04LocalCapacity::verify(&supplement,supplement_sha).unwrap();
+        let old_auth:Value=serde_json::from_slice(&auth_raw).unwrap();
+        let new_auth:Value=serde_json::from_slice(&auth02).unwrap();
+        binding::verify(&new_auth["pndr_binding"]).unwrap();
+        let mut normalized=new_auth.clone();
+        assert!(old_auth.get("local_capacity_extension_sha256_hex").is_none());
+        assert_eq!(normalized.as_object_mut().unwrap().remove("local_capacity_extension_sha256_hex").unwrap(),hex::encode(supplement_sha));
+        let verifier=&normalized["pndr_binding"]["workers"]["verifier"];
+        assert_eq!(verifier["abi"],old_auth["pndr_binding"]["workers"]["verifier"]["abi"]);
+        for field in ["path","sha256_hex"] {
+            assert_eq!(verifier[field],current_roles["roles"]["verifier"][field]);
+        }
+        normalized["pndr_binding"]["workers"]["verifier"]=old_auth["pndr_binding"]["workers"]["verifier"].clone();
+        assert_eq!(normalized,old_auth,"capacity authorization changes only its independent supplement pin and verifier executable");
+        let old_history:Value=serde_json::from_slice(&history_raw).unwrap();
+        let mut next_history:Value=serde_json::from_slice(&history02_raw).unwrap();
+        binding::verify(&next_history["binding"]).unwrap();
+        assert_eq!(next_history["history"]["local_authorization_b64"],cec_api::encode(&auth02));
+        assert_eq!(next_history["binding"]["workers"]["verifier"],new_auth["pndr_binding"]["workers"]["verifier"]);
+        next_history["history"]["local_authorization_b64"]=old_history["history"]["local_authorization_b64"].clone();
+        next_history["binding"]["workers"]["verifier"]=old_history["binding"]["workers"]["verifier"].clone();
+        assert_eq!(next_history,old_history,"capacity history successor preserves original context and trust selection");
+        (authorization02,history02)
     })
 }
 fn selected_authorization_path() -> PathBuf {
@@ -198,6 +341,94 @@ fn selected_authorization_path() -> PathBuf {
 }
 fn selected_history_path() -> PathBuf {
     selected_role_paths().1.clone()
+}
+/// Wallet custody retains its checked immutable current01 transport and kit
+/// binding. The current02 supplement belongs only to the local signing writers.
+fn wallet_role_paths() -> (PathBuf, PathBuf) {
+    let selected = selected_role_paths(); // validates the complete append-only selection first
+    if selected.0 == root().join("native/pndr-local-authorization-current-02.json") {
+        (
+            root().join("native/pndr-local-authorization-current-01.json"),
+            root().join("native/history-trust-current-01.json"),
+        )
+    } else {
+        selected.clone()
+    }
+}
+fn wallet_verifier(fixture: &NativeFixture) -> Role {
+    if wallet_role_paths().0 == selected_authorization_path() {
+        return fixture.roles["verifier"].clone();
+    }
+    let raw = crate::secret_store::read_private(&wallet_role_paths().0, 262144).unwrap();
+    let permit: Value = serde_json::from_slice(&raw).unwrap();
+    let checked = binding::verify(&permit["pndr_binding"]).unwrap();
+    let worker = &checked.workers["verifier"];
+    assert!(sha(&fs::read(&worker.path).unwrap()) == worker.sha256);
+    Role {
+        path: worker.path.clone(),
+        sha256_hex: hex::encode(worker.sha256),
+    }
+}
+fn wallet_genesis(fixture: &NativeFixture, deadline: Instant) -> Arc<ApplicationGenesis> {
+    if wallet_role_paths().0 == selected_authorization_path() {
+        return fixture.genesis.clone();
+    }
+    static WALLET: std::sync::OnceLock<Arc<ApplicationGenesis>> = std::sync::OnceLock::new();
+    WALLET
+        .get_or_init(|| {
+            let raw = crate::secret_store::read_private(&wallet_role_paths().0, 262144).unwrap();
+            let value: Value = serde_json::from_slice(&raw).unwrap();
+            let profile =
+                cec_abci::cli::NamProfileFiles::load(&root().join("native/profile")).unwrap();
+            let genesis = Arc::new(
+                ApplicationGenesis::load_dpos_b04_local_with_cancel(
+                    &fixture.roles["helper"].path,
+                    &fixture.engine,
+                    id(&value["engine_genesis_sha256_hex"]),
+                    id(&value["config_hash_hex"]),
+                    profile.artifacts(),
+                    profile.trust(),
+                    &raw,
+                    Arc::new(AtomicBool::new(false)),
+                    deadline,
+                )
+                .unwrap(),
+            );
+            assert_eq!(
+                genesis.ledger().context(),
+                fixture.genesis.ledger().context()
+            );
+            assert_eq!(
+                genesis.ledger().genesis_hash(),
+                fixture.genesis.ledger().genesis_hash()
+            );
+            assert!(
+                genesis.ledger().descriptor().bytes()
+                    == fixture.genesis.ledger().descriptor().bytes()
+            );
+            assert!(
+                genesis
+                    .ledger()
+                    .descriptor()
+                    .b04_local_capacity_extension_pin()
+                    .is_none()
+            );
+            genesis
+        })
+        .clone()
+}
+fn wallet_environment(
+    fixture: &NativeFixture,
+    deadline: Instant,
+) -> crate::pndr_owner_setup::SetupEnvironment<'_> {
+    crate::pndr_owner_setup::SetupEnvironment {
+        genesis: wallet_genesis(fixture, deadline),
+        history_helper: &fixture.roles["helper"].path,
+        engine_genesis: &fixture.engine,
+        history_blocks: &fixture.history,
+        original_height: 1,
+        archive_worker: fixture.roles["archive"].archive(),
+    }
 }
 fn put(path: &Path, bytes: &[u8]) {
     let mut f = fs::OpenOptions::new()
@@ -216,6 +447,36 @@ fn put(path: &Path, bytes: &[u8]) {
 }
 fn save(path: &Path, value: &Value) {
     put(path, &serde_json::to_vec(value).unwrap());
+}
+// Result publication precedes child shutdown inside the normal callers. Only
+// their successful exit proves that the existing healthy-close assertion ran.
+fn child_completion_value(
+    input: &Path,
+    output: &Path,
+    label: &str,
+    role: &str,
+    command: &Value,
+) -> Value {
+    json!({"schema":"cec-dpos-b04-child-complete-v1","label":label,"role":role,"command":command,
+        "input_path":input,"input_sha256":hex::encode(sha(&fs::read(input).unwrap())),
+        "output_path":output,"output_sha256":hex::encode(sha(&fs::read(output).unwrap())),"child_exit":"SUCCESS"})
+}
+fn require_child_completion(
+    receipt: &Path,
+    output: &Path,
+    label: &str,
+    role: &str,
+    command: &Value,
+) {
+    let saved: Value = serde_json::from_slice(&fs::read(receipt)
+        .expect("raw child output without successful-close receipt requires diagnosed original reconciliation")).unwrap();
+    let input: PathBuf = serde_json::from_value(saved["input_path"].clone()).unwrap();
+    assert_eq!(input.parent(), Some(root().join("native").as_path()));
+    assert_eq!(
+        saved,
+        child_completion_value(&input, output, label, role, command),
+        "cached child result must bind exact input/output and successful close"
+    );
 }
 fn mkdir(path: &Path) {
     fs::DirBuilder::new().mode(0o700).create(path).unwrap();
@@ -817,6 +1078,27 @@ impl B04Service {
         }
         Self(command.spawn().unwrap())
     }
+    fn close(mut self, deadline: Instant) {
+        if let Some(status) = self.0.try_wait().unwrap() {
+            assert!(status.success(), "owned B04 service did not close healthy");
+            return;
+        }
+        unsafe {
+            libc::kill(-(self.0.id() as i32), libc::SIGTERM);
+        }
+        let until = deadline
+            .min(cleanup_end())
+            .min(Instant::now() + Duration::from_secs(10));
+        while Instant::now() < until {
+            if let Some(status) = self.0.try_wait().unwrap() {
+                assert!(status.success(), "owned B04 service did not close healthy");
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        // Drop retains the existing bounded forced-cleanup owner on refusal.
+        panic!("owned B04 service required forced cleanup");
+    }
     fn wait_path(&mut self, path: &Path, deadline: Instant) {
         while !path.exists() {
             assert!(
@@ -869,12 +1151,61 @@ fn cleanup_end() -> Instant {
     let now = t.tv_sec as u64 * 1_000_000_000 + t.tv_nsec as u64;
     Instant::now() + Duration::from_nanos(limit.saturating_sub(now))
 }
-fn http_message(stream: &mut impl Read, maximum: usize) -> Vec<u8> {
+// The native HTTP write guard can run after connect, before its first byte.
+// Each idle wait remains capped by the same absolute parent action deadline.
+trait B04HttpSocket: Read + Write {
+    fn set_http_timeout(&self, timeout: Duration) -> std::io::Result<()>;
+}
+impl B04HttpSocket for std::net::TcpStream {
+    fn set_http_timeout(&self, timeout: Duration) -> std::io::Result<()> {
+        self.set_read_timeout(Some(timeout))?;
+        self.set_write_timeout(Some(timeout))
+    }
+}
+impl B04HttpSocket for std::os::unix::net::UnixStream {
+    fn set_http_timeout(&self, timeout: Duration) -> std::io::Result<()> {
+        self.set_read_timeout(Some(timeout))?;
+        self.set_write_timeout(Some(timeout))
+    }
+}
+fn http_wait(deadline: Instant) -> std::io::Result<Duration> {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "B04 HTTP parent deadline",
+        ));
+    }
+    Ok(remaining.min(Duration::from_secs(30)))
+}
+fn http_write(
+    stream: &mut impl B04HttpSocket,
+    mut bytes: &[u8],
+    deadline: Instant,
+) -> std::io::Result<()> {
+    while !bytes.is_empty() {
+        stream.set_http_timeout(http_wait(deadline)?)?;
+        let count = stream.write(bytes)?;
+        if count == 0 {
+            return Err(std::io::Error::from(std::io::ErrorKind::WriteZero));
+        }
+        bytes = &bytes[count..];
+    }
+    http_wait(deadline)?;
+    Ok(())
+}
+fn http_message(
+    stream: &mut impl B04HttpSocket,
+    maximum: usize,
+    deadline: Instant,
+) -> std::io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
     let mut buf = [0; 8192];
     let mut target = None;
     loop {
-        let count = stream.read(&mut buf).unwrap();
+        stream.set_http_timeout(http_wait(deadline)?)?;
+        let count = stream.read(&mut buf)?;
+        http_wait(deadline)?;
         assert!(count > 0, "bounded HTTP peer closed before complete frame");
         bytes.extend_from_slice(&buf[..count]);
         assert!(bytes.len() <= maximum);
@@ -895,41 +1226,73 @@ fn http_message(stream: &mut impl Read, maximum: usize) -> Vec<u8> {
         }
         if target.is_some_and(|n| bytes.len() >= n) {
             assert_eq!(bytes.len(), target.unwrap());
-            return bytes;
+            return Ok(bytes);
         }
     }
 }
+#[test]
+fn bounded_http_reader_allows_native_guard_silence_and_preserves_parent_deadline() {
+    use std::os::unix::net::UnixStream;
+    let frame = b"POST /v0 HTTP/1.1\r\nContent-Length: 2\r\n\r\n{}";
+    let (mut reader, mut writer) = UnixStream::pair().unwrap();
+    let delayed = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(2200));
+        writer.write_all(frame).unwrap();
+    });
+    assert_eq!(
+        http_message(&mut reader, 1024, Instant::now() + Duration::from_secs(5)).unwrap(),
+        frame
+    );
+    delayed.join().unwrap();
+
+    let (mut reader, mut writer) = UnixStream::pair().unwrap();
+    let chunks = std::thread::spawn(move || {
+        for _ in 0..40 {
+            if writer.write_all(b"x").is_err() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    });
+    let began = Instant::now();
+    let error = http_message(&mut reader, 1024, began + Duration::from_millis(30)).unwrap_err();
+    assert!(matches!(
+        error.kind(),
+        std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+    ));
+    assert!(
+        began.elapsed() < Duration::from_millis(250),
+        "chunks cannot renew the parent deadline"
+    );
+    drop(reader);
+    chunks.join().unwrap();
+}
+
 fn http_body(raw: &[u8]) -> &[u8] {
     let end = raw.windows(4).position(|b| b == b"\r\n\r\n").unwrap();
     &raw[end + 4..]
 }
-fn actual_unix_request(raw: &[u8]) -> Vec<u8> {
+fn actual_unix_request(raw: &[u8], deadline: Instant) -> Vec<u8> {
     use std::os::unix::net::UnixStream;
     let path = PathBuf::from("/tmp/b04-api/socket");
     let selected = cec_core::local_socket::PinnedSocketPath::new(&path).unwrap();
     let mut upstream = UnixStream::connect(selected.kernel_path()).unwrap();
     selected.check_current().unwrap();
-    upstream
-        .set_read_timeout(Some(Duration::from_secs(2)))
-        .unwrap();
-    upstream
-        .set_write_timeout(Some(Duration::from_secs(2)))
-        .unwrap();
-    upstream.write_all(raw).unwrap();
-    http_message(&mut upstream, 256 * 1024)
+    http_write(&mut upstream, raw, deadline).unwrap();
+    http_message(&mut upstream, 256 * 1024, deadline).unwrap()
 }
-fn query_actual_node(tx: &str) -> Value {
+fn actual_node_status(tx: &str, deadline: Instant) -> cec_api::Response {
     let body = serde_json::to_vec(&cec_api::Request::GetPaymentStatus {
         tx_id_hex: tx.into(),
     })
     .unwrap();
     let mut request=format!("POST /v0 HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",body.len()).into_bytes();
     request.extend(body);
-    let response = actual_unix_request(&request);
-    serde_json::from_slice::<cec_api::Response>(http_body(&response))
-        .unwrap()
-        .into_result()
-        .unwrap()
+    let response = actual_unix_request(&request, deadline);
+    serde_json::from_slice::<cec_api::Response>(http_body(&response)).unwrap()
+}
+fn query_actual_node(tx: &str, deadline: Instant) -> Value {
+    actual_node_status(tx, deadline).into_result().unwrap()
 }
 struct LostReplyProxy {
     stop: Arc<AtomicBool>,
@@ -962,18 +1325,18 @@ impl LostReplyProxy {
                     }
                     Err(e) => panic!("private proxy accept failed: {e}"),
                 };
-                downstream
-                    .set_read_timeout(Some(Duration::from_secs(2)))
-                    .unwrap();
-                downstream
-                    .set_write_timeout(Some(Duration::from_secs(2)))
-                    .unwrap();
                 let request = http_message(
                     &mut downstream,
                     2 * cec_nam::operation::MAX_CANDIDATE + 8192,
-                );
+                    deadline,
+                )
+                .unwrap();
                 let typed: cec_api::Request = serde_json::from_slice(http_body(&request)).unwrap();
                 let is_submit = matches!(typed, cec_api::Request::SubmitPayment { .. });
+                assert!(
+                    label != "recipient-readback" || !is_submit,
+                    "readback cannot submit a payment"
+                );
                 if is_submit {
                     assert!(
                         !lose_reply || submitted == 0,
@@ -985,7 +1348,7 @@ impl LostReplyProxy {
                         &request,
                     );
                 }
-                let response = actual_unix_request(&request);
+                let response = actual_unix_request(&request, deadline);
                 if is_submit {
                     put(
                         &root().join(format!("native/{label}-submit-{submitted}-http-response")),
@@ -997,7 +1360,7 @@ impl LostReplyProxy {
                     let id = data["tx_id_hex"].as_str().unwrap();
                     loop {
                         assert!(Instant::now() < deadline);
-                        let status = query_actual_node(id);
+                        let status = query_actual_node(id, deadline);
                         if status["receipt_b64"].as_str().is_some_and(|v| {
                             cec_api::decode(v, 64 * 1024).is_ok_and(|b| !b.is_empty())
                         }) {
@@ -1019,10 +1382,10 @@ impl LostReplyProxy {
                     if lose_reply {
                         drop(downstream);
                     } else {
-                        downstream.write_all(&response).unwrap();
+                        http_write(&mut downstream, &response, deadline).unwrap();
                     }
                 } else {
-                    downstream.write_all(&response).unwrap();
+                    http_write(&mut downstream, &response, deadline).unwrap();
                 }
             }
         });
@@ -1224,7 +1587,7 @@ fn service_settings(
         "endpoint_root":ep,"enrollment":pin_file(&ep.join("enrollment")),"receive_enrollment":pin_file(&ep.join("own-receive-enrollment")),"writer_context":pin_file(&ep.join("writer-context")),
         "original":selected_pin(selected,"original",160),"recovery_backend":selected_pin(selected,"recovery-backend",234),"clock":root().join("clock"),"recipients":recipients,
         "sender_key_cipher":selected_pin(selected,"change-key.cipher",65536),"discovery_original":pin_file(&ep.join("own-receive-original")),"discovery_key_cipher":selected_pin(selected,"receive-key.cipher",65536),
-        "archive_worker":fixture.roles["archive"].pin(),"archive_verifier":fixture.roles["verifier"].pin(),"envelope_worker":fixture.roles["envelope"].pin(),"provider_worker":fixture.roles["provider"].pin(),"current_discovery_worker":fixture.roles["current_discovery"].pin(),
+        "archive_worker":fixture.roles["archive"].pin(),"archive_verifier":wallet_verifier(fixture).pin(),"envelope_worker":fixture.roles["envelope"].pin(),"provider_worker":fixture.roles["provider"].pin(),"current_discovery_worker":fixture.roles["current_discovery"].pin(),
         "required_until":112+cec_core::pndr_publication::S28Local::FUNDED_SECONDS-1})).unwrap()
 }
 fn normal_runtime_config(
@@ -1239,7 +1602,7 @@ fn normal_runtime_config(
         "socket":root().join(if endpoint(selected)=="q" {"recipient-actor"}else{"o"}),"open_mode":"published","expected":{"network_hex":hex::encode(c.network),"config_hex":hex::encode(c.config),"profile_hex":hex::encode(c.profile),"genesis_hex":hex::encode(fixture.genesis.ledger().genesis_hash())},
         "own_contact_root_hex":hex::encode(card.receive_root),"own_change_root_hex":hex::encode(card.change_root),"engine_genesis":pin_file(&fixture.engine),"profile_directory":root().join("native/profile"),
         "history_helper":fixture.roles["helper"].pin(),"history_blocks":fixture.history,"public_pages":owner.join("public-pages"),"contact_history_worker":fixture.roles["contact"].pin(),"seal_worker":fixture.roles["seal"].pin(),"escrow_worker":null,
-        "services":common::settings_value(&settings),"release":{"mode":"local","authorization":pin_file(&selected_authorization_path()),"api_address":"127.0.0.1:29302","maximum_response_bytes":65536,"timeout_ms":30000},"requests":null,
+        "services":common::settings_value(&settings),"release":{"mode":"local","authorization":pin_file(&wallet_role_paths().0),"api_address":"127.0.0.1:29302","maximum_response_bytes":65536,"timeout_ms":30000},"requests":null,
         "startup_timeout_seconds":120,"proof_timeout_seconds":300,"seal_timeout_ms":30000,"history_target":selected_cut()-1})
 }
 fn trust_input(fixture: &NativeFixture, role: &str) -> crate::native_chain_trust::NativeTrustInput {
@@ -1278,7 +1641,7 @@ fn native_open(
     crate::native_session::NativeWallet,
     crate::interactive_authority::Session,
 ) {
-    let env = fixture.environment();
+    let env = wallet_environment(&fixture, deadline);
     let vault = if request.directory == Path::new(binding::RECIPIENT_ROOT) {
         root().join("recipient")
     } else {
@@ -1304,8 +1667,14 @@ fn native_open(
             "alice"
         },
     );
-    let provision =
-        || wallet.provision_chain_trust(&session, fixture.genesis.clone(), &input, deadline);
+    let provision = || {
+        wallet.provision_chain_trust(
+            &session,
+            wallet_genesis(fixture, deadline),
+            &input,
+            deadline,
+        )
+    };
     if let Some(time) = test_time {
         crate::native_chain_trust::test_bootstrap_clock(time, provision).unwrap();
     } else {
@@ -1748,7 +2117,12 @@ struct OriginalOwner {
     request: crate::pndr_owner_setup::CreateWallet,
     selected: SelectedOwner,
 }
-fn original_owner(fixture: &NativeFixture, label: &str, password: &[u8]) -> OriginalOwner {
+fn original_owner(
+    fixture: &NativeFixture,
+    label: &str,
+    password: &[u8],
+    deadline: Instant,
+) -> OriginalOwner {
     let kept: Value =
         serde_json::from_slice(&fs::read(root().join(format!("setup-{label}.json"))).unwrap())
             .unwrap();
@@ -1768,7 +2142,7 @@ fn original_owner(fixture: &NativeFixture, label: &str, password: &[u8]) -> Orig
     )
     .unwrap();
     assert_eq!(kept["owner"], hex::encode(vault.public_owner().unwrap()));
-    let env = fixture.environment();
+    let env = wallet_environment(&fixture, deadline);
     let c = fixture.genesis.ledger().context();
     let account = crate::wallet_accounts::AccountBinding {
         context: crate::wallet_accounts::AccountContext::from_setup(&env),
@@ -1860,7 +2234,7 @@ fn setup(deadline: Instant, password: &[u8]) {
         bob.public_owner().unwrap(),
         deadline,
     );
-    let env = fixture.environment();
+    let env = wallet_environment(&fixture, deadline);
     let c = fixture.genesis.ledger().context();
     let mut owners = Vec::new();
     for (label, vault, vault_id, directory, command_id) in [
@@ -1925,7 +2299,7 @@ fn finish_setup(
     owners: &[(SelectedOwner, crate::pndr_owner_setup::CreateWallet)],
     deadline: Instant,
 ) {
-    let env = fixture.environment();
+    let env = wallet_environment(&fixture, deadline);
     let services = services(&fixture, &[&owners[0].0, &owners[1].0], deadline);
     let history = history_service(&fixture, deadline);
     let mut cards = Vec::new();
@@ -2066,7 +2440,39 @@ impl cec_store::B06FinancialAuthority for B04PrefixAuthority {
             .map_err(|_| cec_store::StoreError::FastPathDisabled)
     }
 }
+fn selected_local_capacity(fixture: &NativeFixture) -> Option<(Vec<u8>, Id)> {
+    let expected = fixture
+        .genesis
+        .ledger()
+        .descriptor()
+        .b04_local_capacity_extension_pin()?;
+    let raw =
+        crate::secret_store::read_private(&root().join("native/local-capacity-20.json"), 262144)
+            .unwrap();
+    assert!(sha(&raw) == expected);
+    cec_core::pndr_dpos_b04_capacity::VerifiedB04LocalCapacity::verify(&raw, expected).unwrap();
+    Some((raw, expected))
+}
+fn require_installed_capacity(fixture: &NativeFixture, writers: &[cec_store::DurableWriter]) {
+    if let Some((_, expected)) = selected_local_capacity(fixture) {
+        for writer in writers {
+            assert!(
+                writer.b04_local_capacity_identity().unwrap() == Some(expected),
+                "selected supplement must be installed through the stopped original activation before financial work"
+            );
+        }
+    }
+}
 fn bound_writers(
+    fixture: &NativeFixture,
+    ledger: &cec_ledger::Ledger,
+    deadline: Instant,
+) -> Vec<cec_store::DurableWriter> {
+    let writers = bind_prefix_writers(fixture, ledger, deadline);
+    require_installed_capacity(fixture, &writers);
+    writers
+}
+fn bind_prefix_writers(
     fixture: &NativeFixture,
     ledger: &cec_ledger::Ledger,
     deadline: Instant,
@@ -2103,6 +2509,30 @@ fn bound_writers(
         )
     })
     .unwrap();
+    if ledger.height() == 9 {
+        if let Some((raw, expected)) = selected_local_capacity(fixture) {
+            let extension =
+                cec_core::pndr_dpos_b04_capacity::VerifiedB04LocalCapacity::verify(&raw, expected)
+                    .unwrap();
+            // DATA comparison only after NativeChainTrust has independently
+            // authenticated the selected signed H10. The supplement supplies no
+            // trust root and cannot substitute a claimed header for verification.
+            let authenticated = serde_json::to_value(trust.observe().unwrap()).unwrap();
+            assert_eq!(authenticated["anchor_height"], 10);
+            assert_eq!(
+                authenticated["anchor_hash"],
+                hex::encode(extension.authenticated_header())
+            );
+            trust
+                .check_snapshot(
+                    &fixture.genesis,
+                    ledger.height(),
+                    ledger.state_hash(),
+                    ledger.root(),
+                )
+                .unwrap();
+        }
+    }
     let authority = Arc::new(B04PrefixAuthority {
         genesis: fixture.genesis.clone(),
         trust,
@@ -2265,6 +2695,160 @@ fn retained_financial_entry(
 }
 
 #[test]
+#[ignore = "one stopped original F9 capacity supplement installation; no services or money"]
+fn b04_install_retained_local_capacity() {
+    let deadline = Instant::now() + Duration::from_secs(240);
+    let fixture = load_fixture(common::selected_roles(ROLES_SCHEMA), deadline);
+    assert_eq!(selected_cut(), 10);
+    let current = VerifiedReplay::replay_until(
+        &fixture.genesis,
+        &fixture.roles["helper"].path,
+        &fixture.engine,
+        &fixture.history,
+        9,
+        deadline,
+    )
+    .unwrap();
+    let (supplement, identity) = selected_local_capacity(&fixture)
+        .expect("explicit independently pinned B04 supplement required");
+    let wallet = wallet_genesis(&fixture, deadline);
+    assert!(
+        wallet
+            .ledger()
+            .descriptor()
+            .b04_local_capacity_extension_pin()
+            .is_none()
+    );
+    assert!(
+        fixture
+            .genesis
+            .ledger()
+            .descriptor()
+            .b04_local_capacity_extension_pin()
+            == Some(identity)
+    );
+    let baseline: Value =
+        serde_json::from_slice(&fs::read(root().join("admission-owner-config.json")).unwrap())
+            .unwrap();
+    assert_eq!(
+        baseline["release"]["authorization"],
+        pin_file(&wallet_role_paths().0)
+    );
+    assert_eq!(
+        baseline["services"]["archive_verifier"],
+        serde_json::to_value(wallet_verifier(&fixture).pin()).unwrap()
+    );
+    let saved_history: Value =
+        serde_json::from_slice(&fs::read(wallet_role_paths().1).unwrap()).unwrap();
+    assert_eq!(
+        saved_history["history"]["local_authorization_b64"],
+        cec_api::encode(&fs::read(wallet_role_paths().0).unwrap())
+    );
+    assert_eq!(
+        saved_history["binding"]["workers"]["verifier"]["path"],
+        baseline["services"]["archive_verifier"]["path"]
+    );
+    assert_eq!(
+        saved_history["binding"]["workers"]["verifier"]["sha256_hex"],
+        baseline["services"]["archive_verifier"]["sha256_hex"]
+    );
+    let candidates = [3, 9, 11].map(|height| {
+        fs::read(root().join(format!("native/financial/financial-h{height}/candidate"))).unwrap()
+    });
+    let txs = candidates
+        .iter()
+        .map(|bytes| {
+            cec_nam::operation::Candidate::decode(bytes)
+                .unwrap()
+                .identity()
+                .unwrap()
+        })
+        .collect::<Vec<_>>();
+    assert!(
+        !root()
+            .join("native/financial/financial-h11/reserve")
+            .exists()
+    );
+    let writers = open_writers(&fixture);
+    let mut before = Vec::new();
+    for writer in &writers {
+        let snapshot = writer.snapshot().unwrap();
+        assert_eq!(snapshot.height(), 9);
+        assert_eq!(snapshot.state_hash(), current.ledger().state_hash());
+        let status = writer.status().unwrap();
+        assert_eq!(status.reserve_count, 2);
+        let duties = txs
+            .iter()
+            .map(|tx| writer.historical_payment_duties(*tx).unwrap())
+            .collect::<Vec<_>>();
+        assert!(
+            !duties[2].has_duty(),
+            "exact original Move cannot acquire a duty before stopped installation"
+        );
+        let installed = writer.b04_local_capacity_identity().unwrap();
+        assert!(installed.is_none() || installed == Some(identity));
+        before.push((
+            status.durable_sequence,
+            status.reserve_count,
+            duties,
+            installed.is_none(),
+        ));
+    }
+    drop(writers);
+    let writers = bind_prefix_writers(&fixture, current.ledger(), deadline);
+    for (writer, (sequence, count, duties, fresh)) in writers.iter().zip(&before) {
+        writer
+            .install_b04_local_capacity(&supplement, &candidates[2])
+            .unwrap();
+        assert!(writer.b04_local_capacity_identity().unwrap() == Some(identity));
+        let status = writer.status().unwrap();
+        assert_eq!(status.durable_sequence, *sequence + u64::from(*fresh));
+        assert_eq!(status.reserve_count, *count);
+        assert_eq!(
+            txs.iter()
+                .map(|tx| writer.historical_payment_duties(*tx).unwrap())
+                .collect::<Vec<_>>(),
+            *duties
+        );
+    }
+    drop(writers);
+    // Reopen the SAME stores: WAL replay preserves the original sixteen-slot
+    // prefix, then its one appended supplement. Reinstallation must append zero.
+    let writers = bind_prefix_writers(&fixture, current.ledger(), deadline);
+    for (writer, (sequence, count, duties, fresh)) in writers.iter().zip(&before) {
+        assert!(writer.b04_local_capacity_identity().unwrap() == Some(identity));
+        writer
+            .install_b04_local_capacity(&supplement, &candidates[2])
+            .unwrap();
+        let status = writer.status().unwrap();
+        assert_eq!(status.durable_sequence, *sequence + u64::from(*fresh));
+        assert_eq!(status.reserve_count, *count);
+        assert_eq!(
+            txs.iter()
+                .map(|tx| writer.historical_payment_duties(*tx).unwrap())
+                .collect::<Vec<_>>(),
+            *duties
+        );
+        assert_eq!(
+            writer.snapshot().unwrap().state_hash(),
+            current.ledger().state_hash()
+        );
+    }
+    drop(writers);
+    for (height, bytes) in [3, 9, 11].into_iter().zip(&candidates) {
+        assert_eq!(
+            fs::read(root().join(format!("native/financial/financial-h{height}/candidate")))
+                .unwrap(),
+            *bytes
+        );
+    }
+    assert_eq!(selected_cut(), 10);
+    println!(
+        "B04_CAPACITY_INSTALL_PASS original_stores=4 local_limit=20 original_reserve_counts=2 original_move_duties=0 wal_reopen=true reinstall_appends=0 new_proofs=0 new_signatures=0 new_services=0"
+    );
+}
+
+#[test]
 #[ignore = "stopped original move writer duty readback only; no services or signing calls"]
 fn b04_retained_move_capacity_readback() {
     let deadline = Instant::now() + Duration::from_secs(240);
@@ -2355,6 +2939,124 @@ fn b04_retained_move_capacity_readback() {
     assert_eq!(selected_cut(), 10);
     println!(
         "B04_MOVE_WRITER_READBACK_PASS original_candidate=true protocol_journals_unchanged=true new_proofs=0 new_signatures=0 new_services=0"
+    );
+}
+
+#[test]
+#[ignore = "read-only genuine H31 Pause classification and bare-profile refusal"]
+fn b04_retained_pause_public_control_precheck() {
+    let deadline = Instant::now() + Duration::from_secs(240);
+    let fixture = load_fixture(common::selected_roles(ROLES_SCHEMA), deadline);
+    let wallet = wallet_genesis(&fixture, deadline);
+    let replay = VerifiedReplay::replay_until(
+        &wallet,
+        &fixture.roles["helper"].path,
+        &fixture.engine,
+        &fixture.history,
+        39,
+        deadline,
+    )
+    .unwrap();
+    let rows = replay
+        .ledger()
+        .committed_payments()
+        .iter()
+        .filter(|row| row.height() == 31)
+        .collect::<Vec<_>>();
+    assert_eq!(rows.len(), 1);
+    let row = rows[0];
+    let candidate = row.payment().nam_candidate().unwrap();
+    assert_eq!(candidate.identity().unwrap(), *row.payment().tx_id());
+    assert_eq!(
+        replay.ledger().applied().get(row.payment().tx_id()),
+        Some(&(31, 0))
+    );
+    let cec_nam::operation::Kind::DposAdmin { statement } = &candidate.body.kind else {
+        panic!("actual H31 public control required")
+    };
+    let control = cec_nam::dpos::admin::ControlRequest::decode(statement).unwrap();
+    assert!(control.action == cec_nam::dpos::admin::ControlAction::Pause);
+    let exit: economics::ExitStage =
+        serde_json::from_slice(&fs::read(root().join("native/exit-stage.json")).unwrap()).unwrap();
+    assert_eq!(control.pool, exit.movement.entry.destination_pool);
+    assert_eq!(
+        fs::read(root().join("native/pause-original-pools/candidate-0")).unwrap(),
+        row.payment().bytes()
+    );
+    assert!(crate::pndr_import_history::is_admitted_b04_public_control(
+        wallet.ledger().descriptor(),
+        candidate
+    ));
+    let descriptor = wallet.ledger().descriptor();
+    let bare = cec_ledger::NetworkDescriptor::parse_nam(
+        descriptor.bytes(),
+        descriptor.nam_genesis(),
+        descriptor.nam_artifacts(),
+        cec_ledger::descriptor_digest(descriptor.bytes()),
+    )
+    .unwrap();
+    assert!(!crate::pndr_import_history::is_admitted_b04_public_control(
+        &bare, candidate
+    ));
+    println!(
+        "B04_RETAINED_PAUSE_CLASSIFICATION_PASS genuine_signed_height=31 admitted_wallet01=true bare_profile_refused=true new_proofs=0 new_signatures=0 new_services=0"
+    );
+}
+
+#[test]
+#[ignore = "read-only retained original Move H11 ordered proposal; no services or new duty"]
+fn b04_retained_move_proposal_precheck() {
+    let deadline = Instant::now() + Duration::from_secs(240);
+    let fixture = load_fixture(common::selected_roles(ROLES_SCHEMA), deadline);
+    assert_eq!(selected_cut(), 10);
+    let prior = VerifiedReplay::replay_until(
+        &fixture.genesis,
+        &fixture.roles["helper"].path,
+        &fixture.engine,
+        &fixture.history,
+        10,
+        deadline,
+    )
+    .unwrap();
+    let directory = root().join("native/financial/financial-h11");
+    let candidate = fs::read(directory.join("candidate")).unwrap();
+    let decoded = cec_nam::operation::Candidate::decode(&candidate).unwrap();
+    let cec_nam::operation::Kind::DposClaim { statement } = &decoded.body.kind else {
+        panic!("exact retained original Move required");
+    };
+    assert!(
+        cec_nam::dpos::Statement::decode(statement).unwrap().action
+            == cec_nam::dpos::Action::RequestMove
+    );
+    let entry = retained_financial_entry(prior.ledger(), &candidate, &directory)
+        .expect("original complete Reserve/Publish receipt required; never certify again");
+    assert_eq!(fs::read(directory.join("entry")).unwrap(), entry);
+    let base = u64::from_be_bytes(
+        fs::read(root().join("native/initial-seconds"))
+            .unwrap()
+            .try_into()
+            .unwrap(),
+    );
+    prior
+        .ledger()
+        .validate_operational_native_controls(
+            &cec_crypto::NativeCrypto::new(),
+            cec_ledger::BlockContext {
+                height: 11,
+                time: Some(cec_ledger::ConsensusTime {
+                    seconds: economics::Timeline { base_seconds: base }.seconds(11) as i64,
+                    nanos: 0,
+                }),
+                engine_hash: None,
+            },
+            &[entry],
+        )
+        .unwrap();
+    assert_eq!(selected_cut(), 10);
+    assert!(!fixture.history.join("block-11.json").exists());
+    assert_eq!(fs::read(directory.join("candidate")).unwrap(), candidate);
+    println!(
+        "B04_RETAINED_MOVE_PROPOSAL_PASS finalized_predecessor=10 proposed_height=11 original_proof_and_certificates=true ordered_monetary_fold=true new_proofs=0 new_signatures=0 new_services=0"
     );
 }
 
@@ -2487,7 +3189,7 @@ impl economics::PrefixDriver for Prefix<'_> {
             .selected
             .open_current(
                 &self.owner.request,
-                &self.fixture.environment(),
+                &wallet_environment(self.fixture, self.deadline),
                 &service_settings(self.fixture, &self.owner.selected),
                 self.deadline,
             )
@@ -2566,6 +3268,39 @@ fn selected_financial_stage() {
         setup(deadline, &password);
     } else if phase == "recover" {
         let fixture = load_fixture(common::selected_roles(ROLES_SCHEMA), deadline);
+        if root().join("recovered/account/restore-complete").is_file() {
+            // The same owner already completed its genuine 0022 restoration.
+            // Resolve only its original certified Close before recovered Start;
+            // no new Submit, proof or owner operation is selected here.
+            assert_eq!(
+                fs::read(root().join("recovered/account/restore-complete")).unwrap(),
+                b"CEC-S26-RESTORED-REOPENED\n"
+            );
+            assert!(
+                root()
+                    .join("native/recovery-stage-readback-restore-continue-0022.json")
+                    .is_file()
+            );
+            assert!(matches!(selected_cut(), 40 | 41 | 42));
+            let unknown: Value = serde_json::from_slice(
+                &fs::read(root().join("native/unknown-stage.json")).unwrap(),
+            )
+            .unwrap();
+            let mut tail = SignedTail::open(&fixture, deadline);
+            let original = tail.include_receipt(&unknown["actual_durable_receipt"], 41);
+            assert_eq!(original["transaction"], unknown["transaction"]);
+            assert_eq!(selected_cut(), 42);
+            let ready = root().join("native/original-unknown-included-readiness.json");
+            if ready.exists() {
+                assert_eq!(
+                    serde_json::from_slice::<Value>(&fs::read(&ready).unwrap()).unwrap(),
+                    original
+                );
+            } else {
+                tail.readiness("original-unknown-included");
+                save(&ready, &original);
+            }
+        }
         let providers = services(&fixture, &[], deadline);
         let history = history_service(&fixture, deadline);
         let nodes = node_services(&fixture, deadline);
@@ -2575,18 +3310,46 @@ fn selected_financial_stage() {
         drop(nodes);
         drop(history);
         drop(providers);
-    } else if phase == "payout" {
+    } else if matches!(phase.as_str(), "payout-prepare" | "payout-prove" | "payout") {
         let fixture = load_fixture(common::selected_roles(ROLES_SCHEMA), deadline);
         let providers = services(&fixture, &[], deadline);
         let mut tail = SignedTail::open(&fixture, deadline);
-        payout_stage(&mut tail);
+        payout_stage(&mut tail, &phase);
         drop(tail);
         drop(providers);
-    } else if matches!(phase.as_str(), "recipient" | "onward" | "close") {
+    } else if phase == "recipient-readback" {
+        let fixture = load_fixture(common::selected_roles(ROLES_SCHEMA), deadline);
+        let providers = services(&fixture, &[], deadline);
+        let tail = SignedTail::open(&fixture, deadline);
+        payments::recipient_readback(&tail, deadline);
+        drop(tail);
+        drop(providers);
+    } else if matches!(
+        phase.as_str(),
+        "recipient-contact-a"
+            | "recipient-contact-b"
+            | "recipient-contacts"
+            | "recipient-send"
+            | "recipient"
+            | "onward-send"
+            | "onward-discover"
+            | "onward-receive"
+            | "onward-spendability"
+            | "onward"
+            | "close-status"
+            | "close"
+    ) {
         let fixture = load_fixture(common::selected_roles(ROLES_SCHEMA), deadline);
         let providers = services(&fixture, &[], deadline);
         let mut tail = SignedTail::open(&fixture, deadline);
-        if phase == "recipient" {
+        if matches!(
+            phase.as_str(),
+            "recipient-contact-a"
+                | "recipient-contact-b"
+                | "recipient-contacts"
+                | "recipient-send"
+                | "recipient"
+        ) {
             let payout: Value =
                 serde_json::from_slice(&fs::read(root().join("native/payout-stage.json")).unwrap())
                     .unwrap();
@@ -2598,18 +3361,22 @@ fn selected_financial_stage() {
                 &exit,
                 payout["prepared"]["plan"].as_str().unwrap(),
                 deadline,
+                &phase,
             );
-        } else if phase == "onward" {
-            payments::recipient_onward(&mut tail, deadline);
+        } else if matches!(
+            phase.as_str(),
+            "onward-send" | "onward-discover" | "onward-receive" | "onward-spendability" | "onward"
+        ) {
+            payments::recipient_onward(&mut tail, deadline, &phase);
         } else {
-            close_stage(&mut tail, &password);
+            close_stage(&mut tail, &password, &phase);
         }
         drop(tail);
         drop(providers);
     } else {
         let fixture = load_fixture(common::selected_roles(ROLES_SCHEMA), deadline);
-        let alice = original_owner(&fixture, "alice", &password);
-        let bob = original_owner(&fixture, "bob", &password);
+        let alice = original_owner(&fixture, "alice", &password, deadline);
+        let bob = original_owner(&fixture, "bob", &password, deadline);
         let service = services(&fixture, &[&alice.selected, &bob.selected], deadline);
         let base = u64::from_be_bytes(
             fs::read(root().join("native/initial-seconds"))
@@ -2679,6 +3446,13 @@ fn selected_financial_stage() {
                 );
             }
             "move" => {
+                assert!(
+                    selected_local_capacity(&fixture).is_some(),
+                    "reviewed same-original twenty-slot supplement required"
+                );
+                let installed = open_writers(&fixture);
+                require_installed_capacity(&fixture, &installed);
+                drop(installed);
                 let input = serde_json::from_slice(
                     &fs::read(root().join("native/entry-stage.json")).unwrap(),
                 )
@@ -2790,7 +3564,34 @@ fn normal_phase(
         .directory()
         .join("saved")
         .join(format!("{label}-observation.cec"));
+    let command_value = serde_json::to_value(&command).unwrap();
+    let closed = root().join(format!("native/normal-child-complete-{role}-{label}.json"));
     if observed.exists() {
+        // Pre-tail UNKNOWN observations retain their historical scope. They are
+        // exact original DATA, never newly asserted successful child closure.
+        // Every selected recovery/payment/final tail cache requires its receipt.
+        if matches!(
+            stage().as_str(),
+            "recover"
+                | "payout-prepare"
+                | "payout-prove"
+                | "payout"
+                | "recipient-readback"
+                | "recipient-contact-a"
+                | "recipient-contact-b"
+                | "recipient-contacts"
+                | "recipient-send"
+                | "recipient"
+                | "onward-send"
+                | "onward-discover"
+                | "onward-receive"
+                | "onward-spendability"
+                | "onward"
+                | "close-status"
+                | "close"
+        ) {
+            require_child_completion(&closed, &observed, label, role, &command_value);
+        }
         return saved_operator(selected, &observed).response;
     }
     let original = initial.exists().then(|| saved_operator(selected, &initial));
@@ -2805,11 +3606,25 @@ fn normal_phase(
     } else {
         Value::Null
     };
+    let coordinator = if role == "bob" {
+        if let Some(selected) = fixture.roles.get("recipient_coordinator") {
+            assert!(fixture.genesis.ledger().descriptor().dpos_b04_local());
+            assert_eq!(
+                selected_authorization_path(),
+                root().join("native/pndr-local-authorization-current-02.json")
+            );
+            selected
+        } else {
+            &fixture.roles["coordinator"]
+        }
+    } else {
+        &fixture.roles["coordinator"]
+    };
     let input = json!({"schema":"cec-dpos-b04-selected-caller-v1","vault_id":owner.vault_id,"backend_id":owner.account.backend.opaque_id,"setup_command_id":owner.request.command_id,
-        "engine_sha256":fixture.genesis.engine_sha256(),"config_hash":fixture.genesis.ledger().context().config,"authorization":{"path":selected_authorization_path(),"sha256":sha(&fs::read(selected_authorization_path()).unwrap())},
+        "engine_sha256":fixture.genesis.engine_sha256(),"config_hash":fixture.genesis.ledger().context().config,"authorization":{"path":wallet_role_paths().0,"sha256":sha(&fs::read(wallet_role_paths().0).unwrap())},
         "archive":{"path":fixture.roles["archive"].path,"sha256":hex::decode(&fixture.roles["archive"].sha256_hex).unwrap()},
         "helper":fixture.roles["helper"].path,"helper_sha256":hex::decode(&fixture.roles["helper"].sha256_hex).unwrap(),"pin":pin,"pin_sha256":sha(&fs::read(&pin).unwrap()),
-        "guard_mode":if continuity.exists(){"open"}else{"create"},"runtime_config":normal_runtime_config(fixture,selected,&card),"role":role,"kit_expected":kit_expected,"coordinator":{"path":fixture.roles["coordinator"].path,"sha256":hex::decode(&fixture.roles["coordinator"].sha256_hex).unwrap()},
+        "guard_mode":if continuity.exists(){"open"}else{"create"},"runtime_config":normal_runtime_config(fixture,selected,&card),"role":role,"kit_expected":kit_expected,"coordinator":{"path":coordinator.path,"sha256":hex::decode(&coordinator.sha256_hex).unwrap()},
         "phase":if original.is_some(){"query"}else{"execute"},"completion":completion,"command":if original.is_some(){Value::Null}else{serde_json::to_value(command).unwrap()},"original_request_id":original.as_ref().map(|r|r.local_request_id.clone()),"output_name":label});
     let raw = serde_json::to_vec(&input).unwrap();
     let kept = root().join(format!(
@@ -2860,12 +3675,39 @@ fn normal_phase(
         }
         std::thread::sleep(Duration::from_millis(25));
     }
+    // Read/hash the exact first-pass protected output only after successful
+    // child exit; preserve any raw output on failure without creating a receipt.
+    save(
+        &closed,
+        &child_completion_value(&kept, &observed, label, role, &command_value),
+    );
     saved_operator(selected, &observed).response
+}
+
+/// The selected unavailable validator belongs to the actual moved-descendant
+/// exit claim, independently joined to the immutable original permit's pool.
+fn exit_origin_slot() -> usize {
+    let exit: economics::ExitStage =
+        serde_json::from_slice(&fs::read(root().join("native/exit-stage.json")).unwrap()).unwrap();
+    let permit: Value =
+        serde_json::from_slice(&fs::read(selected_authorization_path()).unwrap()).unwrap();
+    let matches = permit["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .enumerate()
+        .filter(|(_, node)| id(&node["pool_id_hex"]) == exit.movement.entry.destination_pool)
+        .map(|(slot, _)| slot)
+        .collect::<Vec<_>>();
+    assert_eq!(matches.len(), 1);
+    matches[0]
 }
 
 /// Real production Node financial snapshot/API/peer collectors over the same
 /// original durable writers. Inactive origin validators are never relaunched.
 fn node_services(fixture: &NativeFixture, deadline: Instant) -> Vec<B04Service> {
+    static LAUNCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let launch = LAUNCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let api = Path::new("/tmp/b04-api");
     if !api.exists() {
         mkdir(api);
@@ -2886,6 +3728,28 @@ fn node_services(fixture: &NativeFixture, deadline: Instant) -> Vec<B04Service> 
     )
     .unwrap();
     let active = replay.ledger().cec_roster_at(finalized + 1).unwrap();
+    let origin_slot = exit_origin_slot();
+    let active_slots = nodes
+        .iter()
+        .enumerate()
+        .filter_map(|(i, node)| {
+            let key = id(&node["cec_public_key_hex"]);
+            active
+                .keys()
+                .enumerate()
+                .any(|(slot, k)| k == key && active.power(slot as u32) > 0)
+                .then_some(i)
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(active_slots.len(), 3);
+    assert!(!active_slots.contains(&origin_slot));
+    // Keep the already selected external proxy endpoint free. If its matching
+    // node departs, another actual survivor owns the private API instead.
+    let api_slot = if active_slots.contains(&2) {
+        2
+    } else {
+        active_slots[0]
+    };
     let routes = nodes
         .iter()
         .map(|n| json!({"peer_id":n["transport_peer_id"],"address":n["transport_address"]}))
@@ -2910,22 +3774,25 @@ fn node_services(fixture: &NativeFixture, deadline: Instant) -> Vec<B04Service> 
             "dpos_b04_financial_history":{"schema":"cec-dpos-b04-financial-history-v1","acquisition_source":"native-selected-independent-header-pin","expected_anchor_height":cut,"verification_budget_ms":deadline.saturating_duration_since(Instant::now()).as_millis().min(60000) as u64,"blocks":fixture.history,"independent_pin":pin,"independent_pin_sha256_hex":hex::encode(sha(&fs::read(&pin).unwrap()))},
             "engine_genesis":fixture.engine,"engine_genesis_sha256_hex":hex::encode(fixture.genesis.engine_sha256()),"config_hash_hex":hex::encode(fixture.genesis.ledger().context().config),"native_observer":fixture.roles["helper"].path,"profile_dir":root().join("native/profile"),
             "database":root().join(format!("native/cec-certificates/db-{i}")),"identity":root().join(format!("native/cec-certificates/identity-{i}")),"transport_key":directory.join("transport-key"),"metrics_token":directory.join("metrics-token"),
-            "abci_address":node["abci_address"],"api_address":node["api_address"],"private_api_unix":if i==2{Some(PathBuf::from("/tmp/b04-api/socket"))}else{None},"engine_rpc":node["engine_rpc"],"engine_node_id":node["engine_node_id"],"routes":routes,
+            "abci_address":node["abci_address"],"api_address":node["api_address"],"private_api_unix":if i==api_slot{Some(PathBuf::from("/tmp/b04-api/socket"))}else{None},"engine_rpc":node["engine_rpc"],"engine_node_id":node["engine_node_id"],"routes":routes,
             "anchor_sync":{"run_id":permit["run_id"],"guard_directory":guard,"sources":nodes.iter().enumerate().filter(|(j,_)|*j!=i).map(|(_,n)|json!({"node_id":n["engine_node_id"],"rpc":n["engine_rpc"]})).collect::<Vec<_>>()},
             "verification_workers":2,"proof_threads":2,"collector_workers":1,"max_pending":8,"max_per_peer":8,"request_timeout_ms":30000,"minimum_free_disk_bytes":1073741824});
-        let path = directory.join(format!("{}-h{cut}-config.json", stage_label("node")));
+        let path = directory.join(format!(
+            "{}-h{cut}-launch-{launch}-config.json",
+            stage_label("node")
+        ));
         save(&path, &config);
         children.push(B04Service::start(
             &fixture.roles["node"],
             &[std::ffi::OsStr::new("--config"), path.as_os_str()],
-            &stage_label(&format!("node-{i}-h{cut}")),
+            &stage_label(&format!("node-{i}-h{cut}-launch-{launch}")),
             deadline,
         ));
     }
     assert_eq!(
         children.len(),
-        2,
-        "both original pool validators must remain inactive/unavailable"
+        3,
+        "only the actual exit-origin validator is inactive/unavailable"
     );
     while !Path::new("/tmp/b04-api/socket").exists() {
         assert!(Instant::now() < deadline);
@@ -2938,21 +3805,315 @@ fn node_services(fixture: &NativeFixture, deadline: Instant) -> Vec<B04Service> 
 }
 
 fn unknown_stage(prefix: &mut Prefix<'_>) -> Value {
-    assert_eq!(
-        selected_cut(),
-        38,
-        "continue original handover boundary only"
-    );
-    prefix.append(39, vec![]);
-    prefix.append(40, vec![]);
+    let resumed_cut40 = match selected_cut() {
+        38 => {
+            prefix.append(39, vec![]);
+            prefix.append(40, vec![]);
+            false
+        }
+        40 => {
+            // The failed original already signed this exact empty aging tail.
+            // Independently authenticate it; never append or replace either duty.
+            let verified = VerifiedReplay::replay_until(
+                &prefix.fixture.genesis,
+                &prefix.fixture.roles["helper"].path,
+                &prefix.fixture.engine,
+                &prefix.fixture.history,
+                40,
+                prefix.deadline,
+            )
+            .unwrap();
+            for h in [39, 40] {
+                let context = verified
+                    .ledger()
+                    .staking()
+                    .unwrap()
+                    .committed_native_context(h)
+                    .unwrap();
+                assert!(
+                    context.time
+                        == Some(cec_ledger::ConsensusTime {
+                            seconds: prefix.timeline.seconds(h) as i64,
+                            nanos: 0
+                        })
+                );
+                assert!(retained_block_entries(&prefix.fixture.history, h).is_empty());
+                let raw = crate::secret_store::read_private(
+                    &root().join(format!("native/independent-pin-{h}.json")),
+                    4096,
+                )
+                .unwrap();
+                let parsed = cec_abci::client_trust::IndependentHeaderPin::from_json(&raw).unwrap();
+                assert_eq!(parsed.header_height(), h);
+                let pin: Value = serde_json::from_slice(&raw).unwrap();
+                assert_eq!(
+                    pin,
+                    json!({"schema":"cec-s07-independent-header-pin-v1",
+                    "chain_id":prefix.fixture.genesis.ledger().chain_id(),"engine_genesis_sha256":hex::encode(prefix.fixture.genesis.engine_sha256()),
+                    "cec_genesis_hash":hex::encode(prefix.fixture.genesis.ledger().genesis_hash()),
+                    "descriptor":hex::encode(cec_ledger::descriptor_digest(prefix.fixture.genesis.ledger().descriptor().bytes())),
+                    "config_hash":hex::encode(prefix.fixture.genesis.ledger().context().config),
+                    "local_profile":hex::encode(cec_ledger::staking::authority_continuity_profile()),
+                    "header_height":h,"header_hash":hex::encode(context.engine_hash.unwrap())})
+                );
+            }
+            assert_eq!(prefix.current.ledger().height(), 39);
+            true
+        }
+        _ => panic!("continue only original handover38 or retained signed40 boundary"),
+    };
+    let unknown_path = root().join("native/unknown-stage.json");
+    if unknown_path.exists() {
+        assert!(
+            resumed_cut40,
+            "retained UNKNOWN belongs only to this original signed40 cut"
+        );
+        let raw = crate::secret_store::read_private(&unknown_path, 2 * 1024 * 1024).unwrap();
+        let unknown: Value = serde_json::from_slice(&raw).unwrap();
+        assert_eq!(unknown["schema"], "cec-dpos-b04-original-unknown-v1");
+        assert_eq!(unknown["signed_cut"], 40);
+        assert_eq!(unknown["verified_state"], 39);
+        assert_eq!(unknown["new_submit_count"], 1);
+        let exit: economics::ExitStage =
+            serde_json::from_slice(&fs::read(root().join("native/exit-stage.json")).unwrap())
+                .unwrap();
+        assert_eq!(unknown["exit"], serde_json::to_value(&exit).unwrap());
+        economics::assert_inactive(
+            prefix.current.ledger(),
+            exit.movement.entry.destination_pool,
+        );
+        let plan = unknown["plan"].as_str().unwrap();
+        assert!(cec_api::id(plan).is_ok());
+        let state = prefix.owner.request.directory.join("runtime-client");
+        assert!(
+            state.join("context.json").is_file(),
+            "original protected client context cannot be created during reconciliation"
+        );
+        let client = crate::runtime_client::RuntimeClient::open_protected(
+            &root().join("o"),
+            &state,
+            prefix.owner.selected.records().clone(),
+        )
+        .unwrap();
+        for (label, operation, expected) in [
+            (
+                "mature-settle-prepare",
+                crate::dpos_owner::Command::Close {
+                    fee: 0,
+                    claim: exit.exit_claim.clone(),
+                },
+                &unknown["prepared"],
+            ),
+            (
+                "mature-settle-prove",
+                crate::dpos_owner::Command::Prove { plan: plan.into() },
+                &unknown["proved"],
+            ),
+        ] {
+            let result = saved_operator(
+                &prefix.owner.selected,
+                &prefix
+                    .owner
+                    .request
+                    .directory
+                    .join("saved")
+                    .join(format!("{label}-observation.cec")),
+            );
+            assert!(matches!(
+                result.response.status,
+                crate::runtime_ipc::ResponseStatus::Observed
+            ));
+            assert_eq!(result.response.staking.as_ref().unwrap(), expected);
+            assert_eq!(expected["plan"], plan);
+            assert!(operation_completed(&operation, expected));
+            let original = client.load(&result.local_request_id).unwrap();
+            assert_eq!(
+                serde_json::to_value(original.command()).unwrap(),
+                serde_json::to_value(crate::runtime_ipc::TypedRuntimeCommand::Staking {
+                    operation
+                })
+                .unwrap()
+            );
+        }
+        let submitted = saved_operator(
+            &prefix.owner.selected,
+            &prefix
+                .owner
+                .request
+                .directory
+                .join("saved/mature-settle-submit-observation.cec"),
+        );
+        assert!(matches!(
+            submitted.response.status,
+            crate::runtime_ipc::ResponseStatus::Observed
+        ));
+        assert_eq!(
+            Some(submitted.local_request_id.as_str()),
+            unknown["request_original_id"].as_str()
+        );
+        let original = client.load(&submitted.local_request_id).unwrap();
+        assert_eq!(
+            serde_json::to_value(original.command()).unwrap(),
+            serde_json::to_value(crate::runtime_ipc::TypedRuntimeCommand::Staking {
+                operation: crate::dpos_owner::Command::Submit { plan: plan.into() }
+            })
+            .unwrap()
+        );
+        let observed = submitted.response.staking.as_ref().unwrap();
+        assert!(crate::dpos_owner::retained_plan_observation(observed, plan));
+        for field in [
+            "plan",
+            "transaction",
+            "candidate_sha256",
+            "submission_reply",
+        ] {
+            assert_eq!(observed[field], unknown[field]);
+        }
+        assert_eq!(
+            observed["submission_reply"]["submission"]["status"],
+            "UNKNOWN"
+        );
+        assert!(observed["confirmed"].is_null());
+        assert_eq!(unknown["proved"]["transaction"], unknown["transaction"]);
+        assert_eq!(
+            unknown["proved"]["candidate_sha256"],
+            unknown["candidate_sha256"]
+        );
+        let receipt: Value = serde_json::from_slice(
+            &crate::secret_store::read_private(
+                &root().join("native/original-unknown-submit-1-durable-receipt"),
+                262144,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(receipt, unknown["actual_durable_receipt"]);
+        assert_eq!(receipt["tx_id_hex"], unknown["transaction"]);
+        let raw_receipt = cec_api::decode(
+            receipt["receipt_b64"].as_str().unwrap(),
+            cec_nam::operation::MAX_CANDIDATE + 65536,
+        )
+        .unwrap();
+        let checked = retained_receipt(prefix.current.ledger(), &raw_receipt);
+        let candidate = cec_nam::operation::Candidate::decode(checked.payment).unwrap();
+        assert_eq!(
+            hex::encode(candidate.identity().unwrap()),
+            unknown["transaction"]
+        );
+        assert_eq!(
+            hex::encode(sha(checked.payment)),
+            unknown["candidate_sha256"]
+        );
+        let http = crate::secret_store::read_private(
+            &root().join("native/original-unknown-submit-1-http-request"),
+            2 * cec_nam::operation::MAX_CANDIDATE + 8192,
+        )
+        .unwrap();
+        let cec_api::Request::SubmitPayment { payment_b64 } =
+            serde_json::from_slice(http_body(&http)).unwrap()
+        else {
+            panic!("original submit carrier required")
+        };
+        assert_eq!(
+            cec_api::decode(&payment_b64, cec_nam::operation::MAX_CANDIDATE).unwrap(),
+            checked.payment
+        );
+        assert!(
+            !prefix
+                .current
+                .ledger()
+                .applied()
+                .contains_key(&candidate.identity().unwrap())
+        );
+        drop(client);
+        assert_eq!(fs::read(&unknown_path).unwrap(), raw);
+        return unknown; // capture continuation only: no Prepare/Prove/Submit or new proxy
+    }
     let exit: economics::ExitStage =
         serde_json::from_slice(&fs::read(root().join("native/exit-stage.json")).unwrap()).unwrap();
-    economics::assert_inactive(prefix.current.ledger(), exit.movement.entry.source_pool);
+    assert!(
+        prefix
+            .current
+            .ledger()
+            .staking()
+            .unwrap()
+            .authority_at(selected_cut())
+            .unwrap()
+            .iter()
+            .any(|member| member.pool == exit.movement.entry.source_pool),
+        "the retained entry-source pool remains active; only the actual exit origin departs"
+    );
     economics::assert_inactive(
         prefix.current.ledger(),
         exit.movement.entry.destination_pool,
     );
     let history = history_service(prefix.fixture, prefix.deadline);
+    if resumed_cut40 {
+        // The first failed child stopped in Start, before retaining its Close.
+        // Ask the owning current wallet for all audited plan DATA before any new
+        // preparation; existing monetary material remains lookup-only.
+        let status_label = stage_label("cut40-retained-owner-status");
+        let status = normal_phase(
+            prefix.fixture,
+            prefix.owner,
+            crate::runtime_ipc::TypedRuntimeCommand::Staking {
+                operation: crate::dpos_owner::Command::Status,
+            },
+            json!({"kind":"observed"}),
+            &status_label,
+            prefix.deadline,
+        )
+        .staking
+        .unwrap();
+        assert!(crate::dpos_owner::current_status_observation(&status));
+        assert_eq!(status["height"], prefix.current.ledger().height());
+        let retained = status["plans"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|plan| {
+                plan["action"] == cec_nam::dpos::Action::Settle as u8
+                    && plan["inputs"]
+                        .as_array()
+                        .is_some_and(|inputs| inputs.contains(&json!(exit.exit_claim)))
+            })
+            .collect::<Vec<_>>();
+        let materials = fs::read_dir(prefix.owner.request.directory.join("saved"))
+            .unwrap()
+            .any(|entry| {
+                entry
+                    .unwrap()
+                    .file_name()
+                    .to_str()
+                    .is_some_and(|name| name.starts_with("mature-settle-"))
+            });
+        if !retained.is_empty() || materials {
+            if let Some(plan) = retained.first() {
+                let exact = normal_phase(
+                    prefix.fixture,
+                    prefix.owner,
+                    crate::runtime_ipc::TypedRuntimeCommand::Staking {
+                        operation: crate::dpos_owner::Command::LookupPlan {
+                            plan: plan["plan"].as_str().unwrap().into(),
+                        },
+                    },
+                    json!({"kind":"observed"}),
+                    &stage_label("cut40-retained-settle-lookup"),
+                    prefix.deadline,
+                );
+                save(
+                    &root().join(format!(
+                        "native/{}.json",
+                        stage_label("cut40-original-settle-readback")
+                    )),
+                    &serde_json::to_value(exact).unwrap(),
+                );
+            }
+            panic!(
+                "retained original Settle material is lookup-only; reconcile its exact operation before continuation"
+            );
+        }
+    }
     let prepare = normal_phase(
         prefix.fixture,
         prefix.owner,
@@ -3055,7 +4216,7 @@ fn unknown_stage(prefix: &mut Prefix<'_>) -> Value {
     unknown
 }
 
-/// After source/origin denial, only the two original surviving writer histories
+/// After source/origin denial, only the three original surviving writer histories
 /// are opened. No departed validator seed, identity or database is read here.
 fn open_surviving_writers(
     fixture: &NativeFixture,
@@ -3064,6 +4225,7 @@ fn open_surviving_writers(
     let permit: Value =
         serde_json::from_slice(&fs::read(selected_authorization_path()).unwrap()).unwrap();
     let roster = ledger.cec_roster_at(ledger.height() + 1).unwrap();
+    let origin_slot = exit_origin_slot();
     permit["nodes"]
         .as_array()
         .unwrap()
@@ -3078,8 +4240,8 @@ fn open_surviving_writers(
         })
         .map(|(i, _)| {
             assert!(
-                i >= 2,
-                "origin validator must remain unavailable after loss"
+                i != origin_slot,
+                "actual exit-origin validator must remain unavailable after loss"
             );
             cec_store::DurableWriter::open_nam_with_limits(
                 cec_store::WriterConfig {
@@ -3136,6 +4298,7 @@ fn bind_surviving_real_clock(
             .bind_b06_financial_authority(authority.clone())
             .unwrap();
     }
+    require_installed_capacity(fixture, writers);
 }
 struct SignedTail<'a> {
     fixture: &'a NativeFixture,
@@ -3188,7 +4351,7 @@ impl<'a> SignedTail<'a> {
         )
         .unwrap();
         let writers = open_surviving_writers(self.fixture, prior.ledger());
-        assert_eq!(writers.len(), 2);
+        assert_eq!(writers.len(), 3);
         advance_writers(
             &writers,
             prior.ledger(),
@@ -3249,19 +4412,75 @@ impl<'a> SignedTail<'a> {
         );
         json!({"transaction":hex::encode(transaction),"candidate_sha256":hex::encode(digest),"height":height,"authenticated_by":height+1})
     }
+    fn readiness_once(&self, label: &str, accepted: &Value) {
+        let path = root().join(format!("native/{label}-readiness.json"));
+        if path.exists() {
+            assert_eq!(
+                serde_json::from_slice::<Value>(&fs::read(path).unwrap()).unwrap(),
+                *accepted
+            );
+        } else {
+            self.readiness(label);
+            save(&path, accepted);
+        }
+    }
     fn readiness(&self, label: &str) {
         let writers = open_surviving_writers(self.fixture, self.current.ledger());
         bind_surviving_real_clock(self.fixture, self.current.ledger(), &writers, self.deadline);
         handover::complete_until_ready(self.current.ledger(), &writers, label, self.deadline);
     }
 }
-fn payout_stage(tail: &mut SignedTail<'_>) {
+fn payout_stage(tail: &mut SignedTail<'_>, phase: &str) {
+    // Recovery already authenticated H41 through H42 and completed readiness.
+    // Later retained Redeem cuts only read back that same original inclusion.
+    assert!(matches!(selected_cut(), 42 | 43 | 44));
+    if phase != "payout" {
+        assert_eq!(selected_cut(), 42);
+    }
+    if phase != "payout-prepare" {
+        for label in ["attach-original-settle", "payout-prepare"] {
+            assert!(
+                root()
+                    .join(format!("native/recovery-output-{label}.json"))
+                    .is_file(),
+                "retained preparation required"
+            );
+        }
+    }
+    if phase == "payout" {
+        assert!(
+            root()
+                .join("native/recovery-output-payout-prove.json")
+                .is_file(),
+            "retained proof required"
+        );
+    }
+    if selected_cut() > 42 {
+        assert!(
+            root()
+                .join("native/recovery-output-payout-submit.json")
+                .is_file(),
+            "original submitted output required"
+        );
+        assert!(
+            root()
+                .join("native/payout-submit-1-durable-receipt")
+                .is_file(),
+            "original submitted receipt required"
+        );
+    }
     let unknown: Value =
         serde_json::from_slice(&fs::read(root().join("native/unknown-stage.json")).unwrap())
             .unwrap();
     let original = tail.include_receipt(&unknown["actual_durable_receipt"], 41);
     assert_eq!(original["transaction"], unknown["transaction"]);
-    tail.readiness("original-unknown-included");
+    assert_eq!(
+        serde_json::from_slice::<Value>(
+            &fs::read(root().join("native/original-unknown-included-readiness.json")).unwrap()
+        )
+        .unwrap(),
+        original
+    );
     let history = history_service(tail.fixture, tail.deadline);
     let nodes = node_services(tail.fixture, tail.deadline);
     let proxy = LostReplyProxy::forward(tail.deadline, "payout");
@@ -3298,6 +4517,9 @@ fn payout_stage(tail: &mut SignedTail<'_>) {
     .staking
     .unwrap();
     assert!(prepared["payout_atoms"].as_u64().unwrap() > 0);
+    if phase == "payout-prepare" {
+        return;
+    }
     let plan = prepared["plan"].as_str().unwrap();
     let proved = recovery_tail::phase(
         tail.fixture,
@@ -3311,13 +4533,16 @@ fn payout_stage(tail: &mut SignedTail<'_>) {
     )
     .staking
     .unwrap();
+    if phase == "payout-prove" {
+        return;
+    }
     let submitted = recovery_tail::phase(
         tail.fixture,
         "execute",
         Some(crate::runtime_ipc::TypedRuntimeCommand::Staking {
             operation: crate::dpos_owner::Command::Submit { plan: plan.into() },
         }),
-        json!({"kind":"staking_submission","plan":plan}),
+        json!({"kind":"staking_submission","plan":plan,"receipt_path":root().join("native/payout-submit-1-durable-receipt")}),
         "payout-submit",
         tail.deadline,
     )
@@ -3336,7 +4561,7 @@ fn payout_stage(tail: &mut SignedTail<'_>) {
     drop(history);
     let accepted = tail.include_receipt(&receipt, 43);
     assert_eq!(accepted["transaction"], submitted["transaction"]);
-    tail.readiness("payout-included");
+    tail.readiness_once("payout-included", &accepted);
     let history = history_service(tail.fixture, tail.deadline);
     let nodes = node_services(tail.fixture, tail.deadline);
     let proxy = LostReplyProxy::forward(tail.deadline, "payout-confirm");
@@ -3407,13 +4632,24 @@ fn project_surviving_prefix(fixture: &NativeFixture, ledger: &cec_ledger::Ledger
         .map(|row| hex::encode(row.consensus))
         .collect::<std::collections::BTreeSet<_>>();
     assert_eq!(active, next);
-    assert_eq!(active.len(), 2);
+    assert_eq!(active.len(), 3);
+    let permit: Value =
+        serde_json::from_slice(&fs::read(selected_authorization_path()).unwrap()).unwrap();
+    let origin = exit_origin_slot();
+    assert!(
+        !active.contains(
+            permit["nodes"][origin]["comet_public_key_hex"]
+                .as_str()
+                .unwrap()
+        ),
+        "the exact exited claim's original validator must not survive its all-old handover"
+    );
     let surviving_native_indices = public_keys
         .iter()
         .enumerate()
         .filter_map(|(index, key)| active.contains(key).then_some(index))
         .collect::<Vec<_>>();
-    assert_eq!(surviving_native_indices.len(), 2);
+    assert_eq!(surviving_native_indices.len(), 3);
     assert_eq!(
         surviving_native_indices
             .iter()
@@ -3472,8 +4708,20 @@ fn project_surviving_prefix(fixture: &NativeFixture, ledger: &cec_ledger::Ledger
     fs::set_permissions(&path, fs::Permissions::from_mode(0o400)).unwrap();
 }
 
-fn close_stage(tail: &mut SignedTail<'_>, password: &[u8]) {
+fn close_stage(tail: &mut SignedTail<'_>, password: &[u8], phase: &str) {
     assert_eq!(selected_cut(), 48);
+    assert!(matches!(phase, "close-status" | "close"));
+    if phase == "close" {
+        for path in [
+            "native/recovery-output-final-recovered-inventory.json",
+            "native/recovery-child-complete-final-recovered-inventory.json",
+        ] {
+            assert!(
+                root().join(path).is_file(),
+                "retained healthy final inventory required"
+            );
+        }
+    }
     let recipient: Value =
         serde_json::from_slice(&fs::read(root().join("native/recipient-stage.json")).unwrap())
             .unwrap();
@@ -3497,6 +4745,9 @@ fn close_stage(tail: &mut SignedTail<'_>, password: &[u8]) {
         tail.deadline,
     );
     assert_eq!(recovered.staking.as_ref().unwrap()["height"], 47);
+    if phase == "close-status" {
+        return;
+    }
     let plan = unknown["plan"].as_str().unwrap();
     let original = recovery_tail::phase(
         tail.fixture,
@@ -3512,7 +4763,21 @@ fn close_stage(tail: &mut SignedTail<'_>, password: &[u8]) {
         original.staking.as_ref().unwrap()["transaction"],
         unknown["transaction"]
     );
-    let bob = original_owner(tail.fixture, "bob", password);
+    let bob = original_owner(tail.fixture, "bob", password, tail.deadline);
+    // Financial Query is an inclusion observation, not private sender
+    // retirement. The ordinary native-approved Sync reconciles the exact
+    // already-applied outbox at this same verified height. Retain its own
+    // healthy-close receipt, then query any saved final Status original.
+    let recipient_sync = normal_phase(
+        tail.fixture,
+        &bob,
+        crate::runtime_ipc::TypedRuntimeCommand::Sync,
+        json!({"kind":"observed"}),
+        "final-recipient-sync",
+        tail.deadline,
+    );
+    assert_eq!(recipient_sync.payload.as_ref().unwrap().verified_height, 47);
+    assert_eq!(recipient_sync.payload.as_ref().unwrap().pending_commands, 0);
     let recipient_view = normal_phase(
         tail.fixture,
         &bob,
@@ -3677,7 +4942,7 @@ fn continue_original_setup(deadline: Instant, password: &[u8]) {
         deadline,
     )
     .unwrap();
-    let env = fixture.environment();
+    let env = wallet_environment(&fixture, deadline);
     let selected: Value =
         serde_json::from_slice(&fs::read(root().join("setup-alice.json")).unwrap()).unwrap();
     let alice_id: Id = serde_json::from_value(selected["vault_id"].clone()).unwrap();
@@ -3923,8 +5188,8 @@ fn continue_enrolled_setup(deadline: Instant, password: &[u8]) {
         deadline,
     )
     .unwrap();
-    let alice = original_owner(&fixture, "alice", password);
-    let bob = original_owner(&fixture, "bob", password);
+    let alice = original_owner(&fixture, "alice", password, deadline);
+    let bob = original_owner(&fixture, "bob", password, deadline);
     let bound: Value =
         serde_json::from_slice(&fs::read(selected_authorization_path()).unwrap()).unwrap();
     let binding = binding::verify(&bound["pndr_binding"]).unwrap();

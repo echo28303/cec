@@ -1109,6 +1109,22 @@ impl NetworkDescriptor {
     ) -> Option<&crate::local_authorization::LocalPndrAuthorization> {
         self.local_authorization.as_deref()
     }
+    /// Independent local configuration, never a consensus/profile change or
+    /// permission supplied by a financial candidate, backup or handover report.
+    pub fn b04_local_capacity_extension_pin(&self) -> Option<Id> {
+        #[cfg(feature = "pndr-local-network-candidate")]
+        {
+            if !self.dpos_b04_local() {
+                return None;
+            }
+            let value = self.local_authorization.as_ref()?.manifest();
+            hex_id(value.get("local_capacity_extension_sha256_hex")?).ok()
+        }
+        #[cfg(not(feature = "pndr-local-network-candidate"))]
+        {
+            None
+        }
+    }
     pub fn base_profile_id(&self) -> Id {
         self.profile_id()
     }

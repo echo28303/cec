@@ -10,9 +10,9 @@ use cec_nam::{
 };
 use ed25519_dalek::Signer;
 
-/// Construct only the two original administrators' current Pause controls.
-/// Both original pool and moved-descendant exit pool become inactive, eliminating
-/// ambiguity about which original validator is denied during owner recovery.
+/// Pause only the moved-descendant exit claim's actual origin pool. The one
+/// original validator is denied during recovery, leaving three active financial
+/// validators and preserving the retained entry-source half's lawful rights.
 /// This is a fresh-duty boundary: a partial original must be reconciled from
 /// these retained requests instead of calling this function to create another.
 pub(super) fn pause_origin_pools(prefix: &mut Prefix<'_>, exit: &economics::ExitStage) -> Value {
@@ -26,11 +26,8 @@ pub(super) fn pause_origin_pools(prefix: &mut Prefix<'_>, exit: &economics::Exit
     mkdir(&directory);
     let ledger = prefix.current.ledger();
     let state = ledger.staking().unwrap();
-    let pools = [
-        exit.movement.entry.source_pool,
-        exit.movement.entry.destination_pool,
-    ];
-    assert_ne!(pools[0], pools[1]);
+    let pools = [exit.movement.entry.destination_pool];
+    assert_ne!(exit.movement.entry.source_pool, pools[0]);
     let prover = cec_nam::proof::Prover::new(ledger.descriptor().nam_artifacts()).unwrap();
     let mut entries = Vec::new();
     let mut observations = Vec::new();
@@ -108,8 +105,8 @@ pub(super) fn pause_origin_pools(prefix: &mut Prefix<'_>, exit: &economics::Exit
             "sequence":request.sequence,"request":hex::encode(request.request_id),
             "transaction":hex::encode(candidate.identity().unwrap()),"candidate_sha256":hex::encode(sha(&bytes))}));
     }
-    // Both controls use the same genuine ordered H31 block. H35 emits E37;
-    // H38 authenticates the observed effective state. No key is denied yet.
+    // The one origin control uses genuine H31. H35 emits E37; H38 authenticates
+    // its inactive state and all-old handover before that validator is denied.
     prefix.append(31, entries);
     while selected_cut() < 38 {
         prefix.append(selected_cut() + 1, vec![]);
@@ -126,7 +123,9 @@ pub(super) fn pause_origin_pools(prefix: &mut Prefix<'_>, exit: &economics::Exit
     );
     let result = json!({"schema":"cec-dpos-b04-original-pools-inactive-v1",
         "accepted_height":31,"snapshot_height":35,"effective_height":37,"authenticated_by":38,
-        "pools":observations,"handovers":handovers,"all_old_financial_handover_complete":true});
+        "pools":observations,"entry_source_pool":hex::encode(exit.movement.entry.source_pool),
+        "exit_origin_pool":hex::encode(exit.movement.entry.destination_pool),"handovers":handovers,
+        "all_old_financial_handover_complete":true});
     save(&directory.join("observed-inactive.json"), &result);
     result
 }

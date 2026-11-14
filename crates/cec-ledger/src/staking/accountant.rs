@@ -914,20 +914,17 @@ impl State {
                 let reservation = matches!(kind, EconomicDebitKind::ReserveBranches { .. });
                 // The B03 ordered advisory fold has an incomplete proposal,
                 // never a fabricated finalized block, timestamp, evidence or E.
-                // A partial RequestExit must still charge its exact branch
-                // capacity in that ephemeral book. It creates no accepted
-                // EconomicDebit/history, payout or native authorization; the
-                // incomplete-state encoding fence remains unchanged.
+                // RequestExit and RequestMove must still charge their exact
+                // branch capacity in that ephemeral book. This creates no E,
+                // timestamp, finalized EconomicDebit/history, payout or native
+                // authorization; the incomplete-state encoding fence remains.
                 if next.config.authority_continuity()
                     && !next.blocks.contains_key(&next.height)
-                    && s.action == Action::RequestExit
+                    && matches!(s.action, Action::RequestExit | Action::RequestMove)
                     && reservation
                 {
                     next.update_economic(|_, book| book.reserve_branches(count))?;
                 } else {
-                    if !next.blocks.contains_key(&next.height) {
-                        return Err(Reject::Context);
-                    }
                     let debit = EconomicDebit {
                         height: next.height,
                         operation_index,
@@ -955,13 +952,29 @@ impl State {
                             s.outputs[0].1.units.units()?
                         },
                     };
-                    if next.monetary_debits.last().is_some_and(|old| {
-                        (old.height, old.operation_index) >= (debit.height, debit.operation_index)
-                    }) {
-                        return Err(Reject::Conflict);
+                    if next.config.authority_continuity() && !next.blocks.contains_key(&next.height)
+                    {
+                        // Full ordered monetary preview, with already observed
+                        // maturity and identical payout/carry accounting. No
+                        // finalized block, E or debit history is manufactured.
+                        next.update_economic(|state, book| {
+                            state.economic_preview_debit(book, &debit)
+                        })?;
+                    } else {
+                        if !next.blocks.contains_key(&next.height) {
+                            return Err(Reject::Context);
+                        }
+                        if next.monetary_debits.last().is_some_and(|old| {
+                            (old.height, old.operation_index)
+                                >= (debit.height, debit.operation_index)
+                        }) {
+                            return Err(Reject::Conflict);
+                        }
+                        next.monetary_debits.push(debit.clone());
+                        next.update_economic(|state, book| {
+                            state.economic_apply_debit(book, &debit)
+                        })?;
                     }
-                    next.monetary_debits.push(debit.clone());
-                    next.update_economic(|state, book| state.economic_apply_debit(book, &debit))?;
                 }
             }
         }

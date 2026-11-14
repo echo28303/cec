@@ -10,7 +10,7 @@ use cec_wallet::{
     pndr_owner_restore::OwnerRestoreRequest,
     pndr_owner_runtime::OwnerRuntimeConfig,
     pndr_owner_setup::CreateWallet,
-    pndr_recovery_kit::{ExpectedKitAccount, SoftwareRecoveryKitV1},
+    pndr_recovery_kit::{ExpectedKitAccount, OriginalServiceInputs},
     protected_setup::Credential,
     wallet_recovery_package::{
         OfflineChecker,
@@ -42,6 +42,7 @@ pub struct RetainedPin {
 pub struct SavedRecovery {
     pub package: PathBuf,
     pub expectations: RetainedPin,
+    /// Historical copied path-bound export, not selected portable material.
     pub card: RetainedPin,
     pub companion: RetainedPin,
     /// Exact existing source files selected before denial. The launcher hides
@@ -98,108 +99,29 @@ fn publish_private(path: &Path, bytes: &[u8]) {
         .sync_all()
         .unwrap();
 }
-fn private_directory(path: &Path) {
-    use std::os::unix::fs::DirBuilderExt;
-    match fs::symlink_metadata(path) {
-        Ok(metadata) => {
-            assert!(metadata.is_dir() && !metadata.file_type().is_symlink());
-            assert_eq!(metadata.uid(), unsafe { libc::geteuid() });
-            assert_eq!(metadata.mode() & 0o7777, 0o700);
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            fs::DirBuilder::new().mode(0o700).create(path).unwrap();
-            fs::File::open(path.parent().unwrap())
-                .unwrap()
-                .sync_all()
-                .unwrap();
-        }
-        Err(error) => panic!("private imported directory unavailable: {error}"),
-    }
-}
-fn kit_again(
-    request: &cec_wallet::pndr_recovery_kit::KitCheckRequest,
-) -> cec_wallet::pndr_recovery_kit::KitCheckRequest {
-    static NEXT_WORKSPACE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let parent = Path::new(cec_core::pndr_dpos_b04_binding::RUN_ROOT).join("kit-checks");
-    private_directory(&parent);
-    // The public checker creates its leaf itself. This nonce names scratch
-    // only; it creates no package, custody identity, clock authority or key.
-    let nonce = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let workspace = parent.join(format!(
-        "check-{}-{nonce}-{}",
-        std::process::id(),
-        NEXT_WORKSPACE.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-    ));
-    assert!(
-        matches!(fs::symlink_metadata(&workspace),Err(error) if error.kind()==std::io::ErrorKind::NotFound)
-    );
-    cec_wallet::pndr_recovery_kit::KitCheckRequest {
-        trust: request.trust.clone(),
-        factor: cec_wallet::pndr_recovery_kit::RecoveryFactor::SoftwareRecoveryKitV1,
-        kit: request.kit.clone(),
-        worker: cec_wallet::pndr_recovery_kit::ArchiveWorkerPin {
-            path: request.worker.path.clone(),
-            sha256: request.worker.sha256,
-        },
-        workspace,
-    }
-}
-fn imported_files(
-    path: &Path,
-    roles: &[cec_wallet::pndr_recovery_kit::KitFileRole],
-) -> std::collections::BTreeMap<String, [u8; 32]> {
-    let mut expected = roles
-        .iter()
-        .map(|role| role.file_name().to_owned())
-        .collect::<std::collections::BTreeSet<_>>();
-    expected.extend(["original", "software-backend", "kit-materialized"].map(str::to_owned));
-    let mut actual = std::collections::BTreeMap::new();
-    for entry in fs::read_dir(path).unwrap() {
-        let path = entry.unwrap().path();
-        let name = path.file_name().unwrap().to_str().unwrap().to_owned();
-        assert!(
-            expected.remove(&name),
-            "unrecognized imported private input"
-        );
-        let bytes = read_private(&path, 3 * 1024 * 1024);
-        actual.insert(name, Sha256::digest(&bytes).into());
-    }
-    assert!(
-        expected.is_empty(),
-        "incomplete original materialization remains guarded"
-    );
-    assert_eq!(
-        read_private(&path.join("kit-materialized"), 64).as_slice(),
-        b"CEC-S26-ORIGINAL-INPUTS-ONLY\n"
-    );
-    actual
-}
-
 /// One destination-owned imported coordinator. Provider mode 2 remains owned
 /// by the outer service invocation; mode 3 starts no provider or new enrollment.
 pub struct SavedCoordinator {
     child: Option<std::process::Child>,
     cleanup_deadline: Instant,
+    _inputs: OriginalServiceInputs,
 }
 impl SavedCoordinator {
     #[allow(clippy::too_many_arguments)]
     pub fn start(
-        owner: &str,
-        kit: cec_wallet::pndr_recovery_kit::KitCheckRequest,
-        expected: &ExpectedKitAccount,
+        inputs: OriginalServiceInputs,
+        archive: cec_wallet::pndr_recovery_kit::ArchiveWorkerPin,
         coordinator: cec_wallet::pndr_recovery_kit::ArchiveWorkerPin,
         label: &str,
         deadline: Instant,
     ) -> Self {
         use std::os::unix::{fs::FileTypeExt, process::CommandExt};
         let root = Path::new(cec_core::pndr_dpos_b04_binding::RUN_ROOT);
-        let index = match owner {
-            "p" => 0,
-            "q" => 1,
-            _ => panic!("exact B04 original/independent-recipient coordinator"),
+        let (owner, index) = if inputs.directory() == root.join("imports/p/originals") {
+            ("p", 0)
+        } else {
+            assert_eq!(inputs.directory(), root.join("imports/q/originals"));
+            ("q", 1)
         };
         assert!(
             !label.is_empty()
@@ -208,45 +130,6 @@ impl SavedCoordinator {
                     .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
         );
         assert!(Instant::now() < deadline);
-        private_directory(&root.join("imports"));
-        let base = root.join("imports").join(owner);
-        private_directory(&base);
-        let originals = base.join("originals");
-        let checked =
-            SoftwareRecoveryKitV1::self_check_expected(&kit_again(&kit), expected).unwrap();
-        assert!(checked.report.read_back_authenticated);
-        if originals.exists() {
-            private_directory(&originals);
-            let existing = imported_files(&originals, &checked.roles);
-            // Reopen only exact authenticated original bytes. A failed or
-            // partial prior materialization is preserved, never completed from
-            // a fresh key, reset, or a source-private fallback.
-            let scratch = base.join(format!(
-                "verified-{}",
-                hex::encode(
-                    cec_wallet::wallet_recovery_package::portable::random_package_id().unwrap()
-                )
-            ));
-            SoftwareRecoveryKitV1::materialize(&cec_wallet::pndr_recovery_kit::KitImportRequest {
-                check: kit_again(&kit),
-                destination: scratch.clone(),
-            })
-            .unwrap();
-            assert_eq!(existing, imported_files(&scratch, &checked.roles));
-            fs::remove_dir_all(&scratch).unwrap();
-            fs::File::open(&base).unwrap().sync_all().unwrap();
-        } else {
-            SoftwareRecoveryKitV1::materialize(&cec_wallet::pndr_recovery_kit::KitImportRequest {
-                check: kit_again(&kit),
-                destination: originals.clone(),
-            })
-            .unwrap();
-            imported_files(&originals, &checked.roles);
-        }
-        assert_eq!(
-            read_private(&originals.join("original"), 160).as_slice(),
-            kit.trust.original
-        );
         let socket = root.join(owner).join("c.sock");
         if let Ok(before) = fs::symlink_metadata(&socket) {
             assert!(before.file_type().is_socket());
@@ -263,12 +146,12 @@ impl SavedCoordinator {
         }
         let mut plan = b"PNDRW03STAGE\x01".to_vec();
         plan.push(3);
-        for path in [root.to_owned(), root.join("clock"), kit.worker.path.clone()] {
+        for path in [root.to_owned(), root.join("clock"), archive.path.clone()] {
             let bytes = path.as_os_str().as_encoded_bytes();
             plan.extend(u32::try_from(bytes.len()).unwrap().to_be_bytes());
             plan.extend(bytes);
         }
-        plan.extend(kit.worker.sha256);
+        plan.extend(archive.sha256);
         plan.extend([1, index]);
         let plan_path = root.join(format!("native/imported-services-{owner}.plan"));
         if plan_path.exists() {
@@ -325,6 +208,7 @@ impl SavedCoordinator {
         let mut owned = Self {
             child: Some(command.spawn().unwrap()),
             cleanup_deadline: tail_cleanup_deadline(),
+            _inputs: inputs,
         };
         loop {
             assert!(
@@ -348,9 +232,10 @@ impl SavedCoordinator {
         session: &Session,
         slot: [u8; 16],
         password: &[u8],
+        binding: &cec_wallet::wallet_accounts::AccountBinding,
         request: &CreateWallet,
+        env: &cec_wallet::pndr_owner_setup::SetupEnvironment<'_>,
         expected: &ExpectedKitAccount,
-        archive: cec_wallet::pndr_recovery_kit::ArchiveWorkerPin,
         coordinator: cec_wallet::pndr_recovery_kit::ArchiveWorkerPin,
         label: &str,
         deadline: Instant,
@@ -359,42 +244,22 @@ impl SavedCoordinator {
             request.directory,
             Path::new(cec_core::pndr_dpos_b04_binding::RECIPIENT_ROOT)
         );
-        let kit = request.directory.join("saved/imported-coordinator-kit.cec");
-        let card = request
-            .directory
-            .join("saved/imported-coordinator-card.cec");
-        if !kit.exists() && !card.exists() {
-            let action = wallet
-                .recovery_export_preview(session, &kit, &card)
-                .unwrap();
-            let approval = wallet
-                .authorize_sensitive(
-                    session,
-                    action.authorization_preview(),
-                    credential(slot, password),
-                )
-                .unwrap();
-            wallet.export_recovery(session, action, &approval).unwrap();
-        } else {
-            assert!(
-                kit.is_file() && card.is_file(),
-                "partial original export remains guarded"
-            );
-        }
-        let trust =
-            cec_wallet::wallet_recovery_package::parse_card(&read_private(&card, 65536)).unwrap();
-        let workspace = Path::new(cec_core::pndr_dpos_b04_binding::RUN_ROOT)
-            .join("recipient-coordinator-check");
+        let inputs = wallet
+            .materialize_original_services(
+                session,
+                credential(slot, password),
+                binding,
+                request,
+                env,
+                expected,
+            )
+            .unwrap();
         Self::start(
-            "q",
-            cec_wallet::pndr_recovery_kit::KitCheckRequest {
-                trust,
-                factor: cec_wallet::pndr_recovery_kit::RecoveryFactor::SoftwareRecoveryKitV1,
-                kit,
-                worker: archive,
-                workspace,
+            inputs,
+            cec_wallet::pndr_recovery_kit::ArchiveWorkerPin {
+                path: env.archive_worker.path.clone(),
+                sha256: env.archive_worker.sha256,
             },
-            expected,
             coordinator,
             label,
             deadline,
@@ -584,8 +449,11 @@ pub fn recover_saved(
     helpers: &cec_disclosure::account_view::PinnedHelpers,
     request: OwnerRestoreRequest,
     expected_account: &ExpectedKitAccount,
+    genesis: &cec_abci::genesis::ApplicationGenesis,
+    coordinator: cec_wallet::pndr_recovery_kit::ArchiveWorkerPin,
+    label: &str,
     deadline: Instant,
-) -> (StagedRestore, RecoveredMasterOwner) {
+) -> (StagedRestore, RecoveredMasterOwner, SavedCoordinator) {
     assert!(Instant::now() < deadline);
     let _deadline = cec_abci::pndr_transport::request_deadline_scope(deadline);
     assert_source_denied(saved);
@@ -597,14 +465,8 @@ pub fn recover_saved(
         request.coordinator,
         Path::new(cec_core::pndr_dpos_b04_binding::RUN_ROOT).join("p/c.sock")
     );
-    // This original software kit/card remains a separate retained dependency.
-    // Its independent account expectation is never read out of the package.
-    let card = pinned_private(&saved.card, 64 * 1024);
-    assert!(cec_wallet::wallet_recovery_package::parse_card(&card).unwrap() == request.kit.trust);
-    let checked_kit =
-        SoftwareRecoveryKitV1::self_check_expected(&kit_again(&request.kit), expected_account)
-            .expect("complete independent original kit");
-    assert!(checked_kit.report.read_back_authenticated);
+    // The complete saved FullWallet owns the original kit/card factors.
+    // Earlier path-bound native export copies are historical evidence only.
     let _companion = pinned_private(&saved.companion, 128 * 1024);
     let expected_bytes = pinned_private(&saved.expectations, 8 * 1024 * 1024);
     let expectations = RestoreExpectations::decode(&expected_bytes).unwrap();
@@ -647,7 +509,9 @@ pub fn recover_saved(
         .unwrap();
     let current = catalog.current_snapshot(&session).unwrap();
     drop(catalog);
-    let owner = restore_selected_owner(
+    let current =
+        required_provider_unavailable(&staged, selection, destination_password, &current, deadline);
+    let (owner, imported_coordinator) = restore_selected_owner(
         &staged,
         selection,
         destination_password,
@@ -655,13 +519,54 @@ pub fn recover_saved(
         helpers,
         current,
         request,
+        expected_account,
+        genesis,
+        coordinator,
+        label,
+        true,
+        deadline,
     );
-    (staged, owner)
+    (staged, owner, imported_coordinator)
 }
 
-/// A later invocation opens the already selected destination and original
-/// owner recovery operation. No package reimport or second Catalog recovery is
-/// selected just because the original invocation's reply was lost.
+/// Exact immutable effects at the diagnosed completed0022 boundary.
+fn completed_effects(directory: &Path) -> std::collections::BTreeMap<String, [u8; 32]> {
+    assert_eq!(
+        read_private(&directory.join("restore-complete"), 64).as_slice(),
+        b"CEC-S26-RESTORED-REOPENED\n"
+    );
+    assert!(
+        !directory
+            .join("reconstruction/restored/keyring/pndr-restore-incomplete")
+            .exists()
+    );
+    for name in [
+        "recovered-owner-selection.authority-lock",
+        "writer-context.authority-lock",
+        "shared-archive-opening.authority-lock",
+        "recovered-owner-lock-selection",
+        "recovered-owner-lock-selection.authority-lock",
+        "recovered-owner-runtime.lock",
+    ] {
+        assert!(directory.join(name).is_file());
+    }
+    [
+        "same-pair-fence",
+        "writer-context",
+        "shared-archive-opening",
+        "recovered-owner-selection",
+        "restore-complete",
+    ]
+    .into_iter()
+    .map(|name| {
+        let bytes = read_private(&directory.join(name), 2 * 1024 * 1024);
+        assert!(!bytes.is_empty());
+        (name.to_owned(), Sha256::digest(&bytes).into())
+    })
+    .collect()
+}
+
+/// Open the original selected stage and owner operation, preserving all effects.
 #[allow(clippy::too_many_arguments)]
 pub fn reopen_saved(
     saved: &SavedRecovery,
@@ -670,8 +575,15 @@ pub fn reopen_saved(
     checker: &OfflineChecker,
     helpers: &cec_disclosure::account_view::PinnedHelpers,
     request: OwnerRestoreRequest,
+    expected_account: &ExpectedKitAccount,
+    genesis: &cec_abci::genesis::ApplicationGenesis,
+    coordinator: cec_wallet::pndr_recovery_kit::ArchiveWorkerPin,
+    label: &str,
+    restore_continuation: bool,
+    pending_engine_continuation: bool,
+    completed_owner_continuation: bool,
     deadline: Instant,
-) -> (StagedRestore, RecoveredMasterOwner) {
+) -> (StagedRestore, RecoveredMasterOwner, SavedCoordinator) {
     assert!(Instant::now() < deadline);
     let _deadline = cec_abci::pndr_transport::request_deadline_scope(deadline);
     assert_source_denied(saved);
@@ -691,8 +603,183 @@ pub fn reopen_saved(
         )
         .unwrap();
     let current = catalog.current_snapshot(&session).unwrap();
+    let retained_effects =
+        completed_owner_continuation.then(|| completed_effects(&request.destination));
+    if restore_continuation {
+        let root = Path::new(cec_core::pndr_dpos_b04_binding::RUN_ROOT);
+        if pending_engine_continuation || completed_owner_continuation {
+            let owner = &request.destination;
+            assert!(owner.join("recovered-owner-pending").is_file());
+            assert!(
+                owner
+                    .join("recovered-owner-pending.authority-lock")
+                    .is_file()
+            );
+            if pending_engine_continuation {
+                assert_eq!(
+                    read_private(
+                        &owner.join("reconstruction/restored/keyring/pndr-restore-incomplete"),
+                        64
+                    )
+                    .as_slice(),
+                    b"CEC-OWNER-RESTORE-INCOMPLETE\n"
+                );
+                for name in [
+                    "recovered-owner-selection",
+                    "writer-context",
+                    "shared-archive-opening",
+                    "same-pair-fence",
+                ] {
+                    for path in [
+                        owner.join(name),
+                        owner.join(name).with_extension("authority-stage"),
+                        owner.join(name).with_extension("authority-lock"),
+                    ] {
+                        assert!(
+                            !path.exists(),
+                            "pending history boundary contains a later writer effect"
+                        );
+                    }
+                }
+            }
+            let originals = root.join("imports/p/originals");
+            let mut names: Vec<_> = fs::read_dir(&originals)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name())
+                .collect();
+            names.sort();
+            let mut expected: Vec<_> = [
+                "change-discovery",
+                "change-key-cipher",
+                "enrollment",
+                "history-trust",
+                "kit-materialized",
+                "original",
+                "owner-bootstrap",
+                "receive-discovery",
+                "receive-key-cipher",
+                "service-recovery",
+                "software-backend",
+            ]
+            .map(std::ffi::OsString::from)
+            .into_iter()
+            .collect();
+            expected.sort();
+            assert_eq!(
+                names, expected,
+                "original inputs remain complete and unchanged in scope"
+            );
+            assert_eq!(
+                read_private(&originals.join("kit-materialized"), 64).as_slice(),
+                b"CEC-S26-ORIGINAL-INPUTS-ONLY\n"
+            );
+            assert!(root.join("native/imported-services-p.plan").is_file());
+        } else {
+            assert!(!request.destination.exists() && !root.join("imports/p/originals").exists());
+            assert!(!root.join("native/imported-services-p.plan").exists());
+        }
+        let controls: serde_json::Value = serde_json::from_slice(&read_private(
+            &root.join("native/recovery-refusal-controls.json"),
+            4096,
+        ))
+        .unwrap();
+        assert_eq!(
+            controls,
+            serde_json::json!({"missing_package_refused":true,
+            "corrupt_ciphertext_eof_refused":true,"altered_owner_refused":true,
+            "altered_context_refused":true,"no_owner_restore_or_fence_effect":true})
+        );
+        assert_eq!(
+            current.decision().change().unwrap().kind,
+            cec_core::pndr_catalog_authority::RECOVER
+        );
+        let progress = staged.progress().unwrap();
+        assert!(progress.captured_metadata_readable && progress.activation_pending);
+        let expectation_bytes = pinned_private(&saved.expectations, 8 * 1024 * 1024);
+        RestoreExpectations::decode(&expectation_bytes).unwrap();
+        let package = read_private(
+            &saved.package,
+            cec_wallet::wallet_recovery_package::MAX_CIPHERTEXT,
+        );
+        let expectation: serde_json::Value = serde_json::from_slice(&expectation_bytes).unwrap();
+        assert_eq!(
+            expectation["ciphertext_digest"],
+            serde_json::json!(<[u8; 32]>::from(Sha256::digest(&package)))
+        );
+        assert_eq!(
+            expectation["ciphertext_len"],
+            serde_json::json!(package.len())
+        );
+        if pending_engine_continuation || completed_owner_continuation {
+            let prior_invocation = if completed_owner_continuation {
+                "0022"
+            } else {
+                "0021"
+            };
+            let prior: serde_json::Value = serde_json::from_slice(&read_private(
+                &root.join(format!(
+                    "native/recovery-stage-readback-restore-continue-{prior_invocation}.json"
+                )),
+                65536,
+            ))
+            .unwrap();
+            assert_eq!(prior["schema"], "cec-dpos-b04-staged-continuation-v1");
+            if completed_owner_continuation {
+                assert_eq!(prior["pending_engine_continuation"], true);
+            }
+            assert_eq!(prior["vault_id"], serde_json::json!(selection.vault_id));
+            assert_eq!(
+                prior["stage_operation"],
+                serde_json::json!(selection.stage_operation)
+            );
+            assert_eq!(
+                prior["owner_operation"],
+                serde_json::json!(selection.owner_operation)
+            );
+            assert_eq!(
+                prior["expectations_sha256"],
+                serde_json::json!(saved.expectations.sha256)
+            );
+            assert_eq!(
+                prior["package_sha256"],
+                serde_json::json!(<[u8; 32]>::from(Sha256::digest(&package)))
+            );
+            assert_eq!(
+                prior["catalog_head"],
+                serde_json::json!(current.decision().head())
+            );
+            assert_eq!(
+                prior["catalog_epoch"],
+                serde_json::json!(current.decision().epoch())
+            );
+            assert_eq!(
+                prior["catalog_floor"],
+                serde_json::json!(current.decision().floor().index)
+            );
+            assert_eq!(
+                prior["catalog_writer"],
+                serde_json::json!(current.decision().writer())
+            );
+            assert_eq!(prior["retained_controls"], controls);
+        }
+        publish_private(&root.join(format!("native/recovery-stage-readback-{label}.json")),
+            &serde_json::to_vec(&serde_json::json!({"schema":"cec-dpos-b04-staged-continuation-v1",
+                "vault_id":selection.vault_id,"stage_operation":selection.stage_operation,
+                "owner_operation":selection.owner_operation,"expectations_sha256":saved.expectations.sha256,
+                "package_sha256":<[u8;32]>::from(Sha256::digest(&package)),
+                "catalog_head":current.decision().head(),"catalog_epoch":current.decision().epoch(),
+                "catalog_floor":current.decision().floor().index,"catalog_writer":current.decision().writer(),
+                "stage_progress":progress,"retained_controls":controls,"pending_engine_continuation":pending_engine_continuation,
+                "completed_owner_continuation":completed_owner_continuation,"completed_effects_sha256":retained_effects.as_ref(),
+                "scope":"authenticated same staged custody and Catalog; owning pending or completed branch retains all original effects"})).unwrap());
+    }
     drop(catalog);
-    let owner = restore_selected_owner(
+    let current = if restore_continuation {
+        required_provider_unavailable(&staged, selection, destination_password, &current, deadline)
+    } else {
+        current
+    };
+    let (owner, imported_coordinator) = restore_selected_owner(
         &staged,
         selection,
         destination_password,
@@ -700,8 +787,27 @@ pub fn reopen_saved(
         helpers,
         current,
         request,
+        expected_account,
+        genesis,
+        coordinator,
+        label,
+        false,
+        deadline,
     );
-    (staged, owner)
+    if let Some(before) = retained_effects {
+        assert_eq!(
+            before,
+            completed_effects(owner.recovery_report().unwrap().destination.as_path()),
+            "completed owner reopen must preserve its original effects"
+        );
+        let report = owner.recovery_report().unwrap();
+        publish_private(&Path::new(cec_core::pndr_dpos_b04_binding::RUN_ROOT).join(format!("native/recovery-completed-effects-{label}.json")),
+            &serde_json::to_vec(&serde_json::json!({"schema":"cec-dpos-b04-completed-reopen-v1",
+                "owner_operation":selection.owner_operation,"effects_before_and_after_sha256":before,
+                "verified_height":report.verified_height,"writer_generation":report.writer_generation,
+                "disk_reopened":report.disk_reopened,"scope":"same completed owner handle reopened; no second FENCE or publication; Start tail not yet established"})).unwrap());
+    }
+    (staged, owner, imported_coordinator)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -713,7 +819,18 @@ fn restore_selected_owner(
     helpers: &cec_disclosure::account_view::PinnedHelpers,
     current: cec_core::pndr_catalog_authority::Current,
     request: OwnerRestoreRequest,
-) -> RecoveredMasterOwner {
+    expected: &ExpectedKitAccount,
+    genesis: &cec_abci::genesis::ApplicationGenesis,
+    coordinator: cec_wallet::pndr_recovery_kit::ArchiveWorkerPin,
+    label: &str,
+    refusal_controls: bool,
+    deadline: Instant,
+) -> (RecoveredMasterOwner, SavedCoordinator) {
+    let destination = request.destination.clone();
+    let archive = cec_wallet::pndr_recovery_kit::ArchiveWorkerPin {
+        path: request.kit.worker.path.clone(),
+        sha256: request.kit.worker.sha256,
+    };
     let mut admission = NativeCatalog::begin_opening()
         .preview_staged_owner_restore(
             staged,
@@ -727,12 +844,58 @@ fn restore_selected_owner(
             request,
         )
         .unwrap();
+    if refusal_controls {
+        assert!(!destination.exists());
+        let imports =
+            Path::new(cec_core::pndr_dpos_b04_binding::RUN_ROOT).join("imports/p/originals");
+        assert!(!imports.exists());
+        let mut crossed = *expected;
+        crossed.owner[0] ^= 1;
+        assert!(
+            admission
+                .materialize_original_services(
+                    credential(selection.slot, destination_password),
+                    genesis,
+                    &crossed,
+                )
+                .is_err()
+        );
+        let mut crossed = *expected;
+        crossed.config[0] ^= 1;
+        assert!(
+            admission
+                .materialize_original_services(
+                    credential(selection.slot, destination_password),
+                    genesis,
+                    &crossed,
+                )
+                .is_err()
+        );
+        assert!(!imports.exists() && !destination.exists());
+        publish_private(
+            &Path::new(cec_core::pndr_dpos_b04_binding::RUN_ROOT)
+                .join("native/recovery-refusal-controls.json"),
+            &serde_json::to_vec(&serde_json::json!({"missing_package_refused":true,
+                "corrupt_ciphertext_eof_refused":true,"altered_owner_refused":true,
+                "altered_context_refused":true,"no_owner_restore_or_fence_effect":true}))
+            .unwrap(),
+        );
+    }
+    let inputs = admission
+        .materialize_original_services(
+            credential(selection.slot, destination_password),
+            genesis,
+            expected,
+        )
+        .unwrap();
+    let imported_coordinator =
+        SavedCoordinator::start(inputs, archive, coordinator, label, deadline);
     let owner = admission
         .restore(credential(selection.slot, destination_password))
         .unwrap();
     assert!(owner.recovery_report().unwrap().disk_reopened);
     assert!(owner.recovery_report().unwrap().writer_generation > 0);
-    owner
+    (owner, imported_coordinator)
 }
 
 /// Ready/mature positive tail uses the library's production SystemClock and
@@ -745,14 +908,21 @@ pub fn start_recovered(
     config: OwnerRuntimeConfig,
     genesis: Arc<cec_abci::genesis::ApplicationGenesis>,
     trust: &NativeTrustInput,
+    live_history_target: u64,
     deadline: Instant,
 ) -> RecoveredMasterWallet {
     assert!(Instant::now() < deadline);
-    let config = owner.configure_runtime(config).unwrap();
+    let mut config = owner.configure_runtime(config).unwrap();
     let mut wallet = owner.open(credential(slot, password)).unwrap();
     wallet
         .provision_chain_trust(genesis.clone(), trust, deadline)
         .unwrap();
+    let verified = serde_json::to_value(wallet.current_chain_observation().unwrap()).unwrap();
+    assert_eq!(
+        verified["state_height"],
+        serde_json::json!(live_history_target)
+    );
+    config.history_target = Some(live_history_target);
     let action = wallet
         .recovered_start_preview(&config, genesis.clone(), false, deadline)
         .unwrap();
@@ -765,6 +935,73 @@ pub fn start_recovered(
         .start_recovered(action, &authorization, config, genesis, deadline)
         .unwrap();
     wallet
+}
+
+fn typed_command_data(value: &serde_json::Value) -> cec_wallet::runtime_ipc::TypedRuntimeCommand {
+    // The owning tagged parser requires original JSON bytes for borrowed RawValue.
+    serde_json::from_slice(&serde_json::to_vec(value).unwrap()).unwrap()
+}
+
+#[test]
+fn b04_typed_command_data_roundtrip() {
+    use cec_wallet::{pndr_api as api, runtime_ipc::TypedRuntimeCommand as T};
+    let payment = api::PaymentLeg {
+        root_hex: "11".repeat(32),
+        asset_hex: "22".repeat(32),
+        amount: 9,
+    };
+    let quote = api::Quote {
+        quote_id: "33".repeat(32),
+        legs: vec![api::QuoteLeg {
+            payment: payment.clone(),
+            bundle_id_hex: "44".repeat(32),
+            policy_commitment_hex: "55".repeat(32),
+            bundle_generation: 1,
+        }],
+        sender_bundle_id_hex: "66".repeat(32),
+        sender_policy_commitment_hex: "77".repeat(32),
+        sender_bundle_generation: 1,
+        network_hex: "88".repeat(32),
+        config_hex: "99".repeat(32),
+        profile_hex: "aa".repeat(32),
+        genesis_hex: "bb".repeat(32),
+        fee: 7,
+        memo: "B04 parser check".into(),
+        request_id: None,
+        valid_until: 300,
+        service_allowance: api::ServiceAllowance::Covered,
+    };
+    for command in [
+        T::Staking {
+            operation: cec_wallet::dpos_owner::Command::Confirm {
+                plan: "ea78865b8ccfaa1401eb5b5fba767f4f11a65b853b971a53f585561e28c003cc".into(),
+            },
+        },
+        T::ContactPayment {
+            operation: api::Command::Quote {
+                legs: vec![payment],
+                memo: "B04 parser check".into(),
+                request_id: None,
+                fee: 7,
+            },
+        },
+        T::ContactPayment {
+            operation: api::Command::Confirm {
+                command_id: "cc".repeat(16),
+                quote,
+            },
+        },
+    ] {
+        let encoded = serde_json::to_value(command).unwrap();
+        let decoded = typed_command_data(&encoded);
+        assert_eq!(serde_json::to_value(decoded).unwrap(), encoded);
+    }
+    assert!(
+        serde_json::from_slice::<T>(
+            br#"{"command":"staking","command":"status","operation":{"op":"confirm","plan":"00"}}"#
+        )
+        .is_err()
+    );
 }
 
 fn tail_id(value: &serde_json::Value) -> [u8; 32] {
@@ -797,6 +1034,87 @@ fn tail_deadline() -> Instant {
     assert!(limit > now && limit - now <= 1_020_000_000_000);
     Instant::now() + std::time::Duration::from_nanos(limit - now)
 }
+fn confirmation_payload(value: &serde_json::Value, plan: &str) -> bool {
+    let hash = |v: &serde_json::Value| {
+        v.as_str().is_some_and(|s| {
+            s.len() == 64
+                && s.bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        })
+    };
+    let base = [
+        "plan",
+        "transaction",
+        "height",
+        "action",
+        "outputs",
+        "payout_atoms",
+        "payout_nullifier",
+        "reserve_result",
+    ];
+    let lookup = value.get("schema").is_some();
+    let Some(fields) = value.as_object() else {
+        return false;
+    };
+    if fields.len() != base.len() + if lookup { 3 } else { 0 }
+        || !base.iter().all(|key| fields.contains_key(*key))
+        || value["plan"].as_str() != Some(plan)
+        || !hash(&value["plan"])
+        || !hash(&value["transaction"])
+        || !value["height"].as_u64().is_some_and(|h| h > 0)
+        || !value["action"]
+            .as_u64()
+            .is_some_and(|a| (1..=20).contains(&a))
+        || !value["outputs"]
+            .as_u64()
+            .is_some_and(|n| u16::try_from(n).is_ok())
+        || value["payout_atoms"].as_u64().is_none()
+        || !(value["payout_nullifier"].is_null() || hash(&value["payout_nullifier"]))
+        || !(value["reserve_result"].is_null() || value["reserve_result"].is_object())
+    {
+        return false;
+    }
+    !lookup
+        || (value["schema"] == "cec-dpos-confirmation-observation-v1"
+            && value["freshness"] == "current"
+            && value["completed"] == true)
+}
+
+#[test]
+fn b04_confirmation_completion_shapes() {
+    use cec_wallet::runtime_ipc::{ResponseStatus, RuntimeResponse};
+    use serde_json::json;
+    let plan = "ea78865b8ccfaa1401eb5b5fba767f4f11a65b853b971a53f585561e28c003cc";
+    let body = json!({"plan":plan,"transaction":"b0ad89639cb74f90adb14724884da6ee50e9f4f861bb65f8b7ea601dc776d34b",
+        "height":41,"action":cec_nam::dpos::Action::Settle as u8,"outputs":1,"payout_atoms":0,
+        "payout_nullifier":null,"reserve_result":null});
+    let mut response = RuntimeResponse::new(ResponseStatus::Observed);
+    let want = json!({"kind":"staking_confirmation","plan":plan});
+    response.staking = Some(body.clone());
+    assert!(tail_complete(&want, &response));
+    let mut lookup = body.clone();
+    lookup["schema"] = json!("cec-dpos-confirmation-observation-v1");
+    lookup["freshness"] = json!("current");
+    lookup["completed"] = json!(true);
+    response.staking = Some(lookup.clone());
+    assert!(tail_complete(&want, &response));
+    lookup["completed"] = json!(false);
+    response.staking = Some(lookup);
+    assert!(!tail_complete(&want, &response));
+    let mut wrong = body.clone();
+    wrong["plan"] = json!("11".repeat(32));
+    response.staking = Some(wrong);
+    assert!(!tail_complete(&want, &response));
+    let mut partial = body;
+    partial.as_object_mut().unwrap().remove("transaction");
+    response.staking = Some(partial);
+    assert!(!tail_complete(&want, &response));
+    response.staking = Some(json!({"schema":"cec-dpos-owner-status-v1","height":41,"plans":[]}));
+    assert!(!tail_complete(&want, &response));
+    response.staking = Some(json!({"plan":plan,"confirmed":[41,0]}));
+    assert!(!tail_complete(&want, &response));
+}
+
 fn tail_complete(
     want: &serde_json::Value,
     response: &cec_wallet::runtime_ipc::RuntimeResponse,
@@ -815,11 +1133,58 @@ fn tail_complete(
                 && v["transaction"].is_string()
                 && v["candidate_sha256"].is_string()
         }),
-        "staking_submission" => {
-            data.is_some_and(|v| v["plan"] == want["plan"] && v["submission_reply"].is_object())
-        }
+        "staking_submission" => data.is_some_and(|v| {
+            if v["plan"] != want["plan"] || !v["submission_reply"].is_object() {
+                return false;
+            }
+            let path = Path::new(
+                want["receipt_path"]
+                    .as_str()
+                    .expect("exact original payout durable receipt"),
+            );
+            assert_eq!(
+                path.parent(),
+                Some(
+                    Path::new(cec_core::pndr_dpos_b04_binding::RUN_ROOT)
+                        .join("native")
+                        .as_path()
+                )
+            );
+            if !path.exists() {
+                return false;
+            }
+            let Ok(receipt) = serde_json::from_slice::<serde_json::Value>(&read_private(
+                path,
+                2 * cec_nam::operation::MAX_CANDIDATE + 131072,
+            )) else {
+                return false;
+            };
+            let Some(encoded) = receipt["receipt_b64"].as_str() else {
+                return false;
+            };
+            let Ok(certificate) =
+                cec_api::decode(encoded, cec_nam::operation::MAX_CANDIDATE + 65536)
+            else {
+                return false;
+            };
+            if certificate.is_empty() {
+                return false;
+            }
+            receipt["tx_id_hex"] == v["transaction"]
+                && v["submission_reply"]["plan"] == v["plan"]
+                && v["submission_reply"]["transaction"] == v["transaction"]
+                && v["candidate_sha256"].as_str().is_some_and(|hash| {
+                    hash.len() == 64
+                        && hash
+                            .bytes()
+                            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                })
+                && v["submission_reply"]["candidate_sha256"] == v["candidate_sha256"]
+        }),
         "staking_confirmation" => data.is_some_and(|v| {
-            v["plan"] == want["plan"] && (v["completed"] == true || v["confirmed"].is_array())
+            want["plan"]
+                .as_str()
+                .is_some_and(|plan| confirmation_payload(v, plan))
         }),
         "contact_submitted" => {
             let receipt_path = Path::new(
@@ -906,10 +1271,449 @@ pub(super) fn selected_read(command: &cec_wallet::runtime_ipc::TypedRuntimeComma
     )
 }
 
+// These selected commands have no financial command ID. In particular, an
+// UNKNOWN VerifyContact is not queryable through query_original. Observe the
+// owning current record without repeating its explicit trust effect.
+fn selected_observation_command(
+    command: &cec_wallet::runtime_ipc::TypedRuntimeCommand,
+) -> Option<cec_wallet::runtime_ipc::TypedRuntimeCommand> {
+    use cec_wallet::{pndr_api::Command as P, runtime_ipc::TypedRuntimeCommand as T};
+    match command {
+        T::ContactPayment {
+            operation: P::VerifyContact { root_hex, .. },
+        } => Some(T::ContactPayment {
+            operation: P::Contact {
+                root_hex: root_hex.clone(),
+            },
+        }),
+        T::ContactPayment {
+            operation: P::Discover { .. },
+        } => Some(T::ContactPayment {
+            operation: P::Activity {
+                after: None,
+                limit: cec_wallet::pndr_api::MAX_ACTIVITY,
+            },
+        }),
+        T::Sync => Some(T::Status),
+        T::Status
+        | T::ReceivedSpendability { .. }
+        | T::DisclosurePreview { .. }
+        | T::ContactPayment {
+            operation: P::Contact { .. } | P::Activity { .. },
+        } => Some(command.clone()),
+        // A Quote is deliberately excluded: another live read renews its terms.
+        _ => None,
+    }
+}
+
+pub(super) fn has_selected_observation(
+    command: &cec_wallet::runtime_ipc::TypedRuntimeCommand,
+) -> bool {
+    selected_observation_command(command).is_some()
+}
+
+fn exact_contact_observation(
+    original: &cec_wallet::pndr_api::Command,
+    response: &cec_wallet::pndr_api::Response,
+) -> bool {
+    use cec_crypto::pndr_contacts::{BUNDLE_BODY_LEN, ContactPublicKey};
+    use cec_wallet::pndr_api::{Command, Response};
+    let Command::VerifyContact {
+        root_hex,
+        label,
+        history_b64,
+    } = original
+    else {
+        return false;
+    };
+    let Response::Contact { contact } = response else {
+        return false;
+    };
+    if !original.valid() || !response.valid() || history_b64.len() != 1 {
+        return false;
+    }
+    let Ok(bundle) = cec_api::decode(&history_b64[0], BUNDLE_BODY_LEN + 64) else {
+        return false;
+    };
+    if bundle.len() != BUNDLE_BODY_LEN + 64 || &bundle[..11] != b"PNDRS08B\x02\x00\x01" {
+        return false;
+    }
+    let Ok(root) = cec_api::id(root_hex) else {
+        return false;
+    };
+    let Ok(key) = ContactPublicKey::parse(root) else {
+        return false;
+    };
+    if bundle[11..43] != root
+        || key
+            .verify_bundle(
+                &bundle[..BUNDLE_BODY_LEN],
+                bundle[BUNDLE_BODY_LEN..].try_into().unwrap(),
+            )
+            .is_err()
+    {
+        return false;
+    }
+    // Same immutable body-ID grammar as the owning policy verifier. Contact
+    // itself reauthenticates the selected policy, context, history and time.
+    let mut digest = Sha256::new();
+    digest.update(b"CEC-PNDR-S08-BUNDLE-ID\x02");
+    digest.update((BUNDLE_BODY_LEN as u32).to_be_bytes());
+    digest.update(&bundle[..BUNDLE_BODY_LEN]);
+    let generation = u64::from_be_bytes(bundle[171..179].try_into().unwrap());
+    let until = u64::from_be_bytes(bundle[219..227].try_into().unwrap());
+    contact.root_hex == *root_hex
+        && contact.label == *label
+        && generation == 1
+        && bundle[179..211] == [0; 32]
+        && contact.bundle_generation == generation
+        && contact.valid_until == until
+        && contact.bundle_id_hex == hex::encode(digest.finalize())
+        && contact.policy_commitment_hex
+            == hex::encode(&bundle[BUNDLE_BODY_LEN - 65..BUNDLE_BODY_LEN - 33])
+}
+
+fn selected_observation_complete(
+    original: &cec_wallet::runtime_ipc::TypedRuntimeCommand,
+    want: &serde_json::Value,
+    target: u64,
+    response: &cec_wallet::runtime_ipc::RuntimeResponse,
+) -> bool {
+    use cec_wallet::{
+        pndr_api as api,
+        runtime_ipc::{ResponseStatus, TypedRuntimeCommand as T},
+    };
+    if response.status != ResponseStatus::Observed || response.error_code.is_some() {
+        return false;
+    }
+    match original {
+        T::ContactPayment {
+            operation: command @ api::Command::VerifyContact { .. },
+        } => response
+            .contact_payment
+            .as_ref()
+            .is_some_and(|r| exact_contact_observation(command, r)),
+        T::ContactPayment {
+            operation: api::Command::Discover { limit },
+        } => {
+            assert_eq!(want["kind"], "discovery_payment");
+            assert_eq!(want["limit"].as_u64(), Some(u64::from(*limit)));
+            matches!(response.contact_payment.as_ref(),Some(api::Response::Activity {items,..}) if items.iter().any(|item|
+                item.valid() && item.direction==api::ActivityDirection::Incoming
+                && item.command_id.is_none() && item.fee.is_none() && item.request_id.is_none()
+                && item.supply.is_none() && item.contribution.is_none() && !item.reserve_only
+                && item.transaction_id_hex.as_deref()==want["transaction"].as_str()
+                && item.verified_height==target && item.legs.len()==1
+                && item.legs[0].root_hex==want["root"]
+                && item.legs[0].asset_hex==hex::encode(cec_nam::note::NATIVE)
+                && Some(item.legs[0].amount)==want["amount"].as_u64()
+                && item.delivery==api::DeliveryState::Retrieved
+                && item.protection==api::ProtectionState::NotEstablished
+                && item.initial_protection==api::InitialProtection::NotEstablished))
+        }
+        T::Sync | T::Status => response.payload.as_ref().is_some_and(|p| {
+            p.valid()
+                && !p.seed_only_guard
+                && !p.contradiction_guard
+                && p.verified_height == target
+                && p.private_scan_height == target
+                && p.requested_target_height == Some(target)
+                && p.pending_commands == 0
+        }),
+        T::ReceivedSpendability { .. } => {
+            response.received_spendability.as_ref().is_some_and(|p| {
+                p.spendable() && p.verified_height == target && p.private_scan_height == target
+            })
+        }
+        T::DisclosurePreview { selector } => response
+            .disclosure_preview
+            .as_ref()
+            .is_some_and(|p| p.valid() && p.matches_selector(selector)),
+        T::ContactPayment { operation } => response
+            .contact_payment
+            .as_ref()
+            .is_some_and(|r| r.valid_for(operation)),
+        _ => false,
+    }
+}
+
+#[test]
+fn b04_selected_observation_data() {
+    use cec_crypto::pndr_contacts::{BUNDLE_BODY_LEN, ContactIssuer};
+    use cec_wallet::{
+        pndr_api as api,
+        runtime_ipc::{ResponseStatus, RuntimeResponse, TypedRuntimeCommand as T},
+    };
+    use serde_json::json;
+    // Collector comparison only: actual policy/context validity remains owned
+    // by the normal Contact read, never by this test's public body fixture.
+    let issuer = ContactIssuer::generate().unwrap();
+    let root = issuer.public_key().contact_exchange_bytes();
+    let mut body = vec![0; BUNDLE_BODY_LEN];
+    body[..11].copy_from_slice(b"PNDRS08B\x02\x00\x01");
+    body[11..43].copy_from_slice(&root);
+    body[171..179].copy_from_slice(&1u64.to_be_bytes());
+    body[219..227].copy_from_slice(&1000u64.to_be_bytes());
+    body[BUNDLE_BODY_LEN - 65..BUNDLE_BODY_LEN - 33].fill(7);
+    let mut digest = Sha256::new();
+    digest.update(b"CEC-PNDR-S08-BUNDLE-ID\x02");
+    digest.update((BUNDLE_BODY_LEN as u32).to_be_bytes());
+    digest.update(&body);
+    let bundle_id = hex::encode(digest.finalize());
+    let signature = issuer.sign_bundle(&body).unwrap();
+    body.extend_from_slice(&signature);
+    let original = api::Command::VerifyContact {
+        root_hex: hex::encode(root),
+        label: "retained original".into(),
+        history_b64: vec![cec_api::encode(&body)],
+    };
+    let contact = api::ContactView {
+        root_hex: hex::encode(root),
+        label: "retained original".into(),
+        bundle_id_hex: bundle_id,
+        policy_commitment_hex: hex::encode([7; 32]),
+        bundle_generation: 1,
+        valid_until: 1000,
+    };
+    let observed = api::Response::Contact {
+        contact: contact.clone(),
+    };
+    assert!(exact_contact_observation(&original, &observed));
+    assert!(!exact_contact_observation(
+        &original,
+        &api::Response::ContactAbsent {
+            root_hex: hex::encode(root)
+        }
+    ));
+    for field in [
+        "root_hex",
+        "label",
+        "bundle_id_hex",
+        "policy_commitment_hex",
+        "bundle_generation",
+        "valid_until",
+    ] {
+        let mut wrong = serde_json::to_value(&contact).unwrap();
+        wrong[field] = match field {
+            "bundle_generation" | "valid_until" => json!(2),
+            "label" => json!("other"),
+            _ => json!("ab".repeat(32)),
+        };
+        assert!(!exact_contact_observation(
+            &original,
+            &api::Response::Contact {
+                contact: serde_json::from_value(wrong).unwrap()
+            }
+        ));
+    }
+    let mut response = RuntimeResponse::new(ResponseStatus::Observed);
+    response.payload = Some(cec_wallet::runtime_ipc::StatusPayload {
+        generation: 1,
+        verified_height: 45,
+        private_scan_height: 45,
+        pending_commands: 0,
+        paused: false,
+        sync_phase: cec_wallet::runtime_ipc::SyncPhase::Cached,
+        seed_only_guard: false,
+        contradiction_guard: false,
+        requested_target_height: Some(45),
+        untrusted_target_height: None,
+    });
+    assert!(selected_observation_complete(
+        &T::Sync,
+        &json!({"kind":"observed"}),
+        45,
+        &response
+    ));
+    assert!(!selected_observation_complete(
+        &T::Sync,
+        &json!({"kind":"observed"}),
+        44,
+        &response
+    ));
+    response.payload.as_mut().unwrap().contradiction_guard = true;
+    assert!(!selected_observation_complete(
+        &T::Sync,
+        &json!({"kind":"observed"}),
+        45,
+        &response
+    ));
+    let item = api::ActivityItem {
+        activity_id: format!("incoming:{}", "12".repeat(32)),
+        direction: api::ActivityDirection::Incoming,
+        command_id: None,
+        sender_identity: api::SenderIdentity::Unverified,
+        transaction_id_hex: Some("34".repeat(32)),
+        legs: vec![api::PaymentLeg {
+            root_hex: hex::encode(root),
+            asset_hex: hex::encode(cec_nam::note::NATIVE),
+            amount: 17,
+        }],
+        supply: None,
+        contribution: None,
+        reserve_only: false,
+        fee: None,
+        request_id: None,
+        financial: api::FinancialState::Available,
+        delivery: api::DeliveryState::Retrieved,
+        protection: api::ProtectionState::NotEstablished,
+        initial_protection: api::InitialProtection::NotEstablished,
+        display: api::DisplayState::Available,
+        freshness: api::Freshness::Current,
+        verified_height: 45,
+    };
+    let command = T::ContactPayment {
+        operation: api::Command::Discover { limit: 32 },
+    };
+    let want = json!({"kind":"discovery_payment","transaction":"34".repeat(32),"root":hex::encode(root),"amount":17,"limit":32});
+    response.payload = None;
+    response.contact_payment = Some(api::Response::Activity {
+        items: vec![item],
+        next_after: None,
+    });
+    assert!(selected_observation_complete(
+        &command, &want, 45, &response
+    ));
+    for field in ["transaction", "root", "amount"] {
+        let mut wrong = want.clone();
+        wrong[field] = if field == "amount" {
+            json!(18)
+        } else {
+            json!("56".repeat(32))
+        };
+        assert!(!selected_observation_complete(
+            &command, &wrong, 45, &response
+        ));
+    }
+    assert!(!selected_observation_complete(
+        &command, &want, 44, &response
+    ));
+    response.contact_payment = Some(api::Response::Activity {
+        items: vec![],
+        next_after: None,
+    });
+    assert!(!selected_observation_complete(
+        &command, &want, 45, &response
+    ));
+}
+
+/// Separate normal managed read IDs are explicit DATA, never replacement
+/// financial/verification attempts. The original effect receipt stays intact.
+pub(super) fn observe_selected_original(
+    client: &cec_wallet::runtime_client::RuntimeClient,
+    original: &cec_wallet::runtime_client::RetainedCommand,
+    state: &Path,
+    capture: &str,
+    want: &serde_json::Value,
+    target: u64,
+    initial: Option<&cec_wallet::runtime_ipc::RuntimeResponse>,
+    deadline: Instant,
+) -> Option<cec_wallet::runtime_client::OperatorResult> {
+    use cec_wallet::{runtime_client::OperatorResult, runtime_ipc::ResponseStatus};
+    let command = selected_observation_command(original.command())?;
+    assert!(selected_read(&command));
+    let before = read_private(&client.receipt_file(original).unwrap(), 256 * 1024);
+    if let Some(response) = initial {
+        let mut result = OperatorResult::before_delivery(client, original).unwrap();
+        result.response = response.clone();
+        client
+            .reserve_output(
+                &state.join(format!("saved/{capture}-direct-response.cec")),
+                &result,
+            )
+            .unwrap()
+            .finish(&result)
+            .unwrap();
+        assert!(response.status != ResponseStatus::Refused);
+        if selected_observation_complete(original.command(), want, target, response) {
+            return Some(result);
+        }
+        if matches!(
+            original.command(),
+            cec_wallet::runtime_ipc::TypedRuntimeCommand::ContactPayment {
+                operation: cec_wallet::pndr_api::Command::VerifyContact { .. }
+            }
+        ) && response.status == ResponseStatus::Observed
+        {
+            panic!(
+                "direct contact reply conflicts with exact retained history/label; preserve original"
+            );
+        }
+    }
+    let root = Path::new(cec_core::pndr_dpos_b04_binding::RUN_ROOT);
+    for index in 0usize.. {
+        assert!(
+            Instant::now() < deadline,
+            "original effect unresolved; observe only, never redeliver"
+        );
+        let evidence = root.join(format!("native/b04-read-{capture}-{index}.json"));
+        if evidence.exists() {
+            continue;
+        }
+        let read = client.retain(command.clone()).unwrap();
+        let mut result = OperatorResult::before_delivery(client, &read).unwrap();
+        publish_private(&evidence,&serde_json::to_vec(&serde_json::json!({
+            "schema":"cec-dpos-b04-owning-read-v1",
+            "original_request_id":original.local_request_id(),
+            "original_request_sha256":original.request_sha256_hex(),
+            "original_receipt_sha256":hex::encode(Sha256::digest(&before)),
+            "read_request_id":read.local_request_id(),"read_request_sha256":read.request_sha256_hex(),
+            "read_command":read.command(),"completion":want,"pinned_target":target,
+            "meaning":"current owning observation; original effect reply remains retained"
+        })).unwrap());
+        client
+            .reserve_output(
+                &state.join(format!("saved/{capture}-read-{index}-intent.cec")),
+                &result,
+            )
+            .unwrap()
+            .finish(&result)
+            .unwrap();
+        result.response = client.deliver_once(&read).unwrap();
+        client
+            .reserve_output(
+                &state.join(format!("saved/{capture}-read-{index}-response.cec")),
+                &result,
+            )
+            .unwrap()
+            .finish(&result)
+            .unwrap();
+        publish_private(
+            &root.join(format!("native/b04-read-{capture}-{index}-response.json")),
+            &serde_json::to_vec(&result).unwrap(),
+        );
+        assert_eq!(
+            read_private(&client.receipt_file(original).unwrap(), 256 * 1024),
+            before
+        );
+        assert!(
+            result.response.status != ResponseStatus::Refused,
+            "owning read refused; original preserved"
+        );
+        if selected_observation_complete(original.command(), want, target, &result.response) {
+            return Some(result);
+        }
+        // ContactAbsent or a conflicting authenticated contact cannot be repaired
+        // by another VerifyContact. A later read must not hide that refusal.
+        if matches!(
+            original.command(),
+            cec_wallet::runtime_ipc::TypedRuntimeCommand::ContactPayment {
+                operation: cec_wallet::pndr_api::Command::VerifyContact { .. }
+            }
+        ) && result.response.status == ResponseStatus::Observed
+        {
+            panic!("original contact is absent or conflicts with exact retained history/label");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    unreachable!()
+}
+
 fn retained_recovery_read(
     client: &cec_wallet::runtime_client::RuntimeClient,
     command: cec_wallet::runtime_ipc::TypedRuntimeCommand,
     label: &str,
+    target: u64,
     deadline: Instant,
 ) -> cec_wallet::runtime_client::OperatorResult {
     use cec_wallet::{runtime_client::OperatorResult, runtime_ipc::ResponseStatus};
@@ -934,9 +1738,9 @@ fn retained_recovery_read(
         original
     };
     let mut result = OperatorResult::before_delivery(client, &original).unwrap();
-    if existing {
+    if existing && selected_observation_command(&command).is_none() {
         result.response = client.query_original(&original).unwrap();
-    } else {
+    } else if !existing {
         let intent = root.join(format!("recovered/account/saved/{label}-intent.cec"));
         client
             .reserve_output(&intent, &result)
@@ -944,6 +1748,18 @@ fn retained_recovery_read(
             .finish(&result)
             .unwrap();
         result.response = client.deliver_once(&original).unwrap();
+    }
+    if let Some(observed) = observe_selected_original(
+        client,
+        &original,
+        &root.join("recovered/account"),
+        label,
+        &serde_json::json!({"kind":"observed"}),
+        target,
+        (!existing).then_some(&result.response),
+        deadline,
+    ) {
+        return observed;
     }
     loop {
         assert!(
@@ -959,12 +1775,84 @@ fn retained_recovery_read(
     }
 }
 
+// Reconcile one already retained Confirm by a separate normal read. This
+// never uses the continuation API whose incomplete branch can run Confirm.
+fn original_confirmation_lookup(
+    client: &cec_wallet::runtime_client::RuntimeClient,
+    original: &cec_wallet::runtime_client::RetainedCommand,
+    want: &serde_json::Value,
+    label: &str,
+    capture: &str,
+    target: u64,
+    deadline: Instant,
+) -> cec_wallet::runtime_ipc::RuntimeResponse {
+    use cec_wallet::runtime_ipc::TypedRuntimeCommand as T;
+    use serde_json::json;
+    let retained = client.load(original.local_request_id()).unwrap();
+    assert_eq!(retained.request_sha256_hex(), original.request_sha256_hex());
+    let T::Staking {
+        operation: cec_wallet::dpos_owner::Command::Confirm { plan },
+    } = retained.command()
+    else {
+        panic!("exact original retained Confirm")
+    };
+    assert_eq!(want["kind"], "staking_confirmation");
+    assert_eq!(want["plan"], plan.as_str());
+    let lookup = retained_recovery_read(
+        client,
+        T::Staking {
+            operation: cec_wallet::dpos_owner::Command::LookupConfirmation { plan: plan.clone() },
+        },
+        &format!("{label}-lookup-confirmation"),
+        target,
+        deadline,
+    );
+    let value = lookup.response.staking.as_ref().unwrap();
+    assert_eq!(value["schema"], "cec-dpos-confirmation-observation-v1");
+    assert_eq!(value["freshness"], "current");
+    assert!(
+        confirmation_payload(value, plan),
+        "original Confirm not durably complete; preserve without dispatching it again"
+    );
+    let root = Path::new(cec_core::pndr_dpos_b04_binding::RUN_ROOT);
+    let unknown: serde_json::Value = serde_json::from_slice(&read_private(
+        &root.join("retained/uncertain-original.json"),
+        2 * 1024 * 1024,
+    ))
+    .unwrap();
+    if unknown["plan"] == plan.as_str() {
+        assert_eq!(value["transaction"], unknown["transaction"]);
+        assert_eq!(value["height"], 41);
+        assert_eq!(value["action"], unknown["prepared"]["action"]);
+        assert_eq!(
+            value["outputs"],
+            json!(unknown["prepared"]["outputs"].as_array().unwrap().len())
+        );
+        assert_eq!(value["payout_atoms"], unknown["prepared"]["payout_atoms"]);
+    }
+    let path = root.join(format!(
+        "recovered/account/saved/{capture}-confirmation-lookup-observation.cec"
+    ));
+    client
+        .reserve_output(&path, &lookup)
+        .unwrap()
+        .finish(&lookup)
+        .unwrap();
+    publish_private(&root.join(format!("native/recovery-confirmation-lookup-{capture}.json")),
+        &serde_json::to_vec(&json!({"schema":"cec-dpos-b04-original-confirm-lookup-v1",
+            "original_confirm_request_id":original.local_request_id(),"original_confirm_request_sha256":original.request_sha256_hex(),
+            "lookup_request_id":lookup.local_request_id,"response":lookup.response,
+            "scope":"separate exact-plan read of completed original Confirm; no Confirm redelivery, preparation, proof or submission"})).unwrap());
+    lookup.response
+}
+
 fn required_provider_unavailable(
     staged: &StagedRestore,
     selection: &RecoverySelection,
     password: &[u8],
+    expected: &cec_core::pndr_catalog_authority::Current,
     deadline: Instant,
-) {
+) -> cec_core::pndr_catalog_authority::Current {
     use std::os::unix::fs::FileTypeExt;
     let root = Path::new(cec_core::pndr_dpos_b04_binding::RUN_ROOT);
     let socket = root.join("p/sa/m.sock");
@@ -980,16 +1868,141 @@ fn required_provider_unavailable(
                 selection.catalog_endpoints.clone(),
             )
             .unwrap();
-        let current = catalog.current_snapshot(&session).unwrap();
-        current.decision().head()
+        catalog.current_snapshot(&session).unwrap()
     };
     let original_head = healthy_current();
+    assert_eq!(original_head.decision().head(), expected.decision().head());
     let fence_path = root.join("recovered/account/same-pair-fence");
-    let fence = read_private(&fence_path, 64 * 1024);
+    let fence = match fs::symlink_metadata(&fence_path) {
+        Ok(_) => Some(read_private(&fence_path, 64 * 1024)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => panic!("existing FENCE observation failed: {error}"),
+    };
+    let assert_fence_unchanged = || {
+        if let Some(before) = &fence {
+            assert!(read_private(&fence_path, 64 * 1024).as_slice() == before.as_slice());
+        } else {
+            assert!(
+                matches!(fs::symlink_metadata(&fence_path), Err(error) if error.kind() == std::io::ErrorKind::NotFound)
+            );
+        }
+    };
+    let control_path = root.join("native/recovery-provider-unavailable-control.json");
+    if control_path.exists() {
+        // The already exercised negative is retained evidence, never another
+        // outage campaign. Its pins come from the independent launch selection.
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Pins {
+            control_sha256: String,
+            input_sha256: String,
+            effects_sha256: String,
+        }
+        let raw = std::env::var("CEC_B04_RETAINED_PROVIDER_CONTROL_PINS").unwrap();
+        assert!(raw.len() <= 1024);
+        let pins: Pins = serde_json::from_str(&raw).unwrap();
+        let digest = |value: &str| -> [u8; 32] {
+            assert!(
+                value.len() == 64
+                    && value
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            );
+            hex::decode(value).unwrap().try_into().unwrap()
+        };
+        let control: serde_json::Value = serde_json::from_slice(&pinned_private(
+            &RetainedPin {
+                path: control_path,
+                sha256: digest(&pins.control_sha256),
+            },
+            65536,
+        ))
+        .unwrap();
+        let previous: serde_json::Value = serde_json::from_slice(&pinned_private(
+            &RetainedPin {
+                path: root.join("native/recovery-input-restore-continue-0024.json"),
+                sha256: digest(&pins.input_sha256),
+            },
+            262144,
+        ))
+        .unwrap();
+        let effects: serde_json::Value = serde_json::from_slice(&pinned_private(
+            &RetainedPin {
+                path: root.join("native/recovery-completed-effects-restore-continue-0024.json"),
+                sha256: digest(&pins.effects_sha256),
+            },
+            65536,
+        ))
+        .unwrap();
+        let live_bytes = read_private(
+            &PathBuf::from(std::env::var("CEC_B04_RECOVERY_INPUT").unwrap()),
+            262144,
+        );
+        assert_eq!(
+            <[u8; 32]>::from(Sha256::digest(&live_bytes)),
+            digest(&std::env::var("CEC_B04_RECOVERY_SHA256").unwrap())
+        );
+        let live: serde_json::Value = serde_json::from_slice(&live_bytes).unwrap();
+        assert_eq!(previous["capture_label"], "restore-continue-0024");
+        assert_eq!(previous["completed_owner_continuation"], true);
+        for field in [
+            "phase",
+            "selection",
+            "engine_sha256",
+            "config_hash",
+            "authorization",
+            "helper",
+            "coordinator",
+            "archive",
+            "verifier",
+            "envelope",
+            "provider",
+            "view_crypto",
+            "view_scopes",
+            "recent_pin",
+            "runtime_config",
+            "command",
+            "completion",
+            "label",
+        ] {
+            assert_eq!(
+                previous[field], live[field],
+                "retained provider-control context changed"
+            );
+        }
+        assert_eq!(effects["schema"], "cec-dpos-b04-completed-reopen-v1");
+        assert_eq!(
+            effects["owner_operation"],
+            serde_json::json!(selection.owner_operation)
+        );
+        assert_eq!(effects["disk_reopened"], true);
+        assert_eq!(
+            effects["effects_before_and_after_sha256"],
+            serde_json::json!(completed_effects(&root.join("recovered/account")))
+        );
+        let elapsed = control["negative_elapsed_ms"].as_u64().unwrap();
+        assert!(elapsed < 15_000);
+        assert!(fence.is_some());
+        assert_eq!(
+            control,
+            serde_json::json!({
+                "boundary":"normal staged recovered Catalog current", "catalog_head":original_head.decision().head(),
+                "required_provider":socket,"refused":true,"same_socket_inode_restored":true,
+                "same_fence_retained":true,"fence_present_before":true,"fence_unchanged_or_absent":true,
+                "healthy_same_pair_current_before_and_after":true,"new_payment_or_fence":false,
+                "negative_elapsed_ms":elapsed,"parent_deadline_respected":true,
+                "scope":"bounded required-provider refusal; no provider-loss availability qualification"
+            })
+        );
+        assert_fence_unchanged();
+        assert!(!withheld.exists() && Instant::now() < deadline);
+        return original_head;
+    }
     fs::rename(&socket, &withheld).unwrap();
+    let negative_started = Instant::now();
+    let negative_deadline = deadline.min(negative_started + std::time::Duration::from_secs(15));
     let refused = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let cutoff = deadline.min(Instant::now() + std::time::Duration::from_secs(15));
-        let _deadline = cec_abci::pndr_transport::request_deadline_scope(cutoff);
+        let _deadline = cec_abci::pndr_transport::request_deadline_scope(negative_deadline);
         NativeCatalog::begin_opening()
             .open_staged_catalog(
                 staged,
@@ -998,12 +2011,16 @@ fn required_provider_unavailable(
             )
             .and_then(|(catalog, session)| catalog.current_snapshot(&session))
     }));
+    let negative_finished = Instant::now();
+    let negative_elapsed = negative_finished.duration_since(negative_started);
     // Restore the SAME live provider endpoint before asserting anything, even
     // if the owning API panicked. No key/config/provider/FENCE is replaced.
     fs::rename(&withheld, &socket).unwrap();
     let after = fs::symlink_metadata(&socket).unwrap();
     assert_eq!((before.dev(), before.ino()), (after.dev(), after.ino()));
-    assert!(read_private(&fence_path, 64 * 1024).as_slice() == fence.as_slice());
+    assert!(negative_elapsed < std::time::Duration::from_secs(15));
+    assert!(negative_finished < negative_deadline && negative_finished < deadline);
+    assert_fence_unchanged();
     match refused {
         Ok(result) => assert!(
             result.is_err(),
@@ -1011,18 +2028,470 @@ fn required_provider_unavailable(
         ),
         Err(panic) => std::panic::resume_unwind(panic),
     }
-    assert_eq!(healthy_current(), original_head);
-    assert!(read_private(&fence_path, 64 * 1024).as_slice() == fence.as_slice());
+    let refreshed = healthy_current();
+    assert_eq!(refreshed.decision().head(), original_head.decision().head());
+    assert_fence_unchanged();
+    assert!(Instant::now() < deadline);
     publish_private(
         &root.join("native/recovery-provider-unavailable-control.json"),
         &serde_json::to_vec(&serde_json::json!({
             "boundary":"normal staged recovered Catalog current",
             "required_provider":socket,"refused":true,"same_socket_inode_restored":true,
-            "same_fence_retained":true,"healthy_same_pair_current_before_and_after":true,"new_payment_or_fence":false,
+            "same_fence_retained":fence.is_some(),"fence_present_before":fence.is_some(),
+            "fence_unchanged_or_absent":true,"healthy_same_pair_current_before_and_after":true,"new_payment_or_fence":false,
+            "catalog_head":refreshed.decision().head(),
+            "negative_elapsed_ms":negative_elapsed.as_millis(),"parent_deadline_respected":true,
             "scope":"bounded required-provider refusal; no provider-loss availability qualification"
         }))
         .unwrap(),
     );
+    refreshed
+}
+
+// One B04 resident Quote/Confirm pair. Each command keeps its own protected
+// alias and intent. An existing Confirm is queried, never delivered again.
+fn pair_request(
+    wallet: &RecoveredMasterWallet,
+    client: &cec_wallet::runtime_client::RuntimeClient,
+    command: &cec_wallet::runtime_ipc::TypedRuntimeCommand,
+    label: &str,
+    completion: &serde_json::Value,
+    deadline: Instant,
+) -> cec_wallet::runtime_client::OperatorResult {
+    use cec_wallet::{runtime_client::OperatorResult, runtime_ipc::ResponseStatus};
+    assert!(matches!(
+        command,
+        cec_wallet::runtime_ipc::TypedRuntimeCommand::ContactPayment {
+            operation: cec_wallet::pndr_api::Command::Quote { .. }
+                | cec_wallet::pndr_api::Command::Confirm { .. }
+                | cec_wallet::pndr_api::Command::Continue { .. }
+        }
+    ));
+    let root = Path::new(cec_core::pndr_dpos_b04_binding::RUN_ROOT);
+    let alias = root.join(format!("recovered/request-{label}.json"));
+    let existed = alias.exists();
+    let retained = if existed {
+        let id: String = serde_json::from_slice(&read_private(&alias, 4096)).unwrap();
+        let original = client.load(&id).unwrap();
+        assert_eq!(
+            serde_json::to_value(original.command()).unwrap(),
+            serde_json::to_value(command).unwrap()
+        );
+        original
+    } else {
+        let original = client.retain(command.clone()).unwrap();
+        publish_private(
+            &alias,
+            &serde_json::to_vec(original.local_request_id()).unwrap(),
+        );
+        original
+    };
+    let mut result = OperatorResult::before_delivery(client, &retained).unwrap();
+    if existed {
+        assert!(
+            !selected_read(command),
+            "an original Quote resumes only from persisted DATA"
+        );
+        result.response = client.query_original(&retained).unwrap();
+    } else {
+        client
+            .reserve_output(
+                &root.join(format!("recovered/account/saved/{label}-intent.cec")),
+                &result,
+            )
+            .unwrap()
+            .finish(&result)
+            .unwrap();
+        result.response = if selected_read(command) {
+            client.deliver_once(&retained).unwrap()
+        } else {
+            let preview = wallet.preview_command(command).unwrap();
+            let approval = wallet.approve(&preview).unwrap();
+            client
+                .deliver_once_authorized(&retained, &approval)
+                .unwrap()
+        };
+        if matches!(
+            command,
+            cec_wallet::runtime_ipc::TypedRuntimeCommand::ContactPayment {
+                operation: cec_wallet::pndr_api::Command::Continue { .. }
+            }
+        ) {
+            client
+                .reserve_output(
+                    &root.join(format!(
+                        "recovered/account/saved/{label}-direct-response.cec"
+                    )),
+                    &result,
+                )
+                .unwrap()
+                .finish(&result)
+                .unwrap();
+            publish_private(
+                &root.join(format!("native/{label}-direct-response.json")),
+                &serde_json::to_vec(&result).unwrap(),
+            );
+        }
+    }
+    loop {
+        assert!(
+            Instant::now() < deadline,
+            "same resident pair request remains unresolved"
+        );
+        assert!(result.response.status != ResponseStatus::Refused);
+        if tail_complete(completion, &result.response) {
+            break;
+        }
+        // Quote cannot be queried by command ID. A missing original reply is
+        // preserved and refuses; it never causes a second live Quote.
+        assert!(
+            !selected_read(command),
+            "original Quote reply unavailable; preserve it without renewal"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        result.response = client.query_original(&retained).unwrap();
+    }
+    result
+}
+
+fn recipient_original_decision(
+    input: &serde_json::Value,
+    original: &cec_wallet::runtime_client::RetainedCommand,
+) -> serde_json::Value {
+    use serde_json::{Value, json};
+    let decision = &input["recipient_original_continuation"];
+    assert_eq!(
+        decision["schema"],
+        "cec-dpos-b04-recipient-original-decision-v1"
+    );
+    assert_eq!(decision.as_object().unwrap().len(), 5);
+    assert_eq!(decision["command_id"].as_str(), original.command_id());
+    assert!(cec_api::id(decision["transaction_id_hex"].as_str().unwrap()).is_ok());
+    let root = Path::new(cec_core::pndr_dpos_b04_binding::RUN_ROOT);
+    let files = [
+        ("wallet", "native/recipient-readback-wallet.json"),
+        ("node", "native/recipient-readback-node.json"),
+        ("writers", "native/recipient-readback-writers.json"),
+        (
+            "quote",
+            "native/recovery-pair-quote-recipient-send-confirm.json",
+        ),
+        (
+            "original_confirm",
+            "recovered/request-recipient-send-confirm.json",
+        ),
+        (
+            "original_confirm_intent",
+            "recovered/account/saved/recipient-send-confirm-intent.cec",
+        ),
+        (
+            "healthy_close",
+            "native/recovery-child-complete-recipient-send-readback-h44.json",
+        ),
+    ];
+    assert_eq!(
+        decision["files_sha256"].as_object().unwrap().len(),
+        files.len()
+    );
+    for (key, path) in files {
+        assert_eq!(
+            decision["files_sha256"][key],
+            hex::encode(Sha256::digest(&read_private(
+                &root.join(path),
+                8 * 1024 * 1024
+            )))
+        );
+    }
+    let wallet: Value =
+        serde_json::from_slice(&read_private(&root.join(files[0].1), 262144)).unwrap();
+    let node: Value =
+        serde_json::from_slice(&read_private(&root.join(files[1].1), 262144)).unwrap();
+    let writers: Value =
+        serde_json::from_slice(&read_private(&root.join(files[2].1), 262144)).unwrap();
+    assert_eq!(
+        wallet["schema"],
+        "cec-dpos-b04-recipient-wallet-readback-v1"
+    );
+    assert_eq!(wallet["command_id"], decision["command_id"]);
+    let response: cec_wallet::runtime_ipc::RuntimeResponse =
+        serde_json::from_slice(&serde_json::to_vec(&wallet["response"]).unwrap()).unwrap();
+    assert!(response.status == cec_wallet::runtime_ipc::ResponseStatus::Observed);
+    assert!(response.error_code.is_none());
+    let payment = response.contact_payment.as_ref().unwrap();
+    let cec_wallet::runtime_ipc::TypedRuntimeCommand::ContactPayment { operation: confirm } =
+        original.command()
+    else {
+        panic!("original Confirm")
+    };
+    assert!(payment.valid_for(confirm));
+    let cec_wallet::pndr_api::Response::Operation { operation } = payment else {
+        panic!("actual original operation")
+    };
+    assert_eq!(
+        operation.transaction_id_hex.as_deref(),
+        decision["transaction_id_hex"].as_str()
+    );
+    assert!(operation.initial_protection == cec_wallet::pndr_api::InitialProtection::Established);
+    assert_eq!(node["ok"], true);
+    assert!(node["code"].is_null());
+    assert_eq!(node["data"]["tx_id_hex"], decision["transaction_id_hex"]);
+    assert_eq!(
+        writers["schema"],
+        "cec-dpos-b04-recipient-writer-readback-v1"
+    );
+    assert_eq!(writers["command_id"], decision["command_id"]);
+    assert_eq!(writers["transaction"], decision["transaction_id_hex"]);
+    assert_eq!(writers["height"], 43);
+    assert_eq!(writers["signed_successor"], 44);
+    assert_eq!(writers["departed_writer_opened"], false);
+    assert_eq!(writers["financial_continuation_authorized"], false);
+    assert_eq!(writers["writers"].as_array().unwrap().len(), 3);
+    match decision["decision"].as_str().unwrap() {
+        "continue_exact_pending" => {
+            assert!(
+                writers["writers"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .all(|w| w["has_any_original_duty"] == false)
+            );
+            assert!(operation.financial == cec_wallet::pndr_api::FinancialState::OutcomeUncertain);
+            assert_eq!(node["data"]["status"], "UNKNOWN");
+            assert!(node["data"]["receipt_b64"].is_null());
+        }
+        "adopt_actual_receipt" => {
+            let receipt: Value = serde_json::from_slice(&read_private(
+                &root.join("native/recipient-send-submit-1-durable-receipt"),
+                262144,
+            ))
+            .unwrap();
+            let cert = node["data"]["receipt_b64"].as_str().unwrap();
+            assert!(cec_api::decode(cert, 65536).is_ok_and(|b| !b.is_empty()));
+            assert_eq!(receipt["tx_id_hex"], decision["transaction_id_hex"]);
+            assert_eq!(receipt["receipt_b64"], cert);
+        }
+        _ => panic!("exact reviewed original decision required"),
+    }
+    json!(decision)
+}
+
+fn resident_quote_confirm(
+    wallet: &RecoveredMasterWallet,
+    client: &cec_wallet::runtime_client::RuntimeClient,
+    input: &serde_json::Value,
+    deadline: Instant,
+) -> serde_json::Value {
+    use cec_wallet::{
+        pndr_api as api,
+        runtime_ipc::{ResponseStatus, RuntimeResponse, TypedRuntimeCommand as T},
+    };
+    use serde_json::json;
+    let root = Path::new(cec_core::pndr_dpos_b04_binding::RUN_ROOT);
+    let spec = &input["quote_confirm"];
+    let quote_label = spec["quote_label"].as_str().unwrap();
+    let confirm_label = spec["confirm_label"].as_str().unwrap();
+    for label in [quote_label, confirm_label] {
+        assert!(
+            !label.is_empty()
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        );
+    }
+    assert_ne!(quote_label, confirm_label);
+    let material: [u8; 32] = serde_json::from_value(spec["command_material"].clone()).unwrap();
+    let command_id = hex::encode(&material[..16]);
+    let quote_command: T = typed_command_data(&input["command"]);
+    let T::ContactPayment {
+        operation: quote_api @ api::Command::Quote { .. },
+    } = &quote_command
+    else {
+        panic!("resident pair requires exact Quote")
+    };
+    let receipt_path: PathBuf = serde_json::from_value(spec["receipt_path"].clone()).unwrap();
+    assert_eq!(receipt_path.parent(), Some(root.join("native").as_path()));
+    // FIRST recover the exact protected Confirm, including its original quote.
+    let confirm_alias = root.join(format!("recovered/request-{confirm_label}.json"));
+    let existing_confirm = confirm_alias.exists().then(|| {
+        let id: String = serde_json::from_slice(&read_private(&confirm_alias, 4096)).unwrap();
+        client.load(&id).unwrap()
+    });
+    let quote_alias = root.join(format!("recovered/request-{quote_label}.json"));
+    let quote_path = root.join(format!("native/recovery-pair-quote-{confirm_label}.json"));
+    let quoted: RuntimeResponse = if quote_alias.exists() {
+        // Never query/reissue an old Quote. The independently pinned normal
+        // DATA and its original protected observation must both survive.
+        let pin = tail_pin(&input["retained_pair_quote"]);
+        assert_eq!(pin.path, quote_path);
+        let data: serde_json::Value =
+            serde_json::from_slice(&pinned_private(&pin, 262144)).unwrap();
+        assert_eq!(data["schema"], "cec-dpos-b04-original-pair-quote-v1");
+        let id: String = serde_json::from_slice(&read_private(&quote_alias, 4096)).unwrap();
+        let original = client.load(&id).unwrap();
+        assert_eq!(
+            serde_json::to_value(original.command()).unwrap(),
+            serde_json::to_value(&quote_command).unwrap()
+        );
+        assert_eq!(data["local_request_id"], original.local_request_id());
+        assert_eq!(data["request_sha256_hex"], original.request_sha256_hex());
+        let protected = tail_pin(&data["protected_observation"]);
+        assert_eq!(
+            protected.path,
+            root.join(format!(
+                "recovered/account/saved/{quote_label}-observation.cec"
+            ))
+        );
+        pinned_private(&protected, 262144);
+        serde_json::from_value(data["response"].clone()).unwrap()
+    } else {
+        assert!(existing_confirm.is_none() && !quote_path.exists());
+        let result = pair_request(
+            wallet,
+            client,
+            &quote_command,
+            quote_label,
+            &json!({"kind":"observed"}),
+            deadline,
+        );
+        assert!(
+            result
+                .response
+                .contact_payment
+                .as_ref()
+                .unwrap()
+                .valid_for(quote_api)
+        );
+        let observation = root.join(format!(
+            "recovered/account/saved/{quote_label}-observation.cec"
+        ));
+        client
+            .reserve_output(&observation, &result)
+            .unwrap()
+            .finish(&result)
+            .unwrap();
+        let original = client.load(&result.local_request_id).unwrap();
+        publish_private(&quote_path, &serde_json::to_vec(&json!({"schema":"cec-dpos-b04-original-pair-quote-v1",
+            "local_request_id":original.local_request_id(),"request_sha256_hex":original.request_sha256_hex(),
+            "response":result.response,"protected_observation":{"path":observation,"sha256":<[u8;32]>::from(Sha256::digest(&read_private(&observation, 262144)))}})).unwrap());
+        result.response
+    };
+    assert!(quoted.status == ResponseStatus::Observed && quoted.error_code.is_none());
+    assert!(
+        quoted
+            .contact_payment
+            .as_ref()
+            .unwrap()
+            .valid_for(quote_api)
+    );
+    let Some(api::Response::Quote { quote }) = &quoted.contact_payment else {
+        panic!("actual saved Quote")
+    };
+    let confirm = T::ContactPayment {
+        operation: api::Command::Confirm {
+            command_id: command_id.clone(),
+            quote: quote.clone(),
+        },
+    };
+    if let Some(original) = &existing_confirm {
+        assert_eq!(
+            serde_json::to_value(original.command()).unwrap(),
+            serde_json::to_value(&confirm).unwrap()
+        );
+    }
+    // Owning Confirm checks this unchanged saved quote's expiry against its
+    // selected service clock. NativeTrust's production SystemClock is separate.
+    let mut continuation = None;
+    if !input["recipient_original_continuation"].is_null() {
+        assert_eq!(confirm_label, "recipient-send-confirm");
+        let original = existing_confirm
+            .as_ref()
+            .expect("continuation requires original Confirm");
+        let decision = recipient_original_decision(input, original);
+        let response = client.query_original(original).unwrap();
+        assert!(response.status == ResponseStatus::Observed && response.error_code.is_none());
+        let payment = response.contact_payment.as_ref().unwrap();
+        assert!(payment.valid_for(match &confirm {
+            T::ContactPayment { operation } => operation,
+            _ => unreachable!(),
+        }));
+        let api::Response::Operation { operation } = payment else {
+            panic!("original operation read")
+        };
+        assert_eq!(
+            operation.transaction_id_hex.as_deref(),
+            decision["transaction_id_hex"].as_str()
+        );
+        let mut observed =
+            cec_wallet::runtime_client::OperatorResult::before_delivery(client, original).unwrap();
+        observed.response = response.clone();
+        client
+            .reserve_output(
+                &root.join(format!(
+                    "recovered/account/saved/{}-before-continue.cec",
+                    input["capture_label"].as_str().unwrap()
+                )),
+                &observed,
+            )
+            .unwrap()
+            .finish(&observed)
+            .unwrap();
+        if !receipt_path.exists() && operation.financial != api::FinancialState::VerifiedFinal {
+            assert_eq!(decision["decision"], "continue_exact_pending");
+            assert!(
+                operation.financial == api::FinancialState::OutcomeUncertain
+                    && operation.initial_protection == api::InitialProtection::Established
+            );
+            let continued = pair_request(
+                wallet,
+                client,
+                &T::ContactPayment {
+                    operation: api::Command::Continue {
+                        command_id: command_id.clone(),
+                    },
+                },
+                "recipient-send-confirm-continue",
+                &json!({"kind":"contact_submitted","receipt_path":receipt_path}),
+                deadline,
+            );
+            continuation = Some(
+                json!({"decision":decision,"original_confirm_request_id":original.local_request_id(),
+                "original_confirm_request_sha256":original.request_sha256_hex(),"continued":continued}),
+            );
+        }
+    }
+    let submitted = pair_request(
+        wallet,
+        client,
+        &confirm,
+        confirm_label,
+        &json!({"kind":"contact_submitted","receipt_path":receipt_path}),
+        deadline,
+    );
+    let T::ContactPayment {
+        operation: confirm_api,
+    } = &confirm
+    else {
+        unreachable!()
+    };
+    assert!(
+        submitted
+            .response
+            .contact_payment
+            .as_ref()
+            .unwrap()
+            .valid_for(confirm_api)
+    );
+    let observation = root.join(format!(
+        "recovered/account/saved/{confirm_label}-{}-observation.cec",
+        input["capture_label"].as_str().unwrap()
+    ));
+    client
+        .reserve_output(&observation, &submitted)
+        .unwrap()
+        .finish(&submitted)
+        .unwrap();
+    json!({"schema":"cec-dpos-b04-quote-confirm-output-v1","quote":quoted,"submitted":submitted.response,
+        "confirm_command":confirm,"quote_label":quote_label,"confirm_label":confirm_label,"continuation":continuation})
 }
 
 /// The frozen ordinary linked binary executes this selector in the source-
@@ -1074,18 +2543,51 @@ fn selected_saved_recovery_tail() {
         serde_json::from_value(selection["source_validator_indices"].clone()).unwrap();
     let survivor_indices: Vec<usize> =
         serde_json::from_value(selection["surviving_validator_indices"].clone()).unwrap();
-    assert_eq!(source_indices.len(), 2);
-    assert_ne!(source_indices[0], source_indices[1]);
-    for (node, index) in source_indices.iter().enumerate() {
-        assert!(*index < 4);
-        assert_eq!(
-            authorization["nodes"][node]["comet_public_key_hex"],
-            original_keys[*index]
-        );
-        assert!(
-            fs::File::open(root.join(format!("native/producer-custody/native-{index}"))).is_err()
-        );
-    }
+    assert_eq!(source_indices.len(), 1);
+    assert_eq!(survivor_indices.len(), 3);
+    let origin_slot =
+        usize::try_from(selection["origin_validator_slot"].as_u64().unwrap()).unwrap();
+    let nodes = authorization["nodes"].as_array().unwrap();
+    assert_eq!(nodes.len(), 4);
+    assert!(origin_slot < nodes.len());
+    let retained_unknown: Value = serde_json::from_slice(&read_private(
+        &root.join("retained/uncertain-original.json"),
+        2 * 1024 * 1024,
+    ))
+    .unwrap();
+    let origin_pool = tail_id(&retained_unknown["exit"]["movement"]["entry"]["destination_pool"]);
+    assert_eq!(selection["origin_pool_hex"], hex::encode(origin_pool));
+    let origin_matches = nodes
+        .iter()
+        .enumerate()
+        .filter(|(_, node)| node["pool_id_hex"] == selection["origin_pool_hex"])
+        .map(|(slot, _)| slot)
+        .collect::<Vec<_>>();
+    assert_eq!(origin_matches, vec![origin_slot]);
+    let source_index = source_indices[0];
+    assert!(source_index < original_keys.len());
+    assert_eq!(
+        nodes[origin_slot]["comet_public_key_hex"],
+        original_keys[source_index]
+    );
+    assert!(
+        fs::File::open(root.join(format!("native/producer-custody/native-{source_index}")))
+            .is_err()
+    );
+    assert!(
+        fs::File::open(root.join(format!("native/cec-certificates/db-{origin_slot}/CURRENT")))
+            .is_err()
+    );
+    assert!(
+        fs::File::open(root.join(format!(
+            "native/cec-certificates/identity-{origin_slot}/cec-signing-key.bin"
+        )))
+        .is_err()
+    );
+    assert!(
+        fs::File::open(root.join(format!("native/validators/v{origin_slot}/transport-key")))
+            .is_err()
+    );
     let expected_survivors: Vec<usize> = (0..4)
         .filter(|index| !source_indices.contains(index))
         .collect();
@@ -1102,14 +2604,38 @@ fn selected_saved_recovery_tail() {
         ))
     );
     for index in survivor_indices {
+        let slots = nodes
+            .iter()
+            .enumerate()
+            .filter(|(_, node)| node["comet_public_key_hex"] == original_keys[index])
+            .map(|(slot, _)| slot)
+            .collect::<Vec<_>>();
+        assert_eq!(slots.len(), 1);
+        let slot = slots[0];
+        assert!(
+            fs::File::open(root.join(format!("native/producer-custody/native-{index}"))).is_err()
+        );
+        assert!(
+            fs::File::open(root.join(format!("native/cec-certificates/db-{slot}/CURRENT")))
+                .is_err()
+        );
+        assert!(
+            fs::File::open(root.join(format!(
+                "native/cec-certificates/identity-{slot}/cec-signing-key.bin"
+            )))
+            .is_err()
+        );
+        assert!(
+            fs::File::open(root.join(format!("native/validators/v{slot}/transport-key"))).is_err()
+        );
         assert!(
             fs::File::open(root.join(format!("native/surviving-producer-custody/native-{index}")))
                 .is_err()
         );
     }
     for path in [
-        root.join("native/cec-certificates/v0"),
-        root.join("native/cec-certificates/v1"),
+        root.join("vault/account/runtime-client"),
+        root.join("vault/account/wallet"),
         root.join("w/p/original"),
         root.join("native/driver-decisions/0000-request.json"),
     ] {
@@ -1170,7 +2696,8 @@ fn selected_saved_recovery_tail() {
         kit: KitCheckRequest {
             trust,
             factor: RecoveryFactor::SoftwareRecoveryKitV1,
-            kit: root.join("retained/original-kit.cec"),
+            // Provenance label only: native restore uses the checked embedded factors.
+            kit: saved.package.clone(),
             worker: tail_worker(&input["archive"]),
             workspace: root.join("retained/restore-kit-check"),
         },
@@ -1190,94 +2717,12 @@ fn selected_saved_recovery_tail() {
     };
     let destination_password = read_private(&root.join("retained/destination-password"), 32);
     assert_eq!(destination_password.len(), 32);
-    let phase = input["phase"].as_str().unwrap();
-    // Independent expectations and original factor custody precede coordinator
-    // startup. Mode 3 reconstructs only the existing selected owner's service
-    // inventory; normal restore still owns genuine REBIND/FENCE and readiness.
-    RestoreExpectations::decode(&pinned_private(&saved.expectations, 8 * 1024 * 1024)).unwrap();
-    assert!(
-        cec_wallet::wallet_recovery_package::parse_card(&pinned_private(&saved.card, 65536))
-            .unwrap()
-            == request.kit.trust
-    );
-    let imported_coordinator = SavedCoordinator::start(
-        "p",
-        kit_again(&request.kit),
-        &expected,
-        tail_worker(&input["coordinator"]),
-        input["capture_label"].as_str().unwrap(),
-        deadline,
-    );
-    let (staged, owner) = if phase == "restore" {
-        assert!(
-            !request.destination.exists(),
-            "partial original restore needs explicit original-state reopening"
-        );
-        let missing = KitCheckRequest {
-            trust: request.kit.trust.clone(),
-            factor: RecoveryFactor::SoftwareRecoveryKitV1,
-            kit: root.join("retained/missing-original-kit.cec"),
-            worker: tail_worker(&input["archive"]),
-            workspace: root.join("retained/check"),
-        };
-        assert!(!missing.kit.exists());
-        assert!(
-            SoftwareRecoveryKitV1::self_check_expected(&kit_again(&missing), &expected).is_err()
-        );
-        let mut crossed = expected;
-        crossed.owner[0] ^= 1;
-        assert!(
-            SoftwareRecoveryKitV1::self_check_expected(&kit_again(&request.kit), &crossed).is_err()
-        );
-        let mut corrupt_card = pinned_private(&saved.card, 64 * 1024);
-        corrupt_card[0] = 0xff;
-        assert!(cec_wallet::wallet_recovery_package::parse_card(&corrupt_card).is_err());
-        assert!(
-            !request.destination.exists(),
-            "bounded refusal made no destination/FENCE effect"
-        );
-        publish_private(
-            &root.join("native/recovery-refusal-controls.json"),
-            &serde_json::to_vec(&json!({"missing_private_material_refused":true,
-                "altered_owner_refused":true,"corrupt_card_refused":true,"no_restore_effect":true}))
-            .unwrap(),
-        );
-        let package_password = read_private(&root.join("retained/package-password"), 32);
-        let identity = read_private(&root.join("retained/companion-identity"), 4096);
-        let identity: age::x25519::Identity =
-            std::str::from_utf8(&identity).unwrap().parse().unwrap();
-        recover_saved(
-            &saved,
-            &selected,
-            [0xb4; 16],
-            &package_password,
-            &destination_password,
-            &identity,
-            &checker,
-            &helpers,
-            request,
-            &expected,
-            deadline,
-        )
-    } else {
-        assert!(matches!(phase, "execute" | "query"));
-        reopen_saved(
-            &saved,
-            &selected,
-            &destination_password,
-            &checker,
-            &helpers,
-            request,
-            deadline,
-        )
-    };
-    let report = owner.recovery_report().unwrap();
-    assert!(report.disk_reopened && report.writer_generation > 0);
     let profile = NamProfileFiles::load(&root.join("native/profile")).unwrap();
     let authorization = tail_pin(&input["authorization"]);
     assert!(
         authorization.path == root.join("native/pndr-local-authorization.json")
             || authorization.path == root.join("native/pndr-local-authorization-current-01.json")
+            || authorization.path == root.join("native/pndr-local-authorization-current-02.json")
     );
     let authorization = pinned_private(&authorization, 262144);
     let helper = tail_worker(&input["helper"]);
@@ -1300,7 +2745,123 @@ fn selected_saved_recovery_tail() {
         genesis.ledger().staking().unwrap().config().epoch_blocks(),
         5
     );
-    let pin = tail_pin(&input["recent_pin"]);
+    let phase = input["phase"].as_str().unwrap();
+    let restore_continuation = input["restore_continuation"].as_bool().unwrap();
+    let pending_engine_continuation = input["pending_engine_continuation"].as_bool().unwrap();
+    let completed_owner_continuation = input["completed_owner_continuation"].as_bool().unwrap();
+    assert!(!restore_continuation || phase == "restore");
+    assert!(!pending_engine_continuation || restore_continuation);
+    assert!(!completed_owner_continuation || restore_continuation);
+    assert!(!(pending_engine_continuation && completed_owner_continuation));
+    // FullWallet staging and authenticated current Catalog precede original
+    // coordinator materialization. Path-bound export copies are not inputs.
+    let (staged, owner, imported_coordinator) = if phase == "restore" && !restore_continuation {
+        assert!(
+            !request.destination.exists() && !selected.destination_vault.exists(),
+            "partial original restore needs explicit original-state reopening"
+        );
+        let package_password = read_private(&root.join("retained/package-password"), 32);
+        let expected_bytes = pinned_private(&saved.expectations, 8 * 1024 * 1024);
+        let check_package = |path: &Path| {
+            RestoreOpening::begin(
+                &selected.destination_vault,
+                selected.vault_id,
+                selected.stage_operation,
+            )
+            .unwrap()
+            .prepare_saved(
+                path,
+                RestoreExpectations::decode(&expected_bytes).unwrap(),
+                MethodMaterial::Password {
+                    slot: [0xb4; 16],
+                    password: Zeroizing::new(package_password.to_vec()),
+                },
+                &checker,
+                &helpers,
+            )
+        };
+        let missing = root.join("retained/missing-full-wallet.cec");
+        assert!(!missing.exists());
+        assert!(check_package(&missing).is_err());
+        let mut truncated = read_private(
+            &saved.package,
+            cec_wallet::wallet_recovery_package::MAX_CIPHERTEXT,
+        );
+        assert!(truncated.pop().is_some());
+        let refused = root.join("native/recovery-refused-eof.cec");
+        if refused.exists() {
+            assert!(
+                read_private(
+                    &refused,
+                    cec_wallet::wallet_recovery_package::MAX_CIPHERTEXT
+                )
+                .as_slice()
+                    == truncated.as_slice()
+            );
+        } else {
+            publish_private(&refused, &truncated);
+        }
+        assert!(check_package(&refused).is_err());
+        assert!(
+            !selected.destination_vault.exists() && !request.destination.exists(),
+            "package refusal made no destination or FENCE effect"
+        );
+        let identity = read_private(&root.join("retained/companion-identity"), 4096);
+        let identity: age::x25519::Identity =
+            std::str::from_utf8(&identity).unwrap().parse().unwrap();
+        recover_saved(
+            &saved,
+            &selected,
+            [0xb4; 16],
+            &package_password,
+            &destination_password,
+            &identity,
+            &checker,
+            &helpers,
+            request,
+            &expected,
+            &genesis,
+            tail_worker(&input["coordinator"]),
+            input["capture_label"].as_str().unwrap(),
+            deadline,
+        )
+    } else {
+        assert!(restore_continuation || matches!(phase, "execute" | "query"));
+        reopen_saved(
+            &saved,
+            &selected,
+            &destination_password,
+            &checker,
+            &helpers,
+            request,
+            &expected,
+            &genesis,
+            tail_worker(&input["coordinator"]),
+            input["capture_label"].as_str().unwrap(),
+            restore_continuation,
+            pending_engine_continuation,
+            completed_owner_continuation,
+            deadline,
+        )
+    };
+    let report = owner.recovery_report().unwrap();
+    assert!(report.disk_reopened && report.writer_generation > 0);
+    let pin = tail_pin(&input["live_recent_pin"]);
+    let live_pin =
+        cec_abci::client_trust::IndependentHeaderPin::from_json(&pinned_private(&pin, 4096))
+            .unwrap();
+    assert_eq!(
+        pin.path,
+        root.join(format!(
+            "native/independent-pin-{}.json",
+            live_pin.header_height()
+        ))
+    );
+    let live_history_target = live_pin.header_height().checked_sub(1).unwrap();
+    assert!(
+        live_history_target >= report.verified_height,
+        "live Start may not rewind the restored owner"
+    );
     let trust = NativeTrustInput::new(
         pin.sha256,
         "B04 independently retained recent signed producer pin".into(),
@@ -1317,38 +2878,18 @@ fn selected_saved_recovery_tail() {
     assert!(root.join("host-continuity").exists());
     let config: OwnerRuntimeConfig =
         serde_json::from_value(input["runtime_config"].clone()).unwrap();
-    if phase == "restore" {
-        required_provider_unavailable(&staged, &selected, &destination_password, deadline);
-    }
-    let mut wallet = if phase == "query" {
-        let config = owner.configure_runtime(config).unwrap();
-        let mut wallet = owner
-            .open(credential(selected.slot, &destination_password))
-            .unwrap();
-        wallet
-            .provision_chain_trust(genesis.clone(), &trust, deadline)
-            .unwrap();
-        let action = wallet
-            .recovered_observation_preview(&config, genesis.clone(), false, deadline)
-            .unwrap();
-        let authorization = wallet
-            .approve_recovered_start(credential(selected.slot, &destination_password), &action)
-            .unwrap();
-        wallet
-            .start_recovered(action, &authorization, config, genesis, deadline)
-            .unwrap();
-        wallet
-    } else {
-        start_recovered(
-            owner,
-            selected.slot,
-            &destination_password,
-            config,
-            genesis,
-            &trust,
-            deadline,
-        )
-    };
+    // B04 query continuations use the same admitted full-owner Start. The
+    // retained command path below still loads and queries its original alias.
+    let mut wallet = start_recovered(
+        owner,
+        selected.slot,
+        &destination_password,
+        config,
+        genesis,
+        &trust,
+        live_history_target,
+        deadline,
+    );
     for directory in [
         root.join("recovered/account/saved"),
         root.join("recovered/account/runtime-client"),
@@ -1371,6 +2912,29 @@ fn selected_saved_recovery_tail() {
             &root.join("recovered/account/runtime-client"),
         )
         .unwrap();
+    if !input["quote_confirm"].is_null() {
+        assert_eq!(phase, "execute");
+        let paired = resident_quote_confirm(&wallet, &client, &input, deadline);
+        publish_private(
+            &root.join(format!(
+                "native/recovery-output-{}.json",
+                input["capture_label"].as_str().unwrap()
+            )),
+            &serde_json::to_vec(&paired).unwrap(),
+        );
+        drop(client);
+        let report = wallet
+            .close()
+            .unwrap()
+            .expect("resident paired actor closed");
+        assert!(report.terminal_error.is_none());
+        drop(staged);
+        imported_coordinator.close();
+        println!(
+            "B04_RECOVERED_PAIR_PASS same_actor=true original_quote=true native_confirm=true healthy_close=true"
+        );
+        return;
+    }
     let label = input["label"].as_str().unwrap();
     let capture_label = input["capture_label"].as_str().unwrap();
     assert!(
@@ -1394,8 +2958,39 @@ fn selected_saved_recovery_tail() {
             },
         }
     } else {
-        serde_json::from_value(input["command"].clone()).unwrap()
+        typed_command_data(&input["command"])
     };
+    if let TypedRuntimeCommand::DisclosurePreview { selector } = &command {
+        // Opening-bearing views deliberately use their dedicated public API,
+        // never a retained RuntimeRecord or a synthesized runtime reply.
+        assert_eq!(phase, "execute");
+        let view = client.disclosure_preview(selector.clone()).unwrap();
+        assert!(view.valid() && view.matches_selector(selector));
+        assert_eq!(view.network, expected.network);
+        assert_eq!(view.config, expected.config);
+        assert_eq!(view.profile, expected.profile);
+        assert_eq!(view.genesis, expected.genesis);
+        let projection = json!({"schema":"cec-dpos-b04-disclosure-observation-v1",
+            "api":"RuntimeClient::disclosure_preview","selector":selector,
+            "transaction_id":view.transaction_id,"output_index":view.output_index,
+            "asset_id":view.asset_id,"atomic_amount":view.atomic_amount,"commitment":view.commitment,
+            "network":view.network,"config":view.config,"profile":view.profile,"genesis":view.genesis,
+            "pinned_target":live_history_target});
+        publish_private(
+            &root.join(format!("native/recovery-output-{capture_label}.json")),
+            &serde_json::to_vec(&projection).unwrap(),
+        );
+        drop(client);
+        let report = wallet
+            .close()
+            .unwrap()
+            .expect("disclosure read actor closed");
+        assert!(report.terminal_error.is_none());
+        drop(staged);
+        imported_coordinator.close();
+        println!("B04_DISCLOSURE_PREVIEW_PASS dedicated_api=true healthy_close=true");
+        return;
+    }
     // The destination retains its own new observation command before delivery.
     // It never imports the lost source IPC journal or redelivers its UNKNOWN.
     let alias = root.join(format!("recovered/request-{label}.json"));
@@ -1420,8 +3015,16 @@ fn selected_saved_recovery_tail() {
         (original, false)
     };
     let mut result = OperatorResult::before_delivery(&client, &original).unwrap();
+    let is_confirmation = matches!(
+        &command,
+        TypedRuntimeCommand::Staking {
+            operation: cec_wallet::dpos_owner::Command::Confirm { .. }
+        }
+    );
     if delivered {
-        result.response = client.query_original(&original).unwrap();
+        if !is_confirmation && selected_observation_command(&command).is_none() {
+            result.response = client.query_original(&original).unwrap();
+        }
     } else {
         let intent = root.join(format!("recovered/account/saved/{label}-intent.cec"));
         client
@@ -1439,16 +3042,58 @@ fn selected_saved_recovery_tail() {
                 .unwrap()
         };
     }
+    if is_confirmation {
+        if !delivered {
+            assert!(result.response.status != ResponseStatus::Refused);
+            client
+                .reserve_output(
+                    &root.join(format!(
+                        "recovered/account/saved/{capture_label}-direct-confirm-response.cec"
+                    )),
+                    &result,
+                )
+                .unwrap()
+                .finish(&result)
+                .unwrap();
+        }
+        result.response = original_confirmation_lookup(
+            &client,
+            &original,
+            &input["completion"],
+            label,
+            capture_label,
+            live_history_target,
+            deadline,
+        );
+    }
+    let selected_observed = observe_selected_original(
+        &client,
+        &original,
+        &root.join("recovered/account"),
+        capture_label,
+        &input["completion"],
+        live_history_target,
+        (!delivered).then_some(&result.response),
+        deadline,
+    );
+    let separate_observation = selected_observed.is_some();
+    if let Some(observed) = selected_observed {
+        result = observed;
+    }
     loop {
         assert!(
             Instant::now() < deadline,
             "same destination command remains unresolved; no implicit redelivery"
         );
         assert!(!matches!(result.response.status, ResponseStatus::Refused));
-        if tail_complete(&input["completion"], &result.response) {
+        if separate_observation || tail_complete(&input["completion"], &result.response) {
             break;
         }
         std::thread::sleep(std::time::Duration::from_millis(50));
+        assert!(
+            !is_confirmation,
+            "completed original confirmation lookup must not fall back to Status"
+        );
         result.response = client.query_original(&original).unwrap();
     }
     if phase == "restore" {
@@ -1465,11 +3110,52 @@ fn selected_saved_recovery_tail() {
         assert_eq!(data["plan"], unknown["plan"]);
         assert_eq!(data["transaction"], unknown["transaction"]);
         assert_eq!(data["candidate_sha256"], unknown["candidate_sha256"]);
-        assert_eq!(data["submission_reply"], unknown["submission_reply"]);
+        // Capture retained the pre-transport UNKNOWN. The owning archived
+        // projection prefers the later authenticated reply of that SAME job.
+        for key in ["plan", "transaction", "candidate_sha256"] {
+            assert_eq!(data["submission_reply"][key], data[key]);
+            assert_eq!(unknown["submission_reply"][key], data[key]);
+        }
+        assert_eq!(
+            unknown["submission_reply"]["submission"],
+            json!({
+                "status":"UNKNOWN","observation":"SUBMIT_INTENT_RETAINED"
+            })
+        );
+        assert_eq!(
+            data["submission_reply"]["submission"],
+            json!({
+                "status":"UNKNOWN","observation":"TRANSPORT_UNCERTAIN","api_code":"UNAVAILABLE"
+            })
+        );
         assert_eq!(data["submission_storage"]["original"], "archived");
         assert_eq!(data["submission_storage"]["continuation_result"], "absent");
         assert!(data["submission_continuation"].is_null());
         assert!(data["confirmed"].is_null());
+        let included: Value = serde_json::from_slice(&read_private(
+            &root.join("native/original-unknown-included-readiness.json"),
+            65536,
+        ))
+        .unwrap();
+        assert_eq!(
+            included,
+            json!({"height":41,"authenticated_by":42,
+            "transaction":data["transaction"],"candidate_sha256":data["candidate_sha256"]})
+        );
+        assert_eq!(
+            unknown["actual_durable_receipt"]["tx_id_hex"],
+            data["transaction"]
+        );
+        assert_eq!(live_pin.header_height(), 42);
+        assert_eq!(live_history_target, 41);
+        publish_private(&root.join(format!("native/recovery-unknown-observations-{capture_label}.json")),
+            &serde_json::to_vec(&json!({"schema":"cec-dpos-b04-unknown-observation-chronology-v1",
+                "local_lookup_request":original.local_request_id(),"plan":data["plan"],
+                "transaction":data["transaction"],"candidate_sha256":data["candidate_sha256"],
+                "source_capture_observation":unknown["submission_reply"],
+                "recovered_archived_observation":data["submission_reply"],"submission_storage":data["submission_storage"],
+                "authenticated_inclusion":included,"live_recent_pin":input["live_recent_pin"],
+                "confirmed":data["confirmed"],"scope":"same original UNKNOWN job, later archived transport observation; LookupPlan query only, no Submit or Confirm"})).unwrap());
 
         // LookupPlan owns original proof/submission identity, not preparation
         // fields. Ask the separate normal read-only owner consumer for the
@@ -1486,6 +3172,7 @@ fn selected_saved_recovery_tail() {
                 },
             },
             "restore-preparation",
+            live_history_target,
             deadline,
         );
         let prepared = preparation.response.staking.as_ref().unwrap();
@@ -1512,7 +3199,10 @@ fn selected_saved_recovery_tail() {
         assert_eq!(prepared["transaction"], data["transaction"]);
         assert_eq!(prepared["proof_started"], data["proof_started"]);
         assert_eq!(prepared["confirmed"], data["confirmed"]);
-        assert!(prepared["included"].is_null());
+        // The normal owning read derives this position from the authenticated
+        // live F41 view and checks claim/funding consumption by the exact TX.
+        assert_eq!(prepared["included"], json!([included["height"], 0]));
+        assert!(prepared["confirmed"].is_null());
         let observation = root.join("recovered/account/saved/restore-preparation-observation.cec");
         client
             .reserve_output(&observation, &preparation)

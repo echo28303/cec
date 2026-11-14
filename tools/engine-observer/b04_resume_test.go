@@ -233,7 +233,7 @@ func b04SurvivingInit(f *s03Fixture, component, decisions string, raw []byte, se
 		return errors.New("B04_SURVIVING_SELECTION_MODE")
 	}
 	selectionRaw, err := b04ReadPublic(selectionPath)
-	if err != nil || llwrDecode(selectionRaw, &selected) != nil || selected.Schema != "cec-dpos-b04-surviving-prefix-v1" || selected.Purpose != b04SurvivingPurpose || selected.Height != 38 || selected.Genesis != f.genesisSHA || len(selected.Original) != 4 || len(selected.Surviving) != 2 || selected.Surviving[0] < 0 || selected.Surviving[1] > 3 || selected.Surviving[0] >= selected.Surviving[1] || len(selected.Decisions) < 78 || len(selected.Decisions)%2 != 0 || len(selected.Decisions) > sequence*2 {
+	if err != nil || llwrDecode(selectionRaw, &selected) != nil || selected.Schema != "cec-dpos-b04-surviving-prefix-v1" || selected.Purpose != b04SurvivingPurpose || selected.Height != 38 || selected.Genesis != f.genesisSHA || len(selected.Original) != 4 || len(selected.Surviving) != 3 || selected.Surviving[0] < 0 || selected.Surviving[2] > 3 || selected.Surviving[0] >= selected.Surviving[1] || selected.Surviving[1] >= selected.Surviving[2] || len(selected.Decisions) < 78 || len(selected.Decisions)%2 != 0 || len(selected.Decisions) > sequence*2 {
 		return errors.New("B04_SURVIVING_SELECTION")
 	}
 	cut, _, err := s07ReadBlock(f, 38)
@@ -311,7 +311,7 @@ func b04SurvivingInit(f *s03Fixture, component, decisions string, raw []byte, se
 	}
 	custody := filepath.Join(component, "surviving-producer-custody")
 	files, err := os.ReadDir(custody)
-	if err != nil || len(files) != 2 {
+	if err != nil || len(files) != 3 {
 		return errors.New("B04_SURVIVING_CUSTODY")
 	}
 	// Pool/node order is independent of original key generation order. The
@@ -322,7 +322,7 @@ func b04SurvivingInit(f *s03Fixture, component, decisions string, raw []byte, se
 	}
 	for offset, hash := range [][]byte{cut.Block.ValidatorsHash, cut.Block.NextValidatorsHash} {
 		set, _, err := loadRotationValidatorsSelected(filepath.Join(f.root, "blocks"), int64(38+offset), hash, nil, b03AuthorityContinuityCapability)
-		if err != nil || len(set.Validators) != 2 {
+		if err != nil || len(set.Validators) != 3 {
 			return errors.New("B04_SURVIVING_CUT_ROSTER")
 		}
 		for _, v := range set.Validators {
@@ -771,8 +771,9 @@ func TestB04ResumeCompletePrefixAndRefusals(t *testing.T) {
 	t.Run("survivors_independent_of_departed_custody", func(t *testing.T) {
 		write(filepath.Join(decisions, "0004-response.json"), secondResume)
 		// The surviving pool/node slots deliberately map to original generation
-		// keys 0/2, rather than the unrelated generation positions 2/3.
-		survivorIndices := []int{0, 2}
+		// keys 0/2/3, rather than the unrelated pool/node positions 1/2/3.
+		// Exactly generation key 1 departs; the native authority keeps three.
+		survivorIndices := []int{0, 2, 3}
 		sequence := 5
 		for h := int64(3); h <= 38; h++ {
 			current := evidenceSetWire(fresh.roster)
@@ -784,7 +785,7 @@ func TestB04ResumeCompletePrefixAndRefusals(t *testing.T) {
 			if h == 37 {
 				next = nil
 				for _, row := range current {
-					if row.ConsensusKey == roster[survivorIndices[0]]["comet_public_key_hex"] || row.ConsensusKey == roster[survivorIndices[1]]["comet_public_key_hex"] {
+					if row.ConsensusKey == roster[survivorIndices[0]]["comet_public_key_hex"] || row.ConsensusKey == roster[survivorIndices[1]]["comet_public_key_hex"] || row.ConsensusKey == roster[survivorIndices[2]]["comet_public_key_hex"] {
 						next = append(next, row)
 					}
 				}
@@ -811,7 +812,7 @@ func TestB04ResumeCompletePrefixAndRefusals(t *testing.T) {
 		for i, row := range roster {
 			originalPublic[i] = row["comet_public_key_hex"]
 			publicValidators[i] = map[string]interface{}{"public_key_hex": originalPublic[i], "power": int64(10)}
-			if i == survivorIndices[0] || i == survivorIndices[1] {
+			if i == survivorIndices[0] || i == survivorIndices[1] || i == survivorIndices[2] {
 				seed, err := os.ReadFile(filepath.Join(custody, fmt.Sprintf("native-%d", i)))
 				if err != nil {
 					t.Fatal(err)
@@ -864,7 +865,7 @@ func TestB04ResumeCompletePrefixAndRefusals(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer survivor.clearKeys()
-		if len(survivor.keys) != 2 || !reflect.DeepEqual(before, snapshot()) {
+		if len(survivor.keys) != 3 || !reflect.DeepEqual(before, snapshot()) {
 			t.Fatal("survivor resume loaded departed keys or changed evidence")
 		}
 		t.Run("pool_slots_are_not_generation_indices", func(t *testing.T) {
@@ -887,7 +888,7 @@ func TestB04ResumeCompletePrefixAndRefusals(t *testing.T) {
 			if err := json.Unmarshal(original, &crossed); err != nil {
 				t.Fatal(err)
 			}
-			crossed["surviving_native_indices"] = []int{2, 3}
+			crossed["surviving_native_indices"] = []int{1, 2, 3}
 			if err := os.Chmod(selectionPath, 0600); err != nil {
 				t.Fatal(err)
 			}

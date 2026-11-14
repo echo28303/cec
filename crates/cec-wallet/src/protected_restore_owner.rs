@@ -15,8 +15,9 @@ const LOCK_FILE: &str = "owner-runtime.lock";
 const SELECTION_MAX: usize = 4096;
 const LOCK_MAX: usize = 128;
 
-/// One native-owned SavedKit opening. It cannot be serialized or reconstructed
-/// from a report. Preview only drops it; exact Start consent precedes join().
+/// One native-owned opening. It cannot be serialized or reconstructed from a
+/// report. Preview remains read-only; exact Start consent precedes join().
+/// Abandoning a prepared B04 action drops its retained opening and guard.
 pub(crate) struct RestoredStartScope {
     guard: cec_abci::pndr_publication::B06NativeUseGuard,
     services: std::sync::Arc<crate::pndr_owner_services::PndrOwnerServices>,
@@ -36,6 +37,54 @@ impl RestoredStartScope {
             chain,
             deadline,
         }
+    }
+    /// A later Start call can shorten the retained absolute allowance only.
+    pub(crate) fn restrict_start_deadline(
+        &mut self,
+        deadline: Instant,
+    ) -> Result<(Instant, cec_abci::pndr_transport::RequestDeadlineScope)> {
+        self.deadline = self.deadline.min(deadline);
+        if let Some(parent) = cec_abci::pndr_transport::current_request_deadline() {
+            self.deadline = self.deadline.min(parent);
+        }
+        self.check_start_chain()?;
+        let scope = cec_abci::pndr_transport::request_deadline_scope(self.deadline);
+        // The actor outlives this thread-local scope, so its own parent
+        // allowance must receive the same original-or-shorter deadline.
+        Ok((self.deadline, scope))
+    }
+    /// Revalidate live native trust before repeating a retained Start audit.
+    /// The held financial view may legitimately precede the sealed target F.
+    pub(crate) fn check_start_chain(&self) -> Result<()> {
+        if Instant::now() >= self.deadline {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        self.chain.check()
+    }
+    /// Fresh authority for the SAME held writer, without activating import or
+    /// reopening custody. Pinned writer bytes alone establish no currentness.
+    pub(crate) fn check_before_join(&self, current: &crate::CurrentWallet) -> Result<()> {
+        self.check_start_chain()?;
+        let _deadline = cec_abci::pndr_transport::request_deadline_scope(self.deadline);
+        self.services
+            .read_record(&self.services.config.writer_context, 40)?;
+        let head = current.wallet.store.joint_head()?;
+        let selected = head.selection_hash().map_err(|_| WalletError::History)?;
+        if selected != current.view.selection_hash() {
+            return Err(WalletError::JournalRollback);
+        }
+        let authority = head
+            .publication_authority()
+            .ok_or(WalletError::RecoveryGuarded)?;
+        authority
+            .check_retained_epoch(head.keyring_directory())
+            .map_err(|_| WalletError::RecoveryGuarded)?;
+        // Full current publication certificate/epoch and both freshly
+        // challenged provider snapshots remain separate from local epoch DATA.
+        authority
+            .verify_existing(selected)
+            .map_err(|_| WalletError::RecoveryGuarded)?;
+        self.check_start_chain()
     }
     pub(crate) fn join(&self, current: &mut crate::CurrentWallet) -> Result<()> {
         #[cfg(feature = "pndr-local-network-candidate")]

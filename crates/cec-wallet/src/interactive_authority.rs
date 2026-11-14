@@ -922,33 +922,66 @@ impl InteractiveAuthority {
         class: ActionClass,
         digest: [u8; 32],
     ) -> Result<()> {
-        self.consume_checked(wire, class, digest, || Ok(()))
+        self.consume_checked(wire, class, digest, false, || Ok(()))
     }
     fn consume_checked(
         &self,
         wire: Option<&WireAuthorization>,
         class: ActionClass,
         digest: [u8; 32],
+        diagnose_recovery_start: bool,
         check: impl FnOnce() -> Result<()>,
     ) -> Result<()> {
-        let mut s = self.checked_state()?;
-        let w = wire.ok_or(AuthorityError::Refused)?;
-        if !self.wire_valid(&s, w) || class == ActionClass::Denied {
-            return Err(AuthorityError::Refused);
+        // Only static refusal classes leave this boundary; capabilities and
+        // their bindings remain private. Diagnostics never change consumption.
+        let refused = |reason: &'static str| {
+            if diagnose_recovery_start {
+                eprintln!("PNDR_RECOVERED_START stage=CONSUME_START reason={reason}");
+            }
+            AuthorityError::Refused
+        };
+        let mut s = self.checked_state().inspect_err(|error| {
+            if diagnose_recovery_start {
+                let reason = match error {
+                    AuthorityError::Refused => "current_configuration",
+                    AuthorityError::Unavailable => "authority_unavailable",
+                    AuthorityError::Exhausted => "authority_exhausted",
+                };
+                eprintln!("PNDR_RECOVERED_START stage=CONSUME_START reason={reason}");
+            }
+        })?;
+        let w = wire.ok_or_else(|| refused("wire_missing"))?;
+        if !self.wire_valid(&s, w) {
+            return Err(refused("wire_session"));
+        }
+        if class == ActionClass::Denied {
+            return Err(refused("action_denied"));
         }
         if class == ActionClass::Read {
             return Ok(());
         }
-        let id = w.grant.ok_or(AuthorityError::Refused)?;
-        let p = s.pending.remove(&id).ok_or(AuthorityError::Refused)?;
-        if !p.approved
-            || p.generation != s.generation
-            || p.configuration != s.configuration
-            || p.deadline <= Instant::now()
-            || p.class != class
-            || p.digest != digest
-        {
-            return Err(AuthorityError::Refused);
+        let id = w.grant.ok_or_else(|| refused("grant_missing"))?;
+        let p = s
+            .pending
+            .remove(&id)
+            .ok_or_else(|| refused("pending_missing"))?;
+        let reason = if !p.approved {
+            Some("not_approved")
+        } else if p.generation != s.generation {
+            Some("generation_changed")
+        } else if p.configuration != s.configuration {
+            Some("configuration_changed")
+        } else if p.deadline <= Instant::now() {
+            Some("expired")
+        } else if p.class != class {
+            Some("action_class")
+        } else if p.digest != digest {
+            Some("binding_digest")
+        } else {
+            None
+        };
+        if let Some(reason) = reason {
+            return Err(refused(reason));
         }
         check()
     }
@@ -976,6 +1009,7 @@ impl InteractiveAuthority {
             Some(wire),
             ActionClass::Sensitive,
             h.finalize().into(),
+            action == LocalAction::RecoveryStart,
             check,
         )
     }

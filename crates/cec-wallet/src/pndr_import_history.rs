@@ -867,6 +867,27 @@ fn stage_public_effects(
     Ok(())
 }
 
+/// A previously authenticated no-value B04 administrative control has no note
+/// proof or private owner effects. This classification supplies no operator
+/// authority: callers must first authenticate its historical row and inclusion.
+/// The original admitted genesis, never a replayed descriptor or saved payload,
+/// selects this current join; other profiles keep their existing refusals.
+pub(crate) fn is_admitted_b04_public_control(
+    admitted: &cec_ledger::NetworkDescriptor,
+    payment: &cec_nam::operation::Candidate,
+) -> bool {
+    admitted.dpos_b04_local()
+        && admitted.network_admission_allowed()
+        && matches!(
+            payment.body.kind,
+            cec_nam::operation::Kind::DposAdmin { .. }
+        )
+        && payment.body.fee == 0
+        && payment.body.nullifiers.is_empty()
+        && payment.body.outputs.is_empty()
+        && payment.proof.is_empty()
+}
+
 fn stage_public_effect_rows(
     store: &mut WalletStore,
     genesis: &ApplicationGenesis,
@@ -899,7 +920,8 @@ fn stage_public_effect_rows(
         } else if !matches!(
             payment.body.kind,
             cec_nam::operation::Kind::Register { .. } | cec_nam::operation::Kind::Rotate { .. }
-        ) {
+        ) && !is_admitted_b04_public_control(genesis.ledger().descriptor(), &payment)
+        {
             return Err(WalletError::Crypto);
         }
         if identity != row.tx
@@ -971,7 +993,7 @@ pub(crate) fn reopen_publication_with_history(
     authority: std::sync::Arc<cec_abci::pndr_publication::Authority>,
 ) -> Result<(WalletV2, VerifiedIncremental)> {
     reopen_publication_with_history_inner(
-        indexed, keyring, wallet, genesis, paths, authority, None, None,
+        indexed, keyring, wallet, genesis, paths, authority, None, None, None,
     )
 }
 
@@ -999,6 +1021,7 @@ pub(crate) fn reopen_publication_with_history_until(
         authority,
         Some(deadline),
         None,
+        None,
     )
 }
 
@@ -1025,6 +1048,50 @@ pub(crate) fn reopen_publication_with_history_until_with_identity(
         authority,
         Some(deadline),
         Some(identity),
+        None,
+    )
+}
+
+#[cfg(feature = "pndr-recovery-candidate")]
+struct B04NativeHistoryRecovery<'a> {
+    guard: &'a cec_abci::pndr_publication::B06NativeUseGuard,
+    completed: &'a dyn Fn(&cec_abci::incremental::CompletedReplay) -> Result<()>,
+}
+
+#[cfg(feature = "pndr-recovery-candidate")]
+pub(crate) fn reopen_b04_native_history_with_identity(
+    indexed: &Path,
+    keyring: &Path,
+    wallet: Id,
+    genesis: &ApplicationGenesis,
+    paths: &HistoryPaths<'_>,
+    authority: Arc<cec_abci::pndr_publication::Authority>,
+    deadline: Instant,
+    identity: &age::x25519::Identity,
+    guard: &cec_abci::pndr_publication::B06NativeUseGuard,
+    completed: &dyn Fn(&cec_abci::incremental::CompletedReplay) -> Result<()>,
+) -> Result<(WalletV2, VerifiedIncremental)> {
+    if !genesis.ledger().descriptor().dpos_b04_local()
+        || !genesis.ledger().descriptor().network_admission_allowed()
+        || keyring.as_os_str()
+            != Path::new(cec_core::pndr_dpos_b04_binding::RECIPIENT_ROOT)
+                .join("keyring")
+                .as_os_str()
+    {
+        return Err(WalletError::RecoveryGuarded);
+    }
+    history_recovery_deadline(Some(deadline))?;
+    let _scope = cec_abci::pndr_transport::request_deadline_scope(deadline);
+    reopen_publication_with_history_inner(
+        indexed,
+        keyring,
+        wallet,
+        genesis,
+        paths,
+        authority,
+        Some(deadline),
+        Some(identity),
+        Some(B04NativeHistoryRecovery { guard, completed }),
     )
 }
 
@@ -1070,8 +1137,12 @@ fn reopen_publication_with_history_inner(
     authority: std::sync::Arc<cec_abci::pndr_publication::Authority>,
     deadline: Option<Instant>,
     identity: Option<&age::x25519::Identity>,
+    native_recovery: Option<B04NativeHistoryRecovery<'_>>,
 ) -> Result<(WalletV2, VerifiedIncremental)> {
     history_recovery_deadline(deadline)?;
+    if native_recovery.is_some() && identity.is_none() {
+        return Err(WalletError::RecoveryGuarded);
+    }
     let c = genesis.ledger().context();
     let context = Context {
         network: c.network,
@@ -1128,6 +1199,32 @@ fn reopen_publication_with_history_inner(
     }
     history_recovery_deadline(deadline)?;
     let recovery = match identity {
+        Some(identity) if native_recovery.is_some() => {
+            let native = native_recovery
+                .as_ref()
+                .ok_or(WalletError::RecoveryGuarded)?;
+            cec_abci::joint_head::OpenedHistoryRecovery::open_b04_native_custodied(
+                keyring,
+                &indexed.join("objects"),
+                context.clone(),
+                wallet,
+                identity.clone(),
+                authority,
+                native.guard,
+                |selection, material| {
+                    crate::financial_custody::authenticate_selection(
+                        indexed
+                            .parent()
+                            .ok_or(cec_abci::joint_head::Error::Corrupt)?,
+                        keyring,
+                        selection,
+                        material,
+                    )
+                    .map_err(|_| cec_abci::joint_head::Error::Corrupt)
+                },
+            )
+            .inspect_err(|error| history_reopen_joint_failure("B04_RECOVERY_DATA", error))
+        }
         Some(identity) => cec_abci::joint_head::OpenedHistoryRecovery::open_custodied(
             keyring,
             &indexed.join("objects"),
@@ -1198,9 +1295,24 @@ fn reopen_publication_with_history_inner(
         return Err(WalletError::JournalRollback);
     }
     let mut completed = stage_public_effect_rows(&mut store, genesis, completed)?;
-    store.finish_history_overlay(&mut completed, target_reader, &context, wallet)?;
+    let compared = store.finish_history_overlay(&mut completed, target_reader, &context, wallet);
+    if native_recovery.is_some() {
+        history_stage("B04_RECOVERY_OVERLAY", compared)?;
+    } else {
+        compared?;
+    }
     history_recovery_deadline(deadline)?;
-    let head = recovery.finish(completed).map_err(|error| {
+    let head = match native_recovery {
+        Some(native) => recovery
+            .finish_b04_native(completed, native.guard, |completed| {
+                (native.completed)(completed)
+                    .map_err(|_| cec_abci::joint_head::Error::Stale)
+                    .inspect_err(|error| history_reopen_joint_failure("B04_NATIVE_SEAL", error))
+            })
+            .inspect_err(|error| history_reopen_joint_failure("B04_EXACT_FINISH", error)),
+        None => recovery.finish(completed),
+    }
+    .map_err(|error| {
         history_reopen_joint_failure("FINISH_PUBLICATION", &error);
         WalletError::JournalRollback
     })?;

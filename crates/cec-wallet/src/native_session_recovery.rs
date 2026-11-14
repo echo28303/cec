@@ -361,6 +361,89 @@ impl NativeWallet {
         wallet.recovery_only = true;
         Ok((wallet, session))
     }
+    /// Exact original Bob service bootstrap from its authenticated protected
+    /// saved kit. No standalone kit/card, source key, or new writer is exported.
+    #[allow(clippy::too_many_arguments)]
+    pub fn materialize_original_services(
+        &self,
+        session: &Session,
+        current: Credential<'_>,
+        binding: &AccountBinding,
+        request: &setup::CreateWallet,
+        env: &setup::SetupEnvironment<'_>,
+        expected: &crate::pndr_recovery_kit::ExpectedKitAccount,
+    ) -> Result<crate::pndr_recovery_kit::OriginalServiceInputs> {
+        self.authority.check_session(session).map_err(refused)?;
+        if !self.protected
+            || self.recovered
+            || self.recovery_only
+            || self.runtime.is_some()
+            || matches!(current, Credential::Unprotected)
+            || request.directory.as_os_str()
+                != Path::new(cec_core::pndr_dpos_b04_binding::RECIPIENT_ROOT).as_os_str()
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        crate::pndr_recovery_kit::check_b04_service_context(
+            &env.genesis,
+            expected,
+            "q",
+            &env.archive_worker,
+        )?;
+        let original = self.selected(session)?;
+        if original.directory() != request.directory
+            || original.expected_kit_account()? != *expected
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        let source = original.saved_recovery_binding()?;
+        let mut digest = Sha256::new();
+        digest.update(b"CEC-B04-ORIGINAL-RECIPIENT-SERVICES-v1\0");
+        digest.update(owner_binding(
+            binding,
+            request,
+            env,
+            self.configuration_generation,
+        )?);
+        digest.update(source);
+        digest.update(expected.owner);
+        digest.update(expected.association);
+        let exact: Id = digest.finalize().into();
+        let preview = self
+            .authority
+            .preview_local(session, LocalAction::RecoveryExport, &exact)
+            .map_err(refused)?;
+        let setup =
+            ProtectedSetup::open(&self.directory, self.vault_id, borrow_credential(&current))?;
+        if setup.generation() != self.configuration_generation || !setup.is_protected()? {
+            return Err(WalletError::JournalRollback);
+        }
+        let selected = setup.selected_owner(borrow_credential(&current), binding, request, env)?;
+        if selected.saved_recovery_binding()? != source
+            || selected.expected_kit_account()? != *expected
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        drop(setup);
+        let approval = self
+            .authority
+            .approve_sensitive_authenticated(session, &preview)
+            .map_err(refused)?;
+        self.authority
+            .consume_local(&approval, LocalAction::RecoveryExport, &exact)
+            .map_err(refused)?;
+        let inputs = selected.materialize_b04_original_services(
+            &env.genesis,
+            expected,
+            &env.archive_worker,
+        )?;
+        if selected.saved_recovery_binding()? != source {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        self.authority.check_session(session).map_err(refused)?;
+        Ok(inputs)
+    }
+
     pub fn recovery_export_preview(
         &self,
         session: &Session,

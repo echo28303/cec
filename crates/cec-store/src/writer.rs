@@ -1,5 +1,7 @@
 //! Serialized signing authority and exact replay. All native validation precedes
 //! intents; intents and computed votes have separate synchronous durable batches.
+#[path = "b04_capacity.rs"]
+mod b04_capacity;
 #[path = "financial_handover.rs"]
 mod financial_handover;
 #[path = "publication_index.rs"]
@@ -1459,6 +1461,17 @@ impl State {
         let mut records = Vec::new();
         let mut outcome = None;
         match event {
+            Event::B04LocalCapacity {
+                supplement,
+                candidate,
+            } => {
+                self.apply_b04_local_capacity(crypto, supplement, candidate)?;
+                records.push(Record::new(
+                    "meta",
+                    b"dpos-b04-local-capacity",
+                    event.encode()?,
+                ));
+            }
             Event::OperationalEffectLease {
                 permit_identity,
                 selection,
@@ -2470,12 +2483,13 @@ impl Inner {
                 .ok_or(StoreError::Integrity)?
                 .check_live(extension)?;
         }
-        // No new B06 intent may become durable after validation consumed its
-        // authority. Signed/receipt/delivery records below retain completed
+        // No new B06/B04 intent or B04 capacity activation may become durable
+        // after validation consumed its authority. Signed/receipt/delivery records below retain completed
         // original effects even if freshness expires after the signature.
         if matches!(
             &event,
-            Event::Reserve(_)
+            Event::B04LocalCapacity { .. }
+                | Event::Reserve(_)
                 | Event::Publish { .. }
                 | Event::ConditionalPublish { .. }
                 | Event::Continue { .. }

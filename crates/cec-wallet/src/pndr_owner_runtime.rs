@@ -1396,6 +1396,17 @@ pub(crate) trait ProtectedRuntimeCustody {
     ) -> crate::Result<()> {
         Ok(())
     }
+    /// Recovered native custody can join its admitted genesis to the final
+    /// inventory check. Existing custody keeps its original admission rule.
+    fn check_effect_capable_start_with_genesis(
+        &self,
+        store: &mut crate::wallet_store::WalletStore,
+        view: &mut cec_abci::incremental::VerifiedIncremental,
+        contact: Id,
+        _genesis: &ApplicationGenesis,
+    ) -> crate::Result<()> {
+        self.check_effect_capable_start(store, view, contact)
+    }
     fn shared_writer_epoch(&self) -> Option<[u8; 40]> {
         None
     }

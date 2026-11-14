@@ -1046,6 +1046,7 @@ impl OpenedJointHead {
             None,
             Some(identity),
             authenticate,
+            false,
         )
     }
     /// Guarded DATA recovery with retained caller custody. The callback must
@@ -1068,6 +1069,7 @@ impl OpenedJointHead {
             None,
             Some(identity),
             authenticate,
+            false,
         )
     }
 
@@ -1100,6 +1102,7 @@ impl OpenedJointHead {
             Some(expected_head),
             Some(identity),
             authenticate,
+            false,
         )
     }
 
@@ -1131,6 +1134,7 @@ impl OpenedJointHead {
             None,
             Some(identity),
             authenticate,
+            false,
         )
     }
 
@@ -1586,6 +1590,7 @@ impl OpenedJointHead {
             handoff,
             None,
             |_, _| Ok(()),
+            false,
         )
     }
     fn open_mode_custody(
@@ -1598,7 +1603,15 @@ impl OpenedJointHead {
         handoff: Option<Hash>,
         supplied: Option<x25519::Identity>,
         authenticate: impl FnOnce(&OpeningSelection<'_>, &x25519::Identity) -> Result<()>,
+        retained_data_only: bool,
     ) -> Result<Self> {
+        if retained_data_only
+            && (create_initial
+                || handoff.is_some()
+                || !matches!(publication, PublicationMode::Recovering(_)))
+        {
+            return Err(Error::Foreign);
+        }
         if supplied.is_none() {
             crate::local_custody::refuse_legacy(keyring)?;
             crate::local_custody::refuse_legacy(objects)?;
@@ -1731,8 +1744,10 @@ impl OpenedJointHead {
         };
         opened.validate_selected_objects()?;
         // Retry durability when reopening after an uncertain selected-head sync.
-        opened.sync_directory(&opened.keyring)?;
-        opened.sync_directory(&opened.objects)?;
+        if !retained_data_only {
+            opened.sync_directory(&opened.keyring)?;
+            opened.sync_directory(&opened.objects)?;
+        }
         if let Some(expected) = handoff {
             if opened.selected_hash != expected {
                 return Err(Error::Stale);
@@ -2068,6 +2083,21 @@ impl OpenedJointHead {
         private: &RootedPrivateSelection,
         generation: u64,
     ) -> Result<()> {
+        self.validate_rooted_private_data(private, generation)?;
+        let f = open_file(
+            &self.objects.join(hex_hash(private.manifest_cipher_sha)),
+            false,
+            0o400,
+            MAX_OBJECT,
+        )?;
+        self._lock.work.sync_file(&f)?;
+        self.sync_directory(&self.objects)
+    }
+    fn validate_rooted_private_data(
+        &self,
+        private: &RootedPrivateSelection,
+        generation: u64,
+    ) -> Result<()> {
         if self.publication_capacity().is_ok()
             && generation >= cec_core::pndr_publication::S28Local::MAX_PRIVATE_GENERATIONS as u64
         {
@@ -2094,14 +2124,7 @@ impl OpenedJointHead {
         if !bytes.starts_with(b"age-encryption.org/v1\n") {
             return Err(Error::Codec);
         }
-        let f = open_file(
-            &self.objects.join(hex_hash(private.manifest_cipher_sha)),
-            false,
-            0o400,
-            MAX_OBJECT,
-        )?;
-        self._lock.work.sync_file(&f)?;
-        self.sync_directory(&self.objects)
+        Ok(())
     }
     fn read_rooted_private(&self, id: Hash) -> Result<RootedPrivateSelection> {
         decode(&self.read_object(id, MAX_HEAD)?, MAX_HEAD)
@@ -2177,6 +2200,15 @@ impl OpenedJointHead {
         completed: crate::incremental::CompletedReplay,
     ) -> Result<ReplayCandidate> {
         self.check_new_publication_effect()?;
+        self.replay_candidate_data(completed, false)
+    }
+    #[cfg(not(test))]
+    fn replay_candidate_data(
+        &self,
+        completed: crate::incremental::CompletedReplay,
+        retained_only: bool,
+    ) -> Result<ReplayCandidate> {
+        self.check_local_current()?;
         // Long public verification may overlap private intent/outbox commits.
         // Rebase ONLY a sealed completion whose exact source public record is
         // still selected; no public root/context or new block is reinterpreted.
@@ -2246,7 +2278,7 @@ impl OpenedJointHead {
         for (item, path) in completed.history_sources() {
             let bytes = crate::recovery_history::read_source(path, item.kind.limit())?;
             item.verify(&bytes)?;
-            if self.publish(&bytes)? != item.sha256 {
+            if self.publication_object(&bytes, retained_only)? != item.sha256 {
                 return Err(Error::Corrupt);
             }
             history_objects.push(item.clone());
@@ -2258,8 +2290,10 @@ impl OpenedJointHead {
             evidence: evidence_bytes.clone(),
             objects: history_objects,
         };
-        let public_history =
-            self.publish(&history.encode_with_extension(descriptor.operational_extension())?)?;
+        let public_history = self.publication_object(
+            &history.encode_with_extension(descriptor.operational_extension())?,
+            retained_only,
+        )?;
         let mut roots = vec![StateRoot {
             namespace: "commitment_tree".into(),
             root: descriptor.root(),
@@ -2347,6 +2381,15 @@ impl OpenedJointHead {
         replay: ReplayCandidate,
     ) -> Result<PreparedPublication> {
         self.check_new_publication_effect()?;
+        self.prepare_joint_inner(private, replay, false)
+    }
+    fn prepare_joint_inner(
+        &mut self,
+        private: RootedPrivateSelection,
+        replay: ReplayCandidate,
+        retained_only: bool,
+    ) -> Result<PreparedPublication> {
+        self.check_local_current()?;
         if replay.selected_hash != self.selected_hash {
             return Err(Error::Stale);
         }
@@ -2375,32 +2418,42 @@ impl OpenedJointHead {
             }
             Selected::Initial => 0,
         };
-        if let Err(error) = self.validate_rooted_private(&private, generation) {
-            if error == Error::Io {
+        if let Err(error) = if retained_only {
+            self.validate_rooted_private_data(&private, generation)
+        } else {
+            self.validate_rooted_private(&private, generation)
+        } {
+            if !retained_only && error == Error::Io {
                 self.set_poisoned(true);
             }
             return Err(error);
         }
-        self.set_poisoned(true);
-        let private_closure = self.publish(&canonical(&private, MAX_HEAD)?)?;
-        let descriptor = self.publish(&replay.record.paged_descriptor)?;
+        if !retained_only {
+            self.set_poisoned(true);
+        }
+        let private_closure =
+            self.publication_object(&canonical(&private, MAX_HEAD)?, retained_only)?;
+        let descriptor = self.publication_object(&replay.record.paged_descriptor, retained_only)?;
         if descriptor != replay.record.closure {
             return Err(Error::Corrupt);
         }
-        let public_record = self.publish(&canonical(&replay.record, MAX_RECORD)?)?;
-        self.prepare_install(
-            Head {
-                version: 2,
-                context: self.expected_context.clone(),
-                wallet: self.expected_wallet,
-                generation,
-                previous_head: self.selected_hash,
-                private_closure,
-                private_kind: 2,
-                public_record,
-            },
-            replay.record,
-        )
+        let public_record =
+            self.publication_object(&canonical(&replay.record, MAX_RECORD)?, retained_only)?;
+        let head = Head {
+            version: 2,
+            context: self.expected_context.clone(),
+            wallet: self.expected_wallet,
+            generation,
+            previous_head: self.selected_hash,
+            private_closure,
+            private_kind: 2,
+            public_record,
+        };
+        if retained_only {
+            self.prepare_install_data(head, replay.record)
+        } else {
+            self.prepare_install(head, replay.record)
+        }
     }
 
     /// Ordinary private commits cannot supply or change a public reference.
@@ -2511,6 +2564,11 @@ impl OpenedJointHead {
     }
     fn check_local_current(&self) -> Result<()> {
         self.ensure_usable()?;
+        self.check_local_selection_bytes()
+    }
+    // Internal byte CAS also used while an exact owning publication has
+    // deliberately poisoned ordinary access. It creates no read/write lease.
+    fn check_local_selection_bytes(&self) -> Result<()> {
         if read_counted(
             &self.keyring.join("current-head"),
             0o600,
@@ -2670,6 +2728,19 @@ impl OpenedJointHead {
         self.validate_closure_objects(closure)?;
         self.publish(&canonical(closure, MAX_CLOSURE)?)
     }
+    fn publication_object(&self, bytes: &[u8], retained_only: bool) -> Result<Hash> {
+        if !retained_only {
+            return self.publish(bytes);
+        }
+        if bytes.len() as u64 > MAX_OBJECT {
+            return Err(Error::Limit);
+        }
+        let id = hash(bytes);
+        if self.read_object(id, MAX_OBJECT as usize)? != bytes {
+            return Err(Error::Corrupt);
+        }
+        Ok(id)
+    }
     fn publish(&self, bytes: &[u8]) -> Result<Hash> {
         if bytes.len() as u64 > MAX_OBJECT {
             return Err(Error::Limit);
@@ -2745,6 +2816,16 @@ impl OpenedJointHead {
     }
     fn prepare_install(&mut self, head: Head, record: ReplayRecord) -> Result<PreparedPublication> {
         self.check_new_publication_effect()?;
+        let prepared = self.prepare_install_data(head, record)?;
+        self.set_poisoned(false);
+        Ok(prepared)
+    }
+    fn prepare_install_data(
+        &self,
+        head: Head,
+        record: ReplayRecord,
+    ) -> Result<PreparedPublication> {
+        self.check_local_selection_bytes()?;
         record.validate()?;
         let mut encoded = JOINT.to_vec();
         encoded.extend(canonical(&head, MAX_HEAD - JOINT.len())?);
@@ -2817,7 +2898,6 @@ impl OpenedJointHead {
             metadata,
             binding,
         };
-        self.set_poisoned(false);
         Ok(prepared)
     }
     /// Full native parser/auditor completion bound to this exact opaque staged
@@ -2911,6 +2991,23 @@ impl OpenedJointHead {
         prepared: PreparedPublication,
         archive: Option<crate::pndr_archive::ProtectedArchive>,
     ) -> std::result::Result<(), (FinishStage, Error)> {
+        self.finish_retained_publication_scoped(prepared, archive, None)
+    }
+    fn finish_exact_b04_history(
+        &mut self,
+        prepared: PreparedPublication,
+        archive: crate::pndr_archive::ProtectedArchive,
+        permit: &crate::pndr_publication::ExactB04HistoryPublication<'_>,
+    ) -> Result<()> {
+        self.finish_retained_publication_scoped(prepared, Some(archive), Some(permit))
+            .map_err(|(_, error)| error)
+    }
+    fn finish_retained_publication_scoped(
+        &mut self,
+        prepared: PreparedPublication,
+        archive: Option<crate::pndr_archive::ProtectedArchive>,
+        exact: Option<&crate::pndr_publication::ExactB04HistoryPublication<'_>>,
+    ) -> std::result::Result<(), (FinishStage, Error)> {
         let mut stage = FinishStage::LocalCurrent;
         let result = (|| {
             self.check_local_current()?;
@@ -2929,7 +3026,7 @@ impl OpenedJointHead {
             if self.requires_publication_archive() && archive.is_none() {
                 return Err(Error::Poisoned);
             }
-            self.check_new_publication_effect()?;
+            self.check_candidate_publication_effect(&prepared.binding, exact)?;
             if let Some(archive) = &archive {
                 // A verifier token authenticates exact archive DATA, not the
                 // active transport's codec allowance. Check that policy before
@@ -2943,7 +3040,11 @@ impl OpenedJointHead {
                     }
                     _ => return Err(Error::Unsupported),
                 }
-                if prepared.binding.command_kind == 1 {
+                if exact.is_some() {
+                    // The token pins the authenticated original history WAL.
+                    // Missing intent cannot be recreated by this continuation.
+                    self.check_candidate_publication_effect(&prepared.binding, exact)?;
+                } else if prepared.binding.command_kind == 1 {
                     self.retain_private_publication(&prepared, archive)?;
                 } else if prepared.binding.command_kind == 2 {
                     self.retain_history_publication(&prepared, archive)?;
@@ -3054,12 +3155,12 @@ impl OpenedJointHead {
                 stage = FinishStage::ProviderPublication;
                 let timing = PublicationTiming::new("PROVIDER_PUBLICATION");
                 let committed = authority
-                    .publish(&binding, archive.as_ref().ok_or(Error::Poisoned)?)
+                    .publish_scoped(&binding, archive.as_ref().ok_or(Error::Poisoned)?, exact)
                     .map_err(publication_error)?;
                 drop(timing);
                 stage = FinishStage::BeforeLocalSelection;
                 authority
-                    .before_materialize(&binding)
+                    .before_materialize_scoped(&binding, exact)
                     .map_err(publication_error)?;
                 Some(committed)
             } else {
@@ -3067,7 +3168,13 @@ impl OpenedJointHead {
             };
             stage = FinishStage::LocalSelection;
             let _timing = PublicationTiming::new("LOCAL_SELECTION");
-            self.check_new_publication_effect()?;
+            self.check_candidate_publication_effect(&binding, exact)?;
+            if exact.is_some() {
+                // The ordinary handle is deliberately poisoned while finishing
+                // this exact WAL. Compare its physical parent after all provider
+                // waits without unpoisoning it or exposing a current read lease.
+                self.check_local_selection_bytes()?;
+            }
             fs::rename(&temporary, self.keyring.join("current-head")).map_err(|_| Error::Io)?;
             if let Some(p) = &permit {
                 p.materialized(
@@ -3095,13 +3202,34 @@ impl OpenedJointHead {
                 // but may not turn delayed copying into current old-writer success.
                 stage = FinishStage::AfterLocalSelection;
                 authority
-                    .after_materialize(committed.as_ref().ok_or(Error::Poisoned)?, &binding)
+                    .after_materialize_scoped(
+                        committed.as_ref().ok_or(Error::Poisoned)?,
+                        &binding,
+                        exact,
+                    )
                     .map_err(publication_error)?;
             }
             self.set_poisoned(false);
             Ok(())
         })();
         result.map_err(|error| (stage, error))
+    }
+    fn check_candidate_publication_effect(
+        &self,
+        candidate: &cec_core::pndr_publication::NativeBinding,
+        exact: Option<&crate::pndr_publication::ExactB04HistoryPublication<'_>>,
+    ) -> Result<()> {
+        if let Some(permit) = exact {
+            let authority = match &self.publication {
+                PublicationMode::Recovering(authority) => authority,
+                _ => return Err(Error::Foreign),
+            };
+            authority
+                .check_exact_b04_history(permit, candidate)
+                .map_err(publication_error)
+        } else {
+            self.check_new_publication_effect()
+        }
     }
     fn sync_directory(&self, dir: &Path) -> Result<()> {
         let directory = directory_file(dir).map_err(|e| {
@@ -3446,6 +3574,40 @@ mod tests {
             // Only disposable structural fixture directory created above.
             let _ = fs::remove_dir_all(&self.root);
         }
+    }
+    #[test]
+    fn retained_history_objects_are_existing_exact_data_without_writes_or_syncs() {
+        let fixture = Fixture::new();
+        let opened = fixture.open().unwrap();
+        let raw = b"exact previously retained history object";
+        let id = opened.publish(raw).unwrap();
+        let before = opened.work();
+        assert_eq!(opened.publication_object(raw, true), Ok(id));
+        assert!(
+            opened
+                .publication_object(b"absent history object", true)
+                .is_err()
+        );
+        let after = opened.work();
+        assert_eq!(after.object_writes, before.object_writes);
+        assert_eq!(after.head_writes, before.head_writes);
+        assert_eq!(after.file_syncs, before.file_syncs);
+        assert_eq!(after.directory_syncs, before.directory_syncs);
+        assert!(
+            !fixture
+                .objects
+                .join(hex_hash(hash(b"absent history object")))
+                .exists()
+        );
+        let path = fixture.objects.join(hex_hash(id));
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::write(&path, b"substituted history object").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o400)).unwrap();
+        assert_eq!(opened.publication_object(raw, true), Err(Error::Corrupt));
+        let final_work = opened.work();
+        assert_eq!(final_work.object_writes, before.object_writes);
+        assert_eq!(final_work.file_syncs, before.file_syncs);
+        assert_eq!(final_work.directory_syncs, before.directory_syncs);
     }
     #[test]
     fn fresh_selector_resume_is_exact_and_foreign_or_retired_refuse_without_mutation() {

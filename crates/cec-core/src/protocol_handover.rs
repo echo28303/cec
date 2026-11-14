@@ -91,6 +91,47 @@ impl LocalState {
         self.operational_extension = Some(extension);
         Ok(())
     }
+    pub fn b04_local_capacity(
+        &self,
+    ) -> Option<&crate::pndr_dpos_b04_capacity::VerifiedB04LocalCapacity> {
+        self.b04_local_capacity.as_ref()
+    }
+    /// The signed envelope remains B03; only one checked B04 supplement can
+    /// raise its local-origin admission count. All other limits are unchanged.
+    pub fn installed_local_payment_limit(&self) -> usize {
+        self.b04_local_capacity.as_ref().map_or_else(
+            || {
+                self.handover_capacity
+                    .map_or(0, Capacity::max_local_payments)
+            },
+            |extension| extension.local_payment_limit(),
+        )
+    }
+    pub fn install_b04_local_capacity(
+        &mut self,
+        extension: crate::pndr_dpos_b04_capacity::VerifiedB04LocalCapacity,
+        genesis: Id,
+    ) -> Result<()> {
+        if let Some(old) = self.b04_local_capacity.as_ref() {
+            return if old == &extension {
+                Ok(())
+            } else {
+                Err(Error::InvalidAuthorization)
+            };
+        }
+        if self.handover_capacity != Some(Capacity::DposB03Local)
+            || self.operational_extension.is_some()
+            || self.halted
+            || !self.financial_ready()
+            || self.pending_handover_transition().is_some()
+            || extension.context() != self.context
+            || extension.genesis() != genesis
+        {
+            return Err(Error::InvalidAuthorization);
+        }
+        self.b04_local_capacity = Some(extension);
+        Ok(())
+    }
     pub fn handover_capacity(&self) -> Option<Capacity> {
         self.handover_capacity
     }
@@ -154,8 +195,7 @@ impl LocalState {
             let carried = self.learned.facts.iter().any(|old| old == payment);
             if !carried
                 && !self.handover_originated.contains(&payment.tx)
-                && (self.handover_originated.len()
-                    >= self.handover_capacity.unwrap().max_local_payments()
+                && (self.handover_originated.len() >= self.installed_local_payment_limit()
                     || (!prepaid_completion
                         && self.handover_count >= self.installed_transition_allowance()))
             {
@@ -197,7 +237,7 @@ impl LocalState {
             .len()
             .checked_add(global_remaining)
             .ok_or(Error::CapacityExhausted)?;
-        if local > self.handover_capacity.unwrap().max_local_payments()
+        if local > self.installed_local_payment_limit()
             || carried > self.handover_capacity.unwrap().max_payments()
         {
             return Err(Error::CapacityExhausted);
@@ -953,6 +993,49 @@ mod completion_capacity_tests {
         assert_eq!(state.reserve(&facts(940)), Ok(Outcome::ExistingIntent));
     }
 
+    #[test]
+    fn b04_installed_twenty_preserves_original_sixteen_facts_and_global_envelope() {
+        let (_, context, _keys, roster) = fixture();
+        let mut state = LocalState::new(context, 0, &roster).unwrap();
+        state
+            .enable_handover_with_capacity(Capacity::DposB03Local)
+            .unwrap();
+        let genesis = [91; 32];
+        let extension = crate::pndr_dpos_b04_capacity::test_extension(context, genesis);
+        for index in 1..=16 {
+            state.reserve(&facts(700 + index)).unwrap();
+        }
+        let prior = state.handover_projection().unwrap();
+        assert_eq!(state.installed_local_payment_limit(), 16);
+        assert_eq!(state.reserve(&facts(717)), Err(Error::CapacityExhausted));
+        let mut crossed = state.clone();
+        assert!(
+            crossed
+                .install_b04_local_capacity(extension.clone(), [92; 32])
+                .is_err()
+        );
+        state
+            .install_b04_local_capacity(extension.clone(), genesis)
+            .unwrap();
+        state
+            .install_b04_local_capacity(extension, genesis)
+            .unwrap();
+        assert_eq!(state.handover_projection().unwrap(), prior);
+        assert_eq!(state.installed_local_payment_limit(), 20);
+        assert_eq!(state.handover_capacity(), Some(Capacity::DposB03Local));
+        assert_eq!(state.installed_transition_allowance(), 8);
+        for index in 17..=20 {
+            state.reserve(&facts(700 + index)).unwrap();
+        }
+        assert_eq!(state.reserve(&facts(721)), Err(Error::CapacityExhausted));
+        assert_eq!(state.reserve(&facts(701)), Ok(Outcome::ExistingIntent));
+        assert!(state.check_financial_completion_headroom(0, 0).is_ok());
+        assert_eq!(
+            state.check_financial_completion_headroom(1, 0),
+            Err(Error::CapacityExhausted)
+        );
+        assert_eq!(Capacity::DposB03Local.max_payments(), 512);
+    }
     #[test]
     fn selected_s06_is_immutable_and_fresh_admission_uses_fifty() {
         let (legacy, context, _keys, roster) = fixture();

@@ -627,6 +627,11 @@ pub(super) fn run(raw: &[u8]) -> Result<()> {
             startup(if n == 0 { "INVENTORY_P" } else { "INVENTORY_Q" }, || {
                 s26::restore_current_startup_inventory(d)
             })?;
+            if s.mode == 3 && n == 1 && l::is_dpos_b04_root(&s.root) {
+                startup("B04_HEALTHY_Q_WRITER", || {
+                    d.restore_healthy_b04_recipient_writer()
+                })?;
+            }
         }
         startup("STAGED_ROUTES", || {
             multi_routes::initialize_staged(d, &l::read(&owner.change, 65536)?, &peers)

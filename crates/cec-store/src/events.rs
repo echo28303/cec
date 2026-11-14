@@ -13,6 +13,10 @@ use cec_core::{
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) enum Event {
     Initialize(Vec<u8>),
+    B04LocalCapacity {
+        supplement: Vec<u8>,
+        candidate: Vec<u8>,
+    },
     OperationalExtension {
         permit: Vec<u8>,
         additional_credit: u64,
@@ -88,6 +92,15 @@ impl Event {
     pub fn encode(&self) -> Result<Vec<u8>, StoreError> {
         let mut b = vec![1];
         match self {
+            Self::B04LocalCapacity {
+                supplement,
+                candidate,
+            } => {
+                // Append after retained FinancialJoin=28 and ObserveCompletion=29.
+                b.push(30);
+                codec::bytes(&mut b, supplement)?;
+                codec::bytes(&mut b, candidate)?;
+            }
             Self::OperationalExtension {
                 permit,
                 additional_credit,
@@ -298,6 +311,12 @@ impl Event {
                     .bytes(cec_core::pndr_swaps_s08_extension::MAX_PERMIT_BYTES)?
                     .to_vec(),
             },
+            30 => Self::B04LocalCapacity {
+                supplement: r
+                    .bytes(cec_core::pndr_dpos_b04_capacity::MAX_BYTES)?
+                    .to_vec(),
+                candidate: r.bytes(cec_nam::operation::MAX_CANDIDATE)?.to_vec(),
+            },
             0 => Self::Initialize(r.bytes(MAX_RECORD_BYTES)?.to_vec()),
             1 => Self::Reserve(r.bytes(MAX_RECORD_BYTES)?.to_vec()),
             25 => Self::LearnReservation {
@@ -449,6 +468,26 @@ mod consensus_time_tests {
             validator_update: None,
             entries: vec![vec![7, 8, 9]],
         }
+    }
+    #[test]
+    fn b04_local_capacity_event_retains_exact_supplement_and_original_candidate() {
+        let event = Event::B04LocalCapacity {
+            supplement: vec![1, 2, 3],
+            candidate: vec![4, 5, 6],
+        };
+        let raw = event.encode().unwrap();
+        assert_eq!(&raw[..2], &[1, 30]);
+        let join = Event::FinancialJoin(vec![7, 8, 9]);
+        let observe = Event::FinancialObserveCompletion(vec![10, 11]);
+        // Golden retained bytes ensure no existing journal domain is relabeled.
+        assert_eq!(join.encode().unwrap(), vec![1, 28, 3, 0, 0, 0, 7, 8, 9]);
+        assert_eq!(observe.encode().unwrap(), vec![1, 29, 2, 0, 0, 0, 10, 11]);
+        assert!(Event::decode(&join.encode().unwrap()).unwrap() == join);
+        assert!(Event::decode(&observe.encode().unwrap()).unwrap() == observe);
+        assert!(Event::decode(&raw).unwrap() == event);
+        let mut truncated = raw.clone();
+        truncated.pop();
+        assert!(Event::decode(&truncated).is_err());
     }
     #[test]
     fn consensus_time_event_is_versioned_and_exact() {
@@ -620,7 +659,13 @@ mod operational_extension_tests {
         assert_eq!(lease.encode().unwrap()[1], 27);
         assert_eq!(join.encode().unwrap()[1], 28);
         assert_eq!(observe.encode().unwrap()[1], 29);
-        for event in [event, lease, observe, join] {
+        let capacity = Event::B04LocalCapacity {
+            supplement: vec![1, 2],
+            candidate: vec![3, 4],
+        };
+        assert_eq!(event.encode().unwrap()[1], 26);
+        assert_eq!(capacity.encode().unwrap()[1], 30);
+        for event in [event, lease, observe, join, capacity] {
             let raw = event.encode().unwrap();
             assert!(Event::decode(&raw).unwrap() == event);
             let mut truncated = raw.clone();

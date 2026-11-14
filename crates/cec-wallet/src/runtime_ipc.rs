@@ -120,6 +120,7 @@ fn command_reply_waits(command: &TypedRuntimeCommand) -> (Duration, Duration) {
                     | crate::pndr_api::Command::EstimateContribution { .. }
                     | crate::pndr_api::Command::Query { .. }
                     | crate::pndr_api::Command::FeeEvidence { .. }
+                    | crate::pndr_api::Command::Activity { .. }
             }
         );
     // Observations perform current authenticated provider and policy checks
@@ -2051,6 +2052,80 @@ mod tests {
         assert_eq!(NORMAL_CAPACITY, 256);
         assert_eq!(CONTROL_CAPACITY, 8);
         assert_eq!(EMERGENCY_CAPACITY, 8);
+    }
+
+    #[cfg(feature = "pndr-send-candidate")]
+    #[test]
+    fn delayed_activity_reply_preserves_incoming_data_and_default_waits() {
+        use crate::pndr_api::{self as api, Command, Response};
+        let operation = Command::Activity {
+            after: None,
+            limit: 32,
+        };
+        let command = TypedRuntimeCommand::ContactPayment {
+            operation: operation.clone(),
+        };
+        assert_eq!(
+            command_reply_waits(&command),
+            (Duration::from_secs(30), Duration::from_secs(62))
+        );
+        assert_eq!(
+            command_reply_waits(&TypedRuntimeCommand::Sync),
+            (Duration::from_millis(800), Duration::from_millis(1800))
+        );
+        assert_eq!(FRAME_WAIT, Duration::from_millis(800));
+        assert_eq!(RESPONSE_WAIT, Duration::from_millis(200));
+        // Valid transport DTO only; no note, inclusion, protection or monetary
+        // authority is manufactured by this framed-IPC regression.
+        let payload = Response::Activity {
+            items: vec![api::ActivityItem {
+                activity_id: format!("incoming:{}", "11".repeat(32)),
+                direction: api::ActivityDirection::Incoming,
+                command_id: None,
+                sender_identity: api::SenderIdentity::Unverified,
+                transaction_id_hex: Some("22".repeat(32)),
+                legs: vec![api::PaymentLeg {
+                    root_hex: "33".repeat(32),
+                    asset_hex: hex::encode(cec_nam::note::NATIVE),
+                    amount: 17,
+                }],
+                supply: None,
+                contribution: None,
+                reserve_only: false,
+                fee: None,
+                request_id: None,
+                financial: api::FinancialState::Available,
+                delivery: api::DeliveryState::Retrieved,
+                protection: api::ProtectionState::NotEstablished,
+                initial_protection: api::InitialProtection::NotEstablished,
+                display: api::DisplayState::Available,
+                freshness: api::Freshness::Current,
+                verified_height: 45,
+            }],
+            next_after: None,
+        };
+        assert!(payload.valid() && payload.valid_for(&operation));
+        let directory = TestDirectory::new();
+        let (channels, normal, _control, _emergency) = channels();
+        let _server = UnixServer::bind(&directory.socket(), channels).unwrap();
+        thread::scope(|scope| {
+            let expected = operation.clone();
+            let reply = payload.clone();
+            let actor = scope.spawn(move || {
+                let message = normal.recv_timeout(Duration::from_secs(3)).unwrap();
+                assert!(matches!(&message.command, TypedRuntimeCommand::ContactPayment {operation} if operation==&expected));
+                // Exceeds both former 800ms actor and 1800ms client waits.
+                thread::sleep(Duration::from_millis(2200));
+                let mut response = RuntimeResponse::new(ResponseStatus::Observed);
+                response.contact_payment = Some(reply);
+                assert!(message.reply.try_send(response).is_ok());
+            });
+            let response = call(&directory.socket(), command).unwrap();
+            assert!(response.status == ResponseStatus::Observed && response.error_code.is_none());
+            assert!(response.command_id.is_none());
+            assert!(response.contact_payment == Some(payload));
+            actor.join().unwrap();
+        });
     }
 
     #[cfg(feature = "pndr-send-candidate")]

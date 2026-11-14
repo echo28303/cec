@@ -169,17 +169,33 @@ fn deadline() -> Instant {
     assert!(limit > now && limit - now <= 1_020_000_000_000);
     Instant::now() + Duration::from_nanos(limit - now)
 }
-#[derive(Deserialize)]
+#[derive(Deserialize, serde::Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum Completion {
     Observed,
     StakingPreparation,
-    StakingProof { plan: String },
-    StakingSubmission { plan: String },
-    StakingConfirmation { plan: String },
-    ContactSubmitted { receipt_path: PathBuf },
+    StakingProof {
+        plan: String,
+    },
+    StakingSubmission {
+        plan: String,
+    },
+    StakingConfirmation {
+        plan: String,
+    },
+    ContactSubmitted {
+        receipt_path: PathBuf,
+    },
     ContactFinal,
-    ContactPayment { result: String },
+    ContactPayment {
+        result: String,
+    },
+    DiscoveryPayment {
+        transaction: String,
+        root: String,
+        amount: u64,
+        limit: u16,
+    },
 }
 fn complete(want: &Completion, response: &cec_wallet::runtime_ipc::RuntimeResponse) -> bool {
     if response.status != ResponseStatus::Observed {
@@ -210,6 +226,9 @@ fn complete(want: &Completion, response: &cec_wallet::runtime_ipc::RuntimeRespon
             .as_ref()
             .is_some_and(|p| serde_json::to_value(p).unwrap()["result"] == *result),
         Completion::Observed => true,
+        Completion::DiscoveryPayment { .. } => {
+            panic!("exact original Discover requires its owning Activity read")
+        }
         Completion::StakingPreparation => response.staking.as_ref().is_some_and(|data| {
             data["retained"] == true
                 && data["audited"] == true
@@ -244,6 +263,7 @@ fn selected_real_clock_financial_phase() {
     assert_eq!(std::env::var("CEC_B04_ISOLATED").as_deref(), Ok("1"));
     assert!(!Path::new("/home").exists() && !Path::new("/run").exists());
     let end = deadline();
+    let _parent_deadline = cec_abci::pndr_transport::request_deadline_scope(end);
     let bytes = checked_file(Path::new("/inputs/b04-caller.json"), 262144);
     let expected = hex::decode(std::env::var("CEC_B04_CALLER_SHA256").unwrap()).unwrap();
     assert_eq!(Sha256::digest(&bytes).as_slice(), expected.as_slice());
@@ -298,6 +318,10 @@ fn selected_real_clock_financial_phase() {
             || input.authorization.path.as_os_str()
                 == native
                     .join("pndr-local-authorization-current-01.json")
+                    .as_os_str()
+            || input.authorization.path.as_os_str()
+                == native
+                    .join("pndr-local-authorization-current-02.json")
                     .as_os_str()
     );
     let authorization = checked_file(&input.authorization.path, 262144);
@@ -375,7 +399,7 @@ fn selected_real_clock_financial_phase() {
         .unwrap();
     eprintln!("B04_PHASE wallet_open_ms={}", started.elapsed().as_millis());
     // Tail invocations own providers only. Bob starts only his independently
-    // checked original coordinator from his own normal sensitive kit export;
+    // checked original coordinator from his own authenticated native custody;
     // this neither restores an owner nor publishes a FENCE or payment.
     let bob_coordinator =
         if input.role == "bob" && root.join("native/provider-services.plan").exists() {
@@ -389,22 +413,25 @@ fn selected_real_clock_financial_phase() {
             assert_eq!(expected.profile, account.context.profile);
             assert_eq!(expected.genesis, account.context.genesis);
             assert!(expected.owner != [0; 32] && expected.association != [0; 32]);
+            let invocation = std::env::var("CEC_B04_INVOCATION").unwrap();
+            assert!(invocation.len() == 4 && invocation.bytes().all(|b| b.is_ascii_digit()));
+            // Coordinator captures are per invocation; command/output identity
+            // stays bound to the original input and retained requests.
+            let coordinator_label = format!("{}-{invocation}", input.output_name);
             Some(recovery::SavedCoordinator::start_bob(
                 &wallet,
                 &session,
                 [0xb4; 16],
                 &secret,
+                &account,
                 &request,
+                &env,
                 &expected,
-                ArchiveWorkerPin {
-                    path: env.archive_worker.path.clone(),
-                    sha256: env.archive_worker.sha256,
-                },
                 ArchiveWorkerPin {
                     path: input.coordinator.path.clone(),
                     sha256: input.coordinator.sha256,
                 },
-                &input.output_name,
+                &coordinator_label,
                 end,
             ))
         } else {
@@ -413,6 +440,9 @@ fn selected_real_clock_financial_phase() {
 
     let runtime_value = input.runtime_config;
     let runtime: OwnerRuntimeConfig = serde_json::from_value(runtime_value.clone()).unwrap();
+    let selected_target = runtime
+        .history_target
+        .expect("independent pinned runtime target");
     let socket = runtime.socket.clone();
     let guard_mode = match input.guard_mode.as_str() {
         "create" => GuardMode::Create,
@@ -442,7 +472,12 @@ fn selected_real_clock_financial_phase() {
         started.elapsed().as_millis()
     );
     let started = Instant::now();
+    eprintln!("B04_PHASE stage=START phase=BEGIN");
     wallet.start(&session, runtime, end).unwrap();
+    eprintln!(
+        "B04_PHASE stage=START phase=COMPLETE elapsed_ms={}",
+        started.elapsed().as_millis()
+    );
     let client = wallet
         .runtime_client(&session, &socket, &request.directory.join("runtime-client"))
         .unwrap();
@@ -461,15 +496,37 @@ fn selected_real_clock_financial_phase() {
         client.retain(input.command.clone().unwrap()).unwrap()
     };
     let mut result = OperatorResult::before_delivery(&client, &original).unwrap();
-    let output = client
-        .reserve_output(
-            &request
-                .directory
-                .join("saved")
-                .join(format!("{}.cec", input.output_name)),
-            &result,
-        )
-        .unwrap();
+    let original_output = request
+        .directory
+        .join("saved")
+        .join(format!("{}.cec", input.output_name));
+    let capture_label = if input.phase == "query" {
+        let invocation = std::env::var("CEC_B04_INVOCATION").unwrap();
+        assert!(invocation.len() == 4 && invocation.bytes().all(|b| b.is_ascii_digit()));
+        format!("{}-query-{invocation}", input.output_name)
+    } else {
+        input.output_name.clone()
+    };
+    // The parent authenticated the original OperatorResult and independently
+    // selected its request ID. client.load authenticates that RuntimeRecord.
+    // These ciphertext checks only preserve original files; they do not decrypt
+    // the output or turn its initial reply into current completion authority.
+    let preserved = (input.phase == "query").then(|| {
+        [
+            original_output.clone(),
+            client.request_file(&original).unwrap(),
+            client.receipt_file(&original).unwrap(),
+        ]
+        .map(|path| {
+            let bytes = checked_file(&path, 256 * 1024);
+            assert!(!bytes.is_empty());
+            (path, bytes)
+        })
+    });
+    let output = (input.phase == "execute")
+        .then(|| client.reserve_output(&original_output, &result).unwrap());
+    let command_started = Instant::now();
+    eprintln!("B04_PHASE stage=COMMAND phase=BEGIN");
     if input.phase == "execute" {
         result.response = if recovery::selected_read(original.command()) {
             // The managed client applies the production read gate. This does
@@ -484,24 +541,59 @@ fn selected_real_clock_financial_phase() {
                 .deliver_once_authorized(&original, &approval)
                 .unwrap()
         };
-    } else {
+    } else if !recovery::has_selected_observation(original.command()) {
         result.response = client.query_original(&original).unwrap();
     }
-    output.finish(&result).unwrap();
+    if let Some(output) = output {
+        output.finish(&result).unwrap();
+    }
+    eprintln!(
+        "B04_PHASE stage=COMMAND phase=COMPLETE elapsed_ms={}",
+        command_started.elapsed().as_millis()
+    );
+    let observation_started = Instant::now();
+    eprintln!("B04_PHASE stage=OBSERVATION phase=BEGIN");
+    let selected_observed = recovery::observe_selected_original(
+        &client,
+        &original,
+        &request.directory,
+        &capture_label,
+        &serde_json::to_value(&input.completion).unwrap(),
+        selected_target,
+        (input.phase == "execute").then_some(&result.response),
+        end,
+    );
+    let separate_observation = selected_observed.is_some();
+    if let Some(observed) = selected_observed {
+        result = observed;
+    }
+    // Keep the historical original-ID query contract for effect commands.
+    if !separate_observation {
+        result.response = client.query_original(&original).unwrap();
+    }
     loop {
         assert!(
             Instant::now() < end,
             "original request unresolved; retained original identity forbids implicit redelivery"
         );
-        result.response = client.query_original(&original).unwrap();
         assert!(
             !matches!(result.response.status, ResponseStatus::Refused),
             "actual owner refused command"
         );
-        if complete(&input.completion, &result.response) {
+        if separate_observation || complete(&input.completion, &result.response) {
             break;
         }
         std::thread::sleep(Duration::from_millis(50));
+        result.response = client.query_original(&original).unwrap();
+    }
+    if let Some(preserved) = preserved {
+        for (path, before) in preserved {
+            assert_eq!(
+                checked_file(&path, 256 * 1024),
+                before,
+                "query changed an original protected record"
+            );
+        }
     }
     let output = client
         .reserve_output(
@@ -514,7 +606,17 @@ fn selected_real_clock_financial_phase() {
         .unwrap();
     output.finish(&result).unwrap();
     drop(client);
+    eprintln!(
+        "B04_PHASE stage=OBSERVATION phase=COMPLETE elapsed_ms={}",
+        observation_started.elapsed().as_millis()
+    );
+    let close_started = Instant::now();
+    eprintln!("B04_PHASE stage=CLOSE phase=BEGIN");
     let report = wallet.close().unwrap().expect("managed actor closed");
+    eprintln!(
+        "B04_PHASE stage=CLOSE phase=COMPLETE elapsed_ms={}",
+        close_started.elapsed().as_millis()
+    );
     assert!(report.terminal_error.is_none());
     if let Some(coordinator) = bob_coordinator {
         coordinator.close();

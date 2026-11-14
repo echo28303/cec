@@ -3492,6 +3492,186 @@ pub(crate) fn audit_b04_submission_recovery(
     }
     store.audit_dpos_submission_keys(&keys)
 }
+/// Expected inactive DATA under one selected B04 head. Only the owning DPoS
+/// reader can derive these fingerprints; they are neither jobs nor authority.
+pub(crate) struct B04InactiveRuntimeCensus {
+    selection: Id,
+    records: std::collections::BTreeMap<Id, (usize, Id)>,
+}
+impl B04InactiveRuntimeCensus {
+    pub(crate) fn selection(&self) -> Id {
+        self.selection
+    }
+    pub(crate) fn len(&self) -> usize {
+        self.records.len()
+    }
+    pub(crate) fn matches(&self, id: Id, raw: &[u8]) -> bool {
+        self.records.get(&id) == Some(&(raw.len(), Sha256::digest(raw).into()))
+    }
+    fn retain(&mut self, id: Id, raw: &[u8]) -> Result<()> {
+        if raw.is_empty()
+            || raw.len() > cec_nam::operation::MAX_CANDIDATE
+            || self.records.len() >= 3 * crate::wallet_store::dpos_owner_store::MAX_PLANS
+            || self
+                .records
+                .insert(id, (raw.len(), Sha256::digest(raw).into()))
+                .is_some()
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        Ok(())
+    }
+    #[cfg(test)]
+    pub(crate) fn test_records(records: &[(Id, &[u8])]) -> Self {
+        let mut census = Self {
+            selection: [0; 32],
+            records: Default::default(),
+        };
+        for (id, raw) in records {
+            census.retain(*id, raw).unwrap();
+        }
+        census
+    }
+}
+
+fn check_b04_runtime_proof(
+    proof_started: bool,
+    status_tx: Option<Id>,
+    transaction: Id,
+    candidate: &[u8],
+    sidecar: &[u8],
+) -> Result<()> {
+    if !proof_started || status_tx != Some(transaction) || sidecar != candidate {
+        return Err(WalletError::RecoveryGuarded);
+    }
+    Ok(())
+}
+fn check_b04_runtime_observation(
+    raw: &[u8],
+    archived: Option<&[u8]>,
+    original: &[u8],
+    plan: Id,
+    transaction: Id,
+    candidate: &[u8],
+) -> Result<()> {
+    let original = check_b06_original_submission(original, plan, transaction, candidate)?;
+    check_b06_original_submission(raw, plan, transaction, candidate)?;
+    if raw.len() > 64 * 1024
+        || original["submission"]["status"] != "UNKNOWN"
+        || archived.is_some_and(|archived| archived != raw)
+    {
+        return Err(WalletError::RecoveryGuarded);
+    }
+    Ok(())
+}
+fn check_b04_runtime_continuation(
+    raw: &[u8],
+    archived: &[u8],
+    original: &[u8],
+    plan: Id,
+    transaction: Id,
+    candidate: &[u8],
+) -> Result<()> {
+    let intent = check_b06_original_submission(original, plan, transaction, candidate)?;
+    if raw.len() > 64 * 1024 || intent["submission"]["status"] != "UNKNOWN" {
+        return Err(WalletError::RecoveryGuarded);
+    }
+    let sidecar: Value = serde_json::from_slice(raw).map_err(|_| WalletError::Artifact)?;
+    let saved: Value = serde_json::from_slice(archived).map_err(|_| WalletError::Artifact)?;
+    check_b06_submission_continuation(&saved, original, plan, transaction, candidate)?;
+    check_b06_submission_continuation(&sidecar, original, plan, transaction, candidate)?;
+    if saved["binding"] != sidecar["binding"]
+        || sidecar["result"].is_null()
+        || (!saved["result"].is_null() && archived != raw)
+    {
+        return Err(WalletError::RecoveryGuarded);
+    }
+    Ok(())
+}
+
+/// Enumerate optional local annotations for actual archived originals only.
+/// The caller must complete the genuine mixed-history/proof audit between its
+/// two runtime censuses before publishing a Start checkpoint. This structural
+/// comparison alone admits no proof, original continuation or scheduler work.
+pub(crate) fn b04_inactive_runtime_census(
+    store: &mut crate::wallet_store::WalletStore,
+) -> Result<B04InactiveRuntimeCensus> {
+    let mut census = B04InactiveRuntimeCensus {
+        selection: store
+            .joint_head()?
+            .selection_hash()
+            .map_err(|_| WalletError::History)?,
+        records: Default::default(),
+    };
+    let plans = store.dpos_plans()?;
+    let slots = plans
+        .iter()
+        .flat_map(|plan| {
+            [
+                proof_result_record(plan.id),
+                submission_observation_record(plan.id),
+                submission_continuation_record(plan.id),
+            ]
+        })
+        .collect();
+    // Probe bounded known slots once under this census's selected writer.
+    // Complete directory closure and active-job refusal remain in both scans.
+    let records = store.b04_inactive_runtime_records(census.selection, &slots)?;
+    for plan in plans {
+        let Some(candidate) = store.dpos_candidate(&plan.id)? else {
+            continue;
+        };
+        let bytes = cec_api::decode(&candidate.bytes, cec_nam::operation::MAX_CANDIDATE)
+            .map_err(|_| WalletError::Artifact)?;
+        let decoded = Candidate::decode(&bytes).map_err(|_| WalletError::Artifact)?;
+        plan.check_candidate(&decoded)?;
+        if decoded.identity().map_err(|_| WalletError::Artifact)? != candidate.id {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        let status = store.dpos_status(&plan.id)?;
+        let fence = store
+            .b06_submission_record(submission_record(plan.id))?
+            .ok_or(WalletError::RecoveryGuarded)?;
+        let original = decode_b06_submission_fence(store, &fence)?;
+        check_b06_original_submission(&original, plan.id, candidate.id, &bytes)?;
+        let proof = proof_result_record(plan.id);
+        if let Some(raw) = records.get(&proof) {
+            check_b04_runtime_proof(status.proof_started, status.tx, candidate.id, &bytes, raw)?;
+            census.retain(proof, raw)?;
+        }
+        let observation = submission_observation_record(plan.id);
+        if let Some(raw) = records.get(&observation) {
+            let archived = store.b06_submission_record(observation)?;
+            check_b04_runtime_observation(
+                raw,
+                archived.as_ref().map(|raw| raw.as_slice()),
+                &original,
+                plan.id,
+                candidate.id,
+                &bytes,
+            )?;
+            census.retain(observation, raw)?;
+        }
+        let continuation = submission_continuation_record(plan.id);
+        if let Some(raw) = records.get(&continuation) {
+            let archived = store
+                .b06_submission_record(continuation)?
+                .ok_or(WalletError::RecoveryGuarded)?;
+            check_b04_runtime_continuation(
+                raw,
+                &archived,
+                &original,
+                plan.id,
+                candidate.id,
+                &bytes,
+            )?;
+            census.retain(continuation, raw)?;
+        }
+    }
+    store.check_joint_selection(census.selection)?;
+    Ok(census)
+}
+
 fn check_b06_submission_continuation(
     saved: &Value,
     original: &[u8],
@@ -3820,6 +4000,102 @@ mod submission_transport_tests {
     use std::io::{Read, Write};
     use std::net::TcpListener;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn b04_inactive_runtime_annotations_keep_original_identity_and_refuse_conflicts() {
+        let plan = [1; 32];
+        let tx = [2; 32];
+        // Owning annotation checks only. Genuine proof verification remains in
+        // the full mixed audit between censuses, exercised by native recovery.
+        let candidate = b"selected original candidate bytes";
+        assert!(check_b04_runtime_proof(true, Some(tx), tx, candidate, candidate).is_ok());
+        assert!(check_b04_runtime_proof(false, Some(tx), tx, candidate, candidate).is_err());
+        assert!(check_b04_runtime_proof(true, Some([3; 32]), tx, candidate, candidate).is_err());
+        assert!(check_b04_runtime_proof(true, Some(tx), tx, candidate, b"altered").is_err());
+        let original = serde_json::to_vec(
+            &json!({"plan":hex::encode(plan),"transaction":hex::encode(tx),
+            "candidate_sha256":hex::encode(Sha256::digest(candidate)),
+            "submission":{"status":"UNKNOWN","observation":"SUBMIT_INTENT_RETAINED"}}),
+        )
+        .unwrap();
+        let observation = serde_json::to_vec(&json!({"plan":hex::encode(plan),"transaction":hex::encode(tx),
+            "candidate_sha256":hex::encode(Sha256::digest(candidate)),
+            "submission":{"status":"UNKNOWN","observation":"TRANSPORT_UNCERTAIN","api_code":"UNAVAILABLE"}})).unwrap();
+        assert!(
+            check_b04_runtime_observation(&observation, None, &original, plan, tx, candidate)
+                .is_ok()
+        );
+        assert!(
+            check_b04_runtime_observation(
+                &observation,
+                Some(&observation),
+                &original,
+                plan,
+                tx,
+                candidate
+            )
+            .is_ok()
+        );
+        assert!(
+            check_b04_runtime_observation(
+                &observation,
+                Some(&original),
+                &original,
+                plan,
+                tx,
+                candidate
+            )
+            .is_err()
+        );
+        assert!(
+            check_b04_runtime_observation(&observation, None, &original, [3; 32], tx, candidate)
+                .is_err()
+        );
+        let archived = json!({"binding":{"plan":hex::encode(plan),"transaction":hex::encode(tx),
+            "candidate_sha256":hex::encode(Sha256::digest(candidate)),"original_request_sha256":hex::encode([3;32]),
+            "correction_id":hex::encode([4;32]),"original_intent_sha256":hex::encode(Sha256::digest(&original))},"result":null});
+        let pending = serde_json::to_vec(&archived).unwrap();
+        let mut late = archived.clone();
+        late["result"] = serde_json::from_slice(&observation).unwrap();
+        let complete = serde_json::to_vec(&late).unwrap();
+        assert!(
+            check_b04_runtime_continuation(&complete, &pending, &original, plan, tx, candidate)
+                .is_ok()
+        );
+        assert!(
+            check_b04_runtime_continuation(&complete, &complete, &original, plan, tx, candidate)
+                .is_ok()
+        );
+        assert!(
+            check_b04_runtime_continuation(&pending, &pending, &original, plan, tx, candidate)
+                .is_err()
+        );
+        late["binding"]["correction_id"] = hex::encode([5; 32]).into();
+        assert!(
+            check_b04_runtime_continuation(
+                &serde_json::to_vec(&late).unwrap(),
+                &pending,
+                &original,
+                plan,
+                tx,
+                candidate
+            )
+            .is_err()
+        );
+        let mut conflict = archived;
+        conflict["result"] = serde_json::from_slice(&original).unwrap();
+        assert!(
+            check_b04_runtime_continuation(
+                &complete,
+                &serde_json::to_vec(&conflict).unwrap(),
+                &original,
+                plan,
+                tx,
+                candidate
+            )
+            .is_err()
+        );
+    }
 
     #[test]
     fn b06_archived_submission_fence_preserves_unknown_and_refuses_context_or_payload_changes() {

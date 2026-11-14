@@ -3,10 +3,16 @@
 2026-11-11 UTC. Accepted post-S13-P1 cut: source `9f3a6971c6890e8e495aa4d5346de53eb16af6cb`;
 support `5925776d8eb3225c8bb32be779dbf155f3daa57d`, both `codex/dpos`.
 
-Current progress (2026-11-13 UTC): B05 is closed at its retained scope.
-[B06-F1](dpos-b06-operational-trust.md) is PASS at the selected local financial and
-recovered-wallet scope. **5 backend + 4 testnet** remain. D04 is OPEN.
-The original A01 cut and dated progress below remain historical records.
+Current progress (2026-11-14 UTC): B01/B02/B03/B05/B06 retain their accepted
+scopes. **B04 is FULL SELECTED PASS at local-backend/signed-offline scope**, through
+0062 actual close, F47/authenticated H48, source-denied recovery, payout and
+independent recipient onward/recovered spendability. **4 backend + 4 additional
+testnet outcomes remain; D04 OPEN.** Public consensus/release/activation remain
+unqualified. See [B04 final result](dpos-b04-owner-recovery.md#final-selected-result).
+
+The original A01 assessment tables/closure-route language below retain the
+2026-11-11 baseline and exact original keys. Dated progress retains its as-of
+failures, UNKNOWNs and counts; it is not the current remaining-outcome count.
 
 DPoS has substantial working accounting, real ownership proofs, native financial
 and recovery journeys, signed offline current-policy integrations, guarded native
@@ -1008,3 +1014,188 @@ whole-journey conservation and B04 acceptance are not established. This executio
 does not close B04/X03, change D04 OPEN or select another outcome. See the
 [B04 implementation and retained result](dpos-b04-owner-recovery.md) and
 [support summary](https://github.com/echo28303/cec-support/blob/codex/dpos/reports/CEC-DPoS/B04/SUMMARY.md).
+
+### 2026-11-13 UTC — B04 authorized same-case continuation; preflight correction pending
+
+The owner's subsequent instruction is **“I authroize continuation. I authorize
+20 slots.”** It selects the same retained fixture and exact original half-Move;
+the earlier sixteen-slot refusal, candidate/proof, locks and completed effects
+remain unchanged. No financial invocation beyond 0010 has run at this boundary.
+The prospective allowance is 3 actual/proposed originals + 14 exact future owner
+facts + one selected exit-destination Pause + two ordinary transfers = **20**.
+The existing readiness boundaries plan **seven of eight** handovers, including
+the one already retained. These are bounds, not downstream execution results.
+The selected source wallet and exit-destination pool's original validator must
+be unavailable to the recovered path, with three surviving validators and all
+old reports completed before the departing validator becomes unavailable.
+
+Fresh focused checks passed five core tests. Go05 passed both `TestB04` selectors
+and their retained-prefix/refusal/survivor subcases. The distinct capacity event
+codec test passed with one nonzero match: capacity Event 30 preserves existing
+FinancialJoin 28 and FinancialObserveCompletion 29. The earlier event-tag
+collision and zero-match selection remain recorded; neither is relabeled PASS.
+Fresh bounded review corrections covered current financial gating and the
+source/selected-inactive-pool separation, without claiming recovered acceptance.
+
+Runtime-role build 04, private-role build 01 and normal-caller build 06 succeeded.
+Final fixture compilation and its exact role/preflight validation remain pending.
+Preflight identified a retained-binding constraint: the wallet's durable 01
+permit/history and saved-kit binding must retain their original 01 verifier,
+while the separately selected Node/API/writer capacity route uses 02. The
+fixture correction is underway. Do not weaken equality checks, rewrite the kit,
+or silently rebind durable wallet material to the new verifier to make preflight
+pass. Preserve the original/current selection distinction and exact originals.
+
+The full Move/exit/handover/UNKNOWN/source-denied recovery/SystemClock payout/
+recipient/onward/accounting path is still NOT_ESTABLISHED. **5 backend + 4
+additional testnet outcomes remain; D04 OPEN.** No main publication, historical
+acceptance rewrite, public-native consensus or activation follows this progress
+entry. See the appended authorization in [the B04 note](dpos-b04-owner-recovery.md#authorized-same-case-20-slot-continuation--planned-not-executed).
+
+### 2026-11-14 UTC — B04 recovered payout established; recipient original remains uncertain
+
+The SAME retained B04 case now establishes funded entry, current PR01-H
+Move/exit lineage, lawful destination inactivity/all-old handover, FullWallet
+source-denied same-owner recovery and mature payout confirmation. **0037 payout
+PASS** confirms **500,037,998,876 atoms at H43/authenticated H44** through the
+normal production-SystemClock caller with source wallet/origin validator denied.
+The genuinely uncertain original was retained through recovery and attached
+without resubmission; earlier failed invocations remain historical evidence.
+
+Independent recipient/onward spending and final joined accounting/lifecycle
+close remain incomplete. Recipient **0043** retains the exact original Confirm,
+genuine proof and transport uncertainty; missing receipt captures establish no
+non-delivery. **0044** failed at recovered Start consumption before its owning
+Query, so Node/writer readback and the earlier effect remain unresolved. **0045
+is in progress**, with no PASS or financial continuation inferred here.
+
+**Full B04 remains NOT_ESTABLISHED: 5 backend + 4 additional testnet outcomes;
+D04 OPEN.** No other outcome, public-native consensus or activation is closed by
+these partial results. Detailed chronology and limitations remain in the
+[maintained B04 note](dpos-b04-owner-recovery.md) and
+[B04 support summary](https://github.com/echo28303/cec-support/blob/codex/dpos/reports/CEC-DPoS/B04/SUMMARY.md).
+
+### 2026-11-14 UTC — B04 first payout-funded transfer included; endpoint still open
+
+**0048 recipient-send PASS**: same original approved Continue, original proof
+reused, exact payout nullifier spent for **500,037,998,869 atoms + fee 7**.
+Immediate Continue reply remained UNKNOWN; a later actual same-TX durable Node
+receipt and **H45/authenticated H46** inclusion establish the result separately.
+Normal child healthy close and unchanged pinned originals are retained. No
+immediate-reply delivery claim or fresh payment is inferred.
+
+**0049 recipient is running**, not PASS. Bob intake/onward, F47/H48 final joined
+accounting, whole-case clean close and scoped publication/handback remain
+pending. **5 backend + 4 additional testnet outcomes remain; D04 OPEN.** Earlier
+failures and A01's original scope remain preserved; see [B04](dpos-b04-owner-recovery.md).
+
+### 2026-11-14 UTC — B04 0049 intake failure; no final acceptance
+
+0049 failed in 674.874675938 seconds after healthy same-original sender final
+Query (verified_final/sent, H45/pin46). The 0048 receipt/inclusion PASS remains.
+Bob failed wallet.start before runtime-client/Discover on exact original-writer
+binding; retained committed state/credentials remain, diagnosis only, no repair.
+Runtime is STOPPED/root-owned. Bob intake/onward, F47/H48 conservation, close and
+publication/handback remain pending. **5 + 4; D04 OPEN.** [B04](dpos-b04-owner-recovery.md)
+retains the exact readback and historical boundaries.
+
+### 2026-11-14 UTC — B04 0050 remains blocked before recipient runtime
+
+0049's narrow Bob-coordinator correction passed focused checks/builds/static
+review. Actual 0050 FAIL (152.902776817 seconds): coordinator inventory passed,
+then Bob Start refused the pending DATA/ReadOnlyOpen history boundary before
+runtime-client/Discover. Exact history-finish joining remains design/review,
+not implemented/executed. Prior monetary results and final-Query cache stand;
+runtime STOPPED/root-owned, no onward/final handback. **5 + 4; D04 OPEN.**
+See [B04](dpos-b04-owner-recovery.md); final accounting/close/publication pending.
+
+### 2026-11-14 UTC — B04 exact history correction ready for reconciliation
+
+Roles 42 correction has independent static GO (including post-wait parent CAS),
+three corrected focused PASS cases and both caller builds; the initial pin
+test-setup failure remains preserved. Actual private compilation predates only
+an excluded cfg(test) fix and retains its verified compatible origin. **0051
+not started**; original replay/publication and Bob intake/onward remain pending.
+Correct inventory is 20 selected entries: two callers + 18 noncallers (17 prior
+plus recipient coordinator), with store_test provenance-only and engine/guard
+NOT_RUN. No acceptance/count change: **5 + 4; D04 OPEN**. See [B04](dpos-b04-owner-recovery.md).
+
+### 2026-11-14 UTC — B04 0051 history positive, intake incomplete
+
+0051 FAIL at original cutoff (1017.332307624 seconds, -15/no overrun) after exact
+history publication/selection and actual Start/Discover delivery. Sampled empty
+Activity/TRANSPORT_BUSY establish neither intake nor a DTO-shape cause. Committed
+advances/original money remain; no final observation/healthy close. Approved
+endpoint cleanup left zero owned processes/paths. Runtime STOPPED/root-owned;
+timing/lifecycle correction not executed, intake/onward/accounting/close/
+publication pending. **5 + 4; D04 OPEN.** [B04](dpos-b04-owner-recovery.md) retains receipts.
+
+### 2026-11-14 UTC — B04 0052 recipient intake/spendability PASS
+
+0052 PASS, 239.325171918 seconds/no overrun: three healthy Bob normal calls for
+same-original Discover observation, actual Sync/import and spendability. Exact
+payout→H45/auth46→Bob sole 500,037,998,869-atom note/CM/NF is retained. Measured
+Activity exceeds the old 800-ms window; scoped correction/tests/builds/static
+review now have actual owning positive evidence, without Discover redelivery
+or erasure of 0051 FAIL. Bounded onward/F47-H48/accounting/close/publication/
+handback remain pending. **5 + 4; D04 OPEN.** See [B04](dpos-b04-owner-recovery.md).
+
+### 2026-11-14 UTC — B04 0053 failed before onward Confirm
+
+0053 FAIL, 198.303209374 seconds/no overrun: contacts healthy, original protected
+Quote result retained, generic no-command-ID query failed before Confirm/proof/
+Submit. SDK same-Quote historical-receipt observation fix is pending, not built/
+executed; no re-Quote or validity refresh. Ordered run stopped; 0052 PASS and
+0051 FAIL stand. Onward/final accounting/close/publication/handback pending.
+**5 + 4; D04 OPEN.** See [B04](dpos-b04-owner-recovery.md).
+
+### 2026-11-14 UTC — B04 0054 payout-linked onward inclusion PASS
+
+0054 PASS, 267.162064165 seconds/no overrun: original Quote observation and first
+Confirm healthy, proof 2522 ms, exact received Bob NF spent at H47/auth48 for
+500,037,998,862 atoms + fee 7/no change. Same historical Quote receipt, no IPC/
+re-Quote/currentness renewal; corrected roles 44 test/build/review and owning
+success remain distinct from 0053 FAIL. Recovered intake/disclosure/final
+accounting/close/publication/handback pending; no later PASS. **5 + 4; D04 OPEN**.
+See [B04](dpos-b04-owner-recovery.md).
+
+### 2026-11-14 UTC — B04 0055 pre-intake collector failure
+
+0055 FAIL, 77.944791518 seconds/no overrun, before normal child/Discover: retained
+pre-E47 receipt was decoded against current F47 roster. 0054 H47/auth48 PASS
+stands. Existing historical-tag resolver correction has static GO/focused test
+PASS; private build running, actual continuation pending. No new header/action,
+recovered intake/disclosure/accounting/close/publication still pending.
+**5 + 4; D04 OPEN.** [B04](dpos-b04-owner-recovery.md).
+
+### 2026-11-14 UTC — B04 0056 incoming Activity matched
+
+0056 PASS, 974.884530592 seconds/no overrun, Bob final/recovered Discover healthy.
+Actual historical receipt resolver and final ONE incoming onward TX/root/NATIVE/
+500,037,998,862-atom available/current Activity matched. Intermediate UNKNOWN
+reads retained, no further window change; 0055 FAIL remains. Actual Sync/
+spendability/disclosure/status/F47-H48/accounting/whole close/publication/handback
+still pending, not replaced by Activity. **5 + 4; D04 OPEN.** [B04](dpos-b04-owner-recovery.md).
+
+### 2026-11-14 UTC — B04 full selected local-backend closure PASS
+
+**B04 PASS**, F47/authenticated H48, actual 0062 producer/actor/service closure.
+0057 Sync/0058 spendability/0059 dedicated disclosure/0060 current inventory passed.
+0061 FAIL is preserved: Bob pending=1 required existing normal approved Sync,
+not a cached-label exception. Corrected 0062 PASS, 175.158811989 s/Rust 1 PASS, Bob
+F47/private47/pending=0/generation 8, actual Driver::finish and zero owned jobs/sockets.
+
+The exact original UNKNOWN was attached without resubmit; payout-funded Bob
+receive/onward and recovered spendability/disclosure are genuine. Independent
+integer accounting matches 11 operations, fees 21 = funded 21+holding 0, carry 218,
+all pool/global conservation. Four live claims remain in stocks; Entry residual
+216,384 is unbonded, Held 517,527 contains Move 517,309+Mature 218. No zero-balance
+or ordinary-spendability claim is made for those residuals. Thirty-three physical
+healthy receipts/28 unique pairs and preserved 285 hashes + 38 originals close the
+runtime gate. See [final B04 result](dpos-b04-owner-recovery.md#final-selected-result).
+
+**4 backend + 4 additional testnet outcomes remain; D04 OPEN.** Original A01 keys,
+dated failures/UNKNOWNs/old counts and other accepted scopes are unchanged.
+This is local signed-offline/fresh-SystemClock scope; public consensus, whole
+release/AT40/T02 and activation NOT_RUN. Separate codex/dpos source/support
+publication and exact final SHAs/verification/handback are supplied externally.

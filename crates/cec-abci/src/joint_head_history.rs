@@ -51,6 +51,7 @@ pub struct OpenedHistoryRecovery {
     target: PreparedPublication,
     archive: Zeroizing<Vec<u8>>,
     descriptor: Vec<u8>,
+    original_intent: Option<(PathBuf, Hash)>,
 }
 impl OpenedHistoryRecovery {
     pub fn open(
@@ -67,7 +68,7 @@ impl OpenedHistoryRecovery {
             wallet,
             PublicationMode::Recovering(authority.clone()),
         )?;
-        Self::from_opened(inner, authority)
+        Self::from_opened(inner, authority, false)
     }
 
     /// Restricted historical recovery retaining supplied identity, with selected
@@ -91,14 +92,78 @@ impl OpenedHistoryRecovery {
             None,
             Some(identity),
             authenticate,
+            false,
         )?;
-        Self::from_opened(inner, authority)
+        Self::from_opened(inner, authority, false)
+    }
+
+    /// Read-only construction for the exact admitted B04 recipient's held
+    /// native guard. Retained intent/archive bytes remain DATA until real replay
+    /// and the wallet's complete private overlay comparison finish below.
+    pub fn open_b04_native_custodied(
+        keyring: &Path,
+        objects: &Path,
+        context: Context,
+        wallet: Hash,
+        identity: x25519::Identity,
+        authority: Arc<crate::pndr_publication::Authority>,
+        guard: &crate::pndr_publication::B06NativeUseGuard,
+        authenticate: impl FnOnce(&OpeningSelection<'_>, &x25519::Identity) -> Result<()>,
+    ) -> Result<Self> {
+        authority
+            .check_b04_history_guard(guard, keyring, wallet)
+            .map_err(publication_error)?;
+        authority
+            .check_native_context(&context, wallet)
+            .map_err(publication_error)?;
+        let inner = OpenedJointHead::open_mode_custody(
+            keyring,
+            objects,
+            context,
+            wallet,
+            PublicationMode::Recovering(authority.clone()),
+            false,
+            None,
+            Some(identity),
+            authenticate,
+            true,
+        )?;
+        let recovery = Self::from_opened(inner, authority, true)?;
+        recovery
+            .scope
+            .authority
+            .check_b04_history_guard(
+                guard,
+                &recovery.inner.keyring,
+                recovery.inner.expected_wallet,
+            )
+            .map_err(publication_error)?;
+        Ok(recovery)
     }
 
     fn from_opened(
         mut inner: OpenedJointHead,
         authority: Arc<crate::pndr_publication::Authority>,
+        retained_data_only: bool,
     ) -> Result<Self> {
+        let intent_path = inner.keyring.join(format!(
+            "pndr-prepared-history-{}",
+            hex_hash(inner.selected_hash)
+        ));
+        let original_intent = if retained_data_only {
+            Some((
+                intent_path.clone(),
+                hash(&read_counted(
+                    &intent_path,
+                    0o400,
+                    MAX_OBJECT as usize,
+                    &inner._lock.work,
+                    ContentKind::Object,
+                )?),
+            ))
+        } else {
+            None
+        };
         let intent = inner
             .read_history_intent(inner.selected_hash)?
             .ok_or(Error::Stale)?;
@@ -128,13 +193,21 @@ impl OpenedHistoryRecovery {
             return Err(Error::Stale);
         }
         let private = inner.read_rooted_private(head.private_closure)?;
-        inner.validate_rooted_private(&private, head.generation)?;
+        if retained_data_only {
+            inner.validate_rooted_private_data(&private, head.generation)?;
+        } else {
+            inner.validate_rooted_private(&private, head.generation)?;
+        }
         let record: ReplayRecord = decode(
             &inner.read_object(head.public_record, MAX_RECORD)?,
             MAX_RECORD,
         )?;
         record.validate()?;
-        let mut target = inner.prepare_install(head, record)?;
+        let mut target = if retained_data_only {
+            inner.prepare_install_data(head, record)?
+        } else {
+            inner.prepare_install(head, record)?
+        };
         let protected =
             inner.verify_retained_publication_archive(&mut target, intent.archive.to_vec())?;
         if target.encoded != intent.head
@@ -156,12 +229,25 @@ impl OpenedHistoryRecovery {
             provider_head,
         });
         scope.check()?;
+        if let Some((path, digest)) = &original_intent {
+            if hash(&read_counted(
+                path,
+                0o400,
+                MAX_OBJECT as usize,
+                &inner._lock.work,
+                ContentKind::Object,
+            )?) != *digest
+            {
+                return Err(Error::Corrupt);
+            }
+        }
         Ok(Self {
             inner,
             scope,
             target,
             archive: intent.archive,
             descriptor: intent.descriptor,
+            original_intent,
         })
     }
     pub fn read_lease(&self) -> Result<Arc<RecoveryReadLease>> {
@@ -286,6 +372,99 @@ impl OpenedHistoryRecovery {
         authority
             .attach(&self.inner.keyring, self.inner.selected_hash, false)
             .map_err(publication_error)?;
+        self.inner.publication = PublicationMode::Enrolled(authority);
+        Ok(self.inner)
+    }
+
+    /// The caller has completed the same owning private-overlay comparison as
+    /// `finish`. The additional native checker binds the real replay seal to
+    /// the independently selected current F; intent DATA cannot supply it.
+    #[cfg(not(test))]
+    pub fn finish_b04_native(
+        mut self,
+        completed: crate::incremental::CompletedReplay,
+        guard: &crate::pndr_publication::B06NativeUseGuard,
+        check_completed: impl FnOnce(&crate::incremental::CompletedReplay) -> Result<()>,
+    ) -> Result<OpenedJointHead> {
+        self.scope.check()?;
+        let authority = self.scope.authority.clone();
+        authority
+            .check_b04_history_guard(guard, &self.inner.keyring, self.inner.expected_wallet)
+            .map_err(publication_error)?;
+        let descriptor = completed.network_descriptor();
+        if !descriptor.dpos_b04_local()
+            || !descriptor.network_admission_allowed()
+            || completed.source_selection_hash() != self.inner.selected_hash
+        {
+            return Err(Error::Foreign);
+        }
+        check_completed(&completed)?;
+        let (intent_path, intent_digest) = self.original_intent.take().ok_or(Error::Foreign)?;
+        // Every byte necessary for this candidate already belongs to the
+        // authenticated WAL. Missing objects refuse; reconstruction never writes.
+        let replay = self.inner.replay_candidate_data(completed, true)?;
+        let private = self
+            .inner
+            .read_rooted_private(self.target.head.private_closure)?;
+        let mut prepared = self.inner.prepare_joint_inner(private, replay, true)?;
+        if prepared.encoded != self.target.encoded || prepared.metadata != self.target.metadata {
+            return Err(Error::Corrupt);
+        }
+        let protected = self
+            .inner
+            .verify_retained_publication_archive(&mut prepared, self.archive.to_vec())?;
+        if prepared.binding != self.target.binding || protected.descriptor() != self.descriptor {
+            return Err(Error::Corrupt);
+        }
+        self.scope.check()?;
+        let lock = self.inner._lock.clone();
+        let current_head = self.inner.keyring.join("current-head");
+        let parent = prepared.binding.parent;
+        let target = prepared.binding.head;
+        let retained = Arc::new(move || {
+            if hash(
+                &read_counted(
+                    &intent_path,
+                    0o400,
+                    MAX_OBJECT as usize,
+                    &lock.work,
+                    ContentKind::Object,
+                )
+                .map_err(|_| crate::pndr_publication::Error::Guarded)?,
+            ) != intent_digest
+            {
+                return Err(crate::pndr_publication::Error::Guarded);
+            }
+            let selected = hash(
+                &read_counted(
+                    &current_head,
+                    0o600,
+                    MAX_HEAD,
+                    &lock.work,
+                    ContentKind::Head,
+                )
+                .map_err(|_| crate::pndr_publication::Error::Guarded)?,
+            );
+            if selected != parent && selected != target {
+                return Err(crate::pndr_publication::Error::Stale);
+            }
+            Ok(())
+        });
+        let permit = authority
+            .exact_b04_history(guard, &prepared.binding, retained)
+            .map_err(publication_error)?;
+        self.inner
+            .finish_exact_b04_history(prepared, protected, &permit)?;
+        authority
+            .check_exact_b04_history(&permit, &self.target.binding)
+            .map_err(publication_error)?;
+        authority
+            .attach(&self.inner.keyring, self.inner.selected_hash, false)
+            .map_err(publication_error)?;
+        authority
+            .check_exact_b04_history(&permit, &self.target.binding)
+            .map_err(publication_error)?;
+        self.inner.check_local_current()?;
         self.inner.publication = PublicationMode::Enrolled(authority);
         Ok(self.inner)
     }

@@ -173,11 +173,34 @@ fn require_marker(path: &Path, vault: Id) -> Result<()> {
 /// The replay builder creates public cache directories with the caller's
 /// umask. Keep the recovered owner's promised private boundary at its exact
 /// authenticated cache root, including continuation of a completed replay.
+fn selected_recovered_public_cache(directory: &Path, cache: &Path) -> bool {
+    let Ok(profile) = recovery_profile(directory) else {
+        return false;
+    };
+    if profile == crate::pndr_owner_restore::RecoveryProfile::DposB04 {
+        // These are the owning restore engine's bounded cache names. The
+        // authenticated retained selection, rather than a caller, chooses one.
+        cache.as_os_str() == directory.join("public-pages").as_os_str()
+            || (1..=64).any(|index| {
+                cache.as_os_str()
+                    == directory
+                        .join(format!("public-pages-resume-{index:02}"))
+                        .as_os_str()
+            })
+    } else {
+        cache == directory.join("public-pages")
+    }
+}
+
 fn seal_recovered_public_cache(directory: &Path, cache: &Path) -> Result<()> {
-    if recovery_profile(directory).is_err()
-        || cache != directory.join("public-pages")
-        || cache.canonicalize().map_err(|_| WalletError::Permissions)? != cache
-    {
+    if !selected_recovered_public_cache(directory, cache) {
+        return Err(WalletError::Permissions);
+    }
+    seal_recovered_public_cache_metadata(cache)
+}
+
+fn seal_recovered_public_cache_metadata(cache: &Path) -> Result<()> {
+    if cache.canonicalize().map_err(|_| WalletError::Permissions)? != cache {
         return Err(WalletError::Permissions);
     }
     let before = fs::symlink_metadata(cache).map_err(|_| WalletError::Permissions)?;
@@ -948,6 +971,40 @@ impl RecoveredOwner {
             .map(|(current, _)| current)
     }
 
+    /// Repeat the original config/pin/custody admission against a retained B04
+    /// opening. It never takes a second financial writer or changes selection.
+    pub(crate) fn recheck_prepared_b04_start(
+        &self,
+        config: &OwnerRuntimeConfig,
+        genesis: std::sync::Arc<cec_abci::genesis::ApplicationGenesis>,
+        current: &mut crate::CurrentWallet,
+    ) -> Result<()> {
+        let expected = current.genesis.ledger();
+        let requested = genesis.ledger();
+        if !requested.descriptor().dpos_b04_local()
+            || !requested.descriptor().network_admission_allowed()
+            || self.directory().as_os_str()
+                != Path::new(cec_core::pndr_dpos_b04_binding::RESTORED_OWNER_ROOT).as_os_str()
+            || requested.context() != expected.context()
+            || requested.genesis_hash() != expected.genesis_hash()
+            || requested.descriptor().bytes() != expected.descriptor().bytes()
+            || genesis.engine_sha256() != current.genesis.engine_sha256()
+        {
+            return Err(WalletError::Network);
+        }
+        // Reuse the exact pre-opening pin/worker/original-input checks; only
+        // financial custody/history reopening is omitted while its lease lives.
+        let (_services, lease) =
+            current_services(self, &self.report, &self.summary.trust, config, genesis)?;
+        check_store(&mut current.wallet.store, &self.selected)?;
+        current
+            .wallet
+            .store
+            .check_joint_selection(current.view.selection_hash())?;
+        drop(lease);
+        Ok(())
+    }
+
     pub(crate) fn open_current_guarded(
         &self,
         config: &OwnerRuntimeConfig,
@@ -1359,6 +1416,108 @@ impl ProtectedRuntimeCustody for RecoveredOwner {
             return Err(WalletError::JournalRollback);
         }
         Ok(())
+    }
+
+    fn check_effect_capable_start_with_genesis(
+        &self,
+        store: &mut WalletStore,
+        view: &mut cec_abci::incremental::VerifiedIncremental,
+        contact: Id,
+        genesis: &cec_abci::genesis::ApplicationGenesis,
+    ) -> Result<()> {
+        if !view.network_descriptor().dpos_b04_local() || self.recovered_observation_only() {
+            return self.check_effect_capable_start(store, view, contact);
+        }
+        if self.start_admitted.is_none()
+            || contact != self.contact_root()
+            || self.directory().as_os_str()
+                != Path::new(cec_core::pndr_dpos_b04_binding::RESTORED_OWNER_ROOT).as_os_str()
+        {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        check_store(store, &self.selected)?;
+        let current = crate::pndr_owner_backend::recovered_native_start_checkpoint(
+            store, view, contact, genesis,
+        )?;
+        if self
+            .start_admitted
+            .as_ref()
+            .map(|admission| admission.checkpoint())
+            != Some(current)
+        {
+            return Err(WalletError::JournalRollback);
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod recovered_cache_tests {
+    use super::*;
+
+    #[test]
+    fn b04_completed_cache_keeps_exact_engine_resume_names_and_private_metadata() {
+        let directory = Path::new(cec_core::pndr_dpos_b04_binding::RESTORED_OWNER_ROOT);
+        for name in [
+            "public-pages",
+            "public-pages-resume-01",
+            "public-pages-resume-64",
+        ] {
+            assert!(selected_recovered_public_cache(
+                directory,
+                &directory.join(name)
+            ));
+        }
+        for name in [
+            "public-pages-other",
+            "public-pages-resume-00",
+            "public-pages-resume-65",
+            "public-pages-resume-1",
+            "public-pages-resume-001",
+            "public-pages-resume-01.original-sources",
+            "public-pages-resume-01/child",
+            "public-pages-resume-01/.",
+        ] {
+            assert!(
+                !selected_recovered_public_cache(directory, &directory.join(name)),
+                "accepted {name}"
+            );
+        }
+        assert!(!selected_recovered_public_cache(
+            directory,
+            &directory.parent().unwrap().join("public-pages-resume-01")
+        ));
+        let historical = Path::new(cec_core::pndr_wallet_s09_binding::RESTORED_OWNER_ROOT);
+        assert!(selected_recovered_public_cache(
+            historical,
+            &historical.join("public-pages")
+        ));
+        assert!(!selected_recovered_public_cache(
+            historical,
+            &historical.join("public-pages-resume-01")
+        ));
+
+        let scratch = crate::protected_worker::MemoryWorkspace::new().unwrap();
+        let base = scratch.path().join("public-pages");
+        setup::new_directory(&base).unwrap();
+        seal_recovered_public_cache_metadata(&base).unwrap();
+        let resumed = scratch.path().join("public-pages-resume-01");
+        setup::new_directory(&resumed).unwrap();
+        fs::set_permissions(&resumed, fs::Permissions::from_mode(0o775)).unwrap();
+        seal_recovered_public_cache_metadata(&resumed).unwrap();
+        assert_eq!(fs::metadata(&resumed).unwrap().mode() & 0o7777, 0o700);
+        let alias = scratch.path().join("public-pages-alias");
+        std::os::unix::fs::symlink(&resumed, &alias).unwrap();
+        assert!(matches!(
+            seal_recovered_public_cache_metadata(&alias),
+            Err(WalletError::Permissions)
+        ));
+        fs::set_permissions(&resumed, fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(matches!(
+            seal_recovered_public_cache_metadata(&resumed),
+            Err(WalletError::Permissions)
+        ));
+        assert_eq!(fs::metadata(&resumed).unwrap().mode() & 0o7777, 0o777);
     }
 }
 
