@@ -347,3 +347,19 @@ framework, campaign or prospective implementation package.
 
 **B09 not implemented; D01 not adopted by P1; 2 backend + 4 testnet remain.**
 B10, runtime changes, qualification, deployment and activation remain outside P1.
+
+## 2026-11-14 UTC — D01 actual owner decision
+
+Todd explicitly rejected QDT-1 as satisfying original B09 and retained the
+requirement for justified individual accountable duty, without treating delayed
+or omitted delivery as individual fault. L01 remains observation-only; B09
+remains blocked and unimplemented. He did not adopt L01-C, a fixed network-delay
+guarantee, a per-episode synchrony/time attester, a punishment rule or an
+observation-only release waiver. This is the actual owner decision, separately
+from P1's historical recommendation; an accountable construction remains unresolved.
+
+Only this concise decision record and its dated audit link are authorized.
+Original P1 findings, model, SUMMARY, coverage and historical acceptance
+requirements remain unchanged. No model rerun, build, service, QDT-1
+implementation, new mechanism or B09-P2/B10 follows from this decision.
+**2 backend + 4 testnet remain; D04 and final public D05 remain OPEN.**

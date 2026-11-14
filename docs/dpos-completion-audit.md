@@ -1304,3 +1304,12 @@ resource limits. The recommendation is to reject this candidate for original
 B09 and retain observation-only L01. One bounded independent review and focused
 checks are recorded in the linked P1 support summary. No punishment, L01-C,
 trusted authority, waiver, B10, qualification or activation is adopted or executed.
+
+### 2026-11-14 UTC — D01 actual owner decision recorded
+
+Todd's [actual D01 rejection and retained accountability requirement](dpos-b09-accountable-liveness.md#2026-11-14-utc--d01-actual-owner-decision)
+are now recorded separately from P1's recommendation. **L01 remains
+observation-only; B09 blocked and unimplemented; 2 backend + 4 testnet remain.**
+D04 and final public D05 remain OPEN. Original P1 findings, model, SUMMARY,
+coverage and historical acceptance requirements are preserved. This documentation
+record authorizes no successor, new mechanism or runtime work.
