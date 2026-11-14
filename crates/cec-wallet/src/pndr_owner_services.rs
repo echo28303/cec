@@ -7825,7 +7825,7 @@ fn operational_reader_config_requires_enrolled_primary_and_mandatory_current_aud
 fn ns8_r1_archive_budget_requires_exact_bob_and_live_action_cap() {
     let bob = Path::new(cec_core::pndr_swaps_s08_binding::RESTORED_OWNER_ROOT);
     let end = Instant::now() + Duration::from_secs(300);
-    for ordinal in [None, Some(1), Some(14), Some(18), Some(19), Some(22)] {
+    for ordinal in [None, Some(1), Some(14), Some(18), Some(19), Some(23)] {
         assert_eq!(
             publication_archive_budget(ordinal, bob, None).unwrap(),
             (60, None)
