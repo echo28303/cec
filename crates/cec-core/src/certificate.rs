@@ -582,6 +582,7 @@ impl<'a> Receipt<'a> {
                     candidate.body.kind,
                     cec_nam::operation::Kind::Transfer
                         | cec_nam::operation::Kind::DposClaim { .. }
+                        | cec_nam::operation::Kind::Vesting { .. }
                         | cec_nam::operation::Kind::DposAdmin { .. }
                         | cec_nam::operation::Kind::Swap { .. }
                         | cec_nam::operation::Kind::Register { .. }
@@ -633,6 +634,7 @@ impl<'a> Receipt<'a> {
                 candidate.body.kind,
                 cec_nam::operation::Kind::Transfer
                     | cec_nam::operation::Kind::DposClaim { .. }
+                    | cec_nam::operation::Kind::Vesting { .. }
                     | cec_nam::operation::Kind::DposAdmin { .. }
                     | cec_nam::operation::Kind::Swap { .. }
                     | cec_nam::operation::Kind::Register { .. }

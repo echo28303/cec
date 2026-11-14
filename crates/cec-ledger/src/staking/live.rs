@@ -22,15 +22,11 @@ pub fn live_registry_profile() -> Id {
 
 /// Closed current B03 capability: no public admission or administrator replacement.
 pub fn authority_continuity_profile() -> Id {
-    static PROFILE: std::sync::OnceLock<Id> = std::sync::OnceLock::new();
-    *PROFILE.get_or_init(|| digest(b"CEC/DPoS/B03/authority-continuity/v1", &[
-        &s07_profile(),
-        b"12000ms;five-block-epochs;128-blocks;32-stable-financial-slots;32-active;64-total-controls;192-native-keys;original-admin-only;D03-no-replacement;D02-permanent-decrease;H+2;all-old-all-target",
-        include_bytes!("live.rs"), include_bytes!("registry.rs"), include_bytes!("codec.rs"),
-        include_bytes!("scheduler.rs"), include_bytes!("entry.rs"), include_bytes!("mod.rs"),
-        include_bytes!("rewards.rs"), include_bytes!("../../../cec-nam/src/dpos/admin_control.rs"),
-        include_bytes!("../../../cec-core/src/handover.rs"), include_bytes!("../../../cec-core/src/handover_limits.rs"),
-    ]))
+    // Retained B03 identity, fixed before the B08 parameterized successor.
+    [
+        20, 77, 163, 1, 74, 18, 208, 11, 214, 106, 202, 124, 87, 144, 156, 158, 192, 168, 87, 163,
+        152, 222, 4, 168, 86, 218, 6, 14, 41, 151, 255, 85,
+    ]
 }
 
 #[derive(Clone, PartialEq, Eq)]

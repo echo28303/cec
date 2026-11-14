@@ -44,11 +44,15 @@ const dposP6Profile = "842cdcaa196b43e8866dd0b2db1cb65c3021d8105d04d1bb2b452f27c
 
 const dposP5Profile = "8dd8e7bab4efbf02638f72ee1399fc659e89da2c8cb8c602c6bb49b81d0f3eae"
 
+const b08ServiceRunRoot = "/media/echo/WD4TB1/privacy_coin/cec_subagents/nam-dpos-main-integration-source/.local/dpos-b08/native-01"
+const b08DescriptorSchema = "cec-network-dpos-b08-synthetic-local-v1"
+const b08Profile = "ffe42213be2fae2797a55b6e165cb07c4fc0ce4a328c058c68ca0b6de51f7de3"
+
 const b07ServiceRunRoot = "/media/echo/WD4TB1/privacy_coin/cec_subagents/nam-dpos-main-integration-source/.local/dpos-b07/service-01"
 const b07DescriptorSchema = "cec-network-dpos-b07-service-local-v1"
 
 func continuityDescriptor(schema string) bool {
-	return schema == continuityDescriptorSchema || schema == b07DescriptorSchema
+	return schema == continuityDescriptorSchema || schema == b07DescriptorSchema || schema == b08DescriptorSchema
 }
 
 const continuityDescriptorSchema = "cec-network-dpos-b03-authority-continuity-local-v1"
@@ -141,6 +145,9 @@ func readDposP3Descriptor(genesis *types.GenesisDoc, config string) (*dposP3Desc
 	if strings.HasPrefix(selector.Schema, "cec-network-dpos-s07-") && selector.Schema != "cec-network-dpos-s07-core-v1" {
 		return nil, errors.New("unsupported S07 descriptor refused")
 	}
+	if strings.HasPrefix(selector.Schema, "cec-network-dpos-b08-") && selector.Schema != b08DescriptorSchema {
+		return nil, errors.New("unsupported B08 native descriptor refused")
+	}
 	if strings.HasPrefix(selector.Schema, "cec-network-dpos-b07-") && selector.Schema != b07DescriptorSchema {
 		return nil, errors.New("unsupported B07 native descriptor refused")
 	}
@@ -159,13 +166,15 @@ func readDposP3Descriptor(genesis *types.GenesisDoc, config string) (*dposP3Desc
 				Profile string `json:"local_profile_hex"`
 			} `json:"staking"`
 		}
-		if json.Unmarshal(raw, &crossed) == nil && (crossed.Staking.Profile == operationalProfile || crossed.Staking.Profile == lifecycleProfile || crossed.Staking.Profile == continuityProfile) {
+		if json.Unmarshal(raw, &crossed) == nil && (crossed.Staking.Profile == operationalProfile || crossed.Staking.Profile == lifecycleProfile || crossed.Staking.Profile == continuityProfile || crossed.Staking.Profile == b08Profile) {
 			return nil, errors.New("crossed operational entry profile refused")
 		}
 		return nil, nil
 	}
 	profile := dposP3Profile
-	if continuityDescriptor(selector.Schema) {
+	if selector.Schema == b08DescriptorSchema {
+		profile = b08Profile
+	} else if continuityDescriptor(selector.Schema) {
 		profile = continuityProfile
 	} else if selector.Schema == lifecycleDescriptorSchema {
 		profile = lifecycleProfile
@@ -218,6 +227,9 @@ func readDposP3Descriptor(genesis *types.GenesisDoc, config string) (*dposP3Desc
 		if unit == 0 || unit > 86400 || descriptor.Staking.Trust != unit*5 || descriptor.Staking.Evidence != unit*6 || descriptor.Staking.Unbonding != unit*7 {
 			return nil, refused
 		}
+	}
+	if descriptor.Schema == b08DescriptorSchema && descriptor.Staking.Minimum != 10 {
+		return nil, refused
 	}
 	keys, financial, peers := map[string]bool{}, map[string]bool{}, map[string]bool{}
 	for _, member := range descriptor.Roster {

@@ -178,7 +178,10 @@ fn fee_decode(raw: &[u8]) -> Result<crate::FeeHolding> {
     }
     Ok(holding)
 }
+#[path = "b08_snapshot.rs"]
+mod b08_snapshot;
 mod payment_row;
+pub use b08_snapshot::B08SnapshotFormat;
 
 #[derive(Clone)]
 pub struct PagedStateDescriptor {
@@ -562,6 +565,7 @@ pub struct PagedLedgerWork {
     pub index_encoded_bytes_loaded: u64,
 }
 pub struct PagedLedger {
+    b08_snapshot_format: Option<B08SnapshotFormat>,
     directory: PathBuf,
     descriptor: Arc<NetworkDescriptor>,
     head: PagedStateDescriptor,
@@ -857,6 +861,7 @@ impl PagedLedger {
             };
             head.check_shape()?;
             Ok(Self {
+                b08_snapshot_format: None,
                 directory: directory.to_path_buf(),
                 descriptor: Arc::new(ledger.descriptor().clone()),
                 head,
@@ -1036,6 +1041,7 @@ impl PagedLedger {
         )
         .map_err(tree_error)?;
         let mut ledger = Self {
+            b08_snapshot_format: None,
             directory: directory.to_path_buf(),
             descriptor: Arc::new(descriptor),
             head: head.clone(),
@@ -1100,7 +1106,10 @@ impl PagedLedger {
         &self.descriptor
     }
     pub fn public_root_descriptor(&self) -> Result<Vec<u8>> {
-        self.head.encode()
+        match self.b08_snapshot_format {
+            Some(format) => self.head.encode_b08(format),
+            None => self.head.encode(),
+        }
     }
     pub fn work(&self) -> PagedLedgerWork {
         self.work

@@ -614,6 +614,7 @@ dependencies = [
  "cec-ledger",
  "cec-nam",
  "cec-store",
+ "cec-wallet",
  "ed25519-dalek",
  "hex",
  "libc",

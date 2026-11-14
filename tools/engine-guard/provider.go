@@ -166,6 +166,17 @@ func validatedGenesis(home string, id identity, opts launchOptions) (*types.Gene
 	if p3err != nil {
 		return nil, b, p3err
 	}
+	if descriptor != nil && descriptor.Schema == b08DescriptorSchema {
+		matched := false
+		for i := 0; i < 4; i++ {
+			if home == filepath.Join(b08ServiceRunRoot, fmt.Sprintf("v%d/engine", i)) && opts.GuardDirectory == filepath.Join(b08ServiceRunRoot, fmt.Sprintf("v%d/guard", i)) {
+				matched = true
+			}
+		}
+		if !matched {
+			return nil, b, errors.New("B08 exact native home refused")
+		}
+	}
 	if descriptor != nil && descriptor.Schema == b07DescriptorSchema {
 		matched := false
 		for i := 0; i < 4; i++ {
@@ -198,7 +209,7 @@ func validatedGenesis(home string, id identity, opts launchOptions) (*types.Gene
 	pub, _ := hex.DecodeString(id.PublicKey)
 	index, val := types.NewValidatorSet(vals).GetByAddress(ed25519.PubKey(pub).Address())
 	if val == nil || !bytes.Equal(val.PubKey.Bytes(), pub) {
-		if descriptor == nil || descriptor.Schema == b07DescriptorSchema || !continuityDescriptor(descriptor.Schema) {
+		if descriptor == nil || (descriptor.Schema == b07DescriptorSchema || descriptor.Schema == b08DescriptorSchema) || !continuityDescriptor(descriptor.Schema) {
 			return nil, b, errors.New("native key absent from genesis")
 		}
 		// This is only a context projection. BIND/start still require retained PoP,

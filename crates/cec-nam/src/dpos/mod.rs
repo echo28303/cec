@@ -3,7 +3,7 @@
 //! authority, live nullifier consumption and durable effects belong to the ledger.
 pub mod admin;
 mod claim;
-mod gadget;
+pub(crate) mod gadget;
 mod proof;
 #[cfg(test)]
 mod tests;

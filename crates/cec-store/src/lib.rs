@@ -18,8 +18,8 @@ pub use storage_metrics::{
     StorageCounters, StorageMetric, StorageMetricUnavailable, StorageMetricsSnapshot,
 };
 pub use writer::{
-    ArtifactKind, B06FinancialAuthority, CheckpointRecord, CommittedHead, DurableWriter,
-    EnrolledWriterAdmission, FinancialCandidateStatus, FinancialHandoverStatus,
+    ArtifactKind, B06FinancialAuthority, B08WriterContinuity, CheckpointRecord, CommittedHead,
+    DurableWriter, EnrolledWriterAdmission, FinancialCandidateStatus, FinancialHandoverStatus,
     HistoricalPaymentDuties, NativeAuthorityMember, NativeAuthorityProjection,
     PAYMENT_BACKLOG_LIMIT, PAYMENT_BACKLOG_SCHEMA, PAYMENT_BACKLOG_SCOPE, PaymentBacklogSnapshot,
     PaymentBacklogState, PaymentBacklogUnavailable, PendingCheckpointPage, PendingPublicationPage,

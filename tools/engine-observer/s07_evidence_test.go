@@ -629,6 +629,8 @@ func s07RunFixture(t *testing.T, root string, input io.Reader, output io.Writer)
 			}
 		case "resume_b05_f1_h2", "resume_b05_f1_timing_h6", "resume_b06_f1_h2", "resume_b06_f1_pre_enrollment_h2", "resume_b06_f1_pre_protection_h2", "resume_b06_f1_first_protection_h2", "resume_b06_f1_guarded_bootstrap_h2", "resume_b06_f1_before_prepare_h3", "resume_b06_f1_before_worker_completion_h5", "resume_b06_f1_after_history_collector_h6", "resume_b06_f1_before_submit_continuation_h8", "resume_b06_f1_before_submit_continuation_h9", "resume_b06_f1_effectful_tail_h11", "resume_b06_f1_completed_restore_h13":
 			response, err = b05F1ResumeH2(&f, raw)
+		case "resume_b08_original_first_block":
+			response, err = b08ResumeOriginalFirstBlock(&f, raw)
 		case "resume_b04_exact_prefix":
 			response, err = b04ResumeExactPrefix(&f, raw)
 		case "resume_b04_surviving_prefix":
@@ -661,6 +663,253 @@ func s07RunFixture(t *testing.T, root string, input io.Reader, output io.Writer)
 	}
 	return errors.New("S07_INPUT_CLOSED")
 }
+
+// Sole diagnosed B08 first-block boundary. The retained incomplete request
+// lacks PreviousKeyed, so s07Block returns before any llwrCommit. This restores
+// height zero from the same original initialization without writing or signing.
+func b08ResumeOriginalFirstBlock(f *s03Fixture, raw []byte) (interface{}, error) {
+	const component = "/media/echo/WD4TB1/privacy_coin/cec_subagents/nam-dpos-main-integration-source/.local/dpos-b08/component-upgrade-01"
+	if f.root != filepath.Join(component, "public") {
+		return nil, errors.New("B08_FIRST_EXACT_ROOT")
+	}
+	return b08ReconcileOriginalFirstBlock(f, raw, component)
+}
+
+// The production-dispatched wrapper above owns the one original component.
+// This helper permits a fresh isolated unit control without touching that root.
+func b08ReconcileOriginalFirstBlock(f *s03Fixture, raw []byte, component string) (interface{}, error) {
+	var request struct {
+		Op      string `json:"op"`
+		Purpose string `json:"purpose"`
+		Genesis string `json:"genesis_sha256"`
+		Refused string `json:"refused_request_sha256"`
+	}
+	if f.root != filepath.Join(component, "public") || f.genesis != nil || f.keys != nil || f.height != 0 || llwrDecode(raw, &request) != nil || request.Op != "resume_b08_original_first_block" || request.Purpose != "same-original-b08-first-block-before-signature" {
+		return nil, errors.New("B08_FIRST_RESUME_SHAPE")
+	}
+	decisions := filepath.Join(component, "driver-decisions")
+	for _, directory := range []string{component, f.root, decisions, filepath.Join(f.root, "blocks")} {
+		if b05F1Private(directory, true) != nil {
+			return nil, errors.New("B08_FIRST_PRIVATE_DIRECTORY")
+		}
+	}
+	names, err := os.ReadDir(decisions)
+	if err != nil || len(names) != 4 {
+		return nil, errors.New("B08_FIRST_DECISIONS")
+	}
+	expected := map[string]bool{"0000-request.json": true, "0000-response.json": true, "0001-request.json": true, "0002-request.json": true}
+	for _, name := range names {
+		if !expected[name.Name()] || b05F1Private(filepath.Join(decisions, name.Name()), false) != nil {
+			return nil, errors.New("B08_FIRST_DECISION_FILE")
+		}
+	}
+	originalResume, err := b05F1Read(filepath.Join(decisions, "0002-request.json"))
+	if err != nil || !bytes.Equal(bytes.TrimSpace(originalResume), bytes.TrimSpace(raw)) {
+		return nil, errors.New("B08_FIRST_RESUME_INTENT")
+	}
+	publicNames, err := os.ReadDir(f.root)
+	if err != nil || len(publicNames) != 3 {
+		return nil, errors.New("B08_FIRST_PUBLIC_INVENTORY")
+	}
+	publicExpected := map[string]bool{"engine-genesis.json": true, "native-roster.json": true, "blocks": true}
+	for _, name := range publicNames {
+		if !publicExpected[name.Name()] {
+			return nil, errors.New("B08_FIRST_PUBLIC_EXTRA")
+		}
+	}
+	blockNames, err := os.ReadDir(filepath.Join(f.root, "blocks"))
+	if err != nil || len(blockNames) != 0 {
+		return nil, errors.New("B08_FIRST_SIGNED_OUTPUT")
+	}
+	genesisRaw, err := b04ReadPublic(filepath.Join(f.root, "engine-genesis.json"))
+	if err != nil || digest(genesisRaw) != request.Genesis {
+		return nil, errors.New("B08_FIRST_GENESIS_PIN")
+	}
+	genesis, roster, err := loadGenesis(genesisRaw)
+	if err != nil {
+		return nil, err
+	}
+	descriptor, err := readNativeDescriptorSelection(genesis)
+	if err != nil || descriptor.Schema != b08LocalSchema || descriptor.Staking.Profile != b08LocalProfile || s07FixtureKeyedCapability(genesis) != b03AuthorityContinuityCapability {
+		return nil, errors.New("B08_FIRST_PROFILE")
+	}
+	initRaw, err := b05F1Read(filepath.Join(decisions, "0000-request.json"))
+	if err != nil {
+		return nil, err
+	}
+	defer clear(initRaw)
+	var init s03InitRequest
+	if llwrDecode(initRaw, &init) != nil || init.Op != "init" || len(init.Validators) != 4 || init.InitialSeconds != nil || init.InitialNanos != 0 {
+		return nil, errors.New("B08_FIRST_ORIGINAL_INIT")
+	}
+	app, err := llwrHex(init.AppStateHex, s03InputLimit/2)
+	initial, hashErr := llwrHash(init.AppHashHex)
+	params := types.DefaultConsensusParams()
+	params.Block.MaxBytes = 32 * 1024 * 1024
+	params.ABCI.VoteExtensionsEnableHeight = 0
+	if err != nil || hashErr != nil || init.ChainID != genesis.ChainID || !bytes.Equal(app, genesis.AppState) || !bytes.Equal(initial, genesis.AppHash) || !genesis.GenesisTime.Equal(time.Unix(100, 123).UTC()) || genesis.InitialHeight != 1 || !reflect.DeepEqual(params, genesis.ConsensusParams) {
+		return nil, errors.New("B08_FIRST_ORIGINAL_GENESIS")
+	}
+	resumed := s03Fixture{root: f.root, genesis: genesis, genesisSHA: request.Genesis, roster: roster, keys: make(map[string]ed25519.PrivKey, 4), previousRoster: roster, previousCommit: &types.Commit{}, previousResults: types.NewResults(nil).Hash()}
+	accepted := false
+	defer func() {
+		if !accepted {
+			resumed.clearKeys()
+		}
+	}()
+	public := make([]string, 4)
+	powers := make([]int64, 4)
+	for i, v := range init.Validators {
+		seed, e := llwrHex(v.SeedHex, 32)
+		saved, readErr := b05F1Read(filepath.Join(component, fmt.Sprintf("native-%d.seed", i)))
+		same := e == nil && readErr == nil && len(seed) == 32 && bytes.Equal(seed, saved)
+		clear(saved)
+		if !same {
+			clear(seed)
+			return nil, errors.New("B08_FIRST_ORIGINAL_KEY")
+		}
+		key := ed25519.PrivKey(stded.NewKeyFromSeed(seed))
+		clear(seed)
+		init.Validators[i].SeedHex = ""
+		address := string(key.PubKey().Address())
+		bound := false
+		for _, member := range genesis.Validators {
+			if bytes.Equal(member.PubKey.Bytes(), key.PubKey().Bytes()) && member.Power == v.Power {
+				bound = true
+			}
+		}
+		if !bound || resumed.keys[address] != nil {
+			clear(key)
+			return nil, errors.New("B08_FIRST_KEY_BINDING")
+		}
+		resumed.keys[address] = key
+		public[i], powers[i] = hex.EncodeToString(key.PubKey().Bytes()), v.Power
+	}
+	rosterRaw, err := json.Marshal(map[string]interface{}{"schema": "cec-swaps-s03-native-roster-v1", "public_keys_hex": public, "powers": powers, "fixture_only": true})
+	savedRoster, readErr := b04ReadPublic(filepath.Join(f.root, "native-roster.json"))
+	if err != nil || readErr != nil || !bytes.Equal(rosterRaw, savedRoster) {
+		return nil, errors.New("B08_FIRST_ORIGINAL_ROSTER")
+	}
+	responseRaw, err := b05F1Read(filepath.Join(decisions, "0000-response.json"))
+	var initialized struct {
+		Op      string            `json:"op"`
+		Genesis string            `json:"genesis_sha256"`
+		Params  s07EvidenceParams `json:"native_evidence_params"`
+	}
+	if err != nil || llwrDecode(responseRaw, &initialized) != nil || initialized.Op != "init" || initialized.Genesis != request.Genesis || !reflect.DeepEqual(initialized.Params, s07NativeEvidenceParams(&resumed)) {
+		return nil, errors.New("B08_FIRST_ORIGINAL_RESPONSE")
+	}
+	refused, err := b05F1Read(filepath.Join(decisions, "0001-request.json"))
+	if err != nil || digest(refused) != request.Refused {
+		return nil, errors.New("B08_FIRST_REFUSED_PIN")
+	}
+	var first s07BlockRequest
+	if llwrDecode(refused, &first) != nil || first.Op != "block" || first.Height != 1 || first.PreviousKeyed != nil || first.CurrentKeyed == nil || first.NextKeyed == nil || first.Current != nil || first.Next != nil || first.Header != init.AppHashHex || len(first.Entries) != 1 || first.Seconds == nil || *first.Seconds != 100 || first.Nanos != 123 || first.Evidence != "none" {
+		return nil, errors.New("B08_FIRST_ORIGINAL_REQUEST")
+	}
+	// The exact original is replayed only to its pre-signature guard. A
+	// different error or any state advance is uncertainty, never retry authority.
+	_, refusal := s07Block(&resumed, refused)
+	if refusal == nil || refusal.Error() != "S08_KEYED_AUTHORITY_REQUIRED" || resumed.height != 0 || !resumed.previousID.IsZero() {
+		return nil, errors.New("B08_FIRST_NOT_ZERO_SIGN_GUARD")
+	}
+	blockNames, err = os.ReadDir(filepath.Join(f.root, "blocks"))
+	if err != nil || len(blockNames) != 0 {
+		return nil, errors.New("B08_FIRST_POST_GUARD_OUTPUT")
+	}
+	*f = resumed
+	accepted = true
+	return map[string]interface{}{"op": request.Op, "genesis_sha256": request.Genesis, "height": 0, "new_signatures": 0, "refused_request_sha256": request.Refused}, nil
+}
+
+func TestB08OriginalFirstBlockContinuation(t *testing.T) {
+	component := t.TempDir()
+	if err := os.Chmod(component, 0700); err != nil {
+		t.Fatal(err)
+	}
+	root := filepath.Join(component, "public")
+	decisions := filepath.Join(component, "driver-decisions")
+	for _, directory := range []string{root, decisions} {
+		if err := os.Mkdir(directory, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	validators := make([]map[string]interface{}, 4)
+	roster := make([]map[string]string, 4)
+	for i := 0; i < 4; i++ {
+		seed := bytes.Repeat([]byte{byte(171 + i)}, 32)
+		key := ed25519.PrivKey(stded.NewKeyFromSeed(seed))
+		validators[i] = map[string]interface{}{"seed_hex": hex.EncodeToString(seed), "power": 10}
+		roster[i] = map[string]string{"comet_public_key_hex": hex.EncodeToString(key.PubKey().Bytes())}
+		clear(key)
+		if err := llwrWrite(filepath.Join(component, fmt.Sprintf("native-%d.seed", i)), seed); err != nil {
+			t.Fatal(err)
+		}
+		clear(seed)
+	}
+	descriptor, _ := json.Marshal(map[string]interface{}{"schema_version": b08LocalSchema, "roster": roster, "staking": map[string]string{"local_profile_hex": b08LocalProfile}})
+	app, _ := json.Marshal(map[string]string{"schema_version": "cec-engine-app-state-nam-v1", "network_descriptor_hex": hex.EncodeToString(descriptor)})
+	initial := strings.Repeat("18", 32)
+	initRaw, _ := json.Marshal(map[string]interface{}{"op": "init", "chain_id": "cec0-b08-first-block-unit", "app_state_hex": hex.EncodeToString(app), "app_hash_hex": initial, "validators": validators})
+	producer := s03Fixture{root: root}
+	defer producer.clearKeys()
+	initialized, err := s08FixtureInit(&producer, initRaw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	initialized.(map[string]interface{})["native_evidence_params"] = s07NativeEvidenceParams(&producer)
+	response, _ := json.Marshal(initialized)
+	seconds := int64(100)
+	first := s07BlockRequest{Op: "block", Height: 1, Header: initial, Entries: []string{hex.EncodeToString([]byte("component-only-native-entry"))}, Evidence: "none", CurrentKeyed: evidenceSetWire(producer.roster), NextKeyed: evidenceSetWire(producer.roster), Seconds: &seconds, Nanos: 123}
+	refused, _ := json.Marshal(first)
+	if _, err = s07Block(&producer, refused); err == nil || err.Error() != "S08_KEYED_AUTHORITY_REQUIRED" || producer.height != 0 {
+		t.Fatal("original was not the zero-sign guard")
+	}
+	resume, _ := json.Marshal(map[string]interface{}{"op": "resume_b08_original_first_block", "purpose": "same-original-b08-first-block-before-signature", "genesis_sha256": producer.genesisSHA, "refused_request_sha256": digest(refused)})
+	for name, raw := range map[string][]byte{"0000-request.json": initRaw, "0000-response.json": response, "0001-request.json": refused, "0002-request.json": resume} {
+		if err := llwrWrite(filepath.Join(decisions, name), raw); err != nil {
+			t.Fatal(err)
+		}
+	}
+	foreign := s03Fixture{root: root}
+	if _, err = b08ResumeOriginalFirstBlock(&foreign, resume); err == nil {
+		t.Fatal("production exact-root guard bypassed")
+	}
+	// Missing original custody must refuse without initialization or signing.
+	saved := filepath.Join(component, "native-0.seed")
+	held := filepath.Join(component, "held-native-0.seed")
+	if err := os.Rename(saved, held); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = b08ReconcileOriginalFirstBlock(&foreign, resume, component); err == nil {
+		t.Fatal("missing original key accepted")
+	}
+	if err := os.Rename(held, saved); err != nil {
+		t.Fatal(err)
+	}
+	restored := s03Fixture{root: root}
+	defer restored.clearKeys()
+	result, err := b08ReconcileOriginalFirstBlock(&restored, resume, component)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.(map[string]interface{})["new_signatures"] != 0 || restored.height != 0 {
+		t.Fatal("resume changed signing position")
+	}
+	first.PreviousKeyed = evidenceSetWire(producer.roster)
+	corrected, _ := json.Marshal(first)
+	if _, err = s07Block(&restored, corrected); err != nil {
+		t.Fatal(err)
+	}
+	if restored.height != 1 {
+		t.Fatal("corrected original did not reach first block")
+	}
+	later := s03Fixture{root: root}
+	if _, err = b08ReconcileOriginalFirstBlock(&later, resume, component); err == nil {
+		t.Fatal("signed first block allowed another zero-sign continuation")
+	}
+}
+
 func TestS07SignedEvidenceFixture(t *testing.T) {
 	root := os.Getenv("CEC_S07_SIGNED_ROOT")
 	if root == "" {

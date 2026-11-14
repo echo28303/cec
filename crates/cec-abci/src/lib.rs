@@ -4,6 +4,7 @@
 
 pub mod application;
 pub mod audit;
+pub mod b08_snapshot;
 pub mod callback_metrics;
 mod candidate_cache;
 pub mod cli;
@@ -71,3 +72,6 @@ mod b05_f1_owner_tests;
 
 #[cfg(all(test, feature = "pndr-local-network-candidate"))]
 mod b07_service_tests;
+
+#[cfg(all(test, feature = "pndr-local-network-candidate"))]
+mod b08_native_tests;

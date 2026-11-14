@@ -96,7 +96,7 @@ func continuityCandidate(raw []byte) (statement, message, signature []byte, err 
 func (p operationalProjection) continuityKeys() (operationalKeys, error) {
 	k := operationalKeys{original: map[string]bool{}, continuity: &continuityKeyHistory{pools: map[string]*continuityPool{}}}
 	fail := func() (operationalKeys, error) { return k, errors.New("B03 authenticated authority history refused") }
-	if p.ProfileHex != continuityProfile || len(p.LiveControls) > 64 || len(p.LiveCandidates) < 4 || len(p.LiveCandidates) > 128 || len(p.FinancialMapping) < 4 || len(p.FinancialMapping) > 32 {
+	if (p.ProfileHex != continuityProfile && p.ProfileHex != b08Profile) || len(p.LiveControls) > 64 || len(p.LiveCandidates) < 4 || len(p.LiveCandidates) > 128 || len(p.FinancialMapping) < 4 || len(p.FinancialMapping) > 32 {
 		return fail()
 	}
 	used := map[string]bool{}

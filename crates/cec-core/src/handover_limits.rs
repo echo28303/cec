@@ -112,3 +112,58 @@ pub const B03_MAX_COMPLETION_BYTES: usize = b"CEC-HANDOVER-COMPLETE-v3\0".len()
     + B03_MAX_MANIFEST_BYTES
     + 1
     + B03_MAX_ACTIVE * (4 + B03_MAX_ACK_BYTES);
+
+// B08-only envelope: recompute every dependent byte limit from sixteen cuts.
+pub const B08_MAX_TRANSITIONS: u8 = 16;
+pub const B08_MAX_INTENTS: usize = B03_MAX_PAYMENTS * 3 * (B08_MAX_TRANSITIONS as usize + 1);
+pub const B08_MAX_PROJECTION_BYTES: usize = b"CEC-HANDOVER-SAFETY-v3\0".len()
+    + 8
+    + 8
+    + 1
+    + 4 * 4
+    + B03_MAX_PAYMENTS * (32 + 1 + 3 * 32 + 1 + 41 + 1)
+    + B03_MAX_PAYMENTS * 64 * 75
+    + B08_MAX_INTENTS * 73
+    + B03_MAX_PAYMENTS * 129;
+pub const B08_MAX_REPORT_BYTES: usize = b"CEC-HANDOVER-REPORT-v3\0".len()
+    + 4
+    + B03_MAX_TRANSITION_BYTES
+    + 4
+    + 8
+    + 4
+    + B08_MAX_PROJECTION_BYTES
+    + 4
+    + 4 * B03_MAX_PAYMENTS
+    + B03_MAX_DEPENDENCY_UNION_BYTES
+    + 64;
+pub const B08_MAX_REPORT_INDEX_BYTES: usize = b"CEC-HANDOVER-REPORT-v3\0".len()
+    + 4
+    + B03_MAX_TRANSITION_BYTES
+    + 4
+    + 8
+    + 4
+    + 128
+    + 4
+    + 64
+    + 8
+    + 8
+    + 1
+    + 4
+    + 4 * B03_MAX_PAYMENTS
+    + B03_MAX_PAYMENTS.div_ceil(8)
+    + (B03_MAX_PAYMENTS * 64).div_ceil(8)
+    + B08_MAX_INTENTS.div_ceil(8)
+    + B03_MAX_PAYMENTS.div_ceil(8);
+pub const B08_MAX_MANIFEST_BYTES: usize = b"CEC-HANDOVER-MANIFEST-v3\0".len()
+    + 1
+    + 4
+    + B08_MAX_PROJECTION_BYTES
+    + 4
+    + 4 * B03_MAX_PAYMENTS
+    + B03_MAX_DEPENDENCY_UNION_BYTES
+    + B03_MAX_ACTIVE * (4 + B08_MAX_REPORT_INDEX_BYTES);
+pub const B08_MAX_COMPLETION_BYTES: usize = b"CEC-HANDOVER-COMPLETE-v3\0".len()
+    + 4
+    + B08_MAX_MANIFEST_BYTES
+    + 1
+    + B03_MAX_ACTIVE * (4 + B03_MAX_ACK_BYTES);

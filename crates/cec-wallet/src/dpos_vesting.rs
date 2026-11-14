@@ -1,0 +1,250 @@
+//! Protected private custody for the exact locked-right delivery. Public history
+//! cannot recover the owner seed, output opening or original proof intent.
+use crate::{Result, WalletError};
+use age::x25519;
+use cec_core::Id;
+use cec_ledger::Ledger;
+use cec_nam::{
+    note::{self, FieldBytes, Opening},
+    operation::{Body, Candidate, Context, Kind},
+    proof::SpendWitness,
+    vesting::{Artifacts, Statement},
+};
+use serde::{Deserialize, Serialize};
+use zeroize::{Zeroize, Zeroizing};
+
+const MAX_ARCHIVE: usize = 160 * 1024;
+const PURPOSE: &str = "cec-owner-vesting-delivery-private-v1";
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PrivateDelivery {
+    schema: String,
+    seed: [u8; 32],
+    body: Vec<u8>,
+    opening: Vec<u8>,
+    candidate: Option<Vec<u8>>,
+}
+impl Drop for PrivateDelivery {
+    fn drop(&mut self) {
+        self.seed.zeroize();
+        self.opening.zeroize();
+    }
+}
+fn private(
+    seed: &[u8; 32],
+    body: &Body,
+    opening: &Opening,
+    candidate: Option<&Candidate>,
+) -> Result<PrivateDelivery> {
+    let Kind::Vesting { statement } = &body.kind else {
+        return Err(WalletError::Artifact);
+    };
+    let statement = Statement::decode(statement).map_err(|_| WalletError::Artifact)?;
+    statement
+        .check_body(body)
+        .map_err(|_| WalletError::Artifact)?;
+    let secret = crate::nam_spending_secret(seed)?;
+    if statement.owner.bytes() != crate::nam_owner_from_seed(seed)?
+        || opening.asset != note::NATIVE
+        || opening.amount != statement.amount
+        || opening.owner != statement.owner
+        || opening.commitment().map_err(|_| WalletError::Note)? != statement.output
+    {
+        return Err(WalletError::Note);
+    }
+    opening
+        .nullifier(secret.field())
+        .map_err(|_| WalletError::Note)?;
+    if let Some(candidate) = candidate {
+        if candidate.body != *body {
+            return Err(WalletError::Artifact);
+        }
+        Artifacts::shared()
+            .map_err(|_| WalletError::Artifact)?
+            .verify(body, &candidate.proof)
+            .map_err(|_| WalletError::Crypto)?;
+    }
+    Ok(PrivateDelivery {
+        schema: PURPOSE.into(),
+        seed: *seed,
+        body: body.encode().map_err(|_| WalletError::Artifact)?,
+        opening: opening.encode().map_err(|_| WalletError::Note)?.to_vec(),
+        candidate: candidate
+            .map(Candidate::encode)
+            .transpose()
+            .map_err(|_| WalletError::Artifact)?,
+    })
+}
+fn seal(data: &PrivateDelivery, recipient: &x25519::Recipient) -> Result<Vec<u8>> {
+    let bytes = Zeroizing::new(serde_json::to_vec(data).map_err(|_| WalletError::Artifact)?);
+    if bytes.len() > MAX_ARCHIVE {
+        return Err(WalletError::Limit);
+    }
+    age::encrypt(recipient, &bytes).map_err(|_| WalletError::Encryption)
+}
+/// Retain this ciphertext durably before producing the owner proof. The caller
+/// keeps the original recipient identity under its existing private custody.
+pub fn seal_intent(
+    seed: &[u8; 32],
+    context: &Context,
+    root: FieldBytes,
+    statement: &Statement,
+    opening: &Opening,
+    recipient: &x25519::Recipient,
+) -> Result<Vec<u8>> {
+    let body = Body {
+        context: context.clone(),
+        root,
+        nullifiers: vec![],
+        outputs: vec![statement.output],
+        fee: 0,
+        kind: Kind::Vesting {
+            statement: statement.encode().map_err(|_| WalletError::Artifact)?,
+        },
+    };
+    seal(&private(seed, &body, opening, None)?, recipient)
+}
+/// Completed exact candidate plus its original owner/output material. This is
+/// recovery custody, not a public snapshot or an independent signing identity.
+pub fn seal_archive(
+    seed: &[u8; 32],
+    candidate: &Candidate,
+    opening: &Opening,
+    recipient: &x25519::Recipient,
+) -> Result<Vec<u8>> {
+    seal(
+        &private(seed, &candidate.body, opening, Some(candidate))?,
+        recipient,
+    )
+}
+pub struct RecoveredDelivery {
+    candidate: Candidate,
+    opening: Opening,
+    secret: FieldBytes,
+}
+impl Drop for RecoveredDelivery {
+    fn drop(&mut self) {
+        self.secret.zeroize();
+    }
+}
+impl RecoveredDelivery {
+    pub fn candidate(&self) -> &Candidate {
+        &self.candidate
+    }
+    pub fn opening(&self) -> &Opening {
+        &self.opening
+    }
+    pub fn secret(&self) -> FieldBytes {
+        self.secret
+    }
+    fn included(&self, ledger: &Ledger) -> Result<(Id, u64, (u64, u32))> {
+        if self.candidate.body.context != *ledger.descriptor().nam_context() {
+            return Err(WalletError::Network);
+        }
+        let Kind::Vesting { statement } = &self.candidate.body.kind else {
+            return Err(WalletError::Artifact);
+        };
+        let s = Statement::decode(statement).map_err(|_| WalletError::Artifact)?;
+        let staking = ledger.staking().ok_or(WalletError::History)?;
+        s.check_locked(
+            staking.locked_allocation().ok_or(WalletError::History)?,
+            ledger.descriptor().nam_context(),
+            staking.binding(),
+            staking.config().local_profile,
+            ledger.height(),
+        )
+        .map_err(|_| WalletError::History)?;
+        let tx = self
+            .candidate
+            .identity()
+            .map_err(|_| WalletError::Artifact)?;
+        let inclusion = *ledger.applied().get(&tx).ok_or(WalletError::History)?;
+        staking
+            .committed_native_context(inclusion.0)
+            .map_err(|_| WalletError::History)?;
+        let payment = ledger
+            .committed_payments()
+            .iter()
+            .find(|p| p.payment().tx_id() == &tx)
+            .ok_or(WalletError::History)?;
+        if !staking.source_consumed(s.source())
+            || inclusion.0 < s.eligible_height
+            || payment.height() != inclusion.0
+            || payment.index() != inclusion.1
+            || payment.payment().bytes()
+                != self.candidate.encode().map_err(|_| WalletError::Artifact)?
+            || payment.payment().commitments()
+                != [self
+                    .opening
+                    .commitment()
+                    .map_err(|_| WalletError::Note)?
+                    .bytes()]
+            || ledger.commitments().get(payment.first_position() as usize)
+                != Some(&s.output.bytes())
+        {
+            return Err(WalletError::History);
+        }
+        Ok((tx, payment.first_position(), inclusion))
+    }
+    /// Genuine owner knowledge and the native append association must both hold.
+    /// The same recovered opening becomes an ordinary maintained spend witness.
+    pub fn spend_witness(&self, ledger: &Ledger) -> Result<SpendWitness> {
+        let (_, position, _) = self.included(ledger)?;
+        let nf = self
+            .opening
+            .nullifier(self.secret.field())
+            .map_err(|_| WalletError::Note)?;
+        if ledger.spends().contains_key(&nf.bytes()) {
+            return Err(WalletError::RecoveryGuarded);
+        }
+        let membership = ledger
+            .tree()
+            .nam_witness(position)
+            .map_err(|_| WalletError::History)?;
+        if membership
+            .root(self.opening.commitment().map_err(|_| WalletError::Note)?)
+            .bytes()
+            != ledger.root()
+        {
+            return Err(WalletError::History);
+        }
+        SpendWitness::new(self.opening.clone(), self.secret.field(), membership)
+            .map_err(|_| WalletError::Note)
+    }
+}
+/// Open from the encrypted archive alone and rejoin exact native committed
+/// history. A missing seed/opening/candidate or changed output must refuse.
+pub fn open_archive(
+    identity: &x25519::Identity,
+    ciphertext: &[u8],
+    ledger: &Ledger,
+) -> Result<RecoveredDelivery> {
+    if ciphertext.len() > MAX_ARCHIVE + 8192 {
+        return Err(WalletError::Limit);
+    }
+    let bytes = cec_swap_core::private_io::decrypt(identity, ciphertext, MAX_ARCHIVE)
+        .map_err(WalletError::from)?;
+    let data: PrivateDelivery =
+        serde_json::from_slice(&bytes).map_err(|_| WalletError::Artifact)?;
+    if data.schema != PURPOSE {
+        return Err(WalletError::Artifact);
+    }
+    let candidate = Candidate::decode(
+        data.candidate
+            .as_deref()
+            .ok_or(WalletError::RecoveryGuarded)?,
+    )
+    .map_err(|_| WalletError::Artifact)?;
+    let opening = Opening::decode(&data.opening).map_err(|_| WalletError::Note)?;
+    if candidate.body.encode().map_err(|_| WalletError::Artifact)? != data.body {
+        return Err(WalletError::Artifact);
+    }
+    private(&data.seed, &candidate.body, &opening, Some(&candidate))?;
+    let recovered = RecoveredDelivery {
+        candidate,
+        opening,
+        secret: crate::nam_spending_secret(&data.seed)?,
+    };
+    recovered.included(ledger)?;
+    Ok(recovered)
+}

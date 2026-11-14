@@ -40,9 +40,7 @@ impl LocalState {
             .and_then(|tag| self.authority_snapshots.get(&tag))
             .ok_or(Error::InvalidRoster)?;
         snapshot.check_with_capacity(selected)?;
-        if selected != Capacity::DposB03Local
-            && snapshot.members.iter().any(|(_, power)| *power == 0)
-        {
+        if !selected.stable_slots() && snapshot.members.iter().any(|(_, power)| *power == 0) {
             return Err(Error::InvalidRoster);
         }
         self.handover_capacity = Some(selected);
@@ -168,7 +166,7 @@ impl LocalState {
     /// Replay of that same checkpoint reconstructs it; no history is reset.
     pub fn suspend_financial_authority_with_capacity(&mut self, capacity: Capacity) -> Result<()> {
         self.require_handover_capacity(capacity)?;
-        if capacity != Capacity::DposB03Local {
+        if !capacity.stable_slots() {
             return Err(Error::InvalidAuthorization);
         }
         self.financial_suspended = true;
@@ -469,7 +467,7 @@ impl LocalState {
         capacity: Capacity,
     ) -> Result<()> {
         self.require_handover_capacity(capacity)?;
-        if capacity != Capacity::DposB03Local {
+        if !capacity.stable_slots() {
             return Err(Error::InvalidAuthorization);
         }
         self.check_transition(t)?;
@@ -529,7 +527,7 @@ impl LocalState {
             || h.signer != own_signer
             || !t.target.contains_signer(own_signer)
             || if h.joined {
-                capacity != Capacity::DposB03Local || t.old.contains_signer(own_signer)
+                !capacity.stable_slots() || t.old.contains_signer(own_signer)
             } else {
                 manifest
                     .reports
@@ -606,7 +604,7 @@ impl LocalState {
         capacity: Capacity,
     ) -> Result<()> {
         self.require_handover_capacity(capacity)?;
-        if capacity != Capacity::DposB03Local {
+        if !capacity.stable_slots() {
             return Err(Error::InvalidAuthorization);
         }
         completion.verify_bound_with_capacity(capacity)?;
@@ -1047,6 +1045,35 @@ mod completion_capacity_tests {
             Err(Error::CapacityExhausted)
         );
         assert_eq!(Capacity::DposB03Local.max_payments(), 512);
+    }
+    #[test]
+    fn b08_capacity_is_fresh_finite_and_does_not_inherit_b04() {
+        let (_, context, _keys, roster) = fixture();
+        let mut state = LocalState::new(context, 0, &roster).unwrap();
+        state
+            .enable_handover_with_capacity(Capacity::DposB08Local)
+            .unwrap();
+        assert_eq!(state.installed_transition_allowance(), 16);
+        assert_eq!(state.installed_local_payment_limit(), 16);
+        assert_eq!(
+            state.enable_handover_with_capacity(Capacity::DposB03Local),
+            Err(Error::InvalidState)
+        );
+        let genesis = [91; 32];
+        assert!(
+            state
+                .install_b04_local_capacity(
+                    crate::pndr_dpos_b04_capacity::test_extension(context, genesis),
+                    genesis
+                )
+                .is_err()
+        );
+        state.handover_count = 8;
+        assert_eq!(state.reserve(&facts(901)), Ok(Outcome::NewIntent));
+        state.handover_count = 16;
+        assert_eq!(state.reserve(&facts(902)), Err(Error::CapacityExhausted));
+        assert_eq!(state.reserve(&facts(901)), Ok(Outcome::ExistingIntent));
+        assert_eq!(Capacity::DposB03Local.max_transitions(), 8);
     }
     #[test]
     fn selected_s06_is_immutable_and_fresh_admission_uses_fifty() {

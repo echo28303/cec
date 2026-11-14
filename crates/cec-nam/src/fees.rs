@@ -104,6 +104,7 @@ pub fn candidate_resources(candidate: &Candidate) -> Result<ResourceUsage> {
         // Live staking checkpoint, entitlement/claim membership and immutable
         // cohort are checked in addition to the common monetary lookups.
         Kind::DposClaim { .. } => 3,
+        Kind::Vesting { .. } => 3,
         // Current registry, immutable origin/key history and exact sequence.
         Kind::DposAdmin { .. } => 3,
         Kind::Register { .. }

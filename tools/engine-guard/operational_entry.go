@@ -102,13 +102,13 @@ func readOperationalProjection(home string) (operationalProjection, error) {
 		return p, err
 	}
 	raw, err := readFile(filepath.Join(config, "cec-native-authority.json"), true, 9*1024*1024)
-	if err != nil || strictJSON(raw, &p) != nil || !((p.Schema == operationalProjectionSchema && p.ProfileHex == operationalProfile) || (p.Schema == lifecycleProjectionSchema && p.ProfileHex == lifecycleProfile) || (p.Schema == continuityProjectionSchema && p.ProfileHex == continuityProfile)) {
+	if err != nil || strictJSON(raw, &p) != nil || !((p.Schema == operationalProjectionSchema && p.ProfileHex == operationalProfile) || (p.Schema == lifecycleProjectionSchema && p.ProfileHex == lifecycleProfile) || (p.Schema == continuityProjectionSchema && (p.ProfileHex == continuityProfile || p.ProfileHex == b08Profile))) {
 		return p, errors.New("operational projection unavailable or wrong profile")
 	}
 	if p.Schema != continuityProjectionSchema && len(raw) > maxPrivateFile {
 		return p, errors.New("legacy operational projection bound")
 	}
-	if p.Schema == continuityProjectionSchema && p.Height > 128 {
+	if p.Schema == continuityProjectionSchema && (p.Height > 128 || (p.ProfileHex == b08Profile && p.Height > 64)) {
 		return p, errors.New("B03 native horizon")
 	}
 	// Retain explicit presence of nullable fields. This distinguishes an
@@ -157,7 +157,7 @@ func (p operationalProjection) matchContext(gen *types.GenesisDoc, d *dposP3Desc
 		((d.Schema == operationalDescriptorSchema && (p.Schema != operationalProjectionSchema || d.Staking.Profile != operationalProfile)) ||
 			(d.Schema == lifecycleDescriptorSchema && (p.Schema != lifecycleProjectionSchema || d.Staking.Profile != lifecycleProfile))) ||
 		p.ConfigHex != b.CECConfigHash || p.EngineGenesisSHA256 != b.GenesisSHA256 || p.ChainID != b.ChainID ||
-		p.ChainID != gen.ChainID || (continuityDescriptor(d.Schema) && (p.Schema != continuityProjectionSchema || d.Staking.Profile != continuityProfile)) ||
+		p.ChainID != gen.ChainID || (continuityDescriptor(d.Schema) && (p.Schema != continuityProjectionSchema || p.ProfileHex != d.Staking.Profile || (d.Schema == b08DescriptorSchema && d.Staking.Profile != b08Profile) || (d.Schema != b08DescriptorSchema && d.Staking.Profile != continuityProfile))) ||
 		p.GenesisHex != d.Genesis || p.ProofHex != d.Profile || len(p.Roster) != len(d.Roster) {
 		return errors.New("operational projection differs from frozen context")
 	}

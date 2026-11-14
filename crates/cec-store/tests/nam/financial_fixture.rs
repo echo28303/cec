@@ -251,7 +251,72 @@ fn fixture_from_base_with_sign_sink(
     liquid_owner: Option<FieldBytes>,
     operational: Option<&OperationalEntryFixtureKeys<'_>>,
     initial_rates: Option<(u32, u32)>,
+    sign_sink: Option<&mut dyn FnMut(&str, Id, &[u8], Option<&[u8]>)>,
+) -> (Fixture, gp::Plan) {
+    fixture_from_base_with_parameters(
+        public,
+        commissioned,
+        scale,
+        selector_extra,
+        selected_policy,
+        base,
+        native_keys,
+        liquid_owner,
+        operational,
+        initial_rates,
+        sign_sink,
+        None,
+    )
+}
+
+/// All B08-only values are fixed before any genesis owner proof or signature.
+/// Existing fixtures retain their historical schedule, minimum and owner.
+pub(crate) struct ProspectiveGenesisParameters {
+    pub(crate) schedule: gp::Schedule,
+    pub(crate) self_bond_minimum: u64,
+    pub(crate) locked_owner: FieldBytes,
+}
+
+pub(crate) fn fixture_with_prospective_genesis(
+    public: &[Id; 4],
+    artifacts: Arc<Artifacts>,
+    native: &[SigningKey; 4],
+    keys: &OperationalEntryFixtureKeys<'_>,
+    liquid_owner: FieldBytes,
+    parameters: ProspectiveGenesisParameters,
+    sink: &mut dyn FnMut(&str, Id, &[u8], Option<&[u8]>),
+) -> (Fixture, gp::Plan) {
+    parameters.schedule.validate().unwrap();
+    assert!(parameters.self_bond_minimum > 0 && parameters.self_bond_minimum <= 10);
+    fixture_from_base_with_parameters(
+        public,
+        false,
+        1,
+        false,
+        None,
+        Fixture::new_with_artifacts(public[0], artifacts),
+        Some(native),
+        Some(liquid_owner),
+        Some(keys),
+        None,
+        Some(sink),
+        Some(parameters),
+    )
+}
+
+fn fixture_from_base_with_parameters(
+    public: &[Id; 4],
+    commissioned: bool,
+    scale: u64,
+    selector_extra: bool,
+    selected_policy: Option<ResourcePolicy>,
+    base: Fixture,
+    native_keys: Option<&[SigningKey; 4]>,
+    liquid_owner: Option<FieldBytes>,
+    operational: Option<&OperationalEntryFixtureKeys<'_>>,
+    initial_rates: Option<(u32, u32)>,
     mut sign_sink: Option<&mut dyn FnMut(&str, Id, &[u8], Option<&[u8]>)>,
+    prospective: Option<ProspectiveGenesisParameters>,
 ) -> (Fixture, gp::Plan) {
     // Reuse proof material, but construct the required 150T public / 50T
     // PeerLync allocation classes before applying the staking partition.
@@ -281,7 +346,9 @@ fn fixture_from_base_with_sign_sink(
         asset: NATIVE,
         ordinal: 3,
         amount: 50 * gp::TRILLION,
-        owner: owner(44),
+        owner: prospective
+            .as_ref()
+            .map_or_else(|| owner(44), |p| p.locked_owner),
     });
     if selector_extra {
         let reserve = allocations
@@ -339,11 +406,14 @@ fn fixture_from_base_with_sign_sink(
             rules: [182; 32],
             cutoff_policy: [183; 32],
             finalizer: finalizer.verifying_key().to_bytes(),
-            protocol_self_bond_minimum: 1,
-            schedule: gp::Schedule {
-                origin_height: 10,
-                interval_blocks: 172800,
-            },
+            protocol_self_bond_minimum: prospective.as_ref().map_or(1, |p| p.self_bond_minimum),
+            schedule: prospective.as_ref().map_or(
+                gp::Schedule {
+                    origin_height: 10,
+                    interval_blocks: 172800,
+                },
+                |p| p.schedule,
+            ),
             classes: state
                 .allocations()
                 .iter()
@@ -392,7 +462,7 @@ fn fixture_from_base_with_sign_sink(
             initial_commission: rate,
             commission: rate,
             maximum_commission: initial_rates.map_or(rate, |rates| rates.1),
-            self_bond_minimum: 1,
+            self_bond_minimum: prospective.as_ref().map_or(1, |p| p.self_bond_minimum),
             metadata: "S05-P4 synthetic pool".to_owned(),
             sequence: 0,
             paused: false,
@@ -527,7 +597,7 @@ fn fixture_from_base_with_sign_sink(
             .collect::<Vec<_>>()
     );
     descriptor["staking"] = json!({
-        "initial_height":1,"protocol_minimum":1,
+        "initial_height":1,"protocol_minimum":prospective.as_ref().map_or(1, |p| p.self_bond_minimum),
         "trust_seconds":5,"evidence_seconds":6,"unbonding_seconds":7,
         "local_profile_hex":hex::encode(cec_ledger::staking::financial_handover_core_profile())
     });

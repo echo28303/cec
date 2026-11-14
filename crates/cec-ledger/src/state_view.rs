@@ -360,6 +360,7 @@ impl<'a, V: StateView> Evaluator<'a, V> {
                 | cec_nam::operation::Kind::Rotate { .. }
                 | cec_nam::operation::Kind::DposClaim { .. }
                 | cec_nam::operation::Kind::DposAdmin { .. }
+                | cec_nam::operation::Kind::Vesting { .. }
                 | cec_nam::operation::Kind::Swap { .. }
         ) {
             return Err(LedgerError::UnsupportedKind);
@@ -443,6 +444,18 @@ impl<'a, V: StateView> Evaluator<'a, V> {
             return Err(LedgerError::UnsupportedKind);
         }
         let payment = self.verify(crypto, bytes)?;
+        if let cec_nam::operation::Kind::Vesting { statement } = &candidate.body.kind {
+            let statement =
+                cec_nam::vesting::Statement::decode(statement).map_err(LedgerError::Nam)?;
+            // Ordinary admission uses only the committed native head. The
+            // authentic finalization fold rechecks its own exact current h.
+            if self.native.is_none() && !self.continuity_proposal {
+                let staking = self.view.staking().ok_or(LedgerError::UnsupportedKind)?;
+                staking
+                    .check_vesting(&statement, self.view.summary().height)
+                    .map_err(LedgerError::Staking)?;
+            }
+        }
         if matches!(
             candidate.body.kind,
             cec_nam::operation::Kind::DposAdmin { .. }
@@ -793,6 +806,19 @@ impl<'a, V: StateView> Evaluator<'a, V> {
                 registry
                     .apply(candidate, p.nam())
                     .map_err(LedgerError::Nam)?;
+                if let cec_nam::operation::Kind::Vesting { statement } = &candidate.body.kind {
+                    if !native_authenticated && !self.continuity_proposal {
+                        return Err(LedgerError::UnsupportedKind);
+                    }
+                    let statement =
+                        cec_nam::vesting::Statement::decode(statement).map_err(LedgerError::Nam)?;
+                    effects
+                        .staking
+                        .as_mut()
+                        .ok_or(LedgerError::UnsupportedKind)?
+                        .apply_vesting(&statement)
+                        .map_err(LedgerError::Staking)?;
+                }
                 if matches!(
                     candidate.body.kind,
                     cec_nam::operation::Kind::DposAdmin { .. }

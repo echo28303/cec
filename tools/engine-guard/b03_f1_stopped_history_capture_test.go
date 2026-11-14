@@ -26,6 +26,7 @@ import (
 	"github.com/cometbft/cometbft/types"
 )
 
+const b08ServiceRoot = "/media/echo/WD4TB1/privacy_coin/cec_subagents/nam-dpos-main-integration-source/.local/dpos-b08/native-01"
 const b07ServiceRoot = "/media/echo/WD4TB1/privacy_coin/cec_subagents/nam-dpos-main-integration-source/.local/dpos-b07/service-01"
 const b03F1NativeRoot = "/media/echo/WD4TB1/privacy_coin/cec_subagents/nam-dpos-main-integration-source/.local/dpos-b03-f1/native-01"
 const b03F2NativeRoot = "/media/echo/WD4TB1/privacy_coin/cec_subagents/nam-dpos-main-integration-source/.local/dpos-b03-f2/native-01"
@@ -34,6 +35,8 @@ const b03F1Height = int64(128)
 
 func b03FollowupCaptureSchemas(root string) (string, string) {
 	switch root {
+	case b08ServiceRoot:
+		return "cec-b08-stopped-public-history-job-v1", "cec-b08-stopped-public-history-capture-v1"
 	case b07ServiceRoot:
 		return "cec-b07-stopped-public-history-job-v1", "cec-b07-stopped-public-history-capture-v1"
 	case b03F1NativeRoot:
@@ -55,6 +58,9 @@ func b03FollowupCaptureDescriptorMatches(root, schema string) bool {
 	jobSchema, _ := b03FollowupCaptureSchemas(root)
 	if jobSchema == "" {
 		return false
+	}
+	if root == b08ServiceRoot {
+		return schema == b08DescriptorSchema
 	}
 	if root == b07ServiceRoot {
 		return schema == b07DescriptorSchema
@@ -104,15 +110,18 @@ type b03F1CaptureResult struct {
 
 func b03F1CaptureJobShape(j b03F1CaptureJob) error {
 	jobSchema, _ := b03FollowupCaptureSchemas(j.Run)
+	if j.Run == b08ServiceRoot && j.ExpectedHeight > 64 {
+		return errors.New("B08_CAPTURE_HEIGHT_BOUND")
+	}
 	if jobSchema == "" || j.Schema != jobSchema || !lowerHex(j.RunID, 16) || !lowerHex(j.ConfigHash, 32) || !lowerHex(j.Genesis, 32) || !lowerHex(j.Image, 32) || j.ExpectedHeight < 1 || j.ExpectedHeight > b03F1Height || len(j.Slots) < 1 || len(j.Slots) > 5 || filepath.Dir(j.Output) != filepath.Join(j.Run, "captures") || filepath.Base(j.Output) == "." {
 		return errors.New("B03_F1_CAPTURE_JOB_BINDING")
 	}
-	if j.Run == b07ServiceRoot && len(j.Slots) != 4 {
+	if (j.Run == b08ServiceRoot || j.Run == b07ServiceRoot) && len(j.Slots) != 4 {
 		return errors.New("B07_CAPTURE_FOUR_ORIGINALS")
 	}
 	seen := map[int]bool{}
 	for _, s := range j.Slots {
-		if j.Run == b07ServiceRoot && (s.Index < 0 || s.Index > 3) {
+		if (j.Run == b08ServiceRoot || j.Run == b07ServiceRoot) && (s.Index < 0 || s.Index > 3) {
 			return errors.New("B07_CAPTURE_ORIGINAL_SLOT")
 		}
 		if (j.Run == b05CaptureNativeRoot || j.Run == b05OfflineExportRoot) && s.Index > 4 {
@@ -243,7 +252,7 @@ func b03F1Capture(j b03F1CaptureJob) (result *b03F1CaptureResult, err error) {
 		} `json:"nodes"`
 	}
 	nodes := 6
-	if j.Run == b07ServiceRoot {
+	if j.Run == b08ServiceRoot || j.Run == b07ServiceRoot {
 		nodes = 4
 	}
 	if j.Run == b05CaptureNativeRoot || j.Run == b05OfflineExportRoot {
@@ -373,6 +382,9 @@ func TestB03F1StoppedPublicCaptureFromJob(t *testing.T) {
 	var job b03F1CaptureJob
 	if e != nil || strictJSON(raw, &job) != nil {
 		t.Fatal("B03_F1_CAPTURE_JOB_ENCODING")
+	}
+	if job.Run == b08ServiceRoot {
+		t.Fatal("B08_REQUIRES_ITS_EXACT_CAPTURE_SELECTOR")
 	}
 	result, e := b03F1Capture(job)
 	if e != nil {
@@ -595,6 +607,79 @@ func TestB07CaptureProducerConsumerExactBindings(t *testing.T) {
 		mutate(&wrong)
 		if b03F1CaptureJobShape(wrong) == nil {
 			t.Fatal("crossed B07 root/schema/topology accepted")
+		}
+	}
+}
+
+func TestB08StoppedPublicCaptureFromJob(t *testing.T) {
+	path := os.Getenv("CEC_B08_CAPTURE_JOB")
+	if path == "" {
+		t.Skip("no exact B08 stopped capture job")
+	}
+	raw, e := readFile(path, true, maxPrivateFile)
+	var job b03F1CaptureJob
+	if e != nil || strictJSON(raw, &job) != nil {
+		t.Fatal("B03_F1_CAPTURE_JOB_ENCODING")
+	}
+	if job.Run != b08ServiceRoot {
+		t.Fatal("B08_CAPTURE_EXACT_ROOT")
+	}
+	result, e := b03F1Capture(job)
+	if e != nil {
+		t.Fatalf("B03_F1_CAPTURE_REFUSED: %v", e)
+	}
+	raw, e = json.MarshalIndent(result, "", "  ")
+	if e != nil {
+		t.Fatal("B03_F1_CAPTURE_RESULT")
+	}
+	total := result.OutputBytes
+	if _, e = captureWrite(job.Output, "capture.json", append(raw, '\n'), &total, nsrCaptureTotal, true); e != nil || syncDirectory(job.Output, osDisk{}, "b03_f1_capture_complete") != nil {
+		t.Fatal("B03_F1_CAPTURE_RESULT_SYNC")
+	}
+}
+func TestB08CaptureProducerConsumerExactBindings(t *testing.T) {
+	if !b03FollowupCaptureDescriptorMatches(b08ServiceRoot, b08DescriptorSchema) ||
+		b03FollowupCaptureDescriptorMatches(b08ServiceRoot, continuityDescriptorSchema) {
+		t.Fatal("B08 root accepted historical descriptor domain")
+	}
+	for _, historical := range []struct{ root, schema string }{
+		{b03F1NativeRoot, continuityDescriptorSchema},
+		{b03F2NativeRoot, continuityDescriptorSchema},
+		{b05CaptureNativeRoot, continuityDescriptorSchema},
+		{b05OfflineExportRoot, continuityDescriptorSchema},
+		{b07ServiceRoot, b07DescriptorSchema},
+	} {
+		if !b03FollowupCaptureDescriptorMatches(historical.root, historical.schema) ||
+			b03FollowupCaptureDescriptorMatches(historical.root, b08DescriptorSchema) {
+			t.Fatal("historical root/domain mismatch or B08 domain accepted", historical.root)
+		}
+	}
+	if b03FollowupCaptureDescriptorMatches(b08ServiceRoot+"-other", b08DescriptorSchema) {
+		t.Fatal("unknown root accepted B08 descriptor domain")
+	}
+	schema, result := b03FollowupCaptureSchemas(b08ServiceRoot)
+	if schema != "cec-b08-stopped-public-history-job-v1" || result != "cec-b08-stopped-public-history-capture-v1" {
+		t.Fatal("B08 schema join")
+	}
+	j := b03F1CaptureJob{Schema: schema, Run: b08ServiceRoot, RunID: fmt.Sprintf("%032x", 1), ConfigHash: fmt.Sprintf("%064x", 2), Genesis: fmt.Sprintf("%064x", 3), Image: fmt.Sprintf("%064x", 4), ExpectedHeight: 1, Output: filepath.Join(b08ServiceRoot, "captures", "fresh-data-only")}
+	for i := 0; i < 4; i++ {
+		j.Slots = append(j.Slots, b03F1CaptureSlot{Index: i, PublicKey: fmt.Sprintf("%064x", i+10), NativeConfig: fmt.Sprintf("%064x", i+20), ExpectedAppHash: fmt.Sprintf("%064x", 30), ExpectedHeight: 1})
+	}
+	if e := b03F1CaptureJobShape(j); e != nil {
+		t.Fatal(e)
+	}
+	for _, mutate := range []func(*b03F1CaptureJob){
+		func(j *b03F1CaptureJob) { j.Schema = "cec-b03-f1-stopped-public-history-job-v1" },
+		func(j *b03F1CaptureJob) { j.Run += "-other" },
+		func(j *b03F1CaptureJob) { j.ExpectedHeight = 65 },
+		func(j *b03F1CaptureJob) { j.Slots = j.Slots[:3] },
+		func(j *b03F1CaptureJob) { j.Slots[3].Index = 4 },
+	} {
+		wrong := j
+		wrong.Slots = append([]b03F1CaptureSlot{}, j.Slots...)
+		mutate(&wrong)
+		if b03F1CaptureJobShape(wrong) == nil {
+			t.Fatal("crossed B08 root/schema/topology accepted")
 		}
 	}
 }

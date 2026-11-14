@@ -55,6 +55,8 @@ impl Artifacts {
                 include_bytes!("supply.rs"),
                 include_bytes!("proof.rs"),
                 include_bytes!("swap.rs"),
+                include_bytes!("vesting.rs"),
+                include_bytes!("dpos/gadget.rs"),
                 include_bytes!("../Cargo.toml"),
                 include_bytes!("../../../Cargo.lock"),
                 LAYOUT,
@@ -740,7 +742,7 @@ impl VerifiedOperation {
                     fee: self.0.body.fee,
                 }
             }
-            Kind::Transfer | Kind::Swap { .. } => Effects::Payment {
+            Kind::Transfer | Kind::Swap { .. } | Kind::Vesting { .. } => Effects::Payment {
                 nullifiers: &self.0.body.nullifiers,
                 outputs: &self.0.body.outputs,
                 fee: self.0.body.fee,
@@ -893,6 +895,9 @@ impl Verifier {
                     .verify_bound(&evidence, candidate.body.intent()?)
                     .map_err(|_| Reject::Proof)?,
             )
+        } else if matches!(candidate.body.kind, Kind::Vesting { .. }) {
+            crate::vesting::Artifacts::shared()?.verify(&candidate.body, &candidate.proof)?;
+            None
         } else if matches!(candidate.body.kind, Kind::Swap { .. }) {
             let Kind::Swap { statement } = &candidate.body.kind else {
                 unreachable!()

@@ -2662,6 +2662,7 @@ impl State {
         }
         for id in &self.consumed {
             if !credit_ids.contains(id)
+                && !self.is_vesting_source(id)
                 && !self.entries.contains_key(id)
                 && !self
                     .pools

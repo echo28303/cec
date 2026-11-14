@@ -214,9 +214,11 @@ impl LocalState {
     /// monetary, uncertainty, intent, capacity and halt history verbatim.
     pub fn transition_authority(&mut self, roster: &Roster) -> Result<()> {
         let keys = roster.keys().collect::<Vec<_>>();
-        if self.handover_capacity == Some(crate::handover::Capacity::DposB03Local) {
-            crate::handover::Snapshot::new(roster)?
-                .check_with_capacity(crate::handover::Capacity::DposB03Local)?;
+        if let Some(capacity) = self
+            .handover_capacity
+            .filter(|capacity| capacity.stable_slots())
+        {
+            crate::handover::Snapshot::new(roster)?.check_with_capacity(capacity)?;
             if keys.len() < self.roster_keys.len() || !keys.starts_with(&self.roster_keys) {
                 return Err(Error::InvalidRoster);
             }

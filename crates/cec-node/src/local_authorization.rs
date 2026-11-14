@@ -206,11 +206,18 @@ pub(crate) fn validate_configuration(config: &Config, genesis: &ApplicationGenes
         .iter()
         .position(|n| n["engine_node_id"] == config.engine_node_id)
         .ok_or(Code::WrongNetwork)?;
-    if descriptor.dpos_b07_local() {
-        let root = Path::new(cec_core::pndr_dpos_b07_binding::RUN_ROOT);
+    if descriptor.dpos_b08_local() || descriptor.dpos_b07_local() {
+        let root = Path::new(if descriptor.dpos_b08_local() {
+            cec_core::pndr_dpos_b08_binding::RUN_ROOT
+        } else {
+            cec_core::pndr_dpos_b07_binding::RUN_ROOT
+        });
         let owner = root.join(format!("v{own}"));
-        if !config.dpos_b07_local_service
-            || config.selected_financial_history()?.is_some()
+        if (if descriptor.dpos_b08_local() {
+            !config.dpos_b08_local_service || config.dpos_b07_local_service
+        } else {
+            !config.dpos_b07_local_service || config.dpos_b08_local_service
+        }) || config.selected_financial_history()?.is_some()
             || config.engine_genesis != owner.join("engine/config/genesis.json")
             || config.database != owner.join("writer/db")
             || config.identity != owner.join("writer/identity")
@@ -300,7 +307,7 @@ pub(crate) fn validate_configuration(config: &Config, genesis: &ApplicationGenes
     // The own address is the listener; remote addresses pass through the exact
     // test-owned byte relays admitted in this B07 permit. Relays grant no votes.
     let mut route_nodes = nodes.clone();
-    if descriptor.dpos_b07_local() {
+    if descriptor.dpos_b08_local() || descriptor.dpos_b07_local() {
         for (index, route_node) in route_nodes.iter_mut().enumerate() {
             if index != own {
                 let endpoint: std::net::SocketAddr = text(&route_node["financial_proxy_address"])?

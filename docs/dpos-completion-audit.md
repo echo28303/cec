@@ -1235,3 +1235,54 @@ closure failure is retained separately; the corrected test closure passed.
 Original native/financial evidence and all custody remain retained; no native
 invocation or financial effect was repeated for this integration. Main and
 codex/dpos publication/readback is separate per repository. **3 + 4; D04 OPEN.**
+
+### 2026-11-14 UTC — B08 owner approval and implementation in progress
+
+Todd separately explicitly approved the preliminary D05/D06 scope in the B08
+initiating message. D05 permits a fresh parameterized synthetic local backend
+fixture; its final public numerical configuration stays OPEN for B10/T01/T04.
+D06 selects synthetic-only initial public-testnet intent, with no mainnet rights
+from balances or participation. Release details and activation remain gated.
+
+B08 implements reproducible genesis publication, owner-authorized delivery of
+already-issued locked value, and one checked current-format snapshot boundary.
+Fresh local cadence is 12,000 ms/five-block epochs, compressed schedule origin0/
+interval1, positive self-bond10 and finite height64/B08 transition16 envelope.
+The packet proposal and B07 report alone granted no execution authority. Native
+first/last delivery and complete selected evidence remain pending at this dated
+entry: **3 backend + 4 testnet remain; D04 OPEN**. Original reports/coverage,
+B07 PENDING_UNKNOWN and all old custody are retained. See the
+[B08 contract](dpos-b08-genesis-vesting-continuity.md).
+
+### 2026-11-14 UTC — B08 full selected local backend PASS
+
+**B08 FULL SELECTED LOCAL PASS; 2 backend + 4 testnet remain; D04 OPEN.**
+Complete canonical network-genesis publication independently reconstructs the
+descriptor/config/genesis/partition and exact 200T/800T initial/future amounts.
+Owner revisions/dispositions/freeze and the finalizer's local receipt/adoption
+trust are explicit; a signature does not prove globally timely receipt.
+
+Actual ordinary native tranche1/45 deliveries at15/49 consume issued locked
+rights once. F53 authenticated by signedH54 shows 2T delivered, 43T unclaimed and
+zero issuance from delivery; total issued200,000,212,000,000 includes only53 normal
+4M subsidies. Genuine owner/output/refusal, exact retry, protected opening/receipt
+recovery and one unsubmitted owning-spend proof passed. No45-payout campaign.
+
+Specific fresh B08 snapshot p2-v2 JSON→CECDPS03/p2-v3 passed complete content and
+atomic interrupted-selection checks with a real pending original transfer, then
+the SAME full financial writer history reopened/completed that original once.
+Public import stays observation-only and grants no native signing. Nondefault
+height and near-exhaustion starts remain component DATA.
+
+Original invocation1 FAIL_CLEANUP/NOT_READY at45 remains622.253149s; first payment
+was retained, last had no duty. Signed stopped reconciliation preceded the same
+fixture's corrected invocation2,180.009411s, clean drain/reap/locks/24 sockets.
+Aggregate802.262560s, two of at most three invocations; no new fixture/proof/input,
+completed money replay, used-limit increase or original-deadline reset. Histories,
+historical reservations/dependencies, B07 UNKNOWN and old coverage remain intact.
+
+Preliminary D05 approval does not close final public numerical configuration;
+D06 selects synthetic-only intent without mainnet rights. Release/activation,
+D01/B09, D07/B10, T01–T04/S14 and D04 repair remain separately gated. Separate
+codex/dpos publication and full SHA/changed-file byte/mode verification follow
+the [maintained B08 contract](dpos-b08-genesis-vesting-continuity.md).

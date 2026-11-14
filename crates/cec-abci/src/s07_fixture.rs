@@ -131,6 +131,125 @@ impl Driver {
         driver.retained = Some((decisions, 0));
         driver
     }
+    /// Sole B08 pre-init routing correction: the original Rust harness rejected
+    /// Go CLI flags before reading stdin. Reuse its exact durable init request;
+    /// any public output, response or changed diagnostics forbids this path.
+    pub fn with_b08_original_preinit(
+        binary: &Path,
+        root: &Path,
+        timeout: Duration,
+        request: &Value,
+    ) -> (Self, Value) {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let parent = root.parent().unwrap();
+        let decisions = parent.join("driver-decisions");
+        for path in [root, decisions.as_path()] {
+            let m = fs::symlink_metadata(path).unwrap();
+            assert!(m.is_dir() && !m.file_type().is_symlink());
+            assert_eq!(m.uid(), unsafe { libc::geteuid() });
+            assert_eq!(m.permissions().mode() & 0o777, 0o700);
+        }
+        assert_eq!(
+            fs::read_dir(root).unwrap().count(),
+            0,
+            "public output forbids zero-sign pre-init continuation"
+        );
+        assert_eq!(fs::read_dir(&decisions).unwrap().count(), 1);
+        let retained = decisions.join("0000-request.json");
+        let m = fs::symlink_metadata(&retained).unwrap();
+        assert!(m.is_file() && !m.file_type().is_symlink());
+        assert_eq!(m.uid(), unsafe { libc::geteuid() });
+        assert_eq!(m.permissions().mode() & 0o777, 0o600);
+        assert_eq!(m.nlink(), 1);
+        assert_eq!(request["op"], "init");
+        let mut canonical = serde_json::to_vec(request).unwrap();
+        canonical.push(b'\n');
+        assert!(
+            fs::read(retained).unwrap() == canonical,
+            "original B08 pre-init request differs"
+        );
+        assert_eq!(
+            fs::read(parent.join("fixture-stderr.log")).unwrap(),
+            b"error: Unrecognized option: 't'\n"
+        );
+        assert!(
+            fs::read(parent.join("fixture-stdout.log"))
+                .unwrap()
+                .is_empty()
+        );
+        assert!(timeout.as_secs() > 0 && timeout.subsec_nanos() == 0);
+        let mut driver = Self::spawn(binary, root, &format!("{}s", timeout.as_secs()));
+        // The existing fsynced 0000-request is this operation's durable intent.
+        // Failure after this send is uncertain; public-output/response checks
+        // prohibit repeating this special correction after any actual init.
+        let response = driver.call(request.clone());
+        driver.retained = Some((decisions, 0));
+        driver.retain(0, "response", &response);
+        driver.retained.as_mut().unwrap().1 = 1;
+        (driver, response)
+    }
+    /// Sole B08 missing-first-previous-authority correction. The Go owner
+    /// independently reconstructs original height zero and replays only the
+    /// exact diagnosed pre-signature guard before acknowledging this resume.
+    pub fn with_b08_original_first_block(
+        binary: &Path,
+        root: &Path,
+        timeout: Duration,
+    ) -> (Self, Value) {
+        use sha2::{Digest, Sha256};
+        let component = root.parent().unwrap();
+        assert_eq!(
+            component,
+            Path::new(
+                "/media/echo/WD4TB1/privacy_coin/cec_subagents/nam-dpos-main-integration-source/.local/dpos-b08/component-upgrade-01"
+            )
+        );
+        let decisions = component.join("driver-decisions");
+        assert_eq!(fs::read_dir(&decisions).unwrap().count(), 3);
+        let init: Value =
+            serde_json::from_slice(&fs::read(decisions.join("0000-response.json")).unwrap())
+                .unwrap();
+        let refused = fs::read(decisions.join("0001-request.json")).unwrap();
+        assert!(!decisions.join("0001-response.json").exists());
+        assert!(fs::read_dir(root.join("blocks")).unwrap().next().is_none());
+        let diagnostic = fs::read_to_string(component.join("fixture-stdout.log")).unwrap();
+        assert_eq!(
+            diagnostic.matches("S08_KEYED_AUTHORITY_REQUIRED").count(),
+            1
+        );
+        let request = json!({"op":"resume_b08_original_first_block","purpose":"same-original-b08-first-block-before-signature", "genesis_sha256":init["genesis_sha256"],"refused_request_sha256":hex::encode(Sha256::digest(&refused))});
+        let mut driver = Self::spawn(binary, root, &format!("{}s", timeout.as_secs()));
+        driver.retained = Some((decisions, 2));
+        let response = driver.call(request.clone());
+        assert_eq!(response["op"], request["op"]);
+        assert_eq!(response["height"], 0);
+        assert_eq!(response["new_signatures"], 0);
+        assert_eq!(response["genesis_sha256"], request["genesis_sha256"]);
+        assert_eq!(
+            response["refused_request_sha256"],
+            request["refused_request_sha256"]
+        );
+        (driver, init)
+    }
+    pub fn block_b08_original_first(&mut self, request: BlockRequest<'_>) -> Value {
+        let mut corrected = request.encode();
+        let previous = corrected
+            .as_object_mut()
+            .unwrap()
+            .remove("previous_validators")
+            .expect("missing correction");
+        assert_eq!(previous, corrected["current_validators"]);
+        let (directory, _) = self.retained.as_ref().unwrap();
+        let original: Value =
+            serde_json::from_slice(&fs::read(directory.join("0001-request.json")).unwrap())
+                .unwrap();
+        assert!(
+            corrected == original,
+            "corrected first block changed original bytes beyond previous authority"
+        );
+        corrected["previous_validators"] = previous;
+        self.call(corrected)
+    }
     /// Resume the SAME B04 signed producer only at complete retained duties.
     /// The Go owner independently validates all original signed bytes and keys;
     /// incomplete signing requests never acquire authority from this collector.
