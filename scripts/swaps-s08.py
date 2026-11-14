@@ -3079,10 +3079,16 @@ def service_mounts(roles,query_only=False,static_preflight=False):
     mount(ROOT/'public-contacts')
     # Existing S04 native recovery explicitly declares these coordinator and
     # archive service capabilities. They contain no client signing factor.
-    for name in ('c.sock','enrollment','own-receive-enrollment','original-recovery-kit',
+    def endpoint(path):
+        # Non-serving adoption checks need the logical capability paths, never
+        # a live original service or a fabricated host socket after shutdown.
+        if static_preflight:mount(Path('/dev/null'),path)
+        else:mount(path,writable=True)
+    for name in ('enrollment','own-receive-enrollment','original-recovery-kit',
                  'sa/config','sb/config','ra/config','rb/config'):
-        mount(ROOT/'q'/name,writable=name.endswith('.sock'))
-    for name in ('sa','sb','ra','rb'): mount(ROOT/'q'/name/'m.sock',writable=True)
+        mount(ROOT/'q'/name)
+    endpoint(ROOT/'q/c.sock')
+    for name in ('sa','sb','ra','rb'):endpoint(ROOT/'q'/name/'m.sock')
     mount(ROOT/'q/routes')
     if OPERATIONAL_RUN_ORDINAL in (15,16,17,18):
         # Alice and Carol use their existing protected owners, in the same

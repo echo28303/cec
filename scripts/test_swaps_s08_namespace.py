@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
@@ -60,8 +61,8 @@ def fixture(root,s):
     put(root,'fixture-authority.json',dict(authority=authority,anchor_sha=anchor['sha256_hex']))
     for name in ('core/data','s08-import','q/routes','public-contacts','recovery-inputs'):(root/name).mkdir(parents=True,exist_ok=True,mode=0o700)
     for name in ('clock','native/manifest.json','native/engine-genesis.json','native/pndr-local-authorization.json','native/profile',
-        'tools/bitcoin-cli','tools/bitcoind','q/c.sock','q/enrollment','q/own-receive-enrollment','q/original-recovery-kit',
-        *(f'q/{provider}/{name}' for provider in ('sa','sb','ra','rb') for name in ('config','m.sock'))):put(root,name,b'not-an-endpoint')
+        'tools/bitcoin-cli','tools/bitcoind','q/enrollment','q/own-receive-enrollment','q/original-recovery-kit',
+        *(f'q/{provider}/config' for provider in ('sa','sb','ra','rb'))):put(root,name,b'not-an-endpoint')
     put(root,'w/bob/private',b'unrelated-secret');put(root,'requests/unrelated-private',b'unrelated-secret')
     return authority
 
@@ -78,6 +79,19 @@ def worker(root,scenario,outer):
         sys.stdout.buffer.write(result.stdout);sys.stderr.buffer.write(result.stderr)
         return result.returncode
     assert Path.cwd()==root
+    for relative in ('q/c.sock',*(f'q/{provider}/m.sock' for provider in ('sa','sb','ra','rb'))):
+        endpoint=root/relative
+        assert stat.S_ISCHR(endpoint.stat().st_mode),relative
+        self_stat=endpoint.stat()
+        assert self_stat.st_rdev==Path('/dev/null').stat().st_rdev,relative
+        # A nodev parent can make the bound null device unreadable; either
+        # behavior is a closed endpoint and cannot contact an original service.
+        try:assert endpoint.read_bytes()==b'',relative
+        except PermissionError:pass
+        try:
+            with endpoint.open('wb') as stream:stream.write(b'probe')
+        except OSError:pass
+        else:raise AssertionError('static endpoint mask writable: '+relative)
     assert not (root/'w/bob/private').exists()
     assert not (root/'requests/unrelated-private').exists()
     assert not (ORIGINAL/'core/data').exists(), 'original endpoint visible'
@@ -204,8 +218,17 @@ class ActualNamespaceTests(unittest.TestCase):
                 s.OPERATIONAL_RUN_ORDINAL=5;s.OPERATIONAL_TAIL_ONLY=False
                 s.late_abort_immutable_mounts=selected_mount
                 tools=type('Tools',(),dict(TOOLS=root/'tools'))()
+                endpoints=[root/'q/c.sock',*(root/f'q/{provider}/m.sock' for provider in ('sa','sb','ra','rb'))]
+                self.assertTrue(all(not os.path.lexists(path) for path in endpoints))
                 with mock.patch.object(s,'core_module',return_value=tools):
+                    # Production still requires actual endpoint sources.
+                    with self.assertRaisesRegex(RuntimeError,'S08_EXACT_SERVICE_MOUNT'):
+                        s.service_mounts(dict(wallet_test=dict(path='/usr/bin/true')))
                     args,view=s.service_mounts(dict(wallet_test=dict(path='/usr/bin/true')),static_preflight=True)
+                self.assertTrue(all(not os.path.lexists(path) for path in endpoints))
+                for path in endpoints:
+                    index=args.index(str(path))
+                    self.assertEqual(args[index-2:index],['--ro-bind','/dev/null'])
                 put(view/'root','fixture-authority.json',dict(authority=authority,anchor_sha=s.LATE_ABORT_ORIGINAL_APPROVAL_ANCHOR_SHA))
                 # Corrupt only after the constructor's pinned static validation.
                 if scenario=='changed':put(root,'trade.json',dict(terms=dict(timing={})))
