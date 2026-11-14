@@ -2110,3 +2110,32 @@ Stop. Reuse NS7 receiving/native accounting and NS4 replay for immutable final j
 Whole-scope PASS requires original accounting, terminals, collection and cleanup.
 A conclusive failure closes24 without redispatch, renewal or successor25; publish
 useful scoped work and the six timing categories in the maintained S08 report.
+
+#### OBS6 actual result: slot24 closed at the controller provenance join
+
+Slot24/r27/v21 is **CONSUMED AND CLOSED**. The selected runtime at
+`0b43afc58a7474421cffa74d1ceb82352cbf1579` delivered and durably saved the actual
+Observed reply, with current Capture.call exit0 and a healthy Bob terminal.
+One public target verified H6001/H6002 in68.381305s from unchanged H5798/gen140;
+all four observation-driven work deltas remained zero. Its one late refresh was
+durably consumed and completed499->505; used/AFTER/ACK remain preserved, including
+the actual guest-only records. The original UNKNOWN and prior r22/r23/r26 remain.
+
+The controller then refused `S08_OBS2_DISTINCT_AUTHENTICATED_OBSERVATION_BASE_AND_TARGET`:
+it read provenance from the response's top level, while the runtime nests it under
+`abort_observation`. The offline correction reads that maintained nested contract;
+its focused regression also rejects a top-level substitute and wrong H+1. The
+finite collector additionally includes OBS6/r27 decision/dispatch/refresh names;
+a focused production-collector check covers import, idempotence and changed-output
+refusal. Neither correction was adopted into the closed run or used to resume it.
+No Rust rebuild, native restart, new owner command or accounting RPC followed.
+
+Core-only accounting was **NOT_ENTERED/NOT_RUN** and final financial joins were
+**NOT_REACHED**. Failure cleanup safely stopped native at signed H6008 in5.750053s,
+completed by2026-11-14 13:47:06.927 UTC. Complete teardown took7.255230s; all724
+recorded owned PIDs were absent,14 ports closed, provider/Core exited0 and overrun
+was zero. The preserved command/source cutoff remained unchanged. Whole-scope
+PASS is **NOT_ACHIEVED**; no successor25 or further original activity is selected.
+The maintained support report contains all six timings, target/freshness/reply/
+refresh facts and actual artifact origins. Historical OBS5 cause remains
+**UNESTABLISHED**; this current successful191.810s reply does not prove its cause.

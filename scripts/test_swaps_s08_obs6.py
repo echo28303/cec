@@ -55,6 +55,22 @@ class Obs6Tests(unittest.TestCase):
         j.native_shutdown_started=True
         with self.assertRaisesRegex(RuntimeError,'NATIVE_PHASE_TERMINAL'):j.check_observation_safe_stop(plan)
 
+    def test_finite_current_decision_dispatch_and_refresh_records_collect_idempotently(self):
+        with tempfile.TemporaryDirectory(prefix='obs6-record-collection-') as directory:
+            s=ns4.controller(24);s.ROOT=Path(directory)
+            service=s.CoreService.__new__(s.CoreService);service.view=s.ROOT/'view'
+            tree=service.view/'root';tree.mkdir(parents=True)
+            names=('s08-obs6-late-decision-r27.json','s08-obs6-original-abort-dispatched-r27.used',
+                's08-intake-core-freshness-r27.used','s08-intake-core-freshness-r27.json')
+            for name in names:(tree/name).write_bytes(b'{"scope":"collector-only-fixture"}')
+            with mock.patch.object(s,'mounted_input_roles',return_value=set()), \
+                 mock.patch.object(s,'collect_original_abort_retained'), \
+                 mock.patch.object(s,'collect_observation_result'):
+                service.collect();service.collect()
+                for name in names:self.assertEqual((s.ROOT/name).read_bytes(),(tree/name).read_bytes())
+                (s.ROOT/names[0]).write_bytes(b'{"changed":true}')
+                with self.assertRaisesRegex(RuntimeError,'ORIGINAL_RESULT_UNCHANGED'):service.collect()
+
     def test_current_phase_collection_native_stop_and_core_accountant_compose(self):
         fixture=core_only.ConnectedBoundaryTests()
         for failure in (None,'missing_terminal','refused_result','accountant'):

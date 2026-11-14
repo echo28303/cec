@@ -1839,7 +1839,7 @@ def obs2_prior_evidence(authority,core=None,deadline_ns=None):
 
 
 def obs2_observation_provenance(value):
-    observed=value['abort_observation'];provenance=value.get('native_observation_provenance')
+    observed=value['abort_observation'];provenance=observed.get('native_observation_provenance')
     need(type(provenance) is dict and provenance.get('kind')=='unselected_public_suffix'
          and provenance.get('selected_into_wallet') is False
          and type(provenance.get('protected_base_height')) is int
@@ -3677,7 +3677,7 @@ class CoreService:
             if approval.exists():
                 need(approval.is_file() and not approval.is_symlink(),'S08_TAIL_APPROVAL_FILE')
                 exact(ROOT/'requests/native-onward-approval.json',approval.read_bytes())
-        for source in list((tree/'results').glob('*'))+list(tree.glob('s08-*-snapshot.json'))+list(tree.glob('s08-*-actor.json'))+list(tree.glob('core-loss-preflight.json'))+list(tree.glob('monitor-completion.json'))+list(tree.glob('package-activation.json'))+list(tree.glob('s08-c1-*.json'))+list(tree.glob('c1-*.json'))+list(tree.glob('c2-*.json'))+list(tree.glob('c2r-*.json'))+list(tree.glob('startup-reissue-*.json'))+list(tree.glob('unit2-consumption-reconciliation*.json'))+list(tree.glob('unit3-recovery-preflight*.json'))+list(tree.glob('unit4-recovery-preflight*.json'))+list(tree.glob('unit4-consumption-reconciliation*.json'))+list(tree.glob('retained-completion-preflight*.json'))+list(tree.glob('retained-candidate-reconciliation*.json'))+list(tree.glob(PROTECTED_QUERY))+list(tree.glob(PROTECTED_READINESS_QUERY))+list(tree.glob(PROTECTED_RELEASE_QUERY))+list(tree.glob(PROTECTED_HANDOVER_QUERY))+list(tree.glob(PROTECTED_HANDOVER_TIME_QUERY))+list(tree.glob(OPERATIONAL_QUERY))+list(tree.glob('s08-obs[235]-*.json'))+list(tree.glob('s08-obs[235]-*.used'))+list(tree.glob('s08-intake-core-freshness-r2[456].*'))+list((tree/'executor-stderr').glob('abort-schedule-failure-*.json')):
+        for source in list((tree/'results').glob('*'))+list(tree.glob('s08-*-snapshot.json'))+list(tree.glob('s08-*-actor.json'))+list(tree.glob('core-loss-preflight.json'))+list(tree.glob('monitor-completion.json'))+list(tree.glob('package-activation.json'))+list(tree.glob('s08-c1-*.json'))+list(tree.glob('c1-*.json'))+list(tree.glob('c2-*.json'))+list(tree.glob('c2r-*.json'))+list(tree.glob('startup-reissue-*.json'))+list(tree.glob('unit2-consumption-reconciliation*.json'))+list(tree.glob('unit3-recovery-preflight*.json'))+list(tree.glob('unit4-recovery-preflight*.json'))+list(tree.glob('unit4-consumption-reconciliation*.json'))+list(tree.glob('retained-completion-preflight*.json'))+list(tree.glob('retained-candidate-reconciliation*.json'))+list(tree.glob(PROTECTED_QUERY))+list(tree.glob(PROTECTED_READINESS_QUERY))+list(tree.glob(PROTECTED_RELEASE_QUERY))+list(tree.glob(PROTECTED_HANDOVER_QUERY))+list(tree.glob(PROTECTED_HANDOVER_TIME_QUERY))+list(tree.glob(OPERATIONAL_QUERY))+list(tree.glob('s08-obs[2356]-*.json'))+list(tree.glob('s08-obs[2356]-*.used'))+list(tree.glob('s08-intake-core-freshness-r2[4567].*'))+list((tree/'executor-stderr').glob('abort-schedule-failure-*.json')):
             relative=str(source.relative_to(tree))
             if relative in inputs:continue
             if OPERATIONAL_RUN_ORDINAL in (21,22,23,24) and relative=='results/final-external-bob.json':continue
