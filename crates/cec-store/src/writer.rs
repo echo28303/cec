@@ -830,6 +830,7 @@ fn operational_effect_lease_key(
         21 => Ok(b"swaps-s08-operational-effect-lease-21"),
         22 => Ok(b"swaps-s08-operational-effect-lease-22"),
         23 => Ok(b"swaps-s08-operational-effect-lease-23"),
+        24 => Ok(b"swaps-s08-operational-effect-lease-24"),
         _ => Err(StoreError::Integrity),
     }
 }
@@ -4744,8 +4745,10 @@ mod operational_effect_lease_tests {
             cec_core::pndr_swaps_s08_extension::VerifiedOperationalClock,
             Id,
         )> = Vec::new();
-        for ordinal in [11u8, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23] {
-            let contact_selection = if ordinal == 22 {
+        for ordinal in [11u8, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24] {
+            let contact_selection = if ordinal == 23 {
+                fixed_id(ext::CONTACT_OBS6_PREDECESSOR_SELECTION_SHA256)
+            } else if ordinal == 22 {
                 fixed_id(ext::CONTACT_OBS5_PREDECESSOR_SELECTION_SHA256)
             } else if ordinal == 21 {
                 fixed_id(ext::CONTACT_OBS3_PREDECESSOR_SELECTION_SHA256)
@@ -5047,9 +5050,33 @@ mod operational_effect_lease_tests {
                 wire["checkpoint_height"] = ext::CONTACT_OBS5_CHECKPOINT_HEIGHT.into();
                 wire["checkpoint_block_hash_hex"] = ext::CONTACT_OBS5_CHECKPOINT_BLOCK_HEX.into();
                 wire["checkpoint_state_hash_hex"] = ext::CONTACT_OBS5_CHECKPOINT_STATE_HEX.into();
-                wire["start_unix"] = (ext::CONTACT_OBS5_AFTER_UNIX + 1).into();
-                wire["action_deadline_unix"] = (ext::CONTACT_OBS5_AFTER_UNIX + 6601).into();
-                wire["deadline_unix"] = (ext::CONTACT_OBS5_AFTER_UNIX + 7201).into();
+                // Reproduce installed23 exactly; ordinal24 must follow that digest.
+                wire["boot_id"] = "cd33d162-62b2-4f43-8bbd-002450e18521".into();
+                wire["started_monotonic_ns"] = 89790878366486u64.into();
+                wire["action_deadline_monotonic_ns"] = 96390878366486u64.into();
+                wire["deadline_monotonic_ns"] = 96990878366486u64.into();
+                wire["start_unix"] = 1794627272u64.into();
+                wire["action_deadline_unix"] = 1794633872u64.into();
+                wire["deadline_unix"] = 1794634472u64.into();
+            } else if ordinal == 24 {
+                wire["schema"] = ext::CLOCK_CONTACT_OBS6_SCHEMA.into();
+                wire["time_owner_decision_sha256"] = ext::CONTACT_OBS6_TIME_OWNER_SHA256.into();
+                wire["predecessor_clock_sha256"] =
+                    ext::CONTACT_OBS6_PREDECESSOR_CLOCK_SHA256.into();
+                wire["failed_clock_sha256"] = ext::CONTACT_OBS6_PREDECESSOR_CLOCK_SHA256.into();
+                wire["failed_selection_sha256"] =
+                    ext::CONTACT_OBS6_PREDECESSOR_SELECTION_SHA256.into();
+                wire["failed_cleanup_sha256"] = ext::CONTACT_OBS6_PREDECESSOR_CLEANUP_SHA256.into();
+                wire["original_preparation_receipt_sha256"] =
+                    ext::CONTACT_PREPARATION_RECEIPT_SHA256.into();
+                wire["confirmed_transfer_sha256"] =
+                    ext::CONTACT_OBS6_CONFIRMED_TRANSFER_SHA256.into();
+                wire["checkpoint_height"] = ext::CONTACT_OBS6_CHECKPOINT_HEIGHT.into();
+                wire["checkpoint_block_hash_hex"] = ext::CONTACT_OBS6_CHECKPOINT_BLOCK_HEX.into();
+                wire["checkpoint_state_hash_hex"] = ext::CONTACT_OBS6_CHECKPOINT_STATE_HEX.into();
+                wire["start_unix"] = (ext::CONTACT_OBS6_AFTER_UNIX + 1).into();
+                wire["action_deadline_unix"] = (ext::CONTACT_OBS6_AFTER_UNIX + 6601).into();
+                wire["deadline_unix"] = (ext::CONTACT_OBS6_AFTER_UNIX + 7201).into();
             }
             let raw = cj::encode(&wire).unwrap();
             let clock = tail.verify_clock_binding(&raw, contact_selection).unwrap();
@@ -5059,6 +5086,12 @@ mod operational_effect_lease_tests {
                     ext::CONTACT_NS2_FAILED_CLOCK_SHA256
                 );
             } else if ordinal >= 13 {
+                if ordinal == 23 {
+                    assert_eq!(
+                        hex::encode(clock.clock_sha256()),
+                        ext::CONTACT_OBS6_PREDECESSOR_CLOCK_SHA256
+                    );
+                }
                 if ordinal == 22 {
                     assert_eq!(
                         hex::encode(clock.clock_sha256()),
@@ -5160,7 +5193,7 @@ mod operational_effect_lease_tests {
             // Only synthetic fixture clocks are deliberately expired.
             if !matches!(
                 ordinal,
-                12 | 13 | 14 | 15 | 16 | 17 | 18 | 19 | 20 | 21 | 22
+                12 | 13 | 14 | 15 | 16 | 17 | 18 | 19 | 20 | 21 | 22 | 23
             ) {
                 assert!(clock.check_live(&tail).is_err());
             }
@@ -5207,7 +5240,7 @@ mod operational_effect_lease_tests {
         drop(guard);
         drop(store);
         let (guard, ()) = Guard::open_checked(&guard_path, |g| {
-            if g.public_key != public || g.committed_seq != 23 || g.committed_hash != current_hash {
+            if g.public_key != public || g.committed_seq != 24 || g.committed_hash != current_hash {
                 return Err(StoreError::Integrity);
             }
             Ok(())
@@ -5397,6 +5430,32 @@ mod operational_effect_lease_tests {
                 .is_err()
             );
         }
+        let prior23 = tail.verify_clock_binding(&raw23, selection23).unwrap();
+        let (selection24, raw24) = read_clock(13);
+        let checkpoint24 = contacts[13].2.effect_lease().unwrap().checkpoint;
+        assert_eq!(
+            checked_operational_effect_lease(&tail, &prior23, &raw24, selection24, checkpoint24)
+                .unwrap(),
+            contacts[13].2
+        );
+        for predecessor in [&prior22, &contacts[13].2] {
+            assert!(
+                checked_operational_effect_lease(
+                    &tail,
+                    predecessor,
+                    &raw24,
+                    selection24,
+                    checkpoint24
+                )
+                .is_err()
+            );
+        }
+        let mut unsupported = cj::parse_unique(&raw24, ext::MAX_PERMIT_BYTES).unwrap();
+        unsupported["run_ordinal"] = 25.into();
+        assert!(
+            tail.verify_clock_binding(&cj::encode(&unsupported).unwrap(), selection24)
+                .is_err()
+        );
         for (offset, (key, event, clock, selection)) in contacts.into_iter().enumerate() {
             let retained_event = Event::decode(&store.get("meta", key).unwrap().unwrap()).unwrap();
             assert!(retained_event == event);

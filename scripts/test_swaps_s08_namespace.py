@@ -205,7 +205,7 @@ class ActualNamespaceTests(unittest.TestCase):
         self.assertEqual(current.operational_installed_clock_sha(),current.OPERATIONAL_OBS5_PREDECESSOR_SHA)
         for name in ('transfer','snapshot','operational-extension-continue','monitor-tick'):
             with self.assertRaises(RuntimeError):current.require_intake_only_phase(name,{})
-        with self.assertRaises(RuntimeError):ns4.controller(24)
+        with self.assertRaises(RuntimeError):ns4.controller(25)
 
     def test_obs5_readonly_rebinds_and_first_cause_keep_exact_attempt(self):
         with tempfile.TemporaryDirectory() as directory:

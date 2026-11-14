@@ -2064,3 +2064,49 @@ Private traces/builds/results remain under `.local/CEC-SWAPS/S08/reply1`; the si
 support S08 report preserves the six historical timings and exact remaining work.
 At H5968,175 nominal blocks give2100s, below the unchanged2385s native-plus-cleanup
 plan. No successor, reduced reserve, extended height limit or new allowance follows.
+
+### S08-OBS6: reply adoption and measured forecast amendment
+
+The submitted v0.14.0 GOAL prospectively authorizes only verified-unused
+slot24/r27/v21 after installed23 and stopped H5968. Slot23 and all older attempts
+remain closed. Preserve the original UNKNOWN, consumed reconstruction and complete
+r22/r23/r26 refresh pairs, including the r26 guest-only paths. No additional
+monetary proof, payment, receiving campaign, reconstruction or full replay is
+selected. Historical OBS5 inner cause remains **UNESTABLISHED**.
+
+Reuse completed REPLY1 connected/refusal evidence and adopt its actual runtime,
+server, client, SDK and shared harness closure. Promotion still requires exact
+current durable output and successful `Capture.call` wait/process evidence;
+Observed bytes, a target PASS or a healthy terminal alone are insufficient.
+The finite managed constructor, both restricted namespaces, original configuration
+reply-parent composition and changed selector/forecast controls must pass before
+starting the one clock. Rebuild only invalidated consumers with16 jobs and the
+unchanged proof-bound lock; keep enrolled workers/helper and verified provider
+origins exact. The generator embeds the managed driver and must follow its edits.
+
+The owner-amended forecast keeps675s startup/providers,150s Bob opening,180s
+non-target command/reply/persistence/collection,360s Core-only accounting and60s
+shutdown. Each of TWO targets retains120s public/Fund plus60s Bitcoin/late/final
+join. OBS5 measured2.324846s Bitcoin plus8.507920s final join within66.429788s
+whole target; late decision/consume/refresh intervals overlap. These estimates
+are neither maxima nor new stage timeouts. Whole actions1785+cleanup600=2385s;
+native actions through Stop1425+the full600=2025s. At H5968 nominal room is2100s,
+with75s nominal slack and rounded end6137<6143. Public suffix growth from H5798
+can reach344 blocks through target H6142, with authenticated H+1=6143; both
+selections retain their own full unselected replay and2048/2047 bounds.
+
+For24, choose the command/source/reply parent once within original action/source,
+funded-service and initial/current native nominal cleanup bounds. Both targets,
+late scheduling, reply delivery and persistence inherit it. The existing provider
+watch also samples actual native height and requests authenticated owner Stop
+at the selected cleanup boundary or parent expiry; it stops polling when native
+shutdown begins. Nominal cadence does not guarantee runway. Keep current capacity,
+14-handovers, native6144/monitor6143, signed300/300/2 and safe Stop authoritative.
+
+Collect the actual successful current Bob result and healthy terminal, then safely
+stop native and its public source before the maintained live Core accountant.
+Retain the same parent and Core/service checks; perform no native RPC/restart after
+Stop. Reuse NS7 receiving/native accounting and NS4 replay for immutable final joins.
+Whole-scope PASS requires original accounting, terminals, collection and cleanup.
+A conclusive failure closes24 without redispatch, renewal or successor25; publish
+useful scoped work and the six timing categories in the maintained S08 report.

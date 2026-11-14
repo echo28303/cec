@@ -1454,16 +1454,34 @@ pub(crate) fn preflight_receiving_configuration(
         profile: id(&config.expected.profile_hex)?,
         genesis: id(&config.expected.genesis_hex)?,
     };
-    compose_after_genesis(
+    let parent = restored_abort.then(|| Instant::now() + Duration::from_secs(60));
+    let composed = compose_after_genesis(
         config,
         genesis,
         expected_context,
         config.history_helper.worker()?,
-        None,
+        parent,
         None,
         None,
         supplemental_auditor,
     )?;
+    if let Some(parent) = parent {
+        let selected = crate::pndr_owner_backend::selected_abort_reply_parent(
+            config.receive_only,
+            composed.receive_only_external_abort_trade,
+            Some(parent),
+        );
+        let expected = config
+            .receive_only_external_abort_trade_hex
+            .clone()
+            .map(|trade| (trade, parent));
+        if selected != expected
+            || !matches!(&composed.release, ReleaseTarget::Local { selection, .. }
+                if selection.deadline == Some(parent))
+        {
+            return Err(Error::Configuration);
+        }
+    }
     Ok(())
 }
 

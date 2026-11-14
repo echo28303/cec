@@ -46,12 +46,15 @@ impl Run {
             cec_core::pndr_swaps_s08_extension::OperationalExecutionPaths::selected(),
             "S08_RECEIVE_ONLY_SELECTED_PATHS",
         )?;
-        if !matches!(selected.ordinal, 15 | 16 | 17 | 18 | 19 | 20 | 21 | 22 | 23) {
+        if !matches!(
+            selected.ordinal,
+            15 | 16 | 17 | 18 | 19 | 20 | 21 | 22 | 23 | 24
+        ) {
             return Ok(());
         }
         // NS8 admits only the exact Bob Abort; snapshots are completed history.
         need(
-            !matches!(selected.ordinal, 19 | 20 | 21 | 22 | 23) || phase == "command",
+            !matches!(selected.ordinal, 19 | 20 | 21 | 22 | 23 | 24) || phase == "command",
             "S08_NS8_EXTERNAL_COMMAND_ONLY",
         )?;
         // All NS4/NS5/NS6/NS7/NS8 actors are receiving-only, including the optional missing
@@ -80,7 +83,7 @@ impl Run {
                 "S08_NS4_EXACT_ABORT_OBSERVATION",
             )?;
             config["receive_only_external_abort_trade_hex"] = json!(hex::encode(trade));
-            if matches!(selected.ordinal, 21 | 22 | 23) {
+            if matches!(selected.ordinal, 21 | 22 | 23 | 24) {
                 // Opening owns the actual protected base. Public Abort discovers
                 // H/H+1 independently and must not request a private advance.
                 config["history_target"] = Value::Null;
@@ -1263,7 +1266,7 @@ fn native_swaps_s08_phase() {
                 "S08_FINITE_RUNTIME_SELECTION",
             )?;
             need(
-                !matches!(selected.ordinal, 19 | 20 | 21 | 22 | 23)
+                !matches!(selected.ordinal, 19 | 20 | 21 | 22 | 23 | 24)
                     || ns8_runtime_phase_allowed(&phase),
                 "S08_NS8_EXTERNAL_ONLY_PHASE",
             )?;
@@ -1392,6 +1395,12 @@ fn diag4_original_configuration() {
         crate::pndr_owner_backend::claim_continuation::load_selected_operational_runtime()
             .unwrap()
             .unwrap();
+    let obs6 = std::env::var("CEC_SWAPS_S08_OBS6_PREFLIGHT").as_deref() == Ok("1");
+    assert_eq!(
+        obs6,
+        selected.paths.ordinal == 24,
+        "OBS6_EXACT_SELECTED_SLOT"
+    );
     let obs5 = std::env::var("CEC_SWAPS_S08_OBS5_PREFLIGHT").as_deref() == Ok("1");
     assert_eq!(
         obs5,
@@ -1414,7 +1423,7 @@ fn diag4_original_configuration() {
     let ns6 = std::env::var("CEC_SWAPS_S08_NS6_PREFLIGHT").as_deref() == Ok("1");
     assert_eq!(ns7, selected.paths.ordinal == 18, "NS7_EXACT_SELECTED_SLOT");
     assert_eq!(ns6, selected.paths.ordinal == 17, "NS6_EXACT_SELECTED_SLOT");
-    if ns6 || ns7 || ns8 || ns8_r1 || obs2 || obs3 || obs5 {
+    if ns6 || ns7 || ns8 || ns8_r1 || obs2 || obs3 || obs5 || obs6 {
         assert!(std::env::var_os("CEC_DIAG4_BASELINE").is_none());
     }
     let profile = cec_abci::cli::NamProfileFiles::load(&config.profile_directory).unwrap();
@@ -1459,7 +1468,7 @@ fn diag4_original_configuration() {
         .unwrap();
     assert!(matches!(owner, 0 | 1 | 2));
     assert!(
-        !(ns8 || ns8_r1 || obs2 || obs3 || obs5) || owner == 1,
+        !(ns8 || ns8_r1 || obs2 || obs3 || obs5 || obs6) || owner == 1,
         "NS8_BOB_ONLY_COMPOSITION"
     );
     let target = raw["history_target"].as_u64().unwrap();
@@ -1467,7 +1476,7 @@ fn diag4_original_configuration() {
     run.s08_receive_only_actor_config(owner, &mut candidate)
         .unwrap();
     if owner == 0 {
-        if ns6 || ns7 || ns8 || ns8_r1 || obs2 || obs3 || obs5 {
+        if ns6 || ns7 || ns8 || ns8_r1 || obs2 || obs3 || obs5 || obs6 {
             // New selected workers may differ; original owner/context and
             // service inputs still match the immutable DIAG4 capture.
             assert_eq!(candidate["expected"], raw["expected"], "NS6_ORIGINAL_CONTEXT");
@@ -1502,13 +1511,15 @@ fn diag4_original_configuration() {
             &candidate,
         )
         .unwrap();
-        if ns6 || ns7 || ns8 || ns8_r1 || obs2 || obs3 || obs5 {
+        if ns6 || ns7 || ns8 || ns8_r1 || obs2 || obs3 || obs5 || obs6 {
             // Reuse unchanged DIAG4 refusals; this route exercises only the
             // three newly selected positive compositions, without authority.
             let delta = cec_abci::pndr_call_metrics::snapshot().delta_since(before);
             assert_eq!(delta.coordinator_calls, 0, "NS6_NO_PROVIDER_IPC");
             assert_eq!(delta.discovery_worker_calls, 0, "NS6_NO_DISCOVERY_WORKER");
-            if obs5 {
+            if obs6 {
+                eprintln!("OBS6_COMPOSITION owner={owner} composed_ok=true");
+            } else if obs5 {
                 eprintln!("OBS5_COMPOSITION owner={owner} composed_ok=true");
             } else if obs3 {
                 eprintln!("OBS3_COMPOSITION owner={owner} composed_ok=true");

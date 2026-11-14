@@ -1133,22 +1133,22 @@ def s08_obs3_selection_authority(root: Path, path: Path, selection: dict, roles:
             "S08_OBS3_SIGNED_STOPPED_CHECKPOINT")
 
 
-def s08_obs5_selection_authority(root: Path, path: Path, selection: dict, roles: dict) -> None:
+def s08_obs5_selection_authority(root: Path, path: Path, selection: dict, roles: dict, ordinal: int = 23) -> None:
     """Use the owning controller's exact OBS5 authority and reader joins."""
     spec = importlib.util.spec_from_file_location("cec_lab_swaps_s08_obs5", ROOT / "scripts/swaps-s08.py")
     controller = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(controller)
     if controller.OPERATIONAL_RUN_ORDINAL == 5:
-        controller.select_further_operational_run(23)
+        controller.select_further_operational_run(ordinal)
         controller.select_operational_tail()
-    require(controller.OPERATIONAL_RUN_ORDINAL == 23 and controller.OPERATIONAL_TAIL_ONLY
+    require(ordinal in (23, 24) and controller.OPERATIONAL_RUN_ORDINAL == ordinal and controller.OPERATIONAL_TAIL_ONLY
             and controller.ROOT == root and path == root / controller.OPERATIONAL_SELECTION,
             "S08_OBS5_EXACT_CONTROLLER_SELECTION")
     authority = controller.intake_only_successor_authority(return_record=True)
     metadata = roles.get("_build_metadata", {})
     require(metadata.get("original_transfer_successor") == {
-                "path": str(root / controller.OPERATIONAL_OBS5_OWNER),
-                "sha256_hex": controller.OPERATIONAL_OBS5_OWNER_SHA}
+                "path": str(root / (controller.OPERATIONAL_OBS6_OWNER if ordinal == 24 else controller.OPERATIONAL_OBS5_OWNER)),
+                "sha256_hex": controller.OPERATIONAL_OBS6_OWNER_SHA if ordinal == 24 else controller.OPERATIONAL_OBS5_OWNER_SHA}
             and digest(root / controller.OPERATIONAL_STOPPED) == selection["stopped_reconciliation_sha256"],
             "S08_OBS5_SELECTED_AUTHORITY_AND_STOPPED_BINDING")
     controller.operational_reader_adoption(metadata, roles)
@@ -1505,12 +1505,12 @@ class Run:
                 and self._s04_application_selection is None and self._nam_supply_controller is None,
                 "S08_EXTENSION_SELECTION_SCOPE")
         path = Path(path)
-        revision = re.fullmatch(r"s08-operational-extension-selection-r(8|9|1[0-9]|20|21|22|23|24|25|26)(-store-corrected|-ready|-checked)?\.json", path.name)
+        revision = re.fullmatch(r"s08-operational-extension-selection-r(8|9|1[0-9]|20|21|22|23|24|25|26|27)(-store-corrected|-ready|-checked)?\.json", path.name)
         require(path.parent == root and revision is not None
-                and ((revision[1] not in ("17", "18", "19", "20", "21", "22", "23", "24", "25", "26") and revision[2] is None)
+                and ((revision[1] not in ("17", "18", "19", "20", "21", "22", "23", "24", "25", "26", "27") and revision[2] is None)
                      or (revision[1] == "15" and revision[2] == "-store-corrected")
                      or (revision[1] == "17" and revision[2] == "-ready")
-                     or (revision[1] in ("18", "19", "20", "21", "22", "23", "24", "25", "26") and revision[2] == "-checked"))
+                     or (revision[1] in ("18", "19", "20", "21", "22", "23", "24", "25", "26", "27") and revision[2] == "-checked"))
                 and type(expected_sha256) is str and re.fullmatch(r"[0-9a-f]{64}", expected_sha256),
                 "S08_EXTENSION_SELECTION_PATH")
         value = s28_node_selection_json(path, expected_sha256)
@@ -1551,7 +1551,7 @@ class Run:
                 "S08_EXTENSION_ROLE_BINDINGS")
         host = s08_operational_host_execution(roles, value, digest(ROOT / "scripts/cec-lab"))
         effective = {"node": value["node"], "generator": value["generator"], "driver": host["driver"]}
-        if int(revision[1]) in (14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26):
+        if int(revision[1]) in (14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27):
             pin({"path": str(root / "s08-original-transfer-owner-amendment-r14.json"),
                  "sha256_hex": "4c78f2ae6261755bf5618cf68955eeeebc6d25646bdb218de227d863169c813b"}, 131072)
         if int(revision[1]) == 15:
@@ -1655,6 +1655,8 @@ class Run:
                     and adoption.get("scope") == "READER_IMPLEMENTATION_ONLY_FOR_APPROVED_EXTENSION"
                     and adoption.get("authority_basis") == "EXISTING_STANDING_COMPLETION_GRANT_AND_APPROVED_OPERATIONAL_EXTENSION",
                     "S08_NS3_CHECKED_READER_ADOPTION")
+        if revision[1] == "27":
+            s08_obs5_selection_authority(root, path, value, roles, ordinal=24)
         if revision[1] == "26":
             s08_obs5_selection_authority(root, path, value, roles)
         if revision[1] == "25":
@@ -1883,7 +1885,7 @@ class Run:
                     "S08_STORE_CORRECTED_ARTIFACT_SELECTION")
             for name in ("prospective_authority", "original_clock", "original_selection", "failed_cleanup", "original_amendment", "original_preparation"):
                 pin(correction[name], 1048576)
-        if int(revision[1]) in (13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26):
+        if int(revision[1]) in (13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27):
             build = roles.get("_build_metadata", {}).get("native_observer_build")
             build_path = pin(build, 262144)
             require(build_path == root / "s08-native-observer-tail-build.json"
@@ -1960,6 +1962,8 @@ class Run:
             clock_name = "s08-operational-extension-started-r17.json"
         elif selected["path"].name == "s08-operational-extension-selection-r18-checked.json":
             clock_name = "s08-operational-extension-started-r18.json"
+        elif selected["path"].name == "s08-operational-extension-selection-r27-checked.json":
+            clock_name = "s08-operational-extension-started-r27.json"
         elif selected["path"].name == "s08-operational-extension-selection-r26-checked.json":
             clock_name = "s08-operational-extension-started-r26.json"
         elif selected["path"].name == "s08-operational-extension-selection-r25-checked.json":
