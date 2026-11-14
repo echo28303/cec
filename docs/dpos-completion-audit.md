@@ -1286,3 +1286,21 @@ D06 selects synthetic-only intent without mainnet rights. Release/activation,
 D01/B09, D07/B10, T01–T04/S14 and D04 repair remain separately gated. Separate
 codex/dpos publication and full SHA/changed-file byte/mode verification follow
 the [maintained B08 contract](dpos-b08-genesis-vesting-continuity.md).
+
+### 2026-11-14 UTC — B09-P1 accountable-duty construction blocked
+
+**CONSTRUCTION_BLOCKED; B09 not implemented; D01 not adopted by P1;
+2 backend + 4 testnet remain.** One proposed weighted challenge/receipt/timeout
+mechanism was specified and tested with a standalone DATA counterexample. A
+silent target and a correct target whose response is delayed past the witnesses'
+deadline produce identical authenticated assertions. A timeout quorum supplies
+no evidence that the required synchrony premise held, and a later response duty
+does not prove earlier native downtime. P7's genuine omitted-correct-vote result
+is reused; no campaign or private state was reopened.
+
+The [B09-P1 construction and exact owner decision](dpos-b09-accountable-liveness.md)
+map current live controls, stable identities, scheduling, financial duties and
+resource limits. The recommendation is to reject this candidate for original
+B09 and retain observation-only L01. One bounded independent review and focused
+checks are recorded in the linked P1 support summary. No punishment, L01-C,
+trusted authority, waiver, B10, qualification or activation is adopted or executed.
